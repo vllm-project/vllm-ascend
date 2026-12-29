@@ -9,8 +9,8 @@ cache planners, and the upstream planner owns ``needs_kv_cache_zeroing``.
 """
 
 from collections import Counter
-from collections.abc import Collection
-from dataclasses import dataclass, field, fields
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field, fields, replace
 
 from vllm.v1 import kv_cache_interface as kvi
 
@@ -476,3 +476,30 @@ def legacy_group_view(group) -> KVCacheGroupSpec:
         enable_kv_transfer=group.enable_kv_transfer,
         role=group.role,
     )
+
+
+def default_legacy_groups(layer_configs: Mapping[str, kvi.KVCacheLayerConfig]):
+    """Let legacy planners group a subset of layouts with Core's manager policies."""
+    from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
+
+    def group_layers(vllm_config, layouts: dict[str, kvi.KVCacheSpec]) -> list[KVCacheGroupSpec]:
+        layers = {name: replace(layer_configs[name], spec=spec) for name, spec in layouts.items()}
+        groups = DefaultKVCacheConfigBuilder().get_kv_cache_groups(vllm_config, layers)
+        return [legacy_group_view(group) for group in groups]
+
+    return group_layers
+
+
+def legacy_groups_to_native(
+    layer_configs: Mapping[str, kvi.KVCacheLayerConfig], groups: Sequence[KVCacheGroupSpec]
+) -> list[kvi.KVCacheGroup]:
+    """Restore native manager policies while keeping the planner's physical layouts."""
+    return [
+        kvi.KVCacheGroup.from_layers(
+            {name: replace(layer_configs[name], spec=spec) for name, spec in group.kv_cache_specs.items()},
+            host_resident=group.host_resident,
+            enable_kv_transfer=group.enable_kv_transfer,
+            role=group.role,
+        )
+        for group in groups
+    ]

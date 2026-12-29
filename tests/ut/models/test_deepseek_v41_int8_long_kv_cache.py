@@ -15,10 +15,12 @@ from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, register_all_kv
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.models.deepseek_v41.cache_config import (
     DSV41_INT8_CACHE_DTYPE,
+    DeepseekV41KVCacheConfigBuilder,
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
     group_layer_configs,
 )
+from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.utils import vllm_version_is
 
 INT8_BLOCK_BYTES = 2 * (128 << 10)
@@ -241,11 +243,14 @@ def test_h8_smoke_maps_long_and_swa_rows_into_the_shared_pool(monkeypatch):
 
 
 def _plan_int8_long_kv(pcp, tp):
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-
     specs = _cache_specs(int8_long_kv=True)
     runtime = NS(
-        model_config=NS(max_model_len=1024, original_max_model_len=1024, hf_config=NS(model_type="deepseek_v41")),
+        model_config=NS(
+            max_model_len=1024,
+            original_max_model_len=1024,
+            architecture="DeepseekV41ForCausalLM",
+            hf_config=NS(model_type="deepseek_v41"),
+        ),
         max_in_flight_tokens=256,
         scheduler_config=NS(disable_hybrid_kv_cache_manager=False, max_num_seqs=2),
         parallel_config=NS(
@@ -259,14 +264,14 @@ def _plan_int8_long_kv(pcp, tp):
         kv_transfer_config=None,
         speculative_config=None,
     )
-    builder = AscendKVCacheConfigBuilder()
+    builder = DeepseekV41KVCacheConfigBuilder()
     layer_configs = make_layer_cache_configs(specs)
     groups = builder.get_kv_cache_groups(runtime, layer_configs)
     assert builder._get_pool_bytes_per_block(runtime, groups) == INT8_BLOCK_BYTES
     budgets = [(256 + i) * INT8_BLOCK_BYTES + 17 for i in range(8)]
     with patch(
         "vllm.platforms.current_platform.get_kv_cache_config_builder_cls",
-        return_value="vllm_ascend.core.kv_cache_config_builder.AscendKVCacheConfigBuilder",
+        NPUPlatform.get_kv_cache_config_builder_cls,
     ):
         if vllm_version_is("0.35.0"):
             ranks = kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs] * 8, budgets, groups)

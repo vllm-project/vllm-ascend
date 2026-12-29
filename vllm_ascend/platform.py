@@ -32,6 +32,7 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
+from vllm_ascend import models
 from vllm_ascend.ascend_config import AscendLogConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.attention.backend_selector import _resolve_tree_fa3_backend, _select_attn_backend_cls
 from vllm_ascend.attention.context_parallel.generic_dcp import (
@@ -157,7 +158,7 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
-        return "vllm_ascend.core.kv_cache_config_builder.AscendKVCacheConfigBuilder"
+        return models.get_kv_cache_config_builder_cls(vllm_config)
 
     @property
     def pass_key(self) -> str:
@@ -692,10 +693,9 @@ class NPUPlatform(Platform):
                 vllm_config.kv_transfer_config._engine_id_patched = True
 
             from vllm_ascend.hisparse.config import reconcile_hisparse_auto_host_mem_config
-            from vllm_ascend.models import configure_kv_transfer
 
             reconcile_hisparse_auto_host_mem_config(vllm_config)
-            configure_kv_transfer(vllm_config)
+            models.configure_kv_transfer(vllm_config)
 
         # Capture the pool identity after quantization detection and before worker startup.
         prepare_producer_dcp_pool_identity(vllm_config)

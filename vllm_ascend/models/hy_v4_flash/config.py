@@ -13,8 +13,8 @@ from vllm.triton_utils import HAS_TRITON
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig, KVCacheSpec
@@ -118,6 +118,9 @@ def get_hy4_kv_cache_bytes_per_block(vllm_config, kv_cache_groups) -> int | None
 
 def _get_hy4_decode_index_bytes_per_block(vllm_config, groups) -> int:
     """Return the per-block memory of decode-only index pages allocated off-pool."""
+    # Importing the ops package registers device kernels.
+    from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM
+
     layers = getattr(getattr(vllm_config, "compilation_config", None), "static_forward_context", None) or {}
     # Full-attention groups overlay by layer position, so two groups of six
     # full layers need six physical decode-page slots, not twelve.
@@ -139,3 +142,10 @@ def _get_hy4_decode_index_bytes_per_block(vllm_config, groups) -> int:
                 slot_bytes += page_bytes * scales_dtype.itemsize
             slots[position] = max(slots.get(position, 0), slot_bytes)
     return sum(slots.values())
+
+
+class HY4FlashKVCacheConfigBuilder(AscendKVCacheConfigBuilder):
+    """Budget packed cache pages alongside the model's upstream grouping hook."""
+
+    def _get_model_pool_bytes_per_block(self, vllm_config, kv_cache_groups):
+        return get_hy4_kv_cache_bytes_per_block(vllm_config, kv_cache_groups)

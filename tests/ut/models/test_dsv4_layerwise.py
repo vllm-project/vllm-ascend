@@ -13,7 +13,6 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvcache_specs
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import MooncakeMetadataThread
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeTransferMetadataGroups
@@ -26,6 +25,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_backing_bytes,
     get_layerwise_reuse_layout,
 )
+from vllm_ascend.models.deepseek_v4.cache_config import DeepseekV4KVCacheConfigBuilder, deepseek_v4_pool_bytes_per_block
 
 
 def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, independent=None, mtp=False):
@@ -124,12 +124,12 @@ def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, i
         runtime.num_hash_lookahead_tokens = 0
         specs["mtp.layers.0.self_attn.swa_cache"] = replace(specs["model.layers.0.self_attn.swa_cache"], is_draft=True)
     layer_configs = make_layer_cache_configs(specs)
-    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, layer_configs)
+    groups = DeepseekV4KVCacheConfigBuilder().get_kv_cache_groups(runtime, layer_configs)
     return runtime, groups, specs
 
 
 def make_worker_config(runtime, groups, num_blocks):
-    native = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, groups, num_blocks=num_blocks)
+    native = DeepseekV4KVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, groups, num_blocks=num_blocks)
     layout = plan_layerwise_cache_reuse(native, runtime)
     if layout is None:
         return native
@@ -171,9 +171,9 @@ def test_real_allocator_and_typed_views_keep_block_ownership(cache_format, model
     config = make_worker_config(runtime, groups, num_blocks=num_blocks)
     layout = get_layerwise_reuse_layout(config)
     assert layout is not None and layout.has_layer_reuse
-    builder = AscendKVCacheConfigBuilder()
+    builder = DeepseekV4KVCacheConfigBuilder()
     cost = builder._get_pool_bytes_per_block(runtime, groups)
-    assert 0 < cost < builder._get_native_pool_bytes_per_block(runtime, groups)
+    assert 0 < cost < deepseek_v4_pool_bytes_per_block(groups)
     caches, allocations = allocate_test_views(monkeypatch, runtime, config, specs)
     assert allocations == [num_blocks * cost]
     assert len({components[0].untyped_storage().data_ptr() for components in caches.values()}) == 1
@@ -287,7 +287,7 @@ def make_capacity_inputs(monkeypatch, model):
     runtime.model_config.original_max_model_len = runtime.model_config.max_model_len = 128
     runtime.max_in_flight_tokens = 32
     runtime.num_prefill_lookahead_tokens = 0
-    builder = AscendKVCacheConfigBuilder()
+    builder = DeepseekV4KVCacheConfigBuilder()
     monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: builder)
     return builder, runtime, groups, specs
 
@@ -299,7 +299,7 @@ def test_core_converges_worker_budgets_using_the_reused_physical_cost(monkeypatc
     block_cost = builder._get_pool_bytes_per_block(runtime, groups)
     required = kv_cache_planning._max_memory_usage_bytes_from_groups(builder, runtime, groups)
     budget = required + block_cost  # Block zero is reserved even for a single request.
-    assert budget < required // block_cost * builder._get_native_pool_bytes_per_block(runtime, groups)
+    assert budget < required // block_cost * deepseek_v4_pool_bytes_per_block(groups)
     layer_configs = make_layer_cache_configs(specs)
     budgets = [budget + 2 * block_cost, budget]
     from vllm.v1.engine.core import plan_kv_cache

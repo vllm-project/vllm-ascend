@@ -53,7 +53,10 @@ from vllm.v1.kv_cache_interface import (
 from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
+    default_legacy_groups,
+    legacy_groups_to_native,
 )
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
 _STEP5_RING_SUFFIX = ".csa_tail_ring"
 _STEP5_SUMMARY_SUFFIX = ".sparse_summary_cache"
@@ -294,3 +297,22 @@ def get_step5_kv_cache_config_from_groups(
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=(vllm_config.cache_config.prefix_cache_retention_interval),
     )
+
+
+class Step5KVCacheConfigBuilder(AscendKVCacheConfigBuilder):
+    """Place CSA auxiliary layers alongside their parent attention groups."""
+
+    def _get_model_kv_cache_groups(self, vllm_config, layer_configs):
+        specs = {name: layer.spec for name, layer in layer_configs.items()}
+        groups = get_step5_kv_cache_groups(vllm_config, specs, default_legacy_groups(layer_configs))
+        return legacy_groups_to_native(layer_configs, groups) if groups is not None else None
+
+    def _build_model_kv_cache_config(self, vllm_config, kv_cache_groups, num_blocks):
+        if not is_step5_groups(kv_cache_groups):
+            return None
+        return get_step5_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks=num_blocks)
+
+    def _get_model_pool_bytes_per_block(self, vllm_config, kv_cache_groups):
+        if not is_step5_groups(kv_cache_groups):
+            return None
+        return get_step5_pool_bytes_per_block(kv_cache_groups)

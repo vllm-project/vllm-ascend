@@ -27,10 +27,12 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
+    default_legacy_groups,
     get_group_layer_layouts,
+    legacy_groups_to_native,
 )
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
-from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
 
 QWEN4_EXP_MODEL_TYPES: Final = ("qwen4_exp", "qwen4_exp_text", "qwen4_exp_mtp")
 QSA_MAIN: Final = "qsa_main"
@@ -172,6 +174,9 @@ def _collect_qwen4_role_members(
 
     if not role_members[QSA_RAW]:
         return None
+    # Defer device operator registration until the plan contains QSA layers.
+    from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
+
     if missing_member_specs:
         raise ValueError(f"Qwen4 QSA hybrid cache layout has group members without cache specs: {missing_member_specs}")
     # GDN and PLE are stage-local and allocated only where present. The
@@ -247,6 +252,8 @@ def _prepare_qsa_composite_groups(
     }
     if not raw:
         return None
+    from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
+
     all_main = {
         _qsa_source_name(name, QSA_MAIN): (name, spec)
         for name, spec in kv_cache_spec.items()
@@ -605,3 +612,24 @@ def get_qwen4_exp_kv_cache_config(
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
+
+
+class Qwen4ExpKVCacheConfigBuilder(AscendKVCacheConfigBuilder):
+    """Plan shared QSA slots and private state banks."""
+
+    def _should_attach_hisparse_metadata(self, vllm_config: VllmConfig) -> bool:
+        # Only the QSA target uses Core's unmodified Host and device metadata.
+        return not is_qsa_hisparse_enabled(vllm_config)
+
+    def _get_model_kv_cache_groups(self, vllm_config, layer_configs):
+        specs = {name: layer.spec for name, layer in layer_configs.items()}
+        groups = get_qwen4_exp_kv_cache_groups(vllm_config, specs, default_legacy_groups(layer_configs))
+        return legacy_groups_to_native(layer_configs, groups) if groups is not None else None
+
+    def _build_model_kv_cache_config(self, vllm_config, kv_cache_groups, num_blocks):
+        if not is_qwen4_exp_kv_cache_groups(kv_cache_groups):
+            return None
+        return get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, num_blocks=num_blocks)
+
+    def _get_model_pool_bytes_per_block(self, vllm_config, kv_cache_groups):
+        return get_qwen4_exp_pool_bytes_per_block(kv_cache_groups)

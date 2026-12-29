@@ -3,7 +3,6 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -17,10 +16,9 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, KVCacheLayerConfig, MambaSpec
 
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
-from vllm_ascend.core import kv_cache_config_builder
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
+    KimiK31KVCacheConfigBuilder,
     paired_sfa_cache_config,
     paired_sfa_cache_groups,
     paired_sfa_pool_bytes,
@@ -164,7 +162,7 @@ def test_gqa_dspark_keeps_native_pages_and_independent_window_groups():
         )
         inputs[name] = KVCacheLayerConfig(manager, layout, is_draft=True)
 
-    builder = AscendKVCacheConfigBuilder()
+    builder = KimiK31KVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(config, inputs)
     assert [group.layer_names for group in groups[4:]] == [names[:2], names[2:]]
     assert [group.manager_config for group in groups[4:]] == [
@@ -255,26 +253,11 @@ def test_mismatched_component_blocks_rejected():
         paired_sfa_cache_groups(make_config(), configs)
 
 
-@pytest.mark.parametrize("model_type", ["kimi_k31", "kimi_k3", "deepseek_v32", "glm_moe_dsa"])
-def test_paired_planner_selection_uses_outer_model_type(monkeypatch, model_type):
-    config, inputs = make_config(), make_layer_configs()
-    config.model_config.hf_config.model_type = model_type
-    paired = Mock(return_value=[])
-    upstream = Mock(return_value=[])
-    monkeypatch.setattr(kv_cache_config_builder, "paired_sfa_cache_groups", paired)
-    monkeypatch.setattr(kv_cache_config_builder, "get_qwen4_exp_kv_cache_groups", lambda *_: None)
-    monkeypatch.setattr(kv_cache_config_builder, "group_and_unify_kv_cache_specs", lambda *_: None)
-    monkeypatch.setattr(kv_cache_config_builder, "_get_kimi_k3_dspark_mixed_kv_cache_groups", lambda *a, **k: None)
-    monkeypatch.setattr(kv_cache_config_builder.DefaultKVCacheConfigBuilder, "get_kv_cache_groups", upstream)
-
-    actual = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, inputs)
-
-    # The same hybrid cache geometry must not opt unrelated models into K3.1.
-    # K3.1's nested text config still reports kimi_linear.
-    selected, other = (paired, upstream) if model_type == "kimi_k31" else (upstream, paired)
-    assert actual is selected.return_value
-    selected.assert_called_once_with(config, inputs)
-    other.assert_not_called()
+def test_paired_grouping_requires_hybrid_cache_manager():
+    config = make_config()
+    config.scheduler_config.disable_hybrid_kv_cache_manager = True
+    with pytest.raises(ValueError, match="requires the hybrid KV cache manager"):
+        KimiK31KVCacheConfigBuilder().get_kv_cache_groups(config, make_layer_configs())
 
 
 def test_grouping_preserves_platform_aligned_specs():
@@ -300,7 +283,7 @@ def test_generic_planner_reproduces_paired_sfa_pool_accounting():
     # Admission must derive from the same per-group page counts and the same
     # paired-SFA pool divisor the tensors are materialized with.
     request_blocks = sum(group.max_allocated_blocks_per_request(config) for group in groups)
-    assert planning._max_memory_usage_bytes_from_groups(AscendKVCacheConfigBuilder(), config, groups) == (
+    assert planning._max_memory_usage_bytes_from_groups(KimiK31KVCacheConfigBuilder(), config, groups) == (
         request_blocks * paired_sfa_pool_bytes(groups)
     )
 
@@ -386,7 +369,7 @@ def test_dspark_c8_draft_uses_dense_fp8_regions_without_changing_target_groups()
 def test_paired_sfa_builder_characterization():
     inputs, config = make_layer_configs(), make_config()
     config.attention_config = SimpleNamespace(hisparse_config=None)
-    builder = AscendKVCacheConfigBuilder()
+    builder = KimiK31KVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(config, inputs)
     plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=4)
 
@@ -411,7 +394,7 @@ def test_paired_sfa_dspark_planner_is_pure_and_preserves_input_dict():
     raw_keys = list(raw_inputs.keys())
     raw_copy = dict(raw_inputs)
 
-    builder = AscendKVCacheConfigBuilder()
+    builder = KimiK31KVCacheConfigBuilder()
     raw_groups = builder.get_kv_cache_groups(config, raw_inputs)
     assert raw_inputs == raw_copy
     assert list(raw_inputs.keys()) == raw_keys

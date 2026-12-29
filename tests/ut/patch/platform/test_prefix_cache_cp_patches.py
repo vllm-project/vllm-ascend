@@ -28,7 +28,6 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.request import RequestStatus
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.core import kv_cache_config_builder
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -37,12 +36,7 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     register_all_kvcache_specs,
 )
-from vllm_ascend.core.kv_cache_config_builder import (
-    AscendKVCacheConfigBuilder,
-    _get_kimi_k3_dspark_mixed_kv_cache_groups,
-    _get_kv_cache_config_deepseek_v4_main,
-    get_ascend_kv_cache_config_from_groups,
-)
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
     AscendCircularBufferSpec,
     AscendIndexerKPoolTailSpec,
@@ -50,8 +44,13 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSlidingWindowMLASpec,
 )
 from vllm_ascend.models.deepseek_v4.cache_config import (
+    DeepseekV4KVCacheConfigBuilder,
     _get_kv_cache_groups_uniform_groups,
     group_and_unify_kv_cache_specs,
+)
+from vllm_ascend.models.kimi_k3.cache_config import (
+    KimiK3KVCacheConfigBuilder,
+    _get_kimi_k3_dspark_mixed_kv_cache_groups,
 )
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
@@ -913,15 +912,12 @@ def test_deepseek_v4_groups_use_logical_sizes_and_full_attention_manager() -> No
     ],
 )
 def test_kimi_k3_dspark_uses_four_mixed_kv_groups(block_size, page_size, draft_uses_mla) -> None:
-    groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(
-        _make_kimi_k3_dspark_kv_cache_specs(
-            block_size=block_size,
-            page_size=page_size,
-            draft_uses_mla=draft_uses_mla,
-        )
+    layers = _make_kimi_k3_dspark_kv_cache_specs(
+        block_size=block_size, page_size=page_size, draft_uses_mla=draft_uses_mla
     )
+    config = SimpleNamespace(speculative_config=SimpleNamespace(method="dspark"))
+    groups = KimiK3KVCacheConfigBuilder().get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
 
-    assert groups is not None
     assert [len(group.layer_names) for group in groups] == [29, 23, 23, 23]
     mixed_specs = groups[0].kv_cache_specs
     expected_mla_count = 29 if draft_uses_mla else 24
@@ -1137,52 +1133,7 @@ def test_deepseek_v4_scheduler_lcm_uses_logical_group_sizes() -> None:
     assert hash_block_size == 512
 
 
-def test_deepseek_v4_main_restores_ascend_shared_tuple_planner(monkeypatch) -> None:
-    kv_cache_config = _make_deepseek_v4_kv_cache_config()
-    planned_tensor = _make_kv_cache_tensor(4096, ["c4_attn", "c128_attn"])
-    vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(prefix_cache_retention_interval=None),
-        model_config=SimpleNamespace(max_model_len=4096, hf_config=SimpleNamespace(model_type="deepseek_v4")),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-        max_in_flight_tokens=1,
-        attention_config=SimpleNamespace(hisparse_config=None),
-    )
-
-    planned_config = KVCacheConfig(
-        num_blocks=7, kv_cache_tensors=[planned_tensor], kv_cache_groups=kv_cache_config.kv_cache_groups
-    )
-    planner = MagicMock(return_value=planned_config)
-    monkeypatch.setattr(kv_cache_config_builder, "_get_kv_cache_config_deepseek_v4_main", planner)
-
-    result = get_ascend_kv_cache_config_from_groups(vllm_config, kv_cache_config.kv_cache_groups, num_blocks=7)
-
-    planner.assert_called_once_with(vllm_config, kv_cache_config.kv_cache_groups, 7)
-    assert result is planned_config
-    assert result.num_blocks == 7
-    assert result.kv_cache_tensors == [planned_tensor]
-
-    needed_memory = planning._max_memory_usage_bytes_from_groups(
-        AscendKVCacheConfigBuilder(),
-        vllm_config,
-        kv_cache_config.kv_cache_groups,
-    )
-    full_spec = kv_cache_config.kv_cache_groups[0].kv_cache_spec
-    assert isinstance(full_spec, UniformTypeKVCacheSpecs)
-    layer_tuple_bytes = sum(spec.page_size_bytes for spec in full_spec.kv_cache_specs.values())
-    num_layer_tuples = max(
-        group.kv_cache_spec.get_max_layers_per_page_size()
-        for group in kv_cache_config.kv_cache_groups
-        if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-    )
-    expected_memory = sum(
-        num_layer_tuples * group.kv_cache_spec.max_memory_usage_pages(vllm_config) * layer_tuple_bytes
-        for group in kv_cache_config.kv_cache_groups
-        if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-    )
-    assert needed_memory == expected_memory
-
-
-def test_deepseek_v4_main_planner_uses_shared_backing_geometry(monkeypatch) -> None:
+def test_deepseek_v4_main_planner_uses_shared_backing_geometry() -> None:
     kv_cache_config = _make_deepseek_v4_kv_cache_config()
     groups = kv_cache_config.kv_cache_groups
     first_group_spec = groups[0].kv_cache_spec
@@ -1197,7 +1148,10 @@ def test_deepseek_v4_main_planner_uses_shared_backing_geometry(monkeypatch) -> N
     available_memory = page_size * expected_num_blocks
 
     vllm_config = SimpleNamespace(cache_config=SimpleNamespace(prefix_cache_retention_interval=4096))
-    planned = _get_kv_cache_config_deepseek_v4_main(vllm_config, groups, num_blocks=expected_num_blocks)
+    groups = _native_groups_from_layouts(groups)
+    planned = DeepseekV4KVCacheConfigBuilder().get_kv_cache_config_from_groups(
+        vllm_config, groups, num_blocks=expected_num_blocks
+    )
     tensors = planned.kv_cache_tensors
 
     assert planned.num_blocks == expected_num_blocks
@@ -1256,7 +1210,7 @@ def test_deepseek_v4_main_rank_replan_preserves_num_blocks() -> None:
     )
     live_module = planning
     expected_num_blocks = 7
-    builder = AscendKVCacheConfigBuilder()
+    builder = DeepseekV4KVCacheConfigBuilder()
     native_groups = _native_groups_from_layouts(kv_cache_groups)
     ascend_bytes_per_block = _pool_bytes_per_block_from_builder(builder, vllm_config, native_groups)
     upstream_bytes_per_block = live_module._pool_bytes_per_block(vllm_config, native_groups)
@@ -1335,11 +1289,11 @@ def test_deepseek_v4_admission_matches_generic_divisor_accounting() -> None:
         attention_config=SimpleNamespace(hisparse_config=None),
     )
 
-    builder = AscendKVCacheConfigBuilder()
+    builder = DeepseekV4KVCacheConfigBuilder()
     generic_bytes = planning._max_memory_usage_bytes_from_groups(
         builder,
         vllm_config,
-        kv_cache_groups,
+        _native_groups_from_layouts(kv_cache_groups),
     )
     layer_tuple_bytes = sum(spec.page_size_bytes for spec in c4_group.kv_cache_specs.values())
     num_layer_tuples = max(group.kv_cache_spec.get_max_layers_per_page_size() for group in kv_cache_groups)
@@ -1732,11 +1686,6 @@ def test_native_draft_physical_pool_cannot_overwrite_target_or_state(dcp, layout
         page_size_padded=target.page_size_bytes,
         mamba_cache_mode="align",
     )
-    groups = [
-        KVCacheGroupSpec(["target"], target),
-        KVCacheGroupSpec(["draft"], draft),
-        KVCacheGroupSpec(["state"], state),
-    ]
     config = SimpleNamespace(
         kv_transfer_config=None,
         cache_config=CacheConfig(block_size=4, num_gpu_blocks_override=num_blocks_override),
@@ -1745,8 +1694,7 @@ def test_native_draft_physical_pool_cannot_overwrite_target_or_state(dcp, layout
         parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
     )
     config.cache_config.kv_cache_layout = layout
-    bytes_per_block = AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(config, groups)
-    assert bytes_per_block == target.page_size_bytes + draft.page_size_bytes
+    bytes_per_block = target.page_size_bytes + draft.page_size_bytes
     builder = AscendKVCacheConfigBuilder()
     from vllm.v1.kv_cache_interface import KVCacheGroup
 

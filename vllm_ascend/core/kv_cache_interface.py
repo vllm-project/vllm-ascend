@@ -33,14 +33,6 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 
 
-@dataclass(frozen=True)
-class KVCacheBackingLayout:
-    """Logical block span and the physical owner of each independently scheduled layer."""
-
-    block_size: int
-    backing_layers: dict[str, str]
-
-
 def get_shared_backing_layers(groups: list[KVCacheGroup]) -> dict[str, str]:
     """The draft group follows its target and shares pages, but not block IDs."""
     return getattr(groups[-1], "backing_layers", {}) if groups else {}
@@ -381,13 +373,6 @@ class AscendPackedAttentionSpec(FullAttentionSpec, ABC):
 @dataclass(frozen=True, kw_only=True)
 class AscendMiniMaxM3Int8CacheSpec(AscendPackedAttentionSpec):
     """INT8 K/V with one FP32 GBSA K scale per token and head."""
-
-    @staticmethod
-    def get_backing_layout(specs: dict[str, KVCacheSpec]) -> KVCacheBackingLayout | None:
-        # Loading the model package eagerly would import the model on unrelated workers.
-        from vllm_ascend.models.minimax_m3.cache_config import get_dspark_backing_layout
-
-        return get_dspark_backing_layout(specs)
 
     @property
     def state_content_size_bytes(self) -> int:

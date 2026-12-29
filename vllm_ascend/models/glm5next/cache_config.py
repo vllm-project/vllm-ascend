@@ -28,10 +28,13 @@ from vllm.v1.kv_cache_interface import (
 from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
+    legacy_group_view,
+    legacy_groups_to_native,
 )
 from vllm_ascend.core.kv_cache_compat import (
     create_legacy_cache_groups as create_kv_cache_group_specs,
 )
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
@@ -52,6 +55,11 @@ class _Glm5NextCacheLayout:
     small_page_size: int
     main_slot_count: int
     small_slot_count: int
+
+    @property
+    def pool_bytes_per_block(self) -> int:
+        draft_bytes = sum(group.kv_cache_spec.page_size_bytes * len(group.layer_names) for group in self.draft_groups)
+        return self.main_slot_count * self.main_page_size + self.small_slot_count * self.small_page_size + draft_bytes
 
 
 def _is_glm5_next_spec(spec: KVCacheSpec) -> bool:
@@ -406,11 +414,11 @@ def _create_mamba_groups(
 def get_glm5_next_kv_cache_groups(
     vllm_config: VllmConfig,
     kv_cache_spec: dict[str, KVCacheSpec],
-) -> list[KVCacheGroupSpec]:
-    """Build GLM-Next scheduler groups and align their physical page sizes."""
+) -> list[KVCacheGroupSpec] | None:
+    """Align GLM-Next groups, deferring to Core when the layout is absent."""
 
     if not any(_is_glm5_next_spec(spec) for spec in kv_cache_spec.values()):
-        raise ValueError("Expected GLM-Next cache specs.")
+        return None
 
     scheduler_config = getattr(vllm_config, "scheduler_config", None)
     if getattr(scheduler_config, "disable_hybrid_kv_cache_manager", False):
@@ -430,30 +438,24 @@ def get_glm5_next_kv_cache_groups(
     return groups
 
 
-def get_glm5_next_pool_bytes_per_block(groups: list[KVCacheGroupSpec]) -> int:
-    """Return physical bytes represented by one global block ID."""
-
+def get_glm5_next_pool_bytes_per_block(groups: list[KVCacheGroupSpec]) -> int | None:
+    """Return the physical cost of a GLM-Next block when present."""
     layout = _get_glm5_next_cache_layout(groups)
-    if layout is None:
-        raise ValueError("Expected GLM-Next cache groups.")
-    draft_bytes = sum(group.kv_cache_spec.page_size_bytes * len(group.layer_names) for group in layout.draft_groups)
-    return (
-        layout.main_slot_count * layout.main_page_size + layout.small_slot_count * layout.small_page_size + draft_bytes
-    )
+    return layout.pool_bytes_per_block if layout is not None else None
 
 
 def get_glm5_next_kv_cache_config(
     vllm_config: VllmConfig,
     groups: list[KVCacheGroupSpec],
     num_blocks: int,
-) -> KVCacheConfig:
-    """Describe physical cache slots within one shared backing allocation."""
+) -> KVCacheConfig | None:
+    """Describe the shared backing for groups with a GLM-Next layout."""
 
     layout = _get_glm5_next_cache_layout(groups)
     if layout is None:
-        raise ValueError("Expected GLM-Next cache groups.")
+        return None
 
-    backing_size = get_glm5_next_pool_bytes_per_block(groups) * num_blocks
+    backing_size = layout.pool_bytes_per_block * num_blocks
     main_slot_bytes = layout.main_page_size * num_blocks
     small_slot_bytes = layout.small_page_size * num_blocks
     tensors: list[KVCacheTensor] = []
@@ -530,3 +532,20 @@ def get_glm5_next_kv_cache_config(
         kv_cache_groups=groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
+
+
+class Glm5NextKVCacheConfigBuilder(AscendKVCacheConfigBuilder):
+    """Overlay recurrent groups on GLM-Next's two physical page classes."""
+
+    def _get_model_kv_cache_groups(self, vllm_config, layer_configs):
+        specs = {name: layer.spec for name, layer in layer_configs.items()}
+        groups = get_glm5_next_kv_cache_groups(vllm_config, specs)
+        return legacy_groups_to_native(layer_configs, groups) if groups is not None else None
+
+    def _build_model_kv_cache_config(self, vllm_config, kv_cache_groups, num_blocks):
+        groups = [legacy_group_view(group) for group in kv_cache_groups]
+        return get_glm5_next_kv_cache_config(vllm_config, groups, num_blocks)
+
+    def _get_model_pool_bytes_per_block(self, vllm_config, kv_cache_groups):
+        groups = [legacy_group_view(group) for group in kv_cache_groups]
+        return get_glm5_next_pool_bytes_per_block(groups)

@@ -16,7 +16,7 @@ from vllm.v1.core.kv_cache_utils import get_max_concurrency_for_kv_cache_config
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, SlidingWindowMLASpec, UniformTypeKVCacheSpecs
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+from vllm_ascend.models.deepseek_v4.cache_config import DeepseekV4KVCacheConfigBuilder
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache
 
 
@@ -215,7 +215,7 @@ def test_mixed_cache_capacity_and_normalization(block_size, max_model_len):
         blocks_per_request = sum(group.kv_cache_spec.max_memory_usage_pages(config) for group in groups)
         assert capacities[-1] == num_blocks / blocks_per_request
         if tq:
-            assert planning._max_memory_usage_bytes_from_groups(AscendKVCacheConfigBuilder(), config, groups) == (
+            assert planning._max_memory_usage_bytes_from_groups(DeepseekV4KVCacheConfigBuilder(), config, groups) == (
                 divisor * blocks_per_request
             )
             # Compare the physical pool with identical groups and non-C4

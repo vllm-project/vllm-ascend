@@ -12,18 +12,18 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, Slid
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.core import kv_cache_config_builder as builder_module
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     SlidingWindowSpec,
     get_group_layer_layouts,
 )
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.minimax_m3 import MiniMaxM3SparseAttention
+from vllm_ascend.models.minimax_m3 import cache_config as builder_module
+from vllm_ascend.models.minimax_m3.cache_config import MiniMaxM3KVCacheConfigBuilder
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, get_indexer_cp_size
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import get_kv_cache_coordinator
 from vllm_ascend.worker.v2 import attn_utils
@@ -104,7 +104,7 @@ def _minimax_groups(config, tp):
     draft = specs["draft"]
     specs = {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
     specs["draft"] = SlidingWindowManager.layer_config(draft, sliding_window=128)
-    return AscendKVCacheConfigBuilder().get_kv_cache_groups(config, specs, resolve_dcp_interleave=False)
+    return MiniMaxM3KVCacheConfigBuilder().get_kv_cache_groups(config, specs, resolve_dcp_interleave=False)
 
 
 def _config(tp, max_len):
@@ -114,7 +114,9 @@ def _config(tp, max_len):
             use_mla=False,
             supports_kv_cache_grouping=False,
             hf_config=SimpleNamespace(model_type="minimax_m3", architectures=["MiniMaxM3SparseForCausalLM"]),
-            hf_text_config=SimpleNamespace(num_hidden_layers=1, index_n_heads=4, layer_types=["minimax_m3_sparse"]),
+            hf_text_config=SimpleNamespace(
+                model_type="minimax_m3_text", num_hidden_layers=1, index_n_heads=4, layer_types=["minimax_m3_sparse"]
+            ),
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
@@ -136,6 +138,7 @@ def _config(tp, max_len):
         attention_config=SimpleNamespace(hisparse_config=None, indexer_decode_cp=True),
         kv_transfer_config=None,
         additional_config={},
+        speculative_config=None,
         quant_config=None,
     )
 
@@ -175,7 +178,7 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
         else FullAttentionManager.layer_config(spec)
         for name, spec in specs.items()
     }
-    builder = AscendKVCacheConfigBuilder()
+    builder = MiniMaxM3KVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(runtime, layers, resolve_dcp_interleave=False)
     config = builder.get_kv_cache_config_from_groups(runtime, groups, 3)
     assert groups[0].block_size == groups[1].block_size == 1024
@@ -211,18 +214,18 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
     assert target[0].block_id != window[0].block_id
 
     incompatible = replace(layers["draft.0"], spec=replace(specs["draft.0"], num_kv_heads=2))
-    assert builder_module._get_shared_backing_groups(runtime, layers | {"draft.0": incompatible}) is None
+    assert builder._get_model_kv_cache_groups(runtime, layers | {"draft.0": incompatible}) is None
     if direct_pull:
         extras = runtime.kv_transfer_config.kv_connector_extra_config
         extras["use_ascend_direct"] = False
-        assert builder_module._get_shared_backing_groups(runtime, layers) is None
+        assert builder._get_model_kv_cache_groups(runtime, layers) is None
         extras.update(use_ascend_direct=True, use_layerwise=True)
-        assert builder_module._get_shared_backing_groups(runtime, layers) is None
+        assert builder._get_model_kv_cache_groups(runtime, layers) is None
         extras["use_layerwise"] = False
         runtime.kv_transfer_config.kv_role = "kv_producer"
     else:
         runtime.scheduler_config.disable_hybrid_kv_cache_manager = True
-    assert builder_module._get_shared_backing_groups(runtime, layers) is None
+    assert builder._get_model_kv_cache_groups(runtime, layers) is None
 
 
 @pytest.mark.parametrize("tp", [2, 4])
@@ -255,7 +258,12 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
             assert by_name["main"] is not by_name["main.index_cache"]
             assert layouts["main.index_cache"].block_size == 256 * shards
             assert layouts["main"].page_size_bytes == layouts["main.index_cache"].page_size_bytes == 2 * page_bytes
-    built = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, groups, 5)
+    builder = MiniMaxM3KVCacheConfigBuilder()
+    if hybrid:
+        assert builder._get_pool_bytes_per_block(config, groups) == sum(
+            spec.page_size_bytes for spec in layouts.values()
+        )
+    built = builder.get_kv_cache_config_from_groups(config, groups, 5)
     scheduler_cache = replace(built, kv_cache_tensors=[])
     assert scheduler_cache.num_blocks == built.num_blocks == 5
     config.cache_config.block_size = min(spec.block_size for spec in layouts.values())
@@ -273,7 +281,7 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
 @pytest.mark.parametrize("tp", [2, 4])
 def test_minimax_group_admission_prefix_reuse_and_recycling(tp):
     config = _config(tp, 512)
-    plan = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, _minimax_groups(config, tp), 8)
+    plan = MiniMaxM3KVCacheConfigBuilder().get_kv_cache_config_from_groups(config, _minimax_groups(config, tp), 8)
     plan = replace(plan, kv_cache_tensors=[])
     block_size = 128 * tp
     coordinator = get_kv_cache_coordinator(

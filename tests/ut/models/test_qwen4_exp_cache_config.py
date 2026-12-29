@@ -20,8 +20,8 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.qwen4_exp.cache_config import (
+    Qwen4ExpKVCacheConfigBuilder,
     _merge_mamba_state_groups,
     _merge_qsa_composite_groups,
     _prepare_qsa_composite_groups,
@@ -282,7 +282,7 @@ def test_qwen4_cache_admission_matches_unified_planner_allocation() -> None:
         attention_config=SimpleNamespace(hisparse_config=None),
     )
     required_bytes = planning._max_memory_usage_bytes_from_groups(
-        AscendKVCacheConfigBuilder(),
+        Qwen4ExpKVCacheConfigBuilder(),
         vllm_config,
         groups,
     )
@@ -291,7 +291,7 @@ def test_qwen4_cache_admission_matches_unified_planner_allocation() -> None:
         // group.kv_cache_spec.page_size_bytes
         for group in groups
     )
-    planned = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(vllm_config, groups, required_blocks)
+    planned = Qwen4ExpKVCacheConfigBuilder().get_kv_cache_config_from_groups(vllm_config, groups, required_blocks)
     assert planned.num_blocks == required_blocks
     assert {tensor.size for tensor in planned.kv_cache_tensors} == {required_bytes}
 
@@ -337,7 +337,7 @@ def test_mamba_state_groups_merge_shares_one_block_table() -> None:
     gdn_blocks_each = required_blocks(gdn_groups[:1])
 
     blocks_before = required_blocks(groups)
-    bytes_before = planning._max_memory_usage_bytes_from_groups(AscendKVCacheConfigBuilder(), vllm_config, groups)
+    bytes_before = planning._max_memory_usage_bytes_from_groups(Qwen4ExpKVCacheConfigBuilder(), vllm_config, groups)
 
     merged = _merge_mamba_state_groups(groups, 13)
 
@@ -356,7 +356,7 @@ def test_mamba_state_groups_merge_shares_one_block_table() -> None:
     pool_block_bytes = get_qwen4_exp_pool_bytes_per_block(merged)
     assert pool_block_bytes is not None
 
-    bytes_after = planning._max_memory_usage_bytes_from_groups(AscendKVCacheConfigBuilder(), vllm_config, merged)
+    bytes_after = planning._max_memory_usage_bytes_from_groups(Qwen4ExpKVCacheConfigBuilder(), vllm_config, merged)
     assert bytes_after == blocks_after * pool_block_bytes
     assert bytes_before - bytes_after == 33 * gdn_blocks_each * pool_block_bytes
 
@@ -538,7 +538,6 @@ def test_mx_hybrid_block_alignment_and_grouping(
 ):
     import vllm_ascend.core.kv_cache_dtype_handlers  # noqa: F401
     from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
     from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend, AscendQwen4ExpQSAAttention
 
@@ -627,7 +626,7 @@ def test_mx_hybrid_block_alignment_and_grouping(
                 "model.layers.23.self_attn.indexer.raw_key_cache": raw_spec,
             }
         )
-    builder = AscendKVCacheConfigBuilder()
+    builder = Qwen4ExpKVCacheConfigBuilder()
     if vllm_version_is("0.34.0"):
         groups = builder.get_kv_cache_groups(config, specs)
     else:
@@ -713,13 +712,12 @@ def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
 
 def test_platform_builder_uses_qwen_pool_accounting() -> None:
     pytest.importorskip("vllm.v1.core.kv_cache_planning")
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     groups = _groups()
     expected = get_qwen4_exp_pool_bytes_per_block(groups)
     assert expected is not None
     assert (
-        AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(
+        Qwen4ExpKVCacheConfigBuilder()._get_pool_bytes_per_block(
             SimpleNamespace(
                 attention_config=SimpleNamespace(hisparse_config=None),
                 model_config=SimpleNamespace(
@@ -766,7 +764,7 @@ def test_qwen4_exp_worker_without_qsa_uses_unified_allocation(monkeypatch) -> No
     assert get_qwen4_exp_pool_bytes_per_block(groups) is None
     assert get_qwen4_exp_kv_cache_config(runtime, groups, 10**9) is None
 
-    builder = AscendKVCacheConfigBuilder()
+    builder = Qwen4ExpKVCacheConfigBuilder()
     default_builder = planning.DefaultKVCacheConfigBuilder()
     pool_bytes = builder._get_pool_bytes_per_block(runtime, groups)
     expected_pool_bytes = default_builder._get_pool_bytes_per_block(runtime, groups)
@@ -861,7 +859,7 @@ def _plan_qsa_runtime_cache(monkeypatch, text_model_type, outer_model_type, mana
             specs[name] = spec
             layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
 
-    builder = AscendKVCacheConfigBuilder()
+    builder = Qwen4ExpKVCacheConfigBuilder()
     if vllm_version_is("0.34.0"):
         groups = builder.get_kv_cache_groups(runtime, specs)
     else:
@@ -1560,7 +1558,7 @@ def test_qwen4_exp_planner_is_identical_and_pure_across_raw_and_aligned_specs() 
     raw_snapshot = dict(raw_inputs)
     aligned_snapshot = dict(aligned_inputs)
 
-    builder = AscendKVCacheConfigBuilder()
+    builder = Qwen4ExpKVCacheConfigBuilder()
     raw_groups = builder.get_kv_cache_groups(vllm_config, raw_inputs)
     aligned_groups = builder.get_kv_cache_groups(vllm_config, aligned_inputs)
     assert raw_inputs == raw_snapshot
@@ -1765,7 +1763,7 @@ def test_platform_builder_preserves_private_draft_pool_accounting(override, use_
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_exp")),
         cache_config=SimpleNamespace(num_gpu_blocks_override=override, prefix_cache_retention_interval=None),
     )
-    builder = AscendKVCacheConfigBuilder()
+    builder = Qwen4ExpKVCacheConfigBuilder()
     pool_bytes = get_qwen4_exp_pool_bytes_per_block(groups)
     assert pool_bytes is not None
     assert builder._get_pool_bytes_per_block(config, groups) == pool_bytes
@@ -2024,7 +2022,7 @@ def test_qwen4_dspark_draft_groups_use_private_slots_and_preserve_qsa_owners() -
         speculative_config=SimpleNamespace(method="dspark"),
         kv_transfer_config=None,
     )
-    builder = AscendKVCacheConfigBuilder()
+    builder = Qwen4ExpKVCacheConfigBuilder()
     target_groups = builder.get_kv_cache_groups(runtime, make_layer_cache_configs(target_specs))
     groups = builder.get_kv_cache_groups(runtime, make_layer_cache_configs({**target_specs, **draft_specs}))
     draft_gids = tuple(i for i, g in enumerate(groups) if any(n in draft_specs for n in g.layer_names))

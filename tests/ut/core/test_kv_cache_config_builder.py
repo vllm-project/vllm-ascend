@@ -3,13 +3,12 @@
 # ruff: noqa: E402
 """Dispatch contract of ``AscendKVCacheConfigBuilder``.
 
-Covers hybrid HiSparse dispatch and device layout, ordinary grouping precedence,
+Covers hybrid HiSparse dispatch and device layout, model fallback,
 and TurboQuant pool accounting.
 """
 
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 
@@ -21,6 +20,7 @@ pytest.importorskip(
 import torch
 from vllm.config import KVTransferConfig
 from vllm.config.attention import HiSparseConfig
+from vllm.platforms import current_platform
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core import kv_cache_config_builder as upstream_builder_module
 from vllm.v1.core import kv_cache_planning
@@ -44,9 +44,7 @@ from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core import kv_cache_config_builder as builder_module
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
-    KVCacheGroupSpec,
     LegacyMLAAttentionSpec,
-    UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
     get_group_layout,
     register_all_kvcache_specs,
@@ -63,7 +61,12 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_backing_bytes,
 )
 from vllm_ascend.hisparse.layout import get_hisparse_layout
+from vllm_ascend.models.deepseek_v4.cache_config import DeepseekV4KVCacheConfigBuilder
 from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig
+from vllm_ascend.models.kimi_k3.cache_config import KimiK3KVCacheConfigBuilder
+from vllm_ascend.models.kimi_k3.paired_sfa_cache import KimiK31KVCacheConfigBuilder
+from vllm_ascend.models.qwen4_exp.cache_config import Qwen4ExpKVCacheConfigBuilder
+from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.quantization.methods.kv_cache.turboquant import (
     SLOT_BYTES,
     TURBOQUANT_CACHE_DTYPE,
@@ -143,57 +146,15 @@ def builder_inputs(specs):
     return make_layer_cache_configs(specs)
 
 
-def test_kimi_k31_grouping_precedes_generic_hybrid_promotion(monkeypatch):
-    runtime = make_runtime()
-    runtime.model_config.hf_config.model_type = "kimi_k31"
-    runtime.scheduler_config.disable_hybrid_kv_cache_manager = True
-    specs = generic_specs()
-    paired = Mock(side_effect=ValueError("Paired SFA cache requires the hybrid KV cache manager."))
-    group_generic = Mock()
-    monkeypatch.setattr(builder_module, "paired_sfa_cache_groups", paired)
-    monkeypatch.setattr(builder_module.DefaultKVCacheConfigBuilder, "get_kv_cache_groups", group_generic)
-    inputs = builder_inputs(specs)
-    with pytest.raises(ValueError, match="requires the hybrid KV cache manager"):
-        AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
-    paired.assert_called_once_with(runtime, inputs)
-    group_generic.assert_not_called()
-
-
-def test_kimi_k31_builder_uses_paired_grouping_and_pool_accounting(monkeypatch):
-    runtime = make_runtime()
-    runtime.model_config.hf_config.model_type = "kimi_k31"
-    specs = generic_specs()
-    inputs = builder_inputs(specs)
-    groups = [KVCacheGroup.from_layers({"layer.a": inputs["layer.a"]})]
-    paired = Mock(return_value=groups)
-    bytes_per_block = 14487552
-    pool = Mock(return_value=bytes_per_block)
-    num_blocks = 2
-    expected = KVCacheConfig(num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=[])
-    place = Mock(return_value=expected)
-    monkeypatch.setattr(builder_module, "paired_sfa_cache_groups", paired)
-    monkeypatch.setattr(builder_module, "paired_sfa_pool_bytes", pool)
-    monkeypatch.setattr(builder_module, "paired_sfa_cache_config", place)
-    builder = AscendKVCacheConfigBuilder()
-    resolved = builder.get_kv_cache_groups(runtime, inputs)
-    paired.assert_called_once_with(runtime, inputs)
-    assert resolved is groups
-    assert builder._get_pool_bytes_per_block(runtime, resolved) == bytes_per_block
-    pool.assert_called_once_with(groups)
-    assert builder.get_kv_cache_config_from_groups(runtime, resolved, num_blocks) is expected
-    place.assert_called_once_with(runtime, groups, num_blocks)
-
-
-@pytest.mark.parametrize("model_type", ["kimi_k31", "mixed_sparse_model"])
-def test_hybrid_hisparse_uses_native_indexer_page_and_separate_recurrent_groups(model_type):
-    runtime = make_hisparse_runtime(model_type)
+def test_hybrid_hisparse_uses_native_indexer_page_and_separate_recurrent_groups():
+    runtime = make_hisparse_runtime("kimi_k31")
     state = MambaSpec(
         block_size=128,
         shapes=((32, 64), (16, 64, 64)),
         dtypes=(torch.bfloat16, torch.float32),
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
     )
-    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(
+    groups = KimiK31KVCacheConfigBuilder().get_kv_cache_groups(
         runtime, builder_inputs({**sparse_attention_specs(), "state.0": state, "state.1": state})
     )
 
@@ -437,7 +398,7 @@ def test_hybrid_hisparse_reserves_verify_rows_with_ngram(method):
         **sparse_attention_specs(),
         "state": MambaSpec(block_size=128, shapes=((32,),), dtypes=(torch.float32,)),
     }
-    builder = AscendKVCacheConfigBuilder()
+    builder = KimiK31KVCacheConfigBuilder()
     target_groups = builder.get_kv_cache_groups(runtime, builder_inputs(specs))
 
     runtime.speculative_config = SimpleNamespace(
@@ -467,7 +428,7 @@ def test_hybrid_hisparse_rejects_draft_caches(method):
         runtime.speculative_config = SimpleNamespace(method=method, num_speculative_tokens=1)
 
     with pytest.raises(ValueError, match="does not support draft caches"):
-        AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
+        KimiK31KVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
 
 
 @pytest.mark.parametrize("method", ["dspark", "mtp", "eagle"])
@@ -480,7 +441,7 @@ def test_hybrid_hisparse_rejects_other_speculative_methods(method):
     }
 
     with pytest.raises(ValueError, match=rf"only supports ngram and ngram_gpu speculative decoding, got '{method}'"):
-        AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, builder_inputs(specs))
+        KimiK31KVCacheConfigBuilder().get_kv_cache_groups(runtime, builder_inputs(specs))
 
 
 def test_hybrid_hisparse_rejects_unsupported_attention():
@@ -489,7 +450,7 @@ def test_hybrid_hisparse_rejects_unsupported_attention():
     specs = {**sparse_attention_specs(), "state": state, **generic_specs()}
 
     with pytest.raises(ValueError, match=r"Unsupported cache spec in Ascend hybrid SFA HiSparse: layer\.a"):
-        AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, builder_inputs(specs))
+        KimiK31KVCacheConfigBuilder().get_kv_cache_groups(runtime, builder_inputs(specs))
 
 
 def test_decode_capacity_preserves_native_resident_admission():
@@ -636,23 +597,19 @@ def test_hybrid_hisparse_considers_stride_from_later_unequal_units():
     assert [len(group.layer_names) for group in groups[2:-1]] == [8, 9, 8, 9]
 
 
-@pytest.mark.parametrize("model_type", ["kimi_k31", "mixed_sparse_model"])
-def test_hisparse_without_recurrent_state_preserves_upstream_grouping(model_type):
-    runtime = make_hisparse_runtime(model_type)
+def test_hisparse_without_recurrent_state_preserves_upstream_grouping():
+    runtime = make_hisparse_runtime("kimi_k31")
     specs = sparse_attention_specs()
     expected = DefaultKVCacheConfigBuilder().get_kv_cache_groups(runtime, builder_inputs(specs))
-    assert AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, builder_inputs(specs)) == expected
+    assert KimiK31KVCacheConfigBuilder().get_kv_cache_groups(runtime, builder_inputs(specs)) == expected
 
 
-@pytest.mark.parametrize(
-    "model_type, include_recurrent",
-    [("mixed_sparse_model", True), ("kimi_k31", False), ("kimi_k31", True)],
-)
-def test_hisparse_placement_uses_the_core_device_block_stride(monkeypatch, model_type, include_recurrent):
+@pytest.mark.parametrize("include_recurrent", [False, True])
+def test_hisparse_placement_uses_the_core_device_block_stride(monkeypatch, include_recurrent):
     from vllm.v1.hisparse import layout as hisparse_layout
 
     layout = KVCacheLayout.BLHNC
-    runtime = make_hisparse_runtime(model_type, layout=layout)
+    runtime = make_hisparse_runtime("kimi_k31", layout=layout)
     runtime.cache_config.num_gpu_blocks_override = None
     runtime.cache_config.prefix_cache_retention_interval = None
     runtime.kv_transfer_config = KVTransferConfig(
@@ -664,7 +621,7 @@ def test_hisparse_placement_uses_the_core_device_block_stride(monkeypatch, model
     specs = sparse_attention_specs()
     if include_recurrent:
         specs["state"] = MambaSpec(block_size=128, shapes=((65_536,),), dtypes=(torch.float32,))
-    builder = AscendKVCacheConfigBuilder()
+    builder = KimiK31KVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(runtime, builder_inputs(specs))
 
     device_groups = [group for group in groups if not group.host_resident]
@@ -694,8 +651,15 @@ def test_hisparse_placement_uses_the_core_device_block_stride(monkeypatch, model
     )
 
 
-@pytest.mark.parametrize(("model_type", "shared"), [("kimi_k31", True), ("qwen4_exp", False)])
-def test_core_placement_uses_selected_host_pool(monkeypatch, model_type, shared):
+@pytest.mark.parametrize(
+    "builder_cls, model_type, shared",
+    [
+        (KimiK31KVCacheConfigBuilder, "kimi_k31", True),
+        (Qwen4ExpKVCacheConfigBuilder, "qwen4_exp", False),
+        (Qwen4ExpKVCacheConfigBuilder, "qwen4_exp_mtp", True),
+    ],
+)
+def test_core_placement_uses_selected_host_pool(monkeypatch, builder_cls, model_type, shared):
     from vllm_ascend.hisparse.host_pool import share_host_pool_for_planning
 
     runtime = make_hisparse_runtime(model_type)
@@ -713,7 +677,7 @@ def test_core_placement_uses_selected_host_pool(monkeypatch, model_type, shared)
             ]
         },
     )
-    groups = [KVCacheGroupSpec(["source"], generic_specs()["layer.a"], host_resident=True)]
+    groups = [KVCacheGroup.from_layers(builder_inputs(generic_specs()), host_resident=True)]
     expected = KVCacheConfig(num_blocks=16, kv_cache_groups=groups, kv_cache_tensors=[])
 
     def place_in_core(self, config, groups, num_blocks):
@@ -721,12 +685,13 @@ def test_core_placement_uses_selected_host_pool(monkeypatch, model_type, shared)
         return expected
 
     monkeypatch.setattr(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", place_in_core)
-    assert AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, groups, 16) is expected
+    result = builder_cls().get_kv_cache_config_from_groups(runtime, groups, 16)
+    assert result.scheduler_metadata_fields == (("kv_transfer_config",) if shared else ())
     assert not share_host_pool_for_planning.get()
 
 
-@pytest.mark.parametrize("draft_sharded", [True, False])
-def test_kimi_grouping_requires_matching_dcp_layout(draft_sharded):
+@pytest.mark.parametrize("method, draft_sharded", [("dspark", True), ("dspark", False), ("mtp", True)])
+def test_kimi_grouping_requires_dspark_and_matching_dcp_layout(method, draft_sharded):
     target = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
     draft = FullAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16, dcp_sharded=draft_sharded
@@ -738,8 +703,10 @@ def test_kimi_grouping_requires_matching_dcp_layout(draft_sharded):
         "language_model.model.layers.1.state": state,
         "model.layers.0.attn": draft,
     }
-    groups = builder_module._get_kimi_k3_dspark_mixed_kv_cache_groups(builder_inputs(specs))
-    if draft_sharded:
+    config = make_runtime()
+    config.speculative_config = SimpleNamespace(method=method)
+    groups = KimiK3KVCacheConfigBuilder()._get_model_kv_cache_groups(config, builder_inputs(specs))
+    if method == "dspark" and draft_sharded:
         assert groups is not None
         assert set(groups[0].layer_names) == {"language_model.model.layers.0.attn", "model.layers.0.attn"}
     else:
@@ -802,7 +769,6 @@ def test_glm54_pd_expands_window_retention_without_changing_page_layout(mode):
         },
     )
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-    from vllm.v1.kv_cache_interface import KVCacheGroup
 
     from vllm_ascend.hisparse.layout import Glm54HiSparseLayout, get_hisparse_layout
 
@@ -880,7 +846,6 @@ def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch, backend, s
     builder = AscendKVCacheConfigBuilder()
     spec = generic_specs()["layer.a"]
     layers = {f"model.layers.{layer}.attn": spec for layer in range(4)}
-    from vllm.v1.kv_cache_interface import KVCacheGroup
 
     groups = [KVCacheGroup.from_layers(make_layer_cache_configs(layers))]
     rules = {FullAttentionSpec: True}
@@ -902,36 +867,7 @@ def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch, backend, s
     assert LAYERWISE_REUSE_BACKING_BYTES not in runtime.kv_transfer_config.kv_connector_extra_config
 
 
-def test_glm_next_layout_takes_precedence_over_ascend_grouping(monkeypatch):
-    specs = generic_specs()
-    sentinel = [KVCacheGroupSpec(["layer.a"], specs["layer.a"])]
-    glm_mock = Mock(return_value=sentinel)
-    ascend_mock = Mock()
-    monkeypatch.setattr(builder_module, "is_glm5_next_cache_spec", lambda spec: True)
-    monkeypatch.setattr(builder_module, "get_glm5_next_kv_cache_groups", glm_mock)
-    monkeypatch.setattr(builder_module, "group_and_unify_kv_cache_specs", ascend_mock)
-    result = AscendKVCacheConfigBuilder().get_kv_cache_groups(make_runtime(), builder_inputs(specs))
-    assert [get_group_layer_layouts(group) for group in result] == [{"layer.a": specs["layer.a"]}]
-    ascend_mock.assert_not_called()
-
-
-def test_ascend_layout_takes_precedence_over_kimi_dspark(monkeypatch):
-    sentinel = [KVCacheGroupSpec(["tuple"], generic_specs()["layer.a"])]
-    ascend_mock = Mock(return_value=sentinel)
-    kimi_mock = Mock(return_value=None)
-    monkeypatch.setattr(builder_module, "is_glm5_next_cache_spec", lambda spec: False)
-    monkeypatch.setattr(builder_module, "is_deepseek_v41_cache", lambda spec: True)
-    monkeypatch.setattr(builder_module, "group_layer_configs", ascend_mock)
-    monkeypatch.setattr(builder_module, "_get_kimi_k3_dspark_mixed_kv_cache_groups", kimi_mock)
-    inputs = builder_inputs(generic_specs())
-    assert AscendKVCacheConfigBuilder().get_kv_cache_groups(make_runtime(), inputs) is sentinel
-    ascend_mock.assert_called_once_with(inputs)
-    kimi_mock.assert_not_called()
-
-
 def test_turboquant_groups_use_packed_pool_bytes():
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
     tq_spec = AscendSlidingWindowMLASpec(
         block_size=16,
         num_kv_heads=1,
@@ -941,32 +877,28 @@ def test_turboquant_groups_use_packed_pool_bytes():
         cache_dtype_str=TURBOQUANT_CACHE_DTYPE,
         model_version="deepseek_v4",
     )
-    uniform = UniformTypeKVCacheSpecs.from_specs({"l0": tq_spec, "l1": tq_spec})
-    groups = [KVCacheGroupSpec(layer_names=["l0", "l1"], kv_cache_spec=uniform)]
-    builder = AscendKVCacheConfigBuilder()
-    assert tq_cache.uses_turboquant_groups(groups)
-    pool_bytes = builder._get_pool_bytes_per_block(make_runtime(), groups)
-    assert pool_bytes == tq_cache.pool_bytes_per_block(groups)
-    assert pool_bytes >= sum(spec.page_size_bytes for spec in uniform.kv_cache_specs.values())
+    # A PP rank can own only identical SWA layers and no MLA group.
+    groups = [KVCacheGroup.from_layers(builder_inputs({"l0": tq_spec, "l1": tq_spec}))]
+    builder = DeepseekV4KVCacheConfigBuilder()
     runtime = make_runtime()
     runtime.cache_config = SimpleNamespace(prefix_cache_retention_interval=4096)
-    config = builder_module._get_kv_cache_config_deepseek_v4_main(runtime, groups, num_blocks=3)
+    pool_bytes = builder._get_pool_bytes_per_block(runtime, groups)
+    assert pool_bytes == tq_cache.pool_bytes_per_block(groups)
+    assert pool_bytes >= 2 * tq_spec.page_size_bytes
+    config = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
     assert config.num_blocks == 3 and config.prefix_cache_retention_interval == 4096
     assert config.kv_cache_tensors == tq_cache.cache_config(groups, num_blocks=3)[1]
-
-    # A PP rank with only identical SWA layers has a single distinct layout and no MLA group.
-    native_groups = [KVCacheGroup.from_layers(make_layer_cache_configs(uniform.kv_cache_specs))]
-    assert tq_cache.uses_turboquant_groups(native_groups)
-    assert builder._get_pool_bytes_per_block(runtime, native_groups) == pool_bytes
-    native_config = builder.get_kv_cache_config_from_groups(runtime, native_groups, num_blocks=3)
-    assert native_config.kv_cache_tensors == config.kv_cache_tensors
-    assert native_config.kv_cache_groups == native_groups
+    assert config.kv_cache_groups is groups
 
 
 @pytest.mark.parametrize("override", [None, 11])
 def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, override):
-    builder = AscendKVCacheConfigBuilder()
     config = make_runtime()
+    config.model_config.architecture = "DeepseekV4ForCausalLM"
+    monkeypatch.setattr(
+        current_platform, "get_kv_cache_config_builder_cls", NPUPlatform.get_kv_cache_config_builder_cls
+    )
+    builder = upstream_builder_module.get_kv_cache_config_builder(config)
     config.cache_config = SimpleNamespace(
         num_gpu_blocks_override=override, prefix_cache_retention_interval=None, enable_extensible_kv_cache=False
     )
@@ -978,13 +910,9 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     spec = LegacyMLAAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16, model_version="deepseek_v4"
     )
-    from vllm.v1.kv_cache_interface import KVCacheGroup
 
     specs = make_layer_cache_configs({"target": spec})
     groups = [KVCacheGroup.from_layers(specs)]
-    monkeypatch.setattr(upstream_builder_module, "get_kv_cache_config_builder", lambda _: builder)
-    if hasattr(kv_cache_planning, "get_kv_cache_config_builder"):
-        monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: builder)
     p = builder._get_pool_bytes_per_block(config, groups)
     config.cache_config.kv_cache_layout = KVCacheLayout.LBNHC
     scheduler, results = kv_cache_planning.plan_kv_cache(config, [specs, specs], [100 * p, 80 * p], groups)
@@ -1003,8 +931,6 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
 
 
 def test_planner_sets_zeroing_when_one_pipeline_stage_needs_it(monkeypatch):
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
     builder = AscendKVCacheConfigBuilder()
     config = make_runtime()
     config.cache_config = SimpleNamespace(
@@ -1051,8 +977,6 @@ def test_planner_sets_zeroing_when_one_pipeline_stage_needs_it(monkeypatch):
 
 
 def test_multi_group_pool_bytes_follow_hardware_and_model_type(monkeypatch):
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
 
