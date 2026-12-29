@@ -115,10 +115,10 @@ def _colocation_leg(use_pool: bool, case_name: str, underfs_root: str, metrics_u
             )
             stack.enter_context(patch.dict(os.environ, manager.server_envs))
             kwargs["kv_transfer_config"] = {
-            "kv_connector": "AscendStoreConnector",
-            "kv_role": "kv_both",
-            "kv_load_failure_policy": "fail",
-            "kv_connector_extra_config": {
+                "kv_connector": "AscendStoreConnector",
+                "kv_role": "kv_both",
+                "kv_load_failure_policy": "fail",
+                "kv_connector_extra_config": {
                     "backend": "memcache",
                     "lookup_rpc_port": "1",
                     "use_layerwise": False,
