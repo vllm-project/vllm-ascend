@@ -48,6 +48,27 @@ def collect_local_routing_rows(
             )
         return topk_ids[:local_rows]
 
+    # ALLGATHER routes after gathering. The upstream PCP restore expects
+    # each rank to capture only its own rows, before global reordering.
+    method = _EXTRA_CTX.moe_comm_method
+    if method is not None and method.moe_config.pcp_size > 1:
+        config = method.moe_config
+        rank = dp_rank * config.pcp_size + config.pcp_rank
+        if config.is_sequence_parallel and ctx.dp_metadata is not None:
+            from vllm_ascend.ops.register_custom_ops import _get_ep_local_sizes
+
+            # EP gather unpads TP shards in DP, PCP, TP order.
+            sizes = _get_ep_local_sizes(ctx.dp_metadata, config.ep_group)
+            assert sizes is not None and sum(sizes) == topk_ids.shape[0]
+            start = sum(sizes[: rank * tp_size])
+        elif method.prepare_finalize.flat_ep:
+            start = rank * _EXTRA_CTX.max_tokens_across_dp
+        else:
+            # The outer PCP gather can add padding after the DP gather.
+            pcp_stride = topk_ids.shape[0] // config.pcp_size
+            start = config.pcp_rank * pcp_stride + dp_rank * _EXTRA_CTX.max_tokens_across_dp
+        return topk_ids[start : start + local_rows]
+
     if counts is None:
         return topk_ids[:local_rows]
 
