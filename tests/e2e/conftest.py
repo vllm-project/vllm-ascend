@@ -1603,6 +1603,52 @@ class ModelCache:
 model_cache = ModelCache()
 
 
+SPEC_DECODE_HCCL_TIMEOUT_S = "300"
+CONTAINER_KEYWORDS = ("kubepods", "containerd", "docker", "crio", "lxc")
+DOCKERENV_FILE = Path("/.dockerenv")
+
+
+def running_in_container() -> bool:
+    """Tell whether the current process runs inside a container."""
+    with contextlib.suppress(OSError):
+        cgroup = Path("/proc/1/cgroup").read_text()
+        if any(keyword in cgroup for keyword in CONTAINER_KEYWORDS):
+            return True
+    try:
+        mountinfo = Path("/proc/self/mountinfo").read_text().splitlines()
+        root_mount = next(line.split() for line in mountinfo if line.split()[4] == "/")
+    except (OSError, StopIteration):
+        return False
+    return root_mount[root_mount.index("-") + 1] == "overlay"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def ensure_dockerenv_file():
+    """Create ``/.dockerenv`` in containers that were not started by Docker.
+
+    Without ``/.dockerenv``, the memcache KV pool workers deadlock during
+    initialization: a helper process forked during pool setup never exits, and
+    the worker waits for it forever. Containers created by containerd or
+    Kubernetes do not have this file. See also
+    https://github.com/vllm-project/vllm-ascend/issues/27342.
+    """
+    if not DOCKERENV_FILE.exists() and running_in_container():
+        DOCKERENV_FILE.touch()
+
+
+@pytest.fixture(autouse=True)
+def _spec_decode_hccl_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = request.node.get_closest_marker("spec_decode")
+    if marker is None:
+        return
+
+    # Bound collective waits after a peer fails, while respecting explicit CI settings.
+    if "HCCL_EXEC_TIMEOUT" not in os.environ:
+        monkeypatch.setenv("HCCL_EXEC_TIMEOUT", SPEC_DECODE_HCCL_TIMEOUT_S)
+    if (buffsize := marker.kwargs.get("hccl_buffsize")) is not None:
+        monkeypatch.setenv("HCCL_BUFFSIZE", str(buffsize))
+
+
 @pytest.fixture(scope="session", autouse=True)
 def cleanup_model_cache():
     """Clearing the Model Cache After the Test Session Ends"""

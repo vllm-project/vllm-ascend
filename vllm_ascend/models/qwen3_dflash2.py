@@ -23,9 +23,6 @@ from vllm.model_executor.models.qwen3_dflash import (
 from vllm.model_executor.models.qwen3_dflash2 import (
     DFlashGroupedConv as UpstreamDFlashGroupedConv,
 )
-from vllm.model_executor.models.qwen3_dflash2 import (
-    dflash2_grouped_conv,
-)
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
@@ -35,6 +32,7 @@ from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention, store_mla
 from vllm_ascend.models.quarot_utils import align_draft_weights
 from vllm_ascend.ops.kimi_mla import kimi_mla_draft_window
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
+from vllm_ascend.ops.triton.spec_decode.dflash2_grouped_conv import ascend_dflash2_grouped_conv
 from vllm_ascend.ops.vocab_parallel_embedding import (
     VocabParallelMode,
     gather_lm_head_hidden_states,
@@ -47,7 +45,9 @@ _MAX_EXACT_FP32_TOKEN_ID = 1 << 24
 
 class DFlashGroupedConv(UpstreamDFlashGroupedConv):
     def _convolve(self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int) -> torch.Tensor:
-        return dflash2_grouped_conv(hidden_states, delta, self.base_kernel[side], self.block_size, self.group_size)
+        return ascend_dflash2_grouped_conv(
+            hidden_states, delta, self.base_kernel[side], self.block_size, self.group_size
+        )
 
 
 def _resolve_dflash_query_width(speculative_config: Any) -> int:

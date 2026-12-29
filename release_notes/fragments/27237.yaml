@@ -1,0 +1,4 @@
+pr: 27237
+entries:
+  - category: documentation
+    text: Added an experimental BF16 text and multimodal deployment guide for Muse Glimmer 1.5 30B on Ascend 950DT.

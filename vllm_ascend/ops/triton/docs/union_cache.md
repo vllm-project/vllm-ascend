@@ -16,7 +16,7 @@ All tensor arguments reside on the same device. A kernel page contains 128
 tokens. Let `P` count physical pages, `R` requests, `C` block-table columns,
 `N` query rows and `G` complete-group slots per row (normally 512).
 
-### `prepare_union_pages`
+### prepare_union_pages
 
 | Parameter | Direction | Shape and dtype | Meaning |
 | --- | --- | --- | --- |
@@ -46,7 +46,7 @@ tokens. Let `P` count physical pages, `R` requests, `C` block-table columns,
    `128 * page_map[s // 128] + s % 128`. The caller remaps the request tables
    and shares mappings across eligible layers within the same step.
 
-### `materialize_prepared_pages`
+### materialize_prepared_pages
 
 | Parameter | Direction | Shape and dtype | Meaning |
 | --- | --- | --- | --- |
@@ -102,8 +102,8 @@ tasks in grid strides. Invalid page IDs or slots skip only that task.
   logical page order from a CPU length bound. Live lengths mask padding.
   Negative restore indices skip padded entries, while physical page zero is
   valid. A page containing both history and current tokens still needs restoration.
-- Multi-request compaction has data-dependent output sizes. Union runs on the
-  prefill path. Decode graph replay uses [standard GBSA](qwen4_exp_qsa_dispatch.md).
+- Multi-request compaction has data-dependent output sizes; Union runs on the
+  prefill path, whereas decode graph replay uses [standard GBSA](qwen4_exp_qsa_dispatch.md).
 
 ## Origin and differences
 

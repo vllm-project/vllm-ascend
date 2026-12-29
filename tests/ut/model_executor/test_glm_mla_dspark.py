@@ -32,8 +32,11 @@ def test_registered_glm_draft_uses_glm_module(monkeypatch):
         registry=ModelRegistry,
         _get_transformers_backend_cls=lambda: "TransformersForCausalLM",
     )
-    assert get_model_cls(config) is Glm5DSparkForCausalLM
-    assert Glm5DSparkForCausalLM.__module__ == "vllm_ascend.models.glm5_dspark"
+    cls = get_model_cls(config)
+    assert cls is Glm5DSparkForCausalLM
+    assert cls.__module__ == "vllm_ascend.models.glm5_dspark"
+    draft = cls.__new__(cls)
+    assert draft.context_kv_modules() == [draft]
 
 
 @pytest.mark.parametrize("sliding_window_non_causal", [False, True])
@@ -119,6 +122,7 @@ def context_model():
 @pytest.mark.parametrize("mapping_type", ["shared", "list", "tuple"])
 def test_context_kv_uses_draft_rope_and_each_mla_projection(mapping_type):
     model, context = context_model()
+    Glm5DSparkForCausalLM.process_weights_after_loading(SimpleNamespace(model=model))
     positions = torch.tensor([0, 2, 3])
     slots = torch.tensor([5, 6, 7])
     mapping = slots if mapping_type == "shared" else [slots, slots + 10]

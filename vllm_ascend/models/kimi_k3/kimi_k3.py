@@ -24,6 +24,7 @@ from vllm.distributed import (
 )
 from vllm.distributed.parallel_state import GroupCoordinator, model_parallel_is_initialized
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     fused_moe_make_expert_params_mapping,
@@ -96,6 +97,9 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_gproj_tp_group
+from vllm_ascend.distributed.pp_transport.pp_util import (
+    make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
+)
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
 from vllm_ascend.models.kimi_k3.shared_expert import _configure_shared_expert_mxfp8
@@ -113,9 +117,6 @@ from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.utils import get_rotation_path, is_950, npu_stream_switch
-from vllm_ascend.worker.v2.pp_transport import (
-    make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
-)
 
 
 class AscendKimiK3RoutedLinear(ReplicatedLinear):
@@ -1120,9 +1121,6 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         "g_proj",
     ]
     packed_modules_mapping["wk_weights_proj"] = ["wk", "weights_proj"]
-    # Legacy Qwen3 GQA DSpark checkpoints consume the materialized input
-    # to each selected Kimi layer. MLA DSpark checkpoints consume the raw
-    # prefix-sum stream used by upstream vLLM, so keep that as the default.
     dspark_aux_capture_materialized = False
 
     def _maybe_add_hidden_state(
@@ -1144,13 +1142,14 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         self._can_defer_shared_add = get_ascend_device_type() in (AscendDeviceType.A3, AscendDeviceType.A5) and hasattr(
             torch.ops._C_ascend, "attn_res_fwd_with_expert_add"
         )
-        # Only the last PP stage loads the drafter. Select its aux contract
-        # on every stage before upstream reserves receive buffers/relay slots.
+        # Only the last PP stage loads the drafter. Each target stage must
+        # select the stream before reserving receive buffers and relay slots.
         spec_config = vllm_config.speculative_config
         if spec_config is not None and spec_config.method == "dspark":
-            draft_config = spec_config.draft_model_config.hf_config
-            self.dspark_aux_capture_materialized = draft_config.model_type == "qwen3" and any(
-                arch in ("DSparkDraftModel", "Qwen3DSparkModel") for arch in (draft_config.architectures or ())
+            self.dspark_aux_capture_materialized = envs.VLLM_KIMI_K3_AUX_ATTN_RES_STREAM
+            logger.info(
+                "Kimi DSpark auxiliary stream: %s",
+                "attn_res" if self.dspark_aux_capture_materialized else "prefix_only",
             )
         elif spec_config is not None and spec_config.method == "dflash":
             draft_hf_config = getattr(spec_config.draft_model_config, "hf_config", None)
@@ -1601,9 +1600,6 @@ class AscendKimiLinearForCausalLM(UpstreamKimiLinearForCausalLM, KimiMixtureOfEx
                 self.moe_mlp_layers.append(layer.mlp)
         self.extract_moe_parameters()
 
-    def set_dspark_aux_capture_materialized(self, enabled: bool) -> None:
-        self.model.dspark_aux_capture_materialized = enabled
-
     def get_model_state_cls(self):
         """Use the Ascend hybrid state instead of the inherited ROCm one.
 
@@ -1732,6 +1728,3 @@ class AscendKimiK3ForConditionalGeneration(UpstreamKimiK3ForConditionalGeneratio
 
     def get_language_model(self) -> AscendKimiLinearForCausalLM:
         return self.language_model
-
-    def set_dspark_aux_capture_materialized(self, enabled: bool) -> None:
-        self.language_model.set_dspark_aux_capture_materialized(enabled)
