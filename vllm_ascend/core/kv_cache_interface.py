@@ -4,7 +4,7 @@
 import inspect
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from typing import Any, Literal
 
 import torch
@@ -42,6 +42,47 @@ class KVCacheBackingLayout:
 def get_shared_backing_layers(groups: list[KVCacheGroup]) -> dict[str, str]:
     """The draft group follows its target and shares pages, but not block IDs."""
     return getattr(groups[-1], "backing_layers", {}) if groups else {}
+
+
+@dataclass
+class AscendKVCacheGroup(KVCacheGroup):
+    """KVCacheGroup carrying per-layer draft ownership across PP projection.
+
+    Upstream ``KVCacheLayerConfig.is_draft`` is not retained on
+    ``KVCacheGroup`` (which uses ``slots=True``). Storing ``draft_layers``
+    here keeps exact per-layer draft ownership through ``dataclasses.replace``
+    PP projection without tagging ``KVCacheSpec``.
+    """
+
+    # TODO(#26398): Remove once upstream KVCacheGroup retains per-layer draft ownership.
+    draft_layers: frozenset[str] = field(default_factory=frozenset, compare=False)
+
+
+def get_draft_layer_names(group: KVCacheGroup) -> frozenset[str]:
+    """Return the draft-owned layer names in ``group``."""
+    draft_layers = getattr(group, "draft_layers", None)
+    if draft_layers:
+        return frozenset(name for name in draft_layers if name in group.kv_cache_specs)
+    if getattr(group, "draft_prefix_only", False):
+        return frozenset(group.layer_names)
+    return frozenset()
+
+
+def with_draft_layers(group: KVCacheGroup, draft_layers: Iterable[str]) -> KVCacheGroup:
+    """Return ``group`` annotated with its draft-owned layer names, if any."""
+    draft_set = frozenset(name for name in draft_layers if name in group.kv_cache_specs)
+    if not draft_set:
+        if isinstance(group, AscendKVCacheGroup) and group.draft_layers:
+            return replace(group, draft_layers=frozenset())
+        return group
+    if isinstance(group, AscendKVCacheGroup):
+        return replace(group, draft_layers=draft_set)
+    if type(group) is not KVCacheGroup:
+        raise TypeError(f"Cannot preserve subclass fields when annotating {type(group).__name__} with draft layers.")
+    return AscendKVCacheGroup(
+        **{f.name: getattr(group, f.name) for f in fields(KVCacheGroup)},
+        draft_layers=draft_set,
+    )
 
 
 @dataclass(kw_only=True)
