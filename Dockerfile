@@ -14,7 +14,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261222201300-910b-ubuntu22.04-py3.12
+FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_latest-910b-ubuntu22.04-py3.12
 
 WORKDIR /workspace
 
@@ -32,6 +32,9 @@ RUN ARCH=${TARGETPLATFORM:-$(uname -m)}; \
     chmod +x /tmp/cann-910b-ops-transformer.run && \
     /tmp/cann-910b-ops-transformer.run --full --quiet --install-for-all && \
     rm -f /tmp/cann-910b-ops-transformer.run
+
+# Log the CANN OPP version for build diagnostics.
+RUN cat /usr/local/Ascend/cann/opp/version.info
 
 # Install clang-15 (for triton-ascend)
 RUN apt-get update -y && \
