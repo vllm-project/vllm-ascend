@@ -292,7 +292,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
     def _get_native_groups(self, vllm_config, configs):
         if is_hisparse_enabled(vllm_config):
-            layout = get_hisparse_layout(tuple(config.spec for config in configs.values()))
+            layout = get_hisparse_layout(tuple(config.spec for config in configs.values()), configs)
             hisparse_groups = layout.make_groups(vllm_config, configs, builder=self)
             return _apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
 

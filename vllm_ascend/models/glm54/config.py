@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from transformers import GlmMoeDsaConfig, PreTrainedConfig
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
 
@@ -254,6 +254,16 @@ class Glm54ModelConfig(VerifyAndUpdateConfig):
         validate_glm54_config(vllm_config)
 
 
+def _validate_hisparse_role(transfer: KVTransferConfig) -> None:
+    roles = {transfer.kv_connector: transfer.kv_role}
+    if transfer.kv_connector == "MultiConnector":
+        roles = {c.get("kv_connector"): c.get("kv_role") for c in transfer.kv_connector_extra_config["connectors"]}
+    pd_decode = any(roles.get(name) == "kv_consumer" for name in ("MooncakeConnectorV2", "MooncakePullConnector"))
+    role = roles["HiSparseConnector"]
+    if role != "kv_both" and not (pd_decode and role == "kv_consumer"):
+        raise ValueError("GLM-5.4 local HiSparse requires kv_both")
+
+
 def validate_glm54_config(vllm_config):
     model = vllm_config.model_config
     config = getattr(model, "hf_text_config", model.hf_config)
@@ -284,14 +294,14 @@ def validate_glm54_config(vllm_config):
         raise ValueError("GLM-5.4 only supports speculative decoding with method='mtp'")
     transfer = vllm_config.kv_transfer_config
     # Core infers HiSparseConfig from a local connector after the model hook.
-    local_hisparse = (
-        transfer is not None and transfer.kv_connector == "HiSparseConnector" and transfer.kv_role == "kv_both"
-    )
+    local_hisparse = transfer is not None and transfer.has_connector("HiSparseConnector")
     if local_hisparse or is_hisparse_enabled(vllm_config):
         if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
             raise ValueError("GLM-5.4 local HiSparse requires PCP=1 and DCP=1")
         if transfer is not None and not transfer.has_connector("HiSparseConnector"):
-            raise ValueError("GLM-5.4 supports only local HiSparse KV transfer")
+            raise ValueError("GLM-5.4 local HiSparse or PD decode requires HiSparseConnector")
+        if transfer is not None:
+            _validate_hisparse_role(transfer)
         # With prefix caching, Core adds Indexer offload after this hook
         # without restoring the corresponding loop window.
         if (
@@ -305,7 +315,14 @@ def validate_glm54_config(vllm_config):
             )
         if cache_dtype not in ("int8", "fp8"):
             raise ValueError("GLM-5.4 HiSparse requires packed C8 KV")
-    elif transfer is not None:
+    elif transfer is not None and transfer.kv_connector in ("MooncakeConnectorV2", "MooncakePullConnector"):
+        if transfer.is_kv_producer == transfer.is_kv_consumer:
+            raise ValueError("GLM-5.4 PD requires exactly one KV transfer role")
+    elif transfer is not None and transfer.kv_connector not in (
+        "MultiConnector",
+        "AscendStoreConnector",
+        "MooncakeConnectorStoreV1",
+    ):
         raise ValueError("GLM-5.4 text generation requires colocated KV cache")
     if getattr(parallel, "enable_dbo", False):
         raise ValueError("GLM-5.4 does not support DBO")
