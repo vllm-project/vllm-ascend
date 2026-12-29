@@ -10,6 +10,7 @@ single-stage math. These tests pin the payload key set (which must match
 """
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -34,6 +35,7 @@ from vllm_ascend.models import qwen3_dflash2
 from vllm_ascend.models.glm5next import model as glm5next_model
 from vllm_ascend.models.glm5next.model import Glm5NextModel
 from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM, DFlash2Qwen3Model
+from vllm_ascend.worker.v2 import aclgraph_utils
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 
@@ -335,6 +337,33 @@ def _setup_sp_aux_target_and_spec(
     return model, spec, gathered
 
 
+def _make_fc_draft(
+    draft_cls,
+    weight: torch.Tensor | None = None,
+    *,
+    input_size: int = 2 * HIDDEN_SIZE,
+    output_size: int = HIDDEN_SIZE,
+    forward_fn: Any = None,
+):
+    draft = draft_cls.__new__(draft_cls)
+    nn.Module.__init__(draft)
+    fc = ReplicatedLinear.__new__(ReplicatedLinear)
+    nn.Module.__init__(fc)
+    fc.input_size = weight.shape[1] if weight is not None else input_size
+    fc.output_size = weight.shape[0] if weight is not None else output_size
+    fc.params_dtype = weight.dtype if weight is not None else torch.bfloat16
+    fc.return_bias = False
+    fc.bias = None
+    fc.quant_method = UnquantizedLinearMethod()
+    if weight is not None:
+        fc.weight = nn.Parameter(weight, requires_grad=False)
+        fc.forward = lambda x: torch.nn.functional.linear(x, fc.weight)
+    else:
+        fc.forward = forward_fn
+    draft.model = SimpleNamespace(fc=fc, use_aux_hidden_state=True, _build_fused_kv_buffers=lambda: None)
+    return draft, fc
+
+
 @pytest.mark.parametrize(
     "fallback",
     [
@@ -362,18 +391,14 @@ def test_dflash_projects_sequence_shards_before_gather(monkeypatch, fallback):
         # Loading a different draft must also clear any previous projection.
         model.sp_aux_projection = lambda x: x
     draft_cls = DFlashQwen3ForCausalLM if fallback == "unregistered_draft" else DFlash2Qwen3ForCausalLM
-    draft = draft_cls.__new__(draft_cls)
-    nn.Module.__init__(draft)
-    fc = ReplicatedLinear.__new__(ReplicatedLinear)
-    nn.Module.__init__(fc)
-    fc.input_size = 2 * HIDDEN_SIZE + int(fallback == "input_width")
-    fc.output_size = HIDDEN_SIZE + int(fallback == "output_width")
-    fc.params_dtype = torch.bfloat16
-    fc.return_bias = False
-    fc.bias = None
-    fc.quant_method = object() if fallback == "quantized" else UnquantizedLinearMethod()
-    fc.forward = lambda x: x[:, :HIDDEN_SIZE] + 2 * x[:, HIDDEN_SIZE:]
-    draft.model = SimpleNamespace(fc=fc, use_aux_hidden_state=True)
+    draft, fc = _make_fc_draft(
+        draft_cls,
+        input_size=2 * HIDDEN_SIZE + int(fallback == "input_width"),
+        output_size=HIDDEN_SIZE + int(fallback == "output_width"),
+        forward_fn=lambda x: x[:, :HIDDEN_SIZE] + 2 * x[:, HIDDEN_SIZE:],
+    )
+    if fallback == "quantized":
+        fc.quant_method = object()
     if fallback == "override":
         draft.combine_hidden_states = lambda x: x
 
@@ -416,18 +441,10 @@ def test_dflash_projects_sequence_shards_before_gather(monkeypatch, fallback):
 
 def test_dflash_sp_aux_projection_revalidates_and_syncs_staging_on_tap_reload(monkeypatch):
     model, spec, gathered = _setup_sp_aux_target_and_spec(monkeypatch, num_layers=2)
-    draft = DFlash2Qwen3ForCausalLM.__new__(DFlash2Qwen3ForCausalLM)
-    nn.Module.__init__(draft)
-    fc = ReplicatedLinear.__new__(ReplicatedLinear)
-    nn.Module.__init__(fc)
-    fc.input_size = 2 * HIDDEN_SIZE
-    fc.output_size = HIDDEN_SIZE
-    fc.params_dtype = torch.bfloat16
-    fc.return_bias = False
-    fc.bias = None
-    fc.quant_method = UnquantizedLinearMethod()
-    fc.forward = lambda x: sum((idx + 1) * tile for idx, tile in enumerate(x.split(HIDDEN_SIZE, dim=-1)))
-    draft.model = SimpleNamespace(fc=fc, use_aux_hidden_state=True)
+    draft, fc = _make_fc_draft(
+        DFlash2Qwen3ForCausalLM,
+        forward_fn=lambda x: sum((idx + 1) * tile for idx, tile in enumerate(x.split(HIDDEN_SIZE, dim=-1))),
+    )
 
     monkeypatch.setattr(DFlashSpeculator, "load_draft_model", lambda *args: draft)
     lm = SimpleNamespace(model=model, vllm_config=SimpleNamespace(parallel_config=spec.vllm_config.parallel_config))
@@ -492,6 +509,10 @@ def _setup_sp_aux_lifecycle_harness(monkeypatch):
         cg.graphs = {}
         cg._graphs_captured = False
         cg._capture_descs = {CUDAGraphMode.FULL: [desc]}
+        cg._candidates = {(desc.num_tokens, 0): [desc]}
+        cg._decode_descs = {}
+        cg._lora_dispatch_map = {}
+        cg._max_lora_case = 0
         cg.breakable_cg_runner = None
         cg.hidden_states = None
         cg.aux_hidden_states = []
@@ -500,14 +521,17 @@ def _setup_sp_aux_lifecycle_harness(monkeypatch):
 
     monkeypatch.setattr(ModelCudaGraphManager, "__init__", init_base_cg)
     monkeypatch.setattr(expert_offload_utils, "prepare_graph_capture", lambda *args: None)
+    lm = SimpleNamespace(model=model, vllm_config=SimpleNamespace(parallel_config=spec.vllm_config.parallel_config))
+    runner = SimpleNamespace(model=SimpleNamespace(language_model=lm), speculator=spec, update_stream=None)
     target_cg = ModelAclGraphManager(
         spec.vllm_config,
         torch.device("cpu"),
         CUDAGraphMode.FULL,
         {1: 3},
-        SimpleNamespace(speculator=spec, update_stream=None),
+        runner,
     )
     assert spec.target_cudagraph_manager is target_cg
+    assert not any(isinstance(v, CudaGraphManager) for v in vars(spec).values())
 
     draft_cg = CudaGraphManager.__new__(CudaGraphManager)
     draft_cg.graphs = {}
@@ -516,42 +540,28 @@ def _setup_sp_aux_lifecycle_harness(monkeypatch):
     draft_cg.breakable_cg_runner = None
     spec.query_cudagraph_manager = draft_cg
 
-    lm = SimpleNamespace(model=model, vllm_config=SimpleNamespace(parallel_config=spec.vllm_config.parallel_config))
     return model, spec, lm, target_cg, draft_cg, desc, gathered
-
-
-def _make_fc_draft(draft_cls, weight: torch.Tensor):
-    draft = draft_cls.__new__(draft_cls)
-    nn.Module.__init__(draft)
-    fc = ReplicatedLinear.__new__(ReplicatedLinear)
-    nn.Module.__init__(fc)
-    fc.input_size = weight.shape[1]
-    fc.output_size = weight.shape[0]
-    fc.params_dtype = weight.dtype
-    fc.return_bias = False
-    fc.bias = None
-    fc.quant_method = UnquantizedLinearMethod()
-    fc.weight = nn.Parameter(weight, requires_grad=False)
-    fc.forward = lambda x: torch.nn.functional.linear(x, fc.weight)
-    draft.model = SimpleNamespace(fc=fc, use_aux_hidden_state=True)
-    return draft, fc
 
 
 def _capture_simulated_target_graph(model, draft, target_cg, draft_cg, desc, inputs):
     """Simulate FULL graph capture by binding capture-time projection and FC storage."""
-    fc = draft.model.fc
+    fc = draft.model.fc if draft is not None else None
     captured_projection = model.sp_aux_projection
-    captured_weight = torch.tensor([], dtype=fc.weight.dtype).set_(
-        fc.weight.untyped_storage(),
-        fc.weight.storage_offset(),
-        fc.weight.shape,
-        fc.weight.stride(),
+    captured_weight = (
+        torch.tensor([], dtype=fc.weight.dtype).set_(
+            fc.weight.untyped_storage(),
+            fc.weight.storage_offset(),
+            fc.weight.shape,
+            fc.weight.stride(),
+        )
+        if fc is not None and captured_projection is not None
+        else None
     )
 
     def replay():
         assert desc in target_cg.graphs and target_cg._graphs_captured
         original_projection = model.sp_aux_projection
-        if captured_projection is None:
+        if captured_projection is None or captured_weight is None:
             model.sp_aux_projection = None
         else:
             model.sp_aux_projection = lambda x: torch.nn.functional.linear(x.to(captured_weight.dtype), captured_weight)
@@ -580,43 +590,45 @@ def test_dflash_reload_without_projection_clears_hook_and_invalidates_graphs(mon
     wrapper.concrete_aclgraph_entries = {BatchDescriptor(num_tokens=3): acl_graph.ACLGraphEntry(BatchDescriptor(3))}
     wrapper.first_run_finished = True
     acl_graph._acl_graph_wrappers.add(wrapper)
+    try:
+        init_weight = torch.cat((torch.eye(HIDDEN_SIZE), 2 * torch.eye(HIDDEN_SIZE)), dim=1).to(torch.bfloat16)
+        draft_with_hook, _ = _make_fc_draft(DFlash2Qwen3ForCausalLM, init_weight)
+        monkeypatch.setattr(DFlashSpeculator, "load_draft_model", lambda *args: draft_with_hook)
+        spec.model = spec.load_draft_model(SimpleNamespace(language_model=lm), set())
+        assert model.sp_aux_projection == draft_with_hook.combine_hidden_states
+        assert spec._sp_aux_projected and spec._aux_staging is None
 
-    init_weight = torch.cat((torch.eye(HIDDEN_SIZE), 2 * torch.eye(HIDDEN_SIZE)), dim=1).to(torch.bfloat16)
-    draft_with_hook, _ = _make_fc_draft(DFlash2Qwen3ForCausalLM, init_weight)
-    monkeypatch.setattr(DFlashSpeculator, "load_draft_model", lambda *args: draft_with_hook)
-    spec.model = spec.load_draft_model(SimpleNamespace(language_model=lm), set())
-    assert model.sp_aux_projection == draft_with_hook.combine_hidden_states
-    assert spec._sp_aux_projected and spec._aux_staging is None
+        inputs = torch.tensor([0, 1, 0], dtype=spec.dtype)[:, None].expand(-1, HIDDEN_SIZE)
+        gathered.clear()
+        _, aux = _capture_simulated_target_graph(model, draft_with_hook, target_cg, draft_cg, desc, inputs)
+        assert gathered == [(2, HIDDEN_SIZE)] * 2
+        assert len(target_cg.aux_hidden_states) == 1
+        torch.testing.assert_close(aux, [3 * inputs + 2])
 
-    inputs = torch.tensor([0, 1, 0], dtype=spec.dtype)[:, None].expand(-1, HIDDEN_SIZE)
-    gathered.clear()
-    _, aux = _capture_simulated_target_graph(model, draft_with_hook, target_cg, draft_cg, desc, inputs)
-    assert gathered == [(2, HIDDEN_SIZE)] * 2
-    assert len(target_cg.aux_hidden_states) == 1
-    torch.testing.assert_close(aux, [3 * inputs + 2])
+        # Reloading a draft without get_sp_aux_projection clears the target hook and releases stale graphs.
+        draft_without_hook, _ = _make_fc_draft(DFlashQwen3ForCausalLM, init_weight)
+        monkeypatch.setattr(DFlashSpeculator, "load_draft_model", lambda *args: draft_without_hook)
+        spec.model = spec.load_draft_model(SimpleNamespace(language_model=lm), set())
+        assert model.sp_aux_projection is None
+        assert not spec._sp_aux_projected
+        assert spec._aux_staging is not None and spec._aux_staging.shape == (4, 2 * HIDDEN_SIZE)
+        assert draft_with_hook._sp_aux_refresh_callback is None
+        assert not target_cg.graphs and not target_cg._graphs_captured and target_cg.needs_capture()
+        assert target_cg.aux_hidden_states == [] and not target_cg.graph_outputs
+        assert not draft_cg.graphs and not draft_cg._graphs_captured
+        assert not wrapper.concrete_aclgraph_entries and not wrapper.first_run_finished
 
-    # Reloading a draft without get_sp_aux_projection clears the target hook and releases stale graphs.
-    draft_without_hook, _ = _make_fc_draft(DFlashQwen3ForCausalLM, init_weight)
-    monkeypatch.setattr(DFlashSpeculator, "load_draft_model", lambda *args: draft_without_hook)
-    spec.model = spec.load_draft_model(SimpleNamespace(language_model=lm), set())
-    assert model.sp_aux_projection is None
-    assert not spec._sp_aux_projected
-    assert spec._aux_staging is not None and spec._aux_staging.shape == (4, 2 * HIDDEN_SIZE)
-    assert draft_with_hook._sp_aux_refresh_callback is None
-    assert not target_cg.graphs and not target_cg._graphs_captured and target_cg.needs_capture()
-    assert target_cg.aux_hidden_states == [] and not target_cg.graph_outputs
-    assert not draft_cg.graphs and not draft_cg._graphs_captured
-    assert not wrapper.concrete_aclgraph_entries and not wrapper.first_run_finished
-
-    # Recapturing the target graph cleanly resizes aux_hidden_states to the 2 unprojected taps.
-    gathered.clear()
-    hidden, recaptured_aux = _capture_simulated_target_graph(
-        model, draft_without_hook, target_cg, draft_cg, desc, inputs
-    )
-    assert gathered == [(2, HIDDEN_SIZE)] * 3
-    assert len(target_cg.aux_hidden_states) == 2
-    torch.testing.assert_close(hidden, inputs + 1)
-    torch.testing.assert_close(recaptured_aux, [inputs, inputs + 1])
+        # Recapturing the target graph cleanly resizes aux_hidden_states to the 2 unprojected taps.
+        gathered.clear()
+        hidden, recaptured_aux = _capture_simulated_target_graph(
+            model, draft_without_hook, target_cg, draft_cg, desc, inputs
+        )
+        assert gathered == [(2, HIDDEN_SIZE)] * 3
+        assert len(target_cg.aux_hidden_states) == 2
+        torch.testing.assert_close(hidden, inputs + 1)
+        torch.testing.assert_close(recaptured_aux, [inputs, inputs + 1])
+    finally:
+        acl_graph._acl_graph_wrappers.discard(wrapper)
 
 
 def test_dflash_fc_weight_update_refreshes_or_invalidates_target_graph(monkeypatch):
@@ -673,3 +685,90 @@ def test_dflash_fc_weight_update_refreshes_or_invalidates_target_graph(monkeypat
     assert model.sp_aux_projection is None
     assert not spec._sp_aux_projected and spec._aux_staging is not None
     assert not target_cg.graphs and not draft_cg.graphs
+
+
+def test_dflash_draft_swap_and_target_capture_order(monkeypatch):
+    model, spec, lm, target_cg, draft_cg, desc, _ = _setup_sp_aux_lifecycle_harness(monkeypatch)
+    target_wrapper = target_cg.model_runner.model
+    inputs = torch.tensor([0, 1, 0], dtype=spec.dtype)[:, None].expand(-1, HIDDEN_SIZE)
+
+    # 1. Any target graph captured before draft binding is invalidated once binding runs.
+    _capture_simulated_target_graph(model, None, target_cg, draft_cg, desc, inputs)
+    assert target_cg.dispatch(3, 3, None, 0).cg_mode == CUDAGraphMode.FULL
+    w1 = torch.cat((torch.eye(HIDDEN_SIZE), 2 * torch.eye(HIDDEN_SIZE)), dim=1).to(torch.bfloat16)
+    draft1, _ = _make_fc_draft(DFlash2Qwen3ForCausalLM, w1)
+    monkeypatch.setattr(DFlashSpeculator, "load_draft_model", lambda *args: draft1)
+    spec.model = spec.load_draft_model(target_wrapper, set())
+    assert model.sp_aux_projection == draft1.combine_hidden_states
+    assert not target_cg.graphs and target_cg.dispatch(3, 3, None, 0).cg_mode == CUDAGraphMode.NONE
+
+    # 2. Target capture binds an attached draft before recording graphs.
+    model.bind_sp_aux_projection(None)
+    assert model.sp_aux_projection is None
+    captured_projections: list[Any] = []
+    monkeypatch.setattr(
+        ModelCudaGraphManager,
+        "capture",
+        lambda self, *args, **kwargs: captured_projections.append(model.sp_aux_projection),
+    )
+    monkeypatch.setattr(aclgraph_utils, "communicator_switch", lambda: torch.no_grad())
+    target_cg.capture(
+        target_wrapper,
+        SimpleNamespace(device_metadata=None),
+        None,
+        None,
+        None,
+        [],
+        None,
+    )
+    assert captured_projections == [draft1.combine_hidden_states]
+
+    # 3. Swapping the draft without recapturing target graphs drops stale graphs on dispatch and calls the new draft.
+    _capture_simulated_target_graph(model, draft1, target_cg, draft_cg, desc, inputs)
+    assert target_cg.dispatch(3, 3, None, 0).cg_mode == CUDAGraphMode.FULL
+    w2 = torch.cat((5 * torch.eye(HIDDEN_SIZE), 6 * torch.eye(HIDDEN_SIZE)), dim=1).to(torch.bfloat16)
+    draft2, _ = _make_fc_draft(DFlash2Qwen3ForCausalLM, w2)
+    spec.model = draft2
+    assert target_cg.dispatch(3, 3, None, 0).cg_mode == CUDAGraphMode.NONE
+    assert model.sp_aux_projection == draft2.combine_hidden_states
+    assert draft1._sp_aux_refresh_callback is None
+    _, eager_aux = model(None, torch.arange(3), None, inputs_embeds=inputs)
+    torch.testing.assert_close(eager_aux, [11 * inputs + 6])
+
+    # 4. A failed reload still clears the prior draft binding and releases captured target graphs before loading.
+    _capture_simulated_target_graph(model, draft2, target_cg, draft_cg, desc, inputs)
+
+    def fail_load(*args):
+        raise RuntimeError("reload boom")
+
+    monkeypatch.setattr(DFlashSpeculator, "load_draft_model", fail_load)
+    with pytest.raises(RuntimeError, match="reload boom"):
+        spec.load_draft_model(target_wrapper, set())
+    assert model.sp_aux_projection is None
+    assert not spec._sp_aux_projected and spec._aux_staging is not None
+    assert not target_cg.graphs and target_cg.dispatch(3, 3, None, 0).cg_mode == CUDAGraphMode.NONE
+
+    # 5. Direct load_weights, speculator swap, or shutdown refreshes/clears the binding and invalidates target graphs.
+    monkeypatch.setattr(DFlashSpeculator, "load_draft_model", lambda *args: draft2)
+    spec.model = spec.load_draft_model(target_wrapper, set())
+    _capture_simulated_target_graph(model, draft2, target_cg, draft_cg, desc, inputs)
+    monkeypatch.setattr(DFlashQwen3ForCausalLM, "load_weights", lambda self, weights: {"model.fc.weight"})
+    w3 = torch.cat((2 * torch.eye(HIDDEN_SIZE), 4 * torch.eye(HIDDEN_SIZE)), dim=1).to(torch.bfloat16)
+    draft2.model.fc.weight = nn.Parameter(w3, requires_grad=False)
+    assert draft2.load_weights([]) == {"model.fc.weight"}
+    assert not target_cg.graphs
+
+    _capture_simulated_target_graph(model, draft2, target_cg, draft_cg, desc, inputs)
+    target_cg.model_runner.speculator = None
+    assert target_cg.dispatch(3, 3, None, 0).cg_mode == CUDAGraphMode.NONE
+    assert model.sp_aux_projection is None
+    _, unprojected_aux = model(None, torch.arange(3), None, inputs_embeds=inputs)
+    torch.testing.assert_close(unprojected_aux, [inputs, inputs + 1])
+
+    target_cg.model_runner.speculator = spec
+    spec._bind_sp_aux_projection(target_wrapper, draft2)
+    _capture_simulated_target_graph(model, draft2, target_cg, draft_cg, desc, inputs)
+    monkeypatch.setattr(DFlashSpeculator, "shutdown", lambda self: None)
+    spec.shutdown()
+    assert model.sp_aux_projection is None
+    assert not target_cg.graphs

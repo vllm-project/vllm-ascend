@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from typing import Any
 
@@ -460,6 +460,7 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             or not isinstance(fc.quant_method, UnquantizedLinearMethod)
             or fc.bias is not None
             or fc.return_bias
+            or getattr(fc, "precast_fp32_weight", False)
             or fc.params_dtype != dtype
             or dtype != torch.bfloat16
             or fc.input_size != input_size
@@ -467,14 +468,19 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         ):
             return None
         weight = getattr(fc, "weight", None)
-        # Internal NPU layouts (e.g. NZ) reallocate storage during format casts.
-        if isinstance(weight, torch.Tensor) and not weight.is_meta and is_internal_npu_format(weight):
-            return None
+        # Internal NPU layouts (e.g. NZ) or freed storage cannot run inside captured ND target GEMMs.
+        if isinstance(weight, torch.Tensor) and not weight.is_meta:
+            if weight.numel() != input_size * output_size or is_internal_npu_format(weight):
+                return None
         return self.combine_hidden_states
 
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+        loaded = super().load_weights(weights)
+        self.refresh_derived_weights()
+        return loaded
+
     def process_weights_after_loading(self) -> None:
-        if hasattr(self.model, "_build_fused_kv_buffers"):
-            super().process_weights_after_loading()
+        super().process_weights_after_loading()
         self.refresh_derived_weights()
 
     def refresh_derived_weights(self) -> None:

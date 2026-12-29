@@ -100,6 +100,22 @@ _LOGIT_SCALE = 1.0
 _AuxProjection = Callable[[torch.Tensor], torch.Tensor]
 
 
+def _sp_aux_projection_signature(
+    projection: _AuxProjection | None, layers: tuple[int, ...]
+) -> tuple[Any, int | None, tuple[int, ...]]:
+    if projection is None:
+        return (None, None, layers)
+    draft = getattr(projection, "__self__", None)
+    fc = getattr(getattr(draft, "model", None), "fc", None)
+    weight = getattr(fc, "weight", None)
+    weight_key = (
+        weight.data_ptr()
+        if isinstance(weight, torch.Tensor) and not weight.is_meta
+        else (id(fc) if fc is not None else id(projection))
+    )
+    return (projection, weight_key, layers)
+
+
 def _is_moe(config: Glm5NextTextConfig) -> bool:
     return config.n_routed_experts is not None
 
@@ -607,6 +623,8 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
     sp_aux_projection: _AuxProjection | None = None
     _sp_aux_projection_getter: Callable[[int], _AuxProjection | None] | None = None
     _sp_aux_layers: tuple[int, ...] = ()
+    _sp_aux_projection_key: tuple[Any, int | None, tuple[int, ...]] = (None, None, ())
+    _sp_aux_graph_invalidator: Callable[[], None] | None = None
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -708,10 +726,15 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         getter = self._sp_aux_projection_getter
         if getter is None:
             self.sp_aux_projection = None
-            return False
-        width = self._sp_aux_input_width(layers)
-        projection = getter(width)
-        self.sp_aux_projection = projection if width > 0 else None
+        else:
+            width = self._sp_aux_input_width(layers)
+            projection = getter(width)
+            self.sp_aux_projection = projection if width > 0 else None
+        key = _sp_aux_projection_signature(self.sp_aux_projection, layers)
+        if key != self._sp_aux_projection_key:
+            self._sp_aux_projection_key = key
+            if self._sp_aux_graph_invalidator is not None:
+                self._sp_aux_graph_invalidator()
         return self.sp_aux_projection is not None
 
     def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
