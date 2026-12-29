@@ -15,7 +15,9 @@
   `[ceil(R / STATE_IO_BLOCK_SIZE), B]`, with `STATE_IO_BLOCK_SIZE = 8192`.
   Each program copies one tile of one selected row. Address calculation uses
   the physical row stride, and a mask protects the final partial tile.
-  Gather loads the selected row (callers guarantee valid row IDs for every entry, matching scatter) and zeroes the result when `has_initial_state` is false. Keeping the vector load unmasked by the runtime bool avoids an Ascend scalarised load path (~60x slower).
+  Gather reads each selected row and uses `tl.where` to return zeros for
+  requests without initial state. Applying the flag after the load avoids
+  scalarizing the vector load on Ascend.
 - **Supported modes**: Ascend NPU execution through the installed Triton
   backend. Hardware and graph support depend on that backend. The numerical
   test below runs directly on NPU; it does not independently certify graph
@@ -31,7 +33,7 @@ number of selected rows.
 | --- | --- | --- | --- | --- |
 | `state` | Gather input; scatter input/output | Cache with shape `[N, *inner_dims]` | Floating-point tensor; numerical cases cover FP32 state | ND, contiguous inner dimensions, optionally padded row stride |
 | `indices` | Input | Physical row IDs, shape `[B]` | INT32 or INT64 | 1D, strided input supported |
-| `has_initial_state` | Gather input | Whether each request reads its cached initial state, shape `[B]` | BOOL | 1D, strided input supported |
+| `has_initial_state` | Gather input | Whether each output row contains cached values (true) or zeros (false), shape `[B]` | BOOL | 1D, strided input supported |
 | `output_dtype` | Gather attribute | Output dtype; defaults to `state.dtype` | `torch.dtype` or `None` | N/A |
 | Gather return value | Output | Selected or zeroed rows, shape `[B, *inner_dims]` | `output_dtype` or `state.dtype` | Contiguous ND |
 | `source` | Scatter input | Updated rows, shape `[B, *inner_dims]` | Floating-point tensor; numerical cases cover BF16 source | ND, contiguous inner dimensions |
@@ -47,14 +49,15 @@ number of selected rows.
 - `indices` must be one-dimensional INT32 or INT64 and reside on the same
   device as `state`. IDs refer to physical rows rather than token positions.
   IDs may be unsorted, and the indices tensor need not be contiguous.
-- Callers must ensure row IDs are in range `[0, N)`. The wrapper does not
-  read device index values on the host to validate bounds.
+- Every row ID must be in `[0, N)`, including IDs for requests with a false
+  flag. The wrapper does not read device index values on the host to check
+  bounds.
 - Gather permits repeated row IDs. For deterministic scatter behavior,
   callers must provide unique destination IDs; duplicate destinations can
   race between programs and are not validated by the wrapper.
 - `has_initial_state` must be a BOOL tensor with the same shape and device
-  as `indices`. A false entry produces a zero output row without reading the
-  corresponding cache row. Gather never modifies the cache.
+  as `indices`. A false entry selects a zero output row after the cache
+  read. Gather never modifies the cache.
 - `source` must have shape `[B, *inner_dims]`, use the same device as `state`,
   and have contiguous inner dimensions. Its row stride is honored. Callers
   must avoid source/destination aliasing that creates cross-program hazards.
@@ -77,11 +80,10 @@ number of selected rows.
 
 ## Test Cases
 
-The nightly test contains 18 cases: 16 combinations of dense/padded storage,
-INT32/INT64 indices, and four state shapes, plus two invalid-layout checks.
-The shapes include `1023`, `1024`, and `1025` elements per row, and the real
-GDN state shape `[8, 128, 128]`. This covers tile boundaries, a multi-tile
-tail, and a production-sized state row.
+The nightly test covers 12 combinations of storage layout, index dtype,
+and state shape, plus two invalid-layout checks. It exercises rows of
+`STATE_IO_BLOCK_SIZE - 1`, `STATE_IO_BLOCK_SIZE`, and
+`STATE_IO_BLOCK_SIZE + 1` elements and a GDN state shape of `[8, 128, 128]`.
 
 The PyTorch reference checks gathered rows, zero initialization, dtype
 conversion, selected scatter destinations, an unselected row, and padding.

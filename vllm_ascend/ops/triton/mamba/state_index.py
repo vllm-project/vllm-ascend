@@ -130,15 +130,16 @@ def gather_ssm_states(
 ) -> torch.Tensor:
     """Gather selected rows from a state cache with a padded batch stride.
 
-    Unlike ``state[indices]`` or ``index_select``, this kernel reads only the
-    requested rows. ``has_initial_state=False`` produces a zero row without
-    reading the state cache.
+    The kernel reads each selected cache row, including rows for requests
+    with ``has_initial_state=False``. It returns zeros for those requests
+    and the cached values for the others.
 
     ``state`` has shape ``[num_state_rows, *inner_dims]``. The inner
     dimensions must be contiguous; only ``state.stride(0)`` may include
     physical page padding. ``indices`` select physical state rows and may be
-    unsorted or non-contiguous. Callers must provide valid row IDs. The
-    optional ``output_dtype`` only changes the gathered output dtype.
+    unsorted or non-contiguous. Every ID must be in
+    ``[0, state.shape[0])`` regardless of the flag. The optional ``output_dtype``
+    only changes the gathered output dtype.
     """
     _validate_gather_inputs(state, indices, has_initial_state)
 
