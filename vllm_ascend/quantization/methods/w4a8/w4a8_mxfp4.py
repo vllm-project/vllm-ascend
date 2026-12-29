@@ -16,6 +16,7 @@
 #
 
 
+from fnmatch import fnmatchcase
 from typing import Any
 
 import torch
@@ -183,7 +184,9 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
         self._defer_expert_storage = envs_vllm.VLLM_RELOAD_MODE == "auto" and vllm_config.weight_transfer_config is None
-        text = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+        model_config = getattr(vllm_config, "model_config", None)
+        self._sleep_preserve_parameter_names = getattr(model_config, "sleep_preserve_parameter_names", [])
+        text = getattr(model_config, "hf_text_config", None)
         # This adapter owns the checkpoint layout used by V4.1 target and DSpark.
         self.deepgemm_packed_weights = (
             DeepGemmPackedWeights(num_shared_experts=getattr(text, "n_shared_experts", None) or 0)
@@ -345,6 +348,17 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             layer.w2_weight_scale.transpose(1, 2),
         ]
 
+    @staticmethod
+    def validate_preserved_experts(layer: torch.nn.Module, prefix: str, patterns: list[str]) -> None:
+        # The sender omits sleep-preserved parameters, but repacking reads all four tensors.
+        for name in layer._mxfp4_original_shapes:
+            full_name = f"{prefix}.{name}" if prefix else name
+            if any(fnmatchcase(full_name, pattern) for pattern in patterns):
+                raise RuntimeError(
+                    "W4A8 MXFP4 expert reload requires a full update, but "
+                    f"sleep_preserve_parameter_names matches {full_name}."
+                )
+
     def validate_weight_reload(self, layer: "AscendRoutedExperts") -> None:
         if not hasattr(layer, "w13_weight_list"):
             return
@@ -358,6 +372,11 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                 "W4A8 MXFP4 weight reload requires fixed expert placement. "
                 "Use static EPLB with an expert placement file or disable EPLB."
             )
+
+        # Direct callers of vLLM's reload_weights bypass the worker preflight.
+        patterns = self._sleep_preserve_parameter_names
+        if patterns:
+            self.validate_preserved_experts(layer, f"{layer.layer_name}.routed_experts", patterns)
 
         if self._defer_expert_storage:
             # Direct checks storage capacity before restoring the checkpoint layout.

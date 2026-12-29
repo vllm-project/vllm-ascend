@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, Mock, patch
 import torch
 import torch.nn as nn
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.model_loader.reload.direct import record_checkpoint_layout
 from vllm.model_executor.model_loader.reload.layerwise import (
     finalize_layerwise_reload,
     initialize_layerwise_reload,
@@ -344,6 +345,31 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
 
         with self.assertRaisesRegex(RuntimeError, "RL weight reload"):
             self.scheme.restore_weights_for_rl_loading(layer)
+
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch.npu.empty_cache")
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.envs_vllm.VLLM_RELOAD_MODE", "auto")
+    def test_expert_reload_rejects_preserved_weights_before_allocation(self, mock_vllm, mock_empty_cache):
+        config = mock_vllm.return_value = create_mock_vllm_config()
+        config.weight_transfer_config = None
+        config.model_config.sleep_preserve_parameter_names = []
+        scheme = AscendW4A8MXFPDynamicFusedMoEMethod()
+        scheme.use_expert_weight_list = True
+        layer = self._make_moe_layer()
+        layer.layer_name = "model.layers.0.mlp.experts"
+        layer.moe_config = SimpleNamespace(moe_parallel_config=SimpleNamespace(enable_eplb=False))
+        record_checkpoint_layout(layer)
+        scheme.process_weights_after_loading(layer)
+
+        for pattern in ("*.w2_weight_scale", "model.layers.0.mlp.experts.routed_experts.w13_weight"):
+            config.model_config.sleep_preserve_parameter_names[:] = [pattern]
+            with self.assertRaisesRegex(RuntimeError, "sleep_preserve_parameter_names"):
+                scheme.validate_weight_reload(layer)
+            self.assertTrue(all(p.untyped_storage().nbytes() == 0 for p in layer.parameters()))
+
+        config.model_config.sleep_preserve_parameter_names[:] = ["*.shared_experts.w2_weight_scale"]
+        scheme.validate_weight_reload(layer)
+        self.assertGreater(layer.w13_weight.untyped_storage().nbytes(), 0)
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch.npu.empty_cache")
     def test_expert_reload_updates_captured_views(self, mock_empty_cache):

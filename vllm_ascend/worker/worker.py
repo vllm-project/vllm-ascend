@@ -471,6 +471,24 @@ class NPUWorker(GPUWorker):
                 "(enabled: true) which disables NZ automatically."
             )
 
+    def _check_preserved_expert_weights(self, *, is_draft: bool = False) -> None:
+        model_config = getattr(self.vllm_config, "model_config", None)
+        patterns = getattr(model_config, "sleep_preserve_parameter_names", ())
+        if not patterns:
+            return
+        model = self.get_draft_model() if is_draft else self.get_model()
+        if model is None:
+            return
+        # Check the entire model before a per-layer validator allocates ND storage.
+        # Use the registered names, including the sleep namespace for draft weights.
+        for prefix, layer in model.named_modules(prefix="draft" if is_draft else ""):
+            if not hasattr(layer, "w13_weight_list"):
+                continue
+            scheme = getattr(getattr(layer, "quant_method", None), "quant_method", None)
+            validate = getattr(scheme, "validate_preserved_experts", None)
+            if validate is not None:
+                validate(layer, prefix, patterns)
+
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_nz_disabled()
         # TODO: remove this local preflight when the pinned vLLM includes
@@ -482,6 +500,7 @@ class NPUWorker(GPUWorker):
 
         model = self.get_draft_model() if is_draft else self.get_model()
         if model is not None:
+            self._check_preserved_expert_weights(is_draft=is_draft)
             for module in model.modules():
                 if isinstance(module, WeightReloadValidator):
                     module.validate_weight_reload()
@@ -1524,6 +1543,7 @@ class NPUWorker(GPUWorker):
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:
+        self._check_preserved_expert_weights()
         super().reload_weights(*args, **kwargs)
         self._refresh_after_weight_update()
 
