@@ -25,6 +25,8 @@ from vllm_ascend.ascend_forward_context import (
     select_draft_moe_comm_routes,
 )
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.utils import is_drafter_moe_model
 from vllm_ascend.worker.v2.aclgraph_utils import (
     AscendGraphManagerMixin,
@@ -45,6 +47,10 @@ def get_draft_prefill_cudagraph_mode(vllm_config: VllmConfig, cudagraph_mode: CU
     which a FULL graph would skip on replay.
     """
     if vllm_config.parallel_config.prefill_context_parallel_size <= 1:
+        # TODO: Remove this A2 fallback when MoE dispatch can capture mixed FULL
+        # draft prefills without an out-of-bounds scalar buffer access.
+        if get_ascend_device_type() == AscendDeviceType.A2 and cudagraph_mode.mixed_mode() == CUDAGraphMode.FULL:
+            return CUDAGraphMode.FULL_DECODE_ONLY
         return cudagraph_mode
     return CUDAGraphMode.PIECEWISE if cudagraph_mode.has_piecewise_cudagraphs() else CUDAGraphMode.NONE
 
