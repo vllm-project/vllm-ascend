@@ -15,26 +15,45 @@
 # This file is a part of the vllm-ascend project.
 #
 
-name: Handle /cancel Command
+name: Cancel PR CI
+run-name: >-
+  ${{ format('{0} · PR #{1}',
+             github.event_name == 'pull_request' && 'Cancel stale PR CI' || '/ci cancel',
+             github.event.pull_request.number || github.event.client_payload.pull_request.number) }}
 
 on:
+  pull_request:
+    types: [synchronize]
+    branches: [main, 'releases/v*']
   repository_dispatch:
     types: [cancel-command]
+
+# A push cancels pr_test.yaml through its workflow group, even with every job
+# skipped. Manual requests use a separate group so the job can authorize
+# the caller before cancelling any runs through the API.
+concurrency:
+  group: >-
+    ${{ github.event_name == 'pull_request'
+        && format('pr-ci-{0}', github.event.pull_request.number)
+        || format('pr-cancel-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
     shell: bash -el {0}
 
-permissions:
-  contents: read
-  actions: write
-  pull-requests: write
-  issues: write
+permissions: {}
 
 jobs:
   cancel:
+    if: github.event_name == 'repository_dispatch'
     name: Force-cancel CI runs
     runs-on: linux-cpu-2
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: write
+      issues: write
     steps:
       - name: Check user authorization
         id: auth
@@ -106,7 +125,7 @@ jobs:
         run: |
           # Collect active runs matching head_sha (pull_request + legacy 0.34),
           # active dispatched PR CI runs pointed to by pending suite statuses,
-          # AND queued/in-progress dispatched PR CI child suites for this PR
+          # AND queued/in-progress /ci run requests for this PR
           # (matched by display_title suffix `· PR #<number>` before target_url exists).
           CANDIDATE_RUNS=$(python3 - <<'PY'
           import json

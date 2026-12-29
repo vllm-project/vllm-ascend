@@ -43,6 +43,7 @@ from vllm.model_executor.parameter import BlockQuantScaleParameter
 from vllm.models.qwen4_exp.amd import model as _upstream_model  # noqa: F401
 from vllm.models.qwen4_exp.amd import qsa as upstream_qsa
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -53,7 +54,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, AttentionImplBase, CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -721,6 +722,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         main_value_cache: torch.Tensor | None = None,
         main_slot_mapping: torch.Tensor | None = None,
         main_source_row_map: torch.Tensor | None = None,
+        union_only: bool = False,
         projected_index_query: torch.Tensor | None = None,
         projected_index_key: torch.Tensor | None = None,
         indexer_pcp_payload: torch.Tensor | None = None,
@@ -738,6 +740,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             main_value_cache=main_value_cache,
             main_slot_mapping=main_slot_mapping,
             main_source_row_map=main_source_row_map,
+            union_only=union_only,
             projected_index_query=projected_index_query,
             projected_index_key=projected_index_key,
             indexer_pcp_payload=indexer_pcp_payload,
@@ -760,6 +763,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         main_value_cache: torch.Tensor | None = None,
         main_slot_mapping: torch.Tensor | None = None,
         main_source_row_map: torch.Tensor | None = None,
+        union_only: bool = False,
         projected_index_query: torch.Tensor | None = None,
         projected_index_key: torch.Tensor | None = None,
         indexer_pcp_payload: torch.Tensor | None = None,
@@ -828,6 +832,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 main_value_cache=main_value_cache,
                 main_slot_mapping=main_slot_mapping,
                 main_source_row_map=main_source_row_map,
+                union_only=union_only,
             ),
             None,
         )
@@ -1074,6 +1079,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         main_value_cache: torch.Tensor | None = None,
         main_slot_mapping: torch.Tensor | None = None,
         main_source_row_map: torch.Tensor | None = None,
+        union_only: bool = False,
     ) -> torch.Tensor:
         keys = self.compressed_key_cache.kv_cache
         indexer_format = getattr(self, "qsa_indexer_format", None)
@@ -1097,6 +1103,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 main_slot_mapping=main_slot_mapping,
                 main_source_row_map=main_source_row_map,
             )
+        if union_only:
+            kwargs["union_only"] = True
         selected = qsa_select_paged_tokens_lightning_v2(
             query, keys, metadata, self.token_topk, self.compress_ratio, out, **kwargs
         )
@@ -1243,6 +1251,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         seq_lens: torch.Tensor | None = None,
         current_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         dcp_topk: DCPTopK | None = None,
+        union_blocks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if logical_positions is None or seq_lens is None:
             raise NotImplementedError(
@@ -1259,6 +1268,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             seq_lens,
             current_kv,
             dcp_topk,
+            union_blocks,
         )
 
     def _dispatch_qsa(
@@ -1273,6 +1283,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         seq_lens: torch.Tensor,
         current_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         dcp_topk: DCPTopK | None = None,
+        union_blocks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run Union for planned prefill batches and format-specific GBSA otherwise."""
         num_tokens = attn_metadata.num_actual_tokens
@@ -1285,7 +1296,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         if num_tokens == 0 and batches is None:
             output.zero_()
             return output
-        compact_indices = _compact_qsa_indices(layer, num_tokens)
+        compact_indices = union_blocks if union_blocks is not None else _compact_qsa_indices(layer, num_tokens)
         key_cache, value_cache = kv_cache[:2]
         key_cache = canonicalize_singleton_dim_strides(key_cache)
         value_cache = canonicalize_singleton_dim_strides(value_cache)
@@ -2124,7 +2135,23 @@ class _QSAIndexerCacheBinding:
 
 
 class AscendQSARawKeyCache(_QSAIndexerCacheBinding, QSARawKeyCache):
-    pass
+    def get_kv_cache_config(self, vllm_config):
+        # Newer planners already include the ring in block-size alignment.
+        if hasattr(self, "get_block_size_alignment"):
+            return super().get_kv_cache_config(vllm_config)
+        span = self.compress_ratio + vllm_config.num_speculative_tokens
+        capacity = round_up(span, self.compress_ratio)
+        block_size = self.cache_config.block_size
+        if block_size % capacity == 0:
+            return super().get_kv_cache_config(vllm_config)
+        while capacity < block_size and block_size % capacity:
+            capacity += self.compress_ratio
+        if block_size % capacity:
+            return super().get_kv_cache_config(vllm_config)
+        spec = AttentionSpec(
+            block_size=capacity, num_kv_heads=1, head_size=self.head_size, head_size_v=0, dtype=self.dtype
+        )
+        return CircularBufferManager.layer_config(spec)
 
 
 def _align_compressed_key_kv_cache_config(layer: Any, config: Any, vllm_config: VllmConfig) -> Any:
@@ -2930,13 +2957,14 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
         # The indexer consumes hidden states, not the OSCAR-rotated Q/K/V.
         pcp_context = getattr(side_metadata, "pcp_context", None)
+        plan = getattr(main_metadata, "qsa_request_plan", None)
         rotated = None
         if (
             getattr(self, "_overlap_prefill_oscar", False)
             and pcp_context is None
             and num_tokens >= 1024
-            and getattr(main_metadata, "qsa_request_plan", None) is not None
-            and not main_metadata.qsa_request_plan.decode_spans
+            and plan is not None
+            and not plan.decode_spans
             and query.device.type == "npu"
             and not torch.npu.is_current_stream_capturing()
         ):
@@ -2990,6 +3018,19 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         fused_key_cache = canonicalize_singleton_dim_strides(main_key_cache) if can_fuse_main_store else None
         fused_value_cache = canonicalize_singleton_dim_strides(main_value_cache) if can_fuse_main_store else None
 
+        # Only a complete target Union prefill can bypass the packed buffer.
+        # The main K/V store may run independently of index selection.
+        union_only = (
+            select_rows is None  # MTP scatters packed indices back to the selected rows.
+            and plan is not None
+            and pcp_context is None
+            and not self.is_mtp_qsa
+            and num_tokens > 0
+            and plan.covered_rows == num_tokens
+            and not plan.decode_spans
+            and self.indexer.compress_ratio == GBSA_COMPRESS_RATIO
+            and use_qsa_hotpath()
+        )
         out_rows = num_tokens if select_rows is None else select_rows.shape[0]
         selected = self.topk_indices_buffer[:out_rows]
         dcp_topk = None
@@ -3040,11 +3081,13 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 main_value_cache=fused_value_cache if can_fuse_main_store else None,
                 main_slot_mapping=main_metadata.slot_mapping if can_fuse_main_store else None,
                 main_source_row_map=source_row_map if can_fuse_main_store else None,
+                union_only=union_only,
                 projected_index_query=projected_index_query,
                 projected_index_key=projected_index_key,
                 indexer_pcp_payload=indexer_pcp_payload,
             )[0]
-        if selected.shape != (out_rows, self.indexer.output_width):
+        expected_width = self.indexer.token_topk // GBSA_COMPRESS_RATIO if union_only else self.indexer.output_width
+        if selected.shape != (out_rows, expected_width):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
         if rotated is not None:
             main_stream.wait_stream(aux_stream)
@@ -3084,6 +3127,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 seq_lens=side_metadata.seq_lens,
                 current_kv=(write_key, write_value),
                 dcp_topk=dcp_topk,
+                union_blocks=selected if union_only else None,
             )
         restore_oscar_output_(self, output)
         if select_rows is not None:

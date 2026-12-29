@@ -4,10 +4,16 @@
 meta:
   default_variant:
     ascend_910b: ascend_w8a8
-    ascend_910c: ascend_w8a8
+    ascend_910c: ascend_w8a8c8
     ascend_950pr: ascend_w8a8c8_mxfp8
     ascend_950pr_8x: ascend_w8a8c8_mxfp8
     ascend_950dt: ascend_w8a8c8_mxfp8
+  supported_variants:
+    ascend_910b: [default, ascend_w8a8, ascend_w8a8c8]
+    ascend_910c: [default, ascend_w8a8, ascend_w8a8c8]
+    ascend_950pr: [default, ascend_w8a8c8_mxfp8, ascend_w8a8_mxfp8]
+    ascend_950pr_8x: [default, ascend_w8a8c8_mxfp8]
+    ascend_950dt: [default, ascend_w8a8c8_mxfp8, ascend_w8a8_mxfp8]
   date_updated: 2026-12-24
   hardware:
     ascend_910b: verified
@@ -91,22 +97,10 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 1g
-        install: &id004
-          pip: false
-          docker:
-            vllm_version: 0.34.0
-            note: Follow section 4.1 and bind /etc/hccl_rootinfo.json, /etc/hixlep, /usr/local/sbin (including npu-smi) and /usr/lib64 to their original paths in every worker container.
+        docker_volumes: [/etc/hixlep, /usr/lib64]
+        install: *install
       ascend_950pr_8x: *a5
-      ascend_950dt:
-        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
-        docker_serve_command: vllm serve
-        docker_shm_size: 1g
-        install: &id009
-          pip: false
-          docker:
-            vllm_version: 0.34.0
-            note: Check the UB devices /dev/ummu and /dev/uburma and host files /usr/bin/urma_admin and /lib/route.conf before launch. The UB profile mounts /etc/hccl_rootinfo.json, /etc/hixlep and /usr/local/sbin. Add -v /usr/lib64:/usr/lib64 per section 4.1.
-        docker_ub: true
+      ascend_950dt: *a5
   fp8:
     supported_hardware:
     - ascend_950pr
@@ -115,7 +109,8 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 1g
-        install: *id004
+        docker_volumes: [/etc/hixlep, /usr/lib64]
+        install: *install
   ascend_w8a8:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.8-27B-w8a8
@@ -308,7 +303,8 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 1g
-        install: *id004
+        docker_volumes: [/etc/hixlep, /usr/lib64]
+        install: *install
         extra_args:
         - --gpu-memory-utilization
         - '0.9'
@@ -320,8 +316,8 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 1g
-        install: *id009
-        docker_ub: true
+        docker_volumes: [/etc/hixlep, /usr/lib64]
+        install: *install
         extra_args:
         - --gpu-memory-utilization
         - '0.9'
@@ -333,7 +329,8 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 1g
-        install: *id004
+        docker_volumes: [/etc/hixlep, /usr/lib64]
+        install: *install
         extra_args:
         - --gpu-memory-utilization
         - '0.9'
@@ -369,7 +366,8 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 1g
-        install: *id004
+        docker_volumes: [/etc/hixlep, /usr/lib64]
+        install: *install
         extra_args:
         - --gpu-memory-utilization
         - '0.9'
@@ -379,8 +377,8 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 1g
-        install: *id009
-        docker_ub: true
+        docker_volumes: [/etc/hixlep, /usr/lib64]
+        install: *install
         extra_args:
         - --gpu-memory-utilization
         - '0.9'
@@ -422,7 +420,7 @@ presets:
 
       The FlashInfer operator vendors are registered automatically during
       vllm-ascend startup; no manual environment setup is needed. Review the
-      host-wide `sysctl` settings in section 5.1 separately. For prefill-heavy
+      optional host tuning in section 5. For prefill-heavy
       workloads with long inputs, omit `HCCL_OP_EXPANSION_MODE=AIV` from the
       launch environment. Confirm the startup log reports
       `A3 QFA INT8 KV cache attention enabled`.
@@ -433,6 +431,7 @@ presets:
     variants:
     - ascend_w8a8c8
     strategy: pd_cluster
+    default: true
     shared_node: false
     router_port: 8199
     source:
@@ -548,7 +547,7 @@ presets:
       Run all workers and the Pull proxy on one A3 host. In Endpoints, set
       `PREFILL_NODE_1` through `PREFILL_NODE_3` and `DECODE_NODE_1` to
       `127.0.0.1`. Set `IFACE_NAME` to the active service NIC, never `lo`.
-      Follow the Atlas 800I A3 tab of section 5.2 for host tuning. In each worker shell, run
+      See section 5 for optional host tuning. In each worker shell, run
       `unset ftp_proxy http_proxy https_proxy` and load Mooncake.
 
       ```bash
@@ -684,20 +683,11 @@ presets:
       set `PREFILL_NODE_1` through `PREFILL_NODE_4` and `DECODE_NODE_1` to
       `127.0.0.1`. Set `IFACE_NAME` to the active service NIC, never `lo`.
       Run `unset ftp_proxy http_proxy https_proxy` in each shell and load
-      Mooncake. Follow the 950PR&950DT tab of section 5.2 for host tuning. Add
-      `-v /usr/lib64:/usr/lib64` before the image in every worker's Docker
-      command as in section 4.1.
+      Mooncake. See section 5 for optional host tuning.
 
       ```bash
       export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
       ```
-
-      - On 950PR 8x also add `-v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json`,
-        `-v /etc/hixlep:/etc/hixlep` and `-v /usr/local/sbin:/usr/local/sbin`
-        (including `npu-smi`) to every worker container.
-      - On 950DT those three mounts are included. The generated UB options
-        also require `/dev/ummu`, `/dev/uburma`, `/usr/bin/urma_admin` and
-        `/lib/route.conf` on the host.
 
       Open a separate shell per Prefill. Run the corresponding export
       **before** each generated command. Prefill Docker commands expose
@@ -735,20 +725,11 @@ presets:
       set `PREFILL_NODE_1` through `PREFILL_NODE_4` and `DECODE_NODE_1` to
       `127.0.0.1`. Set `IFACE_NAME` to the active service NIC, never `lo`.
       Run `unset ftp_proxy http_proxy https_proxy` in each shell and load
-      Mooncake. Follow the 950PR&950DT tab of section 5.2 for host tuning. Add
-      `-v /usr/lib64:/usr/lib64` before the image in every worker's Docker
-      command as in section 4.1.
+      Mooncake. See section 5 for optional host tuning.
 
       ```bash
       export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
       ```
-
-      - On 950PR 8x also add `-v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json`,
-        `-v /etc/hixlep:/etc/hixlep` and `-v /usr/local/sbin:/usr/local/sbin`
-        (including `npu-smi`) to every worker container.
-      - On 950DT those three mounts are included. The generated UB options
-        also require `/dev/ummu`, `/dev/uburma`, `/usr/bin/urma_admin` and
-        `/lib/route.conf` on the host.
 
       Open a separate shell per Prefill. Run the corresponding export
       **before** each generated command. Prefill Docker commands expose
@@ -1015,12 +996,13 @@ guide_sections:
     For local media, mount a trusted directory and set `--allowed-local-media-path`
     to that directory only.
 
-    A2 and A3 default to [W8A8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8)
-    with TP2 and AIV on RC1. For long prompts on A3, select **W8A8C8 INT8** and
-    follow the [single-node INT8 KV cache section](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html#51-single-node-online-deployment)
-    in the A3 single-node preset. This option uses a later 0.34 build and
-    requires separate W8A8C8 weights. The A3 3P1D preset uses the same
-    W8A8C8 INT8 weights.
+    On A2, the default checkpoint is [W8A8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8)
+    with TP2 and AIV on RC1; for long prompts, select **W8A8C8 INT8** and follow
+    the [single-node INT8 KV cache section](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html#51-single-node-online-deployment)
+    in the matching single-node preset. On A3, the default is **W8A8C8 INT8**
+    (`W8A8C8 INT8 (A2 / A3, single node)`), which follows the same section and
+    matching single-node preset. W8A8C8 uses a later 0.34 build and requires
+    separate W8A8C8 weights. The A3 3P1D preset uses the same W8A8C8 INT8 weights.
 
     On 950DT and 950PR (single-NPU or 8x profiles), use
     [W8A8C8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8)

@@ -21,6 +21,8 @@ variants:
         docker_serve_command: vllm serve
 meta:
   date_updated: 2026-12-01
+  supported_variants:
+    ascend_910c: [ascend_w8a8]
   hardware:
     ascend_910c: verified
 hardware_opt_in_features:

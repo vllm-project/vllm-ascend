@@ -19,7 +19,7 @@ from vllm.logger import logger
 
 from vllm_ascend.utils import vllm_version_is
 
-if TYPE_CHECKING or not vllm_version_is("0.35.0"):
+if TYPE_CHECKING or not vllm_version_is("0.36.0"):
     from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import TensorSpec, make_embedding_key
     from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import EmbeddingStoreOperationError
 else:

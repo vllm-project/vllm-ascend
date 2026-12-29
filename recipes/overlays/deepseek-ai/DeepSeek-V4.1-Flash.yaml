@@ -4,9 +4,11 @@ meta:
   default_variant:
     ascend_910b: ascend_w4a8
     ascend_910c: ascend_w4a8
+    ascend_950dt: default
   supported_variants:
     ascend_910b: [ascend_w4a8, ascend_w4a8_1214]
     ascend_910c: [ascend_w4a8, ascend_w4a8_1214]
+    ascend_950dt: [default, fp8_1214]
   hardware:
     ascend_910b: supported
     ascend_910c: supported
@@ -31,7 +33,6 @@ hardware_notes:
       Download the W4A8 checkpoint from ModelScope and mount it at the same
       absolute path on every node. Replace the model ID in the serving commands
       with that path. The driver mount includes the HCCN tool.
-      Add `--device /dev/loop0` and mount `/etc/hccn.conf` for non-pooled runs.
       Unset HTTP proxies and include `/usr/local/lib/` in `LD_LIBRARY_PATH`.
     link:
       label: vLLM Ascend v0.34 RC Docker setup
@@ -119,14 +120,14 @@ variants:
       ascend_910b:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_ipc: host
+        docker_volumes: [/etc/hccn.conf]
         docker_serve_command: vllm serve
         install:
           pip: false
           docker:
             vllm_version: '0.34.0'
             note: >-
-              For non-pooled runs, add `-v /etc/hccn.conf:/etc/hccn.conf:ro` before
-              the image name. The driver mount includes the HCCN tool.
+              The driver mount includes the HCCN tool.
               For local weights, mount the same absolute checkpoint path on every host.
         extra_args:
           - '--served-model-name'
@@ -139,14 +140,13 @@ variants:
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_ipc: host
+        docker_volumes: [/etc/hccn.conf]
         docker_serve_command: vllm serve
         install:
           pip: false
           docker:
             vllm_version: '0.34.0'
             note: >-
-              For non-pooled runs, add `--device /dev/loop0` and
-              `-v /etc/hccn.conf:/etc/hccn.conf:ro` before the image name.
               For local weights, mount the same absolute checkpoint path on every host.
         extra_args:
           - '--served-model-name'
@@ -193,14 +193,14 @@ variants:
       ascend_910b:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_ipc: host
+        docker_volumes: [/etc/hccn.conf]
         docker_serve_command: vllm serve
         install:
           pip: false
           docker:
             vllm_version: '0.34.0'
             note: >-
-              For non-pooled runs, add `-v /etc/hccn.conf:/etc/hccn.conf:ro` before
-              the image name. The driver mount includes the HCCN tool.
+              The driver mount includes the HCCN tool.
               For local weights, mount the same absolute checkpoint path on every host.
         extra_args:
           - '--served-model-name'
@@ -213,14 +213,13 @@ variants:
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_ipc: host
+        docker_volumes: [/etc/hccn.conf]
         docker_serve_command: vllm serve
         install:
           pip: false
           docker:
             vllm_version: '0.34.0'
             note: >-
-              For non-pooled runs, add `--device /dev/loop0` and
-              `-v /etc/hccn.conf:/etc/hccn.conf:ro` before the image name.
               For local weights, mount the same absolute checkpoint path on every host.
         extra_args:
           - '--served-model-name'
@@ -236,6 +235,7 @@ variants:
       ascend_910b:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_ipc: host
+        docker_volumes: [/etc/hccn.conf]
         docker_serve_command: vllm serve
         install: &core_install
           pip: false
@@ -245,6 +245,7 @@ variants:
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_ipc: host
+        docker_volumes: [/etc/hccn.conf]
         docker_serve_command: vllm serve
         install: *core_install
       ascend_950dt:
@@ -364,12 +365,15 @@ presets:
       - '--gpu-memory-utilization'
       - '0.9'
       - '--async-scheduling'
-      - '--no-swa-bounded-replay'
       - '--compilation-config'
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - '--additional-config'
       - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"enable_fused_mc2":1,"enable_flashcomm1":false,"enable_shared_expert_dp":true}'
     env:
+      HCCL_IF_IP: $NODE_IP
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
       HCCL_BUFFSIZE: '1024'
       HCCL_OP_EXPANSION_MODE: AIV
     source:
@@ -1408,7 +1412,6 @@ presets:
         - {start: [proxy]}
       container:
         ipc: host
-        devices: [/dev/loop0]
         note: >-
           Set the local W4A8 checkpoint path and writable configuration directory on both hosts.
           Install memfabric-hybrid and memcache-hybrid from the linked backend guide and fastokens>=0.3.5 in each container.
@@ -1509,7 +1512,7 @@ presets:
         label: DRAM + SSD
         pd_launch:
           container:
-            devices: [/dev/loop0, '${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}']
+            devices: ['${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}']
             passthrough_env: [MEMCACHE_CONFIG_DIR, MODEL_PATH, SSD_DEVICE_PATH]
             host_prep: |
               test -d "${MODEL_PATH}" || { echo "Missing mounted model directory" >&2; exit 1; }
@@ -1880,7 +1883,9 @@ guide_sections:
     ### Colocated and disaggregated serving
 
     Use [the v0.34 RC container setup](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html)
-    and mount the same checkpoint path on every host. Choose
+    and mount the same checkpoint path on every host. Only a MemCache SSD backend
+    needs a block device, and its name comes from `SSD_DEVICE_PATH`; a DRAM-only
+    pool passes no device at all. Choose
     [W4A8](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8)
     or [W4A8 (1214)](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8)
     on A2/A3 and [1017 MXFP](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)

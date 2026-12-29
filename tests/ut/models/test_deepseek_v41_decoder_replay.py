@@ -10,7 +10,7 @@ from vllm.config import CUDAGraphMode, KVTransferConfig
 
 from vllm_ascend.models.deepseek_v41 import decoder_replay_layers as replay_mod
 from vllm_ascend.models.deepseek_v41 import model as model_mod
-from vllm_ascend.models.deepseek_v41.model import DeepseekV41Model
+from vllm_ascend.models.deepseek_v41.model import DeepseekV41Model, MHCMixes
 
 
 def _pool_transfer(role="kv_producer", pool_layerwise=True):
@@ -301,9 +301,10 @@ def test_untrimmed_replica_enters_decoder_context_without_gathering():
     assert torch.equal(buffer, torch.arange(6))
 
 
-def _make_replay_model(monkeypatch, num_layers, replay_start, selected, compacted):
+def _make_replay_model(monkeypatch, num_layers, replay_start, selected, compacted, cross_layer_fusion=False):
     monkeypatch.setattr(model_mod, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
     seen = []
+    fused_layers = []
 
     class Layer:
         engram = None
@@ -311,9 +312,17 @@ def _make_replay_model(monkeypatch, num_layers, replay_start, selected, compacte
         def __init__(self, index):
             self.layer_idx = index
 
-        def __call__(self, positions, hidden, mix, unused, input_ids, image_mask=None, **kwargs):
+        fuse = cross_layer_fusion
+
+        def __call__(self, positions, hidden, mix, unused, input_ids, image_mask=None, *, next_layer, mhc_state):
             seen.append((self.layer_idx, positions.tolist()))
-            return hidden + 1, mix
+            if mhc_state.attention_inputs is not None:
+                fused_layers.append(self.layer_idx)
+            hidden = hidden + 1
+            mhc_state.attention_inputs = (
+                (hidden, MHCMixes(mix, mix, mix)) if next_layer is not None and next_layer.fuse else None
+            )
+            return hidden, mix
 
         def write_kv(self, hidden, mix, positions, input_ids):
             seen.append((f"write_kv_{self.layer_idx}", positions.tolist()))
@@ -344,7 +353,7 @@ def _make_replay_model(monkeypatch, num_layers, replay_start, selected, compacte
     replay.context_factory = nullcontext
     model.decoder_replay_layers = replay
 
-    return model, seen
+    return model, seen, fused_layers
 
 
 def _forward_replay_model(model):
@@ -359,14 +368,14 @@ def _forward_replay_model(model):
 
 
 def test_replay_checks_auxiliary_output_count(monkeypatch):
-    model, _ = _make_replay_model(monkeypatch, 1, 0, (0,), False)
+    model, _, _ = _make_replay_model(monkeypatch, 1, 0, (0,), False)
     model.decoder_replay_layers.run_layers = lambda hidden, mix, positions, input_ids: (hidden, mix)
     with pytest.raises(RuntimeError, match="returned 0 auxiliary outputs, expected 1"):
         _forward_replay_model(model)
 
 
 def test_replay_compacts_image_mask_with_input_ids(monkeypatch):
-    model, _ = _make_replay_model(monkeypatch, 1, 0, (), True)
+    model, _, _ = _make_replay_model(monkeypatch, 1, 0, (), True)
     model.needs_moe_input_ids = True
     mask = torch.tensor([False, True, True, False])
     monkeypatch.setattr(model_mod, "prepare_mega_gate_image_mask", lambda ids, config: mask)
@@ -386,8 +395,13 @@ def test_replay_compacts_image_mask_with_input_ids(monkeypatch):
     + [(40, start, (37, 38, 39)) for start in (37, 38, 39)],
 )
 @pytest.mark.parametrize("compacted", [False, True])
-def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, replay_start, selected, compacted):
-    model, seen = _make_replay_model(monkeypatch, num_layers, replay_start, selected, compacted)
+@pytest.mark.parametrize("cross_layer_fusion", [False, True])
+def test_model_replays_only_layers_after_kv_sources(
+    monkeypatch, num_layers, replay_start, selected, compacted, cross_layer_fusion
+):
+    model, seen, fused_layers = _make_replay_model(
+        monkeypatch, num_layers, replay_start, selected, compacted, cross_layer_fusion
+    )
     result = _forward_replay_model(model)
     output, aux = result if selected else (result, [])
     all_rows = [0, 1, 2, 3]
@@ -398,6 +412,7 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
     else:
         expected = [(i, all_rows) for i in range(num_layers)]
     assert seen == expected
+    assert fused_layers == [i for i in range(1, num_layers) if cross_layer_fusion and i != replay_start]
     assert output[:, 0].tolist() == ([0, 0, num_layers + 1, num_layers + 1] if compacted else [num_layers + 1] * 4)
     assert len(aux) == len(selected)
     for actual, index in zip(aux, selected):
@@ -407,8 +422,10 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
         assert actual[:, 0].tolist() == values
 
     # In particular, an ID equal to replay_start belongs to the replay suffix.
-    # Compare its active rows directly with regular forward on the same input.
+    # Compare its active rows directly with the unfused forward on the same input.
     model.decoder_replay_layers = None
+    for layer in model.layers:
+        layer.fuse = False
     regular = _forward_replay_model(model)
     regular_aux = regular[1] if selected else []
     for actual, reference, index in zip(aux, regular_aux, selected):
@@ -419,7 +436,7 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
 @pytest.mark.parametrize("num_late_aux", [0, 3])
 def test_skip_decoder_writes_cut_kv_and_zeros_late_aux(monkeypatch, num_late_aux):
     selected = tuple(range(num_late_aux))
-    model, seen = _make_replay_model(monkeypatch, 3, 0, selected, False)
+    model, seen, _ = _make_replay_model(monkeypatch, 3, 0, selected, False)
     model.decoder_replay_layers.skip_decoder = True
     monkeypatch.setattr(model_mod, "prepare_mega_gate_image_mask", lambda *_: torch.zeros(4, dtype=torch.bool))
 
