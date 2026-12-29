@@ -674,6 +674,79 @@ def test_c1_index_sources_select_dense_without_the_candidate_filter(monkeypatch)
     assert dsa_v41._c1_produces(consumer) is True
 
 
+def test_deepselect_c1_mqa_produces_dense_without_the_candidate_filter(monkeypatch):
+    prefix = "model.layers.2.attn"
+    source_cache = (None, None, None)
+    monkeypatch.setattr(
+        dsa_v41,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            no_compile_layers={prefix: SimpleNamespace(kv_cache=source_cache)},
+            cudagraph_runtime_mode=dsa_v41.CUDAGraphMode.NONE,
+        ),
+    )
+    monkeypatch.setattr(
+        dsa_v41.DeviceOperator, "supports_dsa_candidate_filter", staticmethod(lambda: False), raising=False
+    )
+    selected = torch.full((TOKENS, TOPK), 5, dtype=torch.int32)
+    attn, shared = _attn(selected)
+    output = shared.topk_indices[:TOKENS]
+    attn.indexer.mqa_context = 16384
+    attn.indexer.select_projected = Mock(side_effect=AssertionError("DeepSelect MQA must not use select_projected"))
+    impl = _impl(
+        SimpleNamespace(
+            has_long_context=True,
+            is_index_source=True,
+            is_candidate_source=False,
+            uses_candidate_filter=False,
+            compress_ratio=1,
+            layer_idx=2,
+        )
+    )
+    impl.use_deepselect_indexer = True
+    query = torch.zeros((TOKENS, 1, 8), dtype=torch.uint8)
+    calls = []
+
+    def select_c1_mqa(*args, **kwargs):
+        calls.append((args, kwargs))
+        assert args[0] is source_cache
+        assert (args[1], args[2], args[3], args[4]) == (prefix, 2, True, 8)
+        assert args[5] is query
+        assert args[12] is shared
+        assert kwargs == {"plan": None}
+        output.fill_(5)
+        return output
+
+    monkeypatch.setattr(v41_indexer, "select_c1_mqa", select_c1_mqa)
+    metadata = SimpleNamespace(
+        swa=SimpleNamespace(
+            num_actual_tokens=TOKENS,
+            num_actual_reqs=1,
+            num_decodes=1,
+            num_prefills=0,
+            flat_slot_mapping=torch.arange(TOKENS),
+            flashmla_mqa_plans=None,
+        ),
+        indexer=SimpleNamespace(cache=SimpleNamespace(num_reqs=1, max_cache_seq_len=TOKENS, storage_block_size=64)),
+    )
+    out = impl._select_sparse_indices(
+        attn,
+        torch.arange(TOKENS),
+        metadata,
+        prepared_indexer=DeepseekV41PreparedIndexer(
+            query=query,
+            quantized_query=query,
+            query_scale=torch.ones((TOKENS, 1, 4), dtype=torch.uint8),
+            weights=torch.zeros(TOKENS, 1),
+        ),
+    )
+
+    assert len(calls) == 1
+    assert out is output
+    assert torch.all(out == 5)
+    attn.indexer.select_projected.assert_not_called()
+
+
 def test_metadata_buffer_resizes_within_capacity_and_refuses_to_grow():
     buffer = torch.zeros(2048, dtype=torch.int32)
     address = buffer.data_ptr()

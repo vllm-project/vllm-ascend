@@ -493,7 +493,7 @@ def test_qsli_call_binds_arguments_for_both_delivered_signatures(monkeypatch):
     def run(fn, **overrides):
         monkeypatch.setattr(ops, "_get_dsl_ops", lambda name: (fn, None))
         args = dict(
-            descale_k=descale_k,
+            descale_k=None,
             cu_seqlens_q=torch.tensor([0, 2], dtype=torch.int32),
             cmp_ratio=2,
             layout_k="PA_BBND",
@@ -513,22 +513,32 @@ def test_qsli_call_binds_arguments_for_both_delivered_signatures(monkeypatch):
         )
 
     seen = run(_delivered_qsli)
-    assert (
-        seen["key_dequant_scale"].dtype == torch.float8_e8m0fnu
-        and seen["query_dequant_scale"].dtype == torch.float8_e8m0fnu
-    )
+    assert seen["key_dequant_scale"].dtype == torch.uint8 and seen["key_dequant_scale"].numel() == 0
+    assert seen["query_dequant_scale"].dtype == torch.float8_e8m0fnu
     assert seen["candidate_block_indices"] is candidate_block_indices
     assert seen["candidate_block_length"] is candidate_block_length
     assert (seen["topk"], seen["quant_mode"], seen["candidate_block_size"], seen["cmp_ratio"]) == (2048, 5, 8, 2)
     assert seen["layout_k"] == "PA_BBND" and seen["cu_seqlens_q"] is not None
 
-    seen = run(_delivered_qsli, descale_k=None)
-    assert seen["key_dequant_scale"].dtype == torch.float8_e8m0fnu and seen["key_dequant_scale"].numel() == 0
+    empty_k_scale = torch.empty((0,), dtype=torch.uint8)
+    assert run(_delivered_qsli, descale_k=empty_k_scale)["key_dequant_scale"] is empty_k_scale
+    for invalid_k_scale in (descale_k, torch.empty((0,), dtype=torch.float8_e8m0fnu)):
+        with pytest.raises(ValueError, match="empty uint8"):
+            run(_delivered_qsli, descale_k=invalid_k_scale)
 
-    seen = run(_older_qsli)
+    seen = run(_delivered_qsli, layout_k="TND")
+    assert seen["key_dequant_scale"].dtype == torch.float8_e8m0fnu and seen["key_dequant_scale"].numel() == 0
+    seen = run(_delivered_qsli, layout_k="TND", descale_k=descale_k)
+    assert seen["key_dequant_scale"].dtype == torch.float8_e8m0fnu
+    assert seen["key_dequant_scale"].shape == descale_k.shape
+
+    seen = run(_older_qsli, descale_k=descale_k)
     assert seen["candidate_block_indices"] is candidate_block_indices
     assert seen["descale_k"].dtype == torch.float8_e8m0fnu
     assert (seen["topk"], seen["quant_mode"], seen["candidate_block_size"]) == (2048, 5, 8)
+
+    seen = run(_older_qsli)
+    assert seen["descale_k"].dtype == torch.float8_e8m0fnu and seen["descale_k"].numel() == 0
 
     seen = run(_older_qsli, descale_k=None, quant_mode=1)
     assert seen["descale_k"] is None and seen["descale_q"] is descale_q

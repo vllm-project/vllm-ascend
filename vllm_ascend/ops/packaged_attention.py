@@ -539,14 +539,23 @@ def _quant_sparse_lightning_indexer_impl(
 ):
     """Run the CANNBotDSL QSLI kernel through the Torch NPU dispatcher."""
     dsl_quant_sparse_lightning_indexer, _ = _get_dsl_ops("quant_sparse_lightning_indexer")
+    positional = _takes_key_scale_positionally(dsl_quant_sparse_lightning_indexer)
     if quant_mode in (3, 5):
-        # The delivered binding wants typed E8M0 scales, and a K scale tensor
-        # even when the paged layout leaves it empty.
+        # The delivered binding wants typed E8M0 scales, except for its PA_BBND
+        # contract, which requires an empty uint8 K scale tensor.
         descale_q = descale_q.view(torch.float8_e8m0fnu)
-        descale_k = (
-            q.new_empty((0,), dtype=torch.float8_e8m0fnu) if descale_k is None else descale_k.view(torch.float8_e8m0fnu)
-        )
-    if _takes_key_scale_positionally(dsl_quant_sparse_lightning_indexer):
+        if positional and layout_k == "PA_BBND":
+            if descale_k is None:
+                descale_k = q.new_empty((0,), dtype=torch.uint8)
+            elif descale_k.dtype != torch.uint8 or descale_k.numel() != 0:
+                raise ValueError("key_dequant_scale must be an empty uint8 tensor for PA_BBND")
+        else:
+            descale_k = (
+                q.new_empty((0,), dtype=torch.float8_e8m0fnu)
+                if descale_k is None
+                else descale_k.view(torch.float8_e8m0fnu)
+            )
+    if positional:
         # cann_ops_transformer wrapper: the five tensors are positional and
         # everything else, topk and quant_mode included, is keyword-only.
         return dsl_quant_sparse_lightning_indexer(

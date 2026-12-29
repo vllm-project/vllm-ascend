@@ -402,19 +402,10 @@ def scatter_cache_sk(
     torch.ops._C_ascend.npu_scatter_nd_update_sk(cache, indices, updates)
 
 
-def pad_sparse_indices(indices: torch.Tensor, topk: int, *, zero_sentinel: bool = False) -> torch.Tensor:
-    """Convert V4.1's compact [T, K] selection into SMLA [T, 1, topk].
-
-    Delivered readers dereference every entry of the list, so explicit-contract
-    callers pin invalid and padded slots to zero instead of the ``-1`` marker.
-    """
-    if zero_sentinel:
-        indices = indices.clamp_min(0)
-        pad_value = 0
-    else:
-        pad_value = -1
+def pad_sparse_indices(indices: torch.Tensor, topk: int) -> torch.Tensor:
+    """Convert V4.1's compact [T, K] selection into SMLA [T, 1, topk]."""
     if indices.shape[-1] < topk:
-        indices = F.pad(indices, (0, topk - indices.shape[-1]), value=pad_value)
+        indices = F.pad(indices, (0, topk - indices.shape[-1]), value=-1)
     return indices.unsqueeze(1).contiguous().int()
 
 
