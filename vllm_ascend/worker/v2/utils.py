@@ -126,6 +126,36 @@ class MXFPVScaleBlockZeroer(KVBlockZeroer):
         self.delegate.warmup(num_kv_blocks)
 
 
+class SplitKVBlockZeroer(KVBlockZeroer):
+    """Decode tagged window IDs only at the zeroing boundary."""
+
+    def __init__(self, main: KVBlockZeroer, window: KVBlockZeroer, offset: int, window_blocks: int) -> None:
+        self.main = main
+        self.window = window
+        self.offset = offset
+        self.window_blocks = window_blocks
+
+    def zero_block_ids(self, block_ids: list[int]) -> None:
+        if not block_ids:
+            return
+        main, window = [], []
+        for bid in block_ids:
+            if bid < self.offset:
+                main.append(bid)
+                if bid == 0:  # Both pools own a null page.
+                    window.append(0)
+            else:
+                window.append(bid - self.offset)
+        if main:
+            self.main.zero_block_ids(main)
+        if window:
+            self.window.zero_block_ids(window)
+
+    def warmup(self, num_kv_blocks: int) -> None:
+        self.main.warmup(num_kv_blocks)
+        self.window.warmup(min(num_kv_blocks, self.window_blocks))
+
+
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 

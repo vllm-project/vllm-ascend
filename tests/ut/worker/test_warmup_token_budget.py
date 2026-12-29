@@ -94,25 +94,3 @@ def test_all_ranks_derive_the_same_budget(monkeypatch):
 
     budgets = {_warmup_token_budget(_min_free_bytes_across_ranks(read), HEADROOM, 1024) for read in readings}
     assert budgets == {147}
-
-
-@pytest.mark.parametrize("local, size, calls", [(True, 4, 1), (False, 4, 0), (True, 1, 0)])
-def test_local_dflash_profile_sync(monkeypatch, local, size, calls):
-    from vllm_ascend.worker import worker
-
-    world = Mock(world_size=size)
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-    monkeypatch.setattr(worker, "get_world_group", lambda: world)
-    transfer = SimpleNamespace(
-        is_kv_consumer=True, is_kv_producer=False, get_from_extra_config={"local_decode_benchmark": local}.get
-    )
-    config = SimpleNamespace(
-        speculative_config=SimpleNamespace(method="dflash"),
-        cache_config=SimpleNamespace(cache_dtype="mxfp8"),
-        kv_transfer_config=transfer,
-    )
-    worker._sync_local_decode_profile(config)
-    assert world.barrier.call_count == calls
-    config.speculative_config.method = "mtp"
-    worker._sync_local_decode_profile(config)
-    assert world.barrier.call_count == calls

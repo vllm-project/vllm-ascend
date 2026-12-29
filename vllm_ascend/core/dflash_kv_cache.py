@@ -119,7 +119,7 @@ def _supports_dflash_pools(config: VllmConfig) -> bool:
     )
 
 
-def _target_specs(config: VllmConfig, groups: list[KVCacheGroup], layers=None) -> set[KVCacheSpec] | None:
+def _target_specs(config: VllmConfig, groups: list[KVCacheGroup], layers) -> set[KVCacheSpec] | None:
     """Recognize the same QFA/state and draft layout before and after compaction."""
     if not _supports_dflash_pools(config):
         return None
@@ -129,9 +129,7 @@ def _target_specs(config: VllmConfig, groups: list[KVCacheGroup], layers=None) -
     for name, spec in ((n, s) for g in groups for n, s in g.kv_cache_specs.items()):
         if isinstance(spec, MambaSpec):
             states.add(spec)
-        elif isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)) and (
-            layers[name].is_draft if layers is not None else spec.dtype == torch.bfloat16
-        ):
+        elif isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)) and layers[name].is_draft:
             if spec.dtype != torch.bfloat16:
                 return None
             has_draft = True
@@ -178,46 +176,41 @@ def _bytes_per_block(groups: list[KVCacheGroup]) -> int:
 
 def share_full_block_table(config, groups, layers, *, window_span=640):
     """Retain the group budget while sharing dense draft and target block IDs."""
-    if len(groups) != 6 or config.cache_config.enable_prefix_caching:
+    if len(groups) != 6 or config.cache_config.enable_prefix_caching or any(not g.kv_cache_specs for g in groups):
         return groups
-    original = groups
     targets = _target_specs(config, groups, layers)
     if not targets:
-        return original
+        return groups
     states = [g for g in groups if all(isinstance(s, MambaSpec) for s in g.kv_cache_specs.values())]
     full = [g for g in groups if issubclass(g.manager_cls, FullAttentionManager)]
     windows = [g for g in groups if g.manager_cls is DFlashSlidingWindowManager]
-    if len(full) != 2 or len(states) + len(windows) + 2 != len(groups) or not states:
-        return original
+    if (len(states), len(full), len(windows)) != (3, 2, 1):
+        return groups
     target, draft = sorted(full, key=lambda g: layers[g.layer_names[0]].is_draft)
     if target.manager_config != draft.manager_config or target.dcp_sharded != draft.dcp_sharded:
-        return original
-    if len(states) != 3 or len(windows) != 1 or not all(layers[n].is_draft for n in draft.layer_names):
-        return original
+        return groups
+    if any(layers[n].is_draft for n in target.layer_names) or not all(layers[n].is_draft for n in draft.layer_names):
+        return groups
     if not all(g.manager_config == states[0].manager_config and g.block_size == states[0].block_size for g in states):
-        return original
+        return groups
     sample = next(iter(target.kv_cache_specs.values()))
     page = round_up(max(s.real_page_size_bytes for s in targets), lcm(4096, *map(_target_alignment, targets)))
     if page > sample.page_size_bytes:
-        return original
+        return groups
     unit = lcm(512, 128)
     span = (page * sample.block_size // sample.real_page_size_bytes) // unit * unit
     if span < unit:
-        return original
+        return groups
     while span >= target.block_size:
         revised = {n: replace(s, block_size=span, page_size_padded=None) for n, s in target.kv_cache_specs.items()}
         if all(s.real_page_size_bytes <= page and page % s.get_block_stride_alignment() == 0 for s in revised.values()):
             break
         span -= unit
     else:
-        return original
+        return groups
     combined = {n: replace(s, page_size_padded=page) for n, s in revised.items()}
     combined.update({n: replace(s, block_size=span, page_size_padded=None) for n, s in draft.kv_cache_specs.items()})
     merged = replace(target, kv_cache_specs=combined, block_size=span)
-    states = [
-        replace(g, kv_cache_specs={n: replace(s, page_size_padded=page) for n, s in g.kv_cache_specs.items()})
-        for g in states
-    ]
     # Independent of the full page byte size. Retain the validated logical
     # window span, with the BF16 backend still using its own kernel pages.
     window = windows[0]
@@ -229,37 +222,33 @@ def share_full_block_table(config, groups, layers, *, window_span=640):
             for spec in window.kv_cache_specs.values()
         )
     ):
-        return original
-    windows = [
-        replace(
-            window,
-            block_size=window_span,
-            kv_cache_specs={
-                n: replace(spec, block_size=window_span, page_size_padded=None)
-                for n, spec in window.kv_cache_specs.items()
-            },
-        )
-    ]
-    names = [(n, s) for g in states for n, s in g.kv_cache_specs.items()]
+        return groups
+    window = replace(
+        window,
+        block_size=window_span,
+        kv_cache_specs={
+            n: replace(spec, block_size=window_span, page_size_padded=None) for n, spec in window.kv_cache_specs.items()
+        },
+    )
+    names = [(n, replace(s, page_size_padded=page)) for g in states for n, s in g.kv_cache_specs.items()]
     count = len(states) + 1
     q, r = divmod(len(names), count)
     if not q:
-        return original
+        return groups
     result = []
     offset = 0
     for i in range(count):
         end = offset + q + (i < r)
         result.append(replace(states[0], kv_cache_specs=dict(names[offset:end])))
         offset = end
-    result.extend([merged, *windows])
+    result.extend([merged, window])
     assert len(result) == len(groups) and sorted(n for g in result for n in g.layer_names) == sorted(
         n for g in groups for n in g.layer_names
     )
     # Restrict this draft to the geometry covered by the allocation replay.
     if [g.block_size for g in result] != [133120] * 4 + [2560, window_span]:
-        return original
-    sw = result[-1]
-    result[-1] = SplitWindowGroup(**{f.name: getattr(sw, f.name) for f in fields(KVCacheGroup) if f.init})
+        return groups
+    result[-1] = SplitWindowGroup(**{f.name: getattr(window, f.name) for f in fields(KVCacheGroup) if f.init})
     return result
 
 
