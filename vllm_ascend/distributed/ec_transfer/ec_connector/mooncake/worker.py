@@ -34,6 +34,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.worker import (
     _MAX_CANCELLED_TRANSFER_IDS,
     _RESERVATION_REFRESH_SECONDS,
     ECMooncakeWorker,
+    _FanoutError,
 )
 from vllm.logger import logger
 from vllm.utils.math_utils import round_up
@@ -565,11 +566,14 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
                 and time.monotonic() - float(shard.get("_received_at", started_at)) >= _RESERVATION_REFRESH_SECONDS
             ]
             if stale:
-                reservations = self._refresh_remote_reservations(
-                    push.spec,
-                    reservations,
-                    push,
-                )
+                try:
+                    reservations = self._refresh_remote_reservations(push.spec, reservations, push)
+                except _FanoutError as exc:
+                    # Direct GET batches can span consumers. Only this push owns the failed shards.
+                    # TODO: Drop the version guard once the release includes vLLM #76727.
+                    if not vllm_version_is("0.36.0") and exc.retryable_shards:
+                        self._notify_failed_reserve(push.spec, str(exc), exc.retryable_shards)
+                    raise
                 self._producer_pushes.replace_reservations(push, reservations)
             self._producer_pushes.begin_writing(push)
             source = push.source_tensor

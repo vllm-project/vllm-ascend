@@ -9,6 +9,7 @@ from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 import torch
+from vllm.distributed.ec_transfer.ec_connector.mooncake.worker import _FanoutError
 
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import (
     worker as worker_module,
@@ -979,6 +980,39 @@ def test_direct_get_submission_failure_restores_waiters():
     assert record.source_tensor is None
     assert record.batch_future is None
     assert "transfer" in manager._source_waiters["hash"]
+
+
+def test_direct_get_failed_refresh_only_notifies_the_affected_consumer():
+    worker = _make_lifecycle_worker()
+    worker._validate_push_source = MagicMock()
+    worker._cancel_reservations = MagicMock()
+    worker._abandon_pushes = MagicMock()
+    first, stale = _make_push("first"), _make_push("stale")
+    first.spec.consumer_zmq = "consumer-a"
+    stale.spec.consumer_zmq = "consumer-b"
+    worker._producer_pushes.resolve_reservations.side_effect = [
+        [_make_writable_shard("peer-a", 1000)],
+        [{"ready": False, "_received_at": -worker_module._RESERVATION_REFRESH_SECONDS}],
+    ]
+    if vllm_version_is("0.36.0"):
+        failure = _FanoutError(RuntimeError("refresh failed"), [])
+    else:
+        failure = _FanoutError(RuntimeError("refresh failed"), [], retryable_shards=["shard-b"])
+    worker._reserve_remote_many = MagicMock(return_value=[failure])
+
+    pushes = [first, stale]
+    with pytest.raises(worker_module.SafeP2PDeliveryError, match="refresh failed") as exc:
+        worker._push_batch(pushes, loaded_payloads={push.spec.mm_hash: push.source_tensor for push in pushes})
+
+    assert exc.value.__cause__ is failure
+    worker._producer_pushes.fail.assert_called_once_with(pushes, failure)
+    worker._abandon_pushes.assert_called_once_with(pushes)
+    if vllm_version_is("0.36.0"):
+        worker._control_client.request.assert_not_called()
+    else:
+        worker._control_client.request.assert_called_once_with(
+            "shard-b", {"op": "fail", "transfer_id": "stale", "mm_hash": "hash-stale", "error": "refresh failed"}
+        )
 
 
 def test_direct_get_batch_writes_multiple_payloads_in_one_native_call():
