@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from contextlib import aclosing
 
 import pytest
@@ -109,3 +110,27 @@ def test_releasing_more_decoder_load_than_tracked_clamps_active_tokens(release):
     release(scheduler, decoder["key"])
 
     assert scheduler.decoders[decoder["key"]].active_tokens == 0.0
+
+
+def test_releasing_more_decoder_load_than_tracked_is_logged(caplog):
+    """The clamp hides an over-release from the balance, so the log has to report it."""
+    scheduler = proxy.SharedProxyScheduler(
+        prefiller_instances=[("127.0.0.1", 19001)],
+        decoder_instances=[("127.0.0.1", 19002)],
+    )
+    decoder = scheduler.pick_decoder(100.0)
+    decoder_state = scheduler.decoders[decoder["key"]]
+
+    with caplog.at_level(logging.WARNING, logger=proxy.logger.name):
+        scheduler.release_decoder(decoder["key"], 100.0)
+        assert not caplog.records
+
+        # A balance a few rounding steps below the load is not an over-release.
+        decoder_state.active_tokens = 100.0 - 1e-12
+        scheduler.release_decoder(decoder["key"], 100.0)
+        assert not caplog.records
+
+        scheduler.release_decoder(decoder["key"], 100.0)
+
+    assert len(caplog.records) == 1
+    assert "more load than it holds" in caplog.records[0].getMessage()

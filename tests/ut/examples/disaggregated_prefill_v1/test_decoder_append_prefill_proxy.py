@@ -8,6 +8,7 @@ import base64
 import contextlib
 import copy
 import json
+import logging
 import os
 import shutil
 import signal
@@ -1173,3 +1174,17 @@ def test_releasing_more_decoder_load_than_tracked_clamps_active_tokens():
     scheduler.release_decoder(decoder["key"], 100.0)
 
     assert scheduler.decoders[decoder["key"]].active_tokens == 0.0
+
+
+def test_releasing_more_decoder_load_than_tracked_is_logged(caplog):
+    """The clamp hides an over-release from the balance, so the log has to report it."""
+    scheduler = make_scheduler()
+    decoder = scheduler.pick_decoder(100.0)
+
+    with caplog.at_level(logging.WARNING, logger=proxy.logger.name):
+        scheduler.release_decoder(decoder["key"], 100.0)
+        assert not caplog.records
+        scheduler.release_decoder(decoder["key"], 100.0)
+
+    assert len(caplog.records) == 1
+    assert "more load than it holds" in caplog.records[0].getMessage()
