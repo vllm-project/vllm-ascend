@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.logger import logger
+from vllm.platforms import current_platform
 from vllm.triton_utils import triton
 
 if TYPE_CHECKING:
@@ -192,11 +193,21 @@ class MappedHostTensor:
         self._urma_pool: UrmaPool | None = None
         self._memfabric_cleanup: ExitStack | None = None
         self._lib: ctypes.CDLL | None = None
+        self._device_view: torch.Tensor | None = None
         if memfabric_device_ptr is not None:
             # MemFabric provides AIV host-memory mapping on older HDK releases such as 25.5.1.
             # Reuse the device address from the MemFabric arena's existing mapping.
             # The arena releases the mapping during cleanup.
             self.device_ptr = memfabric_device_ptr
+            return
+        if tensor.is_pinned() and current_platform.is_uva_available():
+            # pinned_mem_register:True makes torch_npu the registration owner.
+            # Reuse its mapped view instead of registering the range again;
+            # a second aclrtHostRegister fails with 507910 on affected drivers.
+            self._device_view = current_platform.get_accelerator_view_from_cpu_tensor(tensor)
+            self.device_ptr = self._device_view.data_ptr()
+            if not self.device_ptr:
+                raise RuntimeError("NPU UVA returned a null device pointer for HiSparse")
             return
         # Native ACL AIV host-memory mapping requires HDK 26.1 or later.
         # Check support, then register the pinned host range. close() unregisters it.
@@ -253,6 +264,7 @@ class MappedHostTensor:
             status = self._lib.aclrtHostUnregister(self.host_address)
             if status:
                 raise RuntimeError(f"aclrtHostUnregister for HiSparse failed: {status}")
+        self._device_view = None
         self.closed = True
         self._urma_pool = None
 

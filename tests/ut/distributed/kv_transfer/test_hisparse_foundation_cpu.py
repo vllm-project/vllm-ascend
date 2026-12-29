@@ -546,6 +546,72 @@ def test_mapped_addresses_retain_offsets_and_reject_expired_or_external_views():
         mapping.address_of(backing)
 
 
+def test_mapped_host_tensor_reuses_pinned_uva_view(monkeypatch):
+    backing = torch.arange(128, dtype=torch.uint8)
+    mapped = NS(data_ptr=lambda: 8192)
+    seen = []
+
+    def accelerator_view(tensor):
+        seen.append(tensor)
+        return mapped
+
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        host_pool,
+        "current_platform",
+        NS(is_uva_available=lambda: True, get_accelerator_view_from_cpu_tensor=accelerator_view),
+    )
+    monkeypatch.setattr(
+        host_pool.ctypes,
+        "CDLL",
+        lambda name: pytest.fail("UVA mapping must not register the pinned range again"),
+    )
+
+    mapping = host_pool.MappedHostTensor(backing)
+    assert seen == [backing]
+    assert mapping.device_ptr == 8192
+    assert mapping.address_of(backing[17:43]) == 8209
+    mapping.close()
+    assert mapping.closed
+    assert mapping._device_view is None
+
+
+def test_mapped_host_tensor_keeps_acl_registration_without_uva(monkeypatch):
+    backing = torch.arange(128, dtype=torch.uint8)
+    registered, unregistered = [], []
+
+    def capabilities(device, flag, capacity):
+        capacity._obj.value = 1
+        return 0
+
+    def register(address, size, flags, mapped):
+        registered.append((address, size, flags))
+        mapped._obj.value = 1 << 20
+        return 0
+
+    def unregister(address):
+        unregistered.append(address)
+        return 0
+
+    lib = NS(
+        aclrtHostMemMapCapabilities=capabilities,
+        aclrtHostRegister=register,
+        aclrtHostUnregister=unregister,
+    )
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    monkeypatch.setattr(host_pool, "current_platform", NS(is_uva_available=lambda: False))
+    monkeypatch.setattr(host_pool.ctypes, "CDLL", lambda name: lib)
+
+    mapping = host_pool.MappedHostTensor(backing)
+    assert registered == [(backing.data_ptr(), 128, host_pool._ACL_HOST_REGISTER_MAPPED)]
+    assert mapping.device_ptr == 1 << 20
+    mapping.close()
+    assert unregistered == [backing.data_ptr()]
+    assert mapping.closed
+
+
 @pytest.mark.parametrize("max_rows,hot_rows,union_rows", [(1, 16, 8), (9, 48, 24), (37, 128, 72)])
 def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups(
     monkeypatch, max_rows, hot_rows, union_rows, prepare_workspaces
