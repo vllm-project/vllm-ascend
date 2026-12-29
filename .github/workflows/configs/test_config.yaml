@@ -164,10 +164,6 @@ runner_mapping:
   # BF16 DeepSeek-V4 Direct Reload is validated on the Ascend 950.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_deepseek_v4_ipc\.py$:
     default: a5-2
-  # MegaTree tree verification needs mask-aware FA3 on Ascend 950. TP2 mirrors
-  # the validated serving recipe for the BF16 Qwen3.8-27B target and DFlash2.
-  tests/e2e/pull_request/two_card/spec_decode/test_dflash_megatree\.py$:
-    default: a5-2
   # The A5 AllGather EPLB regression in this file requires Ascend 950.
   tests/e2e/pull_request/four_card/test_data_parallel_tp2\.py$:
     default: a5-4
@@ -188,6 +184,10 @@ runner_mapping:
   tests/e2e/pull_request/one_card/test_w8a16_fp8_moe_a5\.py$:
     default: a5-1
   tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple\.py$:
+    default: a5-1
+  # MegaTree tree verification needs mask-aware FA3 on Ascend 950; the BF16
+  # 27B target and its DFlash2 draft fit on one device.
+  tests/e2e/pull_request/one_card/spec_decode/test_dflash_megatree\.py$:
     default: a5-1
   # Mistral Large 4 targets Ascend 950 for both single-device and TP2 inference.
   tests/e2e/pull_request/one_card/test_mistral_large4\.py$:

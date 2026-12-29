@@ -4,9 +4,9 @@
 """MegaTree e2e: tree verification must reproduce the target-only greedy decode.
 
 Mirrors the validated MegaTree serving recipe for the BF16 Qwen3.8-27B hybrid
-target and its DFlash2 draft: TP2, one request per step, FULL decode graphs
-sized for both the 16-token draft forward and the 33-token tree verification,
-no prefix caching and no async scheduling.
+target and its DFlash2 draft on a single A5 device: one request per step,
+FULL decode graphs sized for both the 16-token draft forward and the
+33-token tree verification, no prefix caching and no async scheduling.
 """
 
 from __future__ import annotations
@@ -44,11 +44,10 @@ PROMPTS = (
     "final answer within \\boxed{}.",
 )
 
-# Same shape as the online deployment, with the sequence length and token
-# budget bounded for CI.
+# Same shape as the online deployment on one A5 device, with the sequence
+# length and token budget bounded for CI.
 RUNNER_KWARGS = dict(
     dtype="bfloat16",
-    tensor_parallel_size=2,
     block_size=128,
     max_model_len=2048,
     max_num_seqs=1,
@@ -67,7 +66,7 @@ RUNNER_KWARGS = dict(
 @pytest.mark.e2e_coverage(
     arch="mamba_ssm",
     feature="spec_decode",
-    parallel="TP",
+    parallel="",
     deploy="",
     hardware="A5",
     quantization="BF16",

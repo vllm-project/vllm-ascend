@@ -73,6 +73,7 @@ estimated_times:
   tests/e2e/pull_request/one_card/pooling/test_embedding.py: 700
   tests/e2e/pull_request/one_card/pooling/test_scoring.py: 610
   tests/e2e/pull_request/one_card/spec_decode/test_dflash.py: 350
+  tests/e2e/pull_request/one_card/spec_decode/test_dflash_megatree.py: 900
   tests/e2e/pull_request/one_card/spec_decode/test_eagle.py: 400
   tests/e2e/pull_request/one_card/spec_decode/test_extract_hidden_states.py: 540
   tests/e2e/pull_request/one_card/spec_decode/test_mtp_eagle_correctness.py: 440
@@ -134,7 +135,6 @@ estimated_times:
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_8_lilicorr.py: 500
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_8b_dspark_batch_sharded.py: 240
   tests/e2e/pull_request/two_card/model_runner_v2/test_spec_decode_data_parallel.py: 350
-  tests/e2e/pull_request/two_card/spec_decode/test_dflash_megatree.py: 900
   tests/e2e/pull_request/two_card/spec_decode/test_spec_decode.py: 300
   tests/e2e/pull_request/two_card/spec_decode/test_spec_decode_heavy.py: 680
   tests/e2e/pull_request/two_card/test_data_parallel.py: 420
