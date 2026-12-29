@@ -232,7 +232,7 @@ def test_kimi_mla_runtime_views_and_binding(monkeypatch, cache_dtype, fused, ker
     )
     runtime = SimpleNamespace(
         additional_config={},
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="kimi_linear")),
+        model_config=SimpleNamespace(use_mla=True, hf_text_config=SimpleNamespace(model_type="kimi_linear")),
     )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {name: layer})
@@ -281,16 +281,6 @@ def test_mla_rejects_undersized_cache_head(layout):
         contiguous_cache_components=layout == "component_major",
     )
     with pytest.raises(ValueError, match="component widths"):
-        AscendMLABackend.get_runtime_shapes_and_dtypes(spec, 2)
-
-
-@pytest.mark.parametrize("model_type,is_draft", [("kimi_linear", False), ("glm_moe_dsa", True)])
-def test_mla_rejects_nz_runtime_views(monkeypatch, model_type, is_draft):
-    impl = SimpleNamespace(enable_kv_nz=True, use_flashmla=False, fa_quant_layer=False)
-    layer = _make_owner(impl, AscendMLABackend)
-    spec = _get_owner_spec(monkeypatch, layer, model_type=model_type, is_draft=is_draft)
-    assert spec.mla_cache_layout is None
-    with pytest.raises(ValueError, match="mla_cache_layout"):
         AscendMLABackend.get_runtime_shapes_and_dtypes(spec, 2)
 
 

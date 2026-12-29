@@ -34,7 +34,6 @@ from vllm_ascend.patch.platform.patch_qwen4_parser import (
     Qwen4ParserReasoningAdapter,
 )
 from vllm_ascend.patch.platform.patch_qwen4_renderer import Qwen4Renderer, _reorder_tool_results
-from vllm_ascend.utils import vllm_version_is
 
 _VOCAB = {"<think>": 200, "</think>": 201, "<tool_call>": 202, "</tool_call>": 203}
 
@@ -189,23 +188,10 @@ def test_qwen4_config_patch_verifier_and_narrow_guards(monkeypatch, initial_mode
 
 
 def _make_serving(renderer: Qwen4Renderer) -> Any:
-    if not vllm_version_is("0.35.0"):
-        return OnlineRenderer(renderer.model_config, renderer, request_logger=None)
-    return SimpleNamespace(
-        renderer=renderer,
-        model_config=renderer.model_config,
-        trust_request_mm_kwargs=False,
-        reasoning_effort_map=None,
-        enable_prompt_token_ids=False,
-        parser=None,
-    )
+    return OnlineRenderer(renderer.model_config, renderer, request_logger=None)
 
 
 def _call_preprocess_chat(serving: Any, request: ChatCompletionRequest, default_kwargs: dict[str, Any] | None = None):
-    if vllm_version_is("0.35.0"):
-        return asyncio.run(
-            OnlineRenderer.preprocess_chat(serving, request, request.messages, None, "auto", default_kwargs)
-        )
     if default_kwargs is not None:
         from vllm.renderers.types import ChatTemplateConfig
 
