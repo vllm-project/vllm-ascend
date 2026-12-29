@@ -37,7 +37,11 @@ def _make_input(hw_grid):
     torch.manual_seed(0)
     hw = [(h, w) for h, w, _, _ in hw_grid]
     grid = torch.tensor([[1, gh, gw] for _, _, gh, gw in hw_grid], dtype=torch.long)
-    flat = torch.cat([torch.randint(0, 256, (C * h * w,), dtype=torch.uint8) for h, w in hw])
+    flat = (
+        torch.cat([torch.randint(0, 256, (C * h * w,), dtype=torch.uint8) for h, w in hw])
+        if hw
+        else torch.zeros(0, dtype=torch.uint8)
+    )
     return {
         "pixel_values": flat,
         "image_hw": torch.tensor(hw, dtype=torch.long),
@@ -104,12 +108,13 @@ def test_same_shape_group_uses_one_interpolate_call(monkeypatch):
 def test_resize_uses_zero_copy_group_views(monkeypatch):
     """Grouping must slice the contiguous flat buffer directly, never torch.cat."""
 
+    stub = _StubVLModel()
+    image_input = _make_input([(56, 56, 4, 4)] * 4)
+
     def forbidden(*args, **kwargs):
         raise AssertionError("batched resize must not call torch.cat")
 
     monkeypatch.setattr("vllm_ascend.models.qwen3_5_vl.torch.cat", forbidden)
-    stub = _StubVLModel()
-    image_input = _make_input([(56, 56, 4, 4)] * 4)
     resized = stub._resize_images(image_input, image_input["image_grid_thw"])
     assert len(resized) == 4
 
@@ -127,7 +132,7 @@ def test_resize_preserves_input_order_for_interleaved_groups():
         expected = (
             F.interpolate(
                 chunk.reshape(1, C, h, w),
-                size=[hw_grid[idx][3] * PS, hw_grid[idx][2] * PS],
+                size=[hw_grid[idx][2] * PS, hw_grid[idx][3] * PS],
                 mode="bicubic",
                 align_corners=False,
                 antialias=True,
