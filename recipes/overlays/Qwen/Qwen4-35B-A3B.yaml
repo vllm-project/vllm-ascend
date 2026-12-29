@@ -11,7 +11,7 @@ meta:
     ascend_910c: ascend_w4a8c8
     ascend_950dt: ascend_a5_w4a8c8_mxfp
   supported_variants:
-    ascend_910b: [bf16, ascend_w4a8]
+    ascend_910b: [bf16, ascend_w4a8, ascend_w4a8_pd]
     ascend_910c: [ascend_w4a8c8]
     ascend_950dt: [ascend_a5_w4a8c8_mxfp]
 strategy_hardware:
@@ -645,7 +645,7 @@ presets:
     image: quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc
     default: true
     variants:
-    - ascend_w4a8
+    - ascend_w4a8_pd
     shared_node: false
     router_port: 18510
     select:
@@ -663,6 +663,7 @@ presets:
         dp: 1
         tp: 1
         pp: 2
+        devices: [0, 1]
         instances:
         - engine_id: p0
         remove_args:
@@ -732,6 +733,7 @@ presets:
         tp: 1
         pp: 1
         data_parallel_lb: internal
+        devices: [0, 1]
         instances:
         - engine_id: d0
         remove_env: [HCCL_OP_EXPANSION_MODE, OMP_PROC_BIND, OPENBLAS_NUM_THREADS]
@@ -869,6 +871,64 @@ variants:
         docker_shm_size: "512g"
         install:
           pip: false
+  ascend_w4a8_pd:
+    model_id: Eco-Tech/Qwen4-35B-A3B-w4a8
+    hub: modelscope
+    precision: int4
+    vram_minimum_gb: 26
+    label: W4A8 (Ascend 910B, PD measured)
+    description: 'ModelSlim INT4 W4A8 checkpoint measured on Ascend 910B for the
+      PD disaggregation lane: prefill DP1 + TP1 + PP2 across 1 node, decode
+      DP2 + TP1 across 1 node. Requires --quantization ascend. Published on
+      ModelScope at https://modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8.'
+    supported_hardware: [ascend_910b]
+    supported_frontends: [python]
+    tp:
+      ascend_910b: 1
+    extra_args:
+    - --quantization
+    - ascend
+    hardware_overrides:
+      ascend_910b:
+        extra_args:
+        - --served-model-name
+        - Qwen4-35B-A3B
+        - --trust-remote-code
+        - --quantization
+        - ascend
+        - --dtype
+        - bfloat16
+        - --enable-expert-parallel
+        - --mamba-ssm-cache-dtype
+        - bfloat16
+        - --prefix-match-unit
+        - '128'
+        - --max-model-len
+        - '1048576'
+        - --max-num-batched-tokens
+        - '8192'
+        - --gpu-memory-utilization
+        - '0.9'
+        extra_env:
+          VLLM_USE_FASTOKENS: '1'
+          VLLM_USE_V2_MODEL_RUNNER: '1'
+          ASCEND_ENABLE_USE_FABRIC_MEM: '1'
+          PYTORCH_NPU_ALLOC_CONF: pinned_mem_register:True
+          HCCL_BUFFSIZE: '1024'
+          VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
+          VLLM_ENGINE_READY_TIMEOUT_S: '2400'
+          TASK_QUEUE_ENABLE: '1'
+          OMP_NUM_THREADS: '1'
+          VLLM_KV_CACHE_LAYOUT: BLHNC
+          HCCL_SOCKET_IFNAME: $IFACE_NAME
+          GLOO_SOCKET_IFNAME: $IFACE_NAME
+          TP_SOCKET_IFNAME: $IFACE_NAME
+          VLLM_USE_MODELSCOPE: 'True'
+        docker_image: quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc
+        docker_serve_command: vllm serve
+        install:
+          pip: false
+        docker_shm_size: 512g
   ascend_w4a8c8:
     model_id: Eco-Tech/Qwen4-35B-A3B-w4a8c8
     hub: modelscope
@@ -997,7 +1057,7 @@ guide_sections:
     export OMP_NUM_THREADS=1
     export OPENBLAS_NUM_THREADS=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8-mtp \
+    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
       --quantization ascend \
       --enable-auto-tool-choice \
       --tool-call-parser qwen4 \
