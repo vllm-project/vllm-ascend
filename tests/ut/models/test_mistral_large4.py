@@ -1098,3 +1098,70 @@ def test_the_compiled_graph_hands_the_impl_the_current_step_positions():
     torch.testing.assert_close(observed[1], first)
     # The one that matters: a different set must not read back the first.
     torch.testing.assert_close(observed[2], second)
+
+
+@pytest.mark.parametrize("rank", [0, 7])
+def test_mistral_qli_prefill_partition_preserves_absolute_causal_position(monkeypatch, rank):
+    from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata, QLIMetadata
+    from vllm_ascend.models.mistral_large4 import qli
+
+    config = qli.QLIMetadataConfig(num_heads_q=32, head_dim=128, quant_mode=1, topk=2048)
+    full_lengths = torch.tensor([16384], dtype=torch.int32)
+    full_qli = QLIMetadata(config, torch.tensor([0, 8192], dtype=torch.int32), full_lengths, torch.empty(0))
+    metadata = AscendSFAIndexerMetadata(
+        8192,
+        torch.empty(0),
+        full_lengths,
+        full_qli.query_start_loc[1:],
+        torch.zeros(1, 1),
+        torch.empty(0),
+        torch.empty(0),
+    )
+    metadata.qli_inputs = full_qli
+    monkeypatch.setattr(qli.AscendSFAIndexerMetadataBuilder, "_build", lambda *_: metadata)
+    group = SimpleNamespace(world_size=8, rank_in_group=rank, device_group=object())
+    monkeypatch.setattr(qli, "get_tp_group", lambda: group)
+    monkeypatch.setattr(qli.DeviceOperator, "get_indexer_metadata_op", lambda: (lambda **_: torch.empty(0)))
+    builder = object.__new__(qli.MistralQLIMetadataBuilder)
+    builder._track_fp8_decode_tokens = True
+    builder.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=8),
+        compilation_config=SimpleNamespace(cudagraph_mode=qli.CUDAGraphMode.FULL_DECODE_ONLY),
+    )
+    common = SimpleNamespace(num_reqs=1, num_actual_tokens=8192, num_input_tokens=8192, max_query_len=8192)
+    assert builder._build(common, None, False, False) is metadata
+    assert metadata.topk_selector is not None
+
+    def native(query, scales, shape, weights, cache, k_slot, scale_slot, local, q_len, k_len, *flags, topk):
+        assert query.shape == shape == (1024, 32, 128)
+        assert scales.shape == (1024, 32)
+        assert q_len.tolist() == [1024]
+        assert k_len.tolist() == [8192 + (rank + 1) * 1024]
+        assert local.qli_inputs.seq_lens is k_len
+        assert local.block_table is metadata.block_table
+        assert topk == 2048
+        return weights[:, 0].to(torch.int32).reshape(-1, 1, 1)
+
+    def gather(output, part, group):
+        assert part.flatten().tolist() == list(range(rank * 1024, (rank + 1) * 1024))
+        output.copy_(torch.arange(8192, dtype=torch.int32).view(-1, 1, 1))
+
+    monkeypatch.setattr(qli.DeviceOperator, "indexer_select_post_process", native)
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", gather)
+    indexer = SimpleNamespace(
+        n_head=32,
+        head_dim=128,
+        k_cache=SimpleNamespace(kv_cache=()),
+        enable_sparse_li_c8=True,
+        enable_sparse_li_c4=False,
+        use_torch_npu_lightning_indexer=False,
+        topk_tokens=2048,
+    )
+    query = torch.empty((8192, 32, 128), dtype=torch.float8_e4m3fn)
+    weights = torch.arange(8192, dtype=torch.float32).view(-1, 1).expand(-1, 32)
+    result = metadata.topk_selector(query, weights, indexer, metadata, torch.empty(8192 * 32))
+    torch.testing.assert_close(result.flatten(), torch.arange(8192, dtype=torch.int32))
+
+    metadata.topk_selector = None
+    common.num_reqs = 2
+    assert builder._build(common, None, False, False).topk_selector is None

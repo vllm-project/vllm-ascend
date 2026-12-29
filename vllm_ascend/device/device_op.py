@@ -916,11 +916,7 @@ class BaseDeviceAdaptor:
             return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
                 **kwargs, return_softmax_lse=use_kimi_path or return_lse
             )
-        from vllm_ascend.models.mistral_large4.tp8_serving_candidate import (
-            tp8_sparse_attention,
-        )
-
-        return tp8_sparse_attention(torch_npu.npu_kv_quant_sparse_flash_attention, **kwargs)
+        return torch_npu.npu_kv_quant_sparse_flash_attention(**kwargs)
 
     # ===== SWA / Compressor KV Scatter =====
 
@@ -2295,15 +2291,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
                     actual_seq_lengths_key,
                     metadata_op,
                 )
-                from vllm_ascend.models.mistral_large4.tp8_serving_candidate import (
-                    select_tp8_qli,
-                )
-
-                topk_indices, _ = select_tp8_qli(
-                    quant_li_op,
-                    metadata_op,
-                    inputs.config,
-                    attn_metadata,
+                topk_indices, _ = quant_li_op(
                     query=q_li.view(q_li_shape_ori),
                     key=kv_cache[indexer_cache_idx],
                     weights=weights.to(torch.float32),

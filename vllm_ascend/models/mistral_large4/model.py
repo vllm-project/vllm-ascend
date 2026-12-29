@@ -99,6 +99,7 @@ from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAInde
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter, sp_shard
+from vllm_ascend.models.mistral_large4.qli import MistralQLIMetadataBuilder
 from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention
 from vllm_ascend.ops.rotary_embedding import (
     gather_mla_rope,
@@ -404,9 +405,7 @@ class AscendMistralIndexer(MistralIndexer):
         self.k_cache.get_attn_backend = _get_attn_backend
 
     def get_ascend_indexer_backend_cls(self):
-        from .prefix_serving_candidate import MistralPrefixIndexerBackend
-
-        return MistralPrefixIndexerBackend
+        return AscendMistralIndexerBackend
 
 
 class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
@@ -436,6 +435,10 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
     here, in the same place and the same order as upstream, over the positions
     the MLA custom op hands this backend for the step.
     """
+
+    @staticmethod
+    def get_builder_cls():
+        return MistralQLIMetadataBuilder
 
     def __init__(self, vllm_indexer: AscendMistralIndexer, qk_rope_head_dim: int) -> None:
         super().__init__(vllm_indexer, qk_rope_head_dim if vllm_indexer.indexer_use_rope else 0)
