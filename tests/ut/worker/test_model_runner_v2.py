@@ -980,7 +980,6 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     runner.pp_handler = None
     runner.vllm_config.load_config = runner.load_config
     runner.model_config.dtype = torch.bfloat16
-    runner.model_config.is_hybrid = False
     runner.model_config.logits_processors = None
     runner.model_config.hf_config = SimpleNamespace()
     runner.model_config.hf_text_config = SimpleNamespace()
@@ -1067,7 +1066,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     if runner.speculator:
         # vLLM main reads the draft-logits cache while loading the model.
         runner.speculator.draft_logits = None
-        runner.speculator.idx_mapping = torch.zeros(1, dtype=torch.int32)
+        runner.speculator.idx_mapping = torch.zeros(1, dtype=torch.int64)
         runner.speculator.model = torch.nn.Module()
         runner.speculator.load_model.side_effect = lambda _target: load_attention("draft.attn")
 

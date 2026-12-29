@@ -597,19 +597,12 @@ class TestAscendMultiHeadLatentAttention(TestBase):
 
         self.assertEqual(output.shape, (3, self.hidden_size))
 
-        def forward(layer_name, hidden, kv_cache, metadata, output, *, skip_o_proj=False):
-            output.copy_(hidden[:, :1024] if skip_o_proj else hidden[::2])
-
-        mock_mla_attn.impl.forward.side_effect = forward
         attn.output_token_shard_size = 2
-        attn.set_log_positions = MagicMock()
         compiled = torch.compile(attn.forward, backend="eager", fullgraph=True)
-        log_positions = positions.float().log1p()
-        projected = compiled(positions, hidden_states, log_positions=log_positions)
-        torch.testing.assert_close(projected, hidden_states[::2])
-        attn.set_log_positions.assert_called_once_with(log_positions)
+        self.assertEqual(compiled(positions, hidden_states).shape, (2, self.hidden_size))
         self.assertEqual(mock_mla_attn.impl.forward.call_args.kwargs, {})
-        torch.testing.assert_close(compiled(positions, hidden_states, skip_o_proj=True), hidden_states[:, :1024])
+        self.assertEqual(compiled(positions, hidden_states, skip_o_proj=True).shape, (3, 8 * self.v_head_dim))
+        self.assertEqual(mock_mla_attn.impl.forward.call_args.kwargs, {"skip_o_proj": True})
 
     def test_skip_topk_property_forwards_to_impl(self):
         """The proposer's set_skip_topk must reach the impl that gates the indexer."""

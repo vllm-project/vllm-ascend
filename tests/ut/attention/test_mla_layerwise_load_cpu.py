@@ -157,7 +157,6 @@ def make_forward(path, batch, wait):
         "PrefillMLAPreprocessResult": prefill_result,
     }
     impl = SimpleNamespace(
-        model_rotary=None,
         layer_name="language_model.model.layers.3.self_attn.attn",
         num_heads=1,
         num_kv_heads=1,

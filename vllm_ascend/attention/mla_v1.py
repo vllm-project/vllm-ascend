@@ -584,7 +584,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         # MLA layers are grouped by RoPE mode before metadata builders are created.
         impl = static_forward_context[layer_names[0]].impl if layer_names else None
         self.use_mla_rope = impl.use_mla_rope if impl is not None else True
-        self.model_rotary = impl.model_rotary if impl is not None else None
+        self.model_rotary = getattr(impl, "model_rotary", None)
         self.rope_metadata_source = getattr(impl, "rope_metadata_source", None)
         self.rope_buffer_capacity = scheduler_config.max_num_batched_tokens
         self.rope_buffers: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -2395,8 +2395,10 @@ class AscendMLAImpl(MLAAttentionImpl):
 
     def _needs_hybrid_kv_workspace(self) -> bool:
         """Stage hybrid MLA writes without PCP or DCP when PROLOG_V3 is unavailable."""
+        config = getattr(self, "vllm_config", None)
         return (
-            self.vllm_config.model_config.is_hybrid
+            config is not None
+            and getattr(config.model_config, "is_hybrid", False)
             and not self.use_pcp
             and not self.use_dcp
             and self.use_mla_rope
@@ -4100,8 +4102,9 @@ class AscendMLAImpl(MLAAttentionImpl):
             # Profiling run.
             return output.fill_(0)
 
-        if self.model_rotary is not None:
-            self.model_rotary.update(attn_metadata)
+        model_rotary = getattr(self, "model_rotary", None)
+        if model_rotary is not None:
+            model_rotary.update(attn_metadata)
 
         num_actual_tokens = self.get_num_actual_tokens(attn_metadata)
         assert (

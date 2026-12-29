@@ -64,8 +64,8 @@ def test_register_customop_selects_gdn_before_import(device_type):
     ):
         utils.register_ascend_customop()
         assert utils.REGISTERED_ASCEND_OPS["GatedDeltaNetAttention"] is expected_gdn
-        if device_type == AscendDeviceType._310P:
-            assert "BailingMoeV3KimiDeltaAttention" not in utils.REGISTERED_ASCEND_OPS
+        supports_bailing = device_type != AscendDeviceType._310P and not utils.vllm_version_is("0.36.0")
+        assert ("BailingMoeV3KimiDeltaAttention" in utils.REGISTERED_ASCEND_OPS) == supports_bailing
         register.assert_any_call(_decorated_op_cls=expected_gdn, name="GatedDeltaNetAttention")
         assert register.call_count == len(utils.REGISTERED_ASCEND_OPS)
         utils.register_ascend_customop()

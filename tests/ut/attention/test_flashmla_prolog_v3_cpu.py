@@ -104,7 +104,6 @@ def test_external_forward_reuses_upstream_dcp_prolog(dcp, causal, speculative, h
         "DecodeMLAPreprocessResult": lambda q, pe, k, kr, **kw: SimpleNamespace(ql_nope=q, q_pe=pe, k=k, kr=kr, **kw),
     }
     impl = SimpleNamespace(
-        model_rotary=None,
         layer_name="mla",
         dtype=torch.bfloat16,
         layerwise_kv_cache_hook=None,
@@ -455,7 +454,6 @@ def test_quant_flashmla_decode_prolog_writes_c8_cache_and_passes_packed_q(fallba
     weights = dict.fromkeys(("weight_dq", "weight_uq_qr", "weight_uk", "weight_dkv_kr"), object())
     norm = SimpleNamespace(weight=SimpleNamespace(data=object()), variance_epsilon=1e-6)
     impl = SimpleNamespace(
-        model_rotary=None,
         layer_name="mla",
         layerwise_kv_cache_hook=None,
         num_heads=heads,

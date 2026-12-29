@@ -559,6 +559,7 @@ class TestAscendModelSlimConfig(TestBase):
         configure_quant_config(v3, bailing_v3.BailingMoeV3ForCausalLM)
         legacy = AscendModelSlimConfig({"model.layers.0.attention.dense.weight": "W8A8_DYNAMIC"})
         self.assertIsInstance(v3.get_quant_method(layer, prefix).quant_method, AscendW8A8DynamicLinearMethod)
+        self.assertNotIn("o_proj", v3.packed_modules_mapping)
         self.assertIsInstance(legacy.get_quant_method(layer, prefix).quant_method, AscendW8A8DynamicLinearMethod)
 
     def test_update_packed_modules_mapping_applies_updated_entries(self):
