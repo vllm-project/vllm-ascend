@@ -11,8 +11,10 @@ runs ``device_urma`` with the full-mesh transport, layerwise mode and the
 scheduler lookup path that waits for SSD -> DRAM prefetch.
 
 The A/B runner checks pool vs local-prefix throughput, MTP acceptance per
-position and the R1-R4 hit sequence. The pool leg keeps the local prefix cache
-off (A/B leg constraint); the control leg is the local prefix-cache baseline.
+position and the R1-R4 hit sequence. Both legs keep the local prefix cache
+enabled because the GLM hybrid Mamba block alignment requires it; the pool leg
+resets its local cache before every round so measured hits come from the
+external store, while the control leg is the local prefix-cache baseline.
 Distinct pressure prompts then push the shared 130K prefix past the DRAM
 eviction watermark into the file backend; R2/R3 must still hit the shared
 prefix, and the post-perf readback must report rewarm bytes, zero failed
@@ -193,6 +195,8 @@ def _build_memcache_pool_config(underfs_root: str) -> MemcacheKVPoolConfig:
                 "ock.mmc.local_service.dram.size": MEMCACHE_DRAM_SIZE,
                 # Third tier: UBS IO local-directory file backend (UnderFS).
                 "ock.mmc.local_service.storage.enabled": True,
+                # One standalone disk slot per DRAM-enabled LocalService (TP ranks).
+                "ubsio.standalone.device_count": TP_SIZE,
                 "ubsio.mem.size_in_gb": UBSIO_MEM_SIZE_GB,
                 "ubsio.underfs.file_system_type": "local",
                 "ubsio.underfs.root_path": underfs_root,
