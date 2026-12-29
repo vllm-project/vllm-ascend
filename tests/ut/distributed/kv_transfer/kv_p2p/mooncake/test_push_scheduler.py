@@ -276,7 +276,7 @@ def test_push_rejects_unbacked_required_destination(window_scheduler, missing, m
 
 
 @pytest.mark.parametrize("hisparse,retain", [(False, True), (True, False)])
-def test_push_keeps_all_pages_without_hisparse_retention(window_scheduler, hisparse, retain):
+def test_push_uses_standard_window_without_hisparse_retention(window_scheduler, hisparse, retain):
     scheduler = window_scheduler(1792, hisparse=hisparse, retain=retain)
     request = SimpleNamespace(
         request_id="d-12345678",
@@ -286,7 +286,9 @@ def test_push_keeps_all_pages_without_hisparse_retention(window_scheduler, hispa
     blocks = ([1, 2], list(range(3, 18)))
     scheduler.update_state_after_alloc(request, SimpleNamespace(get_block_ids=lambda: blocks), 1793)
     message = scheduler.metaserver_client.submit.call_args.args[-1]
-    assert message["remote_block_ids"] == tuple(map(tuple, blocks))
+    # Without extra history, standard SWA keeps the window and one boundary page.
+    expected_window = tuple(blocks[1]) if retain else (16, 17)
+    assert message["remote_block_ids"] == ((1, 2), expected_window)
     assert "retained_window_start" not in message
     assert "prefix_cache_checkpoint_tokens" not in message
 

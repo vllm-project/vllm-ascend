@@ -388,7 +388,9 @@ def test_temporary_save_plan_failure_discards_only_owned_pages():
     worker.layerwise_offload = True
     worker.can_put = True
     worker._masked_runs_cache = {}
-    worker._restore_sources_by_group = {0: {entry(26): [54]}}
+    name = entry(26)
+    worker._layerwise_reuse_layout = SimpleNamespace(cache_layer_indices={name: 26}, restore_entries={54: (name,)})
+    worker._restore_sources_by_group = {0: {name: [54]}}
     worker._is_layerwise_save_owner = lambda group: False
     worker._temporary_page_sizes = {0: 128}
     worker.layerwise_max_transfer_blocks = 1
