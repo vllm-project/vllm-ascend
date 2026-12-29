@@ -26,12 +26,8 @@ from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 
 from vllm_ascend.ascend_config import (
-    DEEPGEMM_MEGA_MOE_BACKEND,
-    DEEPGEMM_MEGA_MOE_OPT_BACKEND,
-    MEGA_MOE_BACKENDS,
-    MegaMoEBackendSpec,
     get_ascend_config,
-    get_requested_mega_moe_backend,
+    is_deepep_mega_moe_requested,
     is_deepgemm_mega_moe_requested,
     is_mega_moe_supported,
     is_optimized_deepgemm_mega_moe_requested,
@@ -50,7 +46,6 @@ from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import (
     DeepGemmPackedWeights,
     _BaseMegaMoEExperts,
     deepgemm_device_supported,
-    ep_cube_counts,
 )
 from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp, maybe_record_event
 from vllm_ascend.ops.fused_moe.prepare_finalize import (
@@ -85,86 +80,36 @@ def get_moe_comm_method(
     return _MoECommMethods.get(_moe_config_key(moe_comm_type, moe_config))
 
 
-_SUPPORTED_DEEPEP_CUBE_COUNTS = (28, 32, 36)
-
-
-def _effective_mega_moe_backend() -> MegaMoEBackendSpec | None:
-    if not is_deepgemm_mega_moe_requested():
-        return None
-    if is_optimized_deepgemm_mega_moe_requested():
-        return MEGA_MOE_BACKENDS[DEEPGEMM_MEGA_MOE_OPT_BACKEND]
-    spec = get_requested_mega_moe_backend()
-    if spec is not None and spec.name != DEEPGEMM_MEGA_MOE_OPT_BACKEND:
-        return spec
-    return MEGA_MOE_BACKENDS[DEEPGEMM_MEGA_MOE_BACKEND]
-
-
-def resolve_mega_moe_experts_cls(group, spec: MegaMoEBackendSpec | None = None) -> type[_BaseMegaMoEExperts] | None:
-    """Resolve the requested peer MegaMoE backend once per (EP group, provider)."""
-    if spec is None:
-        spec = _effective_mega_moe_backend()
-    if spec is None or not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE):
-        return None
-
-    provider = spec.provider
-    cache: dict[str, type[_BaseMegaMoEExperts] | None] | None = getattr(group, "_mega_moe_experts_by_provider", None)
-    if cache is not None and provider in cache:
-        return cache[provider]
-
-    backend: type[_BaseMegaMoEExperts] | None = None
-    if provider == "deepgemm":
-        if deepgemm_device_supported(group):
-            backend = DeepGemmExperts
-    elif provider == "deepep":
-        counts = ep_cube_counts(group)
-        known_counts = {n for n in counts if n is not None and n > 0}
-        if len(known_counts) > 1:
-            raise RuntimeError(f"DeepEP MegaMoE requires a homogeneous Ascend 950 EP group, got {counts}")
-        if known_counts and not known_counts.issubset(_SUPPORTED_DEEPEP_CUBE_COUNTS):
-            logger.warning_once(
-                "Disabling DeepEP MegaMoE: supported Ascend 950 Cube counts are %s, EP ranks report %s.",
-                _SUPPORTED_DEEPEP_CUBE_COUNTS,
-                counts,
-            )
-        else:
-            from vllm_ascend.ops.fused_moe.deepep_mega_moe import DeepEpMegaMoEExperts, require_deepep_mega_moe
-
-            require_deepep_mega_moe(group)
-            backend = DeepEpMegaMoEExperts
-
-    if hasattr(group, "__dict__"):
-        if cache is None:
-            cache = {}
-            group._mega_moe_experts_by_provider = cache
-        cache[provider] = backend
-    return backend
-
-
-def _resolve_enabled_mega_moe_experts(
-    moe_config,
-    quant_type: QuantType,
-    packed_weights: DeepGemmPackedWeights | None,
-    spec: MegaMoEBackendSpec | None,
+def _resolve_mega_moe_experts_cls(
+    moe_config, quant_type: QuantType, packed_weights: DeepGemmPackedWeights | None
 ) -> type[_BaseMegaMoEExperts] | None:
     if not (
         moe_config.ep_size > 1
         and quant_type in (QuantType.W4A8MXFP, QuantType.W8A8MXFP)
         and packed_weights is not None
-        and spec is not None
-        and packed_weights.mma_type in spec.supported_mma_types
         and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)
     ):
         return None
-    return resolve_mega_moe_experts_cls(moe_config.ep_group, spec)
+    if is_deepep_mega_moe_requested():
+        if packed_weights.mma_type != "fp8xfp4":
+            return None
+        from vllm_ascend.ops.fused_moe.deepep_mega_moe import DeepEpMegaMoEExperts
+
+        return DeepEpMegaMoEExperts
+    if (
+        is_deepgemm_mega_moe_requested()
+        and not (is_optimized_deepgemm_mega_moe_requested() and packed_weights.mma_type != "fp8xfp4")
+        and deepgemm_device_supported(moe_config.ep_group)
+    ):
+        return DeepGemmExperts
+    return None
 
 
 def setup_moe_comm_method(
     moe_config, quant_type=QuantType.NONE, *, packed_weights: DeepGemmPackedWeights | None = None
 ):
-    spec = _effective_mega_moe_backend()
-    experts_cls = _resolve_enabled_mega_moe_experts(moe_config, quant_type, packed_weights, spec)
+    experts_cls = _resolve_mega_moe_experts_cls(moe_config, quant_type, packed_weights)
     moe_config.deepgemm_packed_weights = packed_weights
-    moe_config.mega_moe_backend = spec if experts_cls is not None else None
     moe_config.mega_moe_experts_cls = experts_cls
     # The weight loader and the model's communication snapshot must agree per layer.
     moe_config.deepgemm_mega_moe = experts_cls is not None

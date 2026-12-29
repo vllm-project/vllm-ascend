@@ -17,30 +17,18 @@ from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import (
-    DEEPGEMM_MEGA_MOE_BACKEND,
     DEEPGEMM_MEGA_MOE_OPT_BACKEND,
     get_ascend_config,
     is_activation_4bit_mega_moe_requested,
     is_optimized_deepgemm_mega_moe_requested,
 )
-from vllm_ascend.device.device_config import get_npu_cube_core_num, is_28_cube_core_device
+from vllm_ascend.device.device_config import get_npu_cube_core_num
 from vllm_ascend.ops.fused_moe.eplb import map_to_physical_for_ascend
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
 
 # The pinned kernel keeps its 32-block launch grid on both device variants.
 _SUPPORTED_DEEPGEMM_CUBE_COUNTS = (32, 36)
 _LOW_LATENCY_TOKEN_LIMIT = 4096
-
-__all__ = [
-    "DEEPGEMM_MEGA_MOE_BACKEND",
-    "DEEPGEMM_MEGA_MOE_OPT_BACKEND",
-    "DeepGemmExperts",
-    "DeepGemmPackedWeights",
-    "_BaseMegaMoEExperts",
-    "deepgemm_device_supported",
-    "ep_cube_counts",
-    "load_deepgemm",
-]
 
 
 def _is_same_view(candidate: torch.Tensor, target: torch.Tensor) -> bool:
@@ -68,27 +56,16 @@ def load_deepgemm():
     return runtime
 
 
-def ep_cube_counts(group) -> tuple[int | None, ...]:
-    """Use the same per-rank device snapshot to select both MegaMoE backends."""
-    cached = getattr(group, "_megamoe_cube_counts", None)
-    if cached is not None:
-        return cached
-    cores = get_npu_cube_core_num()
-    # All peers must select the same collective, including peers whose driver
-    # does not expose the Cube count. Query only the device bound to this worker.
-    counts = [None] * group.world_size
-    torch.distributed.all_gather_object(counts, cores, group=group.cpu_group)
-    group._megamoe_cube_counts = tuple(counts)
-    return group._megamoe_cube_counts
-
-
 def deepgemm_device_supported(group):
     """Resolve the native collective once per EP group, before packing weights."""
     supported = getattr(group, "_deepgemm_supported", None)
     if supported is not None:
         return supported
 
-    counts = ep_cube_counts(group)
+    # All peers must select the same collective, including peers whose driver
+    # does not expose the Cube count. Query only the device bound to this worker.
+    counts = [None] * group.world_size
+    torch.distributed.all_gather_object(counts, get_npu_cube_core_num(), group=group.cpu_group)
     supported = not any(n and n > 0 and n not in _SUPPORTED_DEEPGEMM_CUBE_COUNTS for n in counts)
     if not supported:
         logger.warning_once(
@@ -139,10 +116,7 @@ class _BaseMegaMoEExperts:
             config
         ) or is_optimized_deepgemm_mega_moe_requested(config)
         if self.use_activation_4bit and self.mma_type != "fp8xfp4":
-            backend_name = (
-                getattr(getattr(config, "kernel_config", None), "moe_backend", None) or DEEPGEMM_MEGA_MOE_OPT_BACKEND
-            )
-            raise ValueError(f"{backend_name} only supports W4A8 MXFP4 routed weights")
+            raise ValueError("Activation-4bit MegaMoE only supports W4A8 MXFP4 routed weights")
         self.expert_tokens = (
             torch.empty(moe.num_local_experts, dtype=torch.int32, device=layer.w2_weight.device)
             if eplb_enabled
@@ -408,11 +382,6 @@ class DeepGemmExperts(_BaseMegaMoEExperts):
         self.zero_expert_tokens = torch.zeros_like(self.expert_tokens) if self.expert_tokens is not None else None
         config = get_current_vllm_config()
         group = self._group
-        if any(n is not None and is_28_cube_core_device(n) for n in getattr(group, "_megamoe_cube_counts", ())):
-            raise RuntimeError(
-                "28-core Ascend 950 does not support native DeepGEMM MegaMoE; "
-                'select --kernel-config \'{"moe_backend": "deepep_mega_moe"}\' instead.'
-            )
         transfer = config.kv_transfer_config
         # Select one mode for the EP group from its configured role and capacity.
         decode_only = transfer is not None and transfer.kv_role == "kv_consumer"

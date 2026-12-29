@@ -81,18 +81,9 @@ def get_npu_cube_core_num() -> int | None:
     """Return the active NPU device's Cube core count when available."""
     import torch
 
-    npu = getattr(torch, "npu", None)
-    if npu is None:
+    if not hasattr(torch, "npu"):
         return None
     try:
-        properties = npu.get_device_properties(npu.current_device())
+        return getattr(torch.npu.get_device_properties(torch.npu.current_device()), "cube_core_num", None)
     except (AttributeError, RuntimeError):
         return None
-    cores = getattr(properties, "cube_core_num", None)
-    return int(cores) if isinstance(cores, int) and not isinstance(cores, bool) else None
-
-
-def is_28_cube_core_device(cube_core_num: int | None = None) -> bool:
-    if cube_core_num is None:
-        cube_core_num = get_npu_cube_core_num()
-    return cube_core_num == 28

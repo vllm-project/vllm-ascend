@@ -131,46 +131,8 @@ DEEPGEMM_MEGA_MOE_OPT_BACKEND = "deep_gemm_mega_moe_opt"
 DEEPEP_MEGA_MOE_BACKEND = "deepep_mega_moe"
 DEEPEP_MEGA_MOE_OPT_BACKEND = "deepep_mega_moe_opt"
 
-
-@dataclasses.dataclass(frozen=True)
-class MegaMoEBackendSpec:
-    name: str
-    provider: Literal["deepgemm", "deepep"]
-    use_activation_4bit: bool
-    supported_mma_types: tuple[str, ...]
-    requires_platform_registration: bool = True
-
-
-MEGA_MOE_BACKENDS: dict[str, MegaMoEBackendSpec] = {
-    DEEPGEMM_MEGA_MOE_BACKEND: MegaMoEBackendSpec(
-        name=DEEPGEMM_MEGA_MOE_BACKEND,
-        provider="deepgemm",
-        use_activation_4bit=False,
-        supported_mma_types=("fp8xfp4", "fp8xfp8"),
-        requires_platform_registration=False,
-    ),
-    DEEPGEMM_MEGA_MOE_OPT_BACKEND: MegaMoEBackendSpec(
-        name=DEEPGEMM_MEGA_MOE_OPT_BACKEND,
-        provider="deepgemm",
-        use_activation_4bit=True,
-        supported_mma_types=("fp8xfp4",),
-        requires_platform_registration=True,
-    ),
-    DEEPEP_MEGA_MOE_BACKEND: MegaMoEBackendSpec(
-        name=DEEPEP_MEGA_MOE_BACKEND,
-        provider="deepep",
-        use_activation_4bit=False,
-        supported_mma_types=("fp8xfp4",),
-        requires_platform_registration=True,
-    ),
-    DEEPEP_MEGA_MOE_OPT_BACKEND: MegaMoEBackendSpec(
-        name=DEEPEP_MEGA_MOE_OPT_BACKEND,
-        provider="deepep",
-        use_activation_4bit=True,
-        supported_mma_types=("fp8xfp4",),
-        requires_platform_registration=True,
-    ),
-}
+_DEEPEP_MEGA_MOE_BACKENDS = (DEEPEP_MEGA_MOE_BACKEND, DEEPEP_MEGA_MOE_OPT_BACKEND)
+_A4_MEGA_MOE_BACKENDS = (DEEPGEMM_MEGA_MOE_OPT_BACKEND, DEEPEP_MEGA_MOE_OPT_BACKEND)
 
 
 def _get_requested_moe_backend(vllm_config: VllmConfig | None = None) -> str | None:
@@ -182,44 +144,37 @@ def _get_requested_moe_backend(vllm_config: VllmConfig | None = None) -> str | N
     return getattr(kernel_config, "moe_backend", None)
 
 
-def get_requested_mega_moe_backend(vllm_config: VllmConfig | None = None) -> MegaMoEBackendSpec | None:
-    moe_backend = _get_requested_moe_backend(vllm_config)
+def _is_registered_moe_backend(moe_backend: str | None) -> bool:
     if moe_backend is None:
-        return None
-    spec = MEGA_MOE_BACKENDS.get(moe_backend)
-    if spec is None:
-        return None
-    if spec.requires_platform_registration:
-        from vllm.platforms import current_platform
+        return False
+    from vllm.platforms import current_platform
 
-        get_moe_backends = getattr(current_platform, "get_moe_backends", None)
-        if not (callable(get_moe_backends) and moe_backend in get_moe_backends()):
-            return None
-    return spec
-
-
-def is_fused_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
-    return get_requested_mega_moe_backend(vllm_config) is not None
+    get_moe_backends = getattr(current_platform, "get_moe_backends", None)
+    return callable(get_moe_backends) and moe_backend in get_moe_backends()
 
 
 def is_deepep_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
-    spec = get_requested_mega_moe_backend(vllm_config)
-    return spec is not None and spec.provider == "deepep"
-
-
-def is_activation_4bit_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
-    spec = get_requested_mega_moe_backend(vllm_config)
-    return spec is not None and spec.use_activation_4bit
+    moe_backend = _get_requested_moe_backend(vllm_config)
+    return moe_backend in _DEEPEP_MEGA_MOE_BACKENDS and _is_registered_moe_backend(moe_backend)
 
 
 def is_optimized_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
-    spec = get_requested_mega_moe_backend(vllm_config)
-    return spec is not None and spec.provider == "deepgemm" and spec.use_activation_4bit
+    moe_backend = _get_requested_moe_backend(vllm_config)
+    return moe_backend == DEEPGEMM_MEGA_MOE_OPT_BACKEND and _is_registered_moe_backend(moe_backend)
+
+
+def is_activation_4bit_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+    moe_backend = _get_requested_moe_backend(vllm_config)
+    return moe_backend in _A4_MEGA_MOE_BACKENDS and _is_registered_moe_backend(moe_backend)
 
 
 def is_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
     """Return True when any fused MegaMoE backend (DeepGEMM or DeepEP) is requested."""
-    return is_fused_mega_moe_requested(vllm_config)
+    return (
+        _get_requested_moe_backend(vllm_config) == DEEPGEMM_MEGA_MOE_BACKEND
+        or is_optimized_deepgemm_mega_moe_requested(vllm_config)
+        or is_deepep_mega_moe_requested(vllm_config)
+    )
 
 
 def is_mega_moe_supported() -> bool:

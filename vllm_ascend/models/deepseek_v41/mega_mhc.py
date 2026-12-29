@@ -19,97 +19,41 @@ def _load_deepgemm_pod() -> ModuleType:
     return deep_gemm_pod
 
 
-def _flashinfer_gemm_scale_storage(scale: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
-    # FlashInfer takes contiguous physical storage, then exposes its logical
-    # column-major [T, H/64] view. empty_strided alone omits the last column's tail.
-    padded = round_up(rows, 4)
-    if (
-        scale.dtype != torch.int16
-        or scale.shape != (rows, cols)
-        or scale.stride() != (1, padded)
-        or scale.untyped_storage().nbytes() < (scale.storage_offset() + padded * cols) * scale.element_size()
-    ):
-        raise ValueError(
-            f"FlashInfer MegaMHC needs int16 GEMM scales of shape ({rows}, {cols}) "
-            f"with stride (1, {padded}) and storage for {padded} rows"
-        )
-    return scale.as_strided((padded, cols), (cols, 1))
-
-
-def _new_row_scale_fp8_inputs(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    rows, hidden = x.shape
-    activation = torch.empty_like(x, dtype=torch.float8_e4m3fn, memory_format=torch.contiguous_format)
-    scale = torch.empty((rows, hidden // 64), dtype=torch.int16, device=x.device)
-    return activation, scale
-
-
-def _run_flashinfer_mega_mhc(
+def _build_flashinfer_outputs(
     x: torch.Tensor,
-    residual: torch.Tensor,
-    pre: torch.Tensor,
-    post: torch.Tensor,
-    comb: torch.Tensor,
-    projection: torch.Tensor,
-    scale: torch.Tensor,
-    base: torch.Tensor,
-    gamma: torch.Tensor,
-    norm_eps: float,
-    hc_eps: float,
-    iterations: int,
-    new_residual: torch.Tensor,
-    y: torch.Tensor,
-    new_post: torch.Tensor,
-    new_comb: torch.Tensor,
-    new_pre: torch.Tensor,
-    *,
-    out_fp8: torch.Tensor | None = None,
-    out_scale: torch.Tensor | None = None,
-    out_gemm_scale: torch.Tensor | None = None,
-    out_fp4: torch.Tensor | None = None,
-    out_fp4_scale: torch.Tensor | None = None,
-) -> None:
-    """Write the public FlashInfer outputs directly into QKV or DeepEP storage."""
-    mega_mhc_op = load_flashinfer_mega_mhc()
-    emit_fp8 = out_fp8 is not None
-    if not emit_fp8:
-        # The public out tuple includes both FP8 buffers even when stores are disabled.
-        out_fp8, out_scale = _new_row_scale_fp8_inputs(x)
+    base_outputs: tuple[torch.Tensor, ...],
+    out_fp8: torch.Tensor | None,
+    out_scale: torch.Tensor | None,
+    out_gemm_scale: torch.Tensor | None,
+    out_fp4: torch.Tensor | None,
+    out_fp4_scale: torch.Tensor | None,
+) -> tuple[torch.Tensor, ...]:
+    rows, hidden = x.shape
+    if out_fp8 is None:
+        out_fp8 = torch.empty_like(x, dtype=torch.float8_e4m3fn, memory_format=torch.contiguous_format)
+        out_scale = torch.empty((rows, hidden // 64), dtype=torch.int16, device=x.device)
     elif out_gemm_scale is not None:
-        out_scale = _flashinfer_gemm_scale_storage(out_gemm_scale, x.shape[0], x.shape[1] // 64)
+        padded = round_up(rows, 4)
+        out_scale = out_gemm_scale.as_strided((padded, hidden // 64), (hidden // 64, 1))
+    assert out_scale is not None
 
-    outputs: tuple = (new_residual, new_post.unsqueeze(-1), new_comb, y, new_pre, out_fp8, out_scale)
+    new_residual, y, new_post, new_comb, new_pre = base_outputs
+    outputs: tuple[torch.Tensor, ...] = (
+        new_residual,
+        new_post.unsqueeze(-1),
+        new_comb,
+        y,
+        new_pre,
+        out_fp8,
+        out_scale,
+    )
     if out_fp4 is not None and out_fp4_scale is not None:
-        # DeepEP may expose its packed E2M1 and scale pairs as raw bytes or E8M0 views.
         if out_fp4.dtype == torch.uint8:
             out_fp4 = out_fp4.view(torch.int8)
-        if out_fp4_scale.dtype in (torch.uint8, getattr(torch, "float8_e8m0fnu", None)):
+        if out_fp4_scale.dtype != torch.int16:
             out_fp4_scale = out_fp4_scale.view(torch.uint8).view(torch.int16)
-        outputs += (out_fp4, out_fp4_scale)
-    # Pass the entire batch once. Capacity checks belong to the operator.
-    mega_mhc_op(
-        x.contiguous(),
-        residual.contiguous(),
-        pre.contiguous(),
-        post.contiguous().unsqueeze(-1),
-        comb.contiguous(),
-        projection,
-        scale,
-        base,
-        gamma,
-        sinkhorn_iters=iterations,
-        rmsnorm_eps=norm_eps,
-        hc_norm_eps=norm_eps,
-        hc_pre_eps=hc_eps,
-        hc_post_scale=2.0,
-        sinkhorn_eps=hc_eps,
-        rmsnorm_scale=1.0,
-        y_sf_layout="col" if out_gemm_scale is not None else "row",
-        y_bf16=True,
-        y_fp8=emit_fp8,
-        y_fp4=out_fp4 is not None,
-        y_fp4_sf_layout="row",
-        out=outputs,
-    )
+        outputs = (*outputs, out_fp4, out_fp4_scale)
+    return outputs
 
 
 @torch.library.custom_op("vllm_ascend::dsv41_deepgemm_mhc", mutates_args=())
@@ -166,31 +110,33 @@ def mega_mhc_into(
         raise ValueError("MegaMHC FP8 output requires both activation and scale destinations")
     if (out_fp4 is None) != (out_fp4_scale is None):
         raise ValueError("MegaMHC FP4 output requires both activation and scale destinations")
-    new_residual, y, new_post, new_comb, new_pre = _new_outputs(residual, x, post, comb, pre)
+    base_outputs = _new_outputs(residual, x, post, comb, pre)
+    new_residual, y, new_post, new_comb, new_pre = base_outputs
     if use_flashinfer_mega_mhc():
-        _run_flashinfer_mega_mhc(
-            x,
-            residual,
-            pre,
-            post,
-            comb,
+        outputs = _build_flashinfer_outputs(x, base_outputs, out_fp8, out_scale, out_gemm_scale, out_fp4, out_fp4_scale)
+        load_flashinfer_mega_mhc()(
+            x.contiguous(),
+            residual.contiguous(),
+            pre.contiguous(),
+            post.contiguous().unsqueeze(-1),
+            comb.contiguous(),
             projection,
             scale,
             base,
             gamma,
-            norm_eps,
-            hc_eps,
-            iterations,
-            new_residual,
-            y,
-            new_post,
-            new_comb,
-            new_pre,
-            out_fp8=out_fp8,
-            out_scale=out_scale,
-            out_gemm_scale=out_gemm_scale,
-            out_fp4=out_fp4,
-            out_fp4_scale=out_fp4_scale,
+            sinkhorn_iters=iterations,
+            rmsnorm_eps=norm_eps,
+            hc_norm_eps=norm_eps,
+            hc_pre_eps=hc_eps,
+            hc_post_scale=2.0,
+            sinkhorn_eps=hc_eps,
+            rmsnorm_scale=1.0,
+            y_sf_layout="col" if out_gemm_scale is not None else "row",
+            y_bf16=True,
+            y_fp8=out_fp8 is not None,
+            y_fp4=out_fp4 is not None,
+            y_fp4_sf_layout="row",
+            out=outputs,
         )
         return new_residual, y, new_post, new_comb, new_pre
     if out_fp4 is not None:

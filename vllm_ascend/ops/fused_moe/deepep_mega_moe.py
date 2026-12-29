@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""DeepEP MegaMoE peer backend for homogeneous Ascend 950 (28/32/36-core) EP groups."""
+"""DeepEP MegaMoE peer backend for Ascend 950 (28/32/36-core)."""
 
-import inspect
 from functools import partial
 from typing import Any
 
@@ -12,13 +11,7 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed.parallel_state import get_node_count, in_the_same_node_as
 from vllm.logger import logger
 
-from vllm_ascend.ascend_config import (
-    DEEPEP_MEGA_MOE_BACKEND,
-    DEEPEP_MEGA_MOE_OPT_BACKEND,
-    get_ascend_config,
-    is_activation_4bit_mega_moe_requested,
-)
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ascend_config import DEEPEP_MEGA_MOE_BACKEND, DEEPEP_MEGA_MOE_OPT_BACKEND, get_ascend_config
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import _BaseMegaMoEExperts
 from vllm_ascend.third_party.deepgemm import load_deepgemm_mega_gate
 
@@ -28,45 +21,7 @@ __all__ = [
     "DEEPEP_MEGA_MOE_BACKEND",
     "DEEPEP_MEGA_MOE_OPT_BACKEND",
     "DeepEpMegaMoEExperts",
-    "require_deepep_mega_moe",
 ]
-
-
-def _deepep_runtime_capabilities() -> tuple[str, int]:
-    """Check the public DeepEP MegaMoE entry points before any buffer collective."""
-    if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE):
-        raise RuntimeError("The hardware profile does not support MegaMoE")
-    from deep_ep_experimental import megamoe as mm  # type: ignore[import-not-found]
-
-    load_deepgemm_mega_gate()
-    config = get_current_vllm_config()
-    use_a4 = is_activation_4bit_mega_moe_requested(config)
-    capacity = config.scheduler_config.max_num_batched_tokens
-
-    kernel = "fp4_fp4_mega_moe" if use_a4 else "fp8_fp4_mega_moe"
-    for obj, name in (
-        (mm, kernel),
-        (mm, "SymmBuffer"),
-        (mm, "transform_weights_for_mega_moe"),
-        (mm.SymmBuffer, "mhc_outputs"),
-    ):
-        if not callable(getattr(obj, name, None)):
-            raise RuntimeError(f"DeepEP MegaMoE is missing {name}")
-    return kernel, capacity
-
-
-def require_deepep_mega_moe(group) -> None:
-    # A local import error must not strand peers in all_gather_object or SymmBuffer.
-    local: tuple[str, int] | str
-    try:
-        local = _deepep_runtime_capabilities()
-    except Exception as exc:
-        local = f"{type(exc).__name__}: {exc}"
-    reports = [None] * group.world_size
-    torch.distributed.all_gather_object(reports, local, group=group.cpu_group)
-    if any(isinstance(report, str) or report != reports[0] for report in reports):
-        details = ", ".join(f"rank {rank}: {report}" for rank, report in enumerate(reports))
-        raise RuntimeError(f"DeepEP MegaMoE is unavailable or inconsistent across EP ranks ({details})")
 
 
 def _ensure_nd(tensor: torch.Tensor) -> torch.Tensor:
@@ -87,44 +42,11 @@ def _nd_pair(pair, shared: bool, a4: bool):
     return data, scales.view(torch.float8_e8m0fnu)
 
 
-def _is_unsupported_layout_error(exc: ValueError) -> bool:
-    return "layout" in str(exc).lower()
-
-
-def _supports_symm_buffer_base(symm_buffer_cls) -> bool:
-    try:
-        params = inspect.signature(symm_buffer_cls).parameters.values()
-    except (TypeError, ValueError):
-        return False
-    return any(
-        (param.name == "base" and param.kind is not inspect.Parameter.POSITIONAL_ONLY)
-        or param.kind is inspect.Parameter.VAR_KEYWORD
-        for param in params
-    )
-
-
 def _resolve_ranks_per_node(group) -> int:
-    # Each DP worker can see just its own NPU. LL needs the number of EP peers
-    # on the same node, irrespective of the worker's device visibility.
     if get_node_count() == 1:
         return group.world_size
     ranks_per_node = sum(in_the_same_node_as(group.cpu_group))
-    if ranks_per_node <= 0 or group.world_size % ranks_per_node != 0:
-        return 0
-    return ranks_per_node
-
-
-def _validate_ll_eplb(config, *, uses_ll: bool, preconverted_ll: bool) -> None:
-    if not uses_ll or preconverted_ll or not getattr(config.parallel_config, "enable_eplb", False):
-        return
-    eplb_cfg = getattr(get_ascend_config(), "eplb_config", None)
-    if getattr(eplb_cfg, "mode", None) != "static":
-        raise ValueError(
-            "DeepEP MegaMoE low-latency path without pre-converted LL weights does not support "
-            "dynamic EPLB because it caches private transposed weight panels (_ll_panels) that "
-            "are not refreshed after online expert migration. Upgrade DeepEP to a wheel with "
-            "pre-converted LL weight support, disable --enable-eplb, or use static EPLB placement."
-        )
+    return ranks_per_node if ranks_per_node > 0 and group.world_size % ranks_per_node == 0 else 0
 
 
 class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
@@ -132,22 +54,20 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
         super().__init__(layer)
         if self.mma_type != "fp8xfp4":
             raise ValueError("DeepEP MegaMoE only supports W4A8/W4A4 MXFP4 routed weights")
-        from deep_ep_experimental import megamoe as mm
+        from deep_ep_experimental import megamoe as mm  # type: ignore[import-not-found]
 
         config = get_current_vllm_config()
         a4 = self.use_activation_4bit
         self.mega_gate = load_deepgemm_mega_gate()
         self.kernel = mm.fp4_fp4_mega_moe if a4 else mm.fp8_fp4_mega_moe
 
-        # The target loads before DSpark. All layers with the same shape share
-        # one buffer; draft layouts reuse the target runtime and workspace
-        # through DeepEP's public SymmBuffer(..., base=...) API.
+        # Target layers load before DSpark. Same-shape layers share one buffer;
+        # draft layers reuse the target workspace via SymmBuffer(..., base=...).
         shape = self.num_experts, self.max_tokens, self.topk, self.hidden, self.intermediate
         key = (*shape, self.num_shared_experts, a4)
         buffers = vars(self._group).setdefault("_deepep_mega_moe_buffers", {})
         new_buffer = key not in buffers
-        base_entry = next(iter(buffers.values()), None) if new_buffer else None
-        base = None if base_entry is None else base_entry[0]
+        base = None if not new_buffer or not buffers else next(iter(buffers.values()))[0]
         if new_buffer:
             buffers[key] = self._create_buffer(mm, shape, base=base)
         self.buffer, self._gate_ids_i64 = buffers[key]
@@ -158,7 +78,17 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
 
         uses_ll = bool(getattr(self.buffer, "uses_ll", False))
         self._w13, self._w2, shared, l1, l2, preconverted_ll = self._pack_weights(mm, layer, uses_ll=uses_ll)
-        _validate_ll_eplb(config, uses_ll=uses_ll, preconverted_ll=preconverted_ll)
+        eplb_cfg = getattr(get_ascend_config(), "eplb_config", None)
+        if (
+            uses_ll
+            and not preconverted_ll
+            and getattr(config.parallel_config, "enable_eplb", False)
+            and getattr(eplb_cfg, "mode", None) != "static"
+        ):
+            raise ValueError(
+                "DeepEP LL path without pre-converted weights does not support dynamic EPLB; "
+                "upgrade DeepEP, disable --enable-eplb, or use static EPLB."
+            )
         self.shared_l1_weights, self.shared_l2_weights = l1, l2
         layer.w13_weight.data, layer.w13_weight_scale.data = self._w13[:2]
         layer.w2_weight.data, layer.w2_weight_scale.data = self._w2[:2]
@@ -192,9 +122,8 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
         routed_inputs = ((layer.w13_weight, layer.w13_weight_scale), (layer.w2_weight, layer.w2_weight_scale))
 
         def pack_wave(first, second, shared: bool = False):
-            # Under variable_token_counts=True, each W4A8 buffer routes statically
-            # to URMA (untiled fused NZ) or MTE (tiled NZ). Materializing only the
-            # active layout avoids layout="auto" keeping both 34 GiB copies in HBM.
+            # Materialize only the active W4A8 layout (URMA vs MTE) to avoid layout="auto"
+            # keeping two ~34 GiB weight copies in HBM.
             options: dict[str, Any]
             if a4:
                 layout, options = "a4w4_nd", {}
@@ -212,16 +141,19 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
             ll_layout = "a4w4_ll" if a4 else "a8w4_ll"
 
             def pack_ll(first, second, shared: bool = False):
-                l1_pair, l2_pair = _nd_pair(first, shared, a4), _nd_pair(second, shared, a4)
-                layout = "ll" if shared else ll_layout
-                return mm.transform_weights_for_mega_moe(l1_pair, l2_pair, shared=shared, layout=layout)
+                return mm.transform_weights_for_mega_moe(
+                    _nd_pair(first, shared, a4),
+                    _nd_pair(second, shared, a4),
+                    shared=shared,
+                    layout="ll" if shared else ll_layout,
+                )
 
             try:
                 w13, w2 = pack_ll(*routed_inputs)
                 shared, l1, l2 = self._prepare_shared_weights(layer, partial(pack_ll, shared=True))
                 return w13, w2, shared, l1, l2, True
             except ValueError as exc:
-                if not _is_unsupported_layout_error(exc):
+                if "layout" not in str(exc).lower():
                     raise
 
         w13, w2 = pack_wave(*routed_inputs)
@@ -230,23 +162,13 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
 
     @torch.no_grad()
     def _create_buffer(self, mm, shape, *, base=None):
-        group = self._group
-        options: dict[str, Any] = {}
-        if base is not None:
-            if not _supports_symm_buffer_base(mm.SymmBuffer):
-                raise RuntimeError(
-                    "DeepEP MegaMoE requires SymmBuffer(..., base=...) support to reuse "
-                    "the target symmetric buffer across distinct model shapes (such as DSpark draft layers)."
-                )
-            options["base"] = base
-        # Leave collective prepare() uncalled so DeepEP uses the shared capacity
-        # dynamically across variable per-rank token counts and ACLGraph sizes.
+        options: dict[str, Any] = {"base": base} if base is not None else {}
         buffer = mm.SymmBuffer(
-            group.device_group,
+            self._group.device_group,
             *shape,
             num_shared_experts=self.num_shared_experts,
             mma_type="fp4xfp4" if self.use_activation_4bit else "fp8xfp4",
-            ranks_per_node=_resolve_ranks_per_node(group),
+            ranks_per_node=_resolve_ranks_per_node(self._group),
             route_weight_before_quant=self.max_tokens <= _PREWEIGHT_MAX_TOKENS,
             variable_token_counts=True,
             **options,
@@ -262,9 +184,20 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
         self.buffer.topk_idx[:1].fill_(-1)
         self.buffer.topk_weights[:1].zero_()
 
-    def _launch(self, kernel_out):
+    def apply(self, layer, x, topk_weights, topk_ids, *, gate=None, prequantized_mx=None, image_token_mask=None):
+        from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
+
+        count = x.shape[0]
+        out = torch.empty((count or 1, self.hidden), dtype=torch.bfloat16, device=x.device)
+        if count:
+            self._stage_activations(x, count, prequantized_mx, gate)
+            self._stage_routing(layer, x, count, topk_weights, topk_ids, gate, image_token_mask)
+        else:
+            self._stage_masked_row()
+        if self.expert_tokens is not None:
+            self.expert_tokens.zero_()
         self.kernel(
-            kernel_out,
+            out,
             self._w13,
             self._w2,
             self.buffer,
@@ -273,19 +206,4 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
             cumulative_local_expert_recv_stats=self.expert_tokens,
             activation_clamp=self.activation_clamp,
         )
-
-    def apply(self, layer, x, topk_weights, topk_ids, *, gate=None, prequantized_mx=None, image_token_mask=None):
-        from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
-
-        count = x.shape[0]
-        launch_bs = count or 1
-        out = torch.empty((launch_bs, self.hidden), dtype=torch.bfloat16, device=x.device)
-        if count:
-            self._stage_activations(x, count, prequantized_mx, gate)
-            self._stage_routing(layer, x, count, topk_weights, topk_ids, gate, image_token_mask)
-        else:
-            self._stage_masked_row()
-        if self.expert_tokens is not None:
-            self.expert_tokens.zero_()
-        self._launch(out)
         return FusedExpertsResult(routed_out=out[:count], expert_tokens=self.expert_tokens)
