@@ -10,9 +10,9 @@ from typing import Any
 
 from vllm.config import VllmConfig
 from vllm.logger import logger
-from vllm.v1.core.kv_cache_utils import partial_hash_hits_enabled, resolve_dcp_kv_block_size
+from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec, is_quantized_kv_cache
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_backing_bytes,
@@ -46,7 +46,6 @@ class PoolCachePolicy:
     use_layerwise = False
     enable_partial_hash_hits = False
     layerwise_pmu = False
-    pmu_namespace = ""
 
     def _init_transfer_policy(self, vllm_config: VllmConfig, use_layerwise: bool) -> None:
         transfer = vllm_config.kv_transfer_config
@@ -97,23 +96,19 @@ class PoolCachePolicy:
         self.enable_partial_hash_hits = fine_grained and (not self.use_layerwise or self.layerwise_pmu)
 
     def _supports_layerwise_pmu(self, config: KVCacheConfig) -> bool:
-        # Both roles resolve this before constructing the coordinator. Offload
-        # and worker topology fields are not initialized yet.
+        # Core resolves APC and manager support into the hit alignment, including
+        # when the hash size is inferred from the cache groups.
         engine = self.vllm_config
-        cache = engine.cache_config
-        if getattr(cache, "prefix_match_unit", None) != self.hash_block_size:
-            return False
         parallel = engine.parallel_config
         extra = engine.kv_transfer_config.kv_connector_extra_config
         spec = engine.speculative_config
-        groups = [config.kv_cache_groups[g] for g in self.cacheable_group_ids]
-        managers = [g.manager_cls for g in groups]
+        managers = {config.kv_cache_groups[g].manager_cls for g in self.cacheable_group_ids}
         supported = (
-            cache.enable_prefix_caching
-            and config.cache_hit_alignment_tokens == self.hash_block_size
-            and set(managers) == {FullAttentionManager, MambaManager}
-            and partial_hash_hits_enabled(groups, self.hash_block_size, manager_classes=managers)
-            and getattr(cache, "cache_dtype", "auto") in ("auto", "bfloat16", "bf16")
+            config.cache_hit_alignment_tokens == self.hash_block_size
+            and managers == {FullAttentionManager, MambaManager}
+            # Tail byte ranges assume each attention component scales with the token count.
+            and not is_quantized_kv_cache(engine.cache_config.cache_dtype)
+            # Other drafters may require additional cache groups or checkpoint handling.
             and (spec is None or spec.method == "mtp")
             and parallel.pipeline_parallel_size == 1
             and parallel.prefill_context_parallel_size == 1
@@ -125,7 +120,6 @@ class PoolCachePolicy:
         )
         if supported:
             steps = spec.num_speculative_tokens if spec is not None else 0
-            self.pmu_namespace = f"{self.hash_block_size}:{self.num_hash_lookahead_tokens}:mtp{steps}"
             logger.info(
                 "Layerwise PMU enabled: unit=%d, pages=%s, lookahead=%d, MTP steps=%d",
                 self.hash_block_size,

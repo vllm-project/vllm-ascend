@@ -87,7 +87,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
     AscendStoreKVConnectorStats,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.partial_hits import lookup_partial_hit
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     KeyMetadata,
     block_hash_to_str,
@@ -1277,7 +1276,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             def query(candidates):
                 keys, counts = [], []
                 prefixes = {g: self.token_database._get_key_prefix(g) for g in coordinator.cacheable_group_ids}
-                for group, _, value in candidates:
+                for group, value in candidates:
                     variants = self._expand_lookup_key_variants(
                         prefixes[group] + block_hash_to_str(value), group, include_all_ranks
                     )
@@ -1285,8 +1284,8 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                     counts.append(len(variants))
                 return self._iter_present_lookup_candidates(keys, counts)
 
-            return lookup_partial_hit(
-                coordinator, block_hashes, token_len, hbm_hit_tokens, self.kv_role != "kv_producer", query
+            return coordinator.lookup_partial_hit(
+                block_hashes, token_len, hbm_hit_tokens, self.kv_role != "kv_producer", query
             )
 
         def query_group_hits(

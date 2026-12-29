@@ -24,6 +24,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     MEMCACHE_SSD_HIT_GVA,
     get_partial_block_index,
     load_hashes,
+    save_hashes,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
     LayerwiseDataPlane,
@@ -34,7 +35,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     LoadSpec,
     ReqMeta,
     block_hash_to_str,
-    get_block_hashes,
 )
 
 if TYPE_CHECKING:
@@ -299,8 +299,6 @@ class GvaDataPlane(LayerwiseDataPlane):
         for request in requests:
             if request.can_save is None or not request.can_save:
                 continue
-            block_hashes = request.block_hashes
-
             all_group_gvas: list[np.ndarray] = []
             all_group_block_ids: list[np.ndarray] = []
             all_group_save_keys: list[str] = []
@@ -325,22 +323,16 @@ class GvaDataPlane(LayerwiseDataPlane):
                     if endpoint_block >= len(block_ids_by_group) or block_ids_by_group[endpoint_block] == NULL_BLOCK_ID:
                         raise ValueError("Recurrent cache endpoint has no allocated state page")
                 alloc_size, _ = self.group_object_layout(group_id)
-                boundary_hashes = request.transfer.boundary_hashes
-                group_block_hashes = (
-                    boundary_hashes[group_id]
-                    if boundary_hashes is not None
-                    else get_block_hashes(block_hashes, effective_block_size, worker.hash_block_size)
+                group_block_hashes, save_end_block = save_hashes(
+                    request, group_id, effective_block_size, worker.hash_block_size
                 )
 
                 save_start_block = request.save_start_token // effective_block_size
                 partial_block_index = get_partial_block_index(
                     request.target_token_len, effective_block_size, len(group_block_hashes), worker.layerwise_offload
                 )
-                save_end_block = (
-                    len(group_block_hashes)
-                    if boundary_hashes is not None
-                    else worker._layerwise_save_full_end(request, effective_block_size, partial_block_index)
-                )
+                if worker.layerwise_offload:
+                    save_end_block = worker._layerwise_save_full_end(request, effective_block_size, partial_block_index)
                 if request.load_spec is not None and not request.load_spec.layerwise_previous_step:
                     save_start_block = request.load_spec.clamp_save_start(save_start_block, effective_block_size)
                 group_store_mask = (
@@ -718,7 +710,6 @@ class GvaDataPlane(LayerwiseDataPlane):
                 effective_block_size,
                 worker.hash_block_size,
                 cached_tokens,
-                getattr(worker, "pmu_namespace", ""),
             )
             load_start_block = (
                 0 if worker.layerwise_offload else request.load_spec.vllm_cached_tokens // effective_block_size

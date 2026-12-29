@@ -401,7 +401,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         partial_tail_offloads: list[tuple[int, int, int]],
     ) -> bool:
         assert self.connector_scheduler is not None
-        if self.connector_scheduler.use_layerwise and not self.connector_scheduler.layerwise_pmu:
+        if self.connector_scheduler.use_layerwise:
             return False
         return self.connector_scheduler.register_finished_partial_tail(request, block_ids, partial_tail_offloads)
 
@@ -610,10 +610,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             assert self.connector_worker is not None
             worker = cast(LayerwiseKVPoolWorker, self.connector_worker)
             if self.has_connector_metadata():
-                meta = self._get_connector_metadata()
-                worker.save_dflash_draft_kv(meta)
-                if worker.layerwise_pmu:
-                    worker.finish_boundary_saves(meta)
+                worker.save_dflash_draft_kv(self._get_connector_metadata())
             return
 
         assert self.connector_worker is not None

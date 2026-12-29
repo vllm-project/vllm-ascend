@@ -64,14 +64,16 @@ This bulk fast path uses physical-page-major object contents instead of the prev
 
 ### Reuse a partial page with layerwise pooling
 
-For hybrid models with full attention and aligned Mamba state, enable prefix caching, set `use_layerwise` to `true` on the Memcache or Mooncake store connector, and set `--prefix-match-unit` to a supported divisor of the cache page size.
+For hybrid models with full attention and aligned Mamba state, enable prefix caching and set `use_layerwise` to `true` on the Memcache or Mooncake store connector.
+Layerwise pooling uses the hit alignment that vLLM resolves for the cache groups. To request a specific alignment, set `--prefix-match-unit` to a supported divisor of the cache page sizes.
 For example, with 896-token pages and `--prefix-match-unit 128`, a request can reuse 6400 tokens when the pool has the required attention data and a Mamba checkpoint at token 6400.
 Without that checkpoint, the pool can only restore an earlier valid boundary.
 
 Keep the layer caches resident, use matching tensor parallel layouts, and set pipeline, prefill context and decode context parallel sizes to 1.
 Use the same prefix match unit and MTP settings across instances sharing a pool.
 This path supports MTP or no speculative decoding.
-Omit `--prefix-match-unit` to keep whole-page layerwise reuse.
+If you omit `--prefix-match-unit`, vLLM can still select a finer alignment when cache groups have different page sizes.
+The connector saves only the Mamba checkpoints supplied by vLLM during a forward step. A prefill chunk ending on a page boundary does not guarantee a reusable checkpoint.
 
 ### Prefix Cache Retention
 

@@ -747,7 +747,8 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
                     if req_meta is not None:
                         meta.add_request(req_meta)
 
-        if self.use_layerwise and not self.enable_partial_hash_hits:
+        # Layerwise saves are submitted only by the model's forward hooks.
+        if self.use_layerwise and (not self.enable_partial_hash_hits or not scheduler_output.num_scheduled_tokens):
             return meta
 
         state = getattr(scheduler_output, "kv_connector_block_state", None)
@@ -775,23 +776,18 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             request = self._unfinished_requests.get(req_id)
             if tracker is None or request is None or not self.can_put:
                 continue
-            tail = None
-            if self.use_layerwise:
-                tail = get_reusable_prefix_length(
-                    tracker.num_prompt_tokens or 0, coord.num_hash_lookahead_tokens, coord.hash_block_size
-                )
+            # Core selects checkpoint positions. Layerwise needs an exact hash for each source.
             accepted = [
                 BoundaryPut(group, block, boundary)
                 for group, block, boundary in entries
                 if group in coord.mamba_group_ids
-                and block != NULL_BLOCK_ID
+                and block > NULL_BLOCK_ID
                 and boundary <= (tracker.prefill_end_tokens or tracker.num_prompt_tokens or 0)
                 and (
-                    tail is None
+                    not self.use_layerwise
                     or (
                         0 < boundary <= len(request[0].block_hashes) * coord.hash_block_size
                         and boundary % coord.hash_block_size == 0
-                        and (boundary % self.grouped_block_size[group] == 0 or boundary == tail)
                     )
                 )
             ]
@@ -992,15 +988,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
     ) -> bool:
         """Queue and pin a finish-time tail for the next connector step."""
         if self.use_layerwise:
-            if not self.enable_partial_hash_hits:
-                return False
-            tail = get_reusable_prefix_length(
-                request.num_prompt_tokens, self.num_hash_lookahead_tokens, self.hash_block_size
-            )
-            if not tail or tail > len(request.block_hashes) * self.hash_block_size:
-                return False
-            if any(end != tail for _, _, end in partial_tail_offloads):
-                return False
+            return False
         if not self.can_put or not partial_tail_offloads:
             return False
         tracker = self._request_trackers.get(request.request_id)

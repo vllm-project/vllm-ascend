@@ -69,9 +69,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     LayerLoadTask,
     LayerTransferTask,
     SharedBlockData,
-    boundary_save_view,
     get_partial_block_index,
     masked_block_runs,
+    prepare_pmu_requests,
     sliding_window_pages,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import make_data_plane
@@ -146,10 +146,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._step_load_keys: set[str] = set()
         self._scheduler_gva_read_lease: SchedulerGvaReadLease | None = None
         self._uses_scheduler_lease = False
-        # Pending scheduler read lease completions: event_id -> 1 for this worker.
-        # build_connector_worker_meta() drains these so each completion is reported once.
-        self._completed_scheduler_read_leases: dict[int, int] = {}
-        self._completed_boundary_saves: dict[int, int] = {}
+        self._completed_transfers = AscendStoreKVConnectorWorkerMetadata()
         # Request ID -> cache group ID -> request block index -> private pool key.
         self._snapshot_keys: dict[str, dict[int, dict[int, str]]] = {}
         self._snapshot_batch_id: str | None = None
@@ -624,15 +621,19 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         return
 
     def get_finished(self, finished_req_ids: set[str], meta: AscendConnectorMetadata) -> tuple[set[str], set[str]]:
-        if self.layerwise_pmu:
-            # A finish-only dispatch has no attention hooks or forward save callback.
-            self.finish_boundary_saves(meta)
         if self._snapshot_keys or self._block_key_snapshots:
             for req_id in finished_req_ids | meta.preempted_req_ids:
                 self._snapshot_keys.pop(req_id, None)
                 self._block_key_snapshots.pop(req_id, None)
-        if (self._step_load_keys or self._uses_scheduler_lease) and self.kv_recv_thread is not None:
-            self._drain_attention_transfers(full=True)
+        drain_recv = bool(self._step_load_keys or self._uses_scheduler_lease) and self.kv_recv_thread is not None
+        saves = [r for r in meta.requests if r.event_id is not None] if self.layerwise_pmu else ()
+        if drain_recv or saves:
+            # Core may recycle source blocks as soon as the workers report completion.
+            self._drain_attention_transfers(drain_recv=drain_recv, full=True)
+            for request in saves:
+                assert request.event_id is not None
+                self._completed_transfers.completed_save_events[request.event_id] = 1
+                request.event_id = None
         if self._step_load_keys:
             keys, self._step_load_keys = list(self._step_load_keys), set()
             result = self.m_store.batch_remove_lease(keys)
@@ -642,31 +643,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self._release_layerwise_requests_terminal(finished_req_ids)
         scheduler_lease = meta.scheduler_gva_read_lease
         if scheduler_lease is not None:
-            self._completed_scheduler_read_leases[scheduler_lease.event_id] = 1
+            self._completed_transfers.completed_events[scheduler_lease.event_id] = 1
             meta.scheduler_gva_read_lease = None
         return super().get_finished(finished_req_ids, meta)
 
-    def finish_boundary_saves(self, metadata: AscendConnectorMetadata) -> None:
-        """Fence checkpoint readers before returning Core's exact source blocks."""
-        events = {r.event_id: 1 for r in metadata.requests if r.event_id is not None}
-        if not events:
-            return
-        # Finish-only jobs can arrive on a step without any scheduled tokens.
-        # Layers already queued by the normal hooks stay in their original order.
-        for layer, tasks in enumerate(self.layer_save_tasks):
-            if tasks and layer not in self._attention_saved_layers:
-                self._submit_layer_save(layer)
-        self._drain_attention_transfers(drain_recv=False, full=True)
-        self._completed_boundary_saves.update(events)
-        for request in metadata.requests:
-            request.event_id = None
-
     def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
-        saves = getattr(self, "_completed_boundary_saves", {})
-        if self._completed_scheduler_read_leases or saves:
-            meta = AscendStoreKVConnectorWorkerMetadata(self._completed_scheduler_read_leases, saves)
-            self._completed_scheduler_read_leases = {}
-            self._completed_boundary_saves = {}
+        meta = self._completed_transfers
+        if meta.completed_events or meta.completed_save_events:
+            self._completed_transfers = AscendStoreKVConnectorWorkerMetadata()
             return meta
         return super().build_connector_worker_meta()
 
@@ -1107,8 +1091,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         for request in requests:
             if request.can_save is None or not request.can_save:
                 continue
-            if self.layerwise_pmu and request.transfer.boundary_hashes is not None:
-                count = len(request.transfer.boundary_hashes[group_id])
+            if self.layerwise_pmu and request.transfer.boundary_tokens is not None:
+                count = len(request.transfer.boundary_tokens[group_id])
                 if count:
                     request_block_ranges.append(LayerBlockRange(request, 0, count))
                 continue
@@ -1707,14 +1691,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         for request, masks in zip(requests, store_masks, strict=True):
             request.transfer.store_masks = masks
         if self.layerwise_pmu:
-            # Keep the live block table for GETs and normal saves. Both data planes
-            # consume the same additional compact rows for standalone checkpoints.
-            views = [
-                boundary_save_view(r, self.grouped_block_size, self.hash_block_size, self.pmu_namespace)
-                for r in requests
-                if r.boundary_puts and r.can_save
-            ]
-            requests = [r for r in requests if r.save_end_token or r.load_spec is not None] + views
+            requests = prepare_pmu_requests(requests, self.num_kv_cache_groups, self.hash_block_size)
         if prefetch_first_layer:
             assert isinstance(self._data_plane, BlockKeyDataPlane)
             group_requests = self._data_plane.prepare_sessions(

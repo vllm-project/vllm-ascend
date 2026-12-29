@@ -25,7 +25,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, RSWA
 
 from vllm_ascend.core.kv_cache_interface import supports_bounded_replay
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import load_hashes
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import load_hashes, save_hashes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
     LayerwiseDataPlane,
 )
@@ -328,24 +328,19 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 result[group].append(view)
                 view.transfer.load_key_block_offset = 0
                 ids = request.block_ids_by_group[group]
-                boundary_hashes = request.transfer.boundary_hashes
-                hashes = (
-                    boundary_hashes[group]
-                    if boundary_hashes is not None
-                    else get_block_hashes(request.block_hashes, block_size, worker.hash_block_size)
-                )
+                hashes, save_end = save_hashes(request, group, block_size, worker.hash_block_size)
                 load_mask = load_masks[group] if load_masks is not None else None
                 store_mask = request.transfer.store_masks[group] if request.transfer.store_masks is not None else None
 
                 def key(index, group=group, hashes=hashes):
                     return worker._make_layerwise_full_key(group, block_hash_to_str(hashes[index]))
 
-                if not resident_prefix and boundary_hashes is None:
+                if not resident_prefix and request.transfer.boundary_tokens is None:
                     start = request.load_spec.vllm_cached_tokens // block_size if request.load_spec is not None else 0
                     load_values, load_end = hashes, cached_tokens // block_size
                     if request.load_spec is not None and request.load_spec.tail_key_boundaries:
                         load_values, load_end = load_hashes(
-                            request, group, block_size, worker.hash_block_size, cached_tokens, worker.pmu_namespace
+                            request, group, block_size, worker.hash_block_size, cached_tokens
                         )
                         if any(
                             i >= len(ids) or ids[i] == NULL_BLOCK_ID
@@ -376,11 +371,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                         get_slots.append((view, name, ids[index], index))
 
                 start = request.save_start_token // block_size
-                end = (
-                    len(hashes)
-                    if boundary_hashes is not None
-                    else min(request.save_end_token // block_size, len(hashes), len(ids))
-                )
+                end = min(save_end, len(hashes), len(ids))
                 if request.load_spec is not None:
                     start = request.load_spec.clamp_save_start(start, block_size)
                 view.save_end_token = end * block_size

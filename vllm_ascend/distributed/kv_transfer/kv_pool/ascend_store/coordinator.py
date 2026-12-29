@@ -16,6 +16,7 @@ from vllm.v1.kv_cache_interface import KVCacheGroup, prefix_lookup_groups
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     infer_cacheable_group_ids,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import StoreLookupResult, TailKeyBoundary
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_bytes,
     get_block_hashes,
@@ -188,6 +189,48 @@ class AscendStoreCoordinator:
         )
         masks = tuple([block is not cached_block_pool.null_block for block in blocks] for blocks in blocks_per_group)
         return masks, hit_length
+
+    def lookup_partial_hit(
+        self,
+        block_hashes: Sequence[BlockHash],
+        prompt_tokens: int,
+        local_tokens: int,
+        apply_eagle: bool,
+        query: Callable[[list[tuple[int, BlockHash]]], Iterable[int]],
+    ) -> StoreLookupResult:
+        """Probe nonlocal candidates once and resolve each group's tail key.
+
+        Sparse checkpoints need not be contiguous. The backend returns the
+        indices of present (group, hash) candidates.
+        """
+        unit = self.hash_block_size
+        hashes = block_hashes[: prompt_tokens // unit]
+        if not hashes:
+            return StoreLookupResult(0)
+        candidates = [
+            (group, hashes[i]) for group in self.cacheable_group_ids for i in range(local_tokens // unit, len(hashes))
+        ]
+        present = {(candidates[i][0], block_hash_to_bytes(candidates[i][1])) for i in query(candidates)}
+        pool = ExternalCachedBlockPool(unit, present, num_hash_lookahead_tokens=self.num_hash_lookahead_tokens)
+        hit = self.find_partial_hit_tokens(
+            hashes, prompt_tokens, pool, hbm_hit_tokens=local_tokens, apply_eagle=apply_eagle
+        )
+        if hit <= local_tokens:
+            return StoreLookupResult(hit)
+
+        boundaries = []
+        for group in self.cacheable_group_ids:
+            page = self.group_effective_block_sizes[group]
+            # A later attention key in the same page can supply a shorter prefix.
+            # Recurrent state must be the exact checkpoint accepted by Core.
+            end = hit if group in self.mamba_group_ids else cdiv(hit, page) * page
+            for index in range(hit // unit - 1, min(end // unit, len(hashes))):
+                if pool.contains(group, hashes[index]):
+                    boundaries.append(TailKeyBoundary(group, (index + 1) * unit))
+                    break
+            else:
+                raise ValueError(f"No recoverable tail value for group {group} at {hit}")
+        return StoreLookupResult(hit, tuple(boundaries))
 
     def find_partial_hit_tokens(
         self,

@@ -5,7 +5,6 @@ from uuid import uuid4
 
 from vllm.config import VllmConfig
 from vllm.logger import logger
-from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -29,18 +28,15 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     LAYERWISE_READ_LEASE_TTL_MS,
     MEMCACHE_SSD_HIT_GVA,
     load_hashes,
-    public_hash,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     AscendStoreKVConnectorWorkerMetadata,
-    BoundaryPut,
     LoadSpec,
     ReqMeta,
     SchedulerGvaReadLease,
     StoreLookupResult,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.partial_hits import lookup_partial_hit
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import block_hash_to_str, get_block_hashes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import BaseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state import RequestTracker
@@ -164,7 +160,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 block_size = self.grouped_block_size[group_id]
                 first_block = 0 if self.layerwise_offload else load_spec.vllm_cached_tokens // block_size
                 block_hashes, end_block = load_hashes(
-                    request, group_id, block_size, self.hash_block_size, pool_hit_tokens, self.pmu_namespace
+                    request, group_id, block_size, self.hash_block_size, pool_hit_tokens
                 )
                 load_mask = load_masks_by_group[group_id] if load_masks_by_group is not None else None
                 for block_index in range(first_block, end_block):
@@ -276,31 +272,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
     def _process_hit_without_alloc(self, hit_tokens: int) -> bool:
         return not self.layerwise_pmu and hit_tokens > 0
 
-    def _apply_current_save_block_ids(self, meta: AscendConnectorMetadata, output: SchedulerOutput) -> None:
-        super()._apply_current_save_block_ids(meta, output)
-        # Core may skip a page-aligned prefill checkpoint under sparse retention.
-        # Only the state at the current chunk end is live when the layer hook runs.
-        for req in meta.requests:
-            end = req.save_end_token
-            if not (
-                req.can_save
-                and end
-                and end == req.completed_token_len
-                and end < (req.num_prompt_tokens or 0)
-                and end <= len(req.block_hashes) * self.hash_block_size
-                and not output.scheduled_spec_decode_tokens.get(req.req_id)
-            ):
-                continue
-            puts = req.boundary_puts or []
-            for group in self.num_mamba_speculative_blocks_by_group:
-                count, remainder = divmod(end, self.grouped_block_size[group])
-                if remainder or any(p.group_id == group and p.num_tokens == end for p in puts):
-                    continue
-                ids = req.block_ids_by_group[group]
-                if count <= len(ids) and ids[count - 1] != NULL_BLOCK_ID:
-                    puts.append(BoundaryPut(group, ids[count - 1], end))
-            req.boundary_puts = puts
-
     def _build_req_meta(
         self,
         request_tracker: RequestTracker,
@@ -363,18 +334,14 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
 
             def query(candidates):
                 keys = [
-                    self._make_layerwise_hit_check_keys(
-                        group, public_hash(value, end, self.grouped_block_size[group], self.pmu_namespace)
-                    )
-                    for group, end, value in candidates
+                    self._make_layerwise_hit_check_keys(group, block_hash_to_str(value)) for group, value in candidates
                 ]
                 return (i for i, hit in enumerate(self._query_layerwise_block_hits(keys)) if hit)
 
             hashes = request.block_hashes
             if reuse_limit is not None:
                 hashes = hashes[: reuse_limit // self.hash_block_size]
-            return lookup_partial_hit(
-                self.cache_coordinator,
+            return self.cache_coordinator.lookup_partial_hit(
                 hashes,
                 num_prompt_tokens,
                 num_computed_tokens,
