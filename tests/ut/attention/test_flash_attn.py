@@ -347,9 +347,12 @@ FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
 @pytest.mark.parametrize("device", ["A2", "A3", "A5"])
 @pytest.mark.parametrize("method", ["dflash", "dspark"])
 def test_dense_draft_keeps_fia_target(monkeypatch, dflash2_config, device, method):
+    from vllm.config import set_current_vllm_config
+
     from vllm_ascend.attention import backend_selector
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
+    from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 
     config = dflash2_config
     config.model_config.hf_config.architectures = ["LlamaForCausalLM"]
@@ -383,20 +386,20 @@ def test_dense_draft_keeps_fia_target(monkeypatch, dflash2_config, device, metho
     draft.model_arch_config.total_num_kv_heads = 8
     assert _select_attn_backend_cls(selector) == expected
 
-    # Each load has its own config. DFlash retains the C8 target's quant_config.
+    # DFlash retains the target's quant_config while loading the draft.
+    draft.model = "draft"
     draft.quantization = "ascend"
+    resolve = Mock()
+    monkeypatch.setattr("vllm.model_executor.models.utils.get_draft_quant_config", resolve)
     for c8 in (True, False):
         config = SimpleNamespace(**vars(dflash2_config))
-        quant = SimpleNamespace(enable_c8_quant=c8)
-        config.quant_config = quant if method == "dspark" else SimpleNamespace(enable_c8_quant=True)
-        resolve = Mock(return_value=quant)
-        monkeypatch.setattr("vllm.model_executor.models.utils.get_draft_quant_config", resolve)
-        if device == "A5":
-            assert _select_attn_backend_cls(selector._replace(head_size=160)) == FIA
-            resolve.assert_not_called()
-        for _ in range(2):
-            assert _select_attn_backend_cls(selector) == (FIA if c8 else expected)
-        assert resolve.call_count == (1 if method == "dflash" else 0)
+        quant = AscendModelSlimConfig({"kv_cache_type": "C8" if c8 else "FLOAT"})
+        config.quant_config = quant if method == "dspark" else SimpleNamespace(enable_c8_quant=not c8)
+        with set_current_vllm_config(config):
+            quant.maybe_update_config(draft.model)
+            for dtype in ("auto", "bfloat16"):
+                assert _select_attn_backend_cls(selector._replace(kv_cache_dtype=dtype)) == (FIA if c8 else expected)
+    resolve.assert_not_called()
 
 
 @pytest.mark.parametrize(

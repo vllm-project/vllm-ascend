@@ -49,24 +49,10 @@ def is_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | None) -> bool:
 
 def _draft_uses_c8(config: VllmConfig) -> bool:
     """ModelSlim can install the C8 FIA implementation even with cache dtype auto."""
-    spec = config.speculative_config
-    if spec.method == "dspark":
-        # The DSpark loader already replaced the target's quantization config.
-        return getattr(getattr(config, "quant_config", None), "enable_c8_quant", False) is True
-
-    if getattr(spec.draft_model_config, "quantization", None) != "ascend":
-        return False
-
-    # TODO: Reuse the draft quant_config when DFlash exposes it like DSpark.
-    # Until then resolve it once on the loader's private config. ModelSlim
-    # replaces the impl after selection, too late to change FA3 metadata.
-    uses_c8 = getattr(config, "_ascend_dflash_uses_c8", None)
-    if uses_c8 is None:
-        from vllm.model_executor.models.utils import get_draft_quant_config
-
-        uses_c8 = getattr(get_draft_quant_config(config), "enable_c8_quant", False) is True
-        config._ascend_dflash_uses_c8 = uses_c8
-    return uses_c8
+    if config.speculative_config.method == "dflash":
+        return getattr(config, "_ascend_dflash_uses_c8", False) is True
+    # DSpark replaces the target's quant_config with the draft's.
+    return getattr(getattr(config, "quant_config", None), "enable_c8_quant", False) is True
 
 
 def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | None) -> bool:
