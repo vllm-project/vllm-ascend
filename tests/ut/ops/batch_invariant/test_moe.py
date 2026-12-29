@@ -35,9 +35,9 @@ def install(monkeypatch):
     monkeypatch.setattr(context, "_MOE_COMM_SELECTORS", original)
 
     def publish():
-        group = BatchInvariantBindings.collect(make_moe_selector.__batch_invariant_binding__)
-        group.install()
-        group.verify()
+        group = BatchInvariantBindings()
+        group.install(make_moe_selector.__batch_invariant_binding__)
+        return group
 
     return publish
 
@@ -93,3 +93,11 @@ def test_preserves_native_arguments_and_special_layout(config, monkeypatch, case
     args = (256, config, 128, case == "draft", context.QuantType.W4A8MXFP)
     assert make_moe_selector(original)(*args) is original.return_value
     original.assert_called_once_with(*args)
+
+
+def test_verify_detects_policy_overwritten_in_place(install):
+    group = install()
+    policy = context.MoECommPolicy.CAPACITY_AND_WORLD_SIZE
+    context._MOE_COMM_SELECTORS[policy] = lambda *args: None
+    with pytest.raises(RuntimeError, match="replaced"):
+        group.verify()

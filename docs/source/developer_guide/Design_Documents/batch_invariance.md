@@ -11,7 +11,7 @@ learning configuration can also set it when `rl_config.enabled` and
 The Ascend worker runs `init_batch_invariance` before creating distributed
 groups. With BI off, it installs no bindings. With BI on, it registers the
 common operators. A standalone call without an active worker configuration
-stops there. In workers, `install_worker_bindings` selects interfaces without
+stops there. In workers, `install_batch_invariant_bindings` selects interfaces without
 consulting architecture names, model types, weight paths or layer counts.
 
 All models using the same compatible interface share its BI implementation.
@@ -26,9 +26,10 @@ init_batch_invariance()
   BI disabled or no available backend -> no new bindings
   BI enabled -> configure common operators
     no active configuration -> stop after common operators
-    active configuration -> install_worker_bindings().verify()
-      shared interfaces -> collect, validate and install at startup
-      optional interfaces -> install once their native exports are ready
+    active configuration -> install_batch_invariant_bindings()
+      recheck published bindings and discover newly available interfaces
+      shared interfaces and preloaded decoders -> install as one group
+      lazy decoders -> install once their native exports are ready
 ```
 
 ## Adding a replacement
@@ -71,7 +72,12 @@ as in `ops/batch_invariant/hc.py` to preserve the original object's metadata.
 `worker_providers()` lists modules by when their consumers are ready. Add a
 new module there if needed. Additional declarations in an existing provider
 need no central target map. The worker collects module-local declarations,
-resolves paths and validates the group before publishing it. A failed write
+checks all target identities before running factories and validates the
+resulting signatures before publication. Repeated startup checks the
+installed objects and dispatch table entries without wrapping them again.
+One registry lives for the lifetime of the worker process. Worker startup
+and lazy model imports must run serially before serving requests. Only
+successful installations are remembered. A failed write
 restores changes made by that group. Other groups, import side effects and
 common operator registrations are outside this rollback.
 
@@ -131,8 +137,11 @@ decoder submodule after worker initialization bypasses the public lazy export.
 
 - Sparse attention needs dense BF16 cache pages without HiSparse, BF16
   indexer keys and the CANN generic block sparse attention v8 metadata
-  layout. Isolate multi-request prefill, preserve cache ownership and skip
-  native schedule preparation only for packed layers. See the
+  layout. Short multi-request prefill isolates requests. When the maximum
+  sequence length exceeds the token selection limit, each query can see
+  only its causal prefix, even for a single request. The indexer expands
+  at most 64 page-table rows per launch. Packed layers skip native schedule
+  preparation and retain cache ownership. See the
   [packing contract](../../../../vllm_ascend/ops/triton/docs/gbsa_packing.md).
 - Hyper-Connection pairs the upstream logit producer with the existing FP32
   standalone combine. TextGR final weights must never be passed as logits.
