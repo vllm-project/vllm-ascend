@@ -42,6 +42,7 @@ from typing import Any
 import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -161,6 +162,14 @@ class AscendW8A8HIF8LinearMethod(_HiF8Activation, AscendLinearScheme):
     def __init__(self) -> None:
         require_hif8_weight_format()
         self.act_quant_mode, self.dst_type_max = _resolve_hif8_options()
+
+    def _quantize_activation(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # Exclude graph padding from the per-tensor reduction. Padded rows may contain NaNs.
+        if self.act_quant_mode == "dynamic_pertensor" and is_forward_context_available():
+            pad = getattr(get_forward_context(), "is_padding", None)
+            if pad is not None and pad.ndim == 1 and x.ndim == 2 and pad.shape[0] == x.shape[0]:
+                x = x.masked_fill(pad[:, None], 0)
+        return super()._quantize_activation(x)
 
     def get_weight(
         self,
