@@ -21,11 +21,7 @@ class PLEHistory:
         """Only ordinary sampling produces one candidate per request. MTP stays synchronous."""
         if not self.uses_ngram_embedding or getattr(batch, "is_dummy", False):
             return False
-        if (
-            sampled_ids.shape != (batch.num_reqs, 1)
-            or can_sample.shape != (batch.num_reqs,)
-            or can_sample.dtype != np.bool_
-        ):
+        if sampled_ids.shape != (batch.num_reqs, 1):
             return False
         valid_rows = np.flatnonzero(can_sample)
         if not valid_rows.size:
@@ -107,9 +103,6 @@ class PLEHistory:
         # Only the host lookup needs accepted IDs. Let the previous step
         # overlap page staging, slot mappings and rotary position setup.
         self.flush_sampled_history(req_states)
-        if input_batch.pcp is not None:
-            return super()._prepare_ngram_context(input_batch, req_states)
-
         context = self.ngram_context
         num_reqs = input_batch.num_reqs
         if not num_reqs:
@@ -118,9 +111,8 @@ class PLEHistory:
         history = self._snapshot_history(input_batch, req_states)
         if self._graph_ple_layers and self._graph_ple_layers[0].ngram_embedding.use_310p_graph_rows:
             self._stage_ple_rows(input_batch, req_states, history)
-            if not getattr(self, "_remote_ple_layers", ()):
-                # All local layers consume staged embeddings directly.
-                return context
+            # 310P only supports local host tables. All layers consume staged rows.
+            return context
 
         context[num_reqs:].fill_(self.ngram_eos_token_id)
         if context.device.type == "npu" and self.uses_sparse_qsa_graph:

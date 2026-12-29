@@ -667,7 +667,6 @@ def test_sample_masks_token_ids_before_grammar_and_sampling(mask_token_ids: bool
 )
 def test_qwen4_decode_defers_history_until_ple_lookup(prefill, drafts, scheduled, computed, defer):
     runner = object.__new__(NPUModelRunner310V2)
-    runner.pcp_manager = None
     runner.req_states, runner.model_state = object(), Mock()
     assert (
         runner._prepare_decode_history(prefill, drafts, np.array(scheduled), np.array(computed), np.array([4, 4]))

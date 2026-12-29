@@ -507,7 +507,6 @@ def test_deferred_ple_without_qsa_cache(n):
     if n > 1:
         valid[1] = False
     assert not state.defer_sampled_history(batch, ids.expand(-1, 2), valid, states)
-    assert not state.defer_sampled_history(batch, ids, np.full(n, 2), states)
     staging = torch.empty((64, 1), dtype=ids.dtype)
     with patch.object(torch, "empty", return_value=staging) as alloc, patch.object(torch.npu, "Event") as event:
         assert state.defer_sampled_history(batch, ids, valid, states)
@@ -721,7 +720,7 @@ def test_decode_context_skip_requires_staged_local_rows(n):
     state._stage_ple_rows = Mock()
     assert (state._prepare_ngram_context(batch, states) == -1).all()
     state._stage_ple_rows.assert_called_once()
-    state._remote_ple_layers = [Mock()]
+    layer.ngram_embedding.use_310p_graph_rows = False
     assert torch.equal(state._prepare_ngram_context(batch, states), states.all_token_ids.cpu)
 
 

@@ -1191,13 +1191,7 @@ class NPUModelRunner310V2(NPUModelRunner):
 
     def _prepare_decode_history(self, has_prefill, drafts, scheduled, computed, prefill_len) -> bool:
         # A rewind can revisit prompt tokens after prefill was marked complete.
-        if (
-            not has_prefill
-            and not drafts
-            and self.pcp_manager is None
-            and np.all(scheduled == 1)
-            and np.all(computed >= prefill_len)
-        ):
+        if not has_prefill and not drafts and np.all(scheduled == 1) and np.all(computed >= prefill_len):
             return True
         flush = getattr(self.model_state, "flush_sampled_history", None)
         if flush is not None:
@@ -1448,8 +1442,6 @@ class NPUModelRunner310V2(NPUModelRunner):
             deferred = (
                 callable(defer_history)
                 and self.speculator is None
-                and self.pp_handler is None
-                and self.pcp_manager is None
                 and self.vllm_config.scheduler_config.async_scheduling
                 and not self.sampler.needs_cpu_token_history(input_batch.idx_mapping_np)
                 and defer_history(state, input_batch, sampler_output.sampled_token_ids, can_sample_np, self.req_states)
