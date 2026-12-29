@@ -121,6 +121,7 @@ def prepare_hisparse_cache_views(
     reserved = _align_hisparse_slab_views(kv_cache_config, prepared_caches)
     _bind_dspark_views(kv_cache_config, prepared_caches, forward_context)
     _bind_indexer_views(prepared_caches, _get_indexer_view_specs(kv_cache_config), forward_context)
+    _bind_packed_window_views(kv_cache_config, prepared_caches, forward_context)
     kv_caches.update(prepared_caches)
     for tensor in reserved:
         tensor.size = tensor.logical_size
@@ -349,6 +350,44 @@ def _bind_indexer_views(
         kv_caches[name] = (indexer_cache,)
     for layer, block_stride in block_strides:
         layer.hisparse_block_stride = block_stride
+
+
+def _bind_packed_window_views(kv_cache_config, kv_caches, forward_context) -> None:
+    from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+
+    for group in kv_cache_config.kv_cache_groups:
+        if group.host_resident or not issubclass(group.manager_cls, SlidingWindowManager):
+            continue
+        for name, spec in group.kv_cache_specs.items():
+            layer = forward_context.get(name)
+            impl = getattr(layer, "impl", None)
+            if impl is None or not getattr(impl, "uses_physical_c8_window_pages", False):
+                continue
+
+            cache = kv_caches[name]
+            page_bytes = spec.block_size * C8_ROW_BYTES
+            stride, remainder = divmod(cache.stride(0), page_bytes)
+            if (
+                cache.dtype not in (torch.int8, torch.float8_e4m3fn)
+                or cache.shape[1:] != (1, spec.block_size, C8_ROW_BYTES)
+                or cache.stride()[2:] != (C8_ROW_BYTES, 1)
+                or not stride
+                or remainder
+            ):
+                raise ValueError(
+                    "HiSparse Loop Window requires packed C8 pages with a whole-page stride: "
+                    f"shape={tuple(cache.shape)}, stride={cache.stride()}, dtype={cache.dtype}"
+                )
+            pages = (cache.shape[0] - 1) * stride + 1
+            kv_caches[name] = (
+                torch.as_strided(
+                    cache,
+                    (pages, spec.block_size, 1, C8_ROW_BYTES),
+                    (page_bytes, C8_ROW_BYTES, C8_ROW_BYTES, 1),
+                ),
+            )
+            impl.block_stride = stride
+            layer.hisparse_block_stride = stride
 
 
 def _bind_dspark_views(

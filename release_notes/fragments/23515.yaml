@@ -1,0 +1,10 @@
+pr: 23515
+entries:
+  - category: feature
+    text: >-
+      For DeepSeek V4.1 Flash on Ascend A2/A3 with Model Runner V2, use `--kv-cache-dtype int8_swa_bf16`
+      to reduce memory use by storing long KV in G64 INT8 while keeping sliding-window KV in BF16.
+      This format is off by default and requires PP=1 and DCP=1.
+      Disable KV transfer when using it.
+    model: deepseek-v4.1-flash
+    hardware: [A2, A3]
