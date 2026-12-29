@@ -628,6 +628,18 @@ requires more target KV and recurrent state storage. Use
 `"tree_spec_config": {}` to match the node count to the draft depth (15).
 Omit the entire `tree_spec_config` key to disable MegaTree.
 
+For experimental MTP tree GDN preprocessing, set
+`tree_spec_config.gdn_fused_preprocessing` (boolean, default `false`) to `true`.
+It retains Q/K normalization, sigmoid beta and decay-gate intermediates in FP32
+inside the tree recurrence. It requires BF16 QKV, FP32 recurrent state/constants,
+128-wide heads and the existing eager MTP tree capability checks. DFlash trees
+are rejected for this experimental option. Ordinary MTP native fusion is unchanged.
+`tree_spec_config.gdn_norm_epsilon` is a positive finite float (default `1e-6`)
+passed explicitly to the candidate normalization. This value is an experimental
+assumption; the native fused Python ABI does not expose its epsilon. Numerical
+agreement on a bounded operator matrix does not establish exact native parity or
+whole-model correctness. Leave the option disabled to retain prior tree behavior.
+
 Use FA3 with custom mask support and a single pipeline stage without context
 parallelism. Use greedy decoding or temperature sampling with top_p=1, min_p=0
 and top_k disabled. Logit processors and output logprobs are unsupported.

@@ -27,6 +27,8 @@ class TreeSpecConfig:
 
     budget: int | None = Field(default=None, ge=1, le=128, strict=True)
     candidate_size: Literal[64] = 64
+    gdn_fused_preprocessing: bool = Field(default=False, strict=True)
+    gdn_norm_epsilon: float = Field(default=1e-6, gt=0, allow_inf_nan=False)
 
     # TODO(vllm-project/vllm): [PATCH] Remove this copy when vLLM separates tree budget from draft depth.
     def target_config(self, config: VllmConfig) -> VllmConfig:
@@ -47,6 +49,8 @@ class TreeSpecConfig:
         spec = vllm_config.speculative_config
         draft = spec.draft_model_config if spec is not None else None
         is_mtp = spec is not None and spec.method == "mtp"
+        if self.gdn_fused_preprocessing and not is_mtp:
+            raise ValueError("Fused tree GDN preprocessing currently requires MTP tree verification")
         if is_mtp:
             self._validate_mtp_runtime(vllm_config)
         elif (
