@@ -26,6 +26,7 @@ from vllm.forward_context import is_forward_context_available
 from vllm.logger import logger
 from vllm.model_executor.layers.rotary_embedding import (
     DeepseekScalingRotaryEmbedding,
+    DeepseekV4ScalingRotaryEmbedding,
     Gemma4RotaryEmbedding,
     MRotaryEmbedding,
     RotaryEmbedding,
@@ -43,6 +44,8 @@ if HAS_TRITON:
     from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
 
     from vllm_ascend.ops.triton.rope import rope_forward_triton
+
+from vllm_ascend.ops.rope_cache import rope_cache_extra_rows
 
 # Currently, rope ops used on npu requires detached cos && sin as inputs.
 # However, RotaryEmbedding in vllm use cos_sin_cache as a whole variable.
@@ -338,7 +341,9 @@ class AscendRotaryEmbedding(RotaryEmbedding):
         dtype: torch.dtype,
         init_cache: bool = True,
     ) -> None:
-        super().__init__(head_size, rotary_dim, max_position_embeddings, base, is_neox_style, dtype, init_cache)
+        cache_rows = max_position_embeddings + rope_cache_extra_rows() if init_cache else max_position_embeddings
+        super().__init__(head_size, rotary_dim, cache_rows, base, is_neox_style, dtype, init_cache)
+        self.max_position_embeddings = max_position_embeddings
         vllm_config = get_current_vllm_config()
         self.use_mtp = vllm_config.speculative_config and vllm_config.speculative_config.method == "mtp"
         _record_cos_sin_cache(self.cos_sin_cache)
@@ -426,12 +431,22 @@ class AscendYaRNRotaryEmbedding(YaRNScalingRotaryEmbedding):
             "attention_factor": attention_factor,
             "truncate": truncate,
         }
+        self._ascend_cache_rows = math.ceil(max_position_embeddings * scaling_factor) + rope_cache_extra_rows()
         super().__init__(
             head_size, rotary_dim, max_position_embeddings, base, is_neox_style, scaling_factor, dtype, **extra_kwargs
         )
         vllm_config = get_current_vllm_config()
         self.use_mtp = vllm_config.speculative_config and vllm_config.speculative_config.method == "mtp"
         _record_cos_sin_cache(self.cos_sin_cache)
+
+    def _compute_cos_sin_cache(self):
+        inv_freq = self._compute_inv_freq(self.scaling_factor)
+        rows = getattr(self, "_ascend_cache_rows", None)
+        if rows is None:
+            rows = self.max_position_embeddings * self.scaling_factor
+        t = torch.arange(rows, dtype=torch.float32)
+        freqs = torch.einsum("i,j -> ij", t, inv_freq)
+        return torch.cat((freqs.cos() * self.mscale, freqs.sin() * self.mscale), dim=-1)
 
     def forward_oot(
         self,
@@ -472,7 +487,9 @@ class AscendGemma4RotaryEmbedding(Gemma4RotaryEmbedding):
         is_neox_style: bool,
         dtype: torch.dtype,
     ) -> None:
-        super().__init__(head_size, rotary_dim, max_position_embeddings, base, is_neox_style, dtype)
+        cache_rows = max_position_embeddings + rope_cache_extra_rows()
+        super().__init__(head_size, rotary_dim, cache_rows, base, is_neox_style, dtype)
+        self.max_position_embeddings = max_position_embeddings
         vllm_config = get_current_vllm_config()
         self.use_mtp = vllm_config.speculative_config and vllm_config.speculative_config.method == "mtp"
         _record_cos_sin_cache(self.cos_sin_cache)
@@ -637,7 +654,8 @@ class AscendDeepseekScalingRotaryEmbedding(DeepseekScalingRotaryEmbedding):
         inv_freq = freq_inter * (1 - inv_freq_mask) + freq_extra * inv_freq_mask
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
-        t = torch.arange(max_seq_len, device=device, dtype=torch.float32)
+        cache_rows = max_seq_len + rope_cache_extra_rows()
+        t = torch.arange(cache_rows, device=device, dtype=torch.float32)
 
         freqs = torch.outer(t, inv_freq)
         cos_cached = torch.cat([freqs, freqs], dim=-1).cos() * self.mscale
@@ -671,9 +689,36 @@ class AscendDeepseekScalingRotaryEmbedding(DeepseekScalingRotaryEmbedding):
         return q_pe, k_pe
 
 
+class AscendDeepseekV4ScalingRotaryEmbedding(DeepseekV4ScalingRotaryEmbedding):
+    """DeepSeek-V4 fp32 RoPE cache grown with its exact inertias."""
+
+    def _compute_cos_sin_cache(self):
+        inv_freq = self._compute_inv_freq(self.scaling_factor)
+        native_rows = math.ceil(self.max_position_embeddings * self.scaling_factor)
+        rows = native_rows + rope_cache_extra_rows()
+        t = torch.arange(rows, device=inv_freq.device, dtype=torch.float32)
+        freqs = torch.einsum("i,j -> ij", t, inv_freq)
+        return torch.cat((freqs.cos() * self.mscale, freqs.sin() * self.mscale), dim=-1)
+
+
 class AscendMRotaryEmbedding(MRotaryEmbedding):
     # Empirical safety threshold for large Triton grids on Ascend NPU
     _ASCEND_TRITON_GRID_LIMIT = 65535
+
+    def _compute_cos_sin_cache(self):
+        scaling_factor = getattr(self, "scaling_factor", None)
+        if scaling_factor is None:
+            inv_freq = self._compute_inv_freq(self.base)
+            mscale = 1.0
+            current_rows = self.max_position_embeddings
+        else:
+            inv_freq = self._compute_inv_freq(scaling_factor)
+            mscale = self.mscale
+            current_rows = math.ceil(self.max_position_embeddings * scaling_factor)
+        rows = current_rows + rope_cache_extra_rows()
+        t = torch.arange(rows, dtype=torch.float32)
+        freqs = torch.einsum("i,j -> ij", t, inv_freq)
+        return torch.cat((freqs.cos() * mscale, freqs.sin() * mscale), dim=-1)
 
     def forward_triton(
         self,

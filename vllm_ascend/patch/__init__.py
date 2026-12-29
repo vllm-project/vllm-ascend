@@ -494,18 +494,26 @@
 #    Future Plan:
 #       Remove when all vLLM versions supported by this branch include #71191.
 #
-# ** 17b. File: platform/patch_token_budget.py**
+# ** 17b. File: platform/patch_verification_capacity.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.renderers.online_renderer.OnlineRenderer.{__init__,render_chat,render_completion,render_responses}`
+#   1. `vllm.v1.engine.core.EngineCoreProc.run_engine_core` (via `patch_engine_core.py`)
 #    Why:
-#       Clamping output to the remaining context can leave no room for drafts.
+#       Near max_model_len the scheduler clips a speculative verification step
+#       below the fixed capture width. Graph-only fine-grained TP then falls
+#       back to eager and aborts the decode instance.
 #    How:
-#       Apply the v0.31 input limit after rendering. Reserve draft slots for
-#       the current step and, with async scheduling, one pending verification.
+#       Before workers and KV sizing, give the engine-private copy a decode
+#       verification capacity large enough for a full step, including one
+#       in-flight async step. The scheduler keeps the public stopping limit and
+#       uses the private capacity only for decode caps/padding. Model RoPE
+#       tables and declared position limits are not extended; unusable tail
+#       rows are clamped there and never delivered. The public renderer is
+#       deliberately left untouched so full-context requests are not rejected.
 #    Related PR:
-#       https://github.com/vllm-project/vllm/pull/57035
+#       https://github.com/vllm-project/vllm-ascend/pull/29044
 #    Future Plan:
-#       Drop after 0.34.0 and propose opt-in validation upstream if needed.
+#       Keep only on the release branch until the native scheduler can express
+#       a verification-only capacity separately from the public context.
 #
 # ** 18. File: platform/patch_speculative_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

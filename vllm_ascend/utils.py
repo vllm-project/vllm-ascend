@@ -957,6 +957,7 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
     from vllm_ascend.ops.rotary_embedding import (
         AscendApplyRotaryEmb,
         AscendDeepseekScalingRotaryEmbedding,
+        AscendDeepseekV4ScalingRotaryEmbedding,
         AscendGemma4RotaryEmbedding,
         AscendMRotaryEmbedding,
         AscendRotaryEmbedding,
@@ -984,6 +985,7 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         "QKVParallelLinear": AscendQKVParallelLinear,
         "ReplicatedLinear": AscendReplicatedLinear,
         "DeepseekScalingRotaryEmbedding": AscendDeepseekScalingRotaryEmbedding,
+        "DeepseekV4ScalingRotaryEmbedding": AscendDeepseekV4ScalingRotaryEmbedding,
         "VocabParallelEmbedding": AscendVocabParallelEmbedding,
         "ParallelLMHead": AscendParallelLMHead,
         "LogitsProcessor": AscendLogitsProcessor,
