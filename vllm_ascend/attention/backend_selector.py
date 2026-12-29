@@ -69,7 +69,7 @@ def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | Non
 
 
 def _validate_flash_attn_backend(backend_key, selector) -> bool:
-    """Select CANN FlashAttn for eligible A5 target/draft pairs."""
+    """Select CANN FlashAttn for eligible A5 target/draft pairs and dense Qwen3."""
     # backend_key is (use_mla, use_sparse, use_compress).
     if backend_key != (False, False, False) or not get_current_hardware_profile().supports(
         HardwareCapability.DEVICE_LENGTH_FLASH_ATTN
@@ -80,21 +80,32 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
     from vllm.config import get_current_vllm_config_or_none
 
     config = get_current_vllm_config_or_none()
-    spec = config.speculative_config if config is not None else None
-    if spec is None or spec.draft_model_config is None:
+    if config is None or config.model_config is None:
         return False
     model_tag = getattr(backends, "model_tag", None)
+    spec = getattr(config, "speculative_config", None)
+    architectures = getattr(config.model_config.hf_config, "architectures", None) or ()
+    # Dense Qwen3 runs without a speculative draft; keep draft-only model
+    # families on the speculative path.
+    qwen3_dense = "Qwen3ForCausalLM" in architectures
+    has_draft = spec is not None and spec.draft_model_config is not None
+    if not qwen3_dense and not has_draft:
+        return False
     if model_tag == "backbone" and getattr(getattr(config, "quant_config", None), "enable_c8_quant", False):
         return False
-    if model_tag == "dspark_head" and {
-        "MiniMaxM31FlashA3DSparkModel",
-        "DSparkMiniMaxDraftModel",
-    }.intersection(spec.draft_model_config.architectures or ()):
+    if (
+        has_draft
+        and model_tag == "dspark_head"
+        and {
+            "MiniMaxM31FlashA3DSparkModel",
+            "DSparkMiniMaxDraftModel",
+        }.intersection(spec.draft_model_config.architectures or ())
+    ):
         return _validate_minimax_dspark_flash_attn(config, selector)
     if (
-        "Qwen3ForCausalLM" not in (config.model_config.hf_config.architectures or ())
+        not qwen3_dense
         and not _is_step3p5_architecture(config)
-        and not _is_supported_flash_attn_draft(spec, model_tag)
+        and not (has_draft and _is_supported_flash_attn_draft(spec, model_tag))
     ):
         return False
 
@@ -226,7 +237,7 @@ def _resolve_tree_fa3_backend(backend: str, selector) -> str:
 
 
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
-    """Select the optional FA3 backend for compatible target and draft layers."""
+    """Select the optional FA3 backend for compatible target, draft, and dense Qwen3 layers."""
     profile = get_current_hardware_profile()
     if backend_key != (False, False, False) or not profile.supports(HardwareCapability.FLASH_ATTN_NPU_3):
         return False
@@ -248,8 +259,12 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
             and _validate_fa3_global_constraints(config, allow_local_draft=False, allow_pipeline_parallel=True)
         )
 
-    spec = config.speculative_config
-    if spec is None or spec.draft_model_config is None:
+    architectures = getattr(config.model_config.hf_config, "architectures", None) or ()
+    qwen3_dense = (
+        FlashAttentionNpu3Model.QWEN3 in profile.flash_attn_npu_3_models and "Qwen3ForCausalLM" in architectures
+    )
+    spec = getattr(config, "speculative_config", None)
+    if (spec is None or spec.draft_model_config is None) and not qwen3_dense:
         return False
 
     draft_architectures = getattr(spec.draft_model_config, "architectures", None) or ()
@@ -276,7 +291,9 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
             return _validate_fa3_common_constraints(config, selector)
 
     local_glm_dflash = (
-        spec.method == "dflash"
+        spec is not None
+        and spec.draft_model_config is not None
+        and spec.method == "dflash"
         and _is_supported_flash_attn_draft(spec, model_tag)
         and not getattr(selector, "use_pcp", False)
     )
@@ -381,10 +398,12 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
     if FlashAttentionNpu3Model.QWEN not in models or QWEN_FA3_TARGETS.isdisjoint(architectures):
         return False
     # DFlash keeps the target model config while loading the draft.
-    spec = config.speculative_config
+    spec = getattr(config, "speculative_config", None)
     draft_architectures = {"DFlash2DraftModel", "LiLiCorrDraftModel"}
     return (
-        backends.model_tag in ("backbone", "dflash_head")
+        spec is not None
+        and spec.draft_model_config is not None
+        and backends.model_tag in ("backbone", "dflash_head")
         and spec.method == "dflash"
         and bool(draft_architectures.intersection(spec.draft_model_config.architectures or ()))
     )
