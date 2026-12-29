@@ -821,6 +821,7 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
                     self.scheme.restore_weights_for_rl_loading(layer)
                     layer.weight.data.zero_()
                     layer.weight_scale.data.zero_()
+                    error: type[Exception]
                     if groups == 2:
                         layer.weight_scale = nn.Parameter(
                             torch.empty_like(layer.weight_scale, device="meta"), requires_grad=False
