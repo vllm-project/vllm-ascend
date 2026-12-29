@@ -38,6 +38,12 @@ from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
 SLAB_ALIGNMENT = 2 * 1024 * 1024
 
 
+def _reserved_slab_size(logical_size: int) -> int:
+    """Production reservation: registration envelope plus the worst-case base offset."""
+    envelope = -(-logical_size // SLAB_ALIGNMENT) * SLAB_ALIGNMENT
+    return envelope + SLAB_ALIGNMENT - 1
+
+
 def _checkpoint(model, revision=None, *, model_weights=""):
     return SimpleNamespace(
         model=model,
@@ -360,7 +366,7 @@ def test_hisparse_groups_register_with_independent_host_blocks(
         num_device_blocks, [host_tensor, *device_tensors], groups, hisparse_host_num_blocks=num_host_blocks
     )
     source = aligned_tensor(num_host_blocks * 32768).view(torch.bfloat16).view(num_host_blocks, 128, 1, 128)
-    padded_size = size + SLAB_ALIGNMENT - 1
+    padded_size = _reserved_slab_size(size)
     backing = aligned_tensor(padded_size + misalignment + storage_tail)
     storage = backing.untyped_storage()
     begin = backing.storage_offset() + misalignment
@@ -532,7 +538,7 @@ def test_register_hisparse_views_requires_sized_host_pool():
 def test_hisparse_late_view_failure_leaves_all_bindings_untouched(failure):
     names = ["indexer.0", "indexer.1", "indexer.2"]
     size = 3 * 128 * 128 * torch.bfloat16.itemsize
-    padded_size = size + SLAB_ALIGNMENT - 1
+    padded_size = _reserved_slab_size(size)
     spec = AscendSFAIndexerCacheSpec(
         block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, cache_role=SparseCacheRole.INDEXER
     )
@@ -579,7 +585,7 @@ def test_hisparse_direct_registration_supports_separate_device_slabs() -> None:
         kv_cache_groups=[],
     )
     allocation_config = aligned_hisparse_allocation_config(config)
-    padded_size = logical_size + SLAB_ALIGNMENT - 1
+    padded_size = _reserved_slab_size(logical_size)
     assert [tensor.size for tensor in allocation_config.kv_cache_tensors] == [padded_size] * len(names)
 
     caches: dict[str, torch.Tensor] = {}
@@ -609,6 +615,42 @@ def test_hisparse_direct_registration_supports_separate_device_slabs() -> None:
     for cache in caches.values():
         assert cache.untyped_storage().data_ptr() % SLAB_ALIGNMENT == 0
         assert cache.untyped_storage().nbytes() >= cache.numel()
+
+
+def test_direct_registration_survives_misaligned_device_slab() -> None:
+    """Core hands back exactly the reserved bytes, and the base may be misaligned.
+
+    Nothing keeps a device slab on the 2 MiB registration boundary, so the
+    reservation has to cover the rounding pad of the logical size *and* the
+    worst-case base offset.
+    """
+    logical_size = 4 * 17408
+    name = "model.layers.0.indexer.k_cache"
+    config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[KVCacheTensor(logical_size, [name], 0, 17408)],
+        kv_cache_groups=[],
+    )
+    allocation_config = aligned_hisparse_allocation_config(config)
+    (tensor,) = allocation_config.kv_cache_tensors
+    owner = torch.empty(tensor.size + SLAB_ALIGNMENT, dtype=torch.int8)
+    storage = owner.untyped_storage()
+    offset = SLAB_ALIGNMENT // 4
+    backing = storage[offset : offset + tensor.size]
+    caches = {name: torch.empty(0, dtype=torch.int8).set_(backing, 0, (logical_size, 1), (1, 1))}
+
+    prepare_hisparse_cache_views(allocation_config, caches, {})
+
+    worker = KVPoolWorker.__new__(KVPoolWorker)
+    worker.m_store = _DirectStore()
+    worker._transfer_layout = object()
+    regions: dict[int, tuple[int, int]] = {}
+    cache = caches[name]
+    worker._include_registration_range(regions, cache, cache.data_ptr(), cache.numel())
+    ((start, end),) = regions.values()
+    assert start % SLAB_ALIGNMENT == 0
+    assert (end - start) % SLAB_ALIGNMENT == 0
+    assert end - start >= logical_size
 
 
 def test_memcache_splits_host_and_device_batches_without_reordering(memcache_backend, caplog) -> None:

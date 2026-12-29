@@ -98,8 +98,8 @@ def _align_hisparse_slab_views(kv_cache_config: KVCacheConfig, kv_caches: dict[s
         (t.logical_size, t.alignment) != (logical_size_bytes, alignment) for t in reserved
     ):
         raise ValueError("HiSparse device views require a consistent slab alignment reservation.")
-    reserved_bytes = logical_size_bytes + alignment - 1
     registration_size_bytes = round_up(logical_size_bytes, alignment)
+    reserved_bytes = registration_size_bytes + alignment - 1
     # Fail on the first backing before iterating every layer, matching the
     # reservation check that guards the runner's config copy.
     if kv_caches[reserved[0].layers[0]].untyped_storage().nbytes() < reserved_bytes:

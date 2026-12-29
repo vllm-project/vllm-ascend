@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.model_executor.model_loader.utils import get_draft_load_config
+from vllm.utils.math_utils import round_up
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor
@@ -172,7 +173,10 @@ def aligned_hisparse_allocation_config(kv_cache_config: KVCacheConfig) -> KVCach
         if t.host_resident
         else AlignedKVCacheTensor(
             **{f.name: getattr(t, f.name) for f in fields(KVCacheTensor) if f.init and f.name != "size"},
-            size=size + DEVICE_BUFFER_ALIGNMENT - 1,
+            # Reserve the registration envelope plus the worst-case base offset:
+            # the allocator may hand back a slab whose base is not 2 MiB aligned,
+            # so the aligned window must still be able to cover round_up(size).
+            size=round_up(size, DEVICE_BUFFER_ALIGNMENT) + DEVICE_BUFFER_ALIGNMENT - 1,
             logical_size=size,
             alignment=DEVICE_BUFFER_ALIGNMENT,
         )
