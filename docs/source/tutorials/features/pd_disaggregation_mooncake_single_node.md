@@ -261,7 +261,7 @@ curl http://192.0.0.1:8080/v1/chat/completions \
     }'
 ```
 
-For a Decode-only health check, see Section 9.1.
+For a Decode-only health check, see [Section 9.1](#91-decode-health-probes-without-a-prefill-service).
 
 ## 9. FAQ
 

@@ -387,10 +387,13 @@ A longer timeout keeps blocks in HBM longer if D fails.
 
 #### 5.2.2 MooncakeConnectorV2 KV Leases {: #mooncakeconnectorv2-kv-leases}
 
-`MooncakeConnectorV2` selects the transfer mode through `kv_connector_extra_config.use_layerwise`.
+For `MooncakeConnectorV2`, `kv_connector_extra_config.use_layerwise` is a JSON
+boolean. Use the same setting on P and D.
 
-- **Pull (`false`, default)** uses heartbeats to renew KV leases.
-- **Layerwise Push (`true` on both P and D)** uses `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` (default 480 seconds) for sends on P and completion notifications on D. `kv_lease_duration` does not apply.
+| `use_layerwise` | Transfer mode | Timeout behavior |
+| --- | --- | --- |
+| `false` (default) or omitted | Pull | D sends heartbeats to renew KV leases on P. |
+| `true` | Layerwise Push | `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` (default 480 seconds) applies to sends on P and completion notifications on D. `kv_lease_duration` does not apply. |
 
 In Pull mode, P retains KV
 blocks with an initial 120-second lease. While a request is waiting on D or its
@@ -1215,9 +1218,16 @@ this example. Keep these unauthenticated example endpoints on a trusted network.
 
 ## 7. Example Proxy for Deployment {: #7-example-proxy-for-deployment}
 
-For `MooncakeConnectorV2` with `use_layerwise=true` on both P and D, use
-`load_balance_proxy_layerwise_server_example.py`. With pull mode, use
-`load_balance_proxy_server_example.py`.
+Run the proxy on the same node as your prefiller. Choose the proxy that matches
+your `MooncakeConnectorV2` transfer mode. In both modes, KV data flows from P to D.
+
+- **Pull** (`use_layerwise=false`, default) — [`load_balance_proxy_server_example.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
+    sends the request to P first. After prefill, the proxy includes the
+    `kv_transfer_params` returned by P in its request to D. D then pulls the KV cache from P.
+- **Layerwise Push** (`use_layerwise=true`) — [`load_balance_proxy_layerwise_server_example.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py)
+    sends the request to D first. D calls the proxy's `/v1/metaserver` endpoint
+    with its transfer parameters. The proxy then sends the request to P, which
+    pushes each layer's KV cache to D during prefill.
 
 The layerwise proxy runs independently of vLLM. Copy
 `load_balance_proxy_layerwise_server_example.py` and install `fastapi`, `httpx`,
@@ -1230,14 +1240,6 @@ For example, `--port 1999 --workers 4` requires port `1999` for clients and port
 host, including when P/D services run on the same host. The highest callback port
 must not exceed `65535`. With `--workers 1`, callbacks use `--port` and no additional
 ports are needed. The proxy supplies the callback URL to D automatically.
-
-Run a proxy server on the same node where your prefiller service instance is deployed. You can find the proxy implementation in the repository's examples directory.
-
-We provide two different proxy implementations with distinct request routing behaviors:
-
-- **`load_balance_proxy_layerwise_server_example.py`**: Requests are first routed to the D nodes, which then forward to the P nodes as needed. Use this proxy for V2 layerwise Push. [load\_balance\_proxy\_layerwise\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py)
-
-- **`load_balance_proxy_server_example.py`**: Requests are first routed to the P nodes, which then forward to the D nodes for subsequent processing. Use this proxy for V2 Pull. [load\_balance\_proxy\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
 
 !!! warning "Proxy API compatibility"
 
