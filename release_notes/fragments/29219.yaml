@@ -1,0 +1,7 @@
+pr: 29219
+entries:
+  - category: feature
+    text: >-
+      KVPP can now broadcast only the blocks containing historical KV for the scheduled batch.
+      Set `kvpp_active_block_broadcast` to `true` alongside `enable_kvpp` in `--additional-config`
+      to enable it. Whole-layer broadcast remains the default.
