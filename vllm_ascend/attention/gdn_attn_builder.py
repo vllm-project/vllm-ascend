@@ -453,6 +453,25 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             and not self._ascend_gdn_checkpoints
             and vllm_config.parallel_config.prefill_context_parallel_size == 1
         )
+        # P2 GDN capture trial: fixed-address prefill metadata buffers.
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        self._gdn_prefill_capture_enabled = bool(
+            getattr(
+                get_ascend_config().ascend_compilation_config,
+                "enable_prefill_piecewise_gdn_capture",
+                False,
+            )
+        )
+        self._gdn_prefill_has_initial_state_buffer: torch.Tensor | None = None
+        if self._gdn_prefill_capture_enabled:
+            capacity = max(
+                self.vllm_config.scheduler_config.max_num_seqs,
+                self.vllm_config.scheduler_config.max_num_batched_tokens,
+            )
+            self._gdn_prefill_has_initial_state_buffer = torch.empty(
+                capacity, dtype=torch.bool, device=device
+            )
         # One layout only: a fallback build may overwrite the graph inputs.
         self._decode_layout_key: tuple | None = None
         self._decode_layout_metadata: GDNAttentionMetadata | None = None
@@ -1657,6 +1676,18 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         context_lens_tensor: torch.Tensor,
         non_spec_sequence_indices: torch.Tensor | None,
     ) -> torch.Tensor:
+        buffer = self._gdn_prefill_has_initial_state_buffer
+        if (
+            self._gdn_prefill_capture_enabled
+            and buffer is not None
+            and non_spec_sequence_indices is None
+            and context_lens_tensor.numel() <= buffer.numel()
+        ):
+            # Keep the address captured by the prefill ACL graph stable while
+            # refreshing its bool contents before each replay.
+            out = buffer[: context_lens_tensor.numel()]
+            torch.gt(context_lens_tensor, 0, out=out)
+            return out
         has_initial_state = context_lens_tensor > 0
         if non_spec_sequence_indices is not None:
             has_initial_state = torch.index_select(

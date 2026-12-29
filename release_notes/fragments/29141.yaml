@@ -1,0 +1,8 @@
+pr: 29141
+entries:
+  - category: performance
+    text: >-
+      Qwen4-35B-A3B can reuse private attention graphs for single-request prefill.
+      Set enable_prefill_piecewise_gdn_capture or enable_prefill_piecewise_qsa_capture
+      in additional_config.ascend_compilation_config to opt in.
+      Both switches default to false and use eager attention with KV transfer.
