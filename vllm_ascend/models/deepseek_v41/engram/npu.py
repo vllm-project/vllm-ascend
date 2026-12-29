@@ -374,7 +374,7 @@ _FD_CONNECT_TIMEOUT_S = 30.0
 
 @cache
 def _libc_mmap() -> ctypes.CDLL:
-    """Load libc mmap/munmap/madvise/syscall entry points for 2 MiB-aligned memfd mapping."""
+    """Load libc mmap/munmap/madvise/memset/syscall entry points for 2 MiB-aligned memfd mapping."""
     libc = ctypes.CDLL("libc.so.6", use_errno=True)
     libc.mmap.argtypes = [
         ctypes.c_void_p,
@@ -389,6 +389,8 @@ def _libc_mmap() -> ctypes.CDLL:
     libc.munmap.restype = ctypes.c_int
     libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
     libc.madvise.restype = ctypes.c_int
+    libc.memset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+    libc.memset.restype = ctypes.c_void_p
     libc.syscall.restype = ctypes.c_long
     return libc
 
@@ -492,13 +494,15 @@ def _prefault_parallel(addr: int, size: int, workers: int | None = None) -> None
     num_pages = (size + _THP_2M - 1) // _THP_2M
     max_workers = workers if workers is not None else min(_PREFAULT_MAX_WORKERS, max(1, os.cpu_count() or 8))
     n_workers = max(1, min(max_workers, num_pages))
+    libc_memset = _libc_mmap().memset
 
     def _touch_pages(page_range: tuple[int, int]) -> None:
         start_page, end_page = page_range
         for page_idx in range(start_page, end_page):
-            # Writing zero triggers a writable THP folio fault while preserving
-            # the zero-initialized memfd contents and releasing the GIL.
-            ctypes.memset(addr + page_idx * _THP_2M, 0, 1)
+            # Call libc.memset via CDLL (instead of ctypes.memset) so worker
+            # threads release the GIL and fault writable THP folios and local
+            # PTEs concurrently while preserving the zero-initialized memfd.
+            libc_memset(addr + page_idx * _THP_2M, 0, 1)
 
     if n_workers == 1:
         _touch_pages((0, num_pages))
@@ -650,9 +654,10 @@ class SharedUvaBuffer:
     """One host range mapped and registered by every rank of a local group.
 
     For multi-MiB tables on Linux, the leader allocates an anonymous ``memfd``,
-    maps it at a 2 MiB-aligned virtual address with ``MADV_HUGEPAGE``,
-    optionally interleaves across NUMA nodes, pre-faults pages in parallel, and
-    shares the file descriptor via ``SCM_RIGHTS`` over a local Unix socket.
+    maps it at a 2 MiB-aligned virtual address with ``MADV_HUGEPAGE``, and
+    shares the file descriptor via ``SCM_RIGHTS`` over a local Unix socket;
+    every rank then applies best-effort NUMA interleave and pre-faults its
+    mapping in parallel before ``aclrtHostRegisterV2``.
     This avoids ``/dev/shm`` tmpfs quotas and accelerates ``aclrtHostRegisterV2``.
     Sub-2 MiB tables and environments where ``memfd_create`` or Unix FD passing
     is unavailable fall back to ``multiprocessing.shared_memory.SharedMemory``.
@@ -699,6 +704,11 @@ class SharedUvaBuffer:
                     sock_id = name.removeprefix(_MEMFD_PAYLOAD_PREFIX)
                     self._memfd = _recv_fd_from_socket(_memfd_socket_path(sock_id))
                     self._mmap_addr, self._mmap_size = _map_memfd_2m_aligned(self._memfd, map_size)
+                # Apply NUMA interleave and pre-fault on every rank so physical
+                # THP folios interleave regardless of which rank faults first
+                # and follower PTEs are populated before aclrtHostRegisterV2.
+                _mbind_interleave(self._mmap_addr, map_size)
+                _prefault_parallel(self._mmap_addr, map_size)
                 address_of_mapping = ctypes.c_void_p(self._mmap_addr)
                 backing_desc = "backend=memfd"
             else:
@@ -800,15 +810,13 @@ class SharedUvaBuffer:
     def _create_memfd_backing(
         self, size: int, buffer_name: str, checkpoint_layer_id: int | None, world_size: int
     ) -> str:
-        """Allocate, 2 MiB-align, pre-fault, and expose a memfd for local peers."""
+        """Allocate, 2 MiB-align, and expose a memfd for local peers."""
         map_size = _memfd_map_size(size)
         table = buffer_name.removeprefix("_").removesuffix("_uva")
         fd = os.memfd_create(f"engram_l{checkpoint_layer_id}_{table}"[:64], 0)
         self._memfd = fd
         os.ftruncate(fd, map_size)
         self._mmap_addr, self._mmap_size = _map_memfd_2m_aligned(fd, map_size)
-        _mbind_interleave(self._mmap_addr, map_size)
-        _prefault_parallel(self._mmap_addr, map_size)
         sock_id = f"engram_{os.getpid()}_{uuid.uuid4().hex[:12]}"
         self._fd_server = _MemfdServer(fd, _memfd_socket_path(sock_id), backlog=max(world_size * 4, 16))
         return f"{_MEMFD_PAYLOAD_PREFIX}{sock_id}"

@@ -1179,9 +1179,16 @@ def test_update_payload_must_be_the_full_table(monkeypatch):
         table._weight_loader(table.weight, shard)
 
 
-def test_map_memfd_2m_aligned_prefault_and_cleanup():
+def test_map_memfd_2m_aligned_prefault_and_cleanup(monkeypatch):
     if not hasattr(os, "memfd_create"):
         pytest.skip("os.memfd_create unavailable on this platform")
+    libc = npu._libc_mmap()
+    assert libc.memset.argtypes == [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+    assert libc.memset.restype is ctypes.c_void_p
+    assert libc.memset is not ctypes.memset
+    # _prefault_parallel must call CDLL libc.memset rather than ctypes.memset.
+    monkeypatch.setattr(npu.ctypes, "memset", Mock(side_effect=AssertionError("expected libc.memset")))
+
     map_size = 2 * npu._THP_2M
     fd = os.memfd_create("engram_ut_align", 0)
     addr = 0
@@ -1194,7 +1201,7 @@ def test_map_memfd_2m_aligned_prefault_and_cleanup():
 
         npu._prefault_parallel(addr, mapped, workers=2)
         buf = (ctypes.c_uint8 * mapped).from_address(addr)
-        # Leader pre-fault writes zeros without corrupting the kernel-zeroed pages.
+        # Pre-fault writes zeros without corrupting the kernel-zeroed pages.
         assert buf[0] == 0 and buf[npu._THP_2M] == 0
         buf[0] = 0x5A
         buf[npu._THP_2M] = 0xA5
@@ -1211,6 +1218,23 @@ def test_map_memfd_2m_aligned_prefault_and_cleanup():
         if addr:
             assert npu._libc_mmap().munmap(ctypes.c_void_p(addr), mapped) == 0
         os.close(fd)
+
+
+def test_prefault_parallel_calls_libc_memset_per_page(monkeypatch):
+    recorded: list[tuple[int, int, int]] = []
+    lock = threading.Lock()
+
+    def fake_memset(ptr: int, value: int, count: int) -> int:
+        with lock:
+            recorded.append((ptr, value, count))
+        return ptr
+
+    monkeypatch.setattr(npu, "_libc_mmap", lambda: SimpleNamespace(memset=fake_memset))
+    monkeypatch.setattr(npu.ctypes, "memset", Mock(side_effect=AssertionError("expected libc.memset")))
+
+    base = 0x10000000
+    npu._prefault_parallel(base, 3 * npu._THP_2M, workers=2)
+    assert sorted(recorded) == [(base + page_idx * npu._THP_2M, 0, 1) for page_idx in range(3)]
 
 
 def test_scm_rights_send_recv_fd_shares_memfd_pages():
@@ -1248,12 +1272,13 @@ def test_scm_rights_send_recv_fd_shares_memfd_pages():
             os.close(fd_b)
 
 
-def _run_two_rank_shared_uva(monkeypatch, shape, dtype):
+def _run_two_rank_shared_uva(monkeypatch, shape, dtype, *, host_library=None):
     """Run leader and follower ``SharedUvaBuffer`` construction across two threads."""
     name_ready = threading.Event()
     attached = threading.Barrier(2)
     payloads: list[str] = []
-    monkeypatch.setattr(npu, "_host_library", lambda: _fake_host_library(1 << 40))
+    lib = _fake_host_library(1 << 40) if host_library is None else host_library
+    monkeypatch.setattr(npu, "_host_library", lambda: lib)
     monkeypatch.setattr(npu.DeviceOperator, "host_register_flags", lambda: 0)
     monkeypatch.setattr(npu.dist, "get_global_rank", lambda group, rank: rank)
     monkeypatch.setattr(npu.dist, "barrier", lambda group: attached.wait(timeout=10))
@@ -1282,16 +1307,56 @@ def _run_two_rank_shared_uva(monkeypatch, shape, dtype):
 def test_shared_uva_memfd_multi_rank_alignment_and_cleanup(monkeypatch):
     if not (hasattr(os, "memfd_create") and hasattr(socket, "SCM_RIGHTS")):
         pytest.skip("memfd_create or SCM_RIGHTS unavailable on this platform")
+    events: list[tuple[str, int, int]] = []
+    events_lock = threading.Lock()
+    real_mbind = npu._mbind_interleave
+    real_prefault = npu._prefault_parallel
+    lib = _fake_host_library(1 << 40)
+    real_register = lib.aclrtHostRegisterV2
+
+    def tracked_mbind(addr: int, size: int) -> None:
+        with events_lock:
+            events.append(("mbind", addr, size))
+        real_mbind(addr, size)
+
+    def tracked_prefault(addr: int, size: int, workers: int | None = None) -> None:
+        with events_lock:
+            events.append(("prefault", addr, size))
+        real_prefault(addr, size, workers=workers)
+
+    def tracked_register(pointer, size, flags):
+        with events_lock:
+            events.append(("register", pointer.value, size))
+        return real_register(pointer, size, flags)
+
+    lib.aclrtHostRegisterV2 = tracked_register
+    monkeypatch.setattr(npu, "_mbind_interleave", tracked_mbind)
+    monkeypatch.setattr(npu, "_prefault_parallel", tracked_prefault)
+    monkeypatch.setattr(npu.ctypes, "memset", Mock(side_effect=AssertionError("expected libc.memset")))
+
     # 4 MiB exceeds the 2 MiB THP threshold and exercises memfd + SCM_RIGHTS.
-    leader, follower, payloads = _run_two_rank_shared_uva(monkeypatch, (16384, 256), torch.int8)
+    leader, follower, payloads = _run_two_rank_shared_uva(monkeypatch, (16384, 256), torch.int8, host_library=lib)
     try:
         assert len(payloads) == 1 and payloads[0].startswith(npu._MEMFD_PAYLOAD_PREFIX)
         sock_id = payloads[0].removeprefix(npu._MEMFD_PAYLOAD_PREFIX)
         assert not os.path.exists(npu._memfd_socket_path(sock_id))
         assert leader.shm is None and follower.shm is None
         assert leader._memfd is not None and follower._memfd is not None
+        assert leader._mmap_addr != follower._mmap_addr
         assert leader.pointer.value % npu._THP_2M == 0
         assert follower.pointer.value % npu._THP_2M == 0
+
+        expected_size = 16384 * 256
+        expected_map_size = npu._memfd_map_size(expected_size)
+        for rank_addr in (leader._mmap_addr, follower._mmap_addr):
+            rank_events = [(kind, size) for kind, addr, size in events if addr == rank_addr]
+            assert rank_events == [
+                ("mbind", expected_map_size),
+                ("prefault", expected_map_size),
+                ("register", expected_size),
+            ]
+        assert sum(1 for kind, _, _ in events if kind == "prefault") == 2
+        assert sum(1 for kind, _, _ in events if kind == "mbind") == 2
 
         leader.tensor[0].fill_(42)
         leader.tensor[-1].fill_(-19)
