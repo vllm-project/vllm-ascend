@@ -103,7 +103,7 @@ class PlaceholderGuardTest(unittest.TestCase):
             np.array(tokens, dtype=np.int64),
             np.array(targets, dtype=np.int64),
             np.array([0, slots], dtype=np.int32),
-            np.array([active]),
+            np.array([active], dtype=np.int8),
             path,
             samples,
             count,

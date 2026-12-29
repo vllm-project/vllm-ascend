@@ -33,7 +33,8 @@ def _walk(
     start = tl.load(cu + row)
     n = tl.load(cu + row + 1) - start
     ids = tl.arange(0, block)
-    active_row = tl.load(active + row)
+    # Ascend may load bool storage as i8; masked loads require an i1 predicate.
+    active_row = tl.load(active + row) != 0
     has_root = (n > 0) & active_row
     # Native gather_draft_sampled masks every child while its root is still
     # inside the prompt. Use actual GPU logit position, never CPU bounds.
