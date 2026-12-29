@@ -383,7 +383,7 @@ def _categorical_finalize_kernel(
             if SAMPLE_EMPTY_RESIDUAL:
                 # vLLM #74688: an empty residual still needs a random draw from p.
                 # Use the salted rejection stream and distinct offsets across blocks.
-                u = tl.rand(seed + position, fb_offsets).to(tl.float32)
+                u = tl.rand(tl.randint(seed, position), fb_offsets).to(tl.float32)
                 noise = -tl.log(-tl.log(u + 1e-20) + 1e-20)
                 fb_logits = tl.where(is_random_residual & (total_mass == 0.0), fb_logits + noise, fb_logits)
             fb_max = tl.max(fb_logits, axis=0)
