@@ -26,7 +26,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation, as_quantized_activation
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import refill_derived, replace_parameter
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
@@ -331,18 +331,16 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         else:
             reshaped_scale = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)
 
-        if hasattr(layer, "_mxfp8_agmm_v3_buffers"):
-            # Direct reload stages checkpoint bytes in QMM storage. Refresh V3
-            # in place before repacking QMM overwrites those bytes.
-            v3_weight, v3_scale = layer._mxfp8_agmm_v3_buffers
-            v3_weight.t().copy_(padded_weight)
-            v3_scale.copy_(reshaped_scale)
-        elif hasattr(layer, "agmm_v3_weight"):
-            layer.agmm_v3_weight = padded_weight.t()
-            layer.agmm_v3_scale = reshaped_scale
-            # Layerwise reload temporarily removes the non-persistent V3 buffers
-            # from the layer. Keep references to the ND views captured by the graph.
-            layer._mxfp8_agmm_v3_buffers = (layer.agmm_v3_weight, layer.agmm_v3_scale)
+        # Plain attributes survive layerwise reload when it removes the non-persistent V3 buffers.
+        has_v3_cache = hasattr(layer, "_mxfp8_agmm_v3_weight")
+        if has_v3_cache or hasattr(layer, "agmm_v3_weight"):
+            # Refill before QMM repacking overwrites the checkpoint bytes on direct reload.
+            # Keep strides stable even when the loader restores a transposed weight view.
+            v3_weight = refill_derived(layer, "_mxfp8_agmm_v3_weight", padded_weight.contiguous())
+            v3_scale = refill_derived(layer, "_mxfp8_agmm_v3_scale", reshaped_scale.contiguous())
+            if not has_v3_cache:
+                layer.agmm_v3_weight = v3_weight.t()
+                layer.agmm_v3_scale = v3_scale
 
         target_scale = reshaped_scale.transpose(0, 1)
         transposed_weight = padded_weight.transpose(0, 1).contiguous()

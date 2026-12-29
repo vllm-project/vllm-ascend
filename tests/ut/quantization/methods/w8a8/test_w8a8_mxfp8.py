@@ -228,17 +228,25 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
 
         qmm_weight_ptr = layer.weight.data_ptr()
         qmm_scale_ptr = layer.weight_scale.data_ptr()
-        for _ in range(2):
+        v3_weight = layer.agmm_v3_weight
+        v3_scale = layer.agmm_v3_scale
+        for restore in ("direct", "direct", "manual"):
             new_weight = torch.randn(weight.shape).to(weight.dtype)
             new_scales = torch.randint(0, 255, scales.shape, dtype=scales.dtype)
-            # Direct reload uses checkpoint views over the existing QMM storage.
-            layer.weight.data = layer.weight.data.view_as(new_weight)
-            layer.weight_scale.data = layer.weight_scale.data.view_as(new_scales)
+            if restore == "manual":
+                # Manual restore exposes a transposed view with different strides.
+                self.scheme.restore_weights_for_rl_loading(layer)
+            else:
+                # Direct reload uses checkpoint views over the existing QMM storage.
+                layer.weight.data = layer.weight.data.view_as(new_weight)
+                layer.weight_scale.data = layer.weight_scale.data.view_as(new_scales)
+                del layer._already_called_process_weights_after_loading
             layer.weight.data.copy_(new_weight)
             layer.weight_scale.data.copy_(new_scales)
-            del layer._already_called_process_weights_after_loading
             self.scheme.process_weights_after_loading(layer)
 
+            self.assertIs(layer.agmm_v3_weight, v3_weight)
+            self.assertIs(layer.agmm_v3_scale, v3_scale)
             self.assertEqual(layer.agmm_v3_weight.data_ptr(), weight.data_ptr())
             self.assertEqual(layer.agmm_v3_scale.data_ptr(), scales.data_ptr())
             self.assertEqual(layer.weight.data_ptr(), qmm_weight_ptr)
