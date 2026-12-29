@@ -25,13 +25,13 @@ _SSM_DTYPES = (torch.bfloat16, torch.float32)
 
 
 def _nd(t: torch.Tensor) -> torch.Tensor:
-    t = t.detach()
+    t = t.detach().contiguous()
     if t.device.type == "npu":
         import torch_npu
 
-        if torch_npu.get_npu_format(t) not in (0, 2):
+        if torch_npu.get_npu_format(t) != 2:
             t = torch_npu.npu_format_cast(t, 2)
-    return t.contiguous()
+    return t
 
 
 def _copy_or_keep(prev: torch.Tensor | None, src: torch.Tensor) -> torch.Tensor:
@@ -114,7 +114,7 @@ def _pack_linear(
             return None
         pad_in, pad_out = (-in_features) % 16, (-out_features) % 32
         w = F.pad(w, (0, pad_out, 0, pad_in), value=0) if (pad_in or pad_out) else w
-        nz = w.reshape(w.shape[0] // 16, 16, w.shape[1] // 32, 32).permute(2, 0, 1, 3).contiguous()
+        nz = _nd(w.reshape(w.shape[0] // 16, 16, w.shape[1] // 32, 32).permute(2, 0, 1, 3))
         return _copy_or_keep(prev_w, nz), _copy_or_keep(prev_s, _nd(scale).reshape(out_features).to(torch.bfloat16))
     if w.dtype == torch.bfloat16 and tuple(w.shape) == (out_features, in_features):
         return _copy_or_keep(prev_w, w), None
