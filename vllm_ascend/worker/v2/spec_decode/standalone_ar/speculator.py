@@ -56,24 +56,18 @@ class AscendStandaloneARSpeculator(StandaloneARSpeculator):
             self.vllm_config,
             self.device,
             cudagraph_mode,
-            self.vllm_config.get_decode_cudagraph_query_lens(
-                self.num_speculative_steps + 2
-            ),
+            self.vllm_config.get_decode_cudagraph_query_lens(self.num_speculative_steps + 2),
             varlen_decode=self.enable_adaptive_verification,
         )
         decode_mode = (
-            CUDAGraphMode.FULL_DECODE_ONLY
-            if cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
-            else CUDAGraphMode.NONE
+            CUDAGraphMode.FULL_DECODE_ONLY if cudagraph_mode.decode_mode() == CUDAGraphMode.FULL else CUDAGraphMode.NONE
         )
         self.decode_cudagraph_manager = SpeculatorCudaGraphManager(
             self.vllm_config,
             self.device,
             decode_mode,
             decode_query_lens={1: self.max_num_reqs},
-            decode_request_sizes=(
-                self.vllm_config.get_draft_decode_cudagraph_request_sizes()
-            ),
+            decode_request_sizes=(self.vllm_config.get_draft_decode_cudagraph_request_sizes()),
         )
 
     def supports_batch_sharded_draft_logits(self) -> bool:
