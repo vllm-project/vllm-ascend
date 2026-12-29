@@ -1010,41 +1010,42 @@ active.
 
 #### Draft Temperature Scale
 
-For model-based speculative decoding, set `draft_temperature_scale` in
-`speculative_config` to scale the request temperature for draft tokens only.
+Set `draft_temperature_scale` in `speculative_config` to scale the request
+temperature for draft tokens only. With probabilistic drafting and a scale
+of `0.5`, a request temperature of `0.8` gives a draft temperature of `0.4`.
 
-- If you omit the scale, drafting is greedy by default. With
-  `draft_sample_method="probabilistic"`, drafts inherit the request temperature.
-- A positive scale requires probabilistic drafting. For a positive request
-  temperature, the draft temperature is `max(0.01, request_temperature * scale)`.
-- A scale of `0` selects greedy drafting. Requests with temperature `0` stay greedy.
+**Offline inference**
 
-Use a vLLM revision that supports this option. On Ascend 310P, model runner v2
-does not support positive scales for [MTP](#mtp).
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen3-8B",
+    speculative_config={
+        "method": "eagle3",
+        "model": "RedHatAI/Qwen3-8B-speculator.eagle3",
+        "num_speculative_tokens": 3,
+        "draft_sample_method": "probabilistic",
+        "draft_temperature_scale": 0.5,
+    },
+)
+sampling_params = SamplingParams(temperature=0.8, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
+```
 
 **Online serving**
 
 ```shell
-vllm serve /path/to/GLM-5.3-0day-W8A8C8-A3 \
-  --tensor-parallel-size 16 --enable-expert-parallel \
-  --max-model-len 32768 \
-  --trust-remote-code --quantization ascend \
-  --kv-cache-dtype int8 --attention_config.indexer_kv_dtype int8 \
+vllm serve Qwen/Qwen3-8B \
   --speculative-config '{
-    "method": "mtp",
-    "num_speculative_tokens": 5,
+    "method": "eagle3",
+    "model": "RedHatAI/Qwen3-8B-speculator.eagle3",
+    "num_speculative_tokens": 3,
     "draft_sample_method": "probabilistic",
-    "enforce_eager": true,
-    "draft_temperature_scale": 1
+    "draft_temperature_scale": 0.5
   }'
 ```
-
-A scale of `1` keeps the draft temperature equal to the request temperature.
-For setup on 16 Ascend A3 NPUs, see the
-[GLM-5.3 single-node deployment guide](../../tutorials/models/GLM5.2.md#glm52-53-5-1-1-a3).
-
-See [#26248](https://github.com/vllm-project/vllm-ascend/issues/26248#issuecomment-8059221153)
-for the Ascend A3 sweep, caveats and tuning methodology.
 
 ### Verifying the Feature
 
