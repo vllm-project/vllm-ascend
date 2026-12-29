@@ -46,7 +46,7 @@ def test_bus_worker_runs_due_bits_off_main_thread():
             gate.wait(2.0)
             return [False, False]
 
-        group = SimpleNamespace(world_size=2, is_first_rank=True, rank_in_group=0)
+        group = SimpleNamespace(world_size=2, is_first_rank=False, rank_in_group=1)
         with (
             patch(
                 "vllm_ascend.observability.runtime_config.dist.broadcast_due_bits_from_src",
@@ -64,7 +64,7 @@ def test_bus_worker_runs_due_bits_off_main_thread():
                     dump_due_local=False,
                     dump_jobs=[],
                     hot_reload_enabled=True,
-                    is_first_rank=True,
+                    is_first_rank=False,
                 )
             )
             assert worker.poll_ready() is False
@@ -75,6 +75,64 @@ def test_bus_worker_runs_due_bits_off_main_thread():
         assert result.config_due is False
         assert seen_thread == ["ut-bus"]
         assert worker.poll_ready() is True
+    finally:
+        worker.stop()
+
+
+def _bus_request(*, is_first=True, config_due=False, dump_due=False):
+    return MergedBusRequest(
+        sync_group=SimpleNamespace(world_size=2, is_first_rank=is_first, rank_in_group=0 if is_first else 1),
+        config_due_local=config_due,
+        dump_due_local=dump_due,
+        dump_jobs=[],
+        hot_reload_enabled=True,
+        is_first_rank=is_first,
+        build_config_payload=MagicMock() if is_first else None,
+    )
+
+
+@pytest.mark.parametrize(
+    "is_first,config_due,dump_due,inline",
+    [
+        (True, False, False, True),
+        (True, True, False, False),
+        (True, False, True, False),
+        (False, False, False, False),
+    ],
+)
+def test_bus_worker_runs_only_idle_source_wave_inline(is_first, config_due, dump_due, inline):
+    worker = DueBitsBusWorker(name="ut-bus-inline")
+    worker.start()
+    seen: list[threading.Thread] = []
+
+    def _fake_sync(group, bits, *, wave_idx=None):
+        seen.append(threading.current_thread())
+        return list(bits)
+
+    try:
+        with (
+            patch("vllm_ascend.observability.runtime_config.dist.broadcast_due_bits_from_src", _fake_sync),
+            patch("vllm_ascend.observability.runtime_config.dist.broadcast_when_due", return_value=None),
+        ):
+            worker.submit(_bus_request(is_first=is_first, config_due=config_due, dump_due=dump_due))
+            result = worker.wait_result(timeout=2.0)
+        assert (seen[0] is threading.current_thread()) is inline
+        assert (result.config_due, result.dump_due, result.error) == (config_due, dump_due, None)
+        assert worker.wait_result(timeout=0) is None
+    finally:
+        worker.stop()
+
+
+def test_bus_worker_inline_error_is_returned_by_wait_result():
+    worker = DueBitsBusWorker(name="ut-bus-inline-err")
+    worker.start()
+    try:
+        with patch(
+            "vllm_ascend.observability.runtime_config.dist.broadcast_due_bits_from_src",
+            side_effect=RuntimeError("bus down"),
+        ):
+            worker.submit(_bus_request())
+        assert str(worker.wait_result(timeout=0).error) == "bus down"
     finally:
         worker.stop()
 
@@ -223,8 +281,8 @@ def test_async_merged_bus_warns_when_drain_waits():
     gate = threading.Event()
     group = MagicMock()
     group.world_size = 2
-    group.is_first_rank = True
-    group.rank_in_group = 0
+    group.is_first_rank = False
+    group.rank_in_group = 1
 
     def _slow_sync(g, bits, *, wave_idx=None):
         gate.wait(2.0)
