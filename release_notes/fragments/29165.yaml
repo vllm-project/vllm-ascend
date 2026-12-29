@@ -1,0 +1,14 @@
+pr: 29165
+entries:
+  - category: feature
+    text: >-
+      Added VeriFlow under `tools/veriflow/`, a YAML-driven automated
+      verification pipeline for LLM inference services. One config file
+      defines one verification project (models, datasets, nodes, ordered
+      test cases and acceptance criteria); VeriFlow generates serve
+      commands, launches vLLM (local, SSH multi-node, or PD disaggregation
+      with Mooncake KV transfer), runs accuracy, performance, long-stability
+      and badcase tools (vllm bench, lm-eval, evalscope), collects metrics,
+      evaluates every criterion and emits pass/fail reports (markdown,
+      JSON and an agent-friendly summary). Purely additive: no changes to
+      the `vllm_ascend/` runtime code.
