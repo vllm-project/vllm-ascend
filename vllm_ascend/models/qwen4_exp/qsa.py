@@ -3271,6 +3271,10 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             if projected_index_query is None or projected_index_key is None:
                 projected_index_query, projected_index_key = self.indexer.project_qk(hidden_states, positions)
             self.indexer._update_and_compress(projected_index_key, positions, side_metadata, compressed)
+            # The fused Ascend builder leaves visibility metadata empty.
+            visible_blocks = compressed.visible_blocks
+            if visible_blocks.numel():
+                visible_blocks = visible_blocks.index_select(0, select_rows)
             # Rebuild the read-only view after the full cache update. replace()
             # drops precomputed schedules and Union plans for the original rows.
             side_metadata = replace(
@@ -3285,7 +3289,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 query_start_loc=torch.arange(out_rows + 1, device=query.device, dtype=compressed.query_start_loc.dtype),
                 token_to_req=compressed.token_to_req.index_select(0, select_rows),
                 logical_positions=compressed.logical_positions.index_select(0, select_rows),
-                visible_blocks=compressed.visible_blocks.index_select(0, select_rows),
+                visible_blocks=visible_blocks,
             )
             selected = self.indexer._select(projected_index_query.index_select(0, select_rows), side_metadata, selected)
             query = query.index_select(0, select_rows)

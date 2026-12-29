@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
@@ -8,7 +9,8 @@ from vllm.models.qwen4_exp.common.qsa_indexer import _build_qsa_metadata_torch
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.attention.utils import StepMetadataFinalizers
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, StepMetadataFinalizers
+from vllm_ascend.models.qwen4_exp import qsa
 from vllm_ascend.models.qwen4_exp.qsa import AscendQSAStateMetadataBuilder, QSAIndexerBackend
 from vllm_ascend.ops.triton.qwen4_exp import qsa_indexer_metadata as op
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
@@ -130,6 +132,80 @@ def test_fused_build_matches_torch(query_lens, lengths, padding, ring, ratio, co
             assert (unused.cpu() == -99).all()
         for buffer in (builder.token_to_req_buffer, builder.logical_positions_buffer, builder.slot_mapping_buffer):
             assert (buffer[rows:].cpu() == -99).all()
+
+
+@torch.inference_mode()
+def test_paired_metadata_mtp_prefill_selects_request_tails(monkeypatch):
+    offsets = torch.tensor([0, 2, 5], dtype=torch.int32)
+    positions = torch.tensor([6, 7, 40, 41, 42], device="npu")
+    rows = torch.tensor([1, 4], device="npu")
+    slots = torch.arange(5, device="npu")
+    query = slots.float().unsqueeze(1)
+    finalizers = StepMetadataFinalizers()
+    common = AscendCommonAttentionMetadata(
+        query_start_loc=offsets.to("npu"),
+        query_start_loc_cpu=offsets,
+        seq_lens=torch.tensor([8, 43], dtype=torch.int32, device="npu"),
+        block_table_tensor=torch.tensor([[1], [2]], dtype=torch.int32, device="npu"),
+        slot_mapping=slots,
+        num_reqs=2,
+        num_actual_tokens=5,
+        num_mapped_tokens=5,
+        max_query_len=3,
+        max_seq_len=43,
+        step_finalizers=finalizers,
+    )
+    compressed_common = common.replace(block_table_tensor=common.block_table_tensor + 2)
+    raw = make_builder(768, 1, 5).build(0, common)
+    compressed = make_builder(0, 4, 5).build(0, compressed_common)
+    finalizers.finalize()
+    assert compressed.visible_blocks.numel() == 0
+
+    # A cached map selects the existing Torch fallback for both builders.
+    cached_map = torch.tensor([0, 0, 1, 1, 1], dtype=torch.int32, device="npu")
+    torch_raw = make_builder(768, 1, 5).build(0, common.replace(_token_to_req_indices_cache=cached_map))
+    torch_builder = make_builder(0, 4, 5)
+    torch_builder.request_capacity = common.num_reqs
+    torch_compressed = torch_builder.build(0, compressed_common.replace(_token_to_req_indices_cache=cached_map))
+    assert torch_compressed.visible_blocks.numel() == 5
+
+    ctx = SimpleNamespace(attn_metadata=None)
+    monkeypatch.setattr(qsa, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(qsa, "wait_for_kv_layer_from_connector", Mock())
+    monkeypatch.setattr(qsa, "maybe_save_kv_layer_to_connector", Mock())
+
+    def select_tails(raw_metadata, compressed_metadata):
+        main = replace(raw_metadata, slot_mapping=slots)
+        ctx.attn_metadata = {"main": main, "raw": raw_metadata, "compressed": compressed_metadata}
+        indexer = Mock(output_width=1)
+        indexer.raw_key_cache.prefix = "raw"
+        indexer.compressed_key_cache.prefix = "compressed"
+        indexer.project_qk.return_value = (query, query)
+        indexer._select.side_effect = lambda query, metadata, out: out.copy_(query.int())
+        owner = SimpleNamespace(
+            layer_name="main",
+            hisparse_cache=None,
+            kv_cache=(torch.zeros_like(query), torch.zeros_like(query)),
+            topk_indices_buffer=torch.empty((5, 1), dtype=torch.int32, device="npu"),
+            impl=Mock(),
+            indexer=indexer,
+        )
+        output = torch.empty_like(query[: rows.numel()])
+        qsa.AscendQwen4ExpQSAAttention._run_qsa(owner, query, positions, query, query, query, output, select_rows=rows)
+        indexer._update_and_compress.assert_called_once_with(query, positions, raw_metadata, compressed_metadata)
+        indexer._select.assert_called_once()
+        selected_query, tail_metadata, _ = indexer._select.call_args.args
+        torch.testing.assert_close(selected_query, query.index_select(0, rows), atol=0, rtol=0)
+        assert tail_metadata.num_actual_tokens == tail_metadata.num_decodes == 2
+        assert tail_metadata.num_prefills == tail_metadata.num_prefill_tokens == 0
+        return tail_metadata
+
+    expected = select_tails(torch_raw, torch_compressed)
+    actual = select_tails(raw, compressed)
+    assert actual.visible_blocks.numel() == 0
+    torch.testing.assert_close(expected.visible_blocks, torch_compressed.visible_blocks.index_select(0, rows))
+    for field in ("query_start_loc", "token_to_req", "logical_positions", "seq_lens", "slot_mapping"):
+        torch.testing.assert_close(getattr(actual, field), getattr(expected, field), atol=0, rtol=0)
 
 
 @torch.inference_mode()
