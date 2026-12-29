@@ -83,33 +83,40 @@ def get_block_hashes(
     block_hashes: BlockHashList | list[str],
     group_block_size: int,
     hash_block_size: int,
+    *,
+    tail_hash_count: int | None = None,
 ) -> Sequence[BlockHash | str]:
-    if group_block_size == hash_block_size:
+    """Group hashes lazily, optionally ending the last page at a verified prefix key."""
+    if group_block_size == hash_block_size and tail_hash_count is None:
         return block_hashes
     assert group_block_size % hash_block_size == 0, "block_size must be divisible by hash_block_size"
-    return _LazyGroupedBlockHashList(block_hashes, group_block_size // hash_block_size)
+    return _LazyGroupedBlockHashList(block_hashes, group_block_size // hash_block_size, tail_hash_count)
 
 
 class _LazyGroupedBlockHashList(Sequence[BlockHash | str]):
-    def __init__(self, block_hashes: Sequence[BlockHash | str], scale_factor: int) -> None:
+    def __init__(
+        self, block_hashes: Sequence[BlockHash | str], scale_factor: int, tail_hash_count: int | None = None
+    ) -> None:
         self._block_hashes = block_hashes
-        self._scale_factor = scale_factor
-        self._length = len(block_hashes) // scale_factor
+        # Each page uses its final chained hash. Only a verified tail may
+        # include an incomplete page, whose key stops at the supplied hash.
+        stop = len(block_hashes)
+        self._last = stop - 1
+        if tail_hash_count is not None:
+            if not 0 < tail_hash_count <= stop:
+                raise ValueError("Tail hash count is outside the available prefix")
+            self._last = tail_hash_count - 1
+            stop = self._last + scale_factor
+        self._ends = range(scale_factor - 1, stop, scale_factor)
 
     def __len__(self) -> int:
-        return self._length
+        return len(self._ends)
 
     def __getitem__(self, index):
-        if isinstance(index, slice):
-            return [self[idx] for idx in range(*index.indices(self._length))]
-        if index < 0:
-            index += self._length
-        if index < 0 or index >= self._length:
-            raise IndexError(index)
-        # Chained hashes make the final fine-grained hash identify the
-        # complete larger block. Resolve it lazily so filtered paths avoid
-        # traversing hashes for chunks they will not use.
-        return self._block_hashes[(index + 1) * self._scale_factor - 1]
+        end = self._ends[index]
+        if isinstance(end, int):
+            return self._block_hashes[end if end <= self._last else self._last]
+        return [self._block_hashes[min(i, self._last)] for i in end]
 
 
 def block_hash_to_str(block_hash: BlockHash | str) -> str:

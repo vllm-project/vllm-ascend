@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionLoadGate
@@ -96,20 +97,46 @@ class LayerPoolKey(PoolKey):
         )
 
 
+def select_block_indices(
+    start: int, end: int, mask: Sequence[bool] | None, *, required_ids: Sequence[int] | np.ndarray | None = None
+) -> range | list[int]:
+    """Keep pages beyond a short mask and require a live destination for every selected PMU page."""
+    indices: range | list[int]
+    if mask is None or start >= min(end, len(mask)):
+        indices = range(start, end)
+    else:
+        mask_end = min(end, len(mask))
+        if isinstance(mask, np.ndarray):
+            indices = (np.flatnonzero(mask[start:mask_end]) + start).tolist()
+        else:
+            indices = [index for index in range(start, mask_end) if mask[index]]
+        indices.extend(range(mask_end, end))
+    if required_ids is not None and any(i >= len(required_ids) or required_ids[i] <= 0 for i in indices):
+        raise RuntimeError("Layerwise PMU restore requires allocated destination blocks")
+    return indices
+
+
+def load_page_count(request: ReqMeta, page: int, unit: int, cached: int) -> int:
+    """Only a coordinator-selected tail can extend a load past the last full page."""
+    if request.load_spec is not None and request.load_spec.tail_key_boundaries:
+        return cdiv(cached, page)
+    return min(cached // page, len(request.block_hashes) * unit // page)
+
+
 def load_hashes(
     request: ReqMeta, group: int, page: int, unit: int, cached: int
 ) -> tuple[Sequence[BlockHash | str], int]:
     """Select the stored key K for the page containing R, including K > R."""
-    hashes = get_block_hashes(request.block_hashes, page, unit)
+    count = load_page_count(request, page, unit, cached)
     spec = request.load_spec
-    if spec is None or not spec.tail_key_boundaries:
-        return hashes, min(cached // page, len(hashes))
-    index = (cached - 1) // page
-    end = dict(spec.tail_key_boundaries)[group]
-    if cached <= 0 or end < cached or end > (index + 1) * page or end % unit:
-        raise ValueError(f"Invalid layerwise tail key {end} for group {group} at {cached}")
-    value = request.block_hashes[end // unit - 1]
-    return [*hashes[:index], value], index + 1
+    tail_hash_count = None
+    if spec is not None and spec.tail_key_boundaries:
+        end = dict(spec.tail_key_boundaries).get(group, 0)
+        if not 0 < cached <= end <= count * page or end % unit or end // unit > len(request.block_hashes):
+            raise ValueError(f"Invalid layerwise tail key {end} for group {group} at {cached}")
+        if end < count * page:
+            tail_hash_count = end // unit
+    return get_block_hashes(request.block_hashes, page, unit, tail_hash_count=tail_hash_count), count
 
 
 def prepare_pmu_requests(requests: list[ReqMeta], num_groups: int, unit: int) -> list[ReqMeta]:

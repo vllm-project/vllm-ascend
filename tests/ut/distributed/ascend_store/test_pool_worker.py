@@ -4068,7 +4068,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                     worker.kv_recv_thread = MagicMock()
                     with patch.object(worker, "_drain_attention_transfers") as drain:
                         worker.get_finished(set(), meta)
-                        drain.assert_called_once_with(full=True)
+                        drain.assert_called_once_with(drain_recv=True, full=True)
                     self.assertEqual(worker.build_connector_worker_meta().completed_events, {0: 1})
                     self.assertIsNone(worker.build_connector_worker_meta())
                     worker.m_store.batch_remove_lease.assert_not_called()
@@ -4478,7 +4478,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         with patch.object(worker, "_drain_attention_transfers") as drain:
 
             def release(keys):
-                drain.assert_called_once_with(full=True)
+                drain.assert_called_once_with(drain_recv=True, full=True)
                 return -1
 
             worker.m_store.batch_remove_lease.side_effect = release

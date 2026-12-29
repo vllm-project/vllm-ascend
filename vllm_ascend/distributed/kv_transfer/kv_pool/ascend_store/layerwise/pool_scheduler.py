@@ -173,6 +173,19 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                     public_keys.update(self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(block_hash)))
         return list(public_keys)
 
+    def _scheduler_read_gvas(self, keys: list[str]) -> dict[str, int]:
+        key_info_results = self.store_scheduler.batch_get_key_info(keys)
+        if key_info_results is None or len(key_info_results) != len(keys):
+            return {}
+        key_gva_map: dict[str, int] = {}
+        for key, key_info in zip(keys, key_info_results, strict=True):
+            if key_info is None or key_info.size() <= 0:
+                continue
+            gva = next((addr for addr in key_info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0)
+            if gva:
+                key_gva_map[key] = gva
+        return key_gva_map
+
     def _prepare_scheduler_read_lease(self, metadata: AscendConnectorMetadata) -> SchedulerGvaReadLease | None:
         prepare_start_monotonic = time.monotonic()
         for event_id, (leased_keys, remaining_workers, cleanup_deadline) in list(self._scheduler_read_leases.items()):
@@ -190,31 +203,33 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if not lookup_keys:
             return None
 
+        leased_keys: list[str] = []
         try:
-            key_info_results = self.store_scheduler.batch_get_key_info(lookup_keys)
-            if key_info_results is None or len(key_info_results) != len(lookup_keys):
+            # PMU must resolve the current address under the lease. Reusing an
+            # address from before acquisition could read a reallocated page.
+            key_gva_map = {} if self.layerwise_pmu else self._scheduler_read_gvas(lookup_keys)
+            keys_to_lease = lookup_keys if self.layerwise_pmu else list(key_gva_map)
+            if not keys_to_lease:
                 return None
-            key_gva_map: dict[str, int] = {}
-            for key, key_info in zip(lookup_keys, key_info_results, strict=True):
-                if key_info is None or key_info.size() <= 0:
-                    continue
-                gva = next((addr for addr in key_info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0)
-                if gva:
-                    key_gva_map[key] = gva
-            if not key_gva_map:
-                return None
-            keys_to_lease = list(key_gva_map)
             lease_start_wall_time = time.time()
             lease_statuses = self.store_scheduler.batch_add_lease(keys_to_lease, LAYERWISE_READ_LEASE_TTL_MS)
             if lease_statuses is None or len(lease_statuses) != len(keys_to_lease):
                 # We cannot tell which adds succeeded. Removing a key here could release
                 # a lease an earlier step still needs. Let any successful adds expire.
                 return None
-            # The queried address must stay valid until the key's lease is acquired.
-            leased_gva_map = {
-                key: key_gva_map[key] for key, status in zip(keys_to_lease, lease_statuses, strict=True) if status == 0
-            }
+            leased_keys = [key for key, status in zip(keys_to_lease, lease_statuses, strict=True) if status == 0]
+            if not leased_keys:
+                return None
+            if self.layerwise_pmu:
+                leased_gva_map = self._scheduler_read_gvas(leased_keys)
+                unused = [key for key in leased_keys if key not in leased_gva_map]
+                if unused:
+                    self._release_scheduler_read_keys(unused)
+            else:
+                leased_gva_map = {key: key_gva_map[key] for key in leased_keys}
         except Exception:
+            if leased_keys:
+                self._release_scheduler_read_keys(leased_keys)
             logger.warning("Scheduler GVA read preparation failed; using worker lookup", exc_info=True)
             return None
         if not leased_gva_map:
@@ -347,6 +362,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 num_computed_tokens,
                 self.kv_role != "kv_producer",
                 query,
+                probe_longest_first=True,
             )
         prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens, reuse_limit)
         if self.use_block_key_layerwise:

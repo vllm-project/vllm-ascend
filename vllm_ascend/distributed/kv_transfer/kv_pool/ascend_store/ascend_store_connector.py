@@ -638,6 +638,12 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         done_sending, done_recving = self.get_finished(finished_req_ids)
         assert self.connector_worker is not None
         failed = self.connector_worker.get_failed_requests()
+        if failed and self.use_layerwise and self.connector_worker.layerwise_pmu is True:
+            # Layerwise loads finish within the forward step. Core invalidates
+            # all groups and discards this step's output for these requests.
+            return KVConnectorTransferResults(
+                finished_sending=done_sending, finished_recving=done_recving, failed_sync_recving=failed
+            )
         return KVConnectorTransferResults(
             finished_sending=done_sending, finished_recving=done_recving, failed_recving=failed
         )

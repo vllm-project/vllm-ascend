@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from itertools import chain
 from typing import TYPE_CHECKING, Any
@@ -25,6 +25,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     get_partial_block_index,
     load_hashes,
     save_hashes,
+    select_block_indices,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
     LayerwiseDataPlane,
@@ -60,19 +61,6 @@ class _LoadGroup:
 
 
 _LoadPlan = tuple[ReqMeta, list[_LoadGroup], dict[str, None]]
-
-
-def _select_block_indices(start: int, end: int, mask: Sequence[bool] | None) -> range | list[int]:
-    """Select visible blocks, allowing the region beyond a short mask."""
-    if mask is None or start >= min(end, len(mask)):
-        return range(start, end)
-    mask_end = min(end, len(mask))
-    if isinstance(mask, np.ndarray):
-        selected = (np.flatnonzero(mask[start:mask_end]) + start).tolist()
-    else:
-        selected = [index for index in range(start, mask_end) if mask[index]]
-    selected.extend(range(mask_end, end))
-    return selected
 
 
 _SSD_WAIT_SECONDS = 30.0
@@ -238,6 +226,8 @@ class GvaDataPlane(LayerwiseDataPlane):
         repoints the partial key at a fresh one.
         """
         self._prepare_load_gvas(requests)
+        if self._worker.layerwise_pmu:
+            self._worker._sync_pmu_load_failures(requests)
         self._alloc_gvas_for_save(requests)
         return {}
 
@@ -345,7 +335,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                     end_limit = min(end_limit, len(group_block_hashes))
                 candidate_blocks = [
                     block_idx
-                    for block_idx in _select_block_indices(save_start_block, end_limit, group_store_mask)
+                    for block_idx in select_block_indices(save_start_block, end_limit, group_store_mask)
                     if block_ids_by_group[block_idx] != NULL_BLOCK_ID
                 ]
                 assert worker.layerwise_keys is not None
@@ -553,9 +543,13 @@ class GvaDataPlane(LayerwiseDataPlane):
             now = time.time()
             if now >= scheduler_lease.copy_deadline:
                 logger.warning(
-                    "Scheduler KV read lease reached its estimated expiry %.3f s ago. Continuing the read.",
+                    "Scheduler KV read lease reached its estimated expiry %.3f s ago.",
                     now - scheduler_lease.copy_deadline,
                 )
+                if self._worker.layerwise_pmu:
+                    # An expired lease cannot protect an address from reuse.
+                    scheduler_lease = None
+        if scheduler_lease is not None:
             for key in public_keys:
                 gva = scheduler_lease.key_gva_map.get(key)
                 if gva is not None:
@@ -563,7 +557,14 @@ class GvaDataPlane(LayerwiseDataPlane):
         missing_keys: set[str] = set()
         worker_lookup_keys = [key for key in public_keys if key not in public_gvas]
         if worker_lookup_keys:
-            worker_gvas = self._lease_load_gvas(worker_lookup_keys, missing_keys=missing_keys)
+            try:
+                worker_gvas = self._lease_load_gvas(worker_lookup_keys, missing_keys=missing_keys)
+            except Exception:
+                if not self._worker.layerwise_pmu:
+                    raise
+                # Only plans depending on this batch lack a protected address.
+                logger.exception("MemCache PMU read lease preparation failed")
+                worker_gvas = None
             if worker_gvas is not None:
                 public_gvas.update((key, gva) for key, gva in zip(worker_lookup_keys, worker_gvas, strict=True) if gva)
 
@@ -741,6 +742,8 @@ class GvaDataPlane(LayerwiseDataPlane):
             if block_ids_by_group is None:
                 if get_saved_key is not None:
                     return None
+                if request.load_spec.tail_key_boundaries and load_start_block < full_blocks:
+                    raise RuntimeError("Layerwise PMU restore requires allocated destination blocks")
                 groups.append(_LoadGroup(np.zeros(0, dtype=np.int64), [], [], False, {}))
                 continue
             full_len = len(block_ids_by_group)
@@ -759,12 +762,13 @@ class GvaDataPlane(LayerwiseDataPlane):
                 if request.transfer.load_masks is not None and group_id < len(request.transfer.load_masks)
                 else None
             )
-            candidates = _select_block_indices(load_start_block, full_blocks, group_load_mask)
-            if request.load_spec.tail_key_boundaries and any(
-                i >= full_len or block_ids_by_group[i] == NULL_BLOCK_ID for i in candidates
-            ):
-                raise RuntimeError("Layerwise PMU restore requires allocated destination blocks")
-            if any(block_idx >= full_len for block_idx in candidates):
+            candidates = select_block_indices(
+                load_start_block,
+                full_blocks,
+                group_load_mask,
+                required_ids=block_ids_by_group if request.load_spec.tail_key_boundaries else None,
+            )
+            if candidates and candidates[-1] >= full_len:
                 logger.error(
                     "Memcache load range exceeds allocated blocks: req=%s group=%d "
                     "load_blocks=[%d,%d) allocated_blocks=%d",
@@ -776,11 +780,15 @@ class GvaDataPlane(LayerwiseDataPlane):
                 )
                 return None
 
-            block_indices = [
-                block_idx
-                for block_idx in candidates
-                if block_idx != partial_block_index and block_ids_by_group[block_idx] != NULL_BLOCK_ID
-            ]
+            if request.load_spec.tail_key_boundaries:
+                # PMU destinations were validated when selecting pages.
+                block_indices = list(candidates)
+            else:
+                block_indices = [
+                    block_idx
+                    for block_idx in candidates
+                    if block_idx != partial_block_index and block_ids_by_group[block_idx] != NULL_BLOCK_ID
+                ]
             keys: list[str] = []
             snapshot_fallbacks: dict[int, str] = {}
             private_snapshot = (

@@ -70,6 +70,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     LayerTransferTask,
     SharedBlockData,
     get_partial_block_index,
+    load_page_count,
     masked_block_runs,
     prepare_pmu_requests,
     sliding_window_pages,
@@ -109,6 +110,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         kv_cache_config: KVCacheConfig,
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
+        # Async scheduling may already have submitted another step for a bad prefix.
+        self.pmu_blocked_saves: set[str] = set()
         self.external_slot_release_waiter: Callable[[int], None] | None = None
         self._put_started_keys: set[str] = set()
         self._put_started_keys_lock = threading.Lock()
@@ -621,6 +624,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         return
 
     def get_finished(self, finished_req_ids: set[str], meta: AscendConnectorMetadata) -> tuple[set[str], set[str]]:
+        if self.layerwise_pmu:
+            self.pmu_blocked_saves.difference_update(finished_req_ids)
         if self._snapshot_keys or self._block_key_snapshots:
             for req_id in finished_req_ids | meta.preempted_req_ids:
                 self._snapshot_keys.pop(req_id, None)
@@ -681,6 +686,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         """Prepare per-step hook state when the runner binds metadata."""
         assert self.use_layerwise
         self.wait_for_previous_save()
+        if self.layerwise_pmu and self.pmu_blocked_saves:
+            # A preempted request resumes with fresh blocks and may publish again.
+            self.pmu_blocked_saves.difference_update(metadata.preempted_req_ids)
+            for request in metadata.requests:
+                if request.req_id in self.pmu_blocked_saves:
+                    request.can_save = False
         try:
             # A preempted ID can resume in this step with a new block table.
             if self.use_block_key_layerwise and metadata.preempted_req_ids:
@@ -1045,6 +1056,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         except Exception as exc:
             logger.error("Layerwise batch_get_start failed keys=%s error=%s", keys, exc)
             self._release_failed_layerwise_get_attempts(request_ids_by_key)
+            if self.layerwise_pmu:
+                for request, _, _, _ in request_key_slots:
+                    self._record_failed_request(request)
+                return
             self._record_invalid_blocks_ids([block_id for _, _, block_id, _ in request_key_slots])
             for request, _, _, slot in request_key_slots:
                 if slot is None:
@@ -1068,6 +1083,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 if key not in request_seen_keys[request_identity]:
                     request_load_keys[request_identity].append(key)
                     request_seen_keys[request_identity].add(key)
+                continue
+            if self.layerwise_pmu:
+                # A block ID alone cannot identify the failed group or its request.
+                self._record_failed_request(request)
                 continue
             self._record_invalid_blocks_ids([block_id])
             if slot is None:
@@ -1427,23 +1446,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     "Reqid: %s full-hit tail recompute path, tail block will be re-stored",
                     request.req_id,
                 )
-            group_block_hashes = get_block_hashes(
-                request.block_hashes,
-                block_size,
-                self.hash_block_size,
-            )
             load_start_block = request.load_spec.vllm_cached_tokens // block_size if not reuses_buffer else 0
-            cached_full_blocks = cached_tokens // block_size
-            full_blocks = (
-                (cached_tokens + block_size - 1) // block_size
-                if request.load_spec.tail_key_boundaries
-                else min(cached_full_blocks, len(group_block_hashes))
-            )
+            full_blocks = load_page_count(request, block_size, self.hash_block_size, cached_tokens)
             partial_block_index = None
             if self.layerwise_offload and request.load_spec.layerwise_previous_step:
                 if not reuses_buffer:
                     continue
-                full_blocks = cached_full_blocks
+                full_blocks = cached_tokens // block_size
                 partial_block_index = self._resolve_layerwise_load_partial(cached_tokens, block_size)
             partial_gva = (
                 request.transfer.partial_load_gva_per_group[group_id]
@@ -1519,11 +1528,35 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return cached_tokens // block_size
         return None
 
-    def _check_hybrid_load_errors(self) -> None:
-        # Memcache reports invalid blocks through the existing scheduler policy.
-        if self.layerwise_pmu:
+    def _sync_pmu_load_failures(self, requests: list[ReqMeta]) -> set[str]:
+        """Suppress publication on every TP rank if a shard disappeared before loading."""
+        # Use scheduler order, including requests whose local lease already failed.
+        loads = [r for r in requests if r.load_spec is not None]
+        if not loads:
+            return set()
+        with self._invalid_block_ids_lock:
+            failed = self._failed_requests.intersection(r.req_id for r in loads)
+        if self.tp_size > 1:
+            flags = torch.tensor([r.req_id in failed for r in loads], dtype=torch.int32, device="cpu")
+            torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX, group=get_tp_group().cpu_group)
+            failed = {r.req_id for r, missing in zip(loads, flags.tolist(), strict=True) if missing}
+        if failed:
+            self.pmu_blocked_saves.update(failed)
             with self._invalid_block_ids_lock:
-                failed = bool(self._invalid_block_ids or self._failed_requests)
+                self._failed_requests.update(failed)
+            self._save_disabled.set()
+            for request in loads:
+                if request.req_id in failed:
+                    assert request.load_spec is not None
+                    request.load_spec.can_load = False
+        return failed
+
+    def _check_hybrid_load_errors(self) -> None:
+        if self.layerwise_pmu:
+            # Preparation failures have request IDs and go to Core. Unattributed
+            # block failures and errors during the copy still require an abort.
+            with self._invalid_block_ids_lock:
+                failed = bool(self._invalid_block_ids) or not self._failed_requests.issubset(self.pmu_blocked_saves)
             if failed or (self.kv_recv_thread and self.kv_recv_thread.load_disabled.is_set()):
                 self._layer_load_aborted.set()
                 raise RuntimeError("Incomplete Layerwise PMU restore across cache groups")

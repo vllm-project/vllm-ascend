@@ -16,6 +16,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec, i
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_backing_bytes,
+    get_layerwise_reuse_layout,
 )
 
 
@@ -45,7 +46,10 @@ class PoolCachePolicy:
     vllm_config: VllmConfig
     use_layerwise = False
     enable_partial_hash_hits = False
-    layerwise_pmu = False
+
+    @property
+    def layerwise_pmu(self) -> bool:
+        return self.use_layerwise and self.enable_partial_hash_hits
 
     def _init_transfer_policy(self, vllm_config: VllmConfig, use_layerwise: bool) -> None:
         transfer = vllm_config.kv_transfer_config
@@ -92,8 +96,9 @@ class PoolCachePolicy:
         fine_grained = (
             prefix_groups is None and not hisparse and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
         )
-        self.layerwise_pmu = self.use_layerwise and fine_grained and self._supports_layerwise_pmu(kv_cache_config)
-        self.enable_partial_hash_hits = fine_grained and (not self.use_layerwise or self.layerwise_pmu)
+        self.enable_partial_hash_hits = fine_grained and (
+            not self.use_layerwise or self._supports_layerwise_pmu(kv_cache_config)
+        )
 
     def _supports_layerwise_pmu(self, config: KVCacheConfig) -> bool:
         # Core resolves APC and manager support into the hit alignment, including
@@ -103,6 +108,7 @@ class PoolCachePolicy:
         extra = engine.kv_transfer_config.kv_connector_extra_config
         spec = engine.speculative_config
         managers = {config.kv_cache_groups[g].manager_cls for g in self.cacheable_group_ids}
+        layout = get_layerwise_reuse_layout(config)
         supported = (
             config.cache_hit_alignment_tokens == self.hash_block_size
             and managers == {FullAttentionManager, MambaManager}
@@ -116,7 +122,9 @@ class PoolCachePolicy:
             and extra.get("backend", "mooncake").lower() in ("memcache", "mooncake")
             and "store_tp_size" not in extra
             and not (engine.additional_config or {}).get("enable_kvpp", False)
+            # The scheduler sees the backing size, the worker sees the resolved reuse layout.
             and get_layerwise_reuse_backing_bytes(config) is None
+            and (layout is None or not layout.has_layer_reuse)
         )
         if supported:
             steps = spec.num_speculative_tokens if spec is not None else 0
