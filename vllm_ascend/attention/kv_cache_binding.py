@@ -3,6 +3,7 @@
 """Bind Core pages to Ascend attention layers and resolve their transfer views."""
 
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import dataclass
 from typing import Any, TypeAlias
 
@@ -167,6 +168,18 @@ class BoundKVCache:
         # A stale explicit binding must never fall back to transposed kernel views.
         if physical is not page and isinstance(physical, (tuple, torch.Tensor)):
             views = physical if isinstance(physical, tuple) else (physical,)
+            stride = getattr(layer, "hisparse_block_stride", 1)
+            if (
+                explicit is None
+                and type(stride) is int
+                and stride > 1
+                and views
+                and isinstance(views[0], torch.Tensor)
+                and views[0].ndim > 0
+                and views[0].shape[0] > page.shape[0]
+            ):
+                views = tuple(view[::stride] for view in views)
+                physical = views if isinstance(physical, tuple) else views[0]
             if _views_match_page(views, page):
                 return cls(page, kernel, physical)
             if strict_planes and isinstance(views, KVCacheComponentPlanes) and len(views) > 1:
@@ -284,6 +297,7 @@ def bind_ascend_kv_caches(
     kv_cache_config,
     *,
     record_copy_views: dict[str, tuple[torch.Tensor, ...]] | None = None,
+    kv_cache_layout: Any = None,
 ) -> None:
     """Bind views on layers and record component planes for block copies.
 
@@ -292,6 +306,9 @@ def bind_ascend_kv_caches(
     """
     if record_copy_views is not None:
         record_copy_views.clear()
+    if kv_cache_layout is not None and getattr(kv_cache_config, "kv_cache_layout", None) is None:
+        kv_cache_config = copy(kv_cache_config)
+        kv_cache_config.kv_cache_layout = kv_cache_layout
     known_layers, overlapping_layers, has_any = _compute_cross_group_slot_overlaps(kv_cache_config)
     bindings = {}
     for group in kv_cache_config.kv_cache_groups:

@@ -1300,14 +1300,15 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
             params=MambaManager.Params(enable_prefix_caching=True),
         )
         cases = {
-            # layer ID, tail spec, has save tasks, enters window, early save
-            "non_tail": (0, full_spec, True, True, False),
-            "tail_window": (1, full_spec, True, True, True),
-            "tail_without_window": (1, full_spec, True, False, False),
-            "tail_gdn": (1, gdn_spec, True, True, False),
-            "tail_no_tasks": (1, full_spec, False, True, False),
+            # layer ID, tail spec, has save tasks, enters window, eager, early save
+            "non_tail": (0, full_spec, True, True, True, False),
+            "tail_window": (1, full_spec, True, True, True, True),
+            "tail_without_window": (1, full_spec, True, False, True, False),
+            "tail_gdn": (1, gdn_spec, True, True, True, False),
+            "tail_no_tasks": (1, full_spec, False, True, True, False),
+            "tail_graph": (1, full_spec, True, True, False, False),
         }
-        for name, (layer_id, tail_spec, has_tasks, enters_window, early) in cases.items():
+        for name, (layer_id, tail_spec, has_tasks, enters_window, eager, early) in cases.items():
             with self.subTest(name=name):
                 plan = SimpleNamespace(
                     kv_cache_groups=[
@@ -1324,7 +1325,7 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
                     use_layerwise=True,
                     kv_cache_config=plan,
                     extra_config={"backend": "memcache"},
-                    enforce_eager=True,
+                    enforce_eager=eager,
                 )
                 # Distinguish the PP transfer extent from the worker's total layer count.
                 self.assertEqual(worker.layerwise_key_layers, 2)
@@ -1342,6 +1343,11 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
                 worker.layer_save_tasks[layer_id] = tasks
                 save_event = worker.sync_save_events[layer_id]
 
+                def check_event_before_send(_, event=save_event):
+                    event.record.assert_called_once()
+
+                worker.kv_send_thread.add_request.side_effect = check_event_before_send
+
                 with (
                     patch.object(torch.npu, "Event"),
                     patch.object(torch.npu, "current_stream"),
@@ -1355,10 +1361,12 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
                     save_event.record.assert_not_called()
                     worker.kv_send_thread.add_request.assert_not_called()
                     if enters_window:
-                        with attention_transfer_window():
-                            self.assertEqual(worker.kv_send_thread.add_request.call_count, int(early))
+                        for _ in range(2):
+                            with attention_transfer_window():
+                                self.assertEqual(worker.kv_send_thread.add_request.call_count, int(early))
                     worker.save_kv_layer(AscendConnectorMetadata(set()))
 
+                self.assertEqual(worker.current_layer, layer_id + 1)
                 save_event.record.assert_called_once()
                 if has_tasks:
                     worker.kv_send_thread.add_request.assert_called_once_with(tasks)
@@ -2268,6 +2276,7 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
                     num_prefetch_layers=2,
                     cache_layer_indices={name: layer for layer, name in enumerate(main_names)},
                     reused_cache_names=frozenset((main_names[1], main_names[3])),
+                    restore_entries={3: (main_names[1],)},
                 )
             }
         )
@@ -2279,6 +2288,10 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         self.assertEqual(worker._reused_layers_by_group, {0: {1, 3}})
         self.assertEqual(len(worker.layer_load_tasks), 5)
         self.assertEqual(len(worker.layer_save_tasks), 5)
+        worker.offsets_by_cache_entry = {main_names[1]: (1, 2)}
+        worker.group_block_len = {0: [64] * 5}
+        worker._register_entry_reads()
+        self.assertEqual(worker._restore_sources_by_group, {0: {main_names[1]: [3]}})
 
         # A different PP stage rotates buffers. This stage keeps all its pages.
         worker.kv_cache_config.kv_transfer_config = None

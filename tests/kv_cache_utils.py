@@ -152,7 +152,7 @@ def allocate_cache(
             context, config, device, kernel_block_sizes, runtime, attn_groups=groups, allocate=allocate
         )
     # Keep the upstream allocation metadata alongside the views bound to layers.
-    bind_ascend_kv_caches(context, config)
+    bind_ascend_kv_caches(context, config, kv_cache_layout=layout)
     caches.update(resolve_connector_kv_caches(caches, context))
     # MambaBase binds its states during Core initialization, before the
     # Ascend pass that splits attention pages. Expose the same state views.

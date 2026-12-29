@@ -8,6 +8,7 @@ planner through ``Platform.get_kv_cache_config_builder_cls`` (see
 policies with Core grouping, placement and pool accounting.
 """
 
+from collections.abc import Iterable
 from contextlib import AbstractContextManager, nullcontext
 
 from vllm.config import VllmConfig
@@ -28,11 +29,11 @@ from vllm_ascend.models.common import draft_cache
 from vllm_ascend.models.common.kv_cache import resolve_cache_model_cls
 
 
-def _select_layout_policy(configs: dict[str, KVCacheLayerConfig]):
+def _select_layout_policy(layers: Iterable[KVCacheLayerConfig]):
     """Select one policy for the whole plan, even if only some layers opt in."""
     policies = {
         policy
-        for layer_type in set(map(type, configs.values()))
+        for layer_type in set(map(type, layers))
         if (policy := getattr(layer_type, "ascend_layout_policy", None)) is not None
     }
     if len(policies) > 1:
@@ -50,6 +51,13 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
     See resolve_cache_model_cls for the model grouping and placement contract.
     """
+
+    def filter_kv_cache_layouts(self, vllm_config, candidates, layer_configs):
+        policy = _select_layout_policy(layer_configs)
+        select_layers = getattr(policy, "select_layout_layers", None)
+        if select_layers is not None:
+            layer_configs = select_layers(vllm_config, layer_configs)
+        return super().filter_kv_cache_layouts(vllm_config, candidates, layer_configs)
 
     def get_kv_cache_groups(
         self,
@@ -72,10 +80,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
     def _get_native_groups(self, vllm_config, configs):
         if is_hisparse_enabled(vllm_config):
-            layout = get_hisparse_layout(tuple(config.spec for config in configs.values()))
+            layout = get_hisparse_layout(tuple(config.spec for config in configs.values()), configs)
             hisparse_groups = layout.make_groups(vllm_config, configs, builder=self)
             return apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
-        policy = _select_layout_policy(configs)
+        policy = _select_layout_policy(configs.values())
         if policy is not None:
             return policy.group_layers(vllm_config, configs)
         # Core dispatches SupportsKVCacheGrouping on the registered target model.
@@ -107,7 +115,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             policy = _group_layout_policy(kv_cache_groups)
             if policy is not None:
                 config = policy.materialize(vllm_config, kv_cache_groups, num_blocks)
-                return _attach_transfer_and_speculation_metadata(vllm_config, config)
+                return _finalize_pool_placement(vllm_config, config)
             config = draft_cache.place_shared_backing(vllm_config, kv_cache_groups, num_blocks, build_pool)
             if config is None and not hisparse_enabled:
                 # Re-evaluate the projected groups on every PP stage.

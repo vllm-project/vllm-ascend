@@ -5,6 +5,7 @@
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -25,6 +26,7 @@ from vllm_ascend.attention.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
 )
 from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, get_hisparse_layout
+from vllm_ascend.hisparse.utils import is_pooled_hisparse_indexer
 
 # Ascend PA_BSND requires block_size >= 16 and divisible by 16.
 PA_BLOCK_ALIGNMENT = 16
@@ -173,7 +175,7 @@ def resolve_ascend_hisparse_specs(
 ) -> dict[str, KVCacheLayerConfig]:
     """Align the source, device and hot pages resolved by Core."""
     kv_cache_spec = {name: config.spec for name, config in layer_configs.items()}
-    layout = get_hisparse_layout(kv_cache_spec.values())
+    layout = get_hisparse_layout(kv_cache_spec.values(), layer_configs)
     c8_sources = {name: spec for name, spec in kv_cache_spec.items() if is_hisparse_c8_source_spec(spec)}
     resolved_specs = kv_cache_spec
     if c8_sources and layout._align_c8_to_qsfa_tile:
@@ -201,15 +203,53 @@ def get_hisparse_indexer_specs(
 
 
 def hisparse_indexer_transfer_views(caches: Sequence[torch.Tensor], layer: Any) -> tuple[torch.Tensor, ...]:
-    """Recover logical pages from the dense Indexer alias used by attention."""
+    """Expose one complete payload per manager block for transfer and zeroing."""
     stride = getattr(layer, "hisparse_block_stride", 1)
-    if stride > 1:
+    if stride == 1:
+        return tuple(caches)
+    if len(caches) == 1:
         (cache,) = caches
         # Core pages already skip the other slab slots. Only the dense
         # attention alias needs its physical block IDs converted back.
         if cache.stride(0) == math.prod(cache.shape[1:]):
             return (cache[::stride],)
-    return tuple(caches)
+        return tuple(caches)
+    # Expanded C8 interleaves K and scale per kernel page. Expose the full
+    # manager payload without including gaps occupied by neighboring layers.
+    key = caches[0].view(torch.uint8)
+    pages_per_block = layer.hisparse_manager_block_size // key.shape[1]
+    kernel_bytes = sum(part[0].nbytes for part in caches)
+    num_blocks = key.shape[0] if key.stride(0) == stride * kernel_bytes else (key.shape[0] - 1) // stride + 1
+    return (
+        torch.as_strided(
+            key,
+            (num_blocks, pages_per_block * kernel_bytes),
+            (stride * kernel_bytes, 1),
+        ),
+    )
+
+
+def prepare_hisparse_zero_views(groups, layers):
+    """Expose expanded C8 blocks to the zeroer without changing attention bindings."""
+    context = layers.copy()
+    zero_groups = []
+    for group in groups:
+        expanded = []
+        for name in group.layer_names:
+            layer = layers[name]
+            manager_size = getattr(layer, "hisparse_manager_block_size", None)
+            if manager_size is not None and manager_size > layer.kv_cache[0].shape[1]:
+                expanded.append(name)
+                context[name] = SimpleNamespace(kv_cache=hisparse_indexer_transfer_views(layer.kv_cache, layer))
+        if not expanded:
+            zero_groups.append(group)
+            continue
+        # Manager views already span the full payload. Core must not remap them again.
+        zero_groups.append(replace(group, layer_names=expanded, kernel_block_stride=0))
+        remaining = [name for name in group.layer_names if name not in expanded]
+        if remaining:
+            zero_groups.append(replace(group, layer_names=remaining))
+    return zero_groups, context
 
 
 def _validate_indexer_spec(spec: AscendSFAIndexerCacheSpec) -> None:
@@ -221,17 +261,24 @@ def _validate_indexer_spec(spec: AscendSFAIndexerCacheSpec) -> None:
             and spec.scale_dim == 1
             and spec.num_kv_heads == 1
             and spec.head_size == 128
-            and spec.block_size == 128
+            and spec.block_size > 0
+            and spec.block_size % 128 == 0
             and spec.sfa_dcp_replicated_indexer_size == 1
         ):
-            raise ValueError("HiSparse indexer C8 requires INT8/FP16 or E4M3FN/FP32 K128, block128.")
+            raise ValueError("HiSparse quantized indexer requires supported K128 scales and whole 128-token pages.")
     elif spec.scale_dim:
         raise ValueError("HiSparse indexer scales require an explicit supported quantization format.")
 
 
 def _quantized_indexer_views(cache: torch.Tensor, spec: AscendSFAIndexerCacheSpec | AscendMLAAttentionSpec):
     """Alias the current Core allocation; retain no additional storage owner."""
-    pages, heads, block, row_bytes = cache.shape
+    from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
+
+    pages, heads, manager_size, row_bytes = cache.shape
+    if is_pooled_hisparse_indexer(spec):
+        block = spec.num_states
+    else:
+        (block,) = AscendHiSparseIndexerBackend.get_supported_kernel_block_sizes()
     stride = cache.stride(0)
     width = spec.head_size
     key_bytes = block * heads * width
@@ -242,16 +289,26 @@ def _quantized_indexer_views(cache: torch.Tensor, spec: AscendSFAIndexerCacheSpe
     # kernels use a page with contiguous K followed by contiguous scales.
     if (
         cache.dtype != spec.dtype
-        or (heads, block, row_bytes) != (1, spec.num_states, spec.state_content_size_bytes)
+        or (heads, manager_size, row_bytes) != (1, spec.num_states, spec.state_content_size_bytes)
+        or manager_size % block
         or cache.stride()[2:] != (row_bytes, 1)
         or pages <= 0
-        or stride < key_bytes + scale_bytes
+        or stride < manager_size * row_bytes
         or stride % width
         or (offset + key_bytes) % scale_size
         or stride % scale_size
-        or offset + (pages - 1) * stride + key_bytes + scale_bytes > cache.untyped_storage().nbytes()
+        or offset + (pages - 1) * stride + manager_size * row_bytes > cache.untyped_storage().nbytes()
     ):
         raise ValueError("Invalid HiSparse C8 indexer K/scale page geometry.")
+    if manager_size != block:
+        # Store contiguous K and scale for each 128-token subpage. The
+        # expanded aliases span slab gaps, which are skipped by physical IDs.
+        kernel_bytes = key_bytes + scale_bytes
+        block_stride, remainder = divmod(stride, kernel_bytes)
+        if remainder:
+            raise ValueError("HiSparse C8 Indexer slab stride must cover whole kernel pages.")
+        pages = (pages - 1) * block_stride + manager_size // block
+        stride = kernel_bytes
     key = torch.as_strided(cache, (pages, block, heads, width), (stride, width, width, 1))
     # Reinterpret only a zero-length contiguous alias before constructing the
     # scale view; dtype conversion of a strided tensor would impose unrelated
@@ -295,6 +352,51 @@ def write_hisparse_indexer_c8(key, scale, values, scales, slots) -> None:
         key_block_stride=key.stride(0),
         scale_block_stride=scale.stride(0),
     )
+
+
+def bind_hisparse_indexer_view(
+    layer: Any, cache: torch.Tensor, spec: AscendSFAIndexerCacheSpec
+) -> tuple[torch.Tensor, ...]:
+    """Build dense or C8 K/scale views over HiSparse's shared device slab."""
+    if cache.ndim != 4 or cache.shape[1] != spec.num_kv_heads:
+        raise ValueError(f"Unexpected HiSparse indexer cache shape: {tuple(cache.shape)}")
+    if spec.cache_sparse_li_c8:
+        views = _quantized_indexer_views(cache, spec)
+        stride = cache.stride(0) // views[0].stride(0)
+        if layer is not None:
+            layer.hisparse_manager_block_size = cache.shape[2]
+            layer.hisparse_block_stride = stride
+        return views
+    # The indexer addresses dense physical pages using scaled block IDs.
+    blocks, heads, tokens, width = cache.shape
+    elements = tokens * heads * width
+    stride, remainder = divmod(cache.stride(0), elements)
+    if remainder:
+        raise ValueError("HiSparse indexer slab stride must be a whole number of indexer pages.")
+    if layer is not None:
+        layer.hisparse_block_stride = stride
+    return (
+        cache.as_strided(((blocks - 1) * stride + 1, tokens, heads, width), (elements, heads * width, width, 1)),
+    )
+
+
+def _bind_indexer_views(
+    kv_caches: dict[str, Any],
+    indexer_specs: Mapping[str, KVCacheSpec],
+    forward_context: dict[str, Any],
+) -> None:
+    for name, spec in indexer_specs.items():
+        cache = kv_caches[name]
+        if is_pooled_hisparse_indexer(spec):
+            kv_caches[name] = _quantized_indexer_views(cache, spec)
+            continue
+        if isinstance(spec, AscendIndexerKPoolTailSpec):
+            kv_caches[name] = (cache.squeeze(1),)
+            continue
+        assert isinstance(spec, AscendSFAIndexerCacheSpec)
+        if cache.ndim != 4 or cache.shape[1] != spec.num_kv_heads:
+            raise ValueError(f"Unexpected HiSparse indexer cache shape for {name}: {tuple(cache.shape)}")
+        kv_caches[name] = bind_hisparse_indexer_view(forward_context[name], cache, spec)
 
 
 def bind_packed_window_view(layer: Any, cache: torch.Tensor, spec: KVCacheSpec) -> tuple[torch.Tensor] | None:

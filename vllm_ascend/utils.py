@@ -1653,8 +1653,9 @@ def _compute_potential_max_tokens(vllm_config) -> int:
     """
     compilation_config = vllm_config.compilation_config
     scheduler_config = vllm_config.scheduler_config
-    speculative_config = vllm_config.speculative_config
-    uniform_decode_query_len = 1 if not speculative_config else 1 + speculative_config.num_speculative_tokens
+    from vllm_ascend.attention.tree_attention.common_tree import max_decode_width
+
+    uniform_decode_query_len = max_decode_width(vllm_config)
 
     # Use max cudagraph capture size if available, otherwise the maximal uniform
     # decode token count.

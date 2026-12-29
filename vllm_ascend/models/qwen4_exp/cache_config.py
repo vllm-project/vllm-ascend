@@ -64,7 +64,7 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec, is_draft: bool = False) -
         and get_kv_cache_compression_ratio(spec) > 1
     ):
         return QSA_COMPRESSED
-    if is_draft and isinstance(spec, AttentionSpec):
+    if is_draft and isinstance(spec, AttentionSpec) and not isinstance(spec, CircularBufferSpec):
         return DRAFT
     if (
         layer_name.endswith(_QSA_ROLE_SUFFIXES[QSA_MAIN])
@@ -136,7 +136,9 @@ def _collect_qwen4_role_members(
     qsa_owner_names = {f"{source}{suffix}" for source in raw_qsa_sources for suffix in _QSA_ROLE_SUFFIXES.values()}
     for group_id, group in enumerate(kv_cache_groups):
         is_dflash_window = issubclass(group.manager_cls, DFlashSlidingWindowManager)
-        draft_group = is_dflash_window or getattr(group, "draft_prefix_only", False)
+        draft_group = (
+            is_dflash_window or getattr(group, "draft_prefix_only", False) or getattr(group, "is_eagle_group", False)
+        )
         for layer_name, spec in group.kv_cache_specs.items():
             owner_group_ids[layer_name] = group_id
             if is_dflash_window and type(spec) is AttentionSpec:
@@ -481,10 +483,10 @@ def get_qwen4_exp_kv_cache_groups(
     draft_names = {name for name, layer in layer_configs.items() if layer.is_draft}
     compact_specs = kv_cache_spec.copy()
     strip_padding = is_qwen4_exp_model(vllm_config)
+    qsa_names = set.union(*owners)
     if strip_padding:
         # Keep QSA kernel pages, raw rings, and Mamba (GDN/PLE) specs compact
         # so GDN overlays onto QSA main slots whenever its real page fits.
-        qsa_names = set.union(*owners)
         for name, spec in list(compact_specs.items()):
             if name not in qsa_names and _classify_spec(name, spec, name in draft_names) not in (
                 PLE,
@@ -495,9 +497,10 @@ def get_qwen4_exp_kv_cache_groups(
             assert isinstance(spec, (AttentionSpec, MambaSpec))
             if spec.page_size_padded is not None:
                 compact_specs[name] = replace(spec, page_size_padded=None)
+    external_draft_names = draft_names - qsa_names
     groups: list[KVCacheGroup] = []
     for draft in (False, True):
-        bucket = {n: s for n, s in kv_cache_spec.items() if (n in draft_names) == draft}
+        bucket = {n: s for n, s in kv_cache_spec.items() if (n in external_draft_names) == draft}
         if bucket:
             aligned = {n: replace(layer_configs[n], spec=s) for n, s in _align_bucket(bucket).items()}
             groups.extend(get_default_groups(vllm_config, aligned))

@@ -1314,24 +1314,9 @@ class AscendHiSparseIndexerBackend(AscendSFAIndexerBackend):
     @staticmethod
     def bind_kv_cache(layer, page, spec: AscendSFAIndexerCacheSpec, config=None):
         del config
-        if page.ndim != 4 or page.shape[1] != spec.num_kv_heads:
-            raise ValueError(f"Unexpected HiSparse indexer cache shape: {tuple(page.shape)}")
-        if spec.cache_sparse_li_c8:
-            from vllm_ascend.hisparse.binding import _quantized_indexer_views
+        from vllm_ascend.hisparse.binding import bind_hisparse_indexer_view
 
-            layer.kv_cache = _quantized_indexer_views(page, spec)
-            layer.hisparse_block_stride = 1
-            return
-        # The indexer addresses dense physical pages using scaled block IDs.
-        blocks, heads, tokens, width = page.shape
-        elements = tokens * heads * width
-        stride, remainder = divmod(page.stride(0), elements)
-        if remainder:
-            raise ValueError("HiSparse indexer slab stride must be a whole number of indexer pages.")
-        layer.hisparse_block_stride = stride
-        layer.kv_cache = (
-            page.as_strided(((blocks - 1) * stride + 1, tokens, heads, width), (elements, heads * width, width, 1)),
-        )
+        layer.kv_cache = bind_hisparse_indexer_view(layer, page, spec)
 
     def write_cache(
         self,
@@ -2025,26 +2010,41 @@ class AscendHiSparseIndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
 
     def _build(self, common_attn_metadata, buffer_key, use_cached_rope, copy_rope, **kwargs):
         metadata = super()._build(common_attn_metadata, buffer_key, use_cached_rope, copy_rope, **kwargs)
-        strides = {getattr(layer, "hisparse_block_stride", 1) for layer in self._cache_layers}
-        if len(strides) != 1:
-            raise RuntimeError("HiSparse indexers sharing metadata must have the same physical block stride")
-        stride = strides.pop()
-        if stride == 1:
+        layouts = {
+            (
+                getattr(layer, "hisparse_manager_block_size", self.kernel_block_size),
+                getattr(layer, "hisparse_block_stride", 1),
+            )
+            for layer in self._cache_layers
+        }
+        if len(layouts) != 1:
+            raise RuntimeError("HiSparse indexers sharing metadata must have the same page layout")
+        manager_size, stride = layouts.pop()
+        pages_per_manager = manager_size // self.kernel_block_size
+        if stride == pages_per_manager:
             return metadata
+        rows, columns = metadata.block_table.shape
         if buffer_key not in self._physical_metadata_buffers:
+            max_rows, max_columns = self._table_capacity
+            table_shape = (max_rows, _round_up(max_columns, pages_per_manager))
             self._physical_metadata_buffers[buffer_key] = (
-                torch.empty(self._table_capacity, dtype=metadata.block_table.dtype, device=self.device),
+                torch.empty(table_shape, dtype=metadata.block_table.dtype, device=self.device),
                 torch.empty(self._slot_capacity, dtype=metadata.slot_mapping.dtype, device=self.device),
             )
         table_buffer, slot_buffer = self._physical_metadata_buffers[buffer_key]
-        rows, columns = metadata.block_table.shape
         table = table_buffer[:rows, :columns]
         slots = slot_buffer[: metadata.slot_mapping.numel()]
-        torch.mul(metadata.block_table, stride, out=table)
+        if pages_per_manager == 1:
+            torch.mul(metadata.block_table, stride, out=table)
+        else:
+            # Core expands each manager page into consecutive logical kernel pages.
+            logical_table = metadata.block_table
+            torch.div(logical_table, pages_per_manager, rounding_mode="floor", out=table)
+            table.mul_(stride).add_(logical_table.remainder(pages_per_manager))
         logical = metadata.slot_mapping
         nonnegative = logical.clamp_min(0)
-        physical = (nonnegative // self.kernel_block_size) * (self.kernel_block_size * stride)
-        physical += nonnegative % self.kernel_block_size
+        physical = (nonnegative // manager_size) * (self.kernel_block_size * stride)
+        physical += nonnegative % manager_size
         slots.copy_(torch.where(logical >= 0, physical, -1))
         metadata.block_table = table
         metadata.slot_mapping = slots

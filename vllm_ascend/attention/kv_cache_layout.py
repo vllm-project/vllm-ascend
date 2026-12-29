@@ -64,8 +64,10 @@ def resolve_page_layout(page: torch.Tensor, config=None) -> KVCacheLayout:
         for candidate in KVCacheLayout:
             if candidate.name == layout:
                 return candidate
-    # Match MultiComponentSpec.split: equal strides on degenerate axes keep LBHNC.
-    return KVCacheLayout.LBHNC if page.stride(1) >= page.stride(2) else KVCacheLayout.LBNHC
+    if page.stride(1) != page.stride(2):
+        return KVCacheLayout.LBHNC if page.stride(1) > page.stride(2) else KVCacheLayout.LBNHC
+    # Core's [B, H, N, C] views only tie strides when H=1 (token-major) or N=1 (head-major).
+    return KVCacheLayout.LBHNC if page.shape[1] > 1 and page.shape[2] == 1 else KVCacheLayout.LBNHC
 
 
 def manager_cache_pages(spec: KVCacheSpec, page: torch.Tensor, config=None) -> tuple[torch.Tensor, int]:

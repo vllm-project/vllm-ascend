@@ -654,37 +654,51 @@ def test_ascend_kv_cache_init_preserves_runner_tensors_and_exposes_split_views_t
     assert fake_runner_mod.init_kv_cache is _fake_init_kv_cache
 
 
+@pytest.mark.parametrize("num_kv_heads", [1, 8])
 @pytest.mark.parametrize(
-    "layout_name,expected_shape",
+    "layout_name,head_major",
     [
-        ("LBHNC", (3, 8, 128, 64)),
-        ("BLHNC", (3, 8, 128, 64)),
-        ("LBNHC", (3, 128, 8, 64)),
-        ("BLNHC", (3, 128, 8, 64)),
+        ("LBHNC", True),
+        ("BLHNC", True),
+        ("LBNHC", False),
+        ("BLNHC", False),
     ],
 )
-def test_ascend_gqa_bind_kv_cache_preserves_head_major_layouts(layout_name, expected_shape):
+def test_ascend_gqa_bind_kv_cache_preserves_head_major_layouts(layout_name, head_major, num_kv_heads):
     from types import SimpleNamespace
 
     from vllm.v1.kv_cache_interface import KVCacheTensor, create_kv_cache_views
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.attention.kv_cache_binding import KVCacheViewMixin
+    from vllm_ascend.attention.kv_cache_binding import KVCacheViewMixin, bind_ascend_kv_caches
     from vllm_ascend.attention.kv_cache_interface import AscendGQASpec
 
     layout = KVCacheLayout[layout_name]
+    expected_shape = (3, num_kv_heads, 128, 64) if head_major else (3, 128, num_kv_heads, 64)
 
-    spec = AscendGQASpec(block_size=128, num_kv_heads=8, head_size=64, head_size_v=64, dtype=torch.bfloat16)
+    spec = AscendGQASpec(block_size=128, num_kv_heads=num_kv_heads, head_size=64, head_size_v=64, dtype=torch.bfloat16)
     page_bytes = spec.page_size_bytes
     raw = torch.zeros(3 * page_bytes, dtype=torch.int8)
     descriptor = KVCacheTensor(
         size=raw.nbytes, layers=["layer.0"], layer_stride=raw.nbytes, block_stride=page_bytes, offset=0
     )
     (page,) = create_kv_cache_views(raw, spec, 3, layout, descriptor)
-    layer = SimpleNamespace(layer_name="layer.0", kv_cache=page)
-    cfg = SimpleNamespace(num_blocks=3, kv_cache_groups=[], kv_cache_layout=layout)
+    layer = SimpleNamespace(layer_name="layer.0", kv_cache=page, get_attn_backend=lambda: KVCacheViewMixin)
+    cfg = SimpleNamespace(
+        num_blocks=3,
+        kv_cache_groups=[SimpleNamespace(layer_names=["layer.0"], kv_cache_specs={"layer.0": spec})],
+        kv_cache_tensors=[descriptor],
+    )
     layer.bind_kv_cache = lambda views: setattr(layer, "kv_cache", views)
+    # Stride inference alone must resolve 1-head LBNHC vs LBHNC without kv_cache_layout on KVCacheConfig.
     KVCacheViewMixin.bind_kv_cache(layer, page, spec, config=cfg)
+    key, value = layer.kv_cache
+    assert tuple(key.shape) == expected_shape
+    assert tuple(value.shape) == expected_shape
+
+    layer.kv_cache = page
+    bind_ascend_kv_caches({"layer.0": layer}, cfg, kv_cache_layout=layout)
+    assert not hasattr(cfg, "kv_cache_layout")
     key, value = layer.kv_cache
     assert tuple(key.shape) == expected_shape
     assert tuple(value.shape) == expected_shape

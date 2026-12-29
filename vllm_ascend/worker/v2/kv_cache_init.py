@@ -27,11 +27,20 @@ class _ScopedCacheInit:
         self.original = original
         self.users = 0
         self.allocator = ContextVar("ascend_cache_allocator", default=None)
+        self.skip_hisparse_indexers = ContextVar("ascend_skip_hisparse_indexers", default=False)
 
     def __call__(self, *args, **kwargs):
         allocate = self.allocator.get()
         if allocate is not None and kwargs.get("allocate") is None:
             kwargs["allocate"] = allocate
+        if self.skip_hisparse_indexers.get() and kwargs.get("attn_groups") is not None:
+            from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
+
+            kwargs["attn_groups"] = tuple(
+                group
+                for group in kwargs["attn_groups"]
+                if not isinstance(getattr(group, "kv_cache_spec", None), AscendSFAIndexerCacheSpec)
+            )
         return self.original(*args, **kwargs)
 
 
@@ -43,15 +52,19 @@ def ascend_kv_cache_init(vllm_model_runner: Any, vllm_config: VllmConfig, kv_cac
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import is_hisparse_ascendstore_enabled
     from vllm_ascend.distributed.kv_transfer.utils.utils import allocate_transfer_buffer
 
+    is_hisparse = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
     needs_aligned_transfer = vllm_config.kv_transfer_config is not None and not is_hisparse_ascendstore_enabled(
         vllm_config, kv_cache_config
     )
-    if not needs_aligned_transfer:
+    if not needs_aligned_transfer and not is_hisparse:
         yield
         return
 
-    def allocate(size):
-        return allocate_transfer_buffer(size, KV_CACHE_BUFFER_ALIGNMENT, device)
+    allocate = None
+    if needs_aligned_transfer:
+
+        def allocate(size):
+            return allocate_transfer_buffer(size, KV_CACHE_BUFFER_ALIGNMENT, device)
 
     with _init_lock:
         init = vllm_model_runner.init_kv_cache
@@ -59,11 +72,13 @@ def ascend_kv_cache_init(vllm_model_runner: Any, vllm_config: VllmConfig, kv_cac
             init = _ScopedCacheInit(init)
             vllm_model_runner.init_kv_cache = init
         init.users += 1
-    token = init.allocator.set(allocate)
+    alloc_token = init.allocator.set(allocate)
+    indexer_token = init.skip_hisparse_indexers.set(is_hisparse)
     try:
         yield
     finally:
-        init.allocator.reset(token)
+        init.skip_hisparse_indexers.reset(indexer_token)
+        init.allocator.reset(alloc_token)
         with _init_lock:
             init.users -= 1
             if init.users == 0 and vllm_model_runner.init_kv_cache is init:

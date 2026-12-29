@@ -116,12 +116,17 @@ class AscendKVCacheBindingMixin:
         if getattr(self, "_ascend_kv_caches_bound", False):
             return
         self._ascend_kv_caches_bound = True
-        layers = self.vllm_config.compilation_config.static_forward_context  # type: ignore[attr-defined]
+        vllm_config = getattr(self, "vllm_config", None)
+        layers = vllm_config.compilation_config.static_forward_context  # type: ignore[union-attr]
+        cache_config = getattr(vllm_config, "cache_config", None)
+        get_layout = getattr(cache_config, "get_resolved_kv_cache_layout", None)
+        layout = get_layout() if callable(get_layout) else getattr(cache_config, "kv_cache_layout", None)
         self._block_copy_views: dict[str, tuple[torch.Tensor, ...]] = {}
         bind_ascend_kv_caches(
             layers,
             kv_cache_config,
             record_copy_views=self._block_copy_views,
+            kv_cache_layout=layout,
         )
         on_bound = getattr(self, "_on_kv_cache_bound", None)
         if on_bound is not None:

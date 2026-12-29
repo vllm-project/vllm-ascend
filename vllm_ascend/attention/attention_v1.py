@@ -111,9 +111,10 @@ class AscendAttentionBackend(KVCacheViewMixin, AttentionBackend):
         """Promote unpadded PA/GQA specs to contiguous planes when the layer impl requires them."""
         if vllm_config is None or not isinstance(spec, AscendGQASpec) or spec.contiguous_cache_components:
             return spec
+        from vllm_ascend.attention.tree_attention.common_tree import tree_spec_enabled
         from vllm_ascend.attention.utils import requires_contiguous_pa_kv_cache
 
-        if requires_contiguous_pa_kv_cache(layer, vllm_config, spec):
+        if requires_contiguous_pa_kv_cache(layer, vllm_config, spec) or tree_spec_enabled(vllm_config):
             return replace(spec, contiguous_cache_components=True)
         return spec
 
