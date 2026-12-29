@@ -347,6 +347,7 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(
                 hidden_restore_idx=restore,
                 local_token_indices=indices,
                 padded_gather_idx=packed,
+                gathered_kv_write_mask=torch.zeros_like(packed, dtype=torch.bool).index_fill_(0, restore, True),
                 fixed_hidden_restore_idx=lambda count, view=fixed: view,
             ),
         )

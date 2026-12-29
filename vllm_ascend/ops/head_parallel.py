@@ -11,8 +11,6 @@ from vllm.model_executor.layers.linear import ColumnParallelLinear, MergedColumn
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 
-from vllm_ascend.ops.recurrent_pcp import reduce_recurrent_pcp_projection
-
 
 def create_head_parallel_group() -> GroupCoordinator:
     """Create the model-owned PCP x TP group in the same order on every rank."""
@@ -183,14 +181,17 @@ class HeadParallelRowLinear(RowParallelLinear):
             return group.reduce_scatter(output, dim=0)
 
         # Sequence parallelism defers only TP reduction to the decoder.
-        reduce_tp = self.reduce_results and self.tp_group.world_size > 1
         layer_name = self.pcp_output_layer_name
         if layer_name is not None and self.pcp_shard_decode_requests:
             output = torch.ops.vllm.pcp_scatter_tokens(output, self.pcp_group.world_size, layer_name, True)
             pcp_output_indices = slice(None)  # Already in rank order, as with GLM's indexed norm.
-        output = reduce_recurrent_pcp_projection(
-            output, self.pcp_group, pcp_output_indices, tp_group=self.tp_group if reduce_tp else None
-        )
+        if self.pcp_group.world_size > 1:
+            if pcp_output_indices is not None:
+                output = self.pcp_group.reduce_scatter(output[pcp_output_indices], dim=0)
+            else:
+                output = self.pcp_group.all_reduce(output)
+        if self.reduce_results and self.tp_group.world_size > 1:
+            output = self.tp_group.all_reduce(output)
         if layer_name is not None and not self.pcp_shard_decode_requests:
             output = torch.ops.vllm.pcp_scatter_tokens(output, self.pcp_group.world_size, layer_name)
         return output

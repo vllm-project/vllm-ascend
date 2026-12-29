@@ -9,7 +9,11 @@ import torch
 from vllm.config import CUDAGraphMode
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBuilder
-from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder, Glm5NextPCPMetadataMixin
+from vllm_ascend.models.glm5next.kda import (
+    Glm5NextGDNHostMetadataBuilder,
+    Glm5NextPCPMetadataMixin,
+    _finish_pcp_projection,
+)
 from vllm_ascend.models.glm5next.recoverssm_metadata import (
     AscendKDARecoverSSMMetadataBuilder,
     Glm5NextRecoverSSMMetadataBuilder,
@@ -214,7 +218,7 @@ def test_shared_reorder_masks_fixed_input_and_local_padding(monkeypatch):
     masked_tokens = recurrent_pcp.pcp_gather_tokens(rank_input, 2, "kda")
     torch.testing.assert_close(masked_tokens, torch.tensor([[10.0], [20.0], [30.0], [0.0]]))
     expected = torch.tensor([[20.0], [0.0]])
-    local = recurrent_pcp.finish_recurrent_pcp_projection(masked_tokens, masked, 2, select_rows=True)
+    local = _finish_pcp_projection(masked_tokens, masked, 2, select_rows=True)
     torch.testing.assert_close(local, expected)
 
     # A captured output buffer can be larger than the current padded batch.
@@ -222,12 +226,12 @@ def test_shared_reorder_masks_fixed_input_and_local_padding(monkeypatch):
     address = out.data_ptr()
     for select_rows, rows in ((True, masked_tokens), (False, rank_input)):
         out.fill_(-1)
-        result = recurrent_pcp.finish_recurrent_pcp_projection(rows, masked, 2, select_rows=select_rows, out=out)
+        result = _finish_pcp_projection(rows, masked, 2, select_rows=select_rows, out=out)
         assert result.data_ptr() == address
         torch.testing.assert_close(result, expected)
         torch.testing.assert_close(out[2:], torch.full((3, 1), -1.0))
     with pytest.raises(ValueError, match="output buffer"):
-        recurrent_pcp.finish_recurrent_pcp_projection(rank_input, masked, 2, select_rows=False, out=out[:1])
+        _finish_pcp_projection(rank_input, masked, 2, select_rows=False, out=out[:1])
 
 
 def test_select_recurrent_pcp_tokens_masks_output_buffer_in_place():

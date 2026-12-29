@@ -293,10 +293,15 @@ def test_pcp_causal_order_decode_sharding_and_padding(rank, rank_inputs, restore
     builder = make_builder(shard_decode=shard_decode)
     context = make_packed_context(restore, mapping, local_tokens, prefills)
     local_mapping = context.padded_gather_idx.chunk(2)[rank]
-    context = replace(context, local_token_indices=local_mapping[local_input[:, 0] >= 0])
     if not shard_decode and not any(prefills) and local_input[-1, 0] < 0:
         # The replicated graph can extend the local batch after partitioning.
         context = replace(context, padded_gather_idx=torch.arange(len(restore)).repeat(2))
+    # Replicated decode rows are live on every rank but only one rank writes KV.
+    writers = torch.zeros_like(context.padded_gather_idx, dtype=torch.bool)
+    writers[restore] = True
+    context = replace(
+        context, local_token_indices=local_mapping[local_input[:, 0] >= 0], gathered_kv_write_mask=writers
+    )
     group = SimpleNamespace(
         world_size=2,
         rank_in_group=rank,
@@ -351,12 +356,18 @@ def test_pcp_metadata_refresh_preserves_captured_addresses(monkeypatch):
     monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
     builder = make_builder(shard_decode=True)
     shared_restore = torch.empty(4, dtype=torch.long)
-    capture = replace(
-        make_packed_context([0, 2, 1], [0, 2, 1, 0], 2, [False]),
+    capture = AscendPCPAttentionContext(
+        global_batch=SimpleNamespace(is_dummy=True, num_tokens=3, num_tokens_after_padding=4),
+        global_block_tables=(),
+        global_slot_mappings=torch.empty(0),
+        hidden_restore_idx=torch.arange(3),
+        local_num_tokens=2,
         _fixed_restore_buffer=lambda count: shared_restore[:count],
     )
+    writers = torch.tensor([True, False, True, True])
     runtime = replace(
         make_packed_context([2, 3, 0], [2, 0, 0, 1], 2, [False]),
+        gathered_kv_write_mask=writers,
         local_token_indices=torch.tensor([2]),
         _fixed_restore_buffer=capture._fixed_restore_buffer,
     )
@@ -364,6 +375,7 @@ def test_pcp_metadata_refresh_preserves_captured_addresses(monkeypatch):
     assert first.pcp_scatter_mask.tolist() == [True, True, True, False]
     replay = builder._attach_pcp(SimpleNamespace(), runtime)
     assert first.pcp_scatter_mask.data_ptr() == replay.pcp_scatter_mask.data_ptr()
+    assert replay.pcp_scatter_mask.data_ptr() != writers.data_ptr()
     assert first.pcp_scatter_mask.tolist() == [True, False, True, True]
     assert first.pcp_output_indices.data_ptr() == replay.pcp_output_indices.data_ptr()
     assert replay.pcp_output_indices.tolist() == [2, 0, 0, 1]
@@ -376,6 +388,17 @@ def test_pcp_metadata_refresh_preserves_captured_addresses(monkeypatch):
     partial = torch.tensor([[10], [20], [30], [40]])
     packed = recurrent_pcp.pcp_scatter_tokens(partial, 2, "kda", packed=True)
     torch.testing.assert_close(packed, torch.tensor([[30], [0], [10], [20]]))
+
+
+def test_pcp_rejects_mismatched_writer_mask(monkeypatch):
+    monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
+    builder = make_builder(shard_decode=True)
+    context = replace(
+        make_packed_context([0, 2, 1], [0, 2, 1, 0], 2, [False]),
+        gathered_kv_write_mask=torch.tensor([True]),
+    )
+    with pytest.raises(ValueError, match="PCP write mask"):
+        builder._attach_pcp(SimpleNamespace(), context)
 
 
 def test_pcp_scatter_fallback_is_only_for_profiling(monkeypatch):
@@ -438,13 +461,14 @@ def test_pcp_fake_ops_keep_shapes_traceable():
         assert torch.ops.vllm.pcp_scatter_tokens(global_tokens, 2, "kda").shape == local.shape
 
 
-def test_capture_capacity_counts_global_kda_tokens_without_changing_runner():
+@pytest.mark.parametrize("mode,expected", [(CUDAGraphMode.PIECEWISE, 4), (CUDAGraphMode.FULL_DECODE_ONLY, 8)])
+def test_capture_capacity_counts_global_kda_tokens_without_changing_runner(mode, expected):
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=2, tensor_parallel_size=1, pcp_shard_decode_requests=True
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16, max_num_seqs=4),
-        compilation_config=SimpleNamespace(max_cudagraph_capture_size=4, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=4, cudagraph_mode=mode),
     )
 
     def init_metadata(self, spec, layers, vllm_config, device):
@@ -455,7 +479,7 @@ def test_capture_capacity_counts_global_kda_tokens_without_changing_runner():
         patch.object(recurrent_pcp, "get_pcp_group", return_value=SimpleNamespace(rank_in_group=0)),
     ):
         builder = KimiKDAHostMetadataBuilder(None, [], config, torch.device("cpu"))
-    assert builder.decode_cudagraph_max_bs == 8
+    assert builder.decode_cudagraph_max_bs == expected
     assert config.compilation_config.max_cudagraph_capture_size == 4
 
 

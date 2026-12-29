@@ -21,11 +21,6 @@ else:
     _RecurrentMetadataBuilder = object
 
 
-def needs_pcp_token_gather(context: "AscendPCPAttentionContext", shard_decode_requests: bool) -> bool:
-    """Replicated pure decode already has the full token sequence on each rank."""
-    return shard_decode_requests or context.global_batch.has_prefill
-
-
 def stage_pcp_indices(buffer: torch.Tensor, count: int, source: torch.Tensor) -> torch.Tensor:
     live_count = source.numel()
     if count > buffer.numel() or live_count > count:
@@ -103,8 +98,8 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         metadata.pcp_context = context
         metadata.pcp_output_indices = None
         metadata.pcp_local_output_indices = None
-        gather_tokens = not self._skip_replicated_decode_gather or needs_pcp_token_gather(
-            context, self._is_pcp_decode_sharded
+        gather_tokens = (
+            not self._skip_replicated_decode_gather or self._is_pcp_decode_sharded or context.global_batch.has_prefill
         )
         metadata.pcp_needs_token_gather = gather_tokens
         count = local_tokens * self.pcp_size
@@ -120,10 +115,17 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
                 metadata.pcp_output_indices = indices
                 metadata.pcp_local_output_indices = indices[rank_rows]
                 if self._uses_scatter_op:
-                    # Packed padding aliases token zero. Only restored destinations are live.
+                    # With sharded decode each live row has one KV writer. Keep the captured address stable.
                     mask = self._pcp_scatter_mask[:count]
-                    mask.zero_()
-                    mask.index_fill_(0, context.hidden_restore_idx[: context.global_batch.num_tokens], True)
+                    writers = context.gathered_kv_write_mask
+                    if writers is not None:
+                        if writers.shape != mask.shape:
+                            raise ValueError("PCP write mask does not match the packed token layout")
+                        mask.copy_(writers)
+                    else:
+                        # Dummy and capture batches can bypass partitioning.
+                        mask.zero_()
+                        mask.index_fill_(0, context.hidden_restore_idx[: context.global_batch.num_tokens], True)
                     metadata.pcp_scatter_mask = mask
             elif context.local_token_indices is not None:
                 # The runner may extend replicated decode rows after upstream partitioning.
@@ -187,69 +189,22 @@ def gather_recurrent_pcp_tokens(
     if restore_indices is None:
         # Profiling may omit the recurrent metadata. Keep the gathered extent.
         return gathered
+    if valid_mask is None:
+        # Fixed restore layouts use -1 for padding. PLE supplies an explicit mask.
+        valid_mask = restore_indices >= 0
+        restore_indices = restore_indices.clamp_min(0)
     return select_recurrent_pcp_tokens(gathered, restore_indices, valid_mask)
-
-
-def gather_fixed_recurrent_pcp_tokens(hidden_states: torch.Tensor, pcp_group, indices: torch.Tensor) -> torch.Tensor:
-    return gather_recurrent_pcp_tokens(hidden_states, pcp_group, indices.clamp_min(0), indices >= 0)
 
 
 def pcp_gather_tokens(hidden_states: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
     """All-gather token rows and restore request order at the padded extent."""
     metadata = (get_forward_context().attn_metadata or {}).get(layer_name)
-    group = get_pcp_group()
-    if metadata is None:
-        return gather_recurrent_pcp_tokens(hidden_states, group)
-    return gather_fixed_recurrent_pcp_tokens(hidden_states, group, metadata.pcp_fixed_hidden_restore_idx)
+    indices = metadata.pcp_fixed_hidden_restore_idx if metadata is not None else None
+    return gather_recurrent_pcp_tokens(hidden_states, get_pcp_group(), indices)
 
 
 def pcp_gather_tokens_fake(hidden_states: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
     return hidden_states.new_empty((hidden_states.shape[0] * pcp_size, hidden_states.shape[1]))
-
-
-def reduce_recurrent_pcp_projection(
-    partial: torch.Tensor, pcp_group, output_indices: torch.Tensor | slice | None, *, tp_group=None
-) -> torch.Tensor:
-    """Combine the head contributions, then reduce over TP if the decoder has not deferred it."""
-    if pcp_group.world_size > 1:
-        if output_indices is None:
-            partial = pcp_group.all_reduce(partial)
-        else:
-            partial = pcp_group.reduce_scatter(partial[output_indices], dim=0)
-    if tp_group is not None:
-        return tp_group.all_reduce(partial)
-    return partial
-
-
-def finish_recurrent_pcp_projection(
-    output: torch.Tensor,
-    metadata,
-    local_tokens: int,
-    *,
-    select_rows: bool,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Write the padded local extent without resizing the caller's graph buffer."""
-    if out is not None:
-        if out.shape[0] < local_tokens:
-            raise ValueError("Recurrent PCP output buffer is smaller than the padded local token count")
-        out = out[:local_tokens]
-    indices = getattr(metadata, "pcp_local_output_indices", None)
-    if select_rows and indices is not None:
-        if indices.numel() != local_tokens:
-            raise ValueError("Recurrent PCP local permutation does not match the output extent")
-        output = torch.index_select(output, 0, indices, out=out)
-    else:
-        output = output[:local_tokens]
-        if out is not None:
-            out.copy_(output)
-            output = out
-    padding = getattr(metadata, "pcp_local_padding", None)
-    if padding is not None:
-        if out is None:
-            return output.masked_fill(padding[:, None], 0)
-        output.masked_fill_(padding[:, None], 0)
-    return output
 
 
 def pcp_scatter_tokens(output: torch.Tensor, pcp_size: int, layer_name: str, packed: bool = False) -> torch.Tensor:

@@ -49,8 +49,7 @@ from vllm_ascend.ops.head_parallel import (
 )
 from vllm_ascend.ops.recurrent_pcp import (
     PCPRecurrentMetadataBuilderMixin,
-    finish_recurrent_pcp_projection,
-    gather_fixed_recurrent_pcp_tokens,
+    gather_recurrent_pcp_tokens,
     select_recurrent_pcp_tokens,
 )
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
@@ -119,6 +118,37 @@ def __getattr__(name: str):
 
         return getattr(gdn_metadata, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _finish_pcp_projection(
+    output: torch.Tensor,
+    metadata,
+    local_tokens: int,
+    *,
+    select_rows: bool,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Write the padded local extent without resizing the caller's graph buffer."""
+    if out is not None:
+        if out.shape[0] < local_tokens:
+            raise ValueError("Recurrent PCP output buffer is smaller than the padded local token count")
+        out = out[:local_tokens]
+    indices = getattr(metadata, "pcp_local_output_indices", None)
+    if select_rows and indices is not None:
+        if indices.numel() != local_tokens:
+            raise ValueError("Recurrent PCP local permutation does not match the output extent")
+        output = torch.index_select(output, 0, indices, out=out)
+    else:
+        output = output[:local_tokens]
+        if out is not None:
+            out.copy_(output)
+            output = out
+    padding = getattr(metadata, "pcp_local_padding", None)
+    if padding is not None:
+        if out is None:
+            return output.masked_fill(padding[:, None], 0)
+        output.masked_fill_(padding[:, None], 0)
+    return output
 
 
 def _make_kda_input_projection(
@@ -467,7 +497,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             projected = try_pcp_all_gather_matmul(projection, hidden_states, self.pcp_group)
         # Restore request order on every rank before recurrent state updates.
         if projected is None:
-            gathered = gather_fixed_recurrent_pcp_tokens(hidden_states, self.pcp_group, restore_idx)
+            gathered = gather_recurrent_pcp_tokens(hidden_states, self.pcp_group, restore_idx)
             result = projection(gathered)
             del gathered
             projected = result[0] if isinstance(result, tuple) else result
@@ -584,7 +614,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             output = self.o_proj(core_attn_out, pcp_output_indices=indices)[0]
         else:
             output = self.o_proj(core_attn_out)[0]
-        local_output = finish_recurrent_pcp_projection(
+        local_output = _finish_pcp_projection(
             output,
             metadata,
             local_num_tokens,
