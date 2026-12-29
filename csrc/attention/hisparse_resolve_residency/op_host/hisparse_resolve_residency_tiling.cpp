@@ -162,6 +162,7 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
                 OP_LOGE(context->GetNodeName(), "required attributes are missing."),
                 return ge::GRAPH_FAILED);
     const bool emitPlan = *byteMissMask == kRefillPlanMode;
+    bool gatherPlan = false;
     if (emitPlan) {
         // The overlap compaction reuses the union scratch for two TopK rows.
         OP_CHECK_IF(arch22 || *attentionCapacity <= 0 || topk > *unionRows,
@@ -173,8 +174,9 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
                     OP_LOGE(context->GetNodeName(), "overlap plan must have one output row per TopK row."),
                     return ge::GRAPH_FAILED);
         const int64_t width = resolved->GetOriginShape().GetDim(1);
-        OP_CHECK_IF(!is_overlap_bitmap_width(topk, width),
-                    OP_LOGE(context->GetNodeName(), "overlap requires a K + 8 bitmap plan."),
+        gatherPlan = is_gather_plan_width(topk, width);
+        OP_CHECK_IF(!gatherPlan && !is_overlap_bitmap_width(topk, width),
+                    OP_LOGE(context->GetNodeName(), "invalid overlap or gather plan width."),
                     return ge::GRAPH_FAILED);
         const auto* table = context->GetInputShape(kHotTableInput);
         const auto requestCount = states ? states->GetOriginShape().GetDim(0) : tagShape.GetDim(0);
@@ -260,6 +262,7 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     tiling.set_attentionStride(*attentionStride);
     tiling.set_countsStride(*countsStride);
     tiling.set_byteMissMask(emitPlan ? 0 : *byteMissMask);
+    tiling.set_emitGatherPlan(gatherPlan);
 
     const uint32_t aivNum = ascendcPlatform.GetCoreNumAiv();
     const auto* physical = context->GetOutputShape(kPhysicalOutput);
