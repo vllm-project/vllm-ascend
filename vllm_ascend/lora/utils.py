@@ -58,36 +58,38 @@ def finalize_mla_lora(model: nn.Module, *, pp_group: "GroupCoordinator | None") 
 
     # Adapter switches update the existing wrappers' weight slots in place.
     wrappers = {id(layer.base_layer): layer for layer in manager.modules.values() if hasattr(layer, "base_layer")}
-    excluded_packed = (
+    excluded_packed_modules = (
         getattr(model, "unsupported_fully_sharded_lora_modules", ()) if manager.lora_config.fully_sharded_loras else ()
     )
-    unsupported: set[str] = set()
+    unsupported_lora_module_names: set[str] = set()
     for name, module in model.named_modules():
         if isinstance(module, AscendMultiHeadLatentAttention):
             rebind_mla_projections(module.mla_attn.impl, wrappers)
         # Wrapped KV-B projections carry the marker on their original base layer.
         if getattr(module, "_ascend_mla_absorbed_kv_b", False) is True:
-            unsupported.add(name.removesuffix(".base_layer"))
+            unsupported_lora_module_names.add(name.removesuffix(".base_layer"))
         # Auto-discovery skips unsupported packed projections. Reject their checkpoint
         # paths, not bare suffixes shared with other layers (e.g. MLA q_proj).
-        if excluded_packed:
+        if excluded_packed_modules:
             prefix, _, suffix = name.rpartition(".")
-            if suffix in excluded_packed:
-                unsupported.update(f"{prefix}.{child}" for child in manager.packed_modules_mapping[suffix])
+            if suffix in excluded_packed_modules:
+                unsupported_lora_module_names.update(
+                    f"{prefix}.{child}" for child in manager.packed_modules_mapping[suffix]
+                )
 
     # Match the fallback names in LoRAModelManager._get_lora_layer_weights.
-    for path in tuple(unsupported):
+    for path in tuple(unsupported_lora_module_names):
         if manager.is_pooling_model:
-            unsupported.add(path.removeprefix("model."))
-        unsupported.update(manager._get_text_lora_names(path))
+            unsupported_lora_module_names.add(path.removeprefix("model."))
+        unsupported_lora_module_names.update(manager._get_text_lora_names(path))
 
     if pp_group is not None:
         # Even stages without local exclusions must reject the same payload
         # before any stage replaces an existing adapter in place.
         per_stage: list[set[str]] = [set() for _ in range(pp_group.world_size)]
-        torch.distributed.all_gather_object(per_stage, unsupported, group=pp_group.cpu_group)
-        unsupported.update(*per_stage)
-    manager.unsupported_lora_modules.update(unsupported)
+        torch.distributed.all_gather_object(per_stage, unsupported_lora_module_names, group=pp_group.cpu_group)
+        unsupported_lora_module_names.update(*per_stage)
+    manager.unsupported_lora_modules.update(unsupported_lora_module_names)
 
 
 class AscendLoRAValidation(BaseLayerWithLoRA):
