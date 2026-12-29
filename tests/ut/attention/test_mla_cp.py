@@ -1042,23 +1042,32 @@ def _split_decode_impl(cache_rank: int) -> AscendMlaDCPImpl:
 
 
 @pytest.mark.parametrize(
-    ("cache_rank", "current_rank", "flat"),
-    [(4, 4, False), (8, 4, False), (8, 8, False), (8, 4, True)],
-    ids=["unpadded", "padded-physical-cache", "already-padded-current-kv", "flat-semantic-current-kv"],
+    ("cache_rank", "current_rank", "layout"),
+    [
+        pytest.param(4, 4, "TND", id="unpadded"),
+        pytest.param(8, 4, "TND", id="padded-physical-cache"),
+        pytest.param(8, 8, "TND", id="already-padded-current-kv"),
+        pytest.param(8, 4, "flat", id="flat-semantic-current-kv"),
+        pytest.param(8, 4, "BNSD", id="unfused-writer-current-kv"),
+        pytest.param(8, 8, "BNSD", id="bnsd-physical-current-kv"),
+        pytest.param(4, 4, "BNSD", id="bnsd-unpadded-current-kv"),
+    ],
 )
-def test_mla_dcp_split_decode_pads_padded_physical_kv_cache(monkeypatch, cache_rank, current_rank, flat):
+def test_mla_dcp_split_decode_pads_padded_physical_kv_cache(monkeypatch, cache_rank, current_rank, layout):
     num_tokens, block_size = 2, 2
     impl = _split_decode_impl(cache_rank)
     q_nope = torch.randn(num_tokens, impl.num_heads, 4)
     q_pe = torch.randn(num_tokens, impl.num_heads, 2)
     cache_k_nope = torch.randn(3, 1, block_size, cache_rank)
     cache_k_pe = torch.randn(3, 1, block_size, 2)
-    if flat:
-        # The unfused KV writer returns the semantic rank as [tokens, heads * rank].
-        current_k_nope = torch.nn.functional.pad(torch.randn(num_tokens, 4), (0, current_rank - 4))
-    else:
-        current_k_nope = torch.nn.functional.pad(torch.randn(num_tokens, 1, 4), (0, current_rank - 4))
+    current_k_nope = torch.nn.functional.pad(torch.randn(num_tokens, 1, 4), (0, current_rank - 4))
     current_k_pe = torch.randn(num_tokens, 1, 2)
+    if layout == "flat":
+        current_k_nope = current_k_nope.flatten(1)
+    elif layout == "BNSD":
+        # exec_kv_decode sets S=1. Only the paged write flattens the current KV to TND.
+        current_k_nope = current_k_nope.unsqueeze(2)
+        current_k_pe = current_k_pe.unsqueeze(2)
     decode = AscendMLADCPDecodeMetadata(
         input_positions=torch.arange(num_tokens),
         block_table=torch.zeros(1, 1, dtype=torch.int32),
@@ -1137,7 +1146,9 @@ def test_mla_dcp_split_decode_pads_padded_physical_kv_cache(monkeypatch, cache_r
         (8, (4, 1, 4), "expected 2 tokens"),
         (8, (1, 2, 4), "expected 2 tokens"),
         (8, (2, 2, 4), "expected 2 tokens"),
-        (8, (2, 1, 1, 4), "expected 2 tokens"),
+        (8, (1, 2, 1, 4), "expected 2 tokens"),
+        (8, (2, 1, 2, 4), "expected 2 tokens"),
+        (8, (2, 1, 1, 1, 4), "expected 2 tokens"),
         (8, (2, 2, 2), "width 2, expected 4 or 8"),
         (2, (2, 1, 2), "cannot be smaller"),
     ],

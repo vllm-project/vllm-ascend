@@ -681,7 +681,9 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
                 # Validate the leading dimension and element count before reshaping: view()
                 # alone could fold tokens or heads together (e.g. [1, 2, R] -> [2, 1, R]).
                 if (
-                    current_k_nope.ndim not in (2, 3)
+                    current_k_nope.ndim not in (2, 3, 4)
+                    # exec_kv_decode also returns [tokens, heads, 1, width] from the unfused writer.
+                    or (current_k_nope.ndim == 4 and current_k_nope.shape[2] != 1)
                     or current_k_nope.shape[0] != num_tokens
                     or current_k_nope.numel() != num_tokens * self.num_kv_heads * width
                 ):
