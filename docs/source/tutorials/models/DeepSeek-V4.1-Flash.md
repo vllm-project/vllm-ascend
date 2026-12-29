@@ -2345,270 +2345,276 @@ Select the tab for the target hardware.
 
 ### 5.4 1P1D Deployment with Mooncake KV Cache Pool
 
-This configuration extends the A2 1P1D deployment in [Section 5.2.3](#523-a2-deployment) with a
-Mooncake KV Cache Pool. `MooncakeHybridConnector` continues to transfer KV
-cache from Prefill to Decode, while `AscendStoreConnector` stores reusable KV
-cache in Mooncake. Both connectors are configured as children of
-`MultiConnector`.
+Select the tab for the target hardware.
 
-DeepSeek-V4.1-Flash does not support layerwise KV Cache Pool access because its
-CED hybrid-attention model structure is incompatible with layer-by-layer KV
-save and load. Keep `use_layerwise` set to `false` on both Prefill and Decode.
+=== "A2 series"
 
-Before starting vLLM, configure `mooncake.json`, and start the
-mooncake_master Service. The Prefill and Decode nodes must export `MOONCAKE_CONFIG_PATH`.
+    #### 5.4.1 Mooncake KV Cache Pool
 
-#### 5.4.1 Prepare the Mooncake Services
+    This configuration extends the A2 1P1D deployment in [Section 5.2.3](#523-a2-deployment) with a
+    Mooncake KV Cache Pool. `MooncakeHybridConnector` continues to transfer KV
+    cache from Prefill to Decode, while `AscendStoreConnector` stores reusable KV
+    cache in Mooncake. Both connectors are configured as children of
+    `MultiConnector`.
 
-Configure `mooncake.json`:
+    DeepSeek-V4.1-Flash does not support layerwise KV Cache Pool access because its
+    CED hybrid-attention model structure is incompatible with layer-by-layer KV
+    save and load. Keep `use_layerwise` set to `false` on both Prefill and Decode.
 
-```json
-{
-    "metadata_server": "P2PHANDSHAKE",
-    "protocol": "ascend",
-    "device_name": "",
-    "master_server_address": "xx.xx.xx.xx:50088",
-    "global_segment_size": "24GB",
-    "preferred_segment": false,
-    "prefer_alloc_in_same_node": true
-}
-```
+    Before starting vLLM, configure `mooncake.json`, and start the
+    mooncake_master Service. The Prefill and Decode nodes must export `MOONCAKE_CONFIG_PATH`.
 
-Start mooncake_master:
+    ##### 5.4.1.1 Prepare the Mooncake Services
 
-After `mooncake.json` is ready, start the mooncake_master process on one node and wait for successful initialization:
+    Configure `mooncake.json`:
 
-```bash
-mooncake_master --port 50088 --eviction_high_watermark_ratio 0.9 --eviction_ratio 0.1 --default_kv_lease_ttl 11000
-```
+    ```json
+    {
+        "metadata_server": "P2PHANDSHAKE",
+        "protocol": "ascend",
+        "device_name": "",
+        "master_server_address": "xx.xx.xx.xx:50088",
+        "global_segment_size": "24GB",
+        "preferred_segment": false,
+        "prefer_alloc_in_same_node": true
+    }
+    ```
 
-eviction_high_watermark_ratio determines the watermark where Mooncake Store will perform eviction.
-eviction_ratio determines the portion of stored objects that would be evicted.
-default_kv_lease_ttl controls the default lease TTL for KV objects (milliseconds).
-configure it via --default_kv_lease_ttl and keep it larger than ASCEND_CONNECT_TIMEOUT and ASCEND_TRANSFER_TIMEOUT.
+    Start mooncake_master:
 
-#### 5.4.2 Start the Prefill Node with Pooling
+    After `mooncake.json` is ready, start the mooncake_master process on one node and wait for successful initialization:
 
-On the Prefill node, save the following script as `run_dp_template.sh`. Set
-`LOCAL_IP`, `NIC_NAME`, `MODEL_PATH`, and
-`MOONCAKE_CONFIG_DIR` for the local environment.
+    ```bash
+    mooncake_master --port 50088 --eviction_high_watermark_ratio 0.9 --eviction_ratio 0.1 --default_kv_lease_ttl 11000
+    ```
 
-```shell
-#!/usr/bin/env bash
+    eviction_high_watermark_ratio determines the watermark where Mooncake Store will perform eviction.
+    eviction_ratio determines the portion of stored objects that would be evicted.
+    default_kv_lease_ttl controls the default lease TTL for KV objects (milliseconds).
+    configure it via --default_kv_lease_ttl and keep it larger than ASCEND_CONNECT_TIMEOUT and ASCEND_TRANSFER_TIMEOUT.
 
-set -euo pipefail
-unset https_proxy
-unset http_proxy
-export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/local/lib/"
+    ##### 5.4.1.2 Start the Prefill Node with Pooling
 
-NIC_NAME="<NETWORK_INTERFACE>"
-LOCAL_IP="<PREFILL_NODE_IP>"
-MODEL_PATH="<YOUR_MODEL_PATH>"
-MOONCAKE_CONFIG_DIR="<MOONCAKE_CONFIG_DIR>"
+    On the Prefill node, save the following script as `run_dp_template.sh`. Set
+    `LOCAL_IP`, `NIC_NAME`, `MODEL_PATH`, and
+    `MOONCAKE_CONFIG_DIR` for the local environment.
 
-export HCCL_IF_IP="$LOCAL_IP"
-export GLOO_SOCKET_IFNAME="$NIC_NAME"
-export TP_SOCKET_IFNAME="$NIC_NAME"
-export HCCL_SOCKET_IFNAME="$NIC_NAME"
-export VLLM_USE_V2_MODEL_RUNNER=0
-export HCCL_INTRA_ROCE_ENABLE=1
-export VLLM_ENGINE_READY_TIMEOUT_S=360000
-export HCCL_CONNECT_TIMEOUT=1200
-export HCCL_BUFFSIZE=1024
-export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-export HCCL_EXEC_TIMEOUT=3600
-export HCCL_OP_EXPANSION_MODE="AIV"
-export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export ASCEND_RT_VISIBLE_DEVICES=$1
+    ```shell
+    #!/usr/bin/env bash
 
-# Parameters required by the Mooncake KV Cache Pool.
-export PYTHONHASHSEED=0
-export MOONCAKE_CONFIG_PATH="$MOONCAKE_CONFIG_DIR/mooncake.json"
+    set -euo pipefail
+    unset https_proxy
+    unset http_proxy
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/local/lib/"
 
-vllm serve "$MODEL_PATH" \
-    --host 0.0.0.0 \
-    --port $2 \
-    --data-parallel-size $3 \
-    --data-parallel-rank $4 \
-    --data-parallel-address $5 \
-    --data-parallel-rpc-port $6 \
-    --tensor-parallel-size $7 \
-    --enable-expert-parallel \
-    --seed 1024 \
-    --served-model-name dsv41 \
-    --max-model-len 1048576 \
-    --max-num-batched-tokens 4096 \
-    --max-num-seqs 16 \
-    --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
-    --trust-remote-code \
-    --block-size 128 \
-    --tokenizer-mode deepseek_v41 \
-    --reasoning-parser deepseek_v41 \
-    --tool-call-parser deepseek_v41 \
-    --enable-auto-tool-choice \
-    --safetensors-load-strategy lazy \
-    --gpu-memory-utilization 0.9 \
-    --quantization ascend \
-    --enforce-eager \
-    --enable-prefix-caching \
-    --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-    --additional-config '{
-        "enable_cpu_binding":true,
-        "enable_dsa_cp":true,
-        "enable_flashcomm1":true,
-        "enable_shared_expert_dp":true
-    }' \
-    --kv-transfer-config '{
-        "kv_connector":"MultiConnector",
-        "kv_role":"kv_producer",
-        "kv_port":"30000",
-        "engine_id":"0",
-        "kv_connector_extra_config":{
-            "connectors":[
-                {
-                    "kv_connector":"MooncakeHybridConnector",
-                    "kv_role":"kv_producer",
-                    "kv_port":"30000",
-                    "kv_connector_extra_config":{
-                        "prefill":{"dp_size":4,"tp_size":4},
-                        "decode":{"dp_size":8,"tp_size":2}
+    NIC_NAME="<NETWORK_INTERFACE>"
+    LOCAL_IP="<PREFILL_NODE_IP>"
+    MODEL_PATH="<YOUR_MODEL_PATH>"
+    MOONCAKE_CONFIG_DIR="<MOONCAKE_CONFIG_DIR>"
+
+    export HCCL_IF_IP="$LOCAL_IP"
+    export GLOO_SOCKET_IFNAME="$NIC_NAME"
+    export TP_SOCKET_IFNAME="$NIC_NAME"
+    export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export VLLM_USE_V2_MODEL_RUNNER=0
+    export HCCL_INTRA_ROCE_ENABLE=1
+    export VLLM_ENGINE_READY_TIMEOUT_S=360000
+    export HCCL_CONNECT_TIMEOUT=1200
+    export HCCL_BUFFSIZE=1024
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+    export HCCL_EXEC_TIMEOUT=3600
+    export HCCL_OP_EXPANSION_MODE="AIV"
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export ASCEND_RT_VISIBLE_DEVICES=$1
+
+    # Parameters required by the Mooncake KV Cache Pool.
+    export PYTHONHASHSEED=0
+    export MOONCAKE_CONFIG_PATH="$MOONCAKE_CONFIG_DIR/mooncake.json"
+
+    vllm serve "$MODEL_PATH" \
+        --host 0.0.0.0 \
+        --port $2 \
+        --data-parallel-size $3 \
+        --data-parallel-rank $4 \
+        --data-parallel-address $5 \
+        --data-parallel-rpc-port $6 \
+        --tensor-parallel-size $7 \
+        --enable-expert-parallel \
+        --seed 1024 \
+        --served-model-name dsv41 \
+        --max-model-len 1048576 \
+        --max-num-batched-tokens 4096 \
+        --max-num-seqs 16 \
+        --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
+        --trust-remote-code \
+        --block-size 128 \
+        --tokenizer-mode deepseek_v41 \
+        --reasoning-parser deepseek_v41 \
+        --tool-call-parser deepseek_v41 \
+        --enable-auto-tool-choice \
+        --safetensors-load-strategy lazy \
+        --gpu-memory-utilization 0.9 \
+        --quantization ascend \
+        --enforce-eager \
+        --enable-prefix-caching \
+        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --additional-config '{
+            "enable_cpu_binding":true,
+            "enable_dsa_cp":true,
+            "enable_flashcomm1":true,
+            "enable_shared_expert_dp":true
+        }' \
+        --kv-transfer-config '{
+            "kv_connector":"MultiConnector",
+            "kv_role":"kv_producer",
+            "kv_port":"30000",
+            "engine_id":"0",
+            "kv_connector_extra_config":{
+                "connectors":[
+                    {
+                        "kv_connector":"MooncakeHybridConnector",
+                        "kv_role":"kv_producer",
+                        "kv_port":"30000",
+                        "kv_connector_extra_config":{
+                            "prefill":{"dp_size":4,"tp_size":4},
+                            "decode":{"dp_size":8,"tp_size":2}
+                        }
+                    },
+                    {
+                        "kv_connector":"AscendStoreConnector",
+                        "kv_role":"kv_producer",
+                        "kv_connector_extra_config":{
+                            "lookup_rpc_port":"0",
+                            "backend":"mooncake",
+                            "use_layerwise":false
+                        }
                     }
-                },
-                {
-                    "kv_connector":"AscendStoreConnector",
-                    "kv_role":"kv_producer",
-                    "kv_connector_extra_config":{
-                        "lookup_rpc_port":"0",
-                        "backend":"mooncake",
-                        "use_layerwise":false
+                ]
+            }
+        }'
+    ```
+
+    Start the four DP4/TP4 Prefill engines with the launcher command from [Section 5.2.3.2](#5232-start-the-prefill-nodes) after all Decode engines are ready.
+
+    ##### 5.4.1.3 Start the Decode Node with Pooling
+
+    On the Decode node, save the following script as `run_dp_template.sh`. Set
+    `LOCAL_IP`, `NIC_NAME`, `MODEL_PATH`, and
+    `MOONCAKE_CONFIG_DIR` for the local environment.
+
+    ```shell
+    #!/usr/bin/env bash
+
+    set -euo pipefail
+    unset https_proxy
+    unset http_proxy
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/local/lib/"
+
+    NIC_NAME="<NETWORK_INTERFACE>"
+    LOCAL_IP="<DECODE_NODE_IP>"
+    MODEL_PATH="<YOUR_MODEL_PATH>"
+    MOONCAKE_CONFIG_DIR="<MOONCAKE_CONFIG_DIR>"
+
+    export HCCL_IF_IP="$LOCAL_IP"
+    export GLOO_SOCKET_IFNAME="$NIC_NAME"
+    export TP_SOCKET_IFNAME="$NIC_NAME"
+    export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export VLLM_USE_V2_MODEL_RUNNER=0
+    export VLLM_ENGINE_READY_TIMEOUT_S=360000
+    export HCCL_CONNECT_TIMEOUT=1200
+    export HCCL_BUFFSIZE=1800
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+    export HCCL_EXEC_TIMEOUT=3600
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export ASCEND_RT_VISIBLE_DEVICES=$1
+
+    # Parameters required by the Mooncake KV Cache Pool.
+    export PYTHONHASHSEED=0
+    export MOONCAKE_CONFIG_PATH="$MOONCAKE_CONFIG_DIR/mooncake.json"
+
+    vllm serve "$MODEL_PATH" \
+        --host 0.0.0.0 \
+        --port $2 \
+        --data-parallel-size $3 \
+        --data-parallel-rank $4 \
+        --data-parallel-address $5 \
+        --data-parallel-rpc-port $6 \
+        --tensor-parallel-size $7 \
+        --enable-expert-parallel \
+        --seed 1024 \
+        --served-model-name dsv41 \
+        --max-model-len 1048576 \
+        --max-num-batched-tokens 400 \
+        --max-num-seqs 32 \
+        --async-scheduling \
+        --block-size 128 \
+        --no-enable-prefix-caching \
+        --trust-remote-code \
+        --tokenizer-mode deepseek_v41 \
+        --reasoning-parser deepseek_v41 \
+        --tool-call-parser deepseek_v41 \
+        --enable-auto-tool-choice \
+        --safetensors-load-strategy lazy \
+        --gpu-memory-utilization 0.95 \
+        --quantization ascend \
+        --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --kv-transfer-config '{
+            "kv_connector":"MultiConnector",
+            "kv_role":"kv_consumer",
+            "kv_port":"30100",
+            "engine_id":"1",
+            "kv_connector_extra_config":{
+                "connectors":[
+                    {
+                        "kv_connector":"MooncakeHybridConnector",
+                        "kv_role":"kv_consumer",
+                        "kv_port":"30100",
+                        "kv_connector_extra_config":{
+                            "prefill":{"dp_size":4,"tp_size":4},
+                            "decode":{"dp_size":8,"tp_size":2}
+                        }
+                    },
+                    {
+                        "kv_connector":"AscendStoreConnector",
+                        "kv_role":"kv_consumer",
+                        "kv_connector_extra_config":{
+                            "lookup_rpc_port":"0",
+                            "backend":"mooncake",
+                            "use_layerwise":false
+                        }
                     }
-                }
-            ]
-        }
-    }'
-```
+                ]
+            }
+        }' \
+        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --additional-config '{
+            "ascend_compilation_config":{
+                "enable_npugraph_ex":true,
+                "enable_static_kernel":false
+            },
+            "enable_cpu_binding":true,
+            "multistream_overlap_shared_expert":true,
+            "recompute_scheduler_enable":true
+        }'
+    ```
 
-Start the four DP4/TP4 Prefill engines with the launcher command from [Section 5.2.3.2](#5232-start-the-prefill-nodes) after all Decode engines are ready.
+    Start the eight DP8/TP2 Decode engines with the launcher command from [Section 5.2.3.3](#5233-start-the-decode-nodes).
 
-#### 5.4.3 Start the Decode Node with Pooling
+    ##### 5.4.1.4 Startup and Verification
 
-On the Decode node, save the following script as `run_dp_template.sh`. Set
-`LOCAL_IP`, `NIC_NAME`, `MODEL_PATH`, and
-`MOONCAKE_CONFIG_DIR` for the local environment.
+    Start the components in this order: Mooncake Master Service, Decode engines, Prefill engines, and then the PD proxy. The Mooncake Store clients are embedded in the vLLM processes; no standalone Store process is required for this configuration.
+    Wait until the Mooncake master process reports successful initialization before starting the Decode engines and the Prefill engines. After every Prefill engine and every Decode engine is ready, start the proxy with the same endpoint mapping described in [Section 5.2.3.4](#5234-deploy-the-pd-proxy).
 
-```shell
-#!/usr/bin/env bash
+    Send the same request twice with a reusable prefix. Confirm that Prefill logs show Mooncake lookup, get, put, and hit activity, and that Decode logs still show normal Prefill-to-Decode KV transfer.
 
-set -euo pipefail
-unset https_proxy
-unset http_proxy
-export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/local/lib/"
+    Key pooling parameters:
 
-NIC_NAME="<NETWORK_INTERFACE>"
-LOCAL_IP="<DECODE_NODE_IP>"
-MODEL_PATH="<YOUR_MODEL_PATH>"
-MOONCAKE_CONFIG_DIR="<MOONCAKE_CONFIG_DIR>"
+    - `MultiConnector` combines live P-to-D transfer through `MooncakeHybridConnector` with persistent prefix reuse through `AscendStoreConnector`.
+    - `backend: "mooncake"` selects Mooncake as the KV Cache Pool backend.
+    - `use_layerwise: false` is required for DeepSeek-V4.1-Flash. Do not enable layerwise pooling for this model because its CED hybrid-attention structure is not supported by the layerwise path.
 
-export HCCL_IF_IP="$LOCAL_IP"
-export GLOO_SOCKET_IFNAME="$NIC_NAME"
-export TP_SOCKET_IFNAME="$NIC_NAME"
-export HCCL_SOCKET_IFNAME="$NIC_NAME"
-export VLLM_USE_V2_MODEL_RUNNER=0
-export VLLM_ENGINE_READY_TIMEOUT_S=360000
-export HCCL_CONNECT_TIMEOUT=1200
-export HCCL_BUFFSIZE=1800
-export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-export HCCL_EXEC_TIMEOUT=3600
-export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export ASCEND_RT_VISIBLE_DEVICES=$1
-
-# Parameters required by the Mooncake KV Cache Pool.
-export PYTHONHASHSEED=0
-export MOONCAKE_CONFIG_PATH="$MOONCAKE_CONFIG_DIR/mooncake.json"
-
-vllm serve "$MODEL_PATH" \
-    --host 0.0.0.0 \
-    --port $2 \
-    --data-parallel-size $3 \
-    --data-parallel-rank $4 \
-    --data-parallel-address $5 \
-    --data-parallel-rpc-port $6 \
-    --tensor-parallel-size $7 \
-    --enable-expert-parallel \
-    --seed 1024 \
-    --served-model-name dsv41 \
-    --max-model-len 1048576 \
-    --max-num-batched-tokens 400 \
-    --max-num-seqs 32 \
-    --async-scheduling \
-    --block-size 128 \
-    --no-enable-prefix-caching \
-    --trust-remote-code \
-    --tokenizer-mode deepseek_v41 \
-    --reasoning-parser deepseek_v41 \
-    --tool-call-parser deepseek_v41 \
-    --enable-auto-tool-choice \
-    --safetensors-load-strategy lazy \
-    --gpu-memory-utilization 0.95 \
-    --quantization ascend \
-    --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
-    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-    --kv-transfer-config '{
-        "kv_connector":"MultiConnector",
-        "kv_role":"kv_consumer",
-        "kv_port":"30100",
-        "engine_id":"1",
-        "kv_connector_extra_config":{
-            "connectors":[
-                {
-                    "kv_connector":"MooncakeHybridConnector",
-                    "kv_role":"kv_consumer",
-                    "kv_port":"30100",
-                    "kv_connector_extra_config":{
-                        "prefill":{"dp_size":4,"tp_size":4},
-                        "decode":{"dp_size":8,"tp_size":2}
-                    }
-                },
-                {
-                    "kv_connector":"AscendStoreConnector",
-                    "kv_role":"kv_consumer",
-                    "kv_connector_extra_config":{
-                        "lookup_rpc_port":"0",
-                        "backend":"mooncake",
-                        "use_layerwise":false
-                    }
-                }
-            ]
-        }
-    }' \
-    --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-    --additional-config '{
-        "ascend_compilation_config":{
-            "enable_npugraph_ex":true,
-            "enable_static_kernel":false
-        },
-        "enable_cpu_binding":true,
-        "multistream_overlap_shared_expert":true,
-        "recompute_scheduler_enable":true
-    }'
-```
-
-Start the eight DP8/TP2 Decode engines with the launcher command from [Section 5.2.3.3](#5233-start-the-decode-nodes).
-
-#### 5.4.4 Startup and Verification
-
-Start the components in this order: Mooncake Master Service, Decode engines, Prefill engines, and then the PD proxy. The Mooncake Store clients are embedded in the vLLM processes; no standalone Store process is required for this configuration.
-Wait until the Mooncake master process reports successful initialization before starting the Decode engines and the Prefill engines. After every Prefill engine and every Decode engine is ready, start the proxy with the same endpoint mapping described in [Section 5.2.3.4](#5234-deploy-the-pd-proxy).
-
-Send the same request twice with a reusable prefix. Confirm that Prefill logs show Mooncake lookup, get, put, and hit activity, and that Decode logs still show normal Prefill-to-Decode KV transfer.
-
-Key pooling parameters:
-
-- `MultiConnector` combines live P-to-D transfer through `MooncakeHybridConnector` with persistent prefix reuse through `AscendStoreConnector`.
-- `backend: "mooncake"` selects Mooncake as the KV Cache Pool backend.
-- `use_layerwise: false` is required for DeepSeek-V4.1-Flash. Do not enable layerwise pooling for this model because its CED hybrid-attention structure is not supported by the layerwise path.
-
-For Mooncake configuration, and troubleshooting, refer to the [KV Cache Pool guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-1-mooncake-backend).
+    For Mooncake configuration, and troubleshooting, refer to the [KV Cache Pool guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-1-mooncake-backend).
 
 ### 5.5 Multi-Node Colocated Deployment
 
