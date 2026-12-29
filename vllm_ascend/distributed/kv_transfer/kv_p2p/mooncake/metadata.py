@@ -11,6 +11,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
+    KVConnectorWorkerMetadata,
 )
 
 
@@ -214,6 +215,19 @@ class PushSendReqMeta:
     remote_worker_addresses: tuple[tuple[int, int, int, str], ...]
     # External prefix adopted on P, distinct from D's requested transfer range.
     num_external_tokens: int = 0
+    prefill_cached_tokens: int | None = None
+
+
+@dataclass
+class PushWorkerMetadata(KVConnectorWorkerMetadata):
+    """Successful Push receives, keyed by the full decode request ID."""
+
+    prefill_cached_tokens: dict[str, int]
+
+    def aggregate(self, other: KVConnectorWorkerMetadata) -> "PushWorkerMetadata":
+        assert isinstance(other, PushWorkerMetadata)
+        # The count is request-wide, never a sum of per-rank KV transfers.
+        return PushWorkerMetadata(self.prefill_cached_tokens | other.prefill_cached_tokens)
 
 
 class MooncakeConnectorMetadata(KVConnectorMetadata):
@@ -278,6 +292,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         num_scheduled_tokens: int,
         kv_transfer_params: dict[str, Any],
         num_external_tokens: int = 0,
+        prefill_cached_tokens: int | None = None,
     ) -> None:
         """Snapshot one scheduled P chunk for the layerwise worker."""
         self.push_send_requests[request_id] = PushSendReqMeta(
@@ -286,6 +301,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             num_prompt_tokens=num_prompt_tokens,
             num_computed_tokens=num_computed_tokens,
             num_scheduled_tokens=num_scheduled_tokens,
+            prefill_cached_tokens=prefill_cached_tokens,
             num_external_tokens=num_external_tokens,
             remote_engine_id=kv_transfer_params["remote_engine_id"],
             remote_host=kv_transfer_params["remote_host"],
@@ -306,5 +322,6 @@ __all__ = [
     "MooncakeTransferMetadataGroups",
     "PushReqMeta",
     "PushSendReqMeta",
+    "PushWorkerMetadata",
     "ReqMeta",
 ]

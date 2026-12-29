@@ -42,6 +42,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
+    PushWorkerMetadata,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import (
     MooncakePullConnectorScheduler,
@@ -367,6 +368,10 @@ class MooncakePushConnector(MooncakeBaseConnector):
     def wait_for_save(self) -> None:
         assert isinstance(self.connector_worker, MooncakePushConnectorWorker)
         self.connector_worker.wait_for_save()
+
+    def build_connector_worker_meta(self) -> PushWorkerMetadata | None:
+        assert isinstance(self.connector_worker, MooncakePushConnectorWorker)
+        return self.connector_worker.build_connector_worker_meta()
 
     def wait_for_layer_reuse(self, layer_idx: int) -> None:
         assert isinstance(self.connector_worker, MooncakePushConnectorWorker)

@@ -11,15 +11,20 @@ import numpy as np
 import pytest
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+from vllm.v1.metrics.stats import PrefillStats
 from zmq.constants import SocketOption, SocketType
 from zmq.error import Again
 from zmq.sugar.context import Context
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import push_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePushConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
 
+from . import test_push_scheduler
 from .helpers import make_circular_spec, make_full_spec, make_group, make_metadata_groups, make_pp_metadata
+
+scheduler = test_push_scheduler.scheduler
 
 
 @pytest.mark.parametrize("options,expected", [({}, 64), ({"transfer_max_workers": 32}, 32)])
@@ -129,6 +134,8 @@ def finish(worker):
 def test_completion_before_or_after_allocation_and_duplicates(worker, early, batched):
     meta = metadata()
     message = completion()
+    if not batched:
+        message["prefill_cached_tokens"] = 0
     expected = {"d-request"}
     expected_failed = set()
     reply: dict[str, object] = {"kind": "done_ack", "request_id": "d-request"}
@@ -139,7 +146,7 @@ def test_completion_before_or_after_allocation_and_duplicates(worker, early, bat
         message.update(
             kind="done_batch",
             requests=[
-                {"request_id": "d-request", "status": "ok"},
+                {"request_id": "d-request", "status": "ok", "prefill_cached_tokens": 16},
                 {"request_id": "other", "status": "error", "error": "WRITE failed"},
             ],
         )
@@ -156,6 +163,8 @@ def test_completion_before_or_after_allocation_and_duplicates(worker, early, bat
     result = finish(worker)
     assert result.finished_recving == expected
     assert result.failed_recving == expected_failed
+    assert worker.build_connector_worker_meta().prefill_cached_tokens == {"d-request": 16 if batched else 0}
+    assert worker.build_connector_worker_meta() is None
     send(worker, message)
     worker.start_load_kv(meta)
     assert not worker.get_transfer_results().finished_recving
@@ -167,6 +176,95 @@ def test_completion_before_or_after_allocation_and_duplicates(worker, early, bat
     assert not result.finished_recving
     assert not result.failed_recving
     assert not worker._reqs_recv_state
+
+
+@pytest.mark.parametrize("cached", [False, "16", [], -1])
+def test_invalid_done_usage_does_not_fail_receive(worker, cached):
+    worker.start_load_kv(metadata())
+    send(worker, completion(prefill_cached_tokens=cached))
+    assert finish(worker).finished_recving == {"d-request"}
+    assert worker.build_connector_worker_meta() is None
+
+
+def test_batch_usage_is_per_request(worker):
+    meta = metadata()
+    meta.add_new_push_req("other", ([3, 4],), 32, {"num_computed_tokens": 0})
+    worker.start_load_kv(meta)
+    message = dict(
+        completion(),
+        kind="done_batch",
+        prefill_cached_tokens=27,
+        requests=[
+            {"request_id": "d-request", "status": "ok"},
+            {"request_id": "other", "status": "ok", "prefill_cached_tokens": 0},
+        ],
+    )
+    send(worker, message)
+    assert finish(worker).finished_recving == {"d-request", "other"}
+    assert worker.build_connector_worker_meta().prefill_cached_tokens == {"other": 0}
+
+
+def test_push_cached_tokens_round_trip(worker, scheduler):
+    # Only the logical zero destination reports usage, regardless of endpoint order.
+    producer = test_push_scheduler.prefill_request()
+    producer.prefill_stats.set(48, 16, 16)
+    producer.kv_transfer_params.update(
+        remote_request_id="d-request",
+        remote_worker_addresses=[[0, 0, 1, "unused"], [0, 0, 0, worker._decode_listener_thread.address]],
+    )
+    scheduler.kv_transfer_config.is_kv_producer = True
+    test_push_scheduler.allocate(scheduler, producer)
+    meta = scheduler.build_connector_meta(test_push_scheduler.step(producer))
+
+    scheduler.kv_transfer_config.is_kv_producer = False
+    scheduler.metaserver_client = MagicMock()
+    scheduler.metaserver_client.get_failed_requests.return_value = {}
+    request = SimpleNamespace(
+        request_id="d-request",
+        kv_transfer_params={"do_remote_prefill": True, "num_computed_tokens": 0},
+        prefill_stats=PrefillStats(),
+    )
+    request.prefill_stats.set(48, 0, 47)
+    scheduler.update_state_after_alloc(request, SimpleNamespace(get_block_ids=lambda: ([1], [2])), 47)
+    worker.start_load_kv(scheduler.build_connector_meta(SimpleNamespace()))
+    worker.pp_size = worker.pcp_size = worker.tp_size = 1
+    worker._zmq_context = Context()
+    worker._sender_executor = MagicMock()
+    state = push_worker.SendReqInfo(producer.request_id)
+    worker._prepare_destinations(state, meta.push_send_requests[producer.request_id])
+    assert "prefill_cached_tokens" not in state.destinations[(0, 0, 1)].transfer_params
+    assert worker._send_done(state.destinations[(0, 0, 0)].transfer_params, None)
+    result = finish(worker)
+    push = object.__new__(MooncakePushConnector)
+    push.connector_worker = worker
+    scheduler.update_connector_output(
+        SimpleNamespace(
+            kv_connector_worker_meta=push.build_connector_worker_meta(),
+            finished_recving=result.finished_recving,
+            failed_recving=result.failed_recving,
+        )
+    )
+    request.prefill_stats.finalize(48)
+    stats = msgspec.msgpack.decode(msgspec.msgpack.encode(request.prefill_stats), type=PrefillStats)
+    assert (stats.num_cached_tokens, stats.num_cache_creation_tokens, stats.num_external_cached_tokens) == (32, 1, 47)
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_prefill_usage_waits_for_all_sources(worker, failed):
+    worker.start_load_kv(metadata())
+    first = dict(completion(), producer_sizes=[1, 2, 2], prefill_cached_tokens=16)
+    send(worker, first)
+    for source in ([0, 1, 1], [0, 1, 0]):
+        send(worker, dict(first, producer_rank=source, prefill_cached_tokens=4))
+    assert not worker.get_transfer_results().finished_recving
+    assert worker.build_connector_worker_meta() is None
+    send(worker, dict(first, producer_rank=[0, 0, 1], status="error" if failed else "ok"))
+    assert finish(worker).finished_recving == {"d-request"}
+    usage = worker.build_connector_worker_meta()
+    if failed:
+        assert usage is None
+    else:
+        assert usage.prefill_cached_tokens == {"d-request": 16}
 
 
 def test_all_sources_required_and_error_is_reported(worker):

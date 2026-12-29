@@ -40,6 +40,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakeTransferMetadataGroups,
     PushSendReqMeta,
+    PushWorkerMetadata,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     REMOTE_ENGINE_CACHE_MAX_SIZE,
@@ -80,6 +81,7 @@ class _ReceiveState:
     expected_ranks: set[WorkerRank] = field(default_factory=set)
     finished_ranks: set[WorkerRank] = field(default_factory=set)
     failed: bool = False
+    prefill_cached_tokens: int | None = None
 
 
 class MooncakeDecodeListenerThread(threading.Thread):
@@ -190,6 +192,12 @@ class MooncakeDecodeListenerThread(threading.Thread):
                 raise ValueError("DONE requires a transfer status")
             # Only request fields may vary; the validated source/target is shared.
             completion = dict(message, request_id=entry["request_id"], status=entry["status"])
+            # A batch envelope cannot supply a per-request count. Single DONE
+            # messages also need to discard the raw value before validation.
+            completion.pop("prefill_cached_tokens", None)
+            cached = entry.get("prefill_cached_tokens")
+            if self.rank == [0, 0, 0] and rank == [0, 0, 0] and type(cached) is int and cached >= 0:
+                completion["prefill_cached_tokens"] = cached
             if "error" in entry:
                 completion["error"] = entry["error"]
             completions.append(completion)
@@ -298,6 +306,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         self._stop_event = threading.Event()
         self._result_queue: queue.SimpleQueue = queue.SimpleQueue()
         self._reqs_recv_state: dict[str, _ReceiveState] = {}
+        self._prefill_cached_tokens: dict[str, int] = {}
         self._finished_requests: SizedDict = SizedDict(max_size=16000)
         self._decode_listener_thread: MooncakeDecodeListenerThread | None = None
         self._pending_completions: SizedDict = SizedDict(max_size=16000)
@@ -510,6 +519,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 entry = dict(request_id=request["request_id"], status="error" if error else "ok")
                 if error:
                     entry["error"] = error
+                elif request.get("prefill_cached_tokens") is not None:
+                    entry["prefill_cached_tokens"] = request["prefill_cached_tokens"]
                 entries.append(entry)
             message["producer_sizes"] = [self.pp_size, self.pcp_size, self.tp_size]
             expected_reply: dict[str, Any]
@@ -557,6 +568,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         for pp, pcp, tp, address in request.remote_worker_addresses:
             rank = (pp, pcp, tp)
             target = dict(params, consumer_rank=list(rank), completion_address=address)
+            # Every source sends DONE to every destination. One pair suffices
+            # for request-wide stats, even when several chunks are scheduled.
+            if rank == (0, 0, 0) and (self.pp_rank, self.pcp_rank, self.tp_rank) == (0, 0, 0):
+                target["prefill_cached_tokens"] = request.prefill_cached_tokens
             state.destinations[rank] = RemoteReqInfo(target, future)
         if not state.destinations:
             raise ValueError("Missing D worker completion endpoints")
@@ -1407,10 +1422,14 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 if source in state.finished_ranks:
                     continue
                 state.finished_ranks.add(source)
+                if source == (0, 0, 0):
+                    state.prefill_cached_tokens = payload.get("prefill_cached_tokens")
                 if state.finished_ranks == state.expected_ranks:
                     results.finished_recving.add(state.request_id)
                     if state.failed:
                         results.failed_recving.add(state.request_id)
+                    elif state.prefill_cached_tokens is not None:
+                        self._prefill_cached_tokens[state.request_id] = state.prefill_cached_tokens
                     self._finished_requests[request_id] = True
                     del self._reqs_recv_state[request_id]
             for request_id, state in list(self._reqs_recv_state.items()):
@@ -1421,6 +1440,12 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     self._finished_requests[request_id] = True
                     del self._reqs_recv_state[request_id]
         return results
+
+    def build_connector_worker_meta(self) -> PushWorkerMetadata | None:
+        if not self._prefill_cached_tokens:
+            return None
+        cached, self._prefill_cached_tokens = self._prefill_cached_tokens, {}
+        return PushWorkerMetadata(cached)
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         # Request results and control errors are handled by get_transfer_results.
