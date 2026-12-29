@@ -410,6 +410,7 @@ def qsa_select_paged_tokens_lightning_v2(
     main_value_cache: torch.Tensor | None = None,
     main_slot_mapping: torch.Tensor | None = None,
     main_source_row_map: torch.Tensor | None = None,
+    groups_only: bool = False,
 ) -> torch.Tensor:
     """Select QSA groups with native request-batched LightningIndexerV2.
 
@@ -524,6 +525,10 @@ def qsa_select_paged_tokens_lightning_v2(
         return_value=0,
         **common,
     )
+    if groups_only:
+        if quant_mode or compress_ratio != 4 or block_topk != 512 or main_key is not None:
+            raise ValueError("Raw BF16 Union groups require unquantized LI-512 without joint packing")
+        return groups.squeeze(1)
     pack_args = (
         groups.squeeze(1),
         attn_metadata.logical_positions[:rows],
