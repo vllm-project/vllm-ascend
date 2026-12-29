@@ -1,0 +1,7 @@
+pr: 29177
+entries:
+  - category: bugfix
+    text: >-
+      On Atlas A2, W4A8 MoE models using AllGather with fewer than 16 expert
+      parallel ranks and fused MC2 disabled no longer fail during loading
+      when HCCL cannot create an unused communicator.
