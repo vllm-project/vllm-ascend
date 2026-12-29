@@ -30,6 +30,9 @@ With colocated Prefill and Decode on A3 or Ascend 950PR&950DT, you can
 to reuse full KV blocks across requests with MemCache. Ascend 950 also
 supports experimental [Mooncake Store transfers over HIXL](#experimental-direct-mooncake-store-transfers-over-hixl).
 
+For disaggregated serving, [contribute spare Decode DRAM](#contributing-decode-dram-to-the-kv-pool)
+for prefix reuse on Prefill with MemCache or Mooncake Store.
+
 ### Constraints and Limitations
 
 **A3 L1 switch.** For both colocated and disaggregated serving over HCCS,
@@ -65,7 +68,12 @@ set `PP=1`, `PCP=1` and `DCP=1` there. Choose the **Prefill** settings below.
 
 #### Host memory and feature compatibility
 
-- Enable eager Host mirroring. With `PCP > 1`, each worker has a private Host pool.
+- The HiSparse examples enable eager Host mirroring. Colocated AscendStore
+  requires `eager_host_mirror=true` to save complete KV blocks. A
+  [capacity-only Decode Store](#contributing-decode-dram-to-the-kv-pool)
+  does not access the Host mirror. Keep the same HiSparse setting as for
+  P/D without the Store.
+- With `PCP > 1`, each worker has a private Host pool.
 - Do not enable `additional_config.sparse_kv_offload_config.enabled` with HiSparse.
 
 Concurrent MemFabric Host pool initialization can exhaust contiguous physical
@@ -397,6 +405,41 @@ Recheck `/proc/meminfo` before startup. Verify that
 For example, eight 56 GiB pools on one Decode host require 448 GiB
 (229,376 free 2 MiB pages).
 
+#### Contributing Decode DRAM to the KV pool
+
+Start with the [P/D examples](#prefill-and-decode-disaggregation) and follow the
+[AscendStore guide](kv_cache_pool_ascend_store.md) to connect both endpoints to
+the same MemCache or Mooncake Store pool. Keep the existing HiSparse and
+MemFabric P/D settings.
+
+- **Prefill** — Wrap the existing `MooncakeConnectorV2` and an
+  `AscendStoreConnector` in a `kv_producer` MultiConnector. Set
+  `enable_lookup=true` on the Store for prefix reuse.
+- **Decode** — Pass `--no-enable-prefix-caching` and append the following
+  entry to `kv_connector_extra_config.connectors` in the Decode example.
+  For Mooncake Store, change `backend` to `mooncake`.
+
+```json
+{
+  "kv_connector": "AscendStoreConnector",
+  "kv_role": "kv_consumer",
+  "kv_connector_extra_config": {
+    "backend": "memcache",
+    "enable_lookup": false,
+    "save_decode_cache": false,
+    "use_layerwise": false
+  }
+}
+```
+
+The Decode Store contributes capacity without reading or saving request KV.
+
+- Omit `store_tp_size` and keep `use_layerwise=false` on the Store,
+  even when `MooncakeConnectorV2` uses layerwise Push.
+- Budget the Store's DRAM separately from HiSparse's `host_pool_gib`.
+- On non-A5 devices, including A3, Decode pooling requires HDK 26.1.0
+  or later.
+
 #### Prefill DCP with HiSparse on Decode
 
 For SFA with [Prefill DCP](context_parallel.md#dcp-usage) greater than 1,
@@ -417,6 +460,11 @@ curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:hisparse_cache_misses_tota
 ```
 
 #### Monitoring AscendStore prefix reuse
+
+For disaggregated serving, check the counters on Prefill.
+Clear only the local Prefill cache with
+`POST /reset_prefix_cache?reset_external=false` before replaying requests.
+An external reset can invalidate shared Mooncake Store entries.
 
 Check the server's `/metrics` endpoint for `vllm:external_prefix_cache_hits_total`
 and `vllm:ascend_store_load_get_keys_total`. Replay a multi-block prefix after
