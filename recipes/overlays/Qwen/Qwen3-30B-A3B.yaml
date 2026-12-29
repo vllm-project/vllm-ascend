@@ -10,6 +10,7 @@ variants:
     description: ModelSlim INT8 W8A8 checkpoint for Ascend 910C; the default preset uses TP4 with expert parallelism.
     supported_hardware:
       - ascend_910c
+    supported_frontends: [python]
     min_vllm_version: 0.23.0
     extra_args:
       - '--trust-remote-code'

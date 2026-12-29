@@ -29,6 +29,7 @@ variants:
     vram_minimum_gb: 282
     supported_hardware:
       - ascend_910c
+    supported_frontends: [python]
     # TP4 leaves each die with a quarter of the experts and OOMs on this 235B
     # checkpoint (measured), so the variant uses the whole node: TP16 with EP,
     # which is what single_node_tp / single_node_tep render. DP16 also fits.

@@ -11,6 +11,7 @@ variants:
       parallelism.
     supported_hardware:
       - ascend_910c
+    supported_frontends: [python]
     tp: 2
     min_vllm_version: 0.23.0
     extra_args:

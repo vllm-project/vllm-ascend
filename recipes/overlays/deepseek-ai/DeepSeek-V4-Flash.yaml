@@ -10,6 +10,7 @@ variants:
     description: ModelSlim INT8 W8A8 checkpoint for one Atlas 800T A3 node (16× Ascend 910C), using DP4+TP4 with expert parallelism. Requires --quantization ascend.
     supported_hardware:
       - ascend_910c
+    supported_frontends: [python]
     tp:
       ascend_910c: 4
     min_vllm_version: 0.30.0

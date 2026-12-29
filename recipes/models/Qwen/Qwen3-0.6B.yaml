@@ -24,6 +24,7 @@ variants:
     supported_hardware:
       - ascend_910b
       - ascend_910c
+    supported_frontends: [python]
     tp: 1
     hardware_overrides:
       ascend_910b:

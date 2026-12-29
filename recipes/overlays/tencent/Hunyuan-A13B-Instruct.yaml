@@ -28,6 +28,7 @@ variants:
       Native BF16 checkpoint for single-node TP4 serving on 910C (4 Ascend910 dies).
     supported_hardware:
       - ascend_910c
+    supported_frontends: [python]
     tp: 4
     min_vllm_version: 0.23.0
     extra_args:
