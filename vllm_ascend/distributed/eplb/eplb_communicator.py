@@ -602,10 +602,14 @@ class _HixlSession:
     def _confirm_all_ranks(self, local_error: Exception | None, operation: str) -> None:
         if self._group_error is not None:
             raise RuntimeError("HIXL EPLB CPU group failed; worker must terminate") from self._group_error
-        completed = torch.tensor(int(local_error is None), dtype=torch.int32, device="cpu")
+        # A successful rank contributes a sentinel larger than every group rank.
+        failed_rank = torch.tensor(
+            self._world_size if local_error is None else self._rank, dtype=torch.int32, device="cpu"
+        )
         try:
             work = torch.distributed.all_reduce(
-                completed,
+                failed_rank,
+                op=dist.ReduceOp.MIN,
                 group=self._cpu_group,
                 async_op=True,
             )
@@ -615,8 +619,8 @@ class _HixlSession:
             raise
         if local_error is not None:
             raise local_error
-        if completed.item() != self._world_size:
-            raise RuntimeError(f"HIXL EPLB {operation} failed on another rank")
+        if (rank := failed_rank.item()) != self._world_size:
+            raise RuntimeError(f"HIXL EPLB {operation} failed on another rank (lowest failing group rank: {rank})")
 
     def _start_transfers(self, reads: dict[int, list[tuple[int, int, int]]]) -> None:
         assert self._engine is not None

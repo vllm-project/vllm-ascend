@@ -171,11 +171,7 @@ def test_hixl_reads_registered_remote_expert(monkeypatch):
     monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather)
     work = MagicMock()
 
-    def all_reduce(completed, *, group, async_op):
-        completed.fill_(2)
-        return work
-
-    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    monkeypatch.setattr(torch.distributed, "all_reduce", MagicMock(return_value=work))
 
     device = SimpleNamespace(type="npu", index=0)
     weights = [
@@ -536,21 +532,34 @@ def test_failed_cpu_group_is_not_reused_for_cleanup(monkeypatch):
     assert communicator._engine is not None
 
 
-def test_rank_confirmation_uses_cpu_under_a_device_context(monkeypatch):
-    communicator = _bare_session(monkeypatch)
-    communicator._group_error = None
-    communicator._world_size = 2
-    communicator._cpu_group = object()
-    del communicator._confirm_all_ranks
+@pytest.mark.parametrize("failed_ranks", [(), (0,), (2,), (0, 2), (1,), (0, 1)])
+def test_rank_confirmation_reports_failures_under_a_device_context(monkeypatch, failed_ranks):
+    group = MagicMock()
+    group.rank.return_value = 1
+    group.size.return_value = 3
+    session = eplb_communicator._HixlSession(group)
+    local_error = ValueError("engine failed") if 1 in failed_ranks else None
 
-    def all_reduce(tensor, **_kwargs):
+    def all_reduce(tensor, *, op, **_kwargs):
         assert tensor.device.type == "cpu"
-        tensor.fill_(2)
+        assert op == torch.distributed.ReduceOp.MIN
+        assert tensor.item() == (1 if local_error is not None else 3)
+        tensor.fill_(min(failed_ranks, default=3))
         return MagicMock()
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
     with torch.device("meta"):
-        communicator._confirm_all_ranks(None, "initialization")
+        if local_error is not None:
+            with pytest.raises(ValueError) as exc:
+                session._confirm_all_ranks(local_error, "initialization")
+            assert exc.value is local_error
+        elif failed_ranks:
+            with pytest.raises(
+                RuntimeError, match=f"initialization failed on another rank .*group rank: {min(failed_ranks)}"
+            ):
+                session._confirm_all_ranks(None, "initialization")
+        else:
+            session._confirm_all_ranks(None, "initialization")
 
 
 @pytest.mark.parametrize("rollback_fails", [False, True])
