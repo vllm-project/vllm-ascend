@@ -1047,6 +1047,8 @@ vllm serve Qwen/Qwen3-8B \
   }'
 ```
 
+Ascend 310P does not support positive values of `draft_temperature_scale`.
+
 ### Verifying the Feature
 
 For online serving, check the draft-token counter before and after sending a generation request to the same server.
