@@ -142,7 +142,7 @@ decoder submodule after worker initialization bypasses the public lazy export.
   only its causal prefix, even for a single request. The indexer expands
   at most 64 page-table rows per launch. Packed layers skip native schedule
   preparation and retain cache ownership. See the
-  [packing contract](../../../../vllm_ascend/ops/triton/docs/gbsa_packing.md).
+  [packing contract](https://github.com/vllm-project/vllm-ascend/blob/57f7a5a29895a51afe9b7cc170a3743ce5eec26d/vllm_ascend/ops/triton/docs/gbsa_packing.md).
 - Hyper-Connection pairs the upstream logit producer with the existing FP32
   standalone combine. TextGR final weights must never be passed as logits.
   Position Learning Enhancement (PLE) retains its short-convolution state owner.
