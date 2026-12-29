@@ -1,0 +1,8 @@
+pr: 29206
+entries:
+  - category: bugfix
+    text: >-
+      Qwen4 W4A8 deployments on Atlas A3 with TP2 and expert parallelism
+      now avoid an AI Core failure during startup profiling. Qwen4 INT8 C8
+      requests with four local indexer heads no longer fail metadata validation
+      on older CANN builds that require wider query tensors.
