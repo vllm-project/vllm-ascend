@@ -9,9 +9,8 @@ from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
-from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
+from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace, resolve_bound_kv_caches
 
 
 # TODO: Remove once upstream GPUModelRunner dispatches sharded PCP decode with
@@ -213,18 +212,11 @@ def initialize_kv_cache(
             self.speculator.init_cudagraph_manager(draft_cudagraph_mode)
 
     # Capture warmup providers that depend on allocated KV-cache strides.
-    # Ascend allocates the backend's kernel-block views directly.
-    # Keep native mapping for HiSparse tensor views. The Ascend HiSparse
-    # backend prepares Indexer tuples and handles their physical page stride.
+    # Pass all AttentionGroups to bind_kv_caches so backends with custom
+    # runtime views use their resolved kernel block sizes and upstream layers
+    # (such as Mamba/GDN) map kernel blocks natively.
     attn_groups = (
-        (
-            group
-            for groups in self.attn_groups + getattr(self.speculator, "attn_groups", [])
-            for group in groups
-            if not isinstance(group.kv_cache_spec, AscendSFAIndexerCacheSpec)
-        )
-        if self.vllm_config.attention_config.hisparse_config is not None
-        else ()
+        group for groups in self.attn_groups + getattr(self.speculator, "attn_groups", []) for group in groups
     )
     with self.jit_warmup_registry.activate():
         kv_caches_dict = upstream.init_kv_cache(
@@ -238,17 +230,18 @@ def initialize_kv_cache(
             attn_groups=attn_groups,
             allocate=None,
         )
+    bound_caches = resolve_bound_kv_caches(kv_caches_dict, self.vllm_config, self.kv_cache_config)
     register_sparse_kv_caches = getattr(self, "_register_sparse_kv_caches", None)
     if register_sparse_kv_caches is not None:
-        register_sparse_kv_caches(kv_caches_dict)
+        register_sparse_kv_caches(bound_caches)
     self.kv_caches = [
         tensor
-        for cache in kv_caches_dict.values()
+        for cache in bound_caches.values()
         for tensor in (cache if isinstance(cache, (tuple, list)) else (cache,))
         if tensor is not None and tensor.device == self.device
     ]
     if not is_profiling:
-        # Mirror upstream core: consumers (e.g. xlite) need layer names to filter caches by spec.
+        # Keep upstream KVCacheViews (memory + kernel_block_sizes) on the runner.
         self.kv_caches_by_layer = kv_caches_dict
     self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
     if is_profiling:

@@ -27,7 +27,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKV
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, AscendMiniMaxM3SparseBackend
 from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec, QSAMXFP8Spec
 from vllm_ascend.worker.v2 import attn_utils
-from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
+from vllm_ascend.core.kv_cache_interface import create_cache_component_views
 
 from .helpers import make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec, make_sliding_spec
 
@@ -372,19 +372,20 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
         kv_transfer_config=SimpleNamespace(kv_connector_extra_config={}),
     )
     config = get_kv_cache_config_from_groups(vllm_config, [group], num_blocks=2)
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
-    monkeypatch.setattr(
-        attn_utils,
-        "get_layers_from_vllm_config",
-        lambda *_: {
-            "layer.0": SimpleNamespace(get_attn_backend=lambda: backend),
-            "layer.1": SimpleNamespace(get_attn_backend=lambda: backend),
-            "layer.0.indexer": SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3IndexerBackend),
-        },
-    )
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128])
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: vllm_config)
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
+    layers = {
+        "layer.0": SimpleNamespace(get_attn_backend=lambda: backend),
+        "layer.1": SimpleNamespace(get_attn_backend=lambda: backend),
+        "layer.0.indexer": SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3IndexerBackend),
+    }
+    raw_caches, caches = allocate_and_bind_kv_caches(config, torch.device("cpu"), layout, [128], layers)
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
-    worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
+    worker.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16),
+        compilation_config=SimpleNamespace(static_forward_context=layers),
+    )
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
     worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
     worker.dcp_size = 1
@@ -393,7 +394,8 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
     worker.block_size, worker.side_channel_host, worker.handshake_port = 128, "10.0.0.1", 5000
     transfer_engine = MagicMock()
     monkeypatch.setattr(base_worker, "global_te", transfer_engine)
-    worker.register_kv_caches(caches)
+    # Pass upstream KVCacheViews; the connector resolves bound layer views from static_forward_context.
+    worker.register_kv_caches(raw_caches)
 
     metadata = worker.xfer_handshake_metadata
     assert metadata.layer_names == list(specs)

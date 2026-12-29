@@ -224,11 +224,10 @@ def allocate_kvpp_test_cache(config, specs, rank, *, num_blocks=3, drafts=()):
     attach_kvpp_backends(context, specs, drafts=drafts)
     plan = create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs, drafts), rank)
     cache = apply_kvpp_kv_cache_plan(make_cache_config(specs, num_blocks), plan)
-    with (
-        patch.object(attn_utils, "get_current_vllm_config", return_value=config),
-        patch.object(attn_utils, "get_layers_from_vllm_config", return_value=context),
-    ):
-        tensors = attn_utils.allocate_kv_cache_main(cache, torch.device("cpu"), KVCacheLayout.LBNHC, [2])
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
+    with patch.object(attn_utils, "get_current_vllm_config_or_none", return_value=config):
+        _, tensors = allocate_and_bind_kv_caches(cache, torch.device("cpu"), KVCacheLayout.LBNHC, [2], context, config)
     return plan, cache, tensors
 
 

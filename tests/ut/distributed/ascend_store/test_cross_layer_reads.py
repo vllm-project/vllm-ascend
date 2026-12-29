@@ -100,8 +100,9 @@ def test_loop_packs_and_last_reader(fixed, packed, monkeypatch):
     for name, spec in specs.items():
         backend = indexer if isinstance(spec, AscendSFAIndexerCacheSpec) else sfa
         layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *args: layers)
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: config)
     allocated = []
 
     def allocate(size, alignment, device):
@@ -109,8 +110,8 @@ def test_loop_packs_and_last_reader(fixed, packed, monkeypatch):
         return torch.empty(size, dtype=torch.int8, device=device)
 
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
-    raw = attn_utils.allocate_kv_cache_main(
-        worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128] * len(groups)
+    _, raw = allocate_and_bind_kv_caches(
+        worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128] * len(groups), layers, config
     )
     assert len(raw[entry(0)]) == (1 if packed else 2)
     assert [v.data_ptr() for v in raw[entry(0)]] == [v.data_ptr() for v in raw[entry(54)]]

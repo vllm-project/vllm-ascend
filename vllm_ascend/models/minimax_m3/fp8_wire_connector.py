@@ -6,6 +6,7 @@ from copy import copy
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector import MooncakeSFACompatibleConnector
+from vllm_ascend.worker.utils import resolve_bound_kv_caches
 
 from .fp8_wire_cache import create_cache, wire_capacity
 
@@ -40,8 +41,11 @@ class MooncakeConnectorV2(MooncakePullConnector):
         from .fp8_wire import WireWriter
 
         assert self.connector_worker is not None
+        kv_caches = resolve_bound_kv_caches(
+            kv_caches, self.connector_worker.vllm_config, self.connector_worker.kv_cache_config
+        )
         writer, view = WireWriter.prepare(self.connector_worker, self.capacity, kv_caches)
-        super().register_kv_caches(view)
+        self.connector_worker.register_kv_caches(view, resolve_bound=False)
         writer.finalize_layout(super().get_handshake_metadata())
         self.writer = writer
 

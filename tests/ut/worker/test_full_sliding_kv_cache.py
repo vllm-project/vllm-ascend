@@ -122,8 +122,9 @@ def test_inkling_cache_budget_and_allocation_follow_both_backends(monkeypatch):
         state.block_size = conv_spec.block_size
         state.kv_cache = torch.tensor([])
         owners[name] = state
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: owners)
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: config)
     layout = config.cache_config.get_resolved_kv_cache_layout()
     assert AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(config, _native_groups(cache)) is None
     shapes, _ = attention.get_runtime_shapes_and_dtypes(full.kv_cache_spec, cache.num_blocks)
@@ -132,10 +133,14 @@ def test_inkling_cache_budget_and_allocation_follow_both_backends(monkeypatch):
     assert conv_shapes == ((cache.num_blocks, 1, 4, 4),)
     assert conv_dtypes == (torch.bfloat16,)
 
-    caches = attn_utils.allocate_kv_cache_main(
-        cache, torch.device("cpu"), layout, [full.kv_cache_spec.block_size, conv_spec.block_size]
+    _, caches = allocate_and_bind_kv_caches(
+        cache,
+        torch.device("cpu"),
+        layout,
+        [full.kv_cache_spec.block_size, conv_spec.block_size],
+        owners,
+        config,
     )
-    bind_kv_cache_to_layers(caches, owners)
     first_conv, second_conv = (owners[name] for name in sliding.layer_names)
     layer_size = cache.num_blocks * conv_spec.page_size_bytes
     assert first_conv.kv_cache.shape == (cache.num_blocks, 1, 4, 4)
@@ -149,11 +154,20 @@ def test_inkling_cache_budget_and_allocation_follow_both_backends(monkeypatch):
     assert torch.count_nonzero(first_conv.kv_cache[0]) == 0
     assert torch.count_nonzero(second_conv.kv_cache) == 0
 
+    # Without get_runtime_shapes_and_dtypes, bind_kv_caches delegates directly
+    # to upstream single-tensor binding on AscendInklingConvState.
     monkeypatch.delattr(conv, "get_runtime_shapes_and_dtypes")
-    with pytest.raises(NotImplementedError, match="get_runtime_shapes_and_dtypes"):
-        attn_utils.allocate_kv_cache_main(
-            cache, torch.device("cpu"), layout, [full.kv_cache_spec.block_size, conv_spec.block_size]
-        )
+    _, fallback_caches = allocate_and_bind_kv_caches(
+        cache,
+        torch.device("cpu"),
+        layout,
+        [full.kv_cache_spec.block_size, conv_spec.block_size],
+        owners,
+        config,
+    )
+    assert first_conv.kv_cache.shape == (cache.num_blocks, 1, 4, 4)
+    assert first_conv.kv_cache.dtype == torch.bfloat16
+    assert first_conv.kv_cache.data_ptr() == fallback_caches[full.layer_names[0]][0].data_ptr()
 
 
 @pytest.mark.parametrize("budget_source", ["profiled", "explicit", "startup_plan"])
@@ -219,12 +233,15 @@ def test_step3p5_and_step3p7_unified_full_and_sliding_cache(monkeypatch, model_t
     config.additional_config = {}
     config.model_config.hf_text_config.model_type = model_type
     cache = _cache_config(sliding_groups=3)
-    layer = SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend)
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: dict.fromkeys(_specs(cache), layer))
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
+    owners = {name: SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend) for name in _specs(cache)}
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: config)
 
     kernel_sizes = [group.kv_cache_spec.block_size for group in cache.kv_cache_groups]
-    caches = attn_utils.allocate_kv_cache_main(cache, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_sizes)
+    _, caches = allocate_and_bind_kv_caches(
+        cache, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_sizes, owners, config
+    )
 
     # Full and sliding layers overlay the same slots, but own distinct live block IDs.
     for group_id, group in enumerate(cache.kv_cache_groups):
@@ -304,15 +321,17 @@ def test_gemma4_uses_unified_kv_cache_and_keeps_blocks_isolated(
     config.cache_config.get_resolved_kv_cache_layout = lambda: layout
     config.compilation_config = SimpleNamespace(static_forward_context=owners, cudagraph_mode=None)
 
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: owners)
-    monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda *_: shared_layers)
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
 
-    caches = attn_utils.allocate_kv_cache_main(
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: config)
+
+    _, caches = allocate_and_bind_kv_caches(
         cache,
         torch.device("cpu"),
         layout,
         [2] * len(cache.kv_cache_groups),
+        owners,
+        config,
     )
     assert caches["g0.shared"] is caches[full_layer_name]
     full_k, full_v = caches[full_layer_name]
@@ -373,11 +392,11 @@ def test_gemma4_unified_kv_cache_rejects_non_block_compact_layout(monkeypatch):
     }
     config = _config()
     config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LHBNC
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: owners)
-    monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda *_: {})
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: config)
 
     with pytest.raises(ValueError, match="block-compact layout"):
-        attn_utils.allocate_kv_cache_main(
-            cache, torch.device("cpu"), KVCacheLayout.LHBNC, [2] * len(cache.kv_cache_groups)
+        allocate_and_bind_kv_caches(
+            cache, torch.device("cpu"), KVCacheLayout.LHBNC, [2] * len(cache.kv_cache_groups), owners, config
         )

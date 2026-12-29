@@ -235,11 +235,17 @@ def _allocate_unified_qsa_kv_cache(
             else:
                 backend = qsa.AscendQSABackend
             layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend, num_heads=1)
-    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
-    block_sizes = [128] * len(config.kv_cache_groups)
-    return attn_utils_v2.allocate_kv_cache_main(config, torch.device("cpu"), layout, block_sizes)
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
+    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config_or_none", lambda: runtime)
+    block_sizes = [
+        group.kv_cache_spec.block_size
+        if isinstance(group.kv_cache_spec, (MambaSpec, CircularBufferSpec, HiddenStateCacheSpec))
+        else min(128, group.kv_cache_spec.block_size)
+        for group in config.kv_cache_groups
+    ]
+    _, caches = allocate_and_bind_kv_caches(config, torch.device("cpu"), layout, block_sizes, layers, runtime)
+    return caches
 
 
 @pytest.mark.parametrize(
@@ -617,8 +623,9 @@ def test_mxfp4_writers_reject_missing_rows_before_launch():
 def test_unified_fp8_indexer_binding_and_int8_c8_views(monkeypatch) -> None:
     from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec
 
-    # Single-component QSA indexer views unwrap to a tensor in create_kv_cache_runtime_views,
-    # while two-component quantized indexers keep their (key, scale) tuple.
+    # Single-component QSA indexer views bind as 1-tuples on stub layers (and unwrap
+    # on real QSA indexer layers via kv_cache_adapter), while two-component quantized
+    # indexers keep their (key, scale) tuple.
     groups = _groups()
     groups[0].kv_cache_spec = QSAInt8C8Spec(
         block_size=256, num_kv_heads=2, head_size=256, head_size_v=256, dtype=torch.int8

@@ -511,10 +511,11 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
     planned = place_deepseek_v41_cache(runtime, groups, num_blocks=2)
     layer_configs = _layer_configs_from_groups(planned.kv_cache_groups)
     layer_specs = attn_utils._get_layer_kv_cache_specs(planned)
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
     layers = {name: DeepseekV41CacheLayer(runtime, name, lc, _cache_backend(lc)) for name, lc in layer_configs.items()}
     runtime.model_config.hf_text_config.model_type = "deepseek_v41_text"
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: runtime)
     allocations = []
     allocate = attn_utils._allocate_int8_cache_tensor
 
@@ -529,8 +530,13 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
         "get_kv_cache_shape",
         Mock(side_effect=AssertionError("legacy backend shapes")),
     )
-    caches = attn_utils.allocate_kv_cache_main(
-        planned, torch.device("cpu"), KVCacheLayout.LBNHC, [g.block_size for g in groups]
+    _, caches = allocate_and_bind_kv_caches(
+        planned,
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
+        [g.block_size for g in groups],
+        layers,
+        runtime,
     )
     assert len(allocations) == 1
     backing = allocations[0]
@@ -539,12 +545,14 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
         assert backing.data_ptr() % (2 * 1024 * 1024) == 0
     placements = {d.layers[0]: d for d in planned.kv_cache_tensors}
     for name, cache in caches.items():
-        assert isinstance(cache, tuple)
-        assert len(cache) == (2 if getattr(layer_specs[name], "scale_dim", 0) else 1)
-        layers[name].bind_kv_cache(cache)
         expected_type = tuple if getattr(layer_specs[name], "scale_dim", 0) else torch.Tensor
         assert isinstance(layers[name].kv_cache, expected_type)
-        first = cache[0]
+        assert cache is layers[name].kv_cache
+        if isinstance(cache, tuple):
+            assert len(cache) == 2
+            first = cache[0]
+        else:
+            first = cache
         assert first.untyped_storage().data_ptr() == backing.untyped_storage().data_ptr()
         assert first.data_ptr() - backing.data_ptr() == placements[name].offset
     views = {name: layer.kv_cache for name, layer in layers.items()}
@@ -629,20 +637,30 @@ def test_producer_dcp_resolves_layer_major_layout_and_allocates_unified_pool(run
     # Worker set_kv_cache_layout RPC records the same resolved layout idempotently.
     record_kv_cache_layout(runtime.cache_config, layout.name)
 
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
     dcp_configs = {name: layer.get_kv_cache_config(runtime) for name, layer in layers.items()}
     groups = group_layer_configs(dcp_configs)
     planned = place_deepseek_v41_cache(runtime, groups, num_blocks=2)
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: runtime)
 
-    caches = attn_utils.allocate_kv_cache_main(planned, torch.device("cpu"), layout, [g.block_size for g in groups])
+    _, caches = allocate_and_bind_kv_caches(
+        planned,
+        torch.device("cpu"),
+        layout,
+        [g.block_size for g in groups],
+        layers,
+        runtime,
+    )
     placements = {d.layers[0]: d for d in planned.kv_cache_tensors}
-    backing_ptrs = {cache[0].untyped_storage().data_ptr() for cache in caches.values()}
+    backing_ptrs = {
+        (cache[0] if isinstance(cache, tuple) else cache).untyped_storage().data_ptr() for cache in caches.values()
+    }
     assert len(backing_ptrs) == 1
     backing_ptr = next(iter(backing_ptrs))
     for name, cache in caches.items():
-        layers[name].bind_kv_cache(cache)
-        assert cache[0].data_ptr() - backing_ptr == placements[name].offset
+        first = cache[0] if isinstance(cache, tuple) else cache
+        assert first.data_ptr() - backing_ptr == placements[name].offset
     assert layers[folded].kv_cache.stride(0) * layers[folded].kv_cache.element_size() == placements[folded].block_stride
     layers[folded].kv_cache[1].fill_(7)
     assert torch.count_nonzero(layers[long_kv].kv_cache) == 0
@@ -729,7 +747,7 @@ def test_shared_slots_isolate_groups_and_recycled_ids(config, runtime):
 
 
 def test_v2_view_with_nonzero_component_storage_offset():
-    from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
+    from vllm_ascend.core.kv_cache_interface import create_cache_component_views
 
     backing = torch.zeros(16 + 2 * 256, dtype=torch.uint8)
     raw = backing[48:]

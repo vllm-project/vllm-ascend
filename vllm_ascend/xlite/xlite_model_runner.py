@@ -33,6 +33,7 @@ from vllm.v1.worker.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.utils import is_hidden_state_cache_spec
+from vllm_ascend.worker.utils import resolve_bound_kv_caches
 from vllm_ascend.worker.v2.attn_utils import _get_layer_kv_cache_specs
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.xlite.xlite import XliteWrapper
@@ -166,11 +167,12 @@ class XliteModelRunner(XliteModelRunnerMixin, NPUModelRunner):  # type: ignore[m
             if is_hidden_state_cache_spec(spec)
         }
         by_layer: defaultdict[int, dict[str, Any]] = defaultdict(dict)
+        bound_caches = resolve_bound_kv_caches(self.kv_caches_by_layer, self.vllm_config, kv_cache_config)
         # One slot mapping/block table serves both cache families; a split allocation desyncs the decode path.
         if get_ascend_config().enable_sparse_sfa_c8 or get_ascend_config().enable_sparse_li_c8:
-            if not (self.kv_caches_by_layer.keys() - drop).issubset(kv_cache_config.kv_cache_groups[0].layer_names):
+            if not (bound_caches.keys() - drop).issubset(kv_cache_config.kv_cache_groups[0].layer_names):
                 raise ValueError("xlite: sparse C8 requires a shared block table for MLA and Indexer.")
-        for name, cache in self.kv_caches_by_layer.items():
+        for name, cache in bound_caches.items():
             if name in drop:
                 continue
             try:

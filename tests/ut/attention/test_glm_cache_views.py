@@ -141,19 +141,22 @@ def _allocate_unified(
         layers.update(extra_layers)
     runtime.compilation_config.static_forward_context = layers
 
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
     size = config.kv_cache_tensors[0].size
     raw = torch.full((size,), 33, dtype=torch.int8)
     sizes = kernel_block_sizes or [get_group_layout(group).block_size for group in config.kv_cache_groups]
     with (
-        patch.object(attn_utils, "get_current_vllm_config", return_value=runtime),
-        patch.object(attn_utils, "get_layers_from_vllm_config", return_value=layers),
+        patch.object(attn_utils, "get_current_vllm_config_or_none", return_value=runtime),
         patch.object(attn_utils, "_allocate_int8_cache_tensor", return_value=raw) as allocator,
     ):
-        caches = attn_utils.allocate_kv_cache_main(
+        _, caches = allocate_and_bind_kv_caches(
             config,
             torch.device("cpu"),
             runtime.cache_config.get_resolved_kv_cache_layout(),
             sizes,
+            layers,
+            runtime,
         )
         allocator.assert_called_once_with(size, 2 * 1024 * 1024, torch.device("cpu"))
     return raw, caches
@@ -621,9 +624,10 @@ def test_incompatible_mla_layouts_fail_fast_instead_of_legacy_fallback(monkeypat
         )
         for name, spec in specs.items()
     }
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
     runtime.compilation_config.static_forward_context = layers
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: runtime)
 
     sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
     expected_error = (
@@ -632,7 +636,7 @@ def test_incompatible_mla_layouts_fail_fast_instead_of_legacy_fallback(monkeypat
         else "Contiguous cache components.*require dense unpadded layer blocks"
     )
     with pytest.raises(ValueError, match=expected_error):
-        attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes)
+        allocate_and_bind_kv_caches(config, torch.device("cpu"), layout, sizes, layers, runtime)
 
 
 @pytest.mark.parametrize(
@@ -715,17 +719,20 @@ def test_unified_models_fail_fast_on_mismatched_descriptor_sizes(monkeypatch, mo
         ],
         kv_cache_groups=[_make_cache_group(["l0", "l1"], spec)],
     )
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    with pytest.raises(ValueError, match="share one backing allocation"):
-        attn_utils.allocate_kv_cache_main(bad_config, torch.device("cpu"), KVCacheLayout.LBNHC, [4])
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: runtime)
+    with pytest.raises((AssertionError, ValueError), match="share one backing allocation"):
+        allocate_and_bind_kv_caches(bad_config, torch.device("cpu"), KVCacheLayout.LBNHC, [4], layers, runtime)
 
 
 @pytest.mark.parametrize("offset,message", [(1, "aligned"), (900, "exceeds")])
 def test_contiguous_component_alignment_and_bounds(offset, message):
+    from vllm_ascend.core.kv_cache_interface import create_contiguous_cache_component_views
+
     raw = torch.empty(1024, dtype=torch.int8)
     with pytest.raises(ValueError, match=message):
-        attn_utils.create_contiguous_cache_component_views(raw[offset:], [(3, 4, 1, 16)], [torch.float16])
+        create_contiguous_cache_component_views(raw[offset:], [(3, 4, 1, 16)], [torch.float16])
 
 
 @pytest.mark.parametrize("layout,expected_pages", [(KVCacheLayout.LBHNC, (3, 1)), (KVCacheLayout.BLHNC, (1, 2))])
@@ -1346,11 +1353,14 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
         allocations.append(tensor)
         return tensor
 
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: runtime)
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", _capture_alloc)
     sizes = [get_group_layout(group).block_size for group in worker_config.kv_cache_groups]
-    caches = attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, sizes)
+    _, caches = allocate_and_bind_kv_caches(
+        worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, sizes, layers, runtime
+    )
     assert len(allocations) == 1
     assert allocations[0].numel() == backing_size
     assert len(caches[f"model.layers.{kvpp_rank}.self_attn.attn"]) == (1 if packed_sfa_c8 else 2)

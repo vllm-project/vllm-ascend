@@ -38,6 +38,7 @@ from vllm.v1.worker.mamba_utils import get_mamba_groups
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
+from vllm_ascend.worker.utils import resolve_bound_kv_caches
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
@@ -745,6 +746,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         return layout.get_host_num_blocks(name) if layout is not None else None
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+        kv_caches = resolve_bound_kv_caches(kv_caches, self.vllm_config, self.kv_cache_config)
         if self.shared_pool is not None:
             self.shared_pool.register(kv_caches)
             return

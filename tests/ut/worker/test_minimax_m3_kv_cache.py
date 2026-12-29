@@ -80,8 +80,20 @@ def test_indexer_views_split_scheduler_blocks_into_kernel_pages(
         layer_names=[name],
         backend=AscendMiniMaxM3IndexerBackend,
     )
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
     backing = torch.zeros(total_bytes, dtype=torch.int8)
-    cache = attn_utils.create_kv_cache_runtime_views(config, backing, [group], [128], {})[name]
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: SimpleNamespace(kv_transfer_config=None))
+    layers = {name: SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3IndexerBackend)}
+    _, bound = allocate_and_bind_kv_caches(
+        config,
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
+        [128],
+        layers,
+        allocate=lambda _size: backing,
+    )
+    cache = bound[name]
 
     key = cache[0]
     assert key.shape == (expected_pages, 128, 128)
@@ -184,15 +196,17 @@ def test_minimax_msa_component_layout(monkeypatch, cache_dtype, dtype, cache_for
     runtime.parallel_config.pipeline_parallel_size = 1
     layout = KVCacheLayout.LBHNC
     runtime.cache_config.get_resolved_kv_cache_layout = lambda: layout
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
     layer.get_attn_backend = lambda: AscendMiniMaxM3SparseBackend
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {"msa": layer})
     with set_current_vllm_config(runtime):
         spec = MiniMaxM3SparseAttention.get_kv_cache_spec(layer, runtime)
         builder = AscendKVCacheConfigBuilder()
         layers = {"msa": FullAttentionManager.layer_config(spec)}
         groups = builder.get_kv_cache_groups(runtime, layers, resolve_dcp_interleave=False)
         config = builder.get_kv_cache_config_from_groups(runtime, groups, 3)
-        k, v, *scales = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128])["msa"]
+        _, bound = allocate_and_bind_kv_caches(config, torch.device("cpu"), layout, [128], {"msa": layer}, runtime)
+        k, v, *scales = bound["msa"]
     assert k.shape == v.shape == (3, 128, 1, 80 if cache_format == "a8c4" else 128)
     assert v.data_ptr() - k.data_ptr() == k[0].nbytes
     assert k.stride(0) == v.stride(0) == spec.page_size_bytes // dtype.itemsize
@@ -232,8 +246,12 @@ def test_unpaired_indexer_cp_unified_pages(monkeypatch, cache_dtype, dtype, head
         groups = builder.get_kv_cache_groups(runtime, layers, resolve_dcp_interleave=False)
         config = builder.get_kv_cache_config_from_groups(runtime, groups, 3)
         assert config.kv_cache_tensors[0].block_stride == page_bytes
-        monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {"indexer": indexer})
-        key, scale = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128])["indexer"]
+        from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
+        _, bound = allocate_and_bind_kv_caches(
+            config, torch.device("cpu"), layout, [128], {"indexer": indexer}, runtime
+        )
+        key, scale = bound["indexer"]
     assert key.shape == (3, 128, head_size)
     assert key.is_contiguous() and scale.is_contiguous()
     assert scale.data_ptr() == key.data_ptr() + key.nbytes
@@ -306,15 +324,19 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
     assert indexer.block_stride == specs["indexer"].page_size_bytes
     assert owner.size == 3 * builder._get_pool_bytes_per_block(runtime, groups) == 3 * groups[0].page_size_bytes
 
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
     assert config.kv_transfer_config is runtime.kv_transfer_config
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    sparse = SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3SparseBackend)
-    layers_by_name = dict.fromkeys(layers, sparse)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: runtime)
+    layers_by_name = {name: SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3SparseBackend) for name in layers}
     layers_by_name["indexer"] = SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3IndexerBackend)
-    layers_by_name.update(dict.fromkeys(pairs, draft_layer))
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers_by_name)
+    layers_by_name.update(
+        {name: SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend) for name in pairs}
+    )
     with set_current_vllm_config(runtime):
-        caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128, 128])
+        _, caches = allocate_and_bind_kv_caches(
+            config, torch.device("cpu"), layout, [128, 128], layers_by_name, runtime
+        )
 
     index_key = caches["indexer"][0]
     c8_key, c8_value, c8_scale = caches["c8"]
@@ -426,15 +448,16 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
         for name in tensor.layers
     )
     if layout == KVCacheLayout.LBNHC:
+        from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
         layers_by_name = {
             "main": SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3SparseBackend),
             "draft": SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend),
             "main.index_cache": SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3IndexerBackend),
         }
-        monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-        monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers_by_name)
-        caches = attn_utils.allocate_kv_cache_main(
-            built, torch.device("cpu"), layout, [128] * len(built.kv_cache_groups)
+        monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: config)
+        _, caches = allocate_and_bind_kv_caches(
+            built, torch.device("cpu"), layout, [128] * len(built.kv_cache_groups), layers_by_name, config
         )
         assert {v.untyped_storage().data_ptr() for views in caches.values() for v in views} == {
             caches["main"][0].untyped_storage().data_ptr()

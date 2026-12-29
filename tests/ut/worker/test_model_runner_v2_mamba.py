@@ -35,9 +35,9 @@ from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextGDNHostMetadataBack
 from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBackend, KimiKDAHostMetadataBuilder
 from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, TargetDeviceMetadata
+from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
 from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2.attn_utils import (
-    allocate_kv_cache_main,
     get_kv_cache_layer_configs,
     get_kv_cache_spec,
 )
@@ -890,7 +890,7 @@ def test_glm_kpool_pcp_advances_mamba_align_state_once_per_global_request(mock_k
 
 
 @pytest.mark.parametrize("kv_transfer", [False, True])
-@patch("vllm_ascend.worker.v2.attn_utils.get_current_vllm_config")
+@patch("vllm_ascend.worker.v2.attn_utils.get_current_vllm_config_or_none")
 def test_mamba_cache_reshape_uses_page_strided_state_tensors(mock_config, kv_transfer, monkeypatch):
     mock_config.return_value = SimpleNamespace(
         kv_transfer_config=object() if kv_transfer else None,
@@ -900,13 +900,14 @@ def test_mamba_cache_reshape_uses_page_strided_state_tensors(mock_config, kv_tra
     spec = _mamba_spec()
     kv_cache_config = _kv_cache_config(spec)
     layers = {"linear_attn": SimpleNamespace(get_attn_backend=lambda: AscendGDNAttentionBackend)}
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
 
-    caches = allocate_kv_cache_main(
+    _, caches = allocate_and_bind_kv_caches(
         kv_cache_config,
         device=torch.device("cpu"),
         layout=KVCacheLayout.LBNHC,
         kernel_block_sizes=[spec.block_size],
+        forward_context=layers,
+        vllm_config=mock_config.return_value,
     )
     state_tensors = caches["linear_attn"]
     assert isinstance(state_tensors, tuple)
@@ -929,7 +930,7 @@ def test_mamba_cache_reshape_uses_page_strided_state_tensors(mock_config, kv_tra
 
 
 @patch(
-    "vllm_ascend.worker.v2.attn_utils.get_current_vllm_config",
+    "vllm_ascend.worker.v2.attn_utils.get_current_vllm_config_or_none",
     return_value=SimpleNamespace(
         kv_transfer_config=None, additional_config={}, model_config=SimpleNamespace(hf_config=SimpleNamespace())
     ),
@@ -987,12 +988,13 @@ def test_hybrid_cache_exposes_attention_views_and_mamba_states(_mock_config, mon
         "mtp_attn": SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend),
         "linear_attn": SimpleNamespace(get_attn_backend=lambda: AscendGDNAttentionBackend),
     }
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
-    caches = allocate_kv_cache_main(
+    _, caches = allocate_and_bind_kv_caches(
         kv_cache_config,
         device=torch.device("cpu"),
         layout=KVCacheLayout.LBNHC,
         kernel_block_sizes=[4, 4],
+        forward_context=layers,
+        vllm_config=_mock_config.return_value,
     )
 
     key_cache, value_cache = caches["full_attn"]
@@ -1121,7 +1123,7 @@ def test_hybrid_dflash_writes_preserve_other_request_blocks(
         for name, spec in original_specs.items()
     }
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: config)
     specs = {name: cfg.spec for name, cfg in unify_kv_cache_spec_page_size(get_kv_cache_layer_configs(config)).items()}
     num_blocks = 8
     kv_cache_config = KVCacheConfig(
@@ -1137,11 +1139,13 @@ def test_hybrid_dflash_writes_preserve_other_request_blocks(
         ],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name, spec in specs.items()],
     )
-    caches = allocate_kv_cache_main(
+    _, caches = allocate_and_bind_kv_caches(
         kv_cache_config,
         device=torch.device("cpu"),
         layout=KVCacheLayout.LBNHC,
         kernel_block_sizes=[128] * len(specs),
+        forward_context=layers,
+        vllm_config=config,
     )
     backing = torch.empty(0, dtype=torch.int8).set_(
         caches["target.full"][0].untyped_storage(), 0, (kv_cache_config.kv_cache_tensors[0].size,), (1,)
@@ -1619,8 +1623,7 @@ def test_reshape_hybrid_dense(monkeypatch):
         )
         for name in specs
     }
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: config)
 
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
@@ -1635,11 +1638,13 @@ def test_reshape_hybrid_dense(monkeypatch):
         ],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name, spec in specs.items()],
     )
-    caches = allocate_kv_cache_main(
+    _, caches = allocate_and_bind_kv_caches(
         kv_cache_config,
         device=torch.device("cpu"),
         layout=KVCacheLayout.LBNHC,
         kernel_block_sizes=[128] * len(specs),
+        forward_context=layers,
+        vllm_config=config,
     )
     k_full, v_full = caches["target.full"]
     k_sw, v_sw = caches["draft.sliding"]

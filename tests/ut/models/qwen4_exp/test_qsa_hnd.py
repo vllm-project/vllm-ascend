@@ -24,9 +24,9 @@ def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
     from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
-    from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
     dtype = torch.bfloat16
     dtype_size = 2
@@ -55,23 +55,14 @@ def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_
         ],
         kv_cache_groups=[KVCacheGroupSpec([layer_name], main_spec)],
     )
-    attn_groups = [
-        SimpleNamespace(
-            kernel_block_size=kernel_size,
-            kv_cache_group_id=0,
-            kv_cache_spec=main_spec,
-            layer_names=[layer_name],
-            backend=AscendQSABackend,
-        )
-    ]
-
-    caches = attn_utils_v2.create_kv_cache_runtime_views(
+    layers = {layer_name: SimpleNamespace(get_attn_backend=lambda: AscendQSABackend)}
+    _, caches = allocate_and_bind_kv_caches(
         kv_cache_config,
-        backing,
-        attn_groups,
-        [kernel_size],
-        {},
+        torch.device("cpu"),
         getattr(KVCacheLayout, layout_name),
+        [kernel_size],
+        layers,
+        allocate=lambda _size: backing,
     )
     key, value = caches[layer_name]
 
@@ -210,6 +201,7 @@ def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_overr
     from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
     from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
     from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, KVCacheGroupSpec
     from vllm_ascend.models.qwen4_exp.cache_config import get_qwen4_exp_kv_cache_config
@@ -276,20 +268,15 @@ def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_overr
         compressed_layer: SimpleNamespace(get_attn_backend=lambda: AscendQSAIndexerBackend),
         gdn_layer: SimpleNamespace(get_attn_backend=lambda: AscendGDNAttentionBackend),
     }
-    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: vllm_config)
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
+    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config_or_none", lambda: vllm_config)
 
-    _, shared_layers, attn_groups = attn_utils_v2._resolve_cache_attention_groups(
-        vllm_config, kv_cache_config, block_sizes
-    )
-    caches = attn_utils_v2.unified_allocate_kv_cache(
+    _, caches = allocate_and_bind_kv_caches(
         kv_cache_config,
         torch.device("cpu"),
         kv_cache_config.kv_cache_layout,
         block_sizes,
-        attn_groups=attn_groups,
-        shared_layers=shared_layers,
+        layers,
+        vllm_config,
     )
 
     key_cache, value_cache = caches[qsa_layer]

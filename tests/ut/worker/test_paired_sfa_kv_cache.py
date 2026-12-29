@@ -50,7 +50,7 @@ def vllm_config(monkeypatch):
             num_gpu_blocks_override=NUM_BLOCKS, prefix_cache_retention_interval=None, cache_dtype="int8"
         ),
     )
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: config)
     return config
 
 
@@ -166,12 +166,15 @@ def test_k31_unified_views_keep_components_in_each_kernel_page(monkeypatch, vllm
         },
     )
     plan = paired_sfa_cache_config(vllm_config, groups, num_blocks=NUM_BLOCKS)
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
     layers = {
         main_name: SimpleNamespace(get_attn_backend=lambda: AscendSFABackend),
         indexer_name: SimpleNamespace(get_attn_backend=lambda: AscendSFAIndexerBackend),
     }
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    caches = attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [BLOCK_SIZE])
+    _, caches = allocate_and_bind_kv_caches(
+        plan, torch.device("cpu"), KVCacheLayout.LBNHC, [BLOCK_SIZE], layers, vllm_config
+    )
     components = caches[main_name]
     assert len(components) == (1 if packed else 2)
     if not packed:
@@ -199,13 +202,11 @@ def test_k31_unified_allocation_with_empty_attention_group(monkeypatch, vllm_con
     # No local SFA or Indexer layers. The two KDA groups still share main-page slots.
     plan, specs = make_paired_cache(vllm_config, torch.float32, local_layers=(0, 1, 2))
     assert not plan.kv_cache_groups[0].kv_cache_specs
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
     layers = {name: SimpleNamespace(get_attn_backend=lambda: KimiKDAHostMetadataBackend) for name in specs}
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(
-        attn_utils, "_allocate_kv_cache", Mock(side_effect=AssertionError("unexpected legacy allocation"))
-    )
-    caches = attn_utils.allocate_kv_cache_main(
-        plan, torch.device("cpu"), KVCacheLayout.LBNHC, [BLOCK_SIZE] * len(plan.kv_cache_groups)
+    _, caches = allocate_and_bind_kv_caches(
+        plan, torch.device("cpu"), KVCacheLayout.LBNHC, [BLOCK_SIZE] * len(plan.kv_cache_groups), layers, vllm_config
     )
     assert caches.keys() == specs.keys()
     first, shared, separate = (caches[f"model.layers.{i}.linear_attn"][0] for i in range(3))
@@ -217,6 +218,7 @@ def test_k31_unified_allocation_with_empty_attention_group(monkeypatch, vllm_con
 
 
 def test_k31_unified_paired_cache_mooncake_registration(monkeypatch, vllm_config):
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 
     vllm_config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
@@ -226,19 +228,16 @@ def test_k31_unified_paired_cache_mooncake_registration(monkeypatch, vllm_config
     main, indexer = "model.layers.3.attn", "model.layers.3.indexer.k_cache"
     draft = "model.layers.8.attn"
     kda = ("model.layers.0.linear_attn", "model.layers.1.linear_attn")
-    layers = {
-        main: SimpleNamespace(get_attn_backend=lambda: AscendSFABackend),
-        indexer: SimpleNamespace(get_attn_backend=lambda: AscendSFAIndexerBackend),
-        draft: SimpleNamespace(get_attn_backend=lambda: AscendMLABackend),
-        **{name: SimpleNamespace(get_attn_backend=lambda: KimiKDAHostMetadataBackend) for name in kda},
-    }
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    unified = Mock(wraps=attn_utils.unified_allocate_kv_cache)
-    monkeypatch.setattr(attn_utils, "unified_allocate_kv_cache", unified)
-    caches = attn_utils.allocate_kv_cache_main(
-        plan, torch.device("cpu"), KVCacheLayout.LBNHC, [BLOCK_SIZE] * len(plan.kv_cache_groups)
+    layers = _make_paired_layers(specs)
+    vllm_config.compilation_config = SimpleNamespace(static_forward_context=layers)
+    raw_caches, caches = allocate_and_bind_kv_caches(
+        plan,
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
+        [BLOCK_SIZE] * len(plan.kv_cache_groups),
+        layers,
+        vllm_config,
     )
-    unified.assert_called_once()
     (packed,) = caches[main]
     key, scale = caches[indexer]
     nope, rope = caches[draft]
@@ -265,7 +264,7 @@ def test_k31_unified_paired_cache_mooncake_registration(monkeypatch, vllm_config
     worker.side_channel_host, worker.te_rpc_port, worker.handshake_port = "127.0.0.1", 9000, 5000
     register = Mock()
     monkeypatch.setattr(base_worker.global_te, "register_buffer", register)
-    worker.register_kv_caches(caches)
+    worker.register_kv_caches(raw_caches)
     register.assert_called_once_with([packed.data_ptr()], [plan.kv_cache_tensors[0].size])
     metadata = worker.xfer_handshake_metadata
     assert set(metadata.layer_names) == set(specs)
@@ -295,14 +294,22 @@ def test_paired_cache_allocates_one_backing(
     if kv_transfer:
         vllm_config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
     plan, specs = make_paired_cache(vllm_config, scale_dtype, with_draft=with_draft, local_layers=local_layers)
+    if local_layers == (0, 1, 2):
+        assert not plan.kv_cache_groups[0].kv_cache_specs
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
     layers = _make_paired_layers(specs)
     vllm_config.compilation_config = SimpleNamespace(static_forward_context=layers)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
     allocate = Mock(wraps=torch.zeros)
     monkeypatch.setattr(attn_utils.torch, "zeros", allocate)
 
-    caches = attn_utils.allocate_kv_cache_main(
-        plan, torch.device("cpu"), KVCacheLayout.LBNHC, [BLOCK_SIZE] * len(plan.kv_cache_groups)
+    _, caches = allocate_and_bind_kv_caches(
+        plan,
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
+        [BLOCK_SIZE] * len(plan.kv_cache_groups),
+        layers,
+        vllm_config,
     )
 
     main_layer_bytes = NUM_BLOCKS * BLOCK_SIZE * 656
@@ -357,15 +364,21 @@ def test_paired_cache_allocates_one_backing(
 
 @pytest.mark.parametrize("draft_layer", [8, 9])
 def test_draft_fia_reshape_uses_draft_cache_dtype_in_packed_target_group(monkeypatch, vllm_config, draft_layer):
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
     plan, specs = make_paired_cache(vllm_config, torch.float16)
     layers = _make_paired_layers(specs)
     vllm_config.compilation_config = SimpleNamespace(static_forward_context=layers)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
     name = f"model.layers.{draft_layer}.attn"
     spec = specs[name]
 
-    caches = attn_utils.allocate_kv_cache_main(
-        plan, torch.device("cpu"), KVCacheLayout.LBNHC, [BLOCK_SIZE] * len(plan.kv_cache_groups)
+    _, caches = allocate_and_bind_kv_caches(
+        plan,
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
+        [BLOCK_SIZE] * len(plan.kv_cache_groups),
+        layers,
+        vllm_config,
     )
 
     k_cache, v_cache = caches[name]
@@ -395,12 +408,22 @@ def test_paired_indexer_and_mamba_writes_stay_in_their_pages(
         "get_supported_kernel_block_sizes",
         staticmethod(lambda spec=None: [64, 128]),
     )
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
     plan, specs = make_paired_cache(vllm_config, scale_dtype, dcp_size=dcp_size)
     layers = _make_paired_layers(specs)
     vllm_config.compilation_config = SimpleNamespace(static_forward_context=layers)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    caches = attn_utils.allocate_kv_cache_main(
-        plan, torch.device("cpu"), KVCacheLayout.LBNHC, [kernel_block_size] * len(plan.kv_cache_groups)
+    kernel_sizes = [
+        group.kv_cache_spec.block_size if isinstance(group.kv_cache_spec, MambaSpec) else kernel_block_size
+        for group in plan.kv_cache_groups
+    ]
+    _, caches = allocate_and_bind_kv_caches(
+        plan,
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
+        kernel_sizes,
+        layers,
+        vllm_config,
     )
     indexer_name = "model.layers.7.indexer.k_cache"
     indexer_spec = specs[indexer_name]
@@ -491,11 +514,14 @@ def test_generic_sfa_mixed_group_uses_unified_isolated_views(monkeypatch, vllm_c
             KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()})
         ],
     )
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
     layers = _make_paired_layers(specs)
     vllm_config.compilation_config = SimpleNamespace(static_forward_context=layers)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
 
-    caches = attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [BLOCK_SIZE])
+    _, caches = allocate_and_bind_kv_caches(
+        plan, torch.device("cpu"), KVCacheLayout.LBNHC, [BLOCK_SIZE], layers, vllm_config
+    )
     assert len({part.untyped_storage().data_ptr() for parts in caches.values() for part in parts}) == 1
     for name in indexer_names:
         assert caches[name][0].shape == (NUM_BLOCKS, BLOCK_SIZE, 1, 128)

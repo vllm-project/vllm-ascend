@@ -93,6 +93,7 @@ from vllm_ascend.utils import (
     get_mamba_cache_mode,
     model_uses_sfa_sparse,
 )
+from vllm_ascend.worker.utils import resolve_bound_kv_caches
 
 # isort: off
 if TYPE_CHECKING:
@@ -1231,7 +1232,8 @@ class KVCacheRecvingThread(threading.Thread):
         flat_block_ids = [item for sublist in block_ids for item in sublist]
         if not flat_block_ids or tp_num_need_pulls == 1:
             return
-        device = list(self.kv_caches.values())[0][0].device
+        first_cache = next(iter(self.kv_caches.values()))
+        device = first_cache.device if isinstance(first_cache, torch.Tensor) else first_cache[0].device
         block_ids_tensor = torch.tensor(flat_block_ids, dtype=torch.long, device=device)
         num_blocks = block_ids_tensor.numel()
 
@@ -2664,6 +2666,7 @@ class MooncakeConnectorWorker:
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Register the KV Cache data."""
+        kv_caches = resolve_bound_kv_caches(kv_caches, self.vllm_config, self.kv_cache_config)
         self.use_mla = self.vllm_config.model_config.is_deepseek_mla
         self.use_sparse = hasattr(self.vllm_config.model_config.hf_text_config, "index_topk")
         self.enable_sfa_dcp_replicated_indexer = enable_sfa_dcp_replicated_indexer(self.vllm_config)

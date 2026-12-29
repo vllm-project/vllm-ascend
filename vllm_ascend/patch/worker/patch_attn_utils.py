@@ -9,10 +9,10 @@ from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.v1.attention.backend import CommonAttentionMetadata
 
 from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend, AscendSFAIndexerBackend
-from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers, bind_kv_caches
 from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 from vllm_ascend.worker.v2.attn_utils import (
-    allocate_kv_cache_main,
+    allocate_kv_cache_ascend,
     get_kv_cache_layer_configs,
 )
 
@@ -85,15 +85,16 @@ if _VLLM_ATTENTION_IMPL in ALL_ATTENTION_FUNCTIONS:
     ALL_ATTENTION_FUNCTIONS.register(_VLLM_ATTENTION_IMPL, ALL_ATTENTION_FUNCTIONS[_VLLM_ATTENTION_IMPL])
 
 DeepseekV32IndexerCache.get_attn_backend = _get_ascend_sfa_indexer_backend
-# vLLM #51718 made this the live allocation symbol used by init_kv_cache.
-vllm.v1.worker.gpu.attn_utils.allocate_kv_cache = allocate_kv_cache_main
+# Delegate allocation to upstream vLLM with 2 MiB transfer alignment.
+vllm.v1.worker.gpu.attn_utils.allocate_kv_cache = allocate_kv_cache_ascend
 
 # QSA cache groups can contain backends with different exact page sizes; pass
 # their manager block size through so each AttentionGroup selects its own.
 vllm.v1.worker.gpu.attn_utils.prepare_kernel_block_sizes = prepare_ascend_kernel_block_sizes
 
-# vLLM main (#53781) routes init_kv_cache through bind_kv_cache_to_layers,
-# which Ascend overrides with direct raw-allocation binding.
+# Materialize Ascend backend runtime views during bind_kv_caches while letting
+# upstream layers (e.g. Mamba/GDN/KDA, CircularBuffer) run upstream bind_kv_cache.
+vllm.v1.worker.gpu.attn_utils.bind_kv_caches = bind_kv_caches
 vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers = bind_kv_cache_to_layers
 
 

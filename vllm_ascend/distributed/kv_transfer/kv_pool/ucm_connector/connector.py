@@ -17,6 +17,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput
 
+from vllm_ascend.worker.utils import resolve_bound_kv_caches
+
 # isort: off
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent, KVConnectorKVEvents
@@ -89,7 +91,9 @@ class UCMConnectorV1(KVConnectorBase_V1, SupportsHMA):
         Args:
             kv_caches: A dictionary mapping layer names to KV cache tensors.
         """
-        self._ucm_engine.register_kv_caches(kv_caches)
+        self._ucm_engine.register_kv_caches(
+            resolve_bound_kv_caches(kv_caches, self._vllm_config, self._kv_cache_config)
+        )
 
     def set_host_xfer_buffer_ops(self, copy_operation: CopyBlocksOp) -> None:
         self._call_ucm_reserved_hook("set_host_xfer_buffer_ops", copy_operation)

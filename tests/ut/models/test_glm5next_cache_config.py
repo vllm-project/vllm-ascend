@@ -9,8 +9,10 @@ import pytest
 import torch
 from vllm.config import AttentionConfig
 from vllm.v1.kv_cache_interface import KVCacheTensor, MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
 from vllm_ascend.core.kv_cache_compat import (
@@ -27,7 +29,6 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_pool_bytes_per_block,
 )
 from vllm_ascend.utils import get_kv_cache_tensor_layers
-from vllm_ascend.worker.v2.attn_utils import create_kv_cache_runtime_views
 
 
 @pytest.mark.parametrize("pool", [4, 16])
@@ -245,15 +246,21 @@ def test_fp8_shared_pages_preserve_tail_rows_and_kernel_scale_alignment():
     plan = get_glm5_next_kv_cache_config(make_config(), groups, num_blocks=3)
     descriptor = next(tensor for tensor in plan.kv_cache_tensors if indexer_name in get_kv_cache_tensor_layers(tensor))
     backing = torch.zeros(plan.kv_cache_tensors[0].size, dtype=torch.int8)
-    runtime_views = create_kv_cache_runtime_views(
+    layers = {
+        indexer_name: SimpleNamespace(get_attn_backend=lambda: AscendIndexerKPoolBackend),
+        tail_name: SimpleNamespace(get_attn_backend=lambda: AscendIndexerKPoolTailBackend),
+    }
+    _, runtime_views = allocate_and_bind_kv_caches(
         plan,
-        backing,
-        [
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
+        [128, 4],
+        layers,
+        attn_groups=[
             AttentionGroup(AscendIndexerKPoolBackend, [indexer_name], planned_specs[indexer_name], 0),
             AttentionGroup(AscendIndexerKPoolTailBackend, [tail_name], planned_specs[tail_name], 1),
         ],
-        [128, 4],
-        {},
+        allocate=lambda _: backing,
     )
     (tail,) = runtime_views[tail_name]
     page_rows = planned_specs[tail_name].page_size_bytes // (
@@ -629,13 +636,17 @@ def test_packed_c8_main_page_aligns_to_operator_token_stride_over_larger_kda_pag
     assert main_spec.indexes_kv_by_block_stride
     assert not main_spec.contiguous_cache_components
     assert specs["model.layers.3.attn"].contiguous_cache_components
-    (c8_view,) = create_kv_cache_runtime_views(
+    layers = {"model.layers.3.attn": SimpleNamespace(get_attn_backend=lambda: AscendSFABackend)}
+    _, bound = allocate_and_bind_kv_caches(
         plan,
-        backing,
-        [AttentionGroup(AscendSFABackend, ["model.layers.3.attn"], main_spec, 0)],
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
         [128],
-        {},
-    )["model.layers.3.attn"]
+        layers,
+        attn_groups=[AttentionGroup(AscendSFABackend, ["model.layers.3.attn"], main_spec, 0)],
+        allocate=lambda _: backing,
+    )
+    (c8_view,) = bound["model.layers.3.attn"]
     assert c8_view.shape == (8, 128, 1, 528)
     assert c8_view.stride(0) % 528 == 0
     assert c8_view.stride(0) // 528 >= 128

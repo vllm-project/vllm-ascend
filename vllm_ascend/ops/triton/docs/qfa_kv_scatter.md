@@ -100,7 +100,7 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_packet_shapes_and_dtypes, qfa_int8_page_size_bytes
 from vllm_ascend.ops.triton.qfa_kv_scatter import scatter_kv_payload
-from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
+from vllm_ascend.core.kv_cache_interface import create_cache_component_views
 
 blocks, heads, dim, block_size = 4, 2, 256, 128
 pitch = qfa_int8_page_size_bytes(heads, block_size, dim)

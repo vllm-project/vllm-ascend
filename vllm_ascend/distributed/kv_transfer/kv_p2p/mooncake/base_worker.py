@@ -62,6 +62,7 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     validate_register_region_count,
 )
 from vllm_ascend.utils import get_kv_cache_tensor_layers
+from vllm_ascend.worker.utils import resolve_bound_kv_caches
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -642,8 +643,12 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
     def register_kv_caches(
         self,
         kv_caches: dict[str, torch.Tensor | list[torch.Tensor]],
+        *,
+        resolve_bound: bool = True,
     ) -> None:
         """Register configured KV cache allocations and publish metadata."""
+        if resolve_bound:
+            kv_caches = resolve_bound_kv_caches(kv_caches, self.vllm_config, self.kv_cache_config)
         self.num_blocks = self.kv_cache_config.num_blocks
         logger.info("num_blocks: %s", self.num_blocks)
         self.kv_caches = kv_caches

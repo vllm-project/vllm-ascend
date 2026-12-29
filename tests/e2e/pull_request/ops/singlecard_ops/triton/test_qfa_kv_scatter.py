@@ -20,7 +20,7 @@ from vllm_ascend.ops.triton.qfa_kv_scatter import (
     scatter_k_descale,
     scatter_kv_payload,
 )
-from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
+from vllm_ascend.core.kv_cache_interface import create_cache_component_views
 
 BLOCK_SIZE = 128
 DIM = 256

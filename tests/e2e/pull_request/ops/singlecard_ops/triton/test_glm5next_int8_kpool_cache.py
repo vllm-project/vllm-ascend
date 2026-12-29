@@ -5,15 +5,16 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch_npu  # noqa: F401
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
-from vllm.v1.worker.utils import AttentionGroup
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheTensor
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.glm5_next_cann_keypool import write_keypool_caches
-from vllm_ascend.worker.v2.attn_utils import create_kv_cache_runtime_views
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_caches
+from vllm_ascend.worker.v2.attn_utils import allocate_kv_cache_ascend
 
 
 def _view_kpool_indexer_cache(layer_name: str, spec: AscendMLAAttentionSpec, raw: torch.Tensor, kernel_block_size: int):
@@ -29,15 +30,27 @@ def _view_kpool_indexer_cache(layer_name: str, spec: AscendMLAAttentionSpec, raw
                 block_stride=spec.page_size_bytes,
             )
         ],
-        kv_cache_groups=[],
+        kv_cache_groups=[KVCacheGroupSpec([layer_name], spec)],
     )
-    return create_kv_cache_runtime_views(
+    layer = SimpleNamespace(
+        get_attn_backend=lambda: AscendIndexerKPoolBackend,
+        bind_kv_cache=lambda kv_cache: setattr(layer, "kv_cache", kv_cache),
+    )
+    forward_context = {layer_name: layer}
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        compilation_config=SimpleNamespace(static_forward_context=forward_context),
+    )
+    raw_caches = allocate_kv_cache_ascend(
         config,
-        raw.view(torch.int8),
-        [AttentionGroup(AscendIndexerKPoolBackend, [layer_name], spec, 0)],
+        raw.device,
+        KVCacheLayout.LBNHC,
         [kernel_block_size],
-        {},
-    )[layer_name]
+        allocate=lambda _size: raw.view(torch.int8),
+    )
+    bind_kv_caches(raw_caches, forward_context, config, vllm_config)
+    return layer.kv_cache
 
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")

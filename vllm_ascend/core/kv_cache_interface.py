@@ -3,7 +3,7 @@
 
 import inspect
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -13,6 +13,7 @@ from vllm.config import CacheConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
     KVCacheGroup,
     KVCacheSpec,
     KVCacheTensor,
@@ -285,12 +286,14 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
         return self.cache_sparse_sfa_c8 or self.cache_sparse_sfa_turboquant
 
     @property
+    def state_content_size_bytes(self) -> int:
+        if self.state_content_bytes is not None:
+            return self.state_content_bytes
+        return self.head_size * get_dtype_size(self.dtype) + self.scale_dim * get_dtype_size(self.scale_dtype)
+
+    @property
     def real_page_size_bytes(self) -> int:
-        return (
-            self.num_states
-            * self.num_kv_heads
-            * (self.head_size * get_dtype_size(self.dtype) + self.scale_dim * get_dtype_size(self.scale_dtype))
-        )
+        return self.num_states * self.num_kv_heads * self.state_content_size_bytes
 
     @property
     def unpadded_page_size_bytes(self) -> int:
@@ -435,6 +438,12 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
             super().copy_with_new_block_size(block_size),
             block_table_block_size=self.block_table_block_size or self.block_size,
         )
+
+    def get_num_kernel_states(self, kernel_block_size: int) -> int:
+        if self.indexer_cp_size > 1 and self.tokens_per_state == 1:
+            assert kernel_block_size % self.indexer_cp_size == 0
+            return kernel_block_size // self.indexer_cp_size
+        return super().get_num_kernel_states(kernel_block_size)
 
     @property
     def state_content_size_bytes(self) -> int:
@@ -609,3 +618,206 @@ class AscendCircularBufferSpec(CircularBufferSpec):
 
     def is_uniform_with_collection(self, kv_cache_specs: dict[str, KVCacheSpec]) -> bool:
         return all(isinstance(spec, AscendCircularBufferSpec) for spec in kv_cache_specs.values())
+
+
+def create_cache_component_views(
+    raw_tensor: torch.Tensor,
+    cache_shapes: Sequence[tuple[int, ...]],
+    cache_dtypes: Sequence[torch.dtype],
+    block_stride: int,
+) -> tuple[torch.Tensor, ...]:
+    """Create dense page-internal components with a fixed physical page stride."""
+    base = raw_tensor.storage_offset() * raw_tensor.element_size()
+    offset = base
+    views = []
+    for shape, dtype in zip(cache_shapes, cache_dtypes, strict=True):
+        itemsize = get_dtype_size(dtype)
+        if offset % itemsize or block_stride % itemsize:
+            raise ValueError(f"Cache component placement is not aligned to {dtype}.")
+        component_bytes = math.prod(shape[1:]) * itemsize
+        if offset - base + component_bytes > block_stride:
+            raise ValueError("Cache components do not fit in a physical slot.")
+        if offset - base + (shape[0] - 1) * block_stride + component_bytes > raw_tensor.nbytes:
+            raise ValueError("Cache view exceeds the backing allocation")
+        dense_strides = tuple(math.prod(shape[dim + 1 :]) for dim in range(len(shape)))
+        views.append(
+            torch.as_strided(
+                raw_tensor.view(dtype),
+                shape,
+                (block_stride // itemsize, *dense_strides[1:]),
+                storage_offset=offset // itemsize,
+            )
+        )
+        offset += component_bytes
+    return tuple(views)
+
+
+def create_contiguous_cache_component_views(
+    raw_tensor: torch.Tensor,
+    cache_shapes: Sequence[tuple[int, ...]],
+    cache_dtypes: Sequence[torch.dtype],
+) -> tuple[torch.Tensor, ...]:
+    """Create contiguous component planes sequentially across a layer's byte slice."""
+    base = raw_tensor.storage_offset() * raw_tensor.element_size()
+    offset = 0
+    views = []
+    for shape, dtype in zip(cache_shapes, cache_dtypes, strict=True):
+        itemsize = get_dtype_size(dtype)
+        if (base + offset) % itemsize:
+            raise ValueError(f"Cache component placement is not aligned to {dtype}.")
+        size = math.prod(shape) * itemsize
+        if offset + size > raw_tensor.nbytes:
+            raise ValueError("Cache view exceeds the backing allocation")
+        views.append(raw_tensor.narrow(0, offset, size).view(dtype).view(shape))
+        offset += size
+    return tuple(views)
+
+
+def uses_contiguous_cache_components(
+    backend: Any,
+    layer_spec: KVCacheSpec,
+    layer: Any = None,
+    vllm_config: VllmConfig | None = None,
+) -> bool:
+    """Query whether a backend requires contiguous multi-block planes per component."""
+    hook = getattr(backend, "uses_contiguous_cache_components", None)
+    if hook is None:
+        return False
+    if not callable(hook):
+        return bool(hook)
+    params = inspect.signature(hook).parameters
+    kwargs: dict[str, Any] = {}
+    if "layer" in params:
+        kwargs["layer"] = layer
+    if "vllm_config" in params:
+        kwargs["vllm_config"] = vllm_config
+    return bool(hook(layer_spec, **kwargs))
+
+
+def create_kv_cache_runtime_view(
+    kv_cache: torch.Tensor,
+    spec: KVCacheSpec,
+    cache_shapes: Sequence[tuple[int, ...]],
+    cache_dtypes: Sequence[torch.dtype],
+    *,
+    num_blocks: int,
+    contiguous: bool = False,
+    kernel_block_stride: int = 0,
+    layer_name: str = "",
+    kernel_block_size: int | None = None,
+) -> tuple[torch.Tensor, ...]:
+    """Materialize Ascend component views directly from an upstream layer KV view.
+
+    Supports layer-compact (``LBNHC``/``LBHNC``) and block-outermost
+    (``BLNHC``/``BLHNC``) allocations, including packed block-outermost caches
+    mapped with inter-layer gaps via upstream ``map_kv_caches_to_kernel_blocks``
+    (``kernel_block_stride > spec.block_size // kernel_block_size``).
+    """
+    base = kv_cache.storage_offset() * kv_cache.element_size()
+    raw_block_stride = kv_cache.stride(0) * kv_cache.element_size()
+    effective_kbs = kernel_block_size or spec.block_size
+    ratio_from_kbs = spec.block_size // effective_kbs
+
+    if kernel_block_stride > 0 and kernel_block_stride > ratio_from_kbs:
+        if contiguous:
+            raise ValueError(
+                f"Contiguous cache components for {layer_name} require dense unpadded layer blocks "
+                f"(kernel_block_stride={kernel_block_stride}, page_size_bytes={spec.page_size_bytes})."
+            )
+        expected_dense_blocks = num_blocks * ratio_from_kbs
+        if cache_shapes[0][0] != expected_dense_blocks:
+            raise ValueError(
+                f"Packed block-outermost kernel_block_stride={kernel_block_stride} for {layer_name} "
+                f"is incompatible with runtime block count {cache_shapes[0][0]} (expected {expected_dense_blocks})."
+            )
+        num_pages = kv_cache.shape[0]
+        span = num_pages * raw_block_stride
+        if num_blocks <= 0 or num_pages <= 0 or base < 0 or base + span > kv_cache.untyped_storage().nbytes():
+            raise ValueError(f"KV cache placement for {layer_name} exceeds its backing allocation.")
+        raw = torch.empty(0, dtype=torch.int8, device=kv_cache.device).set_(
+            kv_cache.untyped_storage(), base, (span,), (1,)
+        )
+        mapped_shapes = tuple((num_pages, *shape[1:]) for shape in cache_shapes)
+        return create_cache_component_views(raw, mapped_shapes, cache_dtypes, raw_block_stride)
+
+    upstream_ratio, u_rem = divmod(kv_cache.shape[0], num_blocks)
+    if num_blocks <= 0 or u_rem != 0 or upstream_ratio <= 0:
+        raise ValueError(f"KV cache placement for {layer_name} has invalid block count {kv_cache.shape[0]}.")
+    manager_block_stride = raw_block_stride * upstream_ratio
+    span = (num_blocks - 1) * manager_block_stride + spec.page_size_bytes
+    if base < 0 or manager_block_stride < spec.page_size_bytes or base + span > kv_cache.untyped_storage().nbytes():
+        raise ValueError(f"KV cache placement for {layer_name} exceeds its backing allocation.")
+    raw = torch.empty(0, dtype=torch.int8, device=kv_cache.device).set_(
+        kv_cache.untyped_storage(), base, (span,), (1,)
+    )
+
+    if contiguous:
+        real_page_bytes = getattr(spec, "real_page_size_bytes", spec.page_size_bytes)
+        if spec.page_size_bytes != real_page_bytes or manager_block_stride != spec.page_size_bytes:
+            raise ValueError(
+                f"Contiguous cache components for {layer_name} require dense unpadded layer blocks "
+                f"(block_stride={manager_block_stride}, page_size_bytes={spec.page_size_bytes})."
+            )
+        return create_contiguous_cache_component_views(raw, cache_shapes, cache_dtypes)
+
+    ratio, rem = divmod(cache_shapes[0][0], num_blocks)
+    if rem != 0 or ratio <= 0:
+        raise ValueError("Runtime blocks must be a positive multiple of manager blocks.")
+    block_stride = manager_block_stride
+    if ratio > 1:
+        if block_stride != spec.page_size_bytes or block_stride % ratio != 0:
+            raise ValueError(
+                f"Splitting manager pages requires adjacent physical kernel slots. "
+                f"Layer {layer_name}: block_stride={block_stride}, page_bytes={spec.page_size_bytes}, "
+                f"manager_block_size={spec.block_size}, kernel_block_size={kernel_block_size}."
+            )
+        block_stride //= ratio
+    return create_cache_component_views(raw, cache_shapes, cache_dtypes, block_stride)
+
+
+def has_contiguous_cache_in_cross_group_slot(
+    kv_cache_config: KVCacheConfig,
+    layout: KVCacheLayout,
+    *,
+    layer_specs: Mapping[str, KVCacheSpec],
+    layer_backends: Mapping[str, Any],
+    layer_kernel_block_sizes: Mapping[str, int | None],
+    forward_context: Mapping[str, Any],
+    vllm_config: VllmConfig | None = None,
+) -> bool:
+    """Reject cross-group slots with incompatible contiguous component planes."""
+    if len(kv_cache_config.kv_cache_groups) <= 1:
+        return False
+    group_ids = {name: i for i, group in enumerate(kv_cache_config.kv_cache_groups) for name in group.layer_names}
+    slots: dict[int, list[tuple[str, KVCacheTensor]]] = {}
+    for tensor in kv_cache_config.kv_cache_tensors:
+        for idx, name in enumerate(tensor.layers):
+            offset = tensor.offset + idx * tensor.layer_stride
+            slots.setdefault(offset, []).append((name, tensor))
+
+    for layers in slots.values():
+        if len({group_ids.get(name) for name, _ in layers} - {None}) <= 1:
+            continue
+        # Single-component and block-local layouts keep block i at i * block_stride.
+        # A multi-component plane spans all blocks, so every layer sharing that
+        # slot must put each plane (and each block within it) at the same address.
+        planes = []
+        for name, tensor in layers:
+            spec = layer_specs.get(name)
+            backend = layer_backends.get(name)
+            if spec is None or backend is None:
+                continue
+            layer = forward_context.get(name)
+            if not uses_contiguous_cache_components(backend, spec, layer=layer, vllm_config=vllm_config):
+                continue
+            get_shapes = getattr(backend, "get_runtime_shapes_and_dtypes", None)
+            if get_shapes is None:
+                return True
+            num_blocks = kv_cache_config.num_blocks_of(tensor)
+            kernel_size = layer_kernel_block_sizes.get(name)
+            shapes, dtypes = get_shapes(spec, num_blocks, layout=layout, kernel_block_size=kernel_size)
+            if len(shapes) > 1:
+                planes.append((num_blocks, tensor.block_stride, shapes, dtypes))
+        if planes and (len(planes) != len(layers) or any(plane != planes[0] for plane in planes[1:])):
+            return True
+    return False

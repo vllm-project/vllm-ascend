@@ -639,7 +639,7 @@ def test_current_and_persistent_caches_preserve_packed_components():
         "math": math,
         "get_dtype_size": lambda dtype: torch.empty(0, dtype=dtype).element_size(),
     }
-    ast_symbols("vllm_ascend/worker/v2/attn_utils.py", ["create_cache_component_views"], scope)
+    ast_symbols("vllm_ascend/core/kv_cache_interface.py", ["create_cache_component_views"], scope)
     page_bytes = 128 * 576 * 2 + 64
     raw = torch.full((12 * page_bytes,), 91, dtype=torch.uint8)
     content, rope = scope["create_cache_component_views"](

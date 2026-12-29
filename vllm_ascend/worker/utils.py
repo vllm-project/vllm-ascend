@@ -2,6 +2,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from itertools import chain
+from typing import Any
 
 import torch
 from vllm.utils.torch_utils import get_dtype_size
@@ -12,6 +13,59 @@ from vllm.v1.worker.utils import (
     AttentionGroup,
     prepare_kernel_block_sizes,
 )
+
+
+def _is_bound_kv_cache(bound: Any) -> bool:
+    if bound is None:
+        return False
+    if isinstance(bound, torch.Tensor):
+        return bound.numel() > 0
+    if isinstance(bound, (tuple, list)):
+        return any(isinstance(tensor, torch.Tensor) and tensor.numel() > 0 for tensor in bound)
+    return False
+
+
+def resolve_bound_kv_caches(
+    kv_caches: Mapping[str, Any],
+    vllm_config: Any,
+    kv_cache_config: KVCacheConfig | None = None,
+) -> dict[str, Any]:
+    """Read bound runtime KV cache views from static_forward_context.
+
+    Upstream ``init_kv_cache`` returns standardized ``KVCacheViews`` (one
+    ``[B, H, N, C]`` tensor per layer), while Ascend binds materialized
+    runtime views (e.g. ``(k, v)``, ``(nope, rope)``, or unpacked Mamba
+    state tuples) onto each layer in ``static_forward_context``. Host-resident
+    HiSparse layers keep their CPU allocation from ``kv_caches`` because the
+    layer attribute holds the device working cache.
+    """
+    compilation_config = getattr(vllm_config, "compilation_config", None)
+    forward_context = getattr(compilation_config, "static_forward_context", None)
+    if not forward_context:
+        return kv_caches if isinstance(kv_caches, dict) else dict(kv_caches)
+
+    host_layers: set[str] = set()
+    if kv_cache_config is not None:
+        for group in kv_cache_config.kv_cache_groups:
+            if getattr(group, "host_resident", False):
+                host_layers.update(group.layer_names)
+
+    changed = False
+    resolved: dict[str, Any] = {}
+    for layer_name, cache in kv_caches.items():
+        if layer_name in host_layers:
+            resolved[layer_name] = cache
+            continue
+        layer = forward_context.get(layer_name)
+        bound = getattr(layer, "kv_cache", None) if layer is not None else None
+        if _is_bound_kv_cache(bound) and bound is not cache:
+            resolved[layer_name] = bound
+            changed = True
+        else:
+            resolved[layer_name] = cache
+    if not changed and isinstance(kv_caches, dict):
+        return kv_caches
+    return resolved
 
 
 def copy_kv_cache_blocks_inplace(

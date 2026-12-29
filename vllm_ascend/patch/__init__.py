@@ -687,13 +687,16 @@
 #
 # ** 10. File: worker/patch_bind_kv_cache.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   Shared `bind_kv_cache_to_layers` helper for Ascend materialized KV caches.
-#   `worker/patch_attn_utils.py` installs it onto
-#   `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers` (see entry 4 under
-#   `worker/patch_attn_utils.py`), and the 310P V2 Model Runner imports it
-#   directly. Known unpackers and opted-in layers use their own hooks.
-#   Other layers use a registered `kv_cache_adapter` or receive the views
-#   by direct assignment.
+#   Ascend KV cache view creation and layer binding (`bind_kv_caches` and
+#   `bind_kv_cache_to_layers`). `worker/patch_attn_utils.py` installs them onto
+#   `vllm.v1.worker.gpu.attn_utils` (see entry 4 under `worker/patch_attn_utils.py`),
+#   and the 310P V2 Model Runner imports `bind_kv_cache_to_layers` directly.
+#   Backends with `get_runtime_shapes_and_dtypes` reuse upstream
+#   `map_kv_caches_to_kernel_blocks` when eligible (including packed
+#   block-outermost caches with `kernel_block_stride`) and materialize Ascend
+#   component views via `vllm_ascend.core.kv_cache_interface.create_kv_cache_runtime_view`;
+#   layers without it (e.g. Mamba/GDN/KDA, CircularBuffer, HiddenState) run
+#   upstream `bind_kv_cache` directly.
 #
 # ** 11. File: worker/patch_qwen3vl.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -784,14 +787,18 @@
 #       block size selection natively.
 #
 #   4. `vllm.v1.worker.gpu.attn_utils.allocate_kv_cache`,
+#      `vllm.v1.worker.gpu.attn_utils.bind_kv_caches`,
 #      `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers`
 #    Why:
-#       Ascend allocates materialized per-layer (k, v) tuples and Mamba state
-#       lists/tuples rather than upstream's standardized single-tensor layout
-#       (vLLM #51718), so it needs its own allocation and layer-binding hooks.
+#       Ascend requires 2 MiB base alignment on the KV slab when KV transfer is
+#       enabled and materializes backend-specific runtime component views (e.g.
+#       (k, v), PA_NZ, MLA NoPE/RoPE, indexer K/scale) during binding while
+#       preserving upstream KVCacheViews and upstream Mamba/CircularBuffer binding.
 #    How:
 #       Rebind `allocate_kv_cache` to
-#       `vllm_ascend.worker.v2.attn_utils.allocate_kv_cache_main` and
+#       `vllm_ascend.worker.v2.attn_utils.allocate_kv_cache_ascend`,
+#       `bind_kv_caches` to
+#       `vllm_ascend.patch.worker.patch_bind_kv_cache.bind_kv_caches`, and
 #       `bind_kv_cache_to_layers` to
 #       `vllm_ascend.patch.worker.patch_bind_kv_cache.bind_kv_cache_to_layers`.
 #    Related PR (if no, explain why):
