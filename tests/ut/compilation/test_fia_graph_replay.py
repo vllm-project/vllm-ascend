@@ -138,7 +138,7 @@ def test_full_graph_prepares_shared_fia_lengths_with_no_update_tasks(monkeypatch
     manager.recovery_replayed_graphs = None
     attn_metadata: dict[str, object] = {}
     manager.model_runner = SimpleNamespace(model_state=SimpleNamespace(attn_metadata=attn_metadata))
-    graph = aclgraph_utils.UpdatableGraph.__new__(aclgraph_utils.UpdatableGraph)
+    graph = MagicMock(spec=aclgraph_utils.UpdatableGraph)
     graph.tasks = []
     graph.fia_replay = MagicMock()
 

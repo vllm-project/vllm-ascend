@@ -29,7 +29,8 @@ from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
 from vllm.v1.worker.gpu.input_batch import InputBuffers
@@ -49,7 +50,7 @@ from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
 )
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, get_group_layout
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
@@ -196,9 +197,15 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         return ret
 
     def _can_capture_fia_replay(self, attn_groups: list[list[AttentionGroup]], kv_cache_config: KVCacheConfig) -> bool:
-        if not fia_graph_replay_available() or len(attn_groups) != 1 or len(attn_groups[0]) != 1:
+        if (
+            not fia_graph_replay_available()
+            or len(attn_groups) != 1
+            or len(attn_groups[0]) != 1
+            or len(kv_cache_config.kv_cache_groups) != 1
+        ):
             return False
 
+        cache_group = kv_cache_config.kv_cache_groups[0]
         config = self.vllm_config
         return (
             get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A3)
@@ -214,8 +221,9 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             and config.model_config.dtype == torch.bfloat16
             and config.model_config.quantization is None
             and config.model_config.max_model_len <= 2048
-            and len(kv_cache_config.kv_cache_groups) == 1
-            and type(kv_cache_config.kv_cache_groups[0].kv_cache_spec) is FullAttentionSpec
+            # Full and sliding-window managers can both use a plain AttentionSpec.
+            and cache_group.manager_cls is FullAttentionManager
+            and type(get_group_layout(cache_group)) in (AttentionSpec, FullAttentionSpec)
         )
 
     def _draft_prefill_reuses_pcp_inputs(self) -> bool:
