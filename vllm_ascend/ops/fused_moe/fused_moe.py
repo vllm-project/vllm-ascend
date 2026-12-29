@@ -36,7 +36,12 @@ from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, get_moe_comm_type_for_layer
+from vllm_ascend.ascend_forward_context import (
+    _EXTRA_CTX,
+    MoECommType,
+    get_moe_comm_type_for_layer,
+    record_deepgemm_moe_layer,
+)
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -212,6 +217,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         setup_moe_comm_method(
             self.moe_config, self.quant_type, packed_weights=getattr(scheme, "deepgemm_packed_weights", None)
         )
+        record_deepgemm_moe_layer(layer_name, self.moe_config.deepgemm_mega_moe)
         if self.moe_config.deepgemm_mega_moe and (
             shared_expert_gate is not None or routed_input_transform is not None or routed_output_transform is not None
         ):

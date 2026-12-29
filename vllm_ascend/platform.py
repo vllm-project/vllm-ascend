@@ -215,6 +215,10 @@ class NPUPlatform(Platform):
         return True
 
     @classmethod
+    def is_uva_available(cls) -> bool:
+        return "pinned_mem_register:True" in os.environ.get("PYTORCH_NPU_ALLOC_CONF", "")
+
+    @classmethod
     def get_moe_backends(cls) -> dict[str, type[Any]]:
         from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DEEPGEMM_MEGA_MOE_OPT_BACKEND, DeepGemmExperts
 
@@ -712,7 +716,7 @@ class NPUPlatform(Platform):
             get_mrv2_draft_routing_config,
             get_mrv2_in_profile_run,
             select_draft_moe_comm_routes,
-            select_moe_comm_method,
+            select_target_moe_comm_routes,
             should_run_megamoe_for_batch,
         )
         from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
@@ -767,13 +771,12 @@ class NPUPlatform(Platform):
         # NOTE: Must use max_tokens_across_dp instead of num_tokens for MoE comm method selection
         # to ensure consistent communication method across all DP ranks
         draft_routing_config = get_mrv2_draft_routing_config()
-        draft_moe_comm_types = None
         if draft_routing_config is None:
-            moe_comm_type = select_moe_comm_method(
+            moe_comm_type, layer_routes = select_target_moe_comm_routes(
                 max_tokens_across_dp, vllm_config, cudagraph_runtime_mode=cudagraph_runtime_mode
             )
         else:
-            moe_comm_type, draft_moe_comm_types = select_draft_moe_comm_routes(
+            moe_comm_type, layer_routes = select_draft_moe_comm_routes(
                 max_tokens_across_dp, draft_routing_config, cudagraph_runtime_mode=cudagraph_runtime_mode
             )
         moe_comm_method = get_moe_comm_method(moe_comm_type)
@@ -807,8 +810,8 @@ class NPUPlatform(Platform):
             "padded_num_tokens": padded_num_tokens,
             "dynamic_mx_quant_scale_alg": dynamic_mx_quant_scale_alg,
         }
-        if draft_moe_comm_types:
-            extras["draft_moe_comm_types"] = draft_moe_comm_types
+        if layer_routes:
+            extras["draft_moe_comm_types"] = layer_routes
         return extras
 
 

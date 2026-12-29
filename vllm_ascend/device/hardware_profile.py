@@ -371,6 +371,8 @@ class HardwareProfile:
 
     # NZ mm/addmm is supported, but batched matmul rejects NZ weights.
     requires_2d_nz_linear_input: bool = False
+    # HCCS IPC registration can reject suballocated HBM receive buffers.
+    hixl_reader_requires_device_roce: bool = False
     # The MemCache KV pool must own its capacity in a separate LocalService.
     memcache_requires_standalone: bool = False
     # Use uniform token counts and MC2 active masks when MegaMoE is enabled.
@@ -475,6 +477,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
     {
         AscendDeviceType.A2: HardwareProfile(
             _device_type=AscendDeviceType.A2,
+            hixl_reader_requires_device_roce=True,
             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN}),
             w4a8_gmm2_tuning_min_rows=6145,
             moe_allgather_microbatch_min_tokens=2048,
