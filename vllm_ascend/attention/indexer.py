@@ -1,6 +1,7 @@
 from collections.abc import Callable, Hashable
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, replace
+from functools import cache, partial
 from importlib.util import find_spec
 from typing import Any
 
@@ -13,6 +14,7 @@ from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.platform_utils import is_pin_memory_available
@@ -85,6 +87,21 @@ def _indexer_qk_stream() -> torch.npu.Stream:
     if _INDEXER_QK_STREAM is None:
         _INDEXER_QK_STREAM = torch_npu.npu.Stream()
     return _INDEXER_QK_STREAM
+
+
+@cache
+def _load_glm_prefill_qli() -> Callable | None:
+    try:
+        from flashinfer import quant_lightning_indexer
+        from flashinfer.runtime import current_hardware
+        from flashinfer.runtime.runner import selected_runner
+
+        kernel_id = f"ascendc/attention/quant_lightning_indexer/native/{current_hardware().soc_model}"
+        selected_runner(kernel_id, prepare=True)
+        return partial(quant_lightning_indexer, kernel_id=kernel_id)
+    except Exception as exc:
+        logger.info_once("FlashInfer GLM QLI unavailable, using torch_npu: %s", exc)
+        return None
 
 
 # Slots of the k / scale caches inside an indexer's own ``k_cache.kv_cache``
@@ -445,15 +462,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             and self.enable_sparse_li_c8
             and self.c8_k_cache_dtype == torch.int8
             and (self.n_head, self.head_dim, self.topk_tokens) == (32, 128, 2048)
-            and get_ascend_config().enable_flashinfer_qli
             and get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
         ):
-            try:
-                from flashinfer import quant_lightning_indexer
-            except ImportError as exc:
-                raise ImportError("enable_flashinfer_qli requires FlashInfer Ascend with Arch22 QLI support.") from exc
-
-            self._flashinfer_qli = quant_lightning_indexer
+            self._flashinfer_qli = _load_glm_prefill_qli()
 
         self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self._use_fused_cache_store = (
@@ -1040,7 +1051,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     def _try_flashinfer_qli(self, query, query_scale, query_shape, weights, kv_cache, metadata):
         """Use Arch22 SplitKFast only for pure PCP prefill with PA128 caches."""
         if (
-            not metadata.pcp_partitioned
+            self._flashinfer_qli is None
+            or not metadata.pcp_partitioned
             or metadata.num_decode_tokens
             or not metadata.num_actual_tokens
             or metadata.query_start_loc is None
@@ -1062,7 +1074,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             metadata.block_table.contiguous(),
             topk=self.topk_tokens,
             mask_mode=3,
-            backend="ascendc",
         )
         return indices
 
@@ -1360,10 +1371,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 return_local=self._local_topk,
                 visible_lengths=pack_visible_lengths,
             )
-        if self._flashinfer_qli is not None:
-            indices = self._try_flashinfer_qli(q_li, q_li_scale, q_li_shape_ori, weights, kv_cache, indexer_metadata)
-            if indices is not None:
-                return indices
+        indices = self._try_flashinfer_qli(q_li, q_li_scale, q_li_shape_ori, weights, kv_cache, indexer_metadata)
+        if indices is not None:
+            return indices
         return DeviceOperator.indexer_select_post_process(
             q_li,
             q_li_scale,

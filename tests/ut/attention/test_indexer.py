@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 from dataclasses import replace
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -110,6 +111,37 @@ def _make_common_metadata() -> AscendCommonAttentionMetadata:
     )
 
 
+@pytest.mark.parametrize("mode", ["missing", "unavailable", "ready"])
+def test_load_glm_prefill_qli(monkeypatch, mode):
+    op = Mock()
+    prepare = Mock(side_effect=RuntimeError("missing AOT kernel") if mode == "unavailable" else None)
+    package = None if mode == "missing" else SimpleNamespace(quant_lightning_indexer=op)
+    monkeypatch.setitem(sys.modules, "flashinfer", package)
+    hardware = SimpleNamespace(soc_model="Ascend910C")
+    monkeypatch.setitem(sys.modules, "flashinfer.runtime", SimpleNamespace(current_hardware=lambda: hardware))
+    monkeypatch.setitem(sys.modules, "flashinfer.runtime.runner", SimpleNamespace(selected_runner=prepare))
+
+    load = indexer_module._load_glm_prefill_qli
+    load.cache_clear()
+    try:
+        kernel = load()
+        assert load() is kernel
+        if mode == "missing":
+            prepare.assert_not_called()
+            assert kernel is None
+            return
+        kernel_id = "ascendc/attention/quant_lightning_indexer/native/Ascend910C"
+        prepare.assert_called_once_with(kernel_id, prepare=True)
+        if mode == "unavailable":
+            assert kernel is None
+        else:
+            assert kernel is not None
+            kernel()
+            op.assert_called_once_with(kernel_id=kernel_id)
+    finally:
+        load.cache_clear()
+
+
 @pytest.mark.parametrize(
     ("partitioned", "decode_tokens", "capturing", "page_size", "use_flashinfer"),
     [
@@ -158,7 +190,7 @@ def test_flashinfer_qli_pcp_dispatch(monkeypatch, partitioned, decode_tokens, ca
     torch.testing.assert_close(offsets, metadata.query_start_loc)
     torch.testing.assert_close(lengths, metadata.actual_seq_lengths_key)
     torch.testing.assert_close(table, metadata.block_table)
-    assert op.call_args.kwargs == {"topk": 2048, "mask_mode": 3, "backend": "ascendc"}
+    assert op.call_args.kwargs == {"topk": 2048, "mask_mode": 3}
 
 
 def test_sfa_indexer_backend_contract():

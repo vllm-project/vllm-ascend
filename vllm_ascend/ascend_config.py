@@ -919,7 +919,6 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
-    enable_flashinfer_qli: bool = False
     multistream_overlap_shared_expert: bool = False
     kv_pool_range_debug: bool = False
     kv_pool_get_merge_layers: int = Field(default=1, ge=1, strict=True)
