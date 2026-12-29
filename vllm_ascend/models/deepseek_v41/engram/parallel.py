@@ -8,6 +8,7 @@ metadata synchronization, so hash gathering must retain its fixed-slot path.
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_dp_group, get_engram_dp_group, get_engram_dp_size
 from vllm.forward_context import get_forward_context
@@ -17,7 +18,6 @@ from vllm.models.deepseek_v41.common.engram import DEAD_ID
 from vllm.models.deepseek_v41.common.engram import (
     engram_head_shard_rank as engram_head_shard_rank,
 )
-
 from vllm_ascend.utils import (
     get_potential_max_tokens,
     is_pd_decode_recompute_scheduler_enabled,
@@ -71,8 +71,15 @@ def gather_engram_hashes(hash_ids: torch.Tensor, *, dp_shared_memory: bool = Fal
     if hash_ids.shape[0] > slot:
         raise ValueError("Engram token count exceeds the DP token slot")
     if hash_ids.shape[0] < slot:
-        pad = hash_ids.new_full((slot - hash_ids.shape[0], *hash_ids.shape[1:]), DEAD_ID)
-        hash_ids = torch.cat((hash_ids, pad))
+        missing = slot - hash_ids.shape[0]
+        # F.pad saves a temporary allocation in eager mode. Keep cat for graph
+        # capture because the captured padding kernel is slower on Ascend 910B.
+        if hash_ids.device.type == "npu" and not torch.npu.is_current_stream_capturing():
+            padding = (0, 0) * (hash_ids.ndim - 1) + (0, missing)
+            hash_ids = F.pad(hash_ids, padding, value=DEAD_ID)
+        else:
+            pad = hash_ids.new_full((missing, *hash_ids.shape[1:]), DEAD_ID)
+            hash_ids = torch.cat((hash_ids, pad))
     return dp_group.all_gather(hash_ids, dim=0)
 
 
