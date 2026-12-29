@@ -1,0 +1,9 @@
+pr: 26161
+entries:
+  - category: bugfix
+    text: >-
+      With prefix caching and MTP enabled, AscendStore can now restore a
+      partial prefix from Memcache or Mooncake in layerwise mode on hybrid
+      attention and GDN models. After a synchronous bulk or layerwise load,
+      repeated requests can reuse that prefix in device memory without
+      fetching the same state from the pool again.

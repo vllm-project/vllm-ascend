@@ -31,6 +31,12 @@ miss, the pool can restore the remaining matching prefix. When KV events
 are enabled, layerwise transfers publish CPU storage events after the
 required writes complete. Events include the lookahead token IDs used for each hash.
 
+With synchronous bulk or layerwise transfers, a hybrid attention and GDN
+model can reuse a partial page when a matching recurrent checkpoint is
+available. This also applies to a prefill producer with pool lookup enabled.
+After a successful restore, local prefix caching can serve repeated requests
+without fetching the same checkpoint again.
+
 Use the same model, drafter, hash settings and hash seed on the prefill and
 decode instances. Upgrade both instances together and allow the pool to warm
 up again. Entries written with legacy MTP hashes will miss. The drafter determines
