@@ -940,3 +940,184 @@ class TestMLADCPQReplication(unittest.TestCase):
             impl.exec_kv_prefill.call_args.args[4], metadata.slot_mapping[decode_tokens:num_tokens]
         )
         impl._dcp_all_gather_fragments.assert_not_called()
+
+
+@pytest.mark.parametrize("capturing", [False, True], ids=["eager", "capture"])
+def test_mla_dcp_decode_pads_padded_physical_kv_cache(monkeypatch, fia_v2_boundary, mla_fia_graph, capturing):
+    impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
+    impl.layer_name = "model.layers.0.self_attn.attn"
+    impl.num_heads = 2
+    impl.num_kv_heads = 1
+    impl.kv_lora_rank = 4
+    impl.kv_cache_lora_rank = 8
+    impl.qk_rope_head_dim = 2
+    impl.scale = 0.5
+    impl.speculative_config = None
+    impl._v_up_proj_batch_major = lambda output: output
+    merged = []
+
+    def merge(output, lse):
+        assert output.shape == (2, 2, 8)
+        assert lse.shape == (2, 2, 1)
+        merged.append(output)
+        return output
+
+    impl._merge_dcp_attention_output = merge
+    decode = AscendMLADCPDecodeMetadata(
+        input_positions=torch.arange(2),
+        block_table=torch.zeros((2, 2), dtype=torch.int32),
+        seq_lens=torch.tensor([4, 4]),
+        max_seq_lens=4,
+        seq_lens_list=[4, 4],
+        cp_seq_len=[4, 4],
+    )
+    metadata = SimpleNamespace(
+        external_flashmla=None,
+        causal=False,
+        decode=decode,
+        attn_state=AscendAttentionState.DecodeOnly,
+        num_decodes=2,
+        query_lens=[1, 1],
+    )
+    monkeypatch.setattr(
+        mla_cp,
+        "_EXTRA_CTX",
+        SimpleNamespace(capturing=capturing, is_draft_model=False, is_draft_model_prefill=False),
+    )
+    q_nope, q_pe = torch.randn(2, 2, 6).split([4, 2], dim=-1)
+    cache_nope = torch.randn(2, 1, 2, 8)
+    cache_rope = torch.randn(2, 1, 2, 2)
+    result = impl._forward_decode(DecodeMLAPreprocessResult(q_nope, q_pe, cache_nope, cache_rope), 2, metadata)
+
+    assert result.shape == (2, 2, 4)
+    assert len(merged) == 1
+    for call in fia_v2_boundary.calls + fia_v2_boundary.workspace_calls:
+        # The cache is reshaped at its physical width, without changing the block count.
+        assert call.key.shape == (2, 1, 2, 8)
+        torch.testing.assert_close(call.key, cache_nope)
+        assert call.key.untyped_storage().data_ptr() == cache_nope.untyped_storage().data_ptr()
+        # The absorbed query is zero-padded from the semantic to the physical rank.
+        assert call.query.shape == (2, 2, 1, 8)
+        torch.testing.assert_close(call.query[..., 0, :4], q_nope)
+        assert torch.count_nonzero(call.query[..., 4:]) == 0
+    torch.testing.assert_close(result, torch.ones(2, 2, 4))
+
+
+def test_mla_dcp_decode_rejects_nope_cache_width_mismatch():
+    impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
+    impl.num_kv_heads = 1
+    impl.kv_lora_rank = 4
+    impl.kv_cache_lora_rank = 8
+
+    # An 8-wide cache viewed as blocks of width 4 must fail instead of doubling the blocks.
+    with pytest.raises(ValueError, match="NoPE KV cache of width 8, expected 4"):
+        impl._view_dcp_decode_nope_cache(torch.zeros(3, 1, 2, 8), 2, 4)
+    with pytest.raises(ValueError, match="NoPE KV cache of width 4, expected 8"):
+        impl._view_dcp_decode_nope_cache(torch.zeros(3, 1, 2, 4), 2, 8)
+    # Extra elements that do not belong to any block must fail instead of adding blocks.
+    with pytest.raises(ValueError, match="does not hold 3 blocks"):
+        impl._view_dcp_decode_nope_cache(torch.zeros(3, 2, 2, 8), 2, 8)
+    # Both the paged [num_blocks, heads, block_size, rank] and the token-major
+    # [num_blocks * block_size, heads, rank] layouts are accepted.
+    assert impl._view_dcp_decode_nope_cache(torch.zeros(3, 1, 2, 8), 2, 8).shape == (3, 1, 2, 8)
+    assert impl._view_dcp_decode_nope_cache(torch.zeros(6, 1, 8), 2, 8).shape == (3, 1, 2, 8)
+
+
+def _split_decode_impl(cache_rank: int) -> AscendMlaDCPImpl:
+    impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
+    impl.use_quant_flashmla = False
+    impl.scale = 0.5
+    impl.speculative_config = None
+    impl.num_heads = 2
+    impl.num_kv_heads = 1
+    impl.kv_lora_rank = 4
+    impl.kv_cache_lora_rank = cache_rank
+    impl.qk_rope_head_dim = 2
+    impl.dcp_size = 1
+    impl.dcp_rank = 0
+    impl.dcp_device_group = object()
+    impl.dcp_group = SimpleNamespace(unique_name="dcp-test")
+    impl.tp_group = SimpleNamespace(world_size=1, rank_in_group=0, unique_name="tp-test")
+    return impl
+
+
+@pytest.mark.parametrize("cache_rank", [4, 8], ids=["unpadded", "padded-physical-cache"])
+def test_mla_dcp_split_decode_pads_padded_physical_kv_cache(monkeypatch, cache_rank):
+    num_tokens, block_size = 2, 2
+    impl = _split_decode_impl(cache_rank)
+    q_nope = torch.randn(num_tokens, impl.num_heads, 4)
+    q_pe = torch.randn(num_tokens, impl.num_heads, 2)
+    cache_k_nope = torch.randn(3, 1, block_size, cache_rank)
+    cache_k_pe = torch.randn(3, 1, block_size, 2)
+    # The KV writer returns the current-token NoPE KV at the semantic rank only.
+    current_k_nope = torch.randn(num_tokens, 1, 4)
+    current_k_pe = torch.randn(num_tokens, 1, 2)
+    decode = AscendMLADCPDecodeMetadata(
+        input_positions=torch.arange(num_tokens),
+        block_table=torch.zeros(1, 1, dtype=torch.int32),
+        seq_lens=torch.tensor([4]),
+        max_seq_lens=4,
+        seq_lens_list=[4],
+        actual_seq_lengths_q=[num_tokens],
+        cp_history_seq_len=[2],
+    )
+    decode.attn_mask = torch.zeros(num_tokens, num_tokens, dtype=torch.bool)
+    combined = torch.randn(num_tokens, impl.num_heads, cache_rank)
+    seen = {}
+
+    def attention(q, q_rope, k, k_rope, **kwargs):
+        seen[kwargs["attention_kind"]] = (q, k)
+        return torch.ones(q.shape[0], q.shape[1], cache_rank), torch.zeros(q.shape[0], q.shape[1], 1)
+
+    main, attn = Mock(), Mock()
+    main.record_event.side_effect = lambda: "ready"
+    attn.record_event.side_effect = lambda: "done"
+
+    @contextmanager
+    def on_stream(stream):
+        yield
+
+    monkeypatch.setattr(impl, "_run_dcp_mtp_split_attention_op", attention)
+    monkeypatch.setattr(impl, "_merge_dcp_attention_output", lambda out, lse, **kwargs: "history")
+    monkeypatch.setattr(impl, "_v_up_proj_batch_major", lambda output: output)
+    combine = Mock(side_effect=lambda *args, **kwargs: combined)
+    monkeypatch.setattr(mla_cp, "fused_dcp_lse_combine", combine)
+    monkeypatch.setattr(mla_cp, "cp_decode_comm_stream", lambda: attn)
+    monkeypatch.setattr(mla_cp, "_EXTRA_CTX", SimpleNamespace(capturing=False, is_draft_model=False, is_draft_model_prefill=False))
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: main)
+    monkeypatch.setattr(torch.npu, "stream", on_stream)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
+
+    metadata = SimpleNamespace(external_flashmla=None, decode=decode, causal=True)
+    result = impl._forward_decode(
+        DecodeMLAPreprocessResult(
+            ql_nope=q_nope,
+            q_pe=q_pe,
+            k_nope=cache_k_nope,
+            k_pe=cache_k_pe,
+            current_k_nope=current_k_nope,
+            current_k_pe=current_k_pe,
+        ),
+        block_size,
+        metadata,
+    )
+
+    history_q, history_k = seen[CPKVScope.HISTORY]
+    current_q, current_k = seen[CPKVScope.CURRENT]
+    pad = cache_rank - impl.kv_lora_rank
+    for query, key in ((history_q, history_k), (current_q, current_k)):
+        assert query.shape == (num_tokens, impl.num_heads, cache_rank)
+        torch.testing.assert_close(query[..., :4], q_nope)
+        assert torch.count_nonzero(query[..., 4:]) == 0
+        assert key.shape[-1] == cache_rank
+    assert history_k.shape == (3, 1, block_size, cache_rank)
+    torch.testing.assert_close(history_k, cache_k_nope)
+    assert current_k.shape == (num_tokens, 1, cache_rank)
+    torch.testing.assert_close(current_k[..., :4], current_k_nope)
+    assert torch.count_nonzero(current_k[..., 4:]) == 0
+    # The LSE combine runs at the physical rank, and only its padding is dropped.
+    assert combine.call_args.args == ("history", cache_rank)
+    assert combine.call_args.kwargs["scatter_dim"] == 1
+    assert combine.call_args.kwargs["local_output"].shape[-1] == cache_rank
+    assert result.shape == (num_tokens, impl.num_heads, 4)
+    torch.testing.assert_close(result, combined[..., :4])
