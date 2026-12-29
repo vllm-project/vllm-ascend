@@ -268,6 +268,7 @@ def make_packed_context(restore, mapping, local_tokens, prefills):
         global_slot_mappings=torch.empty(0),
         hidden_restore_idx=torch.tensor(restore),
         padded_gather_idx=torch.tensor(mapping),
+        is_pure_prefill=all(prefills),
     )
 
 
@@ -280,6 +281,7 @@ def make_packed_context(restore, mapping, local_tokens, prefills):
         ([[0, 2], [1, -1]], [0, 2, 1], [0, 2, 1, 0], [False], True),
         ([[0, 1], [2, -1]], [0, 1, 2], [0, 1, 2, 0], [False, True], True),
         ([[0], [-1]], [0], [0, 0], [False], True),
+        ([[0], [-1]], [0], [0, 0], [True], False),
         ([[0, 1], [0, 2]], [0, 1, 3], [0, 1, 0, 2], [False, True], False),
         ([[0], [0]], [0], [0, 0], [False], False),
         ([[0, 1], [0, 1]], [0, 1], [0, 1, 0, 1], [False], False),
@@ -331,9 +333,12 @@ def test_pcp_causal_order_decode_sharding_and_padding(rank, rank_inputs, restore
     layer = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
     torch.nn.Module.__init__(layer)
     layer.qkv_layout, layer.pcp_size, layer.prefix, layer.o_proj = None, 2, "kda", projection
-    forward = SimpleNamespace(attn_metadata={"kda": metadata}, no_compile_layers={"kda": layer})
+    forward = SimpleNamespace(
+        attn_metadata={"kda": metadata}, no_compile_layers={"kda": layer}, cudagraph_runtime_mode=CUDAGraphMode.NONE
+    )
     with (
         patch.object(layer, "_forward_projections", project),
+        patch.object(head_parallel, "get_forward_context", return_value=forward),
         patch.object(recurrent_pcp, "get_pcp_group", return_value=group),
         patch.object(recurrent_pcp, "get_forward_context", return_value=forward),
         patch.object(torch.ops.vllm, "pcp_gather_tokens", recurrent_pcp.pcp_gather_tokens),
@@ -341,13 +346,14 @@ def test_pcp_causal_order_decode_sharding_and_padding(rank, rank_inputs, restore
     ):
         result = layer(local_input, positions)
     assert group.all_gather.call_count == 1
-    assert group.reduce_scatter.call_count == int(shard_decode)
-    assert group.all_reduce.call_count == int(not shard_decode)
+    use_rs = shard_decode or all(prefills)
+    assert group.reduce_scatter.call_count == int(use_rs)
+    assert group.all_reduce.call_count == int(not use_rs)
     if shard_decode:
         packed = group.reduce_scatter.call_args.args[0]
         torch.testing.assert_close(packed, (gathered * 10 + 1).masked_fill(gathered < 0, 0))
     assert group.all_gather.call_args.args[0].shape == local_input.shape
-    assert (metadata.pcp_output_indices is not None) == shard_decode
+    assert (metadata.pcp_output_indices is not None) == use_rs
     expected = gathered[restore][mapping].chunk(2)[rank]
     torch.testing.assert_close(result, (expected * 10 + 1).masked_fill(local_input < 0, 0))
 
@@ -447,6 +453,30 @@ def test_pcp_builder_consumes_common_metadata_context(for_capture, builder_cls, 
     assert result.pcp_local_output_indices.data_ptr() == result.pcp_output_indices.data_ptr()
     for buffer in ("_pcp_restore_idx", "_pcp_restore_mask", "_pcp_local_idx", "_pcp_local_mask"):
         assert not hasattr(builder, buffer)
+
+
+@pytest.mark.parametrize("builder_cls", [KimiKDAHostMetadataBuilder, AscendGDNPCPMetadataBuilder])
+def test_dcp_prefill_reuses_local_indices_without_combined_tp_scatter(builder_cls, monkeypatch):
+    monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=1))
+    builder = make_builder(builder_cls, shard_decode=False)
+    mixed = replace(
+        make_packed_context([0, 1, 3], [0, 1, 0, 2], 2, [False, True]),
+        local_token_indices=torch.tensor([0, 2]),
+    )
+    prefill = replace(
+        make_packed_context([0, 2, 1], [0, 2, 1, 0], 2, [True]),
+        local_token_indices=torch.tensor([1]),
+    )
+    captured = builder._attach_pcp(SimpleNamespace(), mixed)
+    assert captured.pcp_output_indices is None
+    replay = builder._attach_pcp(SimpleNamespace(), prefill)
+    assert replay.pcp_output_indices.tolist() == [0, 2, 1, 0]
+    assert getattr(replay, "pcp_scatter_idx", None) is None
+    assert not hasattr(builder, "_pcp_scatter_mask")
+    # Compiled graphs still use the captured local selection after AllReduce.
+    assert captured.pcp_local_output_indices.data_ptr() == replay.pcp_local_output_indices.data_ptr()
+    assert captured.pcp_local_output_indices.tolist() == [1, 0]
+    assert captured.pcp_local_padding.tolist() == [False, True]
 
 
 def test_pcp_fake_ops_keep_shapes_traceable():

@@ -160,6 +160,7 @@ def test_replicated_decode_skips_permutation_until_prefill(monkeypatch):
     # A later prefill must still refresh the persistent graph-owned storage.
     context.global_batch.is_prefilling_np[0] = True
     context.global_batch.has_prefill = True
+    context = replace(context, is_pure_prefill=True)
     metadata = builder._attach_pcp(metadata, context)
     assert metadata.pcp_needs_token_gather
     assert metadata.pcp_output_indices.data_ptr() == builder._pcp_gather_indices.data_ptr()

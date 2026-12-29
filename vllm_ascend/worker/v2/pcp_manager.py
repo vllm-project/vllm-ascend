@@ -68,6 +68,8 @@ class AscendPCPAttentionContext:
     _fixed_restore_views: dict[int, torch.Tensor] = field(default_factory=dict, init=False, repr=False, compare=False)
     # CPU slices before padding, in the exact order used to partition this step.
     segments_by_rank: list[list[RankSegment]] | None = None
+    # All real requests use the prefill compute path, including on ranks with no local rows.
+    is_pure_prefill: bool = False
 
     # Shared across steps, with storage isolated from the local Group mapping.
     _kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = field(
@@ -187,6 +189,7 @@ class AscendPCPManager(PCPManager):
         self._kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = {}
         self._fixed_hidden_restore_idx_buffer: torch.Tensor | None = None
         self._segments_by_rank: list[list[RankSegment]] | None = None
+        self._is_pure_prefill = False
 
         if max_num_reqs is not None and max_num_tokens is not None:
             # Global draft input rows overwritten while the rank-local draft
@@ -393,6 +396,11 @@ class AscendPCPManager(PCPManager):
         local_batch = super().partition_batch(partition_input, batch_desc)
         assert isinstance(local_batch, AscendInputBatch)
         self._global_batch = input_batch
+        # Use the same global phases as partitioning. A PD consumer may run the
+        # last prompt token as replicated decode even on a prefill-only scheduler step.
+        self._is_pure_prefill = bool(
+            not input_batch.is_dummy and input_batch.num_reqs and effective_is_prefilling[: input_batch.num_reqs].all()
+        )
 
         if prefill_runs_as_decode is not None:
             global_flags = {
@@ -815,6 +823,7 @@ class AscendPCPManager(PCPManager):
             global_batch=global_batch,
             local_request_state_indices=local_batch.idx_mapping,
             segments_by_rank=self._segments_by_rank,
+            is_pure_prefill=self._is_pure_prefill,
             local_num_tokens=local_batch.num_tokens_after_padding,
             _kernel_block_table_groups=self._kernel_block_table_groups,
             local_to_global_req_indices=local_to_global_req_indices,

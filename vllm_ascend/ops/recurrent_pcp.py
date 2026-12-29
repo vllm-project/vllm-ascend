@@ -107,14 +107,12 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
             if self._uses_fixed_restore:
                 metadata.pcp_fixed_hidden_restore_idx = context.fixed_hidden_restore_idx(count)
             rank_rows = slice(start, start + local_tokens)
-            # Only GLM chooses its collective per batch. Kimi and Qwen keep it fixed across graph replays.
-            if self._is_pcp_decode_sharded or (
-                not self._uses_scatter_op and context.global_batch.is_prefilling_np.all()
-            ):
+            # Pure prefill has one owner per row even when DCP replicates decode.
+            if self._is_pcp_decode_sharded or context.is_pure_prefill:
                 indices = self._stage_packed_pcp_indices(context, count)
                 metadata.pcp_output_indices = indices
                 metadata.pcp_local_output_indices = indices[rank_rows]
-                if self._uses_scatter_op:
+                if self._uses_scatter_op and self._is_pcp_decode_sharded:
                     # With sharded decode each live row has one KV writer. Keep the captured address stable.
                     mask = self._pcp_scatter_mask[:count]
                     writers = context.gathered_kv_write_mask

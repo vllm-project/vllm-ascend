@@ -213,6 +213,19 @@ def test_partition_refreshes_restore_and_write_indices_across_steps(dcp_size):
                 assert not local.seq_lens_cpu_upper_bound.any()
 
 
+@pytest.mark.parametrize("as_decode", [False, True])
+def test_dcp_prefill_layout_uses_global_compute_phases(as_decode):
+    config = _make_pcp_config(CUDAGraphMode.NONE)
+    config.parallel_config.decode_context_parallel_size = 2
+    batch = _make_policy_batch([1, 8], [True, True])
+    batch.prefill_runs_as_decode_np = np.array([as_decode, False])
+    for rank in range(2):
+        manager = _make_factory_pcp_manager(config, rank, block_tables=_cpu_block_tables())
+        with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
+            _partition_batch(manager, batch)
+        assert manager.build_attention_context().is_pure_prefill is (not as_decode)
+
+
 @pytest.mark.parametrize("length", [1, 3, 8, 16, 17, 23, 24, 225, 226])
 def test_dcp_prefill_matches_upstream_pcp_partition(length):
     config = _make_pcp_config(CUDAGraphMode.NONE)

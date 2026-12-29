@@ -39,7 +39,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     _build_non_spec_chunked_prefill_metadata,
 )
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops import recurrent_pcp
+from vllm_ascend.ops import head_parallel, recurrent_pcp
 from vllm_ascend.ops.head_parallel import HeadParallelRowLinear
 
 
@@ -196,6 +196,7 @@ def test_a2_qwen4_decoder_scatters_without_layer_metadata(monkeypatch, metadata)
     ("mode", "replicated", "shard_decode"),
     [
         (CUDAGraphMode.NONE, False, True),
+        (CUDAGraphMode.NONE, False, False),
         (CUDAGraphMode.NONE, True, False),
         (CUDAGraphMode.FULL, True, False),
         (CUDAGraphMode.PIECEWISE, True, False),
@@ -244,7 +245,7 @@ def test_head_sharded_gdn_projection_layout(mode, replicated, shard_decode):
         pcp_local_output_indices=indices[:2],
         pcp_fixed_hidden_restore_idx=torch.tensor([0, -1, -1, -1] if replicated else [0, 2, 1, -1]),
         pcp_local_padding=torch.tensor([False, replicated]),
-        pcp_output_indices=indices if shard_decode else None,
+        pcp_output_indices=None if replicated else indices,
         pcp_scatter_mask=torch.tensor([True, True, True, False]),
     )
     forward_context = SimpleNamespace(
@@ -257,6 +258,7 @@ def test_head_sharded_gdn_projection_layout(mode, replicated, shard_decode):
 
     with (
         patch.object(torch.ops.vllm, "qwen_gdn_attention_core_norm_with_output", side_effect=core),
+        patch.object(head_parallel, "get_forward_context", return_value=forward_context),
         patch.object(recurrent_pcp, "get_forward_context", return_value=forward_context),
         patch.object(recurrent_pcp, "get_pcp_group", return_value=group),
         patch.object(torch.ops.vllm, "pcp_gather_tokens", recurrent_pcp.pcp_gather_tokens),
@@ -265,10 +267,11 @@ def test_head_sharded_gdn_projection_layout(mode, replicated, shard_decode):
         result = model(local_hidden, output)
 
     assert group.all_gather.call_count == 1
-    assert group.reduce_scatter.call_count == int(shard_decode)
-    assert group.all_reduce.call_count == int(not shard_decode)
+    use_rs = shard_decode or (not replicated and mode == CUDAGraphMode.NONE)
+    assert group.reduce_scatter.call_count == int(use_rs)
+    assert group.all_reduce.call_count == int(not use_rs)
     expected = local_hidden + 1
-    if not shard_decode:
+    if not use_rs:
         assert group.all_reduce.call_args.args[0].shape == expected_input.shape
         expected *= 2
     if replicated:
@@ -347,6 +350,7 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(
                 hidden_restore_idx=restore,
                 local_token_indices=indices,
                 padded_gather_idx=packed,
+                is_pure_prefill=False,
                 gathered_kv_write_mask=torch.zeros_like(packed, dtype=torch.bool).index_fill_(0, restore, True),
                 fixed_hidden_restore_idx=lambda count, view=fixed: view,
             ),

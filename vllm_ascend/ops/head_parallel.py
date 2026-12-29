@@ -5,8 +5,11 @@
 from copy import copy
 
 import torch
+from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture, eager_break_during_capture
+from vllm.config import CUDAGraphMode
 from vllm.distributed import divide, get_pcp_group, get_tp_group
 from vllm.distributed.parallel_state import GroupCoordinator, get_world_group, init_model_parallel_group
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
@@ -180,11 +183,40 @@ class HeadParallelRowLinear(RowParallelLinear):
                 )
             return group.reduce_scatter(output, dim=0)
 
-        # Sequence parallelism defers only TP reduction to the decoder.
         layer_name = self.pcp_output_layer_name
-        if layer_name is not None and self.pcp_shard_decode_requests:
-            output = torch.ops.vllm.pcp_scatter_tokens(output, self.pcp_group.world_size, layer_name, True)
-            pcp_output_indices = slice(None)  # Already in rank order, as with GLM's indexed norm.
+        if layer_name is None:
+            return self._reduce_rows(output, pcp_output_indices)
+        if self.pcp_shard_decode_requests:
+            packed = torch.ops.vllm.pcp_scatter_tokens(output, self.pcp_group.world_size, layer_name, True)
+            return self._reduce_rows(packed, slice(None))
+
+        # Compiled pieces and FULL decode must replay the same collective for every batch.
+        if not torch.compiler.is_compiling():
+            mode = get_forward_context().cudagraph_runtime_mode
+            if mode == CUDAGraphMode.NONE:
+                return self._reduce_dcp_rows(output, layer_name)
+            if mode == CUDAGraphMode.PIECEWISE and BreakableCUDAGraphCapture.is_active():
+                local = output.new_empty((output.shape[0] // self.pcp_group.world_size, output.shape[1]))
+                self._reduce_dcp_into(output, local, layer_name)
+                return local
+        return self._reduce_dcp_rows(output, layer_name, use_live_layout=False)
+
+    @eager_break_during_capture
+    def _reduce_dcp_into(self, partial: torch.Tensor, local: torch.Tensor, layer_name: str) -> None:
+        # Replay reads the current layout and writes into the next graph segment's fixed input.
+        local.copy_(self._reduce_dcp_rows(partial, layer_name))
+
+    def _reduce_dcp_rows(self, partial: torch.Tensor, layer_name: str, *, use_live_layout: bool = True) -> torch.Tensor:
+        if use_live_layout:
+            metadata = (get_forward_context().attn_metadata or {}).get(layer_name)
+            if metadata is not None and metadata.pcp_output_indices is not None:
+                local = self._reduce_rows(partial, metadata.pcp_output_indices)
+                return local.masked_fill_(metadata.pcp_local_padding[:, None], 0)
+        reduced = self._reduce_rows(partial, None)
+        return torch.ops.vllm.pcp_scatter_tokens(reduced, self.pcp_group.world_size, layer_name)
+
+    def _reduce_rows(self, output: torch.Tensor, pcp_output_indices: torch.Tensor | slice | None) -> torch.Tensor:
+        # Sequence parallelism defers only TP reduction to the decoder.
         if self.pcp_group.world_size > 1:
             if pcp_output_indices is not None:
                 output = self.pcp_group.reduce_scatter(output[pcp_output_indices], dim=0)
@@ -192,8 +224,6 @@ class HeadParallelRowLinear(RowParallelLinear):
                 output = self.pcp_group.all_reduce(output)
         if self.reduce_results and self.tp_group.world_size > 1:
             output = self.tp_group.all_reduce(output)
-        if layer_name is not None and not self.pcp_shard_decode_requests:
-            output = torch.ops.vllm.pcp_scatter_tokens(output, self.pcp_group.world_size, layer_name)
         return output
 
     def forward(
