@@ -135,6 +135,193 @@ flowchart TB
 
 WorkerLayout.version 表示 metadata contract 版本，当前由 LAYOUT_METADATA_VERSION 管理。kind 末尾的 .v1 表示 layout identity 版本，两者用途不同。CacheLayoutDescriptor 和 CacheGroupLayout 是 provider 侧描述对象，实际 worker wire descriptor 的主体是 WorkerLayout 及其 KVCacheTensorLayout。
 
+举例描述：
+
+## 用 A2 Prefill → A5 Decode 举例
+
+假设 P 端使用 DeepSeek V4-Flash 的 INT8/BF16 DSA cache，D 端使用 FP8 packed cache。传输某个请求的 KV 时，各对象的关系可以这样理解。
+
+### 1. 从实际 cache 得到 layout 描述
+
+P、D 两端都先完成 KV cache 分配。`CacheLayoutPlugin` 根据模型配置和实际 tensor 布局，分别生成 `CacheLayoutDescriptor`。
+
+示意结果：
+
+```text
+P: model_family=deepseek_v4_flash
+   cache_schema=dsa
+   physical_encoding=int8_bf16
+
+D: model_family=deepseek_v4_flash
+   cache_schema=dsa
+   physical_encoding=fp8_packed
+```
+
+`CacheLayoutDescriptor` 是 provider 侧的描述结果。它用于形成稳定的 `kind`，例如：
+
+```text
+P kind: deepseek_v4_flash.dsa.int8_bf16.v1
+D kind: deepseek_v4_flash.dsa.fp8_packed.v1
+```
+
+每个 `CacheGroupLayout` 则概括一个 group 的 schema、物理布局和兼容签名。它帮助 provider 表达 group 粒度的布局信息，但当前 worker 之间实际交换的详细 tensor descriptor 主体是 `WorkerLayout`。
+
+### 2. `KVCacheTensorLayout` 描述某个具体 tensor
+
+以 P 端某层的 indexer key 为例，它的 `KVCacheTensorLayout` 大致描述：
+
+```text
+name         = 某层的 indexer key 名称
+region_index = 该 key 所在的注册内存区域
+offset       = key 相对该区域起始地址的字节偏移
+shape/stride = key 的元素形状和步长
+dtype        = torch.int8
+group_ids    = [对应的 KV group]
+tensor_index = 该 layer 内的 component 序号
+```
+
+同层的 FP16 scale 也会有自己的 component descriptor。由此，descriptor 能说明“有哪些 component、各自在哪里、物理上如何排列”。
+
+### 3. `WorkerLayout` 和 `LayoutOffer` 分别负责详细描述与握手
+
+每个 worker 把自己的 layout 汇总为 `WorkerLayout`：
+
+```text
+WorkerLayout
+├── version
+├── kind
+├── group_sizes
+└── layers
+    └── layer name
+        └── KVCacheTensorLayout components
+```
+
+可以把 `WorkerLayout` 理解为某个 worker 的详细布局清单。它会随 worker metadata 发布给对端。
+
+握手时不需要先发送整份清单来表达意图，因此 `LayoutOffer` 只带：
+
+```text
+(version, kind)
+```
+
+也就是说：
+
+- `LayoutOffer` 用于协商“我是什么布局”
+- `WorkerLayout` 用于验证“我实际有哪些 tensor、地址几何是否合理”
+
+两者不能互相替代。
+
+### 4. 路由由 source 和 target 两种 layout identity 共同决定
+
+P 端是 source，D 端是 target。`CacheLayoutRegistry` 查找有方向的组合：
+
+```text
+source kind: deepseek_v4_flash.dsa.int8_bf16.v1
+target kind: deepseek_v4_flash.dsa.fp8_packed.v1
+```
+
+如果这个方向注册了 converter，就返回对应的 `KVTransferRoute`，并带上 converter key。只有 P→D 注册成功，不代表 D→P 也自动支持。
+
+路由有三类结果：
+
+- **homogeneous**：布局身份相同，且后续物理几何校验通过，继续走 V2 原有直接传输。
+- **heterogeneous**：布局不同，但精确的 source→target 转换路线已注册。
+- **unsupported**：路线不存在或信息不一致，拒绝传输，不回退为不安全的直接 DMA。
+
+### 5. `PeerLayout` 把一次计划需要的信息汇总起来
+
+D 端收到 P 的 Mooncake metadata 和各 worker 的 `WorkerLayout` 后，`TransferPlanner` 校验信息，并构造 `PeerLayout`。它可理解为某次 P/D 配对的工作上下文：
+
+```text
+PeerLayout
+├── D 的本地 metadata 和 target WorkerLayout
+├── 各 P worker 的 metadata 和 source WorkerLayout
+├── 本地 layer ↔ 远端 layer 的 pairs
+└── 每个 layer pair 可选择的 rank candidates
+```
+
+Mooncake metadata 提供地址、rank topology、layer ownership 等传输信息；layout descriptor 提供格式和 tensor 几何。Planner 把二者结合起来校验。它们分别回答“数据从哪个 worker、哪个地址来”和“这个地址上的数据是什么布局”。
+
+### 6. Strategy 产生计划，Plan 负责映射和执行
+
+如果路由是异构转换，D 端匹配 `CacheTransferStrategy`。以 DeepSeek V4 为例，strategy 会：
+
+1. 校验 source/target 的 layer、group 和 component 布局。
+2. 选择本次需要的 payload。
+3. 创建 `DeepSeekV4TransferPlan`。
+4. 将计划交给 V2 的请求路径执行。
+
+在这个例子中，payload 可能包括：
+
+```text
+BF16 KV
+INT8 indexer key + FP16 scale
+FP32 compressor state（若该层包含）
+```
+
+具体哪些 component 参与转换、哪些可直接复制，由模型策略按布局约束决定。`DeepSeekV4PeerPayload` 保存 converter 本次执行需要的远端 region、stride、component layout 和传输端口；它是模型策略的执行数据，不是所有模型共用的通用 payload 类型。
+
+请求到来后：
+
+```text
+TransferPlan.map_blocks()
+    -> 把请求映射为 D/P 两侧要传的物理 block
+
+TransferPlan.execute()
+    -> 按已选 rank 和 payload 执行传输
+
+DeepSeekV4CacheMaterializer
+    -> Mooncake READ 到 D 侧 staging
+    -> 复制或调用设备转换 kernel
+    -> 写入 D 的目标 cache
+    -> 确认写回完成后返回
+```
+
+D 侧 staging 是临时中转区，不是最终 KV cache。只有 materializer 确认目标 cache 写入完成，V2 才继续完成请求。
+
+## 对象关系图
+
+```mermaid
+flowchart LR
+    Tensors[P/D 已分配的 KV tensors] --> Plugin[CacheLayoutPlugin]
+    Plugin --> Descriptor[CacheLayoutDescriptor]
+    Descriptor --> Kind[layout kind]
+    Descriptor --> Group[CacheGroupLayout 摘要]
+
+    Tensors --> Components[KVCacheTensorLayout components]
+    Kind --> Worker[WorkerLayout]
+    Components --> Worker
+    Worker --> Offer[LayoutOffer]
+
+    Offer --> Registry[CacheLayoutRegistry]
+    Registry --> Route[有方向的 source-to-target route]
+
+    Worker --> Planner[TransferPlanner]
+    MooncakeMeta[Mooncake metadata: 地址、rank、layer ownership] --> Planner
+    Route --> Planner
+    Planner --> Peer[PeerLayout]
+    Peer --> Strategy[CacheTransferStrategy]
+    Strategy --> Plan[TransferPlan]
+    Plan --> Payload[模型专属 payload]
+    Plan --> Materializer[converter / materializer]
+    Materializer --> Target[D 端 target KV cache]
+```
+
+## 最容易混淆的几个边界
+
+| 对象 | 关注的问题 | 不负责什么 |
+|---|---|---|
+| `CacheLayoutDescriptor` | 这个模型 cache 的 schema 和物理编码是什么？ | 不保存传输地址 |
+| `KVCacheTensorLayout` | 某个 tensor component 的物理几何是什么？ | 不决定请求由哪个 rank 处理 |
+| `WorkerLayout` | 这个 worker 实际持有哪些 layer/component？ | 不执行转换 |
+| `LayoutOffer` | 对端希望按什么版本和 layout kind 协商？ | 不包含完整 tensor 几何 |
+| `KVTransferRoute` | 这对 source/target layout 是否有合法路线？ | 不映射请求 block |
+| `PeerLayout` | 这次 P/D 配对有哪些布局、层映射和 rank 候选？ | 不执行设备 kernel |
+| `TransferPlan` | 请求 block 如何映射，已选 rank bucket 如何执行？ | 不接管 V2 的请求完成生命周期 |
+| `DeepSeekV4PeerPayload` | DeepSeek 转换本次要读取哪些 source component？ | 不是通用 payload 规范 |
+
+总的来说，**provider 描述布局，registry 决定路线，planner 组织两端上下文，strategy 创建模型专属计划，plan/materializer 完成这次转换；Mooncake V2 仍负责通用请求、rank 和完成生命周期。**
+
 ### 主要关系
 
 1. CacheLayoutPlugin 从模型配置和已分配 tensors 得到 CacheLayoutDescriptor，并形成 worker-level kind。
