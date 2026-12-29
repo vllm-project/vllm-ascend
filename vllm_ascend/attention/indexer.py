@@ -99,7 +99,7 @@ def _load_glm_prefill_qli() -> Callable | None:
         kernel_id = f"ascendc/attention/quant_lightning_indexer/native/{current_hardware().soc_model}"
         selected_runner(kernel_id, prepare=True)
         return partial(quant_lightning_indexer, kernel_id=kernel_id)
-    except Exception as exc:
+    except (ImportError, OSError, RuntimeError, ValueError, AttributeError, TypeError, KeyError) as exc:
         logger.info_once("FlashInfer GLM QLI unavailable, using torch_npu: %s", exc)
         return None
 
@@ -1054,19 +1054,33 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             or not metadata.pcp_partitioned
             or metadata.num_decode_tokens
             or metadata.query_start_loc is None
-            or kv_cache[INDEXER_K_CACHE_SLOT].shape[1:] != (128, 1, 128)
             or torch.npu.is_current_stream_capturing()
+        ):
+            return None
+
+        # Arch22 allows padding between pages, but not within a page.
+        key = kv_cache[INDEXER_K_CACHE_SLOT]
+        key_scale = kv_cache[INDEXER_SCALE_CACHE_SLOT].squeeze(2)
+        if (
+            key.shape[1:] != (128, 1, 128)
+            or key.stride()[1:] != (128, 128, 1)
+            or key.stride(0) < 128 * 128
+            or key.stride(0) % 32
+            or key_scale.shape != (key.shape[0], 128, 1)
+            or key_scale.stride()[1:] != (1, 1)
+            or key_scale.stride(0) < 128
+            or key_scale.stride(0) % 16
         ):
             return None
 
         # FlashInfer takes B+1 cumulative offsets including zero. The native
         # torch_npu op takes B end offsets. Keep paged cache views zero-copy.
         indices, _ = self._flashinfer_qli(
-            query.view(query_shape).contiguous(),
-            kv_cache[INDEXER_K_CACHE_SLOT],
+            query.contiguous().view(query_shape),
+            key,
             weights.to(torch.float16).contiguous(),
-            query_scale.view(query_shape[:-1]).contiguous(),
-            kv_cache[INDEXER_SCALE_CACHE_SLOT].squeeze(2),
+            query_scale.contiguous().view(query_shape[:-1]),
+            key_scale,
             metadata.query_start_loc.contiguous(),
             metadata.actual_seq_lengths_key.contiguous(),
             metadata.block_table.contiguous(),

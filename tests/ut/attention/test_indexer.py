@@ -113,7 +113,13 @@ def _make_common_metadata() -> AscendCommonAttentionMetadata:
 
 @pytest.mark.parametrize(
     ("mode", "soc"),
-    [("missing", "Ascend910C"), ("unavailable", "Ascend910C"), ("ready", "Ascend910B"), ("ready", "Ascend910C")],
+    [
+        ("missing", "Ascend910C"),
+        ("unavailable", "Ascend910C"),
+        ("unexpected", "Ascend910C"),
+        ("ready", "Ascend910B"),
+        ("ready", "Ascend910C"),
+    ],
 )
 def test_load_glm_prefill_qli(monkeypatch, mode, soc):
     op = Mock()
@@ -127,6 +133,11 @@ def test_load_glm_prefill_qli(monkeypatch, mode, soc):
     load = indexer_module._load_glm_prefill_qli
     load.cache_clear()
     try:
+        if mode == "unexpected":
+            prepare.side_effect = AssertionError("unexpected failure")
+            with pytest.raises(AssertionError, match="unexpected failure"):
+                load()
+            return
         kernel = load()
         assert load() is kernel
         if mode == "missing":
@@ -169,11 +180,12 @@ def test_flashinfer_qli_pcp_dispatch(monkeypatch, partitioned, decode_tokens, ca
         actual_seq_lengths_key=torch.tensor([128, 192], dtype=torch.int32),
         block_table=torch.arange(8, dtype=torch.int32).view(2, 4)[:, :2],
     )
-    key = torch.empty(4, page_size, 1, 128, dtype=torch.int8)
-    key_scale = torch.empty(4, page_size, 1, 1, dtype=torch.float16)
-    query = torch.empty(96, 128, dtype=torch.int8)
+    # Aligned padding between pages is supported without copying the cache.
+    key = torch.empty(4, page_size + 16, 1, 128, dtype=torch.int8)[:, :page_size]
+    key_scale = torch.empty(4, page_size + 16, 1, 1, dtype=torch.float16)[:, :page_size]
+    query = torch.empty(128, 96, dtype=torch.int8).t()
     weights = torch.randn(3, 64)[:, ::2]
-    scales = torch.ones(96, dtype=torch.float16)
+    scales = torch.arange(96, dtype=torch.float16).view(12, 8).t()
     result = AscendSFAIndexerBackend._try_flashinfer_qli(
         backend, query, scales, (3, 32, 128), weights, (key, key_scale), metadata
     )
@@ -188,12 +200,35 @@ def test_flashinfer_qli_pcp_dispatch(monkeypatch, partitioned, decode_tokens, ca
     assert q.shape == (3, 32, 128) and qs.shape == (3, 32)
     assert k is key and ks.data_ptr() == key_scale.data_ptr()
     assert ks.shape == (4, 128, 1)
+    assert q.is_contiguous() and qs.is_contiguous()
+    torch.testing.assert_close(qs, scales.reshape(3, 32))
     assert w.is_contiguous() and table.is_contiguous()
     torch.testing.assert_close(w, weights.half())
     torch.testing.assert_close(offsets, metadata.query_start_loc)
     torch.testing.assert_close(lengths, metadata.actual_seq_lengths_key)
     torch.testing.assert_close(table, metadata.block_table)
     assert op.call_args.kwargs == {"topk": 2048, "mask_mode": 3}
+
+
+@pytest.mark.parametrize("layout", ["key_inner", "key_page", "scale_inner", "scale_page"])
+def test_flashinfer_qli_rejects_unsupported_cache_strides(layout):
+    op = Mock()
+    backend = SimpleNamespace(_flashinfer_qli=op, topk_tokens=2048)
+    metadata = SimpleNamespace(pcp_partitioned=True, num_decode_tokens=0, query_start_loc=torch.tensor([0, 1]))
+    key = torch.empty(2, 128, 1, 128, dtype=torch.int8)
+    scale = torch.empty(2, 128, 1, 1, dtype=torch.float16)
+    if layout == "key_inner":
+        key = key.transpose(1, 3)
+    elif layout == "key_page":
+        key = torch.empty_strided(key.shape, (16385, 128, 128, 1), dtype=key.dtype)
+    elif layout == "scale_inner":
+        scale = torch.empty(2, 256, 1, 1, dtype=scale.dtype)[:, ::2]
+    else:
+        scale = torch.empty(2, 129, 1, 1, dtype=scale.dtype)[:, :128]
+    with patch.object(torch.npu, "is_current_stream_capturing", return_value=False):
+        result = AscendSFAIndexerBackend._try_flashinfer_qli(backend, None, None, None, None, (key, scale), metadata)
+    assert result is None
+    op.assert_not_called()
 
 
 def test_sfa_indexer_backend_contract():
