@@ -47,6 +47,7 @@ from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
     smart_resize,
 )
 from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm, build_mm_input_norm
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, UnquantizedEmbeddingMethod
 from vllm.model_executor.models.qwen3_5 import (
     Qwen3_5ForConditionalGeneration,
     Qwen3_5MoeForConditionalGeneration,
@@ -61,10 +62,12 @@ from vllm.model_executor.models.vision import run_dp_sharded_mrope_vision_model
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_dtype_from_config,
     gdn_mamba_state_shape_from_config,
 )
+from vllm_ascend.utils import is_internal_npu_format, maybe_trans_nz
 
 # Marker stored in the mm_kwargs dicts produced by select_encoder_cudagraph_items
 # once device-side preprocessing has been applied. The graph manager re-packs
@@ -406,6 +409,35 @@ class _AscendVLPreprocessMixin:
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class AscendQwen3_5ForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5ForConditionalGeneration):
+    def process_weights_after_loading(self) -> None:
+        parent_hook = getattr(super(), "process_weights_after_loading", None)
+        if callable(parent_hook):
+            parent_hook()
+
+        if not get_current_hardware_profile().supports(HardwareCapability.QWEN3_5_LM_HEAD_NZ):
+            return
+
+        # The plain embedding method bypasses Ascend's linear NZ conversion.
+        # Only the last pipeline stage owns the vocabulary projection.
+        lm = self.language_model
+        head = getattr(lm, "lm_head", None)
+        if not isinstance(head, ParallelLMHead) or type(head.quant_method) is not UnquantizedEmbeddingMethod:
+            return
+        if lm.config.tie_word_embeddings or getattr(head, "skip_weight_nz_conversion", False):
+            return
+
+        # vLLM can re-tie identical checkpoint weights after construction.
+        weight = head.weight
+        if weight is getattr(lm.model.embed_tokens, "weight", None):
+            return
+        if weight.device.type != "npu" or weight.dtype not in (torch.bfloat16, torch.float16):
+            return
+        if weight.ndim != 2 or any(dim < 16 or dim % 16 for dim in weight.shape):
+            return
+        if not is_internal_npu_format(weight):
+            # Keep the Parameter and its loader. The shared policy requires weight_nz_mode=2.
+            weight.data = maybe_trans_nz(weight.data)
+
     @classmethod
     def get_mamba_state_shape_from_config(cls, config):
         return gdn_mamba_state_shape_from_config(config)
