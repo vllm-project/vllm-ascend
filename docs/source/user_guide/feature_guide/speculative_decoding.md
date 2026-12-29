@@ -1023,7 +1023,7 @@ llm = LLM(
     model="Qwen/Qwen3.5-4B",
     speculative_config={
         "method": "mtp",
-        "num_speculative_tokens": 1,
+        "num_speculative_tokens": 3,
         "draft_sample_method": "probabilistic",
         "draft_temperature_scale": 0.5,
     },
@@ -1039,7 +1039,7 @@ print(outputs[0].outputs[0].text)
 vllm serve Qwen/Qwen3.5-4B \
   --speculative-config '{
     "method": "mtp",
-    "num_speculative_tokens": 1,
+    "num_speculative_tokens": 3,
     "draft_sample_method": "probabilistic",
     "draft_temperature_scale": 0.5
   }'
