@@ -260,11 +260,11 @@ msgstr ""
 
 msgid ""
 "| Image-only serving | Single node | 2 or more | 2 | 1 | 16 | 128000 | 4096 | Workload dependent | FullGraph, EP, video disabled |"
-msgstr "| 纯图像服务 | 单节点 | 2个或更多| 2 | 1 | 16 | 128000 | 4096 | Workload dependent | FullGraph, EP, video disabled |"
+msgstr "| 纯图像服务 | 单节点 | 2个或更多| 2 | 1 | 16 | 128000 | 4096 | 视工作负载而定 | FullGraph, EP, 禁用视频 |"
 
 msgid ""
 "| Video serving | Single node | 2 or more | 2 | 1 | 8 | 128000 | 4096 | Workload dependent | FullGraph, EP, local media path |"
-msgstr "| 视频服务 | 单节点 | 2个或更多 | 2 | 1 | 8 | 128000 | 4096 | Workload dependent | FullGraph, EP, local media path |"
+msgstr "| 视频服务 | 单节点 | 2个或更多 | 2 | 1 | 8 | 128000 | 4096 | 视工作负载而定 | FullGraph, EP, 本地媒体路径 |"
 
 msgid ""
 "| Graph validation | Single node | 2 | 1 | 2 | Tune by test | 4096 | 1024 | Off | FullGraph capture sizes |"
