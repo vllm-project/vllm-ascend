@@ -559,6 +559,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         compressed_key_cache: qsa_indexer.QSACompressedKeyCache
 
     supports_fused_raw_qk = True
+    supports_fused_fp8_raw_qk = True
 
     def configure_cache_format(self, indexer_format: QSAIndexerFormat) -> None:
         """Apply the format resolved by the owning QSA layer before cache planning."""
@@ -762,13 +763,24 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
     ) -> bool:
         """Check whether this Indexer layer can dispatch try_qsa_indexer_prepare."""
         inst_d = getattr(self, "__dict__", {})
+        idx_fmt = getattr(self, "qsa_indexer_format", None)
+        int8 = idx_fmt is QSAIndexerFormat.INT8_DYNAMIC
+        fp8 = idx_fmt is QSAIndexerFormat.FP8_E4M3
         if (
             type(self) is not AscendQSAIndexer
             or any(
                 k in inst_d
                 for k in ("forward", "_update_and_compress", "_select", "project_qk", "prepare_projected_qk")
             )
-            or getattr(self, "qsa_indexer_format", None) is not QSAIndexerFormat.INT8_DYNAMIC
+            or not (int8 or fp8)
+            or (
+                fp8
+                and (
+                    getattr(self, "skip_topk", False)
+                    or getattr(self, "index_n_heads", 0) != 4
+                    or getattr(compressed_metadata, "qsa_score_weights", None) is None
+                )
+            )
             or getattr(self, "hisparse_enabled", False)
             or not use_qsa_hotpath()
             or getattr(raw_metadata, "pcp_context", None) is not None
@@ -776,8 +788,13 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         ):
             return False
         comp_obj = getattr(self, "compressed_key_cache", None)
+        comp_kv = getattr(comp_obj, "kv_cache", None)
         rotary = getattr(self, "rotary_emb", None)
-        if not isinstance(getattr(comp_obj, "kv_cache", None), torch.Tensor) or rotary is None:
+        if rotary is None:
+            return False
+        if int8 and not isinstance(comp_kv, torch.Tensor):
+            return False
+        if fp8 and not isinstance(comp_kv, (torch.Tensor, tuple)):
             return False
         section = getattr(rotary, "mrope_section", None)
         return bool(
@@ -803,11 +820,18 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         compressed_metadata: QSAIndexerMetadataProtocol,
         num_tokens: int,
     ) -> tuple[bool, tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None] | None:
-        """Fuse INT8 C8 Indexer QLI query quantization and 4:1 key group compression when eligible."""
+        """Fuse INT8 C8 / FP8 Indexer QLI query quantization and 4:1 key group compression when eligible."""
         if not self._can_fuse_indexer_prepare(positions, raw_metadata, compressed_metadata):
             return None
         comp_cache = self.compressed_key_cache.kv_cache
-        assert isinstance(comp_cache, torch.Tensor)
+        fp8_scales = None
+        if getattr(self, "qsa_indexer_format", None) is QSAIndexerFormat.FP8_E4M3:
+            try:
+                comp_cache, fp8_scales = indexer_cache_views(comp_cache)
+            except ValueError:
+                return None
+        if not isinstance(comp_cache, torch.Tensor):
+            return None
         return try_qsa_indexer_prepare(
             qk,
             positions=positions,
@@ -831,6 +855,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             rope_dim=self.rotary_emb.rotary_dim,
             compress_ratio=self.compress_ratio,
             fuse_qli_query=not self.skip_topk,
+            fp8_scale_cache=fp8_scales,
         )
 
     def prepare_topk(
@@ -1069,6 +1094,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             rope_position_cache,
         )
         fused = False
+        commit_state = fuse_fp8 and pcp_context is None and rope_position_cache is not None
         compression_kwargs = {} if source_row_map is None else {"source_row_map": source_row_map}
         if (
             use_qsa_hotpath()
@@ -1087,6 +1113,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 rotary_cache,
                 keys,
                 norm.variance_epsilon,
+                **({"raw_slots": raw_metadata.slot_mapping} if commit_state else {}),
                 **({"compressed_scale_cache": scales} if scales is not None else {}),
                 **({"packed_payload": packed_rows} if packed_rows is not None else {}),
                 **compression_kwargs,
@@ -1136,6 +1163,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 store_qsa_c8_rows(compressed_cache, compressed_slots, normalized)
             else:
                 _store_qsa_cache_rows(compressed_cache, compressed_slots, normalized)
+        if fused and commit_state:
+            return
         if use_qsa_hotpath() and rope_position_cache is not None:
             if packed_rows is not None:
                 packed_store_args = (
