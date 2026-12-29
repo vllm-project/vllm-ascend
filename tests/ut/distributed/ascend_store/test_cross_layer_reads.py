@@ -129,10 +129,10 @@ def test_bind_reuses_prefix_and_local_save_addresses(replica):
     w.use_layerwise_transfer = True
     w.can_put = True
     w._is_layerwise_save_owner = Mock(return_value=not replica)
-    w._global_group_alloc_size = Mock(return_value=4096)
     w._layerwise_key_batches = lambda keys: [keys] if keys else []
     w.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[name])])
     w.offsets_by_cache_entry = {name: (0, 2), "model.layers.26.indexer.k_cache": (2, 3)}
+    w.group_block_len = {0: [16, 4, 8]}
     w.grouped_block_size = [128]
     w._groups_for_layerwise_transfer = lambda layer: [(0, 0)]
     w._write_lease_deadline = 60
@@ -170,6 +170,8 @@ def test_bind_reuses_prefix_and_local_save_addresses(replica):
     assert committed.entry_span == written.entry_span == (0, 2)
     assert loaded.block_gvas_arr.tolist() == [1000, 1500]
     if replica:
+        # Each temporary page holds NoPE and RoPE, excluding the indexer.
+        assert w.m_store.batch_alloc.call_args.args[1] == [20, 20]
         (task,) = w.layer_save_tasks[26]
         assert task.layer_id == 26 and task.group_id == 0
         assert task.shared_block_data.entry_span == (0, 2)
@@ -178,17 +180,20 @@ def test_bind_reuses_prefix_and_local_save_addresses(replica):
         assert not task.shared_block_data.save_keys and not task.write_finish_keys
         builder = LayerBatchBuilder(
             SimpleNamespace(
-                group_block_len={0: [16, 4, 8]},
+                group_block_len=w.group_block_len,
                 group_block_stride={0: [16, 4, 8]},
                 group_kv_caches_base_addr={0: [100, 200, 300]},
                 group_layer_cache_entry_offsets={0: [0, 3]},
             ),
             page_size_bytes=28,
             num_layers=1,
+            layer_byte_offset=128,
         )
         transfer = builder.build_addrs(task.shared_block_data, task.layer_idx_in_group)
         assert transfer.gvas_array.tolist() == [2400, 2416, 2600, 2616]
         assert transfer.size_array.tolist() == [16, 4, 16, 4]
+        assert builder.build_addrs(written, 0).gvas_array.tolist() == transfer.gvas_array.tolist()
+        assert builder.build_addrs(committed, 0).gvas_array.tolist() == [1128, 1144]
     else:
         assert not w.layer_save_tasks[26]
         w.m_store.batch_alloc.assert_not_called()
@@ -220,17 +225,31 @@ def test_pcp_cross_layer_reads_keep_peer_pages_local(rank, pages, deduplicated, 
     w.sharded_mamba_group_ids = set()
     w.group_uses_align_state = [False]
     w.kv_role, w.can_put = "kv_producer", True
-    w._restore_sources_by_group = {0: {name: [54]}}
-    w._layerwise_reuse_layout = SimpleNamespace(cache_layer_indices={name: 26})
-    w._global_to_local_layer = {26: 26}
-    w.offsets_by_cache_entry = {name: (0, 2)}
-    w._groups_for_layerwise_transfer = lambda layer: [(0, 0)]
-    w._global_group_alloc_size = Mock(return_value=4096)
+    # The public page also contains L25 and L26's indexer. L27 starts at
+    # byte 36 on public pages and immediately after L26 at byte 20 on private pages.
+    w.use_layerwise_transfer = True
+    w._layerwise_reuse_layout = SimpleNamespace(
+        cache_layer_indices={name: 26, entry(27): 27}, restore_entries={54: (name,), 55: (entry(27),)}
+    )
+    w._global_to_local_layer = {i: i for i in (26, 27, 54, 55)}
+    w.offsets_by_cache_entry = {
+        entry(25): (0, 1),
+        name: (1, 3),
+        "model.layers.26.indexer.k_cache": (3, 4),
+        entry(27): (4, 6),
+    }
+    w.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=list(w.offsets_by_cache_entry))])
+    w.group_block_len = {0: [8, 16, 4, 8, 16, 4]}
+    w.group_block_stride = w.group_block_len
+    w.group_kv_caches_base_addr = {0: [100, 200, 300, 400, 500, 600]}
+    w.group_layer_cache_entry_offsets = {0: [0, 1, 4, 6]}
+    w._groups_for_layerwise_transfer = lambda layer: [(0, layer - 25)]
+    w._register_entry_reads()
     w.grouped_block_size = [128]
     w.layerwise_max_transfer_blocks = 8
     w._write_lease_deadline = 60
-    w.layer_load_tasks = [[] for _ in range(55)]
-    w.layer_save_tasks = [[] for _ in range(55)]
+    w.layer_load_tasks = [[] for _ in range(56)]
+    w.layer_save_tasks = [[] for _ in range(56)]
     w._data_plane = GvaDataPlane(w)
     w.m_store = Mock()
     w.m_store.batch_alloc.return_value = [3000]
@@ -247,14 +266,40 @@ def test_pcp_cross_layer_reads_keep_peer_pages_local(rank, pages, deduplicated, 
     )
     prefix = SharedBlockData(ids[:1], np.array([1000]), [], [])
     w.layer_load_tasks[26].append(LayerTransferTask(26, [], prefix))
+    w.layer_load_tasks[27].append(LayerTransferTask(27, [], prefix))
     local = SharedBlockData(ids[1:][mask], np.full(mask.sum(), 2000), [], [])
-    w._bind_entry_reads([req], {0: local} if mask.any() else {})
+    requests = [req]
+    expected_ids = ids[1:].tolist()
+    owners = mask.tolist()
+    if deduplicated:
+        # The second request has the same full-block keys but different HBM
+        # destinations. Only the first request saves the public and temporary pages.
+        w.hash_block_size = 128
+        w._make_layerwise_full_key = lambda group, key: key
+        req.target_token_len = 3 * 128
+        req.block_hashes = [b"prefix", b"key0", b"key4"]
+        requests.append(
+            SimpleNamespace(
+                can_save=False,
+                target_token_len=req.target_token_len,
+                block_hashes=req.block_hashes,
+                get_block_ids_array=lambda group: np.array([2, 11, 12]),
+            )
+        )
+        expected_ids.extend([11, 12])
+        owners *= 2
+    w._bind_entry_reads(requests, {0: local} if mask.any() else {})
 
     leased, written = [task.shared_block_data for task in w.layer_load_tasks[54]]
     assert leased.block_ids_arr.tolist() == [2]
-    assert written.block_ids_arr.tolist() == ids[1:].tolist()
-    assert written.block_gvas_arr.tolist() == np.where(mask, 2000, 3000).tolist()
+    assert written.block_ids_arr.tolist() == expected_ids
+    assert written.block_gvas_arr.tolist() == np.where(owners, 2000, 3000).tolist()
     assert written.write_lease_deadline == 60
+    builder = LayerBatchBuilder(w, page_size_bytes=56, num_layers=3)
+    read = w.layer_load_tasks[55][-1]
+    addrs = builder.build_addrs(read.shared_block_data, read.layer_idx_in_group)
+    assert addrs.addr_array.reshape(-1, 2).tolist() == [[500 + 16 * b, 600 + 4 * b] for b in expected_ids]
+    assert addrs.gvas_array.tolist() == [addr for owner in owners for addr in ([2036, 2052] if owner else [3020, 3036])]
     if mask.all():
         assert not w.layer_save_tasks[26]
         w.m_store.batch_alloc.assert_not_called()
@@ -262,6 +307,9 @@ def test_pcp_cross_layer_reads_keep_peer_pages_local(rank, pages, deduplicated, 
         (temporary,) = w.layer_save_tasks[26]
         assert temporary.shared_block_data.block_ids_arr.tolist() == ids[1:][~mask].tolist()
         assert not temporary.write_finish_keys
+        assert w.m_store.batch_alloc.call_args.args[1] == [40]
+        (save,) = w.layer_save_tasks[27]
+        assert builder.build_addrs(save.shared_block_data, save.layer_idx_in_group).gvas_array.tolist() == [3020, 3036]
     w.m_store.batch_add_lease.assert_not_called()
 
 
@@ -347,7 +395,7 @@ def test_temporary_save_plan_failure_discards_only_owned_pages():
     worker._masked_runs_cache = {}
     worker._restore_sources_by_group = {0: {entry(26): [54]}}
     worker._is_layerwise_save_owner = Mock(return_value=False)
-    worker._global_group_alloc_size = Mock(return_value=4096)
+    worker._temporary_page_sizes = {0: 128}
     worker._layerwise_key_batches = lambda keys: [keys] if keys else []
     worker.grouped_block_size = [128]
     worker._compute_reachable_store_masks = Mock(return_value=None)

@@ -198,6 +198,8 @@ class LayerBatchBuilder:
         base_gvas_arr: np.ndarray,
         layer_id: int,
         entry_span: tuple[int, int] | None = None,
+        temporary_entry_offset: int | None = None,
+        temporary_block_mask: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         if entry_span is None:
             base_offset = int(self._layer_cache_entry_offsets_np[layer_id])
@@ -211,7 +213,14 @@ class LayerBatchBuilder:
         layer_inner_offsets = np.concatenate(
             (np.zeros(1, dtype=np.int64), np.cumsum(layer_block_len[:-1], dtype=np.int64))
         )
-        rank_layer_offset = self.layer_byte_offset + int(self._block_len_np[:base_offset].sum())
+        rank_layer_offset: int | np.ndarray = self.layer_byte_offset + int(self._block_len_np[:base_offset].sum())
+        if temporary_entry_offset is not None:
+            # Temporary pages only contain this rank's entries. Save and restore
+            # use the same offset without adding the public page's rank offset.
+            if temporary_block_mask is None:
+                rank_layer_offset = temporary_entry_offset
+            else:
+                rank_layer_offset = np.where(temporary_block_mask, temporary_entry_offset, rank_layer_offset)[:, None]
         if base_gvas_arr.size > 0 and np.any(base_gvas_arr <= 0):
             # Zero GVAs here are expected: blocks already committed in the
             # pool or excluded by masks are intentionally not allocated.
@@ -226,7 +235,7 @@ class LayerBatchBuilder:
             )
         logger.debug(
             "[KVPOOL] build_transfer layer=%d page_size=%d caches_per_layer=%d "
-            "rank_layer_offset=%d layer_block_len=%s layer_inner_offsets=%s "
+            "rank_layer_offset=%s layer_block_len=%s layer_inner_offsets=%s "
             "base_gvas=%s",
             layer_id,
             self.page_size_bytes,
@@ -491,7 +500,12 @@ class LayerBatchBuilder:
 
         assert shared.block_gvas_arr is not None
         addr_array, size_array, gvas_array = self._build_transfer_arrays(
-            shared.block_ids_arr, shared.block_gvas_arr, layer_id, shared.entry_span
+            shared.block_ids_arr,
+            shared.block_gvas_arr,
+            layer_id,
+            shared.entry_span,
+            shared.temporary_entry_offset,
+            shared.temporary_block_mask,
         )
 
         return LayerBatchReqMeta(

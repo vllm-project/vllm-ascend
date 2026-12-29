@@ -635,10 +635,22 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             for name in names:
                 readers[name].append(self._global_to_local_layer[layer])
 
+        # Pack each source entry once, even when several layers read it.
+        # Only the local rank's restored entries occupy the temporary page.
+        self._temporary_entry_offsets: dict[str, int] = {}
+        self._temporary_page_sizes: dict[int, int] = {}
         for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups):
             sources = {name: readers[name] for name in group.layer_names if name in readers}
-            if sources:
-                self._restore_sources_by_group[group_id] = sources
+            if not sources:
+                continue
+            self._restore_sources_by_group[group_id] = sources
+            page_size = 0
+            for name in sources:
+                # The registered range indexes buffers. The page offset is in bytes.
+                start, end = self.offsets_by_cache_entry[name]
+                self._temporary_entry_offsets[name] = page_size
+                page_size += sum(self.group_block_len[group_id][start:end])
+            self._temporary_page_sizes[group_id] = page_size
 
     def _register_dspark_prefix_cache(self, draft_caches: dict[str, torch.Tensor]) -> None:
         prefix_keys: DSparkPrefixKeys | None = getattr(self, "_dspark_prefix_keys", None)
@@ -1788,8 +1800,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 )
                 layer_idx = dict(self._groups_for_layerwise_transfer(source_layer))[group]
                 offsets = self.offsets_by_cache_entry[name]
+                temporary_offset = None
                 if temporary_save_data is not None:
-                    data = replace(temporary_save_data, entry_span=offsets)
+                    temporary_offset = self._temporary_entry_offsets[name]
+                    data = replace(temporary_save_data, entry_span=offsets, temporary_entry_offset=temporary_offset)
                     self.layer_save_tasks[source_layer].append(
                         LayerTransferTask(source_layer, [], data, group, layer_idx)
                     )
@@ -1805,7 +1819,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     data = replace(leased, entry_span=offsets)
                     transfers.append(LayerTransferTask(source_layer, block_ranges, data, group, layer_idx))
                 if written.block_ids_arr.size:
-                    data = replace(written, entry_span=offsets, write_lease_deadline=self._write_lease_deadline)
+                    data = replace(
+                        written,
+                        entry_span=offsets,
+                        temporary_entry_offset=temporary_offset,
+                        write_lease_deadline=self._write_lease_deadline,
+                    )
                     transfers.append(LayerTransferTask(source_layer, block_ranges, data, group, layer_idx))
                 for consumer in readers:
                     self.layer_load_tasks[consumer].extend(transfers)

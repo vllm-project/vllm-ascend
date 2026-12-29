@@ -311,8 +311,8 @@ class GvaDataPlane(LayerwiseDataPlane):
         if not block_ids.size:
             return None
 
-        # Match normal page offsets so the same layerwise builder can save and restore an entry.
-        alloc_size = worker._global_group_alloc_size(group_id)
+        # Only entries read by later layers need space on this rank.
+        alloc_size = worker._temporary_page_sizes[group_id]
         key_prefix = f"layerwise-step/{uuid4().hex}/"
         keys = [key_prefix + str(block_id) for block_id in block_ids]
         gvas = []
@@ -678,10 +678,12 @@ class GvaDataPlane(LayerwiseDataPlane):
                 raise RuntimeError("Cross-layer KV is missing from both the pool and this step's saves")
 
         written = written_gvas > 0
-        return (
-            SharedBlockData(pages[~written], leased_gvas[~written], [], []),
-            SharedBlockData(pages[written], written_gvas[written], [], []),
-        )
+        current = SharedBlockData(pages[written], written_gvas[written], [], [])
+        if temporary_save_data is not None and step_save_data is not None:
+            # PCP can mix public and temporary saves. Match the final GVAs because
+            # deduplication can map several block IDs to the same saved page.
+            current.temporary_block_mask = np.isin(current.block_gvas_arr, temporary_save_data.block_gvas_arr)
+        return SharedBlockData(pages[~written], leased_gvas[~written], [], []), current
 
     def _prepare_load_gvas(self, requests: list[ReqMeta]) -> None:
         if not self._worker.use_layerwise_transfer:

@@ -2362,6 +2362,8 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         self.assertEqual(worker._reused_layers_by_group, {0: {1, 3}})
         self.assertEqual(len(worker.layer_load_tasks), 5)
         self.assertEqual(len(worker.layer_save_tasks), 5)
+        worker.offsets_by_cache_entry = {main_names[1]: (1, 2)}
+        worker.group_block_len = {0: [64] * 5}
         worker._register_entry_reads()
         self.assertEqual(worker._restore_sources_by_group, {0: {main_names[1]: [3]}})
 
@@ -4686,6 +4688,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                 worker = self._make_gva_worker()
                 self.assertEqual(worker.layerwise_max_transfer_blocks, 0)
                 worker.layerwise_max_transfer_blocks = limit
+                worker._temporary_page_sizes = {0: 64}
                 request = self._make_hash_save_request([b"h0", b"h1", b"h2", b"h3"], first_block_id=0)
                 worker.m_store.batch_alloc.side_effect = lambda keys, *_: [
                     100 + int(key.rsplit("/", 1)[-1]) for key in keys
