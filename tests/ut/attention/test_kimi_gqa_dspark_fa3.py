@@ -69,8 +69,7 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
             decode_context_parallel_size=1,
         ),
         cache_config=SimpleNamespace(cache_dtype="int8"),
-        # The DSpark loader has replaced the C8 target recipe with the floating draft recipe.
-        quant_config=None,
+        quant_config=SimpleNamespace(enable_c8_quant=True),
     )
     profile = get_hardware_profile(options["device"])
     if not options["has_spec"]:
