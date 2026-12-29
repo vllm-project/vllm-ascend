@@ -1,0 +1,7 @@
+pr: 29255
+entries:
+  - category: feature
+    text: >-
+      DeepSeek V4.1 users on Ascend 950 can set `compact_circular_kv` to `true` in `--additional-config` to reduce KV cache padding.
+      This option requires packed FlashMLA with 128-token blocks and pipeline parallel size 1, and is incompatible with INT8 long KV and HiSparse.
+      The default layout is unchanged.

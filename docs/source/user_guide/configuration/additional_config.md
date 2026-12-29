@@ -513,7 +513,11 @@ llm = LLM(
 
 Set `compact_circular_kv` to `true` to let the three DeepSeek V4.1 C2 rings share one physical slot with distinct block IDs. The first ring stays in group 1. The other two occupy groups 13 and 14 with a draft model or groups 12 and 13 without one. Prefix-cacheable groups retain their IDs and layer mappings. Leave the option disabled to keep the original layout.
 
-Use the packed FlashMLA cache on Ascend 950 with 128-token blocks and `pipeline_parallel_size=1`. INT8 long KV and HiSparse are unsupported. HiSparse currently bypasses this option. Use the same layout on prefill and decode workers. Mixed layouts, external KV pools, and offloading still require end-to-end validation. Shared-pool PD and UCM are outside the supported scope.
+Use the packed FlashMLA cache on Ascend 950 with 128-token blocks and `pipeline_parallel_size=1`. Cache planning rejects this option with INT8 long KV or HiSparse.
+
+Adaptive calibration needs three distinct scratch blocks per request in addition to reserved block zero. For example, two requests require at least seven blocks. Keep capacity consistent across data-parallel ranks so they can profile the same batch sizes. Each replica fits its own timing curve.
+
+Use the same layout on prefill and decode workers. Mooncake V2 Pull cannot map three separate producer ring IDs to a single consumer ring group. Use trusted peers with matching page shapes and valid, nonzero block IDs. External KV pools and offloading still require end-to-end validation. Shared-pool PD and UCM are outside the supported scope.
 
 ### Example
 

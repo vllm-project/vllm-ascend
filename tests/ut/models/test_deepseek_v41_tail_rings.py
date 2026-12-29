@@ -116,9 +116,9 @@ class TestDeepseekV41TailRings(unittest.TestCase):
         for value, expected in ((True, True), (False, False), ("true", True), ("false", False), (1, True), (0, False)):
             with self.subTest(value=value):
                 self.assertIs(AscendConfig(**required, compact_circular_kv=value).compact_circular_kv, expected)
-        for value in (2, "invalid", None):
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                AscendConfig(**required, compact_circular_kv=value)
+        for invalid in (2, "invalid", None):
+            with self.subTest(value=invalid), self.assertRaises(ValueError):
+                AscendConfig(**required, compact_circular_kv=invalid)
 
     @patch(A5_PACKED, lambda: True)
     def test_tail_group_order_and_unit_geometry_stay_stable(self):
@@ -310,7 +310,7 @@ class TestDeepseekV41TailRings(unittest.TestCase):
         backing_float = backing.view(torch.float32)
         ring_layers = [source_name(layer, RING) for layer in KV_SOURCE_LAYERS[:3]]
         placements = {tensor.layers[0]: tensor for tensor in config.kv_cache_tensors}
-        intervals = []
+        intervals: list[tuple[int, int]] = []
         markers = {}
         for group_id, layer in zip(ring_groups, ring_layers, strict=True):
             cache = caches[layer]
@@ -362,7 +362,7 @@ class TestDeepseekV41TailRings(unittest.TestCase):
         self.assertTrue(torch.equal(raw[0], before))
 
     def test_c2_calibration_request_count_boundaries(self):
-        cases = (
+        cases: tuple[tuple[int, int, bool, dict[int, list[int]]], ...] = (
             (7, 0, False, {}),
             (7, 1, True, {1: [4], 13: [5], 14: [6]}),
             (7, 2, True, {1: [1, 2], 13: [3, 4], 14: [5, 6]}),

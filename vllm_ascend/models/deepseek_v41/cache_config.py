@@ -230,8 +230,10 @@ def _draft_layer_number(name):
 
 def compact_circular_kv_enabled(vllm_config) -> bool:
     additional_config = getattr(vllm_config, "additional_config", None) or {}
+    if "compact_circular_kv" not in additional_config:
+        return False
     return validate_additional_config_bool(
-        additional_config.get("compact_circular_kv", False),
+        additional_config["compact_circular_kv"],
         "additional_config.compact_circular_kv",
     )
 
@@ -265,14 +267,14 @@ def get_layer_tuples(specs, *, compact_circular_kv: bool = False):
         ):
             raise ValueError("compact_circular_kv requires identical circular page geometry")
         prefixes = {n.removesuffix(".long_kv_cache") for n in full}
-        rings = {n.removesuffix(".compressor.state_cache") for n in state}
-        if not rings <= prefixes:
+        ring_prefixes = {n.removesuffix(".compressor.state_cache") for n in state}
+        if not ring_prefixes <= prefixes:
             raise ValueError("compact_circular_kv found a ring without a KV source")
         for prefix in prefixes:
             index = prefix + ".indexer.k_cache"
-            if index not in mla or (prefix in rings) == (index + "_folded" in mla):
+            if index not in mla or (prefix in ring_prefixes) == (index + "_folded" in mla):
                 raise ValueError("compact_circular_kv requires a paired index and a C2 ring or folded index")
-            rows = 64 if prefix in rings else 128
+            rows = 64 if prefix in ring_prefixes else 128
             kv = specs[prefix + ".long_kv_cache"]
             index_bytes = INDEX_HEAD_DIM // 2 + INDEX_HEAD_DIM // 32
             if (
@@ -281,7 +283,7 @@ def get_layer_tuples(specs, *, compact_circular_kv: bool = False):
                 or kv.unpadded_page_size_bytes != rows * FLASHMLA_LONG_BYTES
                 or specs[index].unpadded_page_size_bytes != rows * index_bytes
                 or (
-                    prefix not in rings
+                    prefix not in ring_prefixes
                     and (
                         specs[index + "_folded"].block_size != kv.block_size
                         or specs[index + "_folded"].unpadded_page_size_bytes != rows * index_bytes
