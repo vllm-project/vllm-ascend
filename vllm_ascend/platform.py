@@ -335,7 +335,7 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
-        backend = _select_attn_backend_cls(attn_selector_config)
+        backend = _select_attn_backend_cls(attn_selector_config, selected_backend)
         # Upstream rejects a dtype the selected backend cannot store from
         # get_valid_backends, which get_attn_backend_cls calls
         # (vllm/platforms/rocm.py:594). Ascend selects its backend with a lookup
@@ -608,6 +608,7 @@ class NPUPlatform(Platform):
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         # Lazy import vllm/vllm-ascend to avoid circular import
+        from vllm_ascend.core.kv_cache_dtype_handlers import NovaKVAscendHandler
         from vllm_ascend.quantization.utils import maybe_auto_detect_quantization
         from vllm_ascend.logger import configure_ascend_file_logging, configure_ascend_logging
 
@@ -650,6 +651,10 @@ class NPUPlatform(Platform):
             compile_backend=cls.get_compile_backend(),
             enable_shared_expert_dp=ascend_config.enable_shared_expert_dp,
         )
+        if vllm_config.cache_config.cache_dtype == NovaKVAscendHandler.name:
+            from vllm_ascend.quantization.methods.kv_cache.nova_kv.config import validate_nova_kv
+
+            validate_nova_kv(vllm_config)
         _setup_worker_and_scheduler(vllm_config, ascend_config)
 
         # Resolve any model-owned transfer view before scheduler and worker configs diverge.

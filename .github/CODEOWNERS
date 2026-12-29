@@ -179,6 +179,7 @@
 /vllm_ascend/ops/vocab_parallel_embedding.py @yangwei-7252 @xuchi-0808
 /vllm_ascend/ops/tilelang/ @Biuapha @lijiahang226 @Bybbbb11 @ShyRa1n
 /vllm_ascend/ops/triton @ShyRa1n @ZT-AIA @yiz-liu
+/vllm_ascend/ops/tilelang/nova_kv/ @sywang24
 /vllm_ascend/ops/triton/eplb.py @freyfwt
 /vllm_ascend/ops/triton/batch_invariant @Ronald1995
 /vllm_ascend/ops/triton/dcp/ @weiguihua2 @zhenwenqi2024 @pisceskkk @zhaochuang001 @li1how @wzx0726

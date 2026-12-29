@@ -246,6 +246,23 @@ def _make_batch_state(
     )
 
 
+@pytest.mark.parametrize("cache_dtype", ["nova_kv_2bit", "bfloat16"])
+def test_one_token_prompt_tail_keeps_nova_prefill_precision(cache_dtype):
+    runner = _make_runner()
+    runner.vllm_config.cache_config = SimpleNamespace(cache_dtype=cache_dtype)
+    runner.vllm_config.speculative_config = None
+    state = _make_batch_state([127, 128], [1, 1], [128, 128])
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, 1)):
+        gathered, uniform = runner.gather_batch_req_state(SimpleNamespace(), False)
+    if cache_dtype == "nova_kv_2bit":
+        assert uniform is None and not gathered.decode_graph_eligible
+        assert gathered.prefill_runs_as_decode_np is None
+        assert gathered.is_prefilling_np.tolist() == [True, False]
+    else:
+        assert uniform == 1 and gathered.decode_graph_eligible
+        assert gathered.prefill_runs_as_decode_np.tolist() == [True, False]
+
+
 @pytest.mark.parametrize(
     ("group_specs", "expected_target_flashmla"),
     [

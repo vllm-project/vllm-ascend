@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The hif8 KV cache dtype registration must expose uint8 storage.
+"""HIF8 and NOVA-KV registrations must expose uint8 storage.
 
 The whole HIF8 C8 cache layout contract rides on ``--kv-cache-dtype hif8``
 resolving to ``torch.uint8`` (raw HIFLOAT8 bytes, one byte per latent
@@ -33,3 +33,21 @@ def test_hif8_handler_reports_custom_quant_mode():
     assert handler.name == "hif8"
     assert handler.torch_dtype() is torch.uint8
     assert handler.quant_mode() == KVQuantMode.CUSTOM
+
+
+def test_nova_kv_2bit_registration():
+    from vllm.v1.kv_cache_interface import get_kv_quant_mode
+
+    from vllm_ascend.quantization.methods.kv_cache.nova_kv import NOVA_KV_CACHE_DTYPE
+
+    assert NOVA_KV_CACHE_DTYPE in KV_CACHE_DTYPES
+    assert STR_DTYPE_TO_TORCH_DTYPE[NOVA_KV_CACHE_DTYPE] is torch.uint8
+    assert get_kv_quant_mode(NOVA_KV_CACHE_DTYPE) == KVQuantMode.CUSTOM
+
+
+def test_nova_kv_engine_args(tmp_path):
+    from vllm.engine.arg_utils import EngineArgs, FlexibleArgumentParser
+
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = EngineArgs.from_cli_args(parser.parse_args(["--model", str(tmp_path), "--kv-cache-dtype", "nova_kv_2bit"]))
+    assert args.kv_cache_dtype == "nova_kv_2bit"
