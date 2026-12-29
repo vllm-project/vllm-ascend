@@ -1,7 +1,0 @@
-prs:
-  - number: 29083
-    description: >
-      The DeepSeek-V4.1-Flash A3 single-node colocated preset
-      (`ascend_a3_w4a8_colocated`) no longer passes
-      `--no-swa-bounded-replay`, so SWA bounded replay keeps its default
-      enabled state where the scheduler mode allows it.
