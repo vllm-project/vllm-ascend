@@ -98,6 +98,7 @@ docker run \
     -v /usr/local/dcmi:/usr/local/dcmi:ro \
     -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
     -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
+    -v /etc/hixlep:/etc/hixlep:ro \
     -v "$MODEL_DIR":/models/hy4-flash:ro \
     -v "$WORK_DIR":/workspace \
     -w /workspace \
@@ -122,10 +123,12 @@ The Prefill and Decode scripts in Section 5.2 set `HCCL_IF_IP` to the vLLM host 
     Use eight NPUs for TP8 with expert parallelism. In this mode one engine processes both Prefill and Decode, so the two phases share one scheduler and one KV cache. No `--kv-transfer-config` is required, unlike the PD disaggregation deployment in [Section 5.2](#52-pd-disaggregation-1p1d).
 
     ```bash
+    export HCCL_OP_EXPANSION_MODE=CCU_MS HCCL_USE_NET_LAYER=0
     export MODEL_PATH="/models/hy4-flash"
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTHONHASHSEED=0
+    export HCCL_BUFFSIZE=1024
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     vllm serve "$MODEL_PATH" \
@@ -194,9 +197,9 @@ The Prefill and Decode scripts in Section 5.2 set `HCCL_IF_IP` to the vLLM host 
 
     The table gives example port assignments. For this TP1 topology, Mooncake allocates one handshake port per DP rank starting at `kv_port`, followed by one scheduler port per rank. The resulting handshake and scheduler ranges are `30000–30003` and `30004–30007` on P, and `30100–30107` and `30108–30115` on D. When choosing different base ports, reserve the corresponding ranges for communication between the two hosts.
 
-    If your firewall restricts dynamically selected MemFabric ports, set `MF_CONFIG_STORE_PORT_START` and `MF_CONFIG_STORE_PORT_END` before starting both launchers. Choose a free range reachable between the hosts. For a UBoE network, also set `MF_DEVICE_URMA_ENABLE_UBOE=1` on both hosts.
+    Both role scripts select MemFabric ports from `42000` through `43000` and enable UBoE with `MF_DEVICE_URMA_ENABLE_UBOE=1`. Allow the selected range between hosts. If your cluster uses a different range, update `MF_CONFIG_STORE_PORT_START` and `MF_CONFIG_STORE_PORT_END` in the scripts. For a native UB network, omit the UBoE override.
 
-    If independent HCCL instances on one host contend for ports, assign a free, non-overlapping HCCL port range to each instance. In the role templates, `$4` is the DP rank and can be used to derive `HCCL_IF_BASE_PORT` from a site-assigned base and stride.
+    The role scripts assign each DP rank a separate HCCL port range. They set `HCCL_IF_BASE_PORT` to the role’s base port (48600 on P, 47600 on D) plus 100 times the DP rank (`$4`). Adjust the base and stride if those ranges are already in use on the host.
 
     The examples use the shared launcher [`examples/external_online_dp/launch_online_dp.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py). It starts one `vllm serve` process per local DP rank and passes the rank-specific device, API port, DP rank, and parallelism values to the role template. Copy the launcher to the working directory, or run the commands below from `examples/external_online_dp`, and save both role templates in that directory.
 
@@ -210,10 +213,17 @@ The Prefill and Decode scripts in Section 5.2 set `HCCL_IF_IP` to the vLLM host 
 
     MODEL_PATH="/models/hy4-flash"
     export VLLM_HOST_IP="${PREFILL_HOST_IP}"
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+    export HCCL_IF_BASE_PORT=$((48600 + 100 * ${4:-0}))
+    export ASCEND_ENABLE_USE_FABRIC_MEM=1
+    export MF_CONFIG_STORE_PORT_START=42000 MF_CONFIG_STORE_PORT_END=43000
+    export MF_DEVICE_URMA_ENABLE_UBOE=1
     export HCCL_IF_IP="$VLLM_HOST_IP"
     export HCCL_BUFFSIZE=1024
     export HCCL_CONNECT_TIMEOUT=180
-    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+    export HCCL_OP_EXPANSION_MODE=CCU_MS HCCL_USE_NET_LAYER=0
+    export ACL_OP_INIT_MODE=2
+    export VLLM_USE_FASTOKENS=1
     export PYTHONHASHSEED=0
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -301,10 +311,17 @@ The Prefill and Decode scripts in Section 5.2 set `HCCL_IF_IP` to the vLLM host 
 
     MODEL_PATH="/models/hy4-flash"
     export VLLM_HOST_IP="${DECODE_HOST_IP}"
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+    export HCCL_IF_BASE_PORT=$((47600 + 100 * ${4:-0}))
+    export ASCEND_ENABLE_USE_FABRIC_MEM=1
+    export MF_CONFIG_STORE_PORT_START=42000 MF_CONFIG_STORE_PORT_END=43000
+    export MF_DEVICE_URMA_ENABLE_UBOE=1
     export HCCL_IF_IP="$VLLM_HOST_IP"
     export HCCL_BUFFSIZE=1024
     export HCCL_CONNECT_TIMEOUT=180
-    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+    export HCCL_OP_EXPANSION_MODE=CCU_MS HCCL_USE_NET_LAYER=0
+    export ACL_OP_INIT_MODE=2
+    export VLLM_USE_FASTOKENS=1
     export PYTHONHASHSEED=0
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
