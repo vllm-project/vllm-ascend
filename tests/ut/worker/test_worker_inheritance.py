@@ -49,15 +49,15 @@ def test_unverified_interface_rejects_calls_without_worker_state(name):
 def test_worker_pp_transport_import():
     from vllm.distributed import pp_transport
 
-    from vllm_ascend.distributed import pp_transport as ascend_pp_transport
     from vllm_ascend.utils import vllm_version_is
     from vllm_ascend.worker.worker import create_pp_transport
 
-    assert create_pp_transport is ascend_pp_transport.create_pp_transport
     if vllm_version_is("0.35.0"):
-        assert issubclass(ascend_pp_transport.HcclTransport, pp_transport.PPTransport)
+        from vllm_ascend.distributed.pp_transport import HcclTransport
+
+        assert issubclass(HcclTransport, pp_transport.PPTransport)
     else:
-        assert issubclass(ascend_pp_transport.AscendNcclTransport, pp_transport.NcclTransport)
+        assert create_pp_transport is pp_transport.create_pp_transport
 
 
 def test_shutdown_weight_transfer_engine_is_inherited():

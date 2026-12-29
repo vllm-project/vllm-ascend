@@ -52,39 +52,6 @@ if vllm_version_is("0.35.0"):
 
     create_pp_transport = _create_hccl_transport
 else:
-    from vllm import envs
-    from vllm.distributed import parallel_state, pp_transport
+    from vllm.distributed import pp_transport
 
-    class AscendNcclTransport(pp_transport.NcclTransport):
-        def send(self, tensors: dict, pp_group: GroupCoordinator) -> None:
-            pp_transport.check_intermediate_tensors(tensors, self.send_specs)
-            handles = pp_group.isend_tensor_dict(
-                tensors,
-                all_gather_group=parallel_state.get_tp_group(),
-                all_gather_tensors=self.send_all_gather,
-            )
-            # An empty PCP shard has no device send to guard the Gloo buffers.
-            # TODO: Remove this subclass and factory once supported vLLM versions
-            # wait for metadata-only sends before reaping them (vllm-project/vllm#75201).
-            self.send_work = handles[1:] if len(handles) > 1 else handles
-
-    def _create_ascend_pp_transport(
-        vllm_config: VllmConfig,
-        persistent: IntermediateTensors | None,
-        pp_handler: "PPHandler | None" = None,
-    ) -> pp_transport.PPTransport | None:
-        # On Ascend, auto falls back to the group transport because upstream
-        # copy engines require CUDA or ROCm. Delegate other explicit backends.
-        if envs.VLLM_PP_TRANSPORT not in ("auto", "nccl"):
-            return pp_transport.create_pp_transport(vllm_config, persistent, pp_handler)
-
-        pp_group = parallel_state.get_pp_group()
-        if pp_group.world_size == 1:
-            return None
-
-        specs = pp_transport.intermediate_tensor_specs(
-            persistent, getattr(pp_handler, "sequence_parallel", frozenset())
-        )
-        return AscendNcclTransport(pp_group, specs)
-
-    create_pp_transport = _create_ascend_pp_transport
+    create_pp_transport = pp_transport.create_pp_transport
