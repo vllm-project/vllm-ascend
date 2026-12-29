@@ -1102,14 +1102,16 @@ class AscendSFAImpl(MLAAttentionImpl):
         # The draft cache dtype can differ from the target config.
         self.kv_cache_dtype = self.vllm_config.cache_config.cache_dtype
         self.enable_sparse_sfa_turboquant = self.kv_cache_dtype == TURBOQUANT_CACHE_DTYPE
-        self.enable_sparse_sfa_c8 = self.kv_cache_dtype in ("int8", "fp8")
+        self.enable_sparse_sfa_c8: bool = self.kv_cache_dtype in ("int8", "fp8")
         self.use_glm_int8_qsfa = (
             getattr(hf_text_config, "model_type", None) == "glm_moe_dsa"
             and get_current_hardware_profile().supports(HardwareCapability.GLM_DSA_PACKED_INT8_QSFA)
             and enable_custom_op()
         )
         if self.enable_sparse_sfa_c8:
-            self.c8_cache_dtype = kv_cache_dtype_str_to_dtype(self.kv_cache_dtype, self.vllm_config.model_config)
+            self.c8_cache_dtype: torch.dtype = kv_cache_dtype_str_to_dtype(
+                self.kv_cache_dtype, self.vllm_config.model_config
+            )
             self.tilelang_qsfa = tilelang_qsfa.initialize_qsfa(
                 self.vllm_config,
                 scale=self.scale,
