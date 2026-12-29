@@ -546,7 +546,8 @@ guide_sections:
     several KV blocks to one Prefill rank. After the write completes, repeat
     it on a different rank with a cold local cache. Check that the second
     rank's `vllm:external_prefix_cache_hits_total` and the metadata service's
-    successful GET count both increase.
+    `memcache_query_successes_total` both increase. Layerwise loads copy
+    blocks directly and can leave `memcache_get_hits_dram_total` at zero.
 
     ### Start the layerwise proxy on the Decode host
 
