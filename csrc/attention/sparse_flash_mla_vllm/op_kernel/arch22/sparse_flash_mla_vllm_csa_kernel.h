@@ -448,6 +448,11 @@ __aicore__ inline int32_t SparseFlashMlaVllmCsa<SMLAT>::CountValidCmpSparseLen(i
                    constInfo.kvHeadNum * constInfo.sparseBlockCount +
                static_cast<int64_t>(tempLoopInfo.n2Idx) * constInfo.sparseBlockCount;
     }
+    // Negative padding is a suffix. Probe the last slot within the causal
+    // bound, which can be smaller than the physical TopK row.
+    if (topKGm.GetValue(base + maxLen - 1) >= 0) {
+        return maxLen;
+    }
     int32_t lo = 0;
     int32_t hi = maxLen;
     while (lo < hi) {
