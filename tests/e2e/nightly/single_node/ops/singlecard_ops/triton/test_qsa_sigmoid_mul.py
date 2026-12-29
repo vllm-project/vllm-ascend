@@ -169,6 +169,19 @@ def test_qsa_sigmoid_mul_out_and_masked_out(rows: int, live: int) -> None:
     assert torch.count_nonzero(masked_out[live:]).item() == 0
 
 
+def test_qsa_masked_sigmoid_mul_out_rejects_short_mask_or_source() -> None:
+    src = torch.ones((4, 2, 16), dtype=torch.bfloat16, device="npu")
+    gate = torch.zeros((4, 2, 16), dtype=torch.bfloat16, device="npu")
+    out = torch.empty_like(gate)
+    short_mask = torch.tensor([True, False, True], device="npu").view(3, 1, 1)
+    with pytest.raises(ValueError, match="visible_mask"):
+        qsa_masked_sigmoid_mul_out(src, gate, short_mask, out, 4)
+    with pytest.raises(ValueError, match="source rows"):
+        qsa_masked_sigmoid_mul_out(src[:3], gate, torch.ones((4, 1, 1), dtype=torch.bool, device="npu"), out, 4)
+    with pytest.raises(ValueError, match="matching row count"):
+        qsa_masked_sigmoid_mul_out(src, gate[:3], torch.ones((4, 1, 1), dtype=torch.bool, device="npu"), out, 4)
+
+
 @torch.inference_mode()
 @pytest.mark.parametrize("kv_heads", [1, 2, 4])
 @pytest.mark.parametrize("single_tile", [False, True])

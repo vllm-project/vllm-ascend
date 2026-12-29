@@ -15,7 +15,16 @@ _MAX_TILE_ELEMENTS = 8192
 _MAX_BLOCK_ROWS = 8
 
 
-@triton.jit(do_not_specialize=["num_actual_tokens", "rows"])
+@triton.jit(
+    do_not_specialize=[
+        "src_row_stride",
+        "output_row_stride",
+        "gate_row_stride",
+        "visible_stride",
+        "rows",
+        "num_actual_tokens",
+    ]
+)
 def _qsa_sigmoid_mul_kernel(
     src_ptr,
     output_ptr,
@@ -85,7 +94,9 @@ def _run_qsa_sigmoid_mul(
     live_rows = num_actual_tokens if strict else min(max(int(num_actual_tokens), 0), rows)
     if not strict and (src.shape[0] < live_rows or (live_rows > 0 and src.shape[1] != width)):
         raise ValueError("QSA source rows must cover live tokens with matching width")
-    flat_vis = visible_mask.view(-1) if visible_mask is not None else None
+    flat_vis = visible_mask.reshape(-1) if visible_mask is not None else None
+    if flat_vis is not None and flat_vis.numel() < live_rows:
+        raise ValueError("QSA visible_mask must cover all live rows")
     if not strict and (
         output.device.type != "npu"
         or width > _MAX_TILE_ELEMENTS
@@ -163,15 +174,22 @@ def qsa_masked_sigmoid_mul_out(
     """Fuse zero-fill, visibility masking, and output sigmoid gating in one launch."""
     rows = output.shape[0]
     width = output[0].numel() if rows > 0 else 0
-    if rows and width:
-        live = min(max(int(num_actual_tokens), 0), rows, src.shape[0])
-        _run_qsa_sigmoid_mul(
-            src.view(src.shape[0], width),
-            gate.view(rows, width),
-            output.view(rows, width),
-            live,
-            visible_mask=visible_mask,
-        )
+    if gate.shape[0] != rows or (rows > 0 and gate[0].numel() != width):
+        raise ValueError("QSA output and gate must have matching row count and row width")
+    if rows == 0 or width == 0:
+        return
+    live = min(max(int(num_actual_tokens), 0), rows)
+    if src.shape[0] < live or (src.shape[0] > 0 and src[0].numel() != width):
+        raise ValueError("QSA source rows must cover live tokens with matching width")
+    if visible_mask.numel() < live:
+        raise ValueError("QSA visible_mask must cover all live rows")
+    _run_qsa_sigmoid_mul(
+        src.reshape(src.shape[0], width),
+        gate.reshape(rows, width),
+        output.reshape(rows, width),
+        live,
+        visible_mask=visible_mask,
+    )
 
 
 def _qsa_sigmoid_mul_fake(output: torch.Tensor, gate: torch.Tensor, num_actual_tokens: int) -> None:
