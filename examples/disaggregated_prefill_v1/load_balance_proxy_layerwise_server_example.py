@@ -1167,9 +1167,6 @@ async def metaserver(request: Request):
         params_by_request_id[request_id] = kv_transfer_params
         expected_request_ids = proxy_state.metaserver_expected_ids[parent_request_id]
         dispatch_task = proxy_state.metaserver_dispatch_tasks.get(parent_request_id)
-        if dispatch_task is not None and dispatch_task.done():
-            if dispatch_task.cancelled() or dispatch_task.exception() is not None:
-                dispatch_task = None
         if dispatch_task is None and all(
             expected_request_id in params_by_request_id for expected_request_id in expected_request_ids
         ):
@@ -1192,6 +1189,8 @@ async def metaserver(request: Request):
         async with proxy_state.metaserver_lock:
             dispatch_task = proxy_state.metaserver_dispatch_tasks[parent_request_id]
 
+    if dispatch_task is None or dispatch_task.cancelled():
+        raise HTTPException(status_code=502, detail="Prefill dispatch failed")
     try:
         await asyncio.shield(dispatch_task)
     except Exception as error:

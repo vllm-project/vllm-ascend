@@ -28,7 +28,7 @@ import psutil
 import pytest
 import regex as re
 import uvicorn
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.requests import ClientDisconnect
 
@@ -461,6 +461,37 @@ def test_cancelled_callback_does_not_duplicate_prefill(monkeypatch):
         finish.set()
         assert await asyncio.wait_for(second, timeout=2) == {"status": "ok"}
         assert len(calls) == 1
+        server = next(iter(state.scheduler.prefillers.values()))
+        assert server.active_tokens == server.active_kv_cache == 0
+        await state.cleanup_request_batch("parent")
+        assert not state.req_data_dict and not state.metaserver_dispatch_tasks
+        for backend in state.prefillers + state.decoders:
+            await backend.client.aclose()
+
+    asyncio.run(run())
+
+
+def test_failed_callback_does_not_redispatch_prefill(monkeypatch):
+    async def run():
+        state = proxy.ProxyState([("p", 1)], [("d", 1)])
+        monkeypatch.setattr(proxy, "proxy_state", state)
+        monkeypatch.setattr(proxy, "global_args", proxy.argparse.Namespace(max_retries=1, retry_delay=0), raising=False)
+        state.register_request_batch("parent", ["child"], {"prompt": "hi"}, 10, "/completions")
+        posts = []
+
+        def prefill(request):
+            posts.append(request.headers["x-request-id"])
+            return httpx.Response(500, json={})
+
+        await state.prefillers[0].client.aclose()
+        state.prefillers[0].client = httpx.AsyncClient(
+            base_url="http://p.invalid/v1", transport=httpx.MockTransport(prefill)
+        )
+        for _ in range(2):
+            with pytest.raises(HTTPException) as exc_info:
+                await proxy.metaserver(_FakeResponse({"request_id": "child"}))
+            assert exc_info.value.status_code == 502
+        assert posts == ["parent"]
         server = next(iter(state.scheduler.prefillers.values()))
         assert server.active_tokens == server.active_kv_cache == 0
         await state.cleanup_request_batch("parent")
