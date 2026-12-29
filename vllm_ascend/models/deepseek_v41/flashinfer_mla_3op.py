@@ -85,6 +85,16 @@ def _contiguous(tensor):
     return tensor.clone(memory_format=torch.contiguous_format)
 
 
+def _get_int32_prefix(tag, src, count, step_cache):
+    def build():
+        view = src[:count]
+        if view.dtype == torch.int32 and view.is_contiguous():
+            return view
+        return view.int().contiguous()
+
+    return _cached_step_value(step_cache, _key(tag, src, count), build)
+
+
 def _get_query_lens(cu, num_reqs, step_cache):
     return _cached_step_value(
         step_cache, _key("q", cu, num_reqs), lambda: (cu[1 : num_reqs + 1] - cu[:num_reqs]).clamp_min_(0)
@@ -215,7 +225,7 @@ def project_qkv(impl, attn, hidden_states, cos, sin, swa_metadata, *, packed_inp
     return q, (qr, descale_qr.view(torch.uint8).unflatten(-1, (-1, 2)))
 
 
-def sparse_attention(impl, attn, q, metadata, swa_cache, long_cache, selected, lengths):
+def sparse_attention(impl, attn, q, metadata, swa_cache, long_cache, selected, lengths, *, o_rope_sin=None, o_rope_cos=None):
     """Use device offsets and both original paged caches, including for replay."""
     _, sparse_mla, _ = load_flashinfer_mla_3op()
     step_cache = _get_step_cache()
@@ -223,30 +233,90 @@ def sparse_attention(impl, attn, q, metadata, swa_cache, long_cache, selected, l
     tokens = q.shape[0]
     num_reqs = swa.num_reqs
     # Clamp each request using its own device offsets, including during graph replay.
-    cu_seqlens_q = swa.query_start_loc[: num_reqs + 1].int().contiguous()
+    cu_seqlens_q = _get_int32_prefix("cu_q", swa.query_start_loc, num_reqs + 1, step_cache)
+    swa_table = _get_int32_prefix("swa_bt", swa.block_table, num_reqs, step_cache)
     q_lens = _get_query_lens(cu_seqlens_q, num_reqs, step_cache)
     ori_cu, ori_lens = _get_cu_seqlens(swa.seq_lens, num_reqs, step_cache, min_lens=q_lens)
     cmp_table = cmp_cu = cmp_lens = indices = topk = None
     if long_cache is not None:
         meta = metadata.attention
-        cmp_table = meta.block_table[:num_reqs].int().contiguous()
+        cmp_table = _get_int32_prefix("cmp_bt", meta.block_table, num_reqs, step_cache)
         cmp_cu, cmp_lens = _get_cu_seqlens(meta.cache_seq_lens, num_reqs, step_cache)
-        indices = selected[:tokens].reshape(tokens, -1).int().contiguous()
+        idx_src = selected[:tokens].reshape(tokens, -1)
+        if idx_src.dtype == torch.int32 and idx_src.is_contiguous():
+            indices = idx_src
+        else:
+            idx_key = (_key("idx", selected, tokens), impl.role.index_source_layer)
+            indices = _cached_step_value(step_cache, idx_key, lambda: idx_src.int().contiguous())
         if lengths is not None:
-            topk = lengths[:tokens].reshape(tokens).int().contiguous()
+            topk_src = lengths[:tokens].reshape(tokens)
+            if topk_src.dtype == torch.int32 and topk_src.is_contiguous():
+                topk = topk_src
+            else:
+                topk_key = (_key("topk", lengths, tokens), impl.role.index_source_layer)
+                topk = _cached_step_value(step_cache, topk_key, lambda: topk_src.int().contiguous())
 
     # Every DSpark row sees the same context and the entire draft block.
     # Causal replay instead caps each row at its own right-aligned visible length.
     draft = getattr(attn, "is_native_flashmla_draft", False)
     visible = None if draft else getattr(swa, "ori_topk_length", None)
     if visible is not None:
-        visible = visible[:tokens].reshape(tokens, 1).int().contiguous()
+        vis_src = visible[:tokens].reshape(tokens, 1)
+        if vis_src.dtype == torch.int32 and vis_src.is_contiguous():
+            visible = vis_src
+        else:
+            visible = _cached_step_value(step_cache, _key("vis", visible, tokens), lambda: vis_src.int().contiguous())
+    if o_rope_sin is not None and o_rope_cos is not None:
+        from flashinfer.catlass_dsl.models.deepseek_v4_1.mixed_quant_sparse_flash_mla import kernels as mqk
+        q_c = q.contiguous()
+        out_scale = torch.empty((tokens, q_c.shape[1], q_c.shape[2] // 32), dtype=torch.uint8, device=q_c.device)
+        sin_f32 = _get_rope_f32(o_rope_sin, tokens, step_cache)
+        cos_f32 = _get_rope_f32(o_rope_cos, tokens, step_cache)
+        with torch.npu.device(q_c.device):
+            prepared = mqk.prepare_run_records(
+                q_c,
+                ori_kv=swa_cache.view(torch.uint8),
+                cmp_kv=None if long_cache is None else long_cache.view(torch.uint8),
+                cmp_sparse_indices=indices,
+                ori_block_table=swa_table,
+                cmp_block_table=cmp_table,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_ori_kv=ori_cu,
+                cu_seqlens_cmp_kv=cmp_cu,
+                seqused_q=None,
+                seqused_ori_kv=ori_lens,
+                seqused_cmp_kv=cmp_lens,
+                cmp_topk_length=topk,
+                sinks=attn._fi3op_sinks,
+                cmp_ratio=impl.role.compress_ratio if long_cache is not None else 1,
+                ori_mask_mode=5 if draft else 4,
+                cmp_mask_mode=0,
+                ori_win_left=attn.window_size if draft else attn.window_size - 1,
+                ori_win_right=0,
+                ori_topk_length=visible,
+                layout_q="TND",
+                layout_kv="PA_BBND",
+                softmax_scale=attn.softmax_scale,
+                return_softmax_lse=False,
+                o_rope_sin=sin_f32,
+                o_rope_cos=cos_f32,
+                out_scale=out_scale,
+            )
+        attn_out = prepared.output
+        if attn_out.dtype == torch.float8_e4m3fn:
+            if draft or not swa.num_prefills:
+                _zero_tail_rows(attn_out.view(torch.uint8), cu_seqlens_q, num_reqs)
+                _zero_tail_rows(out_scale, cu_seqlens_q, num_reqs)
+            return attn_out, out_scale
+        if draft or not swa.num_prefills:
+            _zero_tail_rows(attn_out, cu_seqlens_q, num_reqs)
+        return attn_out, None
     attn_out, _ = sparse_mla(
         q.contiguous(),
         swa_cache.view(torch.uint8),
         None if long_cache is None else long_cache.view(torch.uint8),
         indices,
-        swa.block_table[:num_reqs].int().contiguous(),
+        swa_table,
         cmp_table,
         cu_seqlens_q,
         ori_cu,

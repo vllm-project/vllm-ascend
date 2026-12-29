@@ -14,6 +14,7 @@ from vllm.triton_utils import triton
 from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.dsa_v1 import oproj_tp_enable
 from vllm_ascend.attention.dsa_v41 import (
     AscendDSAV41Impl,
     dsv4_dsa_overlap_stream,
@@ -55,12 +56,21 @@ _WO_GROUP_OUT = 1024
 _WO_HIDDEN = 5120
 _WO_MID = _WO_GROUPS * _WO_GROUP_OUT
 _DEFAULT_DEEPGEMM_FUSED_WO_CUBE_COUNTS = (32, 36)
+_FLASHINFER_EPILOGUE_EAGER_MAX_TOKENS = 512
 
 
 def _supports_deepgemm_fused_wo() -> bool:
     """Return True when the installed DeepGEMM fused Wo kernel supports this NPU."""
     cube_cores = get_npu_cube_core_num()
     return cube_cores is None or cube_cores in _DEFAULT_DEEPGEMM_FUSED_WO_CUBE_COUNTS
+
+
+def _uses_flashinfer_epilogue_wo(vllm_config) -> bool:
+    """Use ``mla_epilogue_950`` for graphed or small-batch decode; keep native Wo for eager large-chunk prefill."""
+    cg_mode = vllm_config.compilation_config.cudagraph_mode
+    if cg_mode is not None and cg_mode != CUDAGraphMode.NONE:
+        return True
+    return vllm_config.scheduler_config.max_num_batched_tokens <= _FLASHINFER_EPILOGUE_EAGER_MAX_TOKENS
 
 
 def prepare_wo_weight(layer, block_size: int) -> None:
@@ -139,6 +149,38 @@ def project_wo(projector, values: torch.Tensor, scale: torch.Tensor, out: torch.
     wa = (projector.wo_a.weight, projector.wo_a.weight_scale)
     wb = (projector.wo_b.weight, projector.wo_b.weight_scale)
     project((values, scale), wa, wb, out)
+
+
+def _supports_deepgemm_fp8_wo() -> bool:
+    try:
+        dg = load_deepgemm()
+    except Exception:
+        return False
+    return hasattr(dg, "fp8_einsum") and hasattr(dg, "fp8_fp4_gemm_nt")
+
+
+def project_wo_deepgemm_fp8(projector, values: torch.Tensor, scale: torch.Tensor, out: torch.Tensor) -> None:
+    dg = load_deepgemm()
+    t, g = values.shape[0], values.shape[1]
+    if scale.dtype == torch.int16:
+        a_sf = scale
+    else:
+        a_sf = scale.view(torch.uint8).reshape(t, g, -1).view(torch.int16).permute(1, 2, 0).contiguous().permute(2, 0, 1)
+    mid_fp8 = torch.empty((t, g, _WO_GROUP_OUT), dtype=torch.float8_e4m3fn, device=values.device)
+    mid_sf = torch.empty((_WO_MID // 64, t), dtype=torch.int16, device=values.device).T
+    dg.fp8_einsum(
+        "bhr,hdr->bhd",
+        (values, a_sf),
+        (projector.wo_a.weight, projector.wo_a.weight_scale),
+        (mid_fp8, mid_sf),
+        recipe=(1, 1, MX_GROUP_SIZE),
+    )
+    dg.fp8_fp4_gemm_nt(
+        (mid_fp8.view(t, _WO_MID), mid_sf),
+        (projector.wo_b.weight, projector.wo_b.weight_scale),
+        out,
+        recipe=(1, 1, MX_GROUP_SIZE),
+    )
 
 
 class FlashMLAPrefillWorkspace(NamedTuple):
@@ -242,9 +284,10 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         for field in ("wqa", "wqb", "wkv", "sa", "sb", "skv", "gamma_qr", "gamma_kv", "sinks"):
             if getattr(attn, f"_fi3op_{field}", None) is None:
                 raise RuntimeError(f"28-core FlashInfer MLA QKV weight or scale not prepared: {field}")
-        for name in ("wo_a", "wo_b"):
-            if getattr(getattr(projector, name), "_fi3op_wo_scale", None) is None:
-                raise RuntimeError(f"28-core FlashInfer MLA {name} scale was not prepared")
+        if getattr(projector, "_use_flashinfer_epilogue_wo", False):
+            for name in ("wo_a", "wo_b"):
+                if getattr(getattr(projector, name), "_fi3op_wo_scale", None) is None:
+                    raise RuntimeError(f"28-core FlashInfer MLA {name} scale was not prepared")
         return True
 
     def _fused_qkv(self, attn, hidden_states, cos, sin, local_metadata, *, packed_input=None):
@@ -362,8 +405,23 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         ):
             raise ValueError("DeepSeek V4.1 FlashMLA requires the eight-group MXFP8 WoA projection")
         projector._use_flashinfer_3op = flashinfer_mla_3op.should_use_flashinfer_mla_3op()
-        if projector._use_flashinfer_3op or (
-            is_pd_decode_recompute_scheduler_enabled(vllm_config) and _supports_deepgemm_fused_wo()
+        projector._use_flashinfer_epilogue_wo = projector._use_flashinfer_3op and _uses_flashinfer_epilogue_wo(
+            vllm_config
+        )
+        projector._use_deepgemm_fp8_wo = (
+            projector._use_flashinfer_3op
+            and not projector._use_flashinfer_epilogue_wo
+            and not oproj_tp_enable()
+            and _supports_deepgemm_fp8_wo()
+        )
+        if (
+            projector._use_flashinfer_epilogue_wo
+            or projector._use_deepgemm_fp8_wo
+            or (
+                not projector._use_flashinfer_3op
+                and is_pd_decode_recompute_scheduler_enabled(vllm_config)
+                and _supports_deepgemm_fused_wo()
+            )
         ):
             for layer in (projector.wo_a, projector.wo_b):
                 method = layer.quant_method
@@ -373,7 +431,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                     raise ValueError("FlashMLA fused Wo requires a DeepSeek MXFP8 linear method")
                 layer.quant_method = _FlashMLAWoLinearMethod(method.quant_method)
                 layer._flashmla_fused_wo = True
-                layer._use_flashinfer_3op = projector._use_flashinfer_3op
+                layer._use_flashinfer_3op = projector._use_flashinfer_epilogue_wo
 
     @classmethod
     def _normalize_kv(cls, attn, projected_kv, cos, sin):
@@ -851,11 +909,45 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                     lengths = attn.shared_state.topk_lengths[:num_tokens]
             projected = output[:num_tokens]
             if use_flashinfer:
-                attn_out = flashinfer_mla_3op.sparse_attention(
-                    self, attn, q, metadata, swa_cache, long_cache, selected, lengths
-                )
                 cos, sin = metadata.rope(attn.rotary_emb.layername, num_tokens)
-                flashinfer_mla_3op.project_wo(projector, attn_out, cos, sin, projected)
+                if getattr(projector, "_use_flashinfer_epilogue_wo", False):
+                    attn_out = flashinfer_mla_3op.sparse_attention(
+                        self, attn, q, metadata, swa_cache, long_cache, selected, lengths
+                    )
+                    flashinfer_mla_3op.project_wo(projector, attn_out, cos, sin, projected)
+                elif getattr(projector, "_use_deepgemm_fp8_wo", False):
+                    attn_out, attn_scale = flashinfer_mla_3op.sparse_attention(
+                        self, attn, q, metadata, swa_cache, long_cache, selected, lengths,
+                        o_rope_sin=sin, o_rope_cos=cos,
+                    )
+                    if attn_scale is not None:
+                        values = attn_out.view(num_tokens, projector.n_local_groups, -1)
+                        project_wo_deepgemm_fp8(projector, values, attn_scale, projected)
+                    else:
+                        AscendDSAV41Impl._apply_rotary(attn, attn_out, cos, sin, inverse=True)
+                        xf, xs = torch_npu.npu_dynamic_mx_quant(
+                            attn_out.view(num_tokens, projector.n_local_groups, -1),
+                            dst_type=torch.float8_e4m3fn, round_mode="rint", scale_alg=0,
+                        )
+                        project_wo_deepgemm_fp8(projector, xf, xs, projected)
+                elif not oproj_tp_enable():
+                    attn_out, attn_scale = flashinfer_mla_3op.sparse_attention(
+                        self, attn, q, metadata, swa_cache, long_cache, selected, lengths,
+                        o_rope_sin=sin, o_rope_cos=cos,
+                    )
+                    if attn_scale is not None:
+                        values = attn_out.view(num_tokens, projector.n_local_groups, -1)
+                        scale = attn_scale.view(num_tokens, projector.n_local_groups, -1, 2)
+                        projected.copy_(project_wo_from_fp8(projector, values, scale))
+                    else:
+                        AscendDSAV41Impl._apply_rotary(attn, attn_out, cos, sin, inverse=True)
+                        projector._forward_o_proj(attn_out, projected)
+                else:
+                    attn_out = flashinfer_mla_3op.sparse_attention(
+                        self, attn, q, metadata, swa_cache, long_cache, selected, lengths
+                    )
+                    AscendDSAV41Impl._apply_rotary(attn, attn_out, cos, sin, inverse=True)
+                    projector._forward_o_proj(attn_out, projected)
                 stage = "DSpark draft" if native_draft else ("prefill" if swa.num_prefills else "decode")
                 logger.info_once(
                     "DeepSeek V4.1 FlashInfer MLA 3-op dispatched for %s (paged KV, compress_ratio=%d)",
@@ -873,7 +965,8 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                     projected.copy_(project_wo_from_fp8(projector, values, scale))
             else:
                 self._prefill(attn, q, positions, metadata, swa_cache, long_cache, selected, lengths, projector, output)
-            output[num_tokens:].zero_()
+            if num_tokens < output.shape[0]:
+                output[num_tokens:].zero_()
         else:
             output.zero_()
         maybe_save_kv_layer_to_connector(attn.v41_layer_name, swa_cache)
