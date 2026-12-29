@@ -146,6 +146,11 @@ stream and consumes CPU and pinned memory. Compare latency and throughput with
 your workload. Smaller batches, graph execution and unsupported layouts keep
 their existing lookup paths.
 
+With a positive threshold, startup logs a warning if the device lacks native
+MXFP8 support, TP splits the table, there are no DP or PCP peers to share it,
+or DeepEP shards the rows across DP ranks. In these cases, Engram keeps its
+usual lookup path.
+
 Configure Engram in one `--additional-config` object. Generic storage options
 reuse vLLM's `EngramConfig` defaults and validation. For example,
 `{"engram_config":{"cpu_offload":true}}` retains Host UVA, while

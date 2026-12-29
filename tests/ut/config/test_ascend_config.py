@@ -2835,6 +2835,42 @@ class TestKVPPConfig(TestBase):
 
 
 class TestEngramSharedMemoryDefaults(TestBase):
+    def test_cpu_gather_fallback_warning(self):
+        for device, dp, pcp, tp, threshold, reason in (
+            (AscendDeviceType.A2, 2, 1, 1, 1024, "MXFP8"),
+            (AscendDeviceType.A5, 2, 1, 2, 1024, "TP=2"),
+            (AscendDeviceType.A5, 1, 1, 1, 1024, "DP=1 and PCP=1"),
+            (AscendDeviceType.A5, 2, 1, 1, 1024, None),
+            (AscendDeviceType.A5, 1, 2, 1, 1024, None),
+            (AscendDeviceType.A2, 1, 1, 1, 0, None),
+        ):
+            with self.subTest(device=device, dp=dp, pcp=pcp, tp=tp, threshold=threshold):
+                config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+                assert isinstance(config.model_config, SimpleNamespace)
+                config.model_config.architecture = "DeepseekV41ForCausalLM"
+                config.model_config.hf_text_config.engram_layer_ids = [1]
+                config.parallel_config.data_parallel_size = dp
+                config.parallel_config.prefill_context_parallel_size = pcp
+                config.parallel_config.tensor_parallel_size = tp
+                config.engram_config = SimpleNamespace(cpu_offload=True, dp_shared_memory=True)
+                with (
+                    patch(
+                        "vllm_ascend.ascend_config.get_current_hardware_profile",
+                        return_value=get_hardware_profile(device),
+                    ),
+                    patch("vllm_ascend.ascend_config.logger.warning_once") as warn,
+                ):
+                    AscendConfig(
+                        engram_cpu_gather_min_tokens=threshold,
+                        sparse_kv_offload_config=SparseKVOffloadConfig(),
+                    ).derive_and_validate(config)
+                messages = [c.args[0] for c in warn.call_args_list if "engram_cpu_gather_min_tokens" in c.args[0]]
+                if reason is None:
+                    self.assertEqual(messages, [])
+                else:
+                    self.assertEqual(len(messages), 1)
+                    self.assertIn(reason, messages[0])
+
     def test_deepseek_cpu_tables_require_sharing_with_dp_or_pcp(self):
         from vllm.config import EngramConfig
 

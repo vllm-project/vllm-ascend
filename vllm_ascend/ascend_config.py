@@ -1005,6 +1005,20 @@ class AscendConfig:
                 raise ValueError(
                     "engram_cpu_gather_min_tokens requires local DeepSeek V4.1 cpu_offload and dp_shared_memory"
                 )
+            parallel = vc.parallel_config
+            # DP x PCP peers share a complete TP shard, so engine DP can exceed one.
+            fallback_reason = None
+            if not get_current_hardware_profile().supports(HardwareCapability.ENGRAM_MXFP8):
+                fallback_reason = "the device does not support native MXFP8 Engram tables"
+            elif parallel.tensor_parallel_size != 1:
+                fallback_reason = f"CPU gathering requires TP=1 (got TP={parallel.tensor_parallel_size})"
+            elif parallel.data_parallel_size == parallel.prefill_context_parallel_size == 1:
+                fallback_reason = "DP=1 and PCP=1 leave no peers to share the Engram table"
+            if fallback_reason:
+                logger.warning_once(
+                    f"Ignoring engram_cpu_gather_min_tokens because {fallback_reason}. "
+                    "Falling back to the standard Engram lookup."
+                )
         if isinstance(shared_config, SharedEngramConfig) and shared_config.backend == "a3":
             if not engram_config or not engram_config.cpu_offload:
                 raise ValueError("shared_engram requires Engram cpu_offload")

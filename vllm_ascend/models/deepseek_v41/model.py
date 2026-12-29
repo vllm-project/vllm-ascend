@@ -32,6 +32,7 @@ from vllm.distributed import (
 )
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import logger
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -1654,6 +1655,11 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     storage_dtypes=tuple(storage_dtypes.values()),
                     has_shared_pool=shared_config is not None or offload_config is not None,
                 )
+                if deep_ep_offload and self._engram_cpu_gather_min_tokens:
+                    logger.warning_once(
+                        "Ignoring engram_cpu_gather_min_tokens because DeepEP shards Engram rows across DP ranks. "
+                        "CPU gathering requires unsharded tables. Falling back to the DeepEP lookup."
+                    )
                 for slot, (layer_id, rows) in enumerate(zip(config.engram_layer_ids, config.engram_num_embeddings)):
                     if layer_id not in self.local_engram_layer_ids:
                         continue

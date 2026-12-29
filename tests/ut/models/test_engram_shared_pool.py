@@ -493,8 +493,11 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
     assert owner.closed
 
 
-@pytest.mark.parametrize("dp_shared_memory", [False, True])
-def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
+@pytest.mark.parametrize(
+    "dp_shared_memory,deep_ep,threshold",
+    [(False, False, 0), (True, False, 0), (True, False, 1024), (True, True, 0), (True, True, 1024)],
+)
+def test_no_pool_model_selects_host_storage_and_initializes_replay(dp_shared_memory, deep_ep, threshold):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/deepseek_v41/model.py"
     model = next(
         n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "DeepseekV41Model"
@@ -517,6 +520,7 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
         engram_weight_root="unused",
         engram_root="unused",
         engram_dp_shared_memory=dp_shared_memory,
+        _engram_cpu_gather_min_tokens=threshold,
         layers=[layer],
         engram_offload_pool=None,
         local_engram_layer_ids=(0,),
@@ -540,6 +544,8 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
     rotation = torch.stack([torch.eye(32), -torch.eye(32)])
     replay = object()
     embedding_options = []
+    warnings = []
+    mxfp8 = deep_ep or threshold > 0
 
     class Embedding:
         def __init__(self, *args, **kwargs):
@@ -561,13 +567,14 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
         torch=torch,
         AscendParallelEngramEmbedding=Embedding,
         preflight_engram_checkpoint=lambda *args: None,
-        engram_storage_dtype=lambda *args: torch.int8,
+        engram_storage_dtype=lambda *args: torch.float8_e4m3fn if mxfp8 else torch.int8,
         get_current_hardware_profile=lambda: types.SimpleNamespace(
-            supports=lambda capability: capability == "host_vmm"
+            supports=lambda capability: capability == ("mxfp8" if mxfp8 else "host_vmm")
         ),
         HardwareCapability=types.SimpleNamespace(ENGRAM_MXFP8="mxfp8", ENGRAM_LOCAL_HOST_VMM="host_vmm"),
         remote_reader=None,
-        should_use_deep_ep_host_offload=lambda *args, **kwargs: False,
+        should_use_deep_ep_host_offload=lambda *args, **kwargs: deep_ep,
+        logger=types.SimpleNamespace(warning_once=warnings.append),
         get_ascend_config=lambda: types.SimpleNamespace(multistream_engram_overlap=False),
         EngramSharedInitError=type("EngramSharedInitError", (RuntimeError,), {}),
         get_rotation_path=lambda _: "rotation",
@@ -584,7 +591,12 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
     assert len(embedding_options) == 1
     options = embedding_options[0]
     assert options.get("local_vmm", False) is False
-    assert options["deep_ep_offload"] is False
+    assert options["deep_ep_offload"] is deep_ep
+    if deep_ep and threshold:
+        assert len(warnings) == 1
+        assert "engram_cpu_gather_min_tokens" in warnings[0] and "DeepEP" in warnings[0]
+    else:
+        assert not warnings
     assert options["dp_shared_memory"] is dp_shared_memory
     assert options["offload_pool"] is None
     assert options["remote_reader"] is None
