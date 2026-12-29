@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import torch
-
 from vllm_ascend.ops.add_rms_norm_qkv import can_use_add_rms_norm_qkv
 
 
