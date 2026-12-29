@@ -679,8 +679,6 @@ class NPUPlatform(Platform):
         apply_model_overrides(vllm_config)
         _fix_upstream_eplb_config(vllm_config, ascend_config)
         _configure_scheduler(vllm_config, ascend_config)
-        # TODO(vllm-project/vllm): [PATCH] Keep the default scheduler once it supports separate tree budgets.
-        enforce_tree_scheduler(vllm_config)
         _update_compilation_modes(vllm_config, ascend_config)
         _setup_compile_backend(
             vllm_config,
@@ -1493,6 +1491,17 @@ def _configure_scheduler(vllm_config: VllmConfig, ascend_config) -> None:
                 decoder_append_prefill=decoder_append,
             )
             vllm_config.scheduler_config = recompute_scheduler_config
+
+    # These policies replace the scheduler later in _setup_worker_and_scheduler or patch schedule() directly.
+    enforce_tree_scheduler(
+        vllm_config,
+        has_scheduler_override=(
+            scheduler_extension_config.enable_balance_scheduling
+            or scheduler_extension_config.batch_job_sched_config.enabled
+            or dyntra_lb_config.enabled
+            or decoder_append
+        ),
+    )
 
 
 def _validate_decoder_append_prefill_policies(vllm_config, config) -> None:

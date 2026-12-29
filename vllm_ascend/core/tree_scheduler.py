@@ -5,6 +5,8 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler, SpecDecodingStats
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.metrics.stats import RequestSpecDecodeMetrics
+from vllm.v1.request import Request
 
 from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 
@@ -19,20 +21,32 @@ class TreeScheduler(Scheduler):
         super().__init__(*args, **kwargs)
         self.draft_depth = self.num_spec_tokens
         tree_cfg = get_tree_spec_config(self.vllm_config)
-        assert tree_cfg is not None and tree_cfg.budget is not None
+        if tree_cfg is None or tree_cfg.budget is None:
+            raise ValueError("TreeScheduler requires tree_spec_config.budget")
         self.num_spec_tokens = tree_cfg.budget
         # Keep DFlash2's original KV lookahead beyond the target query.
         assert self.num_lookahead_tokens is not None
         step_tokens = 1 + self.num_spec_tokens + self.num_lookahead_tokens
-        self._spec_decode_step_blocks = sum(
-            cdiv(step_tokens, block_size)
-            for group, block_size in zip(
-                self.kv_cache_config.kv_cache_groups,
-                self.kv_cache_manager.coordinator.group_block_sizes,
-                strict=True,
+        if hasattr(self, "_decode_step_tokens"):
+            self._decode_step_tokens = step_tokens
+        # TODO(vllm-project/vllm#75724): Drop block-based reservation once v0.36.0 support ends.
+        if hasattr(self, "_spec_decode_step_blocks"):
+            self._spec_decode_step_blocks = sum(
+                cdiv(step_tokens, block_size)
+                for group, block_size in zip(
+                    self.kv_cache_config.kv_cache_groups,
+                    self.kv_cache_manager.coordinator.group_block_sizes,
+                    strict=True,
+                )
+                if not issubclass(group.manager_cls, MambaManager)
             )
-            if not issubclass(group.manager_cls, MambaManager)
-        )
+
+    def add_request(self, request: Request) -> None:
+        # Only a single path can be accepted. Preserve accumulated metrics on streaming updates.
+        is_new = request.request_id not in self.requests
+        super().add_request(request)
+        if is_new and request.spec_decode_metrics is not None:
+            request.spec_decode_metrics = RequestSpecDecodeMetrics.new(self.draft_depth)
 
     # TODO(vllm-project/vllm): [PATCH] Delegate once vLLM separates tree totals from per-depth counters.
     def make_spec_decoding_stats(

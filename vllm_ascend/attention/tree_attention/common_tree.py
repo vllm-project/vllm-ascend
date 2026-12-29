@@ -135,7 +135,7 @@ def max_decode_width(vllm_config: VllmConfig) -> int:
 
 
 # TODO(vllm-project/vllm): [PATCH] Remove with TreeScheduler when vLLM handles separate tree budgets.
-def enforce_tree_scheduler(vllm_config: VllmConfig) -> None:
+def enforce_tree_scheduler(vllm_config: VllmConfig, *, has_scheduler_override: bool = False) -> None:
     tree = get_tree_spec_config(vllm_config)
     if tree is None or tree.budget in (None, vllm_config.num_speculative_tokens):
         return
@@ -144,6 +144,6 @@ def enforce_tree_scheduler(vllm_config: VllmConfig) -> None:
         "vllm_ascend.core.tree_scheduler.TreeScheduler",
         "vllm_ascend.core.tree_scheduler.TreeAsyncScheduler",
     )
-    if runtime_scheduler.scheduler_cls is not None and runtime_scheduler.scheduler_cls not in tree_schedulers:
+    if has_scheduler_override or runtime_scheduler.scheduler_cls not in (None, *tree_schedulers):
         raise ValueError("MegaTree requires the standard scheduler")
     runtime_scheduler.scheduler_cls = tree_schedulers[bool(runtime_scheduler.async_scheduling)]
