@@ -14,29 +14,30 @@ HAS_SLICE_OPS = callable(getattr(cann, "extract_slice", None)) and callable(geta
 
 
 def supports_strided_conv_views(qkvz, ba, core, weights, state, slots, starts, channels, heads, dim, tokens, window):
-    """Check tensor metadata only, before any write or device-side read."""
-    if qkvz.ndim != 2 or ba.ndim != 2 or state.ndim != 3 or slots.ndim not in (1, 2):
+    """Validate tensor metadata only, before any write or device-side read."""
+    if not HAS_SLICE_OPS or qkvz.ndim != 2 or ba.ndim != 2 or state.ndim != 3 or slots.ndim not in (1, 2):
         return False
     rows = qkvz.size(0)
+    int_dtypes = (torch.int32, torch.int64)
     return (
-        qkvz.shape == (rows, channels + heads * dim)
+        1 <= window <= 4
+        and qkvz.shape == (rows, channels + heads * dim)
         and ba.shape == (rows, 2 * heads)
-        and qkvz.stride(1) == ba.stride(1) == 1
+        and core.shape == (rows, heads, dim)
         and weights.shape == (4, channels)
-        and weights.is_contiguous()
         and state.size(1) >= 2 + window
         and state.size(2) == channels
-        and state.stride(2) == 1
+        and qkvz.stride(1) == ba.stride(1) == state.stride(2) == 1
         and state.stride(1) >= channels
         and state.stride(0) >= (state.size(1) - 1) * state.stride(1) + channels
-        and core.shape == (rows, heads, dim)
+        and weights.is_contiguous()
         and core.is_contiguous()
         and qkvz.dtype == weights.dtype == state.dtype == core.dtype == torch.bfloat16
         and (slots.ndim == 1 or slots.size(1) > 0)
         and starts.shape == (slots.size(0) + 1,)
-        and slots.dtype in (torch.int32, torch.int64)
-        and starts.dtype in (torch.int32, torch.int64)
-        and qkvz.device == ba.device == weights.device == state.device == core.device == slots.device == starts.device
+        and slots.dtype in int_dtypes
+        and starts.dtype in int_dtypes
+        and all(t.device == qkvz.device for t in (ba, core, weights, state, slots, starts))
         and 0 < tokens <= min(rows, slots.size(0) * window)
     )
 
@@ -70,8 +71,7 @@ def _decode_conv_kernel(
     length = tl.load(starts_ptr + (req + 1) * stride_start) - start
     slot = tl.load(slots_ptr + req * stride_index).to(tl.int64)
 
-    # An empty request has no verify program that writes its unused graph rows.
-    # Initialize the uncovered suffix of both outputs in this launch.
+    # Clear uncovered graph-replay suffix rows for both outputs.
     live_end = tl.load(starts_ptr + tl.num_programs(0) * stride_start)
     tail = live_end + req * 4 + rows
     if live_end + req * 4 < num_tokens:
@@ -82,8 +82,8 @@ def _decode_conv_kernel(
         return
     row_mask = rows < length
     if C % BLOCK_C:
-        row_mask = row_mask & (cols[None, :] < C)
         col_mask = cols[None, :] < C
+        row_mask = row_mask & col_mask
     else:
         col_mask = None
     out = out_ptr + (start + rows) * C + cols[None, :]
@@ -92,18 +92,15 @@ def _decode_conv_kernel(
         return
 
     state = state_ptr + slot * stride_slot + cols[None, :]
-    history_mask = rows < 3
-    if C % BLOCK_C:
-        history_mask = history_mask & (cols[None, :] < C)
+    history_mask = (rows < 3) & col_mask if C % BLOCK_C else rows < 3
     history = tl.load(state + rows * stride_history, mask=history_mask, other=0)
     weights = tl.load(weight_ptr + rows * C + cols[None, :], mask=col_mask).to(tl.float32)
     x = x_ptr + (start + rows) * stride_x + cols[None, :]
-    # Full rows use a single unmasked 2-D transfer on aligned channel tiles.
-    # Graph replay can shorten requests after a uniform batch was captured.
     if UNIFORM_FOUR and length == 4:
         inputs = tl.load(x, mask=col_mask)
     else:
         inputs = tl.load(x, mask=row_mask, other=0)
+
     h0 = cann.extract_slice(history, (0, 0), (1, BLOCK_C), (1, 1)).to(tl.float32)
     h1 = cann.extract_slice(history, (1, 0), (1, BLOCK_C), (1, 1)).to(tl.float32)
     h2 = cann.extract_slice(history, (2, 0), (1, BLOCK_C), (1, 1)).to(tl.float32)
@@ -123,7 +120,6 @@ def _decode_conv_kernel(
     y = cann.insert_slice(y, x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3, (3, 0), (1, BLOCK_C), (1, 1))
     if SILU:
         y = y * tl.sigmoid(y)
-
     y = y.to(tl.bfloat16)
 
     # compact_conv_state selects three rows starting at accept - 1.
@@ -152,29 +148,18 @@ def fused_strided_conv1d(
     out = qkv.new_empty((tokens, channels))
     if not tokens:
         return out
-    if slots.ndim == 2:
-        slots = slots[:, 0]
+    slots = slots[:, 0] if slots.ndim == 2 else slots
     requests = slots.shape[0]
     block = 1024 if channels % 1024 == 0 else 512 if channels % 512 == 0 else 256
-    _decode_conv_kernel[(requests, triton.cdiv(channels, block))](
-        qkv,
-        state,
-        weights,
-        slots,
-        starts,
-        out,
-        verify_out,
-        qkv.stride(0),
-        state.stride(0),
-        state.stride(1),
-        slots.stride(0),
-        starts.stride(0),
-        tokens,
-        state.size(0),
+    strides = (qkv.stride(0), state.stride(0), state.stride(1), slots.stride(0), starts.stride(0))
+    kw = dict(
         C=channels,
         V=verify_out.shape[-2] * verify_out.shape[-1],
         BLOCK_C=block,
         UNIFORM_FOUR=window == 4 and tokens == 4 * requests,
         SILU=silu,
+    )
+    _decode_conv_kernel[(requests, triton.cdiv(channels, block))](
+        qkv, state, weights, slots, starts, out, verify_out, *strides, tokens, state.size(0), **kw
     )
     return out

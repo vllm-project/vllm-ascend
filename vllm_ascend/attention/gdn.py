@@ -63,11 +63,7 @@ from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fl
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import supports_gdn_prepare
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
-from vllm_ascend.ops.triton.gdn.fused_strided_conv1d import (
-    HAS_SLICE_OPS,
-    fused_strided_conv1d,
-    supports_strided_conv_views,
-)
+from vllm_ascend.ops.triton.gdn.fused_strided_conv1d import fused_strided_conv1d, supports_strided_conv_views
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
@@ -867,38 +863,31 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if has_spec_decode:
             spec_causal_conv1d_meta = attn_metadata.spec_decode_metadata.spec_causal_conv1d
             spec_query_start_loc_device = spec_causal_conv1d_meta.query_start_loc
-            if strided_conv:
-                verify_out = torch.empty_like(core_attn_out[:num_actual_tokens]).unsqueeze(0)
-                output_spec = fused_strided_conv1d(
-                    mixed_qkv_spec,
-                    self_kv_cache[0],
-                    conv_weights_T,
-                    spec_causal_conv1d_meta.cache_indices,
-                    spec_query_start_loc_device,
-                    verify_out,
-                    self.num_spec + 1,
-                    bool(self.activation),
-                )
-            else:
-                output_spec = torch.empty_like(mixed_qkv_spec)
-                conv_update = (
-                    causal_conv1d_update_varlen
-                    if attn_metadata.spec_decode_metadata.use_upstream_conv
-                    else causal_conv1d_update
-                )
-                output_spec = conv_update(
-                    mixed_qkv_spec,
-                    self_kv_cache[0],
-                    conv_weights_T,
-                    bias=self.conv1d.bias,
-                    activation="silu" if self.activation else None,
-                    conv_state_indices=_normalize_causal_cache_indices(spec_causal_conv1d_meta.cache_indices),
-                    num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens,
-                    query_start_loc=spec_query_start_loc_device,
-                    max_query_len=self.num_spec + 1,
-                    null_block_id=0,
-                    out=output_spec,
-                )
+        if has_spec_decode and strided_conv:
+            verify_out = core_attn_out[:num_actual_tokens].unsqueeze(0)
+            idx, loc = spec_causal_conv1d_meta.cache_indices, spec_query_start_loc_device
+            args = (mixed_qkv_spec, self_kv_cache[0], conv_weights_T, idx, loc, verify_out)
+            mixed_qkv_spec = fused_strided_conv1d(*args, self.num_spec + 1, bool(self.activation))
+        elif has_spec_decode:
+            output_spec = torch.empty_like(mixed_qkv_spec)
+            conv_update = (
+                causal_conv1d_update_varlen
+                if attn_metadata.spec_decode_metadata.use_upstream_conv
+                else causal_conv1d_update
+            )
+            output_spec = conv_update(
+                mixed_qkv_spec,
+                self_kv_cache[0],
+                conv_weights_T,
+                bias=self.conv1d.bias,
+                activation="silu" if self.activation else None,
+                conv_state_indices=_normalize_causal_cache_indices(spec_causal_conv1d_meta.cache_indices),
+                num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens,
+                query_start_loc=spec_query_start_loc_device,
+                max_query_len=self.num_spec + 1,
+                null_block_id=0,
+                out=output_spec,
+            )
             mixed_qkv_spec = output_spec
 
         # A head-sharded layer already sees every request in causal order.
@@ -1477,51 +1466,34 @@ def qwen_gdn_attention_core_norm_with_output_fake(
     return None
 
 
-def _prepare_packed_gdn(layer, qkvz, ba, core_out, is_prefill, *, scatter=False):
+def _prepare_packed_gdn(layer, qkvz, ba, core_out, is_prefill, scatter=False):
     channels = (2 * layer.key_dim + layer.value_dim) // layer.tp_size
-    heads = layer.num_v_heads // layer.tp_size
-    if HAS_SLICE_OPS and not is_prefill and getattr(layer, "use_gdn_recoverssm", False):
-        metadata = get_forward_context().attn_metadata
-        meta = metadata.get(layer.prefix) if isinstance(metadata, dict) else None
-        if (
-            isinstance(meta, AscendGDNRecoverSSMMetadata)
-            and meta.num_spec_decodes > 0
-            and meta.num_prefills == meta.num_decodes == 0
-            and meta.checkpoint is None
-            and not getattr(layer, "_ascend_internal_checkpoint_enabled", False)
-            and not uses_tilelang_gdn_recovery(getattr(layer, "vllm_config", None))
-            and not meta.spec_decode_metadata.use_upstream_conv
-            and getattr(layer, "conv_kernel_size", None) == 4
-            and not getattr(layer, "gqa_interleaved_layout", True)
-            and layer.conv1d.bias is None
-            and 1 <= layer.num_spec + 1 <= 4
-        ):
-            conv = meta.spec_decode_metadata.spec_causal_conv1d
-            if supports_strided_conv_views(
-                qkvz,
-                ba,
-                core_out,
-                _get_packed_conv_weights(layer),
-                layer.kv_cache[0],
-                conv.cache_indices,
-                conv.query_start_loc,
-                channels,
-                heads,
-                layer.head_v_dim,
-                meta.num_actual_tokens,
-                layer.num_spec + 1,
-            ):
-                qkv, z = qkvz.split((channels, heads * layer.head_v_dim), dim=1)
-                b, a = ba.split(heads, dim=1)
-                # Legacy prepare initializes core_out. Norm writes the live prefix;
-                # the scatter variant writes a separate tensor instead.
-                if scatter:
-                    core_out.zero_()
-                elif meta.num_actual_tokens < core_out.size(0):
-                    core_out[meta.num_actual_tokens :].zero_()
-                return qkv, z.unflatten(1, (heads, layer.head_v_dim)), b, a, {"strided_conv": True}
-    qkv, z, b, a, _ = fused_gdn_prepare(qkvz, ba, channels, heads, layer.head_v_dim, core_attn_out=core_out)
-    return qkv, z, b, a, {}
+    heads, dim = layer.num_v_heads // layer.tp_size, layer.head_v_dim
+    metadata = get_forward_context().attn_metadata
+    meta = metadata.get(layer.prefix) if not is_prefill and isinstance(metadata, dict) else None
+    if (
+        isinstance(meta, AscendGDNRecoverSSMMetadata)
+        and getattr(layer, "use_gdn_recoverssm", False)
+        and meta.num_spec_decodes > 0
+        and meta.num_prefills == meta.num_decodes == 0
+        and not (meta.checkpoint or getattr(layer, "_ascend_internal_checkpoint_enabled", False))
+        and not meta.spec_decode_metadata.use_upstream_conv
+        and not uses_tilelang_gdn_recovery(getattr(layer, "vllm_config", None))
+        and getattr(layer, "conv_kernel_size", None) == 4
+        and not getattr(layer, "gqa_interleaved_layout", True)
+        and layer.conv1d.bias is None
+    ):
+        conv = meta.spec_decode_metadata.spec_causal_conv1d
+        w, s = _get_packed_conv_weights(layer), layer.kv_cache[0]
+        dims = (channels, heads, dim, meta.num_actual_tokens, layer.num_spec + 1)
+        if supports_strided_conv_views(qkvz, ba, core_out, w, s, conv.cache_indices, conv.query_start_loc, *dims):
+            qkv, z = qkvz.split((channels, heads * dim), dim=1)
+            b, a = ba.split(heads, dim=1)
+            if not scatter and meta.num_actual_tokens < core_out.size(0):
+                core_out[meta.num_actual_tokens :].zero_()
+            return qkv, z.unflatten(1, (heads, dim)), b, a, True
+    qkv, z, b, a, _ = fused_gdn_prepare(qkvz, ba, channels, heads, dim, core_attn_out=core_out)
+    return qkv, z, b, a, False
 
 
 @eager_break_during_capture
@@ -1536,9 +1508,7 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output(
     is_prefill: bool,
 ) -> None:
     layer = get_forward_context().no_compile_layers[layer_name]
-    mixed_qkv, z, b, a, conv_kwargs = _prepare_packed_gdn(
-        layer, mixed_qkvz, mixed_ba, core_attn_out, is_prefill, scatter=True
-    )
+    mixed_qkv, z, b, a, strided = _prepare_packed_gdn(layer, mixed_qkvz, mixed_ba, core_attn_out, is_prefill, True)
     layer._forward_core(
         mixed_qkv,
         b,
@@ -1548,7 +1518,7 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output(
         norm_scatter_out=norm_scatter_out,
         norm_scatter_idx=scatter_idx,
         norm_scatter_mask=scatter_mask,
-        **conv_kwargs,
+        strided_conv=strided,
     )
 
 
@@ -1574,8 +1544,8 @@ def qwen_gdn_packed_attention_core_norm_with_output(
     is_prefill: bool,
 ) -> None:
     layer = get_forward_context().no_compile_layers[layer_name]
-    mixed_qkv, z, b, a, conv_kwargs = _prepare_packed_gdn(layer, mixed_qkvz, mixed_ba, core_attn_out, is_prefill)
-    layer._forward_core(mixed_qkv, b, a, core_attn_out, z=z, **conv_kwargs)
+    mixed_qkv, z, b, a, strided = _prepare_packed_gdn(layer, mixed_qkvz, mixed_ba, core_attn_out, is_prefill)
+    layer._forward_core(mixed_qkv, b, a, core_attn_out, z=z, strided_conv=strided)
 
 
 def qwen_gdn_packed_attention_core_norm_with_output_fake(
