@@ -109,7 +109,11 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
 
     def prepare_inputs(self, input_batch: Any, req_states: Any) -> dict[str, Any]:
         model_inputs = super().prepare_inputs(input_batch, req_states)
-        if self.tree is not None and input_batch.spec_tree_parents is not None:
+        # Memory/idle dummy forwards may skip prepare_attn entirely, so no
+        # tree step has been recorded (or the previous real step is stale).
+        # Preserve upstream dummy PLE shapes; fixed tree buffers were already
+        # allocated in __init__. Eager real forwards still use tree ancestry.
+        if not input_batch.is_dummy and self.tree is not None and input_batch.spec_tree_parents is not None:
             self._prepare_tree_ngram_inputs(input_batch, model_inputs)
         # Qwen4Exp expands text positions to three MRoPE axes. Prepare the
         # same positions passed to forward to avoid a replay-unsafe QSA gather.
