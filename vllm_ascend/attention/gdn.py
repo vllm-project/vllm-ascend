@@ -272,7 +272,7 @@ def shard_gdn_heads_over_pcp(
 def _normalize_causal_cache_indices(cache_indices: torch.Tensor) -> torch.Tensor:
     """Normalize 1D or 2D GDN cache indices to one index per request."""
     if cache_indices.dim() == 1:
-        return cache_indices if cache_indices.is_contiguous() else cache_indices.contiguous()
+        return cache_indices.contiguous()
     if cache_indices.dim() == 2:
         return cache_indices[:, 0].contiguous()
     raise ValueError(f"GDN causal cache_indices must be 1D or 2D, got shape={tuple(cache_indices.shape)}")

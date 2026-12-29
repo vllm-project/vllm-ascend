@@ -614,10 +614,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             return
         layers = getattr(self.compilation_config, "static_forward_context", {})
         layer = layers.get(self._conv_layer_name)
-        # Legacy host opt-ins retain both paths. Dense Qwen can prepare indices
-        # on any common backend without opting into fused host metadata.
+        # Keep legacy host opt-ins independent of the dense decode capability.
         if not (
-            getattr(layer, "use_dense_decode", False)
+            (
+                getattr(layer, "use_dense_decode", False)
+                and get_current_hardware_profile().supports(HardwareCapability.GDN_CONV_INDEX_PREPARE)
+            )
             or (isinstance(self, AscendGDNHostMetadataBuilder) and getattr(layer, "use_contiguous_conv_indices", False))
         ):
             return

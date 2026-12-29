@@ -141,6 +141,8 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.GDN_GATED_RMSNORM_3D,
             HardwareCapability.GDN_PREPARE_WIDE_TILE,
             HardwareCapability.GDN_HOST_FUSED_METADATA,
+            HardwareCapability.GDN_CONV_INDEX_PREPARE,
+            HardwareCapability.LM_HEAD_NZ,
             HardwareCapability.FP8_ATTENTION,
             HardwareCapability.HISPARSE_C8_OVERLAP,
             HardwareCapability.HISPARSE_URMA_PREFETCH,

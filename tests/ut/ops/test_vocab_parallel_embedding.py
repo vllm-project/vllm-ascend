@@ -26,6 +26,8 @@ from vllm.config.vllm import set_current_vllm_config
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.distributed import parallel_state
 from vllm_ascend.ops import vocab_parallel_embedding as vocab_module
 from vllm_ascend.ops.vocab_parallel_embedding import (
@@ -551,14 +553,16 @@ def _composed_lmhead(monkeypatch, lmtp_rank, lmtp_world, tp_rank, tp_world):
     )
 
 
+@pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
 @pytest.mark.parametrize("dense", [True, False])
-def test_composed_lmhead_shards_tile_padded_vocabulary(monkeypatch, dense):
+def test_composed_lmhead_shards_tile_padded_vocabulary(monkeypatch, dense, device):
     """The composed (finegrained x TP) encoding shards the vocabulary over the
     TP-outer / fine-grained-inner grid: every tp_rank x lmtp_rank combination
     gets a unique shard that tiles the padded vocabulary evenly."""
     monkeypatch.setattr(
         "vllm_ascend.ops.vocab_parallel_embedding.supports_dense_decode_optimizations", lambda config: dense
     )
+    monkeypatch.setattr(vocab_module, "get_current_hardware_profile", lambda: get_hardware_profile(device))
     heads = [_composed_lmhead(monkeypatch, lmtp_rank, 2, tp_rank, 2) for tp_rank in range(2) for lmtp_rank in range(2)]
 
     # shard ranks are unique, consecutive, and drive an even vocab split.
@@ -573,7 +577,12 @@ def test_composed_lmhead_shards_tile_padded_vocabulary(monkeypatch, dense):
     assert org_spans[0][0] == 0
     assert all(org_spans[i][1] == org_spans[i + 1][0] for i in range(len(org_spans) - 1))
     assert org_spans[-1][1] == heads[0].org_vocab_size_padded
-    assert all(isinstance(head.quant_method, AscendUnquantizedEmbeddingMethod) is dense for head in heads)
+    expected = (
+        AscendUnquantizedEmbeddingMethod
+        if dense and device == AscendDeviceType.A5
+        else vocab_module.UnquantizedEmbeddingMethod
+    )
+    assert all(type(head.quant_method) is expected for head in heads)
 
 
 @pytest.mark.parametrize(

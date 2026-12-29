@@ -136,6 +136,10 @@ class HardwareCapability(Enum):
     # metadata construction. Enabled for the A5 profile only until A2/A3
     # verification is available.
     GDN_HOST_FUSED_METADATA = auto()
+    # Precompute contiguous convolution indices and convert eligible LM head
+    # weights to FRACTAL_NZ only on validated profiles.
+    GDN_CONV_INDEX_PREPARE = auto()
+    LM_HEAD_NZ = auto()
     # Enable the FP8/C8 attention KV-cache ABI and matching attention preprocess paths.
     # This is not a general statement that every FP8 operation is supported.
     FP8_ATTENTION = auto()
@@ -627,6 +631,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.GDN_GATED_RMSNORM_3D,
                     HardwareCapability.GDN_PREPARE_WIDE_TILE,
                     HardwareCapability.GDN_HOST_FUSED_METADATA,
+                    HardwareCapability.GDN_CONV_INDEX_PREPARE,
+                    HardwareCapability.LM_HEAD_NZ,
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.HISPARSE_C8_OVERLAP,
                     HardwareCapability.CROSS_DP_HBM_ENGRAM,

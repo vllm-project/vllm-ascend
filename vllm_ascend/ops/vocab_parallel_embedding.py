@@ -47,6 +47,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import (
     GroupCoordinator,
     get_embed_tp_group,
@@ -567,9 +568,11 @@ class AscendParallelLMHead(ParallelLMHead):
             disable_tp=disable_tp,
             quant_method=quant_method,
         )
-        if type(
-            getattr(self, "quant_method", None)
-        ) is UnquantizedEmbeddingMethod and supports_dense_decode_optimizations(get_current_vllm_config_or_none()):
+        if (
+            type(getattr(self, "quant_method", None)) is UnquantizedEmbeddingMethod
+            and get_current_hardware_profile().supports(HardwareCapability.LM_HEAD_NZ)
+            and supports_dense_decode_optimizations(get_current_vllm_config_or_none())
+        ):
             # LM head only performs projection, so it can use the embedding
             # method subclass that converts eligible weights to FRACTAL_NZ.
             self.quant_method = AscendUnquantizedEmbeddingMethod()

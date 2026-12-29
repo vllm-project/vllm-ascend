@@ -344,7 +344,15 @@ def test_empty_align_batch_skips_gather_on_build_and_update(builder_cls, num_spe
     assert updated.non_spec_prefill_metadata is None
 
 
+@pytest.fixture
+def a5_conv_indices(monkeypatch):
+    monkeypatch.setattr(
+        ascend_gdn_attn_builder, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+
+
 @pytest.mark.parametrize("mamba_cache_mode", ["none", "align"])
+@pytest.mark.usefixtures("a5_conv_indices")
 def test_batched_spec_group_reuses_view_with_current_table(mamba_cache_mode):
     draft_count = 3
     owner, other, reference = [
@@ -1994,6 +2002,7 @@ def test_static_capture_keeps_runtime_recurrent_route(builder_cls, query_len):
         assert metadata.spec_decode_metadata.use_native_2d_state_indices is True
 
 
+@pytest.mark.usefixtures("a5_conv_indices")
 def test_spec_conv1d_args_use_device_cache_and_accepted_tokens():
     batch_spec = BatchSpec(
         seq_lens=[4, 4],
@@ -2040,6 +2049,7 @@ def test_spec_conv1d_args_use_device_cache_and_accepted_tokens():
     )
 
 
+@pytest.mark.usefixtures("a5_conv_indices")
 def test_full_graph_spec_conv1d_args_keep_request_granularity():
     batch_spec = BatchSpec(
         seq_lens=[4, 4, 4],
@@ -2511,6 +2521,7 @@ def test_spec_width_prompt_chunk_retains_prefill_metadata(
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
+@pytest.mark.usefixtures("a5_conv_indices")
 def test_full_graph_without_runtime_spec_resets_captured_spec_inputs(builder_cls):
     capture_common_metadata = create_common_attn_metadata(
         batch_spec=BatchSpec(
@@ -2697,6 +2708,7 @@ def test_full_graph_non_spec_metadata_nulls_padded_state_indices(
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, GDNAttentionMetadataBuilder310])
 @pytest.mark.parametrize("spec", [False, True])
+@pytest.mark.usefixtures("a5_conv_indices")
 def test_graph_attaches_once_after_padding_and_reuses_final_buffers(builder_cls, spec):
     builder = _make_builder(
         use_dense_decode=True,
@@ -2849,6 +2861,7 @@ def test_prefill_builds_only_consumed_kernel_metadata(builder_cls, mixed_spec):
 
 @pytest.mark.parametrize("live_requests", [1, 2])
 @pytest.mark.parametrize("explicit_request_count", [False, True])
+@pytest.mark.usefixtures("a5_conv_indices")
 def test_spec_graph_fia_padding_refreshes_captured_buffers(live_requests, explicit_request_count):
     builder = _make_builder(
         use_dense_decode=True,
@@ -2912,6 +2925,27 @@ def test_spec_graph_real_prefill_is_not_treated_as_padding():
     assert runtime.num_prefills == 1
 
 
+@pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
+@pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
+@pytest.mark.parametrize("dense,legacy", [(True, False), (False, False), (False, True)])
+def test_conv_index_scope(monkeypatch, builder_cls, device, dense, legacy):
+    monkeypatch.setattr(ascend_gdn_attn_builder, "get_current_hardware_profile", lambda: get_hardware_profile(device))
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=3,
+        builder_cls=builder_cls,
+    )
+    builder.compilation_config.static_forward_context["layer0"] = SimpleNamespace(
+        use_dense_decode=dense, use_contiguous_conv_indices=legacy
+    )
+    builder._ensure_conv_index_buffers()
+    enabled = (dense and device == AscendDeviceType.A5) or (legacy and builder_cls is AscendGDNHostMetadataBuilder)
+    assert (builder._spec_conv_indices is not None) is enabled
+    assert (builder._non_spec_conv_indices is not None) is enabled
+
+
+@pytest.mark.usefixtures("a5_conv_indices")
 def test_host_conv_indices_are_shared_and_refreshed(monkeypatch):
     _patch_missing_runtime_cdiv(monkeypatch)
     builder = _make_builder(
