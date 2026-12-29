@@ -3,9 +3,12 @@ entries:
   - category: performance
     text: >-
       DeepSeek-V4.1 on Model Runner V2 can run decoder replay layers in
-      dedicated ACL graphs and trim PIECEWISE prefill graphs of at least
-      `decoder_replay_trim_threshold` padded tokens (default 768) to each
-      request's trailing sliding window. The path is enabled by default only
+      dedicated ACL graphs and, for PIECEWISE prefill graphs of at least
+      `decoder_replay_trim_threshold` padded tokens (default 768), use bounded
+      replay to recompute each request's decoder tail from its trailing
+      sliding-window rows. Bounded replay is an approximation; the decoder
+      tail still attends to the long-context shared KV cache. The path is
+      enabled by default only
       when all feature gates pass, including a capturable Engram producer and
       PIECEWISE prefill graphs with breakable ACL graph capture; otherwise the
       existing bounded-replay path is kept. Disable it with
@@ -17,11 +20,13 @@ entries:
       `decoder_replay_trim_threshold` to the outer prefill graph width: on the
       A2 joint validation stack, trimming 512-, 768-, or 1024-token graphs
       regressed, 1280 gave a mixed result, and 1536- to 4096-token graphs
-      gained. Keep the default 768 for 512-token captures, set 1280 for
-      768/1024-token captures, and start at 1536 for captured graphs of 1536
-      tokens or wider; use 1280 for a 1280-token capture only when the
-      single-request/long-prompt gain is confirmed on the target workload, and
-      treat 2048 as a conservative alternative. Raising the
+      reduced latency. Keep the default 768 for 512-token captures, set 1280
+      for 768/1024-token captures, and start at 1536 for captured graphs of
+      1536 tokens or wider; use 1280 for a 1280-token capture only when the
+      single-request/long-prompt latency reduction is confirmed on the target
+      workload, and treat 2048 as a conservative alternative. 1536 is the
+      most robust tuning starting point among the tested A2 widths, not a
+      global optimum from a complete threshold sweep. Raising the
       threshold does not disable inner replay for eager prefills beyond the
       capture range; use `cudagraph_decoder_replay=false` to disable. These A2
       joint-validation results are not a production guarantee; the formal A2

@@ -423,13 +423,15 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
 #### Decoder Replay Trimming
 
-DeepSeek-V4.1's decoder tail only needs each request's trailing sliding window.
-With PIECEWISE ACL Graphs and breakable ACL Graph capture, the decoder replay
-path trims the tail and runs it in dedicated inner ACL Graphs, reducing
-tail-layer compute. When prefill runs eagerly, for example when its token count
-exceeds the outer capture range, the inner graph can also reduce per-layer host
-launch overhead. It is enabled by default
-for this model when Prefill uses PIECEWISE ACL Graphs, SWA bounded replay
+DeepSeek-V4.1's decoder tail still attends to the long-context shared KV cache.
+Bounded replay is an approximation: the decoder replay path recomputes the tail
+from each request's trailing sliding-window rows instead of recomputing every
+prompt row. With PIECEWISE ACL Graphs and breakable ACL Graph capture, this
+path trims the replay workload to those rows and runs it in dedicated inner
+ACL Graphs, reducing tail-layer compute. When prefill runs eagerly, for
+example when its token count exceeds the outer capture range, the inner graph
+can also reduce per-layer host launch overhead. It is enabled by default for
+this model when Prefill uses PIECEWISE ACL Graphs, SWA bounded replay
 (`--swa-bounded-replay`), and breakable capture (the default), provided the
 enablement checks below are satisfied; disable it with
 `cudagraph_decoder_replay=false` or `VLLM_USE_BREAKABLE_CUDAGRAPH=0`.
@@ -532,10 +534,10 @@ configuration:
 | --- | --- | --- |
 | 512 | Keep the default `768` | A 512-token graph breaks at `160`; four-request cases measured about 12% slower and single-request cases varied from flat to about 20% slower. `768` keeps it whole. |
 | 768 or 1024 | Set to `1280` | Breaking a 768-token graph measured about 6-10% slower in single-request cases, with mixed small changes in four-request cases; a 1024-token graph measured about 2-4% slower. `1280` keeps both whole. |
-| 1280 | Set to `1280` only when the deployment is single-request/long-prompt heavy; otherwise start at `1536` | Breaking 1280-token graphs improved single-request cases by about 5-17%, but four-request cases improved only about 2-9% with overlapping repeat ranges. The gain is real in the median but not uniformly robust. |
-| 1536 | Set to `1536` | Breaking a 1536-token graph measured about 14-24% faster in both single- and four-request cases. This is the first robustly favorable width in the 768-1536 range. |
-| 1792 or 2048 | Set to `1536` | Breaking 1792- and 2048-token graphs measured about 17-30% faster. `1536` also preserves the measured 2048-token gain on the default power-of-two capture list. |
-| 3072 or 4096 | Start with `1536`, then tune on target hardware | Breaking 3072- and 4096-token graphs measured about 28-40% faster. No threshold sweep above 2048 was run, so this is an initial value, not a proven optimum. |
+| 1280 | Set to `1280` only when the deployment is single-request/long-prompt heavy; otherwise start at `1536` | Breaking 1280-token graphs reduced single-request latency by about 5-17%, but four-request latency by only about 2-9% with overlapping repeat ranges. The median latency reduction is real but not uniformly robust. |
+| 1536 | Set to `1536` | Breaking a 1536-token graph reduced median latency by about 14-24% in both single- and four-request cases. This is the most robust tuning starting point in the tested A2 768-1536 range, not a globally optimal value from a complete threshold sweep. |
+| 1792 or 2048 | Set to `1536` | Breaking 1792- and 2048-token graphs reduced median latency by about 17-30%. `1536` also preserves the measured 2048-token latency reduction on the default power-of-two capture list. |
+| 3072 or 4096 | Start with `1536`, then tune on target hardware | Breaking 3072- and 4096-token graphs reduced median latency by about 28-40%. No threshold sweep above 2048 was run, so this is an initial value, not a proven optimum. |
 | A3 series / 950DT&950PR | Measure on target hardware | Validate the Engram producer and hardware behavior first. |
 
 Add the threshold to the existing `--compilation-config` JSON, for example:
@@ -549,17 +551,19 @@ threshold above the largest captured graph width. `1536` is the recommended
 starting point for captured graphs 1536 tokens and wider: it avoids breaking
 the 768- and 1024-token graphs where the A2 measurements showed regressions,
 leaves the mixed 1280-token width whole unless its single-request/long-prompt
-gain has been confirmed on the target workload, and captures the measured
-1536-token gain. `2048` is a more conservative alternative that also preserves
-the measured 2048-token gain but forgoes the measured 1536-token gain if that
-capture size is configured. Whether a larger threshold is better on an even
-wider capture needs target-hardware tuning.
+latency reduction has been confirmed on the target workload, and captures the
+measured 1536-token latency reduction. `2048` is a more conservative alternative
+that also preserves the measured 2048-token latency reduction but forgoes the
+measured 1536-token latency reduction if that capture size is configured.
+Whether a larger threshold is better on an even wider capture needs
+target-hardware tuning.
 
 Batches that cannot be trimmed (for example `prompt_logprobs` requests that keep
 every row) still break out of the graph when above the threshold, but can fall
 back to an eager tail if wider than the largest replay bucket. They do not get
-the inner-graph speedup and may be slower than leaving the graph whole; raise
-the threshold above such batches' graph widths when they dominate the workload.
+the inner-graph latency reduction and may be slower than leaving the graph
+whole; raise the threshold above such batches' graph widths when they dominate
+the workload.
 
 ### 5.3 1P1D PD Disaggregated Deployment {: #53-1p1d-pd-disaggregated-deployment }
 
