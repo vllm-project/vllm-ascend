@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dense sequence parallelism for the Qwen3.5 family (FlashComm SP switch)."""
 
-from types import SimpleNamespace
 from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -317,7 +317,7 @@ class TestSpDecoderLayerForward:
 
     def test_linear_attention_fused_norm_uses_active_gdn_projection(self):
         mlp = lambda x: torch.full((4, 2), 5.0)
-        mlp.gate_up_proj = lambda x: (x, None)
+        mlp.gate_up_proj = lambda x: (x, None)  # type: ignore[attr-defined]
         layer = _make_forward_layer("linear_attention", use_sp=False, mlp=mlp)
         qkv_proj = object()
         attn = MagicMock(return_value=torch.full((4, 2), 3.0))

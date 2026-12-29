@@ -107,14 +107,10 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
         ):
             layer = nn.Module()
             layer.weight = nn.Parameter(torch.randn(128, 256).to(torch.float8_e4m3fn), requires_grad=False)
-            layer.weight_scale = nn.Parameter(
-                torch.randint(0, 255, (128, 8), dtype=torch.uint8), requires_grad=False
-            )
+            layer.weight_scale = nn.Parameter(torch.randint(0, 255, (128, 8), dtype=torch.uint8), requires_grad=False)
             config = create_mock_vllm_config()
             config.model_config.hf_text_config = SimpleNamespace(model_type=model_type)
-            with patch(
-                "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config", return_value=config
-            ):
+            with patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config", return_value=config):
                 scheme = AscendW8A8MXFP8DynamicLinearMethod()
             if overrides:
                 layer._input_quant_key = kMxfp8Dynamic

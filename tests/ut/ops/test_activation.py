@@ -137,7 +137,8 @@ def mxfp8_fusion_context():
         yield get_hardware_profile(AscendDeviceType.A2)
 
 
-def test_silu_and_mul_mxfp8_support_guards(default_vllm_config, mxfp8_fusion_context):
+def test_silu_and_mul_mxfp8_support_guards(default_vllm_config, mxfp8_fusion_context, monkeypatch):
+    monkeypatch.setattr(swiglu_module, "torch_npu", SimpleNamespace(npu_swiglu_mx_quant=object()))
     x, act = _fake_act_input(), AscendSiluAndMul()
     linear = _fake_row_linear()
     other = _fake_row_linear()

@@ -67,6 +67,8 @@ def runtime():
         require_mx_weight_format=lambda _: None,
         # PreparedLinearInput is not a vLLM fused QuantizedActivation.
         as_quantized_activation=Mock(return_value=None),
+        expose_input_quant_key=lambda *a, **kw: None,
+        supports_dense_decode_optimizations=lambda _: False,
         kMxfp8Dynamic=object(),
         get_current_vllm_config=lambda: SimpleNamespace(quant_config=SimpleNamespace(quant_description={})),
         get_dynamic_mx_quant_scale_alg=lambda _: 7,

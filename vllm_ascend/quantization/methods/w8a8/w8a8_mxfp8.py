@@ -284,6 +284,9 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             return kMxfp8Dynamic
         return None
 
+    def input_scale_layout(self):
+        return None
+
     def process_weights_after_loading(self, layer):
         """Process weights after loading for MXFP8 inference.
 
@@ -382,7 +385,7 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         layer.weight.data = layer._mxfp8_weight_buf
         layer.weight_scale.data = layer._mxfp8_scale_buf
 
-        if self.use_dense_decode:
+        if getattr(self, "use_dense_decode", False):
             if (
                 not any(layer.mxfp8_tp_padding)
                 and getattr(layer, "custom_op", None) is None

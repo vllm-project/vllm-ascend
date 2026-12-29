@@ -247,7 +247,11 @@ def test_gdn_shared_input_quantization_and_cache_lifecycle():
         qa = gdn_module._maybe_quantize_gdn_input(layer, x)
         assert isinstance(qa, gdn_module.QuantizedActivation)
         assert (qa.data, qa.scale, qa.orig_shape, qa.orig_dtype, qa.quant_key) == (
-            data, scale, x.shape, x.dtype, kMxfp8Dynamic
+            data,
+            scale,
+            x.shape,
+            x.dtype,
+            kMxfp8Dynamic,
         )
         quant.assert_called_once_with(
             x, axis=-1, round_mode="rint", dst_type=torch.float8_e4m3fn, block_size=32, scale_alg=0

@@ -71,7 +71,7 @@ def _silu_and_mul_mxfp8_supported(
         return False
     quant_method = getattr(linear, "quant_method", None)
     scheme = getattr(quant_method, "quant_method", quant_method)
-    if type(scheme) is not AscendW8A8MXFP8DynamicLinearMethod or not scheme.use_dense_decode:
+    if type(scheme) is not AscendW8A8MXFP8DynamicLinearMethod or not getattr(scheme, "use_dense_decode", False):
         return False
     if getattr(scheme, "group_size", _MXFP8_GROUP_SIZE) != _MXFP8_GROUP_SIZE:
         return False
