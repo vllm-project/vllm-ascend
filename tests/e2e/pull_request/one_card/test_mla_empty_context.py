@@ -4,6 +4,7 @@
 
 import math
 
+import pytest
 import torch
 import torch_npu
 
@@ -60,7 +61,8 @@ def test_flash_attn_initializes_empty_history_rows():
     # Only the middle request has history. Check the raw kernel result before any merge.
     heads, qk_dim, value_dim = 12, 192, 128
     ops = get_mla_prefill_ops(require_head_dim_v=True)
-    assert ops is not None
+    if ops is None:
+        pytest.skip("MLA FlashAttn requires CANN flash_attn_metadata with head_dim_v")
     flash = MLAPrefillFlashAttn(*ops, heads, qk_dim, value_dim)
     cu_q = torch.tensor([0, 2, 5, 9], dtype=torch.int32, device="npu")
     cu_kv = torch.tensor([0, 0, 128, 128], dtype=torch.int32, device="npu")

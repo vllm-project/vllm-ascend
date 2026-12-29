@@ -121,17 +121,11 @@ def test_wrapper_selects_backend_before_impl(
     monkeypatch.setattr(mla_ops, "get_attn_backend", platform_backend)
     monkeypatch.setattr(mla_v1, "kv_cache_dtype_str_to_dtype", lambda *_: torch.float8_e4m3fn)
 
-    def build_layer():
-        return _build_mla_wrapper(
-            monkeypatch, config, heads=heads, cache_config=cache, quant_config=recipe, sliding_window=sliding_window
-        )
-
-    if quantized and not flash:
-        with pytest.raises(ValueError, match="Quantized MLA layers require QuantFlashMLA"):
-            build_layer()
-        return
-
-    args = build_layer()
+    # The mocked layer receives the candidate and quantization together.
+    # AscendMLAImpl rejects quantized FIA during real layer construction.
+    args = _build_mla_wrapper(
+        monkeypatch, config, heads=heads, cache_config=cache, quant_config=recipe, sliding_window=sliding_window
+    )
     flash = flash and (sliding_window is None or dcp_size == 1)
     backend = args["attn_backend"]
     assert backend is (mla_v1.AscendFlashMLABackend if flash else mla_v1.AscendMLABackend)

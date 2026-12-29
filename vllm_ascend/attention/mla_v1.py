@@ -230,10 +230,6 @@ class MLAQuantization(NamedTuple):
     dtype: torch.dtype
     is_k3_dspark_draft: bool
 
-    def check_fia_support(self) -> None:
-        if self.fa_quant_layer:
-            raise ValueError("Quantized MLA layers require QuantFlashMLA. Quantized FIA fallback is unsupported.")
-
 
 class AscendFlashMLABackend(AscendMLABackendBase):
     uses_fused_mla_cache: ClassVar[bool] = True
@@ -1577,10 +1573,9 @@ class AscendMLAImpl(MLAAttentionImpl):
             mla_quantization = resolve_mla_quantization(
                 self.vllm_config, self.layer_name, kwargs.get("layer_quant_config")
             )
-        # Direct callers can bypass the wrapper even with a resolved layer config.
-        if not self.use_flashmla:
-            mla_quantization.check_fia_support()
         self.fa_quant_layer = mla_quantization.fa_quant_layer
+        if self.fa_quant_layer and not self.use_flashmla:
+            raise ValueError("Quantized MLA layers require QuantFlashMLA. Quantized FIA fallback is unsupported.")
         self.dtype = mla_quantization.dtype
         self._is_k3_dspark_draft = mla_quantization.is_k3_dspark_draft
 

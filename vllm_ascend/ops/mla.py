@@ -421,7 +421,6 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         ):
             return AscendFlashMLABackend, quantization
 
-        quantization.check_fia_support()
         return attn_backend, quantization
 
     def forward(
