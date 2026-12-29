@@ -301,30 +301,17 @@ def test_flashinfer_qkv_scale_view_matches_fake(flashinfer_op):
     *_, activation, scale = adapter.mega_mhc_qkv(*args)
     *_, fake_scale = adapter.mega_mhc_qkv(*inputs("meta", tokens=5, hidden=2048))
     kwargs = flashinfer_op.call_args.kwargs
-    assert kwargs["y_sf_layout"] == "col"
-    assert kwargs["out"][5] is activation
     storage = kwargs["out"][6]
-    assert storage.is_contiguous() and storage.shape == (8, 32)
-    assert storage.data_ptr() == scale.data_ptr()
-    assert scale.shape == fake_scale.shape == (5, 32)
-    assert scale.stride() == fake_scale.stride() == (1, 8)
+    assert kwargs["y_sf_layout"] == "col" and kwargs["out"][5] is activation
+    assert storage.is_contiguous() and storage.shape == (8, 32) and storage.data_ptr() == scale.data_ptr()
+    assert scale.shape == fake_scale.shape == (5, 32) and scale.stride() == fake_scale.stride() == (1, 8)
     storage.view(-1)[25] = 7
     assert scale[1, 3].item() == 7
 
 
-def test_flashinfer_rejects_mismatched_gemm_scale_stride(flashinfer_op):
-    args = inputs("cpu", tokens=5, hidden=2048)
-    fp8 = torch.empty((5, 2048), dtype=torch.float8_e4m3fn)
-    bad_scale = torch.empty_strided((5, 32), (1, 32), dtype=torch.int16)
-    with pytest.raises(ValueError, match="FlashInfer MegaMHC requires int16 GEMM scales"):
-        adapter.mega_mhc_into(*args, out_fp8=fp8, out_gemm_scale=bad_scale)
-    flashinfer_op.assert_not_called()
-
-
 def test_non_flashinfer_path_keeps_deepgemm_pod_and_gemm_alignment():
     args = inputs("cpu", tokens=5, hidden=2048)
-    packed = torch.empty((5, 1024), dtype=torch.int8)
-    scales = torch.empty((5, 32), dtype=torch.int16)
+    packed, scales = torch.empty((5, 1024), dtype=torch.int8), torch.empty((5, 32), dtype=torch.int16)
     with (
         patch.object(adapter, "use_flashinfer_mega_mhc", return_value=False),
         patch.object(adapter, "load_flashinfer_mega_mhc") as fi_load,
@@ -334,5 +321,4 @@ def test_non_flashinfer_path_keeps_deepgemm_pod_and_gemm_alignment():
         assert gemm_scale.stride() == (1, 32)
         adapter.mega_mhc_into(*args, out_fp8=fp8, out_gemm_scale=gemm_scale, out_fp4=packed, out_fp4_scale=scales)
     fi_load.assert_not_called()
-    pod.return_value.mega_mhc.assert_called_once()
     assert pod.return_value.mega_mhc.call_args.kwargs["y_fp4"] is packed

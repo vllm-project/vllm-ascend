@@ -7,29 +7,18 @@ from typing import Any
 
 import torch
 import torch_npu
-from vllm.config import get_current_vllm_config
 from vllm.distributed.parallel_state import get_node_count, in_the_same_node_as
 from vllm.logger import logger
 
-from vllm_ascend.ascend_config import DEEPEP_MEGA_MOE_BACKEND, DEEPEP_MEGA_MOE_OPT_BACKEND, get_ascend_config
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import _BaseMegaMoEExperts
 from vllm_ascend.third_party.deepgemm import load_deepgemm_mega_gate
 
 _PREWEIGHT_MAX_TOKENS = 1024
 
-__all__ = [
-    "DEEPEP_MEGA_MOE_BACKEND",
-    "DEEPEP_MEGA_MOE_OPT_BACKEND",
-    "DeepEpMegaMoEExperts",
-]
-
 
 def _ensure_nd(tensor: torch.Tensor) -> torch.Tensor:
     tensor = tensor.contiguous()
-    get_fmt = getattr(torch_npu, "get_npu_format", None)
-    if callable(get_fmt) and get_fmt(tensor) != 2:
-        tensor = torch_npu.npu_format_cast(tensor, 2).contiguous()
-    return tensor
+    return torch_npu.npu_format_cast(tensor, 2).contiguous() if torch_npu.get_npu_format(tensor) != 2 else tensor
 
 
 def _nd_pair(pair, shared: bool, a4: bool):
@@ -52,11 +41,8 @@ def _resolve_ranks_per_node(group) -> int:
 class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
     def __init__(self, layer):
         super().__init__(layer)
-        if self.mma_type != "fp8xfp4":
-            raise ValueError("DeepEP MegaMoE only supports W4A8/W4A4 MXFP4 routed weights")
         from deep_ep_experimental import megamoe as mm  # type: ignore[import-not-found]
 
-        config = get_current_vllm_config()
         a4 = self.use_activation_4bit
         self.mega_gate = load_deepgemm_mega_gate()
         self.kernel = mm.fp4_fp4_mega_moe if a4 else mm.fp8_fp4_mega_moe
@@ -67,7 +53,7 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
         key = (*shape, self.num_shared_experts, a4)
         buffers = vars(self._group).setdefault("_deepep_mega_moe_buffers", {})
         new_buffer = key not in buffers
-        base = None if not new_buffer or not buffers else next(iter(buffers.values()))[0]
+        base = next(iter(buffers.values()))[0] if new_buffer and buffers else None
         if new_buffer:
             buffers[key] = self._create_buffer(mm, shape, base=base)
         self.buffer, self._gate_ids_i64 = buffers[key]
@@ -77,26 +63,14 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
         self.topk_ids, self.topk_weights = self.buffer.topk_idx, self.buffer.topk_weights
 
         uses_ll = bool(getattr(self.buffer, "uses_ll", False))
-        self._w13, self._w2, shared, l1, l2, preconverted_ll = self._pack_weights(mm, layer, uses_ll=uses_ll)
-        eplb_cfg = getattr(get_ascend_config(), "eplb_config", None)
-        if (
-            uses_ll
-            and not preconverted_ll
-            and getattr(config.parallel_config, "enable_eplb", False)
-            and getattr(eplb_cfg, "mode", None) != "static"
-        ):
-            raise ValueError(
-                "DeepEP LL path without pre-converted weights does not support dynamic EPLB; "
-                "upgrade DeepEP, disable --enable-eplb, or use static EPLB."
-            )
+        self._w13, self._w2, shared, l1, l2 = self._pack_weights(mm, layer, uses_ll=uses_ll)
         self.shared_l1_weights, self.shared_l2_weights = l1, l2
         layer.w13_weight.data, layer.w13_weight_scale.data = self._w13[:2]
         layer.w2_weight.data, layer.w2_weight_scale.data = self._w2[:2]
         self._bind_shared_experts(shared, l1, l2)
         if new_buffer:
             logger.info(
-                "DeepEP MegaMoE: experts=%d topk=%d shared=%d H=%d I=%d capacity=%d mma=%s uses_ll=%s "
-                "preconverted_ll=%s shared_base=%s",
+                "DeepEP MegaMoE: experts=%d topk=%d shared=%d H=%d I=%d cap=%d mma=%s ll=%s base=%s",
                 self.num_experts,
                 self.topk,
                 self.num_shared_experts,
@@ -105,7 +79,6 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
                 self.max_tokens,
                 self.buffer.mma_type,
                 uses_ll,
-                preconverted_ll,
                 base is not None,
             )
 
@@ -113,20 +86,17 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
         a4 = self.use_activation_4bit
         uses_urma = False
         if not a4 and not uses_ll:
-            try:
-                from deep_ep_experimental.megamoe.backend import select_call_backend  # type: ignore[import-not-found]
+            from deep_ep_experimental.megamoe.backend import select_call_backend  # type: ignore[import-not-found]
 
-                uses_urma = select_call_backend(self.buffer, self.max_tokens) == "urma"
-            except Exception:
-                uses_urma = False
-        routed_inputs = ((layer.w13_weight, layer.w13_weight_scale), (layer.w2_weight, layer.w2_weight_scale))
+            uses_urma = select_call_backend(self.buffer, self.max_tokens) == "urma"
 
-        def pack_wave(first, second, shared: bool = False):
-            # Materialize only the active W4A8 layout (URMA vs MTE) to avoid layout="auto"
-            # keeping two ~34 GiB weight copies in HBM.
-            options: dict[str, Any]
-            if a4:
-                layout, options = "a4w4_nd", {}
+        def pack(first, second, *, shared: bool = False):
+            # Materialize only the active layout to avoid retaining duplicate weight copies in HBM.
+            options: dict[str, Any] = {}
+            if uses_ll:
+                layout = "ll" if shared else ("a4w4_ll" if a4 else "a8w4_ll")
+            elif a4:
+                layout = "a4w4_nd"
             elif shared:
                 layout, options = "auto", {"keep_planar": False}
             elif uses_urma:
@@ -137,32 +107,12 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
                 _nd_pair(first, shared, a4), _nd_pair(second, shared, a4), shared=shared, layout=layout, **options
             )
 
-        if uses_ll:
-            ll_layout = "a4w4_ll" if a4 else "a8w4_ll"
-
-            def pack_ll(first, second, shared: bool = False):
-                return mm.transform_weights_for_mega_moe(
-                    _nd_pair(first, shared, a4),
-                    _nd_pair(second, shared, a4),
-                    shared=shared,
-                    layout="ll" if shared else ll_layout,
-                )
-
-            try:
-                w13, w2 = pack_ll(*routed_inputs)
-                shared, l1, l2 = self._prepare_shared_weights(layer, partial(pack_ll, shared=True))
-                return w13, w2, shared, l1, l2, True
-            except ValueError as exc:
-                if "layout" not in str(exc).lower():
-                    raise
-
-        w13, w2 = pack_wave(*routed_inputs)
-        shared, l1, l2 = self._prepare_shared_weights(layer, partial(pack_wave, shared=True))
-        return w13, w2, shared, l1, l2, False
+        w13, w2 = pack((layer.w13_weight, layer.w13_weight_scale), (layer.w2_weight, layer.w2_weight_scale))
+        shared, l1, l2 = self._prepare_shared_weights(layer, partial(pack, shared=True))
+        return w13, w2, shared, l1, l2
 
     @torch.no_grad()
     def _create_buffer(self, mm, shape, *, base=None):
-        options: dict[str, Any] = {"base": base} if base is not None else {}
         buffer = mm.SymmBuffer(
             self._group.device_group,
             *shape,
@@ -171,7 +121,7 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
             ranks_per_node=_resolve_ranks_per_node(self._group),
             route_weight_before_quant=self.max_tokens <= _PREWEIGHT_MAX_TOKENS,
             variable_token_counts=True,
-            **options,
+            base=base,
         )
         return buffer, torch.empty_like(buffer.topk_idx, dtype=torch.int64)
 
