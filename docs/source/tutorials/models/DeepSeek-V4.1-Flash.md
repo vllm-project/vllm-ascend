@@ -911,6 +911,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
         NIC_NAME="<NETWORK_INTERFACE>"
         LOCAL_IP="<DECODE_NODE_IP>"
+        # Replace <YOUR_MODEL_PATH> with the checkpoint path recorded in Section 3.1.
         MODEL_PATH="<YOUR_MODEL_PATH>"
 
         export VLLM_USE_V2_MODEL_RUNNER=1
@@ -1003,6 +1004,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
         NIC_NAME="<NETWORK_INTERFACE>"
         LOCAL_IP="<PREFILL_NODE_IP>"
+        # Replace <YOUR_MODEL_PATH> with the checkpoint path recorded in Section 3.1.
         MODEL_PATH="<YOUR_MODEL_PATH>"
 
         export VLLM_USE_V2_MODEL_RUNNER=1
@@ -2595,6 +2597,7 @@ Select the tab for the target hardware.
 
         NIC_NAME="<NETWORK_INTERFACE>"
         LOCAL_IP="<DECODE_NODE_IP>"
+        # Replace <YOUR_MODEL_PATH> with the checkpoint path recorded in Section 3.1.
         MODEL_PATH="<YOUR_MODEL_PATH>"
         MEMCACHE_CONFIG_DIR="<MEMCACHE_CONFIG_DIR>"
 
@@ -2698,6 +2701,7 @@ Select the tab for the target hardware.
 
         NIC_NAME="<NETWORK_INTERFACE>"
         LOCAL_IP="<PREFILL_NODE_IP>"
+        # Replace <YOUR_MODEL_PATH> with the checkpoint path recorded in Section 3.1.
         MODEL_PATH="<YOUR_MODEL_PATH>"
         MEMCACHE_CONFIG_DIR="<MEMCACHE_CONFIG_DIR>"
 
