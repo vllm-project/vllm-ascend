@@ -19,6 +19,7 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm_ascend.attention import indexer as indexer_module
 from vllm_ascend.attention import sfa_v1
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata
+from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
 from vllm_ascend.attention.utils import PreprocessType
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
@@ -56,6 +57,7 @@ def standard_device_profile(monkeypatch):
 
 def config():
     return SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
         model_config=SimpleNamespace(
             hf_config=glm54_config.GlmLoopTextConfig(
                 first_k_dense_replace=2,
@@ -91,7 +93,7 @@ def config():
     )
 
 
-@pytest.mark.parametrize("field", ["enforce_eager", "pp", "tp_heads", "quant", "mtp", "pd", "dtype", "cache", "dbo"])
+@pytest.mark.parametrize("field", ["enforce_eager", "pp", "tp_heads", "quant", "spec", "pd", "dtype", "cache", "dbo"])
 def test_unsupported_execution_is_rejected(field):
     value = config()
     if field == "enforce_eager":
@@ -102,7 +104,7 @@ def test_unsupported_execution_is_rejected(field):
         value.parallel_config.tensor_parallel_size = 3
     elif field == "quant":
         value.quant_config = object()
-    elif field == "mtp":
+    elif field == "spec":
         value.speculative_config = object()
     elif field == "pd":
         value.kv_transfer_config = SimpleNamespace(kv_connector="OtherConnector")
@@ -112,27 +114,27 @@ def test_unsupported_execution_is_rejected(field):
         value.parallel_config.enable_dbo = True
     else:
         value.model_config.dtype = torch.float16
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="PP=1" if field == "pp" else None):
         validate_glm54_config(value)
 
 
-@pytest.mark.parametrize("mode", ["hisparse", "pcp", "dcp", "eplb", "mtp", "pd"])
+@pytest.mark.parametrize("mode", ["hisparse", "eagle", "pd"])
 def test_text_model_rejects_unsupported_runtime_modes(mode):
     value = config()
     if mode == "hisparse":
         value.attention_config = SimpleNamespace(hisparse_config=object())
-    elif mode == "pcp":
-        value.parallel_config.prefill_context_parallel_size = 2
-    elif mode == "dcp":
-        value.parallel_config.decode_context_parallel_size = 2
-    elif mode == "eplb":
-        value.parallel_config.enable_eplb = True
-    elif mode == "mtp":
-        value.speculative_config = SimpleNamespace(method="mtp")
+    elif mode == "eagle":
+        value.speculative_config = SimpleNamespace(method="eagle")
     else:
         value.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
     with pytest.raises(ValueError, match="GLM-5.4"):
         validate_glm54_config(value)
+
+
+def test_mtp_is_supported():
+    value = config()
+    value.speculative_config = SimpleNamespace(method="mtp")
+    assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
 
 
 def test_model_rejects_moe_sequence_parallelism_after_platform_setup():
@@ -147,15 +149,32 @@ def test_model_rejects_moe_sequence_parallelism_after_platform_setup():
         Glm54Model(vllm_config=value)
 
 
-@pytest.mark.parametrize(("tp_size", "dp_size"), [(1, 1), (8, 1), (4, 2), (8, 2)])
-def test_supported_config(tp_size, dp_size):
+@pytest.mark.parametrize(
+    ("tp_size", "dp_size", "enable_eplb"),
+    [(1, 1, False), (8, 1, False), (4, 2, False), (8, 2, False), (8, 2, True)],
+)
+def test_supported_config(tp_size, dp_size, enable_eplb):
     value = config()
     value.parallel_config.tensor_parallel_size = tp_size
     value.parallel_config.data_parallel_size = dp_size
     value.parallel_config.enable_expert_parallel = True
-    value.parallel_config.enable_eplb = False
+    value.parallel_config.enable_eplb = enable_eplb
     value.cache_config.enable_prefix_caching = True
     value.quant_config = SimpleNamespace(get_name=lambda: "fp8")
+    assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
+
+
+@pytest.mark.parametrize("cache_dtype", ["fp8", "int8"])
+def test_decode_graph_with_mtp_and_c8_cache_is_accepted(cache_dtype):
+    value = config()
+    value.parallel_config.tensor_parallel_size = 4
+    value.parallel_config.data_parallel_size = 2
+    value.parallel_config.enable_expert_parallel = True
+    value.parallel_config.enable_eplb = True
+    value.model_config.enforce_eager = False
+    value.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+    value.cache_config.cache_dtype = cache_dtype
+    value.speculative_config = SimpleNamespace(method="mtp")
     assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
 
 
@@ -201,7 +220,7 @@ def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity(packe
 
     source = Source()
     source.impl.use_index_cache = False
-    value = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    value = config()
     cache = LoopKVCache(source, "model.layers.2.loop_kv", 128, value)
     assert not source.impl.use_index_cache
     assert list(cache.parameters()) == []
@@ -260,6 +279,9 @@ def test_sfa_and_indexer_use_the_same_rotary_source(monkeypatch, model_rope):
     value.parallel_config.pcp_shard_decode_requests = False
     value.scheduler_config = SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=16)
     value.compilation_config.static_forward_context = {"layer": SimpleNamespace(qk_rope_head_dim=64)}
+    monkeypatch.setattr(
+        sfa_v1.AscendSFABackend, "get_builder_cls", staticmethod(lambda: sfa_v1.AscendSFAMetadataBuilder)
+    )
     monkeypatch.setattr(sfa_v1, "AttentionMaskBuilder", Mock())
     monkeypatch.setattr(indexer_module, "enable_sfa_dcp_sharded_indexer", lambda _: False)
     monkeypatch.setattr(indexer_module, "enable_sfa_dcp_replicated_indexer", lambda _: False)
@@ -272,6 +294,7 @@ def test_sfa_and_indexer_use_the_same_rotary_source(monkeypatch, model_rope):
 @pytest.fixture
 def loop_sfa():
     impl = Glm54SFAImpl.__new__(Glm54SFAImpl)
+    impl.is_pcp_decode_sharded = False
     impl.enable_sparse_sfa_turboquant = impl.is_kv_consumer = False
     impl.enable_sparse_sfa_c8 = impl.has_indexer = True
     impl.q_lora_rank, impl.kv_lora_rank, impl.qk_rope_head_dim = 4, 2, 2
@@ -286,8 +309,58 @@ def projection(method_cls):
     return SimpleNamespace(quant_method=SimpleNamespace(quant_method=method))
 
 
+@pytest.mark.parametrize("hisparse", [False, True])
+def test_mxfp8_indexer_wk_decodes_scale_and_preserves_reload_storage(monkeypatch, hisparse):
+    from vllm.model_executor.layers.quantization.dequant_linear import DequantLinearMethod
+
+    wk = nn.Module()
+    wk.weight = nn.Parameter(torch.zeros(1, 160, dtype=torch.float8_e4m3fn), requires_grad=False)
+    encoded = torch.tensor([[0, 126, 127, 128, 255]], dtype=torch.uint8)
+    wk.weight_scale = nn.Parameter(encoded.clone(), requires_grad=False)
+    original_storage = wk.weight_scale.data_ptr()
+    wk.quant_method = DequantLinearMethod(Mock())
+
+    def dequantize(self, layer):
+        torch.testing.assert_close(layer.weight_scale, encoded.view(torch.float8_e8m0fnu).float(), equal_nan=True)
+
+    monkeypatch.setattr(DequantLinearMethod, "process_weights_after_loading", dequantize)
+    monkeypatch.setattr(indexer_module.AscendSFAIndexerBackend, "__init__", lambda *_: None)
+    backend = glm54_attention.Glm54HiSparseIndexerBackend if hisparse else glm54_attention.Glm54IndexerBackend
+    backend(SimpleNamespace(wk=wk), 64)
+    wk.quant_method.process_weights_after_loading(wk)
+    assert wk.weight_scale.data_ptr() == original_storage
+    torch.testing.assert_close(wk.weight_scale, encoded)
+
+
+def make_sfa_impl(monkeypatch, vllm_config, kv_b_proj, *, hisparse=False):
+    def init(self):
+        self.vllm_config = vllm_config
+        self.kv_b_proj = kv_b_proj
+        self.use_index_cache = False
+        self.c8_cache_dtype = torch.float8_e4m3fn
+        self.num_heads = 1
+
+    base = AscendHiSparseImpl if hisparse else sfa_v1.AscendSFAImpl
+    monkeypatch.setattr(base, "__init__", init)
+    return glm54_attention.Glm54HiSparseSFABackend.get_impl_cls()() if hisparse else Glm54SFAImpl()
+
+
+@pytest.mark.parametrize(
+    "draft,share,hisparse", [(True, True, False), (True, True, True), (True, False, False), (False, True, False)]
+)
+def test_only_mtp_retains_topk_for_iteration_sharing(monkeypatch, draft, share, hisparse):
+    cfg = config()
+    text = cfg.model_config.hf_config
+    text.index_share_for_mtp_iteration = share
+    if draft:
+        cfg.model_config.hf_config = glm54_config.get_glm54_mtp_config(text)
+    impl = make_sfa_impl(monkeypatch, cfg, nn.Module(), hisparse=hisparse)
+    assert impl.use_index_cache == (draft and share)
+
+
 @pytest.mark.parametrize("excluded", [True, False])
-def test_mxfp8_kv_b_proj_is_dense_before_sfa_absorption(monkeypatch, excluded):
+@pytest.mark.parametrize("hisparse", [False, True])
+def test_mxfp8_kv_b_proj_is_dense_before_sfa_absorption(monkeypatch, excluded, hisparse):
     layer = nn.Module()
     weight = torch.arange(-4, 4).repeat_interleave(32).reshape(4, 64).to(torch.float8_e4m3fn)
     scale = torch.tensor([[125, 127], [128, 126], [129, 128], [126, 127]], dtype=torch.uint8)
@@ -299,8 +372,7 @@ def test_mxfp8_kv_b_proj_is_dense_before_sfa_absorption(monkeypatch, excluded):
         layer.quant_method = projection(AscendW8A8MXFP8DynamicLinearMethod).quant_method
         layer.quant_method.quant_method.group_size = 32
         layer.weight_scale = nn.Parameter(scale, requires_grad=False)
-    monkeypatch.setattr(sfa_v1.AscendSFAImpl, "__init__", lambda self: setattr(self, "kv_b_proj", layer))
-    impl = Glm54SFAImpl()
+    impl = make_sfa_impl(monkeypatch, config(), layer, hisparse=hisparse)
     if excluded:
         assert isinstance(layer.quant_method, AscendUnquantizedLinearMethod)
     else:
@@ -321,7 +393,9 @@ def test_window_reuses_first_pass_prolog(loop_sfa, method_cls, has_indexer):
 
     hidden = torch.zeros(2, 4)
     cache = (torch.empty(1),)
-    metadata = SimpleNamespace(slot_mapping=torch.arange(3), cos=torch.ones(3, 2), sin=torch.zeros(3, 2))
+    metadata = SimpleNamespace(
+        pcp_partitioned=False, slot_mapping=torch.arange(3), cos=torch.ones(3, 2), sin=torch.zeros(3, 2)
+    )
     latent, rope = torch.ones(2, 2), torch.zeros(2, 2)
     impl._sfa_preprocess_prolog_v3 = Mock(return_value=(hidden, latent, rope, hidden if has_indexer else None))
     query, rotary = impl._preprocess_window(hidden, cache, metadata)
@@ -350,7 +424,9 @@ def test_window_keeps_first_pass_native_fallback(loop_sfa, fallback):
     impl.preprocess_type = impl._resolve_preprocess_type(torch.bfloat16)
     assert impl.preprocess_type == PreprocessType.NATIVE
 
-    metadata = SimpleNamespace(slot_mapping=torch.arange(2), cos=torch.ones(2, 2), sin=torch.zeros(2, 2))
+    metadata = SimpleNamespace(
+        pcp_partitioned=False, slot_mapping=torch.arange(2), cos=torch.ones(2, 2), sin=torch.zeros(2, 2)
+    )
     cache = (torch.empty(1),)
     impl.exec_kv = Mock(return_value=(qkv, qkv))
     impl._store_packed_kv_cache = Mock()
@@ -405,6 +481,7 @@ def attention_update(lse, outputs, mode):
 def test_loop_dispatch_uses_distinct_page_tables_and_combines_softmax_mass(monkeypatch, dtype):
     packed = dtype != torch.bfloat16
     impl = Glm54SFAImpl.__new__(Glm54SFAImpl)
+    impl.is_pcp_decode_sharded = False
     impl.qk_rope_head_dim, impl.scale = 2, 1.0
     impl.enable_sparse_sfa_c8, impl.enable_sparse_sfa_turboquant = packed, False
     impl.is_kimi_k31 = False
@@ -429,9 +506,14 @@ def test_loop_dispatch_uses_distinct_page_tables_and_combines_softmax_mass(monke
     window = cache()
     layer.mla_attn.bind_kv_cache(window)
     main = SimpleNamespace(
-        block_table=torch.tensor([[1], [2]]), cum_query_lens=torch.tensor([1, 3]), seq_lens=torch.tensor([5, 2])
+        num_actual_tokens=3,
+        pcp_partitioned=False,
+        block_table=torch.tensor([[1], [2]]),
+        cum_query_lens=torch.tensor([1, 3]),
+        seq_lens=torch.tensor([5, 2]),
     )
     local = SimpleNamespace(
+        pcp_partitioned=False,
         block_table=torch.tensor([[3], [4]]),
         cum_query_lens=main.cum_query_lens,
         seq_lens=main.seq_lens,
@@ -562,10 +644,16 @@ def test_model_rope_shares_group_metadata_without_overwriting_runner_buffers():
 
 
 @pytest.mark.parametrize("cycles", [2, 3])
+@pytest.mark.parametrize("hisparse", [False, True])
 @pytest.mark.parametrize("anchor", [1, 2])
-def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkeypatch, cycles, anchor):
+def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkeypatch, cycles, anchor, hisparse):
     value = config()
     text = value.model_config.hf_config
+    if hisparse:
+        value.cache_config.cache_dtype = "fp8"
+        value.attention_config = SimpleNamespace(hisparse_config=object())
+        monkeypatch.setattr(glm54_model, "get_sparse_mla_index_group_max_rows", lambda _: 8)
+        monkeypatch.setattr(glm54_model, "SparseMLAIndexGroupBuilder", lambda buffer, rows: object())
     text.loop_cycles = cycles
     text.hidden_size, text.vocab_size = 4, 8
     text.rms_norm_eps = 1e-5
@@ -621,6 +709,11 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
     assert len(list(model.layers.parameters())) == 6
     implementations = [layer.self_attn.mla_attn.impl for layer in model.layers if isinstance(layer, PhysicalLayer)]
     assert len(implementations) == 6
+    if hisparse:
+        assert implementations[2].index_group_builder is implementations[3].index_group_builder
+        assert implementations[2].index_group_builder is not implementations[4].index_group_builder
+    else:
+        assert all(impl.index_group_builder is None for impl in implementations)
     window = model.layers[4].self_attn.mla_attn
     assert window.impl.source is model.layers[2].self_attn.mla_attn.mla_attn
     assert implementations[2].topk_indices_buffer is implementations[3].topk_indices_buffer
@@ -655,7 +748,7 @@ def test_loop_reuses_layers_materializes_residuals_and_clears_step_state(fail_se
     model.end_layer = 8
     metadata, _ = make_metadata(3)
     original = {"layer": metadata}
-    ctx = SimpleNamespace(attn_metadata=original)
+    ctx = SimpleNamespace(attn_metadata=original, additional_kwargs={})
     model.rope_axes = torch.tensor([0, 1])
     model.rope_layer_names = ("layer",)
     model.rope_frequency = torch.tensor([1.0, 0.01])

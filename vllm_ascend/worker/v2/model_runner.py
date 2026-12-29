@@ -1715,9 +1715,10 @@ class NPUModelRunner(GPUModelRunner):
         ``async_scheduling_d2h_sync_handler`` on this method by qualified
         name, so renaming or inlining it silently drops the
         ``async_scheduling:d2h_sync_ms`` metric. Keep the yaml entry in
-        sync when refactoring (``test_provider_yaml_symbols_exist_in_current_vllm_ascend_source``
-        fails first). Retire the method together with its yaml entry once
-        the v2 model runner pipeline is stable.
+        sync when refactoring (``test_symbols_resolve`` in
+        ``tests/ut/observability/test_ms_metrics_hook_specs.py`` fails
+        first). Retire the method together with its yaml entry once the v2
+        model runner pipeline is stable.
         """
         self.num_computed_tokens_event.synchronize()
 

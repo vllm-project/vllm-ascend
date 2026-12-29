@@ -28,6 +28,21 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * worker/patch_encoder_budget.py:
+#   Target: vllm.multimodal.encoder_budget.MultiModalBudget.__init__.
+#   Why: Upstream constructs `tower_modalities` as an unordered set, so
+#        `mm_max_toks_per_item` inherits a per-process PYTHONHASHSEED order.
+#        On TP > 1 multi-modality models, workers can encode modalities in
+#        different orders during `measure_encoder_output_widths()` (EC
+#        producer / `ec_both`) or extra-modality profiling, causing HCCL
+#        AllReduce size mismatch (`EI0005`).
+#   How: Wrap `MultiModalBudget.__init__` in place to sort
+#        `mm_max_toks_per_item`, `mm_max_items_per_prompt`, and
+#        `mm_max_items_per_batch` by modality name after initialization.
+#   Related PR: https://github.com/vllm-project/vllm/pull/77194
+#   Future plan: Remove once both the release and verified-main vLLM pins
+#                include upstream PR #77194.
+# --------------------------------
 # * vllm_ascend/hisparse/host_pool.py (HiSparse backend initialization):
 #   Target: vllm.v1.hisparse.runtime.allocate_pinned_host_pool.
 #   Why: AIV mapping alone does not enable DMA to pageable Host storage.
@@ -344,10 +359,11 @@
 #       preservation in vllm#64111). The remaining Ascend deltas are legacy
 #       checkpoint normalizations upstream does not cover (Kimi K2.5 DFlash
 #       YaRN amplitude, un-converted Qwen3 DSpark drafts, and the VL
-#       glm5_next_text wrapper).
+#       glm5_next_text wrapper). GLM Loop also needs a text-only draft
+#       with checkpoint layer numbers instead of expanded loop slots.
 #    How：
-#       Call upstream `hf_config_override` first, then apply the remaining
-#       legacy checkpoint normalizations.
+#       Build the GLM Loop draft from the text config before architecture
+#       resolution. Other checkpoints keep the upstream rewrite and legacy fixes.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/64111 handles native MiniMax
 #       DSpark recognition and default checkpoint selection. The remaining
@@ -355,6 +371,9 @@
 #    Future Plan:
 #       Remove these normalizations once the checkpoints ship converted
 #       configs and upstream handles glm5_next_text MTP remapping.
+#       Remove the GLM Loop branch and get_glm54_mtp_config once all supported
+#       vLLM versions convert both glm_loop and glm_loop_text to text-only MTP
+#       drafts with physical layer offsets and matching quantization exclusions.
 #
 #   2. `vllm.config.speculative.SpeculativeConfig.__post_init__`
 #    Why:
@@ -1241,11 +1260,16 @@
 #       The pinned vLLM revision does not register GLM Loop checkpoint configs.
 #    How:
 #       Register config types, MLA architecture metadata and model validation.
+#       For glm_loop_mtp, report the predictor count as the draft depth while
+#       keeping the physical layer count for checkpoint loading.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/77220
 #    Future Plan:
 #       Reuse native GLM Loop config registration once supported vLLM versions
 #       provide it and the Ascend attention, cache and quantization hooks are preserved.
+#       Remove the glm_loop_mtp registration and Glm54MTPArchitecture when
+#       vLLM recognizes the draft's MLA layout and reports num_nextn_predict_layers
+#       as its depth on all supported versions.
 #
 # ** File: worker/patch_dummy_weight.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

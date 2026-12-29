@@ -292,6 +292,7 @@ class FlashAttentionNpu3Model(Enum):
     STEP5 = auto()
     QWEN = auto()
     QWEN3 = auto()
+    DFLASH = auto()
 
 
 class CPUBindingMode(Enum):
@@ -371,6 +372,8 @@ class HardwareProfile:
 
     # NZ mm/addmm is supported, but batched matmul rejects NZ weights.
     requires_2d_nz_linear_input: bool = False
+    # HCCS IPC registration can reject suballocated HBM receive buffers.
+    hixl_reader_requires_device_roce: bool = False
     # The MemCache KV pool must own its capacity in a separate LocalService.
     memcache_requires_standalone: bool = False
     # Use uniform token counts and MC2 active masks when MegaMoE is enabled.
@@ -388,6 +391,9 @@ class HardwareProfile:
     # Empirical row threshold for passing tuning_config=[0, 0, -1] to W4A8 MoE
     # GMM2, lifting CANN's extra-workspace cap at the cost of higher activation memory.
     w4a8_gmm2_tuning_min_rows: int | None = None
+    # Minimum per-rank token stride where eager AllGather W4A8 MoE uses
+    # microbatch SDMA pipelining. None disables the pipeline.
+    moe_allgather_microbatch_min_tokens: int | None = None
 
     def supports(self, capability: HardwareCapability) -> bool:
         """Return whether the exact documented ``capability`` contract is available."""
@@ -472,8 +478,10 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
     {
         AscendDeviceType.A2: HardwareProfile(
             _device_type=AscendDeviceType.A2,
+            hixl_reader_requires_device_roce=True,
             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN}),
             w4a8_gmm2_tuning_min_rows=6145,
+            moe_allgather_microbatch_min_tokens=2048,
             attention_backend_family=AttentionBackendFamily.STANDARD,
             cpu_binding_mode=CPUBindingMode.TOPO_AFFINITY,
             default_worker_cls=_DEFAULT_WORKER_CLS,
@@ -509,7 +517,12 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         AscendDeviceType.A3: HardwareProfile(
             _device_type=AscendDeviceType.A3,
             flash_attn_npu_3_models=frozenset(
-                {FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}
+                {
+                    FlashAttentionNpu3Model.MINIMAX,
+                    FlashAttentionNpu3Model.QWEN,
+                    FlashAttentionNpu3Model.QWEN3,
+                    FlashAttentionNpu3Model.DFLASH,
+                }
             ),
             attention_backend_family=AttentionBackendFamily.STANDARD,
             cpu_binding_mode=CPUBindingMode.GLOBAL_SLICE,
