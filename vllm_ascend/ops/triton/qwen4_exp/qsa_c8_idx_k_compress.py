@@ -657,7 +657,8 @@ def qsa_indexer_prepare(
         or not rope_ok
         or (compressor_state_table.ndim != 2 or compressor_state_table.shape[0] < num_reqs)
         or (compressor_state_table.shape[1] == 0 or compressor_state_table.dtype not in int_dtypes)
-        or any(t.device != dev for t in dev_tensors)
+        # The None guard above narrows k_work_metadata, but mypy cannot narrow its entry in dev_tensors.
+        or any(t.device != dev for t in dev_tensors)  # type: ignore[union-attr]
         or any(v.ndim != 1 or v.shape[0] < n or v.dtype not in int_dtypes or v.device != dev for v, n in vec_inputs)
     ):
         raise ValueError("Invalid QSA Indexer prepare tensor shape, dtype, layout, or device contract")
