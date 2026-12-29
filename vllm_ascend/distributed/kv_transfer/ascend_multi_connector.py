@@ -104,6 +104,8 @@ def _example_load_context(connector: ExampleConnector, context: "ForwardContext"
                 layers[key] = SimpleNamespace(kv_cache=view)
                 metadata[key] = metadata[name]
     return replace(context, no_compile_layers=layers, attn_metadata=metadata)
+
+
 class AscendMultiConnector(MultiConnector, SupportsHMA):
     _async_restore_source: "HiSparseConnector | None" = None
 
