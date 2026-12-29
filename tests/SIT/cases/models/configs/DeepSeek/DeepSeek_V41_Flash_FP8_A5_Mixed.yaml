@@ -2,7 +2,7 @@
 # Confirm that the model is available at this path in the nightly container.
 test_cases:
   - name: DeepSeek_V41_Flash_FP8_A5_Mixed
-    model: /root/.cache/modelscope/hub/models/deepseek-ai/DeepSeek-V4.1-Flash-1017
+    model: /root/.cache/modelscope/hub/models/deepseek-ai/DeepSeek-V4.1-Flash-1214
     envs:
       SERVER_PORT: DEFAULT_PORT
       ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7"
