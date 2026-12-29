@@ -55,5 +55,8 @@ def copy_compressor_tail_pages(
     """
     for plan in plans:
         for operation in plan.copies:
-            for pages in pages_by_group[operation.group_id]:
+            group_pages = pages_by_group.get(operation.group_id)
+            if not group_pages:
+                raise RuntimeError(f"Missing compressor checkpoint page views for KV cache group {operation.group_id}")
+            for pages in group_pages:
                 pages[operation.destination].copy_(pages[operation.source], non_blocking=True)

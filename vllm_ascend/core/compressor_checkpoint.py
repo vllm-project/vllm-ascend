@@ -255,9 +255,13 @@ class CompressorCheckpointPool:
         if handle in self._evictable:
             self._drop(handle)
 
+    def can_reset(self) -> bool:
+        """Pending saves and snapshots with readers are not evictable."""
+        return len(self._evictable) == len(self._entries)
+
     def reset(self) -> None:
         """Release snapshots after the scheduler drains all worker copies."""
-        if len(self._evictable) != len(self._entries):
+        if not self.can_reset():
             raise RuntimeError("Checkpoint reset requires completed saves and restores")
         for handle in list(self._entries):
             self._drop(handle)

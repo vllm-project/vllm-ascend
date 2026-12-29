@@ -4,6 +4,7 @@
 
 from collections.abc import Sequence
 
+from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
 
 from vllm_ascend.core.compressor_checkpoint import CompressorCheckpointPool
@@ -18,6 +19,8 @@ CHECKPOINT_POOL_DIVISOR = 16
 class CompressorCheckpointCoordinator(AscendHybridKVCacheCoordinator):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        if self.use_eagle or self.eagle_group_ids:
+            raise ValueError("Compressor checkpoints do not support speculative decoding")
         self.tail_managers = {
             group_id: manager
             for group_id, manager in enumerate(self.single_type_managers)
@@ -31,6 +34,13 @@ class CompressorCheckpointCoordinator(AscendHybridKVCacheCoordinator):
             },
             self.kv_cache_config.num_blocks // CHECKPOINT_POOL_DIVISOR,
         )
+        if self.checkpoints.max_blocks < self.checkpoints.blocks_per_checkpoint:
+            logger.warning(
+                "Compressor checkpoints disabled: the budget is %d blocks but one checkpoint requires %d. "
+                "Prefixes will be recomputed.",
+                self.checkpoints.max_blocks,
+                self.checkpoints.blocks_per_checkpoint,
+            )
         self.pending_restores: dict[str, int] = {}
         self.admission_watermark = 0
         # Both SWA retention and the write path must use the same grid as
@@ -60,8 +70,6 @@ class CompressorCheckpointCoordinator(AscendHybridKVCacheCoordinator):
     def verify_and_split_kv_cache_groups(self):
         super().verify_and_split_kv_cache_groups()
         self.attention_groups = [group for group in self.attention_groups if not self._is_tail_spec(group.spec)]
-        # Speculative decoding is excluded from this first implementation.
-        assert not self.eagle_group_ids
 
     def find_longest_cache_hit(self, block_hashes: list[BlockHash], max_cache_hit_length: int):
         candidate_limit = max_cache_hit_length

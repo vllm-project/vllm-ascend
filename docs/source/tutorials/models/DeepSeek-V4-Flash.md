@@ -1199,9 +1199,12 @@ the boundary because its last token is recomputed to obtain logits.
 
 Snapshot allocations borrow at most 1/16 of the existing global KV block pool.
 Idle snapshots can be reclaimed for request admission. If the budget cannot
-hold a snapshot, execution continues without creating that checkpoint. Pending
-saves cannot hit, and in-flight saves/restores retain their pages through worker
-completion, cancellation, and preemption. Copy-bearing steps fence the device
+hold one complete snapshot, the coordinator logs a warning at startup and
+prefixes are recomputed. Pending saves cannot hit, and in-flight saves/restores
+retain their pages through worker completion, cancellation, and preemption.
+If a save is pending or a reader still holds a snapshot, `reset_prefix_cache()`
+returns `False` and leaves the cache intact. Retry after the save completes
+or the reader releases the snapshot. Copy-bearing steps fence the device
 copy and TP participants before publication; other steps keep native async
 scheduling. The existing CWS native operators are reused.
 

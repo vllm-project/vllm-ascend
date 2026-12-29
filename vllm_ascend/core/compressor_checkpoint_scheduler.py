@@ -150,11 +150,13 @@ class CompressorCheckpointScheduler(Scheduler):
         return super().update_from_output(scheduler_output, model_runner_output)
 
     def reset_prefix_cache(self, reset_running_requests=False, reset_connector=False):
-        if self.sched_step_seq != self.processed_step_seq:
-            return False
         pool = self.checkpoint_coordinator.checkpoints
+        if self.sched_step_seq != self.processed_step_seq or not pool.can_reset():
+            return False
         blocks = self.kv_cache_manager.block_pool
-        if not reset_running_requests and blocks.num_gpu_blocks - blocks.get_num_free_blocks() != pool.used_blocks + 1:
+        # vLLM's BlockPool always counts its reserved null block as used.
+        used_blocks = blocks.num_gpu_blocks - blocks.get_num_free_blocks()
+        if not reset_running_requests and used_blocks != pool.used_blocks + 1:
             return False
         pool.reset()
         return super().reset_prefix_cache(reset_running_requests, reset_connector)

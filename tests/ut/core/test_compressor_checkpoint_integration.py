@@ -3,6 +3,7 @@
 """Real vLLM cache integration on host; no compressor numerics are emulated."""
 
 import json
+import logging
 import pickle
 from dataclasses import replace
 from types import SimpleNamespace
@@ -120,14 +121,13 @@ def test_other_private_state_keeps_hybrid_geometry_without_checkpoint(enable_cac
     assert coordinator.block_pool.get_num_free_blocks() == free
 
 
-@pytest.fixture
-def coordinator():
+def make_coordinator(config, *, use_eagle=False):
     init_none_hash(sha256)
     register_ascend_kv_cache_specs()
     return CompressorCheckpointCoordinator(
-        cache_config(),
+        config,
         max_model_len=32768,
-        use_eagle=False,
+        use_eagle=use_eagle,
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=1,
@@ -136,6 +136,33 @@ def coordinator():
         scheduler_block_size=32,
         max_in_flight_tokens=4096,
     )
+
+
+@pytest.fixture
+def coordinator():
+    return make_coordinator(cache_config())
+
+
+@pytest.mark.parametrize("use_eagle,marked_group", [(True, False), (False, True)])
+def test_checkpoint_coordinator_rejects_speculative_decoding(use_eagle, marked_group):
+    config = cache_config()
+    config.kv_cache_groups[0].is_eagle_group = marked_group
+    with pytest.raises(ValueError, match="speculative decoding"):
+        make_coordinator(config, use_eagle=use_eagle)
+
+
+@pytest.mark.parametrize("num_blocks,can_save", [(15, False), (319, False), (320, True)])
+def test_checkpoint_capacity_warns_only_below_one_complete_snapshot(num_blocks, can_save, caplog, monkeypatch):
+    # vLLM stops propagation before pytest 8's root log capture handler.
+    monkeypatch.setattr(logging.getLogger("vllm"), "propagate", True)
+    # This layout needs 4 + 16 ring pages within the 1/16 checkpoint budget.
+    pool = make_coordinator(cache_config(num_blocks=num_blocks)).checkpoints
+    assert pool.can_reserve() is can_save
+    warned = any(
+        record.levelno == logging.WARNING and "Compressor checkpoints disabled" in record.getMessage()
+        for record in caplog.records
+    )
+    assert warned == (not can_save)
 
 
 def request(name, length=8193, suffix=1):
@@ -545,6 +572,13 @@ def test_scheduler_output_survives_worker_transport(scheduler):
     complete_step(scheduler, transported)
 
 
+@pytest.mark.parametrize("pages", [{}, {3: []}])
+def test_copy_rejects_missing_checkpoint_page_views(pages):
+    save = TailSavePlan(handle=0, position=4096, copies=(TailBlockCopy(group_id=3, source=0, destination=1),))
+    with pytest.raises(RuntimeError, match="page views.*group 3"):
+        copy_compressor_tail_pages([save], pages)
+
+
 def test_copy_covers_main_and_indexer_layers_in_same_group(coordinator):
     req = request("source")
     coordinator.allocate_new_blocks(req.request_id, 4096, 4096)
@@ -575,6 +609,28 @@ def test_preemption_before_dispatch_releases_pending_restore(coordinator):
     assert coordinator.checkpoints.used_blocks == 0
     coordinator.free(source.request_id)
     assert coordinator.block_pool.get_num_free_blocks() == coordinator.kv_cache_config.num_blocks - 1
+
+
+def test_reset_refuses_undispatched_restore_until_reader_is_released(scheduler):
+    coordinator = scheduler.checkpoint_coordinator
+    source = request("source")
+    save_boundary(coordinator, source, 4096)
+    coordinator.free(source.request_id)
+
+    # Pause admission between acquiring the checkpoint and dispatching the step.
+    manager = scheduler.kv_cache_manager
+    borrower = request("borrower", length=4097)
+    blocks, hit, _ = manager.get_computed_blocks(borrower)
+    assert hit == 4096
+    allocated = manager.allocate_slots(borrower, 1, num_new_computed_tokens=hit, new_computed_blocks=blocks)
+    assert allocated is not None
+
+    assert scheduler.reset_prefix_cache(reset_running_requests=True) is False
+    assert manager.get_computed_blocks(borrower)[1] == hit
+    manager.free(borrower)
+    assert scheduler.reset_prefix_cache(reset_running_requests=True) is True
+    assert manager.get_computed_blocks(borrower)[1] == 0
+    assert manager.block_pool.get_num_free_blocks() == manager.block_pool.num_gpu_blocks - 1
 
 
 def test_failed_reset_preserves_checkpoint_and_kv(scheduler):
