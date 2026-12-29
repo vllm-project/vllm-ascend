@@ -360,6 +360,15 @@ for the advanced STAIR fields and their defaults.
 
 <span id="scheduler_config"></span>**scheduler_config**
 
+On Ascend 950, when CANN MegaMoE is active (`enable_fused_mc2=2` or `3`),
+the scheduler and memory profiling share a limit of 16,384 input tokens per
+tensor-parallel rank. Without prefill context parallelism, a requested
+`--max-num-batched-tokens 32768` is reduced to 16,384 at tensor parallel
+size 1 and retained at size 2. With prefill context parallelism, the limit
+applies to the local profile including replicated tokens and padding.
+A smaller `max_num_scheduled_tokens` is preserved. Enable chunked prefill
+for prompts that exceed the effective step budget.
+
 The legacy top-level keys `enable_balance_scheduling`, `recompute_scheduler_enable`, and `short_request_first_config` remain supported during the migration period, but are deprecated. If both formats provide the same field, the value in `scheduler_config` takes precedence.
 
 !!! warning "Balance scheduling deprecated in v0.33.0"

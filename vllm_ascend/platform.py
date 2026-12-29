@@ -32,7 +32,7 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
-from vllm_ascend.ascend_config import AscendLogConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import AscendLogConfig, get_ascend_config, init_ascend_config, is_draft_config_context
 from vllm_ascend.attention.backend_selector import _select_attn_backend_cls
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     _validate_initial_dcp_kv_interleave,
@@ -651,6 +651,13 @@ class NPUPlatform(Platform):
         _normalize_sleep_backend(vllm_config.model_config)
         apply_model_overrides(vllm_config)
         _fix_upstream_eplb_config(vllm_config, ascend_config)
+        # AscendConfig normalizes modes 2 and 3 to 1. The helper checks
+        # CANN eligibility before scheduler extensions can copy the budget.
+        megamoe_pcp_limit = None
+        if ascend_config.enable_fused_mc2 == 1 and not is_draft_config_context():
+            from vllm_ascend.ascend_forward_context import limit_megamoe_token_budget
+
+            megamoe_pcp_limit = limit_megamoe_token_budget(vllm_config)
         _configure_scheduler(vllm_config, ascend_config)
         _update_compilation_modes(vllm_config, ascend_config)
         _setup_compile_backend(
@@ -658,6 +665,10 @@ class NPUPlatform(Platform):
             compile_backend=cls.get_compile_backend(),
             enable_shared_expert_dp=ascend_config.enable_shared_expert_dp,
         )
+        if megamoe_pcp_limit is not None:
+            from vllm_ascend.ascend_forward_context import validate_megamoe_pcp_profile
+
+            validate_megamoe_pcp_profile(vllm_config, megamoe_pcp_limit)
         _setup_worker_and_scheduler(vllm_config, ascend_config)
 
         # Resolve any model-owned transfer view before scheduler and worker configs diverge.

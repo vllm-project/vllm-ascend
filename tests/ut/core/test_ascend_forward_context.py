@@ -118,6 +118,109 @@ def _patch_select_moe_comm_method_deps(
     monkeypatch.setattr(afc, "get_ascend_device_type", lambda: device_type)
 
 
+@pytest.mark.parametrize(
+    "tp,requested,scheduled,expected_batch,expected_step",
+    [
+        (1, 8192, None, 8192, None),
+        (1, 16384, None, 16384, None),
+        (1, 16385, None, 16384, None),
+        (1, 32768, 32768, 16384, 16384),
+        (1, 32768, 8192, 16384, 8192),
+        (2, 32768, None, 32768, None),
+        (2, 32769, 32769, 32768, 32768),
+    ],
+)
+def test_megamoe_scheduler_budget(monkeypatch, tp, requested, scheduled, expected_batch, expected_step):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5, enable_fused_mc2=1)
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
+    monkeypatch.setattr(afc, "get_ep_group", lambda: pytest.fail("EP group unavailable during configuration"))
+    config = _make_vllm_config(tensor_parallel_size=tp, max_num_batched_tokens=requested)
+    config.scheduler_config.max_num_scheduled_tokens = scheduled
+    afc.limit_megamoe_token_budget(config)
+    afc.limit_megamoe_token_budget(config)
+    assert config.scheduler_config.max_num_batched_tokens == expected_batch
+    assert config.scheduler_config.max_num_scheduled_tokens == expected_step
+
+
+@pytest.mark.parametrize(
+    "case", ["mc2", "legacy_fused", "a2", "a3", "dense", "no_ep", "ep1", "ep128", "lora", "deepgemm", "post_gemm2"]
+)
+def test_megamoe_budget_skips_other_routes(monkeypatch, case):
+    device = {"a2": AscendDeviceType.A2, "a3": AscendDeviceType.A3}.get(case, AscendDeviceType.A5)
+    _patch_select_moe_comm_method_deps(
+        monkeypatch, device_type=device, enable_fused_mc2=int(case != "mc2"), is_moe=case != "dense"
+    )
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: case not in ("mc2", "legacy_fused"))
+    monkeypatch.setattr(afc, "requires_per_route_post_gemm2", lambda *_: case == "post_gemm2")
+    config = _make_vllm_config(
+        world_size={"ep1": 2, "ep128": 256}.get(case, 16),
+        pipeline_parallel_size=2,
+        enable_expert_parallel=case != "no_ep",
+        max_num_batched_tokens=32768,
+    )
+    config.kernel_config = SimpleNamespace(moe_backend="deep_gemm_mega_moe" if case == "deepgemm" else None)
+    config.lora_config = object() if case == "lora" else None
+    config.scheduler_config.max_num_scheduled_tokens = 24576
+    afc.limit_megamoe_token_budget(config)
+    assert config.scheduler_config.max_num_batched_tokens == 32768
+    assert config.scheduler_config.max_num_scheduled_tokens == 24576
+
+
+@pytest.mark.parametrize("ep,large_batch", [(2, MoECommType.ALLGATHER), (8, MoECommType.ALLTOALL)])
+def test_megamoe_budget_preserves_standard_mc2_profile(monkeypatch, ep, large_batch):
+    config = _make_vllm_config(world_size=ep, num_experts_per_tok=2, max_num_batched_tokens=32768)
+    monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: False)
+    monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=ep))
+    monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=0, enable_prefill_mc2=True))
+    afc.limit_megamoe_token_budget(config)
+    afc.set_mc2_tokens_capacity(config, config.scheduler_config.max_num_seqs, 1)
+    assert config.scheduler_config.max_num_batched_tokens == 32768
+    assert afc.get_mc2_tokens_capacity() == 512
+    assert afc.select_moe_comm_method(512, config) == MoECommType.MC2
+    assert afc.select_moe_comm_method(513, config) == large_batch
+    assert afc.select_moe_comm_method(32768, config) == large_batch
+
+
+@pytest.mark.parametrize("requested,draft,expected", [(30000, 0, 30000), (32768, 0, 32128), (65536, 3, 31744)])
+def test_megamoe_budget_respects_pcp_profile(monkeypatch, requested, draft, expected):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5, enable_fused_mc2=1)
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
+    config = _make_vllm_config(max_num_batched_tokens=requested, max_num_seqs=128)
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.speculative_config = SimpleNamespace(num_speculative_tokens=draft) if draft else None
+    config.scheduler_config.max_num_scheduled_tokens = None
+    local_limit = afc.limit_megamoe_token_budget(config)
+    assert local_limit == 16384
+    afc.validate_megamoe_pcp_profile(config, local_limit)
+    assert config.scheduler_config.max_num_batched_tokens == expected
+    assert afc.get_pcp_profile_num_tokens(config, expected, 128) <= 16384
+    if expected < requested:
+        assert afc.get_pcp_profile_num_tokens(config, expected + 2, 128) > 16384
+    config.model_config.enforce_eager = False
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
+    config.compilation_config.prefill_cudagraph_capture_token_sizes = [20000]
+    with pytest.raises(ValueError, match="local prefill profile"):
+        afc.validate_megamoe_pcp_profile(config, local_limit)
+
+
+@pytest.mark.parametrize("graph", [True, False])
+def test_megamoe_rejects_incompatible_budget(monkeypatch, graph):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5, enable_fused_mc2=1)
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
+    config = _make_vllm_config(max_num_batched_tokens=32768, max_num_seqs=128 if graph else 16385)
+    if graph:
+        config.parallel_config.prefill_context_parallel_size = 2
+        config.speculative_config = None
+        config.model_config.enforce_eager = False
+        config.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
+        config.compilation_config.prefill_cudagraph_capture_token_sizes = [20000]
+    with pytest.raises(ValueError, match="prefill graph" if graph else "max_num_seqs"):
+        afc.limit_megamoe_token_budget(config)
+    assert config.scheduler_config.max_num_batched_tokens == 32768
+
+
 def test_set_mc2_tokens_capacity_without_cudagraph_aligns_per_tp_rank():
     vllm_config = _make_vllm_config(tensor_parallel_size=6)
 

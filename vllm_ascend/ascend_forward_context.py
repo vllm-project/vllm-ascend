@@ -1,4 +1,5 @@
 import math
+from bisect import bisect_right
 from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import Enum
@@ -127,7 +128,9 @@ def draft_megamoe_requires_mxfp() -> bool:
     )
 
 
-def use_cann_megamoe(vllm_config: VllmConfig, *, is_draft_model: bool = False) -> bool:
+def use_cann_megamoe(
+    vllm_config: VllmConfig, *, is_draft_model: bool = False, ep_world_size: int | None = None
+) -> bool:
     if not is_mega_moe_supported():
         return False
     profile = get_current_hardware_profile()
@@ -145,10 +148,82 @@ def use_cann_megamoe(vllm_config: VllmConfig, *, is_draft_model: bool = False) -
         and get_ascend_config().enable_fused_mc2 == 1
         and model_is_moe(vllm_config)
         and vllm_config.parallel_config.enable_expert_parallel
-        and 1 < get_ep_group().world_size <= 64
+        and 1 < (get_ep_group().world_size if ep_world_size is None else ep_world_size) <= 64
         and getattr(vllm_config, "lora_config", None) is None
         and not requires_per_route_post_gemm2(vllm_config, is_draft_model)
     )
+
+
+def limit_megamoe_token_budget(vllm_config: VllmConfig) -> int | None:
+    """Bound scheduling and return the local PCP limit to recheck after graph planning."""
+    parallel = vllm_config.parallel_config
+    scheduler = vllm_config.scheduler_config
+    requested = scheduler.max_num_batched_tokens
+    tp = parallel.tensor_parallel_size
+    pcp = parallel.prefill_context_parallel_size
+    local_limit = _MEGA_MOE_TOKENS_PER_RANK_LIMIT * tp
+    if pcp == 1 and requested <= local_limit:
+        return None
+
+    # EP groups do not exist at platform configuration time. Each pipeline
+    # stage has its own group spanning DP, PCP and TP.
+    ep_size = parallel.world_size_across_dp // parallel.pipeline_parallel_size
+    if (
+        get_current_hardware_profile().moe_comm_policy is not MoECommPolicy.CAPACITY_AND_WORLD_SIZE
+        or is_deepgemm_mega_moe_requested(vllm_config)
+        or not use_cann_megamoe(vllm_config, ep_world_size=ep_size)
+    ):
+        return None
+
+    budget = local_limit
+    if pcp > 1:
+        # Invert the runner's monotonic PCP bound, including replicated
+        # queries, per-request padding and the local prefill graph floor.
+        alignment = tp * pcp
+
+        def profile_tokens(tokens: int) -> int:
+            return get_pcp_profile_num_tokens(vllm_config, tokens, scheduler.max_num_seqs)
+
+        if profile_tokens(requested) <= local_limit:
+            return local_limit
+        budget = alignment * bisect_right(range(alignment, requested + 1, alignment), local_limit, key=profile_tokens)
+        if not budget:
+            raise ValueError(
+                f"A5 CANN MegaMoE cannot fit the local prefill graph within {local_limit} tokens. "
+                "Reduce prefill capture sizes or disable MegaMoE."
+            )
+
+    if budget < scheduler.max_num_seqs:
+        raise ValueError(
+            f"A5 CANN MegaMoE token budget ({budget}) is smaller than max_num_seqs ({scheduler.max_num_seqs}). "
+            "Reduce max_num_seqs or disable MegaMoE."
+        )
+    # None inherits the batch budget. Keep an explicitly smaller scheduling
+    # budget, including any headroom reserved for speculative decoding.
+    scheduler.max_num_batched_tokens = budget
+    if scheduler.max_num_scheduled_tokens is not None:
+        scheduler.max_num_scheduled_tokens = min(scheduler.max_num_scheduled_tokens, budget)
+    logger.warning_once(
+        "A5 CANN MegaMoE reduced max_num_batched_tokens from %d to %d (%d tokens per rank, TP=%d, PCP=%d). "
+        "Enable chunked prefill for prompts exceeding the step budget.",
+        requested,
+        budget,
+        _MEGA_MOE_TOKENS_PER_RANK_LIMIT,
+        tp,
+        pcp,
+    )
+    return local_limit if pcp > 1 else None
+
+
+def validate_megamoe_pcp_profile(vllm_config: VllmConfig, local_limit: int) -> None:
+    """The final graph grid can raise the PCP-local profile above its eager bound."""
+    scheduler = vllm_config.scheduler_config
+    tokens = get_pcp_profile_num_tokens(vllm_config, scheduler.max_num_batched_tokens, scheduler.max_num_seqs)
+    if tokens > local_limit:
+        raise ValueError(
+            f"A5 CANN MegaMoE local prefill profile ({tokens}) exceeds its budget ({local_limit}). "
+            "Reduce prefill capture sizes or disable MegaMoE."
+        )
 
 
 def should_run_megamoe_for_batch(
