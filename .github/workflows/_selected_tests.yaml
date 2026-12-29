@@ -407,8 +407,9 @@ jobs:
         timeout-minutes: 10
         run: |
           set -eo pipefail
-          if [[ "$(uname -m)" != "aarch64" ]]; then
-            echo "Skipping deep-build on $(uname -m)"
+          arch="$(uname -m)"
+          if [[ "$arch" != "aarch64" && "$arch" != "x86_64" ]]; then
+            echo "Skipping deep-build on $arch"
             exit 0
           fi
           source /usr/local/Ascend/ascend-toolkit/set_env.sh
