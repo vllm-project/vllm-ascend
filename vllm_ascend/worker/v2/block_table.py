@@ -77,6 +77,14 @@ class AscendBlockTables(BlockTables):
         )
         self._slot_mapping_views: tuple[torch.Tensor, dict[int, torch.Tensor]] | None = None
 
+    def apply_staged_writes(self) -> None:
+        # Import after patch_block_table installs this subclass.
+        from vllm_ascend.patch.worker.patch_uva import async_pageable_uva_copies
+
+        # The model stream orders these uploads with the table writes and gathers.
+        with async_pageable_uva_copies():
+            super().apply_staged_writes()
+
     # TODO(vllm-project/vllm#74277): Remove local slot-mapping view caching
     # (_SLOT_MAPPING_VIEW_CACHE_SIZE / _slot_mapping_views / _get_slot_mapping_view)
     # and inherit BlockTables._get_slot_mapping_view once the upstream vLLM PR is merged.

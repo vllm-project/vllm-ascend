@@ -8,6 +8,7 @@ import sys
 from types import ModuleType
 
 import torch
+from vllm.v1.worker.gpu import buffer_utils
 
 from vllm_ascend.patch.worker import patch_uva
 from vllm_ascend.worker.v2.block_table import AscendBlockTables
@@ -16,6 +17,7 @@ from vllm_ascend.worker.v2.block_table import AscendBlockTables
 def test_encoder_only_zero_cache_groups_initialize_and_compute(monkeypatch) -> None:
     """Exercise the real block-table construction used by an encoder producer."""
     original_zeros = torch.zeros
+    monkeypatch.setattr(patch_uva, "is_pageable_uva_staging_enabled", lambda: False)
 
     def zeros_without_pinning(*args, **kwargs):
         kwargs.pop("pin_memory", None)
@@ -55,3 +57,48 @@ def test_encoder_only_zero_cache_groups_initialize_and_compute(monkeypatch) -> N
     assert block_tables.num_kv_cache_groups == 0
     assert block_tables._block_table_window_size == 1
     assert slot_mappings.shape == (0, 1)
+
+
+def test_pageable_block_table_flush_queues_metadata_uploads(monkeypatch) -> None:
+    monkeypatch.setattr(patch_uva, "is_pageable_uva_staging_enabled", lambda: True)
+    monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: True)
+    monkeypatch.setattr(patch_uva, "_zeros_on_npu", torch.zeros_like)
+    uploads = []
+
+    def async_copy(source, *, out):
+        snapshot = source.clone()
+        uploads.append(lambda: out.copy_(snapshot))
+        return out
+
+    class WriteKernel:
+        def __getitem__(self, grid):
+            def launch(pointers, strides, indices, starts, block_ids, lengths, groups, **kwargs):
+                uploads.append(
+                    lambda: written.extend(
+                        (indices.tolist(), starts.tolist(), block_ids.tolist(), lengths.tolist(), groups.tolist())
+                    )
+                )
+
+            return launch
+
+    written = []
+    monkeypatch.setattr(patch_uva, "async_tensor_h2d", async_copy)
+    monkeypatch.setattr(buffer_utils, "_apply_write_kernel", WriteKernel())
+    tables = AscendBlockTables([128, 128], 2, 16, [4, 4], torch.device("cpu"))
+    assert not uploads
+
+    tables.append_block_ids(1, ([12, 13], [21]), overwrite=False)
+    tables.apply_staged_writes()
+
+    # Five metadata copies, the fused write, then the block-count upload.
+    assert len(uploads) == 7
+    tables.num_blocks.np[:, 1] = 0
+    for op in uploads:
+        op()
+    assert written == [[1, 1], [0, 0], [12, 13, 21], [2, 3], [0, 1]]
+    assert tables.num_blocks.gpu.tolist() == [[0, 2], [0, 1]]
+
+    # Unrelated UVA writes still use the pageable copy policy.
+    uploads.clear()
+    tables.num_blocks.pool.copy_to_uva(tables.num_blocks.np)
+    assert not uploads
