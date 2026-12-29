@@ -316,7 +316,7 @@ def test_dsv41_flash_a5_mooncake_perf(tmp_path: Path) -> None:
         )
         print(
             f"[kv_pool_ssd] case={CASE_NAME} readback ssd_hits+{ssd_hits:.0f} hits={hits:.0f} "
-            f"answer={POOL_SECRET} ssd_tree_bytes={ssd_tree_bytes}",
+            f"answer_ok ssd_tree_bytes={ssd_tree_bytes}",
             flush=True,
         )
 
