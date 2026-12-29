@@ -38,6 +38,10 @@ FULL_DECODE_GRAPH = {
     "cudagraph_mode": "FULL_DECODE_ONLY",
     "cudagraph_capture_sizes": [MAX_NUM_SEQS],
 }
+PCP_FULL_DECODE_GRAPH = {
+    "cudagraph_mode": "FULL_DECODE_ONLY",
+    "cudagraph_capture_sizes": [1, 2, 4, 8],
+}
 
 DSV3_2_MODEL = os.getenv(
     "DSV3_2_MODEL_PATH",
@@ -80,6 +84,7 @@ DSV3_2_SFA_DCP_GOLDENS = (
         "The president of United States is平行于我 charm与技术oi",
     ],
 )
+MTP_PCP_MODEL = "wemaster/deepseek_mtp_main_random_bf16"
 EAGLE3_PCP_TARGET_MODEL = "Qwen/Qwen3-8B"
 EAGLE3_PCP_DRAFT_MODEL = "RedHatAI/Qwen3-8B-speculator.eagle3"
 
@@ -367,8 +372,6 @@ def test_dsv3_2_sfa_pcp_dcp_model_runner_v2_graph_accuracy() -> None:
     assert texts in DSV3_2_SFA_DCP_GOLDENS
 
 
-<<<<<<< HEAD
-=======
 MTP_PCP_CASE = AccuracyCase(
     name="mtp_mla_pcp",
     model=MTP_PCP_MODEL,
@@ -393,7 +396,6 @@ MTP_PCP_CASE = AccuracyCase(
 )
 
 
->>>>>>> bf151b154 (test: strengthen PCP load balance accuracy coverage)
 EAGLE3_PCP_CASE = AccuracyCase(
     name="eagle3_gqa_pcp",
     model=EAGLE3_PCP_TARGET_MODEL,
