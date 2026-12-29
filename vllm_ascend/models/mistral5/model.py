@@ -8,6 +8,7 @@ import torch
 from torch import nn
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.linear import StackedColumnParallelLinear
+from vllm.model_executor.layers.mamba.mamba_utils import get_temporal_copy_spec
 from vllm.model_executor.models.utils import AutoWeightsLoader, make_layers, maybe_prefix
 from vllm.models.mistral.common.layer_pattern import blocks_of_sublayers  # type: ignore[import-not-found]
 from vllm.models.mistral.mistral5.nvidia import model as mistral5  # type: ignore[import-not-found]
@@ -138,7 +139,20 @@ class NanoModel(mistral5.Mistral5Model):
         )
 
 
-class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
+class _NanoStateCopy:
+    @classmethod
+    def get_mamba_state_copy_func(cls):
+        # GDP stores one complete convolution history and recurrent state per slot.
+        return get_temporal_copy_spec, get_temporal_copy_spec
+
+
+class AscendMistral5NanoForConditionalGeneration(
+    _NanoStateCopy, mistral5.Mistral5ForConditionalGeneration
+):
+    """Use the Ascend state layout for the Pixtral text decoder."""
+
+
+class AscendMistral5NanoForCausalLM(_NanoStateCopy, mistral5.Mistral5ForCausalLM):
     def __init__(self, *, vllm_config, prefix=""):
         nn.Module.__init__(self)
         self.config = config = vllm_config.model_config.hf_text_config

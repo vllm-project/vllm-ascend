@@ -15,6 +15,9 @@ mlp = import_module(f"{_backend}.mlp")
 
 DecoderLayer = model.MistralLarge5DecoderLayer if _legacy else model.Mistral5DecoderLayer
 Model = model.MistralLarge5Model if _legacy else model.Mistral5Model
+ForConditionalGeneration = (
+    model.MistralLarge5ForConditionalGeneration if _legacy else model.Mistral5ForConditionalGeneration
+)
 ForCausalLM = model.MistralLarge5ForCausalLM if _legacy else model.Mistral5ForCausalLM
 get_layer_specs = model.get_ml5_layer_specs if _legacy else model.get_mistral5_layer_specs
 map_weight_name = model.map_ml5_weight_name if _legacy else model.map_mistral5_weight_name
