@@ -26,23 +26,27 @@ def use_dcp_q_replicate(vllm_config) -> bool:
     )
     if parallel.decode_context_parallel_size <= 1 or parallel.prefill_context_parallel_size > 1:
         return False
+
+    unsupported = None
+    if enable_sfa(vllm_config):
+        unsupported = "SFA"
+    elif vllm_config.lora_config is not None:
+        unsupported = "LoRA adapters"
+
     if not vllm_version_is("0.36.0"):
         from vllm.config import ParallelGroup
 
-        # vLLM resolves both -tp.q_proj and the legacy flag into this group.
-        # Look it up as the upstream MLA constructor does so model-load validation sees the consumer.
-        if ParallelGroup.Q_PROJ in parallel.tensor_parallel_group_sizes:
-            requested = get_tp_group(ParallelGroup.Q_PROJ).world_size < parallel.tensor_parallel_size
-    if not requested:
+        q_tp = parallel.tensor_parallel_group_sizes.get(ParallelGroup.Q_PROJ)
+        if q_tp is not None:
+            # Resolving the group records a consumer for model-load validation.
+            if unsupported is None:
+                q_tp = get_tp_group(ParallelGroup.Q_PROJ).world_size
+            requested = q_tp < parallel.tensor_parallel_size
+
+    if requested and unsupported is not None:
+        logger.warning_once("Ascend dcp_q_replicate is not supported for %s; disabling Q replication.", unsupported)
         return False
-    if enable_sfa(vllm_config):
-        logger.warning_once("Ascend dcp_q_replicate is not supported for SFA; disabling Q replication.")
-        return False
-    # LoRA wrappers do not implement the replicated-Q projection layout.
-    if vllm_config.lora_config is not None:
-        logger.warning_once("Ascend dcp_q_replicate is not supported for LoRA adapters; disabling Q replication.")
-        return False
-    return True
+    return requested
 
 
 def get_pcp_num_replicated_tokens(num_decode_tokens: int, is_decode_sharded: bool) -> int:

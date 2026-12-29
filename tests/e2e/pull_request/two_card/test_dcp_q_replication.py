@@ -39,10 +39,19 @@ class DCPQReplicationWorker:
     def check_dcp_q_replication(self, enabled: bool) -> int:
         from vllm.distributed import get_dcp_group
 
+        from vllm_ascend.utils import vllm_version_is
+
         group = get_dcp_group()
         assert group.world_size == 2
         assert group.ranks == [0, 1]
         config = self.model_runner.vllm_config
+        if not vllm_version_is("0.36.0"):
+            from vllm.config import ParallelGroup
+
+            # Check the resolved layout without registering another Q_PROJ consumer.
+            q_group = config.parallel_config.for_group(ParallelGroup.Q_PROJ)
+            assert q_group.tensor_parallel_size == (1 if enabled else 2)
+
         # The MLA wrapper and its attention layer can expose the same backend.
         implementations = {}
         for layer in config.compilation_config.static_forward_context.values():
