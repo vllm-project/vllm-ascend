@@ -200,8 +200,8 @@ def test_soc_eligibility_graph_capture_and_missing_tilelang(monkeypatch, soc_nam
     monkeypatch.setattr(flashqla_gdn, "_get_initialized_ascend_config", lambda: None)
 
     try:
-        import flashqla.compatibility as fq_compat
-        import flashqla.dispatch as fq_dispatch
+        import flashqla.compatibility as fq_compat  # type: ignore[import-not-found]
+        import flashqla.dispatch as fq_dispatch  # type: ignore[import-not-found]
     except Exception:
         # Pure CPU CI without flashqla installed: verify adapter honors ineligible backend decisions
         # returned for unsupported SOC, active stream capture, or missing TileLang.
@@ -281,8 +281,8 @@ def test_real_auto_threshold_1536_boundary_and_no_wy_cp(monkeypatch):
     monkeypatch.setattr(flashqla_gdn, "_get_initialized_ascend_config", lambda: None)
 
     try:
-        import flashqla.compatibility as fq_compat
-        import flashqla.dispatch as fq_dispatch
+        import flashqla.compatibility as fq_compat  # type: ignore[import-not-found]
+        import flashqla.dispatch as fq_dispatch  # type: ignore[import-not-found]
 
         has_real_dispatch = True
     except Exception:
