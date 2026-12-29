@@ -723,7 +723,11 @@ def test_producer_dcp_requires_pooled_pcp_producer(
     )
     config = SimpleNamespace(
         # A registered model must pass producer validation even if legacy MLA validation would accept it.
-        model_config=SimpleNamespace(architecture=architecture, use_mla=True),
+        model_config=SimpleNamespace(
+            architecture=architecture,
+            use_mla=True,
+            hf_text_config=SimpleNamespace(index_kpool=4) if architecture.startswith("Glm5Next") else None,
+        ),
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp, pipeline_parallel_size=1
         ),
@@ -756,6 +760,7 @@ def test_glm_kpool_producer_dcp_layout(monkeypatch, pp, device, backend, error):
     transfer = _layerwise_pd_transfer_config()
     # Layerwise pooling is required even when P/D uses Mooncake Pull.
     transfer.kv_connector_extra_config["connectors"][0]["kv_connector_extra_config"]["use_layerwise"] = False
+    transfer.kv_connector_extra_config["connectors"][1]["kv_connector_extra_config"]["backend"] = "memcache"
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             architecture="Glm5NextForCausalLM",
@@ -770,6 +775,7 @@ def test_glm_kpool_producer_dcp_layout(monkeypatch, pp, device, backend, error):
         ),
         kv_transfer_config=transfer,
         attention_config=SimpleNamespace(backend=backend),
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
     )
     if error:
         with pytest.raises(ValueError, match=error):

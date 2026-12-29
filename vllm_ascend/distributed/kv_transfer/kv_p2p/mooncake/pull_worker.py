@@ -37,19 +37,14 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
     SlidingWindowMLASpec,
-    SlidingWindowSpec,
 )
-from vllm_ascend.core.kv_cache_interface import (
-    AscendIndexerKPoolSpec,
-    AscendSFAIndexerCacheSpec,
-    is_circular_kv_cache_spec,
-)
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
     MooncakeTransferAddressMixin,
     get_indexer_replication_size,
+    uses_dcp_pool_storage_format,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -597,10 +592,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         is_circular: bool = False,
     ) -> tuple[int, int]:
         """Resolve each endpoint's sequence layout from its cache spec."""
-        if (
-            isinstance(spec, AscendIndexerKPoolSpec)
-            and remote_metadata.indexer_replication_sizes[remote_layer_index] > 1
-        ):
+        if uses_dcp_pool_storage_format(spec) and remote_metadata.indexer_replication_sizes[remote_layer_index] != 1:
             raise ValueError("Mooncake P/D requires the same GLM KPool cache layout on both endpoints.")
         return get_spec_dcp_size(spec, self.dcp_size), remote_metadata.layer_dcp_sizes[remote_layer_index]
 

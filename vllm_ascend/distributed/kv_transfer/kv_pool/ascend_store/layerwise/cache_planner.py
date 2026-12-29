@@ -73,12 +73,14 @@ def get_layerwise_ascend_store_config(kv_transfer_config: Any) -> dict[str, Any]
         # MultiConnector may describe a producer child while its parent is
         # deliberately ``kv_both``.  Validate the matched store child first,
         # then fall back to the single-connector role flags.
-        child_is_producer = matched_child_role == "kv_producer"
         outer_is_producer_only = (
             getattr(kv_transfer_config, "is_kv_producer", outer_role == "kv_producer")
             and not getattr(kv_transfer_config, "is_kv_consumer", outer_role == "kv_consumer")
         )
-        if not (child_is_producer or outer_is_producer_only):
+        role_is_valid = (
+            matched_child_role == "kv_producer" if matched_child_role is not None else outer_is_producer_only
+        )
+        if not role_is_valid:
             raise ValueError("Layerwise shared-buffer KV reuse requires the store connector to be a KV producer")
     return extra_config
 

@@ -35,16 +35,11 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
     SlidingWindowMLASpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
 )
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolSpec,
     AscendSFAIndexerCacheSpec,
-    is_circular_kv_cache_spec,
 )
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
@@ -84,6 +79,11 @@ def get_indexer_replication_size(spec: KVCacheSpec) -> int:
     if isinstance(spec, AscendSFAIndexerCacheSpec):
         return spec.sfa_dcp_replicated_indexer_size
     return 0
+
+
+def uses_dcp_pool_storage_format(spec: KVCacheSpec) -> bool:
+    """Whether a cache spec declares a peer-visible DCP pool layout."""
+    return bool(getattr(spec, "dcp_pool_storage_format", None))
 
 
 def _is_component_major_mla_binding(spec: KVCacheSpec, caches: tuple[torch.Tensor, ...]) -> bool:

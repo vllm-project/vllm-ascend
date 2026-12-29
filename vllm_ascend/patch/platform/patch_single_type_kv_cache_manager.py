@@ -127,7 +127,7 @@ def _get_computed_blocks_for_connector(self, request, max_cache_hit_length=None)
     return self.create_kv_cache_blocks(blocks), local, 0, min(hits) < local
 
 
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder  # noqa: E402
 
 _native_get_groups = AscendKVCacheConfigBuilder.get_kv_cache_groups
 

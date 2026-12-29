@@ -65,7 +65,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
 
 
 class AscendIndexerKPoolSpec(MLAAttentionSpec):
-    pass
+    dcp_pool_storage_format = "glm-kpool-dcp-sharded"
 
 
 class MambaSpec(SimpleNamespace):
@@ -176,6 +176,7 @@ def worker():
             "get_indexer_replication_size": lambda spec: (
                 1 if isinstance(spec, AscendIndexerKPoolSpec) else getattr(spec, "sfa_dcp_replicated_indexer_size", 0)
             ),
+            "uses_dcp_pool_storage_format": lambda spec: bool(getattr(spec, "dcp_pool_storage_format", None)),
             "get_spec_dcp_size": load_helper("utils.py", "get_spec_dcp_size"),
             "get_spec_dcp_rank": load_helper("utils.py", "get_spec_dcp_rank"),
         },
@@ -203,6 +204,13 @@ def test_glm_kpool_pull_rejects_old_replicated_layout(worker, decode_dcp, prefil
     remote = SimpleNamespace(layer_dcp_sizes=[prefill_dcp], indexer_replication_sizes=[1])
     assert worker._get_attention_dcp_sizes(spec, 0, remote) == (decode_dcp, prefill_dcp)
     remote.indexer_replication_sizes[0] = prefill_dcp
+    with pytest.raises(ValueError, match="same GLM KPool cache layout"):
+        worker._get_attention_dcp_sizes(spec, 0, remote)
+
+
+def test_glm_kpool_pull_rejects_legacy_zero_replication_layout(worker):
+    spec = AscendIndexerKPoolSpec(dcp_sharded=True)
+    remote = SimpleNamespace(layer_dcp_sizes=[4], indexer_replication_sizes=[0])
     with pytest.raises(ValueError, match="same GLM KPool cache layout"):
         worker._get_attention_dcp_sizes(spec, 0, remote)
 

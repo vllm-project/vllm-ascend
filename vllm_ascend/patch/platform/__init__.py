@@ -31,6 +31,7 @@ else:
 
 # Set the KDA checkpoint alignment on the common Scheduler base before
 # BalanceScheduler replaces it, including for already imported AsyncScheduler.
+import vllm_ascend.patch.platform.patch_mamba_block_aligned_split  # noqa: F401,E402
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 import vllm_ascend.patch.platform.patch_balance_schedule  # noqa
 import vllm_ascend.patch.platform.patch_engine_core  # noqa
