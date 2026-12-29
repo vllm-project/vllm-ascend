@@ -17,8 +17,11 @@ from typing import Any
 
 import torch
 from torch import Tensor
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym
 
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
+from vllm_ascend.models.common.ops.fused_norm_quant import get_ascend_input_quant_key
 from vllm_ascend.ops.triton.mamba.state_index import fused_gather_conv_ssm, fused_scatter_conv_ssm_
 
 SUPPORTED_TP_SIZES: dict[tuple[int, int, int], tuple[int, ...]] = {(2048, 16, 32): (1, 2, 4), (2560, 16, 48): (1, 2)}
@@ -76,15 +79,22 @@ def is_megagdn_available() -> bool:
         extra = [Path(v).expanduser() for v in os.environ.get("FLASHINFER_AOT_PATHS", "").split(os.pathsep) if v]
         roots = [Path(flashinfer.__file__).resolve().parent / "data" / "op_packages", *extra]
     for root in (r for r in roots if r.is_dir()):
-        pkgs = [root / "op-package.json"]
-        pkgs.extend(c / "op-package.json" for c in root.iterdir() if c.is_dir() and not c.name.startswith("."))
+        if (root / "op-package.json").is_file() or (root / "manifest.json").is_file():
+            pkgs = [root / "op-package.json"]
+        else:
+            pkgs = [c / "op-package.json" for c in sorted(root.iterdir()) if c.is_dir() and not c.name.startswith(".")]
         for pkg in (p for p in pkgs if p.is_file()):
             with suppress(Exception):
                 data = json.loads(pkg.read_text(encoding="utf-8"))
                 rec = data.get("recipe")
+                kid = (rec.get("kernel_id") if isinstance(rec, dict) else None) or data.get("kernel_id")
+                api_lib = data.get("api_library")
                 if (
-                    (rec.get("kernel_id") if isinstance(rec, dict) else None) or data.get("kernel_id")
-                ) in _A3_KERNEL_IDS:
+                    kid in _A3_KERNEL_IDS
+                    and isinstance(api_lib, str)
+                    and bool(api_lib.strip())
+                    and (pkg.parent / api_lib).is_file()
+                ):
                     return True
     return False
 
@@ -194,7 +204,16 @@ def geometry(layer: Any, h: int) -> tuple[int, int, int] | None:
     bad_mod = any(getattr(m, "bias", None) is not None or getattr(m, "custom_op", None) is not None for m in mods)
     head_cfg = (layer.head_k_dim, layer.head_v_dim, layer.conv_kernel_size, layer.beta_scale, layer.norm.activation)
     ckpt = getattr(layer, "_ascend_internal_checkpoint_enabled", False) and layer._exports_checkpoints
+    if getattr(getattr(layer, "vllm_config", None), "lora_config", None) is not None:
+        return None
     if not mods or hasattr(layer, "in_proj_qkv") or bad_mod or ckpt or layer.gqa_interleaved_layout:
+        return None
+    if get_ascend_input_quant_key(layer.in_proj_qkvz) != kInt8DynamicTokenSym:
+        return None
+    if not all(
+        isinstance(getattr(m, "quant_method", None), UnquantizedLinearMethod)
+        for m in (layer.in_proj_ba, layer.out_proj)
+    ):
         return None
     if tp not in SUPPORTED_TP_SIZES.get((h, layer.num_k_heads, layer.num_v_heads), ()):
         return None
@@ -217,6 +236,36 @@ def pack(layer: Any, shape: tuple[int, int, int]) -> tuple[Tensor, ...] | None:
         return None
     raw = (q.weight, qs.reshape(-1).bfloat16(), ba, cw.bfloat16(), layer.A_log.float(), layer.dt_bias.float())
     return tuple(_nd_init_only(t) for t in (*raw, layer.norm.weight.bfloat16(), out))
+
+
+@torch.no_grad()
+def refresh_megagdn_layer_weights(layer: Any) -> None:
+    """Refresh cached ND weights in-place after weight reload, preserving data_ptr()."""
+    old = getattr(layer, "_megagdn_flat_weights", None)
+    if old is None:
+        return
+    shape = geometry(layer, int(layer.in_proj_qkvz.weight.shape[0]))
+    fresh = None if shape is None else pack(layer, shape)
+    if shape is None or fresh is None:
+        layer._megagdn_shape = None
+        layer._megagdn_flat_weights = None
+        return
+    refreshed: list[Tensor] = []
+    for old_t, new_t in zip(old, fresh):
+        if (old_t.shape, old_t.dtype, old_t.device) == (new_t.shape, new_t.dtype, new_t.device):
+            if old_t.data_ptr() != new_t.data_ptr():
+                old_t.copy_(new_t)
+            refreshed.append(old_t)
+        else:
+            refreshed.append(new_t)
+    layer._megagdn_flat_weights = tuple(refreshed)
+
+
+@torch.no_grad()
+def refresh_megagdn_prefill_weights(model: Any) -> None:
+    """Refresh MegaGDN prefill weights across all modules in a model."""
+    for layer in model.modules():
+        refresh_megagdn_layer_weights(layer)
 
 
 def should_fallback_short_seq(v: int, num_reqs: int, num_prefill_tokens: int) -> bool:

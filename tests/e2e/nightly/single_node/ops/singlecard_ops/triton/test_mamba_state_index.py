@@ -9,6 +9,8 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.mamba.state_index import (
     STATE_IO_BLOCK_SIZE,
+    fused_gather_conv_ssm,
+    fused_scatter_conv_ssm_,
     gather_ssm_states,
     scatter_ssm_states_,
 )
@@ -149,3 +151,76 @@ def test_rejects_overlapping_state_rows() -> None:
 
     with pytest.raises(ValueError, match=r"stride\(0\)"):
         gather_ssm_states(state, indices, has_initial_state)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("ssm_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("padding", [0, 19])
+def test_fused_gather_and_scatter_conv_ssm(ssm_dtype: torch.dtype, padding: int) -> None:
+    num_slots, hist, c, v = 6, 6, 256, 2
+    conv_row, ssm_row = hist * c, v * 128 * 128
+    conv_stride, ssm_stride = conv_row + padding, ssm_row + padding
+    conv_buf = torch.full(((num_slots - 1) * conv_stride + conv_row,), -7.0, dtype=torch.bfloat16, device="npu")
+    ssm_buf = torch.full(((num_slots - 1) * ssm_stride + ssm_row,), -3.0, dtype=ssm_dtype, device="npu")
+    conv_cache = torch.as_strided(conv_buf, size=(num_slots, hist, c), stride=(conv_stride, c, 1))
+    ssm_cache = torch.as_strided(ssm_buf, size=(num_slots, v, 128, 128), stride=(ssm_stride, 16384, 128, 1))
+
+    for i in range(num_slots):
+        conv_cache[i, :3].fill_(i + 1.5)
+        conv_cache[i, 3:].fill_(i + 20.0)
+        ssm_cache[i].fill_(i + 0.5)
+    conv_cache[0].fill_(9.0)
+    ssm_cache[0].fill_(11.0)
+
+    slots = torch.tensor([0, -1, num_slots, 2, 4], dtype=torch.int32, device="npu")
+    warm = torch.tensor([True, True, True, False, True], dtype=torch.bool, device="npu")
+    conv_ws = torch.full((slots.numel(), 3, c), 99.0, dtype=torch.bfloat16, device="npu")
+    ssm_ws = torch.full((slots.numel(), v, 128, 128), 99.0, dtype=torch.float32, device="npu")
+
+    fused_gather_conv_ssm(conv_cache[:, :3], ssm_cache, conv_ws, ssm_ws, slots, warm)
+    for req_idx in (0, 1, 2, 3):
+        torch.testing.assert_close(conv_ws[req_idx], torch.zeros_like(conv_ws[req_idx]), rtol=0, atol=0)
+        torch.testing.assert_close(ssm_ws[req_idx], torch.zeros_like(ssm_ws[req_idx]), rtol=0, atol=0)
+    torch.testing.assert_close(conv_ws[4], conv_cache[4, :3], rtol=0, atol=0)
+    torch.testing.assert_close(ssm_ws[4], ssm_cache[4].float(), rtol=0, atol=0)
+
+    for req_idx in range(slots.numel()):
+        conv_ws[req_idx].fill_(req_idx + 3.25)
+        ssm_ws[req_idx].fill_(req_idx + 4.5)
+    fused_scatter_conv_ssm_(conv_cache[:, :3], ssm_cache, conv_ws, ssm_ws, slots)
+
+    torch.testing.assert_close(conv_cache[0], torch.full_like(conv_cache[0], 9.0), rtol=0, atol=0)
+    torch.testing.assert_close(ssm_cache[0], torch.full_like(ssm_cache[0], 11.0), rtol=0, atol=0)
+    for req_idx, slot in ((3, 2), (4, 4)):
+        torch.testing.assert_close(conv_cache[slot, :3], conv_ws[req_idx], rtol=0, atol=0)
+        torch.testing.assert_close(
+            conv_cache[slot, 3:], torch.full_like(conv_cache[slot, 3:], slot + 20.0), rtol=0, atol=0
+        )
+        torch.testing.assert_close(ssm_cache[slot], ssm_ws[req_idx].to(ssm_dtype), rtol=0, atol=0)
+    for slot in (1, 3, 5):
+        torch.testing.assert_close(
+            conv_cache[slot, :3], torch.full_like(conv_cache[slot, :3], slot + 1.5), rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            conv_cache[slot, 3:], torch.full_like(conv_cache[slot, 3:], slot + 20.0), rtol=0, atol=0
+        )
+        torch.testing.assert_close(ssm_cache[slot], torch.full_like(ssm_cache[slot], slot + 0.5), rtol=0, atol=0)
+
+    if padding:
+        c_cpu, s_cpu = conv_buf.cpu(), ssm_buf.cpu()
+        for i in range(num_slots - 1):
+            torch.testing.assert_close(
+                c_cpu[i * conv_stride + conv_row : (i + 1) * conv_stride],
+                torch.full((padding,), -7.0, dtype=torch.bfloat16),
+                rtol=0,
+                atol=0,
+            )
+            torch.testing.assert_close(
+                s_cpu[i * ssm_stride + ssm_row : (i + 1) * ssm_stride],
+                torch.full((padding,), -3.0, dtype=ssm_dtype),
+                rtol=0,
+                atol=0,
+            )

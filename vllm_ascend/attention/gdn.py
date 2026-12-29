@@ -137,6 +137,10 @@ def _refresh_recurrent_gate_bias(layer: nn.Module) -> None:
             bias = torch.empty_like(layer.dt_bias, dtype=torch.float32)
             layer._recurrent_dt_bias_fp32 = bias
         bias.copy_(layer.dt_bias)
+    if getattr(layer, "_megagdn_flat_weights", None) is not None:
+        from vllm_ascend.attention.megagdn_prefill import refresh_megagdn_layer_weights
+
+        refresh_megagdn_layer_weights(layer)
 
 
 def refresh_recurrent_gate_biases(model: nn.Module) -> None:
