@@ -452,6 +452,8 @@ class RlConfig:
             )
         ascend_config.weight_nz_mode = 0
 
+        # TODO(#22140): Allow expandable segments with extra cleanup once
+        # ACL graph recapture is safe on wake-up.
         if not enable_sleep_mode or self.sleep_mode_extra_cleanup:
             RlConfig._disable_expandable_segments()
 

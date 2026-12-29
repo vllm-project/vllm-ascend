@@ -103,9 +103,12 @@ curl -X POST "http://127.0.0.1:8000/wake_up?tags=kv_cache"
 To use expandable segments with sleep mode, set
 `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True` and leave
 `rl_config.sleep_mode_extra_cleanup` at its default value of `false`.
+Use comma-separated `key:value` pairs without spaces.
 
-Expandable segments apply only to the default NPU memory pool. CaMem private
-pools for model weights, KV cache, and runtime state remain non-expandable.
+This feature relies on [Ascend/pytorch !51189](https://gitcode.com/Ascend/pytorch/pull/51189).
+Use the torch-npu version pinned by vLLM Ascend.
+Expandable segments apply only to the default NPU pool.
+CaMem private pools remain non-expandable.
 
 Without sleep mode, RL initialization still removes
 `expandable_segments` before the platform applies its allocator defaults.
