@@ -330,7 +330,7 @@ Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/ru
 | `fuse_norm_quant`  | bool | `True` | Whether to enable fuse_norm_quant pass. |
 | `fuse_qknorm_rope` | bool | `True` | Whether to enable fuse_qknorm_rope pass. If Triton is not in the environment, set it to False. |
 | `fuse_muls_add` | bool | `True` | Whether to enable fuse_muls_add pass.|
-| `enable_swiglu_limit_compile` | bool | `False` | Whether to compile the clamped SwiGLU activation (SiLU with `swiglu_limit > 0`) with the `triton_experimental` inductor backend, fusing clamp + SiLU + mul into one kernel. Only affects the non-fused MoE activation path; quantized-fused activation and shared experts are unchanged. Intended for high-concurrency serving (measured benefit at concurrency 64 on GLM-5Next BF16 models); do not enable at concurrency 1, where a regression was observed. |
+| `enable_swiglu_limit_compile` | bool | `True` | Whether to compile the clamped SwiGLU activation (SiLU with `swiglu_limit > 0`) with the `triton_experimental` inductor backend, fusing clamp + SiLU + mul into one kernel. Only affects the non-fused MoE activation path; quantized-fused activation and shared experts are unchanged. Intended for high-concurrency serving (measured benefit at concurrency 64 on GLM-5Next BF16 models); set it to `false` at concurrency 1, where a regression was observed. |
 
 **ascend_warmup_config**
 

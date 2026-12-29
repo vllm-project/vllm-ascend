@@ -1347,7 +1347,7 @@ class TestAscendConfig(TestBase):
         return_value=get_hardware_profile(AscendDeviceType.A3),
     )
     def test_ascend_compilation_config_swiglu_limit_compile(self, _mock_profile):
-        self.assertFalse(AscendCompilationConfig().enable_swiglu_limit_compile)
+        self.assertTrue(AscendCompilationConfig().enable_swiglu_limit_compile)
         self.assertTrue(AscendCompilationConfig(enable_swiglu_limit_compile=True).enable_swiglu_limit_compile)
         self.assertTrue(AscendCompilationConfig(enable_swiglu_limit_compile="true").enable_swiglu_limit_compile)
 
