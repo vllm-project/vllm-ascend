@@ -38,9 +38,7 @@ def can_use_qkv_rope(
     for tensor in (x, weight, cos, sin):
         if tensor.dtype != torch.bfloat16 or not tensor.is_contiguous():
             return False
-    if cos.numel() < _HEAD_DIM or sin.numel() < _HEAD_DIM:
-        return False
-    return True
+    return cos.numel() >= _HEAD_DIM and sin.numel() >= _HEAD_DIM
 
 
 def qkv_rope(
@@ -52,6 +50,4 @@ def qkv_rope(
     num_kv_heads: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run fused QKV projection + RoPE for a single decode token."""
-    return torch.ops._C_ascend.npu_qkv_rope(
-        x, weight, cos, sin, num_q_heads, num_kv_heads
-    )
+    return torch.ops._C_ascend.npu_qkv_rope(x, weight, cos, sin, num_q_heads, num_kv_heads)

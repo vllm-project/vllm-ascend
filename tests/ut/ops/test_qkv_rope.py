@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import torch
-
 from vllm_ascend.ops.fused_llama_decode import can_use_qkv_rope
 
 
