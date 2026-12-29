@@ -162,17 +162,26 @@ diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_g
          notify<PIPE_MTE2, PIPE_V>(kReduceFull, reduce_stage_idx);
          // Accumulate in FP32; keep widening stores separate from unread inputs
          const auto ub_inputs = ub_reduce_inputs[reduce_stage_idx].ptr();
-@@ -177,7 +184,8 @@
+@@ -177,7 +184,17 @@
              if (channel_base == 0)
                  wait<PIPE_MTE3, PIPE_V>(kOutputRowEmpty);
          }
 -        vf_combine_reduce<kRMSNorm>(ub_inputs, ub_output, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0);
-+        vf_combine_reduce<kRMSNorm, kConfig.cann_compatible>(ub_inputs, ub_output, num_inputs, num_channels,
++        if constexpr (kConfig.cann_compatible && !kRMSNorm && kConfig.num_topk == 8 &&
++                      kConfig.num_shared_experts == 1 && std::is_same_v<rmsnorm_type, bfloat16_t>) {
++            if (num_inputs == 9 && (valid_mask & 255u) == 255u)
++                vf_combine8(ub_inputs, ub_output, num_channels, ub_weights);
++            else
++                vf_combine_reduce<kRMSNorm, kConfig.cann_compatible>(ub_inputs, ub_output, num_inputs, num_channels,
 +            ub_square_sum.ptr(), channel_base == 0, ub_weights, valid_mask, kConfig.num_topk);
++        } else {
++            vf_combine_reduce<kRMSNorm, kConfig.cann_compatible>(ub_inputs, ub_output, num_inputs, num_channels,
++            ub_square_sum.ptr(), channel_base == 0, ub_weights, valid_mask, kConfig.num_topk);
++        }
          const auto output_row = output + static_cast<uint64_t>(token_idx) * kConfig.hidden;
          if constexpr (kRMSNorm) {
              notify<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, reduce_stage_idx);
-@@ -248,7 +256,7 @@
+@@ -248,7 +265,7 @@
                      }
                  }
                  if (slot.tok != ~0u and slot.pending == 0) {
@@ -181,7 +190,7 @@ diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_g
                      slot.tok = ~0u, -- state.num_remaining_tokens, emitted = true;
                  }
              }
-@@ -300,7 +308,7 @@
+@@ -300,7 +317,7 @@
                  wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, stage_idx);
  
              // Pack valid routed inputs, then shared output, preserving accumulation order.
@@ -190,7 +199,7 @@ diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_g
              for (uint32_t topk_slot_idx = 0; topk_slot_idx < kNumInputs; ++ topk_slot_idx) {
                  if (not all_routes_valid and topk_slot_idx < kConfig.num_topk and asc_load_dev(kWorkspace.token_dst_metadata.get_ptr(
                          buffer, token_idx * kConfig.num_topk + topk_slot_idx)) == ~uint32_t{0})
-@@ -308,9 +316,11 @@
+@@ -308,9 +325,11 @@
                  const auto src = combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden + channel_base;
                  copy_gm_to_ub(ub_reduce_inputs[stage_idx].ptr() + num_inputs * num_channels,
                                src, 1, num_channels, num_channels * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_KEEP);
@@ -203,7 +212,7 @@ diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_g
              stage_idx = (stage_idx + 1) % kNumReduceStages;
  
              // Save the resume position
-@@ -482,7 +492,7 @@
+@@ -482,7 +501,7 @@
  }
  
  // AIC: shared and routed GEMMs
@@ -212,7 +221,7 @@ diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_g
  __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
                                           const layout::Weights& weights, uint32_t core_idx) {
      constexpr auto& kConfig = kWorkspace.config;
-@@ -559,7 +569,7 @@
+@@ -559,7 +578,7 @@
          const auto task_weights = is_linear1 ? (is_shared ? weights.shared_l1 : weights.l1) : (is_shared ? weights.shared_l2 : weights.l2);
  
          // Hand L1B over to AIV0 after shared tasks
@@ -221,7 +230,7 @@ diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_g
              l1_stage_idx = 0;
              notify_intra_block<PIPE_MTE1, 0, kNumL1BStages>(kL1BEmpty);
              routed_l1b_initialized = true;
-@@ -585,15 +595,15 @@
+@@ -585,15 +604,15 @@
                  const uint32_t sf_pair_idx = k_idx / MX_SF_DIVISOR;
                  const uint32_t num_chunk_pairs = min(kNumSFPairsPerChunk, num_sf_pairs - sf_pair_idx);
  
@@ -240,7 +249,7 @@ diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_g
                                           BLOCK_N * BLOCK_K, BLOCK_N * BLOCK_K);
                  }
  
-@@ -613,7 +623,7 @@
+@@ -613,7 +632,7 @@
                                                       is_linear1 ? kNumAICores : num_linear1_n_blocks);
  
                  // Load activations and scales
@@ -249,7 +258,7 @@ diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_g
                      wait<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
                  copy_gm_to_l1(l1a[l1_stage_idx],
                                gm_ptr<float8_e4m3_t, Major::K>(num_k, reinterpret_cast<uintptr_t>(input + k_idx)),
-@@ -637,7 +647,7 @@
+@@ -637,7 +656,7 @@
  
                  // Wait for L1 inputs
                  wait<PIPE_MTE2, PIPE_MTE1>(kL1AFull, l1_stage_idx);
@@ -258,7 +267,7 @@ diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_g
                      wait_intra_block<PIPE_MTE1, 0>(kL1BFull, l1_stage_idx);
  
                  // Double-buffer A and B across K
-@@ -702,7 +712,7 @@
+@@ -702,7 +721,7 @@
                  }
  
                  // Release L1 after the last L0 load
@@ -267,7 +276,7 @@ diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_g
                      notify_intra_block<PIPE_MTE1, 0>(kL1BEmpty, l1_stage_idx);
                  notify<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
                  l1_stage_idx = (l1_stage_idx + 1) % kNumL1AStages;
-@@ -1007,7 +1017,7 @@
+@@ -1007,7 +1026,7 @@
              const uint32_t stage_m_begin = stage_idx * STORE_BLOCK_M;
              const uint32_t stage_valid_m = min(STORE_BLOCK_M, epi.valid_m - stage_m_begin);
              // Load route weights and wait for FIX
@@ -276,7 +285,7 @@ diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_g
                  const auto route_weights = kWorkspace.routed.topk_weights.get_ptr(
                      buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M + stage_m_begin);
                  wait<PIPE_V, PIPE_MTE2>(kTopkEmpty);
-@@ -1016,7 +1026,7 @@
+@@ -1016,7 +1035,7 @@
                  notify<PIPE_MTE2, PIPE_V>(kTopkFull);
              }
              wait_intra_block<PIPE_V, 1>(kLinear1Full, stage_idx);
@@ -285,7 +294,7 @@ diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_g
                  wait<PIPE_MTE2, PIPE_V>(kTopkFull);
  
              // Apply SwiGLU and quantize one epilogue stage in place
-@@ -1024,14 +1034,14 @@
+@@ -1024,14 +1043,14 @@
              const auto ub_output = reinterpret_cast<__ubuf__ float8_e4m3_t*>(ub_input);
              const auto ub_output_sf_ptr = ub_output_sf[stage_idx].ptr();
              if (is_shared) {
@@ -303,7 +312,7 @@ diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_g
                  notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
              notify<PIPE_V, PIPE_MTE3>(kQuantFull);
              wait<PIPE_V, PIPE_MTE3>(kQuantFull);
-@@ -1207,13 +1217,14 @@
+@@ -1207,13 +1226,14 @@
  // kLowLatency trades early combine reduction for faster small-batch dispatch, scheduling, and tail preload
  template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
            uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
@@ -320,7 +329,7 @@ diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_g
      constexpr auto& kConfig = kWorkspace.config;
      static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
  
-@@ -1238,7 +1249,7 @@
+@@ -1238,7 +1258,7 @@
  
      // AIC clears controls while AIV finishes vector computation and output stores.
      if ASCEND_IS_AIC {
@@ -329,7 +338,7 @@ diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_g
          return;
      }
  
-@@ -1277,7 +1288,8 @@
+@@ -1277,7 +1297,8 @@
          asc_store_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), layout::kMetadataComplete);
          notify_intra_block<PIPE_S, 0>(kMetadataFull);
  
@@ -403,9 +412,51 @@ diff --git a/deep_gemm/include/deep_gemm/simd/mega_moe.hpp b/deep_gemm/include/d
  
              // Store FP8 and UE8M0 scales
              vector_fp8_e4m3fn_t value_fp8;
-@@ -158,9 +177,10 @@
+@@ -157,10 +176,52 @@
+     }
  }
  
++// Common unmasked top-8 + one shared path. Preserve FP32 accumulation order.
++__simd_vf__ inline void vf_combine8(__ubuf__ bfloat16_t* inputs, __ubuf__ bfloat16_t* output,
++                                    uint32_t num_channels, __ubuf__ float* route_weights) {
++    constexpr uint32_t W = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
++    const auto mask = asc_create_mask_b32(PAT_ALL);
++    vector_bfloat16_t zero;
++    asc_duplicate_scalar(zero, 0);
++    vector_float weights[8];
++    auto weight_ptr = route_weights;
++    #pragma unroll
++    for (int r=0; r<8; ++r)
++        asc_loadalign_brc_postupdate(weights[r], weight_ptr, 1);
++    auto out = output;
++    for (uint32_t c=0; c<num_channels; c+=W) {
++        auto in = inputs + c;
++        vector_float a, b;
++        asc_duplicate_scalar(a, 0.0f);
++        asc_duplicate_scalar(b, 0.0f);
++        #pragma unroll
++        for (int r=0; r<9; ++r) {
++            vector_bfloat16_t v;
++            vector_float x0, x1;
++            asc_loadalign_postupdate(v, in, num_channels);
++            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(x0), reinterpret_cast<vector_bfloat16_t&>(x1), zero, v);
++            if (r<8) {
++                asc_mul(x0, x0, weights[r], mask);
++                asc_mul(x1, x1, weights[r], mask);
++            }
++            asc_add(a, a, x0, mask);
++            asc_add(b, b, x1, mask);
++        }
++        vector_bfloat16_t y0, y1;
++        asc_float2bfloat16_rn(y0, a, mask, ASC_POSITION_EVEN);
++        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(out), reinterpret_cast<vector_float&>(y0), mask);
++        out+=W/2;
++        asc_float2bfloat16_rn(y1, b, mask, ASC_POSITION_EVEN);
++        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(out), reinterpret_cast<vector_float&>(y1), mask);
++        out+=W/2;
++    }
++}
++
  // Combine BF16 inputs in their fixed route order; input stride is num_channels
 -template <bool kRMSNorm, typename rmsnorm_type>
 +template <bool kRMSNorm, bool kApplyRouteWeight = false, typename rmsnorm_type>
@@ -416,7 +467,7 @@ diff --git a/deep_gemm/include/deep_gemm/simd/mega_moe.hpp b/deep_gemm/include/d
      constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
      const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
      const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
-@@ -181,6 +201,7 @@
+@@ -181,6 +242,7 @@
          asc_duplicate_scalar(sum0, 0.0f);
          asc_duplicate_scalar(sum1, 0.0f);
          auto input_ptr = inputs + channel_idx;
@@ -424,7 +475,7 @@ diff --git a/deep_gemm/include/deep_gemm/simd/mega_moe.hpp b/deep_gemm/include/d
          for (uint32_t input_idx = 0; input_idx < num_inputs; ++ input_idx) {
              vector_bfloat16_t value;
              vector_float value0, value1;
-@@ -188,6 +209,18 @@
+@@ -188,6 +250,18 @@
  
              // Widen BF16 exactly with zero low bits
              asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
