@@ -17,22 +17,25 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 
-from vllm_ascend.models.kimi_k3._upstream import (
-    KimiK3MTP as UpstreamKimiK3MTP,
-)
-from vllm_ascend.models.kimi_k3._upstream import (
-    KimiK3MultiTokenPredictor as UpstreamKimiK3MultiTokenPredictor,
-)
-from vllm_ascend.models.kimi_k3._upstream import (
-    KimiK3MultiTokenPredictorLayer as UpstreamKimiK3MultiTokenPredictorLayer,
-)
-from vllm_ascend.models.kimi_k3._upstream import SharedHead
 from vllm_ascend.models.kimi_k3.kimi_k3 import (
     AscendKimiDecoderLayer,
     AscendKimiMoE,
     KimiMixtureOfExperts,
     load_eplb_expert_weights,
 )
+
+# isort: split
+# Load the Ascend adapter first so amd.mtp reuses its guarded amd.linear import.
+from vllm.models.kimi_k3.amd.mtp import (
+    KimiK3MTP as UpstreamKimiK3MTP,
+)
+from vllm.models.kimi_k3.amd.mtp import (
+    KimiK3MultiTokenPredictor as UpstreamKimiK3MultiTokenPredictor,
+)
+from vllm.models.kimi_k3.amd.mtp import (
+    KimiK3MultiTokenPredictorLayer as UpstreamKimiK3MultiTokenPredictorLayer,
+)
+from vllm.models.kimi_k3.amd.mtp import SharedHead
 
 
 class AscendKimiK3MultiTokenPredictorLayer(

@@ -39,9 +39,9 @@ from vllm.models.kimi_k3.nvidia.dspark_mla import (
     K3DSparkModel as UpstreamK3DSparkModel,
 )
 
-from vllm_ascend.models.kimi_k3._upstream import KimiMLP
 from vllm_ascend.models.kimi_k3.kimi_k3 import (
     AscendKimiMLAAttention,
+    KimiMLP,
     store_mla_draft_context_kv,
 )
 from vllm_ascend.models.quarot_utils import align_draft_weights
