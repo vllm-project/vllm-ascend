@@ -1,8 +1,0 @@
-pr: 28968
-entries:
-  - category: bugfix
-    text: >-
-      Sleep and wake-up on Ascend now raise an explicit error instead of
-      continuing with unbacked or uninitialized device weights when an
-      `acl.rt.memcpy` host transfer fails, allowing wake-up retries to preserve
-      valid CPU backups.
