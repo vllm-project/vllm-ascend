@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU unit tests for fusing non-packed Qwen3.5 GDN qkvz/ba projections."""
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
@@ -47,6 +47,11 @@ def _make_attn(
     attn.vllm_config = SimpleNamespace(lora_config=None)
     attn.in_proj_qkvz = _FakeLinear(torch.randn(qkvz_rows, hidden, dtype=dtype))
     attn.in_proj_ba = _FakeLinear(torch.randn(ba_rows, hidden, dtype=dtype))
+    # Bind the patched hook explicitly: CPU UTs do not import the worker patch
+    # module that installs it on QwenGatedDeltaNetAttention at runtime.
+    attn.process_weights_after_loading = MethodType(
+        gdn.AscendGatedDeltaNetAttention.process_weights_after_loading, attn
+    )
     for key, value in overrides.items():
         setattr(attn, key, value)
     return attn
