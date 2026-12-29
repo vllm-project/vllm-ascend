@@ -1,0 +1,9 @@
+pr: 28375
+entries:
+  - category: feature
+    model: Hy4.1-Flash
+    hardware: [A3]
+    text: >-
+      Atlas A3 can serve Hy4.1-Flash block-FP8 checkpoints in single-node eager
+      mode with BF16 KV cache. Set `fp8_mode` to `w8a8` and `enable_fused_mc2`
+      to `0` in `--additional-config`.

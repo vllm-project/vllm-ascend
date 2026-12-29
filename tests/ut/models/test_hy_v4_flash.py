@@ -58,6 +58,7 @@ from vllm_ascend.models.hy_v4_flash.model import (
 from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp
 from vllm_ascend.ops.triton.hy_v4_flash import attention_ops
 from vllm_ascend.ops.triton.hy_v4_flash import c8_sparse_attention as gather_compact_c8_ops
+from vllm_ascend.ops.triton.hy_v4_flash import encode_indexpool_fp8 as indexpool_encoding
 from vllm_ascend.ops.triton.hy_v4_flash import write_c8_rows as write_c8_rows_ops
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import mla_context
 from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import PackedC8KV
@@ -67,6 +68,18 @@ from vllm_ascend.quantization.methods.registry import get_scheme_class
 
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+
+def test_indexpool_fp32_emulation_matches_e4m3():
+    generator = torch.Generator().manual_seed(41)
+    vectors = torch.randn(2, 4, 128, generator=generator)
+    vectors[0, 0].zero_()
+    vectors[0, 1].mul_(1e-7)
+    vectors[0, 2].mul_(2**-6)
+    vectors[1, 2].mul_(4096.0)
+    expected = indexpool_encoding.indexpool_fp8(vectors)
+    actual = indexpool_encoding.indexpool_fp8_in_fp32(vectors)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def _hash_request(ids, history, state):

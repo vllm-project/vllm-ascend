@@ -12,9 +12,10 @@ from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.configs.fp8_config import (
     AscendDeepseekV4FP8Config,
     AscendFp8Config,
+    _select_fp8_scheme,
     _use_native_fp8,
 )
-from vllm_ascend.utils import NATIVE_FP8_METHOD
+from vllm_ascend.utils import FP8_TO_W8A8_METHOD, NATIVE_FP8_METHOD
 
 
 class TestAscendDeepseekV4FP8Config(TestBase):
@@ -387,6 +388,24 @@ class TestNativeFp8Gate(TestBase):
         with self.assertRaisesRegex(ValueError, "fused MC2"):
             self._build(ascend_config=ascend_config, is_moe=True)
         self.assertTrue(self._build(ascend_config=ascend_config))
+
+
+class TestW8A8Fp8Gate(TestBase):
+    def test_w8a8_mode_requires_supported_hardware_and_unfused_moe(self):
+        config = SimpleNamespace(fp8_mode="w8a8", enable_fused_mc2=0)
+        hardware = MagicMock()
+        with (
+            patch("vllm_ascend.quantization.configs.fp8_config.get_ascend_config", return_value=config),
+            patch("vllm_ascend.quantization.configs.fp8_config.get_current_hardware_profile", return_value=hardware),
+        ):
+            hardware.supports.return_value = True
+            self.assertEqual(_select_fp8_scheme((128, 128), is_moe=True), FP8_TO_W8A8_METHOD)
+            config.enable_fused_mc2 = 1
+            with self.assertRaisesRegex(ValueError, "enable_fused_mc2"):
+                _select_fp8_scheme((128, 128), is_moe=True)
+            hardware.supports.return_value = False
+            with self.assertRaisesRegex(ValueError, "Atlas A3"):
+                _select_fp8_scheme((128, 128), is_moe=False)
 
 
 if __name__ == "__main__":
