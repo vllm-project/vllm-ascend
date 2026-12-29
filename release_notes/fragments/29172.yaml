@@ -1,0 +1,9 @@
+pr: 29172
+entries:
+  - category: performance
+    text: >-
+      GLM W8A8C8 deployments on Atlas A2 and A3 can now use FlashInfer-Ascend's
+      fused MLA Prolog V3 for longer eager prefills. vLLM selects it automatically
+      when the installed package includes a compatible kernel and keeps the
+      existing operator for decode and graph capture.
+    hardware: [A2, A3]
