@@ -34,6 +34,7 @@ deployment:
       --tensor-parallel-size 1
       --prefill-context-parallel-size 4
       --enable-expert-parallel
+      --enable-prefill-hold
       --seed 1024
       --tool-call-parser glm47
       --reasoning-parser glm45
@@ -62,6 +63,7 @@ deployment:
       --tensor-parallel-size 1
       --prefill-context-parallel-size 4
       --enable-expert-parallel
+      --enable-prefill-hold
       --seed 1024
       --tool-call-parser glm47
       --reasoning-parser glm45

@@ -27,6 +27,7 @@ deployment:
       --data-parallel-size-local 4
       --data-parallel-address $LOCAL_IP
       --enable-expert-parallel
+      --enable-prefill-hold
       --data-parallel-rpc-port 12981
       --tensor-parallel-size 1
       --prefill-context-parallel-size 4
@@ -61,6 +62,7 @@ deployment:
       --headless
       --data-parallel-address $MASTER_IP
       --enable-expert-parallel
+      --enable-prefill-hold
       --data-parallel-rpc-port 12981
       --tensor-parallel-size 1
       --prefill-context-parallel-size 4
