@@ -14,6 +14,16 @@ meta:
     ascend_910b: verified
     ascend_910c: supported
     ascend_950dt: supported
+hardware_overrides:
+  ascend_910b:
+    remove_env: &ascend_remove_env
+    - VLLM_DEEP_GEMM_WARMUP
+    - VLLM_USE_DEEP_GEMM
+    - VLLM_SSM_CONV_STATE_LAYOUT
+  ascend_910c:
+    remove_env: *ascend_remove_env
+  ascend_950dt:
+    remove_env: *ascend_remove_env
 hardware_opt_in_features:
   ascend_910b:
   - tool_calling
@@ -43,60 +53,60 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
       ascend_950dt:
         docker_ub: true
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
   fp8:
     hardware_overrides:
       ascend_910b:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
       ascend_950dt:
         docker_ub: true
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
   ascend_w8a8_mtp:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp
@@ -138,11 +148,11 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
         extra_args:
         - --max-model-len
         - '32768'
@@ -157,11 +167,11 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
         extra_args:
         - --data-parallel-size
         - '1'
@@ -182,11 +192,11 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
         extra_args:
         - --distributed-executor-backend
         - mp
@@ -227,11 +237,11 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
         extra_args:
         - --host
         - 0.0.0.0
@@ -293,11 +303,11 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
         extra_args:
         - --host
         - 0.0.0.0
@@ -373,25 +383,25 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
   ascend_w4a8c8:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w4a8c8
     precision: int4
-    label: W4A8C8 (Ascend)
+    label: W4A8C8 (A2 AND A3 PD)
     vram_minimum_gb: 239
     supported_hardware:
     - ascend_910c
@@ -447,17 +457,14 @@ variants:
           HCCL_NPU_SOCKET_PORT_RANGE: auto
           OMP_PROC_BIND: 'false'
           PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
-        remove_env:
-        - VLLM_DEEP_GEMM_WARMUP
-        - VLLM_USE_DEEP_GEMM
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
       ascend_910b:
         vram_minimum_gb: 286
         extra_args:
@@ -510,6 +517,8 @@ variants:
           VLLM_USE_MODELSCOPE: 'True'
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_serve_command: vllm serve
+        docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
     description: 'ModelSlim INT4 W4A8C8 checkpoint measured on a 2-node Ascend 910B, prefill/decode cluster: prefill DP1 + TP8 across 1 nodes, decode DP4 + TP2 across 1 nodes. A3 PD reuses the same checkpoint with the fixed MTP3 args restored on ascend_910c. Requires --quantization ascend.'
@@ -539,11 +548,11 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
         extra_args:
         - --kv-cache-dtype
         - mxfp8
@@ -552,20 +561,24 @@ strategy_hardware:
     ascend_910b: unsupported
   single_node_tep:
     ascend_910b: unsupported
+    ascend_910c: unsupported
   single_node_dep:
     ascend_910b: unsupported
     ascend_910c: unsupported
     ascend_950dt: unsupported
   multi_node_tp:
     ascend_910b: unsupported
+    ascend_910c: unsupported
   multi_node_tp_pp:
     ascend_910b: unsupported
+    ascend_910c: unsupported
   multi_node_dep:
     ascend_910b: unsupported
     ascend_910c: unsupported
     ascend_950dt: unsupported
   multi_node_tep:
     ascend_910b: unsupported
+    ascend_910c: unsupported
   pd_cluster:
     ascend_910b: supported
     ascend_910c: supported
@@ -665,8 +678,6 @@ presets:
         - '1'
         - --data-parallel-size-local
         - '1'
-        - --data-parallel-rank
-        - '0'
         - --data-parallel-address
         - $DECODE_NODE_1
         - --data-parallel-rpc-port
@@ -820,10 +831,6 @@ presets:
     - bfloat16
     roles:
       prefill:
-        remove_env:
-        - VLLM_DEEP_GEMM_WARMUP
-        - VLLM_USE_DEEP_GEMM
-        - VLLM_SSM_CONV_STATE_LAYOUT
         instances:
         - engine_id: '0'
         nodes: 1
@@ -863,10 +870,6 @@ presets:
               decode:
                 pp_size: null
       decode:
-        remove_env:
-        - VLLM_DEEP_GEMM_WARMUP
-        - VLLM_USE_DEEP_GEMM
-        - VLLM_SSM_CONV_STATE_LAYOUT
         instances:
         - engine_id: '2'
         nodes: 1
@@ -909,7 +912,6 @@ presets:
               decode:
                 pp_size: null
     runbook: |
-      Add `--ulimit memlock=-1` before the image name on both hosts.
       Prepare each host's own `/etc/hccl_rootinfo.json` and
       `/lib/route.conf` before launching the containers with read-only UB mounts.
       Use the same W4A8C8 checkpoint revision and tokenizer
@@ -1036,8 +1038,7 @@ presets:
       The preset sets `ASCEND_GLOBAL_RESOURCE_CONFIG` and
       `ASCEND_LOCAL_COMM_RES` to the validated A3 values.
       Use each host's service IP for `PREFILL_NODE_1` / `DECODE_NODE_1` and the
-      owning NIC for `IFACE_NAME`. Add `-v /etc/hccn.conf:/etc/hccn.conf:ro`
-      before the image name on both hosts.
+      owning NIC for `IFACE_NAME`.
   ascend_a3_memcache_pd:
     label: A3 W4A8 MTP 1P1D MemCache (validation only)
     hardware: ascend_910c
@@ -1104,7 +1105,7 @@ presets:
         reuse_host_prep: |
           test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
           test -d "${MEMCACHE_CONFIG_DIR}"
-        note: Set MODEL_PATH to the local checkpoint directory. Add --ulimit memlock=-1 before the image name.
+        note: Set MODEL_PATH to the local checkpoint directory.
       stages:
       - start:
         - p
@@ -1374,7 +1375,7 @@ presets:
           test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
           test -d "${MEMCACHE_CONFIG_DIR}" || { echo "Missing ${MEMCACHE_CONFIG_DIR}" >&2; exit 1; }
           test -r "${MEMCACHE_CONFIG_DIR}/mmc-local.conf" || { echo "Cannot read ${MEMCACHE_CONFIG_DIR}/mmc-local.conf" >&2; exit 1; }
-        note: Set MODEL_PATH to the local checkpoint directory. Add --ulimit memlock=-1 before the image name.
+        note: Set MODEL_PATH to the local checkpoint directory.
       pool_config:
       - id: meta
         label: mmc-meta.conf
@@ -1674,7 +1675,7 @@ presets:
         reuse_host_prep: |
           test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
           test -d "${MEMCACHE_CONFIG_DIR}"
-        note: Set MODEL_PATH to the local checkpoint directory. Add --ulimit memlock=-1 before the image name.
+        note: Set MODEL_PATH to the local checkpoint directory.
       stages:
       - start:
         - p
@@ -1716,10 +1717,6 @@ presets:
           python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
     roles:
       prefill:
-        remove_env:
-        - VLLM_DEEP_GEMM_WARMUP
-        - VLLM_USE_DEEP_GEMM
-        - VLLM_SSM_CONV_STATE_LAYOUT
         nodes: 1
         parallelism: tep
         tp: 8
@@ -1781,10 +1778,6 @@ presets:
           local_dp: 1
           http_port: 30060
       decode:
-        remove_env:
-        - VLLM_DEEP_GEMM_WARMUP
-        - VLLM_USE_DEEP_GEMM
-        - VLLM_SSM_CONV_STATE_LAYOUT
         nodes: 1
         parallelism: dep
         tp: 2
@@ -1886,7 +1879,6 @@ presets:
       - data
     roles:
       prefill:
-        remove_env: [VLLM_SSM_CONV_STATE_LAYOUT]
         nodes: 1
         parallelism: tep
         dp: 1
@@ -1934,7 +1926,6 @@ presets:
                 dp_size: 4
                 tp_size: 2
       decode:
-        remove_env: [VLLM_SSM_CONV_STATE_LAYOUT]
         nodes: 1
         parallelism: dep
         dp: 4
@@ -1955,7 +1946,6 @@ presets:
           - '12321'
           - '--max-num-batched-tokens'
           - '4096'
-          - '--no-enable-prefix-caching'
           - '--compilation-config'
           - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
           - '--additional-config'
@@ -2008,8 +1998,10 @@ presets:
 
       ## Health checks
 
-      Check /health on Prefill 30050 and the four Decode engines (30060 and
-      peers), then verify KV transfer completes before routing traffic.
+      Check /health on the two HTTP services: Prefill (30050) and Decode
+      (30060). The four Decode DP ranks share the single Decode endpoint
+      (internal LB), so confirm every rank is healthy from the service logs.
+      Verify KV transfer completes before routing traffic.
 
 notes:
 - title: Use Mooncake for the 950DT W4A8C8 KV cache
@@ -2029,10 +2021,10 @@ guide_sections:
 
     #### Prefill role — run on every prefill node
 
-    The prefill pool runs 1 engine(s) in total; every engine needs a distinct
-    `--data-parallel-rank` (the measured script below carries rank <n>), plus the pool's
-    `--data-parallel-address` / `--data-parallel-rpc-port` of the rendezvous node — these
-    site-specific values are stripped from the published command.
+    The prefill pool runs 1 engine in total on one host; start the service
+    once with the command below — do not add per-engine `--data-parallel-rank`
+    flags by hand. Site-specific values are stripped from the published
+    command.
 
     ```bash
     export IFACE_NAME=<cluster-nic-name>   # e.g. eth7 / bond0 of the RoCE plan
@@ -2047,6 +2039,8 @@ guide_sections:
     export GLOO_SOCKET_IFNAME="$IFACE_NAME"
     export TP_SOCKET_IFNAME="$IFACE_NAME"
     vllm serve Eco-Tech/Qwen3.5-397B-A17B-w4a8c8 \
+      --host "$PREFILL_NODE_1" \
+      --port 30050 \
       --data-parallel-size-local 1 \
       --data-parallel-size 1 \
       --tensor-parallel-size 8 \
@@ -2077,10 +2071,12 @@ guide_sections:
 
     #### Decode role — run on every decode node
 
-    The decode pool runs 4 engine(s) in total; every engine needs a distinct
-    `--data-parallel-rank` (the measured script below carries rank 0), plus the pool's
-    `--data-parallel-address` / `--data-parallel-rpc-port` of the rendezvous node — these
-    site-specific values are stripped from the published command.
+    The decode pool runs 4 DP ranks behind one internal load-balanced HTTP
+    endpoint; start the service once on the decode host — the generated
+    command carries `--data-parallel-size-local`, `--data-parallel-address`
+    and `--data-parallel-rpc-port`. Do not add per-engine
+    `--data-parallel-rank` flags by hand; confirm all four ranks from the
+    service logs.
 
     ```bash
     export IFACE_NAME=<cluster-nic-name>   # e.g. eth7 / bond0 of the RoCE plan
@@ -2095,7 +2091,12 @@ guide_sections:
     export GLOO_SOCKET_IFNAME="$IFACE_NAME"
     export TP_SOCKET_IFNAME="$IFACE_NAME"
     vllm serve Eco-Tech/Qwen3.5-397B-A17B-w4a8c8 \
+      --host "$DECODE_NODE_1" \
+      --port 30060 \
       --data-parallel-size 4 \
+      --data-parallel-size-local 4 \
+      --data-parallel-address "$DECODE_NODE_1" \
+      --data-parallel-rpc-port 12321 \
       --tensor-parallel-size 2 \
       --enable-expert-parallel \
       --served-model-name qwen3.5 \
@@ -2108,7 +2109,8 @@ guide_sections:
       --gpu-memory-utilization 0.90 \
       --quantization ascend \
       --kv-cache-dtype int8 \
-      --no-enable-prefix-caching \
+      --enable-prefix-caching \
+      --prefix-match-unit 64 \
       --async-scheduling \
       --all2all-backend allgather_reducescatter \
       --mm-processor-cache-gb 0 \
@@ -2121,19 +2123,18 @@ guide_sections:
       --kv-transfer-config '{ "kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_consumer", "kv_port": "55320", "engine_id": "100", "kv_connector_extra_config": { "prefill": { "dp_size": 1, "tp_size": 8 }, "decode": { "dp_size": 4, "tp_size": 2 } } }'
     ```
 
-    #### Router — single client entry in front of the pools
+    #### Pull proxy — single client entry in front of the pools
 
-    Recommended defaults below (`round_robin`, per the vLLM PD guide). Add one `--prefill` / `--decode`
-    flag per engine endpoint — the measured topology implies 1 prefill and 4 decode endpoints;
-    replace `<...>` placeholders with the real host:port (vLLM default port 8000).
+    The PD preset (`pd_router: ascend`) generates the Ascend Pull proxy command —
+    copy it from the preset page instead of hand-writing flags. It starts one
+    proxy with the two HTTP entries as backends:
 
-    ```bash
-    vllm-router --policy round_robin --vllm-pd-disaggregation \
-      --prefill http://<prefill-host-1>:8000 \
-      --decode http://<decode-host-1>:8000 \
-      --decode http://<decode-host-2>:8000 \
-      --host 0.0.0.0 --port 8080
-    ```
+    - Prefill backend: `http://$PREFILL_NODE_1:30050`
+    - Decode backend: `http://$DECODE_NODE_1:30060` (the 4 DP ranks sit behind
+      this single endpoint, internal LB)
+    - client-facing proxy port: `8000` (preset `router_port`)
+
+    Start the proxy after both HTTP endpoints answer `/health`.
 
     ## Ascend deployment
 
@@ -2142,10 +2143,9 @@ guide_sections:
     launch settings.
 
     Use the [v0.34.0rc tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.5-397B-A17B.html)
-    for host preparation. Add `--ulimit memlock=-1` to the Docker options
-    before the image name on each host and check that 64 GB of shared memory
-    is available. Use the Python frontend and the alias `qwen3.5` for the
-    quantized configurations below.
+    for host preparation. The Docker commands request unlimited locked memory
+    and 64 GiB of shared memory. Use the Python frontend and the alias
+    `qwen3.5` for the quantized configurations below.
 
     - A3 runs W8A8 MTP on one 16-device host.
     - 950DT uses [W4A4 MXFP4](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a4-mxfp4)

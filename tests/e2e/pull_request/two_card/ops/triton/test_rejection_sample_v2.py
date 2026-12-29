@@ -512,7 +512,6 @@ def test_block_verification_keeps_greedy_results(has_draft_logits):
     torch.testing.assert_close(sampled[valid], expected[valid])
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="The release lacks independent draft temperature")
 @pytest.mark.parametrize("use_block_verification", [False, True])
 @torch.inference_mode()
 def test_independent_draft_temperature(use_block_verification):
@@ -739,7 +738,7 @@ def test_rejection_sample_zero_residual_and_trailing_zero_mass_block():
     assert sampled[:, 0].cpu().tolist() == [54321, 124 * 1024 + 42]
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="NaN draft-logit fallback is main-only")
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="NaN draft-logit fallback is main-only")
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",

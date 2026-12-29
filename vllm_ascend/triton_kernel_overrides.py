@@ -124,11 +124,13 @@ from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import (
 # startup) attaches the console handler that makes these logs visible.
 logger = init_logger_ascend(__name__)
 
-# vLLM #66792 bypasses the inner Triton kernel on Ascend in verified main.
-# Keep the selected definition in the table inspected by E2E and the dispatcher.
+# vLLM #66792 gates the inner Triton kernel on device support, which is
+# CUDA/ROCm only, so Ascend never reaches it. Both lanes override the outer
+# sampler entry that the worker and speculative verification call. Keep the
+# selected definition in the table inspected by E2E and the dispatcher.
 _TOP_K_TOP_P_TARGET = (
-    "vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton"
-    if vllm_version_is("0.35.0")
+    "vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p"
+    if vllm_version_is("0.36.0")
     else "vllm.v1.worker.gpu.sample.topk_topp_sampler.apply_top_k_top_p"
 )
 
