@@ -31,6 +31,7 @@ def test_head_parallel_group_uses_global_model_config(
 ):
     build_group = build_group and device_type in (AscendDeviceType.A2, AscendDeviceType.A3)
     config = SimpleNamespace(
+        lora_config=object(),  # Isolate PCP construction from vocabulary fusion.
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tp,
             prefill_context_parallel_size=pcp,
@@ -92,6 +93,7 @@ def test_ple_construction_and_registration(monkeypatch, dp, pcp, expected):
     registry: dict[str, object] = {}
     text = SimpleNamespace(linear_num_key_heads=16, linear_num_value_heads=24)
     config = SimpleNamespace(
+        lora_config=object(),  # Isolate PLE registration from vocabulary fusion.
         model_config=SimpleNamespace(hf_text_config=text),
         parallel_config=SimpleNamespace(
             use_ubatching=False,

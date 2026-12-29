@@ -19,6 +19,7 @@ def _build_embedding(monkeypatch, group):
         vocab_size=128, hidden_size=4, layer_types=[], linear_num_key_heads=2, linear_num_value_heads=2
     )
     config = SimpleNamespace(
+        lora_config=None,
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1,
             prefill_context_parallel_size=2,
@@ -61,6 +62,8 @@ def _wrapper(layer, multimodal):
     nn.Module.__init__(wrapper)
     core = model.AscendQwen4ExpModel.__new__(model.AscendQwen4ExpModel)
     nn.Module.__init__(core)
+    # PCP must still exchange tokens when the standard TP lookup is enabled.
+    core._fuse_vocab_embedding = True
     core.embed_tokens = layer
     if multimodal:
         # The upstream language model has no Ascend padding hook.
