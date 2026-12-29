@@ -4,7 +4,7 @@
 
 - **Function**: Fuses Qwen4Exp (`Qwen4-35B-A3B`) and `Qwen3.8-Flash-Next` QSA Indexer `QLIv2` query RMSNorm + partial NeoX MRoPE + symmetric INT8 C8 / FP8 E4M3 quantization + head padding (`_qsa_qli_query_kernel` in `prepare_qli_query.py`, which also serves standalone `prepare_qli_query` with `APPLY_NORM_ROPE = False`, replacing `_quantize_and_pad_qli_query`) and Indexer `K` 4:1 group mean-pooling + RMSNorm + MRoPE + INT8 C8 / FP8 compressed-key page writes + ring-buffer tail state commits (`_qsa_idx_k_compress_kernel`) into two `< 48 KB` UB hardware-double-buffered Triton vector kernels.
 - **Formula**:
-  - Indexer `Q` optional zero-centered RMSNorm (`D = 128`), BF16 partial NeoX MRoPE (`ROPE_DIM = 64`), quantization, and `QLIv2` head padding (`PADDED_HEADS = max(4, next_pow2(H_iq))`):
+    - Indexer `Q` optional zero-centered RMSNorm (`D = 128`), BF16 partial NeoX MRoPE (`ROPE_DIM = 64`), quantization, and `QLIv2` head padding (`PADDED_HEADS = max(4, next_pow2(H_iq))`):
 
     ```text
     iq_norm = bf16(iq * rsqrt(mean(iq^2) + index_q_eps) * (index_q_weight + 1.0))
@@ -14,7 +14,7 @@
     w_head  = 1 / sqrt(128) for h < H_iq else 0
     ```
 
-  - Indexer `K` 4:1 group mean-pooling across current chunk and historical `compressor_state_cache`, RMSNorm, MRoPE, and paged cache write:
+    - Indexer `K` 4:1 group mean-pooling across current chunk and historical `compressor_state_cache`, RMSNorm, MRoPE, and paged cache write:
 
     ```text
     k_pool  = bf16(sum_{tap=0..3} raw_k[first + tap] / 4)

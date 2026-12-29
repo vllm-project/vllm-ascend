@@ -35,9 +35,17 @@ _IDX_K_VECTOR_MIN_WORK = 4 * _IDX_K_TILE_GROUPS
 
 @triton.jit
 def _pool_norm_mrope_quantize_idx_k(
-    acc_f32, idx_k_w, k_cos, k_sin,
-    N_GROUPS: tl.constexpr, HEAD_DIM: tl.constexpr, HALF_ROPE: tl.constexpr,
-    RATIO: tl.constexpr, EPS: tl.constexpr, QUANT_MAX: tl.constexpr, SCALE_MIN: tl.constexpr,
+    acc_f32,
+    idx_k_w,
+    k_cos,
+    k_sin,
+    N_GROUPS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HALF_ROPE: tl.constexpr,
+    RATIO: tl.constexpr,
+    EPS: tl.constexpr,
+    QUANT_MAX: tl.constexpr,
+    SCALE_MIN: tl.constexpr,
     FP8_INDEX: tl.constexpr = False,
 ):
     """Mean-pool, RMSNorm, apply FP32-promoted BF16 partial MRoPE, and INT8/FP8 quantize Indexer K groups."""
@@ -66,9 +74,25 @@ def _pool_norm_mrope_quantize_idx_k(
 
 @triton.jit
 def _load_idx_k_work_mrope(
-    first, rcs, qs, qe, num_live, sok, sblk, pos_ptr, rope_ptr, cos_sin_ptr,
-    pos_stride_axis, s_rp_blk, s_rp_tok, rotary_rows, rotary_stride,
-    HALF_ROPE: tl.constexpr, STATE_SIZE: tl.constexpr, LOAD_ROPE: tl.constexpr, SINGLE_AXIS: tl.constexpr,
+    first,
+    rcs,
+    qs,
+    qe,
+    num_live,
+    sok,
+    sblk,
+    pos_ptr,
+    rope_ptr,
+    cos_sin_ptr,
+    pos_stride_axis,
+    s_rp_blk,
+    s_rp_tok,
+    rotary_rows,
+    rotary_stride,
+    HALF_ROPE: tl.constexpr,
+    STATE_SIZE: tl.constexpr,
+    LOAD_ROPE: tl.constexpr,
+    SINGLE_AXIS: tl.constexpr,
 ):
     """Resolve one group's starting MRoPE (cos, sin) from in-chunk positions or historical ring cache."""
     p0, p1, p2 = first, first, first
@@ -104,15 +128,51 @@ def _store_compressed_idx_k_scale(
 
 @triton.jit
 def _compress_and_commit_idx_k_work_item(
-    wid64, raw_ptr, idx_k_w, cos_sin_ptr, pos_ptr, state_ptr, rope_ptr, state_tbl_ptr,
-    raw_slots_ptr, qstart_ptr, lpos_ptr, cslots_ptr, kwork_ptr, ccache_ptr, cscale_ptr,
-    num_live, num_reqs, num_state_blks, comp_slots_cap, raw_slots_cap, pos_stride_axis,
-    s_raw, s_st_blk, s_st_tok, s_rp_blk, s_rp_tok, s_tbl_req, rotary_rows, rotary_stride,
-    s_comp_blk, s_comp_tok, s_cscale_blk, s_cscale_tok,
-    HEAD_DIM: tl.constexpr, HALF_ROPE: tl.constexpr, RATIO: tl.constexpr, EPS: tl.constexpr,
-    STATE_SIZE: tl.constexpr, LOAD_ROPE: tl.constexpr, SINGLE_AXIS: tl.constexpr,
-    COMP_PAGE: tl.constexpr, COMP_DENSE_TOK: tl.constexpr, FP8_INDEX: tl.constexpr,
-    QUANT_MAX: tl.constexpr, SCALE_MIN: tl.constexpr,
+    wid64,
+    raw_ptr,
+    idx_k_w,
+    cos_sin_ptr,
+    pos_ptr,
+    state_ptr,
+    rope_ptr,
+    state_tbl_ptr,
+    raw_slots_ptr,
+    qstart_ptr,
+    lpos_ptr,
+    cslots_ptr,
+    kwork_ptr,
+    ccache_ptr,
+    cscale_ptr,
+    num_live,
+    num_reqs,
+    num_state_blks,
+    comp_slots_cap,
+    raw_slots_cap,
+    pos_stride_axis,
+    s_raw,
+    s_st_blk,
+    s_st_tok,
+    s_rp_blk,
+    s_rp_tok,
+    s_tbl_req,
+    rotary_rows,
+    rotary_stride,
+    s_comp_blk,
+    s_comp_tok,
+    s_cscale_blk,
+    s_cscale_tok,
+    HEAD_DIM: tl.constexpr,
+    HALF_ROPE: tl.constexpr,
+    RATIO: tl.constexpr,
+    EPS: tl.constexpr,
+    STATE_SIZE: tl.constexpr,
+    LOAD_ROPE: tl.constexpr,
+    SINGLE_AXIS: tl.constexpr,
+    COMP_PAGE: tl.constexpr,
+    COMP_DENSE_TOK: tl.constexpr,
+    FP8_INDEX: tl.constexpr,
+    QUANT_MAX: tl.constexpr,
+    SCALE_MIN: tl.constexpr,
 ) -> None:
     """Pool, normalize, rotate, quantize one Indexer K work item and commit ring-tail state on wir == 0."""
     ZERO_DTYPE: tl.constexpr = tl.uint8 if FP8_INDEX else tl.int8
@@ -150,13 +210,39 @@ def _compress_and_commit_idx_k_work_item(
                 elif (pos < rcs) & sok:
                     acc1 += tl.load(state_ptr + sblk * s_st_blk + (pos % STATE_SIZE) * s_st_tok + dims_k).to(tl.float32)
             kc1, ks1 = _load_idx_k_work_mrope(
-                first, rcs, qs, qe, num_live, sok, sblk, pos_ptr, rope_ptr, cos_sin_ptr,
-                pos_stride_axis, s_rp_blk, s_rp_tok, rotary_rows, rotary_stride,
-                HALF_ROPE, STATE_SIZE, LOAD_ROPE, SINGLE_AXIS,
+                first,
+                rcs,
+                qs,
+                qe,
+                num_live,
+                sok,
+                sblk,
+                pos_ptr,
+                rope_ptr,
+                cos_sin_ptr,
+                pos_stride_axis,
+                s_rp_blk,
+                s_rp_tok,
+                rotary_rows,
+                rotary_stride,
+                HALF_ROPE,
+                STATE_SIZE,
+                LOAD_ROPE,
+                SINGLE_AXIS,
             )
             qc1, sc1 = _pool_norm_mrope_quantize_idx_k(
-                acc1, idx_k_w, kc1.reshape(1, HALF_ROPE), ks1.reshape(1, HALF_ROPE),
-                1, HEAD_DIM, HALF_ROPE, RATIO, EPS, QUANT_MAX, SCALE_MIN, FP8_INDEX,
+                acc1,
+                idx_k_w,
+                kc1.reshape(1, HALF_ROPE),
+                ks1.reshape(1, HALF_ROPE),
+                1,
+                HEAD_DIM,
+                HALF_ROPE,
+                RATIO,
+                EPS,
+                QUANT_MAX,
+                SCALE_MIN,
+                FP8_INDEX,
             )
         cb1 = cslot // COMP_PAGE
         ct1 = cslot % COMP_PAGE
@@ -192,17 +278,59 @@ def _compress_and_commit_idx_k_work_item(
 
 @triton.jit(
     do_not_specialize=(
-        "num_live", "num_k_work", "num_reqs", "num_state_blks", "comp_slots_cap",
-        "pos_stride_axis", "rotary_rows", "rotary_stride", "s_raw", "s_st_blk", "s_st_tok",
-        "s_rp_blk", "s_rp_tok", "s_tbl_req", "s_comp_blk", "s_comp_tok", "s_cscale_blk", "s_cscale_tok",
+        "num_live",
+        "num_k_work",
+        "num_reqs",
+        "num_state_blks",
+        "comp_slots_cap",
+        "pos_stride_axis",
+        "rotary_rows",
+        "rotary_stride",
+        "s_raw",
+        "s_st_blk",
+        "s_st_tok",
+        "s_rp_blk",
+        "s_rp_tok",
+        "s_tbl_req",
+        "s_comp_blk",
+        "s_comp_tok",
+        "s_cscale_blk",
+        "s_cscale_tok",
     )
 )
 def _qsa_idx_k_compress_kernel(
-    raw_ptr, index_k_weight_ptr, cos_sin_ptr, pos_ptr, state_ptr, rope_ptr, state_tbl_ptr,
-    raw_slots_ptr, qstart_ptr, lpos_ptr, cslots_ptr, kwork_ptr, ccache_ptr, cscale_ptr,
-    num_live, num_k_work, num_reqs, num_state_blks, comp_slots_cap, pos_stride_axis,
-    rotary_rows, rotary_stride, s_raw, s_st_blk, s_st_tok, s_rp_blk, s_rp_tok, s_tbl_req,
-    s_comp_blk, s_comp_tok, s_cscale_blk, s_cscale_tok,
+    raw_ptr,
+    index_k_weight_ptr,
+    cos_sin_ptr,
+    pos_ptr,
+    state_ptr,
+    rope_ptr,
+    state_tbl_ptr,
+    raw_slots_ptr,
+    qstart_ptr,
+    lpos_ptr,
+    cslots_ptr,
+    kwork_ptr,
+    ccache_ptr,
+    cscale_ptr,
+    num_live,
+    num_k_work,
+    num_reqs,
+    num_state_blks,
+    comp_slots_cap,
+    pos_stride_axis,
+    rotary_rows,
+    rotary_stride,
+    s_raw,
+    s_st_blk,
+    s_st_tok,
+    s_rp_blk,
+    s_rp_tok,
+    s_tbl_req,
+    s_comp_blk,
+    s_comp_tok,
+    s_cscale_blk,
+    s_cscale_tok,
     INDEX_K_EPS: tl.constexpr,
     STATE_SIZE: tl.constexpr,
     LOAD_ROPE: tl.constexpr,
@@ -292,8 +420,18 @@ def _qsa_idx_k_compress_kernel(
                     kcos = extract_slice(kcs, (0, 0), (BG_K, HALF_ROPE), (1, 1))
                     ksin = extract_slice(kcs, (0, HALF_ROPE), (BG_K, HALF_ROPE), (1, 1))
                     kcd, ksc = _pool_norm_mrope_quantize_idx_k(
-                        acc2, idx_k_w, kcos, ksin, BG_K, HEAD_DIM, HALF_ROPE,
-                        RATIO, INDEX_K_EPS, QUANT_MAX, SCALE_MIN, FP8_INDEX,
+                        acc2,
+                        idx_k_w,
+                        kcos,
+                        ksin,
+                        BG_K,
+                        HEAD_DIM,
+                        HALF_ROPE,
+                        RATIO,
+                        INDEX_K_EPS,
+                        QUANT_MAX,
+                        SCALE_MIN,
+                        FP8_INDEX,
                     )
                     cblk = slot0 // COMP_PAGE
                     ctoks = (slot0 % COMP_PAGE) + bg_offs
@@ -305,13 +443,51 @@ def _qsa_idx_k_compress_kernel(
         if not fast_g:
             for work_id in range(w_base, tl.minimum(w_base + BG_K, num_k_work.to(tl.int64))):
                 _compress_and_commit_idx_k_work_item(
-                    work_id, raw_ptr, idx_k_w, cos_sin_ptr, pos_ptr, state_ptr, rope_ptr, state_tbl_ptr,
-                    raw_slots_ptr, qstart_ptr, lpos_ptr, cslots_ptr, kwork_ptr, ccache_ptr, cscale_ptr,
-                    num_live, num_reqs, num_state_blks, comp_slots_cap, raw_slots_cap, pos_stride_axis,
-                    s_raw, s_st_blk, s_st_tok, s_rp_blk, s_rp_tok, s_tbl_req, rotary_rows, rotary_stride,
-                    s_comp_blk, s_comp_tok, s_cscale_blk, s_cscale_tok,
-                    HEAD_DIM, HALF_ROPE, RATIO, INDEX_K_EPS, STATE_SIZE, LOAD_ROPE, SINGLE_AXIS,
-                    COMP_PAGE, COMP_DENSE_TOK, FP8_INDEX, QUANT_MAX, SCALE_MIN,
+                    work_id,
+                    raw_ptr,
+                    idx_k_w,
+                    cos_sin_ptr,
+                    pos_ptr,
+                    state_ptr,
+                    rope_ptr,
+                    state_tbl_ptr,
+                    raw_slots_ptr,
+                    qstart_ptr,
+                    lpos_ptr,
+                    cslots_ptr,
+                    kwork_ptr,
+                    ccache_ptr,
+                    cscale_ptr,
+                    num_live,
+                    num_reqs,
+                    num_state_blks,
+                    comp_slots_cap,
+                    raw_slots_cap,
+                    pos_stride_axis,
+                    s_raw,
+                    s_st_blk,
+                    s_st_tok,
+                    s_rp_blk,
+                    s_rp_tok,
+                    s_tbl_req,
+                    rotary_rows,
+                    rotary_stride,
+                    s_comp_blk,
+                    s_comp_tok,
+                    s_cscale_blk,
+                    s_cscale_tok,
+                    HEAD_DIM,
+                    HALF_ROPE,
+                    RATIO,
+                    INDEX_K_EPS,
+                    STATE_SIZE,
+                    LOAD_ROPE,
+                    SINGLE_AXIS,
+                    COMP_PAGE,
+                    COMP_DENSE_TOK,
+                    FP8_INDEX,
+                    QUANT_MAX,
+                    SCALE_MIN,
                 )
 
 
@@ -342,19 +518,42 @@ def launch_qsa_idx_k_compress(
     num_work = k_work_contig.shape[0]
     dense_tok = comp_key_cache.shape[1] == 1 or comp_key_cache.stride(1) == QSA_INDEX_HEAD_DIM
     bg_k = (
-        _IDX_K_TILE_GROUPS
-        if (dense_tok and num_work >= _IDX_K_VECTOR_MIN_WORK and num_work >= 2 * num_requests)
-        else 1
+        _IDX_K_TILE_GROUPS if (dense_tok and num_work >= _IDX_K_VECTOR_MIN_WORK and num_work >= 2 * num_requests) else 1
     )
     grid = (min(core_num, max(triton.cdiv(num_work, bg_k), 1)),)
     _qsa_idx_k_compress_kernel[grid](
-        raw_keys_view, index_k_weight, cos_sin, positions, state_cache, rope_cache_arg, state_table,
-        raw_slots, query_start_loc, logical_positions, compressed_slots, k_work_contig,
-        comp_key_cache, comp_scale_cache, num_live_tokens, num_work, num_requests, state_cache.shape[0],
-        comp_key_cache.shape[0] * comp_key_cache.shape[1], pos_stride_axis, cos_sin.shape[0], cos_sin.stride(0),
-        raw_keys_view.stride(0), state_cache.stride(0), state_cache.stride(1),
-        rope_cache_arg.stride(0), rope_cache_arg.stride(1), state_table.stride(0),
-        comp_key_cache.stride(0), comp_key_cache.stride(1), comp_scale_cache.stride(0), comp_scale_cache.stride(1),
+        raw_keys_view,
+        index_k_weight,
+        cos_sin,
+        positions,
+        state_cache,
+        rope_cache_arg,
+        state_table,
+        raw_slots,
+        query_start_loc,
+        logical_positions,
+        compressed_slots,
+        k_work_contig,
+        comp_key_cache,
+        comp_scale_cache,
+        num_live_tokens,
+        num_work,
+        num_requests,
+        state_cache.shape[0],
+        comp_key_cache.shape[0] * comp_key_cache.shape[1],
+        pos_stride_axis,
+        cos_sin.shape[0],
+        cos_sin.stride(0),
+        raw_keys_view.stride(0),
+        state_cache.stride(0),
+        state_cache.stride(1),
+        rope_cache_arg.stride(0),
+        rope_cache_arg.stride(1),
+        state_table.stride(0),
+        comp_key_cache.stride(0),
+        comp_key_cache.stride(1),
+        comp_scale_cache.stride(0),
+        comp_scale_cache.stride(1),
         INDEX_K_EPS=index_k_eps,
         STATE_SIZE=state_cache.shape[1],
         LOAD_ROPE=load_rope_positions,
@@ -424,8 +623,14 @@ def qsa_indexer_prepare(
         (raw_slots, num_live_tokens),
     )
     dev_tensors = (
-        positions, cos_sin, index_q_weight, index_k_weight, k_work_metadata,
-        compressed_cache, compressor_state_cache, compressor_state_table,
+        positions,
+        cos_sin,
+        index_q_weight,
+        index_k_weight,
+        k_work_metadata,
+        compressed_cache,
+        compressor_state_cache,
+        compressor_state_table,
     )
     if (
         dev.type != "npu"
@@ -484,24 +689,49 @@ def qsa_indexer_prepare(
         else iq_w
     )
     qli_w = iq_w if (fp8_index or not fuse_qli_query) else torch.empty_like(qli_s)
-    qli_out = (
-        ((qli_c.view(torch.float8_e4m3fn) if fp8_index else qli_c), qli_s, qli_w)
-        if fuse_qli_query
-        else None
-    )
+    qli_out = ((qli_c.view(torch.float8_e4m3fn) if fp8_index else qli_c), qli_s, qli_w) if fuse_qli_query else None
 
     pos_s = 0 if (pos_in.ndim == 1 or pos_in.shape[0] == 1) else pos_in.stride(0)
     cores = get_qsa_c8_vector_cores()
     if fuse_qli_query:
         launch_qsa_qli_query(
-            qk_in[:, :iq_size], iq_w, cs_in, pos_in, qli_c, qli_s, qli_w,
-            num_live_tokens, pos_s, index_num_q_heads, pad_heads, index_q_eps, fp8_index, cores,
+            qk_in[:, :iq_size],
+            iq_w,
+            cs_in,
+            pos_in,
+            qli_c,
+            qli_s,
+            qli_w,
+            num_live_tokens,
+            pos_s,
+            index_num_q_heads,
+            pad_heads,
+            index_q_eps,
+            fp8_index,
+            cores,
         )
     launch_qsa_idx_k_compress(
-        qk_in[:, iq_size : iq_size + index_head_size], ik_w, cs_in, pos_in, compressor_state_cache,
+        qk_in[:, iq_size : iq_size + index_head_size],
+        ik_w,
+        cs_in,
+        pos_in,
+        compressor_state_cache,
         rope_position_cache if rope_position_cache is not None else compressor_state_cache,
-        compressor_state_table, rslots_c, qstart_c, lpos_c, cslots_c, k_work_c, comp_k, comp_s,
-        num_live_tokens, num_reqs, pos_s, index_k_eps, rope_position_cache is not None, fp8_index, cores,
+        compressor_state_table,
+        rslots_c,
+        qstart_c,
+        lpos_c,
+        cslots_c,
+        k_work_c,
+        comp_k,
+        comp_s,
+        num_live_tokens,
+        num_reqs,
+        pos_s,
+        index_k_eps,
+        rope_position_cache is not None,
+        fp8_index,
+        cores,
     )
     return qli_out
 

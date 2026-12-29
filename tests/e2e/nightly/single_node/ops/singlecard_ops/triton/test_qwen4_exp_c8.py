@@ -153,8 +153,18 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
     torch.testing.assert_close(compact[0, :32].cpu().sort().values, torch.arange(32, dtype=torch.int32))
 
     out = qsa_int8_c8_attention(
-        query, kc, vc, compact, table, reqs, positions, lengths, torch.empty_like(query),
-        v_scale, torch.tensor([127.0], device="npu"), key_scales=ks,
+        query,
+        kc,
+        vc,
+        compact,
+        table,
+        reqs,
+        positions,
+        lengths,
+        torch.empty_like(query),
+        v_scale,
+        torch.tensor([127.0], device="npu"),
+        key_scales=ks,
     )
     vc_tok = vc.transpose(1, 2) if hnd else vc
     torch.testing.assert_close(
@@ -285,15 +295,40 @@ def test_qsa_c8_indexer_prepare_matches_unfused_chain(tiled: bool) -> None:
 
     gate_ref = torch.empty(total_rows, q_sz, dtype=torch.bfloat16, device="npu")
     _, _, iq_ref, ik_ref, _ = torch.ops.vllm.triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
-        projection=proj, q_weight=q_w, k_weight=k_w, index_q_weight=iq_w, cos_sin=cos_sin, positions=pos,
-        gate_output=gate_ref, num_q_heads=nq, num_kv_heads=nkv, head_size=hdim, index_num_q_heads=niq,
-        index_head_size=idim, eps=1e-6, index_eps=1e-6, mrope_section=[11, 11, 10], rope_dim=rdim, planar_kv=True,
+        projection=proj,
+        q_weight=q_w,
+        k_weight=k_w,
+        index_q_weight=iq_w,
+        cos_sin=cos_sin,
+        positions=pos,
+        gate_output=gate_ref,
+        num_q_heads=nq,
+        num_kv_heads=nkv,
+        head_size=hdim,
+        index_num_q_heads=niq,
+        index_head_size=idim,
+        eps=1e-6,
+        index_eps=1e-6,
+        mrope_section=[11, 11, 10],
+        rope_dim=rdim,
+        planar_kv=True,
     )
     pos_rows = pos[:, :live_rows].transpose(0, 1).unsqueeze(1).contiguous()
     qsa_compress_groups_with_ratio(
-        ik_ref[:live_rows], pos_rows, raw_ref, state_table, token_to_req, query_start_loc,
-        logical_pos, compressed_slots, ratio, rope_ref, norm_weight=ik_w, rotary_cache=cos_sin,
-        compressed_cache=comp_ref, norm_eps=1e-6,
+        ik_ref[:live_rows],
+        pos_rows,
+        raw_ref,
+        state_table,
+        token_to_req,
+        query_start_loc,
+        logical_pos,
+        compressed_slots,
+        ratio,
+        rope_ref,
+        norm_weight=ik_w,
+        rotary_cache=cos_sin,
+        compressed_cache=comp_ref,
+        norm_eps=1e-6,
     )
     tail = torch.tensor(
         [t for s, e in zip(req_starts[:-1], req_starts[1:]) for t in range(max(s, e - state_sz), e)],
@@ -305,12 +340,26 @@ def test_qsa_c8_indexer_prepare_matches_unfused_chain(tiled: bool) -> None:
 
     qli_act = qsa_indexer_prepare(
         proj[:, 2 * q_sz + 2 * kv_sz :],
-        positions=pos, cos_sin=cos_sin, index_q_weight=iq_w, index_k_weight=ik_w,
-        compressor_state_cache=raw_act, rope_position_cache=rope_act, compressor_state_table=state_table,
-        raw_slots=raw_slots, query_start_loc=query_start_loc, logical_positions=logical_pos,
-        compressed_slots=compressed_slots, k_work_metadata=k_work_meta, compressed_cache=comp_act,
-        num_live_tokens=live_rows, index_num_q_heads=niq, index_head_size=idim,
-        index_q_eps=1e-6, index_k_eps=1e-6, rope_dim=rdim, fuse_qli_query=True,
+        positions=pos,
+        cos_sin=cos_sin,
+        index_q_weight=iq_w,
+        index_k_weight=ik_w,
+        compressor_state_cache=raw_act,
+        rope_position_cache=rope_act,
+        compressor_state_table=state_table,
+        raw_slots=raw_slots,
+        query_start_loc=query_start_loc,
+        logical_positions=logical_pos,
+        compressed_slots=compressed_slots,
+        k_work_metadata=k_work_meta,
+        compressed_cache=comp_act,
+        num_live_tokens=live_rows,
+        index_num_q_heads=niq,
+        index_head_size=idim,
+        index_q_eps=1e-6,
+        index_k_eps=1e-6,
+        rope_dim=rdim,
+        fuse_qli_query=True,
     )
     assert qli_act is not None and all(torch.equal(a, b) for a, b in zip(qli_act, qli_ref))
     assert torch.equal(raw_act, raw_ref) and torch.equal(rope_act, rope_ref)
@@ -325,10 +374,9 @@ def test_qsa_c8_indexer_prepare_matches_unfused_chain(tiled: bool) -> None:
 @torch.inference_mode()
 def test_mxfp8_indexer_prepare_and_state_commit(n: int, h: int) -> None:
     """Verify A5 FP8 Indexer QLI query prep, 4:1 K compression, and inline COMMIT_STATE ring commits."""
+    import vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope  # noqa: F401
     from vllm_ascend.ops.triton.qwen4_exp.qsa import quantize_qsa_indexer_rows
     from vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache import try_qsa_compress_groups_norm_rope_store
-
-    import vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope  # noqa: F401
 
     init_device_properties_triton()
     num_q_heads, num_kv_heads, idx_q_heads = 16, 2, 4
@@ -382,26 +430,68 @@ def test_mxfp8_indexer_prepare_and_state_commit(n: int, h: int) -> None:
 
     gate_ref = torch.empty(total_rows, q_size, dtype=torch.bfloat16, device="npu")
     _, _, iq_ref, ik_ref, _ = torch.ops.vllm.triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
-        projection=projection, q_weight=q_w, k_weight=k_w, index_q_weight=iq_w, cos_sin=cos_sin, positions=positions,
-        gate_output=gate_ref, num_q_heads=num_q_heads, num_kv_heads=num_kv_heads, head_size=head_dim,
-        index_num_q_heads=idx_q_heads, index_head_size=idx_dim, eps=1e-6, index_eps=1e-6,
-        mrope_section=[11, 11, 10], rope_dim=rope_dim, planar_kv=True,
+        projection=projection,
+        q_weight=q_w,
+        k_weight=k_w,
+        index_q_weight=iq_w,
+        cos_sin=cos_sin,
+        positions=positions,
+        gate_output=gate_ref,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_size=head_dim,
+        index_num_q_heads=idx_q_heads,
+        index_head_size=idx_dim,
+        eps=1e-6,
+        index_eps=1e-6,
+        mrope_section=[11, 11, 10],
+        rope_dim=rope_dim,
+        planar_kv=True,
     )
     pos_rows = positions[:, :live_rows].transpose(0, 1).unsqueeze(1).contiguous()
     assert try_qsa_compress_groups_norm_rope_store(
-        ik_ref[:live_rows], pos_rows, raw_ref, state_table, token_to_req, query_start_loc,
-        logical_pos, compressed_slots, ratio, rope_ref, ik_w, cos_sin, comp_ref, 1e-6,
-        compressed_scale_cache=scale_ref, raw_slots=raw_slots,
+        ik_ref[:live_rows],
+        pos_rows,
+        raw_ref,
+        state_table,
+        token_to_req,
+        query_start_loc,
+        logical_pos,
+        compressed_slots,
+        ratio,
+        rope_ref,
+        ik_w,
+        cos_sin,
+        comp_ref,
+        1e-6,
+        compressed_scale_cache=scale_ref,
+        raw_slots=raw_slots,
     )
     qc, qs = quantize_qsa_indexer_rows(iq_ref[:live_rows])
 
     qli_act = qsa_indexer_prepare(
-        projection[:, main_w:], positions=positions, cos_sin=cos_sin, index_q_weight=iq_w, index_k_weight=ik_w,
-        compressor_state_cache=raw_act, rope_position_cache=rope_act, compressor_state_table=state_table,
-        raw_slots=raw_slots, query_start_loc=query_start_loc, logical_positions=logical_pos,
-        compressed_slots=compressed_slots, k_work_metadata=k_work_metadata, compressed_cache=comp_act,
-        num_live_tokens=live_rows, index_num_q_heads=idx_q_heads, index_head_size=idx_dim,
-        index_q_eps=1e-6, index_k_eps=1e-6, rope_dim=rope_dim, fuse_qli_query=True, fp8_scale_cache=scale_act,
+        projection[:, main_w:],
+        positions=positions,
+        cos_sin=cos_sin,
+        index_q_weight=iq_w,
+        index_k_weight=ik_w,
+        compressor_state_cache=raw_act,
+        rope_position_cache=rope_act,
+        compressor_state_table=state_table,
+        raw_slots=raw_slots,
+        query_start_loc=query_start_loc,
+        logical_positions=logical_pos,
+        compressed_slots=compressed_slots,
+        k_work_metadata=k_work_metadata,
+        compressed_cache=comp_act,
+        num_live_tokens=live_rows,
+        index_num_q_heads=idx_q_heads,
+        index_head_size=idx_dim,
+        index_q_eps=1e-6,
+        index_k_eps=1e-6,
+        rope_dim=rope_dim,
+        fuse_qli_query=True,
+        fp8_scale_cache=scale_act,
     )
     assert qli_act is not None
     assert torch.equal(comp_act.view(torch.uint8), comp_ref.view(torch.uint8)) and torch.equal(scale_act, scale_ref)

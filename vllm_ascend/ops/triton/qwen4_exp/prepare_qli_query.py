@@ -120,8 +120,15 @@ def _qsa_qli_query_kernel(
         iq_vals = iq_2d.to(tl.float32).reshape(BM_ROWS, INDEX_HEAD_SIZE)
         if APPLY_NORM_ROPE:
             c_m, s_m = _load_mrope_cos_sin_bm(
-                t_ids, t_mask, positions_ptr, cos_sin_ptr, pos_stride_axis,
-                rotary_rows, rotary_stride, HALF_ROPE, SINGLE_POS_AXIS,
+                t_ids,
+                t_mask,
+                positions_ptr,
+                cos_sin_ptr,
+                pos_stride_axis,
+                rotary_rows,
+                rotary_stride,
+                HALF_ROPE,
+                SINGLE_POS_AXIS,
             )
             cos_iq = tl.broadcast_to(c_m[:, None, :], (BM_IQ, NUM_INDEX_Q_HEADS, HALF_ROPE)).reshape(BM_ROWS, HALF_ROPE)
             sin_iq = tl.broadcast_to(s_m[:, None, :], (BM_IQ, NUM_INDEX_Q_HEADS, HALF_ROPE)).reshape(BM_ROWS, HALF_ROPE)
@@ -228,9 +235,22 @@ def prepare_qli_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, 
         return padded_codes, padded_scales, weights
     q_2d = query.contiguous().view(tokens, heads * dim)
     launch_qsa_qli_query(
-        q_2d, q_2d, q_2d, q_2d, padded_codes, padded_scales, weights,
-        tokens, 0, heads, padded_heads, 0.0, False, get_qsa_c8_vector_cores(),
-        apply_norm_rope=False, index_head_size=dim,
+        q_2d,
+        q_2d,
+        q_2d,
+        q_2d,
+        padded_codes,
+        padded_scales,
+        weights,
+        tokens,
+        0,
+        heads,
+        padded_heads,
+        0.0,
+        False,
+        get_qsa_c8_vector_cores(),
+        apply_norm_rope=False,
+        index_head_size=dim,
     )
     return padded_codes, padded_scales, weights
 

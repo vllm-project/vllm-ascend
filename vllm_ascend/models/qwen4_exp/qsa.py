@@ -782,8 +782,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             or (
                 fp8
                 and (
-                    getattr(self, "skip_topk", False)
-                    or getattr(compressed_metadata, "qsa_score_weights", None) is None
+                    getattr(self, "skip_topk", False) or getattr(compressed_metadata, "qsa_score_weights", None) is None
                 )
             )
             or getattr(self, "hisparse_enabled", False)
