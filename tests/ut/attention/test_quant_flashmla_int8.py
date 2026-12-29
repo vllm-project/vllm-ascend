@@ -389,3 +389,58 @@ def test_int8_kernel_matches_the_float_reference(mask_mode):
     output, expected = _int8_reference_case(mask_mode)
     assert torch.isfinite(output).all()
     torch.testing.assert_close(output.squeeze(0).float(), expected.squeeze(0), atol=3e-2, rtol=3e-2)
+
+
+def _read_pa_nz_token(plane: torch.Tensor, token: int, block_size: int) -> torch.Tensor:
+    """Read one token's row back out of a PA_NZ plane."""
+    page, pos = divmod(token, block_size)
+    return plane[page, 0, :, pos, :].reshape(-1)
+
+
+@pytest.mark.skipif(not getattr(torch, "npu", None) or not torch.npu.is_available(), reason="needs an NPU")
+def test_int8_writer_scatters_a_latent_into_the_planes():
+    """The decode writer must quantize and scatter each token into its PA_NZ slot."""
+    torch.manual_seed(1)
+    tokens, block_size, pages = 2, 128, 3
+    nope_dim = QuantFlashMLAConfig.INT8_HEAD_DIM_QK
+    rope_dim = QuantFlashMLAConfig.ROPE_DIM
+    k_descale = 0.37
+    device = "npu"
+
+    latent = torch.randn(tokens, nope_dim, device=device, dtype=torch.bfloat16)
+    rope = torch.randn(tokens, rope_dim, device=device, dtype=torch.bfloat16)
+    kv = torch.cat((latent, rope), dim=-1).view(tokens, 1, 1, nope_dim + rope_dim)
+    nope_plane = torch.zeros(pages, 1, nope_dim // 32, block_size, 32, dtype=torch.int8, device=device)
+    rope_plane = torch.zeros(pages, 1, rope_dim // 16, block_size, 16, dtype=torch.bfloat16, device=device)
+    slots = torch.tensor([5, 300], dtype=torch.int64, device=device)
+
+    impl = SimpleNamespace(
+        use_quant_flashmla_int8=True,
+        use_mla_rope=False,
+        fak_descale_float=torch.tensor([k_descale], device=device),
+        kv_lora_rank=nope_dim,
+        qk_rope_head_dim=rope_dim,
+        num_kv_heads=1,
+        kv_a_layernorm=lambda rows: rows,
+        _validate_mla_cache_layout=lambda cache: None,
+    )
+    impl._int8_nope_kv_slices = lambda rows: AscendMLAImpl._int8_nope_kv_slices(impl, rows)
+
+    AscendMLAImpl._exec_quant_flashmla_int8_kv_writer(impl, kv, None, None, (nope_plane, rope_plane), slots)
+    torch.npu.synchronize()
+
+    for token in range(tokens):
+        written = _read_pa_nz_token(nope_plane, slots[token], block_size)
+        assert written.dtype == torch.int8
+        # The plane stores latent / k_descale, so scaling it back must recover the latent.
+        torch.testing.assert_close(
+            written.float() * k_descale, latent[token].float(), atol=1.5 * k_descale, rtol=0
+        )
+        written_rope = _read_pa_nz_token(rope_plane, slots[token], block_size)
+        assert written_rope.dtype == torch.bfloat16
+        torch.testing.assert_close(
+            written_rope.float() * k_descale, rope[token].float(), atol=5e-2, rtol=5e-2
+        )
+    # Slot 300 lands on page 2, so page 1 must stay untouched.
+    assert int(nope_plane[1].abs().sum()) == 0
+    assert int(rope_plane[1].view(torch.int8).abs().sum()) == 0
