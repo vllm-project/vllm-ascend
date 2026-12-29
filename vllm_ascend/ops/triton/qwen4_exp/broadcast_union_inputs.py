@@ -11,6 +11,14 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_
 _BROADCAST_UNION_BLOCK = 8192
 
 
+def _vector_cores() -> int:
+    try:
+        return get_vectorcore_num()
+    except AssertionError:
+        init_device_properties_triton()
+        return get_vectorcore_num()
+
+
 @triton.jit
 def _copy_head_planes(src_ptr, dst_ptr, n_el, t_start, t_end, KV_HEADS: tl.constexpr, BLOCK_SIZE: tl.constexpr) -> None:
     cols = tl.arange(0, BLOCK_SIZE)
@@ -67,16 +75,11 @@ def broadcast_union_inputs(
     kv_heads: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Replicate ``(union_idx, union_count, exact)`` across ``kv_heads`` in one AIV launch."""
-    if len(union_inputs) != 3:
-        raise ValueError("broadcast_union_inputs expects a 3-tuple of tensors")
-    for t in union_inputs:
-        if t.device.type != "npu":
-            raise ValueError("broadcast_union_inputs requires NPU tensors")
-        if t.ndim < 2 or t.shape[0] != 1:
-            raise ValueError("broadcast_union_inputs expects leading singleton head dim [1, ...]")
+    if len(union_inputs) != 3 or any(t.device.type != "npu" or t.ndim < 2 or t.shape[0] != 1 for t in union_inputs):
+        raise ValueError("broadcast_union_inputs expects three NPU tensors with leading singleton head dim [1, ...]")
     if kv_heads <= 1:
         return union_inputs
-    srcs = tuple(t if t.is_contiguous() else t.contiguous() for t in union_inputs)
+    srcs = tuple(t.contiguous() for t in union_inputs)
     outs = tuple(torch.empty((kv_heads, *t.shape[1:]), dtype=t.dtype, device=t.device) for t in srcs)
     word_dtype = torch.int32 if all((t.numel() * t.element_size()) % 4 == 0 for t in srcs) else torch.uint8
     src_words = tuple(t.view(word_dtype) for t in srcs)
@@ -85,12 +88,7 @@ def broadcast_union_inputs(
     tiles = tuple(triton.cdiv(n, _BROADCAST_UNION_BLOCK) for n in ns)
     if max(tiles) == 0:
         return outs  # type: ignore[return-value]
-    try:
-        vcores = get_vectorcore_num()
-    except AssertionError:
-        init_device_properties_triton()
-        vcores = get_vectorcore_num()
-    _broadcast_union_inputs_kernel[(min(sum(tiles), vcores),)](
+    _broadcast_union_inputs_kernel[(min(sum(tiles), _vector_cores()),)](
         *src_words, *out_words, *ns, *tiles, KV_HEADS=kv_heads, BLOCK_SIZE=_BROADCAST_UNION_BLOCK, num_warps=1
     )
     return outs  # type: ignore[return-value]

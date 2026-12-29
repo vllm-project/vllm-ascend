@@ -124,11 +124,10 @@ def _run_union_gbsa(
         **output_args,
         **common,
     )
-    if result is not output:
-        if allow_separate_result:
-            return result
+    if result is not output and not allow_separate_result:
         output.copy_(result)
-    return output
+        return output
+    return result
 
 
 def qsa_union_gbsa_attention(

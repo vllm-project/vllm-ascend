@@ -254,7 +254,7 @@ def dispatch_qsa_attention(
         and request_plan.covered_rows == output.shape[0]
     )
     extra_union_kwargs: dict[str, Any] = {"allow_separate_result": True} if single_full_union else {}
-    single_result: torch.Tensor | None = None
+    result = output
     for batch_index, batch in enumerate(request_plan.union_batches):
         rows = slice(batch.query_start, batch.query_end)
         prepared = request_plan.prepared_union_batches[batch_index]
@@ -290,7 +290,7 @@ def dispatch_qsa_attention(
                 **extra_union_kwargs,
             )
         if single_full_union:
-            single_result = batch_out
+            result = batch_out
     for start, end in request_plan.decode_spans:
         rows = slice(start, end)
         qsa_gbsa_attention(
@@ -304,6 +304,4 @@ def dispatch_qsa_attention(
             seq_lens,
             output[rows],
         )
-    if single_result is not None:
-        return single_result
-    return output
+    return result
