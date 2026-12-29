@@ -315,6 +315,10 @@ def test_prolog_preserves_cache_storage_slots_and_indexer_scales(state, storage_
         (192, 128, "capture", False),
         (192, 128, "oversized", False),
         (192, 128, "missing_package", False),
+        (192, 128, "missing_op", False),
+        (192, 128, "old_runner", False),
+        (192, 128, "missing_runner", False),
+        (192, 128, "old_op", False),
         (192, 128, "missing_binary", False),
         (192, 128, "other_model", False),
         (192, 128, "a5", False),
@@ -339,8 +343,16 @@ def test_glm_prefill_prolog_dispatch(state, monkeypatch, dim, tokens, mode, use_
     soc = "Ascend950" if mode == "missing_kernel" else "Ascend910C"
     runtime = SimpleNamespace(current_hardware=Mock(return_value=SimpleNamespace(soc_model=soc)))
     prepare = Mock(side_effect=RuntimeError("missing AOT") if mode == "missing_binary" else None)
+    if mode == "old_runner":
+        prepare.side_effect = TypeError("unexpected keyword argument 'prepare'")
+    elif mode == "missing_runner":
+        prepare.return_value = None
     flash = Mock()
     glm = None if mode == "missing_package" else SimpleNamespace(mla_prolog_v3=flash)
+    if mode == "missing_op":
+        glm = SimpleNamespace()
+    elif mode == "old_op":
+        glm.mla_prolog_v3 = lambda token_x: None
     monkeypatch.setitem(sys.modules, "flashinfer.glm", glm)
     monkeypatch.setitem(sys.modules, "flashinfer.runtime", runtime)
     monkeypatch.setitem(sys.modules, "flashinfer.runtime.runner", SimpleNamespace(selected_runner=prepare))

@@ -123,6 +123,8 @@ SFA_NOPE_PROLOG_SUPPORTED_DIMS = ((256, 512, 1536), (256, 512, 2048))
 @cache
 def _load_glm_prefill_prolog() -> Callable | None:
     """Prepare the optional AOT kernel once, before any in-place KV writes."""
+    from inspect import signature
+
     try:
         from flashinfer.glm import mla_prolog_v3
         from flashinfer.runtime import current_hardware
@@ -132,10 +134,14 @@ def _load_glm_prefill_prolog() -> Callable | None:
         if soc not in ("Ascend910B", "Ascend910C"):
             return None
         kernel_id = f"ascendc/glm/mla_prolog_v3/native/{soc}"
-        selected_runner(kernel_id, prepare=True)
+        # Older wheels may export the operator without supporting a pinned kernel.
+        signature(mla_prolog_v3).bind_partial(kernel_id=kernel_id)
+        if selected_runner(kernel_id, prepare=True) is None:
+            return None
     except ImportError:
         return None
-    except (KeyError, OSError, RuntimeError, ValueError) as exc:
+    except Exception as exc:
+        # Only discovery and preparation can fall back safely. Execution may already have written KV.
         logger.warning_once("FlashInfer GLM MLA Prolog V3 unavailable, using torch_npu: %s", exc)
         return None
     return partial(mla_prolog_v3, kernel_id=kernel_id)
@@ -1460,7 +1466,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             return None
         if self.weight_dq.shape[0] not in (1024, 2048, 3072, 4096, 5120, 6144, 7168, 7680, 8192):
             return None
-        assert self.q_a_layernorm is not None and self.kv_a_layernorm is not None
+        if self.q_a_layernorm is None or self.kv_a_layernorm is None:
+            return None
         weights = (self.W_UK_T, self.q_a_layernorm.weight, self.kv_a_layernorm.weight)
         if model.dtype != torch.bfloat16 or any(w.dtype != torch.bfloat16 for w in weights):
             return None
