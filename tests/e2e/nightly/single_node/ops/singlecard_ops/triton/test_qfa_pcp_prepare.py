@@ -15,7 +15,8 @@ from vllm_ascend.ops.triton.qfa_pcp_prepare import prepare_qfa_pcp
     reason="Requires the A3 PCP2 QFA writer",
 )
 @pytest.mark.parametrize("rows,actual,block", [(17, 0, 128), (29, 27, 2176), (7616, 7616, 2176)])
-def test_receiver_specific_slots(rows, actual, block):
+@pytest.mark.parametrize("kv_only", [True, False])
+def test_receiver_specific_slots(rows, actual, block, kv_only):
     generator = torch.Generator().manual_seed(293)
     # Split projections retain the wider row stride. Distinct receivers have
     # different page mappings, including a non-aligned first page and a tail.
@@ -37,8 +38,11 @@ def test_receiver_specific_slots(rows, actual, block):
     mapping[1, 1, 10:14] = mapping[1, 1, 10:14].flip(0)
     mapping[:, 1, -2] = -1
     slots = mapping.npu()[:, 1, :]
-    q8, qs = prepare_qfa_pcp(q, k, v, v_scale, addresses, slots, 1, pages, block, pitch)
-    if actual:
+    programs = (0, torch.npu.get_device_properties(k.device).vector_core_num) if kv_only else None
+    q8, qs = prepare_qfa_pcp(q, k, v, v_scale, addresses, slots, 1, pages, block, pitch, programs=programs)
+    if kv_only:
+        assert q8 is None and qs is None
+    elif actual:
         gold_q, gold_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.int8)
         torch.testing.assert_close(q8.cpu(), gold_q.cpu(), rtol=0, atol=0)
         torch.testing.assert_close(qs.cpu(), gold_scale.cpu().T, rtol=1e-6, atol=0)

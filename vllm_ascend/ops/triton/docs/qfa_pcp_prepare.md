@@ -2,9 +2,9 @@
 
 ## Description
 
-- **Function** — Produce local quantized Q and write K, K descale and V into each receiver's real PA_NZ packet.
+- **Function** — Quantize local KV and scatter K, K descale and V into each receiver's PA_NZ packet.
 - **Formula** — For each Q or K token and head, let `a = max(abs(x))`. Store `a / 127` in FP32 and `round(x * 127 / max(a, 1e-30))` clipped to [-127, 127] in INT8. For V, divide by the calibrated per-head scale, round to nearest even and saturate to [-128, 127].
-- **Algorithm flow** — Half the vector programs process Q. The other half quantize local KV and write both replicas over IPC. A tile covers eight rows of one head. Eight consecutive slots in one page use 256-byte stores per fragment. Other tiles use each row's slot and mask padding. The two sets of programs have no data dependency.
+- **Algorithm flow** — Serving assigns all vector programs to KV quantization and local and peer writes. A tile covers eight rows of one head. Eight consecutive slots in one page use 256-byte stores per fragment. Other tiles use each row's slot and mask padding. After publication, the caller uses native Q quantization and transposes the descales to NT layout.
 - **Supported modes** — A3, single trusted host, BF16 inputs, INT8 QFA, TP1, PCP2, no graph capture or sleep. PCP4 and serial scheduling controls are benchmark-only.
 
 ## Parameters
@@ -18,8 +18,8 @@
 | slots | Input | Physical destinations of this sender's rows in receiver rank order | INT32 or INT64 | [2, T] |
 | rank | Attribute | Local PCP rank | int | scalar |
 | pages, block, pitch | Attribute | Page count, tokens per page and physical bytes per page | int | scalars |
-| programs | Attribute | Optional Q and KV program counts for the benchmark | int pair | N/A |
-| out | Output | Optional preallocated Q and NT descales. Returned in both modes | INT8, FP32 | [U, 32, 256], [32, U] |
+| programs | Attribute | Q and KV program counts. Serving passes (0, vector core count) | int pair | N/A |
+| out | Output | Optional benchmark Q and NT descales. Serving allocates neither and returns (None, None) | INT8, FP32 | [U, 32, 256], [32, U] |
 
 ## Constraints
 
@@ -30,7 +30,7 @@ The attention implementation gathers the receiver slot tables on the PCP group o
 ## Origin and Differences
 
 - **Origin** — Shared implementation for the PCP QKV benchmark and the serving backend.
-- **Differences** — Serving reads actual receiver slots, including tails, and uses a separate padded KV length. Q descales go directly to NT layout. The QFA reader and its block table remain unchanged.
+- **Differences** — Serving reads actual receiver slots, including tails, and uses a separate padded KV length. Only the standalone controls run Triton Q programs and write NT descales directly. The QFA reader and its block table remain unchanged.
 
 ## Test Cases
 

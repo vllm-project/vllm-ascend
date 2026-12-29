@@ -240,7 +240,9 @@ def prepare_qfa_pcp(
     if programs is None:
         cores = torch.npu.get_device_properties(query.device).vector_core_num
         programs = (cores // 2, cores - cores // 2)
-    if out is None:
+    if out is None and programs[0] == 0:
+        out = (None, None)
+    elif out is None:
         out = (
             torch.empty(query.shape, dtype=torch.int8, device=query.device),
             torch.empty((q_heads, q_tokens), dtype=torch.float32, device=query.device),

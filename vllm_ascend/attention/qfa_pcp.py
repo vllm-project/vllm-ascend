@@ -46,6 +46,7 @@ class PCP2QFAInt8Impl(AscendQFA3Int8Impl):
         self._group = get_pcp_group()
         self._cache = PCP2Cache(self._group)
         self._published = torch.zeros(1, dtype=torch.int32, device="npu")
+        self._kv_programs = torch.npu.get_device_properties(self._published.device).vector_core_num
 
     def _receiver_slots(self, metadata, rows):
         # The first device collective also orders reuse of cache pages after the
@@ -70,9 +71,13 @@ class PCP2QFAInt8Impl(AscendQFA3Int8Impl):
         # lengths and the caller's shared metadata unchanged.
         write = replace(metadata, num_actual_tokens=slots.numel(), slot_mapping=slots, pcp_partitioned=False)
         self.reshape_and_cache(query, key, value, kv_cache, write, v_scale=v_scale)
-        if metadata.num_actual_tokens == 0:
+        return self._quantize_query(query, metadata.num_actual_tokens)
+
+    @staticmethod
+    def _quantize_query(query, actual):
+        if actual == 0:
             return None, None
-        q8, scale = torch_npu.npu_dynamic_quant(query[: metadata.num_actual_tokens], dst_type=torch.int8)
+        q8, scale = torch_npu.npu_dynamic_quant(query[:actual], dst_type=torch.int8)
         return q8, scale.t().contiguous()
 
     def _prepare_pcp(self, layer, query, key, value, kv_cache, attn_metadata):
@@ -100,7 +105,8 @@ class PCP2QFAInt8Impl(AscendQFA3Int8Impl):
 
         slots = self._receiver_slots(attn_metadata, rows)
         k_nz = kv_cache[0]
-        prepared = prepare_qfa_pcp(
+        # Reserve the whole vector grid for KV. Native Q runs after cache publication.
+        prepare_qfa_pcp(
             query[: attn_metadata.num_actual_tokens],
             key,
             value,
@@ -111,11 +117,12 @@ class PCP2QFAInt8Impl(AscendQFA3Int8Impl):
             k_nz.size(0),
             k_nz.size(3),
             k_nz.stride(0),
+            programs=(0, self._kv_programs),
         )
         # A local stream event alone does not order peer writes. The process
         # group waits for this stream and makes subsequent work wait for both
         # writers. A failure after publication starts must never retry a write.
         dist.all_reduce(self._published, group=self._group.device_group)
         notify_kv_cache_written()
-        logger.info_once("QFA PCP2 fused prefill dispatched on the local pipeline stage")
-        return prepared
+        logger.info_once("QFA PCP2 fused prefill dispatched with %d KV programs and native Q", self._kv_programs)
+        return self._quantize_query(query, attn_metadata.num_actual_tokens)

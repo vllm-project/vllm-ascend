@@ -3,7 +3,8 @@ entries:
   - category: feature
     text: >-
       On a trusted A3 host, INT8 GQA prefill with TP1 and PCP2 can now
-      quantize QKV and write directly to both KV caches.
+      fuse KV quantization with writes to both caches while keeping
+      native Q quantization.
       To opt in, set `enable_qfa_pcp2_fusion` to `true` in
       `--additional-config`. The default is `false`.
     hardware: [A3]

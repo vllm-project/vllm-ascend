@@ -112,6 +112,7 @@ class TestPCP2QFA(TestCase):
         impl.num_kv_heads = 2
         impl._group = group
         impl._published = torch.zeros(1, dtype=torch.int32)
+        impl._kv_programs = 48
         impl._cache = MagicMock()
         impl._cache.bind.return_value = torch.tensor([1000, 2000])
         impl._collective_prepare = MagicMock()
@@ -140,22 +141,35 @@ class TestPCP2QFA(TestCase):
                 slot_mapping=tables[rank].long(),
             )
             events = MagicMock()
-            events.prepare_qfa_pcp.return_value = (
-                torch.empty(tokens, 32, 256, dtype=torch.int8),
-                torch.empty(32, tokens),
-            )
+            q8 = torch.empty(tokens, 32, 256, dtype=torch.int8)
+            scale = torch.arange(tokens * 32, dtype=torch.float32).reshape(tokens, 32)
+            events.prepare_qfa_pcp.return_value = (None, None)
+            events.quantize.return_value = q8, scale
             with (
                 self.subTest(rank=rank),
                 patch.object(torch.npu, "is_current_stream_capturing", return_value=False),
                 patch.dict("sys.modules", {"vllm_ascend.ops.triton.qfa_pcp_prepare": events}),
                 patch.object(qfa_pcp.dist, "all_reduce", events.fence),
                 patch.object(qfa_pcp, "notify_kv_cache_written", events.notify),
+                patch.object(qfa_pcp.torch_npu, "npu_dynamic_quant", events.quantize, create=True),
             ):
                 # Distinct layers share only this step's metadata and PCP group.
                 for _ in range(2):
                     impl = self._writer(group)
-                    result = impl._prepare_pcp(*self._inputs(), metadata)
-                    self.assertIs(result, events.prepare_qfa_pcp.return_value)
+                    inputs = self._inputs()
+                    result = impl._prepare_pcp(*inputs, metadata)
+                    self.assertEqual(events.prepare_qfa_pcp.call_args.kwargs, {"programs": (0, 48)})
+                    if tokens:
+                        self.assertIs(result[0], q8)
+                        self.assertTrue(result[1].is_contiguous())
+                        torch.testing.assert_close(result[1], scale.t())
+                        quantized = events.quantize.call_args.args[0]
+                        self.assertEqual(quantized.size(0), tokens)
+                        self.assertEqual(quantized.data_ptr(), inputs[1].data_ptr())
+                        self.assertEqual(events.quantize.call_args.kwargs, {"dst_type": torch.int8})
+                    else:
+                        self.assertEqual(result, (None, None))
+                        events.quantize.assert_not_called()
                     impl._collective_prepare.assert_not_called()
                     args = events.prepare_qfa_pcp.call_args.args
                     self.assertEqual((args[0].size(0), args[1].size(0), args[6]), (tokens, 4, rank))
@@ -163,7 +177,10 @@ class TestPCP2QFA(TestCase):
                     self.assertIs(events.fence.call_args.kwargs["group"], group.device_group)
                 group.all_gather.assert_called_once()
                 torch.testing.assert_close(group.all_gather.call_args.args[0], tables[rank])
-                self.assertEqual([c[0] for c in events.mock_calls], ["prepare_qfa_pcp", "fence", "notify"] * 2)
+                expected = ["prepare_qfa_pcp", "fence", "notify"]
+                if tokens:
+                    expected.append("quantize")
+                self.assertEqual([c[0] for c in events.mock_calls], expected * 2)
 
     def test_failed_binding_and_mixed_batches_only_use_collective_writer(self):
         for prefill in (True, False):
