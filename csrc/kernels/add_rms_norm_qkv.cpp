@@ -19,12 +19,6 @@
 //         weight [total_out, hidden], eps.
 // Outputs: residual_out [1, hidden], qkv_out [1, total_out].
 
-// PoC AscendC kernel: fused AddRMSNorm + QKV GEMV for Llama-style decode (T=1).
-// Copyright (c) 2026 youlituao
-//
-// Licensed under the BSD 3-Clause License.
-
-
 #include "kernel_operator.h"
 #include "types.h"
 
@@ -129,21 +123,18 @@ public:
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::ReduceSum<float>(wTmp, sqTmp, reduceWork, hidden_);
         AscendC::PipeBarrier<PIPE_V>();
+        // Compute rstd = 1 / sqrt(sum_sq / hidden + eps) on the vector unit.
+        AscendC::Muls(wTmp, wTmp, 1.0f / static_cast<float>(hidden_), 1);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Adds(wTmp, wTmp, eps_, 1);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Sqrt(wTmp, wTmp, 1);
+        AscendC::Duplicate(sqTmp, 1.0f, 8);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Div(wTmp, sqTmp, wTmp, 1);
+        AscendC::PipeBarrier<PIPE_V>();
         vllm_ascend::SetWaitFlag<AscendC::HardEvent::V_S>();
-        float sum_sq = wTmp.GetValue(0);
-        float mean_sq = sum_sq / static_cast<float>(hidden_) + eps_;
-        // Scalar Newton-Raphson rsqrt (device libc does not provide sqrtf here).
-        union {
-            float f;
-            uint32_t i;
-        } converter;
-        converter.f = mean_sq;
-        converter.i = 0x5f3759dfu - (converter.i >> 1);
-        float rstd = converter.f;
-        rstd = rstd * (1.5f - 0.5f * mean_sq * rstd * rstd);
-        rstd = rstd * (1.5f - 0.5f * mean_sq * rstd * rstd);
-        rstd = rstd * (1.5f - 0.5f * mean_sq * rstd * rstd);
-        rstd = rstd * (1.5f - 0.5f * mean_sq * rstd * rstd);
+        float rstd = wTmp.GetValue(0);
         AscendC::Muls(resTmp, resTmp, rstd, hidden_);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Mul(resTmp, resTmp, gammaTmp, hidden_);
