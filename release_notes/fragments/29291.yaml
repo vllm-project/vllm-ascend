@@ -1,6 +1,0 @@
-pr: 29291
-entries:
-  - category: performance
-    text: >-
-      Mistral Large 4 distributes eligible single-request FP8 prefill indexing
-      across eight tensor-parallel ranks on Ascend 950DT for faster long-context prefill.
