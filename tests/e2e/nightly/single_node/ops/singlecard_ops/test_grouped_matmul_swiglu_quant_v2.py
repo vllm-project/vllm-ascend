@@ -119,7 +119,10 @@ _SMOOTHED = [(17, 256, 4.0, 1), (128, 512, 0.0, 1), (257, 256, 0.0, 2), (511, 51
 @pytest.mark.parametrize(
     "key,tokens,width,limit,smooth_rank",
     [(key, *case) for key in (2, 3, 4, 5) for case in _UNSMOOTHED]
-    + [(key, *case) for key in (4, 5) for case in _SMOOTHED],
+    + [(key, *case) for key in (4, 5) for case in _SMOOTHED]
+    # K=2048, N=2048 gives 3276 live rows per 32 MiB slot. Exercise
+    # a crossing expert and an exact boundary followed by empty experts.
+    + [(2, 6553, 1024, 0.0, 0), (2, 9828, 1024, 0.0, 0)],
 )
 @torch.inference_mode()
 def test_per_token_swiglu_quant(tokens, width, limit, smooth_rank, key):
@@ -142,7 +145,13 @@ def test_per_token_swiglu_quant(tokens, width, limit, smooth_rank, key):
     if key == 2:
         # Interleave empty experts with active experts and give each a distinct projection.
         expert_ids = torch.tensor([0, 1, 3, 4, 6, 7])[rows % 6].sort().values
-        groups = expert_ids.bincount(minlength=8).npu()
+        groups = expert_ids.bincount(minlength=8)
+        if tokens == 6553:
+            # The final expert reports rows beyond X capacity. Only the one
+            # live tail row fits in the final slot and the output allocation.
+            groups[-1] += 64
+        group_list_type = 0 if tokens == 9828 else 1
+        groups = (groups if group_list_type else groups.cumsum(0)).npu()
         columns = (torch.arange(width) + 13 * torch.arange(8)[:, None]) % width
         matrix = projection[columns].repeat(1, 2, 1).transpose(1, 2)
         projected = x.gather(1, columns[expert_ids])
@@ -154,7 +163,7 @@ def test_per_token_swiglu_quant(tokens, width, limit, smooth_rank, key):
             weight_scale=[weight_scale.repeat(8, 1).npu()],
             x_scale=x_scale.npu(),
             group_list=groups,
-            group_list_type=1,
+            group_list_type=group_list_type,
             weight_assist_matrix=[torch.full((8, 2 * width), 8.0, device="npu")],
             swiglu_limit=limit,
         )

@@ -135,6 +135,7 @@ struct WorkSpaceSplitConfig {
     int64_t M = 0;
     int64_t loopCount = 0;
     int64_t leftMatrixStartIndex = 0;
+    int64_t firstExpertRow = 0;
     int64_t rightMatrixExpertStartIndex = 0;
     int64_t rightMatrixExpertNextStartIndex = 0;
     int64_t rightMatrixExpertEndIndex = 0;
@@ -142,6 +143,19 @@ struct WorkSpaceSplitConfig {
     int64_t lastLoopTaskSize = 0;
     bool isLastLoop = false;
 };
+
+// Return an exclusive end in the live row range. Count lists use the
+// previous expert end, while prefix lists already contain absolute ends.
+__aicore__ inline int64_t MsdExpertEnd(int64_t previous, int64_t entry, int64_t listType, int64_t capacity)
+{
+    if (listType == 0) {
+        return entry < previous ? previous : (entry < capacity ? entry : capacity);
+    }
+    if (entry <= 0) {
+        return previous;
+    }
+    return entry < capacity - previous ? previous + entry : capacity;
+}
 
 struct GMAddrParams {
     // 输入 GM Tensor

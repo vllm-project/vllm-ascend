@@ -13,41 +13,6 @@ from vllm_ascend.models.qwen4_exp import model
 from vllm_ascend.ops import head_parallel
 
 
-@pytest.mark.parametrize(
-    "device,tp,ep,fused",
-    [
-        (AscendDeviceType.A3, 2, True, False),
-        (AscendDeviceType.A3, 2, False, True),
-        (AscendDeviceType.A3, 4, True, True),
-        (AscendDeviceType.A2, 2, True, True),
-    ],
-)
-def test_w4a8_profile_fusion_selection(monkeypatch, device, tp, ep, fused):
-    from vllm_ascend.quantization.methods.w4a8 import w4a8
-
-    method = w4a8.AscendW4A8DynamicFusedMoEMethod
-    scheme = method.__new__(method)
-    scheme.tp_size = 1
-    parallel = SimpleNamespace(
-        tensor_parallel_size=tp, enable_expert_parallel=ep, prefill_context_parallel_size=1, use_ubatching=False
-    )
-
-    def init_layers(self, **kwargs):
-        torch.nn.Module.__init__(self)
-        experts = torch.nn.Module()
-        experts.quant_method = SimpleNamespace(quant_method=scheme)
-        self.layers = torch.nn.ModuleList([experts])
-        self.start_layer, self.end_layer = 0, 1
-
-    monkeypatch.setattr(model.AscendQwen4ExpModel.__bases__[0], "__init__", init_layers)
-    monkeypatch.setattr(model, "get_ascend_device_type", lambda: device)
-    monkeypatch.setattr(w4a8, "enable_fusion_gmmswigluquant", lambda: True)
-    model.AscendQwen4ExpModel(vllm_config=SimpleNamespace(parallel_config=parallel))
-    assert scheme.supports_fused_activation("silu") is fused
-    assert "situ" in scheme.fused_activations
-    assert "silu" in method.fused_activations
-
-
 @pytest.mark.parametrize("device_type", list(AscendDeviceType))
 @pytest.mark.parametrize(
     ("tp", "pcp", "hc_sp", "moe_sp", "has_gdn", "local_gdn", "build_group"),

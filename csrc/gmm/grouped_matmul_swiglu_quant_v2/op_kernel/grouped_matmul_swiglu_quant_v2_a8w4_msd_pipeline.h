@@ -38,6 +38,7 @@ private:
     // WorkSpaceSplitConfig控制Workspace切割方式的结构体;
     WorkSpaceSplitConfig workspaceSplitConfig;
     WorkSpaceSplitConfig tempWorkspaceSplitConfig;
+    int64_t nextExpertRow = 0;
     // 记录GM_ADDR的结构体
     GMAddrParams gmAddrParams;
     // 前处理GMMA8W4PreProcess类
@@ -142,15 +143,16 @@ template <class mmType>
 __aicore__ inline void
 GMMSwigluQuantPipelineSchedule<mmType>::InitWorkSpaceSplitConfig(WorkSpaceSplitConfig &workspaceSplitConfig)
 {
-    if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
-        workspaceSplitConfig.M = groupListGM.GetValue(gmmSwigluQuantV2->groupListLen - 1);
-    } else {
-        int64_t totalTmp = 0;
-        for (uint32_t i = 0; i < gmmSwigluQuantV2->groupListLen; i++) {
-            totalTmp += groupListGM.GetValue(i);
-        }
-        workspaceSplitConfig.M = totalTmp;
+    // X, xScale, Y and yScale are allocated for M rows, independently of
+    // the routed counts. Bound the schedule before prefetching split zero.
+    const int64_t capacity = gmmSwigluQuantV2BaseParams->M;
+    const int64_t listType = gmmSwigluQuantV2BaseParams->groupListType;
+    const int64_t groups = gmmSwigluQuantV2->groupListLen;
+    int64_t rows = 0;
+    for (int64_t i = listType == 0 && groups > 0 ? groups - 1 : 0; i < groups && rows < capacity; ++i) {
+        rows = MsdExpertEnd(rows, groupListGM.GetValue(i), listType, capacity);
     }
+    workspaceSplitConfig.M = rows;
     workspaceSplitConfig.loopCount = Ceil(workspaceSplitConfig.M, gmmSwigluQuantV2BaseParams->mLimit);
     workspaceSplitConfig.notLastTaskSize = gmmSwigluQuantV2BaseParams->mLimit;
     workspaceSplitConfig.lastLoopTaskSize =
@@ -166,68 +168,28 @@ __aicore__ inline void
 GMMSwigluQuantPipelineSchedule<mmType>::UpdateWorkSpaceSplitConfig(WorkSpaceSplitConfig &workspaceSplitConfig,
                                                                    int32_t workspaceSplitLoopIdx)
 {
-    if (workspaceSplitLoopIdx < 0)
-        return;
-    workspaceSplitConfig.leftMatrixStartIndex = workspaceSplitLoopIdx * gmmSwigluQuantV2BaseParams->mLimit;
-    workspaceSplitConfig.rightMatrixExpertStartIndex = workspaceSplitConfig.rightMatrixExpertNextStartIndex;
-    workspaceSplitConfig.rightMatrixExpertEndIndex = workspaceSplitConfig.rightMatrixExpertStartIndex;
-    // 计算右专家矩阵的终止索引(rightMatrixExpertEndIndex) 和下一次的起始索引(rightMatrixExpertNextStartIndex)
-    int32_t curTaskNum = 0;
-    int32_t nextTaskNum = 0;
-    int32_t curTaskNumTmp = 0;
-    int32_t nextTaskNumTmp = 0;
-    if (gmmSwigluQuantV2BaseParams->groupListType == 1) {
-        for (uint32_t i = 0; i < workspaceSplitConfig.rightMatrixExpertEndIndex; i++) {
-            curTaskNumTmp += groupListGM.GetValue(i);
-        }
-        if (workspaceSplitConfig.rightMatrixExpertEndIndex == 0) {
-            nextTaskNumTmp = groupListGM.GetValue(0);
-        } else {
-            for (uint32_t i = 0; i < workspaceSplitConfig.rightMatrixExpertEndIndex; i++) {
-                nextTaskNumTmp += groupListGM.GetValue(i);
-            }
-        }
-    }
-    while (workspaceSplitConfig.rightMatrixExpertEndIndex < gmmSwigluQuantV2->groupListLen) {
-        if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
-            curTaskNum = groupListGM.GetValue(workspaceSplitConfig.rightMatrixExpertEndIndex) -
-                         workspaceSplitConfig.leftMatrixStartIndex;
-        } else {
-            curTaskNumTmp += groupListGM.GetValue(workspaceSplitConfig.rightMatrixExpertEndIndex);
-            curTaskNum = curTaskNumTmp - workspaceSplitConfig.leftMatrixStartIndex;
-        }
-        int32_t nextTaskIdx = workspaceSplitConfig.rightMatrixExpertEndIndex >= gmmSwigluQuantV2->groupListLen - 1 ?
-                                  gmmSwigluQuantV2->groupListLen - 1 :
-                                  workspaceSplitConfig.rightMatrixExpertEndIndex + 1;
-        if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
-            nextTaskNum = groupListGM.GetValue(nextTaskIdx) - workspaceSplitConfig.leftMatrixStartIndex;
-        } else {
-            if (workspaceSplitConfig.rightMatrixExpertEndIndex < gmmSwigluQuantV2->groupListLen - 1) {
-                nextTaskNumTmp += groupListGM.GetValue(nextTaskIdx);
-            }
-            nextTaskNum = nextTaskNumTmp - workspaceSplitConfig.leftMatrixStartIndex;
-        }
-        if (curTaskNum > gmmSwigluQuantV2BaseParams->mLimit) {
-            workspaceSplitConfig.rightMatrixExpertNextStartIndex = workspaceSplitConfig.rightMatrixExpertEndIndex;
-            break;
-        } else if (curTaskNum == gmmSwigluQuantV2BaseParams->mLimit &&
-                   nextTaskNum > gmmSwigluQuantV2BaseParams->mLimit) {
-            workspaceSplitConfig.rightMatrixExpertNextStartIndex = workspaceSplitConfig.rightMatrixExpertEndIndex + 1;
-            break;
-        } else if (nextTaskNum > gmmSwigluQuantV2BaseParams->mLimit) {
-            workspaceSplitConfig.rightMatrixExpertEndIndex++;
-            workspaceSplitConfig.rightMatrixExpertNextStartIndex = workspaceSplitConfig.rightMatrixExpertEndIndex;
-            break;
-        }
-        workspaceSplitConfig.rightMatrixExpertEndIndex++;
-    }
-    workspaceSplitConfig.isLastLoop = workspaceSplitLoopIdx == workspaceSplitConfig.loopCount - 1 ? true : false;
+    auto &split = workspaceSplitConfig;
+    split.leftMatrixStartIndex = workspaceSplitLoopIdx * split.notLastTaskSize;
+    split.isLastLoop = workspaceSplitLoopIdx == split.loopCount - 1;
+    const int64_t splitEnd = split.isLastLoop ? split.M : split.leftMatrixStartIndex + split.notLastTaskSize;
+    split.rightMatrixExpertStartIndex = split.rightMatrixExpertNextStartIndex;
+    split.firstExpertRow = nextExpertRow;
 
-    if (workspaceSplitConfig.isLastLoop) {
-        workspaceSplitConfig.rightMatrixExpertEndIndex =
-            workspaceSplitConfig.rightMatrixExpertEndIndex >= gmmSwigluQuantV2->groupListLen ?
-                gmmSwigluQuantV2->groupListLen - 1 :
-                workspaceSplitConfig.rightMatrixExpertEndIndex;
+    // Walk the same bounded prefix for the cube and vector stages. An expert
+    // spanning the boundary must be revisited with its original starting row.
+    for (int64_t i = split.rightMatrixExpertStartIndex; i < gmmSwigluQuantV2->groupListLen; ++i) {
+        const int64_t end = MsdExpertEnd(nextExpertRow, groupListGM.GetValue(i),
+                                         gmmSwigluQuantV2BaseParams->groupListType, split.M);
+        split.rightMatrixExpertEndIndex = i;
+        if (end > splitEnd) {
+            split.rightMatrixExpertNextStartIndex = i;
+            break;
+        }
+        nextExpertRow = end;
+        if (end == splitEnd) {
+            split.rightMatrixExpertNextStartIndex = i + 1;
+            break;
+        }
     }
 }
 

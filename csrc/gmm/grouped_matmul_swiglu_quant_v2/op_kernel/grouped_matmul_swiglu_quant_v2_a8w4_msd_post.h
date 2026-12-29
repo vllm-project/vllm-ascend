@@ -276,22 +276,12 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateVecConfig(uint32_t blockIdx, Ve
     vecConfig.startOffset = vecConfig.startIdx * gmmSwigluQuantV2->tokenLen;
     vecConfig.curOffset = vecConfig.startOffset;
     int64_t curStartIdx = vecConfig.startIdx;
-    int64_t prevM = workspaceSplitLoopIdx * workspaceSplitConfig.notLastTaskSize;
-    int64_t totalTmp = 0;
-    if (gmmSwigluQuantV2BaseParams->groupListType == 1) {
-        for (uint32_t i = 0; i < workspaceSplitConfig.rightMatrixExpertStartIndex; i++) {
-            totalTmp += groupListGM.GetValue(i);
-        }
-    }
+    int64_t prevM = workspaceSplitConfig.leftMatrixStartIndex;
+    int64_t currM = workspaceSplitConfig.firstExpertRow;
     for (uint32_t groupIdx = workspaceSplitConfig.rightMatrixExpertStartIndex;
          groupIdx <= workspaceSplitConfig.rightMatrixExpertEndIndex; groupIdx++) {
-        int64_t currM = 0;
-        if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
-            currM = groupListGM.GetValue(groupIdx);
-        } else {
-            totalTmp += groupListGM.GetValue(groupIdx);
-            currM = totalTmp;
-        }
+        currM = MsdExpertEnd(currM, groupListGM.GetValue(groupIdx), gmmSwigluQuantV2BaseParams->groupListType,
+                             workspaceSplitConfig.M);
         int64_t tempM = currM - prevM;
         prevM = currM;
         if (curStartIdx >= 0 && curStartIdx - tempM < 0) {
@@ -345,8 +335,7 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateAuxiliaryMatrix(uint32_t loopId
 {
     // 更新weightAuxiliaryMatrix
     if (unlikely(vecConfig.nextUpdateInterVal == 0)) {
-        int64_t loop = gmmSwigluQuantV2->groupListLen - vecConfig.curGroupIdx;
-        while (loop--) {
+        while (vecConfig.curGroupIdx + 1 < gmmSwigluQuantV2->groupListLen) {
             if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
                 int64_t curTemp = groupListGM.GetValue(vecConfig.curGroupIdx);
                 vecConfig.curGroupIdx++;
@@ -358,7 +347,7 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateAuxiliaryMatrix(uint32_t loopId
             } else {
                 vecConfig.curGroupIdx++;
                 int64_t nextUpdateInterValTmp = groupListGM.GetValue(vecConfig.curGroupIdx);
-                if (nextUpdateInterValTmp != 0) {
+                if (nextUpdateInterValTmp > 0) {
                     vecConfig.nextUpdateInterVal = nextUpdateInterValTmp;
                     break;
                 }

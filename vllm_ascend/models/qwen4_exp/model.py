@@ -312,21 +312,6 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         self._share_qsa_topk_buffers = not use_pcp and not parallel.use_ubatching
         with share_target_topk_buffers(self._share_qsa_topk_buffers):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
-        if (
-            getattr(parallel, "enable_expert_parallel", False)
-            and parallel.tensor_parallel_size == 2
-            and get_ascend_device_type() == AscendDeviceType.A3
-        ):
-            from vllm_ascend.quantization.methods.w4a8.w4a8 import AscendW4A8DynamicFusedMoEMethod
-
-            # TODO: Remove once GroupedMatmulSwigluQuantV2 passes Qwen4 W4A8
-            # TP2+EP profiling on A3 without the MTE fault. EP reports MoE TP=1,
-            # so the generic MoE TP guard cannot select the split GMM1 path.
-            for module in self.modules():
-                scheme = getattr(getattr(module, "quant_method", None), "quant_method", None)
-                if isinstance(scheme, AscendW4A8DynamicFusedMoEMethod):
-                    scheme.fused_activations = scheme.fused_activations - {"silu"}
-
         self._head_parallel_group = head_parallel_group
         if vllm_version_is("0.36.0"):
             # v0.36.0 has no aux tap API; resolve the DFlash2/DSpark source so
