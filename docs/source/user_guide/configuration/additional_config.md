@@ -41,6 +41,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
+| `hisparse_cpu_gather`               | dict | `{}`    | HiSparse decode CPU gather opt-in, read at startup. `decode` (default `false`) runs the decode swap on the CPU for pure decode batches: an in-graph HOST task during ACL graph capture (FULL/PIECEWISE), and a direct CPU gather outside capture (eager/warmup). Mixed prefill+decode batches and prefill keep the Triton path. With `decode=false`, decode uses the Triton kernel. |
 | `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including recompute scheduling, Decoder Append-Prefill, DyntraLB, and ShortRequestFirst. |
 | `refresh`                           | bool | `False` | Whether to refresh global Ascend configuration content. This is usually used by RLHF or UT/E2E test case. |
 | `runtime_config_path`               | str  | `None`  | Path to Runtime Guard JSON config. Default: `<cwd>/runtime/config/runtime_config.json`. See [Runtime Guard](../feature_guide/runtime_guard.md). |
@@ -357,6 +358,55 @@ for the advanced STAIR fields and their defaults.
 | `mode` | str | `"dynamic"` | Select `"dynamic"` or `"static"`. `"dynamic"` runs runtime load collection and asynchronous expert rearrangement; `"static"` loads expert weights directly according to a `version: 1` placement snapshot from `expert_placement_path` without expert rearrangement, skipping runtime load recording unless `log_balancedness=true` (requires `--enable-eplb` and `expert_placement_path`). |
 | `expert_placement_path` | str | `None` | JSON file path on global rank 0's host for expert placement snapshots. When `mode="dynamic"`, committed placements are atomically exported whenever a rearranged layout achieves a new lowest observed whole-model peak-to-mean rank-load ratio before the next rearrangement (requires one EP group per PP stage covering all worker ranks). When `mode="static"`, required input snapshot path. Requires `--enable-eplb` and elastic EP disabled. |
 | `stair_config` | dict | `{}` | Advanced STAIR policy tuning. See the [EPLB tuning suggestions table](../feature_guide/expert_parallelism_load_balancer.md#tuning-suggestions) for all fields, defaults, and ranges. |
+
+<span id="hisparse_cpu_gather"></span>**hisparse_cpu_gather**
+
+`hisparse_cpu_gather` configures the decode CPU gather. The path is off by
+default and is read once when the cache operations are created; changing this
+field requires restarting the engine.
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `decode` | bool | `False` | Run the decode swap (`hisparse_gather_compact`) on the CPU: record an in-graph HOST task during FULL/PIECEWISE ACL graph capture, and run the direct CPU gather in eager and warmup. With `decode=false`, the Triton kernel handles the swap. |
+
+**Behavior (`decode=true`).**
+
+- During ACL graph capture (FULL or PIECEWISE), on the copy stream it records
+  per staged `_swap_rows`: D2H copies that mirror the step's in-place plan into
+  a pinned per-payload buffer, one HOST callback, and a value wait on a
+  per-payload flag. On every replay the callback reads the mirrored plan, walks
+  and packs it on the CPU, moves each HMA address-contiguous segment to the hot
+  cache with async H2D copies on a dedicated DMA stream, and signals the flag.
+  The graph waits on that flag before the layer-ready event, so no Python runs
+  during replay.
+- Outside capture (eager decode, warmup, uncaptured PIECEWISE pieces), the
+  direct path copies the plan into a pinned mirror, runs the same CPU pack,
+  submits H2D on the DMA stream and synchronizes that stream before returning,
+  so the next op on the caller's stream sees the hot-cache writes.
+- Prefill and mixed prefill+decode batches keep the Triton path; the CPU gather
+  is selected for pure decode batches.
+- A shared MemFabric host-pool follower can use the same CPU path: the shared
+  Host pool is mapped into every local worker at the same virtual address, so
+  follower CPU access is valid.
+- Pre-checks (geometry, strided hot layout, missing library, exhausted payload
+  budget, device mismatch) fall back to Triton for that layer or ops instance.
+  A capture-query or launch failure aborts the capture instead of mixing half a
+  graph. Replay errors have no return channel from an ACL host callback: the
+  worker writes a fatal line and exits with `_Exit(1)` rather than letting
+  attention read stale hot data. A captured watchdog aborts the process if the
+  device signal is lost for `timeout_ms` (default 5 s).
+- The graph must be destroyed before the host pool, plan or hot tensors are
+  released or rebound. Shutdown drains the device and releases the HostTask
+  arenas after the graphs are gone. `quiesce()` distinguishes drained (`0`),
+  in-flight (`>0`) and failure (`<0`); `unpin_tensor` refuses to close the host
+  mapping when callbacks are still in flight or the drain fails.
+
+**Observation.** `graph armed model_ri=...` logs show a HostTask entering the
+captured graph. The callback
+statistics are in `[hisparse][decode_hosttask][window]` and `[periodic]` lines
+(`callbacks`, `pairs`, `segments`, `h2d_bytes`, `empty`, `mean_us`). The CPU
+HostTask path may leave the HiSparse `/metrics` counters at zero; use the
+HostTask statistics and `pairs > 0` to confirm the path is active.
 
 <span id="scheduler_config"></span>**scheduler_config**
 

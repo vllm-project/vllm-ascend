@@ -1,0 +1,12 @@
+pr: 27508
+entries:
+  - category: config
+    text: >-
+      Added `additional_config.hisparse_cpu_gather.decode` (default `false`) to
+      run the HiSparse decode gather on the CPU: an in-graph ACL HOST task
+      during FULL/PIECEWISE graph capture and a direct CPU gather in eager and
+      warmup. Pure decode batches use the CPU path; mixed prefill+decode and
+      prefill batches keep the Triton path. With `decode=false`, decode keeps
+      the Triton kernel. Shared MemFabric host-pool followers use the same CPU
+      path as the leader rank.
+    hardware: [A2, A3]

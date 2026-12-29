@@ -285,6 +285,83 @@ if(EXISTS "${ASCEND_HOME_PATH}/include/hixl/hixl.h")
   endif()
 endif()
 
+find_package(Threads REQUIRED)
+
+# Standalone decode in-graph HostTask (ctypes ABI, links libascendcl only).
+# Backs the opt-in ``hisparse_cpu_gather.decode`` FULL decode graph path. When
+# the installed CANN lacks the ACL host-task APIs the library is skipped and
+# Python keeps the Triton kernel. No torch/torch_npu headers are used.
+# CMAKE_REQUIRED_INCLUDES/LIBRARIES/LINK_OPTIONS are configured above and apply
+# to this check as well; keep this probe in sync with the ACL APIs called by
+# decode_host_task.cpp so unsupported CANN versions skip the library cleanly.
+if(EXISTS "${ASCEND_HOME_PATH}/include/acl/acl_rt.h")
+  check_cxx_source_compiles("
+    #include <acl/acl.h>
+    int main() {
+      aclrtStream stream = nullptr;
+      aclmdlRI model_ri = nullptr;
+      aclmdlRICaptureStatus status = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+      aclrtEvent event = nullptr;
+      aclmdlRITask task = nullptr;
+      aclrtMemcpyKind kind = ACL_MEMCPY_HOST_TO_DEVICE;
+      aclrtContext context = nullptr;
+      aclrtMemcpyBatchAttr batch_attr{};
+      void *batch_dsts[1] = {nullptr};
+      void *batch_srcs[1] = {nullptr};
+      size_t batch_maxs[1] = {0};
+      size_t batch_sizes[1] = {0};
+      size_t batch_attrs[1] = {0};
+      size_t fail_index = 0;
+      uint64_t *value_flag = nullptr;
+      aclrtEvent marker = nullptr;
+      aclrtEventRecordedStatus marker_status = ACL_EVENT_RECORDED_STATUS_NOT_READY;
+      (void)aclmdlRICaptureGetInfo(stream, &status, &model_ri);
+      (void)aclmdlRIDestroyRegisterCallback(model_ri, nullptr, nullptr);
+      (void)aclrtLaunchHostFunc(stream, nullptr, nullptr);
+      (void)aclrtCreateStream(&stream);
+      (void)aclrtDestroyStream(stream);
+      (void)aclrtCreateEvent(&event);
+      (void)aclrtRecordEvent(event, stream);
+      (void)aclrtSynchronizeEventWithTimeout(event, 1);
+      (void)aclrtDestroyEvent(event);
+      (void)aclmdlRIGetTasks(model_ri, nullptr, nullptr);
+      (void)aclmdlRITaskGetType(task, nullptr);
+      (void)aclrtMallocHost(nullptr, 0);
+      (void)aclrtFreeHost(nullptr);
+      (void)aclrtMemcpyAsync(nullptr, 0, nullptr, 0, kind, stream);
+      (void)aclrtSynchronizeStreamWithTimeout(stream, 1);
+      (void)aclrtGetDevice(nullptr);
+      (void)aclrtSetDevice(0);
+      (void)aclrtGetCurrentContext(&context);
+      (void)aclrtMalloc(nullptr, 0, ACL_MEM_MALLOC_HUGE_FIRST);
+      (void)aclrtFree(nullptr);
+      (void)aclrtMemset(nullptr, 0, 0, 0);
+      (void)aclrtCreateEventExWithFlag(&marker, 0);
+      (void)aclrtRecordEventWithFlag(marker, stream, 0);
+      (void)aclrtQueryEventStatus(marker, &marker_status);
+      (void)aclrtDestroyEvent(marker);
+      (void)aclrtValueWrite(value_flag, 1, 0, stream);
+      (void)aclrtValueWait(value_flag, 1, 0, stream);
+      (void)aclrtMemcpyBatchAsync(batch_dsts, batch_maxs, batch_srcs, batch_sizes, 0, &batch_attr,
+                                  batch_attrs, 1, &fail_index, stream);
+      return 0;
+    }
+  " HAVE_ACL_DECODE_HOSTTASK)
+  if(HAVE_ACL_DECODE_HOSTTASK)
+    add_library(gather_row_decode_host_task SHARED csrc/attention/gather_row/decode_host_task.cpp)
+    target_include_directories(gather_row_decode_host_task PRIVATE
+      ${ASCEND_HOME_PATH}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/csrc/attention/gather_row)
+    target_link_directories(gather_row_decode_host_task PRIVATE ${ASCEND_HOME_PATH}/lib64)
+    target_link_libraries(gather_row_decode_host_task PRIVATE ascendcl Threads::Threads)
+    target_compile_options(gather_row_decode_host_task PRIVATE -Wall -Wextra)
+    add_dependencies(vllm_ascend_C gather_row_decode_host_task)
+    install(TARGETS gather_row_decode_host_task DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
+  else()
+    message(STATUS "aclrtLaunchHostFunc/ACL capture APIs not found; decode HostTask library skipped")
+  endif()
+endif()
+
 if(SOC_VERSION MATCHES "ascend950")
   install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 else()

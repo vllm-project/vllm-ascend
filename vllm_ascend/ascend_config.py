@@ -403,6 +403,20 @@ _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 
 @config
+class HisparseCpuGatherConfig:
+    """Configuration for ``additional_config["hisparse_cpu_gather"]``.
+
+    ``decode`` enables the decode CPU gather: an in-graph HOST task during FULL
+    or PIECEWISE ACL graph capture, and a direct CPU gather outside capture
+    (eager and warmup). Mixed prefill+decode batches and prefill keep the
+    Triton kernel. It is read when cache operations are created; changing it
+    requires a restart.
+    """
+
+    decode: bool = False
+
+
+@config
 class EplbConfig:
     """Ascend extensions to the upstream EPLB configuration."""
 
@@ -974,6 +988,7 @@ class AscendConfig:
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
+    hisparse_cpu_gather: HisparseCpuGatherConfig = dataclasses.field(default_factory=HisparseCpuGatherConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)

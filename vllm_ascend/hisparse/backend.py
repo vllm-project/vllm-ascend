@@ -13,6 +13,7 @@ import torch
 from vllm.logger import logger
 from vllm.v1.hisparse.backend import HiSparseBackend
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.utils import get_aux_stream
 
 if TYPE_CHECKING:
@@ -259,6 +260,30 @@ class AscendHiSparseBackend(HiSparseBackend):
 
     def unpin_tensor(self, tensor: torch.Tensor) -> None:
         registration = tensor._hisparse_registration
+        # OH-01 (fail closed): the decode HostTask callback/DMA holds raw pointers
+        # into the host pool and the plan/cache tensors. Drain device work before
+        # retiring the mapping; if the drain cannot be proven (quiesce negative =
+        # sync/DMA/stats failure, positive = callback still in flight, or an
+        # exception) keep the registration attribute so the upstream retry
+        # contract still holds and raise instead of closing the mapping while
+        # device pointers may still be live.
+        quiesce_rc = 0
+        quiesce_exc: BaseException | None = None
+        try:
+            from vllm_ascend.hisparse import decode_host_task
+
+            quiesce_rc = int(decode_host_task.quiesce(getattr(registration, "device", None)))
+        except Exception as exc:
+            quiesce_exc = exc
+            logger.exception("Failed to quiesce HiSparse decode HostTask before unpin")
+        if quiesce_exc is not None or quiesce_rc != 0:
+            message = (
+                f"HiSparse decode HostTask quiesce did not drain device work (rc={quiesce_rc}); "
+                "keeping the host mapping pinned and refusing unpin"
+            )
+            if quiesce_exc is not None:
+                raise RuntimeError(message) from quiesce_exc
+            raise RuntimeError(message)
         registration.close()
         del tensor._hisparse_registration
 
@@ -318,6 +343,14 @@ class AscendHiSparseBackend(HiSparseBackend):
                 or packed_cache_row_capacity(hot.cache) > attention_capacity
             ):
                 raise ValueError("HiSparse BF16 resolver and attention views have incompatible row mappings")
+
+        try:
+            decode_cpu_gather = bool(get_ascend_config().hisparse_cpu_gather.decode)
+        except RuntimeError:
+            # Unit tests may construct cache ops without initializing the
+            # process-wide Ascend config; keep the default (Triton) path then.
+            decode_cpu_gather = False
+        decode_host_task = self._prepare_decode_host_task(runtime) if decode_cpu_gather else False
         ops = HiSparseNPUOps(
             mapping,
             workspace,
@@ -325,6 +358,7 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_block_stride=attention_block_stride,
             attention_lengths=attention_lengths,
             logical_attention_capacity=logical_attention_capacity,
+            decode_host_task=decode_host_task,
         )
         if is_c8:
             _bind_overlap_host_cache(runtime, ops)
@@ -335,6 +369,46 @@ class AscendHiSparseBackend(HiSparseBackend):
 
             bind_urma_group(runtime, ops)
         return ops
+
+    @staticmethod
+    def _prepare_decode_host_task(runtime: HiSparseRuntime) -> bool:
+        """Prepare the decode CPU gather arenas once per ops instance.
+
+        Any refusal disables the path for this ops instance (the Triton kernel
+        stays) and never fails model initialisation.
+        """
+        cfg = get_ascend_config().hisparse_cpu_gather
+        if not cfg.decode:
+            return False
+        from vllm_ascend.hisparse import decode_host_task
+
+        if not decode_host_task.available():
+            logger.warning_once("HiSparse decode HostTask library is unavailable; keeping the Triton kernel.")
+            return False
+        device = runtime.device
+        if getattr(device, "type", None) != "npu":
+            return False
+        device_index = device.index if device.index is not None else torch.npu.current_device()
+        try:
+            max_rows = int(runtime.max_swap_rows)
+            topk = int(runtime.index_group.shared_topk.device_topk_rows.shape[1])
+            # OH-07: prepare on the target device (CreateContextResources binds it
+            # for every arena/DMA stream allocation; enqueue verifies it).
+            with torch.npu.device(device):
+                status = decode_host_task.prepare(device_index, max_rows, topk)
+        except Exception:
+            logger.exception("HiSparse decode HostTask prepare failed; keeping the Triton kernel")
+            return False
+        if status != 1:
+            logger.warning_once(
+                "HiSparse decode HostTask prepare refused (status=%s, max_rows=%d, topk=%d); "
+                "keeping the Triton kernel.",
+                status,
+                max_rows,
+                topk,
+            )
+            return False
+        return True
 
     def validate_kv_cache_config(self, kv_cache_config: KVCacheConfig) -> None:
         from .binding import _validate_indexer_spec, get_hisparse_indexer_specs
