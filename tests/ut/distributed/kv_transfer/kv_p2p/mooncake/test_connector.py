@@ -351,3 +351,14 @@ def test_pull_connector_wait_for_save_synchronizes_only_producer_workers(
         connector.wait_for_save()
 
     assert stream.synchronize.call_count == (1 if expect_sync else 0)
+
+
+def test_pull_connector_wait_for_save_duck_typed_worker() -> None:
+    connector = MooncakePullConnector.__new__(MooncakePullConnector)
+    mock_worker = MagicMock()
+    connector.connector_worker = mock_worker
+    connector.wait_for_save()
+    mock_worker.wait_for_save.assert_called_once_with()
+
+    connector.connector_worker = object()
+    connector.wait_for_save()

@@ -314,8 +314,9 @@ class MooncakePullConnector(MooncakeBaseConnector):
     def wait_for_save(self) -> None:
         if self.connector_worker is None:
             return
-        assert isinstance(self.connector_worker, MooncakePullConnectorWorker)
-        self.connector_worker.wait_for_save()
+        wait_for_save_fn = getattr(self.connector_worker, "wait_for_save", None)
+        if wait_for_save_fn is not None:
+            wait_for_save_fn()
 
 
 class MooncakePushConnector(MooncakeBaseConnector):
