@@ -72,6 +72,10 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
 # marker a nested selection would normalize the patches a second time.
 _DEVICE_PREPROCESS_DONE = "_ascend_device_preprocess_done"
 
+# Upper bound on the input gather copy used to coalesce non-adjacent resize
+# runs of the same shape. Larger copies cost more than the saved kernel launch.
+_MAX_RESIZE_GATHER_BYTES = 64 * 1024 * 1024
+
 
 def _all_uint8(images) -> bool:
     """The device pipeline quantizes pixels with clamp+round, which would
@@ -240,11 +244,12 @@ class _AscendVLPreprocessMixin:
         beats one per image inside the loop.
 
         Consecutive images sharing both the source (H, W) and the target
-        (rh, rw) are coalesced into one batched ``F.interpolate`` call. Since
-        the flat payload is already contiguous, each group is a zero-copy view
-        of it (no ``torch.cat``), so large images do not pay an extra copy.
-        Each sample is computed independently by the kernel, so the result is
-        bit-identical to resizing them one by one.
+        (rh, rw) form a zero-copy view of the flat payload and are resized in
+        one batched ``F.interpolate`` call. Non-adjacent runs of the same
+        shape are also coalesced when the input gather copy is small
+        (<= 64 MiB and <= 4x the resized output); otherwise they stay on the
+        zero-copy path. Each sample is computed independently by the kernel,
+        so the result is bit-identical to resizing them one by one.
         """
         flat = image_input["pixel_values"].to(self.visual.device, non_blocking=True).float()
         hw_list = image_input["image_hw"].tolist()
@@ -253,7 +258,7 @@ class _AscendVLPreprocessMixin:
         offsets = [0]
         for h, w in hw_list:
             offsets.append(offsets[-1] + c * h * w)
-        resized: list[torch.Tensor | None] = [None] * len(hw_list)
+        runs: list[tuple[int, int, int, int, int, int]] = []
         i = 0
         while i < len(hw_list):
             h, w = hw_list[i]
@@ -261,15 +266,45 @@ class _AscendVLPreprocessMixin:
             j = i + 1
             while j < len(hw_list) and hw_list[j] == [h, w] and grids[j][1] * ps == rh and grids[j][2] * ps == rw:
                 j += 1
-            batch = flat[offsets[i] : offsets[j]].view(j - i, c, h, w)
+            runs.append((i, j, h, w, rh, rw))
+            i = j
+        by_shape: dict[tuple[int, int, int, int], list[int]] = {}
+        for ri, (_, _, h, w, rh, rw) in enumerate(runs):
+            by_shape.setdefault((h, w, rh, rw), []).append(ri)
+        elem = flat.element_size()
+        coalesced: set[int] = set()
+        for (h, w, rh, rw), run_ids in by_shape.items():
+            if len(run_ids) <= 1:
+                continue
+            n_imgs = sum(runs[r][1] - runs[r][0] for r in run_ids)
+            copy_bytes = n_imgs * c * h * w * elem
+            out_bytes = n_imgs * c * rh * rw * elem
+            if copy_bytes <= _MAX_RESIZE_GATHER_BYTES and copy_bytes <= 4 * out_bytes:
+                coalesced.update(run_ids)
+        resized: list[torch.Tensor | None] = [None] * len(hw_list)
+        processed: set[int] = set()
+        for ri, (i, j, h, w, rh, rw) in enumerate(runs):
+            if ri in coalesced:
+                if ri in processed:
+                    continue
+                run_ids = by_shape[(h, w, rh, rw)]
+                processed.update(run_ids)
+                views = [
+                    flat[offsets[runs[r][0]] : offsets[runs[r][1]]].view(runs[r][1] - runs[r][0], c, h, w)
+                    for r in run_ids
+                ]
+                batch = views[0] if len(views) == 1 else torch.cat(views, dim=0)
+                target_idxs = [k for r in run_ids for k in range(runs[r][0], runs[r][1])]
+            else:
+                batch = flat[offsets[i] : offsets[j]].view(j - i, c, h, w)
+                target_idxs = list(range(i, j))
             # bicubic + antialias reproduces HF/PIL resize (cosine sim
             # 0.999996); clamp+round replicate the original uint8
             # quantization.
             out = F.interpolate(batch, size=[rh, rw], mode="bicubic", align_corners=False, antialias=True)
             out = out.clamp(0, 255).round()
-            for k in range(j - i):
-                resized[i + k] = out[k]
-            i = j
+            for pos, k in enumerate(target_idxs):
+                resized[k] = out[pos]
         return resized
 
     def _patchify_images(self, resized, grid_thw):
