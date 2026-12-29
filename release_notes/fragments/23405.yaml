@@ -8,15 +8,14 @@ entries:
       replay to recompute each request's decoder tail from its trailing
       sliding-window rows. Bounded replay is an approximation; the decoder
       tail still attends to the long-context shared KV cache. The path is
-      enabled by default only
-      when all feature gates pass, including a capturable Engram producer and
-      PIECEWISE prefill graphs with breakable ACL graph capture; otherwise the
-      existing bounded-replay path is kept. Disable it with
+      enabled by default only when all feature gates pass, including PIECEWISE
+      prefill graphs with breakable ACL graph capture; otherwise the existing
+      bounded-replay path is kept. Disable it with
       `compilation_config.cudagraph_decoder_replay=false` or
       `VLLM_USE_BREAKABLE_CUDAGRAPH=0`. It requires DP=1 and PCP=1, is excluded
       under sequence parallelism, microbatching, LoRA, prompt embeddings,
       unsupported EP MoE selections, and vision inputs with MegaMoE image-mask
-      replay, and requires PP=1 when Engram is present. Tune
+      replay. Tune
       `decoder_replay_trim_threshold` to the outer prefill graph width: on the
       A2 joint validation stack, trimming 512-, 768-, or 1024-token graphs
       regressed, 1280 gave a mixed result, and 1536- to 4096-token graphs
@@ -28,7 +27,9 @@ entries:
       most robust tuning starting point among the tested A2 widths, not a
       global optimum from a complete threshold sweep. Raising the
       threshold does not disable inner replay for eager prefills beyond the
-      capture range; use `cudagraph_decoder_replay=false` to disable. These A2
-      joint-validation results are not a production guarantee; the formal A2
-      TP=8 local-Engram configuration remains gated off.
+      capture range; use `cudagraph_decoder_replay=false` to disable.
+      Breakable PIECEWISE decoder replay refreshes pending Engram lookups before
+      the graph break, including for the A2 TP=8/EP=8/DP=1 local CPU-offload
+      configuration. These A2 joint-validation results are not a production
+      guarantee.
     model: deepseek-v4.1

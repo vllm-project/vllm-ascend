@@ -478,10 +478,9 @@ existing eager bounded replay path is kept:
   disables it.
 - `--swa-bounded-replay`, `DP=1`, `PCP=1`, and no sequence parallelism,
   microbatching, LoRA, or prompt embeddings. Vision + MegaMoE configurations
-  that pass an extra image token mask to the replay layers are excluded. When
-  Engram is present, `PP=1` is required. Speculative decoding, if enabled, must
-  use DSpark with a draft sliding window no wider than the target's; no Engram
-  layer may follow the last KV source.
+  that pass an extra image token mask to the replay layers are excluded.
+  Speculative decoding, if enabled, must use DSpark with a draft sliding window
+  no wider than the target's; no Engram layer may follow the last KV source.
 - `decoder_replay_trim_threshold` must exceed the sliding window (128) and is
   `768` by default; setting it to `None` disables the path. If the widest
   captured prefill graph is below the threshold and `max_num_batched_tokens`
@@ -496,32 +495,11 @@ existing eager bounded replay path is kept:
   maximum replay bucket, not the global capture maximum. The result depends on
   the model, EP group size, and hardware policy; on the 8-card A2 node, EP=8
   selects AllGather.
-- When Engram is present, `can_capture_engram_producer()` must return true.
-  With the current code this requires all of: no remote Engram reader; Engram
-  overlap enabled (`additional_config` key `multistream_engram_overlap: true`)
-  or an EDP buffer; a slotless hash state (`use_slot_cache=False`); sequence
-  parallel MoE disabled; `PP=1`; and, for every Engram table, `dp_size=1` with
-  either `tp_size=1` or an Engram offload pool, or an EDP row-sharded table
-  with `tp_size=1`. `multistream_engram_overlap` defaults to true only on
-  FP8-optimized hardware; it defaults to false on A2. A startup warning is
-  logged when this gate skips replay because the Engram producer is not
-  capturable.
 
-On the A2 (8 x 910B3) single-node TP=8, DP=1 configuration with only
-`engram_config={"cpu_offload": true}` and no shared Engram pool, the Engram
-tables have `tp_size=8` and `engram_offload_pool=None`, and overlap defaults to
-false. `can_capture_engram_producer()` therefore returns false and the feature
-gate skips PIECEWISE trimming and dedicated replay graphs; the model keeps the
-existing eager bounded replay. This was confirmed on a real run with current
-main: the log does not contain "Decoder bounded replay trims..." and the model
-still starts and generates normally. To use PIECEWISE trimming with Engram,
-configure an Engram producer that satisfies the conditions above—for example,
-enable `multistream_engram_overlap` and use a shared Engram offload pool where
-supported by the target deployment (see
-[Shared host-backed Engram](../../user_guide/feature_guide/shared_engram.md);
-that path has its own MemFabric and hardware requirements), or use a topology
-where the Engram tables have `tp_size=1`. Enabling
-`cudagraph_decoder_replay` alone does not bypass this gate.
+When Engram is present, breakable PIECEWISE replay refreshes pending Engram
+lookups before the graph break, so the lookup producer does not need to be
+capturable. The A2 (8 x 910B3) TP=8/EP=8/DP=1 local
+`engram_config={"cpu_offload": true}` configuration uses this path.
 
 Existing DCP bounded replay remains on its eager-only path (`TP=1`, `PP=1`,
 `PCP=DCP`, a pooled P-to-D producer, and `enforce_eager`); PIECEWISE trimming
@@ -539,13 +517,10 @@ The optimization targets prefill-heavy workloads whose captured PIECEWISE
 prefill graphs are wide enough for the saved tail work to exceed the cost of
 the graph break and the inner replay graph. Short prompts or small prefill
 batches can regress, and trimming a 512-, 768-, or 1024-token graph at an
-aggressive threshold also regressed on the A2 joint-validation stack. The recommendations
-below come from A2 (8 x 910B3) joint validation of this path with the Engram
-refresh fix and a test-only Engram gate relaxation; they are tuning guidance
-for a validated deployment, not a statement that the formal A2 TP=8
-local-Engram configuration is supported. Revalidate the target deployment,
-including the Engram capturability checks above, before relying on graph
-trimming.
+aggressive threshold also regressed in A2 measurements. The recommendations
+below are based on those A2 results. They are tuning guidance for the target
+deployment, not a production guarantee; validate them on the target workload
+before relying on graph trimming.
 
 `decoder_replay_trim_threshold` defaults to `768` (the upstream default). It is
 compared with the padded token width of a captured outer PIECEWISE prefill
@@ -555,10 +530,9 @@ range can run eagerly and still replay captured inner graphs; raising the
 threshold does not disable those inner graphs, so use
 `cudagraph_decoder_replay=false` to turn the optimization off. `160` is not a
 recommended production value: it was used only as an aggressive test setting
-that still trims 512- and 1024-token graphs. On the tested A2 joint-validation
-configuration:
+that still trims 512- and 1024-token graphs. On the tested A2 configuration:
 
-| Maximum outer prefill graph width | Recommended threshold | A2 joint-validation evidence |
+| Maximum outer prefill graph width | Recommended threshold | A2 measurement evidence |
 | --- | --- | --- |
 | 512 | Keep the default `768` | A 512-token graph breaks at `160`; four-request cases measured about 12% slower and single-request cases varied from flat to about 20% slower. `768` keeps it whole. |
 | 768 or 1024 | Set to `1280` | Breaking a 768-token graph measured about 6-10% slower in single-request cases, with mixed small changes in four-request cases; a 1024-token graph measured about 2-4% slower. `1280` keeps both whole. |
@@ -566,7 +540,7 @@ configuration:
 | 1536 | Set to `1536` | Breaking a 1536-token graph reduced median latency by about 14-24% in both single- and four-request cases. This is the most robust tuning starting point in the tested A2 768-1536 range, not a globally optimal value from a complete threshold sweep. |
 | 1792 or 2048 | Set to `1536` | Breaking 1792- and 2048-token graphs reduced median latency by about 17-30%. `1536` also preserves the measured 2048-token latency reduction on the default power-of-two capture list. |
 | 3072 or 4096 | Start with `1536`, then tune on target hardware | Breaking 3072- and 4096-token graphs reduced median latency by about 28-40%. No threshold sweep above 2048 was run, so this is an initial value, not a proven optimum. |
-| A3 series / 950DT&950PR | Measure on target hardware | Validate the Engram producer and hardware behavior first. |
+| A3 series / 950DT&950PR | Measure on target hardware | No A3/A5 validation data. |
 
 Add the threshold to the existing `--compilation-config` JSON, for example:
 

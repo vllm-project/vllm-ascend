@@ -659,32 +659,16 @@ def test_trim_threshold_gate_uses_prefill_capture_range_for_expert_parallel(monk
     assert seen_widths == [1024]
 
 
-@pytest.mark.parametrize(("capturable", "expected"), [(True, 768), (False, None)])
-def test_trim_threshold_gate_requires_capturable_engram_lookups(capturable, expected):
-    inner = SimpleNamespace(has_engram=True, can_capture_engram_producer=lambda: capturable)
+def test_trim_threshold_gate_allows_uncapturable_engram_lookups():
+    # Breakable PIECEWISE refreshes pending Engram lookups before replay, so an
+    # uncapturable producer must not disable decoder replay trimming.
+    inner = SimpleNamespace(has_engram=True, can_capture_engram_producer=lambda: False)
     state = _gate_state(model=SimpleNamespace(model=inner, requires_raw_input_tokens=True))
     layers = SimpleNamespace(window=128, trim_threshold=None)
 
     AscendModelState._initialize_replay_trim_threshold(state, layers)
 
-    assert layers.trim_threshold == expected
-
-
-@pytest.mark.parametrize(("capturable", "expected"), [(True, 768), (False, None)])
-def test_trim_threshold_gate_reads_engram_attributes_through_vl_wrapper(capturable, expected):
-    inner = SimpleNamespace(has_engram=True, can_capture_engram_producer=lambda: capturable)
-    # The vision-language wrapper nests the language-model wrapper under
-    # `language_model`; it has no `.model` attribute of its own.
-    vl_wrapper = SimpleNamespace(
-        language_model=SimpleNamespace(model=inner),
-        requires_raw_input_tokens=True,
-    )
-    state = _gate_state(model=vl_wrapper)
-    layers = SimpleNamespace(window=128, trim_threshold=None)
-
-    AscendModelState._initialize_replay_trim_threshold(state, layers)
-
-    assert layers.trim_threshold == expected
+    assert layers.trim_threshold == 768
 
 
 @pytest.mark.parametrize("num_late_aux", [0, 3])

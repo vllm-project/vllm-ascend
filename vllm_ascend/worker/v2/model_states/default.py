@@ -262,9 +262,6 @@ class AscendModelState(DefaultModelState):
         `enable_expert_parallel` is checked on its own because DP=1 does not
         mean there is no EP MoE.
 
-        An Engram lookup producer that cannot be captured would be read stale by
-        a PIECEWISE replay, so those configurations are excluded too.
-
         The replay graph captures an `input_ids` buffer; a None input id is not
         equivalent to a zero-filled one for token-id based routing. The runner
         only keeps raw input ids on non-first PP ranks (and when inputs_embeds
@@ -296,28 +293,6 @@ class AscendModelState(DefaultModelState):
         ):
             return
 
-        # The state holds the outer CausalLM wrapper, whose nesting differs:
-        #   plain wrapper:           model.model -> inner model
-        #   vision-language wrapper: model.language_model.model -> inner model
-        # `has_engram` and `can_capture_engram_producer` live on the inner
-        # model; the outer wrapper only exposes `supports_engram_graph_producer`,
-        # which is also False when Engram is absent. Resolve both wrapper shapes
-        # before reading those attributes.
-        language_model = getattr(model, "language_model", model)
-        inner_model = getattr(language_model, "model", language_model)
-        has_engram = bool(getattr(inner_model, "has_engram", False))
-        can_capture_engram = getattr(inner_model, "can_capture_engram_producer", None)
-        if can_capture_engram is not None:
-            engram_capturable = bool(can_capture_engram())
-        else:
-            engram_capturable = bool(getattr(model, "supports_engram_graph_producer", False))
-        if has_engram and not engram_capturable:
-            logger.warning_once(
-                "Decoder bounded replay is disabled: the Engram producer is not capturable "
-                "for this configuration, so PIECEWISE trimming and dedicated replay graphs "
-                "stay off."
-            )
-            return
         max_capture = getattr(compilation, "max_cudagraph_capture_size", None) or 0
         max_prefill_capture = _max_prefill_capture_tokens(compilation)
         configured_replay = getattr(compilation, "decoder_replay_cudagraph_capture_sizes", None)
@@ -346,8 +321,6 @@ class AscendModelState(DefaultModelState):
         # AlltoAllV/None gate.
         # TODO: agree on a replay bucket across DP ranks (upstream's
         # _agree_across_dp flow) before enabling the feature under DP.
-        # TODO(#19286): refresh Engram lookup inputs before a PIECEWISE replay so
-        # an uncapturable lookup producer does not disable the feature.
         # TODO: measure a per-hardware default for decoder_replay_trim_threshold
         # (A3/A5 and deployment shapes); upstream's default is 768.
         threshold = compilation.decoder_replay_trim_threshold
