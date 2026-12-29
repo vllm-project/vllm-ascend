@@ -38,7 +38,8 @@ from typing import Any
 API_ROOT = "https://api.github.com"
 SUITE_CONTEXTS = ("ci-basic", "ci-e2e", "ci-e2e-main2main")
 PR_TEST_PATH = ".github/workflows/pr_test.yaml"
-IGNORED_PR_TEST_PREFIXES = ("E2E (ignored label): ", "PR CI · synchronize · PR #")
+PR_CANCEL_PATH = ".github/workflows/pr_cancel_command.yml"
+IGNORED_E2E_PREFIX = "E2E (ignored label): "
 
 
 def extract_run_id(target_url: str) -> int | None:
@@ -88,9 +89,11 @@ def select_candidate_runs(
         if run_id in seen_ids:
             continue
         path = run.get("path", "")
+        # Replaying a push cancellation would cancel the current PR CI run.
+        if path == PR_CANCEL_PATH and run.get("event") == "pull_request":
+            continue
         title = run.get("display_title") or ""
-        # Neither the synchronize run nor a legacy ignored-label run executes tests.
-        if path == PR_TEST_PATH and title.startswith(IGNORED_PR_TEST_PREFIXES):
+        if path == PR_TEST_PATH and title.startswith(IGNORED_E2E_PREFIX):
             continue
         name = "E2E" if path == PR_TEST_PATH else (run.get("name") or "")
         prev = latest_by_name.get(name)

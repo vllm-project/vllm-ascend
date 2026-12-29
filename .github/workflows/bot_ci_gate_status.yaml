@@ -61,14 +61,13 @@ permissions:
 
 jobs:
   evaluate:
-    # Dispatched runs request evaluation themselves. A synchronize run and
-    # the basic run it cancels have no ci-gate-result artifact to publish.
+    # Dispatched runs request evaluation themselves. A cancelled basic run
+    # has no ci-gate-result artifact to publish.
     if: >-
       ${{ github.event_name == 'repository_dispatch' ||
           github.event.workflow_run.event == 'pull_request_review' ||
           (github.event.workflow_run.event == 'pull_request' &&
-           github.event.workflow_run.conclusion != 'cancelled' &&
-           !startsWith(github.event.workflow_run.display_title, 'PR CI · synchronize · PR #')) }}
+           github.event.workflow_run.conclusion != 'cancelled') }}
     # Serialize only eligible jobs so a skipped event cannot displace a pending evaluation.
     concurrency:
       group: ci-gate-${{ github.event.workflow_run.head_sha || github.event.client_payload.head_sha || github.run_id }}

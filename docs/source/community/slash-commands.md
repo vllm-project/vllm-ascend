@@ -290,8 +290,9 @@ Only merged PRs can be reverted. If the revert encounters merge conflicts (e.g. 
 
 ### /ci run
 
-Test the **latest** commit of this PR with the `PR CI` workflow. A push cancels the
-previous PR CI run and skips testing the new commit. Comment `/ci run` when the PR is ready.
+Test the **latest** commit of this PR with the `PR CI` workflow. For PRs targeting
+`main`, a push cancels the previous PR CI run without starting tests on the new
+commit. Comment `/ci run` when the PR is ready.
 
 One run covers the suites authorized by the current labels. With no test label,
 only the lightweight tier runs (`pre-commit`, `unit-test` and advisory `codeql`).

@@ -115,6 +115,7 @@ PATH_FILTERS: dict[str, tuple[str, ...]] = {
     ),
     "ci_pipeline_logic": (
         ".github/workflows/pr_test.yaml",
+        ".github/workflows/pr_cancel_command.yml",
         ".github/workflows/bot_ci_gate_status.yaml",
         ".github/workflows/_selected_tests.yaml",
         ".github/workflows/_selected_tests_upstream.yaml",

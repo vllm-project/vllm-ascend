@@ -24,7 +24,7 @@ The repository does not run the full test suite on every pull request. The NPU r
 
 ## Triggers and labels
 
-Opening or reopening a pull request runs the lightweight tier (`basic` mode). Pushing a new commit triggers a `synchronize` run that cancels the PR's previous run and skips all jobs. It publishes no test results. Comment `/ci run` to test the new commit.
+Opening or reopening a pull request runs the lightweight tier (`basic` mode). For PRs targeting `main`, a push triggers the `pr_cancel_command.yml` workflow on `synchronize`. It cancels the previous PR CI run without starting tests or publishing results for the new commit. Release branches use their own workflows and may leave the previous run active. Comment `/ci run` to test the new commit.
 
 Labels authorize scopes but never trigger runs by themselves: after a maintainer adds `ready-precise` or `main2main`, someone comments `/ci run` to execute the newly authorized suite. Adding any other label starts nothing.
 

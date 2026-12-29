@@ -60,7 +60,6 @@ jobs:
   post-coverage-comment:
     if: >-
       ${{ github.event.workflow_run.conclusion != 'cancelled' &&
-          !startsWith(github.event.workflow_run.display_title, 'PR CI · synchronize · PR #') &&
           !startsWith(github.event.workflow_run.display_title, 'E2E (ignored label): ') }}
     # Only eligible jobs compete to post the latest comment for each SHA.
     # A skipped run must not cancel a real report. Fork runs can lack a PR number.

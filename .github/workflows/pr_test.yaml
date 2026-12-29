@@ -23,7 +23,6 @@ name: PR CI
 #
 #   Trigger                       | Mode      | Runs                        | Status
 #   ------------------------------+-----------+-----------------------------+------------------
-#   pull_request synchronize      | skipped   | cancel the previous run     | none
 #   pull_request opened/reopened  | basic     | lightweight tier            | ci-basic (via bot)
 #   /ci run                       | basic     | missing lightweight tier    | ci-basic
 #   /ci run + ready-precise       | e2e       | tier if needed + precise    | ci-e2e (+ ci-basic)
@@ -46,10 +45,9 @@ name: PR CI
 # ============ end reader's guide ============
 
 # The title shows the scope requested at dispatch. prepare checks live labels
-# and results later. Gate, coverage and rerun consumers ignore the sync prefix.
+# and results later. /ci cancel uses the PR number suffix for queued requests.
 run-name: >-
   ${{ format('PR CI · {0} · PR #{1}',
-             github.event.action == 'synchronize' && 'synchronize' ||
              github.event_name == 'pull_request' && 'basic' ||
              contains(github.event.client_payload.pull_request.labels.*.name, 'main2main') && 'main2main' ||
              contains(github.event.client_payload.pull_request.labels.*.name, 'ready-precise') && 'e2e' ||
@@ -61,7 +59,6 @@ on:
     types:
       - opened
       - reopened
-      - synchronize
     branches:
       - 'main'
       - 'releases/v*'
@@ -73,9 +70,9 @@ defaults:
     shell: bash -el {0}
 
 concurrency:
+  # Only pr_cancel_command.yml preempts this group when the PR head changes.
   group: pr-ci-${{ github.event.pull_request.number || github.event.client_payload.pull_request.number }}
-  # A push invalidates the whole run. A comment waits for any running tests.
-  cancel-in-progress: ${{ github.event.action == 'synchronize' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -85,9 +82,6 @@ permissions:
 jobs:
   prepare:
     name: Prepare CI context
-    # A synchronize run only participates in workflow concurrency. Every
-    # downstream job depends on prepare, including the final status publisher.
-    if: github.event.action != 'synchronize'
     runs-on: linux-cpu-2
     timeout-minutes: 10
     # Only prepare (which never executes PR code on repository_dispatch) gets
@@ -231,7 +225,7 @@ jobs:
             > [!NOTE]
             > **🤖 vLLM Ascend Bot** · `/ci run` accepted
             > - **Commit**: `${{ steps.resolve.outputs.head_sha }}`
-            > - **Scopes**: ${{ steps.resolve.outputs.basic_missing == 'true' && 'lightweight tier' || 'ci-basic already passed' }}${{ steps.resolve.outputs.mode == 'e2e' && ' + precise E2E' || steps.resolve.outputs.mode == 'main2main' && ' + main2main dual-vLLM suite' || '' }}
+            > - **Scopes**: ${{ steps.resolve.outputs.basic_missing == 'true' && 'lightweight tier' || 'ci-basic already passed' }}${{ steps.resolve.outputs.mode == 'e2e' && ' + precise E2E' || steps.resolve.outputs.mode == 'main2main' && ' + full main2main suite' || '' }}
             > - **Progress**: [View workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) · [PR checks](${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.resolve.outputs.pr_number }}/checks)
           reactions: rocket
 
@@ -869,7 +863,7 @@ jobs:
 
           if mode == "main2main":
               context = "ci-e2e-main2main"
-              passed = "dual-vLLM suite passed"
+              passed = "full main2main suite passed"
               if not problems:
                   if env("HAS_TESTS") != "true":
                       problems.append("The full main2main selection produced no E2E tests.")

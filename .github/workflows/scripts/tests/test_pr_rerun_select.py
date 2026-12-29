@@ -47,16 +47,19 @@ class TestPrRerunSelect(unittest.TestCase):
             {"context": "ci-e2e-main2main", "state": "failure", "target_url": url},
         ]
         runs = {200: {"status": "completed", "conclusion": "failure", "event": "repository_dispatch"}}
-        sync = {
-            "id": 100,
-            "path": prs.PR_TEST_PATH,
-            "display_title": "PR CI · synchronize · PR #1",
+        # A cancelled test may be rerun. Replaying the push would cancel the current tests.
+        cancelled = {
+            "display_title": "Update PR #1",
             "status": "completed",
             "conclusion": "cancelled",
             "event": "pull_request",
         }
-        result = prs.select_candidate_runs([sync], statuses, runs.get)
-        self.assertEqual([item["id"] for item in result], [200])
+        head_sha_runs = [
+            {**cancelled, "id": 100, "path": prs.PR_TEST_PATH},
+            {**cancelled, "id": 300, "path": ".github/workflows/pr_cancel_command.yml"},
+        ]
+        result = prs.select_candidate_runs(head_sha_runs, statuses, runs.get)
+        self.assertCountEqual([item["id"] for item in result], [200, 100])
 
     def test_legacy_e2e_filters_ignored_label_runs_and_keeps_latest(self) -> None:
         head_sha_runs = [

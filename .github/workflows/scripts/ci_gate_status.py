@@ -96,7 +96,6 @@ GATE_CONTEXT = "ci-gate"
 # ONE workflow serves all modes (basic/e2e/main2main); which
 # suite a run produced is told by the status it wrote, not by the file.
 SUITE_PATH = ".github/workflows/pr_test.yaml"
-SYNCHRONIZE_RUN_PREFIX = "PR CI · synchronize · PR #"
 SUITE_ORDER = ("ci-basic", "ci-e2e", "ci-e2e-main2main")
 SUITE_CONTEXTS = frozenset(SUITE_ORDER)
 RESULT_ARTIFACT_PREFIX = "ci-gate-result-"
@@ -162,8 +161,7 @@ def required_suites(labels: set[str], context_facts: dict | None) -> list[str]:
 
     Conservative on missing facts: without a context artifact the verdict
     cannot prove the PR avoids NPU paths, so ci-e2e is treated as
-    required. main2main supersedes the precise suite (the dual-vLLM
-    workflow runs the full suite).
+    required. main2main runs the full suite and supersedes the precise suite.
     """
     required = ["ci-basic"]
     facts = context_facts or {}
@@ -218,7 +216,7 @@ def suite_reason(context: str, suite: SuiteInput) -> str:
             " merge: a maintainer adds the 'ready-precise' label, then someone"
             " comments `/ci run`."
         )
-    return "'main2main' is set but the dual-vLLM suite has not run on this commit yet. Comment `/ci run` to request it."
+    return "'main2main' is set but the full suite has not run on this commit yet. Comment `/ci run` to request it."
 
 
 def build_verdict(gate: GateInput) -> GateVerdict:
@@ -391,11 +389,7 @@ def find_suite_runs(
         what="workflow runs",
     )
     for run in (runs or {}).get("workflow_runs", []):
-        if (
-            run.get("path") == SUITE_PATH
-            and run.get("event") in ("pull_request", "repository_dispatch")
-            and not (run.get("display_title") or "").startswith(SYNCHRONIZE_RUN_PREFIX)
-        ):
+        if run.get("path") == SUITE_PATH and run.get("event") in ("pull_request", "repository_dispatch"):
             seen.add(int(run["id"]))
     return sorted(seen, reverse=True)
 

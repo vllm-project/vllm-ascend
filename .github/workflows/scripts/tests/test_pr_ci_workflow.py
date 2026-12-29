@@ -13,26 +13,48 @@ import pytest
 import yaml
 
 
-@pytest.fixture(scope="module")
-def pr_ci():
-    workflow = Path(__file__).resolve().parents[2] / "pr_test.yaml"
+def load_workflow(filename):
+    workflow = Path(__file__).resolve().parents[2] / filename
     # Preserve the Actions trigger key "on" as a string.
     return yaml.load(workflow.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
 
-def test_synchronize_only_enters_workflow_concurrency(pr_ci):
+@pytest.fixture(scope="module")
+def pr_ci():
+    return load_workflow("pr_test.yaml")
+
+
+def test_only_push_can_preempt_pr_ci_before_authorization(pr_ci):
+    cancel = load_workflow("pr_cancel_command.yml")
+    branches = ["main", "releases/v*"]
     assert pr_ci["on"] == {
-        "pull_request": {"types": ["opened", "reopened", "synchronize"], "branches": ["main", "releases/v*"]},
+        "pull_request": {"types": ["opened", "reopened"], "branches": branches},
         "repository_dispatch": {"types": ["pr-ci-run"]},
+    }
+    assert cancel["on"] == {
+        "pull_request": {"types": ["synchronize"], "branches": branches},
+        "repository_dispatch": {"types": ["cancel-command"]},
     }
     assert pr_ci["concurrency"] == {
         "group": "pr-ci-${{ github.event.pull_request.number || github.event.client_payload.pull_request.number }}",
-        "cancel-in-progress": "${{ github.event.action == 'synchronize' }}",
+        "cancel-in-progress": "false",
     }
-    # A new independent job would bypass the cancellation-only guard.
-    jobs = pr_ci["jobs"]
-    assert [name for name, job in jobs.items() if not job.get("needs")] == ["prepare"]
-    assert jobs["prepare"]["if"] == "github.event.action != 'synchronize'"
+    # Workflow concurrency runs before the manual command's permission check.
+    assert " ".join(cancel["concurrency"]["group"].split()) == (
+        "${{ github.event_name == 'pull_request' && format('pr-ci-{0}', github.event.pull_request.number) "
+        "|| format('pr-cancel-{0}', github.run_id) }}"
+    )
+    assert cancel["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+    assert cancel["permissions"] == {}
+    assert set(cancel["jobs"]) == {"cancel"}
+    assert cancel["jobs"]["cancel"]["if"] == "github.event_name == 'repository_dispatch'"
+
+
+@pytest.mark.parametrize("filename", ["bot_ci_gate_status.yaml", "post_fork_coverage_comment.yaml"])
+def test_suite_consumers_subscribe_to_tests_only(pr_ci, filename):
+    workflows = load_workflow(filename)["on"]["workflow_run"]["workflows"]
+    assert pr_ci["name"] in workflows
+    assert load_workflow("pr_cancel_command.yml")["name"] not in workflows
 
 
 @pytest.fixture(scope="module")
