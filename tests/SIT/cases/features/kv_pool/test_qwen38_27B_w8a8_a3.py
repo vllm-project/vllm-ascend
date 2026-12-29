@@ -59,6 +59,7 @@ MEMCACHE_ENV = {
 
 def _build_memcache_config() -> MemcacheKVPoolConfig:
     return MemcacheKVPoolConfig(
+        standalone_dram_size=f"{QWEN_TP_SIZE * 15}GB",
         meta_service_port=get_open_port(),
         config_store_port=get_open_port(),
         config=MEMCACHE_ENV,
@@ -78,7 +79,6 @@ def _qwen_leg(use_pool: bool, case_name: str):
             gpu_memory_utilization=0.9,
             quantization="ascend",
             enable_prefix_caching=True,
-            mamba_cache_mode="align",
             disable_log_stats=False,
             enable_chunked_prefill=True,
             async_scheduling=True,
@@ -165,10 +165,10 @@ def test_qwen38_27B_w8a8_memcache_align() -> None:
         answer = runner.model.generate([prompt], SamplingParams(temperature=0, max_tokens=32), use_tqdm=False)
         assert answer[0].outputs[0].text.strip() == "5959", answer
 
-        secret_outputs = runner.generate_greedy([prompt_ids], max_tokens=SECRET_ACC_MAX_TOKENS)
-        secret_answer = extract_pool_answer(secret_outputs[0][1])
-        assert secret_answer == POOL_SECRET, secret_answer
-        print(f"[kv_pool_acc] secret answer={secret_answer}", flush=True)
+        planted_outputs = runner.generate_greedy([prompt_ids], max_tokens=SECRET_ACC_MAX_TOKENS)
+        planted_answer = extract_pool_answer(planted_outputs[0][1])
+        assert planted_answer == POOL_SECRET, planted_answer
+        print(f"[kv_pool_acc] planted answer_len={len(planted_answer)}", flush=True)
 
     def hit(runner: Any) -> dict[str, Any]:
         summary = run_pool_hit_sequence(

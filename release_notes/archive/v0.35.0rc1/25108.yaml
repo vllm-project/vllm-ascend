@@ -1,0 +1,10 @@
+pr: 25108
+entries:
+  - category: feature
+    text: >-
+      Added the metric series `scheduler:ascend_preempt_outcome_total{reason}`, which counts the
+      preemption outcomes that the MS metric framework cannot attribute: `recompute` for a request
+      that goes back to P, `aborted` for a request aborted under fine-grained TP, and `lb_pause`
+      for a request paused by the DyntraLB load balancer. The series is emitted by the metric
+      framework, so it follows the `ms-service-metric` on/off switch; it does not add the ordinary
+      preemption, which the framework already counts without a reason.

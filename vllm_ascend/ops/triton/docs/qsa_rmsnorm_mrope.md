@@ -2,7 +2,7 @@
 
 ## Description
 
-- **Location**: `vllm_ascend/ops/triton/linearnorm/qsa_rmsnorm_mrope.py`.
+- **Location**: `vllm_ascend/ops/triton/qwen4_exp/qsa_rmsnorm_mrope.py`.
 - **Function**: Fuses weighted RMS normalization with Qwen3.8-Next QSA rotary position embedding for prefill and decode query projections.
 - **Formula** (per token `t`, head `h`, and channel `d`, with the RMS reduction in fp32):
 
@@ -20,7 +20,7 @@
   3. Load the temporal, height, and width cosine/sine cache rows contiguously.
   4. Select the required MRoPE axis in registers with `tl.where`.
   5. Slice both rotary halves from the normalized BF16 tile, preserving the BF16 rounding of each product and sum/difference. Insert the rotated halves and store the completed tile once; non-rotary lanes retain the normalized values.
-- **Supported modes**: Atlas A3 and 950DT (A5) Qwen3.8-Next inference, covering the model-shaped prefill and decode inputs below.
+- **Supported modes**: Atlas A2, Atlas A3 and 950DT (A5) QSA inference, covering the model-shaped prefill and decode inputs below.
 
 ## Parameters
 
@@ -35,6 +35,7 @@
 | `eps` | Attribute | RMS normalization epsilon | float | Scalar |
 | `mrope_section` | Attribute | Temporal, height, and width MRoPE section sizes | `list[int]` | Three elements for MRoPE |
 | `rope_dim` | Attribute | Even rotary width, no greater than `head_dim` | int | Scalar |
+| `positions` | Optional Input | Token positions `[num_tokens]` or `[3, num_tokens]` when indexing an ungathered `[max_pos, rope_dim]` `cos_sin` table directly inside the kernel (`num_tokens >= 2`) | INT32 / INT64 | Contiguous 1D/2D |
 | Return value | Output | Fused normalized and rotated projection, same shape as `tensor` | BF16 | Same layout as `tensor` |
 
 ## Constraints
@@ -99,7 +100,7 @@ non-contiguous query rows, strided positions and Norm weights, position clamping
 and NPUGraph replay after updating positions. The compressed-key fallback test
 compares the published cache against a PyTorch reference using the same logical
 strided weights, and against the contiguous fused-compression path, with and
-without the position ring. The A3 device regressions cover strided weights, cache publication and graph
+without the position ring. The A2 and A3 device regressions cover strided weights, cache publication and graph
 replay. The reference test also covers padded head tiles (three heads) and
 multiple head tiles (eight heads).
 

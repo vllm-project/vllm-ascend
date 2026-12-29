@@ -1,5 +1,7 @@
 # Disaggregated-prefill
 
+This document introduces the disaggregated-prefill feature, which forwards prefill to P nodes and decode to D nodes and exchanges KV cache between them through the Mooncake connector modes, to optimize TTFT and TPOT for PD disaggregation deployment on A2 and A3 hardware.
+
 ## Why disaggregated-prefill?
 
 This feature addresses the need to optimize the **Time Per Output Token (TPOT)** and **Time To First Token (TTFT)** in large-scale inference tasks. The motivation is two-fold:

@@ -3,215 +3,130 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
+from vllm.config import ParallelConfig
 
-from tests.ut.attention.utils import _update_out_and_lse
 from vllm_ascend.attention.context_parallel import common_cp
 from vllm_ascend.attention.context_parallel.common_cp import (
     DCPImplMixin,
     DCPMetadataBuilderMixin,
     use_dcp_q_replicate,
 )
+from vllm_ascend.attention.mla_v1 import AscendMLADecodeMetadata, AscendMLAMetadata
 
 
 class TestCommonCP(unittest.TestCase):
-    def test_get_dcp_local_seq_lens(self):
-        seq_lens = torch.tensor([1, 4, 5, 8, 9], dtype=torch.int32)
+    def test_ordered_slots_reject_incomplete_layout_before_writing(self):
+        slots = torch.tensor([100, 101])
+        idx, mask = torch.tensor([1, 0]), torch.tensor([True, False])
+        for gather, writers, capacity, error in (
+            (None, mask, 2, "gathered-token layout"),
+            (idx, None, 2, "gathered-token layout"),
+            (idx, mask, 1, "capacity=1, required=2"),
+        ):
+            with self.subTest(error=error, gather=gather):
+                context = SimpleNamespace(padded_gather_idx=gather, gathered_kv_write_mask=writers)
+                out = slots.new_full((capacity,), -7)
+                with self.assertRaisesRegex(RuntimeError, error):
+                    common_cp.build_pcp_ordered_slot_mapping(slots, context, out)
+                self.assertEqual(out.tolist(), [-7] * capacity)
 
-        actual = get_dcp_local_seq_lens(
-            seq_lens,
-            dcp_size=2,
-            cp_kv_cache_interleave_size=4,
-        )
+    def test_decode_history_split_respects_causality_and_query_boundaries(self):
+        for ends, causal, options, expected in (
+            (None, True, {}, False),
+            ([1, 2], True, {}, False),
+            ([1, 3, 3], True, {}, True),
+            ([2, 3], False, {"use_spec_decode": True}, False),
+            ([1, 2], True, {"use_spec_decode": True}, True),
+            ([1, 2], True, {"use_spec_decode": True, "is_draft_model": True}, False),
+            ([1, 2], True, {"is_draft_model_prefill": True}, True),
+        ):
+            with self.subTest(ends=ends, causal=causal, options=options):
+                rows = len(ends or [])
+                tokens = ends[-1] if ends else 0
+                lengths = torch.full((rows,), 8, dtype=torch.int32)
+                tables = torch.arange(rows, dtype=torch.int32).view(rows, 1)
+                decode = (
+                    AscendMLADecodeMetadata(torch.arange(tokens), tables, lengths, 8, lengths.tolist(), ends)
+                    if ends
+                    else None
+                )
+                metadata = AscendMLAMetadata(
+                    num_actual_tokens=tokens,
+                    slot_mapping=torch.arange(tokens),
+                    query_start_loc=torch.tensor([0] + (ends or [])),
+                    seq_lens=lengths,
+                    seq_lens_cpu=lengths,
+                    block_tables=tables,
+                    num_decodes=rows,
+                    num_decode_tokens=tokens,
+                    num_prefills=0,
+                    causal=causal,
+                    decode=decode,
+                )
+                self.assertIs(common_cp.use_history_current_split_decode(metadata, **options), expected)
 
-        expected = torch.tensor(
-            [
-                [1, 0],
-                [4, 0],
-                [4, 1],
-                [4, 4],
-                [5, 4],
-            ],
-            dtype=torch.int32,
-        )
-        torch.testing.assert_close(actual, expected)
+    def test_dcp_groups_gather_kv_tokens_and_distinct_query_heads(self):
+        fragments = torch.arange(12).view(2, 2, 3).split([1, 2], dim=-1)
 
-    def test_get_dcp_local_seq_lens_preserves_input_dimensions(self):
-        seq_lens = torch.tensor(
-            [[1, 4], [5, 8]],
-            dtype=torch.int32,
-        )
+        def group(size):
+            def gather(tensor, dim):
+                self.assertTrue(tensor.is_contiguous())
+                return torch.cat([tensor + 100 * rank for rank in range(size)], dim=dim)
 
-        actual = get_dcp_local_seq_lens(
-            seq_lens,
-            dcp_size=2,
-            cp_kv_cache_interleave_size=4,
-        )
+            return SimpleNamespace(rank_in_group=size - 1, world_size=size, device_group=object(), all_gather=gather)
 
-        self.assertEqual(actual.shape, (2, 2, 2))
-        torch.testing.assert_close(
-            actual,
-            torch.tensor(
-                [
-                    [[1, 0], [4, 0]],
-                    [[4, 1], [4, 4]],
-                ],
-                dtype=torch.int32,
-            ),
-        )
-
-    @patch("vllm_ascend.attention.context_parallel.common_cp.get_dcp_group")
-    def test_metadata_builder_mixin_reads_dcp_group_once(
-        self,
-        mock_get_dcp_group,
-    ):
-        class BaseBuilder:
-            def __init__(self):
-                self.base_initialized = True
-
-        class Builder(DCPMetadataBuilderMixin, BaseBuilder):
-            pass
-
-        mock_get_dcp_group.return_value.world_size = 4
-        mock_get_dcp_group.return_value.rank_in_group = 2
-        builder = Builder()
-
-        self.assertTrue(builder.base_initialized)
-        self.assertEqual(builder.dcp_size, 4)
-        self.assertEqual(builder.dcp_rank, 2)
-        mock_get_dcp_group.assert_called_once_with()
-
-    @patch("vllm_ascend.attention.context_parallel.common_cp.get_tp_group")
-    @patch("vllm_ascend.attention.context_parallel.common_cp.get_pcp_group")
-    @patch("vllm_ascend.attention.context_parallel.common_cp.get_dcp_group")
-    def test_impl_mixin_reuses_the_initialized_dcp_group(
-        self,
-        mock_get_dcp_group,
-        mock_get_pcp_group,
-        mock_get_tp_group,
-    ):
-        class BaseImpl:
-            def __init__(self):
-                self.base_initialized = True
-
-        class Impl(DCPImplMixin, BaseImpl):
-            pass
-
-        group = mock_get_dcp_group.return_value
-        group.world_size = 2
-        group.rank_in_group = 1
-        group.device_group = object()
-        impl = Impl()
-
-        self.assertTrue(impl.base_initialized)
-        self.assertIs(impl.dcp_group, group)
-        self.assertIs(impl.dcp_device_group, group.device_group)
-        self.assertIs(impl.pcp_group, mock_get_pcp_group.return_value)
-        self.assertIs(impl.tp_group, mock_get_tp_group.return_value)
-        mock_get_dcp_group.assert_called_once_with()
-        mock_get_pcp_group.assert_called_once_with()
-        mock_get_tp_group.assert_called_once_with()
-
-    def test_update_out_and_lse(self):
-        # Mock input data: [N, batch, heads, head_size/1]
-        out_list = torch.randn(3, 2, 4, 8)
-        lse_list = torch.randn(3, 2, 4, 1)
-
-        # Call the method under test
-        out_final, lse_final = _update_out_and_lse(out_list, lse_list)
-
-        # Assert shapes
-        self.assertEqual(out_final.shape, (2, 4, 8))
-        self.assertEqual(lse_final.shape, (2, 4, 1))
-        self.assertIsInstance(out_final, torch.Tensor)
-        self.assertIsInstance(lse_final, torch.Tensor)
-
-    def test_out_lse_reshape(self):
-        # Mock input data
-        out_list = torch.randn(3, 2, 4, 8)  # [N, batch_size, num_heads, head_size]
-        lse_list = torch.randn(3, 2, 4, 1)  # [N, batch_size, num_heads, 1]
-
-        # Call the method under test
-        out_final, lse_final = _update_out_and_lse(out_list, lse_list)
-
-        # Assert the method call
-        self.assertEqual(out_final.shape, (2, 4, 8))  # [batch_size, num_heads, head_size]
-        self.assertEqual(lse_final.shape, (2, 4, 1))  # [batch_size, num_heads, 1]
-
-        self.assertIsInstance(out_final, torch.Tensor)
-        self.assertIsInstance(lse_final, torch.Tensor)
-
-
-def test_fragment_gather_keeps_kv_on_the_dcp_token_axis():
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-
-    impl = DCPImplMixin.__new__(DCPImplMixin)
-    impl.dcp_size = 4
-    impl.pcp_group = SimpleNamespace(world_size=2)
-    impl.tp_group = SimpleNamespace(all_gather=Mock(side_effect=AssertionError("KV must use DCP")))
-    impl.dcp_group = SimpleNamespace(all_gather=Mock(side_effect=lambda x, dim: torch.cat([x] * 4, dim=dim)))
-    k_nope = torch.arange(6).float().view(2, 1, 3)
-    k_pe = torch.arange(4).float().view(2, 1, 2)
-    out_nope, out_pe = impl._dcp_all_gather_fragments(k_nope, k_pe, dim=0)
-    torch.testing.assert_close(out_nope, torch.cat([k_nope] * 4, dim=0))
-    torch.testing.assert_close(out_pe, torch.cat([k_pe] * 4, dim=0))
-    impl.tp_group.all_gather.assert_not_called()
-    impl.dcp_group.all_gather.assert_called_once()
+        for pcp, dcp, tp in ((1, 1, 1), (1, 2, 2), (2, 2, 1), (2, 4, 2)):
+            dcp_group = group(dcp)
+            with (
+                self.subTest(pcp=pcp, dcp=dcp, tp=tp),
+                patch.object(common_cp, "get_dcp_group", return_value=dcp_group),
+                patch.object(common_cp, "get_tp_group", return_value=group(tp)),
+                patch.object(common_cp, "get_pcp_group", return_value=group(pcp)),
+            ):
+                builder, impl = DCPMetadataBuilderMixin(), DCPImplMixin()
+                self.assertEqual((builder.dcp_size, builder.dcp_rank), (dcp, dcp - 1))
+                self.assertIs(impl.dcp_device_group, dcp_group.device_group if dcp > 1 else None)
+                self.assertEqual(impl._dcp_all_gather_fragments(dim=0), ())
+                for dim, size in ((0, dcp), (1, tp)):
+                    result = impl._dcp_all_gather_fragments(*fragments, dim=dim)
+                    for actual, part in zip(result, fragments, strict=True):
+                        torch.testing.assert_close(actual, torch.cat([part + 100 * i for i in range(size)], dim=dim))
+                    if dim == 1:
+                        local = impl._local_decode_query(*result, num_heads=2)
+                        for actual, part in zip(local, fragments, strict=True):
+                            torch.testing.assert_close(actual, part + 100 * (tp - 1))
 
 
 class TestDCPQReplicationConfig(unittest.TestCase):
-    @staticmethod
-    def _make_dcp_q_replicate_config(requested=True, **hf_config):
-        return SimpleNamespace(
-            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(**hf_config)),
-            parallel_config=SimpleNamespace(
-                dcp_q_replicate=requested,
-                decode_context_parallel_size=2,
-                prefill_context_parallel_size=1,
-            ),
-            lora_config=None,
-        )
-
-    def test_request_precedence(self):
-        for requested, legacy, expected in [
-            (False, None, False),
-            (True, None, True),
-            (False, True, True),
-            (True, False, False),
-        ]:
+    def test_replication_respects_request_precedence_and_model_support(self):
+        # The legacy environment setting overrides the request, never eligibility.
+        for requested, legacy, pcp, dcp, model, expected in (
+            (False, None, 1, 2, "dense", False),
+            (True, None, 1, 2, "dense", True),
+            (False, True, 1, 2, "dense", True),
+            (True, False, 1, 2, "dense", False),
+            (True, None, 1, 1, "dense", False),
+            (True, None, 2, 2, "dense", False),
+            (True, None, 1, 2, "compressed", True),
+            *((True, legacy, 1, 2, model, False) for legacy in (None, True) for model in ("sparse", "lora")),
+        ):
             with (
-                self.subTest(requested=requested, legacy=legacy, expected=expected),
+                self.subTest(requested=requested, legacy=legacy, pcp=pcp, dcp=dcp, model=model),
                 patch.object(common_cp.envs, "is_set", return_value=legacy is not None),
                 patch.object(common_cp.envs, "VLLM_DCP_Q_REPLICATE", legacy, create=True),
             ):
-                self.assertIs(
-                    use_dcp_q_replicate(self._make_dcp_q_replicate_config(requested)),
-                    expected,
+                parallel = ParallelConfig(
+                    tensor_parallel_size=2, decode_context_parallel_size=dcp, prefill_context_parallel_size=pcp
                 )
-
-    def test_sparse_q_replication_is_disabled(self):
-        for legacy in (None, True):
-            with (
-                self.subTest(legacy=legacy),
-                patch.object(common_cp.envs, "is_set", return_value=legacy is not None),
-                patch.object(common_cp.envs, "VLLM_DCP_Q_REPLICATE", legacy, create=True),
-            ):
-                self.assertFalse(use_dcp_q_replicate(self._make_dcp_q_replicate_config(index_topk=2048)))
-
-    def test_lora_q_replication_is_disabled(self):
-        config = self._make_dcp_q_replicate_config()
-        config.lora_config = SimpleNamespace()
-        for legacy in (None, True):
-            with (
-                self.subTest(legacy=legacy),
-                patch.object(common_cp.envs, "is_set", return_value=legacy is not None),
-                patch.object(common_cp.envs, "VLLM_DCP_Q_REPLICATE", legacy, create=True),
-            ):
-                self.assertFalse(use_dcp_q_replicate(config))
-
-    def test_compressed_attention_is_not_classified_as_sfa(self):
-        with patch.object(common_cp.envs, "is_set", return_value=False):
-            self.assertTrue(
-                use_dcp_q_replicate(self._make_dcp_q_replicate_config(index_topk=2048, compress_ratios=[1, 4]))
-            )
+                parallel.dcp_q_replicate = requested
+                text = SimpleNamespace()
+                if model in ("sparse", "compressed"):
+                    text.index_topk = 2048
+                if model == "compressed":
+                    text.compress_ratios = [1, 4]
+                config = SimpleNamespace(
+                    parallel_config=parallel,
+                    model_config=SimpleNamespace(hf_text_config=text),
+                    lora_config=object() if model == "lora" else None,
+                )
+                self.assertIs(use_dcp_q_replicate(config), expected)

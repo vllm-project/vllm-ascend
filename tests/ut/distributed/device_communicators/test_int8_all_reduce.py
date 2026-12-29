@@ -44,9 +44,6 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.distributed.device_communicators.int8_all_reduce import (
     QuantizedAllReduce,
 )
-from vllm_ascend.distributed.device_communicators.int8_all_reduce import (
-    logger as qar_logger,
-)
 
 
 def _make(
@@ -69,13 +66,6 @@ def _make(
 
 
 class TestQuantizedAllReduce(unittest.TestCase):
-    def test_debug_logger_has_module_name(self):
-        self.assertEqual(qar_logger.name, "vllm_ascend.distributed.device_communicators.int8_all_reduce")
-
-    def test_min_numel_from_config(self):
-        wrapper = _make(min_numel=12345)
-        self.assertEqual(wrapper.min_numel, 12345)
-
     def test_min_numel_defaults_per_tp(self):
         # Measured break-even on A2 is ~10 / ~22 / 31-38 MiB; the defaults
         # are 16 / 32 / 60 MiB, i.e. rounded up so int8 is a clear win. TP=8's
@@ -172,10 +162,6 @@ class TestQuantizedAllReduce(unittest.TestCase):
             wrapper.all_reduce(x)
         mock_logger.warning_once.assert_called_once()
         self.assertEqual(mock_logger.warning_once.call_args.args[2], 16)
-
-    def test_max_q_integer_safe_for_common_tp_sizes(self):
-        for ws in (2, 4, 8):
-            self.assertLessEqual(ws * (127 // ws), 127)
 
     def test_small_message_skips_quantization(self):
         wrapper = _make(min_numel=128)

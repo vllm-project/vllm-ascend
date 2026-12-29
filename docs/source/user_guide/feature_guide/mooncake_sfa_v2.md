@@ -1,5 +1,7 @@
 # Mooncake V2 with SFA KV Offload
 
+This document describes Mooncake V2 with SFA KV offload, which uses `MooncakeConnectorV2` to transfer sparse-attention KV from Prefill into the Decode node's Host KV cache in a PD-disaggregated deployment, so Mooncake PD deployments can offload SFA Decode KV to the existing Host pool and reduce persistent Decode HBM use, for Atlas A3 users deploying sparse-attention models.
+
 ## Feature Introduction
 
 This feature uses `MooncakeConnectorV2` to transfer sparse-attention KV from
@@ -7,7 +9,7 @@ Prefill (P) into the Decode (D) node's Host KV cache in a PD-disaggregated deplo
 It lets Mooncake PD deployments use SFA Decode offload: a bounded HBM buffer
 stages transfers into the existing Host pool, reducing persistent Decode HBM use.
 
-Use a vLLM-Ascend build containing this feature and its matching vLLM version;
+Use a vLLM-Ascend build containing this feature and its matching vLLM version,
 see [Installation](../../getting_started/installation.md). Both nodes require
 ModelRunner V2. The integration has been validated with vLLM v0.34.0.
 
@@ -15,7 +17,7 @@ ModelRunner V2. The integration has been validated with vLLM v0.34.0.
 
 | Category | Requirement |
 | --- | --- |
-| Hardware | Atlas A3. **950 DT&950PR products are not supported**; enabling sparse KV offload on these products fails at startup. |
+| Hardware | Atlas A3. **950PR&950DT products are not supported**; enabling sparse KV offload on these products fails at startup. |
 | Deployment | PD disaggregation; enable sparse KV offload only on D. Use a direct `MooncakeConnectorV2` on both nodes. |
 | Model | Sparse-attention models with `index_topk`; compressed-cache models with `compress_ratios` are not supported. Validated model: GLM-5.2 W4A8. |
 | KV format | BF16 main KV; packed main KV formats such as C8, TQ4 and HIF8 are not supported. Device-resident INT8 indexer KV is supported separately. |

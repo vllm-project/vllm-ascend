@@ -14,10 +14,12 @@ from mooncake.store import ReplicateConfig  # type: ignore
 from vllm.config import ParallelConfig
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
+    QOS_DEFAULT,
     QOS_VALUE_MAX,
     QOS_VALUE_MIN,
     QOS_WARNING_THRESHOLD,
@@ -35,6 +37,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import get_sharded_mamba_group_ids
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
+from vllm_ascend.distributed.kv_transfer.utils.utils import QOS_KEY
 from vllm_ascend.distributed.parallel_state import get_global_rank
 
 DEFAULT_GLOBAL_SEGMENT_SIZE = 1073741824  # 1.0 GiB
@@ -224,12 +227,8 @@ def _ssd_setup_kwargs(config: "MooncakeStoreConfig") -> dict[str, object]:
 def _validate_store_qos() -> None:
     """Validate the store QoS configured via ASCEND_GLOBAL_RESOURCE_CONFIG.
 
-    KV pool transfers go through the Mooncake store, whose HIXL QoS comes from
-    the ``store.comm_resource_config.qos`` field. The top-level
-    ``comm_resource_config.qos`` belongs to other HIXL users and is not
-    validated here. Only integers in [QOS_VALUE_MIN, QOS_VALUE_MAX] are
-    supported; an invalid value fails fast with a clear error instead of an
-    obscure failure inside the transfer engine.
+    HIXL looks up the literal key ``comm_resource_config.qos`` inside the
+    Store configuration. The same key at the top level belongs to P/D.
     """
     config_str = os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG")
     if not config_str:
@@ -239,17 +238,14 @@ def _validate_store_qos() -> None:
     except json.JSONDecodeError as e:
         raise ValueError(
             f"ASCEND_GLOBAL_RESOURCE_CONFIG is not valid JSON: {e}. "
-            'Expected e.g. \'{"store": {"comm_resource_config": {"qos": 3}}}\'.'
+            'Expected e.g. \'{"store": {"comm_resource_config.qos": 3}}\'.'
         ) from e
     if not isinstance(config, dict):
         return
     store_config = config.get("store")
-    if not isinstance(store_config, dict):
+    if not isinstance(store_config, dict) or QOS_KEY not in store_config:
         return
-    comm_resource_config = store_config.get("comm_resource_config")
-    if not isinstance(comm_resource_config, dict) or "qos" not in comm_resource_config:
-        return
-    qos = comm_resource_config["qos"]
+    qos = store_config[QOS_KEY]
     if isinstance(qos, bool) or not isinstance(qos, int) or not (QOS_VALUE_MIN <= qos <= QOS_VALUE_MAX):
         raise ValueError(
             f"Invalid store QoS {qos!r} in ASCEND_GLOBAL_RESOURCE_CONFIG "
@@ -266,18 +262,10 @@ def _validate_store_qos() -> None:
 
 
 def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
-    """Inject the QoS from kv_connector_extra_config into the
-    ``store.comm_resource_config.qos`` field of ASCEND_GLOBAL_RESOURCE_CONFIG.
-
-    The QoS is parsed from the connector's extra_config passed by the pool
-    worker; the call is a no-op when no qos is configured. Merges into the
-    existing config so other HIXL fields (protocol_desc, listen_port, ...)
-    are preserved. An explicit extra-config value overrides a qos already
-    present in the environment.
-    """
-    qos = parse_qos_from_extra_config(extra_config)
-    if qos is None:
+    """Set the worker Store QoS without changing the P/D priority."""
+    if extra_config is None:  # Scheduler client
         return
+    qos = parse_qos_from_extra_config(extra_config)
     config_str = os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG")
     config: dict[str, Any] = {}
     if config_str is not None and config_str.strip():
@@ -286,22 +274,21 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
         except json.JSONDecodeError as e:
             raise ValueError(
                 f"ASCEND_GLOBAL_RESOURCE_CONFIG is not valid JSON: {e}. "
-                'Expected e.g. \'{"store": {"comm_resource_config": {"qos": 3}}}\'.'
+                'Expected e.g. \'{"store": {"comm_resource_config.qos": 3}}\'.'
             ) from e
         if not isinstance(config, dict):
-            raise ValueError(
-                "ASCEND_GLOBAL_RESOURCE_CONFIG must be a JSON object when qos_priority "
-                "is set in kv_connector_extra_config."
-            )
-    store_config = config.setdefault("store", {})
+            raise ValueError("ASCEND_GLOBAL_RESOURCE_CONFIG must be a JSON object for Store QoS.")
+    # Preserve shared HIXL options when creating a separate Store configuration.
+    if "store" not in config:
+        config["store"] = {key: value for key, value in config.items() if key != QOS_KEY}
+    store_config = config["store"]
     if not isinstance(store_config, dict):
         raise ValueError("The 'store' field of ASCEND_GLOBAL_RESOURCE_CONFIG must be a JSON object.")
-    comm_resource_config = store_config.setdefault("comm_resource_config", {})
-    if not isinstance(comm_resource_config, dict):
-        raise ValueError(
-            "The 'store.comm_resource_config' field of ASCEND_GLOBAL_RESOURCE_CONFIG must be a JSON object."
-        )
-    existing_qos = comm_resource_config.get("qos")
+    if qos is None:
+        if QOS_KEY in store_config:
+            return
+        qos = QOS_DEFAULT
+    existing_qos = store_config.get(QOS_KEY)
     if existing_qos is not None and existing_qos != qos:
         logger.warning(
             "Overriding store.comm_resource_config.qos=%s from ASCEND_GLOBAL_RESOURCE_CONFIG "
@@ -309,10 +296,10 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
             existing_qos,
             qos,
         )
-    comm_resource_config["qos"] = qos
+    store_config[QOS_KEY] = qos
     os.environ["ASCEND_GLOBAL_RESOURCE_CONFIG"] = json.dumps(config)
     logger.info(
-        "Injected store.comm_resource_config.qos=%d from kv_connector_extra_config into ASCEND_GLOBAL_RESOURCE_CONFIG.",
+        "Injected store.comm_resource_config.qos=%d into ASCEND_GLOBAL_RESOURCE_CONFIG.",
         qos,
     )
 
@@ -326,7 +313,7 @@ class MooncakeBackend(Backend):
         cls,
         *,
         vllm_config: Any,
-        kv_cache_config: Any,
+        kv_cache_config: KVCacheConfig,
         model_name: str,
         use_hybrid: bool,
         grouped_block_size: list[int],
@@ -340,45 +327,52 @@ class MooncakeBackend(Backend):
 
         pcp_size = parallel_size("prefill_context_parallel_size")
         dcp_size = parallel_size("decode_context_parallel_size")
-        if pcp_size > 1 and dcp_size > 1:
-            raise ValueError(
-                "Mooncake block-key layerwise supports PCP or DCP, not both; unsupported "
-                f"prefill_context_parallel_size={pcp_size}, decode_context_parallel_size={dcp_size}"
-            )
+        stacked_cp = pcp_size > 1 and dcp_size > 1
         if dcp_size > 1 and (getattr(vllm_config, "additional_config", None) or {}).get("enable_kvpp", False):
             raise ValueError("Mooncake layerwise DCP does not support enable_kvpp layer-sharded caches")
         if dcp_size > 1:
             mooncake_layerwise.validate_dcp_groups(kv_cache_config)
             model_config = getattr(vllm_config, "model_config", None)
-            num_kv_heads = (
-                1
-                if getattr(model_config, "use_mla", False)
-                else int(getattr(model_config, "get_total_num_kv_heads", lambda: 1)())
-            )
             tp_size = parallel.tensor_parallel_size
-            put_step = tp_size // num_kv_heads if num_kv_heads < tp_size else 1
-            if put_step < dcp_size:
-                raise ValueError(
-                    "Mooncake layerwise DCP requires put_step >= decode_context_parallel_size; got "
-                    f"put_step={put_step}, num_kv_heads={num_kv_heads}, "
-                    f"tensor_parallel_size={tp_size}, decode_context_parallel_size={dcp_size}."
+            if stacked_cp:
+                if dcp_size not in (pcp_size, pcp_size * tp_size):
+                    raise ValueError(
+                        f"Stacked DCP must span PCP or PCP x TP; got PCP={pcp_size}, TP={tp_size}, DCP={dcp_size}."
+                    )
+                if not getattr(model_config, "use_mla", False):
+                    raise ValueError("Mooncake layerwise PCP + DCP requires a model with use_mla=True.")
+            else:
+                num_kv_heads = (
+                    1
+                    if getattr(model_config, "use_mla", False)
+                    else int(getattr(model_config, "get_total_num_kv_heads", lambda: 1)())
                 )
+                put_step = tp_size // num_kv_heads if num_kv_heads < tp_size else 1
+                if put_step < dcp_size:
+                    raise ValueError(
+                        "Mooncake layerwise DCP requires put_step >= decode_context_parallel_size; got "
+                        f"put_step={put_step}, num_kv_heads={num_kv_heads}, "
+                        f"tensor_parallel_size={tp_size}, decode_context_parallel_size={dcp_size}."
+                    )
             if getattr(cache_config, "prefix_match_unit", None) is not None:
                 raise ValueError("Mooncake layerwise DCP does not support prefix_match_unit.")
-        mooncake_layerwise.validate_pp_groups(kv_cache_config, parallel)
-        namespace = mooncake_layerwise.layerwise_topology_namespace(vllm_config, kv_cache_config)
         pp_size = parallel.pipeline_parallel_size
+        owner_stages = mooncake_layerwise.get_pp_group_owner_stages(kv_cache_config, pp_size)
+        mooncake_layerwise.validate_pp_groups(kv_cache_config, parallel, owner_stages)
+        if stacked_cp:
+            namespace = mooncake_layerwise.stacked_cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
+        else:
+            namespace = mooncake_layerwise.layerwise_topology_namespace(vllm_config, kv_cache_config)
         pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
         if pp_size > 1:
             logger.info(
-                "Mooncake PP namespace=%s rank=%d pp_size=%d config_block_size=%s group_block_sizes=%s",
+                "Mooncake PP namespace=%s rank=%d pp_size=%d config_block_size=%s group_block_sizes=%s owners=%s",
                 namespace,
                 parallel.rank,
                 pp_size,
                 vllm_config.cache_config.block_size,
-                [mooncake_layerwise.group_block_size_signature(g) for g in kv_cache_config.kv_cache_groups]
-                if kv_cache_config is not None
-                else [],
+                [mooncake_layerwise.group_block_size_signature(g) for g in kv_cache_config.kv_cache_groups],
+                owner_stages,
             )
         if use_hybrid:
             layout = mooncake_layerwise.hybrid_layout_id(
@@ -397,12 +391,16 @@ class MooncakeBackend(Backend):
                     pp_rank=stage if pp_size > 1 else None,
                 )
 
-            return LayerwiseKeyBuilder(make_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size)
+            return LayerwiseKeyBuilder(
+                make_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size, owner_stages=owner_stages
+            )
 
         def make_single_group_key(group: int, block_hash: str, head: int, stage: int) -> str:
             return mooncake_layerwise.make_block_key(model_name, block_hash, head, namespace=namespace, pp_rank=stage)
 
-        return LayerwiseKeyBuilder(make_single_group_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size)
+        return LayerwiseKeyBuilder(
+            make_single_group_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size, owner_stages=owner_stages
+        )
 
     @classmethod
     def send_fence_backlog(cls) -> int:
@@ -420,9 +418,9 @@ class MooncakeBackend(Backend):
         if self.config.protocol != "ascend":
             raise NotImplementedError(f"MooncakeBackend does not support protocol {self.config.protocol!r}.")
         self.store: Any | None = None
-        # Only device regions registered directly with this store. GlobalTE
-        # releases and restores its own registrations in the worker hooks.
-        self._device_regions: dict[int, int] = {}
+        # Track who registered the KV regions, including standalone shared-TE stores.
+        self._uses_global_te = False
+        self._registered_regions: dict[int, int] = {}
         self._released_regions: set[int] = set()
         self.local_seg: str | None = None
         self._configure_transfer_engine(extra_config)
@@ -436,6 +434,22 @@ class MooncakeBackend(Backend):
         if not self._lazy_init:
             self.store = self._setup_store()
             self._store_initialized = True
+
+    # Normal shutdown keeps the inherited no-op close(); only in-place recovery
+    # releases the store while the process stays alive.
+    def release_for_recovery(self) -> None:
+        """Release the store's engine reference after its transfer threads exit."""
+        with self._store_init_lock:
+            if self.store is not None:
+                result = self.store.close()
+                if result not in (None, 0):
+                    raise RuntimeError(f"Mooncake store close failed: {result}")
+                self.store = None
+                self.local_seg = None
+                self._store_initialized = False
+                self._uses_global_te = False
+                self._registered_regions.clear()
+                self._released_regions.clear()
 
     def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
         _inject_store_qos(extra_config)
@@ -619,37 +633,57 @@ class MooncakeBackend(Backend):
 
     @classmethod
     def validate_hisparse_colocated_config(cls) -> None:
-        # Closing the client after the SDK reports a timeout cannot protect a
-        # pool allocation that the master has already made available for reuse.
-        raise ValueError(
-            "HiSparse with Mooncake is disabled because a timed-out PUT can overwrite another pool object "
-            "(kvcache-ai/Mooncake#4491). Set backend=memcache and configure the host_tcp protocol."
+        """Warn if the HIXL configuration lacks Host or Device endpoints."""
+        config = json.loads(os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG") or "{}")
+        # A Store-specific section replaces the shared configuration.
+        if isinstance(config, dict) and "store" in config:
+            config = config["store"]
+
+        protocol = config.get("comm_resource_config.protocol_desc") if isinstance(config, dict) else None
+        if protocol == "ub_ctp":
+            return
+        if isinstance(protocol, list) and "ub_ctp:host" in protocol and "ub_ctp:device" in protocol:
+            return
+
+        logger.warning(
+            "HiSparse with Mooncake needs Host and Device endpoints. On Ascend 950, configure "
+            "ub_ctp:host and ub_ctp:device in ASCEND_GLOBAL_RESOURCE_CONFIG to avoid duplicate Host registration."
         )
 
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
         if any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers):
-            raise ValueError("Mooncake does not support Host pool buffers")
+            if not self._use_store_independent_te:
+                raise ValueError("Mooncake Host buffers require a Store-owned transfer engine")
+            if self.config.enable_ssd_offload or self.config.enable_ssd_prefetch:
+                raise ValueError("Mooncake Host buffers require a DDR Store without SSD offload or prefetch")
+
         ptrs, sizes = buffer_arrays(buffers)
         if self._use_store_independent_te or self._prefetch_conf.use_dict_setup:
             assert self.store is not None
             for ptr, size in zip(ptrs, sizes):
                 ret = self.store.register_buffer(ptr, size)
                 if ret != 0:
-                    logger.error(
-                        "Failed to register buffer via store: ptr=%s, length=%s, ret=%s",
-                        ptr,
-                        size,
-                        ret,
+                    # Fail fast, matching GlobalTE.register_buffer(): KV transfer
+                    # threads must not start over partially registered regions.
+                    raise RuntimeError(
+                        f"Failed to register buffer via store: ptr={ptr}, length={size}, ret={ret}. "
+                        "Aborting KV cache initialization to avoid starting transfers over "
+                        "partially registered regions."
                     )
                 else:
-                    self._device_regions[ptr] = size
+                    self._registered_regions[ptr] = size
         elif not self._use_fabric_mem:
             local_hostname = get_ip()
             global_te.get_transfer_engine(local_hostname, device_name=None)
             global_te.register_buffer(ptrs, sizes)
+            self._uses_global_te = True
 
     def unregister_kv_caches(self) -> None:
-        for ptr in self._device_regions:
+        if self._uses_global_te:
+            # A P/D sibling can share these regions. GlobalTE deduplicates per pointer.
+            global_te.unregister_buffer()
+            return
+        for ptr in self._registered_regions:
             if ptr in self._released_regions:
                 continue
             assert self.store is not None
@@ -659,7 +693,10 @@ class MooncakeBackend(Backend):
             self._released_regions.add(ptr)
 
     def restore_kv_caches(self) -> None:
-        for ptr, size in self._device_regions.items():
+        if self._uses_global_te:
+            global_te.reregister_buffer()
+            return
+        for ptr, size in self._registered_regions.items():
             if ptr not in self._released_regions:
                 continue
             assert self.store is not None
@@ -675,10 +712,12 @@ class MooncakeBackend(Backend):
                 len(keys),
             )
             return [0] * len(keys)
-        assert self.store is not None
-        if self._prefetch_conf.enabled and self._prefetch_conf.options is not None:
-            return self.store.batch_is_exist(keys, self._prefetch_conf.options)
-        return self.store.batch_is_exist(keys)
+        with self._store_init_lock:
+            if self.store is None:
+                return [0] * len(keys)
+            if self._prefetch_conf.enabled and self._prefetch_conf.options is not None:
+                return self.store.batch_is_exist(keys, self._prefetch_conf.options)
+            return self.store.batch_is_exist(keys)
 
     def remove_all(self) -> None:
         """Delete every object on the Mooncake master. The client stays open."""
@@ -789,11 +828,12 @@ class MooncakeBackend(Backend):
         keys: list[str],
         addrs: list[list[int]],
         sizes: list[list[int]],
+        session_ids: list[str] | None = None,
         *,
         memory_location: MemoryLocation | None = None,
     ) -> list[bool] | bool:
-        if memory_location is MemoryLocation.HOST:
-            raise ValueError("Mooncake does not support Host pool transfers")
+        # session_ids (per-key session affinity) is a MemCache-only placement
+        # hint; mooncake placement is governed by its own replicate config.
         self.ensure_initialized()
         assert self.store is not None
         try:
@@ -835,8 +875,6 @@ class MooncakeBackend(Backend):
         *,
         memory_location: MemoryLocation | None = None,
     ):
-        if memory_location is MemoryLocation.HOST:
-            raise ValueError("Mooncake does not support Host pool transfers")
         if self._lazy_init and not self._store_initialized:
             logger.error(
                 "Failed to get %d keys out of %d. Store is not initialized; "

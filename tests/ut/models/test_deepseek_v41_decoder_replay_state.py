@@ -11,7 +11,6 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode, get_current_vllm_config
 
-from vllm_ascend.attention.utils import uses_pcp_sharded_layout
 from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
 from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
 from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
@@ -307,7 +306,7 @@ def test_pcp_prefix_hit_keeps_global_window_with_local_padding(state, monkeypatc
     # Rank 0 owns the first and last chunks of each of the 16 queries.
     num_reqs, query_len, chunk_len = 16, 256, 32
     prefix_len = 16384 - query_len
-    request_ids = np.arange(num_reqs, dtype=np.int32)
+    request_ids: np.ndarray = np.arange(num_reqs, dtype=np.int32)
     local_width = num_reqs * 2 * chunk_len
     state.config.parallel_config.prefill_context_parallel_size = 4
     state.config.scheduler_config.max_num_seqs = num_reqs
@@ -443,9 +442,10 @@ def test_replay_metadata_preserves_pcp_layout_contract(
         # Exercise the same layout guard as the real PCP attention builder.
         # Gathered slots are invalid unless the common metadata owns a context,
         # including on ranks with no retained suffix queries.
-        assert uses_pcp_sharded_layout(common, True) == (world > 1)
+        assert common.pcp_partitioned == (world > 1)
         assert common.pcp_context is state.replay_pcp_context
         assert common.pcp_cache_group_idx == (1 if world > 1 else None)
+        assert kwargs.get("build_compressor_metadata", True) == (world == 1)
         assert common.slot_mapping.tolist() == [32, 33] * world
         if world == 1:
             assert common.slot_mapping.data_ptr() == state.slots[1].data_ptr()
@@ -688,15 +688,18 @@ def test_replay_context_preserves_moe_cursor_and_restores_mc2(state, monkeypatch
             True,
             id="target-token-scoring",
         ),
+        pytest.param(None, True, id="return-routed-experts"),
     ],
 )
-def test_request_reuse_refreshes_prompt_scoring_retention(state, monkeypatch, sampling_params, keeps_rows):
+def test_request_reuse_refreshes_prompt_scoring_retention(state, monkeypatch, request, sampling_params, keeps_rows):
     monkeypatch.setattr(AscendModelState, "add_request", lambda *args: None)
     model_state = EngramModelState.__new__(EngramModelState)
     model_state.decoder_replay_state = state
     model_state._replay_start_np = np.zeros(4, dtype=np.int32)
+    if request.node.callspec.id == "return-routed-experts":
+        model_state.vllm_config = SimpleNamespace(aux_output_config=SimpleNamespace(enable_return_routed_experts=True))
     state.keeps_rows[1] = True
-    request = SimpleNamespace(replay_start=7, sampling_params=sampling_params)
-    model_state.add_request(1, request)
+    req_data = SimpleNamespace(replay_start=7, sampling_params=sampling_params)
+    model_state.add_request(1, req_data)
     assert state.keeps_rows[1] == keeps_rows
     assert model_state._replay_start_np[1] == 7

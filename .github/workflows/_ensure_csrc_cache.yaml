@@ -82,9 +82,9 @@ jobs:
     # During rollout, cache preparation is observational and must not block the
     # existing NPU build path. Remove this tolerance once CPU caching is stable.
     continue-on-error: true
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       targets: ${{ steps.targets.outputs.targets }}
       keys: ${{ steps.targets.outputs.keys }}
@@ -95,14 +95,10 @@ jobs:
       has_missing: ${{ steps.misses.outputs.has_missing }}
       has_write_credentials: ${{ steps.writer-credentials.outputs.present }}
     steps:
-      - name: Install csrc cache dependencies
-        run: |
-          apt-get update -y
-          apt-get install -y zstd
-
       - name: Checkout source
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.source_ref }}
           fetch-depth: 0
@@ -114,9 +110,10 @@ jobs:
       - name: Checkout cache workflow helpers
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           path: .csrc-cache-workflow
           sparse-checkout: |
-            .github/workflows/scripts/csrc_cache_targets.json
+            .github/workflows/configs/csrc_cache_targets.json
             .github/workflows/scripts/resolve_csrc_cache_targets.py
           sparse-checkout-cone-mode: false
 
@@ -163,7 +160,7 @@ jobs:
           cd "$GITHUB_WORKSPACE"
 
           # Limit invalidation to tracked inputs that can change csrc artifacts.
-          CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake tools/deepgemm/build.py tools/deepgemm/install_build_deps.sh tools/deepgemm/requirements-build.txt)
+          CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake)
           if [ -z "$CSRC_MANIFEST" ]; then
             echo "::error::No tracked csrc inputs found."
             exit 1
@@ -245,7 +242,6 @@ jobs:
             vllm_ascend/*.so
             vllm_ascend/lib
             vllm_ascend/include
-            vllm_ascend/third_party/deep_gemm
           key: ${{ fromJSON(steps.targets.outputs.keys)['a5-arm64-ubuntu'] }}
           lookup-only: 'true'
 

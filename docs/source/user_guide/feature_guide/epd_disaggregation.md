@@ -37,12 +37,12 @@ Router / proxy             Encoder / producer                    PD / consumer
 
 With caching enabled, Encoders GET embeddings from Store and encode on a
 miss, then publish through asynchronous PUT. Both cached and newly encoded
-outputs reach PD through EC P2P. Store is a shared cache for the Encoders;
-it does not forward requests between the proxy and PD.
+outputs reach PD through EC P2P. Store is a shared cache for the Encoders.
+It does not forward requests between the proxy and PD.
 
 ## Requirements
 
-- Install compatible vLLM, vLLM Ascend, CANN, and Mooncake builds. See [Install Mooncake](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#install-mooncake)
+- Install compatible vLLM, vLLM Ascend, CANN, and Mooncake builds. See [Mooncake Component Preparation](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#4-mooncake-component-preparation)
   for installation guidance.
 - Each producer must use TP=1, PP=1, and DP=1. Scale encoding by starting
   independent producer instances.
@@ -51,7 +51,7 @@ it does not forward requests between the proxy and PD.
   memory-utilization fractions for your model and hardware.
 - Ensure HTTP services, EC control addresses, and Mooncake transport endpoints
   are reachable from their peers. For cross-node and container setup, follow
-  [Verify Multi-Node Communication Environment](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#verify-multi-node-communication-environment)
+  [Network Preparation and Verification](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#2-network-preparation-and-verification)
   and the container instructions in that guide.
 
 For cross-Encoder caching:
@@ -93,14 +93,14 @@ Before serving:
    `ASCEND_RT_VISIBLE_DEVICES` must use the device identifiers accepted by that
    installation; do not assume host physical IDs equal process-local IDs.
 2. For RoCE, check each selected device's IP, link, and peer reachability with
-   `hccn_tool` and the [Verify Multi-Node Communication Environment](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#verify-multi-node-communication-environment).
+   `hccn_tool` and the [Network Preparation and Verification](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#2-network-preparation-and-verification).
 3. For HCCS/FabricMem, verify the fabric domain, device visibility, permissions,
    and the A3 communication checks. A missing RoCE IP does not by itself rule
    out HCCS/FabricMem. Conversely, topology output showing HCCS does not verify
    Host-memory allocation or mapping.
 4. Mount the devices, driver libraries, configuration files such as
    `/etc/hccn.conf`, and network resources required by the chosen path, following
-   the [container guide](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#run-with-docker).
+   the [Container Environment Preparation](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#3-container-environment-preparation).
    Keep the driver, userspace libraries, and Mooncake build compatible.
 
 The connector leaves `HCCL_INTRA_PCIE_ENABLE`, `HCCL_INTRA_ROCE_ENABLE`,
@@ -238,8 +238,8 @@ Store operation, use one of the earlier setups instead.
 ## 2. Start the Encoder and PD
 
 The commands below are a small functional example, not throughput tuning.
-The memory fractions and EC pool sizes must fit the selected model and device;
-increase the pool if concurrent image payloads do not fit. Use real model weights
+The memory fractions and EC pool sizes must fit the selected model and device.
+Increase the pool if concurrent image payloads do not fit. Use real model weights
 on both roles, not `--load-format dummy`, for output validation.
 
 Start E in its own terminal with the common environment and **one** transport
@@ -309,8 +309,8 @@ role; `ec_connector_extra_config` holds connector-specific options:
 | `push_wait_timeout_s` | Extra config, optional | Consumer wait for a matching push; default 60 seconds. |
 
 `--enable-mm-embeds` explicitly enables received-embedding inputs on PD.
-Cross-Encoder caching requires multimodal processor caching to remain enabled;
-the default already satisfies this requirement. Encoder TP/PP/DP must each be
+Cross-Encoder caching requires multimodal processor caching to remain enabled.
+The default already satisfies this requirement. Encoder TP/PP/DP must each be
 one; these example commands use TP=1 and the default PP=1, DP=1.
 
 For the single-worker example, PD listens for EC control requests on `19019`.
@@ -743,6 +743,6 @@ implement this guide's Mooncake EC routing contract.
 
 - [Upstream ECMooncakeConnector documentation PR #59196](https://github.com/vllm-project/vllm/pull/59196)
 - [Upstream cross-Encoder cache guide](https://github.com/vllm-project/vllm/blob/main/docs/features/cross_encoder_cache.md)
-- [Ascend encoder-cache CPU offload](encoder_cache_cpu_offload.md) for shared CPU-memory caching with `ECCPUConnector`
+- [Ascend encoder-cache offload](encoder_cache_offload.md) for shared CPU-memory caching with `ECCPUConnector`
 - [Mooncake PD disaggregation on one node](../../tutorials/features/pd_disaggregation_mooncake_single_node.md)
 - [Mooncake PD disaggregation across nodes](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md)

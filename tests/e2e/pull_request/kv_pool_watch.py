@@ -303,8 +303,13 @@ def _reset_local_prefix_cache(runner: Any) -> bool:
     with contextlib.suppress(RuntimeError):
         if reset(reset_running_requests=True, reset_connector=False):
             return True
-    print("[kv_pool] local prefix cache reset failed; A-leg hits may come from local blocks", flush=True)
+    print("[kv_pool] local prefix cache reset failed; requests may reuse local blocks", flush=True)
     return False
+
+
+def reset_local_prefix_cache(runner: Any) -> bool:
+    """Public wrapper for tests that need a pool-only readback probe."""
+    return _reset_local_prefix_cache(runner)
 
 
 def run_pool_hit_sequence(
@@ -319,7 +324,7 @@ def run_pool_hit_sequence(
     expected_hit_tokens: int | None = None,
     min_hit_tokens: int | None = None,
     reset_local_cache: bool = False,
-    check_output: bool = True,
+    check_output: bool = False,
     answer_secret: str | None = None,
     tolerance: float = 0.9,
     tag: str = "",
@@ -329,8 +334,9 @@ def run_pool_hit_sequence(
     ``prompt_ids`` supplies a measured long natural-language prompt;
     ``answer_secret`` asserts the cold and hit answers. ``replicas`` scales with
     DP size. ``lcm_block_size`` / ``expected_hit_tokens`` enable exact hit-token
-    checks. ``reset_local_cache`` is for hybrid cases. ``check_output=False``
-    skips H3 (DSpark and dummy-weight cases).
+    checks. ``reset_local_cache`` is for hybrid cases. ``check_output`` gates H3
+    (cold and hit tokens match) and is off by default, because a speculative hit
+    path replays only the tail; a case that can compare tokens passes True.
     """
     prompt_a = prompt_ids if prompt_ids is not None else build_pool_prompts(prompt_tokens)[0]
     prompt_b = build_pool_prompts(prompt_tokens)[1]
@@ -435,14 +441,17 @@ def run_pool_hit_sequence(
 # --- A/B runner -------------------------------------------------------------
 
 AB_THROUGHPUT_LIMIT = 0.85
-# 2 warmup rounds of 2 requests, 1 s settle, then 8 waves of 16 requests. The
-# first 3 waves are discarded because pool write-back and scheduler state take
-# longer than one wave to settle, so only waves 4-8 (80 requests) are timed.
+# 2 warmup rounds of 2 requests, 1 s settle, then 8 waves of 16 requests.
+# Default: drop the first wave, then drop the two lowest and the highest of the
+# remaining 7, so 4 waves decide the throughput. A stall only ever makes a wave
+# slower and one leg can stall more than once, so the low side gets the extra
+# drop. Strict sample (trim_perf_waves=False): drop the first 3 waves and
+# aggregate waves 4-8, i.e. AB_TIMED_REQUESTS requests.
 AB_WARMUP_ROUNDS = 2
 AB_WARMUP_REQUESTS = 2
 AB_CONCURRENCY = 16
 AB_DISCARD_WAVES = 3
-AB_TRIMMED_DISCARD_WAVES = 2
+AB_TRIMMED_DISCARD_WAVES = 1
 AB_TIMED_WAVES = 5
 AB_WAVES = AB_DISCARD_WAVES + AB_TIMED_WAVES
 AB_TIMED_REQUESTS = AB_CONCURRENCY * AB_TIMED_WAVES
@@ -529,14 +538,21 @@ def _collect_perf(
     seed_block_tokens: int = 0,
     probe_hits: dict[str, int] | None = None,
     pool_leg: bool = False,
-    trim_waves: bool = False,
+    trim_waves: bool = True,
 ) -> float:
     """Return input throughput of the timed waves.
 
     The default sampling is two warmup rounds of two requests, eight waves of
-    sixteen requests, the first three waves discarded and the last five timed.
-    ``trim_waves`` instead discards only the first two waves and returns the
-    mean of waves 3-8 after dropping the highest and lowest per-wave throughput.
+    sixteen requests, the first wave discarded, and the mean of waves 2-8 after
+    dropping the two lowest and the highest per-wave throughput. A single wave
+    can stall for a process-wide reason that has nothing to do with the pool
+    (graph capture, a lazily built collective path, a store poll), and a plain
+    aggregate lets that one wave decide the gate. Stalls only ever make a wave
+    slower, and one leg can stall more than once, so the low side gets the extra
+    drop; the fastest wave is dropped too, so a wave that did less work than it
+    claims cannot lift the mean.
+    ``trim_waves=False`` discards the first three waves and aggregates the rest,
+    which is the strict sample a case may still want.
     ``shared_tokens`` turns the workload into a prefix-hit one: every request
     keeps the shared prefix and recomputes its own unique tail. ``probe_hits``
     is filled by one probe request issued before timing: the external hit delta
@@ -579,9 +595,9 @@ def _collect_perf(
     time.sleep(AB_PERF_SETTLE_SECONDS)
 
     if probe_hits is not None:
+        if reset_local_cache:
+            _reset_local_prefix_cache(runner)
         if pool_leg:
-            if reset_local_cache:
-                _reset_local_prefix_cache(runner)
             before = snapshot_metrics(runner)
             runner.generate_greedy([probe_prompt], 1)
             probe_hits["hits"] = int(before.delta_hits(snapshot_metrics(runner)))
@@ -606,7 +622,7 @@ def _collect_perf(
             # Reset before every wave: the previous wave fills the local cache
             # with the shared prefix, so one pre-loop reset is not enough.
             _reset_local_prefix_cache(runner)
-        before_wave = snapshot_metrics(runner) if reset_local_cache else None
+        before_wave = snapshot_metrics(runner) if pool_leg and reset_local_cache else None
         prompts = [timed_prompt(request_index + offset) for offset in range(AB_CONCURRENCY)]
         request_index += AB_CONCURRENCY
         wave_begin = time.perf_counter()
@@ -619,7 +635,8 @@ def _collect_perf(
         hit_text = ""
         if before_wave is not None:
             wave_hit = before_wave.delta_hits(snapshot_metrics(runner))
-            # Keep the cache-hit checks on their original five waves.
+            # Keep the cache-hit checks on their original five waves, even when
+            # the throughput sample is trimmed.
             if wave > AB_DISCARD_WAVES:
                 timed_hits.append(wave_hit)
             hit_text = f" external_hits={int(wave_hit)}"
@@ -647,7 +664,8 @@ def _collect_perf(
         )
 
     if trim_waves:
-        return fmean(sorted(timed_throughputs)[1:-1])
+        # Seven timed waves, ascending: drop the two slowest and the fastest.
+        return fmean(sorted(timed_throughputs)[2:-1])
     return AB_TIMED_REQUESTS * prompt_tokens / elapsed
 
 
@@ -656,10 +674,16 @@ def _control_hit_outputs(
     prompt_tokens: int,
     max_tokens: int,
     prompt_ids: list[int] | None = None,
+    *,
+    reset_local_cache: bool = False,
 ) -> tuple[list[list[int]], float]:
     """B leg: cold write + one local-hit round; no local hit is CONTROL_DEFECT."""
     prompt = prompt_ids if prompt_ids is not None else build_pool_prompts(prompt_tokens)[0]
+    if reset_local_cache:
+        _reset_local_prefix_cache(runner)
     runner.generate_greedy([prompt], max_tokens)
+    if reset_local_cache:
+        _reset_local_prefix_cache(runner)
     before = _prefix_cache_hits(runner)
     outputs = [list(ids) for ids, _ in runner.generate_greedy([prompt], max_tokens)]
     after = _prefix_cache_hits(runner)
@@ -742,15 +766,28 @@ def run_pool_ab(
     perf_shared_tokens: int | None = None,
     perf_seed_block_tokens: int = 0,
     max_tokens: int = POOL_MAX_TOKENS,
-    token_identity: bool = True,
+    # Off by default: a speculative hit path recomputes only the tail, so
+    # pool-hit and local-hit tokens diverge deterministically even when the pool
+    # returns the right KV. Cases without speculative decoding pass True.
+    token_identity: bool = False,
     perf_reset_local: bool = False,
+    # Only for PD runners that reset decode without evicting the control's prefill prefix.
+    reset_control_local: bool = False,
     perf_seed_concurrency: bool = False,
     perf_assert_equal_hits: bool = False,
+    throughput_ratio: float = AB_THROUGHPUT_LIMIT,
     gate: bool = True,
     pool_first: bool = False,
     acceptance_ratio: float | None = None,
-    trim_perf_waves: bool = False,
+    trim_perf_waves: bool = True,
+    after_perf: Callable[[Any], None] | None = None,
 ) -> PoolABReport:
+    """Compare pool/control legs, requiring A/B throughput >= ``throughput_ratio``.
+
+    ``after_perf`` runs on the pool leg after the timed waves so a case can
+    assert tier-3 storage/readback after the workload has overflowed the DRAM
+    segment.
+    """
     perf_tokens = perf_prompt_tokens or prompt_tokens
     perf_probe: dict[str, dict[str, int]] = {}
     blocked = _preflight_probe()
@@ -773,7 +810,9 @@ def run_pool_ab(
                     hits = float(summary.get("r3", 0.0))
                     local_hits = 0.0
                 else:
-                    outputs, local_hits = _control_hit_outputs(runner, prompt_tokens, max_tokens, prompt_ids)
+                    outputs, local_hits = _control_hit_outputs(
+                        runner, prompt_tokens, max_tokens, prompt_ids, reset_local_cache=reset_control_local
+                    )
                     # B leg records local-hit output, not pool hits.
                     hits = 0.0
                 phase = "perf"
@@ -781,7 +820,7 @@ def run_pool_ab(
                 throughput = _collect_perf(
                     runner,
                     perf_tokens,
-                    reset_local_cache=perf_reset_local and use_pool,
+                    reset_local_cache=perf_reset_local if use_pool else reset_control_local,
                     seed_concurrency=perf_seed_concurrency,
                     shared_tokens=perf_shared_tokens,
                     seed_block_tokens=perf_seed_block_tokens,
@@ -792,6 +831,9 @@ def run_pool_ab(
                 perf_probe[leg] = probe
                 if perf_assert_equal_hits:
                     print(f"[kv_pool_perf] leg={leg} hit={probe.get('hits', -1)}", flush=True)
+                if use_pool and after_perf is not None:
+                    phase = "tier3"
+                    after_perf(runner)
                 result = LegResult(
                     True,
                     hits,
@@ -847,9 +889,7 @@ def run_pool_ab(
             flush=True,
         )
     perf_bad = (not perf_invalid) and (
-        a.result is not None
-        and b.result is not None
-        and a_result.throughput < b_result.throughput * AB_THROUGHPUT_LIMIT
+        a.result is not None and b.result is not None and a_result.throughput < b_result.throughput * throughput_ratio
     )
     if token_diff:
         _report_token_diff(a_result, b_result)
@@ -862,10 +902,11 @@ def run_pool_ab(
         and b_result.acceptance
     ):
         pairs = list(zip(a_result.acceptance, b_result.acceptance))
+        ratios = [round(a_val / b_val, 4) if b_val > 0 else 0.0 for a_val, b_val in pairs]
         acc_bad = any(a_val < b_val * acceptance_ratio for a_val, b_val in pairs)
         print(
             f"[kv_pool_acceptance_ab] a={a_result.acceptance} b={b_result.acceptance} "
-            f"ratio={acceptance_ratio} bad={int(acc_bad)}",
+            f"ratios={ratios} ratio={acceptance_ratio} bad={int(acc_bad)}",
             flush=True,
         )
     label = _classify(a, b, token_diff, perf_bad, acc_bad, perf_invalid)

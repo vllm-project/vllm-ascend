@@ -1,0 +1,9 @@
+pr: 26874
+entries:
+  - category: feature
+    model: Mistral-5-Nano
+    hardware: [A5]
+    text: >-
+      Added initial support for Mistral 5 Nano text generation on Ascend 950DT
+      with eager execution or opt-in decode-only ACLGraph (`FULL_DECODE_ONLY`),
+      limited to 2,048 tokens per request including the prompt.

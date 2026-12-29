@@ -228,8 +228,9 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
                 request_id,
             )
         else:
-            logger.error(
+            logger.warning(
                 "Force freed expired Mooncake request %s after KV lease expired; "
+                "coordinator retries may also leave KV from an earlier attempt pending cleanup until lease expiry; "
                 "MooncakeHeartbeat event=lease_finish engine_id=%s request_id=%s "
                 "reason=expired expired_by_s=%.3f action=queued_for_release",
                 request_id,
@@ -501,7 +502,10 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         self,
         metadata: Mapping[int | tuple[int, ...], KVConnectorHandshakeMetadata],
     ) -> None:
-        if not self.kv_transfer_config.is_kv_producer or not metadata or self._sending_thread is not None:
+        if not self.kv_transfer_config.is_kv_producer or not metadata:
+            return
+        if self._sending_thread is not None:
+            self._sending_thread.update_metadata(metadata)
             return
 
         ready_event = threading.Event()
@@ -654,8 +658,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         ):
             return False, None
 
-        prompt_token_ids = request.prompt_token_ids or []
-        prompt_len = len(prompt_token_ids)
+        prompt_len = request.num_prompt_tokens
         computed_block_ids = self._get_transfer_block_ids(block_ids, prompt_len)
         num_computed_blocks = sum(len(group_block_ids) for group_block_ids in computed_block_ids)
         delay_free_blocks = num_computed_blocks > 0

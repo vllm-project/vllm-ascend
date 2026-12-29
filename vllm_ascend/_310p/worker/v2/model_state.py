@@ -140,14 +140,18 @@ class _Ascend310PModelStateMixin:
             model_config = getattr(self, "model_config", None)
             if model_config is not None and hasattr(model_config, "get_vocab_size"):
                 vocab_size = model_config.get_vocab_size()
+        vllm_config = getattr(self, "vllm_config", None)
+        spec_config = None if vllm_config is None else vllm_config.speculative_config
+        draft_temperature_scale = None
+        if spec_config is not None:
+            draft_temperature_scale = spec_config.draft_temperature_scale
         base_sampler = Ascend310PSampler(
             max_num_reqs,
             device,
             vocab_size=vocab_size,
             req_states=getattr(sampler, "req_states", None),
+            draft_temperature_scale=draft_temperature_scale,
         )
-        vllm_config = getattr(self, "vllm_config", None)
-        spec_config = None if vllm_config is None else vllm_config.speculative_config
         if spec_config is None:
             return base_sampler, None
         method = getattr(spec_config, "method", None)
@@ -379,6 +383,7 @@ class Ascend310PMambaHybridModelState(_Ascend310PModelStateMixin, AscendMambaHyb
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
         )
+        model_specific_metadata.mamba_prefill_checkpoints = input_batch.mamba_prefill_checkpoints
         self.attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,

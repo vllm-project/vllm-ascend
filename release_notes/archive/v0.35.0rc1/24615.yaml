@@ -1,0 +1,4 @@
+pr: 24615
+entries:
+  - category: bugfix
+    text: MC2 scale-down now rejects MoE drafters with unsupported checkpoints or a different physical expert count from the target before recovery changes worker state.
