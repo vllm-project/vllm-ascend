@@ -109,51 +109,6 @@ interfaces, and the service ports must not be blocked.
 Select the tab for the target hardware. A2, A3, and 950DT&950PR products use
 separate images.
 
-=== "A3 series"
-
-    An A3 server exposes 16 logical devices. Run this command on every A3
-    server.
-
-    ```shell
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3
-    export MODEL_ROOT="/data/weights"
-
-    docker pull "$IMAGE"
-
-    docker run --rm -it \
-      -e ASCEND_VISIBLE_DEVICES=0-15 \
-      --name deepseek-v41 \
-      --net=host \
-      --ipc=host \
-      --device /dev/loop0 \
-      -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-      -v /etc/hccn.conf:/etc/hccn.conf \
-      -v "$MODEL_ROOT:$MODEL_ROOT" \
-      "$IMAGE" bash
-    ```
-
-=== "A2 series"
-
-    An A2 server exposes 8 devices. Run this command on both A2 servers.
-
-    ```shell
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
-    export MODEL_ROOT="/data/weights"
-
-    docker pull "$IMAGE"
-
-    docker run --rm -it \
-      -e ASCEND_VISIBLE_DEVICES=0-7 \
-      --name deepseek-v41 \
-      --net=host \
-      --ipc=host \
-      --shm-size=512g \
-      -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
-      -v /etc/hccn.conf:/etc/hccn.conf \
-      -v "$MODEL_ROOT:$MODEL_ROOT" \
-      "$IMAGE" bash
-    ```
-
 === "950DT&950PR products"
 
     Prepare Ascend HDK `{{ release_hdk_version_a5 }}` on each host and verify
@@ -206,6 +161,51 @@ separate images.
 
     - `-v /lib/route.conf:/lib/route.conf:ro`
     - `--device=<DEDICATED_NVME_DEVICE>` (SSD tier only)
+
+=== "A3 series"
+
+    An A3 server exposes 16 logical devices. Run this command on every A3
+    server.
+
+    ```shell
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3
+    export MODEL_ROOT="/data/weights"
+
+    docker pull "$IMAGE"
+
+    docker run --rm -it \
+      -e ASCEND_VISIBLE_DEVICES=0-15 \
+      --name deepseek-v41 \
+      --net=host \
+      --ipc=host \
+      --device /dev/loop0 \
+      -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+      -v /etc/hccn.conf:/etc/hccn.conf \
+      -v "$MODEL_ROOT:$MODEL_ROOT" \
+      "$IMAGE" bash
+    ```
+
+=== "A2 series"
+
+    An A2 server exposes 8 devices. Run this command on both A2 servers.
+
+    ```shell
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
+    export MODEL_ROOT="/data/weights"
+
+    docker pull "$IMAGE"
+
+    docker run --rm -it \
+      -e ASCEND_VISIBLE_DEVICES=0-7 \
+      --name deepseek-v41 \
+      --net=host \
+      --ipc=host \
+      --shm-size=512g \
+      -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
+      -v /etc/hccn.conf:/etc/hccn.conf \
+      -v "$MODEL_ROOT:$MODEL_ROOT" \
+      "$IMAGE" bash
+    ```
 
 Change `MODEL_ROOT` if the checkpoint is stored elsewhere. Keep the same
 absolute path inside and outside every container.
@@ -263,9 +263,9 @@ number of Cube cores per NPU (`cube_core_num`).
 
     On systems with **28 Cube cores per NPU**, use the openEuler preview image
     listed in [Section 4.1](#41-docker-image-installation) instead of the
-    standard `v0.35.0rc1-a5` image.
+    standard `{{ vllm_ascend_version }}-a5` image.
 
-If you use **FlashMLA** on systems with **36 Cube cores per NPU**, open a shell in the running `v0.35.0rc1-a5`
+If you use **FlashMLA** on systems with **36 Cube cores per NPU**, open a shell in the running `{{ vllm_ascend_version }}-a5`
 container on each of the Prefill and Decode nodes. Run the following command
 in each container before starting the workers to install the patched FlashMLA
 and JIT cache packages and update the cache symlink.
@@ -448,11 +448,11 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
     #### DP8 Prefill and DP8 Decode {: #950dt-dp8-prefill-and-dp8-decode }
 
-    | Setting | Default (CANN) | FlashMLA |
+    | Setting | FlashMLA | Default (CANN) |
     | --- | --- | --- |
-    | Attention, linear layers and sparse indexing | Use the default backends | `FLASHMLA_MEGA_ATTN_DSV41`, `deep_gemm` and `deep_select` |
-    | MoE | `enable_fused_mc2: 3` with shared-expert fusion | `deep_gemm_mega_moe` |
-    | Dependencies | `cann_ops_transformer` | FlashMLA, DeepGEMM and DeepSelect |
+    | Attention, linear layers and sparse indexing | `FLASHMLA_MEGA_ATTN_DSV41`, `deep_gemm` and `deep_select` | Use the default backends |
+    | MoE | `deep_gemm_mega_moe` | `enable_fused_mc2: 3` with shared-expert fusion |
+    | Dependencies | FlashMLA, DeepGEMM and DeepSelect | `cann_ops_transformer` |
 
     **Shared prerequisites**
 
@@ -655,219 +655,6 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
     Prefill and Decode can start concurrently in separate terminals. Each
     launcher runs in the foreground; keep its terminal open.
 
-    === "Default (CANN)"
-
-        ##### Default (CANN) {: #950-cann-dp8 }
-
-        Both roles use DSpark with five speculative tokens and
-        `enable_fused_mc2: 3` for MegaMoE with shared-expert fusion. This mode requires
-        `cann_ops_transformer` in both containers. The shared expert runs inside
-        MegaMoE, so set `multistream_overlap_shared_expert: false`.
-        Prefill runs the target and draft models in eager mode and keeps
-        `multistream_engram_overlap: false`. Decode uses `FULL_DECODE_ONLY` for the
-        target model and the default draft graph execution, with
-        `combine_quant_mode: 4` and the recompute scheduler. The examples use the
-        A5 defaults for CPU binding, DSA overlap, and Decode Engram overlap.
-
-        ###### Start the Decode Node {: #950-cann-decode }
-
-        The recompute scheduler does not support bounded replay, so Decode uses
-        `--no-swa-bounded-replay`. Set `max_decode_cudagraph_capture_requests` to
-        `86` to match `--max-num-seqs 86` so graph capture covers the largest
-        scheduled Decode batch.
-
-        On Decode, save the following as `~/dsv41-pd/run_dp_template.sh`, beside
-        `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` for the
-        Decode server.
-
-        ```shell
-        #!/usr/bin/env bash
-
-        NIC_NAME="<NETWORK_INTERFACE>"
-        LOCAL_IP="<DECODE_NODE_IP>"
-        MODEL_PATH="<YOUR_MODEL_PATH>"
-
-        export VLLM_USE_V2_MODEL_RUNNER=1
-        export VLLM_USE_FASTOKENS=1
-        export VLLM_HOST_IP="$LOCAL_IP"
-        export HCCL_IF_IP="$LOCAL_IP"
-        export GLOO_SOCKET_IFNAME="$NIC_NAME"
-        export TP_SOCKET_IFNAME="$NIC_NAME"
-        export HCCL_SOCKET_IFNAME="$NIC_NAME"
-        export HCCL_OP_EXPANSION_MODE=CCU_SCHED
-        export HCCL_CONNECT_TIMEOUT=1200
-        export HCCL_EXEC_TIMEOUT=3600
-        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-        export OMP_PROC_BIND=false
-        export OMP_NUM_THREADS=10
-        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-        export ASCEND_RT_VISIBLE_DEVICES=$1
-        export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-
-        vllm serve "$MODEL_PATH" \
-            --host "$LOCAL_IP" \
-            --port $2 \
-            --served-model-name dsv41 \
-            --data-parallel-size $3 \
-            --data-parallel-size-local 1 \
-            --data-parallel-rank $4 \
-            --data-parallel-address $5 \
-            --data-parallel-rpc-port $6 \
-            --tensor-parallel-size $7 \
-            --prefill-context-parallel-size $8 \
-            --pipeline-parallel-size $9 \
-            --enable-expert-parallel \
-            --max-model-len 1048576 \
-            --max-num-batched-tokens 1024 \
-            --max-num-seqs 86 \
-            --gpu-memory-utilization 0.92 \
-            --block-size 128 \
-            --quantization deepseek_v4_fp8 \
-            --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-            --tokenizer-mode deepseek_v41 \
-            --tool-call-parser deepseek_v41 \
-            --reasoning-parser deepseek_v41 \
-            --enable-auto-tool-choice \
-            --trust-remote-code \
-            --renderer-num-workers 4 \
-            --enable-prefix-caching \
-            --no-swa-bounded-replay \
-            --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
-            --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
-            --additional-config '{
-                "multistream_overlap_shared_expert": false,
-                "enable_fused_mc2": 3,
-                "combine_quant_mode": 4,
-                "scheduler_config": {
-                    "recompute_scheduler_enable": true
-                }
-            }' \
-            --kv-transfer-config '{
-                "kv_connector": "MooncakeConnectorV2",
-                "kv_role": "kv_consumer",
-                "kv_port": 27010
-            }'
-        ```
-
-        Start the eight Decode engines from their working directory:
-
-        ```shell
-        cd ~/dsv41-pd
-        DP_MASTER_IP="<DECODE_DP_MASTER_IP>"
-
-        python launch_online_dp.py \
-            --dp-size 8 \
-            --tp-size 1 \
-            --pcp-size 1 \
-            --dp-size-local 8 \
-            --dp-rank-start 0 \
-            --dp-address "$DP_MASTER_IP" \
-            --dp-rpc-port 12321 \
-            --vllm-start-port 7100
-        ```
-
-        ###### Start the Prefill Node {: #950-cann-prefill }
-
-        On Prefill, save the following as `~/dsv41-pd/run_dp_template.sh`, beside
-        its own `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH`
-        for the Prefill server.
-
-        ```shell
-        #!/usr/bin/env bash
-
-        NIC_NAME="<NETWORK_INTERFACE>"
-        LOCAL_IP="<PREFILL_NODE_IP>"
-        MODEL_PATH="<YOUR_MODEL_PATH>"
-
-        export VLLM_USE_V2_MODEL_RUNNER=1
-        export VLLM_USE_FASTOKENS=1
-        export VLLM_HOST_IP="$LOCAL_IP"
-        export HCCL_IF_IP="$LOCAL_IP"
-        export GLOO_SOCKET_IFNAME="$NIC_NAME"
-        export TP_SOCKET_IFNAME="$NIC_NAME"
-        export HCCL_SOCKET_IFNAME="$NIC_NAME"
-        export HCCL_OP_EXPANSION_MODE=CCU_SCHED
-        export HCCL_BUFFSIZE=1024
-        export HCCL_CONNECT_TIMEOUT=1200
-        export HCCL_EXEC_TIMEOUT=3600
-        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-        export OMP_PROC_BIND=false
-        export OMP_NUM_THREADS=10
-        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-        export ASCEND_RT_VISIBLE_DEVICES=$1
-        export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-
-        vllm serve "$MODEL_PATH" \
-            --host "$LOCAL_IP" \
-            --port $2 \
-            --served-model-name dsv41 \
-            --data-parallel-size $3 \
-            --data-parallel-size-local 1 \
-            --data-parallel-rank $4 \
-            --data-parallel-address $5 \
-            --data-parallel-rpc-port $6 \
-            --tensor-parallel-size $7 \
-            --prefill-context-parallel-size $8 \
-            --pipeline-parallel-size $9 \
-            --enable-expert-parallel \
-            --enable-eplb \
-            --eplb-config '{
-                "window_size": 100,
-                "step_interval": 200,
-                "policy": "stair",
-                "num_redundant_experts": 16,
-                "communicator": "torch_gloo"
-            }' \
-            --max-model-len 1048576 \
-            --max-num-batched-tokens 8192 \
-            --max-num-seqs 16 \
-            --gpu-memory-utilization 0.90 \
-            --block-size 128 \
-            --quantization deepseek_v4_fp8 \
-            --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-            --tokenizer-mode deepseek_v41 \
-            --tool-call-parser deepseek_v41 \
-            --reasoning-parser deepseek_v41 \
-            --enable-auto-tool-choice \
-            --trust-remote-code \
-            --renderer-num-workers 4 \
-            --enable-prefix-caching \
-            --swa-bounded-replay \
-            --enforce-eager \
-            --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
-            --additional-config '{
-                "multistream_engram_overlap": false,
-                "multistream_overlap_shared_expert": false,
-                "enable_fused_mc2": 3
-            }' \
-            --kv-transfer-config '{
-                "kv_connector": "MooncakeConnectorV2",
-                "kv_role": "kv_producer",
-                "kv_port": 26010
-            }'
-        ```
-
-        `kv_port` is a base port; the connector adds the DP/TP/PCP rank offsets.
-        Keep the same base port on every rank of the same role. The V2 connector
-        discovers the peer topology during its handshake.
-
-        Start the eight Prefill engines from their working directory:
-
-        ```shell
-        cd ~/dsv41-pd
-        DP_MASTER_IP="<PREFILL_DP_MASTER_IP>"
-
-        python launch_online_dp.py \
-            --dp-size 8 \
-            --tp-size 1 \
-            --pcp-size 1 \
-            --dp-size-local 8 \
-            --dp-rank-start 0 \
-            --dp-address "$DP_MASTER_IP" \
-            --dp-rpc-port 12321 \
-            --vllm-start-port 7100
-        ```
-
     === "FlashMLA"
 
         ##### FlashMLA {: #950-flashmla-dp8 }
@@ -1060,6 +847,219 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
             --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
             --additional-config '{
                 "multistream_engram_overlap": false
+            }' \
+            --kv-transfer-config '{
+                "kv_connector": "MooncakeConnectorV2",
+                "kv_role": "kv_producer",
+                "kv_port": 26010
+            }'
+        ```
+
+        `kv_port` is a base port; the connector adds the DP/TP/PCP rank offsets.
+        Keep the same base port on every rank of the same role. The V2 connector
+        discovers the peer topology during its handshake.
+
+        Start the eight Prefill engines from their working directory:
+
+        ```shell
+        cd ~/dsv41-pd
+        DP_MASTER_IP="<PREFILL_DP_MASTER_IP>"
+
+        python launch_online_dp.py \
+            --dp-size 8 \
+            --tp-size 1 \
+            --pcp-size 1 \
+            --dp-size-local 8 \
+            --dp-rank-start 0 \
+            --dp-address "$DP_MASTER_IP" \
+            --dp-rpc-port 12321 \
+            --vllm-start-port 7100
+        ```
+
+    === "Default (CANN)"
+
+        ##### Default (CANN) {: #950-cann-dp8 }
+
+        Both roles use DSpark with five speculative tokens and
+        `enable_fused_mc2: 3` for MegaMoE with shared-expert fusion. This mode requires
+        `cann_ops_transformer` in both containers. The shared expert runs inside
+        MegaMoE, so set `multistream_overlap_shared_expert: false`.
+        Prefill runs the target and draft models in eager mode and keeps
+        `multistream_engram_overlap: false`. Decode uses `FULL_DECODE_ONLY` for the
+        target model and the default draft graph execution, with
+        `combine_quant_mode: 4` and the recompute scheduler. The examples use the
+        A5 defaults for CPU binding, DSA overlap, and Decode Engram overlap.
+
+        ###### Start the Decode Node {: #950-cann-decode }
+
+        The recompute scheduler does not support bounded replay, so Decode uses
+        `--no-swa-bounded-replay`. Set `max_decode_cudagraph_capture_requests` to
+        `86` to match `--max-num-seqs 86` so graph capture covers the largest
+        scheduled Decode batch.
+
+        On Decode, save the following as `~/dsv41-pd/run_dp_template.sh`, beside
+        `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` for the
+        Decode server.
+
+        ```shell
+        #!/usr/bin/env bash
+
+        NIC_NAME="<NETWORK_INTERFACE>"
+        LOCAL_IP="<DECODE_NODE_IP>"
+        MODEL_PATH="<YOUR_MODEL_PATH>"
+
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_USE_FASTOKENS=1
+        export VLLM_HOST_IP="$LOCAL_IP"
+        export HCCL_IF_IP="$LOCAL_IP"
+        export GLOO_SOCKET_IFNAME="$NIC_NAME"
+        export TP_SOCKET_IFNAME="$NIC_NAME"
+        export HCCL_SOCKET_IFNAME="$NIC_NAME"
+        export HCCL_OP_EXPANSION_MODE=CCU_SCHED
+        export HCCL_CONNECT_TIMEOUT=1200
+        export HCCL_EXEC_TIMEOUT=3600
+        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+        export OMP_PROC_BIND=false
+        export OMP_NUM_THREADS=10
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+        export ASCEND_RT_VISIBLE_DEVICES=$1
+        export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+
+        vllm serve "$MODEL_PATH" \
+            --host "$LOCAL_IP" \
+            --port $2 \
+            --served-model-name dsv41 \
+            --data-parallel-size $3 \
+            --data-parallel-size-local 1 \
+            --data-parallel-rank $4 \
+            --data-parallel-address $5 \
+            --data-parallel-rpc-port $6 \
+            --tensor-parallel-size $7 \
+            --prefill-context-parallel-size $8 \
+            --pipeline-parallel-size $9 \
+            --enable-expert-parallel \
+            --max-model-len 1048576 \
+            --max-num-batched-tokens 1024 \
+            --max-num-seqs 86 \
+            --gpu-memory-utilization 0.92 \
+            --block-size 128 \
+            --quantization deepseek_v4_fp8 \
+            --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+            --tokenizer-mode deepseek_v41 \
+            --tool-call-parser deepseek_v41 \
+            --reasoning-parser deepseek_v41 \
+            --enable-auto-tool-choice \
+            --trust-remote-code \
+            --renderer-num-workers 4 \
+            --enable-prefix-caching \
+            --no-swa-bounded-replay \
+            --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
+            --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
+            --additional-config '{
+                "multistream_overlap_shared_expert": false,
+                "enable_fused_mc2": 3,
+                "combine_quant_mode": 4,
+                "scheduler_config": {
+                    "recompute_scheduler_enable": true
+                }
+            }' \
+            --kv-transfer-config '{
+                "kv_connector": "MooncakeConnectorV2",
+                "kv_role": "kv_consumer",
+                "kv_port": 27010
+            }'
+        ```
+
+        Start the eight Decode engines from their working directory:
+
+        ```shell
+        cd ~/dsv41-pd
+        DP_MASTER_IP="<DECODE_DP_MASTER_IP>"
+
+        python launch_online_dp.py \
+            --dp-size 8 \
+            --tp-size 1 \
+            --pcp-size 1 \
+            --dp-size-local 8 \
+            --dp-rank-start 0 \
+            --dp-address "$DP_MASTER_IP" \
+            --dp-rpc-port 12321 \
+            --vllm-start-port 7100
+        ```
+
+        ###### Start the Prefill Node {: #950-cann-prefill }
+
+        On Prefill, save the following as `~/dsv41-pd/run_dp_template.sh`, beside
+        its own `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH`
+        for the Prefill server.
+
+        ```shell
+        #!/usr/bin/env bash
+
+        NIC_NAME="<NETWORK_INTERFACE>"
+        LOCAL_IP="<PREFILL_NODE_IP>"
+        MODEL_PATH="<YOUR_MODEL_PATH>"
+
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_USE_FASTOKENS=1
+        export VLLM_HOST_IP="$LOCAL_IP"
+        export HCCL_IF_IP="$LOCAL_IP"
+        export GLOO_SOCKET_IFNAME="$NIC_NAME"
+        export TP_SOCKET_IFNAME="$NIC_NAME"
+        export HCCL_SOCKET_IFNAME="$NIC_NAME"
+        export HCCL_OP_EXPANSION_MODE=CCU_SCHED
+        export HCCL_BUFFSIZE=1024
+        export HCCL_CONNECT_TIMEOUT=1200
+        export HCCL_EXEC_TIMEOUT=3600
+        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+        export OMP_PROC_BIND=false
+        export OMP_NUM_THREADS=10
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+        export ASCEND_RT_VISIBLE_DEVICES=$1
+        export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+
+        vllm serve "$MODEL_PATH" \
+            --host "$LOCAL_IP" \
+            --port $2 \
+            --served-model-name dsv41 \
+            --data-parallel-size $3 \
+            --data-parallel-size-local 1 \
+            --data-parallel-rank $4 \
+            --data-parallel-address $5 \
+            --data-parallel-rpc-port $6 \
+            --tensor-parallel-size $7 \
+            --prefill-context-parallel-size $8 \
+            --pipeline-parallel-size $9 \
+            --enable-expert-parallel \
+            --enable-eplb \
+            --eplb-config '{
+                "window_size": 100,
+                "step_interval": 200,
+                "policy": "stair",
+                "num_redundant_experts": 16,
+                "communicator": "torch_gloo"
+            }' \
+            --max-model-len 1048576 \
+            --max-num-batched-tokens 8192 \
+            --max-num-seqs 16 \
+            --gpu-memory-utilization 0.90 \
+            --block-size 128 \
+            --quantization deepseek_v4_fp8 \
+            --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+            --tokenizer-mode deepseek_v41 \
+            --tool-call-parser deepseek_v41 \
+            --reasoning-parser deepseek_v41 \
+            --enable-auto-tool-choice \
+            --trust-remote-code \
+            --renderer-num-workers 4 \
+            --enable-prefix-caching \
+            --swa-bounded-replay \
+            --enforce-eager \
+            --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
+            --additional-config '{
+                "multistream_engram_overlap": false,
+                "multistream_overlap_shared_expert": false,
+                "enable_fused_mc2": 3
             }' \
             --kv-transfer-config '{
                 "kv_connector": "MooncakeConnectorV2",
@@ -2150,11 +2150,11 @@ Select the tab for the target hardware.
 
     #### 5.4.1 Memcache KV Cache Pool {: #541-memcache-kv-cache-pool }
 
-    | Setting | Default (CANN) | FlashMLA |
+    | Setting | FlashMLA | Default (CANN) |
     | --- | --- | --- |
-    | Operator configuration | [MegaMoE with shared-expert fusion](#950-cann-dp8) | [FlashMLA, DeepGEMM and DeepSelect](#950-flashmla-dp8) |
-    | DRAM per LocalService | `25GB` (200 GiB per node) | `20GB` (160 GiB per node) |
-    | SSD tier | Optional, disabled by default | Enabled in this template. Reserve a dedicated NVMe device on each node. |
+    | Operator configuration | [FlashMLA, DeepGEMM and DeepSelect](#950-flashmla-dp8) | [MegaMoE with shared-expert fusion](#950-cann-dp8) |
+    | DRAM per LocalService | `20GB` (160 GiB per node) | `25GB` (200 GiB per node) |
+    | SSD tier | Enabled in this template. Reserve a dedicated NVMe device on each node. | Optional, disabled by default |
 
     **Shared prerequisites**
 
@@ -2206,292 +2206,6 @@ Select the tab for the target hardware.
     ock.mmc.meta_service.metrics_url = http://<META_SERVICE_IP>:18000
     ock.mmc.log_level = error
     ```
-
-    === "Default (CANN)"
-
-        ##### Default (CANN) with Memcache {: #950-cann-pool }
-
-        Both roles retain the MegaMoE, fastokens, and renderer settings from ordinary
-        PD deployment. Prefill uses the same EPLB settings. Keep
-        `--max-num-batched-tokens` at `8192`, enable local prefix caching and
-        `--swa-bounded-replay`, and keep `multistream_engram_overlap: false`.
-        On Decode, set `--max-num-batched-tokens` to `1024` and `--max-num-seqs` to
-        `86`. Keep local prefix caching and the recompute scheduler enabled,
-        and disable SWA bounded replay.
-        Local Prefill hits can bypass the external pool; use the verification
-        procedure below to distinguish them.
-
-        For a new pool, create `mmc-local.conf` on both Prefill and Decode nodes, using the same
-        MetaService IP:
-
-        ```ini
-        ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
-        ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
-        ock.mmc.local_service.world_size = 256
-        ock.mmc.local_service.protocol = device_urma
-        ock.mmc.local_service.dram.size = 25GB
-        ock.mmc.local_service.max.dram.size = 128GB
-        ock.mmc.local_service.hbm.size = 0GB
-        ock.mmc.local_service.max.hbm.size = 0GB
-        ock.mmc.local_service.storage.enabled = false
-        ock.mmc.log_level = error
-        ```
-
-        Each vLLM worker starts an embedded LocalService. `dram.size` is the DRAM
-        contributed by each LocalService. With eight workers per node, `25GB`
-        reserves about 200 GiB per node, or 400 GiB across the two servers.
-        `max.dram.size` must be at least the largest `dram.size` contributed by any
-        LocalService; it does not limit the total pool capacity. Adjust both values
-        to the host memory available after Engram offloading and model loading.
-        `world_size` is the maximum number of LocalServices in the pool, not the DP
-        size. No standalone LocalService is needed for this configuration.
-
-        For optional SSD caching, replace the `storage.enabled` entry above and
-        add the following settings to each node's `mmc-local.conf`:
-
-        ```ini
-        ock.mmc.local_service.storage.enabled = true
-        ubsio.disk.path = <DEDICATED_NVME_DEVICE>
-        ubsio.mem.size_in_gb = 5
-        ubsio.standalone.device_count = 8
-        ubsio.standalone.force_new_disk = true
-        ```
-
-        Use a dedicated cache device: `force_new_disk: true` clears its contents
-        whenever the service starts. The eight LocalServices allocate another
-        40 GiB per node for UBS IO in addition to the 200 GiB DRAM pool. Check node
-        memory and disk capacity before enabling this tier. See the
-        [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
-        for supported limits. Each LocalService contributes `25GB` of DRAM even
-        though `max.dram.size` allows up to `128GB`.
-
-        On each host, run `lsblk -o NAME,PATH,TYPE,SIZE,FSTYPE,MOUNTPOINTS` to find an
-        unassigned NVMe disk with no partitions or mount points. Run
-        `sudo wipefs --no-act '<DEDICATED_NVME_DEVICE>'` with the candidate disk's
-        path to check for existing signatures. If the check succeeds and lists no
-        signatures, set `ubsio.disk.path` to the disk's absolute device path.
-
-        For a new pool, start one MetaService before starting vLLM:
-
-        ```shell
-        export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/meta.conf"
-        python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
-        ```
-
-        Keep MetaService running in its terminal. After MetaService is ready,
-        Prefill and Decode can start concurrently in separate terminals.
-
-        ###### 5.4.1.2 Start the Decode Node with Pooling {: #950-cann-pool-decode }
-
-        On Decode, save the following as `~/dsv41-memcache/run_dp_template.sh`,
-        beside `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH`
-        for this node. Set `MEMCACHE_CONFIG_DIR` to the directory containing
-        this node's `mmc-local.conf`.
-
-        ```shell
-        #!/usr/bin/env bash
-
-        NIC_NAME="<NETWORK_INTERFACE>"
-        LOCAL_IP="<DECODE_NODE_IP>"
-        MODEL_PATH="<YOUR_MODEL_PATH>"
-        MEMCACHE_CONFIG_DIR="<MEMCACHE_CONFIG_DIR>"
-
-        export VLLM_USE_V2_MODEL_RUNNER=1
-        export VLLM_USE_FASTOKENS=1
-        export VLLM_HOST_IP="$LOCAL_IP"
-        export HCCL_IF_IP="$LOCAL_IP"
-        export GLOO_SOCKET_IFNAME="$NIC_NAME"
-        export TP_SOCKET_IFNAME="$NIC_NAME"
-        export HCCL_SOCKET_IFNAME="$NIC_NAME"
-        export HCCL_OP_EXPANSION_MODE=CCU_SCHED
-        export HCCL_CONNECT_TIMEOUT=1200
-        export HCCL_EXEC_TIMEOUT=3600
-        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-        export OMP_PROC_BIND=false
-        export OMP_NUM_THREADS=10
-        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-        export ASCEND_RT_VISIBLE_DEVICES=$1
-        export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-
-        # Parameters required by the Memcache KV Cache Pool.
-        export MMC_LOCAL_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-local.conf"
-
-        vllm serve "$MODEL_PATH" \
-            --host "$LOCAL_IP" \
-            --port $2 \
-            --served-model-name dsv41 \
-            --data-parallel-size $3 \
-            --data-parallel-size-local 1 \
-            --data-parallel-rank $4 \
-            --data-parallel-address $5 \
-            --data-parallel-rpc-port $6 \
-            --tensor-parallel-size $7 \
-            --prefill-context-parallel-size $8 \
-            --pipeline-parallel-size $9 \
-            --enable-expert-parallel \
-            --max-model-len 1048576 \
-            --max-num-batched-tokens 1024 \
-            --max-num-seqs 86 \
-            --gpu-memory-utilization 0.92 \
-            --block-size 128 \
-            --quantization deepseek_v4_fp8 \
-            --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-            --tokenizer-mode deepseek_v41 \
-            --tool-call-parser deepseek_v41 \
-            --reasoning-parser deepseek_v41 \
-            --enable-auto-tool-choice \
-            --trust-remote-code \
-            --renderer-num-workers 4 \
-            --enable-prefix-caching \
-            --no-swa-bounded-replay \
-            --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
-            --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
-            --additional-config '{
-                "multistream_overlap_shared_expert": false,
-                "enable_fused_mc2": 3,
-                "combine_quant_mode": 4,
-                "scheduler_config": {
-                    "recompute_scheduler_enable": true
-                }
-            }' \
-            --kv-transfer-config '{
-                "kv_connector": "MultiConnector",
-                "kv_role": "kv_consumer",
-                "kv_load_failure_policy": "fail",
-                "kv_connector_extra_config": {
-                    "connectors": [
-                        {
-                            "kv_connector": "MooncakeConnectorV2",
-                            "kv_role": "kv_consumer",
-                            "kv_port": 27010
-                        },
-                        {
-                            "kv_connector": "AscendStoreConnector",
-                            "kv_role": "kv_consumer",
-                            "kv_connector_extra_config": {
-                                "backend": "memcache",
-                                "lookup_rpc_port": "0",
-                                "use_layerwise": false
-                            }
-                        }
-                    ]
-                }
-            }'
-        ```
-
-        After MetaService is ready, start the eight Decode engines with the
-        launcher options from [Start the Decode Node](#950-cann-decode).
-        Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
-        template is this node's pooled role script.
-
-        ###### 5.4.1.3 Start the Prefill Node with Pooling {: #950-cann-pool-prefill }
-
-        On Prefill, save the following as `~/dsv41-memcache/run_dp_template.sh`,
-        beside its own `launch_online_dp.py`. Set this node's network, model, and
-        Memcache paths as described for Decode above. Both nodes must use the same
-        MetaService endpoint in `mmc-local.conf`.
-
-        ```shell
-        #!/usr/bin/env bash
-
-        NIC_NAME="<NETWORK_INTERFACE>"
-        LOCAL_IP="<PREFILL_NODE_IP>"
-        MODEL_PATH="<YOUR_MODEL_PATH>"
-        MEMCACHE_CONFIG_DIR="<MEMCACHE_CONFIG_DIR>"
-
-        export VLLM_USE_V2_MODEL_RUNNER=1
-        export VLLM_USE_FASTOKENS=1
-        export VLLM_HOST_IP="$LOCAL_IP"
-        export HCCL_IF_IP="$LOCAL_IP"
-        export GLOO_SOCKET_IFNAME="$NIC_NAME"
-        export TP_SOCKET_IFNAME="$NIC_NAME"
-        export HCCL_SOCKET_IFNAME="$NIC_NAME"
-        export HCCL_OP_EXPANSION_MODE=CCU_SCHED
-        export HCCL_BUFFSIZE=1024
-        export HCCL_CONNECT_TIMEOUT=1200
-        export HCCL_EXEC_TIMEOUT=3600
-        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-        export OMP_PROC_BIND=false
-        export OMP_NUM_THREADS=10
-        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-        export ASCEND_RT_VISIBLE_DEVICES=$1
-        export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-
-        # Parameters required by the Memcache KV Cache Pool.
-        export MMC_LOCAL_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-local.conf"
-
-        vllm serve "$MODEL_PATH" \
-            --host "$LOCAL_IP" \
-            --port $2 \
-            --served-model-name dsv41 \
-            --data-parallel-size $3 \
-            --data-parallel-size-local 1 \
-            --data-parallel-rank $4 \
-            --data-parallel-address $5 \
-            --data-parallel-rpc-port $6 \
-            --tensor-parallel-size $7 \
-            --prefill-context-parallel-size $8 \
-            --pipeline-parallel-size $9 \
-            --enable-expert-parallel \
-            --enable-eplb \
-            --eplb-config '{
-                "window_size": 100,
-                "step_interval": 200,
-                "policy": "stair",
-                "num_redundant_experts": 16,
-                "communicator": "torch_gloo"
-            }' \
-            --max-model-len 1048576 \
-            --max-num-batched-tokens 8192 \
-            --max-num-seqs 16 \
-            --gpu-memory-utilization 0.90 \
-            --block-size 128 \
-            --quantization deepseek_v4_fp8 \
-            --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-            --tokenizer-mode deepseek_v41 \
-            --tool-call-parser deepseek_v41 \
-            --reasoning-parser deepseek_v41 \
-            --enable-auto-tool-choice \
-            --trust-remote-code \
-            --renderer-num-workers 4 \
-            --enable-prefix-caching \
-            --swa-bounded-replay \
-            --enforce-eager \
-            --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
-            --additional-config '{
-                "multistream_engram_overlap": false,
-                "multistream_overlap_shared_expert": false,
-                "enable_fused_mc2": 3
-            }' \
-            --kv-transfer-config '{
-                "kv_connector": "MultiConnector",
-                "kv_role": "kv_producer",
-                "kv_load_failure_policy": "fail",
-                "kv_connector_extra_config": {
-                    "connectors": [
-                        {
-                            "kv_connector": "MooncakeConnectorV2",
-                            "kv_role": "kv_producer",
-                            "kv_port": 26010
-                        },
-                        {
-                            "kv_connector": "AscendStoreConnector",
-                            "kv_role": "kv_producer",
-                            "kv_connector_extra_config": {
-                                "backend": "memcache",
-                                "lookup_rpc_port": "0",
-                                "use_layerwise": true
-                            }
-                        }
-                    ]
-                }
-            }'
-        ```
-
-        After MetaService is ready, start the eight Prefill engines with the
-        launcher options from [Start the Prefill Node](#950-cann-prefill).
-        Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
-        template is this node's pooled role script.
 
     === "FlashMLA"
 
@@ -2781,6 +2495,292 @@ Select the tab for the target hardware.
 
         After MetaService is ready, start the eight Prefill engines with the
         launcher options from [Start the Prefill Node](#start-the-950dt-prefill-node).
+        Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
+        template is this node's pooled role script.
+
+    === "Default (CANN)"
+
+        ##### Default (CANN) with Memcache {: #950-cann-pool }
+
+        Both roles retain the MegaMoE, fastokens, and renderer settings from ordinary
+        PD deployment. Prefill uses the same EPLB settings. Keep
+        `--max-num-batched-tokens` at `8192`, enable local prefix caching and
+        `--swa-bounded-replay`, and keep `multistream_engram_overlap: false`.
+        On Decode, set `--max-num-batched-tokens` to `1024` and `--max-num-seqs` to
+        `86`. Keep local prefix caching and the recompute scheduler enabled,
+        and disable SWA bounded replay.
+        Local Prefill hits can bypass the external pool; use the verification
+        procedure below to distinguish them.
+
+        For a new pool, create `mmc-local.conf` on both Prefill and Decode nodes, using the same
+        MetaService IP:
+
+        ```ini
+        ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+        ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+        ock.mmc.local_service.world_size = 256
+        ock.mmc.local_service.protocol = device_urma
+        ock.mmc.local_service.dram.size = 25GB
+        ock.mmc.local_service.max.dram.size = 128GB
+        ock.mmc.local_service.hbm.size = 0GB
+        ock.mmc.local_service.max.hbm.size = 0GB
+        ock.mmc.local_service.storage.enabled = false
+        ock.mmc.log_level = error
+        ```
+
+        Each vLLM worker starts an embedded LocalService. `dram.size` is the DRAM
+        contributed by each LocalService. With eight workers per node, `25GB`
+        reserves about 200 GiB per node, or 400 GiB across the two servers.
+        `max.dram.size` must be at least the largest `dram.size` contributed by any
+        LocalService; it does not limit the total pool capacity. Adjust both values
+        to the host memory available after Engram offloading and model loading.
+        `world_size` is the maximum number of LocalServices in the pool, not the DP
+        size. No standalone LocalService is needed for this configuration.
+
+        For optional SSD caching, replace the `storage.enabled` entry above and
+        add the following settings to each node's `mmc-local.conf`:
+
+        ```ini
+        ock.mmc.local_service.storage.enabled = true
+        ubsio.disk.path = <DEDICATED_NVME_DEVICE>
+        ubsio.mem.size_in_gb = 5
+        ubsio.standalone.device_count = 8
+        ubsio.standalone.force_new_disk = true
+        ```
+
+        Use a dedicated cache device: `force_new_disk: true` clears its contents
+        whenever the service starts. The eight LocalServices allocate another
+        40 GiB per node for UBS IO in addition to the 200 GiB DRAM pool. Check node
+        memory and disk capacity before enabling this tier. See the
+        [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
+        for supported limits. Each LocalService contributes `25GB` of DRAM even
+        though `max.dram.size` allows up to `128GB`.
+
+        On each host, run `lsblk -o NAME,PATH,TYPE,SIZE,FSTYPE,MOUNTPOINTS` to find an
+        unassigned NVMe disk with no partitions or mount points. Run
+        `sudo wipefs --no-act '<DEDICATED_NVME_DEVICE>'` with the candidate disk's
+        path to check for existing signatures. If the check succeeds and lists no
+        signatures, set `ubsio.disk.path` to the disk's absolute device path.
+
+        For a new pool, start one MetaService before starting vLLM:
+
+        ```shell
+        export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/meta.conf"
+        python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+        ```
+
+        Keep MetaService running in its terminal. After MetaService is ready,
+        Prefill and Decode can start concurrently in separate terminals.
+
+        ###### 5.4.1.2 Start the Decode Node with Pooling {: #950-cann-pool-decode }
+
+        On Decode, save the following as `~/dsv41-memcache/run_dp_template.sh`,
+        beside `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH`
+        for this node. Set `MEMCACHE_CONFIG_DIR` to the directory containing
+        this node's `mmc-local.conf`.
+
+        ```shell
+        #!/usr/bin/env bash
+
+        NIC_NAME="<NETWORK_INTERFACE>"
+        LOCAL_IP="<DECODE_NODE_IP>"
+        MODEL_PATH="<YOUR_MODEL_PATH>"
+        MEMCACHE_CONFIG_DIR="<MEMCACHE_CONFIG_DIR>"
+
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_USE_FASTOKENS=1
+        export VLLM_HOST_IP="$LOCAL_IP"
+        export HCCL_IF_IP="$LOCAL_IP"
+        export GLOO_SOCKET_IFNAME="$NIC_NAME"
+        export TP_SOCKET_IFNAME="$NIC_NAME"
+        export HCCL_SOCKET_IFNAME="$NIC_NAME"
+        export HCCL_OP_EXPANSION_MODE=CCU_SCHED
+        export HCCL_CONNECT_TIMEOUT=1200
+        export HCCL_EXEC_TIMEOUT=3600
+        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+        export OMP_PROC_BIND=false
+        export OMP_NUM_THREADS=10
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+        export ASCEND_RT_VISIBLE_DEVICES=$1
+        export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+
+        # Parameters required by the Memcache KV Cache Pool.
+        export MMC_LOCAL_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-local.conf"
+
+        vllm serve "$MODEL_PATH" \
+            --host "$LOCAL_IP" \
+            --port $2 \
+            --served-model-name dsv41 \
+            --data-parallel-size $3 \
+            --data-parallel-size-local 1 \
+            --data-parallel-rank $4 \
+            --data-parallel-address $5 \
+            --data-parallel-rpc-port $6 \
+            --tensor-parallel-size $7 \
+            --prefill-context-parallel-size $8 \
+            --pipeline-parallel-size $9 \
+            --enable-expert-parallel \
+            --max-model-len 1048576 \
+            --max-num-batched-tokens 1024 \
+            --max-num-seqs 86 \
+            --gpu-memory-utilization 0.92 \
+            --block-size 128 \
+            --quantization deepseek_v4_fp8 \
+            --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+            --tokenizer-mode deepseek_v41 \
+            --tool-call-parser deepseek_v41 \
+            --reasoning-parser deepseek_v41 \
+            --enable-auto-tool-choice \
+            --trust-remote-code \
+            --renderer-num-workers 4 \
+            --enable-prefix-caching \
+            --no-swa-bounded-replay \
+            --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
+            --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
+            --additional-config '{
+                "multistream_overlap_shared_expert": false,
+                "enable_fused_mc2": 3,
+                "combine_quant_mode": 4,
+                "scheduler_config": {
+                    "recompute_scheduler_enable": true
+                }
+            }' \
+            --kv-transfer-config '{
+                "kv_connector": "MultiConnector",
+                "kv_role": "kv_consumer",
+                "kv_load_failure_policy": "fail",
+                "kv_connector_extra_config": {
+                    "connectors": [
+                        {
+                            "kv_connector": "MooncakeConnectorV2",
+                            "kv_role": "kv_consumer",
+                            "kv_port": 27010
+                        },
+                        {
+                            "kv_connector": "AscendStoreConnector",
+                            "kv_role": "kv_consumer",
+                            "kv_connector_extra_config": {
+                                "backend": "memcache",
+                                "lookup_rpc_port": "0",
+                                "use_layerwise": false
+                            }
+                        }
+                    ]
+                }
+            }'
+        ```
+
+        After MetaService is ready, start the eight Decode engines with the
+        launcher options from [Start the Decode Node](#950-cann-decode).
+        Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
+        template is this node's pooled role script.
+
+        ###### 5.4.1.3 Start the Prefill Node with Pooling {: #950-cann-pool-prefill }
+
+        On Prefill, save the following as `~/dsv41-memcache/run_dp_template.sh`,
+        beside its own `launch_online_dp.py`. Set this node's network, model, and
+        Memcache paths as described for Decode above. Both nodes must use the same
+        MetaService endpoint in `mmc-local.conf`.
+
+        ```shell
+        #!/usr/bin/env bash
+
+        NIC_NAME="<NETWORK_INTERFACE>"
+        LOCAL_IP="<PREFILL_NODE_IP>"
+        MODEL_PATH="<YOUR_MODEL_PATH>"
+        MEMCACHE_CONFIG_DIR="<MEMCACHE_CONFIG_DIR>"
+
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_USE_FASTOKENS=1
+        export VLLM_HOST_IP="$LOCAL_IP"
+        export HCCL_IF_IP="$LOCAL_IP"
+        export GLOO_SOCKET_IFNAME="$NIC_NAME"
+        export TP_SOCKET_IFNAME="$NIC_NAME"
+        export HCCL_SOCKET_IFNAME="$NIC_NAME"
+        export HCCL_OP_EXPANSION_MODE=CCU_SCHED
+        export HCCL_BUFFSIZE=1024
+        export HCCL_CONNECT_TIMEOUT=1200
+        export HCCL_EXEC_TIMEOUT=3600
+        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+        export OMP_PROC_BIND=false
+        export OMP_NUM_THREADS=10
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+        export ASCEND_RT_VISIBLE_DEVICES=$1
+        export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+
+        # Parameters required by the Memcache KV Cache Pool.
+        export MMC_LOCAL_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-local.conf"
+
+        vllm serve "$MODEL_PATH" \
+            --host "$LOCAL_IP" \
+            --port $2 \
+            --served-model-name dsv41 \
+            --data-parallel-size $3 \
+            --data-parallel-size-local 1 \
+            --data-parallel-rank $4 \
+            --data-parallel-address $5 \
+            --data-parallel-rpc-port $6 \
+            --tensor-parallel-size $7 \
+            --prefill-context-parallel-size $8 \
+            --pipeline-parallel-size $9 \
+            --enable-expert-parallel \
+            --enable-eplb \
+            --eplb-config '{
+                "window_size": 100,
+                "step_interval": 200,
+                "policy": "stair",
+                "num_redundant_experts": 16,
+                "communicator": "torch_gloo"
+            }' \
+            --max-model-len 1048576 \
+            --max-num-batched-tokens 8192 \
+            --max-num-seqs 16 \
+            --gpu-memory-utilization 0.90 \
+            --block-size 128 \
+            --quantization deepseek_v4_fp8 \
+            --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+            --tokenizer-mode deepseek_v41 \
+            --tool-call-parser deepseek_v41 \
+            --reasoning-parser deepseek_v41 \
+            --enable-auto-tool-choice \
+            --trust-remote-code \
+            --renderer-num-workers 4 \
+            --enable-prefix-caching \
+            --swa-bounded-replay \
+            --enforce-eager \
+            --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
+            --additional-config '{
+                "multistream_engram_overlap": false,
+                "multistream_overlap_shared_expert": false,
+                "enable_fused_mc2": 3
+            }' \
+            --kv-transfer-config '{
+                "kv_connector": "MultiConnector",
+                "kv_role": "kv_producer",
+                "kv_load_failure_policy": "fail",
+                "kv_connector_extra_config": {
+                    "connectors": [
+                        {
+                            "kv_connector": "MooncakeConnectorV2",
+                            "kv_role": "kv_producer",
+                            "kv_port": 26010
+                        },
+                        {
+                            "kv_connector": "AscendStoreConnector",
+                            "kv_role": "kv_producer",
+                            "kv_connector_extra_config": {
+                                "backend": "memcache",
+                                "lookup_rpc_port": "0",
+                                "use_layerwise": true
+                            }
+                        }
+                    ]
+                }
+            }'
+        ```
+
+        After MetaService is ready, start the eight Prefill engines with the
+        launcher options from [Start the Prefill Node](#950-cann-prefill).
         Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
         template is this node's pooled role script.
 
