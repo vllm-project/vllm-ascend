@@ -40,6 +40,24 @@ class TestPrRerunSelect(unittest.TestCase):
         self.assertEqual(by_name["PR CI (ci-e2e)"]["id"], 200)
         self.assertEqual(by_name["PR CI (ci-e2e)"]["conclusion"], "failure")
 
+    def test_rerun_shared_main2main_run_once_and_ignore_synchronize(self) -> None:
+        url = "https://github.com/o/r/actions/runs/200"
+        statuses = [
+            {"context": "ci-basic", "state": "success", "target_url": url},
+            {"context": "ci-e2e-main2main", "state": "failure", "target_url": url},
+        ]
+        runs = {200: {"status": "completed", "conclusion": "failure", "event": "repository_dispatch"}}
+        sync = {
+            "id": 100,
+            "path": prs.PR_TEST_PATH,
+            "display_title": "PR CI · synchronize · PR #1",
+            "status": "completed",
+            "conclusion": "cancelled",
+            "event": "pull_request",
+        }
+        result = prs.select_candidate_runs([sync], statuses, runs.get)
+        self.assertEqual([item["id"] for item in result], [200])
+
     def test_legacy_e2e_filters_ignored_label_runs_and_keeps_latest(self) -> None:
         head_sha_runs = [
             {

@@ -96,6 +96,7 @@ GATE_CONTEXT = "ci-gate"
 # ONE workflow serves all modes (basic/e2e/main2main); which
 # suite a run produced is told by the status it wrote, not by the file.
 SUITE_PATH = ".github/workflows/pr_test.yaml"
+SYNCHRONIZE_RUN_PREFIX = "PR CI · synchronize · PR #"
 SUITE_ORDER = ("ci-basic", "ci-e2e", "ci-e2e-main2main")
 SUITE_CONTEXTS = frozenset(SUITE_ORDER)
 RESULT_ARTIFACT_PREFIX = "ci-gate-result-"
@@ -372,7 +373,7 @@ def find_suite_runs(
 ) -> list[int]:
     """The PR CI workflow runs for this SHA, newest (highest ID) first.
 
-    Dispatched runs (e2e / main2main) carry the default branch's head_sha
+    Dispatched runs (basic / e2e / main2main) carry the default branch's head_sha
     in GitHub Actions, NOT the PR's head_sha, so ``actions/runs?head_sha=``
     never returns them. Their exact run IDs live in each suite status's
     ``target_url``. We combine those with ``pull_request`` runs matching
@@ -390,7 +391,11 @@ def find_suite_runs(
         what="workflow runs",
     )
     for run in (runs or {}).get("workflow_runs", []):
-        if run.get("path") == SUITE_PATH and run.get("event") in ("pull_request", "repository_dispatch"):
+        if (
+            run.get("path") == SUITE_PATH
+            and run.get("event") in ("pull_request", "repository_dispatch")
+            and not (run.get("display_title") or "").startswith(SYNCHRONIZE_RUN_PREFIX)
+        ):
             seen.add(int(run["id"]))
     return sorted(seen, reverse=True)
 

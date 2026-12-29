@@ -110,7 +110,7 @@ A pull request is reviewed by maintainers and by bots. The bots tell you what to
 
 ### Start CI
 
-CI runs when the pull request is opened. Pushing a new commit does not start it again, so that intermediate commits do not occupy the NPU runners. Comment on the pull request to run it:
+Opening or reopening the pull request starts the basic checks. Pushing a new commit cancels the previous PR CI run and skips testing the new commit.
 
 - `/ci run` runs the PR gate on the latest commit, with the test scope that the labels of the pull request select. Do this after each push.
 - `/ci rerun` reruns only the failed jobs, for example after a flaky failure.

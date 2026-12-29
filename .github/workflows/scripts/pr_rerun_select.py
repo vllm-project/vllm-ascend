@@ -22,9 +22,8 @@ Combines two run sources for a PR head SHA:
    each dispatched run's ID from its ``target_url`` so every suite deduplicates
    independently (a passing main2main run never shadows a failing precise run).
 2. Direct ``actions/runs?head_sha=<sha>`` runs for legacy release branches
-   (``E2E``) and other PR workflows, filtering out ``E2E (ignored label): ``
-   runs and deduplicating by ``run_id`` so runs present in both sources are
-   only rerun once.
+   (``E2E``) and other PR workflows, excluding cancellation-only pushes
+   and ignored labels. Runs present in both sources are only rerun once.
 """
 
 from __future__ import annotations
@@ -39,7 +38,7 @@ from typing import Any
 API_ROOT = "https://api.github.com"
 SUITE_CONTEXTS = ("ci-basic", "ci-e2e", "ci-e2e-main2main")
 PR_TEST_PATH = ".github/workflows/pr_test.yaml"
-IGNORED_E2E_PREFIX = "E2E (ignored label): "
+IGNORED_PR_TEST_PREFIXES = ("E2E (ignored label): ", "PR CI · synchronize · PR #")
 
 
 def extract_run_id(target_url: str) -> int | None:
@@ -90,7 +89,8 @@ def select_candidate_runs(
             continue
         path = run.get("path", "")
         title = run.get("display_title") or ""
-        if path == PR_TEST_PATH and title.startswith(IGNORED_E2E_PREFIX):
+        # Neither the synchronize run nor a legacy ignored-label run executes tests.
+        if path == PR_TEST_PATH and title.startswith(IGNORED_PR_TEST_PREFIXES):
             continue
         name = "E2E" if path == PR_TEST_PATH else (run.get("name") or "")
         prev = latest_by_name.get(name)

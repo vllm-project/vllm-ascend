@@ -106,7 +106,7 @@ jobs:
         run: |
           # Collect active runs matching head_sha (pull_request + legacy 0.34),
           # active dispatched PR CI runs pointed to by pending suite statuses,
-          # AND queued/in-progress dispatched PR CI child suites for this PR
+          # AND queued/in-progress /ci run requests for this PR
           # (matched by display_title suffix `· PR #<number>` before target_url exists).
           CANDIDATE_RUNS=$(python3 - <<'PY'
           import json
