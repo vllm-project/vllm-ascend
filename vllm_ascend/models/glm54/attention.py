@@ -359,6 +359,24 @@ class Glm54HiSparseIndexerBackend(Glm54IndexerBackend, AscendHiSparseIndexerBack
         # Four MX scale bytes occupy the same space as a single FP32 scale.
         return replace(spec, cache_sparse_li_c8=True) if self.enable_sparse_li_mxfp8 else spec
 
+    def write_cache(
+        self,
+        k_li: torch.Tensor,
+        k_li_scale: torch.Tensor | None,
+        slot_mapping: torch.Tensor,
+        cache_scatter_indices: torch.Tensor | None = None,
+    ) -> None:
+        if not self.enable_sparse_li_mxfp8:
+            return super().write_cache(k_li, k_li_scale, slot_mapping, cache_scatter_indices)
+        if k_li_scale is None:
+            raise ValueError("HiSparse MXFP8 Indexer requires scales")
+
+        # MXFP8 uses the HiSparse page layout with four E8M0 bytes per key.
+        from vllm_ascend.hisparse.binding import write_hisparse_indexer_c8
+
+        key, scale = self.k_cache.kv_cache
+        write_hisparse_indexer_c8(key, scale, k_li, k_li_scale, slot_mapping.reshape(-1))
+
     @staticmethod
     def get_builder_cls():
         return Glm54HiSparseIndexerMetadataBuilder

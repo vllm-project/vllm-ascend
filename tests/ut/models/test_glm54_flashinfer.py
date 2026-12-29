@@ -155,11 +155,20 @@ class TestFlashInferGLM54(unittest.TestCase):
         backend = Glm54HiSparseIndexerBackend
         self.assertTrue(Glm54IndexerBackend.supports_fused_cache_store())
         self.assertFalse(backend.supports_fused_cache_store())
-        self.assertIs(backend.write_cache, indexer.AscendHiSparseIndexerBackend.write_cache)
         self.assertIs(backend.forward, Glm54IndexerBackend.forward)
         builder = backend.get_builder_cls()
         self.assertTrue(issubclass(builder, Glm54IndexerMetadataBuilder))
         self.assertIs(builder._build, indexer.AscendHiSparseIndexerMetadataBuilder._build)
+
+        impl = backend.__new__(backend)
+        impl.enable_sparse_li_mxfp8 = False
+        impl.enable_sparse_li_c8 = True
+        key = torch.empty(1, 128, dtype=torch.int8)
+        scale = torch.ones(1, 1)
+        slots, indices = torch.tensor([128]), torch.tensor([[1, 0]])
+        with patch.object(indexer.AscendHiSparseIndexerBackend, "write_cache", autospec=True) as write:
+            impl.write_cache(key, scale, slots, indices)
+            write.assert_called_once_with(impl, key, scale, slots, indices)
 
     def test_mla_is_automatic_only_for_compatible_layers(self):
         owner = _mla_owner()
