@@ -522,7 +522,7 @@ class KDADeferredReplay:
         self.eager = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
         self.row_ids = torch.arange(max_num_reqs, dtype=torch.int32, device=device)
         self.staged = False
-        # Host mirror of "a slot may still hold a pending count".
+        # Host mirror of "a slot may still hold a pending count"; consumption is device-side, so it only turns on.
         self.pending_possible = False
 
     @property
@@ -565,11 +565,20 @@ class KDADeferredReplay:
             if eager is None or not eager.is_cpu:
                 self.pending_possible = True
             else:
-                self.pending_possible = bool((eager[:num_spec_decodes] == 0).any())
+                self.pending_possible = self.pending_possible or bool((eager[:num_spec_decodes] == 0).any())
         self.eager.zero_()
         if eager is not None:
             self.eager[:num_spec_decodes].copy_(eager, non_blocking=True)
         self.staged = True
+
+    def pending_plan(self, state_indices: torch.Tensor, keep: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Lens and record slots of the pending windows on ``state_indices``; a zero ``keep`` drops its row's."""
+        states = state_indices.to(torch.int64)
+        slots = self.owner_slot[states].to(torch.int64)
+        safe_slots = slots.clamp(min=0)
+        owner_ok = (slots != NO_REPLAY_SLOT) & (self.owner[safe_slots] == states) & (keep != 0)
+        lens = torch.where(owner_ok, self.pending[safe_slots], torch.zeros_like(self.pending[safe_slots]))
+        return lens, safe_slots.to(torch.int32)
 
     def clear_request_slots(self, state_indices: torch.Tensor) -> None:
         """Drop the pending counts of checkpoints that prefill again, keyed by checkpoint slot."""

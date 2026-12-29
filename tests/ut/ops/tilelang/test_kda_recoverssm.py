@@ -139,10 +139,21 @@ def test_deferred_replay_tracks_whether_a_slot_may_hold_pending():
 
     replay.stage(2, None, states, torch.ones(2, dtype=torch.int32))
     assert not replay.pending_possible
+    context.commit_lens[1] = 3
     replay.stage(2, None, states, torch.tensor([1, 0], dtype=torch.int32))
     assert replay.pending_possible
-    # Deferring every row keeps the flag on.
+    replay.gate_commit(2, states, False)
+    # Only the deferred row booked a window; a kept checkpoint folds it, a rebuilt one drops it.
+    lens, rows = replay.pending_plan(states, torch.tensor([False, True]))
+    assert lens.tolist() == [0, 3] and rows.tolist() == [0, 1]
+    assert replay.pending_plan(states, torch.tensor([False, False]))[0].tolist() == [0, 0]
+    # Departed slots drop their window with their request.
+    replay.clear_request_slots(states[1:])
+    assert replay.pending_plan(states, torch.ones(2, dtype=torch.bool))[0].tolist() == [0, 0]
+    # An all-eager step does not clear the flag: a slot outside it may still hold a count.
     replay.stage(2, None, states, None)
+    assert replay.pending_possible
+    replay.stage(2, None, states, torch.ones(2, dtype=torch.int32))
     assert replay.pending_possible
 
 

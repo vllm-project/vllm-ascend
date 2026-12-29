@@ -213,7 +213,7 @@ def test_deferred_replay_stages_only_with_a_fused_verify():
         request_indices=torch.tensor([1, 0], dtype=torch.int32),
         state_indices=torch.tensor([[3], [4]], dtype=torch.int32),
     )
-    metadata = SimpleNamespace(num_spec_decodes=2, recoverssm_commit=commit)
+    metadata = SimpleNamespace(num_prefills=0, num_spec_decodes=2, recoverssm_commit=commit)
 
     builder._stage_deferred_replay(m, metadata, None)
     replay.stage.assert_not_called()
@@ -226,6 +226,43 @@ def test_deferred_replay_stages_only_with_a_fused_verify():
     assert eager is None
     torch.testing.assert_close(requests, commit.request_indices)
     torch.testing.assert_close(states, commit.state_indices[:, 0])
+
+
+def test_prefilling_rows_fold_a_kept_checkpoint_and_drop_a_fresh_one():
+    """A continued prefill folds its pending window before the prefill gathers it; a rebuilt state just drops it."""
+    builder = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
+    builder.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(enable_prefix_caching=False))
+    builder.layer_names = []
+    replay = SimpleNamespace(ready=False, pending_possible=True, clear_request_slots=MagicMock())
+    flush = MagicMock()
+    builder.recoverssm_context = SimpleNamespace(deferred_replay=replay, flush_pending=flush)
+    states = torch.tensor([[7], [8]], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        num_prefills=2,
+        num_decodes=0,
+        num_spec_decodes=0,
+        non_spec_state_indices_tensor=states,
+        prefill_has_initial_state=torch.tensor([True, False]),
+        recoverssm_commit=None,
+    )
+
+    # The prefill-only batch has no commit metadata, yet its continued row still folds.
+    builder._stage_deferred_replay(SimpleNamespace(), metadata, None)
+    flush.assert_called_once_with(states[:, 0], metadata.prefill_has_initial_state)
+    replay.clear_request_slots.assert_called_once_with(states[:, 0])
+
+    # Nothing pending: the slots are only dropped, so a rebuilt state cannot inherit a stale window.
+    flush.reset_mock()
+    replay.pending_possible = False
+    builder._stage_deferred_replay(SimpleNamespace(), metadata, None)
+    flush.assert_not_called()
+    assert replay.clear_request_slots.call_count == 2
+
+    # A decode-only batch leaves the plan alone.
+    replay.clear_request_slots.reset_mock()
+    metadata.num_prefills = 0
+    builder._stage_deferred_replay(SimpleNamespace(), metadata, None)
+    replay.clear_request_slots.assert_not_called()
 
 
 def test_boundary_crossing_step_falls_back_unless_records_are_pending(monkeypatch):
@@ -248,7 +285,7 @@ def test_boundary_crossing_step_falls_back_unless_records_are_pending(monkeypatc
         request_indices=torch.tensor([1, 0], dtype=torch.int32),
         state_indices=torch.tensor([[3], [4]], dtype=torch.int32),
     )
-    metadata = SimpleNamespace(num_spec_decodes=2, recoverssm_commit=commit)
+    metadata = SimpleNamespace(num_prefills=0, num_spec_decodes=2, recoverssm_commit=commit)
     monkeypatch.setattr(builder, "_eager_boundary_mask", lambda *_args: torch.tensor([1, 0], dtype=torch.int32))
 
     # Nothing was deferred: the step runs the stock verify and commit as is.
@@ -286,7 +323,7 @@ def test_defer_gate_needs_tasks_and_a_short_window():
         request_indices=torch.tensor([1, 0], dtype=torch.int32),
         state_indices=torch.tensor([[3], [4]], dtype=torch.int32),
     )
-    metadata = SimpleNamespace(num_spec_decodes=2, recoverssm_commit=commit)
+    metadata = SimpleNamespace(num_prefills=0, num_spec_decodes=2, recoverssm_commit=commit)
 
     # 2 rows x 8 heads is below the floor: the stock path handles the step.
     builder._stage_deferred_replay(m, metadata, None)

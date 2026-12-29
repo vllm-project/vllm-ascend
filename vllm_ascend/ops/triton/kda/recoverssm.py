@@ -9,7 +9,7 @@ verify/commit contracts. Nonzero Q/K vectors are normalized to unit L2 norm.
 import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import torch
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
@@ -37,10 +37,6 @@ RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
 DEFER_MIN_TASKS = 192
 DEFER_MIN_SPEC_QUERY_LEN = 2
 DEFER_MAX_SPEC_QUERY_LEN = 4
-
-
-# Live commit contexts; the fused verify finds its step's plan through the checkpoint a layer passes it.
-_commit_contexts: list["KDARecoverSSMCommitContext"] = []
 
 
 def defer_gate_open(window: int, tasks: int) -> bool:
@@ -797,6 +793,8 @@ class KDARecoverSSMCommitContext:
     layer_refs: tuple[Any, ...]
     # The TileLang fused verify's deferral plan, or None without TileLang.
     deferred_replay: Any | None = None
+    # Live contexts; the fused verify finds its step's plan through the checkpoint a layer passes it.
+    _commit_contexts: ClassVar[list["KDARecoverSSMCommitContext"]] = []
 
     def is_bound_to(self, layers: Sequence[Any]) -> bool:
         """Detect cache or scratch-buffer replacement between worker bindings."""
@@ -819,7 +817,7 @@ class KDARecoverSSMCommitContext:
     def find_for_checkpoint(cls, checkpoint_state: torch.Tensor) -> "KDARecoverSSMCommitContext | None":
         """The live context whose layers own ``checkpoint_state``, if any."""
         key = id(checkpoint_state)
-        for context in _commit_contexts:
+        for context in cls._commit_contexts:
             if key in context.checkpoint_ids:
                 return context
         return None
@@ -1003,8 +1001,8 @@ class KDARecoverSSMCommitContext:
             from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import KDADeferredReplay
 
             context.deferred_replay = KDADeferredReplay(context)
-        _commit_contexts[:] = [old for old in _commit_contexts if not old.superseded_by(context.layer_refs)]
-        _commit_contexts.append(context)
+        cls._commit_contexts[:] = [old for old in cls._commit_contexts if not old.superseded_by(context.layer_refs)]
+        cls._commit_contexts.append(context)
         return context
 
     def commit(
@@ -1091,6 +1089,32 @@ class KDARecoverSSMCommitContext:
         # The convolution must consume the ungated lens first.
         if staged:
             replay.gate_commit(batch, state_indices, align_mode)
+        fold_lens = self.state_commit_lens if align_mode else self.commit_lens
+        self._fold_checkpoints(batch, state_indices, fold_lens, record_rows, align_mode)
+        if staged:
+            replay.staged = False
+
+    def flush_pending(self, state_indices: torch.Tensor, has_initial_state: torch.Tensor) -> None:
+        """Fold the pending windows of prefilling rows that resume from their checkpoint."""
+        replay = self.deferred_replay
+        assert replay is not None
+        batch = state_indices.shape[0]
+        lens, record_rows = replay.pending_plan(state_indices, has_initial_state)
+        self.commit_lens[:batch] = lens
+        self.final_state_indices[:batch] = state_indices.to(torch.int32)
+        self.boundary_state_indices[:batch].fill_(NULL_BLOCK_ID)
+        self.boundary_recovery_lens[:batch].zero_()
+        self._fold_checkpoints(batch, state_indices.to(torch.int32), self.commit_lens, record_rows, False)
+
+    def _fold_checkpoints(
+        self,
+        batch: int,
+        state_indices: torch.Tensor,
+        fold_lens: torch.Tensor,
+        record_rows: torch.Tensor | None,
+        align_mode: bool,
+    ) -> None:
+        """Fold ``fold_lens`` accepted tokens per row from the records into each row's final checkpoint."""
         num_layers = len(self.checkpoints)
         state_ref = self.checkpoints[0]
         correction_ref = self.correction_caches[0]
@@ -1150,7 +1174,6 @@ class KDARecoverSSMCommitContext:
             grid = (get_vectorcore_num(),)
             ordinary_options = {"batch": batch}
             ordinary_meta = {**commit_meta, "num_stages": 1}
-        fold_lens = self.state_commit_lens if align_mode else self.commit_lens
         _commit_kda_state_kernel[grid](
             *commit_prefix_args,
             fold_lens,
@@ -1181,8 +1204,6 @@ class KDARecoverSSMCommitContext:
                 HAS_RECORD_ROWS=record_rows is not None,
                 **ordinary_options,
             )
-        if staged:
-            replay.staged = False
 
 
 __all__ = [

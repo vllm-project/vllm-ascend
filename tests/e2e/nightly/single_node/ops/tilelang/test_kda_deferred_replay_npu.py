@@ -459,7 +459,7 @@ def test_prefill_clears_recycled_slot():
     )
     assert context.deferred_replay.pending[0].item() == 2
 
-    assert any(registered is context for registered in recoverssm_module._commit_contexts)
+    assert any(registered is context for registered in KDARecoverSSMCommitContext._commit_contexts)
     context.deferred_replay.clear_request_slots(torch.tensor([1], dtype=torch.int64, device="npu"))
     assert context.deferred_replay.pending[0].item() == 0
     assert context.deferred_replay.owner[0].item() == NULL_BLOCK_ID
@@ -474,13 +474,59 @@ def test_prefill_clears_recycled_slot():
     retired_ref = weakref.ref(retired_checkpoint)
     layer.kv_cache = (layer.kv_cache[0].clone(), layer.kv_cache[1].clone())
     context_b = KDARecoverSSMCommitContext.create([layer], spec_query_len=SPEC_QUERY_LEN, max_num_reqs=MAX_REQS)
-    registry = recoverssm_module._commit_contexts
+    registry = KDARecoverSSMCommitContext._commit_contexts
     # Identity, not equality: the context dataclass compares tensors field by field, so `in`/`count` would be ambiguous.
     assert not any(registered is context_a for registered in registry)
     assert any(registered is context_b for registered in registry)
     del context_a, retired_checkpoint
     gc.collect()
     assert retired_ref() is None
+
+
+@pytest.mark.skip_global_cleanup
+@torch.inference_mode()
+def test_continuation_prefill_folds_the_pending_window():
+    """A prefill that resumes from its checkpoint folds the deferred window first, exactly like the stock commit."""
+    _npuskip()
+    context, layer = _make_context(seed=400)
+    context_ref, layer_ref = _make_context(seed=400)
+    state_indices = torch.tensor([1, 2], dtype=torch.int32, device="npu")
+    request_indices = torch.tensor([0, 1], dtype=torch.int32, device="npu")
+    query_start_loc = torch.tensor([0, SPEC_QUERY_LEN, 2 * SPEC_QUERY_LEN], dtype=torch.int32, device="npu")
+    accepted = _slot_buffer([2, 3], [0, 1])
+
+    def deferred_step(seed):
+        inputs = _verify_inputs(seed=seed, batch=2)
+        context.deferred_replay.stage(2, request_indices, state_indices, None)
+        _verify(layer, *inputs, state_indices, query_start_loc)
+        context.commit(
+            num_accepted_tokens=accepted,
+            state_indices=state_indices,
+            query_start_loc=query_start_loc,
+            request_indices=request_indices,
+        )
+        _verify(layer_ref, *inputs, state_indices, query_start_loc)
+        context_ref.commit(
+            num_accepted_tokens=accepted,
+            state_indices=state_indices,
+            query_start_loc=query_start_loc,
+        )
+
+    # Both rows resume from their checkpoint: the flush leaves the fused state equal to the stock commit.
+    deferred_step(seed=51)
+    context.flush_pending(state_indices, torch.ones(2, dtype=torch.bool, device="npu"))
+    context.deferred_replay.clear_request_slots(state_indices)
+    torch.npu.synchronize()
+    torch.testing.assert_close(layer.kv_cache[1], layer_ref.kv_cache[1], rtol=1e-5, atol=1e-5)
+    assert context.deferred_replay.pending[:2].max().item() == 0
+
+    # Only the continued row folds; the row that rebuilds from zero drops its window untouched.
+    deferred_step(seed=52)
+    context.flush_pending(state_indices, torch.tensor([True, False], device="npu"))
+    context.deferred_replay.clear_request_slots(state_indices)
+    torch.npu.synchronize()
+    torch.testing.assert_close(layer.kv_cache[1][1], layer_ref.kv_cache[1][1], rtol=1e-5, atol=1e-5)
+    assert not torch.allclose(layer.kv_cache[1][2].float(), layer_ref.kv_cache[1][2].float())
 
 
 @pytest.mark.skip_global_cleanup
