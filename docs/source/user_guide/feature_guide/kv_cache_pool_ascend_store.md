@@ -1344,16 +1344,16 @@ layerwise prefill. Keep the existing model-specific
 ```json
 {
   "use_layerwise": true,
-  "coalesce_layer_writes": true,
   "producer_save_layers": 3,
   "producer_prefix_overlap": true
 }
 ```
 
-All new switches default to `false`. The group size defaults to one layer.
+Layerwise producers automatically combine contiguous source and destination
+ranges within a single object, owner and registered buffer. This also applies
+when submitting one layer at a time. By default, each submission covers one
+layer and prefix publication is synchronous.
 
-- `coalesce_layer_writes` combines adjacent source and destination ranges within
-  a single object, owner and registered buffer.
 - `producer_save_layers` accepts integers from 1 through 64. Larger groups reduce
   submissions but delay the first send. The last group can be shorter.
 - `producer_prefix_overlap` lets the producer publish a batch of full chunks
@@ -1364,7 +1364,7 @@ All new switches default to `false`. The group size defaults to one layer.
   Use PP=1 and ensure the next forward cannot overwrite in-flight sources
   outside the planned writes. There is no per-layer wait for previous saves.
 
-On the decode side, set `poll_pd_receive` to `true` to poll for background
+On the decode side, set `poll_pd_receive` (default `false`) to `true` to poll for background
 receives in the V2 model runner. This requires a bulk consumer with
 `background_pd_receive=true`, `use_layerwise=false` and `save_decode_cache=false`.
 The producer and consumer can enable their respective optimizations independently.
