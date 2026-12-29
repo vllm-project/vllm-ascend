@@ -48,6 +48,9 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
     ReqMeta,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
+    MooncakeKVConnectorStats,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     REMOTE_ENGINE_CACHE_MAX_SIZE,
@@ -1673,6 +1676,8 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
     """Worker-side framework for Mooncake pull transfers."""
 
     receiving_thread_cls: type[MooncakePullRecvingThread] | None = None
+    _local_bench_filler: Any = None
+    _local_bench_groups: tuple[int, ...] = ()
 
     def __init__(
         self,
@@ -1680,8 +1685,33 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
         engine_id: str,
         kv_cache_config: KVCacheConfig,
     ) -> None:
-        super().__init__(vllm_config, engine_id, kv_cache_config)
+        self._local_bench_filler = None
+        self._local_bench_finished: set[str] = set()
+        self._local_bench_groups = ()
         self._recving_thread: MooncakePullRecvingThread | None = None
+        transfer = vllm_config.kv_transfer_config
+        if transfer is not None and transfer.get_from_extra_config("local_decode_benchmark", False):
+            parallel = vllm_config.parallel_config
+            if (
+                not transfer.is_kv_consumer
+                or parallel.tensor_parallel_size != 1
+                or parallel.pipeline_parallel_size != 1
+            ):
+                raise ValueError("Local Decode benchmark requires a KV consumer with TP1 and PP1")
+            from vllm.distributed.kv_transfer.kv_connector.v1.decode_bench_connector import (
+                DecodeBenchConnectorWorker,
+            )
+
+            self.vllm_config = vllm_config
+            self.kv_transfer_config = transfer
+            self.kv_cache_config = kv_cache_config
+            self.engine_id = engine_id
+            self.xfer_stats = MooncakeKVConnectorStats()
+            self.xfer_handshake_metadata = None
+            self._local_bench_filler = DecodeBenchConnectorWorker(vllm_config, kv_cache_config)
+            self._local_bench_groups = tuple(kv_cache_config.transfer_group_ids)
+            return
+        super().__init__(vllm_config, engine_id, kv_cache_config)
 
     def _build_recving_thread(
         self, thread_cls: type[_ReceivingThreadT], ready_event: threading.Event, **kwargs: Any
@@ -1721,6 +1751,13 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
         kv_caches: dict[str, torch.Tensor | list[torch.Tensor]],
     ) -> None:
         """Register caches and start the D-side pull execution thread."""
+        if self._local_bench_filler is not None:
+            self._local_bench_filler.register_kv_caches(kv_caches)
+            logger.info(
+                "MooncakeConnectorV2 local Decode benchmark: registered transfer groups %s",
+                self._local_bench_groups,
+            )
+            return
         super().register_kv_caches(kv_caches)
         if self.kv_transfer_config.is_kv_consumer:
             ready_event = threading.Event()
@@ -1734,6 +1771,9 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
     def start_load_kv(self, metadata: MooncakeConnectorMetadata) -> None:
         """Start the pull operations described by scheduler metadata."""
         if not metadata.requests:
+            return
+        if self._local_bench_filler is not None:
+            self._fill_local_benchmark_kv(metadata)
             return
         if self.kv_transfer_config.is_kv_consumer:
             assert self._recving_thread is not None
@@ -1749,8 +1789,66 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
             for remote_engine_id, requests in request_groups.items():
                 self._recving_thread.add_requests(remote_engine_id, requests)
 
+    def _fill_local_benchmark_group(self, group_id: int, block_ids: list[int]) -> None:
+        """Fill only the selected block rows for each block-indexed Ascend cache tensor."""
+        filler = self._local_bench_filler
+        assert filler is not None
+        assert filler.kv_caches is not None, "KV caches must be registered before filling"
+
+        fill_mean, fill_std = (
+            (0.0, 0.0) if group_id in filler._zero_fill_group_ids else (filler.fill_mean, filler.fill_std)
+        )
+        num_blocks = self.kv_cache_config.num_blocks
+        for layer_name in filler.group_to_layers.get(group_id, ()):
+            kv_cache = filler.kv_caches.get(layer_name)
+            if kv_cache is None:
+                continue
+            if isinstance(kv_cache, torch.Tensor):
+                tensors: tuple[torch.Tensor, ...] = (kv_cache,)
+            elif (
+                isinstance(kv_cache, (list, tuple)) and kv_cache and all(isinstance(t, torch.Tensor) for t in kv_cache)
+            ):
+                tensors = tuple(kv_cache)
+            else:
+                raise ValueError(
+                    f"Unsupported KV cache layout for local Decode benchmark in layer {layer_name}: "
+                    f"{type(kv_cache).__name__}"
+                )
+
+            for tensor in tensors:
+                if tensor.ndim == 0 or (num_blocks > 0 and tensor.shape[0] < num_blocks):
+                    raise ValueError(
+                        f"Local Decode benchmark requires block-indexed KV cache tensors in layer {layer_name}, "
+                        f"got shape {tuple(tensor.shape)} for num_blocks={num_blocks}"
+                    )
+                fill_dtype = (
+                    filler._fp8_dtypes.get(layer_name, tensor.dtype) if tensor.dtype == torch.uint8 else tensor.dtype
+                )
+                filler._fill_block_tensor(tensor, block_ids, fill_mean, fill_std, fill_dtype)
+
+    def _fill_local_benchmark_kv(self, metadata: MooncakeConnectorMetadata) -> None:
+        for group_id in self._local_bench_groups:
+            block_ids = sorted(
+                {
+                    block_id
+                    for request in metadata.requests.values()
+                    for block_id in (request.local_block_ids[group_id] if request.local_block_ids else ())
+                    if block_id > 0
+                }
+            )
+            if block_ids:
+                self._fill_local_benchmark_group(group_id, block_ids)
+
+        # Ensure NPU block initialization is visible before decode consumes these blocks.
+        torch.npu.current_stream().synchronize()
+        self._local_bench_finished.update(metadata.requests)
+        logger.debug("MooncakeConnectorV2 local Decode benchmark: completed %d receives", len(metadata.requests))
+
     def get_transfer_results(self) -> KVConnectorTransferResults:
         """Return completed receives, including their failure status."""
+        if self._local_bench_filler is not None:
+            done_recving, self._local_bench_finished = self._local_bench_finished, set()
+            return KVConnectorTransferResults(finished_recving=done_recving)
         return (
             self._recving_thread.get_and_clear_finished_requests()
             if self._recving_thread is not None
