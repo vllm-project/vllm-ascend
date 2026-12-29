@@ -528,3 +528,16 @@ class TestC8MXFPQfaMetadataPlan(TestBase):
         # was built for has to be the one the main call then uses.
         _, invocations = self._plans([{"mask_mode": 3}])
         self.assertEqual(invocations[0][1]["mask_mode"], 3)
+
+    def test_distinct_kv_lengths_do_not_share_a_plan(self):
+        _, calls = self._plans([{}, {"seqused_kv": torch.tensor([10, 21], dtype=torch.int32)}])
+        self.assertEqual(len(calls), 2)
+
+    def test_direct_verify_scale_preserves_bytes(self):
+        self.impl.num_heads, self.impl.num_kv_heads, self.impl.head_size = 16, 1, 256
+        scales = torch.arange(12 * 16 * 4 * 2).to(torch.uint8).reshape(12, 16, 4, 2)
+        with patch("vllm_ascend.attention.attention_c8_mxfp.QFA_VERIFY_LAYOUT", "direct"):
+            packed, layout = self.impl._qfa_query_scale_for_layout(scales, 6)
+            self.assertEqual(layout, "N2TGD")
+            torch.testing.assert_close(packed[0], scales)
+            self.assertEqual(self.impl._qfa_query_scale_for_layout(scales, 7)[1], "TND")
