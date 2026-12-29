@@ -481,6 +481,77 @@ def test_sub_kernel_prefix_unit(monkeypatch, block_size, window):
         assert groups[-1].kv_cache_specs["swa0"].page_size_bytes == groups[0].kv_cache_specs["target0"].page_size_bytes
 
 
+def _register_mooncake_views(monkeypatch, config, plan, caches, tp, block_size):
+    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
+    worker.vllm_config = config
+    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+    worker.pcp_rank, worker.tp_rank, worker.tp_size, worker.dcp_size = 0, 0, tp, 1
+    worker.kv_cache_config = plan
+    worker.engine_id, worker.te_rpc_port = "engine-d", 9000
+    worker.block_size, worker.side_channel_host, worker.handshake_port = block_size, "127.0.0.1", 5000
+    monkeypatch.setattr(worker, "_register_transfer_buffers", lambda *_: None)
+    worker.register_kv_caches(caches)
+    return worker.xfer_handshake_metadata
+
+
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+@pytest.mark.parametrize("span", [128, 2048])
+def test_dspark_mooncake_private_addresses(monkeypatch, role, span):
+    config, layers = _dspark_35b(monkeypatch, prefix=role == "kv_producer")
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MooncakeConnectorV2",
+        kv_role=role,
+        kv_connector_extra_config={"prefill": {"tp_size": 1}, "decode": {"tp_size": 1, "dp_size": 2}},
+    )
+    config.parallel_config.cp_kv_cache_interleave_size = 16
+    config.additional_config["dspark_independent_block_pool"] = True
+    if span != 128:
+        config.additional_config["dspark_swa_block_size"] = span
+    plan = _plan(config, layers)
+    assert plan.kv_cache_groups[-1].manager_cls is DSparkWindowManager
+    assert plan.kv_cache_groups[-1].block_size == span
+    caches = attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.LBHNC, [4096] * 3 + [128, 128])
+    meta = _register_mooncake_views(monkeypatch, config, plan, caches, 1, 4096)
+
+    # Both pools may hand out ID 1. Check the entire transfer range for each
+    # component, including the last kernel page of a packed window.
+    target_end: int | None = None
+    draft_start: int | None = None
+    for i, name in enumerate(meta.layer_names):
+        draft = name.startswith("swa")
+        assert (meta.group_indices[i] == 4) == draft
+        for j, stride in enumerate(meta.block_strides[i]):
+            scale = meta.block_size_scales[i][j]
+            start = meta.kv_caches_base_addr[i][j] + scale * stride
+            assert start == caches[name][j][scale].data_ptr()
+            if draft:
+                assert scale == span // 128
+                draft_start = min(draft_start, start) if draft_start is not None else start
+            else:
+                end = start + (scale - 1) * stride + meta.block_lens[i][j]
+                target_end = max(target_end, end) if target_end is not None else end
+    assert target_end is not None and draft_start is not None and target_end <= draft_start
+
+
+@pytest.mark.parametrize(
+    "connector,options",
+    [
+        ("MooncakeConnectorV2", {"use_layerwise": True}),
+        ("MooncakeConnectorV2", {"decode": {"tp_size": 2}}),
+        ("MooncakePushConnector", {}),
+    ],
+)
+def test_dspark_private_transfer_fallback(monkeypatch, connector, options):
+    config, layers = _dspark_35b(monkeypatch)
+    config.additional_config["dspark_independent_block_pool"] = True
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector=connector,
+        kv_role="kv_consumer",
+        kv_connector_extra_config={"prefill": {"tp_size": 1}, "decode": {"tp_size": 1}, **options},
+    )
+    assert _plan(config, layers).kv_cache_groups[-1].manager_cls is DFlashSlidingWindowManager
+
+
 def _register(monkeypatch, tp, role, connector, replay):
     config, layers = _hybrid(monkeypatch, tp, replay=replay)
     config.kv_transfer_config = KVTransferConfig(kv_connector=connector, kv_role=role)
@@ -495,16 +566,7 @@ def _register(monkeypatch, tp, role, connector, replay):
     assert [set(g.layer_names) for g in target_groups] == [target_names]
     strides = {name: d.block_stride for d in plan.kv_cache_tensors for name in d.layers}
     assert len({strides[name] for name in target_names}) == 1
-    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
-    worker.vllm_config = config
-    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
-    worker.pcp_rank, worker.tp_rank, worker.tp_size, worker.dcp_size = 0, 0, tp, 1
-    worker.kv_cache_config = plan
-    worker.engine_id, worker.te_rpc_port = "engine-d", 9000
-    worker.block_size, worker.side_channel_host, worker.handshake_port = BLOCK, "127.0.0.1", 5000
-    monkeypatch.setattr(worker, "_register_transfer_buffers", lambda *_: None)
-    worker.register_kv_caches(caches)
-    meta = worker.xfer_handshake_metadata
+    meta = _register_mooncake_views(monkeypatch, config, plan, caches, tp, BLOCK)
     assert set(meta.layer_names) == set(layers)
     group_ids = {name: i for i, group in enumerate(groups) for name in group.layer_names}
     for i, name in enumerate(meta.layer_names):
