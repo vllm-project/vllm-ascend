@@ -185,8 +185,8 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
         assert config.model_config is target_config
         assert config.cache_config.cache_dtype == "fp8"
         assert not config.attention_config.use_non_causal
-        # Only GQA drafts bypass the shared cache.
-        assert select.cache_info().currsize == (1 if gqa else 2)
+        # Both GQA and MHA drafts leave only the target in the shared cache.
+        assert select.cache_info().currsize == 1
         assert select.cache_info().hits == 1
     finally:
         select.cache_clear()

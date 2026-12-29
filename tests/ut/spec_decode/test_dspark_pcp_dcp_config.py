@@ -190,14 +190,11 @@ def test_selector_cache_isolates_backbone_and_replicated_draft(monkeypatch):
         assert select.cache_info().currsize == 2
         assert select.cache_info().hits == 1
 
-        # With PCP off, a GQA draft needs its own lookup even when all cache keys match.
+        # With PCP off, a dense draft needs its own lookup even when all cache keys match.
         local = selector_cfg._replace(use_pcp=False)
         monkeypatch.setattr("vllm.platforms.current_platform.get_attn_backend_cls", lambda *a, **kw: backends.model_tag)
         for method in ("dspark", "dflash"):
             config = _config(pcp=1, dcp=1, use_mla=False, method=method)
-            config.speculative_config.draft_model_config.model_arch_config = SimpleNamespace(
-                total_num_attention_heads=32, total_num_kv_heads=8
-            )
             with set_current_vllm_config(config), set_model_tag(f"{method}_head"):
                 assert select(None, local, num_heads=8) == f"{method}_head"
         assert select(None, local, num_heads=8) == "local"

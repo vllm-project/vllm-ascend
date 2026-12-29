@@ -3131,7 +3131,7 @@ def _kimi_dflash_device_length_runner(draft_backend=AscendMLABackend, dcp_size=1
 
 
 @pytest.mark.parametrize("cann", [False, True])
-def test_gqa_dflash2_keeps_target_cpu_lengths(cann, monkeypatch):
+def test_dense_dflash2_keeps_target_cpu_lengths(cann, monkeypatch):
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
 
@@ -3146,7 +3146,6 @@ def test_gqa_dflash2_keeps_target_cpu_lengths(cann, monkeypatch):
     runner.model_config.hf_config.architectures = [runner.model_config.architecture]
     spec = runner.speculative_config
     spec.target_model_config = runner.model_config
-    spec.draft_model_config.model_arch_config = SimpleNamespace(total_num_attention_heads=32, total_num_kv_heads=8)
     runner.speculator.vllm_config = SimpleNamespace(model_config=runner.model_config, speculative_config=spec)
     runner.initialize_spec_cpu_length_sync()
     assert not runner._can_skip_spec_cpu_length_sync()

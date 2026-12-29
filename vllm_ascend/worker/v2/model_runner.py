@@ -76,7 +76,6 @@ from vllm_ascend.ascend_forward_context import (
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.backend_selector import (
     QWEN_FA3_TARGETS,
-    is_gqa_draft,
     supports_cann_device_lengths,
     supports_fa3_device_lengths,
 )
@@ -1562,17 +1561,15 @@ class NPUModelRunner(GPUModelRunner):
             for backend in draft_backends
         )
 
-        # A new GQA kernel must not opt its target into the generic FA3
+        # A new draft kernel must not opt its target into the generic FA3
         # shortcut or a model hook that recognizes CANN draft backends.
         self._cann_draft_requires_cpu_lengths = False
         spec = self.speculative_config
-        if not draft_backends or spec is None or spec.method not in ("dspark", "dflash"):
+        # The speculator has already applied the draft's DCP override.
+        draft_config = getattr(self.speculator, "vllm_config", None)
+        if not draft_backends or draft_config is None or spec is None or spec.method not in ("dspark", "dflash"):
             return
         model_tag = f"{spec.method}_head"
-        if not is_gqa_draft(spec, model_tag):
-            return
-        # The speculator has already applied the draft's DCP override.
-        draft_config = self.speculator.vllm_config
         if self._skip_fa3_cpu_length_sync:
             self._skip_fa3_cpu_length_sync = supports_fa3_device_lengths(draft_config, model_tag)
         elif callable(initialize_cpu_lengths) and all(

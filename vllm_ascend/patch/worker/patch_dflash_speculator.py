@@ -26,7 +26,7 @@ import vllm.v1.worker.gpu.spec_decode.dflash2.speculator as speculator2_module
 from vllm.compilation import backends
 from vllm.config import ParallelConfig, get_current_vllm_config_or_none
 
-from vllm_ascend.attention.backend_selector import is_gqa_draft
+from vllm_ascend.attention.backend_selector import is_flash_attn_draft
 from vllm_ascend.attention.utils import is_replicated_draft_model_tag
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
@@ -74,8 +74,7 @@ def _dflash_init_preserve_pcp(self, vllm_config, device):
 speculator_module.DFlashSpeculator.__init__ = _dflash_init_preserve_pcp
 speculator_module.replace = _preserve_pcp_replace
 
-# TODO: Remove this wrapper when vLLM handles replicated PCP and its cache
-# distinguishes draft layers from the target for identical selector arguments.
+# TODO(vllm-project/vllm#65643): Drop the PCP override when vLLM handles replicated drafts.
 _original_cached_get_attn_backend = selector_module._cached_get_attn_backend
 
 
@@ -84,10 +83,19 @@ def _cached_get_attn_backend(backend, attn_selector_config, *args, **kwargs):
     if is_replicated_draft_model_tag():
         if attn_selector_config.use_pcp:
             attn_selector_config = attn_selector_config._replace(use_pcp=False)
-        # The cache key omits model_tag and the draft's KV head count.
+        # A dense FIA target and a FlashAttention draft can share a cache key,
+        # including a C8 target and a floating-point draft with cache dtype auto.
+        # TODO: Drop the bypass when identical keys always select the same backend
+        # or vLLM distinguishes these routes in the cache.
         config = get_current_vllm_config_or_none()
         spec = config.speculative_config if config is not None else None
-        if spec is not None and is_gqa_draft(spec, backends.model_tag):
+        if (
+            spec is not None
+            and is_flash_attn_draft(spec, backends.model_tag)
+            and not attn_selector_config.use_mla
+            and not attn_selector_config.use_sparse
+            and not getattr(attn_selector_config, "use_compress", False)
+        ):
             return _original_cached_get_attn_backend.__wrapped__(backend, attn_selector_config, *args, **kwargs)
     return _original_cached_get_attn_backend(backend, attn_selector_config, *args, **kwargs)
 

@@ -20,8 +20,8 @@ from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
         ({}, True),
         ({"head_size": 128}, True),
         ({"model_type": "kimi-k31"}, True),
-        ({"supports_device_lengths": False}, False),
-        ({"device": AscendDeviceType.A2}, False),
+        ({"supports_device_lengths": False}, True),
+        ({"device": AscendDeviceType.A2}, True),
         ({"device": AscendDeviceType.A5}, False),
         ({"model_tag": "backbone"}, False),
         ({"has_config": False}, False),
@@ -69,7 +69,8 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
             decode_context_parallel_size=1,
         ),
         cache_config=SimpleNamespace(cache_dtype="int8"),
-        quant_config=SimpleNamespace(enable_c8_quant=True),
+        # The DSpark loader has replaced the C8 target recipe with the floating draft recipe.
+        quant_config=None,
     )
     profile = get_hardware_profile(options["device"])
     if not options["has_spec"]:

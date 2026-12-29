@@ -19,7 +19,7 @@ def selector_runtime(monkeypatch):
     source = root / "vllm_ascend/attention/backend_selector.py"
     tree = ast.parse(source.read_text())
     names = {
-        "is_gqa_draft",
+        "is_flash_attn_draft",
         "supports_cann_device_lengths",
         "_draft_uses_c8",
         "_is_supported_flash_attn_draft",

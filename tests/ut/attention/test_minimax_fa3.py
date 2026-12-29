@@ -158,7 +158,7 @@ def selection(monkeypatch, profiles):
             "_uses_minimax_fa3",
             "_uses_step5_fa3",
             "_uses_qwen_fa3",
-            "is_gqa_draft",
+            "is_flash_attn_draft",
             "_draft_uses_c8",
             "supports_fa3_device_lengths",
             "_is_supported_flash_attn_draft",
@@ -205,7 +205,7 @@ def test_minimax_routing_uses_explicit_model_config(selection, monkeypatch, tag)
     draft = NS(hf_config=NS(architectures=["DSparkMiniMaxDraftModel"]))
     for model in (target, draft, target):
         r.config.model_config = model
-        assert ("flash_attention_v3" in r.select()) == (model is draft)
+        assert ("flash_attention_v3" in r.select()) == (model is draft or tag == "dspark_head")
 
 
 @pytest.mark.parametrize(
@@ -529,8 +529,10 @@ def test_glm_dflash_local_draft_routing(selection, device, eager, fault, model_t
         r.selector.use_sparse = True
     elif fault == "no_model":
         r.config.model_config = None
-    actual = r.select()
-    assert ("flash_attention_v3" in actual) == (fault is None)
+    # The draft is replicated across PCP ranks and selected independently
+    # of the target architecture. Only layer constraints can disqualify it.
+    blocked = {"target_tag", "use_dcp", "quantized_draft_kv", "missing_operator", "target_attention"}
+    assert ("flash_attention_v3" in r.select()) == (fault not in blocked)
 
 
 @pytest.mark.parametrize("layout", ["NHD", "HND", "LBHNC", "BLHNC"])
