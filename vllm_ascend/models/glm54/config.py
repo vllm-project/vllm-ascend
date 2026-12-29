@@ -10,6 +10,7 @@ from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
 
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
+from vllm_ascend.hisparse.utils import is_hisparse_enabled
 from vllm_ascend.models.glm54.layout import Glm54Layout, expand_glm54_config, map_quantization_layers
 
 GLM54_INDEX_TOPK = 2048
@@ -72,6 +73,13 @@ class GlmLoopTextConfig(GlmMoeDsaConfig):
 
     @staticmethod
     def get_ascend_mla_backends():
+        from vllm.config import get_current_vllm_config_or_none
+
+        if is_hisparse_enabled(get_current_vllm_config_or_none()):
+            from vllm_ascend.models.glm54.attention import Glm54HiSparseIndexerBackend, Glm54HiSparseSFABackend
+
+            return Glm54HiSparseSFABackend, Glm54HiSparseIndexerBackend
+
         from vllm_ascend.models.glm54.attention import Glm54IndexerBackend, Glm54SFABackend
 
         return Glm54SFABackend, Glm54IndexerBackend
@@ -242,10 +250,29 @@ def validate_glm54_config(vllm_config):
         raise ValueError("GLM-5.4 requires BF16")
     if vllm_config.speculative_config is not None:
         raise ValueError("GLM-5.4 text generation does not support speculative decoding")
-    if vllm_config.kv_transfer_config is not None:
+    transfer = vllm_config.kv_transfer_config
+    # Core infers HiSparseConfig from a local connector after the model hook.
+    local_hisparse = (
+        transfer is not None and transfer.kv_connector == "HiSparseConnector" and transfer.kv_role == "kv_both"
+    )
+    if local_hisparse or is_hisparse_enabled(vllm_config):
+        if transfer is not None and not transfer.has_connector("HiSparseConnector"):
+            raise ValueError("GLM-5.4 supports only local HiSparse KV transfer")
+        # With prefix caching, Core adds Indexer offload after this hook
+        # without restoring the corresponding loop window.
+        if (
+            transfer is None
+            and vllm_config.cache_config.enable_prefix_caching
+            and getattr(vllm_config.attention_config.hisparse_config, "auto_total_host_mem_gib", None) is not None
+        ):
+            raise ValueError(
+                "GLM-5.4 HiSparse does not support auto_total_host_mem_gib with prefix caching. "
+                "Configure HiSparseConnector with host_pool_gib instead."
+            )
+        if cache_dtype not in ("int8", "fp8"):
+            raise ValueError("GLM-5.4 HiSparse requires packed C8 KV")
+    elif transfer is not None:
         raise ValueError("GLM-5.4 text generation requires colocated KV cache")
-    if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
-        raise ValueError("GLM-5.4 text generation does not support HiSparse")
     if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
         raise ValueError("GLM-5.4 text generation requires PCP=1 and DCP=1")
     if getattr(parallel, "enable_eplb", False):
