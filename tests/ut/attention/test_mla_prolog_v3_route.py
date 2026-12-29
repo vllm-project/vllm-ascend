@@ -121,7 +121,6 @@ def test_pcp_decode_and_prompt_rows_share_one_history_publication(
 def _make_impl(layer_index=0) -> AscendMLAImpl:
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
     impl.layer_name = f"model.layers.{layer_index}.self_attn.attn"
-    impl.use_flashmla = False
     impl._is_k3_dspark_draft = False
     impl.dcp_q_replicate_enabled = False
     impl.use_mla_rope = True
@@ -230,6 +229,7 @@ def _make_post_load_impl(monkeypatch, impl_type=AscendMLAImpl, *, layer_index=0)
     impl._pcp_decode_workspace = None
     impl.speculative_config = None
     impl._prolog_v3_weights = None
+    impl._flashmla_writer_buffers = None
     impl._dcp_current_kv_buffers = None
     impl._dcp_prefill_current_kv_buffers = None
     impl.q_a_layernorm = SimpleNamespace(weight=torch.ones(4), variance_epsilon=1e-6)
@@ -264,7 +264,9 @@ def _make_post_load_impl(monkeypatch, impl_type=AscendMLAImpl, *, layer_index=0)
     )
     owner = MLAAttention.__new__(MLAAttention)
     nn.Module.__init__(owner)
-    owner.attn_backend = mla_v1.AscendMLABackend
+    owner.attn_backend = (
+        mla_v1.AscendFlashMLABackend if isinstance(impl, mla_v1.AscendFlashMLAImpl) else mla_v1.AscendMLABackend
+    )
     owner.impl = impl
     owner.indexer = None
     owner.kv_cache_dtype = "auto"
@@ -1623,16 +1625,15 @@ def test_wide_draft_forward_uses_regular_projection_for_fused_cache():
 
 
 def test_dense_writer_prepares_weights_with_sparse_target(monkeypatch):
-    impl = _make_post_load_impl(monkeypatch)
+    impl = _make_post_load_impl(monkeypatch, mla_v1.AscendFlashMLAImpl)
     impl.vllm_config.parallel_config.decode_context_parallel_size = 1
     impl.vllm_config.model_config.hf_text_config.index_topk = 2048
-    impl.use_flashmla = True
-    impl._flashmla_writer_buffers = None
     assert enable_sfa(impl.vllm_config)
 
     impl.process_weights_after_loading(torch.bfloat16)
 
     assert impl._prolog_v3_weights is not None
+    assert impl._flashmla_writer_buffers is not None
 
 
 def test_fia_draft_skips_unused_prolog_weights_with_sparse_target(monkeypatch):
@@ -1641,10 +1642,11 @@ def test_fia_draft_skips_unused_prolog_weights_with_sparse_target(monkeypatch):
     config.model_config.hf_text_config.index_topk = 2048
     config.parallel_config.decode_context_parallel_size = 1
     assert enable_sfa(config)
-    assert not impl.use_flashmla and not impl.enable_mlapo
+    assert not impl.enable_mlapo
     cache = (torch.empty(2, BLOCK_SIZE, 1, 4), torch.empty(2, BLOCK_SIZE, 1, 2))
     assert not impl._cache_requires_prolog_v3_writer(cache)
 
     impl.process_weights_after_loading(torch.bfloat16)
 
     assert impl._prolog_v3_weights is None
+    assert impl._flashmla_writer_buffers is None

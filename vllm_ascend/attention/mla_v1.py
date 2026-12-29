@@ -1471,8 +1471,6 @@ class AscendMLAImpl(MLAAttentionImpl):
     understand this class
     """
 
-    use_flashmla: ClassVar[bool] = False
-
     # ``W_UV``/``W_UK_T`` are injected during ``process_weights_after_loading``
     # through ``replace_parameter``, which is ``setattr``-based and therefore
     # invisible to static analysis. These declarations are what let mypy resolve
@@ -1574,8 +1572,6 @@ class AscendMLAImpl(MLAAttentionImpl):
                 self.vllm_config, self.layer_name, kwargs.get("layer_quant_config")
             )
         self.fa_quant_layer = mla_quantization.fa_quant_layer
-        if self.fa_quant_layer and not self.use_flashmla:
-            raise ValueError("Quantized MLA layers require QuantFlashMLA. Quantized FIA fallback is unsupported.")
         self.dtype = mla_quantization.dtype
         self._is_k3_dspark_draft = mla_quantization.is_k3_dspark_draft
 
@@ -1587,8 +1583,17 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.mlapo_num_heads = self.num_heads
         self.mlapo_weight_quant_mode = 3
         self._mlapo_uses_native_weights = False
-        dflash_draft_window = kwargs.get("dflash_draft_window", False)
-        self.a3_mla_adapter = None
+        self.a3_mla_adapter: A3MLAAdapter | None = None
+        self._flashmla_strided_kv_writer = False
+        self._init_decode_backend(kwargs.get("dflash_draft_window", False))
+        self.use_a3_mla_sink = self.a3_mla_adapter is not None
+        self._flashmla_writer_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self._quant_flashmla_writer_scales: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._quant_flashmla_prolog_workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
+    def _init_decode_backend(self, dflash_draft_window: bool) -> None:
+        if self.fa_quant_layer:
+            raise ValueError("Quantized MLA layers require QuantFlashMLA. Quantized FIA fallback is unsupported.")
         if supports_a3_mla(
             self,
             is_a3=get_ascend_device_type() == AscendDeviceType.A3,
@@ -1606,23 +1611,6 @@ class AscendMLAImpl(MLAAttentionImpl):
                     sliding_window=self.sliding_window if dflash_draft_window else None,
                 )
                 self.a3_mla_adapter = A3MLAAdapter(config, *ops)
-        self.use_a3_mla_sink = self.a3_mla_adapter is not None
-        self._flashmla_writer_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-        self._flashmla_strided_kv_writer = self._enable_flashmla_strided_kv_writer()
-        self._quant_flashmla_writer_scales: tuple[torch.Tensor, torch.Tensor] | None = None
-        self._quant_flashmla_prolog_workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-
-    def _enable_flashmla_strided_kv_writer(self) -> bool:
-        return (
-            self.use_flashmla
-            # DSpARK can keep the target model config while building its draft.
-            and (self.is_draft_model or backends.model_tag == "dspark_head")
-            and getattr(self.speculative_config, "method", None) == "dspark"
-            and self.vllm_config.model_config.architecture in ("MistralLarge4ForCausalLM", "MistralLarge4DSparkModel")
-            and self.dtype == torch.bfloat16
-            and not (self.use_pcp or self.use_dcp)
-            and self.kv_a_layernorm is not None
-        )
 
     def _v_up_proj(self, x):
         # Convert from (N, B, L)/(N, B, 1, L) to (N, B, L)
@@ -1751,11 +1739,17 @@ class AscendMLAImpl(MLAAttentionImpl):
         elif not getattr(self, "use_dcp", False):
             self._prepare_prolog_v3_weights_after_loading()
         self._prepare_strided_kv_workspace()
-        if self.use_flashmla and (self.supports_prolog_v3_writer() or (self.fa_quant_layer and self.use_mla_rope)):
-            self._prepare_flashmla_writer_buffers()
-            if self.fa_quant_layer and self._quant_flashmla_prolog_workspace is None:
-                self._prepare_quant_flashmla_prolog_workspace()
         self._check_fused_preprocess_lora_compatibility()
+
+    def _get_prolog_v3_layer(self) -> MLAAttention | None:
+        config = self.vllm_config
+        layer = config.compilation_config.static_forward_context.get(self.layer_name)
+        if not isinstance(layer, MLAAttention):
+            return None
+        # Under an SFA target only FlashMLA drafts need the strided PROLOG writer.
+        if enable_sfa(config) and not issubclass(layer.get_attn_backend(), AscendFlashMLABackend):
+            return None
+        return layer
 
     def _check_fused_preprocess_lora_compatibility(self) -> None:
         # The final MLAPO flag includes the post-load weight-method fallback.
@@ -1773,11 +1767,9 @@ class AscendMLAImpl(MLAAttentionImpl):
         # Admit them using the same cache contract before LoRA manager setup.
         if not getattr(self, "use_mla_rope", False) or not self.supports_prolog_v3_writer():
             return
+        layer = self._get_prolog_v3_layer()
         config = self.vllm_config
-        if enable_sfa(config) and not self.use_flashmla:
-            return
-        layer = config.compilation_config.static_forward_context.get(self.layer_name)
-        if isinstance(layer, MLAAttention) and supports_strided_mla_cache(
+        if layer is not None and supports_strided_mla_cache(
             config, layer, layer.get_kv_cache_config(config).spec, require_workspace=False
         ):
             mark_fused_preprocess_lora_unsupported(self, "MLA PROLOG_V3")
@@ -1818,16 +1810,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         )
 
     def _prolog_v3_writer_workspace(self, num_tokens, kv_cache, slots):
-        """Stage interleaved components without copying the history cache."""
-        needs_dense_writer = any(cache.stride(1) != cache.shape[2] * cache.shape[3] for cache in kv_cache)
-        if not getattr(self, "use_flashmla", False) or not needs_dense_writer:
-            return kv_cache, slots, False
-        buffers = self._flashmla_writer_buffers
-        if buffers is None or num_tokens > buffers[2].numel():
-            raise RuntimeError("FlashMLA PROLOG writer workspace does not cover the scheduled token rows")
-        nope, rope, indices = buffers
-        num_blocks = cdiv(num_tokens, nope.shape[1])
-        return (nope[:num_blocks], rope[:num_blocks]), indices[:num_tokens], True
+        return kv_cache, slots, False
 
     def _prepare_quant_flashmla_prolog_workspace(self) -> None:
         """Prepare dense BF16 staging for native-weight C8 decode."""
@@ -1866,13 +1849,10 @@ class AscendMLAImpl(MLAAttentionImpl):
         # context. Preserve their existing lazy preparation contract.
         if not isinstance(get_offloader(), NoopOffloader) or not self.supports_prolog_v3_writer():
             return
+        attn_module = self._get_prolog_v3_layer()
+        if attn_module is None:
+            return
         config = self.vllm_config
-        # Avoid preparing unused PROLOG weights for FIA drafts under SFA targets.
-        if enable_sfa(config) and not self.use_flashmla:
-            return
-        attn_module = config.compilation_config.static_forward_context.get(self.layer_name)
-        if not isinstance(attn_module, MLAAttention):
-            return
         cache_spec = attn_module.get_kv_cache_config(config).spec
         if (
             self.is_pcp_decode_sharded
@@ -4308,4 +4288,32 @@ def _mla_nope_zero_rope(ref: torch.Tensor, rope_dim: int, cache: dict[tuple, tor
 
 
 class AscendFlashMLAImpl(AscendMLAImpl):
-    use_flashmla: ClassVar[bool] = True
+    def _init_decode_backend(self, dflash_draft_window: bool) -> None:
+        # DSpark can keep the target model config while building its draft.
+        self._flashmla_strided_kv_writer = (
+            (self.is_draft_model or backends.model_tag == "dspark_head")
+            and getattr(self.speculative_config, "method", None) == "dspark"
+            and self.vllm_config.model_config.architecture in ("MistralLarge4ForCausalLM", "MistralLarge4DSparkModel")
+            and self.dtype == torch.bfloat16
+            and not (self.use_pcp or self.use_dcp)
+            and self.kv_a_layernorm is not None
+        )
+
+    def _prepare_strided_kv_workspace(self) -> None:
+        super()._prepare_strided_kv_workspace()
+        if self.supports_prolog_v3_writer() or (self.fa_quant_layer and self.use_mla_rope):
+            self._prepare_flashmla_writer_buffers()
+            if self.fa_quant_layer and self._quant_flashmla_prolog_workspace is None:
+                self._prepare_quant_flashmla_prolog_workspace()
+
+    def _prolog_v3_writer_workspace(self, num_tokens, kv_cache, slots):
+        """Stage interleaved components without copying the history cache."""
+        needs_dense_writer = any(cache.stride(1) != cache.shape[2] * cache.shape[3] for cache in kv_cache)
+        if not needs_dense_writer:
+            return kv_cache, slots, False
+        buffers = self._flashmla_writer_buffers
+        if buffers is None or num_tokens > buffers[2].numel():
+            raise RuntimeError("FlashMLA PROLOG writer workspace does not cover the scheduled token rows")
+        nope, rope, indices = buffers
+        num_blocks = cdiv(num_tokens, nope.shape[1])
+        return (nope[:num_blocks], rope[:num_blocks]), indices[:num_tokens], True

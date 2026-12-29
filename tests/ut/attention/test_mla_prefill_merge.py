@@ -325,14 +325,12 @@ class TestMLAPrefillMerge(unittest.TestCase):
         ):
             profile.return_value.supports.return_value = True
             expected = mla_v1.MLAPrefillFlashAttn(*ops, 12, 192, 128)
-            for use_flashmla in (False, True):
-                impl.use_flashmla = use_flashmla
-                self.assertEqual(select([impl], torch.bfloat16), expected)
-                with patch.object(mla_v1.envs_vllm, "VLLM_BATCH_INVARIANT", True):
-                    self.assertIsNone(select([impl], torch.bfloat16))
-                impl.sliding_window = 1024
-                self.assertEqual(select([impl], torch.float16), expected)
-                impl.sliding_window = None
+            self.assertEqual(select([impl], torch.bfloat16), expected)
+            with patch.object(mla_v1.envs_vllm, "VLLM_BATCH_INVARIANT", True):
+                self.assertIsNone(select([impl], torch.bfloat16))
+            impl.sliding_window = 1024
+            self.assertEqual(select([impl], torch.float16), expected)
+            impl.sliding_window = None
             impl.fa_quant_layer = True
             impl.dtype = torch.float8_e4m3fn
             self.assertEqual(select([impl], torch.bfloat16), expected)

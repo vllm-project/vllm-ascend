@@ -33,6 +33,11 @@ def load(path, name, scope, owner=None):
     return scope[name]
 
 
+def bind_flashmla_writer(impl, scope):
+    workspace = load(MLA, "_prolog_v3_writer_workspace", scope, "AscendFlashMLAImpl")
+    impl._prolog_v3_writer_workspace = MethodType(workspace, impl)
+
+
 def scatter(*, key, value, key_cache, value_cache, slot_mapping):
     for row, slot in enumerate(slot_mapping.tolist()):
         if slot >= 0:
@@ -267,7 +272,6 @@ def test_prolog_writer_stages_interleaved_cache_and_preserves_guards(interleaved
     weights = {name: object() for name in ("weight_dq", "weight_uq_qr", "weight_uk", "weight_dkv_kr")}
     norm = SimpleNamespace(weight=SimpleNamespace(data=object()), variance_epsilon=1e-6)
     impl = SimpleNamespace(
-        use_flashmla=True,
         use_mla_rope=True,
         fa_quant_layer=False,
         q_a_layernorm=norm,
@@ -279,8 +283,8 @@ def test_prolog_writer_stages_interleaved_cache_and_preserves_guards(interleaved
         _prepare_prolog_v3_token=lambda x: (x, {}, weights),
         _flatten_prolog_rope_table=lambda x, _: x,
     )
+    bind_flashmla_writer(impl, scope)
     for name in (
-        "_prolog_v3_writer_workspace",
         "_run_prolog_v3",
         "_is_token_fused_mla_cache",
         "_validate_mla_cache_layout",
@@ -309,7 +313,6 @@ def test_prolog_writer_stages_interleaved_cache_and_preserves_guards(interleaved
 def test_flashmla_writer_workspace_preserves_addresses_and_rejects_overflow(page_size):
     scope = {"torch": torch, "cdiv": lambda x, y: (x + y - 1) // y}
     impl = SimpleNamespace(
-        use_flashmla=True,
         fa_quant_layer=False,
         _flashmla_writer_buffers=None,
         W_UV=torch.empty(1),
@@ -322,8 +325,9 @@ def test_flashmla_writer_workspace_preserves_addresses_and_rejects_overflow(page
             cache_config=SimpleNamespace(block_size=page_size),
         ),
     )
-    for name in ("_prepare_flashmla_writer_buffers", "_prolog_v3_writer_workspace"):
-        setattr(impl, name, MethodType(load(MLA, name, scope, "AscendMLAImpl"), impl))
+    bind_flashmla_writer(impl, scope)
+    prepare = load(MLA, "_prepare_flashmla_writer_buffers", scope, "AscendMLAImpl")
+    impl._prepare_flashmla_writer_buffers = MethodType(prepare, impl)
     impl._prepare_flashmla_writer_buffers()
     buffers = impl._flashmla_writer_buffers
     assert buffers[0].shape[1] == min(page_size, 1024)
@@ -418,7 +422,6 @@ def test_quant_flashmla_decode_prolog_writes_c8_cache_and_passes_packed_q(fallba
         kv_lora_rank=512,
         qk_rope_head_dim=64,
         v_head_dim=128,
-        use_flashmla=True,
         use_pcp=False,
         use_dcp=False,
         is_pcp_decode_sharded=False,
@@ -448,11 +451,11 @@ def test_quant_flashmla_decode_prolog_writes_c8_cache_and_passes_packed_q(fallba
     )
     for name in ("_quantize_flashmla_query", "_quantize_flashmla_kv_rows"):
         load(MLA, name, scope)
+    bind_flashmla_writer(impl, scope)
     for name in (
         "_forward_external_flashmla",
         "_unpack_prolog_decode_q",
         "_preprocess_quant_flashmla_with_prolog",
-        "_prolog_v3_writer_workspace",
         "_run_prolog_v3",
         "_validate_mla_cache_layout",
         "_is_token_fused_mla_cache",

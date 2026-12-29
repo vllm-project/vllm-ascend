@@ -406,7 +406,6 @@ def test_lora_strided_writer_restriction_precedes_dcp_workspace_allocation():
     impl.use_pcp = False
     impl.is_pcp_decode_sharded = False
     impl.use_dcp = True
-    impl.use_flashmla = False
     impl.use_mla_rope = True
     impl.dtype = torch.bfloat16
     impl.qk_rope_head_dim = 64
@@ -476,7 +475,6 @@ def test_mla_fused_preprocess_checks_weight_support(quant_method, device_type, e
 @pytest.mark.parametrize("scheme_type", [AscendW8A8LinearMethod, AscendW8A8MXFP8DynamicLinearMethod])
 def test_mla_nz_management_respects_hardware_profile(device_type, enable_mlapo, fa_quant_layer, scheme_type):
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
-    impl.use_flashmla = False
     impl.dcp_q_replicate_enabled = False
     profile = get_hardware_profile(device_type)
     impl.support_fp8_attention = profile.supports(HardwareCapability.FP8_ATTENTION)
@@ -524,7 +522,6 @@ def test_mla_nz_management_respects_hardware_profile(device_type, enable_mlapo, 
 )
 def test_mla_dynamic_int8_weight_whitelist(device_type, scheme_type, expected_enabled):
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
-    impl.use_flashmla = False
     impl.dcp_q_replicate_enabled = False
     profile = get_hardware_profile(device_type)
     impl.support_fp8_attention = profile.supports(HardwareCapability.FP8_ATTENTION)

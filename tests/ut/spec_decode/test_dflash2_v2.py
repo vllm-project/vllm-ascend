@@ -884,7 +884,6 @@ def test_dflash_context_only_prefill_does_not_read_mla_builders(monkeypatch, win
     impl = MagicMock(
         spec=dflash_module.AscendMLAImpl,
         sliding_window=128 if windowed else None,
-        use_flashmla=windowed,
     )
     layer = SimpleNamespace(get_attn_backend=lambda: backend, impl=impl)
     cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[layer_name])])
@@ -900,4 +899,5 @@ def test_dflash_context_only_prefill_does_not_read_mla_builders(monkeypatch, win
     assert speculator.attn_architecture == "MLA"
     assert not speculator.use_flashmla
     assert not speculator.use_a3_mla_sink
+    assert speculator._windowed_fia_layers == ()
     assert speculator._windowed_flashmla_builders == ()
