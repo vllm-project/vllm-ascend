@@ -1785,6 +1785,7 @@ class MockVllmConfig:
         self.model_config.get_num_layers = MagicMock(return_value=32)
         self.parallel_config.tensor_parallel_size = 2
         self.parallel_config.data_parallel_rank = 0
+        self.parallel_config.data_parallel_index = 0
         self.parallel_config.data_parallel_size = 1
         self.parallel_config.data_parallel_size_local = 1
         self.parallel_config.pipeline_parallel_size = 1
@@ -3261,6 +3262,32 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
     def tearDown(self):
         for p in self.patches:
             p.stop()  # type: ignore
+
+    def test_dp_replica_handshake_ports_match_scheduler(self):
+        module = sys.modules[MooncakeConnectorWorker.__module__]
+        with (
+            patch.object(module, "init_ascend_config"),
+            patch.object(module, "get_tensor_model_parallel_rank") as tp_rank,
+        ):
+            for independent in (True, False):
+                ports = []
+                for index in range(2):
+                    config = MockVllmConfig()
+                    parallel = config.parallel_config
+                    # Dense replicas are independent DP=1 engines with compute rank zero.
+                    parallel.data_parallel_index = index
+                    parallel.data_parallel_rank = 0 if independent else index
+                    parallel.data_parallel_rank_local = index
+                    parallel.data_parallel_size = parallel.data_parallel_size_local = 1 if independent else 2
+                    engine_id = f"engine-{index}"
+                    scheduler = MooncakeConnectorScheduler(config, engine_id, MockKVCacheConfig())
+                    for rank in range(parallel.tensor_parallel_size):
+                        with self.subTest(independent=independent, dp=index, tp=rank):
+                            tp_rank.return_value = rank
+                            worker = MooncakeConnectorWorker(config, engine_id, MockKVCacheConfig())
+                            self.assertEqual(worker.handshake_port, scheduler.side_channel_port + rank)
+                            ports.append(worker.handshake_port)
+                self.assertEqual(ports, [5000, 5001, 5002, 5003])
 
     def test_register_kv_caches_producer(self):
         worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
