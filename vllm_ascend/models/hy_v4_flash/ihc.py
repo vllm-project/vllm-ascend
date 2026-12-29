@@ -100,14 +100,7 @@ def _inverse_rms(
     default = None if precise_only else squares.mean(-1, keepdim=True)
 
     # Use power-of-two tiles to match single-row rounding during eager decode.
-    if (
-        precise_only
-        and not mean_workers
-        and getattr(batch, "eager_prompt_tokens_cpu", None) is not None
-        and squares.device.type == "npu"
-        and squares.is_contiguous()
-        and is_950()
-    ):
+    if precise_only and not mean_workers and batch.eager_prompt_tokens_cpu is not None:
         means = torch.empty((squares.shape[0], 1), dtype=squares.dtype, device=squares.device)
         start = 0
         while start < squares.shape[0]:

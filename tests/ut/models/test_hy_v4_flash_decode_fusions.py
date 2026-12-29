@@ -55,7 +55,9 @@ def test_ihc_decode_configuration_is_automatic(monkeypatch):
 
 
 def test_ihc_rms_uses_global_query_boundaries_on_sequence_shards(monkeypatch):
-    metadata = SimpleNamespace(query_start_loc=(0, 7, 11), precise_decode_reqs=(False, True))
+    metadata = SimpleNamespace(
+        query_start_loc=(0, 7, 11), precise_decode_reqs=(False, True), eager_prompt_tokens_cpu=None
+    )
     monkeypatch.setattr(ihc, "get_flash_attention_metadata", lambda layer_name=None: metadata)
     rows = torch.arange(16 * 33, dtype=torch.float32).view(16, 33) / 7
     eps = 1e-5
@@ -75,16 +77,11 @@ def test_ihc_mean_tiles_only_for_eager_decode(monkeypatch, eager, rows, tiles):
     batch = SimpleNamespace(
         query_start_loc=(0, rows),
         precise_decode_reqs=(True,),
-        prefill_reqs=(False,),
         eager_prompt_tokens_cpu=(1,) if eager else None,
     )
     monkeypatch.setattr(ihc, "get_flash_attention_metadata", lambda _: batch)
-    monkeypatch.setattr(ihc, "is_950", lambda: True)
-    x = torch.ones(rows, 12288).as_subclass(NpuTensor)
-    with (
-        patch.object(torch, "empty", return_value=torch.empty(rows, 1)),
-        patch.object(torch, "mean", wraps=torch.mean) as mean,
-    ):
+    x = torch.ones(rows, 12288)
+    with patch.object(torch, "mean", wraps=torch.mean) as mean:
         result = ihc._inverse_rms(x, 0.0)
     assert [call.args[0].shape[0] for call in mean.call_args_list] == tiles
     assert torch.equal(result, torch.ones(rows, 1))
