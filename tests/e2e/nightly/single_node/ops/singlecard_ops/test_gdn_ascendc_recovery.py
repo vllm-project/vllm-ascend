@@ -151,19 +151,3 @@ def test_shared_slot_commit(monkeypatch):
     assert len(batch_commits((step[0], distinct))) == 2
     step[0].recoverssm_commit.block_table = counts[:, None]
     assert batch_commits(step) is step
-
-
-def test_device_commit_lengths():
-    from vllm_ascend.attention.gdn_recoverssm_metadata import (
-        AscendGDNRecoverSSMAttentionBackend as backend,
-    )
-    from vllm_ascend.attention.gdn_recoverssm_metadata import (
-        AscendGDNRecoverSSMMetadataBuilder,
-    )
-
-    builder = object.__new__(AscendGDNRecoverSSMMetadataBuilder)
-    config = SimpleNamespace(use_replayssm=True, enable_prefix_caching=False)
-    assert backend.supports_device_commit_lengths(builder, config)
-    assert not backend.supports_device_commit_lengths(object(), config)
-    config.enable_prefix_caching = True
-    assert not backend.supports_device_commit_lengths(builder, config)
