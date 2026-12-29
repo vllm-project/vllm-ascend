@@ -17,7 +17,8 @@
 
 import torch
 import torch.distributed as dist
-from vllm.distributed.device_communicators.base_device_communicator import DeviceCommunicatorBase
+import torch_npu
+from vllm.distributed.device_communicators.base_device_communicator import DeviceCommunicatorBase, Handle
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -204,6 +205,9 @@ class NPUCommunicator(DeviceCommunicatorBase):
                         self.unique_name,
                         self.quantized_ar.min_numel,
                     )
+
+    def batch_p2p(self, p2p_ops: list[dist.P2POp]) -> list[Handle]:
+        return torch_npu.distributed.fused_isend_irecv(p2p_ops)
 
     def retire_device_collectives(self) -> DeviceCommunicatorBase:
         # vLLM #68132 retires DP, EP and optionally EPLB after redistribution.
