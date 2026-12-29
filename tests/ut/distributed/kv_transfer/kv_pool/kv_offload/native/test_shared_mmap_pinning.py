@@ -55,7 +55,7 @@ def test_registers_real_mmap_ranges_without_copy(pin_ops, slot_only):
         rank=2,
         kv_bytes_per_chunk=4 * page_size,
         cpu_page_size=page_size,
-        **({} if vllm_version_is("0.35.0") else {"unlink_owner": False}),
+        **({} if vllm_version_is("0.36.0") else {"unlink_owner": False}),
     )
     worker = _worker(region)
     use_slots = slot_only and hasattr(region, "iter_worker_slot_ranges")
@@ -297,7 +297,7 @@ def test_unpin_retry_does_not_unregister_released_ranges_twice(pin_ops):
     assert not worker._mmap_pinned
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="vLLM #53073 introduced generation-aware region cleanup")
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="vLLM #53073 introduced generation-aware region cleanup")
 def test_worker_cleanup_preserves_replacement_region():
     page_size = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     region = SharedOffloadRegion(
@@ -376,7 +376,7 @@ def test_failed_constructor_keeps_registered_mapping_alive(monkeypatch, pin_ops,
             rank=0,
             kv_bytes_per_chunk=2 * page_size,
             cpu_page_size=page_size,
-            **({} if vllm_version_is("0.35.0") else {"unlink_owner": False}),
+            **({} if vllm_version_is("0.36.0") else {"unlink_owner": False}),
         )
         region_ref = weakref.ref(region)
         mapping_ref = weakref.ref(region.mmap_obj)
@@ -412,7 +412,7 @@ def test_failed_constructor_keeps_registered_mapping_alive(monkeypatch, pin_ops,
         assert len(unregister_attempts) == (expected_attempts if release_failure == "unregister" else 0)
         assert region_ref() is not None
         assert not Path(path).exists()
-        assert not (region_ref()._creator if vllm_version_is("0.35.0") else region_ref()._created_for_peers)
+        assert not (region_ref()._creator if vllm_version_is("0.36.0") else region_ref()._created_for_peers)
         mapping = mapping_ref()
         assert mapping is not None and not mapping.closed
         mapping[0] = 73
@@ -457,7 +457,7 @@ def test_failed_worker_process_unlinks_only_creator_files(monkeypatch, pin_ops, 
     if hasattr(region_mod, "_MIN_SEGMENT_BYTES"):
         monkeypatch.setattr(region_mod, "_MIN_SEGMENT_BYTES", page_size)
         kwargs["num_segments"] = 4
-    if not vllm_version_is("0.35.0"):
+    if not vllm_version_is("0.36.0"):
         kwargs["unlink_owner"] = False
     engine_id = f"pin-exit-ut-{uuid4().hex}"
     original_creator = None if creator else SharedOffloadRegion(engine_id=engine_id, **kwargs)
@@ -486,7 +486,7 @@ def test_failed_worker_process_unlinks_only_creator_files(monkeypatch, pin_ops, 
     def fail_in_child():
         receive.close()
         region = SharedOffloadRegion(engine_id=engine_id, **kwargs)
-        assert (region._creator if vllm_version_is("0.35.0") else region._created_for_peers) is creator
+        assert (region._creator if vllm_version_is("0.36.0") else region._created_for_peers) is creator
         paths = [entry[0] for entry in getattr(region, "_segments", [(region.mmap_path, 0, 0)])]
         caches = SimpleNamespace(
             tensors=[SimpleNamespace(tensor=torch.empty((4, 4), dtype=torch.int8), page_size_bytes=4)],
@@ -545,7 +545,7 @@ def test_failed_shutdown_unlinks_creator_files_without_unmapping(pin_ops, failur
         rank=0,
         kv_bytes_per_chunk=page_size,
         cpu_page_size=page_size,
-        **({} if vllm_version_is("0.35.0") else {"unlink_owner": False}),
+        **({} if vllm_version_is("0.36.0") else {"unlink_owner": False}),
     )
     worker = _worker(region)
     worker._store_handler = SimpleNamespace(shutdown=Mock())
@@ -557,7 +557,7 @@ def test_failed_shutdown_unlinks_creator_files_without_unmapping(pin_ops, failur
         with pytest.raises(RuntimeError, match="release failed"):
             worker.shutdown()
         assert not Path(region.mmap_path).exists()
-        assert not (region._creator if vllm_version_is("0.35.0") else region._created_for_peers)
+        assert not (region._creator if vllm_version_is("0.36.0") else region._created_for_peers)
         assert not region.mmap_obj.closed
         assert worker._pinned_tensors
         region.mmap_obj[0] = 91
