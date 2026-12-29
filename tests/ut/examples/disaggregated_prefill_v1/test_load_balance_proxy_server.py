@@ -596,7 +596,7 @@ def test_usage_cached_tokens(proxy_server):
     )
     usage_chunk = (
         b'data: {"id":"x","choices":[],"usage":{"prompt_tokens":10,'
-        b'"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":10}}\n\n'
+        b'"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":10}}}\n\n'
     )
     _set_script(
         MOCK_DECODE_PORT,
@@ -619,7 +619,7 @@ def test_usage_cached_tokens_without_prefiller_details(proxy_server):
     _set_script(MOCK_PREFILL_PORT, [])
     usage_chunk = (
         b'data: {"id":"x","choices":[],"usage":{"prompt_tokens":10,'
-        b'"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":10}}\n\n'
+        b'"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":10}}}\n\n'
     )
     _set_script(
         MOCK_DECODE_PORT,
