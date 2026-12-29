@@ -538,7 +538,8 @@ class AscendSFABackend(AttentionBackend):
             from vllm_ascend.attention.sfa_hisparse import AscendHiSparseMetadataBuilder
 
             return AscendHiSparseMetadataBuilder
-        if get_ascend_config().sparse_kv_offload_config.enabled:
+        ascend_config = get_ascend_config()
+        if ascend_config.sparse_kv_offload_config.enabled:
             from vllm_ascend.attention.sfa_kv_offload import AscendSFAKVOffloadMetadataBuilder
 
             return AscendSFAKVOffloadMetadataBuilder
@@ -551,6 +552,14 @@ class AscendSFABackend(AttentionBackend):
 
             if is_pcp_enabled(vllm_config):
                 return AscendSFAPCPDCPMetadataBuilder
+            if getattr(ascend_config, "sfa_dcp_on_demand_kv", False) is True:
+                from vllm_ascend.attention.context_parallel.sfa_dcp_on_demand import (
+                    AscendSFADCPSelectedMetadataBuilder,
+                    is_on_demand_config,
+                )
+
+                if is_on_demand_config(vllm_config):
+                    return AscendSFADCPSelectedMetadataBuilder
             return AscendSFADCPMetadataBuilder
         return AscendSFAMetadataBuilder
 
@@ -570,13 +579,23 @@ class AscendSFABackend(AttentionBackend):
             from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 
             return AscendHiSparseImpl
-        if get_ascend_config().sparse_kv_offload_config.enabled:
+        ascend_config = get_ascend_config()
+        if ascend_config.sparse_kv_offload_config.enabled:
             from vllm_ascend.attention.sfa_kv_offload import AscendSFAKVOffloadImpl
 
             return AscendSFAKVOffloadImpl
-        if enable_sfa_dcp(get_current_vllm_config()):
+        vllm_config = get_current_vllm_config()
+        if enable_sfa_dcp(vllm_config):
             from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl
 
+            if getattr(ascend_config, "sfa_dcp_on_demand_kv", False) is True and not is_pcp_enabled(vllm_config):
+                from vllm_ascend.attention.context_parallel.sfa_dcp_on_demand import (
+                    AscendSFADCPSelectedImpl,
+                    is_on_demand_config,
+                )
+
+                if is_on_demand_config(vllm_config):
+                    return AscendSFADCPSelectedImpl
             return AscendSFADCPImpl
         return AscendSFAImpl
 
@@ -1851,7 +1870,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             topk_indices = topk_indices.unsqueeze(1)
         return topk_indices
 
-    def _update_indexcache_topk_indices(self, topk_indices: torch.Tensor) -> None:
+    def _update_indexcache_topk_indices(self, topk_indices: torch.Tensor, attn_metadata: M | None = None) -> None:
         if self.topk_indices_buffer is None:
             return
         num_tokens = topk_indices.shape[0]
@@ -2462,7 +2481,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             if self.skip_topk:
                 topk_indices = self._get_indexcache_topk_indices(topk_num_tokens)
             elif self.use_index_cache and has_local_query:
-                self._update_indexcache_topk_indices(topk_indices)
+                self._update_indexcache_topk_indices(topk_indices, attn_metadata)
         elif self.skip_topk:
             # Static shared-index layers keep no runtime indexer cache and
             # only reuse the shared top-k indices.

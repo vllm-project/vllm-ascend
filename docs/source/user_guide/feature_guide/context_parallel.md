@@ -181,6 +181,42 @@ Standalone DCP reuses only the TP ranks and does not increase the world size.
 - For GQA/MQA models:
     - Decode Context Parallelism (DCP) is not supported. GQA/MQA models must keep `decode_context_parallel_size=1`.
 
+#### On-demand KV gathering { #on-demand-kv-gathering }
+
+For long prefills, several sparse attention layers can reuse the same top-k indices. With `sfa_dcp_on_demand_kv` enabled, the layer that computes the indices (the leader) still gathers full pages. Each eligible layer that reuses the indices (a follower) gathers its own KV rows for the union of the selected positions. This changes communication between DCP ranks. It leaves the persistent KV shards, host cache loading and decode unchanged.
+
+Set both TP and DCP to the same size (2, 4 or 8) and keep PCP=1. Use the same build and settings on every DCP rank. This path requires Ascend A3 (Ascend910_9382 or Ascend910_9391), 128-token kernel pages and a replicated indexer.
+
+All ranks must agree on layer roles, request order, top-k indices, the union of valid selected positions and the compact page mapping. This requirement also applies when using a KV connector, including layerwise loading. Each rank computes its own plan without a runtime AllReduce. A mismatch can cause incorrect results or a stalled AllGather. The KV loading path must handle failed or partial loads consistently across ranks before attention runs. Leave `sfa_dcp_on_demand_kv` disabled if your deployment cannot guarantee this.
+
+The backend groups layers by their shared index buffer in model order. Each follower needs a leader that writes that buffer, or an input from the preceding pipeline stage when the stage starts with a shared layer. Layers sharing a buffer must use the same tensor object. Separate views of the same storage are rejected during initialization. Each new write waits for outstanding readers on other streams and replaces the previous selection plan.
+
+The extension must include the A3 SFA DCP operators for the chosen group size and Triton must be available. At initialization, each on-demand metadata builder combines one INT32 support flag across the DCP CPU group with a MIN AllReduce. If any rank lacks support or an eligible follower, the entire group uses standard DCP for that builder. Disabling the feature skips this collective. Layers with a sharded indexer, NoPE or TurboQuant keep their standard path.
+
+The transfer supports separate BF16 or FP16 KV and RoPE fields, and packed INT8 or FP8 caches. It preserves the stored bits without quantizing or dequantizing the data. Use the standard cache allocator on every rank. Fields must use ordinary ND or NCHW storage with a contiguous last dimension. Padding between rows or pages and different local alignments are supported.
+
+On-demand gathering is off by default. To enable it with the default thresholds, include the following settings in `--additional-config`.
+
+```json
+{
+  "sfa_dcp_on_demand_kv": true,
+  "sfa_dcp_on_demand_min_seq_len": 102400,
+  "sfa_dcp_on_demand_min_prefix_hit_rate": 0.99
+}
+```
+
+The metadata builder checks each request at every prefill step. Let `L` be the sequence length through the current step and `Q` the number of new tokens in that step. The prefix hit rate is `(L - Q) / L`. The computed prefix includes earlier prefill chunks of the same request even when prefix caching is disabled.
+
+With the default thresholds, a request qualifies when `L` is at least 102,400 tokens (100K) and the prefix hit rate is at least 99%. For example, at `L = 102400`, a query of 1,024 tokens qualifies at exactly 99%. A query of 1,025 tokens uses full pages.
+
+In a prefill batch that uses both routes, ranks gather full pages first and exclude those pages from the selected rows, including pages shared by several requests. Both results use the same compact block table and one attention call per layer. Batches that include decode tokens, full graph execution and stream capture keep the standard DCP path. Attention running eagerly in `PIECEWISE` mode can use on-demand gathering.
+
+When the first follower's on-demand metadata is available, the leader starts planning as soon as it publishes the top-k indices, even if only some requests qualify. The device marks selected positions and excludes pages gathered in full. For each DCP rank, `CountAndScan` counts the remaining rows in each tile and computes a running total. The device asynchronously copies one INT32 total per rank to the host. If the batch uses both routes, the first follower starts the full-page AllGather once its KV is ready, before waiting for the counts. The first follower uses the largest count to size the selected-row AllGather and builds the slot mappings. Later followers reuse the mappings and send their own KV data.
+
+Within a step, each attention metadata group can retain one pair of send and receive buffers for reuse if their combined size is at most 1 GiB. Larger transfers use temporary buffers. This threshold does not limit peak memory.
+
+The potential savings depend on the union of top-k positions across the query rows and the busiest rank. A long history alone does not guarantee a speedup. Compare forward latency and peak device memory with the option off and on for the same prompts, chunk sizes and cache state.
+
 #### Combining PCP and DCP { #combining-pcp-and-dcp }
 
 When both PCP and DCP are enabled (`prefill_context_parallel_size>1` and `decode_context_parallel_size>1`), their supported sizes depend on the attention backend. The standalone DCP constraints above do not apply to this topology. Here, `PCP_SIZE` is `prefill_context_parallel_size`, `DCP_SIZE` is `decode_context_parallel_size`, and `TP_SIZE` is `tensor_parallel_size`:

@@ -775,6 +775,9 @@ class AscendConfig:
             "kv_pool_range_debug": false,
             "kv_pool_get_merge_layers": 1,
             "sfa_dcp_force_tmajor_restore": false,
+            "sfa_dcp_on_demand_kv": false,
+            "sfa_dcp_on_demand_min_seq_len": 102400,
+            "sfa_dcp_on_demand_min_prefix_hit_rate": 0.99,
             "enable_force_eplb": false,
             "force_eplb_peak_to_mean": 1.0,
             "enable_pcp_o_proj_weight_sharding": true,
@@ -914,6 +917,9 @@ class AscendConfig:
     kv_pool_range_debug: bool = False
     kv_pool_get_merge_layers: int = Field(default=1, ge=1, strict=True)
     sfa_dcp_force_tmajor_restore: bool = False
+    sfa_dcp_on_demand_kv: bool = Field(default=False, strict=True)
+    sfa_dcp_on_demand_min_seq_len: int = Field(default=102400, ge=0, strict=True)
+    sfa_dcp_on_demand_min_prefix_hit_rate: float = Field(default=0.99, ge=0.0, le=1.0, strict=True, allow_inf_nan=False)
     enable_force_eplb: bool = False
     force_eplb_peak_to_mean: float = Field(default=1.0, strict=True, ge=1.0, allow_inf_nan=False)
     enable_pcp_o_proj_weight_sharding: bool = True

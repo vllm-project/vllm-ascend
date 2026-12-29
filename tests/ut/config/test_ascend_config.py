@@ -1003,6 +1003,9 @@ class TestAscendConfig(TestBase):
         # No additional config given, check the default value here.
         ascend_config = init_ascend_config(test_vllm_config)
         self.assertFalse(ascend_config.multistream_overlap_shared_expert)
+        self.assertIs(ascend_config.sfa_dcp_on_demand_kv, False)
+        self.assertEqual(ascend_config.sfa_dcp_on_demand_min_seq_len, 102400)
+        self.assertEqual(ascend_config.sfa_dcp_on_demand_min_prefix_hit_rate, 0.99)
         self.assertEqual(ascend_config.weight_nz_mode, 1)
         # 0 = let the MegaMoe operator auto-compute the receive capacity.
         self.assertEqual(ascend_config.mega_moe_max_tokens, 0)
@@ -1121,6 +1124,9 @@ class TestAscendConfig(TestBase):
             "enable_force_eplb": True,
             "eplb_config": {"load_collection_phase": "decode"},
             "refresh": True,
+            "sfa_dcp_on_demand_kv": True,
+            "sfa_dcp_on_demand_min_seq_len": 0,
+            "sfa_dcp_on_demand_min_prefix_hit_rate": 0.0,
             "xlite_graph_config": {"enabled": False, "full_mode": True},
             "finegrained_tp_config": {"lmhead_tensor_parallel_size": "0"},
             "mega_moe_max_tokens": 32768,
@@ -1129,6 +1135,9 @@ class TestAscendConfig(TestBase):
         self.assertEqual(ascend_config.eplb_config.load_collection_phase, "decode")
         self.assertTrue(ascend_config.multistream_overlap_shared_expert)
         self.assertTrue(ascend_config.enable_force_eplb)
+        self.assertIs(ascend_config.sfa_dcp_on_demand_kv, True)
+        self.assertEqual(ascend_config.sfa_dcp_on_demand_min_seq_len, 0)
+        self.assertEqual(ascend_config.sfa_dcp_on_demand_min_prefix_hit_rate, 0.0)
         self.assertEqual(ascend_config.mega_moe_max_tokens, 32768)
 
         ascend_compilation_config = ascend_config.ascend_compilation_config
@@ -2452,6 +2461,20 @@ class TestTopLevelSwitchTypeValidation(TestBase):
                 clear_enable_sp()
 
         return wrapper
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_sfa_dcp_on_demand_rejects_invalid_values(self, mock_fix):
+        for key, values in (
+            ("sfa_dcp_on_demand_kv", (1, "true")),
+            ("sfa_dcp_on_demand_min_seq_len", (-1, True, 1.0, "0")),
+            ("sfa_dcp_on_demand_min_prefix_hit_rate", (-0.01, 1.01, True, "0.99", math.nan, math.inf, -math.inf)),
+        ):
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    vc = VllmConfig(additional_config={key: value})
+                    with self.assertRaisesRegex(ValidationError, key):
+                        init_ascend_config(vc)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
