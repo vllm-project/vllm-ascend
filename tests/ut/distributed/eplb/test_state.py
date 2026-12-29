@@ -25,6 +25,7 @@ from vllm_ascend.distributed.eplb.eplb_state import (
 )
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
+from vllm_ascend.utils import vllm_version_is
 
 
 def test_update_mapping_refreshes_ascend_routing_without_replacing_state():
@@ -209,7 +210,8 @@ def test_add_model_snapshots_the_placement_on_every_profile(monkeypatch, device)
     """
     monkeypatch.setattr(eplb_state, "get_current_hardware_profile", lambda: get_hardware_profile(device))
     monkeypatch.setattr(eplb_state, "get_ep_group", lambda: SimpleNamespace(world_size=2))
-    monkeypatch.setattr(upstream_eplb_state.EplbState, "add_model", lambda *_, **__: None)
+    add_model = MagicMock()
+    monkeypatch.setattr(upstream_eplb_state.EplbState, "add_model", add_model)
     model_config = MagicMock()
     model_config.compute_hash.return_value = "target"
     model_config.compile_factors.return_value = {"identity": "target"}
@@ -229,6 +231,11 @@ def test_add_model_snapshots_the_placement_on_every_profile(monkeypatch, device)
     snapshot = state.model_states["target"]._allgather_physical_map
     torch.testing.assert_close(snapshot, physical)
     assert snapshot is not physical
+
+    if not vllm_version_is("0.36.0"):
+        draft = object()
+        state.add_model(draft, model_config, model_name="draft", is_draft=True)
+        add_model.assert_called_with(draft, model_config, model_name="draft", is_draft=True)
 
 
 def test_first_commit_discards_load_history_on_a_non_allgather_profile():
