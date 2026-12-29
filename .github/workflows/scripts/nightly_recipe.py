@@ -1,4 +1,4 @@
-"""Render a published single-node or dual-node PD Recipe into a temporary SIT config."""
+"""Render a published Recipe into a temporary single- or multi-node SIT config."""
 
 import argparse
 import json
@@ -27,7 +27,7 @@ ENV_REFERENCE_PATTERN = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_
 
 def recipe_url(recipe: dict[str, Any]) -> str:
     model = quote(recipe["hf_id"], safe="/")
-    if recipe.get("deploy_type") == "pd_cluster":
+    if recipe.get("deploy_type") in ("pd_cluster", "multi_node"):
         return f"{RECIPE_SITE}/{model}/presets/{quote(recipe['preset'], safe='')}.json"
     query = urlencode(
         {
@@ -140,15 +140,72 @@ def render_single_node(config: dict[str, Any], render: dict[str, Any]) -> dict[s
     return {**config, "test_cases": cases}
 
 
-def pd_flag(argv: list[str], flag: str, default: str | None = None) -> str:
+def serve_flag(argv: list[str], flag: str, default: str | None = None) -> str:
     for index, arg in enumerate(argv):
         if arg == flag and index + 1 < len(argv) and not argv[index + 1].startswith("--"):
             return argv[index + 1]
         if arg.startswith(f"{flag}="):
             return arg.split("=", 1)[1]
     if default is None:
-        raise ValueError(f"PD Recipe is missing {flag}")
+        raise ValueError(f"Recipe is missing {flag}")
     return default
+
+
+def render_multi_node(config: dict[str, Any], render: dict[str, Any]) -> dict[str, Any]:
+    """Run one colocated TP group per host behind the head's internal DP endpoint."""
+    recipe = config["recipe"]
+    if any(render.get(key) != recipe[key] for key in ("hardware", "variant", "preset")):
+        raise ValueError("Recipe selection differs from the requested multi-node preset")
+    workers = render["worker_argvs"]
+    if (
+        render.get("strategy") != "multi_node_dep"
+        or config.get("dp_load_balancing") != "internal"
+        or config.get("disaggregated_prefill")
+        or config["num_nodes"] != 2
+        or render["node_count"] != config["num_nodes"]
+        or len(workers) != 1
+    ):
+        raise ValueError("Multi-node Recipe requires two colocated internal DP nodes")
+
+    incompatible_flags = {
+        "--data-parallel-rank",
+        "--data-parallel-external-lb",
+        "--data-parallel-hybrid-lb",
+        "--data-parallel-multi-port-external-lb",
+        "--kv-transfer-config",
+    }
+    deployment = []
+    for rank, command in enumerate([render["head_argv"], *workers]):
+        argv, env = serve_launch({"argv": command, "env": render["env"]})
+        flags = {arg.partition("=")[0].replace("_", "-") for arg in argv if arg.startswith("--")}
+        if (
+            argv[2] != config["model"]
+            or serve_flag(argv, "--data-parallel-address") != "$HEAD_IP"
+            or int(serve_flag(argv, "--data-parallel-size")) != config["num_nodes"]
+            or int(serve_flag(argv, "--data-parallel-size-local")) != 1
+            or int(serve_flag(argv, "--tensor-parallel-size")) != config["npu_per_node"]
+            or int(serve_flag(argv, "--data-parallel-start-rank", "0")) != rank
+            or ("--headless" in flags) != (rank != 0)
+            or flags & incompatible_flags
+        ):
+            raise ValueError(f"Recipe launch differs from the SIT checkpoint or internal DP topology on node {rank}")
+        if rank and any(
+            serve_flag(argv, flag) != serve_flag(render["head_argv"], flag)
+            for flag in ("--port", "--data-parallel-rpc-port")
+        ):
+            raise ValueError("Recipe nodes must agree on the API and DP RPC ports")
+
+        # Internal DP resolves MASTER_IP and the local NIC inside each pod.
+        # SIT queries the checkpoint name and resets prefix caches between benchmarks.
+        args = sit_server_args(argv[3:])
+        args = [arg.replace("$HEAD_IP", "$MASTER_IP") for arg in args]
+        deployment.append(
+            {
+                "envs": {**env, "SERVER_PORT": serve_flag(argv, "--port"), "VLLM_SERVER_DEV_MODE": "1"},
+                "server_cmd": shlex.join([*argv[:3], "--host", "0.0.0.0", *args]),
+            }
+        )
+    return {**config, "deployment": deployment}
 
 
 def _resolve_single_node_ip() -> str:
@@ -349,21 +406,21 @@ def render_pd_cluster(config: dict[str, Any], render: dict[str, Any]) -> dict[st
         expected_address = f"${role.upper()}_NODE_1"
         if (
             argv[2] != config["model"]
-            or pd_flag(argv, "--data-parallel-address") != expected_address
+            or serve_flag(argv, "--data-parallel-address") != expected_address
             or "--data-parallel-multi-port-external-lb" not in argv
             or any(arg == "--data-parallel-rank" or arg.startswith("--data-parallel-rank=") for arg in argv)
         ):
             raise ValueError(f"PD Recipe launch does not match the SIT checkpoint or multi-port mode for {role}")
         nodes[index] = {
             "node_index": index,
-            "port_start": int(pd_flag(argv, "--port")),
-            "dp_rpc_port": int(pd_flag(argv, "--data-parallel-rpc-port")),
-            "dp_size": int(pd_flag(argv, "--data-parallel-size")),
-            "dp_size_local": int(pd_flag(argv, "--data-parallel-size-local")),
-            "dp_rank_start": int(pd_flag(argv, "--data-parallel-start-rank", "0")),
-            "tp_size": int(pd_flag(argv, "--tensor-parallel-size", "1")),
-            "cp_size": int(pd_flag(argv, "--prefill-context-parallel-size", "1")),
-            "pp_size": int(pd_flag(argv, "--pipeline-parallel-size", "1")),
+            "port_start": int(serve_flag(argv, "--port")),
+            "dp_rpc_port": int(serve_flag(argv, "--data-parallel-rpc-port")),
+            "dp_size": int(serve_flag(argv, "--data-parallel-size")),
+            "dp_size_local": int(serve_flag(argv, "--data-parallel-size-local")),
+            "dp_rank_start": int(serve_flag(argv, "--data-parallel-start-rank", "0")),
+            "tp_size": int(serve_flag(argv, "--tensor-parallel-size", "1")),
+            "cp_size": int(serve_flag(argv, "--prefill-context-parallel-size", "1")),
+            "pp_size": int(serve_flag(argv, "--pipeline-parallel-size", "1")),
             "dp_address": placeholders[expected_address],
         }
         sit_env = {
@@ -401,6 +458,7 @@ def render_pd_cluster(config: dict[str, Any], render: dict[str, Any]) -> dict[st
 
 DEPLOY_RENDERERS: dict[str, Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]] = {
     "single_node": render_single_node,
+    "multi_node": render_multi_node,
     "pd_cluster": render_pd_cluster,
 }
 
@@ -459,10 +517,14 @@ def main() -> int:
         print(f"Rendering Nightly Recipe from {url}", flush=True)
         with urlopen(url, timeout=RENDER_TIMEOUT_SECONDS) as response:
             render = json.load(response)
-        if config["recipe"].get("deploy_type") == "pd_cluster":
+        if config["recipe"].get("deploy_type") in ("pd_cluster", "multi_node"):
             render = select_recipe_point(config["recipe"], render)
         effective = apply_render(config, render)
-        if render["deploy_type"] == "pd_cluster" and "routing" in effective:
+        if render["deploy_type"] == "multi_node":
+            print(f"RECIPE NIGHTLY (internal DP): {effective['test_name']}", flush=True)
+            for rank, node in enumerate(effective["deployment"]):
+                print(f"Node {rank}: {node['server_cmd']}", flush=True)
+        elif render["deploy_type"] == "pd_cluster" and "routing" in effective:
             print(f"RECIPE NIGHTLY: {effective['test_name']} ({render['docker_image']})", flush=True)
             print_pd_recipe_banner(effective)
         elif render["deploy_type"] == "pd_cluster":
