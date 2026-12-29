@@ -237,7 +237,6 @@ class AscendCompilationConfig:
     enable_npugraph_ex: bool = True
     enable_static_kernel: bool = False
     enable_super_kernel: bool = False
-    enable_mla_output_gate_compile: bool = True
     fuse_norm_quant: bool = True
     fuse_qknorm_rope: bool = True
     fuse_muls_add: bool = True
@@ -800,7 +799,6 @@ class AscendConfig:
             "ascend_compilation_config": {
                 "enable_npugraph_ex": true,
                 "enable_static_kernel": false,
-                "enable_mla_output_gate_compile": true,
                 "fuse_norm_quant": true,
                 "fuse_qknorm_rope": true,
                 "fuse_muls_add": true

@@ -1366,9 +1366,7 @@ class AscendMLAImpl(MLAAttentionImpl):
 
         ascend_config = get_ascend_config()
         self.enable_kv_nz = ascend_config.enable_kv_nz
-        self.enable_mla_output_gate_compile = (
-            self.use_output_gate and ascend_config.ascend_compilation_config.enable_mla_output_gate_compile
-        )
+        self.enable_mla_output_gate_compile = self.use_output_gate
 
         self.ring_mla_mask_size = 512
 

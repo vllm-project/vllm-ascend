@@ -1338,14 +1338,6 @@ class TestAscendConfig(TestBase):
         "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
         return_value=get_hardware_profile(AscendDeviceType.A3),
     )
-    def test_ascend_compilation_config_mla_output_gate_compile(self, _mock_profile):
-        self.assertTrue(AscendCompilationConfig().enable_mla_output_gate_compile)
-        self.assertTrue(AscendCompilationConfig(enable_mla_output_gate_compile="true").enable_mla_output_gate_compile)
-
-    @patch(
-        "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
-        return_value=get_hardware_profile(AscendDeviceType.A3),
-    )
     def test_ascend_compilation_config_rejects_super_kernel_without_static_kernel(self, _mock_profile):
         with self.assertRaisesRegex(ValueError, "Super kernel generation requires static kernel to be enabled"):
             AscendCompilationConfig(enable_static_kernel=False, enable_super_kernel=True)
