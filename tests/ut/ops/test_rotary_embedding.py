@@ -728,16 +728,32 @@ class TestAscendMRotaryEmbeddingRotaryMode:
 
 
 class TestAscendRotaryEmbeddingCacheHeadroom:
-    def test_speculative_tokens_extend_cos_sin_cache(self):
+    def test_speculative_tokens_extend_cos_sin_cache_with_verification_capacity(self):
         vllm_config = MagicMock()
         vllm_config.compilation_config.custom_ops = ["all"]
         vllm_config.speculative_config.num_speculative_tokens = 3
         vllm_config.speculative_config.method = "dspark"
+        vllm_config.scheduler_config.decode_verification_capacity = 8192
 
         with set_current_vllm_config(vllm_config):
             emb = AscendRotaryEmbedding(HEAD_SIZE, ROTARY_DIM, MAX_POS, BASE, True, DTYPE)
 
         assert emb.cos_sin_cache.shape == (MAX_POS + 6, ROTARY_DIM)
+        assert emb.max_position_embeddings == MAX_POS
+
+    def test_speculative_tokens_keep_declared_cache_without_verification_capacity(self):
+        vllm_config = MagicMock()
+        vllm_config.compilation_config.custom_ops = ["all"]
+        vllm_config.speculative_config.num_speculative_tokens = 3
+        vllm_config.speculative_config.method = "qwen3_5_mtp"
+        vllm_config.scheduler_config.decode_verification_capacity = None
+
+        with set_current_vllm_config(vllm_config):
+            emb = AscendRotaryEmbedding(HEAD_SIZE, ROTARY_DIM, MAX_POS, BASE, True, DTYPE)
+
+        # Single-node speculative decoding must keep the historical cache shape
+        # so its precompiled AOT graph remains valid.
+        assert emb.cos_sin_cache.shape == (MAX_POS, ROTARY_DIM)
         assert emb.max_position_embeddings == MAX_POS
 
     def test_no_speculative_tokens_keeps_declared_cache(self):

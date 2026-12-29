@@ -97,7 +97,11 @@ def _allocation_alignment(config: Any, public_max_model_len: int) -> int:
     # With prefix caching disabled this is derived from max_model_len and is
     # changed to the internal allocation below.  With prefix caching enabled
     # it is a real cache granularity and must stay unchanged.
-    if config.cache_config.enable_prefix_caching and mamba_block_size not in (None, public_max_model_len):
+    if (
+        config.cache_config.enable_prefix_caching
+        and mamba_block_size is not None
+        and mamba_block_size != public_max_model_len
+    ):
         alignment = math.lcm(alignment, int(mamba_block_size))
     return alignment
 
