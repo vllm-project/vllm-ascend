@@ -102,17 +102,38 @@ def resize_dspark_window(config: VllmConfig, groups: list[KVCacheGroup]) -> list
     return result
 
 
+def _supports_dspark_private_pool(config: VllmConfig) -> bool:
+    # Cache events identify blocks without a pool, so overlapping IDs are ambiguous.
+    if getattr(getattr(config, "kv_events_config", None), "enable_kv_cache_events", False):
+        return False
+    transfer = config.kv_transfer_config
+    if transfer is None:
+        return True
+
+    # Mooncake pull keeps group-local IDs and uses each layer's base and stride.
+    # _supports_hybrid_layout already excludes external and layerwise connectors.
+    # TODO: Extend beyond whole-page TP1 transfers after validating sharded pages.
+    if (
+        transfer.kv_connector not in ("MooncakeConnectorV2", "MooncakePullConnector")
+        or transfer.kv_role not in ("kv_producer", "kv_consumer")
+        or config.parallel_config.tensor_parallel_size != 1
+        or config.cache_config.get_resolved_kv_cache_layout() is not KVCacheLayout.LBHNC
+    ):
+        return False
+    for side in ("prefill", "decode"):
+        peer = transfer.get_from_extra_config(side, None)
+        if not isinstance(peer, dict) or peer.get("tp_size") != 1 or peer.get("pp_size", 1) != 1:
+            return False
+    return True
+
+
 def _try_dspark_window(
     config: VllmConfig, groups: list[KVCacheGroup], span: int | None, private: bool
 ) -> list[KVCacheGroup] | None:
     targets = _target_specs(config, groups, method="dspark")
     if not targets or config.model_config.hf_config.model_type not in ("qwen3_5_moe", "qwen3_5_moe_text"):
         return None
-    # Connectors and event consumers address blocks by global ID.
-    if private and (
-        config.kv_transfer_config is not None
-        or getattr(getattr(config, "kv_events_config", None), "enable_kv_cache_events", False)
-    ):
+    if private and not _supports_dspark_private_pool(config):
         return None
     page = next(iter(targets)).page_size_bytes
     drafts = [g for g in groups if any(getattr(s, "is_draft", False) for s in g.kv_cache_specs.values())]
