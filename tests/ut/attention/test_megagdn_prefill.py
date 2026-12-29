@@ -102,22 +102,36 @@ class TestMegaGDNPrefill(unittest.TestCase):
             dec_fn.assert_not_called()
 
     def test_qwen4_tp2_square_out_proj_reduce_and_binding_fallback(self) -> None:
+        seen: list[tuple[float, float]] = []
+
+        def _pub(*a, out, **kw):
+            seen.append((float(a[11][0, 0, 0]), float(a[12][0, 0, 0, 0])))
+            if len(seen) == 1:
+                a[11].fill_(-1.0)
+                a[12].fill_(-1.0)
+            out.fill_(1.0)
+
+        def _gather(_cv, _hs, c_ws, s_ws, _s, _w):
+            c_ws.fill_(7.0)
+            s_ws.fill_(7.0)
+
         for reduce in (True, False):
             with self.subTest(reduce=reduce):
+                seen.clear()
                 layer, x = _layer(2048, 16, 32, tp=2, reduce=reduce), torch.zeros(4, 2048, dtype=torch.bfloat16)
                 prep = mg._prepare_layer_state(layer, x)
                 assert prep is not None
                 shape, cv, hs, fw = prep
                 self.assertEqual((fw[7].shape, float(fw[7][0, 1]), float(fw[7][1, 0])), ((2048, 2048), 3.0, 0.0))
-                pub, ar = Mock(side_effect=lambda *a, out, **kw: out.fill_(1.0)), Mock(side_effect=lambda t: t + 1)
+                pub, ar = Mock(side_effect=_pub), Mock(side_effect=lambda t: t + 1)
                 owners = {1: "mega_gdn_prefill_a", 2: "mega_gdn_prefill_b"}
                 mods = {"flashinfer.qwen": NS(mega_gdn_prefill=pub), "flashinfer.aclnn._native": NS(_owners=owners)}
                 p_bind = patch.multiple(mg, _NATIVE_BIND_PROBED=False, _NATIVE_EXEC=None, _NATIVE_TOKEN=None)
-                p_triton = patch.multiple(mg, fused_gather_conv_ssm=Mock(), fused_scatter_conv_ssm_=Mock())
+                p_triton = patch.multiple(mg, fused_gather_conv_ssm=_gather, fused_scatter_conv_ssm_=Mock())
                 p_ar = patch("vllm.distributed.tensor_model_parallel_all_reduce", ar)
                 with patch.dict(sys.modules, mods), p_bind, p_triton, p_ar:
                     out, i32 = torch.zeros_like(x), torch.int32
-                    t = (torch.ones(1, dtype=i32), torch.tensor([0, 4], dtype=i32), torch.zeros(1).bool())
+                    t = (torch.ones(1, dtype=i32), torch.tensor([0, 4], dtype=i32), torch.ones(1, dtype=torch.bool))
                     mg._run_core(layer, x, out, cv, hs, t, shape, fw)
-                    exp = (2, int(reduce), 2.0 if reduce else 1.0)
-                    self.assertEqual((pub.call_count, ar.call_count, float(out[0, 0])), exp)
+                    exp = (2, (7.0, 7.0), int(reduce), 2.0 if reduce else 1.0)
+                    self.assertEqual((pub.call_count, seen[1], ar.call_count, float(out[0, 0])), exp)

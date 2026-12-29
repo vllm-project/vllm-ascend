@@ -294,12 +294,12 @@ def _run_core(
     """Execute fused Triton gather, MegaGDN kernel (direct or public fallback), and scatter."""
     slots, offsets, warm = tensors
     _, k, v = shape
-    r = slots.numel()
+    r, eps = slots.numel(), float(layer.layer_norm_epsilon)
+    binding = _ensure_native_binding(fw, shape, eps, x.device)
     conv_f, ssm_f, dense_f = _get_workspace(x.device, (2 * k + v) * 128, v, r)
     conv_ws, ssm_ws, dense, cv3 = conv_f[:r], ssm_f[:r], dense_f[:r], cv[:, :3]
     fused_gather_conv_ssm(cv3, hs, conv_ws, ssm_ws, slots, warm)
-    eps, ws_args = float(layer.layer_norm_epsilon), (conv_ws, ssm_ws, dense, warm, offsets)
-    binding = _ensure_native_binding(fw, shape, eps, x.device)
+    ws_args = (conv_ws, ssm_ws, dense, warm, offsets)
     if binding is not None:
         binding[0](binding[1], [x, *fw, *ws_args], [out], layer._megagdn_attrs, _NATIVE_WIDTHS)
     else:
