@@ -1906,7 +1906,12 @@ def early_num_computed_tokens_copy(model_runner):
     # TODO: delete this context manager and its call site once device-side
     # tiling is integrated and all affected target/draft consumers can use
     # device-resident sequence lengths; the CPU snapshot is then unneeded.
-    issue_copy = model_runner.speculator is not None or model_runner.sync_spec_pp_cpu_counts
+    issue_copy = (
+        model_runner.speculator is not None or model_runner.sync_spec_pp_cpu_counts
+    ) and not model_runner._can_skip_spec_cpu_length_sync()
+    if not issue_copy:
+        yield
+        return
     model_state = model_runner.model_state
     orig_postprocess_state = model_state.postprocess_state
 

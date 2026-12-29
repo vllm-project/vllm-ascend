@@ -402,3 +402,49 @@ def test_fa3_skips_cpu_snapshot_and_wait(fa3_runner):
     assert runner.input_buffers.seq_lens_cpu.tolist() == [24]
 
     backend.full_cls_name.assert_not_called()
+
+
+def test_early_copy_skips_wrapping_when_sync_skipped_but_preserves_pp_sync(runner_cls, mamba_state_cls):
+    # Case 1: skip enabled without PP sync -> postprocess_state is not wrapped and no copy runs.
+    runner = runner_cls.__new__(runner_cls)
+    runner.use_pp = False
+    runner.is_last_pp_rank = True
+    runner.sync_spec_pp_cpu_counts = False
+    runner.speculator = object()
+    runner.speculative_config = None
+    runner.model_config = SimpleNamespace(hf_config=SimpleNamespace(architectures=["Qwen4ExpForCausalLM"]))
+    runner.cache_config = SimpleNamespace(mamba_cache_mode="none", enable_prefix_caching=False)
+    runner.events = []
+    runner.device_count = 19
+    runner.num_computed_tokens_cpu = torch.tensor([0])
+    state = mamba_state_cls()
+    state.can_skip_spec_cpu_length_sync = lambda: True
+    wrapped_seen = []
+
+    def check_postprocess_state(*args, **kwargs):
+        wrapped_seen.append(state.postprocess_state is check_postprocess_state)
+
+    state.postprocess_state = check_postprocess_state
+    runner.model_state = state
+    runner.postprocess_sampled(torch.tensor([0]), None, 1, 0)
+    assert wrapped_seen == [True]
+    assert runner.events == ["reject"]
+
+    # Case 2: PP non-last rank sets sync_spec_pp_cpu_counts=True -> must still issue copy.
+    pp_runner = runner_cls.__new__(runner_cls)
+    pp_runner.use_pp = True
+    pp_runner.is_last_pp_rank = False
+    pp_runner.sync_spec_pp_cpu_counts = True
+    pp_runner.speculator = None
+    pp_runner.speculative_config = None
+    pp_runner.model_config = SimpleNamespace(hf_config=SimpleNamespace(architectures=["Qwen4ExpForCausalLM"]))
+    pp_runner.cache_config = SimpleNamespace(mamba_cache_mode="none", enable_prefix_caching=False)
+    pp_runner.events = []
+    pp_runner.device_count = 23
+    pp_runner.num_computed_tokens_cpu = torch.tensor([0])
+    pp_state = mamba_state_cls()
+    pp_state.can_skip_spec_cpu_length_sync = lambda: True
+    pp_runner.model_state = pp_state
+    pp_runner.postprocess_sampled(torch.tensor([0]), None, 1, 0)
+    assert pp_runner.events == ["copy", "reject"]
+    assert pp_runner.num_computed_tokens_cpu.item() == 23

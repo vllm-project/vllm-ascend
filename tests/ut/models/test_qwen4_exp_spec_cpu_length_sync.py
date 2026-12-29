@@ -258,6 +258,7 @@ def test_dflash2_requires_device_length_draft_and_supported_target(runner, dflas
     runner.vllm_config.kv_transfer_config = None
     draft.attn_groups = []
     assert not policy.can_skip_qwen_cpu_length_sync(runner)
+
     if dflash_backend is not fa_v1.AscendFlashAttentionBackend:
         draft.attn_groups = [[draft_group, flash_group(fa_v1.AscendFlashAttentionBackend)]]
         assert not policy.can_skip_qwen_cpu_length_sync(runner)
@@ -288,3 +289,29 @@ def test_recovery_only_skips_cpu_lengths_for_audited_builders(runner, consumer):
     assert policy.can_skip_qwen_cpu_length_sync(runner)
     group.get_metadata_builder = lambda _: object.__new__(type("Unaudited", (builder,), {}))
     assert not policy.can_skip_qwen_cpu_length_sync(runner)
+
+
+def test_missing_optional_upstream_qsa_modules_keep_ascend_builders_enabled(runner, monkeypatch):
+    import importlib
+
+    missing = {
+        "vllm.models.qwen4_exp.common.qsa_indexer",
+        "vllm.models.qwen4_exp.amd.qsa",
+    }
+    for name in missing:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+
+    real_import = importlib.import_module
+
+    def fake_import(name, package=None):
+        if name in missing:
+            raise ModuleNotFoundError(name, name=name)
+        return real_import(name, package)
+
+    monkeypatch.setattr(policy.importlib, "import_module", fake_import)
+    assert policy.can_skip_qwen_cpu_length_sync(runner) is True
+
+    # Unknown builders must still be rejected when optional upstream entries are absent.
+    group = runner.attn_groups[0][0]
+    group.get_metadata_builder = lambda _: object()
+    assert policy.can_skip_qwen_cpu_length_sync(runner) is False

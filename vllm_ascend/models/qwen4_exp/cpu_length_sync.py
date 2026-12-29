@@ -7,8 +7,30 @@ The runner skips both the exact-count D2H producer and its synchronized
 consumer; rejection-corrected positions and execution lengths stay on device.
 """
 
+import importlib
 import sys
 from typing import Any
+
+
+def _optional_symbol(module_name: str, attr: str) -> Any:
+    """Return ``module.attr``, or ``None`` when that optional module is absent.
+
+    Upstream Qwen4-Exp modules may be absent or renamed across paired vLLM
+    releases; dropping just the missing whitelist entries keeps this check
+    strictly more conservative instead of disabling the device-length path.
+    """
+    try:
+        module = sys.modules.get(module_name)
+        if module is None:
+            module = importlib.import_module(module_name)
+    except Exception:
+        return None
+    return getattr(module, attr, None)
+
+
+def _present(*symbols: Any) -> tuple[Any, ...]:
+    """Drop unavailable symbols so they can never whitelist a metadata builder."""
+    return tuple(symbol for symbol in symbols if symbol is not None)
 
 
 def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
@@ -21,10 +43,14 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
         # model/KV initialization. Keep CPU-only module imports lightweight.
         # main renamed the QSA side-cache module and its builder/backend; the
         # release tree still ships qsa_cache.py.
-        import vllm.models.qwen4_exp.common.qsa_indexer as qsa_indexer
-        from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAMetadataBuilder
-
-        QSAIndexerMetadataBuilder = qsa_indexer.QSAIndexerMetadataBuilder
+        QSAIndexerMetadataBuilder = _optional_symbol(
+            "vllm.models.qwen4_exp.common.qsa_indexer",
+            "QSAIndexerMetadataBuilder",
+        )
+        Qwen4ExpQSAMetadataBuilder = _optional_symbol(
+            "vllm.models.qwen4_exp.amd.qsa",
+            "Qwen4ExpQSAMetadataBuilder",
+        )
         from vllm.v1.attention.backends.short_conv_attn import (
             PleShortConvAttentionBackend,
             PleShortConvAttentionMetadataBuilder,
@@ -73,13 +99,17 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             if encoder is None or encoder.is_realtime is not False:
                 return False
 
-        qsa_state_builders: tuple[type, ...] = (QSAIndexerMetadataBuilder,)
+        qsa_state_builders: tuple[type, ...] = _present(QSAIndexerMetadataBuilder)
         ascend_state_builder = getattr(ascend_qsa, "AscendQSAStateMetadataBuilder", None)
-        if isinstance(ascend_state_builder, type) and issubclass(ascend_state_builder, QSAIndexerMetadataBuilder):
+        if (
+            QSAIndexerMetadataBuilder is not None
+            and isinstance(ascend_state_builder, type)
+            and issubclass(ascend_state_builder, QSAIndexerMetadataBuilder)
+        ):
             qsa_state_builders += (ascend_state_builder,)
         allowed_builders = {
             AscendQSABackend: (
-                Qwen4ExpQSAMetadataBuilder,
+                *_present(Qwen4ExpQSAMetadataBuilder),
                 AscendQSAMetadataBuilder,
             ),
             ascend_qsa.AscendQSAIndexerBackend: qsa_state_builders,
