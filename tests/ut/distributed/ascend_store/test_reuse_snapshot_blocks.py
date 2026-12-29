@@ -74,7 +74,7 @@ def worker():
     w._save_disabled = threading.Event()
     w.m_store = Store()
     w._data_plane = GvaDataPlane(w)
-    w._data_plane.group_object_layout = lambda group: (4096, 0)
+    w.page_size_bytes = 4096
     reset(w)
     return w
 

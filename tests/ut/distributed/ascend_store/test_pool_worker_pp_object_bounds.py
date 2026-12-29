@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import make_data_plane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import ChunkedTokenDatabase
 
@@ -41,8 +40,6 @@ def _worker(layer_entries, offset=42, total_layers=78, dcp_size=1, dcp_rank=0, b
     worker.backend_name = "mooncake" if block_key else "memcache"
     worker.kv_cache_config = KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[])
     worker.cacheable_group_ids = [0]
-    worker.layerwise_data_plane = "block_key" if block_key else "gva"
-    worker._data_plane = make_data_plane(worker)
     worker.dcp_size = dcp_size
     worker.dcp_rank = dcp_rank
     worker.put_step = 8 if dcp_size > 1 else 1
@@ -75,10 +72,9 @@ def test_unsharded_object_contains_group_payload_without_global_padding(layer_en
     worker.num_layers = num_layers
     worker.put_step = 16
     builder = worker._build_group_layer_builders()[0]
-    allocated, _ = worker._data_plane.group_object_layout(0)
+    allocated = worker._group_object_size_bytes(0)
     assert allocated == sum(size for entries in layer_entries for size in entries)
     assert builder.page_size_bytes == allocated
-    assert builder.layer_byte_offset == 0
 
     base = 1_000_000_000
     copied_bytes = 0
@@ -91,10 +87,8 @@ def test_unsharded_object_contains_group_payload_without_global_padding(layer_en
     assert copied_bytes == allocated
 
 
-@pytest.mark.parametrize("offset", [0, 23])
-@pytest.mark.parametrize(("dcp_size", "dcp_rank"), [(1, 0), (2, 0), (2, 1), (4, 3)])
-@pytest.mark.parametrize("put_step", [1, 16])
-def test_pp_group_payload_is_packed_into_contiguous_dcp_shards(offset, dcp_size, dcp_rank, put_step):
+@pytest.mark.parametrize(("offset", "dcp_size", "dcp_rank", "put_step"), [(0, 1, 0, 1), (23, 2, 1, 16), (23, 4, 3, 16)])
+def test_pp_group_payload_uses_single_shard_object(offset, dcp_size, dcp_rank, put_step):
     mib = 1024 * 1024
     worker = _worker(
         [[3 * mib // 4, mib // 4]] * 7,
@@ -106,21 +100,19 @@ def test_pp_group_payload_is_packed_into_contiguous_dcp_shards(offset, dcp_size,
     worker.num_layers = 23
     worker.put_step = put_step
     builder = worker._build_group_layer_builders()[0]
-    shared_dcp = dcp_size > 1 and put_step > 1
     stride = 7 * mib
-    allocated, _ = worker._data_plane.group_object_layout(0)
-    assert allocated == stride * (dcp_size if shared_dcp else 1)
+    allocated = worker._group_object_size_bytes(0)
+    assert allocated == stride
     assert builder.page_size_bytes == allocated
-    assert builder.layer_byte_offset == (dcp_rank * stride if shared_dcp else 0)
 
     base = 1_000_000_000
     for layer in range(7):
         _, sizes, gvas = builder._build_transfer_arrays(np.array([1]), np.array([base]), layer)
         assert gvas.tolist() == [
-            base + builder.layer_byte_offset + layer * mib,
-            base + builder.layer_byte_offset + layer * mib + 3 * mib // 4,
+            base + layer * mib,
+            base + layer * mib + 3 * mib // 4,
         ]
-        assert np.all(gvas + sizes <= base + builder.layer_byte_offset + stride)
+        assert np.all(gvas + sizes <= base + stride)
 
 
 @pytest.mark.parametrize(
@@ -137,7 +129,7 @@ def test_pp_group_payload_is_packed_into_contiguous_dcp_shards(offset, dcp_size,
 def test_pp_physical_copies_fit_allocated_object(layer_entries, offset, block_id):
     worker = _worker(layer_entries, offset=offset)
     builder = worker._build_group_layer_builders()[0]
-    allocated, _ = worker._data_plane.group_object_layout(0)
+    allocated = worker._group_object_size_bytes(0)
     base = 1_000_000_000
     copied_bytes = 0
     for layer, entries in enumerate(layer_entries):
@@ -155,24 +147,7 @@ def test_pp_physical_copies_fit_allocated_object(layer_entries, offset, block_id
     assert copied_bytes == sum(worker.group_block_len[0])
     assert worker.layerwise_key_layers == len(layer_entries)
     assert builder.page_size_bytes == allocated
-    assert builder.layer_byte_offset == 0
     assert allocated == copied_bytes
-
-
-@pytest.mark.parametrize("dcp_rank", range(4))
-def test_dcp_stride_matches_stage_payload_including_mtp(dcp_rank):
-    mib = 1024 * 1024
-    worker = _worker([[mib]] * 37, dcp_size=4, dcp_rank=dcp_rank)
-    builder = worker._build_group_layer_builders()[0]
-    allocated, _ = worker._data_plane.group_object_layout(0)
-    stride = 37 * mib
-    assert allocated == 4 * stride
-    base = 1_000_000_000
-    for layer in range(37):
-        _, sizes, gvas = builder._build_transfer_arrays(np.array([0]), np.array([base]), layer)
-        assert np.all(gvas >= base + dcp_rank * stride)
-        assert np.all(gvas + sizes <= base + (dcp_rank + 1) * stride)
-    assert builder.layer_byte_offset == dcp_rank * stride
 
 
 def test_multigroup_pp_objects_pack_only_each_local_payload():
@@ -188,7 +163,6 @@ def test_multigroup_pp_objects_pack_only_each_local_payload():
     builders = worker._build_group_layer_builders()
     for group, size in enumerate([32, 64]):
         assert builders[group].page_size_bytes == 16 * size
-        assert builders[group].layer_byte_offset == 0
     assert worker.layerwise_key_layers == 32
 
 
@@ -197,25 +171,23 @@ def test_block_key_layout_keeps_stage_local_object(dcp_size, dcp_rank):
     worker = _worker([[83968]] * 37, dcp_size=dcp_size, dcp_rank=dcp_rank, block_key=True)
     builder = worker._build_group_layer_builders()[0]
     assert builder.page_size_bytes == 37 * 83968
-    assert builder.layer_byte_offset == 0
 
 
 @pytest.mark.parametrize("total_layers", [None, 0])
-@pytest.mark.parametrize(("dcp_size", "dcp_rank"), [(1, 0), (2, 1)])
-def test_dcp_layout_does_not_require_total_layers(total_layers, dcp_size, dcp_rank):
-    worker = _worker([[13, 7], [29]], total_layers=total_layers, dcp_size=dcp_size, dcp_rank=dcp_rank)
-    assert worker._data_plane.group_object_layout(0) == (49 * dcp_size, 49 * dcp_rank)
+def test_object_size_does_not_require_total_layers(total_layers):
+    worker = _worker([[13, 7], [29]], total_layers=total_layers, dcp_size=2, dcp_rank=1)
+    assert worker._group_object_size_bytes(0) == 49
 
 
 @pytest.mark.parametrize("offset", [0, 23])
 def test_pp_allocation_uses_exact_entry_lengths(offset):
     worker = _worker([[2], [1]], offset=offset, total_layers=2)
-    assert worker._data_plane.group_object_layout(0) == (3, 0)
+    assert worker._group_object_size_bytes(0) == 3
 
 
 @pytest.mark.parametrize("dcp_size", [1, 2])
 def test_pp_payload_round_trips_between_different_local_blocks(dcp_size):
-    """Stage-local objects restore every entry without overwriting HBM gaps."""
+    """Stage-local per-shard objects restore every entry without overwriting HBM gaps."""
     entries = [[13, 7], [29]]
     transfers = []
     for rank in range(dcp_size):
@@ -232,10 +204,11 @@ def test_pp_payload_round_trips_between_different_local_blocks(dcp_size):
             (writer._build_group_layer_builders()[0], reader._build_group_layer_builders()[0], source, restored)
         )
 
-    allocated, _ = writer._data_plane.group_object_layout(0)
-    pool = np.full(allocated, 255, dtype=np.uint8)
-    base = pool.ctypes.data
-    for writer_builder, _, source, _ in transfers:
+    allocated = writer._group_object_size_bytes(0)
+    assert allocated == sum(lengths)
+    pools = [np.full(allocated, 255, dtype=np.uint8) for _ in range(dcp_size)]
+    for pool, (writer_builder, _, _, _) in zip(pools, transfers, strict=True):
+        base = pool.ctypes.data
         for layer in range(len(entries)):
             addrs, sizes, gvas = writer_builder._build_transfer_arrays(np.array([1]), np.array([base]), layer)
             assert np.all(gvas >= base)
@@ -243,7 +216,8 @@ def test_pp_payload_round_trips_between_different_local_blocks(dcp_size):
             for addr, size, gva in zip(addrs, sizes, gvas, strict=True):
                 ctypes.memmove(int(gva), int(addr), int(size))
 
-    for _, reader_builder, source, restored in transfers:
+    for pool, (_, reader_builder, source, restored) in zip(pools, transfers, strict=True):
+        base = pool.ctypes.data
         for layer in range(len(entries)):
             addrs, sizes, gvas = reader_builder._build_transfer_arrays(np.array([2]), np.array([base]), layer)
             assert np.all(gvas >= base)
@@ -254,4 +228,3 @@ def test_pp_payload_round_trips_between_different_local_blocks(dcp_size):
             expected = np.full_like(result, 255)
             expected[4 * size : 5 * size] = data[2 * size : 3 * size]
             np.testing.assert_array_equal(result, expected)
-    assert allocated == sum(lengths) * dcp_size

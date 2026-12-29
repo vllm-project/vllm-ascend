@@ -7,14 +7,13 @@ Covers the adaptations introduced for decode-context parallel:
 - ``LayerwiseKVPoolWorker._is_layerwise_save_leader``: exactly one rank per
   (pcp, dcp, head_or_tp) group must save/allocate; the plain
   ``tp_rank % put_step`` dedup drops every non-zero DCP shard.
-- ``GvaDataPlane.group_object_layout``: standalone PCP=1 DCP with
-  ``put_step > 1`` packs all shards contiguously into one shared region,
-  while stacked PCP+DCP allocates one shard per key at offset 0.
+- ``LayerwiseKVPoolWorker._group_object_size_bytes``: every shard has its own
+  key at offset 0, so object allocation always equals one shard's exact byte
+  length without multi-shard packing or ``dcp_size``x inflation.
 """
 
 import pytest
 
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import GvaDataPlane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 
 
@@ -111,10 +110,29 @@ class TestSaveLeader:
             assert len(set(tp_counts)) == 1, f"unbalanced TP writers: {tp_counts}"
 
 
-class TestGvaGroupObjectLayout:
-    def _gva_plane(
-        self, block_len: list[int], put_step: int, dcp_size: int, dcp_rank: int = 0, pcp_size: int = 1
-    ) -> GvaDataPlane:
+class TestGroupObjectSize:
+    @pytest.mark.parametrize(
+        ("block_len", "put_step", "pcp_size", "dcp_size", "dcp_rank"),
+        [
+            ([32768] * 4, 4, 1, 1, 0),
+            ([32768] * 4, 1, 1, 8, 0),
+            ([32768] * 4, 4, 1, 2, 1),
+            ([131072, 16384, 262144, 131072, 16384, 131072, 65534], 8, 1, 8, 3),
+            ([32768] * 4, 2, 4, 4, 1),
+            ([32768] * 4, 4, 2, 8, 1),
+        ],
+        ids=[
+            "dcp1",
+            "put-step1",
+            "standalone-dcp2",
+            "standalone-dcp8-nonuniform",
+            "stacked-pcp4-dcp4",
+            "stacked-pcp2-dcp8",
+        ],
+    )
+    def test_every_layout_allocates_single_shard_size(
+        self, block_len: list[int], put_step: int, pcp_size: int, dcp_size: int, dcp_rank: int
+    ):
         worker = _bare_worker(
             group_block_len={0: block_len},
             page_size_bytes=4096,
@@ -123,34 +141,11 @@ class TestGvaGroupObjectLayout:
             dcp_size=dcp_size,
             dcp_rank=dcp_rank,
         )
-        return GvaDataPlane(worker)
+        assert worker._group_object_size_bytes(0) == sum(block_len)
 
-    def test_dcp1_unchanged(self):
-        # Uniform 4 layers x 32KB -> plain per_layer * n_global.
-        plane = self._gva_plane([32768] * 4, put_step=4, dcp_size=1)
-        assert plane.group_object_layout(0) == (32768 * 4, 0)
-
-    def test_put_step1_no_shard_inflation(self):
-        # GQA/MHA: every rank owns a distinct region key -> no x cp_scale.
-        plane = self._gva_plane([32768] * 4, put_step=1, dcp_size=8)
-        assert plane.group_object_layout(0) == (32768 * 4, 0)
-
-    def test_dcp2_shard_major_region(self):
-        plane = self._gva_plane([32768] * 4, put_step=4, dcp_size=2, dcp_rank=1)
-        assert plane.group_object_layout(0) == (256 * 1024, 128 * 1024)
-
-    def test_nonuniform_layers_use_exact_shard_stride(self):
-        block_len = [131072, 16384, 262144, 131072, 16384, 131072, 65534]
-        total = sum(block_len)
-        plane = self._gva_plane(block_len, put_step=8, dcp_size=8, dcp_rank=3)
-        assert plane.group_object_layout(0) == (8 * total, 3 * total)
-
-    @pytest.mark.parametrize(("put_step", "pcp_size", "dcp_size"), [(2, 4, 4), (2, 4, 8), (4, 2, 8)])
-    def test_stacked_pcp_dcp_uses_single_shard_size(self, put_step: int, pcp_size: int, dcp_size: int):
-        # Stacked PCP + DCP gives each shard its own key at offset 0.
-        block_len = [32768] * 4
-        plane = self._gva_plane(block_len, put_step=put_step, dcp_size=dcp_size, dcp_rank=1, pcp_size=pcp_size)
-        assert plane.group_object_layout(0) == (sum(block_len), 0)
+    def test_empty_group_block_len_falls_back_to_page_size_bytes(self):
+        worker = _bare_worker(group_block_len={0: []}, page_size_bytes=4096, put_step=8, dcp_size=8, dcp_rank=3)
+        assert worker._group_object_size_bytes(0) == 4096
 
 
 if __name__ == "__main__":

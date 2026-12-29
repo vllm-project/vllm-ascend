@@ -222,24 +222,6 @@ class GvaDataPlane(LayerwiseDataPlane):
         self._worker = worker
         self._temporary_save_keys: list[str] = []
 
-    def group_object_layout(self, group_id: int) -> tuple[int, int]:
-        worker = self._worker
-        gbl = worker.group_block_len.get(group_id) or []
-        if not gbl:
-            return worker.page_size_bytes, 0
-
-        shard_bytes = sum(gbl)
-        # Only standalone DCP packs shards into a shared object. Replicated
-        # groups need one payload and stacked PCP+DCP uses a key per shard.
-        if (
-            worker.pcp_size == 1
-            and worker.put_step > 1
-            and worker.dcp_size > 1
-            and group_id not in worker.dcp_replicated_group_ids
-        ):
-            return shard_bytes * worker.dcp_size, shard_bytes * worker.dcp_rank
-        return shard_bytes, 0
-
     def prepare_sessions(self, requests: list[ReqMeta]) -> dict[int, list[ReqMeta]]:
         """GVA opens no pool sessions; resolve the transfer targets instead.
 
@@ -407,7 +389,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                     endpoint_block = (request.target_token_len - 1) // effective_block_size
                     if endpoint_block >= len(block_ids_by_group) or block_ids_by_group[endpoint_block] == NULL_BLOCK_ID:
                         raise ValueError("Recurrent cache endpoint has no allocated state page")
-                alloc_size, _ = self.group_object_layout(group_id)
+                alloc_size = worker._group_object_size_bytes(group_id)
                 group_block_hashes = get_block_hashes(block_hashes, effective_block_size, worker.hash_block_size)
 
                 save_start_block = request.save_start_token // effective_block_size

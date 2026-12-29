@@ -132,11 +132,10 @@ def infer_dcp_mismatch_info(
 ) -> bool:
     """Whether the peer P/D stage disagrees with this stage on CP layout.
 
-    Both the layerwise GVA shard stride and the per-shard save-leader rule
-    derive from the local dcp size/rank. In PD-disaggregation the producer
-    and consumer are separate worker groups, so when they are started with
-    unequal decode-context-parallel sizes they compute different shard
-    layouts for the SAME pool region and silently corrupt the KV pool.
+    Layerwise per-shard pool keys, token block spans, and save-leader rules
+    derive from the local dcp/pcp topology. In PD-disaggregation the producer
+    and consumer are separate worker groups, so mismatched CP sizes would
+    address incompatible shard layouts in the shared KV pool.
 
     The peer topology is carried through the flat peer keys used by the
     store connector path (``prefill_dcp_size`` / ``decode_dcp_size``),

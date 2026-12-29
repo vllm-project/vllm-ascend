@@ -73,39 +73,40 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
                 self.assertFalse(key_sets[0] & key_sets[1] or key_sets[0] & key_sets[2] or key_sets[1] & key_sets[2])
 
     def test_dcp_keys_cover_all_workers_and_isolate_topologies(self):
-        for pp_size in (1, 2):
-            for num_groups in (1, 2):
-                with self.subTest(pp_size=pp_size, num_groups=num_groups):
-                    config = make_vllm_config(pp_size=pp_size)
-                    cache = self.make_cache_config(num_groups)
-                    builders = []
-                    for dcp_size in (1, 2, 4):
-                        config.parallel_config.tensor_parallel_size = max(2, dcp_size)
-                        config.parallel_config.decode_context_parallel_size = dcp_size
-                        builders.append(
-                            MooncakeBackend.bind_layerwise_keys(
-                                vllm_config=config,
-                                kv_cache_config=cache,
-                                model_name="model",
-                                use_hybrid=num_groups > 1,
-                                grouped_block_size=[16 * (g + 1) for g in range(num_groups)],
+        for backend_class in (MooncakeBackend, MemcacheBackend):
+            for pp_size in (1, 2):
+                for num_groups in (1, 2):
+                    with self.subTest(backend=backend_class.__name__, pp_size=pp_size, num_groups=num_groups):
+                        config = make_vllm_config(pp_size=pp_size)
+                        cache = self.make_cache_config(num_groups)
+                        builders = []
+                        for dcp_size in (1, 2, 4):
+                            config.parallel_config.tensor_parallel_size = max(2, dcp_size)
+                            config.parallel_config.decode_context_parallel_size = dcp_size
+                            builders.append(
+                                backend_class.bind_layerwise_keys(
+                                    vllm_config=config,
+                                    kv_cache_config=cache,
+                                    model_name="model",
+                                    use_hybrid=num_groups > 1,
+                                    grouped_block_size=[16 * (g + 1) * dcp_size for g in range(num_groups)],
+                                )
                             )
-                        )
-                    for group in range(num_groups):
-                        for heads in (1, 2):
-                            sets = []
-                            for builder in builders:
-                                keys = builder.make_hit_check_keys(group, "hash", heads)
-                                writers = [
-                                    builder.make_full_key(group, "hash", head, stage, 0, dcp_rank)
-                                    for stage in range(pp_size)
-                                    for dcp_rank in range(builder.dcp_size)
-                                    for head in range(heads)
-                                ]
-                                self.assertEqual(keys, writers)
-                                self.assertEqual(len(set(keys)), pp_size * builder.dcp_size * heads)
-                                sets.append(set(keys))
-                            self.assertFalse(sets[0] & sets[1] or sets[0] & sets[2] or sets[1] & sets[2])
+                        for group in range(num_groups):
+                            for heads in (1, 2):
+                                sets = []
+                                for builder in builders:
+                                    keys = builder.make_hit_check_keys(group, "hash", heads)
+                                    writers = [
+                                        builder.make_full_key(group, "hash", head, stage, 0, dcp_rank)
+                                        for stage in range(pp_size)
+                                        for dcp_rank in range(builder.dcp_size)
+                                        for head in range(heads)
+                                    ]
+                                    self.assertEqual(keys, writers)
+                                    self.assertEqual(len(set(keys)), pp_size * builder.dcp_size * heads)
+                                    sets.append(set(keys))
+                                self.assertFalse(sets[0] & sets[1] or sets[0] & sets[2] or sets[1] & sets[2])
 
     def test_stacked_dcp_rejects_invalid_topology(self):
         cache = self.make_cache_config(1)
@@ -140,67 +141,73 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
     def test_stacked_dcp_keys_isolate_topology_and_interleave(self):
         cache = self.make_cache_config(1)
         # TP2/PCP4 and TP4/PCP4 isolate TP with DCP and interleave fixed.
-        # Standalone PCP=1 DCP retains the legacy MemCache shared-region wire key;
-        # stacked PCP>1 DCP isolates every shard and topology under the CP namespace.
-        topologies = ((4, 1, 16), (2, 2, 16), (2, 4, 16), (4, 4, 16), (2, 4, 8))
-        for backend_class, expected_ns in ((MooncakeBackend, "mooncake-cp-v1:"), (MemcacheBackend, "memcache-cp-v3:")):
+        # Standalone PCP=1 DCP and stacked PCP>1 DCP both isolate every shard
+        # and topology under the backend's CP namespace.
+        topologies = ((4, 1, 16), (4, 1, 8), (2, 2, 16), (2, 4, 16), (4, 4, 16), (2, 4, 8))
+        for backend_class, expected_ns in ((MooncakeBackend, "mooncake-cp-v1:"), (MemcacheBackend, "memcache-cp-v4:")):
             with self.subTest(backend=backend_class.__name__):
                 key_sets: list[set[str]] = []
                 for tp, pcp, interleave in topologies:
+                    if backend_class is MooncakeBackend and pcp == 1 and interleave == 8:
+                        # Mooncake standalone DCP does not hash interleave into its key namespace.
+                        continue
                     builder = self.bind_keys(
                         backend_class, tp=tp, pcp=pcp, dcp=4, interleave=interleave, use_mla=True, cache=cache
                     )
                     keys = set(builder.make_hit_check_keys(0, "hash", 1))
-                    if backend_class is MemcacheBackend and pcp == 1:
-                        self.assertEqual(keys, {"model@hash@0"})
-                    else:
-                        self.assertEqual(len(keys), 4)
-                        if pcp > 1:
-                            self.assertTrue(all(expected_ns in key for key in keys))
-                            self.assertEqual(
-                                {builder.make_full_key(0, "hash", 0, 0, r % pcp, r) for r in range(4)},
-                                keys,
-                            )
-                            # Multi-head PCP-axis DCP (DCP == PCP) yields distinct keys per (head, dcp_rank).
-                            if backend_class is MemcacheBackend and pcp == 4:
-                                multi_head_keys = builder.make_hit_check_keys(0, "hash", 2)
-                                self.assertEqual(len(multi_head_keys), 8)
-                                self.assertEqual(len(set(multi_head_keys)), 8)
+                    self.assertEqual(len(keys), 4)
+                    if backend_class is MemcacheBackend or pcp > 1:
+                        self.assertTrue(all(expected_ns in key for key in keys))
+                        self.assertEqual(
+                            {builder.make_full_key(0, "hash", 0, 0, r % pcp, r) for r in range(4)},
+                            keys,
+                        )
+                        # Multi-head PCP-axis DCP (DCP == PCP) yields distinct keys per (head, dcp_rank).
+                        if backend_class is MemcacheBackend and pcp == 4:
+                            multi_head_keys = builder.make_hit_check_keys(0, "hash", 2)
+                            self.assertEqual(len(multi_head_keys), 8)
+                            self.assertEqual(len(set(multi_head_keys)), 8)
                     self.assertTrue(all(keys.isdisjoint(other) for other in key_sets))
                     key_sets.append(keys)
 
     def test_memcache_stacked_dcp_mamba_group_keys(self):
         # Replicated Mamba (e.g. PLE) is excluded from DCP sharding and omits @dcp_rank:.
-        builder = self.bind_keys(
-            MemcacheBackend,
-            tp=2,
-            pcp=2,
-            dcp=4,
-            interleave=16,
-            use_mla=True,
-            cache=self.make_hybrid_mamba_cache(tp_replicated=True),
-        )
-        self.assertEqual(builder.dcp_sharded_group_ids, {0})
-        self.assertEqual(len(builder.make_hit_check_keys(0, "hash", 1)), 4)
-        state_keys = builder.make_hit_check_keys(1, "hash", 2)
-        self.assertEqual(len(state_keys), 2)
-        self.assertTrue(all("@dcp_rank:" not in key for key in state_keys))
+        for tp, pcp, dcp in ((4, 1, 4), (2, 2, 4)):
+            with self.subTest(mode="replicated", tp=tp, pcp=pcp, dcp=dcp):
+                builder = self.bind_keys(
+                    MemcacheBackend,
+                    tp=tp,
+                    pcp=pcp,
+                    dcp=dcp,
+                    interleave=16,
+                    use_mla=True,
+                    cache=self.make_hybrid_mamba_cache(tp_replicated=True),
+                )
+                self.assertEqual(builder.dcp_sharded_group_ids, {0})
+                self.assertEqual(len(builder.make_hit_check_keys(0, "hash", 1)), dcp)
+                state_keys = builder.make_hit_check_keys(1, "hash", tp)
+                self.assertEqual(len(state_keys), tp)
+                self.assertTrue(all("@layout:memcache-cp-v4:" in key and "@dcp_rank:" not in key for key in state_keys))
 
-        # Head-sharded Mamba under TP=2, PCP=2, DCP=2 uses memcache-cp-v3 so
-        # zero-offset readers never reuse old v2 multi-shard offset objects.
-        v3_builder = self.bind_keys(
-            MemcacheBackend,
-            tp=2,
-            pcp=2,
-            dcp=2,
-            interleave=16,
-            use_mla=True,
-            cache=self.make_hybrid_mamba_cache(tp_replicated=False),
-        )
-        v3_state_keys = v3_builder.make_hit_check_keys(1, "hash", 2)
-        self.assertEqual(len(v3_state_keys), 4)
-        self.assertTrue(all("@layout:memcache-cp-v3:" in key for key in v3_state_keys))
-        self.assertTrue(all("@pcp_size:2@pcp_rank:" in key and "@dcp_rank:" not in key for key in v3_state_keys))
+        # Head-sharded Mamba under DCP uses memcache-cp-v4 so zero-offset
+        # readers never reuse pre-upgrade multi-shard offset objects.
+        for tp, pcp, dcp in ((2, 1, 2), (2, 2, 2)):
+            with self.subTest(mode="sharded", tp=tp, pcp=pcp, dcp=dcp):
+                v4_builder = self.bind_keys(
+                    MemcacheBackend,
+                    tp=tp,
+                    pcp=pcp,
+                    dcp=dcp,
+                    interleave=16,
+                    use_mla=True,
+                    cache=self.make_hybrid_mamba_cache(tp_replicated=False),
+                )
+                v4_state_keys = v4_builder.make_hit_check_keys(1, "hash", tp)
+                self.assertEqual(len(v4_state_keys), tp * pcp)
+                self.assertTrue(all("@layout:memcache-cp-v4:" in key for key in v4_state_keys))
+                self.assertTrue(all("@dcp_rank:" not in key for key in v4_state_keys))
+                if pcp > 1:
+                    self.assertTrue(all(f"@pcp_size:{pcp}@pcp_rank:" in key for key in v4_state_keys))
 
     def test_stacked_dcp_pp_writers_share_scheduler_namespace(self):
         config = make_vllm_config(pp_size=2, tp_size=2, pcp_size=2, dcp_size=4, interleave=16, use_mla=True)
@@ -216,7 +223,7 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
 
         for backend_class, expected_prefix in (
             (MooncakeBackend, "mooncake-cp-v1:"),
-            (MemcacheBackend, "memcache-cp-v3:"),
+            (MemcacheBackend, "memcache-cp-v4:"),
         ):
 
             def bind(vllm_config, kv_cache_config, *, backend=backend_class):
@@ -296,18 +303,20 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
 
     def test_dcp_rejects_put_step_smaller_than_dcp(self):
         self.assertEqual(infer_kv_head_put_step(make_vllm_config(num_kv_heads=0).model_config, 8), (0, 1))
-        for num_kv_heads in (8, 0):
+        for backend_class, num_kv_heads in product((MooncakeBackend, MemcacheBackend), (8, 0)):
             with (
-                self.subTest(num_kv_heads=num_kv_heads),
+                self.subTest(backend=backend_class.__name__, num_kv_heads=num_kv_heads),
                 self.assertRaisesRegex(ValueError, "put_step >= decode_context_parallel_size"),
             ):
-                self.bind_keys(MooncakeBackend, tp=8, dcp=2, num_kv_heads=num_kv_heads)
+                self.bind_keys(backend_class, tp=8, dcp=2, num_kv_heads=num_kv_heads)
 
     def test_dcp_accepts_gqa_put_step_covering_dcp(self):
-        builder = self.bind_keys(MooncakeBackend, tp=4, dcp=2, num_kv_heads=2)
-        keys = builder.make_hit_check_keys(0, "hash", 2)
-        self.assertEqual(len(keys), 4)
-        self.assertEqual(len(set(keys)), 4)
+        for backend_class in (MooncakeBackend, MemcacheBackend):
+            with self.subTest(backend=backend_class.__name__):
+                builder = self.bind_keys(backend_class, tp=4, dcp=2, num_kv_heads=2)
+                keys = builder.make_hit_check_keys(0, "hash", 2)
+                self.assertEqual(len(keys), 4)
+                self.assertEqual(len(set(keys)), 4)
 
     def test_dcp_rejects_mixed_block_size_granularity(self):
         cache = self.make_kv_cache(

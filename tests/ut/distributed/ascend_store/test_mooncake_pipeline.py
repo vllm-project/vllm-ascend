@@ -214,7 +214,6 @@ class TestMooncakePipeline(unittest.TestCase):
                     self.assertEqual(worker.num_layers, (3 if worker.pp_rank == 0 else 4 + int(draft)))
                     self.assertEqual(worker.layerwise_key_layers, worker.num_layers)
                     for builder in worker.kv_send_thread.group_builders:
-                        self.assertEqual(builder.layer_byte_offset, 0)
                         self.assertEqual(builder.page_size_bytes, sum(worker.group_block_len[builder.group_id]))
                     original.append({name: array.copy() for name, array in arrays.items()})
                     ids = [[1, 2, 3, 4], [1, 2], [1, 2, 3, 4]] if hybrid else [[1, 2, 3, 4]]
