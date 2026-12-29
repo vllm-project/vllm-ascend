@@ -1,0 +1,7 @@
+pr: 27082
+entries:
+  - category: bugfix
+    text: >-
+      With MooncakeHybridConnector, the example load-balancing proxy can now
+      release prefill KV before the timeout if a request is cancelled during
+      decoder selection. Update both the proxy and the prefill service.
