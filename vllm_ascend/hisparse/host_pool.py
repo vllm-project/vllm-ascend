@@ -205,6 +205,8 @@ class MappedHostTensor:
             # Reuse its mapped view instead of registering the range again;
             # a second aclrtHostRegister fails with 507910 on affected drivers.
             self._device_view = current_platform.get_accelerator_view_from_cpu_tensor(tensor)
+            if self._device_view is None:
+                raise RuntimeError("NPU UVA returned a null device view for HiSparse")
             self.device_ptr = self._device_view.data_ptr()
             if not self.device_ptr:
                 raise RuntimeError("NPU UVA returned a null device pointer for HiSparse")
