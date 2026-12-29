@@ -17,10 +17,10 @@ Use the guidelines below to decide **whether to enable EPLB** for your deploymen
 
 Enable EPLB when expert routing is skewed across EP ranks and per-die MoE load is high enough that reducing straggler rank latency yields a net end-to-end speedup (the hottest rank is compute-bound or communication-bound rather than weight-load bound):
 
-- **High-load Prefill (P) nodes**: large uncached prefill batches whose effective per-die token load `B_loc` exceeds `1.15 * B_loc,crit` (see the threshold formula below). As a quick rule of thumb for typical 256-expert Top-8 deployments:
+- **High-load Prefill (P) nodes**: large uncached prefill batches whose effective per-die token load `B_loc` clearly exceeds `B_loc,crit` (see the threshold formula below). As a quick rule of thumb for typical 256-expert Top-8 deployments:
     - Narrow EP (~32 experts per die, e.g., `EP = 8`): `>= 1024` uncached input tokens per die per step.
     - Wide EP (~8 experts per die, e.g., `EP = 32`): `>= 100–430` uncached input tokens per die per step (depending on hardware, quantization format, and routing skew `rho_0`).
-- **High-load wide-EP Decode (D) nodes**: few experts per die (`<= 8`, or `<= 16` on 950DT Products) with high per-die token load (`>= 128` effective tokens per die per step, factoring in speculative decoding verification length) and `B_loc >= 1.15 * B_loc,crit`.
+- **High-load wide-EP Decode (D) nodes**: few experts per die (`<= 8`, or `<= 16` on 950DT Products) with high per-die token load (`>= 128` effective tokens per die per step, factoring in speculative decoding verification length) and `B_loc` clearly above `B_loc,crit`.
 - **Cross-node EP over lower-bandwidth fabrics (such as RoCE)**: all-to-all Incast congestion on the hottest rank can become the bottleneck before the compute roof is reached, so EPLB can deliver a net gain even below the compute-only `B_loc,crit` estimate below.
 
 #### When Not to Enable EPLB
@@ -46,7 +46,11 @@ On high-bandwidth scale-up interconnects (compute-wall dominated), EPLB breaks e
 B_loc,crit = (E / EP + r) * M_ridge / (rho_0 * k)
 ```
 
-For production deployments, target `B_loc >= 1.15 * B_loc,crit` (a heuristic ~10%–15% MoE speedup margin to absorb residual post-EPLB skew, attention dilution, and traffic jitter).
+Treat `B_loc,crit` as an approximate break-even boundary rather than a sharp cutoff, because `M_ridge` is a reference estimate, real hardware transitions smoothly between memory-bound and compute-bound regimes, and dynamic EPLB adds minor load-recording and migration overhead:
+
+- **Clearly above `B_loc,crit` (`B_loc > B_loc,crit`)**: enable EPLB.
+- **Near `B_loc,crit` (borderline zone)**: start with `num_redundant_experts = 0` or benchmark your actual workload to confirm a net end-to-end gain before enabling redundant experts.
+- **Clearly below `B_loc,crit` (`B_loc < B_loc,crit`)**: leave EPLB disabled (especially `num_redundant_experts > 0`).
 
 - `E`: total routed experts per MoE layer; `k`: active routed experts per token (`top_k`).
 - `EP`: expert parallel size (`E_loc = E / EP` is the base number of experts per die); `r`: redundant expert slots added per die (`num_redundant_experts / EP`, non-negative integer).
@@ -75,7 +79,7 @@ For production deployments, target `B_loc >= 1.15 * B_loc,crit` (a heuristic ~10
 - **`num_redundant_experts = 2 * EP` (`r = 2`, 2 redundant slots per die — severe skew with ample headroom only)**:
     - Increase `r` beyond `1` only when all three conditions hold:
         1. Post-EPLB load with `r = 1` still shows noticeable imbalance (for example, `balancedness` stays well below `0.90` under `--eplb-config.log_balancedness true`).
-        2. The workload stays compute-bound with the extra slots: both `B_loc >= 1.15 * B_loc,crit` and `r <= (B_loc * k) / M_ridge - E / EP` (if `(B_loc * k) / M_ridge - E / EP < 2`, stay at `r = 1` or `r = 0` so balanced ranks do not become weight-load bound again).
+        2. The workload stays compute-bound with the extra slots: both `B_loc > B_loc,crit` and `r <= (B_loc * k) / M_ridge - E / EP` (if `(B_loc * k) / M_ridge - E / EP < 2`, stay at `r = 1` or `r = 0` so balanced ranks do not become weight-load bound again).
         3. HBM has enough spare capacity that adding `r / E_loc` more routed-MoE weights per die across all MoE layers does not shrink KV-cache capacity enough to cap concurrency.
 - **Avoid `r > 2` in typical deployments**: load-balance gains diminish rapidly beyond 1–2 redundant slots per die, while HBM capacity usage and per-step weight-read overhead grow linearly with `r` (only consider higher `r` if profiling confirms severe skew on a high-load workload with ample spare HBM).
 
