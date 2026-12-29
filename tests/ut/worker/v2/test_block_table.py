@@ -88,7 +88,7 @@ def test_pageable_block_table_flush_queues_metadata_uploads(monkeypatch) -> None
 
             return launch
 
-    written = []
+    written: list[list[int]] = []
     monkeypatch.setattr(patch_uva, "async_tensor_h2d", async_copy)
     monkeypatch.setattr(buffer_utils, "_apply_write_kernel", WriteKernel())
     tables = AscendBlockTables([128, 128], 2, 16, [4, 4], torch.device("cpu"))
