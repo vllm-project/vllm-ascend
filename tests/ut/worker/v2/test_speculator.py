@@ -244,7 +244,7 @@ def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed, resolve_l
         pipeline_parallel_size=1,
     )
     model = SimpleNamespace(runner_type="generate", hf_text_config=SimpleNamespace(num_experts_per_tok=4))
-    draft = SimpleNamespace(dtype=torch.bfloat16, hf_config=SimpleNamespace(), hf_text_config=model.hf_text_config)
+    draft = SimpleNamespace(dtype=torch.bfloat16, hf_config=None, hf_text_config=model.hf_text_config)
     spec = SimpleNamespace(
         method=speculator.method,
         use_local_argmax_reduction=None,
@@ -919,7 +919,7 @@ def test_capture_single_step_only_captures_prefill():
     speculator.decode_cudagraph_manager.capture.assert_not_called()
 
 
-@pytest.mark.parametrize("verification_width", [3] if vllm_version_is("0.35.0") else [3, 0])
+@pytest.mark.parametrize("verification_width", [3] if vllm_version_is("0.36.0") else [3, 0])
 @pytest.mark.parametrize("supports_update", [False, True])
 def test_capture_multi_step_respects_target_verification(verification_width, supports_update):
     """A prefill producer can keep a multi-step drafter but verify no drafts."""

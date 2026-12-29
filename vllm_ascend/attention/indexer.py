@@ -66,7 +66,6 @@ from vllm_ascend.utils import (
     enable_sfa_dcp_replicated_indexer,
     enable_sfa_dcp_sharded_indexer,
     is_pd_decode_recompute_scheduler_enabled,
-    vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, wait_for_device_metadata
 
@@ -407,7 +406,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         vllm_indexer.topk_indices_buffer = None  # delete topk_indices_buffer
 
         vllm_config = get_current_vllm_config()
-        self.enable_sparse_li_c8 = get_ascend_config().is_sparse_li_c8_layer(self.k_cache.prefix)
+        self.enable_sparse_li_c8, self.enable_sparse_li_c4 = self._resolve_cache_quantization(vllm_config)
         if self.enable_sparse_li_c8:
             self.c8_k_cache_dtype = kv_cache_dtype_str_to_dtype(
                 vllm_config.attention_config.indexer_kv_dtype,
@@ -418,7 +417,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             elif self.c8_k_cache_dtype == torch.int8:
                 self.c8_k_scale_cache_dtype = torch.float16
 
-        self.enable_sparse_li_c4 = get_ascend_config().is_sparse_li_c4_layer(self.k_cache.prefix)
         if self.enable_sparse_li_c4:
             self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
@@ -442,7 +440,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self._use_fused_cache_store = (
-            type(self) is AscendSFAIndexerBackend
+            self.supports_fused_cache_store()
             and self.pcp_size == 1  # Keep PCP cache gathering and slot remapping on the existing path.
             and self.enable_sparse_li_c8
             and self.c8_k_cache_dtype == torch.int8  # INT8 config uses FP16 scales; C8 may also be FP8.
@@ -481,9 +479,17 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._q_stream: torch.npu.Stream | None = None
         self._fused_k_cache: Callable[..., None] | None = None
 
+    @classmethod
+    def supports_fused_cache_store(cls) -> bool:
+        return cls is AscendSFAIndexerBackend
+
     @property
     def enable_sparse_li_quant(self) -> bool:
         return self.enable_sparse_li_c8 or self.enable_sparse_li_c4
+
+    def _resolve_cache_quantization(self, vllm_config: VllmConfig) -> tuple[bool, bool]:
+        config = get_ascend_config()
+        return config.is_sparse_li_c8_layer(self.k_cache.prefix), config.is_sparse_li_c4_layer(self.k_cache.prefix)
 
     def _build_cache_spec(self, source: AttentionSpec, vllm_config: VllmConfig) -> AscendSFAIndexerCacheSpec:
         """Describe the data/scale format selected once in backend initialization."""
@@ -832,7 +838,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         # PCP+DCP decode can carry rank-local slots. Match the replicated
         # prefix used by _build_cache_scatter_indices before calling the
         # main gather helper, which only accepts rank-expanded mappings.
-        if not vllm_version_is("0.35.0") and slot_mapping.shape[0] <= local_rows and num_replicated_tokens:
+        if slot_mapping.shape[0] <= local_rows and num_replicated_tokens:
             return (
                 k_li[:num_replicated_tokens],
                 k_li_scale[:num_replicated_tokens] if k_li_scale is not None else None,
