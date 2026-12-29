@@ -1048,3 +1048,31 @@ def test_qwen3_pcp_target_and_replicated_draft_select_fa3(selection, method, arc
         r.config.parallel_config.prefill_context_parallel_size = pcp
         r.selector.use_pcp = use_pcp
         assert "flash_attention_v3" in r.select()
+
+
+@pytest.mark.parametrize(
+    "device,installed,expected",
+    [("A3", True, True), ("A3", False, False), ("A2", True, False), ("A5", True, False)],
+)
+def test_qwen3_dense_without_spec_fa3_routing(selection, device, installed, expected):
+    r = selection
+    r.device = getattr(r.profiles.AscendDeviceType, device)
+    r.installed = installed
+    r.config.model_config = NS(hf_config=NS(architectures=["Qwen3ForCausalLM"]))
+    r.config.speculative_config = None
+    r.selector.use_pcp = False
+    assert ("flash_attention_v3" in r.select()) is expected
+
+
+def test_qwen3_dense_without_spec_fa3_respects_constraints(selection):
+    r = selection
+    r.device = r.profiles.AscendDeviceType.A3
+    r.config.model_config = NS(hf_config=NS(architectures=["Qwen3ForCausalLM"]))
+    r.config.speculative_config = None
+    r.selector.use_pcp = False
+    assert "flash_attention_v3" in r.select()
+    r.selector.use_dcp = True
+    assert "flash_attention_v3" not in r.select()
+    r.selector.use_dcp = False
+    r.config.parallel_config.pipeline_parallel_size = 2
+    assert "flash_attention_v3" not in r.select()

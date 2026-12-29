@@ -343,6 +343,26 @@ def test_qwen3_selects_cann_flash_attn_with_pcp(select_flash_attn, dflash2_confi
     assert not select(dflash2_config, selector._replace(use_dcp=True), tag)
 
 
+def test_qwen3_dense_without_spec_selects_cann_flash_attn(select_flash_attn, dflash2_config):
+    select, profile = select_flash_attn
+    dflash2_config.model_config.hf_config.architectures = ["Qwen3ForCausalLM"]
+    dflash2_config.speculative_config = None
+    selector = AttentionSelectorConfig(head_size=128, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
+    assert select(dflash2_config, selector, "backbone")
+    assert not select(dflash2_config, selector._replace(kv_cache_dtype="fp8"), "backbone")
+    assert not select(dflash2_config, selector._replace(use_dcp=True), "backbone")
+    profile.supports = lambda _: False
+    assert not select(dflash2_config, selector, "backbone")
+
+
+def test_non_qwen3_dense_without_spec_retains_legacy_backend(select_flash_attn, dflash2_config):
+    select, _ = select_flash_attn
+    dflash2_config.model_config.hf_config.architectures = ["LlamaForCausalLM"]
+    dflash2_config.speculative_config = None
+    selector = AttentionSelectorConfig(head_size=128, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
+    assert not select(dflash2_config, selector, "backbone")
+
+
 FA3 = "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"
 FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
 
