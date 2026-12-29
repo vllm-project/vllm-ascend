@@ -268,9 +268,13 @@ def test_deep_pipeline_posts_sampled_receives_as_soon_as_reserved(depth):
     its closing synchronization never returns: two stages leave none unposted, deeper ones do."""
     from vllm.distributed.pp_transport import NcclBroadcast
 
-    device = torch.device("cpu")
-    sampled = NcclBroadcast({"tokens": (torch.int64, 4)}, device)
-    drafts = NcclBroadcast({"drafts": (torch.int64, 4)}, device)
+    device, group, source = torch.device("cpu"), Mock(), 1
+    if vllm_version_is("0.36.0"):  # v0.36.0 binds each broadcast to its group and source rank when it is made
+        sampled = NcclBroadcast(group, source, {"tokens": (torch.int64, 4)}, device)
+        drafts = NcclBroadcast(group, source, {"drafts": (torch.int64, 4)}, device)
+    else:
+        sampled = NcclBroadcast({"tokens": (torch.int64, 4)}, device)
+        drafts = NcclBroadcast({"drafts": (torch.int64, 4)}, device)
     handler = SimpleNamespace(broadcasts={"sampled": sampled, "drafts": drafts})
 
     post_sampled_receives_at_once(handler, depth)

@@ -113,6 +113,7 @@ def get_mrv2_in_dummy_run() -> bool:
     return _MRV2_IN_DUMMY_RUN.get()
 
 
+@contextmanager
 def mrv2_draft_routing_context(draft_vllm_config: VllmConfig):
     """Give the platform hook the draft config before upstream builds the forward context."""
     token = _MRV2_DRAFT_ROUTING_CONFIG.set(draft_vllm_config)
