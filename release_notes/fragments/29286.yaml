@@ -1,0 +1,11 @@
+pr: 29286
+entries:
+  - category: feature
+    text: >-
+      On Ascend A2, GLM-5.4 now supports INT8 Lightning Indexer caches for both
+      the target and MTP models when ModelSlim marks only the Indexer query
+      projection as `W8A8_DYNAMIC`. Set `indexer_kv_dtype` to `int8` to enable
+      this feature. With these checkpoints, the default `auto` setting or an
+      explicit per-layer `FLOAT` override keeps the cache unquantized.
+    model: GLM-5.4
+    hardware: [A2]
