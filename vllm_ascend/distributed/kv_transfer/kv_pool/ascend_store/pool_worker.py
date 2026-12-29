@@ -102,6 +102,12 @@ SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
 DRAIN_QUEUED_SAVES_POLL_INTERVAL_S = 1.0
 
+# Read lease TTL (ms) for the TP-mismatch strided load path. The lease pins
+# Memcache pool blobs while the synchronous get is in flight so store GC
+# cannot evict them mid-load (issue #26675); the backend TTL reclaims any
+# lease the explicit remove misses.
+TP_MISMATCH_READ_LEASE_TTL_MS = 5 * 60 * 1000
+
 
 def _get_hdk_version() -> Version | None:
     # The torch_npu DRIVER query can return an empty string on older drivers.
@@ -1601,6 +1607,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                     request.block_ids_by_group[0],
                     token_len,
                     mask_num,
+                    request.req_id,
                 )
                 if loaded is False:
                     self._record_failed_request(request)
@@ -1857,6 +1864,7 @@ class KVPoolWorker(BaseKVPoolWorker):
         block_ids: list[int],
         token_len: int,
         mask_num: int,
+        req_id: str,
     ) -> bool | None:
         keys, addrs, sizes, key_block_ids = self._build_tp_mismatch_keys_and_addrs(
             block_hashes, block_ids, token_len, mask_num
@@ -1869,13 +1877,35 @@ class KVPoolWorker(BaseKVPoolWorker):
         sizes_c = sizes[offset:] + sizes[:offset]
         block_ids_c = key_block_ids[offset:] + key_block_ids[:offset]
         logger.debug(
-            "KV pool worker tp_mismatch get keys=%d sample_keys=%s",
+            "KV pool worker tp_mismatch get req=%s keys=%d sample_keys=%s",
+            req_id,
             len(keys_c),
             keys_c[:3],
         )
         load_get_start = time.perf_counter()
         self._wait_for_block_zeroing_before_get()
-        ret = self.m_store.get(keys_c, addrs_c, sizes_c)
+        leased_keys: list[str] = []
+        if self.backend_name == "memcache":
+            lease_results = self.m_store.batch_add_lease(keys_c, TP_MISMATCH_READ_LEASE_TTL_MS)
+            leased_keys = [key for key, status in zip(keys_c, lease_results) if status == 0]
+            if len(leased_keys) != len(keys_c):
+                logger.error(
+                    "KV pool worker tp_mismatch read lease short for req=%s: %d/%d keys leased",
+                    req_id,
+                    len(leased_keys),
+                    len(keys_c),
+                )
+        try:
+            ret = self.m_store.get(keys_c, addrs_c, sizes_c)
+        finally:
+            if leased_keys:
+                remove_result = self.m_store.batch_remove_lease(leased_keys)
+                if remove_result != 0:
+                    logger.error(
+                        "tp_mismatch lease cleanup returned %s for req=%s; backend TTL reclaims",
+                        remove_result,
+                        req_id,
+                    )
         self._record_kv_connector_operation(
             "load_get",
             time.perf_counter() - load_get_start,
