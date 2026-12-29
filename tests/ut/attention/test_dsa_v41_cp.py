@@ -519,6 +519,12 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         rows = PREFILL_ROWS[world]
         lengths, computed, flags = [8, 8], [4, 8], [True, True]
         local_lengths = [8 // (2 * world)] * 4
+    elif scenario == "replay_mixed":
+        # Three sharded decodes followed by one prefix hit split into two chunks per rank.
+        assert world == 2 and decode_sharded
+        lengths, computed, flags = [1, 1, 1, 8], [7, 8, 9, 8], [False, False, False, True]
+        rows = [[0, 2, 3, 4, 9, 10], [1, 5, 6, 7, 8]]
+        local_lengths = ([1, 1] if rank == 0 else [1]) + [2, 2]
     elif scenario == "mixed":
         decode_length = 1 if decode_sharded else 6
         rows = [
@@ -618,9 +624,10 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         local_flags = [False] * len(local_lengths)
         if decode_sharded:
             local_tables = tables[local_ids] if local_ids else torch.zeros_like(tables[:1])
-    elif scenario == "mixed":
-        local_flags = ([False] if len(local_lengths) == 3 else []) + [True, True]
-        local_tables = tables[([1] if len(local_lengths) == 3 else []) + [0, 0]]
+    elif scenario in {"mixed", "replay_mixed"}:
+        req_ids = [segment.global_batch_req_idx for segment in context.segments_by_rank[rank]]
+        local_flags = [flags[i] for i in req_ids]
+        local_tables = tables[req_ids]
     else:
         local_flags = [True] * len(local_lengths)
     local = AscendCommonAttentionMetadata(
@@ -679,6 +686,19 @@ def _build_planes(builders, batch):
 
 
 class TestPCPMetadata:
+    @pytest.mark.parametrize("specialized", [False, True])
+    @pytest.mark.parametrize("rank,expected", [(0, [4, 4, 1, 2, 4, 4]), (1, [4, 3, 4, 4, 4])])
+    def test_sharded_decode_keeps_replay_floors_local(self, builders, specialized, rank, expected):
+        common = _batch(2, rank, "replay_mixed", decode_sharded=True).local
+        swa = builders(2, rank, max_seqs=4, decode_sharded=True, specialized=specialized)["swa"]
+        # Rank 0 reorders four rows. Rank 1 has three rows. Both prefill chunks replay from position 8.
+        replay_start = torch.where(common.is_prefilling, 8, 0).int()
+        metadata = swa.build(0, common, replay_start=replay_start)
+
+        assert metadata.global_metadata.num_actual_reqs == 4
+        assert metadata.global_metadata.ori_topk_length is None
+        assert metadata.ori_topk_length.flatten().tolist() == expected
+
     def test_compact_replay_skips_c2_metadata(self, builders):
         batch = _batch(2, 0, "prefill")
         common = batch.local.replace(pcp_context=replace(batch.context, segments_by_rank=None))

@@ -77,17 +77,6 @@ class _IdleDPAttnMetadata(ModelSpecificAttnMetadata):
         return kwargs
 
 
-class ReplayAttnMetadata(ModelSpecificAttnMetadata):
-    """Pass V4.1 replay boundaries to the SWA metadata builder."""
-
-    def __init__(self, replay_start: torch.Tensor):
-        self.replay_start = replay_start
-
-    def get_extra_common_attn_kwargs(self, cache_group_idx: int, num_reqs: int) -> dict[str, Any]:
-        del cache_group_idx
-        return {"replay_start": self.replay_start[:num_reqs]}
-
-
 if TYPE_CHECKING:
     from vllm_ascend.ascend_config import XliteGraphConfig
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata, AscendDSAV41MetadataBuilder
@@ -342,7 +331,8 @@ class AscendModelState(DefaultModelState):
             original.query_start_loc[: num_reqs + 1],
             self._decoder_replay_dropped_before.gpu[: num_reqs + 1],
             original.seq_lens[:num_reqs],
-            original.replay_start if original.replay_start is not None else self._decoder_replay_zero_start[:num_reqs],
+            # Prefix replay is handled by the model-specific decoder replay state.
+            self._decoder_replay_zero_start[:num_reqs],
             original.positions,
             source_slots,
             self._decoder_replay_rows,
@@ -382,7 +372,7 @@ class AscendModelState(DefaultModelState):
                 common_v41_batch_metadata=batch_shared,
                 common_v41_metadata=group_shared.setdefault(group_id, {}),
                 rope_views=rope,
-                replay_start=self._decoder_replay_start[:num_reqs],
+                decoder_replay_start=self._decoder_replay_start[:num_reqs],
                 replay_seq_lens=original.seq_lens[:num_reqs],
                 replay_max_seq_len=int(kept_lens.max()) + self.decoder_replay.window - 1,
             )

@@ -66,7 +66,8 @@ def test_replay_plans_follow_visibility_not_physical_cache_group(
         results.append(
             owner.build(
                 0,
-                common.replace(replay_start=view, pcp_context=None),
+                common.replace(pcp_context=None),
+                replay_start=view,
                 common_v41_metadata={},
                 common_v41_batch_metadata=batch_cache,
                 v41_smla_override=isolated_override,
