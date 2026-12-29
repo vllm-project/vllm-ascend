@@ -20,7 +20,7 @@ from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuild
 from vllm.v1.kv_cache_interface import compute_layer_kv_cache_shape_bytes
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
@@ -57,6 +57,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import (
 )
 from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import copy_paged_cache_lanes, supports_paged_cache_copy
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_scores import select_pool_candidates, write_pool_scores
+from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import HY4_QSFA_MAX_QUERY_ROWS
 from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import head_bmm as _head_bmm
 from vllm_ascend.utils import attention_calculation_stream, npu_stream_switch
 
@@ -128,15 +129,28 @@ logger = init_logger_ascend(__name__)
 
 # Bound temporary KV storage only for the compact attention fallback.
 _COMPACT_C8_REQUEST_TILE = 8
+_COMPACT_C8_TILE_BYTES = 256 * 1024 * 1024
 
 
 # Validated paged QLI width, independent of the compact attention verification shape.
 PAGED_C8_MAX_QUERIES = 7
 
 
-def _compact_request_tiles(batch):
-    for first in range(0, batch, _COMPACT_C8_REQUEST_TILE):
-        yield slice(first, min(first + _COMPACT_C8_REQUEST_TILE, batch))
+def _compact_c8_tiles(batch, queries, width):
+    # Keep each gather within the temporary KV budget and int32 output offsets.
+    max_rows = max(1, _COMPACT_C8_TILE_BYTES // (width * C8_ROW_BYTES))
+    group = min(_COMPACT_C8_REQUEST_TILE, max(1, max_rows // queries))
+    for first in range(0, batch, group):
+        stop = min(first + group, batch)
+        requests = slice(first, stop)
+        if queries <= max_rows:
+            yield requests, slice(None), slice(first * queries, stop * queries)
+        else:
+            # A split request is alone in its group. Keep its page table for each query slice.
+            base = first * queries
+            for start in range(0, queries, max_rows):
+                end = min(start + max_rows, queries)
+                yield requests, slice(start, end), slice(base + start, base + end)
 
 
 class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
@@ -979,16 +993,26 @@ def _can_write_pki_snapshot(snapshot, num_tokens):
     )
 
 
-def _can_use_single_query_compact_c8(layer, query):
+def _can_use_compact_c8(layer, query, queries):
     return (
         layer.use_pd_decode
         and layer.native_decode_attention
         and layer.use_fp8_cache
         and layer.indexer is not None
-        and layer.learnable_sink_param is not None
         and query.dtype == torch.bfloat16
         and query.shape[-2:] == (32, 576)
+        and layer.learnable_sink_param is not None
+        and (queries == 1 or (1 <= queries <= HY4_QSFA_MAX_QUERY_ROWS and is_950()))
     )
+
+
+def _sparse_c8_context(layer, query, cache, table, block_size, selected, *, preserve_gaps=False):
+    # The selector has already encoded visibility. Only fall back if the raw layout was declined.
+    if getattr(layer, "use_paged_qsfa", False):
+        context = layer.attend_paged_c8(query, cache, table, block_size, selected)
+        if context is not None:
+            return context
+    return _compact_c8_context(layer, query, cache, table, block_size, selected, preserve_gaps=preserve_gaps)
 
 
 def _compact_c8_context(
@@ -1000,23 +1024,24 @@ def _compact_c8_context(
     if preserve_gaps:
         from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import compact_c8_metadata
 
-        prepared_metadata = compact_c8_metadata(selected.flatten(0, 1), preserve_gaps=True)
     contexts = []
-    for requests in _compact_request_tiles(batch):
+    for requests, part, slots in _compact_c8_tiles(batch, queries, width):
         size = requests.stop - requests.start
-        slots = slice(requests.start * queries, requests.stop * queries)
-        ids = selected[requests].reshape(size, queries * width)
+        ids = selected[requests, part].reshape(size, -1)
         if getattr(layer, "decode_data_fusions", False):
             from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import gather_packed_c8_rows
 
             packed = gather_packed_c8_rows(cache, table[requests], block_size, ids)
         else:
             packed = layer._gather(cache, table[requests], block_size, ids.clamp_min(0), slice(C8_ROW_BYTES))
-        metadata = None if prepared_metadata is None else tuple(value[slots] for value in prepared_metadata)
+        if preserve_gaps:
+            metadata = compact_c8_metadata(ids.view(-1, width), preserve_gaps=True)
+        else:
+            metadata = None if prepared_metadata is None else tuple(value[slots] for value in prepared_metadata)
         contexts.append(
             attend_compact_c8(
                 query[slots],
-                packed.view(size * queries, width, C8_ROW_BYTES),
+                packed.view(slots.stop - slots.start, width, C8_ROW_BYTES),
                 ids.view(-1, width),
                 layer.learnable_sink_param,
                 layer.scale,
@@ -1079,8 +1104,8 @@ def _attend_decode_request(
         selected = _dense_decode_candidates(visible, width)
     if layer.topk_snapshot is not None:
         layer.topk_snapshot[start:stop, : selected.shape[-1]].copy_(selected)
-    if count == 1 and selected.shape[-1] == 2048 and _can_use_single_query_compact_c8(layer, query):
-        context = _compact_c8_context(
+    if selected.shape[-1] == 2048 and _can_use_compact_c8(layer, query, count):
+        context = _sparse_c8_context(
             layer, query[start:stop], cache, table.unsqueeze(0), block_size, selected.unsqueeze(0)
         )
         out[start:stop].copy_(_head_bmm(context, wv).reshape_as(out[start:stop]))
@@ -1151,7 +1176,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         and layer.native_decode_attention
         and layer.use_fp8_cache
         and layer.indexer is None
-        and num_queries == BATCH_VERIFY_MAX_QUERIES
+        and (num_queries == BATCH_VERIFY_MAX_QUERIES or (1 <= num_queries <= HY4_QSFA_MAX_QUERY_ROWS and is_950()))
         and window == 512
         and layer.local_heads == 64
         and query.dtype == torch.bfloat16
@@ -1271,14 +1296,19 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             and index_query.is_contiguous()
             and index_weight.is_contiguous()
         )
-    single_query_compact = num_queries == 1 and _can_use_single_query_compact_c8(layer, query)
+    # Query selection and QSFA have independent limits. Per-request selection can
+    # still feed one batched attention call outside the paged QLI range.
+    compact_decode = _can_use_compact_c8(layer, query, num_queries)
     batched_pool = use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops
+    batch_selected = (
+        score_groups and compact_decode and layer.incremental_index_pool and layer.ops is triton_ops and is_950()
+    )
     batch_sparse = (
-        batched_pool
+        (batched_pool or batch_selected)
         and layer.use_fp8_cache
         and cache.shape[-1] % torch.int32.itemsize == 0
         and layer.local_heads == 32
-        and (num_queries == BATCH_VERIFY_MAX_QUERIES or single_query_compact)
+        and (num_queries == BATCH_VERIFY_MAX_QUERIES or compact_decode)
         and query.shape[-1] == 576
         and (layer.indexer.budget + 1) * layer.indexer.ratio == 2048
     )
@@ -1301,7 +1331,10 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         )
     use_pki = (
         batch_sparse
+        and batched_pool
         and use_c8_pages
+        # Keep the upstream PKI schedule separate from the wider QSFA dispatch.
+        and num_queries in (1, BATCH_VERIFY_MAX_QUERIES)
         and 1 <= batch_size <= 256
         and getattr(layer, "decode_data_fusions", False)
         and (snapshot is None or _can_write_pki_snapshot(snapshot, num_tokens))
@@ -1495,11 +1528,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         if not use_pki and snapshot is not None:
             snapshot[:num_tokens, : selected.shape[-1]].copy_(selected.flatten(0, 1))
         tables = meta.block_table[:batch_size]
-        context = None
-        if getattr(layer, "use_paged_qsfa", False):
-            context = layer.attend_paged_c8(query, cache, tables, block_size, selected)
-        if context is None:
-            context = _compact_c8_context(layer, query, cache, tables, block_size, selected, preserve_gaps=use_pki)
+        context = _sparse_c8_context(layer, query, cache, tables, block_size, selected, preserve_gaps=use_pki)
         value = _head_bmm(context, wv)
         out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
         return
@@ -1510,7 +1539,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         and layer.indexer is not None
         and query.dtype == torch.bfloat16
         and layer.local_heads == 32
-        and (num_queries == BATCH_VERIFY_MAX_QUERIES or single_query_compact)
+        and (num_queries == BATCH_VERIFY_MAX_QUERIES or compact_decode)
     )
     for request in range(seq_lens.shape[0]):
         start = request * num_queries
@@ -1554,25 +1583,12 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         if snapshot is not None:
             snapshot[start:stop, : selected.shape[-1]].copy_(selected)
         if compact_sparse and selected.shape[-1] == 2048:
-            from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_compact_c8
-
-            if getattr(layer, "decode_data_fusions", False):
-                from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import gather_packed_c8_rows
-
-                packed = gather_packed_c8_rows(cache, table, block_size, selected)
-            else:
-                packed = layer._gather(cache, table, block_size, selected.clamp_min(0), slice(C8_ROW_BYTES))
-            context = attend_compact_c8(
-                query[start:stop],
-                packed,
-                selected,
-                layer.learnable_sink_param,
-                layer.scale,
-                fuse_metadata=getattr(layer, "decode_data_fusions", False),
+            context = _sparse_c8_context(
+                layer, query[start:stop], cache, table.unsqueeze(0), block_size, selected.unsqueeze(0)
             )
             value = _head_bmm(context, wv)
             out[start:stop].copy_(value.reshape_as(out[start:stop]))
-            logger.info_once("HYV4 Flash uses compact CANN C8 attention for sparse Decode.")
+            logger.info_once("HYV4 Flash uses C8 attention for sparse Decode.")
             continue
         q = query[start:stop]
         if _can_gather_decode_rows(layer, cache, q.dtype):

@@ -591,7 +591,8 @@ def attend_compact_c8(query, packed, selected, sink, scale, *, fuse_metadata=Fal
         indices = torch.arange(width, device=query.device, dtype=torch.int32)
         indices = indices.view(1, 1, 1, width).expand(queries, 1, 1, width).contiguous()
         if preserve_gaps:
-            used_lengths = torch.where(lengths > 0, width, 1)
+            # Two Python integer branches in torch.where would promote lengths to int64.
+            used_lengths.masked_fill_(lengths > 0, width)
             indices = indices.masked_fill(selected[:, None, None] < 0, -1)
     # The sparse Decode route retains physical slot indices across holes. For
     # sliding windows the valid candidates are contiguous and lengths trim the tail.

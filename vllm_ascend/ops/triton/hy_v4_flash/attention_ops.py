@@ -38,6 +38,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import read_c8_bande
 from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import (
     window_c8_selection as window_c8_selection,
 )
+from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import HY4_QSFA_MAX_QUERY_ROWS
 from vllm_ascend.ops.triton.hy_v4_flash.pack_attention_projections import (
     pack_attention_projections as pack_attention_projections,
 )
@@ -423,8 +424,6 @@ BANDED_FULL_HEAD_MAX_QUERIES = 8192
 
 C8_DENSE_NATIVE_HEAD_GROUPS = (64, 32)
 
-C8_DENSE_MAX_QUERIES = 8192
-
 
 def _pack_c8_pages(cache, block_table, block_size, num_pages):
     if HAS_TRITON and 0 < num_pages <= block_table.numel():
@@ -460,7 +459,20 @@ def attend_c8_v2(
     # The native paging layout requires a dense C8 row. HY4 caches with
     # appended state need packing, shared by all head groups in this chunk.
     num_pages = (seq_len + block_size - 1) // block_size
-    dense_shape = query.size(0) - compact_prefix >= 512 and query.size(2) == 576 and selected.size(-1) == 2048
+    rows = query.size(0) - compact_prefix
+    native_c8 = (
+        query.device.type == "npu"
+        and query.dtype == torch.bfloat16
+        and sink is not None
+        and sink.dtype == torch.float32
+        and is_950()
+    )
+    # Short 32-head A5 chunks can use BSND too. Keep other CANN layouts unchanged.
+    dense_shape = (
+        query.size(2) == 576
+        and selected.size(-1) == 2048
+        and (rows >= 512 or (rows > 0 and query.size(1) == 32 and native_c8))
+    )
     direct_paged = (
         not dense_shape
         and not compact_prefix
@@ -494,9 +506,7 @@ def attend_c8_v2(
     if compact_prefix < query.size(0):
         query = query[compact_prefix:]
         indices = selected[compact_prefix:].to(torch.int32).unsqueeze(1).contiguous()
-        native_dense = dense_shape and (
-            query.device.type == "npu" and query.dtype == torch.bfloat16 and sink.dtype == torch.float32 and is_950()
-        )
+        native_dense = dense_shape and native_c8
         dense_kv = packed.view(-1, 1, C8_ROW_BYTES)[:seq_len].unsqueeze(0) if dense_shape else None
         paged_layout = None
         outputs = []
@@ -529,15 +539,9 @@ def attend_c8_v2(
                 layout = paged_layout
             # Explicit sparse indices make query rows independent. Reuse the
             # same packed KV while keeping each native head group within the query tile limit.
-            # Long-context 32-head prefill accepts up to 8192 explicit query rows.
-            # Each selected index still addresses the same packed KV row.
             tiles = 1
             if native_group:
-                max_queries = (
-                    C8_DENSE_MAX_QUERIES
-                    if allow_wide_queries and heads == 32 and not compact_prefix
-                    else BANDED_MAX_QUERIES
-                )
+                max_queries = HY4_QSFA_MAX_QUERY_ROWS if allow_wide_queries and heads == 32 else BANDED_MAX_QUERIES
                 tiles = (q.size(0) + max_queries - 1) // max_queries
             query_tiles = q.tensor_split(tiles) if tiles > 1 else (q,)
             index_tiles = indices.tensor_split(tiles) if tiles > 1 else (indices,)
