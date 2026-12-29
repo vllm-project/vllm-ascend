@@ -241,7 +241,8 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
         _require_gemma4_fa3(config, selector)
         return True
     spec = config.speculative_config
-    if spec is None or spec.draft_model_config is None:
+    step5 = _uses_step5_fa3(config)
+    if not step5 and (spec is None or spec.draft_model_config is None):
         return False
 
     draft_architectures = getattr(spec.draft_model_config, "architectures", None) or ()
@@ -268,11 +269,12 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
             return _validate_fa3_common_constraints(config, selector)
 
     local_glm_dflash = (
-        spec.method == "dflash"
+        spec is not None
+        and spec.method == "dflash"
         and _is_supported_flash_attn_draft(spec, model_tag)
         and not getattr(selector, "use_pcp", False)
     )
-    if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config)):
+    if not (step5 or local_glm_dflash or _uses_minimax_fa3(config) or _uses_qwen_fa3(config)):
         return False
     return (
         config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")

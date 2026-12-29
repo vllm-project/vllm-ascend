@@ -3,7 +3,7 @@
 
 The model skeleton (projections, MoE wiring, weight loading, MTP metadata,
 the decoder-layer residual flow) is inherited from the upstream
-implementation shipped in vLLM 0.33 (``vllm.models.step5.nvidia.model``);
+implementation (``vllm.models.step5.nvidia.model``);
 only the compute that upstream pins to CUDA is swapped:
 
 * DSA (full-attention) layers run ``AscendStep5DSAAttention``: the fused
@@ -442,10 +442,8 @@ class AscendStep5DSAAttention(nn.Module, AttentionLayerBase):
             self.rope_cos = None
             self.rope_sin = None
 
-        # Upstream ring/summary layers, reused verbatim: the summary page
-        # (one FP8 summary per closed region, sharing this layer's block
-        # ids) and the per-request CSA tail ring (deterministic slot
-        # addressing derived from the block table).
+        # Summaries share the DSA block IDs. The ring uses a per-request slot
+        # derived from the block table. Both keep the upstream cache geometry.
         self.sparse_summary_cache = AscendStep5SparseSummaryCacheLayer(
             prefix=f"{prefix}.attn.sparse_summary_cache",
             target_impl=self.impl,

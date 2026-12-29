@@ -35,7 +35,8 @@ def test_fa3_profile_can_enable_multiple_model_families(selection, monkeypatch, 
 @pytest.mark.parametrize("installed", [False, True])
 @pytest.mark.parametrize("arch", ["Step5ForCausalLM", "Step5ForConditionalGeneration", "Step5MTP"])
 @pytest.mark.parametrize("spec_state", ["none", "missing_draft", "mtp"])
-def test_step5_hardware_and_model_routing(selection, device, installed, arch, spec_state):
+@pytest.mark.parametrize("pp_size,dp_size", [(1, 4), (4, 1)])
+def test_step5_hardware_and_model_routing(selection, device, installed, arch, spec_state, pp_size, dp_size):
     r = selection
     r.device = getattr(r.profiles.AscendDeviceType, device)
     r.installed = installed
@@ -44,8 +45,9 @@ def test_step5_hardware_and_model_routing(selection, device, installed, arch, sp
         None if spec_state == "none" else NS(method="mtp", draft_model_config=NS() if spec_state == "mtp" else None)
     )
     r.config.parallel_config.tensor_parallel_size = 4
-    r.config.parallel_config.data_parallel_size = 4
-    assert ("flash_attention_v3" in r.select()) == (device == "A5" and installed and spec_state == "mtp")
+    r.config.parallel_config.data_parallel_size = dp_size
+    r.config.parallel_config.pipeline_parallel_size = pp_size
+    assert ("flash_attention_v3" in r.select()) == (device == "A5" and installed)
 
 
 @pytest.mark.parametrize(
@@ -62,20 +64,21 @@ def test_step5_hardware_and_model_routing(selection, device, installed, arch, sp
         "use_mm_prefix",
         "use_per_head_quant_scales",
         "use_adaptive_verification",
-        "pipeline_parallel_size",
         "decode_context_parallel_size",
         "use_compress",
         "use_sparse",
         "use_mla",
     ],
 )
-def test_step5_unsupported_configurations_fall_back(selection, fault):
+@pytest.mark.parametrize("pp_size", [1, 4])
+def test_step5_unsupported_configurations_fall_back(selection, fault, pp_size):
     r = selection
     r.device = r.profiles.AscendDeviceType.A5
     r.config.model_config = NS(hf_config=NS(architectures=["Step5ForConditionalGeneration"]))
     r.config.speculative_config = NS(method="mtp", draft_model_config=NS())
-    if fault.endswith("parallel_size"):
-        setattr(r.config.parallel_config, fault, 2)
+    r.config.parallel_config.pipeline_parallel_size = pp_size
+    if fault == "decode_context_parallel_size":
+        r.config.parallel_config.decode_context_parallel_size = 2
     elif fault == "cache_dtype":
         r.config.cache_config.cache_dtype = "fp8"
     elif fault == "c8":

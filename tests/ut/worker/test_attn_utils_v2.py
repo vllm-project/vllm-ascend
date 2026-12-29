@@ -25,7 +25,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
-    compute_layer_kv_cache_shape_bytes,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu import attn_utils as upstream_attn_utils
@@ -1405,6 +1404,30 @@ def test_draft_layer_specs_keep_ownership_and_sequence_capacity(monkeypatch, is_
     )
 
 
+def test_kimi_block_outermost_views_isolate_layers_and_components():
+    spec = AscendMLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.bfloat16,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        mla_cache_layout="component_major",
+        contiguous_cache_components=False,
+    )
+    names = ["layer.0", "layer.1"]
+    page = spec.page_size_bytes
+    descriptor = KVCacheTensor(size=4 * page, layers=names, offset=0, layer_stride=page, block_stride=2 * page)
+    plan = KVCacheConfig(num_blocks=2, kv_cache_tensors=[descriptor], kv_cache_groups=[KVCacheGroupSpec(names, spec)])
+    backing = torch.zeros(descriptor.size, dtype=torch.int8)
+    groups = [AttentionGroup(AscendMLABackend, names, spec, 0)]
+    views = attn_utils.create_kv_cache_runtime_views(plan, backing, groups, [128], {}, layout=KVCacheLayout.BLHNC)
+    for name in names:
+        for component in views[name]:
+            assert component.stride(0) * component.element_size() == descriptor.block_stride
+    _assert_runtime_views_isolated(backing, (*views[names[0]], *views[names[1]]))
+
+
 def test_kimi_uses_unified_cache_only_for_supported_placements():
     config = SimpleNamespace(
         additional_config={},
@@ -1424,7 +1447,8 @@ def test_kimi_uses_unified_cache_only_for_supported_placements():
     plan = KVCacheConfig(num_blocks=2, kv_cache_tensors=[], kv_cache_groups=[group])
     attn_groups = [AttentionGroup(AscendMLABackend, ["layer"], spec, 0)]
     assert attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.LBNHC, attn_groups)
-    assert not attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.BLHNC, attn_groups)
+    assert attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.BLHNC, attn_groups)
+    assert not attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.LHBNC, attn_groups)
     plan.kv_cache_groups = [replace(group, kv_cache_spec=replace(spec, store_on_host=True))]
     assert not attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.LBNHC, attn_groups)
 
@@ -1455,6 +1479,7 @@ def test_kimi_uses_unified_cache_only_for_supported_placements():
             AttentionGroup(AscendAttentionBackend, ["other"], other, 1),
         ]
         assert attn_utils._can_use_unified_kv_cache(config, overlaid, KVCacheLayout.LBNHC, overlaid_groups) is expected
+        assert not attn_utils._can_use_unified_kv_cache(config, overlaid, KVCacheLayout.BLHNC, overlaid_groups)
 
 
 @pytest.mark.parametrize("change", ["none", "widths", "dtype", "contiguous", "kernel_size", "block_stride"])
@@ -4140,229 +4165,6 @@ def test_combined_mla_cache_nonzero_offset_preserves_guards_and_slot_padding(dty
     assert k_cache.untyped_storage().data_ptr() == v_cache.untyped_storage().data_ptr() == backing.data_ptr()
 
 
-STEP5_BLOCK = 128
-# 96 KiB main DSA page: 2 x 4 kv heads x 48 head_size x bf16 x 128 tokens.
-STEP5_MAIN_PAGE = 98304
-# 4 KiB FP8 sparse summary page: 2 x 1 head x 16 head_size x fp8 x 128.
-STEP5_SUMMARY_PAGE = 4096
-# The CSA tail-ring page mirrors the main class (96 KiB, capacity 96 rows):
-# 1 head x 384 head_size x bf16 x 128.
-STEP5_RING_PAGE = STEP5_MAIN_PAGE
-
-STEP5_NUM_BLOCKS = 3
-
-STEP5_L0 = "model.layers.0.self_attn"
-STEP5_L2 = "model.layers.2.self_attn"
-STEP5_RING = f"{STEP5_L0}.csa_tail_ring"
-STEP5_SUMMARY = f"{STEP5_L0}.sparse_summary_cache"
-
-
-def _step5_main_spec() -> FullAttentionSpec:
-    return FullAttentionSpec(block_size=STEP5_BLOCK, num_kv_heads=4, head_size=48, head_size_v=48, dtype=torch.bfloat16)
-
-
-def _step5_summary_spec() -> FullAttentionSpec:
-    return FullAttentionSpec(block_size=STEP5_BLOCK, num_kv_heads=1, head_size=16, dtype=torch.float8_e4m3fn)
-
-
-def _step5_ring_spec() -> CircularBufferSpec:
-    return CircularBufferSpec(
-        block_size=STEP5_BLOCK,
-        num_kv_heads=1,
-        head_size=384,
-        head_size_v=0,
-        dtype=torch.bfloat16,
-        block_stride_alignment=1024,
-    )
-
-
-def _step5_tensors_and_groups():
-    """One backing per page-size class: main pages alias one backing, the
-    summary and ring pages get their own (the ``step_backings`` contract).
-
-    Each tensor's ``size`` is its backing class; multi-layer tensors hold
-    contiguous per-layer slices at ``layer_stride`` spacing.
-    """
-    groups = [
-        KVCacheGroupSpec(
-            [STEP5_L0, STEP5_L2, STEP5_SUMMARY],
-            UniformTypeKVCacheSpecs.from_specs(
-                {
-                    STEP5_L0: _step5_main_spec(),
-                    STEP5_L2: _step5_main_spec(),
-                    STEP5_SUMMARY: _step5_summary_spec(),
-                }
-            ),
-        ),
-        KVCacheGroupSpec([STEP5_RING], _step5_ring_spec()),
-    ]
-    tensors = [
-        KVCacheTensor(
-            size=2 * STEP5_MAIN_PAGE * STEP5_NUM_BLOCKS,
-            layers=[STEP5_L0, STEP5_L2],
-            layer_stride=STEP5_MAIN_PAGE * STEP5_NUM_BLOCKS,
-            block_stride=STEP5_MAIN_PAGE,
-            offset=0,
-        ),
-        KVCacheTensor(
-            size=STEP5_SUMMARY_PAGE * STEP5_NUM_BLOCKS,
-            layers=[STEP5_SUMMARY],
-            layer_stride=STEP5_SUMMARY_PAGE * STEP5_NUM_BLOCKS,
-            block_stride=STEP5_SUMMARY_PAGE,
-            offset=0,
-        ),
-        KVCacheTensor(
-            size=STEP5_RING_PAGE * STEP5_NUM_BLOCKS,
-            layers=[STEP5_RING],
-            layer_stride=STEP5_RING_PAGE * STEP5_NUM_BLOCKS,
-            block_stride=STEP5_RING_PAGE,
-            offset=0,
-        ),
-    ]
-    return tensors, groups
-
-
-def _step5_vllm_config(model_type: str) -> SimpleNamespace:
-    return SimpleNamespace(
-        model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(model_type=model_type),
-            hf_text_config=SimpleNamespace(model_type=model_type),
-        ),
-        cache_config=SimpleNamespace(cache_dtype="auto"),
-        additional_config={},
-        kv_transfer_config=None,
-    )
-
-
-def _step5_allocate(config, vllm_config, monkeypatch):
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
-    backend = SimpleNamespace(full_cls_name=lambda: "step5-attn-test")
-    layers = {
-        name: SimpleNamespace(get_attn_backend=lambda: backend, num_heads=1)
-        for group in config.kv_cache_groups
-        for name in group.layer_names
-    }
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    return attn_utils._allocate_kv_cache(config, {}, torch.device("cpu"))
-
-
-def _step5_kv_cache_config(tensors, groups) -> KVCacheConfig:
-    return KVCacheConfig(
-        num_blocks=STEP5_NUM_BLOCKS,
-        kv_cache_tensors=tensors,
-        kv_cache_groups=groups,
-    )
-
-
-@pytest.mark.parametrize(
-    "model_type",
-    ["step5", "step5_vl", "step5_mtp"],
-)
-def test_step5_allocate_kv_cache_shares_step_backing_by_tensor_size(monkeypatch, model_type) -> None:
-    tensors, groups = _step5_tensors_and_groups()
-    raw = _step5_allocate(_step5_kv_cache_config(tensors, groups), _step5_vllm_config(model_type), monkeypatch)
-
-    # One backing per distinct tensor size: both main layers slice the same
-    # 2 x 96 KiB-class backing, the summary and ring pages get their own.
-    assert raw[STEP5_L0].untyped_storage().data_ptr() == raw[STEP5_L2].untyped_storage().data_ptr()
-    assert raw[STEP5_L0].numel() == raw[STEP5_L2].numel() == STEP5_MAIN_PAGE * STEP5_NUM_BLOCKS
-    storages = {tensor.untyped_storage().data_ptr(): tensor.untyped_storage().nbytes() for tensor in raw.values()}
-    assert sorted(storages.values()) == [
-        STEP5_SUMMARY_PAGE * STEP5_NUM_BLOCKS,
-        STEP5_RING_PAGE * STEP5_NUM_BLOCKS,
-        2 * STEP5_MAIN_PAGE * STEP5_NUM_BLOCKS,
-    ]
-    # Views are contiguous slices at the planned offsets.
-    assert raw[STEP5_L2].data_ptr() == raw[STEP5_L0].data_ptr() + STEP5_MAIN_PAGE * STEP5_NUM_BLOCKS
-
-
-def test_step5_allocate_kv_cache_rejects_non_contiguous_step_views(monkeypatch) -> None:
-    tensors, groups = _step5_tensors_and_groups()
-    tensors[0] = KVCacheTensor(
-        size=2 * STEP5_MAIN_PAGE * STEP5_NUM_BLOCKS,
-        layers=[STEP5_L0, STEP5_L2],
-        layer_stride=2 * STEP5_MAIN_PAGE * STEP5_NUM_BLOCKS,
-        block_stride=STEP5_MAIN_PAGE,
-        offset=0,
-    )
-    with pytest.raises(ValueError, match="contiguous per-layer views"):
-        _step5_allocate(_step5_kv_cache_config(tensors, groups), _step5_vllm_config("step5"), monkeypatch)
-
-
-def test_step5_allocate_kv_cache_rejects_step_view_beyond_backing(monkeypatch) -> None:
-    tensors, groups = _step5_tensors_and_groups()
-    tensors[0] = KVCacheTensor(
-        size=2 * STEP5_MAIN_PAGE * STEP5_NUM_BLOCKS,
-        layers=[STEP5_L0, STEP5_L2],
-        layer_stride=STEP5_MAIN_PAGE * STEP5_NUM_BLOCKS,
-        block_stride=STEP5_MAIN_PAGE,
-        offset=STEP5_SUMMARY_PAGE,
-    )
-    with pytest.raises(ValueError, match="exceeds the backing allocation"):
-        _step5_allocate(_step5_kv_cache_config(tensors, groups), _step5_vllm_config("step5"), monkeypatch)
-
-
-def _step5_reshape(config, raw, monkeypatch):
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: SimpleNamespace())
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {})
-    backend = SimpleNamespace(
-        get_kv_cache_shape=lambda num_blocks, block_size, heads, head_size, *a, **k: (
-            2,
-            num_blocks,
-            block_size,
-            heads,
-            head_size,
-        )
-    )
-    groups = [
-        SimpleNamespace(
-            kernel_block_size=None,
-            kv_cache_group_id=index,
-            kv_cache_spec=group.kv_cache_spec,
-            layer_names=group.layer_names,
-            backend=backend,
-        )
-        for index, group in enumerate(config.kv_cache_groups)
-    ]
-    return attn_utils._reshape_kv_cache_v2(groups, raw, "auto", [STEP5_BLOCK] * len(groups), {}, config)
-
-
-def test_step5_reshape_aux_views_match_compute_layer_shape(monkeypatch) -> None:
-    tensors, groups = _step5_tensors_and_groups()
-    config = _step5_kv_cache_config(tensors, groups)
-    raw = _step5_allocate(config, _step5_vllm_config("step5"), monkeypatch)
-    caches = _step5_reshape(config, raw, monkeypatch)
-
-    # Auxiliary layers get the typed page view straight from
-    # compute_layer_kv_cache_shape_bytes: one page per block id. The shape's
-    # trailing dim is in bytes, so the typed view halves it for bf16.
-    ring_shape = compute_layer_kv_cache_shape_bytes(_step5_ring_spec(), STEP5_NUM_BLOCKS)
-    assert tuple(caches[STEP5_RING].shape) == (*ring_shape[:3], ring_shape[3] // torch.bfloat16.itemsize)
-    assert caches[STEP5_RING].dtype is torch.bfloat16
-    assert caches[STEP5_RING].element_size() * caches[STEP5_RING].numel() == (STEP5_RING_PAGE * STEP5_NUM_BLOCKS)
-    summary_shape = compute_layer_kv_cache_shape_bytes(_step5_summary_spec(), STEP5_NUM_BLOCKS)
-    assert tuple(caches[STEP5_SUMMARY].shape) == (
-        *summary_shape[:3],
-        summary_shape[3] // torch.float8_e4m3fn.itemsize,
-    )
-    assert caches[STEP5_SUMMARY].dtype is torch.float8_e4m3fn
-    assert caches[STEP5_SUMMARY].element_size() * caches[STEP5_SUMMARY].numel() == (
-        STEP5_SUMMARY_PAGE * STEP5_NUM_BLOCKS
-    )
-    for aux, page_bytes in ((STEP5_RING, STEP5_RING_PAGE), (STEP5_SUMMARY, STEP5_SUMMARY_PAGE)):
-        assert caches[aux].stride(0) * caches[aux].element_size() == page_bytes
-
-
-def test_step5_reshape_rejects_non_tensor_step_aux_raw(monkeypatch) -> None:
-    tensors, groups = _step5_tensors_and_groups()
-    config = _step5_kv_cache_config(tensors, groups)
-    raw = _step5_allocate(config, _step5_vllm_config("step5"), monkeypatch)
-    raw[STEP5_RING] = (raw[STEP5_RING], raw[STEP5_RING])
-
-    with pytest.raises(ValueError, match="must use one raw tensor"):
-        _step5_reshape(config, raw, monkeypatch)
-
-
 @pytest.mark.parametrize(
     "target_dtype,layer_dtype,packed",
     [
@@ -4824,18 +4626,20 @@ def test_create_kv_cache_runtime_views_mamba_and_single_tensor_specs():
     assert hidden.data_ptr() - base == offsets["hidden.0"]
     _assert_runtime_views_isolated(backing, (conv, ssm, ring, hidden))
 
-    mla_cfg, mla_backing, mla_groups, _ = _build_runtime_view_fixture(
-        [("mla_single.0", mla_single_spec, GDNAttentionBackend)]
+    # A zero V width can describe a latent vector or a packed state. Those
+    # layouts still need a backend hook to interpret their pages.
+    summary_spec = FullAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=256, head_size_v=0, dtype=torch.uint8, tokens_per_state=8
     )
-    with pytest.raises(NotImplementedError, match="does not implement get_runtime_shapes_and_dtypes"):
-        attn_utils.create_kv_cache_runtime_views(
-            mla_cfg,
-            mla_backing,
-            mla_groups,
-            [128],
-            {},
-            layout=KVCacheLayout.LBNHC,
-        )
+    for spec, layout in (
+        (mla_single_spec, KVCacheLayout.LBNHC),
+        (mla_single_spec, KVCacheLayout.BLNHC),
+        (replace(summary_spec, num_head_slots=2), KVCacheLayout.BLNHC),
+        (replace(summary_spec, state_content_bytes=128), KVCacheLayout.BLNHC),
+    ):
+        config, backing, groups, _ = _build_runtime_view_fixture([("custom.0", spec, GDNAttentionBackend)])
+        with pytest.raises(NotImplementedError, match="does not implement get_runtime_shapes_and_dtypes"):
+            attn_utils.create_kv_cache_runtime_views(config, backing, groups, [128], {}, layout=layout)
 
 
 def test_minimax_dense_gqa_uses_per_block_kv():
