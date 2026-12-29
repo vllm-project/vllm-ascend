@@ -54,6 +54,61 @@ project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 
 mkdir -p "${pytest_log_dir}"
 
+install_batch_invariant_ops() {
+  local soc="$1" pkg
+  local install_log="${pytest_log_dir}/batch_invariant_install.log"
+  # This extension is outside the csrc cache. A preinstalled wheel must
+  # not mask a failed download or build of the selected revision.
+  python -m pip uninstall -y batch_invariant_ops
+  bash "${project_root}/csrc/build_batch_invariant_ops.sh" "${soc}" | tee "${install_log}"
+  # The installer can log a failure and still exit successfully.
+  for pkg in run whl; do
+    if ! grep -Fxq "[install_batch_invariant] batch_invariant ${pkg} package installed successfully" "${install_log}"; then
+      echo "::error::Failed to install batch_invariant ${pkg} package for ${soc}"
+      return 1
+    fi
+  done
+
+  python - <<'PY'
+import ctypes
+import os
+from pathlib import Path
+
+import torch
+import batch_invariant_ops
+import batch_invariant_ops_lib
+
+lib = Path(os.environ["ASCEND_OPP_PATH"]) / "vendors/batch_invariant/op_api/lib/libcust_opapi.so"
+op_api = ctypes.CDLL(str(lib))
+for symbol in ("aclnnReduceSumBatchInvariantGetWorkspaceSize", "aclnnReduceSumBatchInvariant"):
+    getattr(op_api, symbol)
+print("AscendC operator library:", lib)
+print("AscendC extension:", batch_invariant_ops_lib.__file__)
+print("ReduceSum:", torch.ops.batch_invariant_ops.npu_reduce_sum_batch_invariant.default._schema)
+PY
+}
+
+ensure_batch_invariant_ops() {
+  # Run from the checked-out PR, even when the reusable workflow is from main.
+  if [ "${CI:-}" != "true" ] || [ "${mode}" != "with-device" ]; then
+    return
+  fi
+  local target soc
+  local suite="tests/e2e/pull_request/four_card/rlhf/consistency/batch_invariant/test_qwen.py"
+  case "${npu_type}" in
+    a3) soc=ascend910_93 ;;
+    a5) soc=ascend950dt_9582 ;;
+    *) return ;;
+  esac
+  for target in "${targets[@]}"; do
+    # Multiple pytest node IDs from the same file need only one install.
+    if [ "${target%%::*}" = "${suite}" ]; then
+      install_batch_invariant_ops "${soc}"
+      return
+    fi
+  done
+}
+
 setup_coverage() {
   local target="$1"
   local test_basename="${target%.py}"
@@ -383,6 +438,7 @@ print_timing_json() {
 }
 
 print_test_info
+ensure_batch_invariant_ops
 setup_vllm_cache_root
 ensure_a5_hybm_kernel
 ensure_a5_ubsio_runtime

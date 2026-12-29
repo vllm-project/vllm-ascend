@@ -22,6 +22,10 @@ SMALL_QWEN3_OVERRIDES = {
 QWEN35_MODEL = "Qwen/Qwen3.5-35B-A3B"
 
 
+# TODO: Revisit both memory fractions once batch-invariant FIA no longer
+# needs extra memory proportional to the interleaved KV cache size.
+# Smaller caches leave room for temporary allocations during graph warmup.
+# https://github.com/vllm-project/vllm-ascend/issues/28982
 @pytest.mark.e2e_model("Qwen/Qwen3-30B-A3B")
 @pytest.mark.e2e_coverage(
     arch="moe",
