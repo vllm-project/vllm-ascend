@@ -704,7 +704,7 @@ def test_feed_interval_comes_from_packaged_rare_json():
         det._session.feed_interval = 0
         assert det.feed_interval == 1  # clamped
         det._session.feed_interval = "junk"
-        assert det.feed_interval == 1  # unparseable → default
+        assert det.feed_interval == 1  # unparsable → default
     finally:
         RequestGuardStore.reset_for_tests()
 

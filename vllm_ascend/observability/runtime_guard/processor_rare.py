@@ -648,7 +648,7 @@ class RuntimeGuardRareMixin:
 
         Review Major 3 (option B): the knob moved out of runtime_config —
         read it from the detector's engine-bind snapshot instead. Absent,
-        unparseable, or detector-less states all fall back to 1 (per-step
+        unparsable, or detector-less states all fall back to 1 (per-step
         feed), the previous default.
         """
         try:
