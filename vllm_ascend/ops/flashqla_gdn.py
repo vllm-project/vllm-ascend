@@ -32,7 +32,7 @@ _SUPPORTED_MODES = ("fla", "flashqla", "auto")
 @lru_cache(maxsize=1)
 def _import_flashqla():
     try:
-        import flashqla
+        import flashqla  # type: ignore[import-not-found]
 
         return flashqla
     except Exception as exc:
