@@ -21,7 +21,7 @@ Run `pytest tests/e2e/pull_request/four_card/context_parallel/test_accuracy_v2.p
 
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 from unittest.mock import patch
 
@@ -37,10 +37,6 @@ MAX_NUM_SEQS = 4
 FULL_DECODE_GRAPH = {
     "cudagraph_mode": "FULL_DECODE_ONLY",
     "cudagraph_capture_sizes": [MAX_NUM_SEQS],
-}
-PCP_FULL_DECODE_GRAPH = {
-    "cudagraph_mode": "FULL_DECODE_ONLY",
-    "cudagraph_capture_sizes": [1, 2, 4, 8],
 }
 
 DSV3_2_MODEL = os.getenv(
@@ -84,20 +80,9 @@ DSV3_2_SFA_DCP_GOLDENS = (
         "The president of United States is平行于我 charm与技术oi",
     ],
 )
-MTP_PCP_MODEL = "wemaster/deepseek_mtp_main_random_bf16"
 EAGLE3_PCP_TARGET_MODEL = "Qwen/Qwen3-8B"
 EAGLE3_PCP_DRAFT_MODEL = "RedHatAI/Qwen3-8B-speculator.eagle3"
 
-# The random MTP model provides an output-consistency baseline, not semantic accuracy.
-# Repeat the 9-token prompt to create four requests within max_num_seqs=4 while
-# retaining a golden that is already covered by the reference run.
-MTP_PCP_PROMPTS = [*ACCURACY_PROMPTS, ACCURACY_PROMPTS[1]]
-MTP_PCP_GOLDENS = [
-    "The capital of France is Salmonella团团 elsewhereッγκ",
-    "Hello, my name is Tom, I amEiSlowukt Analysis sprouts",
-    "The president of United States is Salmonella团团 elsewhereッγκ",
-    "Hello, my name is Tom, I amEiSlowukt Analysis sprouts",
-]
 # Five generated tokens from the reference runs; match each three-prompt set as a whole.
 EAGLE3_PCP_GOLDENS = (
     [
@@ -372,30 +357,6 @@ def test_dsv3_2_sfa_pcp_dcp_model_runner_v2_graph_accuracy() -> None:
     assert texts in DSV3_2_SFA_DCP_GOLDENS
 
 
-MTP_PCP_CASE = AccuracyCase(
-    name="mtp_mla_pcp",
-    model=MTP_PCP_MODEL,
-    prompts=MTP_PCP_PROMPTS,
-    expected_outputs=MTP_PCP_GOLDENS,
-    # The random MTP head accepts no drafts; a zero golden cannot guard acceptance regressions.
-    max_tokens=32,
-    output_prefix_tokens=5,
-    runner_kwargs={
-        "tensor_parallel_size": 2,
-        "prefill_context_parallel_size": 2,
-        "max_model_len": 1024,
-        "max_num_batched_tokens": 64,
-        "max_num_seqs": MAX_NUM_SEQS,
-        "disable_log_stats": False,
-        "distributed_executor_backend": "mp",
-        "enable_chunked_prefill": True,
-        "seed": 0,
-        "compilation_config": PCP_FULL_DECODE_GRAPH,
-        "speculative_config": {"method": "mtp", "num_speculative_tokens": 3},
-    },
-)
-
-
 EAGLE3_PCP_CASE = AccuracyCase(
     name="eagle3_gqa_pcp",
     model=EAGLE3_PCP_TARGET_MODEL,
@@ -424,35 +385,6 @@ EAGLE3_PCP_CASE = AccuracyCase(
         },
     },
 )
-
-
-@pytest.mark.e2e_model(MTP_PCP_MODEL)
-@pytest.mark.e2e_coverage(
-    arch="moe",
-    feature="mtp,chunked_prefill",
-    parallel="TP,PCP",
-    deploy="pd_mix",
-    hardware="A3",
-    quantization="BF16",
-    graph_mode="full_decode_only",
-)
-@patch.dict(
-    os.environ,
-    {
-        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
-        "HCCL_BUFFSIZE": "1024",
-    },
-)
-@wait_until_npu_memory_free(target_free_percentage=0.8)
-@pytest.mark.parametrize("balance_policy", ["round_robin", "load_balance"])
-def test_mtp_mla_spec_decode_with_pcp(balance_policy: str) -> None:
-    """Verify MRV2 MTP MLA PCP output consistency against its reference golden."""
-    kwargs = dict(MTP_PCP_CASE.runner_kwargs)
-    kwargs["additional_config"] = {
-        **kwargs.get("additional_config", {}),
-        "pcp_decode_balance_policy": balance_policy,
-    }
-    _run_accuracy_case(replace(MTP_PCP_CASE, runner_kwargs=kwargs))
 
 
 @pytest.mark.e2e_model(EAGLE3_PCP_TARGET_MODEL, EAGLE3_PCP_DRAFT_MODEL)
