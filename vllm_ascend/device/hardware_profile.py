@@ -123,7 +123,7 @@ class HardwareCapability(Enum):
     FLA_GDN_PREFILL = auto()
     # FLA recurrentGDN V2 can fuse Q/K L2 norm, gate and beta sigmoid.
     FLA_GDN_RECURRENT_FUSION = auto()
-    # Short-window GDN projections, fused gated RMSNorm and compact state updates.
+    # Short-window GDN MIX verification, unrolled commit and in-place conv skip.
     GDN_RECOVERSSM_SHORT_WINDOW = auto()
     # Larger Verify and Commit tiles, grouped heads and 2-D history gathers.
     GDN_RECOVERSSM_WIDE_TILES = auto()

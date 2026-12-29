@@ -195,8 +195,8 @@ def test_verify_strided_gqa(npu, monkeypatch, record_property, hk, hv, window):
     "batch,hk,hv,layout",
     [
         (1, 8, 24, "ragged"),
-        (9, 16, 48, "full"),
-        (9, 16, 48, "ragged"),
+        (2, 16, 48, "full"),
+        (6, 16, 48, "ragged"),
         (10, 16, 32, "full"),
         (16, 8, 16, "ragged"),
         (16, 8, 24, "sparse"),
@@ -236,8 +236,8 @@ def test_verify_sigmoid_norm(npu, monkeypatch, record_property, batch, hk, hv, l
     launches = trace_launches(monkeypatch, gdn, "_gdn_verify_mix_kernel", "_gdn_recoverssm_verify_kernel")
     out = torch.empty_like(inputs[-1], memory_format=torch.contiguous_format)
 
-    def launch(gate=z):
-        return verify(inputs, layer, starts, indices, window, out=out, sigmoid_norm=(gate, weight, eps))
+    def launch(gate=z, **extra):
+        return verify(inputs, layer, starts, indices, window, out=out, sigmoid_norm=(gate, weight, eps), **extra)
 
     def check(label):
         raw, _, records = cpu_reference(inputs, state, offsets, pages)
@@ -249,11 +249,12 @@ def test_verify_sigmoid_norm(npu, monkeypatch, record_property, batch, hk, hv, l
         torch.testing.assert_close(state, before, atol=0, rtol=0)
 
     if batch == 1:
-        # Keep the original strides so only the gate shape is invalid.
+        # Reject incompatible gate width or non-MIX scalar options before any writes.
         out.fill_(float("nan"))
-        with pytest.raises(ValueError, match="Fused sigmoid RMSNorm"):
-            launch(z[..., :-1])
-        assert not launches and replay.isnan().all() and out.isnan().all()
+        for bad_kwargs in ({"gate": z[..., :-1]}, {"use_qk_l2norm_in_kernel": False}):
+            with pytest.raises(ValueError, match="Fused sigmoid RMSNorm"):
+                launch(**bad_kwargs)
+            assert not launches and replay.isnan().all() and out.isnan().all()
     assert launch() is out
     eager = out.clone()
     assert [name for name, _, _ in launches] == ["_gdn_verify_mix_kernel"]
@@ -279,7 +280,7 @@ def test_verify_sigmoid_norm(npu, monkeypatch, record_property, batch, hk, hv, l
         assert replay.transpose(1, 2).cpu()[untouched].isnan().all()
     torch.testing.assert_close(out, eager, atol=0, rtol=0)
     if layout == "full" and hv == 2 * hk:
-        # Separate Q/K/V allocations cannot be read as a single packed MIX row.
+        # Separate Q/K/V allocations reject fused norm without writes, while unfused calls use general recurrence.
         inputs = (*inputs[:4], *(x.contiguous() for x in inputs[4:]))
         launches.clear()
         out.fill_(float("nan"))
@@ -287,3 +288,8 @@ def test_verify_sigmoid_norm(npu, monkeypatch, record_property, batch, hk, hv, l
         with pytest.raises(ValueError, match="Fused sigmoid RMSNorm"):
             launch()
         assert not launches and replay.isnan().all() and out.isnan().all()
+        assert verify(inputs, layer, starts, indices, window, out=out) is out
+        assert [name for name, _, _ in launches] == ["_gdn_recoverssm_verify_kernel"]
+        raw, _, records = cpu_reference(inputs, state, offsets, pages)
+        check_accuracy(out, raw, record_property, "unpacked_fallback")
+        check_records(replay, records, head_dim, record_property, "unpacked_fallback")

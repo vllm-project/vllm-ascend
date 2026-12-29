@@ -147,7 +147,7 @@ convolution, outputs and metadata. This is a storage formula, not measured memor
 ## Constraints
 
 - MIX packs non-unit head strides in `a` and `b`; the general kernel uses the supplied strides directly.
-- All tensors share a device. Strided `A_log` and `dt_bias` use the general recurrence.
+- All tensors share a device. Non-unit strides on `A_log`, `dt_bias` or `query_start_loc` and padded `checkpoint_state` or `replay_cache` inner strides use the general recurrence.
 - Query offsets start at zero, end at or below `T` for padded inputs, and are nondecreasing. Every request
   span is at most `Q`, the aggregate capacity is `T <= B * Q`, and positive
   page IDs must be in range.
@@ -160,8 +160,10 @@ convolution, outputs and metadata. This is a storage formula, not measured memor
 
 - **Origin**: The raw-gate interface and page layout follow
   [upstream vLLM GDN RecoverSSM](https://github.com/vllm-project/vllm/pull/61309).
-- **Differences**: The Ascend kernel accepts explicit page strides and selects
-  a larger value tile on Ascend 950 when the request/head grid is large enough.
+- **Differences**: The Ascend operator accepts explicit page strides, fuses
+  checkpoint projections, Q/K Gram matrix, recurrence and sigmoid-gated RMSNorm
+  in a single mixed-core (`MIX`) launch on Atlas A3, and selects a larger value
+  tile on Ascend 950 when the request/head grid is large enough.
 
 ## Test Cases
 
@@ -202,7 +204,7 @@ The checker records per-comparison metrics as `accuracy/<label>` JUnit propertie
 | [test_verify_empty_and_null_rows](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L121) | 3 | Empty batch and page IDs 0 or -1, with zero or empty outputs and unchanged cache backing. |
 | [test_verify_configured_window_dispatch](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L136) | 6 | Windows 1/2/4/5/9, FP32 and BF16 checkpoints, and tile/grid checks. |
 | [test_verify_strided_gqa](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L164) | 4 | GQA 1–4, custom softplus, optional normalization, strided A/B, strided log decay and bias, empty rows and null pages on the general recurrence. |
-| [test_verify_sigmoid_norm](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L206) | 7 | Qwen4 and Qwen3.8 Flash Next A3 MTP3 MIX layouts at B1, dense and ragged B9, shrunk B10/B16 grids, sparse B16 with four live rows for GQA3, and B32 multi-wave ping-pong reuse. Compare against the FP64 recurrence rounded to BF16 before gated RMSNorm. Reject truncated gate width at B1 and separate Q/K/V allocations before any writes. Check untouched replay slots, checkpoint preservation, and NPUGraph replay with NaN-filled buffers, changing lengths and page IDs. |
+| [test_verify_sigmoid_norm](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L206) | 7 | Qwen4 and Qwen3.8 Flash Next A3 MTP3 MIX layouts at B1, dense B2, ragged B6, shrunk B10/B16 grids, sparse B16 with four live rows for GQA3, and B32 multi-wave ping-pong reuse. Compare against the FP64 recurrence rounded to BF16 before gated RMSNorm. Reject truncated gate width, non-MIX scalar options, and separate Q/K/V allocations with fused norm before any writes, while verifying unfused separate Q/K/V falls back to the general recurrence. Check untouched replay slots, checkpoint preservation, and NPUGraph replay with NaN-filled buffers, changing lengths and page IDs. |
 
 The 34 cases include Qwen3.6-35B-A3B TP4 (`HK/HV=4/8`, `Q=5`)
 and Qwen3.8-27B TP2 (`HK/HV=8/24`, `Q=9`), both with `K=V=128`.

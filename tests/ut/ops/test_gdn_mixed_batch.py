@@ -1069,3 +1069,53 @@ def test_recurrent_gate_bias_refresh_preserves_loaded_values_and_storage():
     assert layer._recurrent_dt_bias_fp32.data_ptr() == ptr
     torch.testing.assert_close(layer._recurrent_dt_bias_fp32, layer.dt_bias.float(), rtol=0, atol=0)
     assert "_recurrent_dt_bias_fp32" not in layer.state_dict()
+
+
+def test_supports_verify_norm_layout_guards_mix_requirements(monkeypatch):
+    from vllm_ascend.ops.triton.gdn import gdn_recoverssm_verify as verify_mod
+
+    monkeypatch.setattr(verify_mod, "scope", object())
+    tokens, hk, hv, dim, window = 8, 8, 24, 128, 4
+    qkv = torch.empty(tokens, (2 * hk + hv) * dim, dtype=torch.bfloat16)
+    state = torch.empty(3, hv, dim, dim, dtype=torch.bfloat16)
+    replay = torch.empty(3, hv, window, 2 * dim + 1, dtype=torch.float32)
+    out = torch.empty(tokens + 4, hv, dim, dtype=torch.bfloat16)
+    z = torch.empty(tokens, hv, dim, dtype=torch.bfloat16)
+    weight = torch.ones(dim)
+    starts = torch.tensor([0, 4, 8], dtype=torch.int32)
+    a_log = torch.zeros(hv)
+    bias = torch.zeros(hv, dtype=torch.bfloat16)
+
+    def check(**overrides):
+        args = dict(
+            qkv=qkv,
+            state=state,
+            replay=replay,
+            out=out,
+            z=z,
+            weight=weight,
+            starts=starts,
+            a_log=a_log,
+            bias=bias,
+            tokens=tokens,
+            hk=hk,
+            window=window,
+        )
+        args.update(overrides)
+        return verify_mod.supports_verify_norm_layout(**args)
+
+    assert check()
+    padded_state = torch.empty(3, hv, dim * dim + 16, dtype=torch.bfloat16)[..., :-16].unflatten(-1, (dim, dim))
+    padded_replay = torch.empty(3, hv, window * (2 * dim + 1) + 16)[..., :-16].unflatten(-1, (window, 2 * dim + 1))
+    strided_1d = torch.zeros(2 * hv)[::2]
+    assert not check(state=padded_state)
+    assert not check(replay=padded_replay)
+    assert not check(starts=torch.tensor([0, -1, 4, -1, 8], dtype=torch.int32)[::2])
+    assert not check(a_log=strided_1d)
+    assert not check(bias=strided_1d)
+    assert not check(qkv=torch.empty(tokens, (2 * hk + hv) * dim + 16, dtype=torch.bfloat16)[:, :-16])
+    assert not check(hk=4)
+    assert not check(window=3)
+    assert not check(qkv=qkv.float())
+    monkeypatch.setattr(verify_mod, "scope", None)
+    assert not check()

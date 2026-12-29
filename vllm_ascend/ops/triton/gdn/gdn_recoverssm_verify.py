@@ -399,25 +399,19 @@ def _gdn_verify_mix_kernel(
             head = next_head
 
 
-def _has_mix_layout(q, k, v, state, replay, starts, a_log, bias):
+def _has_packed_qkv(q, k, v):
     # Each token has adjacent Q, K and GQA value bands of HK * head_dim elements.
     # The Cube reads the full row from Q, so separate Q/K/V allocations do not qualify.
+    if not q.shape[1]:
+        return True
     hk, hv = q.shape[2], v.shape[2]
     head_dim = q.shape[-1]
-    record_width = 2 * head_dim + 1
     band_bytes = hk * head_dim * q.element_size()
-    packed_qkv = not q.shape[1] or (
+    return (
         # Unflatten may normalize singleton strides. Only multi-token views step between rows.
         (q.shape[1] == 1 or q.stride(1) == k.stride(1) == v.stride(1) == (2 * hk + hv) * head_dim)
         and k.data_ptr() == q.data_ptr() + band_bytes
         and v.data_ptr() == q.data_ptr() + 2 * band_bytes
-    )
-    return (
-        scope is not None
-        and packed_qkv
-        and state.stride()[1:] == (head_dim * head_dim, head_dim, 1)
-        and replay.stride()[1:] == (replay.shape[2] * record_width, record_width, 1)
-        and starts.stride(0) == a_log.stride(0) == bias.stride(0) == 1
     )
 
 
@@ -652,8 +646,12 @@ def validate_gdn_state_replay(checkpoint, replay, hv, dv, dk, spec_query_len):
         raise ValueError("GDN RecoverSSM replay and checkpoint must share a device")
 
 
-def supports_verify_norm_layout(qkv, state, out, z, weight, tokens, hk, window):
+def supports_verify_norm_layout(qkv, state, replay, out, z, weight, starts, a_log, bias, tokens, hk, window):
     hv, dv, dk = state.shape[1:]
+    record_width = 2 * dk + 1
+    packed_2d = (
+        qkv.ndim != 2 or not tokens or (qkv.stride(-1) == 1 and (tokens == 1 or qkv.stride(0) == (2 * hk + hv) * dk))
+    )
     return (
         scope is not None
         and hk in _MIX_KEY_HEADS
@@ -661,8 +659,11 @@ def supports_verify_norm_layout(qkv, state, out, z, weight, tokens, hk, window):
         and dk == dv == RECOVERSSM_HEAD_DIM
         and window == RECOVERSSM_MAX_WINDOW
         and qkv.dtype == state.dtype == out.dtype == torch.bfloat16
+        and packed_2d
         and state.stride()[1:] == (dk * dk, dk, 1)
+        and replay.stride()[1:] == (window * record_width, record_width, 1)
         and out.stride()[-2:] == (dv, 1)
+        and starts.stride(0) == a_log.stride(0) == bias.stride(0) == 1
         and z.shape == (tokens, hv, dv)
         and z.stride()[1:] == (dv, 1)
         and weight.shape == (dv,)
@@ -748,8 +749,21 @@ def gdn_recoverssm_verify(
             or scale != dk**-0.5
             or softplus_beta != 1.0
             or softplus_threshold != RECOVERSSM_SOFTPLUS_THRESHOLD
-            or not supports_verify_norm_layout(q, checkpoint_state, out, z, weight, tokens, hk, spec_query_len)
-            or not _has_mix_layout(q, k, v, checkpoint_state, replay_cache, query_start_loc, A_log, dt_bias)
+            or not supports_verify_norm_layout(
+                q,
+                checkpoint_state,
+                replay_cache,
+                out,
+                z,
+                weight,
+                query_start_loc,
+                A_log,
+                dt_bias,
+                tokens,
+                hk,
+                spec_query_len,
+            )
+            or not _has_packed_qkv(q, k, v)
         ):
             raise ValueError("Fused sigmoid RMSNorm requires the A3 MTP3 MIX layout")
         if rows and tokens:

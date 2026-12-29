@@ -1055,9 +1055,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             if supports_verify_norm_layout(
                 mixed_qkv_spec,
                 ssm_state,
+                self_kv_cache[2],
                 core_attn_out,
                 gate,
                 self.norm.weight,
+                spec_causal_conv1d_meta.query_start_loc,
+                self.A_log,
+                self.dt_bias,
                 num_actual_tokens,
                 self.num_k_heads // self.tp_size,
                 self.num_spec + 1,
