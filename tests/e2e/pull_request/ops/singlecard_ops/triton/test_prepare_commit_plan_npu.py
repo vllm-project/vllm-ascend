@@ -37,14 +37,14 @@ def test_prepare_commit_plan_clamps_accepted_prefix(npu):
 
 
 def test_prepare_commit_plan_routes_aligned_pages(npu):
-    indices = torch.tensor([1, 2, 3, 4, 0], dtype=torch.int32, device=npu)
-    offsets = torch.tensor([0, -1, 5, -1, 10, -1, 15, -1, 20, -1, 25], dtype=torch.int64, device=npu)[::2]
-    mapping = torch.tensor([1, -1, 3, -1, 0, -1, 4, -1, 2], dtype=torch.int32, device=npu)[::2]
+    indices = torch.tensor([1, 2, 3, 4, 0, 0], dtype=torch.int32, device=npu)
+    offsets = torch.tensor([0, -1, 5, -1, 10, -1, 15, -1, 20, -1, 25, -1, 28], dtype=torch.int64, device=npu)[::2]
+    mapping = torch.tensor([1, -1, 3, -1, 0, -1, 4, -1, 2, -1, -999], dtype=torch.int32, device=npu)[::2]
     counts = torch.tensor([2, 4, 4, 2, 0], dtype=torch.int32, device=npu)
     computed = torch.tensor([1, 6, 6, 6, 6], dtype=torch.int32, device=npu)
     table = torch.tensor([[11, 12], [21, 22], [31, 32], [41, 42], [51, 52]], dtype=torch.int64, device=npu)
     table = table.repeat_interleave(2, dim=1)[:, ::2]
-    plan = torch.full((6, 6), -1, dtype=torch.int32, device=npu)
+    plan = torch.full((6, 7), -1, dtype=torch.int32, device=npu)
     prepare_commit_plan(
         counts,
         indices,
@@ -65,5 +65,6 @@ def test_prepare_commit_plan_routes_aligned_pages(npu):
             (2, 2, 0, 11, 0, 7),  # No boundary page, with seven tokens to the next boundary.
             (0, 0, 0, 0, 0, 0),  # Zero acceptance.
             (0, 0, 0, 0, 0, 0),  # Null source page.
+            (0, 0, 0, 0, 0, 0),  # Null source page with out-of-range negative request index.
         ],
     )
