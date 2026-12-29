@@ -27,6 +27,7 @@ from vllm_ascend.device_allocator.camem import (
     create_and_map,
     unmap_and_release,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 def dummy_malloc(args):
@@ -152,7 +153,7 @@ class TestCaMem(PytestBase):
 
     @patch("vllm_ascend.device_allocator.camem.torch.accelerator.empty_cache")
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
-    @patch("vllm_ascend.device_allocator.camem.memcpy")
+    @patch("vllm_ascend.device_allocator.camem.memcpy", return_value=0)
     def test_sleep_offload_and_discard(self, mock_memcpy, mock_unmap, mock_empty_cache):
         allocator = CaMemAllocator.get_instance()
 
@@ -220,7 +221,7 @@ class TestCaMem(PytestBase):
         assert unregistered == []
 
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
-    @patch("vllm_ascend.device_allocator.camem.memcpy")
+    @patch("vllm_ascend.device_allocator.camem.memcpy", return_value=0)
     def test_cpu_backup_reused_on_second_offload_and_released_on_discard(self, mock_memcpy, mock_unmap, monkeypatch):
         unregistered = []
         ops = SimpleNamespace(
@@ -265,7 +266,7 @@ class TestCaMem(PytestBase):
 
     @patch("vllm_ascend.device_allocator.camem.torch.accelerator.empty_cache")
     @patch("vllm_ascend.device_allocator.camem.create_and_map")
-    @patch("vllm_ascend.device_allocator.camem.memcpy")
+    @patch("vllm_ascend.device_allocator.camem.memcpy", return_value=0)
     def test_wake_up_loads_cpu_backup(self, mock_memcpy, mock_create_and_map, mock_empty_cache):
         allocator = CaMemAllocator.get_instance()
 
@@ -327,3 +328,74 @@ class TestCaMem(PytestBase):
 
         usage = allocator.get_current_usage()
         assert usage == 300
+
+    @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
+    @patch("vllm_ascend.device_allocator.camem.memcpy", return_value=507001)
+    def test_sleep_raises_and_skips_unmap_when_acl_memcpy_fails(self, mock_memcpy, mock_unmap):
+        allocator = object.__new__(CaMemAllocator)
+        data = AllocationData((0, 16, 1000, 0), "weights")
+        allocator.pointer_to_data = {1000: data}
+
+        with pytest.raises(RuntimeError, match=r"device-to-host.*ACL error code 507001"):
+            allocator._put_to_sleep(1000, data, offload=True)
+
+        mock_memcpy.assert_called_once()
+        mock_unmap.assert_not_called()
+        assert not data.is_asleep
+
+    @patch("vllm_ascend.device_allocator.camem.torch.accelerator.synchronize")
+    @patch("vllm_ascend.device_allocator.camem.torch.accelerator.empty_cache")
+    @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
+    @patch("vllm_ascend.device_allocator.camem.create_and_map")
+    @patch("vllm_ascend.device_allocator.camem.memcpy")
+    def test_wake_up_retries_and_preserves_backup_after_acl_memcpy_failure(
+        self, mock_memcpy, mock_create_and_map, mock_unmap, _mock_empty_cache, _mock_sync
+    ):
+        allocator = object.__new__(CaMemAllocator)
+        handle = (0, 16, 1000, 0)
+        backup = torch.arange(16, dtype=torch.uint8)
+        data = AllocationData(handle, "weights", cpu_backup_tensor=backup, is_asleep=True)
+        allocator.pointer_to_data = {1000: data}
+
+        # Non-zero ACL return code must raise so wake_up does not silently
+        # succeed over uninitialized device memory.
+        mock_memcpy.return_value = 507001
+        with pytest.raises(RuntimeError, match=r"host-to-device.*ACL error code 507001"):
+            allocator.wake_up(tags=["weights"])
+
+        mock_create_and_map.assert_called_once_with(handle)
+        assert not data.is_asleep
+        assert data.cpu_backup_tensor is backup
+
+        if vllm_version_is("0.36.0"):
+            # Release lane v0.36.0 predates vllm#64465 (AllocationData.needs_restore).
+            return
+
+        assert data.needs_restore
+
+        # Case 1: Retrying wake_up restores the failed copy without remapping.
+        mock_memcpy.reset_mock()
+        mock_memcpy.return_value = 0
+        allocator.wake_up(tags=["weights"])
+        mock_create_and_map.assert_called_once_with(handle)
+        mock_memcpy.assert_called_once_with(1000, 16, backup.data_ptr(), 16, camem_module.ACL_MEMCPY_HOST_TO_DEVICE)
+        assert not data.needs_restore
+
+        # Case 2: Re-sleeping after a failed wake_up preserves the host backup
+        # without copying un-restored device memory back over it.
+        data.is_asleep = True
+        mock_create_and_map.reset_mock()
+        mock_memcpy.reset_mock()
+        mock_memcpy.return_value = 507001
+        with pytest.raises(RuntimeError, match=r"host-to-device.*ACL error code 507001"):
+            allocator.wake_up(tags=["weights"])
+        assert data.needs_restore
+
+        mock_memcpy.reset_mock()
+        mock_memcpy.return_value = 0
+        allocator._put_to_sleep(1000, data, offload=True)
+        mock_memcpy.assert_not_called()
+        mock_unmap.assert_called_once_with(handle)
+        assert data.is_asleep
+        assert not data.needs_restore
+        assert data.cpu_backup_tensor is backup
