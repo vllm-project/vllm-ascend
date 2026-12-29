@@ -15,8 +15,8 @@
   1. The wrapper obtains the device Vector Core count, sets `P = min(batch_size, vector_cores)`, and launches a one-dimensional grid `(P,)` with `rows_per_core = ceil(batch_size / P)`.
   2. Program `core_id` processes rows from `core_id * rows_per_core` to `(core_id + 1) * rows_per_core`, skipping rows outside the batch.
   3. For each valid row, load the selected token ID and its logit `x_i`. Initialize an int32 counting vector of `BLOCK_SIZE` lanes.
-  4. Scan the vocabulary in fixed `BLOCK_SIZE = 8192` tiles. Load real logits and substitute negative infinity outside the vocabulary, then accumulate `(logits >= x_i) & (block < vocab_size)` into the counting vector.
-  5. Reduce the counting vector to a scalar and store the rank as int64.
+  4. Scan the vocabulary in fixed `BLOCK_SIZE = 8192` tiles. Load real logits and substitute negative infinity outside the vocabulary, then accumulate `(logits >= x_i)` into the counting vector.
+  5. Reduce the vector to a scalar. When `x_i` is negative infinity, subtract the padding width `ceil(V / BLOCK_SIZE) * BLOCK_SIZE - V` before storing the rank as int64. This scalar correction avoids an extra tile-wide predicate in the unified buffer.
 - **Supported modes**: The operator is intended for Atlas A2, Atlas A3, and 950PR&950DT Products in the V2 score implementation. Single-operator tests run eagerly. End-to-end model ACL Graph and MTP coverage is not established by these tests.
 
   The Ascend patch binds `compute_topk_scores` in the MRV2 sampler, prompt-logprob, and rejection-sampler modules. The callers reuse the rank comparison aligned in [#20109](https://github.com/vllm-project/vllm-ascend/pull/20109).

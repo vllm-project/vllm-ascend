@@ -116,8 +116,11 @@ def _ranks_kernel(
             for i in range(0, vocab_size, BLOCK_SIZE):
                 block = i + tl.arange(0, BLOCK_SIZE)
                 logits = tl.load(row_ptr + block, mask=block < vocab_size, other=float("-inf"))
-                n_vec += ((logits >= x) & (block < vocab_size)).to(tl.int32)
-            n = tl.sum(n_vec)
+                n_vec += (logits >= x).to(tl.int32)
+            # A second 8192-lane mask overflows the A2/A3 unified buffer.
+            # Padding only compares equal when the selected logit is -inf.
+            padding = tl.cdiv(vocab_size, BLOCK_SIZE) * BLOCK_SIZE - vocab_size
+            n = tl.sum(n_vec) - tl.where(x == float("-inf"), padding, 0)
             tl.store(output_ptr + req_idx, n)
 
 
