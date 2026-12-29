@@ -115,7 +115,7 @@ def prepare_eager_lengths(metadata, input_batch, seeded_requests):
             rows.append((token.remainder(input_batch.num_tokens), token >= starts[i : i + 1]))
         query_rows = tuple(rows)
     # A padded dense reduction can change rounding and hence draft acceptance.
-    # Stage one scalar per step, shared by cache groups. Never wait for it.
+    # Overlap the scalar copy with work before the first indexed layer.
     hint = None
     if (
         count == 1
@@ -601,12 +601,12 @@ class _SparsePrefillAttention:
 
 
 def _resolve_eager_width(meta):
-    # Decide once per metadata object, before the first indexed layer.
-    # A pending copy leaves the masked upper-bound path intact.
+    # Even fully masked padding can change softmax rounding and DFly acceptance.
     host, ready = meta.eager_width_hint
+    if not ready.query():
+        ready.synchronize()
+    meta.seq_lens = (int(host[0]),)
     meta.eager_width_hint = None
-    if ready.query():
-        meta.seq_lens = (int(host[0]),)
 
 
 def _attend_eager(

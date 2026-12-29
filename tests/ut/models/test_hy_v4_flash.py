@@ -1502,12 +1502,19 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
 
 
 @pytest.mark.parametrize("ready", [False, True])
-def test_eager_width_never_waits_for_pending_copy(ready):
-    host = torch.tensor([107]) if ready else None  # A pending buffer must never be read.
-    event = SimpleNamespace(query=lambda: ready)
+def test_eager_width_uses_exact_length_regardless_of_copy_timing(ready):
+    host = torch.tensor([107 if ready else -1])
+    waits = []
+
+    def synchronize():
+        waits.append(True)
+        host.fill_(107)
+
+    event = SimpleNamespace(query=lambda: ready, synchronize=synchronize)
     meta = SimpleNamespace(seq_lens=(112,), eager_width_hint=(host, event))
     attention_backend._resolve_eager_width(meta)
-    assert meta.seq_lens == ((107,) if ready else (112,))
+    assert meta.seq_lens == (107,)
+    assert len(waits) == int(not ready)
     assert meta.eager_width_hint is None
 
 
