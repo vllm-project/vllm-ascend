@@ -115,21 +115,35 @@ _FULL_CAP_WIDTH_LIMIT = min(_cap_width(False, BASE_BM_CAP), _cap_width(True, HOI
 _FULL_CAP_BN = 1 << (_FULL_CAP_WIDTH_LIMIT.bit_length() - 1)
 # Last padded row <= (M - 1) + (largest tile - 1).
 _MAX_PADDED_ROW_EXTRA = max(BASE_BM_CAP, HOIST_BM_CAP) - 2
+_FALLBACK = LaunchSpec("FT_BASE", 64)
 _BASE8 = LaunchSpec("FT_BASE", 8)
 _BASE16 = LaunchSpec("FT_BASE", 16)
 _BASE_MAX = LaunchSpec("FT_BASE", BASE_BM_CAP)
 _HOIST_MAX = LaunchSpec("FT_PERSIST_HOIST", HOIST_BM_CAP)
 
 
-def _base_work(M, p):
+def _schedule(M, p, base_cap=BASE_BM_CAP, limit=None, mode=None):
+    """Choose the single-group tile and execution strategy for M rows on p vector cores.
+
+    Omit mode and limit together when both maximum tiles fit UB and padded offsets.
+    Otherwise base_cap accounts for both constraints. Use mode and the last safe
+    row (limit) to size HOIST only if BASE needs more than one wave.
+    """
     scale = (p + BASE_CORE_DIVISOR - 1) // BASE_CORE_DIVISOR
-    return _BASE8 if M <= 8 * scale else _BASE16 if M <= 16 * scale else _BASE_MAX  # noqa: SIM300 - M is the row count.
+    base = _BASE8 if M <= 8 * scale else _BASE16 if M <= 16 * scale else _BASE_MAX  # noqa: SIM300
+    if base.block_m > base_cap:
+        base = LaunchSpec("FT_BASE", base_cap)
 
-
-def _exceeds_wave(M, p, base_bm):
-    # On B3, packed N128 BASE32 eager submission cost rose above P programs.
-    # Compare ceil(M / BASE_BM) to P even when HOIST needs a smaller tile.
-    return M > p * base_bm  # noqa: SIM300 - M is the row count.
+    # On B3, packed N128 BASE32 submission cost rose above p programs.
+    # Count programs with the selected BASE tile even when HOIST needs a smaller tile.
+    if M <= p * base.block_m:  # noqa: SIM300
+        return base
+    if mode is None:
+        return _HOIST_MAX
+    hoist = _select_block_m(*mode, hoist=True)
+    if hoist is not None and _last_row(M, hoist) <= limit:
+        return LaunchSpec("FT_PERSIST_HOIST", hoist)
+    return base
 
 
 def _row_limit(M, bn, strides, group_size, ngroups):
@@ -167,40 +181,32 @@ def _select_layernorm_launch(
 ) -> LaunchSpec:
     """Qualify modes, estimate each tile independently, then apply one workload rule."""
     _validate_inputs(M, N_group, ngroups, runtime_p, ub_bytes)
-    fallback = LaunchSpec("FT_BASE", 64)
-    if runtime_p is None or ub_bytes is None or ub_bytes < CALIBRATED_UB_BYTES:
-        return fallback
+    if not adaptive_eligible or runtime_p is None or ub_bytes is None or ub_bytes < CALIBRATED_UB_BYTES:
+        return _FALLBACK
     if type(element_size) is not int or element_size not in (2, 4):
-        return fallback
+        return _FALLBACK
 
     bn = 1 << (N_group - 1).bit_length()
-    if not adaptive_eligible:
-        return fallback
     strides = (ngroups * N_group,) * (3 if has_gate else 2) if row_strides is None else row_strides
     if len(strides) != (3 if has_gate else 2):
         raise DispatchConfigError("row strides must describe x, out and the optional gate")
 
     base_bm = _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, hoist=False)
     if base_bm is None:
-        return fallback
+        return _FALLBACK
     # Preserve the original padded-offset eligibility, including for grouped BASE.
     legacy_bm = min(base_bm, GROUPED_BASE_BM_CAP)
     limit = _row_limit(M, bn, strides, N_group, ngroups)
     if _last_row(M, legacy_bm) > limit:
-        return fallback
+        return _FALLBACK
     if ngroups > 1:
         return LaunchSpec("FT_BASE", legacy_bm)
 
-    work_bm = _base_work(M, runtime_p).block_m
-    base_bm = min(base_bm, work_bm)
-    # A larger tile can overflow int32 in masked rows even when BM16 fits.
+    # Smaller power-of-two tiles never increase the last padded row.
     if base_bm > legacy_bm and _last_row(M, base_bm) > limit:
         base_bm = legacy_bm
-    if _exceeds_wave(M, runtime_p, base_bm):
-        hoist_bm = _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, hoist=True)
-        if hoist_bm is not None and _last_row(M, hoist_bm) <= limit:
-            return LaunchSpec("FT_PERSIST_HOIST", hoist_bm)
-    return LaunchSpec("FT_BASE", base_bm)
+    mode = (bn, element_size, has_gate, has_bias, norm_before_gate)
+    return _schedule(M, runtime_p, base_bm, limit, mode)
 
 
 FLOATS = (torch.float16, torch.bfloat16, torch.float32)
@@ -517,8 +523,8 @@ def layer_norm_fwd_npu(
         out = torch.empty_like(x)
     stride_y, y_last = out.stride()
     assert y_last == 1
-    # Skip per-mode sizing when both caps fit. Use the full token stride
-    # as a cheap upper bound and retry with the tighter bound below if needed.
+    # Narrow rows fit both maximum tiles even in the most expensive mode.
+    # Bound padded offsets by the full token stride, then retry with a tighter bound if needed.
     # At this width the BASE feature limit cannot bind for supported dtypes.
     if (
         adaptive_eligible
@@ -536,9 +542,7 @@ def layer_norm_fwd_npu(
         <= _MAX_I32_OFFSET - (_FULL_CAP_BN - 1)
     ):
         block_n = triton.next_power_of_2(group_size)
-        spec = _base_work(M, runtime_p)
-        if _exceeds_wave(M, runtime_p, spec.block_m):
-            spec = _HOIST_MAX
+        spec = _schedule(M, runtime_p)
     else:
         block_n = min(65536 // x.element_size(), triton.next_power_of_2(group_size))
         row_strides = (stride_x, stride_y)

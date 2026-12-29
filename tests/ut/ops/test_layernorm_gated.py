@@ -112,6 +112,9 @@ class SelectorTests(unittest.TestCase):
         stride = ((1 << 31) - 1 - 127) // 6431 + 1
         for strides in ((128, stride, 128), (128, 128, stride), (stride, 128, 128)):
             self.assertEqual(self.select(6401, row_strides=strides), ("FT_BASE", 16))
+        # BASE32 pads to row 671. Limiting BASE to 16 crosses one wave and HOIST16 fits.
+        stride = ((1 << 31) - 1 - 255) // 671 + 1
+        self.assertEqual(self.select(641, 129, row_strides=(stride, 129, 129)), ("FT_PERSIST_HOIST", 16))
         self.assertEqual(self.select(1, row_strides=(1 << 30, 128, 128)), m.LaunchSpec("FT_BASE", 64))
         self.assertEqual(self.select(639, row_strides=(-1, 128, 128)), m.LaunchSpec("FT_BASE", 64))
         self.assertEqual(self.select(6400, has_gate=False, row_strides=(128, 128)), ("FT_PERSIST_HOIST", 32))
