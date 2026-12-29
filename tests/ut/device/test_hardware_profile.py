@@ -142,6 +142,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.HISPARSE_C8_OVERLAP,
             HardwareCapability.HISPARSE_URMA_PREFETCH,
             HardwareCapability.INDEXER_QUANT_CACHE,
+            HardwareCapability.KDA_NATIVE_CROSS_STEP_READ,
             HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
             HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
             HardwareCapability.GRAPH_MULS_ADD_FUSION,

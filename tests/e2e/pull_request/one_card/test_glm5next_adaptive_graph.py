@@ -10,6 +10,7 @@ import torch.nn.functional as F
 import torch_npu  # noqa: F401
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import recurrent_kda
 from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext, kda_recoverssm_verify
@@ -54,9 +55,12 @@ def _reference_kda(qkv, state, slots, lengths, accepted, gate, beta, a_log, bias
 
 
 @pytest.mark.parametrize("num_spec", [5, 7])
-@pytest.mark.parametrize("recover", [False, True], ids=["recurrent", "recoverssm"])
+@pytest.mark.parametrize("path", ["recurrent", "recoverssm", "native"])
 @torch.inference_mode()
-def test_glm5next_adaptive_graph_replays_shorter_than_previous_acceptance(num_spec, recover):
+def test_glm5next_adaptive_graph_replays_shorter_than_previous_acceptance(num_spec, path):
+    if path == "native" and not get_current_hardware_profile().supports(HardwareCapability.KDA_NATIVE_CROSS_STEP_READ):
+        pytest.skip("This device does not support native KDA cross-step reads")
+    recover = path == "recoverssm"
     device = torch.device("npu:0")
     dim, width = 128, num_spec + 1
     tokens = 2 * width
@@ -133,7 +137,7 @@ def test_glm5next_adaptive_graph_replays_shorter_than_previous_acceptance(num_sp
             d_bias,
             -4.0,
             counts,
-            use_upstream_recurrent=True,
+            use_upstream_recurrent=path == "recurrent",
         )
 
     graph = torch.npu.NPUGraph()

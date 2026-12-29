@@ -306,6 +306,9 @@ def test_cache_spec_allocates_one_checkpoint_and_compact_records(recover):
         ("fixed", True),
         ("adaptive", False),
         ("adaptive", True),
+        ("adaptive_native", True),
+        ("adaptive_native", False),
+        ("adaptive_short_table", True),
         ("recover", False),
         ("recover", True),
         ("adaptive_recover", False),
@@ -316,7 +319,7 @@ def test_cache_spec_allocates_one_checkpoint_and_compact_records(recover):
 def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch, mode, spec_only, dim_first):
     speculative = mode != "plain"
     recover = mode in ("recover", "adaptive_recover")
-    adaptive = mode in ("adaptive", "adaptive_recover")
+    adaptive = mode.startswith("adaptive")
     layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
     layer.prefix = "layer"
@@ -324,6 +327,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch
     layer.head_dim = layer.local_projection_size = 128
     layer.kda_lower_bound = -4.0
     layer.use_recoverssm = recover
+    layer._native_adaptive_kda = mode in ("adaptive_native", "adaptive_short_table")
     layer.num_spec = 5 if adaptive else 1
     history = 3 + layer.num_spec
     state_shape = (8, 384, history) if dim_first else (8, history, 384)
@@ -373,6 +377,8 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch
     if speculative:
         # RecoverSSM has already compacted the accepted prefix into one checkpoint.
         state_slots = 1 if recover else layer.num_spec + 1
+        if mode == "adaptive_short_table":
+            state_slots -= 1  # Column five is valid, but native verification requires all six columns.
         values.update(
             has_initial_state=torch.tensor([False]),
             non_spec_query_start_loc=torch.tensor([0, 3]),
@@ -496,7 +502,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch
     def recurrent(q, k, v, gate, beta, state, starts, indices, *args, **kwargs):
         events.append("state_write")
         calls.append("recurrent")
-        assert kwargs.get("use_upstream_recurrent", False) is adaptive
+        assert kwargs.get("use_upstream_recurrent", False) is (adaptive and mode != "adaptive_native")
         assert kwargs.get("output_buffer") is None
         assert q.shape[1] == (2 if speculative else 1)
         torch.testing.assert_close(starts, torch.tensor([0, q.shape[1]]))
