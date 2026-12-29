@@ -2641,9 +2641,9 @@ The A2 example in [Section 5.1](#51-multi-node-online-deployment) runs a co-loca
 | A2, DP4/TP8 co-located (4 nodes) | 32 (4 A2 nodes) | 8 | 4 | 16 | 4096 | 135000 | 64 |
 
 > `Effective Cluster Concurrency` is `Max Num Seqs` x `DP`: each DP rank admits at most `--max-num-seqs` sequences, so the cluster-wide admission ceiling is their product. For the A2 example this is `16 x 4 = 64`.
-
+>
 > Requests beyond this ceiling stay in the waiting queue. Waiting time is counted in TTFT and TPOT, so a client concurrency far above 64 measures queueing latency rather than model throughput, and the resulting numbers should not be read as the throughput ceiling of the deployment.
-
+>
 > To serve a higher concurrency, raise `--max-num-seqs` rather than relying on the queue. Each additional sequence reserves KV cache, so validate the new value against `--max-model-len` and the KV cache capacity reported at startup (see the `Maximum concurrency for L tokens per request` logging noted in [Section 5.1](#51-multi-node-online-deployment)) before adopting it as a default. Long-context workloads tolerate a smaller increase than short-sequence ones.
 
 ### 9.2 Tuning Guidelines
