@@ -172,7 +172,7 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
         uses_urma = False
         if not a4 and not uses_ll:
             try:
-                from deep_ep_experimental.megamoe.backend import select_call_backend
+                from deep_ep_experimental.megamoe.backend import select_call_backend  # type: ignore[import-not-found]
 
                 uses_urma = select_call_backend(self.buffer, self.max_tokens) == "urma"
             except Exception:
@@ -183,6 +183,7 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
             # Under variable_token_counts=True, each W4A8 buffer routes statically
             # to URMA (untiled fused NZ) or MTE (tiled NZ). Materializing only the
             # active layout avoids layout="auto" keeping both 34 GiB copies in HBM.
+            options: dict[str, Any]
             if a4:
                 layout, options = "a4w4_nd", {}
             elif shared:
