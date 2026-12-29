@@ -764,61 +764,52 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         allow_fp8: bool = False,
     ) -> bool:
         """Check whether this Indexer layer can dispatch qsa_indexer_prepare."""
-        inst_d = getattr(self, "__dict__", {})
         idx_fmt = getattr(self, "qsa_indexer_format", None)
         int8 = idx_fmt is QSAIndexerFormat.INT8_DYNAMIC
         fp8 = allow_fp8 and idx_fmt is QSAIndexerFormat.FP8_E4M3
         k_work = getattr(compressed_metadata, "k_work_metadata", None)
+        comp_kv = getattr(getattr(self, "compressed_key_cache", None), "kv_cache", None)
+        rotary = getattr(self, "rotary_emb", None)
         if (
             not (int8 or fp8)
             or positions.device.type != "npu"
             or not use_qsa_hotpath()
             or getattr(raw_metadata, "num_actual_tokens", 0) <= 0
-            or getattr(self, "index_head_dim", 0) != 128
-            or getattr(self, "compress_ratio", 0) != 4
+            or (getattr(self, "index_head_dim", 0), getattr(self, "compress_ratio", 0)) != (128, 4)
             or k_work is None
             or k_work.shape[0] <= 0
-            or type(self) is not AscendQSAIndexer
-            or any(
-                k in inst_d
-                for k in ("forward", "_update_and_compress", "_select", "project_qk", "prepare_projected_qk")
-            )
+            or rotary is None
             or (
                 fp8
                 and (
                     getattr(self, "skip_topk", False)
-                    or getattr(self, "index_n_heads", 0) != 4
                     or getattr(compressed_metadata, "qsa_score_weights", None) is None
                 )
             )
             or getattr(self, "hisparse_enabled", False)
             or getattr(raw_metadata, "pcp_context", None) is not None
             or getattr(compressed_metadata, "qsa_dcp_batches", None) is not None
+            or (
+                int8
+                and (
+                    not isinstance(comp_kv, torch.Tensor)
+                    or (comp_kv.shape[1] > 1 and comp_kv.stride(1) != self.index_head_dim + INT8_C8_SCALE_BYTES)
+                )
+            )
+            or (fp8 and not isinstance(comp_kv, (torch.Tensor, tuple)))
         ):
-            return False
-        comp_kv = getattr(getattr(self, "compressed_key_cache", None), "kv_cache", None)
-        rotary = getattr(self, "rotary_emb", None)
-        if rotary is None:
-            return False
-        if int8 and (
-            not isinstance(comp_kv, torch.Tensor)
-            or (comp_kv.shape[1] > 1 and comp_kv.stride(1) != self.index_head_dim + INT8_C8_SCALE_BYTES)
-        ):
-            return False
-        if fp8 and not isinstance(comp_kv, (torch.Tensor, tuple)):
             return False
         section = getattr(rotary, "mrope_section", None)
         return bool(
             getattr(rotary, "rotary_dim", None) == 64
             and getattr(rotary, "is_neox_style", False)
             and (
-                (positions.ndim == 1 and section is None and positions.device.type == "npu")
+                (positions.ndim == 1 and section is None)
                 or (
                     getattr(rotary, "mrope_interleaved", False)
                     and section is not None
                     and list(section) == [11, 11, 10]
-                    and positions.ndim in (1, 2)
-                    and (positions.ndim == 1 or positions.shape[0] == 3)
+                    and (positions.ndim == 1 or (positions.ndim == 2 and positions.shape[0] == 3))
                 )
             )
         )

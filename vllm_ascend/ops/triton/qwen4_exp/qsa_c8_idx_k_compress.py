@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import torch
-from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.triton_utils import tl, triton
 
 from vllm_ascend.models.qwen4_exp.c8_formats import (
     INT8_C8_SCALE_BYTES,
@@ -414,9 +414,8 @@ def qsa_indexer_prepare(
     comp_dtype = torch.float8_e4m3fn if fp8_index else torch.int8
     rope_ok = rope_position_cache is None or (
         rope_position_cache.shape == (*compressor_state_cache.shape[:3], 3)
-        and rope_position_cache.dtype == torch.int64
-        and rope_position_cache.device == dev
-        and rope_position_cache.stride(-1) == 1
+        and (rope_position_cache.dtype, rope_position_cache.device, rope_position_cache.stride(-1))
+        == (torch.int64, dev, 1)
     )
     vec_inputs = (
         (query_start_loc, num_reqs + 1),
@@ -424,9 +423,12 @@ def qsa_indexer_prepare(
         (compressed_slots, num_live_tokens),
         (raw_slots, num_live_tokens),
     )
+    dev_tensors = (
+        positions, cos_sin, index_q_weight, index_k_weight, k_work_metadata,
+        compressed_cache, compressor_state_cache, compressor_state_table,
+    )
     if (
-        not HAS_TRITON
-        or dev.type != "npu"
+        dev.type != "npu"
         or index_qk.ndim != 2
         or not (0 < num_live_tokens <= index_qk.shape[0])
         or (index_head_size, rope_dim, compress_ratio) != (QSA_INDEX_HEAD_DIM, QSA_ROPE_DIM, QSA_COMPRESS_RATIO)
@@ -435,36 +437,22 @@ def qsa_indexer_prepare(
         or (index_qk.dtype, index_qk.shape[1]) != (torch.bfloat16, iq_size + index_head_size)
         or not pos_ok
         or cos_sin.ndim != 2
-        or cos_sin.shape[0] == 0
-        or (cos_sin.dtype, cos_sin.shape[1]) != (torch.bfloat16, rope_dim)
+        or (cos_sin.shape[0] == 0 or (cos_sin.dtype, cos_sin.shape[1]) != (torch.bfloat16, rope_dim))
         or any(w.shape != (index_head_size,) or w.dtype != torch.bfloat16 for w in (index_q_weight, index_k_weight))
-        or k_work_metadata is None
-        or k_work_metadata.ndim != 2
-        or k_work_metadata.shape[1] != 2
-        or k_work_metadata.shape[0] == 0
-        or k_work_metadata.dtype not in int_dtypes
-        or compressed_cache.ndim != 4
-        or not all(compressed_cache.shape[:2])
+        or (k_work_metadata is None or k_work_metadata.ndim != 2 or k_work_metadata.shape[1] != 2)
+        or (k_work_metadata.shape[0] == 0 or k_work_metadata.dtype not in int_dtypes)
+        or (compressed_cache.ndim != 4 or not all(compressed_cache.shape[:2]))
         or (compressed_cache.dtype, compressed_cache.shape[2:], compressed_cache.stride(-1))
         != (comp_dtype, (1, comp_w), 1)
         or (not fp8_index and compressed_cache.shape[1] > 1 and compressed_cache.stride(1) != comp_w)
-        or compressor_state_cache.ndim != 4
-        or compressor_state_cache.shape[0] == 0
+        or (compressor_state_cache.ndim != 4 or compressor_state_cache.shape[0] == 0)
         or compressor_state_cache.shape[1] < compress_ratio - 1
         or (compressor_state_cache.dtype, compressor_state_cache.shape[2:], compressor_state_cache.stride(-1))
         != (torch.bfloat16, (1, index_head_size), 1)
         or not rope_ok
-        or compressor_state_table.ndim != 2
-        or compressor_state_table.shape[0] < num_reqs
-        or compressor_state_table.shape[1] == 0
-        or compressor_state_table.dtype not in int_dtypes
-        or any(
-            t.device != dev
-            for t in (
-                positions, cos_sin, index_q_weight, index_k_weight, k_work_metadata,
-                compressed_cache, compressor_state_cache, compressor_state_table,
-            )
-        )
+        or (compressor_state_table.ndim != 2 or compressor_state_table.shape[0] < num_reqs)
+        or (compressor_state_table.shape[1] == 0 or compressor_state_table.dtype not in int_dtypes)
+        or any(t.device != dev for t in dev_tensors)
         or any(v.ndim != 1 or v.shape[0] < n or v.dtype not in int_dtypes or v.device != dev for v, n in vec_inputs)
     ):
         raise ValueError("Invalid QSA Indexer prepare tensor shape, dtype, layout, or device contract")
