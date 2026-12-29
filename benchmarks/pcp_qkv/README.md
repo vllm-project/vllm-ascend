@@ -1,15 +1,46 @@
 # Concurrent Q quantization and PCP cache replication on A3
 
-This single-host experiment asks how much local Q work can run while other
-vector programs send KV through NPU IPC. It has no serving dispatch. Use
-two or four mutually accessible A3 devices, one process per device, with
-the same device ordering and a trusted Gloo group. Object collectives carry
-IPC handles, which grant write access to the exported storage.
+The standalone benchmark measures whether quantizing Q locally can overlap
+with peer KV writes over NPU IPC. It supports PCP2 and PCP4. The serving
+path supports PCP2 only. Run the two experiments separately.
 
-## Run
+## Test PCP2 in a running model
 
-From the repository root in an Ascend vLLM environment, run each case on
-its own group of idle devices.
+Use a checkpoint with `QK_INT8_DYNAMIC_V_INT8` quantization, BF16 inputs,
+32 query heads, two KV heads and a head dimension of 256. Keep sleep mode
+off. Each pipeline stage must place its two PCP workers on mutually
+accessible A3 devices on one trusted host. IPC handles grant write access
+to the exported storage.
+
+Merge the following settings into the existing launch command. Preserve
+other keys in both JSON objects and pass each option only once.
+
+```bash
+--tensor-parallel-size 1 --prefill-context-parallel-size 2 \
+--kv-cache-dtype int8 \
+--compilation-config '{"cudagraph_mode":"NONE"}' \
+--additional-config '{"enable_qfa_pcp2_fusion":true}'
+```
+
+For eligible prefill-only batches, each sender quantizes its Q locally and
+writes K, K descales and V into both caches using each receiver's slot
+mapping. This replaces the KV payload AllGather and separate scatter.
+Each pipeline stage uses its own PCP group. A device AllGather still
+exchanges slot mappings once per step, and an AllReduce after each
+layer's writes ensures both ranks finish before attention reads the cache.
+Other batches and pairs that cannot establish IPC use the collective and
+scatter path.
+
+1. **Establish a baseline.** Use a working PCP2 INT8 QFA deployment with collective KV exchange. Setting `enable_qfa_pcp2_fusion` to `false` (the default) preserves the existing backend. If that backend rejects PCP, use a known working collective baseline and record both revisions.
+2. **Check outputs.** Replay identical token IDs with greedy sampling. Compare generated token IDs with the baseline for a full chunk, a prompt ending in a partial chunk and a multi-token continuation that reads the populated cache. Investigate mismatches before comparing speed.
+3. **Confirm dispatch.** Look for `QFA PCP2 fused prefill` in worker logs. Profile a warmed-up prefill on both ranks of a pipeline stage and check for `_qfa_pcp_prepare` before QFA. A trace with only the fallback path cannot measure the fusion.
+4. **Measure end to end.** With profiling off, replay eight distinct 131,072-token prompts at concurrency eight with one output token each. Allow room for the output token in the model context. Keep pipeline parallelism, chunk size, cache settings and request order fixed. Warm up both runs, avoid prefix-cache hits and repeat each trial. Report input tokens/s and time to first token across trials, along with the observed variation.
+
+## Run the standalone benchmark
+
+Use two or four mutually accessible A3 devices, one process per device,
+with the same device ordering and a trusted Gloo group. From the repository
+root in an Ascend vLLM environment, run each case on idle devices.
 
 ```bash
 torchrun --standalone --nproc-per-node=2 -m benchmarks.pcp_qkv.benchmark --tokens 16384
@@ -21,7 +52,7 @@ device, try `--q-programs 16`, `24` and `32` with the same inputs. The
 default reserves half the grid for Q. Each setting changes JIT constants.
 `--repeats` sets the timed sample count per mode (default 30).
 
-## Data and ownership
+### Data and ownership
 
 The input on each rank is contiguous BF16 Q, K and V in token-major order
 with 32 query heads, two KV heads and 256 channels. Each rank owns one front
@@ -47,9 +78,8 @@ intermediate gathered packet, device-side polling or flag reuse. A local
 kernel return alone does **not** establish that other writers are done.
 All processes synchronize the device and rendezvous before reading or
 reusing a cache. The benchmark retains the mappings through the last fence.
-A serving implementation would need its own completion contract.
 
-## Controls and validation
+### Controls and validation
 
 | Mode | Launches | Q and KV program counts |
 | --- | ---: | --- |

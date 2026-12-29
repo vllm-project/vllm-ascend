@@ -20,7 +20,8 @@ import torch.multiprocessing.reductions as reductions
 import torch_npu
 from torch_npu.multiprocessing.reductions import rebuild_npu_tensor
 
-from .kernel import _prepare
+from vllm_ascend.ops.triton.qfa_pcp_prepare import prepare_qfa_pcp
+
 from .layout import BLOCK, DIM, KV_HEADS, PAGE_BYTES, PAYLOAD, Q_HEADS, SCALE_BYTES, TILE, Layout, split_programs
 
 # Use padded physical pages to expose code that assumes a compact page stride.
@@ -161,29 +162,16 @@ def run(layout, q_programs, repeats):
     q8 = torch.empty_like(q, dtype=torch.int8)
     qs = torch.empty((Q_HEADS, layout.local), device=device, dtype=torch.float32)
     cache = torch.empty((layout.pages + 2, PITCH), dtype=torch.int8, device=device)
-    slots = torch.tensor(layout.destinations(rank), device=device, dtype=torch.int32)
+    tile_starts = torch.tensor(layout.destinations(rank), device=device, dtype=torch.int32)
+    # The synthetic table starts at the local rank, so pass rank zero for that ordering.
+    slots = (tile_starts.T.unsqueeze(-1) + torch.arange(TILE, device=device, dtype=torch.int32)).reshape(
+        layout.ranks, -1
+    )
     with _map_replicas(cache) as addresses:
 
         def launch(nq, nkv):
-            _prepare[(nq + nkv,)](
-                q,
-                k,
-                v,
-                v_scale,
-                q8,
-                qs,
-                addresses,
-                slots,
-                layout.local,
-                nq,
-                nkv,
-                layout.ranks,
-                Q_HEADS,
-                KV_HEADS,
-                DIM,
-                TILE,
-                BLOCK,
-                PITCH,
+            prepare_qfa_pcp(
+                q, k, v, v_scale, addresses, slots, 0, layout.pages + 2, BLOCK, PITCH, programs=(nq, nkv), out=(q8, qs)
             )
 
         def serial():
