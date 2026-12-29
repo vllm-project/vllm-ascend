@@ -2,7 +2,7 @@
 """Exercise worker-time publication against the real model aliases."""
 
 import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -65,26 +65,6 @@ def test_standalone_init_only_sets_up_operators(monkeypatch):
     bi.enable_batch_invariant_mode.assert_called_once_with()
 
 
-def _check_worker_routes(monkeypatch, config, aliases, get_ep_group):
-    # The worker creates the selector before the distributed groups exist.
-    get_ep_group.assert_not_called()
-    config.parallel_config.enable_expert_parallel = True
-    monkeypatch.setattr(context, "is_deepgemm_mega_moe_requested", lambda _: False)
-    monkeypatch.setattr(
-        context,
-        "get_current_hardware_profile",
-        lambda: SimpleNamespace(moe_comm_policy=context.MoECommPolicy.CAPACITY_AND_WORLD_SIZE),
-    )
-    for full_graph in (False, True):
-        config.compilation_config = SimpleNamespace(
-            cudagraph_mode=SimpleNamespace(has_full_cudagraphs=Mock(return_value=full_graph))
-        )
-        expected = context.MoECommType.ALLGATHER if full_graph else context.MoECommType.ALLTOALL
-        for owner in (context, *aliases):
-            for tokens in (1, 256):
-                assert owner.select_moe_comm_method(tokens, config) is expected
-
-
 @pytest.mark.parametrize("load_order", ["preloaded", "lazy", "conflict"])
 def test_worker_publishes_same_route_and_preserves_native_registry(monkeypatch, load_order):
     from vllm.model_executor.custom_op import op_registry_oot
@@ -100,29 +80,14 @@ def test_worker_publishes_same_route_and_preserves_native_registry(monkeypatch, 
     from vllm_ascend.ops.batch_invariant.gbsa import batch_invariant_gbsa
     from vllm_ascend.ops.triton.qwen4_exp.hc import _fallback_hc_combine
 
-    aliases = []
-
-    def native(
-        num_tokens,
-        vllm_config,
-        is_draft_model=False,
-        draft_moe_quant_type=context.QuantType.NONE,
-        cudagraph_runtime_mode=None,
-    ):
-        return context.MoECommType.MC2
-
-    monkeypatch.setattr(context, "select_moe_comm_method", native)
+    native = context.select_moe_comm_method
+    native_policies = context._MOE_COMM_SELECTORS
     native_gdn = model.upstream_model.QwenGatedDeltaNetAttention
     native_forward = native_gdn.forward
     monkeypatch.setattr(native_gdn, "_forward_core", AscendGatedDeltaNetAttention._forward_core)
     monkeypatch.setattr(native_gdn, "get_attn_backend", AscendGatedDeltaNetAttention.get_attn_backend)
-    get_ep_group = Mock(return_value=SimpleNamespace(world_size=4))
-    monkeypatch.setattr(context, "get_ep_group", get_ep_group)
-    for path in ("vllm_ascend.worker.v2.model_runner", "vllm_ascend.worker.sentinel.npu_worker_sentinel"):
-        alias = ModuleType(path)
-        alias.select_moe_comm_method = native
-        monkeypatch.setitem(sys.modules, path, alias)
-        aliases.append(alias)
+    # The worker installs policies before distributed groups exist.
+    monkeypatch.setattr(context, "get_ep_group", Mock(side_effect=AssertionError))
     native_select = lightning_indexer.qsa_select_paged_tokens_lightning_v2
     registry = dict(op_registry_oot)
     monkeypatch.setattr(triton_utils, "HAS_TRITON", True)
@@ -164,12 +129,10 @@ def test_worker_publishes_same_route_and_preserves_native_registry(monkeypatch, 
     bi.install_worker_bindings.cache_clear()
     bi._install_deferred.cache_clear()
     try:
-        config = _config()
         bi.install_worker_bindings().verify()
-        selected = context.select_moe_comm_method
-        assert selected is not native
-        assert all(alias.select_moe_comm_method is selected for alias in aliases)
-        _check_worker_routes(monkeypatch, config, aliases, get_ep_group)
+        policies = context._MOE_COMM_SELECTORS
+        assert context.select_moe_comm_method is native
+        assert policies is not native_policies
         if load_order != "preloaded":
             assert model.__name__ not in sys.modules
             with pytest.raises(AttributeError, match="NotAnExport"):
@@ -208,9 +171,9 @@ def test_worker_publishes_same_route_and_preserves_native_registry(monkeypatch, 
         assert op_registry_oot == registry
         bi.install_worker_bindings().verify()
         assert model.upstream_model.QwenGatedDeltaNetAttention is bound_gdn
-        assert context.select_moe_comm_method is selected
+        assert context._MOE_COMM_SELECTORS is policies
         assert qsa.qsa_select_paged_tokens_lightning_v2 is bound_select
-        aliases[0].select_moe_comm_method = native
+        context._MOE_COMM_SELECTORS = native_policies
         with pytest.raises(RuntimeError, match="replaced"):
             bi.install_worker_bindings().verify()
     finally:

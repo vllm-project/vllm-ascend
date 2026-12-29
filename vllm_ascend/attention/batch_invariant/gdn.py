@@ -105,8 +105,12 @@ def prefill_core(
     norm_scatter_out=None,
     norm_scatter_idx=None,
     norm_scatter_mask=None,
+    *,
+    skip_spec=False,
 ):
     """Use the original decode kernel and recurrence for packed prefill."""
+    # Ascend does not use the upstream fused-MTP hint. Actual speculative
+    # rows are checked on the metadata below, regardless of this hint.
     context = gdn.get_forward_context().attn_metadata
     metadata = context.get(self.prefix) if isinstance(context, dict) else None
     if metadata is not None and metadata.num_spec_decodes:

@@ -24,7 +24,7 @@ from functools import cache, wraps
 from importlib import import_module
 from inspect import Parameter, signature
 from pkgutil import resolve_name
-from types import FunctionType, ModuleType
+from types import FunctionType
 
 import torch
 import torch_npu
@@ -253,26 +253,12 @@ class BatchInvariantReplacement:
     impl: Callable
     expected: str | None = None
     factory: bool = False
-    aliases: bool = False
     optional: bool = False
     contract: type | None = None
 
     def owners(self):
         paths = self.target if isinstance(self.target, tuple) else (self.target,)
-        owners = tuple(resolve_name(path) for path in paths)
-        if not self.aliases:
-            return owners
-        # Only already-imported Ascend aliases of the *same* function need updating.
-        # Later from-imports see the replacement on the original owner.
-        original = vars(owners[0])[self.name]
-        aliases = (
-            module
-            for path, module in sys.modules.copy().items()
-            if path.startswith("vllm_ascend.")
-            and isinstance(module, ModuleType)
-            and vars(module).get(self.name) is original
-        )
-        return tuple(dict.fromkeys((*owners, *aliases)))
+        return tuple(resolve_name(path) for path in paths)
 
 
 def use_batch_invariant_impl(
@@ -281,16 +267,15 @@ def use_batch_invariant_impl(
     *,
     expected: str | None = None,
     factory: bool = False,
-    aliases: bool = False,
     optional: bool = False,
 ):
-    """Declare the actual consumer path without resolving or mutating it on import."""
+    """Declare a consumer. A factory wraps one callable or each callable in a dispatch table."""
 
     def declare(impl):
         if "__batch_invariant_binding__" in vars(impl):
             raise ValueError(f"Duplicate batch-invariant declaration for {name}")
         impl.__batch_invariant_binding__ = BatchInvariantReplacement(
-            target, name, impl, expected=expected, factory=factory, aliases=aliases, optional=optional
+            target, name, impl, expected=expected, factory=factory, optional=optional
         )
         return impl
 
@@ -400,6 +385,14 @@ class BatchInvariantBindings:
         original = self._expected[keys[0]]
         if any(self._expected[key] is not original for key in keys):
             raise RuntimeError(f"Conflicting batch-invariant aliases for {name}")
+        if factory and isinstance(original, dict):
+            # Build a fresh table so validation and rollback never mutate the native entries.
+            table = {}
+            for policy, selector in original.items():
+                table[policy] = impl(selector)
+                _check_binding(f"{name}[{policy}]", selector, table[policy])
+            self._pending.update(dict.fromkeys(keys, table))
+            return
         if isinstance(original, (classmethod, staticmethod)) or not callable(original):
             raise TypeError(f"Unsupported batch-invariant target {name}")
         # Evaluate a factory once for all aliases. Never call a direct kernel or construct a layer here.

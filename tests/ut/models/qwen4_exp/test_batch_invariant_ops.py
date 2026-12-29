@@ -239,14 +239,14 @@ def test_gdn_native_decode_and_recurrent_alignment():
             patch.object(gdn.gdn, "get_forward_context", return_value=SimpleNamespace(attn_metadata=metadata)),
             patch.object(native, "_forward_core") as decode,
         ):
-            assert layer._forward_core(None, None, None, None) is decode.return_value
+            assert layer._forward_core(None, None, None, None, skip_spec=False) is decode.return_value
             assert decode.call_args.args[0] is layer
     metadata = {"linear": SimpleNamespace(num_prefills=1, num_spec_decodes=1)}
     with (
         patch.object(gdn.gdn, "get_forward_context", return_value=SimpleNamespace(attn_metadata=metadata)),
         pytest.raises(ValueError, match="speculative"),
     ):
-        layer._forward_core(None, None, None, None)
+        layer._forward_core(None, None, None, None, skip_spec=True)
 
 
 @pytest.mark.parametrize("field", ["device", "checkpoint", "recover", "supported"])

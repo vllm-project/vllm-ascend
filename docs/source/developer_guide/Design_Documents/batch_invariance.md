@@ -14,10 +14,22 @@ common operators. A standalone call without an active worker configuration
 stops there. In workers, `install_worker_bindings` selects interfaces without
 consulting architecture names, model types, weight paths or layer counts.
 
-The change applies across models sharing those interfaces. An enabled flag
-alone cannot make an unsupported backend deterministic. Use separate worker
+All models using the same compatible interface share its BI implementation.
+A model can use the shared expert policy without loading a particular
+decoder or opting into recurrent attention. Each attention implementation
+checks its own backend and layout requirements. Use separate worker
 processes for different modes. Clearing an environment variable does not
 restore previously installed references.
+
+```text
+init_batch_invariance()
+  BI disabled or no available backend -> no new bindings
+  BI enabled -> configure common operators
+    no active configuration -> stop after common operators
+    active configuration -> install_worker_bindings().verify()
+      shared interfaces -> collect, validate and install at startup
+      optional interfaces -> install once their native exports are ready
+```
 
 ## Adding a replacement
 
@@ -38,12 +50,11 @@ def prefill_chunk_alignment(self) -> int:
 
 @use_batch_invariant_impl(
     "vllm_ascend.ascend_forward_context",
-    "select_moe_comm_method",
+    "_MOE_COMM_SELECTORS",
     factory=True,
-    aliases=True,
 )
 def make_moe_selector(original):
-    # Capture the original once. See ops/batch_invariant/moe.py for the policy.
+    # The worker calls this factory once per native hardware policy.
     ...
 ```
 
@@ -51,9 +62,10 @@ Use `expected` to require a particular native implementation, for example
 `vllm_ascend.models.qwen4_exp.gbsa:qsa_gbsa_attention`. A missing required
 attribute, conflicting alias or incompatible signature fails installation.
 Use `optional=True` only for a version-dependent method that may be absent.
-Use `aliases=True` when already loaded Ascend modules hold references to
-the same function under the same name. These consumers share one factory
-result. For existing functions or classes, declare a `BatchInvariantReplacement`
+For a function, `factory=True` passes the original function to the factory.
+For a dispatch dictionary, the worker wraps each callable, checks each
+signature and publishes a new dictionary with the same keys. The original
+dictionary stays intact. For existing functions or classes, declare a `BatchInvariantReplacement`
 as in `ops/batch_invariant/hc.py` to preserve the original object's metadata.
 
 `worker_providers()` lists modules by when their consumers are ready. Add a
@@ -71,13 +83,35 @@ common operator registrations are outside this rollback.
   Only bind the alignment method when the upstream scheduler exposes it.
   Recurrent prefill saves state at each token boundary. Decode-only calls
   use the original Ascend core. Mixed steps update disjoint rows.
-- Mixture-of-experts (MoE) communication starts from the native selector's
-  result. Preserve dense, draft, speculative, quantized, LoRA, DeepGEMM,
-  fused and unknown paths. For ordinary collectives, use AllGather without
-  effective expert parallelism, with a gather-only policy or with full graphs.
-  Otherwise use AllToAll independent of token count. Already loaded Ascend
-  aliases pointing to the same selector share one replacement. The worker
-  looks them up once. Process groups are accessed only during selection.
+
+### Mixture-of-experts communication
+
+Keep `select_moe_comm_method` and its call signature unchanged. Every call
+looks up the hardware policy in the defining module, so even a caller that
+imported the function under a different name before worker startup sees the
+installed policy. This avoids scanning loaded modules and querying expert
+parallel (EP) groups a second time. The worker can install the policy before
+the groups exist.
+
+```text
+select_moe_comm_method(...)                    native entry point
+  dense model                                 no expert communication
+  EP disabled, one rank or gather-only         native AllGather
+  specialized outer route                     native decision
+  _MOE_COMM_SELECTORS[policy](...)            BI wrapper
+    run the original hardware selector once
+    draft, speculative, quantized, DeepGEMM,
+    fused or unknown route                    keep the native result
+    ordinary route with full graphs           AllGather
+    other ordinary route                      AllToAll
+```
+
+The native entry point still owns low-rank adaptation (LoRA) and any
+layer-specific routing requirements. Only ordinary MC2, AllGather and
+AllToAll results from the policy table are eligible. For those results
+the configured graph mode fixes the collective across profiling, prefill
+and decode, even when the token count crosses the native MC2 capacity.
+This policy does not guarantee invariance for specialized routes.
 
 ## Optional interfaces
 

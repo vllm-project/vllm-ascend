@@ -81,6 +81,16 @@ def test_rollback_restores_identity_on_failed_assignment():
     assert owner.first is owner.second is original
 
 
+def test_dispatch_table_rejects_incompatible_entry_before_publication():
+    owner = ModuleType("consumer")
+    original = owner.policies = {"first": abs, "second": pow}
+    group = bi.BatchInvariantBindings({(owner, "policies"): original})
+    with pytest.raises(TypeError, match="signature.*second"):
+        group.bind(owner, "policies", lambda selector: abs, factory=True)
+    assert owner.policies is original
+    assert original == {"first": abs, "second": pow}
+
+
 def test_only_explicit_residual_contract_allows_parent():
     class Upstream:
         pass
