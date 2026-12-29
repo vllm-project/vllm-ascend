@@ -1,0 +1,9 @@
+pr: 28965
+entries:
+  - category: feature
+    text: >-
+      Qwen3.6-35B on Ascend 950DT can now use TileLang RecoverSSM with up to
+      seven MTP or DFlash2 draft tokens. Enable `--use-replayssm` and
+      `--mamba-ssm-cache-dtype bfloat16` with BF16 activations. For DFlash2,
+      set `method` to `dflash`, provide a compatible draft checkpoint, and set
+      `num_speculative_tokens` to `7` in `--speculative-config`.

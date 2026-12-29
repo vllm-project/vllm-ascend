@@ -13,7 +13,9 @@ from vllm.logger import logger
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
+from vllm_ascend.models.qwen_gdn_recoverssm import is_qwen3_5_moe_gdn_target
 from vllm_ascend.ops.tilelang import HAS_TILELANG
+from vllm_ascend.ops.tilelang.gdn_recoverssm import MAX_CHUNKED_WINDOW, supports_chunked_geometry
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_commit import gdn_recoverssm_commit as _triton_commit
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify as _triton_verify
 from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
@@ -30,9 +32,8 @@ NULL_BLOCK_ID = 0  # vLLM Mamba reserves block zero as the padding/null page.
 _VECTORS_PER_CUBE = 2
 
 
-# Each window includes the current token and the MTP drafts.
-_SHORT_WINDOWS = (2, 3)
-_TILELANG_WINDOWS = (*_SHORT_WINDOWS, 4)
+# The target verifies the current token followed by the draft positions.
+_TILELANG_WINDOWS = range(2, MAX_CHUNKED_WINDOW + 1)
 
 
 def _use_tilelang(window: int) -> bool:
@@ -44,10 +45,41 @@ def _use_tilelang(window: int) -> bool:
 def uses_tilelang_gdn_recovery(config: Any) -> bool:
     """Check the target model's ReplaySSM configuration before registering TileLang warmup."""
     spec = getattr(config, "speculative_config", None)
-    if spec is None or not is_qwen4_exp_gdn_model(config):
+    cache = getattr(config, "cache_config", None)
+    if spec is None or not getattr(cache, "use_replayssm", False):
         return False
     num_spec = getattr(spec, "num_speculative_tokens", 0) or 0
-    return _use_tilelang(num_spec + 1) and bool(getattr(getattr(config, "cache_config", None), "use_replayssm", False))
+    window = num_spec + 1
+    if is_qwen4_exp_gdn_model(config):
+        return window <= 4 and _use_tilelang(window)
+    if not is_qwen3_5_moe_gdn_target(config):
+        return False
+    # vLLM selects DFlash2 through the draft architecture under method="dflash".
+    method = getattr(spec, "method", None)
+    if method == "dflash":
+        draft = getattr(spec, "draft_model_config", None)
+        if "DFlash2DraftModel" not in (getattr(draft, "architectures", None) or ()):
+            return False
+    elif method != "mtp":
+        return False
+    # Qwen3.6-35B opts into the BF16 path explicitly; its HF default is FP32.
+    if (
+        getattr(config, "num_spec_tokens_for_verification", num_spec) != num_spec
+        or config.model_config.dtype != torch.bfloat16
+        or cache.mamba_ssm_cache_dtype != "bfloat16"
+        or cache.mamba_cache_dtype not in ("auto", "bfloat16")
+    ):
+        return False
+    hf = config.model_config.hf_text_config
+    hk, hv = hf.linear_num_key_heads, hf.linear_num_value_heads
+    tp = config.parallel_config.tensor_parallel_size
+    if min(hk, hv, tp) < 1 or hk % tp or hv % tp or hv % hk:
+        return False
+    if (hf.linear_key_head_dim, hf.linear_value_head_dim) != (128, 128) or not supports_chunked_geometry(
+        window, hv // hk
+    ):
+        return False
+    return _use_tilelang(window)
 
 
 def _gdn_checkpoint_dtype(config: Any) -> torch.dtype:
@@ -106,8 +138,8 @@ def _tilelang_ops(device: torch.device, hk: int, hv: int, state_dtype: torch.dty
 
 def _resolve_ops(checkpoint: torch.Tensor, hk: int, window: int):
     """Called only for active GDN recovery. The hardware policy is shared by warmup, Verify and Commit."""
-    # Only BF16 short windows have been validated for TileLang Commit.
-    if window in _SHORT_WINDOWS and checkpoint.dtype != torch.bfloat16:
+    # Keep the existing FP32 Commit path limited to its original four-slot window.
+    if window != 4 and checkpoint.dtype != torch.bfloat16:
         return None
     if not _use_tilelang(window):
         return None
@@ -143,6 +175,32 @@ def register_gdn_warmup(
     kernels = _resolve_ops(checkpoint, first_cache.num_key_heads, spec_query_len)
     if kernels is None:
         return
+    qwen35_target = is_qwen3_5_moe_gdn_target(vllm_config)
+    if qwen35_target:
+        from vllm_ascend.ops.tilelang.gdn_recoverssm.verify import supports_chunked_verify
+
+        # The opt-in BF16 target uses both accelerated operators. Detect an
+        # incompatible physical cache before capture rather than silently
+        # warming only Commit. W > 4 uses the fused long-window TileLang Commit.
+        for cache in caches:
+            state = cache.checkpoint
+            if (
+                state.dtype != torch.bfloat16
+                or state.data_ptr() % 32
+                or not supports_chunked_verify(
+                    spec_query_len,
+                    "bfloat16",
+                    state.shape[1] // cache.num_key_heads,
+                    tuple(state.stride()),
+                    state.storage_offset(),
+                )
+            ):
+                raise ValueError(
+                    f"Qwen3.6 BF16 Checkpoint does not satisfy the TileLang Chunked Verify layout: "
+                    f"stride={state.stride()}, offset={state.storage_offset()}"
+                )
+            if cache.replay.stride(-1) != 1:
+                raise ValueError("Qwen3.6 TileLang Commit requires contiguous FP32 replay records")
     logger.info_once(
         "GDN RecoverSSM preparing TileLang operators (state_dtype=%s, hk/hv=%d/%d)",
         checkpoint.dtype,
@@ -175,6 +233,7 @@ def register_gdn_warmup(
             capacity=capacity,
             align=align,
             block_sizes=(block_size,) if align else (),
+            zero_output_padding=qwen35_target,
         )
 
 
@@ -218,13 +277,17 @@ def gdn_recoverssm_verify(
     use_qk_l2norm_in_kernel: bool = True,
     use_tilelang: bool,
     out: torch.Tensor | None = None,
+    zero_output_padding: bool = False,
 ) -> torch.Tensor:
     """Verify strided Q/K/V, reusing a compatible optional output buffer."""
     kernels = _resolve_ops(checkpoint_state, q.shape[2], spec_query_len) if use_tilelang else None
     if out is not None and (out.shape != v.shape or out.dtype != v.dtype or not out.is_contiguous()):
         out = None
+    verify_options: dict[str, Any] = {}
     if kernels is not None and kernels.can_use_chunked_verify(q, k, checkpoint_state, spec_query_len):
         verify = kernels.verify
+        if zero_output_padding and out is None:
+            verify_options["zero_output_padding"] = True
     else:
         verify = _triton_recurrent_verify
         if out is None and kernels is not None:
@@ -248,6 +311,7 @@ def gdn_recoverssm_verify(
         softplus_threshold=softplus_threshold,
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
         out=out,
+        **verify_options,
     )
 
 
