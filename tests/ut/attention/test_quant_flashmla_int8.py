@@ -415,7 +415,7 @@ def test_int8_batch_decode_matches_the_float_reference():
 def test_int8_long_sequence_spans_many_pages(mask_mode):
     """A 600-token cache is addressed through five pages, not one."""
     output, expected = _int8_reference_case(mask_mode, seq_lens=(600,), pages_per_seq=5, seed=11)
-    torch.testing.assert_close(output.squeeze(0), expected.squeeze(0), atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(output.squeeze(0).float(), expected.squeeze(0), atol=3e-2, rtol=3e-2)
 
 
 @pytest.mark.skipif(not getattr(torch, "npu", None) or not torch.npu.is_available(), reason="needs an NPU")
@@ -491,7 +491,7 @@ def test_int8_attention_replays_with_refreshed_buffers():
     heads, block_size, pages = 8, 128, 2
     nope_dim = QuantFlashMLAConfig.INT8_HEAD_DIM_QK
     rope_dim = QuantFlashMLAConfig.ROPE_DIM
-    k_descale, q_descale = 0.37, 0.05
+    k_descale, q_descale_value = 0.37, 0.05
     device = "npu"
     config = QuantFlashMLAConfig(
         heads,
@@ -506,7 +506,7 @@ def test_int8_attention_replays_with_refreshed_buffers():
     # replayed after the host refreshes the contents in place.
     q = torch.zeros((1, heads, nope_dim), dtype=torch.int8, device=device)
     q_rope = torch.zeros((1, heads, rope_dim), dtype=torch.bfloat16, device=device)
-    q_descale = torch.full((1, heads), q_descale, dtype=torch.float32, device=device)
+    q_descale = torch.full((1, heads), q_descale_value, dtype=torch.float32, device=device)
     k_descale_t = torch.tensor([k_descale], device=device)
     k_cache = torch.zeros((pages, 1, nope_dim // 32, block_size, 32), dtype=torch.int8, device=device)
     k_rope = torch.zeros((pages, 1, rope_dim // 16, block_size, 16), dtype=torch.bfloat16, device=device)
@@ -524,8 +524,8 @@ def test_int8_attention_replays_with_refreshed_buffers():
         k_rope.copy_(_pack_pa_nz((rope / k_descale).to(torch.bfloat16), 16, block_size, pages))
         query = torch.randn(1, heads, nope_dim, device=device)
         query_rope = torch.randn(1, heads, rope_dim, device=device)
-        q.copy_(torch.clamp(torch.round(query / q_descale), -128, 127).to(torch.int8))
-        q_rope.copy_((query_rope / q_descale).to(torch.bfloat16))
+        q.copy_(torch.clamp(torch.round(query / q_descale_value), -128, 127).to(torch.int8))
+        q_rope.copy_((query_rope / q_descale_value).to(torch.bfloat16))
         cache_seqlens.fill_(seq_len)
         metadata.copy_(impl.build_metadata(cache_seqlens, cu_seqlens_q))
 
