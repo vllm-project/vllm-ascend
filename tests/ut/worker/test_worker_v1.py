@@ -33,12 +33,14 @@ init_cached_hf_modules_path = "vllm.utils.import_utils.init_cached_hf_modules"
 kw_module = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
 
 
+@unittest.skipUnless(vllm_version_is("0.35.0"), "v0.35.0 transport policy")
 class TestPPSequenceParallelTransport(unittest.TestCase):
     @patch("vllm.config.get_current_vllm_config", side_effect=AssertionError("No current config"))
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.get_pp_group")
-    @patch("vllm_ascend.worker.worker.get_tp_group")
+    @patch("vllm_ascend.distributed.pp_transport.get_tp_group")
     def test_transport_without_current_config(self, tp_group, pp_group, ascend_config, _current_config):
+        from vllm_ascend.distributed.pp_transport import HcclTransport
         from vllm_ascend.worker.worker import NPUWorker
 
         ascend_config.return_value.msmonitor_use_daemon = False
@@ -57,7 +59,7 @@ class TestPPSequenceParallelTransport(unittest.TestCase):
                         )
                     )
                     worker.log_memory_stats = MagicMock()
-                    worker._pp_send_work = []
+                    worker._pp_transport = HcclTransport(worker.vllm_config)
                     worker.profiler = None
                     output = IntermediateTensors({"hidden_states": torch.ones(2, 4)})
                     output.kv_connector_output = None
@@ -201,6 +203,9 @@ class TestNPUWorker(TestBase):
         transfer.has_connector.return_value = False
         self.assertEqual(reserve(budget), budget)
         transfer.has_connector.return_value = True
+        transfer.kv_role = "kv_consumer"
+        self.assertEqual(reserve(budget), budget)
+        transfer.kv_role = "kv_both"
         self.assertEqual(reserve(budget), budget - DEVICE_BUFFER_ALIGNMENT + 1)
         self.assertEqual(reserve(256), 0)
         transfer.has_connector.assert_called_with("AscendStoreConnector")
@@ -472,13 +477,17 @@ class TestNPUWorker(TestBase):
             worker.cache_config = MagicMock()
             worker.cache_config.gpu_memory_utilization = 0.5
 
-            # Test _init_device
+            # Freeze startup objects before taking the baseline for weight loading.
+            startup = MagicMock()
+            startup.attach_mock(mock_snapshot_cls, "snapshot")
             with (
                 patch("vllm_ascend.worker.worker.setup_ascend_local_comm_res") as setup_endpoint,
                 patch("vllm_ascend.worker.worker.set_random_seed") as seed,
+                patch.object(worker_module, "freeze_gc_heap", startup.freeze),
             ):
                 result = worker._init_device()
 
+            self.assertEqual(startup.mock_calls, [call.freeze(), call.snapshot(device=result)])
             # Both calls must use the mapped visible ordinal, not local_rank.
             mock_set_device.assert_called_once_with(torch.device("npu:1"))
             setup_endpoint.assert_called_once_with(1, worker.vllm_config.kv_transfer_config)
@@ -861,16 +870,15 @@ class TestNPUWorker(TestBase):
         from requested memory, and a negative profile result is returned as-is."""
         from vllm_ascend.worker.worker import NPUWorker
 
-        is_release = vllm_version_is("0.35.0")
         cases = (
             # (name, non_torch, resident_torch, tracked_peak, raw_peak, gpu_util, init_free, expected)
             ("normal", 1000, 500, 2500, 2500, 0.8, 8000, 4500),
             ("non_torch_allocations", 4000, 500, 1500, 1500, 0.9, 8500, 3500),
             ("negative_result", 1500, 5000, 9000, 9000, 0.8, 8500, -2500),
-            # AOT compilation resets the raw peak on main, but the tracker retains the earlier peak.
-            ("pre_compile_peak", 1000, 500, 3700, 2500, 0.8, 8000, 4500 if is_release else 3300),
+            # Core tracks peaks across compilation on both supported lanes.
+            ("pre_compile_peak", 1000, 500, 3700, 2500, 0.8, 8000, 3300),
             # Of 2400 resident bytes, only 500 were measured during weight loading.
-            ("resident_buffers", 500, 2400, 3800, 2800, 0.8, 8000, 4700 if is_release else 3700),
+            ("resident_buffers", 500, 2400, 3800, 2800, 0.8, 8000, 3700),
         )
         for name, non_torch, resident, tracked_peak, raw_peak, gpu_util, init_free, expected in cases:
             with self.subTest(case=name):
@@ -911,7 +919,7 @@ class TestNPUWorker(TestBase):
                     result = worker.determine_available_memory()
 
                 worker.model_runner.profile_run.assert_called_once()
-                self.assertEqual(worker.peak_activation_memory, (raw_peak if is_release else tracked_peak) - resident)
+                self.assertEqual(worker.peak_activation_memory, tracked_peak - resident)
                 self.assertEqual(result, expected)
                 self.assertEqual(worker._profiled_non_kv_memory, worker.requested_memory - expected)
                 worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(expected)
@@ -938,7 +946,7 @@ class TestNPUWorker(TestBase):
             worker.vllm_config.parallel_config = MagicMock()
             worker.vllm_config.parallel_config.distributed_executor_backend = "ray"
             worker.profiler = None
-            worker._pp_send_work = []
+            worker._pp_transport = None
 
             # Set as first rank
             mock_pp_group = MagicMock()
@@ -984,7 +992,7 @@ class TestNPUWorker(TestBase):
             worker.vllm_config.parallel_config.distributed_executor_backend = "ray"
             worker.profiler = MagicMock()
             worker.profiler.step.side_effect = lambda: call_order.append("step")
-            worker._pp_send_work = []
+            worker._pp_transport = None
 
             mock_pp_group = MagicMock()
             mock_pp_group.is_first_rank = True
@@ -1009,12 +1017,8 @@ class TestNPUWorker(TestBase):
             self.assertEqual(result, mock_model_output)
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
-    @patch("vllm_ascend.worker.worker.enable_sp", return_value=False)
     @patch("vllm_ascend.worker.worker.get_pp_group")
-    @patch("vllm_ascend.worker.worker.get_tp_group")
-    def test_execute_model_middle_rank(
-        self, mock_get_tp_group, mock_get_pp_group, mock_enable_sp, mock_get_ascend_config
-    ):
+    def test_execute_model_middle_rank(self, mock_get_pp_group, mock_get_ascend_config):
         """Test execute_model method - middle rank case"""
         from vllm.sequence import IntermediateTensors
 
@@ -1032,17 +1036,13 @@ class TestNPUWorker(TestBase):
             worker.vllm_config.parallel_config = MagicMock()
             worker.vllm_config.parallel_config.distributed_executor_backend = "ray"
             worker.profiler = None
-            worker._pp_send_work = []
+            worker._pp_transport = MagicMock(spec=["wait_sends", "send", "recv"])
 
             # Set as middle rank (not first, not last)
             mock_pp_group = MagicMock()
             mock_pp_group.is_first_rank = False
             mock_pp_group.is_last_rank = False
             mock_get_pp_group.return_value = mock_pp_group
-
-            # Setup tensor reception data
-            mock_pp_group.irecv_tensor_dict.return_value = ({"tensor": "data"}, None, None)
-            mock_pp_group.isend_tensor_dict.return_value = []
 
             # Mock return IntermediateTensors - use real type
             mock_intermediate_output = MagicMock(spec=IntermediateTensors)
@@ -1057,16 +1057,15 @@ class TestNPUWorker(TestBase):
             result = worker.execute_model(mock_scheduler_output)
 
             # Verify tensor reception
-            mock_pp_group.irecv_tensor_dict.assert_called_once()
+            worker._pp_transport.recv.assert_called_once_with(mock_pp_group)
 
             # Verify model execution with intermediate_tensors
-            # Second parameter should be AsyncIntermediateTensors instance
             worker.model_runner.execute_model.assert_called_once()
             args, kwargs = worker.model_runner.execute_model.call_args
             self.assertEqual(args[0], mock_scheduler_output)
 
             # Verify tensor sending
-            mock_pp_group.isend_tensor_dict.assert_called_once()
+            worker._pp_transport.send.assert_called_once_with(mock_intermediate_output.tensors, mock_pp_group)
 
             # Middle rank without kv_transfer_group should return None
             self.assertIsNone(result)
@@ -1093,7 +1092,7 @@ class TestNPUWorker(TestBase):
             worker.vllm_config.parallel_config = MagicMock()
             worker.vllm_config.parallel_config.distributed_executor_backend = "external_launcher"
             worker.profiler = None
-            worker._pp_send_work = []
+            worker._pp_transport = MagicMock(spec=["wait_sends", "send", "recv"])
 
             # Set as non-last rank
             mock_pp_group = MagicMock()
@@ -1115,6 +1114,7 @@ class TestNPUWorker(TestBase):
 
     @patch("vllm_ascend.worker.worker.CaMemAllocator")
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
+    @patch("vllm.distributed.parallel_state.get_pp_group", new=lambda: SimpleNamespace(world_size=1))
     def test_load_model_with_sleep_mode(self, _mock_shared_tp, mock_allocator_class):
         """Test load_model method - with sleep mode enabled"""
         from vllm_ascend.worker.worker import NPUWorker
@@ -1138,23 +1138,20 @@ class TestNPUWorker(TestBase):
             mock_allocator.use_memory_pool.side_effect = [mock_context, runtime_context]
             mock_allocator_class.get_instance.return_value = mock_allocator
 
-            # Test load_model
+            worker._pp_transport = None
+            worker.vllm_config.parallel_config.pipeline_parallel_size = 1
             worker.load_model()
 
             # Verify calls
             mock_allocator_class.get_instance.assert_called_once()
-            if vllm_version_is("0.35.0"):
-                mock_allocator.use_memory_pool.assert_called_once_with(tag="weights")
-                mock_context.__enter__.assert_called_once()
-                worker.model_runner.load_model.assert_called_once_with()
-            else:
-                assert mock_allocator.use_memory_pool.call_args_list == [call(tag="weights"), call(tag="runtime")]
-                mock_context.__enter__.assert_not_called()
-                worker.model_runner.load_model.assert_called_once_with(
-                    weights_allocation_context=mock_context, runtime_allocation_context=runtime_context
-                )
+            assert mock_allocator.use_memory_pool.call_args_list == [call(tag="weights"), call(tag="runtime")]
+            mock_context.__enter__.assert_not_called()
+            worker.model_runner.load_model.assert_called_once_with(
+                weights_allocation_context=mock_context, runtime_allocation_context=runtime_context
+            )
 
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
+    @patch("vllm.distributed.parallel_state.get_pp_group", new=lambda: SimpleNamespace(world_size=1))
     def test_load_model_leaves_prewarm_join_to_model_runner(self, _mock_shared_tp):
         """Joining prewarm threads belongs to the shared model load, not the worker."""
         from vllm_ascend.worker.worker import NPUWorker
@@ -1164,6 +1161,8 @@ class TestNPUWorker(TestBase):
             worker.model_runner = MagicMock()
             worker.vllm_config = MagicMock()
             worker.vllm_config.model_config.enable_sleep_mode = False
+            worker._pp_transport = None
+            worker.vllm_config.parallel_config.pipeline_parallel_size = 1
             worker.vllm_config.weight_transfer_config = None
             worker.worker_sentinel = None
 
@@ -1390,11 +1389,15 @@ class TestNPUWorker(TestBase):
     def test_hccl_sleep_wakeup_manager_sleep_waits_and_destroys(self):
         from vllm_ascend.device_allocator.sleep_mem_optimized import HcclSleepWakeupManager
 
-        worker = MagicMock()
-        handle = MagicMock()
-        worker._pp_send_work = [handle]
-        saver = HcclSleepWakeupManager(MagicMock(), worker)
-        saver._destroyed = False
+        if vllm_version_is("0.35.0"):
+            from vllm_ascend.distributed.pp_transport import HcclTransport as Transport
+        else:
+            from vllm.distributed.pp_transport import NcclTransport as Transport
+
+        transport = Transport.__new__(Transport)
+        events = MagicMock()
+        events.destroy.return_value = 2
+        transport.send_work = [events.handle]
 
         with (
             patch("vllm_ascend.device_allocator.sleep_mem_optimized.torch.distributed.is_available", return_value=True),
@@ -1402,18 +1405,22 @@ class TestNPUWorker(TestBase):
                 "vllm_ascend.device_allocator.sleep_mem_optimized.torch.distributed.is_initialized",
                 return_value=True,
             ),
-            patch("vllm_ascend.device_allocator.sleep_mem_optimized.torch.npu.synchronize") as mock_synchronize,
+            patch("vllm_ascend.device_allocator.sleep_mem_optimized.torch.npu.synchronize", events.sync),
             patch(
                 "vllm_ascend.device_allocator.sleep_mem_optimized.HcclSleepWakeupManager.destroy_hccl",
-                return_value=2,
-            ) as mock_destroy,
+                events.destroy,
+            ),
         ):
-            saver.sleep()
-
-        handle.wait.assert_called_once()
-        self.assertEqual(worker._pp_send_work, [])
-        mock_synchronize.assert_called_once()
-        mock_destroy.assert_called_once()
+            for worker, expected in (
+                (SimpleNamespace(_pp_transport=transport), [call.handle.wait(), call.sync(), call.destroy()]),
+                (SimpleNamespace(_pp_transport=None), [call.sync(), call.destroy()]),
+                (SimpleNamespace(), [call.sync(), call.destroy()]),
+            ):
+                with self.subTest(worker=worker):
+                    events.reset_mock()
+                    HcclSleepWakeupManager(MagicMock(), worker).sleep()
+                    self.assertEqual(events.mock_calls, expected)
+        self.assertEqual(transport.send_work, [])
 
     @patch("vllm.v1.worker.gpu_worker.has_kv_transfer_group", return_value=False)
     @patch("vllm.v1.worker.gpu_worker.ensure_kv_transfer_initialized")
@@ -1930,8 +1937,10 @@ class TestNPUWorkerWeightUpdate(TestBase):
         worker = self._make_worker(engine=engine)
         worker.profiler = None
 
-        worker.shutdown()
+        with patch("gc.unfreeze") as unfreeze_gc:
+            worker.shutdown()
 
+        unfreeze_gc.assert_called_once_with()
         mock_kv_shutdown.assert_called_once_with()
         mock_ec_shutdown.assert_called_once_with()
         engine.shutdown.assert_called_once()

@@ -165,7 +165,8 @@ class FlashMLAConfig:
 
     def __post_init__(self) -> None:
         if self.num_heads not in MLA_FLASH_SUPPORTED_Q_HEADS:
-            raise ValueError(f"FlashMLA requires local Q heads in {MLA_FLASH_SUPPORTED_Q_HEADS}, got {self.num_heads}")
+            heads = MLA_FLASH_SUPPORTED_Q_HEADS
+            raise ValueError(f"FlashMLA requires Q heads in [{min(heads)}, {max(heads)}], got {self.num_heads}")
         _check_mask_and_kv_layout(self.mask_mode, self.layout_kv, self.sliding_window)
 
     def window_kwargs(self) -> dict[str, int]:

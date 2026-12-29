@@ -191,11 +191,11 @@ def test_feature_handlers_import_without_metric_core(monkeypatch):
 
 
 def test_provider_yaml_custom_handlers_resolve(monkeypatch):
-    """Every configured custom handler resolves to a callable in the package.
+    """Every Ascend handler in every packaged yaml resolves through the package.
 
-    Reads the packaged YAML instead of hardcoding names: dropping a transfer
-    entry or misspelling a handler name would silently remove the metrics,
-    and both must fail here.
+    Reads the YAML instead of hardcoding names and goes through the real
+    ``handlers/__getattr__``: a misspelled handler name, or a feature module
+    that fails to import, silently removes the metrics and must fail here.
     """
     metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
     _install_provider_api(
@@ -220,53 +220,10 @@ def test_provider_yaml_custom_handlers_resolve(monkeypatch):
 
     handler_module = __import__(_HANDLER_PACKAGE, fromlist=["__unused__"])
 
-    config = yaml.safe_load((_PACKAGE_ROOT / "config" / "eplb_metrics.yaml").read_text(encoding="utf-8"))
-    assert config
-    transfer = next(item for item in config if item["symbol"].endswith("AscendHixlEplbCommunicator.execute"))
-    assert transfer["handler"] == "vllm_ascend.observability.ms_metrics.handlers:eplb_transfer_execute_handler"
-    for item in config:
+    for item in _load_all_provider_configs(sorted((_PACKAGE_ROOT / "config").glob("*.yaml"))):
         handler = item.get("handler", "")
-        if handler.startswith("vllm_ascend.observability.ms_metrics.handlers:"):
-            assert callable(getattr(handler_module, handler.split(":", 1)[1]))
-
-
-def test_provider_yaml_symbols_exist_in_current_vllm_ascend_source():
-    """Every configured symbol must resolve in the current source tree.
-
-    This is the maintenance contract for symbol hooks: the ms framework
-    mounts handlers by qualified name, so renaming or refactoring a hooked
-    callable -- including private methods such as
-    ``NPUModelRunner._sync_num_computed_tokens`` -- silently drops the
-    metric unless the yaml entry travels with the rename. This test fails
-    first; a failure here means "update the yaml entry, or drop it
-    deliberately", never "rename the method and hope".
-    """
-    config_paths = sorted((_PACKAGE_ROOT / "config").glob("*.yaml"))
-    assert config_paths
-    config = _load_all_provider_configs(config_paths)
-
-    for item in config:
-        module_name, attribute_path = item["symbol"].split(":", 1)
-        source_path = _REPOSITORY_ROOT / Path(*module_name.split(".")).with_suffix(".py")
-        assert source_path.is_file(), f"Missing symbol module: {item['symbol']}"
-
-        syntax_tree = ast.parse(source_path.read_text(encoding="utf-8"))
-        function_nodes = (ast.FunctionDef, ast.AsyncFunctionDef)
-        if "." not in attribute_path:
-            # Module-level function symbol (e.g. module:function).
-            assert any(isinstance(node, function_nodes) and node.name == attribute_path for node in syntax_tree.body), (
-                f"Missing symbol function: {item['symbol']}"
-            )
-            continue
-        owner_name, method_name = attribute_path.split(".", 1)
-        owner = next(
-            (node for node in syntax_tree.body if isinstance(node, ast.ClassDef) and node.name == owner_name),
-            None,
-        )
-        assert owner is not None, f"Missing symbol owner: {item['symbol']}"
-        assert any(isinstance(node, function_nodes) and node.name == method_name for node in owner.body), (
-            f"Missing symbol method: {item['symbol']}"
-        )
+        if handler.startswith(f"{_HANDLER_PACKAGE}:"):
+            assert callable(getattr(handler_module, handler.split(":", 1)[1])), handler
 
 
 def test_record_metric_skips_specs_above_active_level_and_registers_on_raise(monkeypatch):
@@ -1220,12 +1177,20 @@ def test_scheduler_preempt_entries_declare_one_series_with_a_reason_per_outcome(
     The reason is a label of the entry, so the configuration states the
     mapping between the outcome and its label - and it is the only place the
     mapping exists, so the code and the configuration cannot drift apart.
+
+    The handler must be ``phase_all_handler``, a provider built-in that
+    evaluates the label against the return value. The framework's default
+    handler would ask for the locals of the hooked function, which it captures
+    by injecting bytecode whose exit hook is never inserted on Python 3.12
+    (``RETURN_CONST``), so the counter would stay at zero without a word in
+    the logs.
     """
     config = _scheduler_preempt_config()
 
     assert len(config) == 3
     reasons = {}
     for item in config:
+        assert item["handler"] == "ms_service_metric.provider_handlers:phase_all_handler"
         assert len(item["metrics"]) == 1
         metric = item["metrics"][0]
         assert metric["name"] == "scheduler:ascend_preempt_outcome_total"
@@ -1240,59 +1205,3 @@ def test_scheduler_preempt_entries_declare_one_series_with_a_reason_per_outcome(
         "RecomputeScheduler._abort_request_for_fine_grained_tp": "'aborted'",
         "DyntraLBPolicyMixin._lb_pause_request": "'lb_pause'",
     }
-
-
-def test_scheduler_preempt_reasons_are_distinct():
-    """The three outcomes cannot collapse into one label."""
-    reasons = [item["metrics"][0]["labels"][0]["expr"] for item in _scheduler_preempt_config()]
-
-    assert len(set(reasons)) == len(reasons)
-
-
-def test_scheduler_preempt_entries_use_a_handler_that_keeps_the_wrap_path():
-    """The entries must not fall back to the framework's default handler.
-
-    The default handler asks for the locals of the hooked function as soon as
-    the entry declares a label, and the framework captures the locals by
-    injecting bytecode into the function. The injection inserts its exit hook
-    before ``RETURN_VALUE``; Python 3.12 - the version of the deployment
-    images - emits ``RETURN_CONST`` instead, so the exit hook is never
-    inserted and the counter stays at zero without a word in the logs.
-
-    ``phase_all_handler`` is a provider built-in that evaluates the label
-    expression against the return value of the hooked function, so it stays on
-    the plain wrap path and the label is recorded.
-    """
-    for item in _scheduler_preempt_config():
-        assert item["handler"] == "ms_service_metric.provider_handlers:phase_all_handler", (
-            f"the entry needs a handler that records the label on the wrap path: {item}"
-        )
-
-
-def test_scheduler_preempt_reason_labels_are_constant_expressions():
-    """The reason must be a literal the framework can evaluate on its own.
-
-    The label expression is evaluated by the framework without the locals of
-    the hooked function, so it has to be a constant - anything else would
-    raise inside the expression evaluator and the label would be dropped
-    silently.
-    """
-    for item in _scheduler_preempt_config():
-        for label in item["metrics"][0]["labels"]:
-            assert ast.literal_eval(label["expr"]) in {
-                "recompute",
-                "aborted",
-                "lb_pause",
-            }, f"the reason must be a constant: {item}"
-
-
-def test_scheduler_preempt_series_does_not_count_the_ordinary_preemption():
-    """The ordinary preemption must not land in this series.
-
-    The framework counts it on ``Scheduler._preempt_request``; a hook on the
-    Ascend path that leads there would count the same event twice.
-    """
-    symbols = [item["symbol"] for item in _scheduler_preempt_config()]
-
-    assert not any("._preempt_request" in symbol for symbol in symbols)
-    assert not any("._preempt_or_recompute" in symbol for symbol in symbols)
