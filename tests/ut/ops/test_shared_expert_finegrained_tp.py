@@ -103,8 +103,12 @@ def test_worker_requires_shared_expert_tp_on_a_loaded_layer(monkeypatch, has_sha
     )
     worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
     worker.worker_sentinel = None
+    monkeypatch.setattr("vllm.distributed.parallel_state.get_pp_group", lambda: SimpleNamespace(world_size=1))
+    worker._pp_transport = None
     worker.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(enable_sleep_mode=False), weight_transfer_config=None
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        model_config=SimpleNamespace(enable_sleep_mode=False),
+        weight_transfer_config=None,
     )
     worker.model_runner = MagicMock()
     worker.model_runner.get_model.return_value = torch.nn.Sequential(runner)

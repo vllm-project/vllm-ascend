@@ -23,20 +23,18 @@ from vllm.logger import logger
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path, make_zmq_socket
-from vllm.v1.kv_cache_interface import (
-    MambaSpec,
-    MLAAttentionSpec,
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
 )
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec, MLAAttentionSpec
 from zmq.constants import SocketOption, SocketType
 from zmq.error import Again, ZMQError
 from zmq.sugar.context import Context
 
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    SlidingWindowMLASpec,
-    SlidingWindowSpec,
-)
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -563,6 +561,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         if not state.destinations:
             raise ValueError("Missing D worker completion endpoints")
 
+    def _get_layer_group(self, local_index: int) -> KVCacheGroup:
+        return self.kv_cache_config.kv_cache_groups[self.transfer_metadata.group_indices[local_index]]
+
     def _get_layer_dcp_sizes(
         self, layer_name: str, remote: MooncakeTransferMetadataGroups, rank: WorkerRank
     ) -> tuple[int, int]:
@@ -570,7 +571,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         spec = self.kv_cache_specs[self.layer_name_to_spec_index[layer_name]]
         pp = remote.metadata_by_pp_rank[rank[0]]
         index = pp.layer_name_to_index[layer_name]
-        return get_spec_dcp_size(spec, self.dcp_size), pp.layer_dcp_sizes[index]
+        group = self._get_layer_group(self._layer_indices[layer_name])
+        is_circular = issubclass(group.manager_cls, CircularBufferManager)
+        return get_spec_dcp_size(spec, self.dcp_size, is_circular=is_circular), pp.layer_dcp_sizes[index]
 
     def _get_transfer_partitions(
         self, remote: MooncakeTransferMetadataGroups, rank: WorkerRank
@@ -623,8 +626,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 local_rank // ratio == remote_rank if local_size >= remote_size else remote_rank // ratio == local_rank
             )
             return (0, 0, 1) if matched else None
-        whole = isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) or is_circular_kv_cache_spec(spec)
-        if whole:
+        manager = self._get_layer_group(local_index).manager_cls
+        if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) or issubclass(manager, CircularBufferManager):
             # Registration exposes each KVPP target layer only on its persistent owner.
             # That owner supplies the full page to every destination holding the layer.
             if layer_name in self.kvpp_layer_owners:
@@ -635,11 +638,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             owner = (rank[2] * remote.pcp_size + rank[1]) % replicas
             local_group = (self.tp_rank * self.pcp_size + self.pcp_rank) // local_dcp_size
             return (0, 0, 1) if local_group == owner else None
-        if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
-            raise ValueError(f"Unsupported Push cache spec: {type(spec).__name__}")
+        if not isinstance(spec, AttentionSpec) or not issubclass(manager, (FullAttentionManager, SlidingWindowManager)):
+            raise ValueError(f"Unsupported Push cache spec: {type(spec).__name__} with {manager.__name__}")
         # Sliding-window suffix alignment does not intersect DCP stripes.
-        if isinstance(spec, SlidingWindowSpec) and (local_dcp_size > 1 or remote_dcp_size > 1):
-            raise ValueError("Push DCP does not support cache spec SlidingWindowSpec")
+        if issubclass(manager, SlidingWindowManager) and (local_dcp_size > 1 or remote_dcp_size > 1):
+            raise ValueError("Push DCP does not support sliding-window attention")
         # TP partitions heads. Within a fixed TP rank, PCP peers are either
         # replicas or the sequence shards of one complete DCP group.
         if local_dcp_size not in (1, self.pcp_size) or remote_dcp_size not in (1, remote.pcp_size):
@@ -651,8 +654,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         local_groups = self.pcp_size // local_dcp_size
         if self.pcp_rank // local_dcp_size != (rank[1] // remote_dcp_size) % local_groups:
             return None
-        local_heads = self.transfer_metadata.block_shapes[local_index][0][0]
-        remote_heads = pp.block_shapes[remote_index][0][0]
+        self._validate_nhd_tp(layer_name, pp, remote_size)
+        local_heads = self.transfer_metadata.block_shapes[local_index][0][layer_name in getattr(self, "nhd_layers", ())]
+        remote_heads = pp.block_shapes[remote_index][0][layer_name in getattr(pp, "nhd_layers", ())]
         totals = {heads * size for heads, size in ((local_heads, local_size), (remote_heads, remote_size)) if heads > 1}
         if len(totals) > 1:
             raise ValueError("Inconsistent P/D attention head counts")
@@ -754,27 +758,24 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         remote_index = pp.layer_name_to_index[layer_name]
         spec_index = self.layer_name_to_spec_index[layer_name]
         spec = self.kv_cache_specs[spec_index]
-        final = available >= meta.num_prompt_tokens
-        final_only = (
-            isinstance(spec, MambaSpec)
-            or is_circular_kv_cache_spec(spec)
-            or getattr(spec, "sliding_window", None) is not None
-        )
-        if final_only and not final:
-            return None
         local_group = self.transfer_metadata.group_indices[local_index]
+        group = self.kv_cache_config.kv_cache_groups[local_group]
+        manager = group.manager_cls
+        final = available >= meta.num_prompt_tokens
+        if not final and issubclass(manager, (MambaManager, CircularBufferManager, SlidingWindowManager)):
+            return None
         remote_group = pp.group_indices[remote_index]
         local_blocks = meta.local_block_ids[local_group]
         remote_blocks = params["block_ids"][remote_group]
         cache_key = None
         local_ids: npt.NDArray[np.uint64]
         remote_ids: npt.NDArray[np.uint64]
-        if isinstance(spec, MambaSpec):
+        if issubclass(manager, MambaManager):
             local_ids = np.asarray([local_blocks[-1]], dtype=np.uint64)
             remote_ids = np.asarray([remote_blocks[-1]], dtype=np.uint64)
             if not local_ids[0] or not remote_ids[0]:
                 raise ValueError("Required Mamba state block is not resident")
-        elif is_circular_kv_cache_spec(spec):
+        elif issubclass(manager, CircularBufferManager):
             if len(local_blocks) != 1 or len(remote_blocks) != 1:
                 raise ValueError("Circular Push requires one state block per request")
             local_scale = self.transfer_metadata.block_size_scales[local_index][0]
@@ -784,7 +785,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             offsets: npt.NDArray[np.uint64] = np.arange(local_scale, dtype=np.uint64)
             local_ids = np.uint64(local_blocks[0] * local_scale) + offsets
             remote_ids = np.uint64(remote_blocks[0] * remote_scale) + offsets
-        elif isinstance(spec, SlidingWindowSpec):
+        elif issubclass(manager, SlidingWindowManager):
             page_size = self.transfer_metadata.layer_block_sizes[local_index]
             remote_page_size = pp.layer_block_sizes[remote_index]
             local_scale = self.transfer_metadata.block_size_scales[local_index][0]
@@ -799,8 +800,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             local_origin = max(0, cdiv(meta.num_prompt_tokens, page_size) - len(local_blocks))
             remote_end = params["num_computed_tokens"] + params["num_external_tokens"]
             remote_origin = max(0, cdiv(remote_end, remote_page_size) - len(remote_blocks))
+            retained_start = max(start, remote_end - group.sliding_window_reach)
             if page_size == remote_page_size:
-                first = max(local_origin, remote_origin, max(start, remote_end - spec.num_retained_tokens) // page_size)
+                first = max(local_origin, remote_origin, retained_start // page_size)
                 count = min(len(local_blocks) + local_origin, len(remote_blocks) + remote_origin) - first
                 local_ids = np.asarray(
                     local_blocks[first - local_origin : first - local_origin + count], dtype=np.uint64
@@ -822,7 +824,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     remote_page_size,
                     local_scale,
                     remote_scale,
-                    max(start, remote_end - spec.num_retained_tokens),
+                    retained_start,
                     end,
                 )
         else:
@@ -850,8 +852,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 end = end // block_size * block_size
             if end <= start:
                 return None
-            # Spec fixes P's sharding and window; D's effective sharding can
-            # differ between layers. Page/kernel alignment was checked above.
+            # Local spec indices are scoped to a group. D's effective sharding
+            # can differ between layers with the same local layout.
             cache_key = (spec_index, remote_group, local_scale, remote_scale, remote_dcp_size)
             cached = destination.block_mapping_cache.get(cache_key)
             if cached is not None and cached.start_token == start and cached.end_token == end:
@@ -895,8 +897,17 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         ranges = []
         num_ranges = 0
         local_offset, remote_offset, heads = batch.partition
-        whole = isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) or is_circular_kv_cache_spec(spec)
+        manager = self._get_layer_group(local_index).manager_cls
+        whole = isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) or issubclass(manager, CircularBufferManager)
         local = self.transfer_metadata
+        local_nhd = batch.layer_name in getattr(self, "nhd_layers", ())
+        remote_nhd = batch.layer_name in getattr(pp, "nhd_layers", ())
+        if local_nhd or remote_nhd:
+            if local_nhd != remote_nhd:
+                raise ValueError("Ordinary Mooncake NHD transfer requires matching P/D layouts")
+            whole = True
+            local_offset = remote_offset = 0
+            heads = 1
         for req in batch.requests:
             if len(req.local_block_ids) != len(req.remote_block_ids):
                 raise ValueError("P/D block counts differ")

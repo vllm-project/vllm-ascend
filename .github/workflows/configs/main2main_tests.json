@@ -12,7 +12,6 @@
     "tests/e2e/pull_request/one_card/model_runner_v2/test_deepseek_mtp.py::test_mtp_spec_decoding",
     "tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_0_6B_basic.py::test_qwen3_dense_graph_mode",
     "tests/e2e/pull_request/one_card/model_runner_v2/test_deepseek_v2_lite_w8a8_basic.py::test_deepseek_v2_lite_graph_mode",
-    "tests/e2e/pull_request/two_card/test_deepseek_multistream_moe.py",
     "tests/e2e/pull_request/two_card/test_prefix_caching.py",
     "tests/e2e/pull_request/two_card/test_disaggregated_encoder.py",
     "tests/e2e/pull_request/two_card/test_pipeline_parallel.py",

@@ -31,6 +31,10 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     MM + ReduceScatter. Both paths return the SP token shard, so the caller
     never branches.
 
+    The lower token bound (min_tokens) is inclusive. A finite upper bound
+    (max_tokens) is exclusive. Setting max_tokens to None removes only
+    the upper bound.
+
     Every gate is evaluated dynamically in _can_fuse, keeping the only
     fused/fallback branch in run(). Facts that cannot change after loading
     (config, hardware capability, layer layout) are cached once at
@@ -47,7 +51,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     MIN_K = 256
     MAX_K = 65535
 
-    def __init__(self, layer, attention_layer_name: str, *, min_tokens: int, max_tokens: int):
+    def __init__(self, layer, attention_layer_name: str, *, min_tokens: int, max_tokens: int | None):
         super().__init__(layer)
         self.update_attrs()
         self.attention_layer_name = attention_layer_name
@@ -186,7 +190,10 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return False
         # The model gates the token count to the range where fusion pays
         # off; TP ranks see the same count after the SP all-gather.
-        if not self.min_tokens <= x.shape[0] < self.max_tokens:
+        num_tokens = x.shape[0]
+        if num_tokens < self.min_tokens:
+            return False
+        if self.max_tokens is not None and num_tokens >= self.max_tokens:
             return False
         return self._weight_supported(x)
 

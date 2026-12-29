@@ -14,6 +14,7 @@ from mooncake.store import ReplicateConfig  # type: ignore
 from vllm.config import ParallelConfig
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
@@ -312,7 +313,7 @@ class MooncakeBackend(Backend):
         cls,
         *,
         vllm_config: Any,
-        kv_cache_config: Any,
+        kv_cache_config: KVCacheConfig,
         model_name: str,
         use_hybrid: bool,
         grouped_block_size: list[int],
@@ -370,9 +371,7 @@ class MooncakeBackend(Backend):
                 parallel.rank,
                 pp_size,
                 vllm_config.cache_config.block_size,
-                [mooncake_layerwise.group_block_size_signature(g) for g in kv_cache_config.kv_cache_groups]
-                if kv_cache_config is not None
-                else [],
+                [mooncake_layerwise.group_block_size_signature(g) for g in kv_cache_config.kv_cache_groups],
                 owner_stages,
             )
         if use_hybrid:
