@@ -164,6 +164,10 @@ runner_mapping:
   # BF16 DeepSeek-V4 Direct Reload is validated on the Ascend 950.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_deepseek_v4_ipc\.py$:
     default: a5-2
+  # MegaTree tree verification needs mask-aware FA3 on Ascend 950. TP2 mirrors
+  # the validated serving recipe for the BF16 Qwen3.8-27B target and DFlash2.
+  tests/e2e/pull_request/two_card/spec_decode/test_dflash_megatree\.py$:
+    default: a5-2
   # The A5 AllGather EPLB regression in this file requires Ascend 950.
   tests/e2e/pull_request/four_card/test_data_parallel_tp2\.py$:
     default: a5-4
