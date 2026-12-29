@@ -1088,6 +1088,21 @@ class TestAscendStoreConnector(unittest.TestCase):
         mock_lookup_cls.return_value.close.assert_called_once_with()
         mock_worker_cls.return_value.shutdown.assert_called_once_with()
 
+    def test_shutdown_worker_runs_when_lookup_server_close_fails(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
+
+        with patch.object(KVConnectorBase_V1, "shutdown"):
+            connector = AscendStoreConnector.__new__(AscendStoreConnector)
+            connector.connector_scheduler = None
+            connector.connector_worker = MagicMock()
+            connector.lookup_server = MagicMock()
+            connector.lookup_server.close.side_effect = RuntimeError("lookup close failed")
+
+            with self.assertRaisesRegex(RuntimeError, "lookup close failed"):
+                connector.shutdown()
+
+            connector.connector_worker.shutdown.assert_called_once_with()
+
 
 class TestAscendStoreConnectorLayerwise(unittest.TestCase):
     """Test connector methods that are specific to layerwise mode."""

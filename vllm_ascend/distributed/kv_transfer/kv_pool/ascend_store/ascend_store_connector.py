@@ -338,11 +338,15 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 finally:
                     self.connector_scheduler.store_scheduler.close()
         finally:
-            if hasattr(self, "lookup_server"):
-                self.lookup_server.close()
-            if self.connector_worker is not None:
-                self.connector_worker.shutdown()
-            super().shutdown()
+            try:
+                if hasattr(self, "lookup_server"):
+                    self.lookup_server.close()
+            finally:
+                try:
+                    if self.connector_worker is not None:
+                        self.connector_worker.shutdown()
+                finally:
+                    super().shutdown()
 
     ############################################################
     # Scheduler Side Methods

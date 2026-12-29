@@ -11,6 +11,7 @@ import torch
 
 # Third Party
 from mooncake.store import ReplicateConfig  # type: ignore
+from packaging.version import InvalidVersion, Version
 from vllm.config import ParallelConfig
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
@@ -56,6 +57,35 @@ MOONCAKE_LAYERWISE_CLIENT_METHODS = (
     "batch_get_session_end",
 )
 _KVPOOL_RANGE_DEBUG_PREFIX = "[KVPOOL_RANGE_DEBUG]"
+
+# #25677 kept the inherited no-op close() for normal shutdown because the native
+# fabric-segment unmap can block uninterruptibly in the driver on HDK 26.0.rc1.
+# On the supported HDK >= 26.2rc1 the unmap completes synchronously, so the
+# store client is released while the worker's ACL context is still valid.
+# Otherwise Mooncake's C atexit ResourceTracker tears the Ascend transport down
+# without an ACL context and can corrupt the heap (TEARDOWN-SEGV-1).
+# TODO: remove this driver gate once the native UnmountSegment hang on HDK
+# 26.0.rc1 is fixed or that driver is no longer supported (see #25677).
+_MIN_HDK_VERSION_FOR_NORMAL_CLOSE = Version("26.2rc1")
+_HDK_VERSION_INFO_PATH = "/usr/local/Ascend/driver/version.info"
+
+
+@functools.lru_cache(maxsize=1)
+def _hdk_version() -> Version | None:
+    try:
+        with open(_HDK_VERSION_INFO_PATH, encoding="utf-8", errors="replace") as driver:
+            for line in driver:
+                key, _, value = line.partition("=")
+                if key.strip() == "Version":
+                    return Version(value.strip())
+    except (OSError, InvalidVersion):
+        pass
+    return None
+
+
+def _normal_close_supported() -> bool:
+    version = _hdk_version()
+    return version is not None and version >= _MIN_HDK_VERSION_FOR_NORMAL_CLOSE
 
 
 def _emit_whole_key_debug_event(direction: str, key_count: int) -> None:
@@ -439,21 +469,49 @@ class MooncakeBackend(Backend):
             self.store = self._setup_store()
             self._store_initialized = True
 
-    # Normal shutdown keeps the inherited no-op close(); only in-place recovery
-    # releases the store while the process stays alive.
+    def close(self) -> None:
+        """Release the store client while the worker's ACL context is valid.
+
+        #25677 moved native teardown out of normal shutdown because the
+        fabric-segment unmap can block in the driver on HDK 26.0.rc1. On the
+        supported HDK >= 26.2rc1 the unmap is synchronous, so release the
+        client here instead of leaving it to Mooncake's C atexit
+        ResourceTracker, which runs without an ACL context and can corrupt the
+        heap. Older or unknown drivers keep the #25677 process-exit reclaim.
+        """
+        if not _normal_close_supported():
+            return
+        self._release_store()
+
     def release_for_recovery(self) -> None:
         """Release the store's engine reference after its transfer threads exit."""
-        with self._store_init_lock:
-            if self.store is not None:
-                result = self.store.close()
-                if result not in (None, 0):
-                    raise RuntimeError(f"Mooncake store close failed: {result}")
-                self.store = None
-                self.local_seg = None
-                self._store_initialized = False
-                self._uses_global_te = False
-                self._registered_regions.clear()
-                self._released_regions.clear()
+        self._release_store()
+
+    def _release_store(self) -> None:
+        lock = getattr(self, "_store_init_lock", None)
+        if lock is None:
+            self._release_store_locked()
+        else:
+            with lock:
+                self._release_store_locked()
+
+    def _release_store_locked(self) -> None:
+        store = getattr(self, "store", None)
+        if store is None:
+            return
+        result = store.close()
+        if result not in (None, 0):
+            raise RuntimeError(f"Mooncake store close failed: {result}")
+        self.store = None
+        self.local_seg = None
+        self._store_initialized = False
+        self._uses_global_te = False
+        registered = getattr(self, "_registered_regions", None)
+        if registered is not None:
+            registered.clear()
+        released = getattr(self, "_released_regions", None)
+        if released is not None:
+            released.clear()
 
     def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
         _inject_store_qos(extra_config)

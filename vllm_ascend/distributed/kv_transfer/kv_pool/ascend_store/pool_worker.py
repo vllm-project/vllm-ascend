@@ -102,6 +102,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database imp
 SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
 DRAIN_QUEUED_SAVES_POLL_INTERVAL_S = 1.0
+TRANSFER_THREAD_SHUTDOWN_TIMEOUT_S = 60.0
 
 
 def _get_hdk_version() -> Version | None:
@@ -472,13 +473,21 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         if kv_event_config and kv_event_config.enable_kv_cache_events:
             self.enable_kv_events = True
 
-    def _stop_transfer_threads(self) -> None:
+    def _stop_transfer_threads(self, timeout: float | None = TRANSFER_THREAD_SHUTDOWN_TIMEOUT_S) -> None:
         threads = [thread for thread in (self.kv_send_thread, self.kv_recv_thread) if thread is not None]
         for thread in threads:
             thread.stop()
+        deadline = None if timeout is None else time.monotonic() + timeout
         for thread in threads:
-            if thread.is_alive():
+            if not thread.is_alive():
+                continue
+            if deadline is None:
                 thread.join()
+                continue
+            thread.join(max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                # Keep the store open: a native transfer may still be using it.
+                raise RuntimeError(f"{thread.name} did not stop within {timeout}s; keeping the store open")
 
     def shutdown(self) -> None:
         if self._closed:
@@ -1620,7 +1629,10 @@ class KVPoolWorker(BaseKVPoolWorker):
                     thread.ready_event.wait()
                     thread.raise_if_failed()
         except BaseException:
-            self._stop_transfer_threads()
+            try:
+                self._stop_transfer_threads()
+            except Exception:
+                logger.exception("Failed to stop KV transfer threads after startup failure")
             raise
         self._transfer_threads_started = True
 
