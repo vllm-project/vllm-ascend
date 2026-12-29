@@ -17,12 +17,14 @@ class Qwen4PLETreeTransaction:
         self.tree = tree
         self.use_fused_convolution = use_fused_convolution
         self.pending = []
+        self.pending_groups = []
 
     def verify_reference(
         self, layer, dispatch, *, inputs, residual, outer_residual, metadata, conv_state, conv_weights
     ):
         tree = self.tree
         self.pending.clear()
+        self.pending_groups.clear()
         # Snapshot before the ordinary dispatcher writes speculative history.
         # Its non-speculative prefill/decode paths remain authoritative.
         saved = []
@@ -91,6 +93,47 @@ class Qwen4PLETreeTransaction:
             output = outer_residual + (residual + output).to(residual.dtype)
         return output
 
+    def _verify_grouped(self, layer, *, inputs, residual, outer_residual, metadata, conv_state, conv_weights):
+        """Pure-spec real requests only; preserve actual request/slot order.
+
+        As with the native batched speculative writeback, writable request
+        state slots belong to distinct requests. Request padding is excluded
+        by counts_host/query_start_loc, not by inspecting device tensor values.
+        """
+        from vllm_ascend.ops.ple_tree_triton import tree_ple_fused
+
+        tree = self.tree
+        starts = tree.batch.query_start_loc_np
+        by_width = {}
+        for row in range(len(tree.counts_host)):
+            start, stop = int(starts[row]), int(starts[row + 1])
+            by_width.setdefault(stop - start, []).append((row, start, stop))
+        for width, members in by_width.items():
+            rows = torch.tensor([row for row, _start, _stop in members], dtype=torch.long, device=inputs.device)
+            tokens = torch.tensor(
+                [token for _row, start, stop in members for token in range(start, stop)],
+                dtype=torch.long,
+                device=inputs.device,
+            )
+            slots = metadata.spec_state_indices_tensor.index_select(0, rows).long()
+            state = conv_state.index_select(0, slots)
+            if getattr(tree, "prefix_caching", False):
+                prefix = ple_prefix_window(
+                    state, layer.conv_state_len, metadata.num_accepted_tokens.index_select(0, rows)
+                )
+            else:
+                prefix = state[:, : layer.conv_state_len].clone()
+            shape = (len(members), width, inputs.shape[-1])
+            x = inputs.index_select(0, tokens).view(shape)
+            parents = tree.batch.spec_tree_parents.index_select(0, rows)[:, :width].long()
+            old = residual.index_select(0, tokens).view(shape) if outer_residual is not None else None
+            outer = outer_residual.index_select(0, tokens).view(shape) if outer_residual is not None else None
+            output = tree_ple_fused(
+                x, parents, prefix, conv_weights, layer.short_conv_dilation, residual=old, outer_residual=outer
+            )
+            residual.index_copy_(0, tokens, output.reshape(-1, inputs.shape[-1]))
+            self.pending_groups.append((rows, slots, prefix, x, conv_state))
+
     def verify(self, layer, dispatch, *, inputs, residual, outer_residual, metadata, conv_state, conv_weights):
         """Dispatch ordinary rows once; tree rows never enter stock spec conv.
 
@@ -101,6 +144,26 @@ class Qwen4PLETreeTransaction:
         """
         tree = self.tree
         self.pending.clear()
+        self.pending_groups.clear()
+        # Keep mixed/prefill/root-only and default-disabled paths unchanged.
+        # counts_host contains real requests only; trailing padded tokens are
+        # never included in grouped gather/scatter indices.
+        if (
+            self.use_fused_convolution
+            and len(tree.counts_host) > 1
+            and not getattr(tree.batch, "is_dummy", False)
+            and all(count > 0 for count in tree.counts_host)
+        ):
+            self._verify_grouped(
+                layer,
+                inputs=inputs,
+                residual=residual,
+                outer_residual=outer_residual,
+                metadata=metadata,
+                conv_state=conv_state,
+                conv_weights=conv_weights,
+            )
+            return
         starts = tree.batch.query_start_loc_np
         ordinary_rows = []
         root_rows = []
@@ -195,6 +258,18 @@ class Qwen4PLETreeTransaction:
             self.pending.append((row, slot, prefix, x, conv_state))
 
     def commit(self, path, num_sampled):
+        for rows, slots, prefix, inputs, cache in self.pending_groups:
+            state = cache.index_select(0, slots)
+            selected = path.index_select(0, rows)[:, : inputs.shape[1]]
+            if getattr(self.tree, "prefix_caching", False):
+                timeline = ple_linear_timeline(inputs, prefix, selected)
+                state[:, : timeline.shape[1]].copy_(timeline)
+            else:
+                state[:, : prefix.shape[1]].copy_(
+                    accepted_ple_prefix(inputs, prefix, selected, num_sampled.index_select(0, rows))
+                )
+            cache.index_copy_(0, slots, state)
+        self.pending_groups.clear()
         for row, slot, prefix, inputs, cache in self.pending:
             state = cache.index_select(0, slot)
             if getattr(self.tree, "prefix_caching", False):
