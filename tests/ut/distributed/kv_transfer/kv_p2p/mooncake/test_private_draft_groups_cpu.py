@@ -96,6 +96,7 @@ class TestPrivateDraftGroups(unittest.TestCase):
             "get_kv_cache_tensor_layers": lambda t: t.layers,
             "tensor_storage_key": lambda t: t.address,
         }
+        definitions("canonical_conv.py", {"canonical_components"}, self.namespace)
         definitions(
             "utils.py",
             {

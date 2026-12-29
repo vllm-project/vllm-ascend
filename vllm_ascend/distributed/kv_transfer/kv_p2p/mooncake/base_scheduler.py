@@ -27,6 +27,7 @@ from vllm_ascend.ascend_config import (
     get_ascend_config,
     init_ascend_config,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.canonical_conv import validate_canonical_producer_request
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakePCPTransferMetadata,
     MooncakePPTransferMetadata,
@@ -252,6 +253,7 @@ class MooncakeMetadataThread(threading.Thread):
                             worker_metadata.block_size_scales[local_layer_index],
                             worker_metadata.indexer_replication_sizes[local_layer_index],
                             layer_name in worker_metadata.nhd_layers,
+                            layer_name in worker_metadata.canonical_conv_layers,
                         )
                         previous_signature = layer_signature_by_name.get(layer_name)
                         if previous_signature is not None and previous_signature != layer_signature:
@@ -266,6 +268,7 @@ class MooncakeMetadataThread(threading.Thread):
                                 "block_size_scales",
                                 "indexer_replication_sizes",
                                 "nhd_layers",
+                                "canonical_conv_layers",
                             )
                             mismatched_layer_fields = [
                                 field_name
@@ -329,6 +332,9 @@ class MooncakeMetadataThread(threading.Thread):
             merged[pp_rank] = MooncakePPTransferMetadata(
                 hisparse_host_layers=reference.hisparse_host_layers,
                 nhd_layers=tuple(name for name in layer_names if name in layer_source_by_name[name][0].nhd_layers),
+                canonical_conv_layers=tuple(
+                    name for name in layer_names if name in layer_source_by_name[name][0].canonical_conv_layers
+                ),
                 block_size=reference.block_size,
                 cp_kv_cache_interleave_size=reference.cp_kv_cache_interleave_size,
                 num_blocks=reference.num_blocks,
@@ -554,6 +560,7 @@ class MooncakeBaseConnectorScheduler:
         return num_prompt_tokens
 
     def on_new_request(self, request: "Request") -> None:
+        validate_canonical_producer_request(self.vllm_config, request)
         # Truncate before local prefix-cache lookup so its hit count stays
         # consistent with the prompt length used by the scheduler.
         params = request.kv_transfer_params

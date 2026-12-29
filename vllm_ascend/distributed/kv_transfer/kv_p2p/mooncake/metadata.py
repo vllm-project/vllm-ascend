@@ -54,6 +54,7 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     hisparse_host_layers: tuple[str, ...] = ()
     hisparse_shared_host: bool = False
     nhd_layers: tuple[str, ...] = ()
+    canonical_conv_layers: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
@@ -141,6 +142,7 @@ class MooncakePPTransferMetadata:
     indexer_replication_sizes: list[int]
     hisparse_host_layers: tuple[str, ...] = ()
     nhd_layers: tuple[str, ...] = ()
+    canonical_conv_layers: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
