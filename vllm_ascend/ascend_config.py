@@ -2436,9 +2436,8 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     # fields at their sentinel defaults.
     new_config.derive_and_validate(vllm_config)
     new_config.quantized_all_reduce_config._validate_preconditions(vllm_config)
-    model_config = vllm_config.model_config
     new_config.rl_config.apply(
-        new_config, enable_sleep_mode=model_config is not None and model_config.enable_sleep_mode
+        new_config, enable_sleep_mode=getattr(vllm_config.model_config, "enable_sleep_mode", False)
     )
     new_config.finegrained_tp_config._validate_preconditions(vllm_config)
     new_config.xlite_graph_config._validate_preconditions(vllm_config)
