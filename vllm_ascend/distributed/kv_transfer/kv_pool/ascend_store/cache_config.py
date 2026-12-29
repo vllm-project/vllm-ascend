@@ -23,6 +23,35 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 
 
+def _get_group_physical_specs(group: Any) -> tuple[Any, ...]:
+    """Return all physical specs represented by a native or legacy group."""
+    specs = getattr(group, "kv_cache_specs", None)
+    if isinstance(specs, Mapping):
+        return tuple(specs.values())
+    layout = getattr(group, "kv_cache_spec", None)
+    specs = getattr(layout, "kv_cache_specs", None)
+    if isinstance(specs, Mapping):
+        return tuple(specs.values())
+    return (layout,) if layout is not None else ()
+
+
+def get_dcp_pool_storage_formats(config: KVCacheConfig | None) -> tuple[str, ...]:
+    """Return pool storage IDs from the unprojected cache layout."""
+    if config is None:
+        return ()
+    snapshot = getattr(config, "dcp_pool_storage_formats", None)
+    if isinstance(snapshot, tuple):
+        return snapshot
+    groups = getattr(config, "global_kv_cache_groups", None) or config.kv_cache_groups
+    formats = {
+        version
+        for group in groups
+        for spec in _get_group_physical_specs(group)
+        if isinstance(version := getattr(spec, "dcp_pool_storage_format", None), str)
+    }
+    return tuple(sorted(formats))
+
+
 def is_kv_save_role(kv_role: str, save_decode_cache: bool) -> bool:
     return kv_role in ("kv_producer", "kv_both") or save_decode_cache
 

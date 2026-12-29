@@ -41,6 +41,9 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
+    get_layerwise_ascend_store_config,
+)
 
 
 def validate_topology(parallel: ParallelConfig) -> None:
@@ -57,6 +60,11 @@ def validate_producer_dcp_cache_layout(config: VllmConfig) -> None:
         raise ValueError("GLM-5.3-Flash producer DCP requires Ascend 950.")
     if config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41:
         raise ValueError("GLM-5.3-Flash producer DCP is incompatible with the V4.1 FlashMLA backend.")
+    store_config = get_layerwise_ascend_store_config(getattr(config, "kv_transfer_config", None))
+    if store_config is None or store_config.get("backend") != "memcache":
+        raise ValueError("GLM-5.3-Flash producer DCP requires layerwise MemCache pooling.")
+    if not getattr(getattr(config, "cache_config", None), "enable_prefix_caching", False):
+        raise ValueError("GLM-5.3-Flash producer DCP requires prefix caching to be enabled.")
 
 
 @dataclass(frozen=True)

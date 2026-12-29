@@ -17,7 +17,7 @@ import torch
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
-from vllm_ascend.core.kv_cache_compat import get_dcp_pool_storage_formats, get_group_layer_layouts
+from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     DEVICE_BUFFER_ALIGNMENT,
@@ -25,6 +25,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     MemoryLocation,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import get_dcp_pool_storage_formats
 
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, LoadConfig, ModelConfig, VllmConfig
@@ -122,16 +123,15 @@ def build_pool_key_namespace(
     storage_formats = get_dcp_pool_storage_formats(config) if dcp_size > 1 else ()
     if not has_hisparse_cache_layout(config):
         name = model.model.rstrip("/").split("/")[-1]
-        if storage_formats:
-            return "@".join((name, *storage_formats))
         groups = config.kv_cache_groups if config is not None else None
         raw_sizes = infer_group_block_sizes(vllm_config.cache_config.block_size, groups)
         sizes = infer_group_block_sizes(vllm_config.cache_config.block_size, groups, dcp_size=dcp_size)
+        suffix = list(storage_formats)
         if sizes != [size * dcp_size for size in raw_sizes]:
             # Bulk objects can also contain state written at the old wrong
             # token boundary. Layerwise backends bind their own namespace.
-            return f"{name}@{_CP_SPAN_POOL_KEY_NAMESPACE}"
-        return name
+            suffix.insert(0, _CP_SPAN_POOL_KEY_NAMESPACE)
+        return "@".join((name, *suffix)) if suffix else name
     speculative = vllm_config.speculative_config
     draft = speculative.draft_model_config if speculative is not None else None
     identity: tuple[Any, ...] = (

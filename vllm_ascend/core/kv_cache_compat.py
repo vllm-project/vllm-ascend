@@ -466,27 +466,16 @@ def get_group_layout(group) -> kvi.KVCacheSpec:
 
 
 def get_group_physical_specs(group) -> Collection[kvi.KVCacheSpec]:
-    """Global specs, including layers absent from this PP worker."""
+    """Return physical specs represented by one cache group.
+
+    Native groups contain the layers owned by the current PP stage. Callers
+    that need the unprojected model-wide layout must iterate
+    ``KVCacheConfig.global_kv_cache_groups`` explicitly.
+    """
     if isinstance(group, kvi.KVCacheGroup):
         return group.kv_cache_specs.values()
     layout = group.kv_cache_spec
     return layout.kv_cache_specs.values() if isinstance(layout, UniformTypeKVCacheSpecs) else (layout,)
-
-
-def get_dcp_pool_storage_formats(config: kvi.KVCacheConfig | None) -> tuple[str, ...]:
-    """Storage versions declared by the global cache layout, independent of PP projection."""
-    if config is None:
-        return ()
-    snapshot = getattr(config, "dcp_pool_storage_formats", None)
-    if isinstance(snapshot, tuple):
-        return snapshot
-    formats = {
-        version
-        for group in config.kv_cache_groups
-        for spec in get_group_physical_specs(group)
-        if isinstance(version := getattr(spec, "dcp_pool_storage_format", None), str)
-    }
-    return tuple(sorted(formats))
 
 
 def legacy_group_view(group) -> KVCacheGroupSpec:

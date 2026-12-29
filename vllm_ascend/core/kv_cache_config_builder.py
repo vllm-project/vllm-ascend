@@ -43,7 +43,6 @@ from vllm_ascend.core.kv_cache_compat import (
     LegacyMambaSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
-    get_dcp_pool_storage_formats,
     get_group_layer_layouts,
     legacy_group_view,
 )
@@ -723,12 +722,6 @@ def _attach_transfer_and_speculation_metadata(
     kv_cache_config.scheduler_metadata_fields = ("kv_transfer_config",)
     if getattr(kv_cache_config, "requires_full_dcp_page_checkpoints", False):
         kv_cache_config.scheduler_metadata_fields += ("requires_full_dcp_page_checkpoints",)
-    if kv_transfer_config is not None and any(
-        hasattr(group, "kv_cache_spec") for group in kv_cache_config.kv_cache_groups
-    ):
-        # A legacy scheduler view can keep only the first spec in each uniform group.
-        # Its namespace must still describe every page stored by the workers.
-        kv_cache_config.dcp_pool_storage_formats = get_dcp_pool_storage_formats(kv_cache_config)
     speculative_config = getattr(vllm_config, "speculative_config", None)
     if speculative_config is not None and speculative_config.method == "dspark":
         groups = kv_cache_config.kv_cache_groups

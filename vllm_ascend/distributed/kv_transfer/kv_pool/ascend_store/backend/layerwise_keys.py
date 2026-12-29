@@ -16,7 +16,7 @@ from vllm.config.utils import hash_config
 from vllm.distributed.utils import get_pp_indices
 from vllm.v1.kv_cache_interface import MambaSpec
 
-from vllm_ascend.core.kv_cache_compat import get_dcp_pool_storage_formats, get_group_physical_specs
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import get_dcp_pool_storage_formats
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
 
 

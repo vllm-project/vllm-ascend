@@ -25,6 +25,12 @@ def get_producer_dcp_validator(model_config: Any) -> ProducerDCPValidator | None
         return cache_config
 
     if architecture in ("Glm5NextForCausalLM", "Glm5NextForConditionalGeneration"):
+        # The architecture name is shared by optional non-KPool variants.
+        # Only the KPool indexer has the cache layout required by producer DCP.
+        from vllm_ascend.utils import model_uses_kpool_indexer
+
+        if not model_uses_kpool_indexer(model_config):
+            return None
         from vllm_ascend.models.glm5next import cache_config as glm5next_cache_config
 
         return glm5next_cache_config
