@@ -51,6 +51,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     infer_cache_transfer_granularity,
     infer_dcp_mismatch_info,
     infer_group_block_sizes,
+    infer_tp_mismatch_info,
     uses_hybrid_kv_cache,
 )
 
@@ -140,7 +141,7 @@ class TestCacheLayoutHelpers(unittest.TestCase):
             "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata.get_current_vllm_config_or_none",
             return_value=None,
         ):
-            self.assertIs(get_engine_transfer_config(config, None), child)
+            self.assertIs(get_engine_transfer_config(config, SimpleNamespace()), child)
 
     @staticmethod
     def _attn_group(name: str, block_size: int, *, dcp_sharded: bool = True) -> KVCacheGroup:
@@ -178,7 +179,7 @@ class TestCacheLayoutHelpers(unittest.TestCase):
                 ],
             )
         )
-        self.assertFalse(uses_hybrid_kv_cache(scheduler_config, None))
+        self.assertFalse(uses_hybrid_kv_cache(scheduler_config, []))
 
     def test_uses_hybrid_kv_cache_disabled(self):
         groups = [self._attn_group("layer.0", 16), self._attn_group("layer.1", 32)]
@@ -188,7 +189,7 @@ class TestCacheLayoutHelpers(unittest.TestCase):
     def test_infer_group_block_sizes(self):
         groups = [self._attn_group("layer.0", 16), self._attn_group("layer.1", 32)]
         self.assertEqual(infer_group_block_sizes(8, groups), [16, 32])
-        self.assertEqual(infer_group_block_sizes(8, None), [8])
+        self.assertEqual(infer_group_block_sizes(8, []), [8])
 
     def test_get_group_cache_family(self):
         self.assertEqual(get_group_cache_family(["c1", "c2"], 1), "c2")
@@ -1055,6 +1056,42 @@ class TestAscendConnectorMetadata(unittest.TestCase):
         meta.add_request(req)
         self.assertEqual(len(meta.requests), 1)
         self.assertEqual(meta.requests[0].req_id, "r1")
+
+
+class TestInferTpMismatchInfo(unittest.TestCase):
+    def test_rejects_partial_sub_keys_on_either_peer(self):
+        for role, key in (("kv_producer", "decode_tp_size"), ("kv_consumer", "prefill_tp_size")):
+            for local, peer in ((4, 6), (6, 4)):
+                # Both TP sizes divide 12, but the two-head shard [H2, H3] spans TP4 ranks 0 and 1.
+                message = (
+                    f"local_tp={local}, peer_tp={peer}.*whole KV sub-keys.*"
+                    "6 sub-keys cannot be split evenly across 4 ranks.*integer multiple"
+                )
+                with self.subTest(role=role, local=local, peer=peer), self.assertRaisesRegex(ValueError, message):
+                    infer_tp_mismatch_info(role, {key: peer}, local, 12, use_mla=False)
+
+    def test_divisible_layouts_cover_all_heads_and_key_ranks(self):
+        for local, peer, sub_keys in ((2, 4, 2), (4, 2, 1), (2, 6, 3), (6, 2, 1)):
+            with self.subTest(local=local, peer=peer):
+                info = infer_tp_mismatch_info("kv_producer", {"decode_tp_size": peer}, local, 12, use_mla=False)
+                self.assertTrue(info.enabled)
+                self.assertEqual(info.num_sub_keys, sub_keys)
+                self.assertEqual(local * info.num_sub_keys, max(local, peer))
+                self.assertEqual(info.effective_heads_per_rank * info.num_sub_keys, info.local_heads_per_rank)
+
+    def test_inactive_paths_skip_divisibility_check(self):
+        for extra, heads, mla, hybrid in (
+            ({}, 12, False, False),
+            ({"decode_tp_size": 4}, 12, False, False),
+            ({"decode_tp_size": 6}, 12, True, False),
+            ({"decode_tp_size": 6}, 12, False, True),
+            ({"decode_tp_size": 6}, 4, False, False),
+            ({"decode_tp_size": 6}, 8, False, False),
+        ):
+            with self.subTest(extra=extra, heads=heads, mla=mla, hybrid=hybrid):
+                info = infer_tp_mismatch_info("kv_producer", extra, 4, heads, use_mla=mla, use_hybrid=hybrid)
+                self.assertFalse(info.enabled)
+                self.assertEqual(info.num_sub_keys, 1)
 
 
 if __name__ == "__main__":

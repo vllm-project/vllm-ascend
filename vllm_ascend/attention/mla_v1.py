@@ -10,6 +10,7 @@ from vllm.compilation import backends
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import logger
+from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.attention.mla_attention import (
     MLAAttention,
     MLACommonMetadataBuilder,
@@ -66,9 +67,11 @@ from vllm_ascend.attention.utils import (
     enabling_mlapo,
     flashmla_supports_band,
     get_quant_flashmla_ops,
+    has_requests_to_run_as_prefill,
     is_dcp_enabled,
     is_pcp_enabled,
     is_replicated_draft_model_tag,
+    mark_fused_preprocess_lora_unsupported,
     maybe_save_kv_layer_to_connector,
     merge_prefill_chunks,
     notify_kv_cache_written,
@@ -269,7 +272,7 @@ class AscendMLAAttention(MLAAttention):
         query_heads = spec.num_heads if is_kimi else self.num_heads
         # Only dense MLA declares a FlashMLA/FIA choice. Paired SFA sets its own page layout.
         use_flashmla = getattr(self.impl, "use_flashmla", None)
-        if use_flashmla is not None and not getattr(self.impl, "enable_kv_nz", False):
+        if use_flashmla is not None:
             values["mla_cache_layout"] = "token_interleaved" if use_flashmla else "component_major"
             # Kimi FIA splits each page. Other FIA layers use global NoPE/RoPE planes.
             values["contiguous_cache_components"] = not use_flashmla and not is_kimi
@@ -326,7 +329,7 @@ class AscendMLAAttention(MLAAttention):
         if getattr(self.impl, "enable_sparse_sfa_c8", False):
             from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
-            head_size = C8_ROW_BYTES
+            head_size = getattr(self.impl, "sfa_qsfa_packed_kv_head_dim", C8_ROW_BYTES)
             dtype = self.impl.c8_cache_dtype
         return replace(
             spec,
@@ -494,6 +497,8 @@ class AscendMLAMetadata:
     pcp_sin: torch.Tensor | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     pcp_partitioned: bool = False
+    # No local prefill queries, but peers require this rank's KV shards.
+    pcp_idle_prefill: bool = False
     # None means native processing. Zero means this rank still publishes local KV.
     pcp_prolog_decode_rows: int | None = None
     external_flashmla: FlashMLADecode | None = None
@@ -833,7 +838,16 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         self.block_table = common_attn_metadata.block_table_tensor[:block_table_size]
 
         prefill_metadata = None
-        if self.num_prefills > 0:
+        # A rank may own only replicated decodes while peers have prefill
+        # queries. It still needs padded RoPE inputs and the global DCP plan.
+        pcp_idle_prefill = (
+            pcp_partitioned
+            and self.num_prefill_tokens == 0
+            and self.use_dcp
+            and common_attn_metadata.pcp_context is not None
+            and has_requests_to_run_as_prefill(common_attn_metadata.pcp_context.global_batch)
+        )
+        if self.num_prefills > 0 or pcp_idle_prefill:
             prefill_metadata = self.build_prefill_metadata(common_prefix_len, common_attn_metadata)
 
         decode_metadata = None
@@ -852,6 +866,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             attn_state=common_attn_metadata.attn_state,
             causal=common_attn_metadata.causal,
             prefill=prefill_metadata,
+            pcp_idle_prefill=pcp_idle_prefill,
             decode=decode_metadata,
             query_start_loc=query_start_loc,
             block_tables=self.block_table,
@@ -925,10 +940,8 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
 
         metadata.pcp_partitioned = True
         metadata.slot_mapping = expanded_slot_mapping
-        if metadata.num_prefills > 0:
-            prefill_metadata = metadata.prefill
-            assert prefill_metadata is not None
-            prefill_metadata.pcp_local_num_input_tokens = local_num_input_tokens
+        if metadata.prefill is not None:
+            metadata.prefill.pcp_local_num_input_tokens = local_num_input_tokens
             # Batches with genuine prefill work use chunked prefill.
             metadata.attn_state = AscendAttentionState.ChunkedPrefill
 
@@ -991,7 +1004,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             cu_seq_lens=self.cu_seq_lens_cpu.pin_memory().to(self.device, non_blocking=True),
             starts=chunk_starts.pin_memory().to(self.device, non_blocking=True),
             seq_tot=self.chunk_seq_lens.sum(dim=1).tolist(),
-            max_seq_lens=self.chunk_seq_lens.max(dim=1).values.tolist(),
+            max_seq_lens=self.chunk_seq_lens.max(dim=1).values.tolist() if self.num_prefills else [0] * len(plans),
             chunk_seq_lens=self.chunk_seq_lens,
             chunk_seq_lens_npu=self.chunk_seq_lens.npu(),
             workspace=self.chunked_prefill_workspace,
@@ -1020,8 +1033,8 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         chunked_context_metadata = self.build_chunked_metadata(common_prefix_len, common_attn_metadata)
         reqs_start = self.num_decodes  # prefill_start
         tokens_start = self.num_decode_tokens
-        max_query_len = self.query_lens[reqs_start:].max().item()
-        max_seq_lens = self.seq_lens[reqs_start:].max().item()
+        max_query_len = self.query_lens[reqs_start:].max().item() if self.num_prefills else 0
+        max_seq_lens = self.seq_lens[reqs_start:].max().item() if self.num_prefills else 0
         prefill_query_start_loc = query_start_loc[reqs_start:] - query_start_loc[reqs_start]
 
         prefill_input_positions = input_positions[tokens_start:]
@@ -1306,9 +1319,6 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.q_a_layernorm = kwargs.get("q_a_layernorm")
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
 
-        ascend_config = get_ascend_config()
-        self.enable_kv_nz = ascend_config.enable_kv_nz
-
         self.ring_mla_mask_size = 512
 
         self.speculative_config = self.vllm_config.speculative_config
@@ -1391,7 +1401,6 @@ class AscendMLAImpl(MLAAttentionImpl):
             and self.num_kv_heads == FLASHMLA_NUM_KV_HEADS
             and self.kv_lora_rank == FLASHMLA_V_DIM
             and self.qk_rope_head_dim == FLASHMLA_QK_DIM - FLASHMLA_V_DIM
-            and not self.enable_kv_nz
             and not self.use_pcp
             and use_component_major_mla_pd_layout(self.vllm_config)
         )
@@ -1480,11 +1489,10 @@ class AscendMLAImpl(MLAAttentionImpl):
         return self._v_up_proj(x)
 
     # Return `ql_nope`, `q_pe`
-    def _q_proj_and_k_up_proj(self, x):
-        q_nope, q_pe = (
-            self.q_proj(x)[0]
-            .view(-1, self.q_projection_heads, self.qk_head_dim)
-            .split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+    def _q_proj_and_k_up_proj(self, x, *, projected_q=None):
+        query = self.q_proj(x)[0] if projected_q is None else projected_q
+        q_nope, q_pe = query.view(-1, self.q_projection_heads, self.qk_head_dim).split(
+            [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
         )
 
         # Convert from (B, N, P) to (N, B, P)
@@ -1506,6 +1514,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         return None
 
     def process_weights_after_loading(self, act_dtype: torch.dtype):
+        mark_fused_preprocess_lora_unsupported(self, None)
         # NOTE: We currently do not support quant kv_b_proj.
         assert isinstance(self.kv_b_proj.quant_method, UnquantizedLinearMethod)
         # NOTE: Weight will be reshaped next, we need to revert and transpose it.
@@ -1587,6 +1596,32 @@ class AscendMLAImpl(MLAAttentionImpl):
             self._prepare_flashmla_writer_buffers()
             if self.use_quant_flashmla and self._quant_flashmla_prolog_workspace is None:
                 self._prepare_quant_flashmla_prolog_workspace()
+        self._check_fused_preprocess_lora_compatibility()
+
+    def _check_fused_preprocess_lora_compatibility(self) -> None:
+        # The final MLAPO flag includes the post-load weight-method fallback.
+        if (
+            (self.enable_mlapo or self.fa_quant_layer)
+            and not getattr(self, "is_pcp_decode_sharded", False)
+            and not getattr(self, "qkv_a_gate_fused", False)
+        ):
+            mark_fused_preprocess_lora_unsupported(self, "MLA fused preprocessing")
+            return
+        if getattr(self, "_prolog_v3_weights", None) is not None:
+            mark_fused_preprocess_lora_unsupported(self, "MLA PROLOG_V3")
+            return
+        # Offloaded and DCP writers can prepare their packed weights lazily.
+        # Admit them using the same cache contract before LoRA manager setup.
+        if not getattr(self, "use_mla_rope", False) or not self.supports_prolog_v3_writer():
+            return
+        config = self.vllm_config
+        if enable_sfa(config) and not self.use_flashmla:
+            return
+        layer = config.compilation_config.static_forward_context.get(self.layer_name)
+        if isinstance(layer, MLAAttention) and supports_strided_mla_cache(
+            config, layer, layer.get_kv_cache_config(config).spec, require_workspace=False
+        ):
+            mark_fused_preprocess_lora_unsupported(self, "MLA PROLOG_V3")
 
     def _prepare_flashmla_writer_buffers(self) -> None:
         """Keep a bounded dense PROLOG workspace alive across graph replay."""
@@ -1857,6 +1892,74 @@ class AscendMLAImpl(MLAAttentionImpl):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return kv_c_normed, k_pe
 
+    def _load_context_chunk(
+        self,
+        kv_cache: tuple[torch.Tensor, ...],
+        attn_metadata: AscendMLAMetadata,
+        i: int,
+        rope_dim: int,
+        rope_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Load a KV shard and join its gather even without local queries."""
+        prefill_metadata = attn_metadata.prefill
+        assert prefill_metadata is not None and prefill_metadata.chunked_context is not None
+        context_table = self.get_context_block_table(attn_metadata)
+        cache_kv_c, cache_k_pe = kv_cache[:2]
+        num_heads = cache_k_pe.size(2)
+        latent_kv_dim = cache_kv_c.size(-1)
+        use_quant_flashmla = self.use_quant_flashmla
+        if use_quant_flashmla and not (cache_kv_c.dtype == cache_k_pe.dtype == torch.float8_e4m3fn):
+            raise ValueError("QuantFlashMLA prefill history requires FP8 latent and positional cache.")
+
+        toks = prefill_metadata.chunked_context.seq_tot[i]
+        context_seq_len_npu = self.get_context_seq_len_npu(i, attn_metadata)
+        context_start = prefill_metadata.chunked_context.starts[i]
+        if use_quant_flashmla:
+            # Gather the stored FP8 bits with the original token/page strides.
+            packed = load_mla_cache_context_rows(
+                cache_kv_c.view(torch.int8),
+                cache_k_pe.view(torch.int8),
+                context_table,
+                context_seq_len_npu,
+                context_start,
+                toks,
+            )
+            # CP reorganization concatenates the two components before gathering.
+            # BF16 represents the stored FP8 values exactly; latent descale follows below.
+            rows = packed.view(cache_kv_c.dtype).to(rope_dtype).unsqueeze(1)
+            kv_c_normed, k_pe = rows.split((latent_kv_dim, rope_dim), dim=-1)
+        else:
+            kv_c_normed = torch.empty(toks, num_heads, latent_kv_dim, dtype=cache_kv_c.dtype, device=cache_kv_c.device)
+            # mla_nope_chunked_load: with qk_rope_head_dim == 0 the rope cache
+            # and its output buffer are both zero-width, and the fused paged
+            # gather silently leaves the latent output unfilled. Hand it the
+            # latent cache twice and drop the duplicate.
+            if rope_dim == 0:
+                pe_cache = cache_kv_c
+                k_pe = torch.empty_like(kv_c_normed)
+            else:
+                pe_cache = cache_k_pe
+                k_pe = torch.empty(toks, num_heads, rope_dim, dtype=rope_dtype, device=cache_k_pe.device)
+
+            DeviceOperator.kv_cache_load(
+                cache_kv_c,
+                pe_cache,
+                context_table,
+                context_seq_len_npu,
+                context_start,
+                key=kv_c_normed,
+                value=k_pe,
+            )
+            if rope_dim == 0:
+                k_pe = kv_c_normed.new_empty(toks, num_heads, 0)
+        return self._reorg_kvcache(
+            kv_c_normed,
+            k_pe,
+            chunked_context=prefill_metadata.chunked_context,
+            chunk_idx=i,
+            toks=toks,
+        )
+
     def _compute_prefill_context(
         self,
         q_nope: torch.Tensor,
@@ -1872,14 +1975,8 @@ class AscendMLAImpl(MLAAttentionImpl):
         if prefill_metadata is None or prefill_metadata.chunked_context is None:
             return prefix_output, prefix_lse
 
-        context_table = self.get_context_block_table(attn_metadata)
         current_attn_result = prefix_output, prefix_lse
         iters = len(prefill_metadata.chunked_context.seq_tot)
-        cache_kv_c = kv_c_and_k_pe_cache[0]
-        cache_k_pe = kv_c_and_k_pe_cache[1]
-        num_heads = cache_k_pe.size(2)
-        latent_kv_dim = kv_c_and_k_pe_cache[0].size(-1)
-
         actual_seq_lengths_q = prefill_metadata.actual_seq_lengths_q
 
         if iters == 0:
@@ -1914,64 +2011,11 @@ class AscendMLAImpl(MLAAttentionImpl):
             "actual_seq_lengths": actual_seq_lengths_q,
         }
 
-        use_quant_flashmla = self.use_quant_flashmla
-        if use_quant_flashmla and not (cache_kv_c.dtype == cache_k_pe.dtype == torch.float8_e4m3fn):
-            raise ValueError("QuantFlashMLA prefill history requires FP8 latent and positional cache.")
-
         for i in range(iters):
-            toks = prefill_metadata.chunked_context.seq_tot[i]
-            context_seq_len_npu = self.get_context_seq_len_npu(i, attn_metadata)
-            context_start = prefill_metadata.chunked_context.starts[i]
-            if use_quant_flashmla:
-                # Gather the stored FP8 bits with the original token/page strides.
-                packed = load_mla_cache_context_rows(
-                    cache_kv_c.view(torch.int8),
-                    cache_k_pe.view(torch.int8),
-                    context_table,
-                    context_seq_len_npu,
-                    context_start,
-                    toks,
-                )
-                # CP reorganization concatenates the two components before gathering.
-                # BF16 represents the stored FP8 values exactly; latent descale follows below.
-                rows = packed.view(cache_kv_c.dtype).to(q_pe.dtype).unsqueeze(1)
-                kv_c_normed, k_pe = rows.split((latent_kv_dim, rope_dim), dim=-1)
-            else:
-                kv_c_normed = torch.empty(
-                    toks, num_heads, latent_kv_dim, dtype=cache_kv_c.dtype, device=cache_kv_c.device
-                )
-                # mla_nope_chunked_load: with qk_rope_head_dim == 0 the rope cache
-                # and its output buffer are both zero-width, and the fused paged
-                # gather silently leaves the latent output unfilled. Hand it the
-                # latent cache twice and drop the duplicate.
-                if rope_dim == 0:
-                    pe_cache = cache_kv_c
-                    k_pe = torch.empty_like(kv_c_normed)
-                else:
-                    pe_cache = cache_k_pe
-                    k_pe = torch.empty(toks, num_heads, rope_dim, dtype=q_pe.dtype, device=q_pe.device)
-
-                DeviceOperator.kv_cache_load(
-                    cache_kv_c,
-                    pe_cache,
-                    context_table,
-                    context_seq_len_npu,
-                    context_start,
-                    key=kv_c_normed,
-                    value=k_pe,
-                )
-                if rope_dim == 0:
-                    k_pe = kv_c_normed.new_empty(toks, num_heads, 0)
-            kv_c_normed, k_pe = self._reorg_kvcache(
-                kv_c_normed,
-                k_pe,
-                chunked_context=prefill_metadata.chunked_context,
-                chunk_idx=i,
-                toks=toks,
-            )
+            kv_c_normed, k_pe = self._load_context_chunk(kv_c_and_k_pe_cache, attn_metadata, i, rope_dim, q_pe.dtype)
             if kv_c_normed.numel() == 0:
                 continue
-            kv_c_normed = kv_c_normed.squeeze()
+            kv_c_normed = kv_c_normed.reshape(-1, kv_c_normed.shape[-1])
             if self.fa_quant_layer and self.support_fp8_attention:
                 kv_c_normed = torch.mul(kv_c_normed.to(self.fak_descale_float.dtype), self.fak_descale_float).to(
                     torch.bfloat16
@@ -2222,7 +2266,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             if return_current_kv:
                 return kv_cache[1], kv_cache[0], *result
             return result
-        cache_mode = "PA_NZ" if self.enable_kv_nz else "PA"
+        cache_mode = "PA"
         c_kv_scale = None
         if self.support_fp8_attention and self.fa_quant_layer:
             c_kv_scale = self.fak_descale_reciprocal
@@ -2303,7 +2347,6 @@ class AscendMLAImpl(MLAAttentionImpl):
             and self.qk_rope_head_dim > 0
             and self.supports_prolog_v3_dtype()
             and not self.fa_quant_layer
-            and not self.enable_kv_nz
             and self._supports_prolog_v3_ops()
             and self.supports_prolog_v3_quantization()
         )
@@ -3170,11 +3213,10 @@ class AscendMLAImpl(MLAAttentionImpl):
                 attn_metadata.num_decode_tokens, self.is_pcp_decode_sharded
             )
             local_capacity = local_num_input_tokens - num_replicated_tokens
-            if (
-                cos is None
-                or sin is None
-                or not (kv_no_split.shape[0] == cos.shape[0] == sin.shape[0] == local_capacity)
-            ):
+            # Layers without RoPE have no prefill cos/sin buffers, including
+            # on ranks that only contribute padding to this gather.
+            inputs = (kv_no_split, cos, sin) if self.use_mla_rope else (kv_no_split,)
+            if any(t is None or t.shape[0] != local_capacity for t in inputs):
                 raise RuntimeError(
                     "PCP MLA KV input length mismatch: "
                     f"kv={kv_no_split.shape[0]}, "
@@ -3184,11 +3226,14 @@ class AscendMLAImpl(MLAAttentionImpl):
                 )
 
             rank_slot_mappings = attn_metadata.slot_mapping.view(pcp_group.world_size, local_num_input_tokens)
-            (kv_no_split, cos, sin), slots = _gather_prefill_cache_inputs(
-                (kv_no_split, cos, sin),
+            gathered, slots = _gather_prefill_cache_inputs(
+                inputs,
                 rank_slot_mappings[:, num_replicated_tokens:].flatten(),
                 num_decode_tokens=0,
             )
+            kv_no_split = gathered[0]
+            if self.use_mla_rope:
+                cos, sin = gathered[1:]
             local_start = pcp_group.rank_in_group * local_capacity
             pcp_local_range = (local_start, local_start + attn_metadata.num_actual_tokens - num_replicated_tokens)
 
@@ -3280,17 +3325,6 @@ class AscendMLAImpl(MLAAttentionImpl):
             nz_fmt_last_dim = 16
             k_nope = k_nope.view(
                 -1, self.num_kv_heads, self.kv_lora_rank // (nz_fmt_last_dim * 2), block_size, nz_fmt_last_dim * 2
-            )
-            if self.qk_rope_head_dim == 0:
-                k_pe = k_nope.new_empty(k_nope.shape[0], self.num_kv_heads, 0, block_size, nz_fmt_last_dim)
-            else:
-                k_pe = k_pe.view(
-                    -1, self.num_kv_heads, self.qk_rope_head_dim // nz_fmt_last_dim, block_size, nz_fmt_last_dim
-                )
-        elif self.enable_kv_nz:
-            nz_fmt_last_dim = 16
-            k_nope = k_nope.view(
-                -1, self.num_kv_heads, self.kv_lora_rank // nz_fmt_last_dim, block_size, nz_fmt_last_dim
             )
             if self.qk_rope_head_dim == 0:
                 k_pe = k_nope.new_empty(k_nope.shape[0], self.num_kv_heads, 0, block_size, nz_fmt_last_dim)
@@ -3390,22 +3424,13 @@ class AscendMLAImpl(MLAAttentionImpl):
         else:
             # The output layout is set to NBSD to eliminate the need for a
             # transpose operation after attention.
-            if self.enable_kv_nz:
-                # Input shape: [num_tokens, seq_len, num_heads, dim]
-                input_layout = "BSND_NBSD"
-                q_nope = q_nope.view(num_tokens, 1, self.num_heads, -1).contiguous()
-                q_pe = q_pe.view(num_tokens, 1, self.num_heads, -1)
-                if self.head_padding > 0:
-                    q_pe = F.pad(q_pe, (0, 0, 0, self.head_padding), "constant", 0)
-                    q_nope = F.pad(q_nope, (0, 0, 0, self.head_padding), "constant", 0)
-            else:
-                # Input shape: [num_tokens, num_heads, seq_len, dim]
-                input_layout = "BNSD_NBSD"
-                q_nope = q_nope.view(num_tokens, self.num_heads, 1, -1).contiguous()
-                q_pe = q_pe.view(num_tokens, self.num_heads, 1, -1)
-                if self.head_padding > 0:
-                    q_pe = F.pad(q_pe, (0, 0, 0, 0, 0, self.head_padding), "constant", 0)
-                    q_nope = F.pad(q_nope, (0, 0, 0, 0, 0, self.head_padding), "constant", 0)
+            # Input shape: [num_tokens, num_heads, seq_len, dim]
+            input_layout = "BNSD_NBSD"
+            q_nope = q_nope.view(num_tokens, self.num_heads, 1, -1).contiguous()
+            q_pe = q_pe.view(num_tokens, self.num_heads, 1, -1)
+            if self.head_padding > 0:
+                q_pe = F.pad(q_pe, (0, 0, 0, 0, 0, self.head_padding), "constant", 0)
+                q_nope = F.pad(q_nope, (0, 0, 0, 0, 0, self.head_padding), "constant", 0)
             # Output shape: [num_heads, num_tokens, seq_len, dim]
             attn_output_shape = (self.num_heads_padded, num_tokens, 1, self.kv_lora_rank)
             sparse_mode = 0
@@ -3629,7 +3654,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             else:
                 cos = None
                 sin = None
-            cache_mode = "PA_NZ" if (self.fa_quant_layer or self.enable_kv_nz) else "PA_BSND"
+            cache_mode = "PA_NZ" if self.fa_quant_layer else "PA_BSND"
             weight_quant_mode = 2
             # v3 full-quant uses a per-tensor kv scale; quant_kscale is one scalar
             # broadcast to (1, Hckv), so slice out the single per-tensor value.
@@ -3700,7 +3725,9 @@ class AscendMLAImpl(MLAAttentionImpl):
             return local_num_input_tokens - attn_metadata.num_decode_tokens
         return attn_metadata.num_actual_tokens - attn_metadata.num_decode_tokens
 
-    def mla_preprocess_prefill(self, q_c, kv_no_split, kv_cache, attn_metadata, written_kv=None, *, row_offset=0):
+    def mla_preprocess_prefill(
+        self, q_c, kv_no_split, kv_cache, attn_metadata, written_kv=None, *, row_offset=0, projected_q=None
+    ):
         """``written_kv`` holds normalized (k_pe, k_nope) of every local token
         when the caller has already written this step's KV cache."""
         num_decode_tokens = attn_metadata.num_decode_tokens
@@ -3710,7 +3737,11 @@ class AscendMLAImpl(MLAAttentionImpl):
         start = num_decode_tokens - row_offset
         prefill_kv_no_split = kv_no_split[start : start + num_prefill_kv_tokens]
         prefill_q_c = q_c[start : start + num_actual_prefill_tokens]
-        prefill_q = self.q_proj(prefill_q_c)[0].view(-1, self.q_projection_heads, self.qk_head_dim)
+        prefill_q = (
+            self.q_proj(prefill_q_c)[0]
+            if projected_q is None
+            else projected_q[start : start + num_actual_prefill_tokens]
+        ).view(-1, self.q_projection_heads, self.qk_head_dim)
         if self.dcp_q_replicate_enabled:
             prefill_q = self.q_proj._local_view(prefill_q)
         prefill_q_pe = prefill_q[..., self.qk_nope_head_dim :]
@@ -3743,14 +3774,19 @@ class AscendMLAImpl(MLAAttentionImpl):
         prefill_k_pe = prefill_k_pe.expand((*prefill_k_nope.shape[:-1], -1))
         return PrefillMLAPreprocessResult(prefill_q_nope, prefill_q_pe, prefill_k_nope, prefill_k_pe, prefill_value)
 
-    def mla_preprocess_decode(self, q_c, kv_no_split, kv_cache, attn_metadata, written_kv=None):
+    def mla_preprocess_decode(self, q_c, kv_no_split, kv_cache, attn_metadata, written_kv=None, *, projected_q=None):
         """``written_kv`` holds normalized (k_pe, k_nope) of every local token
         when the caller has already written this step's KV cache."""
         num_decode_tokens = attn_metadata.num_decode_tokens
         decode_q_c = q_c[:num_decode_tokens]
         cos = attn_metadata.decode.cos
         sin = attn_metadata.decode.sin
-        decode_ql_nope, decode_q_pe = self._q_proj_and_k_up_proj(decode_q_c)
+        if projected_q is None:
+            decode_ql_nope, decode_q_pe = self._q_proj_and_k_up_proj(decode_q_c)
+        else:
+            decode_ql_nope, decode_q_pe = self._q_proj_and_k_up_proj(
+                decode_q_c, projected_q=projected_q[:num_decode_tokens]
+            )
         decode_ql_nope, decode_q_pe = self.reorg_decode_q(
             decode_ql_nope,
             decode_q_pe,
@@ -3850,12 +3886,19 @@ class AscendMLAImpl(MLAAttentionImpl):
             q_c = hidden_states
             kv_no_split = self.kv_a_proj_with_mqa(hidden_states)[0]  # type: ignore[misc]
 
+        # Punica routing describes the complete batch. Project before splitting
+        # mixed batches so prefill rows cannot inherit a decode request's adapter.
+        projected_q = None
+        if has_decode and has_prefill and isinstance(self.q_proj, BaseLayerWithLoRA):
+            projected_q = self.q_proj(q_c)[0]
+
         decode_preprocess_res = None
         prefill_preprocess_res = None
         # Sharded decode writes other ranks' KV even without local queries; a
         # replicated draft decode keeps its local slots and per-path writes.
         writes_sharded_pcp_kv = self.is_pcp_decode_sharded and attn_metadata.pcp_partitioned
-        should_write_kv_cache = has_decode or has_prefill or writes_sharded_pcp_kv
+        idle_prefill = self.use_pcp and attn_metadata.pcp_idle_prefill
+        should_write_kv_cache = has_decode or has_prefill or writes_sharded_pcp_kv or idle_prefill
         # Keep Q/KV projections above overlapped with connector loads. Short
         # prefills can be classified as decode and still need this layer's KV.
         wait_for_kv_layer_from_connector(layer_name)
@@ -3877,10 +3920,27 @@ class AscendMLAImpl(MLAAttentionImpl):
             )
         # Preprocess for decode tokens
         if has_decode:
-            decode_preprocess_res = self.mla_preprocess_decode(q_c, kv_no_split, kv_cache, attn_metadata, written_kv)
+            decode_preprocess_res = self.mla_preprocess_decode(
+                q_c, kv_no_split, kv_cache, attn_metadata, written_kv, projected_q=projected_q
+            )
         # Preprocess for prefill tokens
         if has_prefill:
-            prefill_preprocess_res = self.mla_preprocess_prefill(q_c, kv_no_split, kv_cache, attn_metadata, written_kv)
+            prefill_preprocess_res = self.mla_preprocess_prefill(
+                q_c, kv_no_split, kv_cache, attn_metadata, written_kv, projected_q=projected_q
+            )
+        elif idle_prefill:
+            # The replicated decode prefix was written above. Only the padded
+            # prefill suffix participates in the current KV all-gather.
+            start = attn_metadata.num_decode_tokens
+            end = start + self._get_num_prefill_kv_tokens(attn_metadata)
+            self.exec_kv_prefill(
+                kv_no_split[start:end],
+                attn_metadata.prefill.cos,
+                attn_metadata.prefill.sin,
+                kv_cache,
+                attn_metadata.slot_mapping,
+                attn_metadata=attn_metadata,
+            )
         # Let the connector record any sync primitive it needs once the paged KV
         # cache for this layer has been written. No-op for connectors that don't
         # implement on_kv_cache_written; the decision to actually transfer is made
@@ -4038,6 +4098,8 @@ class AscendMLAImpl(MLAAttentionImpl):
         dcp_current_kv_buffers = getattr(self, "_dcp_current_kv_buffers", None)
         dcp_prefill_current_kv_buffers = getattr(self, "_dcp_prefill_current_kv_buffers", None)
         num_prefill_tokens = max(num_actual_tokens - num_decode_tokens, 0)
+        # Decode-only prologs omit the prefill cache gather.
+        idle_prefill = self.use_pcp and self.use_dcp and attn_metadata.pcp_idle_prefill
         use_prolog_v3_strided_cache = (
             self._cache_requires_prolog_v3_writer(kv_cache)
             and not self.use_pcp
@@ -4063,7 +4125,6 @@ class AscendMLAImpl(MLAAttentionImpl):
             self.enable_mlapo
             and not self.fa_quant_layer
             and not self.use_mla_rope
-            and not self.enable_kv_nz
             and attn_metadata.num_decode_tokens > 0
         )
         quant_prolog_workspace = getattr(self, "_quant_flashmla_prolog_workspace", None)
@@ -4073,6 +4134,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             and attn_metadata.external_flashmla is not None
             and (not decode_requires_current_kv or self.use_dcp)
             and attn_metadata.num_prefills == 0
+            and not idle_prefill
             and 0 < num_decode_tokens <= quant_prolog_workspace[2].numel()
             and hidden_states.dtype == torch.bfloat16
         ):
@@ -4104,6 +4166,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             and not getattr(self, "qkv_a_gate_fused", False)
             and attn_metadata.num_decode_tokens <= MLAPO_MAX_SUPPORTED_TOKENS
             and attn_metadata.num_prefills == 0
+            and not idle_prefill
         ):
             wait_for_kv_layer_from_connector(layer_name)
             if self.layerwise_kv_cache_hook is not None:
@@ -4145,10 +4208,18 @@ class AscendMLAImpl(MLAAttentionImpl):
             )
 
             o_proj_input[num_decode_tokens:num_actual_tokens] = output_prefill
+        elif idle_prefill:
+            # Match the query owners' history gathers after decode, without
+            # projecting queries or running attention on padding.
+            assert attn_metadata.prefill is not None
+            chunks = attn_metadata.prefill.chunked_context
+            if chunks is not None:
+                for i in range(len(chunks.seq_tot)):
+                    self._load_context_chunk(kv_cache, attn_metadata, i, self.qk_rope_head_dim, torch.bfloat16)
         if gate is not None:
             flash_attention_gate(o_proj_input, gate)
         # O proj
-        output[...] = self.o_proj(o_proj_input, is_prefill=prefill_preprocess_res is not None)[0]
+        output[...] = self.o_proj(o_proj_input)[0]
 
         del o_proj_input
         maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
