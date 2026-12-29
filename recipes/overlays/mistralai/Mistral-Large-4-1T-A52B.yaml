@@ -212,7 +212,7 @@ presets:
           - --max-num-seqs
           - '16'
           - --max-num-batched-tokens
-          - '8192'
+          - '8300'
           - --enforce-eager
           - --additional-config
           - '{"enable_flashcomm1":true,"multistream_overlap_shared_expert":true}'

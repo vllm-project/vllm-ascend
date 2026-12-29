@@ -242,7 +242,7 @@ vLLM Ascend revision.
       --enable-prefix-caching \
       --max-model-len 150000 \
       --max-num-seqs 16 \
-      --max-num-batched-tokens 8192 \
+      --max-num-batched-tokens 8300 \
       --gpu-memory-utilization 0.92 \
       --safetensors-load-strategy lazy \
       --config-format mistral \
@@ -503,7 +503,7 @@ The table summarizes the launch settings for [PD colocation](#51-pd-colocated-de
 | PCP | 1 | 2 | 1 |
 | max-model-len | 150000 | 150000 | 150000 |
 | max-num-seqs | 8 | 16 | 64 |
-| max-num-batched-tokens | 4096 | 8192 | 256 |
+| max-num-batched-tokens | 4096 | 8300 | 256 |
 | gpu-memory-utilization | 0.92 | 0.92 | 0.92 |
 | KV cache | FP8 | FP8 | FP8 |
 | Indexer KV cache | FP8 | FP8 | FP8 |
