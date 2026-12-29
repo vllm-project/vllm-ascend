@@ -1,0 +1,35 @@
+--- a/vllm_ascend/attention/gdn.py
++++ b/vllm_ascend/attention/gdn.py
+@@ -1004,13 +1004,19 @@
+             mixed_qkv_non_spec = None
+
+         if mixed_qkv_spec is not None:
++            native_stride = False
++            if use_recoverssm and not use_tilelang and spec_state_indices_tensor is not None:
++                from vllm_ascend.ops.recover_a5.verify import supports_packed_verify
++                native_stride = supports_packed_verify(
++                    self.num_spec + 1, spec_state_indices_tensor.size(0), ssm_state, self_kv_cache[2]
++                )
+             query_spec, key_spec, value_spec = _rearrange_decode_qkv(
+                 mixed_qkv_spec,
+                 self.key_dim // self.tp_size,
+                 self.value_dim // self.tp_size,
+                 self.head_k_dim,
+                 self.head_v_dim,
+-                allow_strided=fuse_recurrent or use_tilelang,
++                allow_strided=fuse_recurrent or use_tilelang or native_stride,
+             )
+         else:
+             query_spec, key_spec, value_spec = None, None, None
+--- a/vllm_ascend/ops/tilelang/gdn_recoverssm_adapter.py
++++ b/vllm_ascend/ops/tilelang/gdn_recoverssm_adapter.py
+@@ -239,6 +239,9 @@
+     if result is not None:
+         report("verify Ascend C")
+         return result
++    if not use_tilelang:
++        # Native Verify declined before any writes. Restore the original Triton contract.
++        q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+     report(("verify fallback", q.shape,q.dtype,a.dtype,checkpoint_state.dtype,state_indices.shape))
+     return verify(
+         A_log,
