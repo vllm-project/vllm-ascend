@@ -1024,28 +1024,12 @@ does not support positive scales for [MTP](#mtp).
 
 **Online serving**
 
-This GLM-5.3 example uses 16 Ascend A3 NPUs. Set `MODEL_PATH` to your local
-checkpoint and configure the network interfaces for your host. With scale
-`1`, MTP samples drafts at the request temperature.
-
 ```shell
-MODEL_PATH=/path/to/GLM-5.3-0day-W8A8C8-A3
-export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_KV_CACHE_LAYOUT=HND
-export HCCL_BUFFSIZE=1024 HCCL_OP_EXPANSION_MODE=AIV
-export OMP_NUM_THREADS=10 PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export TASK_QUEUE_ENABLE=1 ACL_OP_INIT_MODE=1 PYTHONHASHSEED=0
-
-vllm serve "$MODEL_PATH" \
-  --served-model-name glm53 --port 8900 \
-  --tensor-parallel-size 16 --data-parallel-size 1 --enable-expert-parallel \
-  --enable-chunked-prefill --enable-prefix-caching --async-scheduling \
-  --seed 1024 --max-model-len 49152 \
-  --max-num-seqs 48 --max-num-batched-tokens 16384 \
+vllm serve /path/to/GLM-5.3-0day-W8A8C8-A3 \
+  --tensor-parallel-size 16 --enable-expert-parallel \
+  --max-model-len 32768 \
   --trust-remote-code --quantization ascend \
   --kv-cache-dtype int8 --attention_config.indexer_kv_dtype int8 \
-  --gpu-memory-utilization 0.92 \
-  --additional-config '{"enable_cpu_binding": true}' \
-  --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
   --speculative-config '{
     "method": "mtp",
     "num_speculative_tokens": 5,
@@ -1055,7 +1039,9 @@ vllm serve "$MODEL_PATH" \
   }'
 ```
 
-Use port `8900` in the [verification command](#verifying-the-feature) below.
+A scale of `1` keeps the draft temperature equal to the request temperature.
+For setup on 16 Ascend A3 NPUs, see the
+[GLM-5.3 single-node deployment guide](../../tutorials/models/GLM5.2.md#glm52-53-5-1-1-a3).
 
 See [#26248](https://github.com/vllm-project/vllm-ascend/issues/26248#issuecomment-8059221153)
 for the Ascend A3 sweep, caveats and tuning methodology.
