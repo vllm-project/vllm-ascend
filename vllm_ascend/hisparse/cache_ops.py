@@ -143,12 +143,14 @@ class HiSparseNPUOps:
         attention_capacity: int = 0,
         attention_block_stride: int | None = None,
         attention_lengths: tuple[torch.Tensor, torch.Tensor] | None = None,
+        logical_attention_capacity: int = 0,
     ) -> None:
         self.host_mapping = host_mapping
         self.workspace = workspace
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
+        self.logical_attention_capacity = logical_attention_capacity
         self.overlap_host_cache: torch.Tensor | None = None
         self.urma_group = None
         self.urma_prefetch_workspace = None
@@ -289,6 +291,14 @@ class HiSparseNPUOps:
         resolve = workspace.native.hisparse_resolve_residency
         if plan is not None:
             resolve = resolve.c8
+        attention_stride = self.attention_block_stride
+        if attention_stride is None:
+            attention_stride = arguments["attention_block_stride"]
+        # Native overlap consumes dense rows and its refill plan in one launch.
+        logical_capacity = self.logical_attention_capacity if plan is None else 0
+        if logical_capacity:
+            # The resolver still compacts the output and plans swaps.
+            attention_stride = arguments["hot_cache"].shape[1]
         resolve(
             arguments["global_indices"],
             arguments["hot_block_table"],
@@ -314,9 +324,9 @@ class HiSparseNPUOps:
             arguments["source_block_size"],
             arguments["resident_block_size"],
             arguments["resident_null_block"],
-            arguments["attention_block_stride"] if self.attention_block_stride is None else self.attention_block_stride,
+            attention_stride,
             arguments["max_union_rows"],
-            self.attention_capacity,
+            logical_capacity or self.attention_capacity,
         )
 
     def hisparse_gather_compact(

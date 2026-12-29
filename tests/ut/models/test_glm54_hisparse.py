@@ -331,6 +331,32 @@ def test_hisparse_configuration_retains_transfer_boundary():
         validate_glm54_config(value)
 
 
+def test_hisparse_window_config_keeps_whole_page_alignment():
+    source_impl = Glm54HiSparseImpl.__new__(Glm54HiSparseImpl)
+    source_impl.c8_cache_dtype = torch.int8
+    source_spec = AscendMLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=656,
+        dtype=torch.int8,
+        cache_dtype_str="int8",
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        cache_sparse_sfa_c8=True,
+        block_stride_alignment=16 * 656,
+    )
+    source = NS(impl=source_impl, layer_name="main", get_kv_cache_spec=lambda _: source_spec)
+    layer = loop.LoopKVCache.__new__(loop.LoopKVCache)
+    torch.nn.Module.__init__(layer)
+    layer.impl = loop.HiSparseLoopAttentionImpl(source, 128)
+    layer.kv_lora_rank = 512
+    layer.qk_rope_head_dim = 64
+    window = layer.get_kv_cache_config(NS(parallel_config=NS(decode_context_parallel_size=1)))
+    assert window.spec.get_block_stride_alignment() == 128 * 656
+    assert window.spec.uses_packed_sfa_main_cache
+    assert not window.spec.dcp_sharded
+
+
 def test_hisparse_planner_keeps_source_hot_and_window_owners():
     value, original = _cache_configs(pool_connector=None, block_size=128)
     value.model_config.hf_config.model_type = "glm_loop_text"

@@ -924,12 +924,18 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 )
                 if overlap is not None:
                     overlap_inputs = overlap.all_hit_inputs(num_decode)
+            ops = cache.runtime.cache_ops
+            mapped = overlap_inputs is not None or ops.attention_capacity > 0
+            if overlap_inputs is None and getattr(ops, "logical_attention_capacity", 0) > 0:
+                # Retain Hot's inter-page stride for both QSMLA and native SFA.
+                physical_cache = cache.runtime.hot.cache
+                mapped = False
             output = self._attention_physical(
                 decode_query,
                 decode_rope,
                 physical_cache,
                 physical,
-                indices_are_mapped=overlap_inputs is not None or cache.runtime.cache_ops.attention_capacity > 0,
+                indices_are_mapped=mapped,
                 lengths=lengths,
                 overlap_inputs=overlap_inputs,
             )
