@@ -831,6 +831,25 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
 
         self._align_kv_ptrs(registered_regions)
 
+        if getattr(self, "_collect_kv_cache_tensor_ranges", False):
+            # NDS direct load copies from HBM staging into these tensors by byte address.
+            # Every cache tensor is covered by the byte span of its underlying storage,
+            # so transposed (non-contiguous) views such as (num_blocks, heads, 1, head_dim)
+            # are addressable too; tensors sharing one storage are listed once.
+            self.kv_cache_tensor_ranges: list[tuple[int, int, torch.Tensor]] = []
+            seen_storages: set[int] = set()
+            for cache_or_caches in registration_caches.values():
+                for cache in self._as_cache_tuple(cache_or_caches):
+                    storage = cache.untyped_storage()
+                    start = storage.data_ptr()
+                    if start in seen_storages:
+                        continue
+                    seen_storages.add(start)
+                    self.kv_cache_tensor_ranges.append((start, start + storage.nbytes(), cache))
+            logger.info(
+                "[NDS] %d KV cache storage range(s) registered for direct load", len(self.kv_cache_tensor_ranges)
+            )
+
         if self.use_hybrid:
             for group_id, group_spec in enumerate(self.kv_cache_config.kv_cache_groups):
                 layer_names = [name for name in group_spec.layer_names if name not in (excluded_layer_names or ())]

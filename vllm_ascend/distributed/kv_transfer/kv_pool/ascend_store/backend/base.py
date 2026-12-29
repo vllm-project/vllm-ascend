@@ -201,6 +201,10 @@ class Backend(ABC):
     def batch_get_key_info(self, keys: list[str]):
         raise NotImplementedError(f"{type(self).__name__} does not support batch_get_key_info")
 
+    def batch_get_key_info_storage(self, keys: list[str]) -> list[Any]:
+        """Key info including storage-only (SSD) objects; no synchronous rewarm."""
+        raise NotImplementedError(f"{type(self).__name__} does not support batch_get_key_info_storage")
+
     def batch_alloc(
         self,
         keys: list[str],
@@ -258,6 +262,14 @@ class Backend(ABC):
 
     def batch_get_end(self, keys: list[str]) -> int:
         raise NotImplementedError(f"{type(self).__name__} does not support batch_get_end")
+
+    def batch_get_into_hbm(self, keys: list[str], addrs: list[int], sizes: list[int]) -> list[int] | None:
+        """Read whole objects into registered HBM buffers (one address/size per key).
+
+        SSD-only keys take the backend's direct SSD->HBM route when available
+        (NDS for MemCache); otherwise the backend falls back to its normal path.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not support batch_get_into_hbm")
 
     @abstractmethod
     def put(

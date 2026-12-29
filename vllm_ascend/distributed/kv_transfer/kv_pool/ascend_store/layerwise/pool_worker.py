@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import threading
 import zlib
 from collections.abc import Callable, Iterable, Sequence
@@ -40,6 +41,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tracker import (
     LayerwiseSessionTracker,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     get_group_block_size,
     infer_dcp_mismatch_info,
@@ -65,6 +67,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     has_shared_kv_sources,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
+    NDS_ALIGN_BYTES,
     LayerBlockRange,
     LayerLoadTask,
     LayerTransferTask,
@@ -96,6 +99,59 @@ if TYPE_CHECKING:
 _MIN_FIRST_GET_KEYS = 512
 _MAX_FIRST_GET_KEYS = 2048
 _FIRST_MERGED_GET_LAYER = 2
+
+
+# memcache LocalService config key that switches UBSIO NDS on (same ``key = value``
+# file as the rest of the memcache configuration).
+_MEMCACHE_NDS_ENABLED_KEY = "ubsio.nds.enabled"
+_MEMCACHE_LOCAL_CONFIG_ENV = "MMC_LOCAL_CONFIG_PATH"
+
+
+def _memcache_nds_enabled() -> bool:
+    """Whether the memcache local config enables UBSIO NDS.
+
+    UBSIO reads ``ubsio.nds.enabled`` from the memcache config file pointed to by
+    ``MMC_LOCAL_CONFIG_PATH`` (the file the LocalService of this process uses). The
+    layerwise worker follows that switch instead of a second vLLM-side flag, so the
+    two sides can never disagree. Any read/parse problem counts as disabled (logged at info).
+    """
+    path = os.environ.get(_MEMCACHE_LOCAL_CONFIG_ENV)
+    if not path:
+        logger.info("[NDS] %s is not set; NDS direct load disabled", _MEMCACHE_LOCAL_CONFIG_ENV)
+        return False
+    try:
+        with open(path, encoding="utf-8") as handle:
+            lines = handle.readlines()
+    except OSError as exc:
+        logger.info("[NDS] cannot read memcache config %s: %s; NDS direct load disabled", path, exc)
+        return False
+    for raw in lines:
+        key, sep, value = raw.split("#", 1)[0].partition("=")
+        if sep and key.strip() == _MEMCACHE_NDS_ENABLED_KEY:
+            enabled = value.strip().lower() in ("true", "1", "yes", "on")
+            logger.info("[NDS] memcache config %s: %s = %r -> %s", path, key.strip(), value.strip(), enabled)
+            return enabled
+    logger.info("[NDS] %s not found in %s; NDS direct load disabled", _MEMCACHE_NDS_ENABLED_KEY, path)
+    return False
+
+
+# HBM staging buffer for NDS reads (one continuous registered target; SSD objects land
+# there and are scattered into the per-layer KV caches). Objects are read in staging-sized
+# waves, so the buffer only has to hold one object (the SDK reads whole objects); a step
+# that needs more is simply read in several waves (measured: ~10 ms per extra 64 MB wave).
+# The size is fixed for the life of the worker and taken from the HBM vLLM left free after
+# sizing the KV cache, so it is deliberately small and never grown at runtime: growing
+# into that margin cannot be made safe without knowing what else will claim it later.
+_NDS_STAGING_MIN_BYTES = 64 * 1024 * 1024
+
+
+def _nds_next_pow2(bytes_: int) -> int:
+    return 1 if bytes_ <= 1 else 1 << (bytes_ - 1).bit_length()
+
+
+def _nds_staging_size(largest_object_bytes: int) -> int:
+    """Fixed staging size: the 64 MB floor or the smallest power of two holding one object."""
+    return max(_NDS_STAGING_MIN_BYTES, _nds_next_pow2(int(largest_object_bytes)))
 
 
 class LayerwiseKVPoolWorker(BaseKVPoolWorker):
@@ -153,6 +209,20 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._snapshot_batch_id: str | None = None
         self._block_key_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
         super()._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
+        # NDS direct load (memcache GVA plane only): follows the memcache LocalService
+        # config. When UBSIO NDS is enabled there (``ubsio.nds.enabled``), SSD-only
+        # layerwise keys are read straight into a per-step HBM staging buffer and copied
+        # per layer from there, instead of requiring a DRAM rewarm to produce a GVA.
+        # Otherwise the rewarm + batch_copy behaviour is unchanged.
+        self.nds_direct_load = self.use_layerwise_transfer and backend_name == "memcache" and _memcache_nds_enabled()
+        # 0 (default) = sized by the code from the object layout (see _init_nds_staging);
+        # a positive value overrides it.
+        staging_mb = int(self._extra_config.get("memcache_nds_staging_mb", 0))
+        self.nds_staging_bytes = max(0, staging_mb) * 1024 * 1024 if self.nds_direct_load else 0
+        self._collect_kv_cache_tensor_ranges = self.nds_direct_load
+        self._nds_staging_tensor: torch.Tensor | None = None
+        self._nds_largest_object_bytes = 0
+        self._layerwise_step_seq = 0
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self._dspark_draft_layer_names = set(getattr(kv_cache_config, "dspark_draft_layer_names", ()))
         self.dflash_draft_layer_names = (
@@ -592,6 +662,86 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._register_dspark_prefix_cache(draft_caches)
         auxiliary_caches = draft_caches if getattr(self, "dspark_prefix_cache", None) is not None else None
         self._register_kv_caches(target_caches, auxiliary_caches, draft_names)
+        self._init_nds_staging()
+
+    def _init_nds_staging(self) -> None:
+        """Allocate/register the HBM staging buffer used by NDS direct loads.
+
+        Runs after the KV caches are registered and the receiving thread exists
+        (started at the end of ``_register_kv_caches``). Any failure disables the
+        feature for this worker and restores the legacy load path.
+        """
+        if not getattr(self, "nds_direct_load", False):
+            return
+        ranges = getattr(self, "kv_cache_tensor_ranges", None)
+        if self.kv_recv_thread is None or not ranges:
+            logger.warning(
+                "[NDS] direct load disabled: recv_thread=%s kv_ranges=%s",
+                self.kv_recv_thread is not None,
+                len(ranges or []),
+            )
+            self.nds_direct_load = False
+            return
+        # One layerwise object = every layer of one block of a cache group; the SDK
+        # reads whole objects, so the staging buffer can never be smaller than this.
+        self._nds_largest_object_bytes = max(
+            (sum(lens) for lens in getattr(self, "group_block_len", {}).values()), default=0
+        )
+        staging_bytes = int(getattr(self, "nds_staging_bytes", 0))
+        if staging_bytes <= 0:
+            staging_bytes = _nds_staging_size(self._nds_largest_object_bytes)
+            if staging_bytes < self._nds_largest_object_bytes:
+                logger.warning(
+                    "[NDS] staging buffer %d bytes is smaller than one object (%d bytes); set memcache_nds_staging_mb",
+                    staging_bytes,
+                    self._nds_largest_object_bytes,
+                )
+        try:
+            staging = self._alloc_nds_staging(staging_bytes)
+            # Zeroed source for the 512B-alignment tail of layerwise objects (see
+            # LayerBatchBuilder.nds_pad_bytes); registered with the staging buffer.
+            # 2 MiB (not 512 B) so the registration never hits a minimum-granularity check.
+            pad_bytes = max(NDS_ALIGN_BYTES, 2 * 1024 * 1024)
+            self._nds_pad_tensor = torch.zeros(pad_bytes, dtype=torch.uint8, device=staging.device)
+            self.m_store.register_buffer(
+                [BufferDescriptor(address=self._nds_pad_tensor.data_ptr(), size_bytes=pad_bytes)]
+            )
+            kv_ranges: list[tuple[int, int, torch.Tensor]] = []
+            for start, end, tensor in ranges:
+                # Flat uint8 view over the whole storage of the cache tensor (works for
+                # non-contiguous views as well); the storage must be device memory.
+                flat = torch.empty(0, dtype=torch.uint8, device=tensor.device)
+                flat.set_(tensor.untyped_storage(), 0, (end - start,), (1,))
+                if flat.data_ptr() != start or flat.numel() != end - start:
+                    raise RuntimeError(f"KV cache tensor range mismatch: 0x{start:x}-0x{end:x}")
+                kv_ranges.append((start, end, flat))
+            self._nds_staging_tensor = staging
+            self.kv_recv_thread.configure_nds_staging(staging, kv_ranges)
+            logger.info(
+                "[NDS] staging buffer: %d bytes (largest object %d bytes, configured=%s)",
+                staging_bytes,
+                self._nds_largest_object_bytes,
+                "yes" if int(getattr(self, "nds_staging_bytes", 0)) > 0 else "auto",
+            )
+            send_thread = getattr(self, "kv_send_thread", None)
+            if send_thread is not None and hasattr(send_thread, "configure_nds_padding"):
+                send_thread.configure_nds_padding(self._nds_pad_tensor.data_ptr())
+        except Exception:
+            logger.exception("[NDS] staging allocation/registration failed; direct load disabled for this worker")
+            self.nds_direct_load = False
+            self._nds_staging_tensor = None
+            self._nds_pad_tensor = None
+
+    def _alloc_nds_staging(self, staging_bytes: int) -> torch.Tensor:
+        """Allocate a 512-byte aligned, registered HBM staging buffer of ``staging_bytes``."""
+        device = self.kv_cache_tensor_ranges[0][2].device
+        # NDS needs a 512-byte aligned target address; keep the owner tensor and
+        # expose an aligned view of the requested size.
+        raw = torch.empty(staging_bytes + NDS_ALIGN_BYTES, dtype=torch.uint8, device=device)
+        skip = (-raw.data_ptr()) % NDS_ALIGN_BYTES
+        staging = raw[skip : skip + staging_bytes]
+        self.m_store.register_buffer([BufferDescriptor(address=staging.data_ptr(), size_bytes=staging_bytes)])
+        return staging
 
     def _register_dspark_prefix_cache(self, draft_caches: dict[str, torch.Tensor]) -> None:
         prefix_keys: DSparkPrefixKeys | None = getattr(self, "_dspark_prefix_keys", None)
@@ -689,6 +839,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 if self.pcp_size > 1:
                     get_pcp_group().barrier()
         self.current_layer = 0
+        self._layerwise_step_seq = getattr(self, "_layerwise_step_seq", 0) + 1
         self._dflash_save_pending = False
         self.layerwise_retrievers: list[Any] = []
         self.next_layer_to_submit = 0
@@ -990,6 +1141,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         object_size = sum(group_block_len) if group_block_len else self.page_size_bytes
         if object_size <= 0:
             raise RuntimeError(f"Layerwise object size must be positive, got {object_size}")
+        if getattr(self, "nds_direct_load", False):
+            object_size = -(-object_size // NDS_ALIGN_BYTES) * NDS_ALIGN_BYTES
         return object_size
 
     def _queue_layerwise_revoke_keys(self, keys: list[str]) -> None:
@@ -1833,6 +1986,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     compute_boundary=boundary,
                     uses_scheduler_lease=self._uses_scheduler_lease,
                     merged_layer_tasks=merged_layer_tasks,
+                    step_seq=getattr(self, "_layerwise_step_seq", 0),
                 )
             )
             return True

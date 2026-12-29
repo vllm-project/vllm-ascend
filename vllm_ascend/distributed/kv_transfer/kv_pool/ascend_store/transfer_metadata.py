@@ -38,6 +38,11 @@ class RequestTransferState:
     load_last_block_key: str | None = None
     store_masks: tuple[Sequence[bool] | None, ...] | None = None
     load_masks: tuple[Sequence[bool] | None, ...] | None = None
+    # NDS direct-load plan (layerwise GVA plane, memcache backend with UBSIO NDS
+    # enabled in the memcache config): group_id -> {request block index -> (pool key,
+    # object bytes)} for keys that only reside on SSD. Filled by
+    # GvaDataPlane._prepare_load_gvas and consumed by the receiving thread.
+    load_ssd_keys_by_group: list[dict[int, tuple[str, int]]] | None = None
     # Lazy list source for scheduler-built state. The np conversion is
     # deferred to the worker thread (first array access) so the scheduler
     # critical path never pays it; pickled, it shares identity with

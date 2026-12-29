@@ -612,6 +612,19 @@ class MemcacheBackend(Backend):
             return self.store.batch_get_key_info(keys, 0)
         return self.store.batch_get_key_info(keys)
 
+    def batch_get_key_info_storage(self, keys: list[str]) -> list[Any] | None:
+        """Key info without the layer-wise flag.
+
+        The layer-wise query rewarms SSD hits synchronously and never returns
+        storage-only descriptors, so a key whose only copy is on SSD looks missing
+        when DRAM cannot take the rewarm. The plain query (flag 0) reports the
+        storage tier object (size, gva 0) without touching DRAM.
+        """
+        if self._lazy_init and not self._store_initialized:
+            return []
+        assert self.store is not None
+        return self.store.batch_get_key_info(keys, 0)
+
     def batch_get_into_buffers(
         self,
         keys: list[str],
@@ -653,6 +666,52 @@ class MemcacheBackend(Backend):
             )
             logger.debug("Failed to get key details. keys=%s", keys)
             return None
+
+    def batch_get_into_hbm(self, keys: list[str], addrs: list[int], sizes: list[int]) -> list[int] | None:
+        """Whole-object reads straight into registered HBM buffers (G2L).
+
+        MetaService routes SSD-only keys to NDS when the reader is on the owner's
+        node with a valid file slot and the target is HBM; otherwise MemCache
+        rewarms the key into DRAM and copies from there, exactly like ``get()``.
+        Lengths are the exact object sizes (the LocalFS NDS route handles the
+        384-byte object header and unaligned tails itself); the HBM targets must
+        be 512-byte aligned, which the caller's staging packer guarantees.
+        """
+        if not (len(keys) == len(addrs) == len(sizes)):
+            raise ValueError(
+                f"batch_get_into_hbm shape mismatch: {len(keys)} keys, {len(addrs)} addrs, {len(sizes)} sizes"
+            )
+        if not keys:
+            return []
+        self.ensure_initialized()
+        assert self.store is not None
+        misaligned = [i for i, (addr, size) in enumerate(zip(addrs, sizes, strict=True)) if addr % 512 or size <= 0]
+        if misaligned:
+            logger.error(
+                "batch_get_into_hbm: %d/%d entries have a non-512-byte-aligned address or a "
+                "non-positive size (first=%s)",
+                len(misaligned),
+                len(keys),
+                misaligned[:3],
+            )
+            return [-1] * len(keys)
+        try:
+            res = self.store.batch_get_into(keys, addrs, sizes, MmcDirect.COPY_G2L.value)
+            results = [int(value) for value in res]
+        except Exception as e:
+            logger.exception("batch_get_into_hbm failed for %d keys: %s", len(keys), e)
+            return None
+        failed = [code for code in results if code != 0]
+        if failed:
+            # -3020 MMC_SSD_NOT_AVAILABLE: no NDS route for this key (cross-node,
+            # slot 0, or NDS disabled); everything else is a real read error.
+            logger.error(
+                "batch_get_into_hbm: %d/%d keys failed, error_codes=%s",
+                len(failed),
+                len(keys),
+                sorted(set(failed)),
+            )
+        return results
 
     def batch_is_readable(self, keys: list[str]) -> list[bool]:
         """Map valid MemCache GVA metadata to the common readability contract."""
