@@ -236,6 +236,19 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
 
 class AscendGDNRecoverSSMAttentionBackend(AscendGDNAttentionBackend):
     @staticmethod
+    def supports_device_commit_lengths(builder, cache_config) -> bool:
+        """Unaligned recovery uses device page IDs, query offsets and accepted counts.
+
+        Aligned recovery also needs the computed-token count at block boundaries.
+        The caller must independently check all target and draft consumers.
+        """
+        return (
+            type(builder) is AscendGDNRecoverSSMMetadataBuilder
+            and getattr(cache_config, "use_replayssm", False)
+            and get_mamba_cache_mode(cache_config) == "none"
+        )
+
+    @staticmethod
     def get_name() -> str:
         return "GDN_RECOVERSSM"
 

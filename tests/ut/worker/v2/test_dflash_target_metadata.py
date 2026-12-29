@@ -55,6 +55,34 @@ def test_mixed_and_partially_owned_groups(runner):
     assert not enabled
 
 
+def test_native_recover_device_lengths(runner):
+    from vllm_ascend.attention.gdn_recoverssm_metadata import (
+        AscendGDNRecoverSSMAttentionBackend,
+        AscendGDNRecoverSSMMetadataBuilder,
+    )
+
+    config = runner.cache_config
+    group = runner.attn_groups[2][0]
+    group.backend = AscendGDNRecoverSSMAttentionBackend
+    builder = object.__new__(AscendGDNRecoverSSMMetadataBuilder)
+    group.metadata_builders = [builder]
+    qfa = runner.attn_groups[0][0].metadata_builders[0]
+
+    assert not group.backend.supports_device_commit_lengths(builder, config)
+    config.use_replayssm = True
+    assert tm.configure_target_groups(runner, {"draft"})[1]
+    assert qfa.device_only_qfa_lengths
+
+    group.metadata_builders.append(object())
+    assert not tm.configure_target_groups(runner, {"draft"})[1]
+    assert not qfa.device_only_qfa_lengths
+
+    group.metadata_builders.pop()
+    config.enable_prefix_caching = True
+    assert not group.backend.supports_device_commit_lengths(builder, config)
+    assert not tm.configure_target_groups(runner, {"draft"})[1]
+
+
 def test_recover_requires_every_builder(runner):
     runner.cache_config.use_replayssm = True
     group = runner.attn_groups[2][0]
