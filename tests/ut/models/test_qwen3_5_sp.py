@@ -2,13 +2,14 @@
 """Dense sequence parallelism for the Qwen3.5 family (FlashComm SP switch)."""
 
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
-from vllm_ascend.patch.worker import patch_qwen3_5
-from vllm_ascend.patch.worker.patch_qwen3_5 import enable_dense_sp
+from vllm_ascend.models import qwen3_5, qwen3_5_sp
+from vllm_ascend.models.qwen3_5_sp import enable_dense_sp
 from vllm_ascend.utils import enable_sp
 
 
@@ -97,13 +98,13 @@ class TestEnableDenseSp:
         # their GDN stack instead), so the predicate must stay off there.
         monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)
         profile = SimpleNamespace(supports=lambda capability: False)
-        monkeypatch.setattr(patch_qwen3_5, "get_current_hardware_profile", lambda: profile)
+        monkeypatch.setattr(qwen3_5_sp, "get_current_hardware_profile", lambda: profile)
         assert not enable_dense_sp(_make_vllm_config())
         assert not enable_sp(_make_vllm_config())
 
 
 def _make_layer(layer_type: str = "full_attention", mlp=None, upstream_sp: bool = False):
-    layer = object.__new__(patch_qwen3_5.AscendQwen3_5DecoderLayer)
+    layer = object.__new__(qwen3_5.AscendQwen3_5DecoderLayer)
     layer.layer_type = layer_type
     layer.use_attn_reduce_scatter_for_moe = upstream_sp
     if layer_type == "linear_attention":
@@ -114,44 +115,26 @@ def _make_layer(layer_type: str = "full_attention", mlp=None, upstream_sp: bool 
     return layer
 
 
-def _run_layer_init(layer, vllm_config, layer_type, dense_sp: bool):
-    def _fake_original_init(_layer, _vllm_config, _layer_type, prefix=""):
-        del _layer, _vllm_config, _layer_type, prefix
-
-    with (
-        patch.object(patch_qwen3_5, "_QWEN3_5_LAYER_ORIGINAL_INIT", _fake_original_init),
-        patch.object(patch_qwen3_5, "enable_dense_sp", return_value=dense_sp),
-    ):
-        patch_qwen3_5._qwen3_5_decoder_layer_init_with_dense_sp(layer, vllm_config, layer_type)
-
-
 class TestDenseSpLayerInit:
     def test_full_attention_layer_flips_to_sequence_parallel(self):
         layer = _make_layer("full_attention")
-        _run_layer_init(layer, _make_vllm_config(), "full_attention", dense_sp=True)
+        layer.configure_dense_sp()
         assert layer.use_attn_reduce_scatter_for_moe is True
         assert layer.self_attn.o_proj.reduce_results is False
         assert layer.mlp.down_proj.reduce_results is False
 
     def test_linear_attention_layer_flips_out_proj(self):
         layer = _make_layer("linear_attention")
-        _run_layer_init(layer, _make_vllm_config(), "linear_attention", dense_sp=True)
+        layer.configure_dense_sp()
         assert layer.use_attn_reduce_scatter_for_moe is True
         assert layer.linear_attn.out_proj.reduce_results is False
         assert layer.mlp.down_proj.reduce_results is False
-
-    def test_noop_without_dense_sp(self):
-        layer = _make_layer("full_attention")
-        _run_layer_init(layer, _make_vllm_config(), "full_attention", dense_sp=False)
-        assert layer.use_attn_reduce_scatter_for_moe is False
-        assert layer.self_attn.o_proj.reduce_results is True
-        assert layer.mlp.down_proj.reduce_results is True
 
     def test_noop_when_upstream_sp_moe_already_active(self):
         layer = _make_layer("full_attention", upstream_sp=True)
         layer.self_attn.o_proj.reduce_results = False
         layer.mlp.down_proj.reduce_results = True  # MoE block keeps its own layout
-        _run_layer_init(layer, _make_vllm_config(), "full_attention", dense_sp=True)
+        layer.configure_dense_sp()
         assert layer.use_attn_reduce_scatter_for_moe is True
         assert layer.self_attn.o_proj.reduce_results is False
         assert layer.mlp.down_proj.reduce_results is True
@@ -161,7 +144,9 @@ class _ForwardLayer(SimpleNamespace):
     """Test double that avoids nn.Module metaclass issues on CI."""
 
     def forward(self, hidden_states, residual, positions=None, **kwargs):
-        return patch_qwen3_5.AscendQwen3_5DecoderLayer.forward(self, hidden_states, residual, positions, **kwargs)
+        return qwen3_5.AscendQwen3_5DecoderLayer.forward(
+            cast(qwen3_5.AscendQwen3_5DecoderLayer, self), hidden_states, residual, positions, **kwargs
+        )
 
 
 def _make_forward_layer(layer_type: str = "full_attention", use_sp: bool = True, mlp=None):
@@ -200,8 +185,8 @@ class TestSpDecoderLayerForward:
         gathered = torch.full((4, 2), 1.0)
 
         with (
-            patch.object(patch_qwen3_5, "sp_all_gather", return_value=gathered) as all_gather,
-            patch.object(patch_qwen3_5, "sp_reduce_scatter", side_effect=lambda x: x[:2]) as reduce_scatter,
+            patch.object(qwen3_5, "sp_all_gather", return_value=gathered) as all_gather,
+            patch.object(qwen3_5, "sp_reduce_scatter", side_effect=lambda x: x[:2]) as reduce_scatter,
         ):
             output, out_residual = layer.forward(
                 hidden_states=hidden,
@@ -227,8 +212,8 @@ class TestSpDecoderLayerForward:
         gathered = torch.full((4, 2), 1.0)
 
         with (
-            patch.object(patch_qwen3_5, "sp_all_gather", return_value=gathered),
-            patch.object(patch_qwen3_5, "sp_reduce_scatter", side_effect=lambda x: x[:2]),
+            patch.object(qwen3_5, "sp_all_gather", return_value=gathered),
+            patch.object(qwen3_5, "sp_reduce_scatter", side_effect=lambda x: x[:2]),
         ):
             layer.forward(
                 hidden_states=torch.zeros(2, 2),
@@ -243,10 +228,10 @@ class TestSpDecoderLayerForward:
         wrapped_output = torch.full((2, 2), 7.0)
 
         with (
-            patch.object(patch_qwen3_5, "sp_all_gather", return_value=torch.full((4, 2), 1.0)),
-            patch.object(patch_qwen3_5, "sp_reduce_scatter", side_effect=lambda x: x[:2]),
+            patch.object(qwen3_5, "sp_all_gather", return_value=torch.full((4, 2), 1.0)),
+            patch.object(qwen3_5, "sp_reduce_scatter", side_effect=lambda x: x[:2]),
             patch.object(
-                patch_qwen3_5,
+                qwen3_5,
                 "_sequence_parallel_dense_mlp_forward",
                 return_value=wrapped_output,
             ) as dense_mlp,
@@ -274,9 +259,9 @@ class TestSpDecoderLayerForward:
         layer = _make_forward_layer("full_attention", use_sp=True, mlp=moe)
 
         with (
-            patch.object(patch_qwen3_5, "sp_all_gather", return_value=torch.full((4, 2), 1.0)),
-            patch.object(patch_qwen3_5, "sp_reduce_scatter", side_effect=lambda x: x[:2]),
-            patch.object(patch_qwen3_5, "Qwen3NextSparseMoeBlock", _FakeMoEBlock),
+            patch.object(qwen3_5, "sp_all_gather", return_value=torch.full((4, 2), 1.0)),
+            patch.object(qwen3_5, "sp_reduce_scatter", side_effect=lambda x: x[:2]),
+            patch.object(qwen3_5, "Qwen3NextSparseMoeBlock", _FakeMoEBlock),
         ):
             layer.forward(
                 hidden_states=torch.zeros(2, 2),
@@ -297,8 +282,8 @@ class TestSpDecoderLayerForward:
         layer = _make_forward_layer("full_attention", use_sp=False, mlp=_mlp)
 
         with (
-            patch.object(patch_qwen3_5, "sp_all_gather") as all_gather,
-            patch.object(patch_qwen3_5, "sp_reduce_scatter") as reduce_scatter,
+            patch.object(qwen3_5, "sp_all_gather") as all_gather,
+            patch.object(qwen3_5, "sp_reduce_scatter") as reduce_scatter,
         ):
             output, out_residual = layer.forward(
                 hidden_states=torch.zeros(4, 2),
@@ -351,32 +336,44 @@ class TestSequenceParallelDenseMlp:
         mlp.down_proj.side_effect = _down
 
         with (
-            patch.object(patch_qwen3_5, "sp_all_gather", side_effect=_all_gather),
-            patch.object(patch_qwen3_5, "sp_reduce_scatter", side_effect=_reduce_scatter),
+            patch.object(qwen3_5, "sp_all_gather", side_effect=_all_gather),
+            patch.object(qwen3_5, "sp_reduce_scatter", side_effect=_reduce_scatter),
         ):
-            output = patch_qwen3_5._sequence_parallel_dense_mlp_forward(mlp, shard)
+            output = qwen3_5._sequence_parallel_dense_mlp_forward(mlp, shard)
 
         assert order == ["all_gather", "gate_up_proj", "act_fn", "down_proj", "reduce_scatter"]
         assert output.shape[0] == 2
 
 
-class TestPatchInstallation:
-    def test_decoder_layer_forward_and_init_are_installed(self):
-        assert patch_qwen3_5.Qwen3_5DecoderLayer.forward is patch_qwen3_5.AscendQwen3_5DecoderLayer.forward
-        assert patch_qwen3_5.Qwen3_5DecoderLayer.__init__ is patch_qwen3_5._qwen3_5_decoder_layer_init_with_dense_sp
+@pytest.mark.parametrize("dense_sp", [False, True])
+def test_adapt_local_decoder_preserves_weights_and_context(dense_sp, monkeypatch):
+    monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)
 
-    def test_installed_init_calls_through_to_upstream(self):
-        calls = []
+    def empty_module(cls):
+        module = object.__new__(cls)
+        torch.nn.Module.__init__(module)
+        return module
 
-        def _fake_original_init(layer, vllm_config, layer_type, prefix=""):
-            calls.append((vllm_config, layer_type, prefix))
-
-        layer = _make_layer("full_attention")
-        config = _make_vllm_config()
-        with (
-            patch.object(patch_qwen3_5, "_QWEN3_5_LAYER_ORIGINAL_INIT", _fake_original_init),
-            patch.object(patch_qwen3_5, "enable_dense_sp", return_value=False),
-        ):
-            patch_qwen3_5.Qwen3_5DecoderLayer.__init__(layer, config, "full_attention", prefix="model.layers.0")
-
-        assert calls == [(config, "full_attention", "model.layers.0")]
+    layer = empty_module(qwen3_5.Qwen3_5DecoderLayer)
+    layer.layer_type = "full_attention"
+    layer.use_attn_reduce_scatter_for_moe = False
+    layer.self_attn = empty_module(qwen3_5.Qwen3NextAttention)
+    layer.self_attn.config = SimpleNamespace(model_type="qwen3_5_text")
+    layer.self_attn.rotary_emb = SimpleNamespace(mrope_section=[11, 11, 10])
+    layer.self_attn.attn = registered_attention = torch.nn.Identity()
+    layer.self_attn.o_proj = torch.nn.Linear(4, 4)
+    layer.self_attn.o_proj.reduce_results = True
+    layer.mlp = SimpleNamespace(down_proj=SimpleNamespace(reduce_results=True))
+    placeholder = torch.nn.Identity()
+    layers = torch.nn.ModuleList([layer, placeholder])
+    weights = dict(layers.named_parameters())
+    qwen3_5._adapt_decoder_layers(layers, _make_vllm_config(enable_flashcomm1=dense_sp))
+    assert isinstance(layers[0], qwen3_5.AscendQwen3_5DecoderLayer)
+    assert layers[0].use_attn_reduce_scatter_for_moe is dense_sp
+    assert layers[0].self_attn.o_proj.reduce_results is not dense_sp
+    assert layers[0].mlp.down_proj.reduce_results is not dense_sp
+    assert isinstance(layers[0].self_attn, qwen3_5.AscendQwen3NextAttention)
+    assert layers[0].self_attn.attn is registered_attention
+    assert layers[1] is placeholder
+    assert dict(layers.named_parameters()) == weights
+    assert qwen3_5.Qwen3_5DecoderLayer.forward is not qwen3_5.AscendQwen3_5DecoderLayer.forward

@@ -15,7 +15,7 @@
 # limitations under the License.
 #
 
-from functools import lru_cache, partial, wraps
+from functools import lru_cache, partial
 from inspect import signature
 
 import torch
@@ -28,10 +28,13 @@ from fla_npu.ops.ascendc import (
 )
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.linear import LinearMethodBase
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
+from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.model_executor.utils import replace_parameter
 from vllm.third_party.flash_linear_attention.ops.fused_recurrent import fused_recurrent_gated_delta_rule
@@ -53,7 +56,12 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
+from vllm_ascend.models.qwen_gdn_recoverssm import _uses_gdn_recoverssm
+from vllm_ascend.ops.gdn_checkpoint import (
+    ensure_gdn_checkpoint_workspace,
+    initialize_gdn_checkpoints,
+    run_gdn_checkpoint_prefill,
+)
 from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fla_fused_gdn_prepare
@@ -149,6 +157,28 @@ def refresh_recurrent_gate_biases(model: nn.Module) -> None:
         _refresh_recurrent_gate_bias(layer)
 
 
+class _PackedConvLinearMethod(LinearMethodBase):
+    """Refresh derived GDN tensors after the linear method processes each load."""
+
+    def __init__(self, method: LinearMethodBase, owner: nn.Module) -> None:
+        self.method = method
+        self.owner = owner
+        self.requires_device_loading = method.requires_device_loading
+        self.uses_meta_device = method.uses_meta_device
+        self.supports_pre_processed_weights = method.supports_pre_processed_weights
+
+    def create_weights(self, layer: nn.Module, *args, **kwargs) -> None:
+        self.method.create_weights(layer, *args, **kwargs)
+
+    def apply(self, layer: nn.Module, *args, **kwargs) -> torch.Tensor:
+        return self.method.apply(layer, *args, **kwargs)
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        self.method.process_weights_after_loading(layer)
+        _pack_conv_weights(layer)
+        _refresh_recurrent_gate_bias(self.owner)
+
+
 def initialize_packed_conv_weight(layer: nn.Module) -> None:
     """Register the packed weight and repack it after every source load."""
     conv1d = _get_base_conv1d(layer)
@@ -183,20 +213,8 @@ def initialize_packed_conv_weight(layer: nn.Module) -> None:
         )
 
     quant_method = getattr(conv1d, "quant_method", None)
-    if quant_method is None:
-        return
-    process_weights_after_loading = getattr(quant_method, "process_weights_after_loading", None)
-    if process_weights_after_loading is None:
-        return
-
-    @wraps(process_weights_after_loading)
-    def process_weights_and_pack(*args, **kwargs):
-        result = process_weights_after_loading(*args, **kwargs)
-        _pack_conv_weights(conv1d)
-        _refresh_recurrent_gate_bias(layer)
-        return result
-
-    quant_method.process_weights_after_loading = process_weights_and_pack
+    if quant_method is not None and not isinstance(quant_method, _PackedConvLinearMethod):
+        conv1d.quant_method = _PackedConvLinearMethod(quant_method, layer)
 
 
 def _get_packed_conv_weights(layer: nn.Module) -> torch.Tensor:
@@ -407,7 +425,22 @@ def _rearrange_decode_qkv(
     )
 
 
-class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
+class AscendGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.use_gdn_recoverssm = _uses_gdn_recoverssm(self.vllm_config)
+        if self.use_gdn_recoverssm:
+            self.use_replayssm = False
+        initialize_packed_conv_weight(self)
+        initialize_gdn_checkpoints(self)
+
+    @staticmethod
+    def _replayssm_unsupported_reason(vllm_config: VllmConfig, beta_scale: float = 1.0) -> str | None:
+        # Ascend uses a separate RecoverSSM kernel for validated speculative configs.
+        if beta_scale == 1.0 and _uses_gdn_recoverssm(vllm_config):
+            return None
+        return QwenGatedDeltaNetAttention._replayssm_unsupported_reason(vllm_config, beta_scale)
+
     @torch.no_grad()
     def _pack_conv_weights(self) -> None:
         """Refresh the kernel-layout convolution parameter in place."""
