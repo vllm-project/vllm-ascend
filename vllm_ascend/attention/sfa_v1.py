@@ -1461,7 +1461,7 @@ class AscendSFAImpl(MLAAttentionImpl):
     def _resolve_glm_prefill_prolog(self) -> Callable | None:
         if self._quant_type is not AscendW8A8DynamicLinearMethod or not self.enable_sparse_sfa_c8:
             return None
-        if not self.use_rope or self.qk_rope_head_dim != 64 or self.c8_cache_dtype != torch.int8:
+        if self.qk_rope_head_dim != 64 or not self.use_rope or self.c8_cache_dtype != torch.int8:
             return None
         # Only arch22 has this kernel. Keep A5 on its native path even with FlashInfer installed.
         if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.STANDARD:
