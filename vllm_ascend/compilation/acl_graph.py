@@ -4,7 +4,7 @@
 import dataclasses
 import weakref
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack
 from typing import Any
 from unittest.mock import patch
 
@@ -21,6 +21,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
 from ..utils import super_kernel_scope, weak_ref_tensors
+from .triton_capture import allow_triton_block_batching_during_capture
 from .updatable_graph import (
     ContextSource,
     SharedSource,
@@ -49,32 +50,6 @@ def _is_stream_resource_capture_error(exc: RuntimeError) -> bool:
 def _is_old_hdk_capture_error(exc: RuntimeError) -> bool:
     message = str(exc).lower()
     return any(marker in message for marker in _OLD_HDK_CAPTURE_ERROR_MARKERS)
-
-
-@contextmanager
-def _allow_triton_block_batching_during_capture():
-    """Let piecewise prefill capture keep Triton's eager kernel selection.
-
-    Triton's Ascend backend refuses block-batched candidates while a stream is
-    capturing. The prefill warmup run has already selected/initialized the same
-    candidate for this fixed shape, and the guard only depends on static
-    pointers/scalars, so capturing that selected kernel preserves eager
-    numerics without changing decode capture behavior.
-    """
-    try:
-        from triton.backends.ascend import block_batching as _bb
-    except Exception:
-        yield
-        return
-    original = getattr(_bb, "_capture_state", None)
-    if original is None:
-        yield
-        return
-    _bb._capture_state = (lambda *args, **kwargs: False) if callable(original) else False
-    try:
-        yield
-    finally:
-        _bb._capture_state = original
 
 
 @dataclasses.dataclass
@@ -137,22 +112,18 @@ class ACLGraphWrapper:
         assert self.runtime_mode != CUDAGraphMode.NONE
 
         self.compilation_config = vllm_config.compilation_config
-        self.enable_super_kernel = get_ascend_config().ascend_compilation_config.enable_super_kernel
         ascend_comp = get_ascend_config().ascend_compilation_config
-        preserve_sizes = getattr(ascend_comp, "prefill_piecewise_preserve_block_batching_sizes", None)
-        self.preserve_prefill_block_batching = bool(
+        self.enable_super_kernel = ascend_comp.enable_super_kernel
+        self.preserve_prefill_block_batching_sizes: set[int] = set()
+        if (
             self.runtime_mode == CUDAGraphMode.PIECEWISE
-            and getattr(ascend_comp, "prefill_piecewise_preserve_triton_block_batching", False)
-        )
-        if preserve_sizes is None and self.preserve_prefill_block_batching:
-            # Default policy: only buckets newly added to the prefill grid keep
-            # eager block-batching numerics; baseline buckets stay unchanged.
-            prefill_sizes = getattr(self.compilation_config, "prefill_cudagraph_capture_token_sizes", None) or []
-            shared_sizes = getattr(self.compilation_config, "cudagraph_capture_sizes", None) or []
-            preserve_sizes = sorted({int(size) for size in prefill_sizes} - {int(size) for size in shared_sizes})
-        self.preserve_prefill_block_batching_sizes = (
-            None if preserve_sizes is None else {int(size) for size in preserve_sizes}
-        )
+            and ascend_comp.prefill_piecewise_preserve_triton_block_batching
+        ):
+            prefill_sizes = set(self.compilation_config.prefill_cudagraph_capture_token_sizes or [])
+            selected = ascend_comp.prefill_piecewise_preserve_block_batching_sizes
+            if selected is None:
+                selected = prefill_sizes.difference(self.compilation_config.cudagraph_capture_sizes or [])
+            self.preserve_prefill_block_batching_sizes = prefill_sizes.intersection(selected)
 
         self.first_run_finished = False
         self.is_debugging_mode = envs.VLLM_LOGGING_LEVEL == "DEBUG"
@@ -242,17 +213,9 @@ class ACLGraphWrapper:
                 get_offloader().sync_prev_onload()
                 forward_context.capturing = True
                 try:
-                    preserve_this_capture = self.preserve_prefill_block_batching and (
-                        self.preserve_prefill_block_batching_sizes is None
-                        or forward_context.batch_descriptor.num_tokens
-                        in self.preserve_prefill_block_batching_sizes
-                    )
-                    capture_ctx = (
-                        _allow_triton_block_batching_during_capture()
-                        if preserve_this_capture
-                        else nullcontext()
-                    )
-                    with capture_ctx, torch.npu.graph(aclgraph, pool=self.graph_pool):
+                    if batch_descriptor.num_tokens in self.preserve_prefill_block_batching_sizes:
+                        stack.enter_context(allow_triton_block_batching_during_capture())
+                    with torch.npu.graph(aclgraph, pool=self.graph_pool):
                         # `output` is managed by pytorch's aclgraph pool
                         with super_kernel_scope("full_model", self.enable_super_kernel):
                             output = self.runnable(*args, **kwargs)

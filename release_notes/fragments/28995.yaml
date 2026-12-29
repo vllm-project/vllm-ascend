@@ -1,0 +1,7 @@
+pr: 28995
+entries:
+  - category: performance
+    text: >-
+      For short Qwen4 prefills, set prefill_cudagraph_capture_token_sizes in the vLLM compilation config
+      and enable prefill_piecewise_preserve_triton_block_batching in ascend_compilation_config to retain
+      the warmed-up Triton kernels during piecewise ACL graph capture.
