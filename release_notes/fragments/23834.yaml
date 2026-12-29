@@ -1,5 +1,10 @@
 pr: 23834
 entries:
   - category: performance
-    text: Enabled the FLA-NPU fused chunk32 prefill path for GLM-5.3-Flash KDA on A5, while preserving chunk64 on other hardware generations.
+    text: >-
+      Accelerated GLM-5.3-Flash KDA prefill on Ascend A5 with the fused
+      FLA-NPU chunk32 path. In eager-mode benchmarks on eight Ascend 950
+      NPUs with PCP8, EP8, concurrency 32, and one output token per request,
+      mean time to first token (TTFT) was 2.60% lower for 4K inputs and
+      3.66% lower for 128K inputs compared with chunk64.
     hardware: [A5]
