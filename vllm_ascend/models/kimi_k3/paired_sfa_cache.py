@@ -27,6 +27,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models.kimi_k3.cache_config import make_kimi_cache_groups
 
@@ -273,3 +274,16 @@ def paired_sfa_cache_config(
         kv_cache_groups=list(kv_cache_groups),
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
+
+
+class KimiK31KVCacheConfigBuilder(AscendKVCacheConfigBuilder):
+    """Place paired SFA layers and their recurrent overlays."""
+
+    def _get_model_kv_cache_groups(self, vllm_config, layer_configs):
+        return paired_sfa_cache_groups(vllm_config, layer_configs)
+
+    def _build_model_kv_cache_config(self, vllm_config, kv_cache_groups, num_blocks):
+        return paired_sfa_cache_config(vllm_config, kv_cache_groups, num_blocks)
+
+    def _get_model_pool_bytes_per_block(self, vllm_config, kv_cache_groups):
+        return paired_sfa_pool_bytes(kv_cache_groups)

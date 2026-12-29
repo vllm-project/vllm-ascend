@@ -26,6 +26,7 @@ from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
@@ -479,3 +480,22 @@ def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -
         kv_cache_groups=groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
+
+
+class DeepseekV41KVCacheConfigBuilder(AscendKVCacheConfigBuilder):
+    """Plan stage-local V4.1 resource slots."""
+
+    def _get_model_kv_cache_groups(self, vllm_config, layer_configs):
+        if not is_deepseek_v41_cache([layer.spec for layer in layer_configs.values()]):
+            return None
+        return group_layer_configs(layer_configs)
+
+    def _build_model_kv_cache_config(self, vllm_config, kv_cache_groups, num_blocks):
+        if not is_deepseek_v41_cache(kv_cache_groups):
+            return None
+        return place_deepseek_v41_cache(vllm_config, kv_cache_groups, num_blocks)
+
+    def _get_model_pool_bytes_per_block(self, vllm_config, kv_cache_groups):
+        if not is_deepseek_v41_cache(kv_cache_groups):
+            return None
+        return get_deepseek_v41_pool_bytes_per_block(kv_cache_groups)

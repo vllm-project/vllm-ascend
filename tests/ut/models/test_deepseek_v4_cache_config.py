@@ -28,18 +28,14 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
 )
-from vllm_ascend.core.kv_cache_config_builder import (
-    AscendKVCacheConfigBuilder,
-    _get_kv_cache_config_deepseek_v4_main,
-    get_ascend_kv_cache_config_from_groups,
-)
 from vllm_ascend.models.deepseek_v4.cache_config import (
     DeepseekV4CacheLayout,
+    DeepseekV4KVCacheConfigBuilder,
     _get_kv_cache_groups_uniform_groups,
     deepseek_v4_pool_bytes_per_block,
     get_deepseek_v4_cache_layout,
     group_and_unify_kv_cache_specs,
-    is_deepseek_v4_groups,
+    materialize_deepseek_v4_tensors,
 )
 
 # dtype itemsize used throughout: torch.float16 -> 2 bytes.
@@ -188,9 +184,6 @@ def test_mtp_trailing_slot_is_placed_after_every_ordinary_bucket():
 
 
 def test_mtp_trailing_slot_materializes_after_ordinary_descriptors():
-    """Cross-check: the layout's bucketing matches what the tensor
-    materializer (_get_kv_cache_config_deepseek_v4_main)
-    actually builds, without re-deriving the geometry a second time."""
     small = _mla_spec(block_size=16, head_size=4)  # page 128
     large = _mla_spec(block_size=16, head_size=8)  # page 256
     group = _uniform_group(
@@ -200,7 +193,9 @@ def test_mtp_trailing_slot_materializes_after_ordinary_descriptors():
     layout = get_deepseek_v4_cache_layout([group])
     expected_num_blocks = 5
 
-    config = _get_kv_cache_config_deepseek_v4_main(_vllm_config_no_override(), [group], expected_num_blocks)
+    config = DeepseekV4KVCacheConfigBuilder().get_kv_cache_config_from_groups(
+        _vllm_config_no_override(), _builder_groups([group]), expected_num_blocks
+    )
     tensors = config.kv_cache_tensors
 
     assert config.num_blocks == expected_num_blocks
@@ -230,30 +225,19 @@ def test_mtp_trailing_slot_materializes_after_ordinary_descriptors():
 # --- exact and insufficient memory budgets ------------------------------------
 
 
-def test_exact_memory_budget_yields_requested_num_blocks():
-    spec = _mla_spec(block_size=16, head_size=8)  # page 256
-    group = _uniform_group({"attn.0": spec})
-    layout = get_deepseek_v4_cache_layout([group])
-    assert layout.pool_bytes_per_block == 256
-
-    num_blocks = (256 * 9) // deepseek_v4_pool_bytes_per_block([group])
-    config = _get_kv_cache_config_deepseek_v4_main(_vllm_config_no_override(), [group], num_blocks)
-    assert config.num_blocks == 9
-
-
-def test_insufficient_memory_budget_floors_to_zero_blocks():
-    spec = _mla_spec(block_size=16, head_size=8)  # page 256
-    group = _uniform_group({"attn.0": spec})
-
-    num_blocks = 255 // deepseek_v4_pool_bytes_per_block([group])
-    config = _get_kv_cache_config_deepseek_v4_main(_vllm_config_no_override(), [group], num_blocks)
-    tensors = config.kv_cache_tensors
-
-    assert config.num_blocks == 0
-    # Geometry is still materialized at num_blocks=0: zero-sized descriptors,
-    # not a crash or a silently dropped layer.
-    assert [t.layers for t in tensors] == [["attn.0"]]
-    assert all(t.size == 0 for t in tensors)
+@pytest.mark.parametrize("budget, blocks", [(256 * 9, 9), (255, 0)])
+def test_single_layer_budget_preserves_descriptors(budget, blocks):
+    spec = _mla_spec(block_size=16, head_size=8)
+    groups = _builder_groups([KVCacheGroupSpec(["attn.0"], spec)])
+    builder = DeepseekV4KVCacheConfigBuilder()
+    runtime = _vllm_config_no_override()
+    divisor = builder._get_pool_bytes_per_block(runtime, groups)
+    assert divisor == 256
+    config = builder.get_kv_cache_config_from_groups(runtime, groups, budget // divisor)
+    assert config.num_blocks == blocks
+    (tensor,) = config.kv_cache_tensors
+    assert tensor.layers == ["attn.0"]
+    assert tensor.size == blocks * divisor
 
 
 # --- deterministic ordering and aliasing between cache groups -----------------
@@ -273,9 +257,7 @@ def test_layout_is_deterministic_and_bucket_mapping_is_read_only():
         layout_a.bucketed[0][256] = ("mutated",)  # type: ignore[index]
 
 
-@pytest.mark.parametrize("entry_point", ["builder", "direct"])
-def test_aliased_groups_materialize_the_same_tuple_slot(entry_point):
-    """Both entry points preserve aliasing and the trailing MTP slot."""
+def test_aliased_groups_materialize_the_same_tuple_slot():
     small = _mla_spec(block_size=16, head_size=4)  # page 128
     large = _mla_spec(block_size=16, head_size=8)  # page 256
     mtp_layer = "model.mtp.layers.0.self_attn"
@@ -284,15 +266,10 @@ def test_aliased_groups_materialize_the_same_tuple_slot(entry_point):
         _uniform_group({"large_alias": large}),
     ]
     vllm_config = _vllm_config_no_override()
-    vllm_config.cache_config.prefix_cache_retention_interval = None
-    vllm_config.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v4"))
 
-    if entry_point == "builder":
-        config = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(
-            vllm_config, _builder_groups(groups), num_blocks=5
-        )
-    else:
-        config = get_ascend_kv_cache_config_from_groups(vllm_config, groups, num_blocks=5)
+    config = DeepseekV4KVCacheConfigBuilder().get_kv_cache_config_from_groups(
+        vllm_config, _builder_groups(groups), num_blocks=5
+    )
 
     assert config.num_blocks == 5
     assert len(config.kv_cache_tensors) == 4
@@ -309,13 +286,11 @@ def test_admission_matches_materialized_bytes_with_smaller_mtp_page(monkeypatch)
     large = _mla_spec(block_size=16, head_size=8)
     groups = [_uniform_group({"large.0": large, "large.1": large, "model.mtp.layers.0.self_attn": small})]
     config = _vllm_config_no_override()
-    config.cache_config.prefix_cache_retention_interval = None
-    config.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v4"))
     config.kv_transfer_config = SimpleNamespace()
     groups = _builder_groups(groups)
     monkeypatch.setattr(type(groups[0]), "max_allocated_blocks_per_request", lambda self, config: 5)
 
-    builder = AscendKVCacheConfigBuilder()
+    builder = DeepseekV4KVCacheConfigBuilder()
     admission_bytes = kv_cache_planning._max_memory_usage_bytes_from_groups(builder, config, groups)
     materialized = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=5)
 
@@ -343,12 +318,9 @@ def test_mtp_only_worker_preserves_canonical_buckets():
     canonical = _uniform_group({"small": small, "large": large}).kv_cache_spec
     groups = [KVCacheGroupSpec([], canonical), _uniform_group({mtp: large})]
 
-    assert deepseek_v4_pool_bytes_per_block(groups) == 384
-    num_blocks = 1920 // deepseek_v4_pool_bytes_per_block(groups)
-    config = _get_kv_cache_config_deepseek_v4_main(_vllm_config_no_override(), groups, num_blocks)
-
-    assert config.num_blocks == 5
-    (tensor,) = config.kv_cache_tensors
+    layout = get_deepseek_v4_cache_layout(groups)
+    assert layout.pool_bytes_per_block == 384
+    (tensor,) = materialize_deepseek_v4_tensors(layout, num_blocks=5)
     assert tensor.layers == [mtp]
     assert (tensor.size, tensor.offset, tensor.layer_stride, tensor.block_stride) == (1920, 640, 0, 256)
 
@@ -365,20 +337,19 @@ def test_unequal_rank_budgets_share_admission_and_descriptor_geometry():
         _uniform_group({"swa": swa, mtp: swa}),
     ]
     config = _vllm_config_no_override()
-    config.cache_config.prefix_cache_retention_interval = None
-    config.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v4"))
-    builder = AscendKVCacheConfigBuilder()
-    divisor = builder._get_pool_bytes_per_block(config, _builder_groups(groups))
+    builder = DeepseekV4KVCacheConfigBuilder()
+    groups = _builder_groups(groups)
+    divisor = builder._get_pool_bytes_per_block(config, groups)
     assert divisor == 768
     budgets = [3840, 6143]
-    rank_configs = [get_ascend_kv_cache_config_from_groups(config, groups, budget // divisor) for budget in budgets]
+    rank_configs = [builder.get_kv_cache_config_from_groups(config, groups, budget // divisor) for budget in budgets]
     assert [rank.num_blocks for rank in rank_configs] == [5, 7]
-    assert get_ascend_kv_cache_config_from_groups(config, groups, (budgets[0] - 1) // divisor).num_blocks == 4
+    assert builder.get_kv_cache_config_from_groups(config, groups, (budgets[0] - 1) // divisor).num_blocks == 4
     for rank in rank_configs:
         assert {tensor.size for tensor in rank.kv_cache_tensors} == {divisor * rank.num_blocks}
     minimum = min(rank.num_blocks for rank in rank_configs)
     for rank in rank_configs:
-        normalized = builder.get_kv_cache_config_from_groups(config, _builder_groups(rank.kv_cache_groups), minimum)
+        normalized = builder.get_kv_cache_config_from_groups(config, rank.kv_cache_groups, minimum)
         assert normalized.num_blocks == 5
         assert {
             tuple(t.layers): (t.size, t.offset, t.layer_stride, t.block_stride) for t in normalized.kv_cache_tensors
@@ -448,37 +419,13 @@ def test_padded_physical_pages_align_swa_bucket_to_full_mla_bucket():
     assert 64 not in swa_bucket
 
 
-def test_kimi_k3_like_groups_are_not_classified_as_deepseek_v4():
-    """Kimi-K3's mixed-group cache never sets model_version="deepseek_v4";
-    this module must not claim it, since Kimi-K3 plans its own geometry in
-    ``vllm_ascend.models.kimi_k3`` and never builds a DeepseekV4CacheLayout."""
-    spec = LegacyMLAAttentionSpec(
-        block_size=384,
-        num_kv_heads=1,
-        head_size=8,
-        dtype=_DTYPE,
-        tokens_per_state=1,
-        model_version=None,
-    )
-    group = _uniform_group({"model.layers.0.self_attn.attn": spec})
-
-    assert is_deepseek_v4_groups([group]) is False
-
-
-@pytest.mark.parametrize(
-    ("groups", "expected"),
-    [
-        pytest.param([], False, id="empty-groups"),
-        pytest.param(
-            [
-                _uniform_group(
-                    {"attn.0": _mla_spec(block_size=16, head_size=8)},
-                )
-            ],
-            True,
-            id="single-deepseek-v4-group",
-        ),
-    ],
-)
-def test_is_deepseek_v4_groups(groups, expected):
-    assert is_deepseek_v4_groups(groups) is expected
+@pytest.mark.parametrize("window_only", [False, True])
+def test_unmixed_specs_keep_core_grouping(window_only):
+    if window_only:
+        specs = {
+            "window.0": _swa_spec(block_size=16, head_size=4, sliding_window=32),
+            "window.1": _swa_spec(block_size=32, head_size=4, sliding_window=32),
+        }
+    else:
+        specs = {"full": _mla_spec(block_size=16, head_size=4)}
+    assert group_and_unify_kv_cache_specs(specs) is None

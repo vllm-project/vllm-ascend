@@ -30,8 +30,8 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
 )
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.step5.cache_config import (
+    Step5KVCacheConfigBuilder,
     _padded_page,
     get_step5_kv_cache_config_from_groups,
     get_step5_kv_cache_groups,
@@ -162,7 +162,6 @@ def _vllm_config(max_model_len: int = 8192, num_gpu_blocks_override: int | None 
 
 
 def _planner_vllm_config():
-    """Config for builder/planner dispatch: they read hf_config.model_type."""
     config = _vllm_config()
     config.model_config.hf_config = SimpleNamespace(model_type="step5")
     config.model_config.hf_text_config = config.model_config.hf_config
@@ -344,31 +343,31 @@ def test_config_from_groups_ring_only_layout_stacks_from_byte_zero() -> None:
 def test_builder_and_generic_planner_dispatch_step5_groups_to_step5_planner() -> None:
     planning = pytest.importorskip("vllm.v1.core.kv_cache_planning")
     vllm_config = _planner_vllm_config()
-    groups = _planned_groups()
+    groups = _manager_groups(_planned_groups())
     envelope = 2 * MAIN_PAGE + 2 * SUMMARY_PAGE
 
-    builder = AscendKVCacheConfigBuilder.__new__(AscendKVCacheConfigBuilder)
+    builder = Step5KVCacheConfigBuilder()
     assert builder._get_pool_bytes_per_block(vllm_config, groups) == envelope
     planned = builder.get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=7)
     assert planned.num_blocks == 7
     expected_usage = (64 + 65 + 1) * envelope
-    assert planning._max_memory_usage_bytes_from_groups(builder, vllm_config, _manager_groups(groups)) == expected_usage
+    assert planning._max_memory_usage_bytes_from_groups(builder, vllm_config, groups) == expected_usage
 
 
 def test_builder_pool_bytes_keeps_default_layout_without_step5_aux_layers() -> None:
     """Groups without Step5 auxiliary layers must not hit the step5 divisor:
     the builder leaves the layout to the upstream default (no custom
     per-block bytes)."""
-    builder = AscendKVCacheConfigBuilder.__new__(AscendKVCacheConfigBuilder)
+    builder = Step5KVCacheConfigBuilder()
     vllm_config = _planner_vllm_config()
 
     plain_groups = [KVCacheGroupSpec([L0], _main_spec()), KVCacheGroupSpec([L1], _sw_spec())]
-    assert builder._get_pool_bytes_per_block(vllm_config, plain_groups) is None
+    assert builder._get_pool_bytes_per_block(vllm_config, _manager_groups(plain_groups)) is None
 
     # Adding one summary layer flips the same groups onto the step5 envelope.
     merged = UniformTypeKVCacheSpecs.from_specs({L0: _main_spec(), SUMMARY0: _summary_spec()})
     step_groups = [KVCacheGroupSpec([L0, SUMMARY0], merged), KVCacheGroupSpec([L1], _sw_spec())]
-    assert builder._get_pool_bytes_per_block(vllm_config, step_groups) == MAIN_PAGE + SUMMARY_PAGE
+    assert builder._get_pool_bytes_per_block(vllm_config, _manager_groups(step_groups)) == MAIN_PAGE + SUMMARY_PAGE
 
 
 def test_step5_builder_characterization() -> None:
@@ -382,7 +381,7 @@ def test_step5_builder_characterization() -> None:
     from tests.ut.kvpp_utils import make_layer_cache_configs
 
     specs = _step5_kv_cache_spec()
-    builder = AscendKVCacheConfigBuilder()
+    builder = Step5KVCacheConfigBuilder()
     inputs = make_layer_cache_configs(specs)
     groups = builder.get_kv_cache_groups(vllm_config, inputs)
     plan = builder.get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=3)

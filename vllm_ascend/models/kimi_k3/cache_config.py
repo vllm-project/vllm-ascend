@@ -14,6 +14,8 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+
 _KIMI_K3_TARGET_LAYER_PREFIX = "language_model.model.layers."
 _KIMI_K3_DRAFT_LAYER_PREFIX = "model.layers."
 
@@ -113,3 +115,13 @@ def _get_kimi_k3_dspark_mixed_kv_cache_groups(
         [len(group.layer_names) for group in groups[1:]],
     )
     return groups
+
+
+class KimiK3KVCacheConfigBuilder(AscendKVCacheConfigBuilder):
+    """Share a full-history block table with compatible DSpark drafts."""
+
+    def _get_model_kv_cache_groups(self, vllm_config, layer_configs):
+        speculative = vllm_config.speculative_config
+        if speculative is None or speculative.method != "dspark":
+            return None
+        return _get_kimi_k3_dspark_mixed_kv_cache_groups(layer_configs)

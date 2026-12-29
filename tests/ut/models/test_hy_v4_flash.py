@@ -41,7 +41,11 @@ from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.models.deepseek_v41.engram import npu
 from vllm_ascend.models.deepseek_v41.engram.npu import SharedUvaBuffer
 from vllm_ascend.models.hy_v4_flash import attention, attention_backend, engram
-from vllm_ascend.models.hy_v4_flash.config import PACKED_CACHE_FORMAT, PackedSlidingWindowSpec
+from vllm_ascend.models.hy_v4_flash.config import (
+    PACKED_CACHE_FORMAT,
+    HY4FlashKVCacheConfigBuilder,
+    PackedSlidingWindowSpec,
+)
 from vllm_ascend.models.hy_v4_flash.engram import (
     FlashEngram,
     FlashNgramHashState,
@@ -939,8 +943,6 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-
     resolved = []
 
     def resolve(*args):
@@ -980,7 +982,7 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     assert all(isinstance(config.spec, MLAAttentionSpec) and config.spec.dtype == dtype for config in configs.values())
     assert all(not isinstance(config.spec, SlidingWindowMLASpec) for config in configs.values())
     full = configs["layer.0"].spec
-    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, configs, resolve_dcp_interleave=False)
+    groups = HY4FlashKVCacheConfigBuilder().get_kv_cache_groups(runtime, configs, resolve_dcp_interleave=False)
     assert len(resolved) == 1 and len(groups) == 7
     assert [group.layer_names for group in groups] == [
         [f"layer.{index}" for index in range(start, start + 6)] for start in range(0, 42, 6)
@@ -1015,9 +1017,9 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     assert all(torch.all(layers[f"layer.{index}"].kv_cache[0] == 9) for index in range(0, 42, 6))
     assert not layers["layer.1"].kv_cache.any()
 
-    # Pool sizing lives on AscendKVCacheConfigBuilder and unified allocation
+    # Pool sizing lives on HY4FlashKVCacheConfigBuilder and unified allocation
     # requires an opted-in model type, compatible layout, and capable backends.
-    assert AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(runtime, groups) == 6 * full.page_size_bytes
+    assert HY4FlashKVCacheConfigBuilder()._get_pool_bytes_per_block(runtime, groups) == 6 * full.page_size_bytes
     _, _, attn_groups = attn_utils._resolve_cache_attention_groups(runtime, config, [64] * 7)
     original_model_type = runtime.model_config.hf_text_config.model_type
     for layout, model_type, expected in (
@@ -1261,7 +1263,6 @@ def test_decode_index_pages_overlay_in_kv_budget(c8):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
     from vllm_ascend.models.hy_v4_flash.config import get_hy4_kv_cache_bytes_per_block
 
     cache = torch.zeros(2, 1, 64, 1000, dtype=torch.uint8)
@@ -1285,7 +1286,7 @@ def test_decode_index_pages_overlay_in_kv_budget(c8):
     per_slot = (64 // 4) * (128 * (1 if c8 else 2) + (4 if c8 else 0))
     expected = 6 * spec.page_size_bytes + 6 * per_slot
     assert get_hy4_kv_cache_bytes_per_block(runtime, groups) == expected
-    assert AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(runtime, groups) == expected
+    assert HY4FlashKVCacheConfigBuilder()._get_pool_bytes_per_block(runtime, groups) == expected
 
 
 def test_flash_backend_uses_public_full_graph_replay():

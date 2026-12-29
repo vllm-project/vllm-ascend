@@ -18,9 +18,11 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     PrefixLookupGroup,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.request import Request
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
 )
@@ -250,60 +252,24 @@ def test_mamba_managers_use_block_pool_lookahead(kv_transfer_config, use_eagle):
     "kv_transfer_config",
     [
         SimpleNamespace(is_kv_producer=True, is_kv_consumer=False),
-        None,
-    ],
-)
-def test_kv_cache_config_builder_mounts_kv_transfer_config(monkeypatch, kv_transfer_config):
-    from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
-
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-
-    sentinel_config = SimpleNamespace()
-    monkeypatch.setattr(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", lambda *args: sentinel_config)
-    vllm_config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=None),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k3")),
-        kv_transfer_config=kv_transfer_config,
-    )
-    result = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(vllm_config, [], 0)
-    assert result is sentinel_config
-    assert result.kv_transfer_config is kv_transfer_config
-    return
-
-
-@pytest.mark.parametrize(
-    "kv_transfer_config",
-    [
         SimpleNamespace(is_kv_producer=False, is_kv_consumer=True),
         None,
     ],
 )
-def test_public_builder_mounts_kv_transfer_config_on_default_path(monkeypatch, kv_transfer_config):
-    from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
-
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-
-    # A generic layout matches no Ascend divisor, so the public builder
-    # returns through the upstream default materializer. The PD consumer
-    # role must ride on that result too: the hybrid coordinator treats a
-    # config without it as standalone and would skip the EAGLE replay block
-    # drop used for external cache loads.
-    sentinel_config = SimpleNamespace()
-    vllm_config = SimpleNamespace(
+def test_public_builder_mounts_kv_transfer_config_on_default_path(kv_transfer_config):
+    # The hybrid coordinator uses the PD role to decide whether to drop
+    # the EAGLE replay block after an external cache load.
+    config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="llama")),
+        cache_config=SimpleNamespace(
+            prefix_cache_retention_interval=None, get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC
+        ),
         kv_transfer_config=kv_transfer_config,
     )
-    monkeypatch.setattr(
-        DefaultKVCacheConfigBuilder,
-        "get_kv_cache_config_from_groups",
-        lambda self, vllm_config, groups, num_blocks: sentinel_config,
-    )
-    result = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(
-        vllm_config, [KVCacheGroupSpec(["fa-layer"], FA_SPEC, False)], 8
-    )
-    assert result is sentinel_config
+    groups = [KVCacheGroup.from_layers({"fa-layer": FullAttentionManager.layer_config(FA_SPEC)})]
+    result = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, groups, 8)
     assert result.kv_transfer_config is kv_transfer_config
+    assert result.scheduler_metadata_fields == ("kv_transfer_config",)
 
 
 class _RecordingManager:

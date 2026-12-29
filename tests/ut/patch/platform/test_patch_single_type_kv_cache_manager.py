@@ -34,7 +34,7 @@ class TestDFlashPrefixCache(TestCase):
             KVCacheGroup.from_layers({"gdn": MambaManager.layer_config(state, enable_prefix_caching=True)}),
         ]
         builder = AscendKVCacheConfigBuilder()
-        with patch.object(builder, "_get_native_groups", return_value=groups):
+        with patch.object(builder, "_get_model_kv_cache_groups", return_value=groups):
             groups = builder.get_kv_cache_groups(config, {}, resolve_dcp_interleave=False)
         cache = KVCacheConfig(
             num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups, prefix_cache_retention_interval=0

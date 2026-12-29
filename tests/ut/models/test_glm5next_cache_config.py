@@ -21,6 +21,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendMLAAttentionSpec
 from vllm_ascend.models.glm5next.cache_config import (
+    Glm5NextKVCacheConfigBuilder,
     _get_glm5_next_cache_layout,
     get_glm5_next_kv_cache_config,
     get_glm5_next_kv_cache_groups,
@@ -69,17 +70,18 @@ def test_platform_builder_accounts_for_both_glm_page_classes(pool, speculative_b
 
 def test_platform_builder_preserves_default_non_glm_accounting():
     pytest.importorskip("vllm.v1.core.kv_cache_planning")
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     groups = [KVCacheGroupSpec(layer_names=["attn"], kv_cache_spec=make_specs()["model.layers.3.attn"])]
     groups[0].kv_cache_spec = replace(groups[0].kv_cache_spec, model_version=None)
-    assert AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(make_config(), groups) is None
+    assert Glm5NextKVCacheConfigBuilder()._get_pool_bytes_per_block(make_config(), groups) is None
 
 
 def make_config(*, retention_interval: int | None = 0):
     return SimpleNamespace(
         attention_config=AttentionConfig(),
-        model_config=SimpleNamespace(max_model_len=2048, hf_config=SimpleNamespace(model_type="glm_moe_dsa")),
+        model_config=SimpleNamespace(
+            max_model_len=2048, architecture="Glm5NextForCausalLM", hf_config=SimpleNamespace(model_type="glm5_next")
+        ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
             prefill_context_parallel_size=1,
@@ -153,7 +155,6 @@ def register_cache_specs():
 @pytest.mark.parametrize("pool", [4, 16])
 def test_groups_share_block_ids_and_pack_two_page_classes(pool):
     planning = pytest.importorskip("vllm.v1.core.kv_cache_planning")
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     config = make_config()
     config.attention_config = SimpleNamespace(hisparse_config=None)
@@ -206,7 +207,7 @@ def test_groups_share_block_ids_and_pack_two_page_classes(pool):
         for group in groups
     )
     assert get_glm5_next_pool_bytes_per_block(groups) == bytes_per_block
-    assert planning._max_memory_usage_bytes_from_groups(AscendKVCacheConfigBuilder(), config, groups) == (
+    assert planning._max_memory_usage_bytes_from_groups(Glm5NextKVCacheConfigBuilder(), config, groups) == (
         required_blocks * bytes_per_block
     )
 
@@ -397,7 +398,6 @@ def test_sliding_window_draft_caches_use_independent_physical_tensors():
     ids=["no-speculation", "mtp", "dflash2"],
 )
 def test_worker_and_planner_preserve_glm5_next_native_pages(monkeypatch, method, num_speculative_tokens):
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
     from vllm_ascend.worker.v2 import attn_utils
 
     config = make_config()
@@ -451,7 +451,7 @@ def test_worker_and_planner_preserve_glm5_next_native_pages(monkeypatch, method,
         local_kda_cache = get_layer_caches(config)[kda_name]
         assert getattr(local_kda_cache, "spec", local_kda_cache).page_size_bytes == native_kda_page_size
 
-    builder = AscendKVCacheConfigBuilder()
+    builder = Glm5NextKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(config, worker_caches)
     plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=3)
     main_tensor = next(tensor for tensor in plan.kv_cache_tensors if main_name in get_kv_cache_tensor_layers(tensor))
@@ -479,7 +479,6 @@ def test_misaligned_logical_block_is_rejected():
 @pytest.mark.parametrize("packed_main", [False, True])
 def test_worker_preserves_glm5_next_physical_pool_budget(packed_main):
     planning = pytest.importorskip("vllm.v1.core.kv_cache_planning")
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     config = make_config()
     config.attention_config = SimpleNamespace(hisparse_config=None)
@@ -499,7 +498,7 @@ def test_worker_preserves_glm5_next_physical_pool_budget(packed_main):
             model_version="glm5_next",
             indexes_kv_by_block_stride=True,
         )
-    builder = AscendKVCacheConfigBuilder()
+    builder = Glm5NextKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(config, make_layer_cache_configs(specs))
     required = planning._max_memory_usage_bytes_from_groups(builder, config, groups)
     pool_bytes = builder._get_pool_bytes_per_block(config, groups)
@@ -518,7 +517,6 @@ def test_worker_preserves_glm5_next_physical_pool_budget(packed_main):
 
 def test_glm5_next_collector_aligned_planner_characterization():
     from tests.ut.kvpp_utils import make_layer_cache_configs
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     config = make_config()
     config.attention_config = SimpleNamespace(hisparse_config=None)
@@ -528,7 +526,7 @@ def test_glm5_next_collector_aligned_planner_characterization():
         name: replace(spec, page_size_padded=main_page) if isinstance(spec, MambaSpec) else spec
         for name, spec in specs.items()
     }
-    builder = AscendKVCacheConfigBuilder()
+    builder = Glm5NextKVCacheConfigBuilder()
     aligned_inputs = make_layer_cache_configs(aligned)
     groups = builder.get_kv_cache_groups(config, aligned_inputs)
     plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=4)
@@ -567,7 +565,6 @@ def test_glm53_flash_small_pool_does_not_pad_main_pool():
 
 def test_glm5_next_planner_is_identical_and_pure_across_raw_and_aligned_specs():
     from tests.ut.kvpp_utils import make_layer_cache_configs
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     config = make_config()
     config.attention_config = SimpleNamespace(hisparse_config=None)
@@ -582,7 +579,7 @@ def test_glm5_next_planner_is_identical_and_pure_across_raw_and_aligned_specs():
     raw_snapshot = dict(raw_inputs)
     aligned_snapshot = dict(aligned_inputs)
 
-    builder = AscendKVCacheConfigBuilder()
+    builder = Glm5NextKVCacheConfigBuilder()
     raw_groups = builder.get_kv_cache_groups(config, raw_inputs)
     aligned_groups = builder.get_kv_cache_groups(config, aligned_inputs)
     assert raw_inputs == raw_snapshot

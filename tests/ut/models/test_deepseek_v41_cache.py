@@ -55,7 +55,6 @@ from vllm_ascend.attention.dsa_v41 import (
     scatter_cache_sk,
 )
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec, get_group_layer_layouts
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
@@ -64,6 +63,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
+    DeepseekV41KVCacheConfigBuilder,
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
     get_layer_tuples,
@@ -97,17 +97,17 @@ def _planner_groups(groups):
 
 def _pool_bytes_per_block(runtime, groups):
     return kv_cache_planning._pool_bytes_per_block_from_builder(
-        AscendKVCacheConfigBuilder(), runtime, _planner_groups(groups)
+        DeepseekV41KVCacheConfigBuilder(), runtime, _planner_groups(groups)
     )
 
 
 def _plan_from_bytes(runtime, groups, available_bytes):
     blocks = available_bytes // _pool_bytes_per_block(runtime, groups)
-    return AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, _planner_groups(groups), blocks)
+    return DeepseekV41KVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, _planner_groups(groups), blocks)
 
 
 def _max_memory_usage_bytes_from_groups(runtime, groups):
-    builder = AscendKVCacheConfigBuilder()
+    builder = DeepseekV41KVCacheConfigBuilder()
     return kv_cache_planning._max_memory_usage_bytes_from_groups(builder, runtime, _planner_groups(groups))
 
 
@@ -324,7 +324,7 @@ def test_swa_only_reduced_backbone_uses_independent_slots(config, runtime, packe
     if packed_groups:
         groups = make_cache_groups(group_cache_specs(specs))
     else:
-        groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, make_layer_cache_configs(specs))
+        groups = DeepseekV41KVCacheConfigBuilder().get_kv_cache_groups(runtime, make_layer_cache_configs(specs))
     assert is_deepseek_v41_cache(groups)
     page_bytes = sum(spec.page_size_bytes for spec in specs.values())
     assert _pool_bytes_per_block(runtime, groups) == page_bytes

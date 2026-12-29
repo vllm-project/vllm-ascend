@@ -107,7 +107,7 @@ def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
     layers = make_layer_cache_configs(uniform.kv_cache_specs)
     group = KVCacheGroup.from_layers(layers)
     builder = AscendKVCacheConfigBuilder()
-    with patch.object(AscendKVCacheConfigBuilder, "_get_native_groups", return_value=[group]):
+    with patch.object(AscendKVCacheConfigBuilder, "_get_model_kv_cache_groups", return_value=[group]):
         groups = builder.get_kv_cache_groups(vllm_config, layers)
     with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", return_value=config):
         physical = builder.get_kv_cache_config_from_groups(vllm_config, groups, 8)

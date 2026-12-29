@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -32,12 +33,12 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layer_layouts,
     get_group_layout,
 )
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
 )
+from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
@@ -61,6 +62,11 @@ def _make_glm_runtime(
     return SimpleNamespace(
         additional_config={"enable_kvpp": enable_kvpp},
         model_config=SimpleNamespace(
+            architecture={
+                "glm5_next_text": "Glm5NextForCausalLM",
+                "glm_moe_dsa": "GlmMoeDsaForCausalLM",
+                "deepseek_v41": "DeepseekV41ForCausalLM",
+            }[model_type],
             hf_config=text_config,
             hf_text_config=text_config,
             use_mla=True,
@@ -103,7 +109,7 @@ def _build_glm_plan(
     *,
     num_blocks: int = 3,
 ) -> KVCacheConfig:
-    builder = AscendKVCacheConfigBuilder()
+    builder = resolve_obj_by_qualname(NPUPlatform.get_kv_cache_config_builder_cls(runtime))()
     builder_inputs = make_layer_cache_configs(specs)
     groups = builder.get_kv_cache_groups(runtime, builder_inputs)
     return builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=num_blocks)

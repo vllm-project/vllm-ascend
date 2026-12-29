@@ -66,7 +66,6 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm_ascend.core.kv_cache_config_builder import _get_kv_cache_config_deepseek_v4_main
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
@@ -79,6 +78,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_co
 from vllm_ascend.models.deepseek_v4 import compressor as deepseek_v4_compressor
 from vllm_ascend.models.deepseek_v4 import indexer as deepseek_v4_indexer
 from vllm_ascend.models.deepseek_v4 import model as deepseek_v4_model
+from vllm_ascend.models.deepseek_v4.cache_config import DeepseekV4KVCacheConfigBuilder
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
@@ -1152,6 +1152,7 @@ def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
 
 
 def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
+    """A shared tuple aliases equal-sized pages but keeps the trailing MTP slot private."""
     small_name = "model.layers.0.self_attn.attn"
     large_name = "model.layers.1.self_attn.attn"
     aliased_large_name = "model.layers.2.self_attn.attn"
@@ -1172,25 +1173,11 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
         model_version="deepseek_v4",
         tokens_per_state=1,
     )
-    full_group_spec = UniformTypeKVCacheSpecs.from_specs(
-        {
-            small_name: small_spec,
-            large_name: large_spec,
-            mtp_name: large_spec,
-        }
-    )
-    alias_group_spec = UniformTypeKVCacheSpecs.from_specs({aliased_large_name: large_spec})
-    assert full_group_spec is not None
-    assert alias_group_spec is not None
+    small = FullAttentionManager.layer_config(small_spec)
+    large = FullAttentionManager.layer_config(large_spec)
     groups = [
-        KVCacheGroupSpec(
-            layer_names=[small_name, large_name, mtp_name],
-            kv_cache_spec=full_group_spec,
-        ),
-        KVCacheGroupSpec(
-            layer_names=[aliased_large_name],
-            kv_cache_spec=alias_group_spec,
-        ),
+        KVCacheGroup.from_layers({small_name: small, large_name: large, mtp_name: large}),
+        KVCacheGroup.from_layers({aliased_large_name: large}),
     ]
     num_blocks = 3
     tuple_stride = (small_spec.page_size_bytes + large_spec.page_size_bytes) * num_blocks
@@ -1209,7 +1196,9 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
             hf_text_config=SimpleNamespace(model_type="deepseek_v4"),
         ),
     )
-    kv_cache_config = _get_kv_cache_config_deepseek_v4_main(vllm_config, groups, num_blocks=num_blocks)
+    kv_cache_config = DeepseekV4KVCacheConfigBuilder().get_kv_cache_config_from_groups(
+        vllm_config, groups, num_blocks=num_blocks
+    )
     assert kv_cache_config.num_blocks == num_blocks
     descriptors = kv_cache_config.kv_cache_tensors
     monkeypatch.setattr(
@@ -1278,6 +1267,10 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
     assert cache_views[mtp_name].storage_offset() * cache_views[mtp_name].element_size() == (
         base_offset + tuple_stride + small_spec.page_size_bytes * num_blocks
     )
+    cache_views[large_name].fill_(9)
+    assert torch.all(cache_views[aliased_large_name] == 9)
+    assert not cache_views[small_name].any()
+    assert not cache_views[mtp_name].any()
 
 
 @pytest.mark.parametrize(

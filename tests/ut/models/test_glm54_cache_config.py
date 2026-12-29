@@ -30,7 +30,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.core.test_kv_cache_config_builder import builder_inputs
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
@@ -115,7 +114,6 @@ def make_groups(config, specs):
 @pytest.mark.parametrize("dcp_size", [1, 4])
 def test_init_cache_with_source_layout(monkeypatch, requested, expected, dcp_size):
     config = make_config(expected)
-    assert type(make_builder(config)) is AscendKVCacheConfigBuilder
     config.kv_transfer_config = None
     config.cache_config.kv_cache_layout = None
     config.cache_config.enable_extensible_kv_cache = False
@@ -311,7 +309,7 @@ def test_full_checkpoint_packs_windows_before_indexer_pages(cycles, window_count
         assert tensor.layer_stride == plan.num_blocks * tensor.block_stride > 0
 
 
-def test_projected_groups_reuse_the_selected_layout_policy(monkeypatch):
+def test_projected_groups_retain_window_ownership():
     config = make_config()
     specs = make_specs()
     groups = make_groups(config, specs)
@@ -319,15 +317,8 @@ def test_projected_groups_reuse_the_selected_layout_policy(monkeypatch):
     # while the full group keeps the global read dependencies.
     owner = "model.layers.2.attn"
     window = "model.layers.2.loop_kv"
-    groups = [
-        replace(
-            group, kv_cache_specs={name: spec for name, spec in group.kv_cache_specs.items() if name in (owner, window)}
-        )
-        for group in groups
-    ]
+    groups = [group.for_layers({owner, window}) for group in groups]
 
-    # A fresh builder must use the grouped plan without reselecting from layers.
-    monkeypatch.delattr(Glm54WindowLayerConfig, "ascend_layout_policy")
     cost = _pool_bytes_per_block_from_builder(make_builder(config), config, groups)
     plan = make_builder(config).get_kv_cache_config_from_groups(config, groups, 8)
     assert cost == specs[owner].page_size_bytes
@@ -625,6 +616,7 @@ def make_hisparse_config(specs, model_type="glm_loop_text"):
 
 @pytest.mark.parametrize("use_ascend_store,use_memfabric_pd", [(False, False), (True, False), (False, True)])
 def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_store, use_memfabric_pd):
+    """Only the source moves to Host while the loop keeps its own device window."""
     specs = {
         "model.layers.0.attn": MLAAttentionSpec(
             block_size=128,
@@ -701,7 +693,6 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_sto
         monkeypatch.setattr(core_hisparse_backend, "current_platform", NPUPlatform)
 
     builder = make_builder(config)
-    assert type(builder) is AscendKVCacheConfigBuilder
     layers = builder_inputs(specs)
     layers["model.layers.1.attn"] = SlidingWindowManager.layer_config(specs["model.layers.1.attn"], sliding_window=128)
     groups = builder.get_kv_cache_groups(config, layers)
@@ -789,6 +780,7 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
     config.parallel_config = SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1)
     config.scheduler_config.max_num_batched_tokens = 2048
     config.max_in_flight_tokens = 2048
+    config.model_config.architecture = "GlmLoopForCausalLM" if model_type == "glm_loop_text" else "GlmMoeDsaForCausalLM"
     config.model_config.hf_text_config = SimpleNamespace(model_type=model_type, index_topk=2048)
     config.model_config.supports_kv_cache_grouping = False
     config.cache_config.kv_cache_layout = KVCacheLayout.BLNHC
@@ -817,7 +809,7 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
             },
         )
     monkeypatch.setattr("vllm.v1.hisparse.layout.use_shared_hisparse_host_pool", lambda _: False)
-    builder = AscendKVCacheConfigBuilder()
+    builder = make_builder(config)
     aligned = align_hisparse_indexer_specs(specs, packed_row_bytes=656)
     layout = get_hisparse_layout(specs.values(), make_layer_configs(specs))
     final = layout.finalize_specs(config, aligned)

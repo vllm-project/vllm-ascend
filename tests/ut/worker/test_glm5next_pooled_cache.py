@@ -24,6 +24,7 @@ from vllm_ascend.core.kv_cache_interface import (
     requires_padded_page_layout,
 )
 from vllm_ascend.models.glm5next.cache_config import (
+    Glm5NextKVCacheConfigBuilder,
     get_glm5_next_kv_cache_config,
     get_glm5_next_kv_cache_groups,
 )
@@ -339,7 +340,6 @@ def test_native_hisparse_preserves_core_expansion_with_dspark():
     from vllm.v1.hisparse.layout import get_hisparse_kv_cache_groups, get_hisparse_page_layer_configs
     from vllm.v1.kv_cache_interface import KVCacheGroupRole, SparseCacheRole
 
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
     from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
     from vllm_ascend.hisparse.binding import _validate_indexer_spec
 
@@ -380,7 +380,7 @@ def test_native_hisparse_preserves_core_expansion_with_dspark():
     core_indexer = next(group for group in core_groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER)
     assert core_indexer.block_size > indexer.block_size
 
-    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
+    groups = Glm5NextKVCacheConfigBuilder().get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
     native_indexer = next(group for group in groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER)
     assert native_indexer.block_size == core_indexer.block_size
     assert native_indexer.kv_cache_specs == core_indexer.kv_cache_specs
@@ -415,7 +415,6 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
     from vllm.v1.kv_cache_interface import KVCacheGroupRole, SparseCacheRole, prefix_lookup_groups
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
     from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
     from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
 
@@ -474,7 +473,7 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
     draft_names = [f"draft.{i}" for i in range(3)]
     layers.update(dict.fromkeys(draft_names, draft))
 
-    builder = AscendKVCacheConfigBuilder()
+    builder = Glm5NextKVCacheConfigBuilder()
     from vllm.v1.hisparse.layout import get_hisparse_layers
 
     on_layers = {**layers, **get_hisparse_page_layer_configs(config, get_hisparse_layers(layers))}

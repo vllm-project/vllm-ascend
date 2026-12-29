@@ -2,6 +2,7 @@ import argparse
 import importlib
 import logging
 import os
+import sys
 from contextlib import nullcontext
 from copy import deepcopy
 from functools import cache, partial
@@ -11,17 +12,19 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 import torch
 import vllm.envs as envs_vllm
+from vllm import ModelRegistry
 from vllm.config import CacheConfig, CompilationConfig, KVTransferConfig, VllmConfig, set_current_vllm_config
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.platforms.interface import Platform
+from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import AttentionSelectorConfig  # type: ignore
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 
 from tests.ut.base import TestBase
 from tests.ut.graph_dispatch_fixture import CudagraphDispatcher
-from vllm_ascend import platform
+from vllm_ascend import models, platform
 from vllm_ascend.ascend_config import EplbConfig, KVPPConfig
 from vllm_ascend.ascend_forward_context import MoECommType, mrv2_draft_routing_context, override_mrv2_in_profile_run
 from vllm_ascend.attention.context_parallel.generic_dcp import (
@@ -50,6 +53,7 @@ from vllm_ascend.models.config import (
     _validate_model_config,
     validate_model_config,
 )
+from vllm_ascend.models.kimi_k3.paired_sfa_cache import KimiK31KVCacheConfigBuilder
 from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
 from vllm_ascend.platform import (
     NPUPlatform,
@@ -68,6 +72,86 @@ from vllm_ascend.utils import (
     model_supports_dcp,
     vllm_version_is,
 )
+
+
+def test_registered_cache_builders_are_lazy_and_inherit_platform_planning():
+    families = {
+        "kimi_k3.paired_sfa_cache.KimiK31": ("KimiK31ForConditionalGeneration",),
+        "kimi_k3.cache_config.KimiK3": (
+            "KimiLinearForCausalLM",
+            "KimiK3ForCausalLM",
+            "KimiK3ForConditionalGeneration",
+            "KimiK3MTPModel",
+        ),
+        "glm54.cache_config.Glm54": ("GlmLoopForCausalLM", "GlmLoopForConditionalGeneration", "GlmLoopMTPModel"),
+        "deepseek_v41.cache_config.DeepseekV41": ("DeepseekV41ForCausalLM",),
+        "deepseek_v4.cache_config.DeepseekV4": (
+            "DeepseekV4ForCausalLM",
+            "DeepseekV4ForConditionalGeneration",
+            "DeepSeekV4MTPModel",
+        ),
+        "glm5next.cache_config.Glm5Next": (
+            "Glm5NextForCausalLM",
+            "Glm5NextForConditionalGeneration",
+            "Glm5NextMTPModel",
+        ),
+        "qwen4_exp.cache_config.Qwen4Exp": (
+            "Qwen4ExpForCausalLM",
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4MoeForConditionalGeneration",
+            "Qwen4ExpMTP",
+        ),
+        "step5.cache_config.Step5": ("Step5ForCausalLM", "Step5ForConditionalGeneration", "Step5MTP"),
+        "hy_v4_flash.config.HY4Flash": ("HYV4FlashForCausalLM", "HYV4FlashVLForConditionalGeneration"),
+        "minimax_m3.cache_config.MiniMaxM3": ("MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration"),
+    }
+    before = set(sys.modules)
+    for path, architectures in families.items():
+        expected = f"vllm_ascend.models.{path}KVCacheConfigBuilder"
+        for architecture in architectures:
+            config = SimpleNamespace(model_config=SimpleNamespace(architecture=architecture))
+            assert NPUPlatform.get_kv_cache_config_builder_cls(config) == expected, architecture
+    assert not any(name.startswith("vllm_ascend.models.") for name in sys.modules.keys() - before)
+
+    for path in families:
+        builder = resolve_obj_by_qualname(f"vllm_ascend.models.{path}KVCacheConfigBuilder")()
+        assert isinstance(builder, AscendKVCacheConfigBuilder)
+        for method in (
+            "filter_kv_cache_layouts",
+            "get_kv_cache_groups",
+            "get_kv_cache_config_from_groups",
+            "_get_pool_bytes_per_block",
+        ):
+            assert getattr(type(builder), method) is getattr(AscendKVCacheConfigBuilder, method)
+    assert not any(name.endswith(".model") for name in sys.modules.keys() - before)
+
+    with patch.object(ModelRegistry, "register_model") as register:
+        models.register_model()
+    registered = {call.args[0] for call in register.call_args_list}
+    custom = {arch for names in families.values() for arch in names}
+    assert custom <= registered
+    for architecture in registered - custom:
+        config = SimpleNamespace(model_config=SimpleNamespace(architecture=architecture))
+        assert (
+            resolve_obj_by_qualname(NPUPlatform.get_kv_cache_config_builder_cls(config)) is AscendKVCacheConfigBuilder
+        )
+
+
+@pytest.mark.parametrize(
+    "model, expected",
+    [
+        (None, "Ascend"),
+        (SimpleNamespace(architecture="LlamaForCausalLM"), "Ascend"),
+        (SimpleNamespace(architecture="LlamaForCausalLM", architectures=["Step5MTP"]), "Ascend"),
+        (SimpleNamespace(architecture="KimiLinearForCausalLM", architectures=["Step5MTP"]), "KimiK3"),
+        (SimpleNamespace(architectures=["Unknown", "GlmLoopMTPModel"]), "Glm54"),
+        (SimpleNamespace(architectures=[], hf_config=SimpleNamespace(architectures=["Step5MTP"])), "Step5"),
+    ],
+)
+def test_cache_builder_architecture_resolution(model, expected):
+    config = SimpleNamespace(model_config=model)
+    path = models.get_kv_cache_config_builder_cls(config)
+    assert resolve_obj_by_qualname(path).__name__ == f"{expected}KVCacheConfigBuilder"
 
 
 def test_int8_long_kv_accepts_pcp4_tp2_but_rejects_kv_transfer():
@@ -347,14 +431,12 @@ def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
     assert config.cache_config.block_size == 64
     layout = SimpleNamespace(block_size=768, prefix_cacheable=True)
     groups = [layout]
-    grouping_method = "AscendKVCacheConfigBuilder._get_native_groups"
-    with (
-        patch(f"vllm_ascend.core.kv_cache_config_builder.{grouping_method}", return_value=groups),
-    ):
+    builder = KimiK31KVCacheConfigBuilder()
+    with patch.object(builder, "_get_model_kv_cache_groups", return_value=groups):
         _validate_initial_dcp_kv_interleave(config)
         assert config.parallel_config.cp_kv_cache_interleave_size == 1
 
-        assert AscendKVCacheConfigBuilder().get_kv_cache_groups(config, {}) is groups
+        assert builder.get_kv_cache_groups(config, {}) is groups
 
     assert config.parallel_config.cp_kv_cache_interleave_size == 768
 

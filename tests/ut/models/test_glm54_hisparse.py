@@ -333,6 +333,7 @@ def test_hisparse_configuration_retains_transfer_boundary():
 
 def test_hisparse_planner_keeps_source_hot_and_window_owners():
     value, original = _cache_configs(pool_connector=None, block_size=128)
+    value.model_config.architecture = "GlmLoopForCausalLM"
     value.model_config.hf_config.model_type = "glm_loop_text"
     specs = {}
     for group in original.kv_cache_groups:
@@ -372,6 +373,7 @@ def test_hisparse_planner_keeps_source_hot_and_window_owners():
 )
 def test_window_device_budget_against_independent_hisparse_plan(dtype, manager_size, stride_pages, other_blocks):
     value, _ = _cache_configs(pool_connector=None, block_size=128)
+    value.model_config.architecture = "GlmLoopForCausalLM"
     value.model_config.hf_config.model_type = "glm_loop_text"
     value.model_config.max_model_len = 1 << 20
     value.kv_transfer_config.kv_connector_extra_config["host_pool_gib"] = 64

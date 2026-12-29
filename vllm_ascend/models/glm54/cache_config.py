@@ -17,6 +17,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
@@ -33,33 +34,10 @@ def window_cache_spec(vllm_config: VllmConfig, source: MLAAttentionSpec) -> MLAA
     return source
 
 
-class Glm54CacheLayoutPolicy:
-    """Pack independent window groups over the full group's MLA prefix."""
-
-    @staticmethod
-    def select_layout_layers(
-        vllm_config: VllmConfig, layers: Sequence[KVCacheLayerConfig]
-    ) -> Sequence[KVCacheLayerConfig]:
-        if vllm_config.parallel_config.decode_context_parallel_size == 1:
-            return layers
-        # The source constrains its replicated window's layout. Independent
-        # drafts still participate in the upstream mixed-page checks.
-        return [layer for layer in layers if not isinstance(layer, Glm54WindowLayerConfig)]
-
-    @staticmethod
-    def group_layers(vllm_config: VllmConfig, configs: dict[str, KVCacheLayerConfig]) -> list[KVCacheGroup]:
-        return get_glm54_kv_cache_groups(vllm_config, configs)
-
-    @staticmethod
-    def materialize(vllm_config: VllmConfig, groups: list[KVCacheGroup], num_blocks: int) -> KVCacheConfig:
-        return get_glm54_kv_cache_config(vllm_config, groups, num_blocks)
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Glm54WindowLayerConfig(KVCacheLayerConfig):
     """Keep the prefix read dependency separate from the shared MLA layout."""
 
-    ascend_layout_policy = Glm54CacheLayoutPolicy
     source_layer_name: str
 
     @staticmethod
@@ -73,7 +51,6 @@ class Glm54WindowLayerConfig(KVCacheLayerConfig):
 class Glm54CacheGroup(KVCacheGroup):
     """The full group records which prefix each window reads, independent of placement."""
 
-    ascend_layout_policy = Glm54CacheLayoutPolicy
     source_layers: dict[str, str] = field(default_factory=dict, compare=False)
 
 
@@ -168,3 +145,26 @@ def get_glm54_kv_cache_config(
         windows = place(vllm_config, [group], num_blocks)
         tensors.extend(replace(t, size=tensors[0].size) for t in windows.kv_cache_tensors)
     return replace(plan, kv_cache_groups=kv_cache_groups, kv_cache_tensors=tensors)
+
+
+class Glm54KVCacheConfigBuilder(AscendKVCacheConfigBuilder):
+    """Pack independent window groups over the full group's MLA prefix."""
+
+    def _select_layout_layers(
+        self, vllm_config: VllmConfig, layer_configs: Sequence[KVCacheLayerConfig]
+    ) -> Sequence[KVCacheLayerConfig]:
+        if vllm_config.parallel_config.decode_context_parallel_size == 1:
+            return layer_configs
+        # The source constrains its replicated window's layout. Independent
+        # drafts still participate in the upstream mixed-page checks.
+        return [layer for layer in layer_configs if not isinstance(layer, Glm54WindowLayerConfig)]
+
+    def _get_model_kv_cache_groups(self, vllm_config, layer_configs):
+        if not any(isinstance(layer, Glm54WindowLayerConfig) for layer in layer_configs.values()):
+            return None
+        return get_glm54_kv_cache_groups(vllm_config, layer_configs)
+
+    def _build_model_kv_cache_config(self, vllm_config, kv_cache_groups, num_blocks):
+        if not kv_cache_groups or not isinstance(kv_cache_groups[0], Glm54CacheGroup):
+            return None
+        return get_glm54_kv_cache_config(vllm_config, kv_cache_groups, num_blocks)
