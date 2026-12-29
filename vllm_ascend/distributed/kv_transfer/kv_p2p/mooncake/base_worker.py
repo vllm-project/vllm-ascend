@@ -748,7 +748,11 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                         block_strides.append(cache.stride(0) * element_size)
                         block_lens.append(math.prod(block_shape) * element_size)
                         block_shapes.append(block_shape)
-                        block_size_scales.append(tensor_num_blocks // self.num_blocks)
+                        if getattr(self.kv_cache_config, "window_blocks", 0):
+                            scale = self.kv_cache_config.kernel_block_scale(layer_name, tensor_num_blocks)
+                        else:
+                            scale = tensor_num_blocks // self.num_blocks
+                        block_size_scales.append(scale)
 
                 layer_names.append(layer_name)
                 # The first component is K. TP grouping uses its head axis;

@@ -296,6 +296,11 @@ def prepare_ascend_kernel_block_sizes(
         for group_id, groups in enumerate(attn_groups)
         if any(getattr(group.backend, "selects_kernel_blocks_per_attention_group", False) for group in groups)
     }
+    per_attention_groups.update(
+        gid
+        for gid, group in enumerate(kv_cache_config.kv_cache_groups)
+        if getattr(group, "selects_kernel_blocks_per_attention_group", False)
+    )
     shared_block_sizes = iter(
         prepare_kernel_block_sizes(
             replace(

@@ -156,6 +156,7 @@ from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_specula
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     MXFPVScaleBlockZeroer,
+    SplitKVBlockZeroer,
     communicator_switch,
     prepare_v41_source_rope,
     torch_cuda_wrapper,
@@ -499,9 +500,10 @@ class NPUModelRunner(GPUModelRunner):
         all_groups = (*self.attn_groups, *(getattr(self.speculator, "attn_groups", None) or ()))
         layers = self.compilation_config.static_forward_context
         num_blocks = self.kv_cache_config.num_blocks
+        windows = getattr(self.kv_cache_config, "window_layers", frozenset())
         zeroer = AscendV2KVBlockZeroer(
             self.device,
-            attn_groups_iter=(g for groups in all_groups for g in groups),
+            attn_groups_iter=(g for groups in all_groups for g in groups if windows.isdisjoint(g.layer_names)),
             kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=layers,
             num_blocks=num_blocks,
@@ -509,6 +511,19 @@ class NPUModelRunner(GPUModelRunner):
         )
         scale_pages = MXFPScalePages(layers.values(), num_blocks)
         self.kv_block_zeroer = MXFPVScaleBlockZeroer(zeroer, scale_pages) if scale_pages.layouts else zeroer
+
+        if windows:
+            window_blocks = self.kv_cache_config.window_blocks
+            zero_offset = self.kv_cache_config.kv_cache_groups[-1].zero_offset
+            sw = AscendV2KVBlockZeroer(
+                self.device,
+                attn_groups_iter=[g for groups in all_groups for g in groups if not windows.isdisjoint(g.layer_names)],
+                kernel_block_sizes=self.kernel_block_sizes,
+                static_forward_context=layers,
+                num_blocks=window_blocks,
+                excluded_cache_components=excluded_cache_components,
+            )
+            self.kv_block_zeroer = SplitKVBlockZeroer(self.kv_block_zeroer, sw, zero_offset, window_blocks)
 
     def _initialize_kv_cache_upstream(
         self,

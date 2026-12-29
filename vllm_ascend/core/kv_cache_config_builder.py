@@ -36,6 +36,14 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cache_interleave_size
+from vllm_ascend.core.dflash_kv_cache import (
+    SplitCacheConfig,
+    SplitWindowGroup,
+    SplitWindowManager,
+    _pools_by_page_size,
+    share_full_block_table,
+    split_cost,
+)
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -277,6 +285,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             speculative = getattr(vllm_config, "speculative_config", None)
             if speculative is not None and speculative.method == "dspark":
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
+        groups = share_full_block_table(vllm_config, groups, kv_cache_spec)
 
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
@@ -337,6 +346,37 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             config.scheduler_metadata_fields = ()
             return config
         host_pool_plan: AbstractContextManager[None] = nullcontext()
+        if kv_cache_groups and getattr(kv_cache_groups[-1], "split_window", False):
+            cost = split_cost(vllm_config, kv_cache_groups)
+            win = cost.window_count(num_blocks)
+            if cost.capacity(num_blocks, vllm_config.scheduler_config.max_num_seqs) < 1:
+                raise ValueError("Insufficient DFlash blocks for one full request and both null pages")
+
+            def place(gs, count):
+                return self._place_native_replicated_draft_pools(vllm_config, gs, _pools_by_page_size(gs), count)
+
+            main = place(kv_cache_groups[:-1], num_blocks)
+            window = place(kv_cache_groups[-1:], win)
+            offset = main.kv_cache_tensors[0].size
+            size = offset + window.kv_cache_tensors[0].size
+            sw = kv_cache_groups[-1]
+            assert isinstance(sw, SplitWindowGroup)
+            placed_window = replace(
+                sw,
+                window_blocks=win,
+                zero_offset=num_blocks,
+                manager_config=replace(sw.manager_config, manager_cls=SplitWindowManager),
+            )
+            config = SplitCacheConfig(
+                num_blocks=num_blocks,
+                kv_cache_tensors=[replace(t, size=size) for t in main.kv_cache_tensors]
+                + [replace(t, size=size, offset=t.offset + offset) for t in window.kv_cache_tensors],
+                kv_cache_groups=[*kv_cache_groups[:-1], placed_window],
+                prefix_cache_retention_interval=main.prefix_cache_retention_interval,
+                window_blocks=win,
+                window_layers=frozenset(sw.layer_names),
+            )
+            return _attach_transfer_and_speculation_metadata(vllm_config, config)
         hisparse_enabled = is_hisparse_enabled(vllm_config)
         if hisparse_enabled:
             from vllm_ascend.hisparse.host_pool import plan_shared_host_pool
@@ -419,6 +459,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups,
     ) -> int | None:
         """Return the pool cost used to build the native descriptors."""
+        if kv_cache_groups and getattr(kv_cache_groups[-1], "split_window", False):
+            return split_cost(vllm_config, kv_cache_groups).bytes_per_main_block
         if is_hisparse_enabled(vllm_config):
             return super()._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
         if get_shared_backing_layers(kv_cache_groups):
@@ -723,6 +765,8 @@ def _attach_transfer_and_speculation_metadata(
             i for i, group in enumerate(groups) if group.draft_prefix_only
         )
         kv_cache_config.scheduler_metadata_fields += ("dspark_context_group_ids", "dspark_draft_only_group_ids")
+    if getattr(kv_cache_config, "window_blocks", 0):
+        kv_cache_config.scheduler_metadata_fields += ("window_blocks",)
     reuse_layout = plan_layerwise_cache_reuse(kv_cache_config, vllm_config)
     if reuse_layout is not None:
         assert kv_transfer_config is not None

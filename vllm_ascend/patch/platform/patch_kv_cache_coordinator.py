@@ -8,6 +8,8 @@ from math import lcm
 import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator as _native_factory
 
+from vllm_ascend.core.dflash_kv_cache import SplitFreeRouter, SplitWindowManager
+
 
 class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
     """Use native cache managers with Ascend's prefix lookup policy."""
@@ -41,7 +43,7 @@ def get_kv_cache_coordinator(
 ):
     # Bounded-replay SWA can allocate private pages without caching a prefix.
     has_cacheable_groups = any(group.prefix_cacheable for group in kv_cache_config.kv_cache_groups)
-    return _native_factory(
+    coordinator = _native_factory(
         kv_cache_config,
         max_model_len,
         max_in_flight_tokens,
@@ -54,6 +56,11 @@ def get_kv_cache_coordinator(
         num_hash_lookahead_tokens,
         allow_partial_hash_hits,
     )
+
+    if getattr(kv_cache_config, "window_blocks", 0):
+        (window,) = (m for m in coordinator.single_type_managers if isinstance(m, SplitWindowManager))
+        coordinator.block_pool = SplitFreeRouter(coordinator.block_pool, window.block_pool)
+    return coordinator
 
 
 upstream.get_kv_cache_coordinator = get_kv_cache_coordinator

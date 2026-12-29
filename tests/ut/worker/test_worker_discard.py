@@ -29,7 +29,7 @@ from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages, MXFPVScale
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.worker import worker as worker_module
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-from vllm_ascend.worker.v2.utils import MXFPVScaleBlockZeroer
+from vllm_ascend.worker.v2.utils import MXFPVScaleBlockZeroer, SplitKVBlockZeroer
 from vllm_ascend.worker.worker import NPUWorker
 
 
@@ -453,3 +453,38 @@ def test_sleep_wake_delegates_loader_hooks(monkeypatch, worker, calls):
         call.synchronize_device(),
     ]
     calls.connector.restore_kv_caches.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "ids, main_ids, window_ids",
+    [
+        ([], [], []),
+        ([1, 9], [1, 9], []),
+        ([10, 12], [], [0, 2]),
+        ([2, 12, 0, 3, 11], [2, 0, 3], [2, 0, 1]),
+    ],
+)
+def test_split_zeroer_routes_block_ids(ids, main_ids, window_ids):
+    main, window = Mock(), Mock()
+    zeroer = SplitKVBlockZeroer(main, window, offset=10, window_blocks=4)
+    zeroer.zero_block_ids(ids)
+    assert main.zero_block_ids.call_args_list == ([call(main_ids)] if main_ids else [])
+    assert window.zero_block_ids.call_args_list == ([call(window_ids)] if window_ids else [])
+
+
+def test_split_zeroer_limits_window_warmup():
+    main, window = Mock(), Mock()
+    zeroer = SplitKVBlockZeroer(main, window, offset=10, window_blocks=4)
+    zeroer.warmup(8)
+    main.warmup.assert_called_once_with(8)
+    window.warmup.assert_called_once_with(4)
+
+
+@pytest.mark.parametrize("invalid", [-1, 14])
+def test_split_zeroer_rejects_invalid_batch_before_writing(invalid):
+    main, window = Mock(), Mock()
+    zeroer = SplitKVBlockZeroer(main, window, offset=10, window_blocks=4)
+    with pytest.raises(ValueError, match="Invalid split KV block ID"):
+        zeroer.zero_block_ids([1, 11, invalid])
+    main.zero_block_ids.assert_not_called()
+    window.zero_block_ids.assert_not_called()
