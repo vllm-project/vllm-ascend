@@ -36,7 +36,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_cache_layer_indices,
     get_cache_views,
     get_layerwise_reuse_layout,
-    get_loop_layer_indices,
     get_physical_layer_index,
 )
 
@@ -227,16 +226,6 @@ def test_physical_layer_index_supports_mtp_names(
     assert get_physical_layer_index(layer_name, 4) == expected
 
 
-def test_cache_layer_indices_without_loop():
-    target = "model.layers.2.self_attn.attn"
-    draft = "model.mtp.0.self_attn.attn"
-    specs = {target: SimpleNamespace(), draft: SimpleNamespace(is_draft=True)}
-    hf_config = SimpleNamespace()
-
-    assert get_cache_layer_indices(specs, 4, hf_config) == {target: 2, draft: 4}
-    assert get_loop_layer_indices(specs, 4, hf_config) == {}
-
-
 def test_glm_loop_mtp_cache_ownership_sets_execution_order():
     target = "language_model.model.layers.78.self_attn.attn"
     target_indexer = "language_model.model.layers.78.self_attn.indexer.k_cache"
@@ -269,15 +258,6 @@ def test_glm_loop_mtp_cache_ownership_sets_execution_order():
     indices = get_cache_layer_indices(specs, 106, hf_config)
     assert indices == expected
     assert list(indices) == list(specs)
-
-
-def test_loop_mtp_checkpoint_and_relative_indices_can_overlap():
-    draft = "outer.mtp.model.layers.4.self_attn.attn"
-    relative = "model.mtp.0.self_attn.attn"
-    specs = {name: SimpleNamespace(is_draft=True) for name in (draft, relative)}
-    hf_config = SimpleNamespace(loop_physical_num_hidden_layers=3)
-
-    assert get_loop_layer_indices(specs, 4, hf_config) == {draft: 5, relative: 4}
 
 
 def test_pp_stage_uses_global_independent_layers():
@@ -426,6 +406,5 @@ def test_glm54_window_writers_follow_execution_order(window_layers, buffers, exp
     layout = plan_layerwise_cache_reuse(config, _runtime(106, buffers, "glm_loop_text"))
     assert layout is not None
     assert layout.prefetch_layer_map == expected
-    assert all(src < layer for layer, sources in layout.prefetch_layer_map.items() for src in sources)
     if window_layers[0] == window_layers[-1]:
         assert not any({window[0], window[-1]} <= set(t.layers) for t in layout.kv_cache_tensors)

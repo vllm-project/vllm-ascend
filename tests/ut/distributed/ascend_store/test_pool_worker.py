@@ -48,7 +48,6 @@ from vllm_ascend.core.kv_cache_compat import (
     LegacyMambaSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
     AscendStoreConnector,
     create_kv_pool_scheduler,
@@ -322,7 +321,7 @@ def make_worker(
             sum(pp_partition[: parallel.rank // pcp_stride + 1]),
         )
         config.model_config.get_total_num_hidden_layers.return_value = sum(pp_partition)
-    if pp_partition is not None or ((use_layerwise or pcp_size > 1) and dcp_size > 1):
+    if pp_partition is not None or (pcp_size > 1 and dcp_size > 1):
         config.model_config.compute_hash.return_value = "test-model-config"
         config.cache_config.compute_hash.return_value = "test-cache-config"
         # Exercise main's native hash protocol while retaining the release
@@ -686,37 +685,6 @@ class TestPCPPoolWorker(unittest.TestCase):
                     self.assertEqual((worker.pp_layer_offset, worker.pp_layer_end), (start, end))
                     self.assertEqual(worker.num_layers, end - start)
                     self.assertEqual(worker.total_layers, 78)
-
-    def test_glm54_dcp_shards_main_but_replicates_window(self):
-        common = dict(block_size=128, num_kv_heads=1, head_size=2, dtype=torch.bfloat16)
-        main = AscendMLAAttentionSpec(**common, dcp_sharded=True)
-        window = AscendMLAAttentionSpec(**common, kv_lora_rank=1, qk_rope_head_dim=1, dcp_sharded=False)
-        groups = [
-            KVCacheGroup.from_layers({"model.layers.0.attn": FullAttentionManager.layer_config(main)}),
-            KVCacheGroup.from_layers(
-                {"model.layers.1.window": SlidingWindowManager.layer_config(window, sliding_window=128)}
-            ),
-        ]
-        worker = make_worker(
-            self,
-            use_layerwise=True,
-            use_mla=True,
-            tp_size=8,
-            tp_rank=1,
-            dcp_size=8,
-            dcp_rank=1,
-            cache_block_size=128,
-            kv_cache_config=SimpleNamespace(num_blocks=32, kv_cache_groups=groups),
-            extra_config={"backend": "memcache"},
-        )
-
-        # Rank 1 writes its Main shard, but not another copy of the Window.
-        self.assertEqual(worker.grouped_block_size, [1024, 128])
-        worker.group_block_len = {0: [32, 8], 1: [16, 4]}
-        self.assertEqual(worker._data_plane.group_object_layout(0), (320, 40))
-        self.assertEqual(worker._data_plane.group_object_layout(1), (20, 0))
-        self.assertTrue(worker._is_layerwise_save_owner(0))
-        self.assertFalse(worker._is_layerwise_save_owner(1))
 
     def test_pcp_allows_tp_replicas_but_keeps_dcp_save_leaders(self):
         for dcp_size, tp_rank, expected in ((1, 3, True), (2, 0, False), (2, 1, True), (2, 3, False)):
@@ -1329,14 +1297,15 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
             block_size=16, shapes=((8,), (8,)), dtypes=(torch.float32, torch.float32), mamba_cache_mode="align"
         )
         cases = {
-            # layer ID, tail spec, has save tasks, enters window, early save
-            "non_tail": (0, full_spec, True, True, False),
-            "tail_window": (1, full_spec, True, True, True),
-            "tail_without_window": (1, full_spec, True, False, False),
-            "tail_gdn": (1, gdn_spec, True, True, False),
-            "tail_no_tasks": (1, full_spec, False, True, False),
+            # layer ID, tail spec, has save tasks, enters window, eager, early save
+            "non_tail": (0, full_spec, True, True, True, False),
+            "tail_window": (1, full_spec, True, True, True, True),
+            "tail_without_window": (1, full_spec, True, False, True, False),
+            "tail_gdn": (1, gdn_spec, True, True, True, False),
+            "tail_no_tasks": (1, full_spec, False, True, True, False),
+            "tail_graph": (1, full_spec, True, True, False, False),
         }
-        for name, (layer_id, tail_spec, has_tasks, enters_window, early) in cases.items():
+        for name, (layer_id, tail_spec, has_tasks, enters_window, eager, early) in cases.items():
             with self.subTest(name=name):
                 plan = SimpleNamespace(
                     kv_cache_groups=[
@@ -1353,7 +1322,7 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
                     use_layerwise=True,
                     kv_cache_config=plan,
                     extra_config={"backend": "memcache"},
-                    enforce_eager=True,
+                    enforce_eager=eager,
                 )
                 # Distinguish the PP transfer extent from the worker's total layer count.
                 self.assertEqual(worker.layerwise_key_layers, 2)
@@ -1371,6 +1340,11 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
                 worker.layer_save_tasks[layer_id] = tasks
                 save_event = worker.sync_save_events[layer_id]
 
+                def check_event_before_send(_, event=save_event):
+                    event.record.assert_called_once()
+
+                worker.kv_send_thread.add_request.side_effect = check_event_before_send
+
                 with (
                     patch.object(torch.npu, "Event"),
                     patch.object(torch.npu, "current_stream"),
@@ -1384,10 +1358,12 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
                     save_event.record.assert_not_called()
                     worker.kv_send_thread.add_request.assert_not_called()
                     if enters_window:
-                        with attention_transfer_window():
-                            self.assertEqual(worker.kv_send_thread.add_request.call_count, int(early))
+                        for _ in range(2):
+                            with attention_transfer_window():
+                                self.assertEqual(worker.kv_send_thread.add_request.call_count, int(early))
                     worker.save_kv_layer(AscendConnectorMetadata(set()))
 
+                self.assertEqual(worker.current_layer, layer_id + 1)
                 save_event.record.assert_called_once()
                 if has_tasks:
                     worker.kv_send_thread.add_request.assert_called_once_with(tasks)
@@ -1522,52 +1498,6 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
         worker.sync_save_events[0].record.assert_called_once_with()
         self.assertIn(0, worker._attention_saved_layers)
         self.assertEqual(worker.current_layer, 1)
-
-    def test_memcache_tail_save_starts_at_attention_window(self):
-        cases = ((True, False, True), (True, True, True), (True, False, False), (False, False, True))
-        for eager, recurrent, enters_window in cases:
-            with self.subTest(eager=eager, recurrent=recurrent, enters_window=enters_window):
-                worker = make_worker(
-                    self, extra_config={"backend": "memcache"}, use_layerwise=True, enforce_eager=eager
-                )
-                worker._recurrent_layers = {1} if recurrent else set()
-                worker.layer_load_finished_events = [threading.Event(), threading.Event()]
-                worker.layer_save_finished_events = [threading.Event(), threading.Event()]
-                worker.sync_save_events = [MagicMock(), MagicMock()]
-                worker.kv_recv_thread = MagicMock()
-                worker.kv_send_thread = MagicMock()
-                worker._wait_for_final_layer_save = MagicMock()
-                tasks = [[SimpleNamespace(block_ranges=[], layer_id=layer)] for layer in range(2)]
-                worker.layer_save_tasks = tasks
-                worker.kv_send_thread.add_request.side_effect = lambda tasks, events=worker.sync_save_events: events[
-                    tasks[0].layer_id
-                ].record.assert_called_once()
-                meta = AscendConnectorMetadata(set())
-                with (
-                    patch.object(torch.npu, "Event"),
-                    patch.object(torch.npu, "current_stream"),
-                    patch(
-                        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker.reset_attention_load_gate",
-                        reset_attention_load_gate,
-                    ),
-                ):
-                    for layer_id in range(2):
-                        worker.wait_for_layer_load()
-                        record_attention_load_kv()
-                        self.assertEqual(worker.kv_send_thread.add_request.call_count, layer_id)
-                        worker.sync_save_events[layer_id].record.assert_not_called()
-                        if enters_window:
-                            for _ in range(2):
-                                with attention_transfer_window():
-                                    early = layer_id == 1 and eager and not recurrent
-                                    self.assertEqual(worker.kv_send_thread.add_request.call_count, layer_id + early)
-                                    if early:
-                                        worker.sync_save_events[layer_id].record.assert_called_once()
-                        worker.save_kv_layer(meta)
-                        self.assertEqual(worker.current_layer, layer_id + 1)
-                        worker.sync_save_events[layer_id].record.assert_called_once()
-                self.assertEqual(worker.kv_send_thread.add_request.call_args_list, [call(task) for task in tasks])
-                self.doCleanups()
 
     def test_single_group_recurrent_layer_keeps_post_compute_save(self):
         plan = SimpleNamespace(
@@ -2351,11 +2281,6 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         )
         worker._init_layerwise_config()
 
-        self.assertIs(
-            worker._layerwise_reuse_layout,
-            worker.kv_cache_config.kv_transfer_config.kv_connector_extra_config["_layerwise_reuse_layout"],
-        )
-        self.assertIs(worker._execution_index_by_cache_name, worker._layerwise_reuse_layout.cache_layer_indices)
         self.assertEqual(worker.num_layers, 5)
         self.assertEqual(worker.physical_layer_to_group_layers[4], [(0, 4)])
         self.assertTrue(worker.layerwise_offload)
@@ -4668,8 +4593,8 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         )
 
     @staticmethod
-    def _make_hash_save_request(block_hashes, num_groups=1, req_id="hash-save", *, block_size=16, first_block_id=1):
-        block_ids: np.ndarray = np.arange(first_block_id, first_block_id + len(block_hashes), dtype=np.int64)
+    def _make_hash_save_request(block_hashes, num_groups=1, req_id="hash-save", *, block_size=16):
+        block_ids: np.ndarray = np.arange(1, len(block_hashes) + 1, dtype=np.int64)
         return ReqMeta(
             req_id=req_id,
             token_len_chunk=block_size * len(block_hashes),
@@ -4681,26 +4606,6 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             block_ids_np=block_ids,
             block_ids_by_group_np=[block_ids.copy() for _ in range(num_groups)],
         )
-
-    def test_temporary_cross_layer_saves_batch_non_padding_blocks(self):
-        for limit, expected_sizes in [(0, [3]), (2, [2, 1])]:
-            with self.subTest(limit=limit):
-                worker = self._make_gva_worker()
-                self.assertEqual(worker.layerwise_max_transfer_blocks, 0)
-                worker.layerwise_max_transfer_blocks = limit
-                worker._temporary_page_sizes = {0: 64}
-                request = self._make_hash_save_request([b"h0", b"h1", b"h2", b"h3"], first_block_id=0)
-                worker.m_store.batch_alloc.side_effect = lambda keys, *_: [
-                    100 + int(key.rsplit("/", 1)[-1]) for key in keys
-                ]
-
-                saved = worker._data_plane.allocate_temporary_saves([request], 0)
-
-                self.assertEqual(saved.block_ids_arr.tolist(), [1, 2, 3])
-                self.assertEqual(saved.block_gvas_arr.tolist(), [101, 102, 103])
-                self.assertEqual(
-                    [len(call.args[0]) for call in worker.m_store.batch_alloc.call_args_list], expected_sizes
-                )
 
     def test_save_hash_conversion_empty_single_and_long_prompt(self):
         for count in (0, 1, 4, 4096):

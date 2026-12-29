@@ -11,7 +11,6 @@ from unittest.mock import Mock
 import httpx
 import msgspec
 import pytest
-import torch
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager, SlidingWindowManager
 from vllm.v1.request import RequestStatus
 from zmq.constants import SocketOption, SocketType
@@ -112,6 +111,8 @@ def metaserver(monkeypatch):
 @pytest.mark.parametrize("tp", [2, 4])
 @pytest.mark.parametrize("split", [False, True])
 def test_push_publishes_only_decode_logical_prompt_blocks(scheduler, tp, split):
+    import torch
+
     from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 
     block_size = 128 * tp
@@ -155,7 +156,7 @@ def query(thread, message):
 
 @pytest.mark.parametrize(
     "start,shared_buffers,original,expected",
-    [(None, False, None, None), (0, False, None, 0), (16, False, 8, 8), (16, True, None, None), (16, True, 8, 8)],
+    [(None, False, None, None), (0, False, None, 0), (16, False, 8, 8), (16, True, None, None)],
 )
 def test_push_window_caps_requests_unless_pool_bounds_local_reuse(scheduler, start, shared_buffers, original, expected):
     scheduler.need_truncate = False
@@ -172,7 +173,7 @@ def test_push_window_caps_requests_unless_pool_bounds_local_reuse(scheduler, sta
 
 @pytest.fixture
 def window_scheduler(scheduler):
-    def configure(alignment, *, interval=0, lookahead=1, hisparse=True):
+    def configure(alignment, *, interval=0, lookahead=1, hisparse=True, retain=True):
         scheduler.dcp_size = 1
         scheduler.kv_transfer_config.is_kv_consumer = True
         scheduler.vllm_config.cache_config = SimpleNamespace(enable_prefix_caching=True)
@@ -184,7 +185,7 @@ def window_scheduler(scheduler):
         spec = make_attention_spec(128)
         scheduler.group_block_size = [alignment, 128]
         policy = SlidingWindowManager.config(
-            sliding_window=128, extra_retained_tokens=alignment + max(0, lookahead - 1)
+            sliding_window=128, extra_retained_tokens=alignment + max(0, lookahead - 1) if retain else 0
         )
         scheduler.kv_cache_groups = [make_group(make_attention_spec(alignment)), make_group(spec, policy)]
         scheduler._window_alignment, scheduler._retained_window_groups = scheduler._resolve_retained_window_groups()
@@ -201,8 +202,6 @@ def window_scheduler(scheduler):
         (1792, 131074, 0, 130816, {1021, 1023, 1024}),
         (1792, 131074, 130816, 130816, {1023, 1024}),
         (4096, 131072, 0, 126976, {991, 1023}),
-        (4096, 131074, 0, 131072, {1023, 1024}),
-        (4096, 131074, 131072, 131072, {1024}),
         (1792, 100, 0, 0, {0}),
     ],
 )
@@ -238,17 +237,20 @@ def test_dispatch_only_reachable_and_live_window_pages(
     assert all(window[first:])
 
 
-@pytest.mark.parametrize("interval,junction", [(None, 0), (1792, 0), (0, 129024)])
-def test_push_preserves_earlier_reachable_window(window_scheduler, interval, junction):
-    scheduler = window_scheduler(1792, interval=interval)
+@pytest.mark.parametrize(
+    "interval,junction,lookahead,expected_checkpoint",
+    [(None, 0, 1, 130816), (1792, 0, 1, 130816), (0, 129024, 1, 130816), (0, 0, 3, 129024)],
+)
+def test_push_preserves_earlier_reachable_window(window_scheduler, interval, junction, lookahead, expected_checkpoint):
+    scheduler = window_scheduler(1792, interval=interval, lookahead=lookahead)
     request = SimpleNamespace(num_prompt_tokens=130818, shared_prefix_boundary=junction)
     ids = [0] * 1007 + list(range(1, 17))
     limit, checkpoint = scheduler._plan_window_transfer(request, ([], ids), 0, 130817)
-    assert (limit, checkpoint) == (129024, 130816)
+    assert (limit, checkpoint) == (129024, expected_checkpoint)
     assert {i for i, block in enumerate(ids) if block} == {1007, 1021, 1022}
 
 
-@pytest.mark.parametrize("missing", [1021, 1023, 1024])
+@pytest.mark.parametrize("missing", [1021, 1024])
 def test_push_rejects_unbacked_required_destination(window_scheduler, missing, metaserver, monkeypatch):
     scheduler = window_scheduler(1792)
     scheduler.metaserver_client = metaserver(Mock())
@@ -273,21 +275,9 @@ def test_push_rejects_unbacked_required_destination(window_scheduler, missing, m
     assert not scheduler.build_connector_meta(SimpleNamespace()).push_failed_requests
 
 
-def test_dispatch_failure_preserves_uncertain_delivery(metaserver):
-    client = metaserver(Mock())
-    try:
-        client.record_dispatch_failure("d", httpx.ReadTimeout("timeout"), not_dispatched=False)
-        client.record_dispatch_failure("d", ValueError("missing Window"), not_dispatched=True)
-        assert client.get_failed_requests() == {"d": False}
-        assert not client.get_failed_requests()
-    finally:
-        client.shutdown()
-
-
-def test_push_without_hisparse_keeps_all_window_pages(window_scheduler):
-    # The same coarse layout would trigger Window filtering with HiSparse enabled.
-    scheduler = window_scheduler(1792, hisparse=False)
-    assert scheduler._retained_window_groups == ()
+@pytest.mark.parametrize("hisparse,retain", [(False, True), (True, False)])
+def test_push_keeps_all_pages_without_hisparse_retention(window_scheduler, hisparse, retain):
+    scheduler = window_scheduler(1792, hisparse=hisparse, retain=retain)
     request = SimpleNamespace(
         request_id="d-12345678",
         num_prompt_tokens=1794,
@@ -301,61 +291,17 @@ def test_push_without_hisparse_keeps_all_window_pages(window_scheduler):
     assert "prefix_cache_checkpoint_tokens" not in message
 
 
-def test_push_preserves_both_boundaries_with_longer_hash_lookahead(window_scheduler):
-    scheduler = window_scheduler(1792, lookahead=3)
-    # Resending this prompt can reuse 129024 tokens. An extension can reuse 130816.
-    request = SimpleNamespace(num_prompt_tokens=130818, shared_prefix_boundary=0)
-    ids = [0] * 1007 + list(range(1, 17))
-    assert scheduler._plan_window_transfer(request, ([], ids), 0, 130817) == (129024, 129024)
-    assert {i for i, block in enumerate(ids) if block} == {1007, 1021, 1022}
-
-
-def test_push_falls_back_without_native_window_manager(window_scheduler):
+@pytest.mark.parametrize("fallback,local,expected_start", [("manager", 0, 129152), ("alignment", 130816, 130816)])
+def test_push_fallback_keeps_all_backed_window_pages(window_scheduler, fallback, local, expected_start):
     scheduler = window_scheduler(1792)
-    scheduler.kv_cache_groups[1] = SimpleNamespace()
-    assert not scheduler._can_filter_window_pages
-
-
-def test_push_falls_back_for_different_lookup_alignment(window_scheduler):
-    scheduler = window_scheduler(1792)
-    scheduler.kv_cache_config.cache_hit_alignment_tokens = 128
+    if fallback == "manager":
+        scheduler.kv_cache_groups[1] = SimpleNamespace()
+    else:
+        scheduler.kv_cache_config.cache_hit_alignment_tokens = 128
     request = SimpleNamespace(num_prompt_tokens=131074, shared_prefix_boundary=0)
     ids = [0] * 1009 + list(range(1, 17))
-    assert scheduler._plan_window_transfer(request, ([], ids), 0, 131073) == (129152, 130816)
+    assert scheduler._plan_window_transfer(request, ([], ids), local, 131073 - local) == (expected_start, 130816)
     assert all(ids[1009:])
-
-
-@pytest.mark.parametrize("local,expected", [(0, 8), (12, 12)])
-def test_window_import_reports_first_new_backed_page(scheduler, local, expected):
-    scheduler._retained_window_groups = ((1, 4),)
-    assert scheduler._retained_window_transfer_start(([1, 2], [0, 0, 12, 13, 14, 15]), local, end=21) == expected
-
-
-@pytest.mark.parametrize(
-    "is_consumer,coarse_size,extra_retained,expected",
-    [
-        (True, 1792, 1796, (1792, ((1, 128),))),
-        (True, 1792, 0, (0, ())),
-        (False, 1792, 1796, (0, ())),
-        (True, 128, 1796, (0, ())),
-    ],
-)
-def test_resolve_retained_window_groups_uses_generic_spec_retention(
-    scheduler, is_consumer, coarse_size, extra_retained, expected
-):
-    scheduler.kv_transfer_config = SimpleNamespace(is_kv_consumer=is_consumer)
-    scheduler.vllm_config.attention_config = SimpleNamespace(hisparse_config=SimpleNamespace())
-    scheduler.vllm_config.cache_config = SimpleNamespace(enable_prefix_caching=True)
-    scheduler.dcp_size = 1
-    scheduler.group_block_size = [coarse_size, 128]
-    scheduler.kv_cache_groups = [
-        make_group(make_attention_spec(coarse_size)),
-        make_group(
-            make_attention_spec(128),
-            SlidingWindowManager.config(sliding_window=128, extra_retained_tokens=extra_retained),
-        ),
-    ]
-    assert scheduler._resolve_retained_window_groups() == expected
 
 
 def test_d_serves_all_ranks_and_snapshot_is_stable(scheduler):

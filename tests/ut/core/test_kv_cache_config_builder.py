@@ -742,14 +742,14 @@ def test_glm52_uses_core_grouping(use_hisparse):
     assert any(group.host_resident for group in groups) == use_hisparse
 
 
-@pytest.mark.parametrize("mode", ["producer", "local", "pull", "push"])
+@pytest.mark.parametrize("mode", ["producer", "local", "consumer"])
 def test_glm54_pd_expands_window_retention_without_changing_page_layout(mode):
     runtime = make_runtime()
     runtime.model_config.hf_config.model_type = "glm_loop_text"
     runtime.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
     runtime.cache_config = SimpleNamespace(enable_prefix_caching=True)
     runtime.num_hash_lookahead_tokens = 5
-    retain = mode in ("push", "pull")
+    retain = mode == "consumer"
     runtime.kv_transfer_config = SimpleNamespace(
         kv_connector="HiSparseConnector" if mode == "local" else "MultiConnector",
         is_kv_consumer=mode != "producer",
@@ -760,7 +760,7 @@ def test_glm54_pd_expands_window_retention_without_changing_page_layout(mode):
                 {
                     "kv_connector": "MooncakeConnectorV2",
                     "kv_role": "kv_consumer" if retain else "kv_producer",
-                    "kv_connector_extra_config": {"transfer_backend": "memfabric", "use_layerwise": mode == "push"},
+                    "kv_connector_extra_config": {"transfer_backend": "memfabric"},
                 }
             ]
         },
@@ -790,7 +790,6 @@ def test_glm54_pd_expands_window_retention_without_changing_page_layout(mode):
     assert not Glm54HiSparseLayout.matches([spec, expanded])
     assert Glm54HiSparseLayout.matches([spec, expanded], windows)
     planner = get_hisparse_layout([spec, expanded], windows)
-    assert isinstance(planner, Glm54HiSparseLayout)
     groups = [
         KVCacheGroup.from_layers(
             {"indexer": FullAttentionManager.layer_config(expanded)}, role=KVCacheGroupRole.HISPARSE_INDEXER

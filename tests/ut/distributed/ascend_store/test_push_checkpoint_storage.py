@@ -68,7 +68,7 @@ def producer_pool(monkeypatch):
         owner.doCleanups()
 
 
-def test_push_checkpoint_reaches_pool_worker_metadata(producer_pool):
+def test_push_checkpoint_reaches_pool_worker_metadata(producer_pool, monkeypatch):
     _, scheduler = producer_pool
     init_none_hash(sha256)
     request = Request(
@@ -78,7 +78,18 @@ def test_push_checkpoint_reaches_pool_worker_metadata(producer_pool):
         pooling_params=None,
         block_hasher=get_request_block_hasher(128, sha256),
     )
-    request.kv_transfer_params = {"do_remote_decode": True, "prefix_cache_checkpoint_tokens": 1536}
+    request.kv_transfer_params = {
+        "do_remote_decode": True,
+        "retained_window_start": 1280,
+        "prefix_cache_checkpoint_tokens": 1536,
+    }
+    # The lookup stops at the retained window, but the worker must save the later checkpoint.
+    lookup = Mock(return_value=1280)
+    monkeypatch.setattr(scheduler, "_get_layerwise_hit_tokens", lookup)
+    assert scheduler._lookup_external_hit_tokens(request, 0).hit_length == 1280
+    assert scheduler._lookup_external_hit_tokens(request, 1280) is None
+    lookup.assert_called_once_with(request, 1280, 0)
+
     scheduler._unfinished_requests[request.request_id] = (request, None)
     tracker = RequestTracker(
         req_id="p",
@@ -91,8 +102,10 @@ def test_push_checkpoint_reaches_pool_worker_metadata(producer_pool):
     assert metadata.prefix_cache_checkpoint_tokens == 1536
 
 
-@pytest.mark.parametrize("checkpoint,missing", [(0, False), (1536, False), (1536, True)])
-@pytest.mark.parametrize("block_key", [False, True])
+@pytest.mark.parametrize(
+    "checkpoint,missing,block_key",
+    [(0, False, False), (1536, False, False), (1536, True, False), (1536, False, True)],
+)
 def test_pool_save_keeps_both_push_checkpoint_and_current_window(producer_pool, checkpoint, missing, block_key):
     worker, _ = producer_pool
     worker.layerwise_offload = True

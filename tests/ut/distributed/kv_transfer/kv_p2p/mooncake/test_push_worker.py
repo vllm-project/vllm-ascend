@@ -134,6 +134,9 @@ def test_completion_before_or_after_allocation_and_duplicates(worker, early, bat
     reply: dict[str, object] = {"kind": "done_ack", "request_id": "d-request"}
     if batched:
         meta.add_new_push_req("other", ([3, 4],), 32, {"num_computed_tokens": 0})
+        # Window confirmations belong to individual requests, not the entire batch.
+        meta.add_new_push_req("w0", ([5, 6],), 32, {"num_computed_tokens": 0, "retained_window_start": 0})
+        meta.add_new_push_req("w12", ([7, 8],), 32, {"num_computed_tokens": 0, "retained_window_start": 12})
         message.pop("request_id")
         message.pop("status")
         message.update(
@@ -141,11 +144,13 @@ def test_completion_before_or_after_allocation_and_duplicates(worker, early, bat
             requests=[
                 {"request_id": "d-request", "status": "ok"},
                 {"request_id": "other", "status": "error", "error": "WRITE failed"},
+                {"request_id": "w0", "status": "ok", "retained_window_start": 0},
+                {"request_id": "w12", "status": "ok", "retained_window_start": 12},
             ],
         )
-        expected.add("other")
+        expected.update(("other", "w0", "w12"))
         expected_failed.add("other")
-        reply = {"kind": "done_batch_ack", "request_ids": ["d-request", "other"]}
+        reply = {"kind": "done_batch_ack", "request_ids": ["d-request", "other", "w0", "w12"]}
     if not early:
         worker.start_load_kv(meta)
     assert send(worker, message) == reply
@@ -178,27 +183,6 @@ def test_retained_window_receive_requires_producer_confirmation(worker, confirme
     result = finish(worker)
     assert result.finished_recving == {"d-request"}
     assert result.failed_recving == (set() if confirmed == 0 else {"d-request"})
-
-
-def test_batched_done_preserves_per_request_window_confirmation(worker):
-    meta = MooncakeConnectorMetadata()
-    for request_id, start in (("d-request", 0), ("other", 12)):
-        meta.add_new_push_req(request_id, ([1, 2],), 32, {"num_computed_tokens": 0, "retained_window_start": start})
-    worker.start_load_kv(meta)
-    message = completion()
-    message.pop("request_id")
-    message.pop("status")
-    message.update(
-        kind="done_batch",
-        requests=[
-            {"request_id": "d-request", "status": "ok", "retained_window_start": 0},
-            {"request_id": "other", "status": "ok", "retained_window_start": 12},
-        ],
-    )
-    send(worker, message)
-    result = finish(worker)
-    assert result.finished_recving == {"d-request", "other"}
-    assert not result.failed_recving
 
 
 def test_all_sources_required_and_error_is_reported(worker):

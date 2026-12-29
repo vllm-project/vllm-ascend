@@ -647,25 +647,14 @@ def test_expanded_indexer_alias_preserves_shared_slab_offsets(indexer_spec, bloc
     assert view.storage_offset() == original.storage_offset()
     assert view.untyped_storage().data_ptr() == backing.data_ptr()
     assert layer.hisparse_block_stride == stride
+    # Transfers must skip the gaps between logical blocks without copying the storage.
+    (transfer,) = hisparse_indexer_transfer_views(caches["indexer"], layer)
+    assert transfer.data_ptr() == original.data_ptr()
+    torch.testing.assert_close(transfer, original.transpose(1, 2))
     for block in range(blocks):
         torch.testing.assert_close(view[block * stride, :, 0], original[block, 0])
     view[(blocks - 1) * stride, 1, 0, 2] = -73
     assert original[-1, 0, 1, 2] == -73
-
-
-def test_dense_indexer_keeps_manager_pages_for_transfer(indexer_spec):
-    spec = replace(indexer_spec, block_size=256)
-    backing = torch.arange(6 * 256 * 4, dtype=torch.float32).view(6, 1, 256, 4)
-    original = backing[1::2]
-    layer = NS()
-    caches = {"indexer": original}
-    _bind_indexer_views(caches, {"indexer": spec}, {"indexer": layer})
-    (view,) = caches["indexer"]
-    assert view.shape == (5, 256, 1, 4)
-    assert layer.hisparse_block_stride == 2
-    (transfer,) = hisparse_indexer_transfer_views(caches["indexer"], layer)
-    assert transfer.data_ptr() == original.data_ptr()
-    torch.testing.assert_close(transfer, original.transpose(1, 2))
 
 
 @pytest.mark.parametrize("c8", [False, True])

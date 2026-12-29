@@ -183,22 +183,22 @@ def test_shared_host_is_imported_once_while_each_rank_keeps_indexer(monkeypatch,
     assert worker.kv_cache_config is config
 
 
+def _packed_window_spec(dtype):
+    return AscendMLAAttentionSpec(
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        block_size=128,
+        num_kv_heads=1,
+        head_size=C8_ROW_BYTES,
+        dtype=dtype,
+        cache_sparse_sfa_c8=True,
+    )
+
+
 @pytest.mark.parametrize("role", ["hisparse_indexer", "window"])
 def test_hisparse_pd_worker_registers_logical_pages_and_keeps_host_address(role):
     spec = make_full_spec()
-    device_spec = (
-        spec
-        if role == "hisparse_indexer"
-        else AscendMLAAttentionSpec(
-            kv_lora_rank=512,
-            qk_rope_head_dim=64,
-            block_size=128,
-            num_kv_heads=1,
-            head_size=C8_ROW_BYTES,
-            dtype=torch.float8_e4m3fn,
-            cache_sparse_sfa_c8=True,
-        )
-    )
+    device_spec = spec if role == "hisparse_indexer" else _packed_window_spec(torch.float8_e4m3fn)
     config = KVCacheConfig(
         num_blocks=2,
         hisparse_host_num_blocks=4,
@@ -738,47 +738,29 @@ def test_memfabric_layout_validation_distinguishes_p_and_d():
     validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
     with pytest.raises(ValueError, match="ordinary Prefill KV"):
         validate_hisparse_pd_config(NS(is_kv_consumer=False), cache)
-    cache.kv_cache_groups.pop()
+    source, indexer = cache.kv_cache_groups
+    for dtype in (torch.int8, torch.float8_e4m3fn):
+        window = SlidingWindowManager.layer_config(_packed_window_spec(dtype), sliding_window=128)
+        cache.kv_cache_groups = [source, indexer, KVCacheGroup.from_layers({"loop2": window})]
+        validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
+    unrelated = KVCacheGroup.from_layers({"unrelated": FullAttentionManager.layer_config(make_full_spec())})
+    cache.kv_cache_groups = [source, indexer, unrelated]
+    with pytest.raises(ValueError, match="packed C8 window"):
+        validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
+    cache.kv_cache_groups = [source]
     with pytest.raises(ValueError, match="transfer groups"):
         validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
 
 
-@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.int8])
-def test_memfabric_accepts_packed_c8_window_as_extra_transfer_group(dtype):
-    spec = AscendMLAAttentionSpec(
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-        block_size=128,
-        num_kv_heads=1,
-        head_size=C8_ROW_BYTES,
-        dtype=dtype,
-        cache_sparse_sfa_c8=True,
-    )
-    window = KVCacheGroup.from_layers({"loop2": SlidingWindowManager.layer_config(spec, sliding_window=128)})
-    config = NS(
-        hisparse_host_num_blocks=32,
-        kv_cache_groups=[
-            KVCacheGroup.from_layers(
-                {"source": FullAttentionManager.layer_config(make_full_spec())}, host_resident=True
-            ),
-            KVCacheGroup.from_layers(
-                {"indexer": FullAttentionManager.layer_config(make_sfa_indexer_spec())},
-                role=KVCacheGroupRole.HISPARSE_INDEXER,
-            ),
-            window,
-        ],
-    )
-    consumer = NS(is_kv_consumer=True)
-    validate_hisparse_pd_config(consumer, config)
-    config.kv_cache_groups[-1] = KVCacheGroup.from_layers(
-        {"unrelated": FullAttentionManager.layer_config(make_full_spec())}
-    )
-    with pytest.raises(ValueError, match="transfer groups"):
-        validate_hisparse_pd_config(consumer, config)
-
-
-@pytest.mark.parametrize("indexer, pages", [(False, 1), (True, 1), (True, 2)])
-@pytest.mark.parametrize("dtype,scale_dtype", [(torch.float8_e4m3fn, torch.float32), (torch.int8, torch.float16)])
+@pytest.mark.parametrize(
+    "indexer,pages,dtype,scale_dtype",
+    [
+        (False, 1, torch.float8_e4m3fn, torch.float32),
+        (True, 1, torch.int8, torch.float16),
+        (True, 2, torch.float8_e4m3fn, torch.float32),
+        (True, 2, torch.int8, torch.float16),
+    ],
+)
 def test_pull_c8_pages_preserves_shared_slab_padding(indexer, pages, dtype, scale_dtype):
     thread, remote = pull_layout()
     thread.layer_names = ["layer"]
@@ -806,15 +788,7 @@ def test_pull_c8_pages_preserves_shared_slab_padding(indexer, pages, dtype, scal
         thread.block_size_scales = [[worker._indexer_pages_per_block.get("layer", 1)] * 2]
         destination = caches["layer"]
     else:
-        spec = AscendMLAAttentionSpec(
-            kv_lora_rank=512,
-            qk_rope_head_dim=64,
-            block_size=tokens,
-            num_kv_heads=1,
-            head_size=width,
-            dtype=cache.dtype,
-            cache_sparse_sfa_c8=True,
-        )
+        spec = _packed_window_spec(dtype)
         destination = (cache.view(4, tokens, 1, width),)
     layer = (
         FullAttentionManager.layer_config(spec)

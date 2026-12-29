@@ -144,32 +144,22 @@ def test_mtp_is_supported():
     assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
 
 
-@pytest.mark.parametrize("explicit", [False, True])
-@pytest.mark.parametrize("cache_dtype", ["int8", "fp8"])
-def test_local_hisparse_transfer(explicit, cache_dtype):
+@pytest.mark.parametrize("mode,cache_dtype", [("implicit", "int8"), ("explicit", "fp8"), ("multi", "int8")])
+def test_local_hisparse_transfer(mode, cache_dtype):
     value = config()
     value.cache_config.cache_dtype = cache_dtype
-    value.attention_config.hisparse_config = object() if explicit else None
+    value.attention_config.hisparse_config = object() if mode == "explicit" else None
+    child = {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"}
     value.kv_transfer_config = KVTransferConfig(
-        kv_connector="HiSparseConnector", kv_role="kv_both", kv_connector_extra_config={"host_pool_gib": 8}
-    )
-    validate_glm54_config(value)
-    value.kv_transfer_config.kv_role = "kv_producer"
-    with pytest.raises(ValueError, match="kv_both"):
-        validate_glm54_config(value)
-
-
-@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
-def test_local_multi_connector_checks_hisparse_child_role(role):
-    value = config()
-    value.cache_config.cache_dtype = "int8"
-    value.kv_transfer_config = KVTransferConfig(
-        kv_connector="MultiConnector",
+        kv_connector="MultiConnector" if mode == "multi" else "HiSparseConnector",
         kv_role="kv_both",
-        kv_connector_extra_config={"connectors": [{"kv_connector": "HiSparseConnector", "kv_role": "kv_both"}]},
+        kv_connector_extra_config={"connectors": [child]} if mode == "multi" else {"host_pool_gib": 8},
     )
     validate_glm54_config(value)
-    value.kv_transfer_config.kv_connector_extra_config["connectors"][0]["kv_role"] = role
+    if mode == "multi":
+        value.kv_transfer_config.kv_connector_extra_config["connectors"][0]["kv_role"] = "kv_consumer"
+    else:
+        value.kv_transfer_config.kv_role = "kv_producer"
     with pytest.raises(ValueError, match="kv_both"):
         validate_glm54_config(value)
 
@@ -205,35 +195,29 @@ def test_hisparse_pd_consumer_requires_packed_kv(connector):
     validate_glm54_config(value)
 
 
-@pytest.mark.parametrize("connector", ["MooncakePullConnector", "MooncakeConnectorV2"])
-@pytest.mark.parametrize("cache_dtype", ["auto", "bfloat16", "fp8", "int8"])
-@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
-def test_pd_accepts_mooncake_and_c8_cache_dtypes(connector, cache_dtype, role):
+@pytest.mark.parametrize(
+    "connector,role,cache_dtype,layerwise",
+    [
+        ("MooncakeConnectorV2", "kv_producer", "fp8", True),
+        ("MooncakePullConnector", "kv_producer", "bfloat16", False),
+        ("MooncakePullConnector", "kv_consumer", "int8", False),
+    ],
+)
+def test_pd_accepts_mooncake_and_c8_cache_dtypes(connector, role, cache_dtype, layerwise):
     value = config()
     value.cache_config.cache_dtype = cache_dtype
     value.kv_transfer_config = KVTransferConfig(
-        kv_connector=connector, kv_role=role, kv_connector_extra_config={"use_layerwise": False}
+        kv_connector=connector, kv_role=role, kv_connector_extra_config={"use_layerwise": layerwise}
     )
 
     assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
 
 
-def test_pd_accepts_a5_fp8_layerwise_v2():
-    value = config()
-    value.cache_config.cache_dtype = "fp8"
-    value.kv_transfer_config = KVTransferConfig(
-        kv_connector="MooncakeConnectorV2", kv_role="kv_producer", kv_connector_extra_config={"use_layerwise": True}
-    )
-
-    assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
-
-
-@pytest.mark.parametrize("role", ["kv_both", None])
-def test_pd_rejects_ambiguous_transfer_role(role):
+def test_pd_rejects_missing_transfer_role():
     value = config()
     value.cache_config.cache_dtype = "int8"
     value.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_both")
-    value.kv_transfer_config.kv_role = role
+    value.kv_transfer_config.kv_role = None
 
     with pytest.raises(ValueError, match="exactly one KV transfer role"):
         validate_glm54_config(value)

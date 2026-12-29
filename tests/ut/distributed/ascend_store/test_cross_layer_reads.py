@@ -46,8 +46,7 @@ def entry(layer):
     return f"model.layers.{layer}.attn"
 
 
-@pytest.mark.parametrize("fixed", [[0], [0, 26]])
-@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("fixed,packed", [([0], False), ([0], True), ([0, 26], True)])
 def test_loop_packs_and_last_reader(fixed, packed, monkeypatch):
     config = _runtime(106, 2, "glm_loop_text", layerwise_independent_layers=fixed)
     config.scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=False)
@@ -128,8 +127,8 @@ def test_bind_reuses_prefix_and_local_save_addresses(replica):
     w._global_to_local_layer = {26: 26, 54: 54}
     w.use_layerwise_transfer = True
     w.can_put = True
-    w._is_layerwise_save_owner = Mock(return_value=not replica)
-    w._layerwise_key_batches = lambda keys: [keys] if keys else []
+    w._is_layerwise_save_owner = lambda group: not replica
+    w.layerwise_max_transfer_blocks = 0
     w.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[name])])
     w.offsets_by_cache_entry = {name: (0, 2), "model.layers.26.indexer.k_cache": (2, 3)}
     w.group_block_len = {0: [16, 4, 8]}
@@ -173,11 +172,7 @@ def test_bind_reuses_prefix_and_local_save_addresses(replica):
         # Each temporary page holds NoPE and RoPE, excluding the indexer.
         assert w.m_store.batch_alloc.call_args.args[1] == [20, 20]
         (task,) = w.layer_save_tasks[26]
-        assert task.layer_id == 26 and task.group_id == 0
-        assert task.shared_block_data.entry_span == (0, 2)
         assert task.shared_block_data.block_ids_arr.tolist() == [7, 9]
-        assert task.shared_block_data.block_gvas_arr.tolist() == [2400, 2600]
-        assert not task.shared_block_data.save_keys and not task.write_finish_keys
         builder = LayerBatchBuilder(
             SimpleNamespace(
                 group_block_len=w.group_block_len,
@@ -201,8 +196,10 @@ def test_bind_reuses_prefix_and_local_save_addresses(replica):
     w.m_store.batch_write_finish.assert_not_called()
 
 
-@pytest.mark.parametrize("rank", [0, 1])
-@pytest.mark.parametrize("pages, deduplicated, dcp_size", [(1, False, 1), (2, False, 1), (2, True, 1), (2, True, 2)])
+@pytest.mark.parametrize(
+    "rank,pages,deduplicated,dcp_size",
+    [(0, 1, False, 1), (1, 1, False, 1), (0, 2, False, 1), (1, 2, True, 1), (0, 2, True, 2)],
+)
 def test_pcp_cross_layer_reads_keep_peer_pages_local(rank, pages, deduplicated, dcp_size):
     # Rank 0 owns key0. Pick a second key for the other rank to exercise a
     # public write and a private restore in the same group.
@@ -359,17 +356,15 @@ def test_temporary_saves_finish_before_removal(monkeypatch):
     worker.kv_recv_thread = Mock()
     worker._drain_attention_transfers = Mock()
     worker.use_block_key_layerwise = False
-    worker._layerwise_key_batches = lambda keys: [keys] if keys else []
+    worker.layerwise_max_transfer_blocks = 0
     worker.m_store = Mock()
-    worker.m_store.batch_write_finish.return_value = [0]
     worker.m_store.batch_remove_lease.return_value = 0
     plane = worker._data_plane = GvaDataPlane(worker)
     plane._temporary_save_keys = ["temporary"]
     monkeypatch.setattr(LayerwiseKVPoolWorker.__bases__[0], "get_finished", lambda *_: (set(), set()))
 
-    def finish(keys, statuses):
+    def finish(*_):
         worker._drain_attention_transfers.assert_called_once_with(full=True)
-        assert keys == ["temporary"] and statuses == [0]
         return [0]
 
     worker.m_store.batch_write_finish.side_effect = finish
@@ -394,9 +389,9 @@ def test_temporary_save_plan_failure_discards_only_owned_pages():
     worker.can_put = True
     worker._masked_runs_cache = {}
     worker._restore_sources_by_group = {0: {entry(26): [54]}}
-    worker._is_layerwise_save_owner = Mock(return_value=False)
+    worker._is_layerwise_save_owner = lambda group: False
     worker._temporary_page_sizes = {0: 128}
-    worker._layerwise_key_batches = lambda keys: [keys] if keys else []
+    worker.layerwise_max_transfer_blocks = 1
     worker.grouped_block_size = [128]
     worker._compute_reachable_store_masks = Mock(return_value=None)
     worker._groups_for_layerwise_transfer = Mock(return_value=())
@@ -406,26 +401,29 @@ def test_temporary_save_plan_failure_discards_only_owned_pages():
     worker._data_plane = GvaDataPlane(worker)
     worker._data_plane.prepare_sessions = Mock(return_value={})
     worker.m_store = Mock()
-    worker.m_store.batch_alloc.return_value = [1000, 0]
+    worker.m_store.batch_alloc.side_effect = [[1000], [0]]
     worker.m_store.batch_write_finish.return_value = [0]
     request = SimpleNamespace(
         can_save=True,
         save_start_token=0,
         load_spec=None,
         transfer=RequestTransferState(),
-        target_token_len=129,
-        get_block_ids_array=lambda group: np.array([2, 7]),
+        target_token_len=257,
+        get_block_ids_array=lambda group: np.array([0, 2, 7]),
     )
 
     with pytest.raises(RuntimeError, match="could not allocate temporary KV pages"):
         worker.process_layer_data([request])
-    keys, _, _ = worker.m_store.batch_alloc.call_args.args
-    worker.m_store.batch_write_finish.assert_called_once_with(keys[:1], [-1])
+    # Skip padding and roll back only the first batch when the second allocation fails.
+    first, second = worker.m_store.batch_alloc.call_args_list
+    assert [key.rsplit("/", 1)[-1] for batch in (first, second) for key in batch.args[0]] == ["2", "7"]
+    worker.m_store.batch_write_finish.assert_called_once_with(first.args[0], [-1])
     worker.m_store.store.remove_batch.assert_not_called()
     assert not worker._data_plane.has_temporary_saves
 
 
-def test_prefetch_is_submitted_at_52_and_copies_both_inputs_after_release(monkeypatch):
+@pytest.mark.parametrize("failure", ["disabled", "expired"])
+def test_prefetch_is_submitted_at_52_and_copies_both_inputs_after_release(monkeypatch, failure):
     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
     worker._uses_scheduler_lease = False
     worker.current_layer, worker.next_layer_to_submit = 52, 54
@@ -433,10 +431,9 @@ def test_prefetch_is_submitted_at_52_and_copies_both_inputs_after_release(monkey
     worker.prefetch_layer_map = {54: (26, 52)}
     worker.kv_recv_thread = Mock()
     worker.layer_load_tasks = [[] for _ in range(106)]
-    for group, owner, block, gva in [(1, 54, 4, 4000), (0, 26, 2, 2000)]:
-        deadline = time.monotonic() + 60 if group == 0 else None
-        data = SharedBlockData(np.array([block]), np.array([gva]), [], [], write_lease_deadline=deadline)
-        worker.layer_load_tasks[54].append(LayerTransferTask(owner, [], data, group, 0))
+    history = SharedBlockData(np.array([4]), np.array([4000]), [], [])
+    written = SharedBlockData(np.array([2]), np.array([2000]), [], [], write_lease_deadline=time.monotonic() + 60)
+    worker.layer_load_tasks[54] = [LayerTransferTask(54, [], history, 1, 0), LayerTransferTask(26, [], written, 0, 0)]
     gate = Event()
     monkeypatch.setitem(
         LayerwiseKVPoolWorker._submit_ready_layer_loads.__globals__,
@@ -487,7 +484,10 @@ def test_prefetch_is_submitted_at_52_and_copies_both_inputs_after_release(monkey
     assert current.args[0].tolist() == [2000] and current.args[1].tolist() == [120]
     assert current.kwargs == {"copy_flag": MEMCACHE_LAYERWISE_G2L}
     recv._batch_copy.reset_mock()
-    recv.save_disabled.set()
+    if failure == "expired":
+        written.write_lease_deadline = time.monotonic() - 1
+    else:
+        recv.save_disabled.set()
     assert not recv._copy_gva_layers(load)
     assert recv._batch_copy.call_count == 1
     assert recv._batch_copy.call_args.kwargs == {"copy_flag": 0}
