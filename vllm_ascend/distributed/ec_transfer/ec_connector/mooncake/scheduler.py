@@ -13,7 +13,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.store.loading import Sto
 from vllm.utils.math_utils import round_up
 
 
-class _PoolStoreLoadScheduler(StoreLoadScheduler):
+class AscendStoreLoadScheduler(StoreLoadScheduler):
     _pool_bytes: int
 
     def select_loads(self, identifiers: list[str]) -> set[str]:
@@ -41,7 +41,7 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
         super().__init__(vllm_config)
         config = MooncakeECConfig.from_vllm_config(vllm_config)
         if self._store_loading is not None:
-            loading = _PoolStoreLoadScheduler(
+            loading = AscendStoreLoadScheduler(
                 config.store_read_buffer_bytes, self._describe_store_input, self._lookup_store
             )
             loading._pool_bytes = config.pool_size
