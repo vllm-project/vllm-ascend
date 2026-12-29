@@ -435,6 +435,9 @@ def build_attn_metadata(
             dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
             pcp_context=pcp_context,
             pcp_cache_group_idx=i if pcp_context is not None else None,
+            spec_tree_parents=getattr(input_batch, "spec_tree_parents", None),
+            spec_tree_depths=getattr(input_batch, "spec_tree_depths", None),
+            spec_tree_anc_masks=getattr(input_batch, "spec_tree_anc_masks", None),
             **common_attn_metadata_extra_kwargs,
         )
         common_attn_metadata.pcp_partitioned = pcp_partitioned

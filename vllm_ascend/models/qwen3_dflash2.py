@@ -151,8 +151,11 @@ def _score_edges(
     hidden: torch.Tensor,
     anchor_token_ids: torch.Tensor,
     top_k: int,
+    beta0: float = 1.0,
+    beta_deep: float = 1.0,
 ) -> torch.Tensor:
-    successors = successor_table[candidate_ids]
+    anchor_token_ids = anchor_token_ids.clamp(0, predecessor_table.shape[0] - 1)
+    successors = successor_table[candidate_ids].float()
     predecessor_ids = torch.cat(
         (
             anchor_token_ids[:, None, None].expand(-1, 1, top_k),
@@ -160,8 +163,13 @@ def _score_edges(
         ),
         dim=1,
     )
-    predecessors = predecessor_table[predecessor_ids]
-    return unary_logits[:, :, None] + torch.einsum("blpr,blcr->blpc", predecessors * hidden[:, :, None], successors)
+    predecessors = predecessor_table[predecessor_ids].float()
+    edges = torch.einsum("blpr,blcr->blpc", predecessors * hidden.float()[:, :, None], successors)
+    if beta0 != 1.0 or beta_deep != 1.0:
+        beta = edges.new_full((1, edges.shape[1], 1, 1), float(beta_deep))
+        beta[:, 0] = float(beta0)
+        edges = edges * beta
+    return unary_logits.float()[:, :, None] + edges
 
 
 # Context-free calls bypass any internal ACLGraphWrapper's capture/replay.
@@ -197,6 +205,8 @@ class CandidateSelector(nn.Module):
         unary_logits: torch.Tensor,
         hidden_states: torch.Tensor,
         anchor_token_ids: torch.Tensor,
+        beta0: float = 1.0,
+        beta_deep: float = 1.0,
     ) -> torch.Tensor:
         # hidden_states is [num_reqs, num_steps, H]. NPU unquantized_gemm's Dynamo
         # fake is 2D-only, so flatten to [tokens, H], project, then restore (B, L).
@@ -214,6 +224,8 @@ class CandidateSelector(nn.Module):
             hidden,
             anchor_token_ids,
             self.top_k,
+            beta0=beta0,
+            beta_deep=beta_deep,
         )
 
 
