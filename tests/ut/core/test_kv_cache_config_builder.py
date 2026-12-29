@@ -30,7 +30,15 @@ from vllm.v1.core.kv_cache_planning import (
     _max_memory_usage_bytes_from_groups,
     _pool_bytes_per_block_from_builder,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupRole, MambaSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupRole,
+    MambaSpec,
+    MLAAttentionSpec,
+    SparseCacheRole,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
@@ -40,6 +48,7 @@ from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     LegacyMLAAttentionSpec,
     UniformTypeKVCacheSpecs,
+    bridge_attention_layout,
     get_group_layer_layouts,
     get_group_layout,
     register_all_kvcache_specs,
@@ -972,3 +981,81 @@ def test_multi_group_pool_bytes_follow_hardware_and_model_type(monkeypatch):
             lambda dt=device_type: get_hardware_profile(dt),
         )
         assert builder._get_pool_bytes_per_block(runtime, groups) == expected
+
+
+@pytest.fixture
+def hybrid_runtime():
+    runtime = make_runtime()
+    runtime.cache_config = SimpleNamespace(
+        num_gpu_blocks_override=None,
+        prefix_cache_retention_interval=0,
+        get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
+    )
+    runtime.kv_transfer_config = None
+    runtime.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
+    return runtime
+
+
+def windowed_hybrid_configs(padding=None):
+    full = AttentionSpec(block_size=4096, num_kv_heads=2, head_size=256, dtype=torch.int8, state_content_bytes=516)
+    state = MambaSpec(block_size=262144, shapes=((2524160,),), dtypes=(torch.int8,), page_size_padded=8388608)
+    draft = AttentionSpec(block_size=128, num_kv_heads=8, head_size=128, dtype=torch.bfloat16, page_size_padded=padding)
+    configs = {
+        "full": FullAttentionManager.layer_config(full),
+        "state": MambaManager.layer_config(state),
+        "draft": replace(DFlashSlidingWindowManager.layer_config(draft, sliding_window=2048), is_draft=True),
+    }
+    return {name: replace(config, spec=bridge_attention_layout(config)) for name, config in configs.items()}
+
+
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBHNC, KVCacheLayout.LBNHC])
+@pytest.mark.parametrize("padding", [None, 8388608])
+def test_windowed_hybrid_page_budget(hybrid_runtime, padding, layout):
+    hybrid_runtime.cache_config.get_resolved_kv_cache_layout = lambda: layout
+    configs = windowed_hybrid_configs(padding)
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(hybrid_runtime, configs, resolve_dcp_interleave=False)
+    layers = {name: layer for group in groups for name, layer in group.kv_cache_specs.items()}
+    page = configs["full"].spec.page_size_bytes
+    assert {layer.page_size_bytes for layer in layers.values()} == {page}
+    assert layers["draft"].block_size == 1024
+    assert next(g for g in groups if "draft" in g.kv_cache_specs).manager_config == configs["draft"].manager_config
+    assert configs["draft"].spec.block_size == 128
+    assert layers["full"] == configs["full"].spec
+    assert layers["state"].block_size == configs["state"].spec.block_size
+    assert _pool_bytes_per_block_from_builder(builder, hybrid_runtime, groups) == page
+    cache = builder.get_kv_cache_config_from_groups(hybrid_runtime, groups, num_blocks=3)
+    assert {(t.offset, t.block_stride, t.size) for t in cache.kv_cache_tensors} == {(0, page, 3 * page)}
+
+
+@pytest.mark.parametrize(
+    "layer,changes",
+    [
+        ("state", {"shapes": ((4227073,),)}),
+        ("state", {"block_stride_alignment": 65536}),
+        ("state", {"page_size_padded": 4227072}),
+        ("full", {"state_content_bytes": None}),
+        ("full", {"dtype": torch.bfloat16}),
+        ("draft", {"page_size_padded": 1048576}),
+        ("draft", {"block_stride_alignment": 65536}),
+        ("draft", {"num_kv_heads": 6}),
+        ("draft", {"num_kv_heads": 128}),
+    ],
+)
+def test_keep_incompatible_hybrid_pages(hybrid_runtime, layer, changes):
+    configs = windowed_hybrid_configs()
+    configs[layer] = replace(configs[layer], spec=replace(configs[layer].spec, **changes))
+    assert builder_module._fit_windowed_draft_pages(hybrid_runtime, configs) is configs
+
+
+@pytest.mark.parametrize("layout", [KVCacheLayout.BLHNC, KVCacheLayout.LHBNC])
+def test_keep_other_layouts(hybrid_runtime, layout):
+    configs = windowed_hybrid_configs()
+    hybrid_runtime.cache_config.get_resolved_kv_cache_layout = lambda: layout
+    assert builder_module._fit_windowed_draft_pages(hybrid_runtime, configs) is configs
+
+
+def test_keep_mixed_draft_pages(hybrid_runtime):
+    configs = windowed_hybrid_configs()
+    configs["other"] = replace(configs["full"], is_draft=True)
+    assert builder_module._fit_windowed_draft_pages(hybrid_runtime, configs) is configs
