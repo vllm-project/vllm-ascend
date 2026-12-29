@@ -1,0 +1,10 @@
+pr: 29281
+entries:
+  - category: performance
+    text: >-
+      Automatically accelerates Gated DeltaNet (GDN) prefill on Ascend A3 for
+      eligible TP1 and TP2 deployments when FlashInfer PR #179 is installed,
+      improving 16K and 128K pure-prefill throughput by 6.10%/3.15% on
+      Qwen4-35B TP2 and 5.75%/3.53% on Qwen3.8 Flash-Next TP2 with zero
+      configuration changes required.
+    hardware: [A3]
