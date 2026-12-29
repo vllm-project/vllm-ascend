@@ -130,7 +130,7 @@ def _load_glm_prefill_prolog() -> Callable | None:
         kernel_id = f"ascendc/glm/mla_prolog_v3/native/{current_hardware().soc_model}"
         selected_runner(kernel_id, prepare=True)
         return partial(mla_prolog_v3, kernel_id=kernel_id)
-    except Exception as exc:
+    except (ImportError, OSError, RuntimeError, ValueError, AttributeError, TypeError, KeyError) as exc:
         logger.info_once("FlashInfer GLM MLA Prolog V3 unavailable, using torch_npu: %s", exc)
         return None
 
