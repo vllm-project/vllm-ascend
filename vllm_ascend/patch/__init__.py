@@ -152,8 +152,9 @@
 #       each wrapped `EngineCoreProc.run_engine_core` independently, forming
 #       an implicit wrapper chain whose correctness depended on import order.
 #    How：
-#       Install the single `run_engine_core` wrapper: initialize the ascend
-#       config, select `DyntraLBDPEngineCoreProc` (dyntra-lb enabled) or
+#       Install the single `run_engine_core` wrapper: load native general
+#       plugins before Ascend config resolves model capabilities, then
+#       initialize the config and select `DyntraLBDPEngineCoreProc` (dyntra-lb enabled) or
 #       `BalanceDPEngineCoreProc` (balance enabled) at runtime via an explicit
 #       if/elif, then delegate to the pristine upstream entry point stashed at
 #       import. In `spawn` children, unpickling this wrapper imports this
