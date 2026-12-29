@@ -1,4 +1,0 @@
-pr: 29066
-entries:
-  - category: bugfix
-    text: Fixed an EZ1001 error when reloading DeepSeek MXFP4 expert scales layer by layer on Ascend 950.
