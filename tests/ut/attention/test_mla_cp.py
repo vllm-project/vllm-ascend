@@ -1041,16 +1041,19 @@ def _split_decode_impl(cache_rank: int) -> AscendMlaDCPImpl:
     return impl
 
 
-@pytest.mark.parametrize("cache_rank", [4, 8], ids=["unpadded", "padded-physical-cache"])
-def test_mla_dcp_split_decode_pads_padded_physical_kv_cache(monkeypatch, cache_rank):
+@pytest.mark.parametrize(
+    ("cache_rank", "current_rank"),
+    [(4, 4), (8, 4), (8, 8)],
+    ids=["unpadded", "padded-physical-cache", "already-padded-current-kv"],
+)
+def test_mla_dcp_split_decode_pads_padded_physical_kv_cache(monkeypatch, cache_rank, current_rank):
     num_tokens, block_size = 2, 2
     impl = _split_decode_impl(cache_rank)
     q_nope = torch.randn(num_tokens, impl.num_heads, 4)
     q_pe = torch.randn(num_tokens, impl.num_heads, 2)
     cache_k_nope = torch.randn(3, 1, block_size, cache_rank)
     cache_k_pe = torch.randn(3, 1, block_size, 2)
-    # The KV writer returns the current-token NoPE KV at the semantic rank only.
-    current_k_nope = torch.randn(num_tokens, 1, 4)
+    current_k_nope = torch.nn.functional.pad(torch.randn(num_tokens, 1, 4), (0, current_rank - 4))
     current_k_pe = torch.randn(num_tokens, 1, 2)
     decode = AscendMLADCPDecodeMetadata(
         input_positions=torch.arange(num_tokens),
@@ -1083,7 +1086,9 @@ def test_mla_dcp_split_decode_pads_padded_physical_kv_cache(monkeypatch, cache_r
     combine = Mock(side_effect=lambda *args, **kwargs: combined)
     monkeypatch.setattr(mla_cp, "fused_dcp_lse_combine", combine)
     monkeypatch.setattr(mla_cp, "cp_decode_comm_stream", lambda: attn)
-    monkeypatch.setattr(mla_cp, "_EXTRA_CTX", SimpleNamespace(capturing=False, is_draft_model=False, is_draft_model_prefill=False))
+    monkeypatch.setattr(
+        mla_cp, "_EXTRA_CTX", SimpleNamespace(capturing=False, is_draft_model=False, is_draft_model_prefill=False)
+    )
     monkeypatch.setattr(torch.npu, "current_stream", lambda: main)
     monkeypatch.setattr(torch.npu, "stream", on_stream)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
@@ -1104,7 +1109,6 @@ def test_mla_dcp_split_decode_pads_padded_physical_kv_cache(monkeypatch, cache_r
 
     history_q, history_k = seen[CPKVScope.HISTORY]
     current_q, current_k = seen[CPKVScope.CURRENT]
-    pad = cache_rank - impl.kv_lora_rank
     for query, key in ((history_q, history_k), (current_q, current_k)):
         assert query.shape == (num_tokens, impl.num_heads, cache_rank)
         torch.testing.assert_close(query[..., :4], q_nope)
@@ -1113,7 +1117,7 @@ def test_mla_dcp_split_decode_pads_padded_physical_kv_cache(monkeypatch, cache_r
     assert history_k.shape == (3, 1, block_size, cache_rank)
     torch.testing.assert_close(history_k, cache_k_nope)
     assert current_k.shape == (num_tokens, 1, cache_rank)
-    torch.testing.assert_close(current_k[..., :4], current_k_nope)
+    torch.testing.assert_close(current_k[..., :current_rank], current_k_nope)
     assert torch.count_nonzero(current_k[..., 4:]) == 0
     # The LSE combine runs at the physical rank, and only its padding is dropped.
     assert combine.call_args.args == ("history", cache_rank)
@@ -1121,3 +1125,45 @@ def test_mla_dcp_split_decode_pads_padded_physical_kv_cache(monkeypatch, cache_r
     assert combine.call_args.kwargs["local_output"].shape[-1] == cache_rank
     assert result.shape == (num_tokens, impl.num_heads, 4)
     torch.testing.assert_close(result, combined[..., :4])
+
+
+@pytest.mark.parametrize(
+    ("cache_rank", "current_shape", "message"),
+    [
+        (8, (4, 1, 4), "expected 2 tokens"),
+        (8, (2, 2, 2), "width 2, expected 4 or 8"),
+        (2, (2, 1, 2), "cannot be smaller"),
+    ],
+)
+def test_mla_dcp_split_decode_rejects_invalid_kv(cache_rank, current_shape, message):
+    impl = _split_decode_impl(cache_rank)
+    decode = Mock(spec=AscendMLADCPDecodeMetadata, actual_seq_lengths_q=[2], cp_history_seq_len=[2])
+    with pytest.raises(ValueError, match=message):
+        impl._forward_decode_split_attention(
+            q_nope=torch.zeros(2, 2, 4),
+            q_pe=torch.zeros(2, 2, 2),
+            cache_k_nope=torch.zeros(3, 1, 2, cache_rank),
+            cache_k_pe=torch.zeros(3, 1, 2, 2),
+            current_k_nope=torch.zeros(current_shape),
+            current_k_pe=torch.zeros(2, 1, 2),
+            block_size=2,
+            attn_metadata=SimpleNamespace(external_flashmla=None, decode=decode),
+        )
+
+
+def test_mla_dcp_reorg_splits_padded_latent_before_rope():
+    impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
+    impl.kv_lora_rank = 256
+    impl.kv_cache_lora_rank = 512
+    impl.qk_rope_head_dim = 64
+    impl.dcp_size = 2
+    # Each rank contributes two rows. RoPE starts after the physical padding.
+    rows = torch.arange(4 * 576, dtype=torch.float32).view(4, 1, 576)
+    rows[..., 256:512] = 0
+    impl.dcp_group = Mock()
+    impl.dcp_group.all_gather.side_effect = lambda local, dim: torch.cat((local, rows[2:]), dim=dim)
+    indices = torch.tensor([0, 2, 1, 3])
+    chunked = Mock(spec=DCPChunkedContextMetadata, reorg_indices=(indices,))
+    latent, rope = impl._reorg_kvcache(rows[:2, :, :512], rows[:2, :, 512:], chunked, chunk_idx=0, toks=2)
+    torch.testing.assert_close(latent, rows[indices, :, :512])
+    torch.testing.assert_close(rope, rows[indices, :, 512:])

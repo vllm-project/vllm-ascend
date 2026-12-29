@@ -672,18 +672,21 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
                 self._local_decode_query(q_descale, num_heads=self.num_heads)[0] if self.use_quant_flashmla else None
             )
             if flash is None:
-                current_k_nope = current_k_nope.view(num_tokens, self.num_kv_heads, -1)
-                if current_k_nope.shape[-1] == self.kv_lora_rank and cache_rank > self.kv_lora_rank:
-                    # The KV writer only pads the NoPE part it writes to the paged cache; the
-                    # current-token KV it returns keeps the semantic rank.
-                    current_k_nope = torch.nn.functional.pad(
-                        current_k_nope, (0, cache_rank - self.kv_lora_rank)
-                    )
-                elif current_k_nope.shape[-1] != cache_rank:
+                width = current_k_nope.shape[-1]
+                if width not in (self.kv_lora_rank, cache_rank):
                     raise ValueError(
                         "MLA DCP decode got current-token NoPE KV with width "
-                        f"{current_k_nope.shape[-1]}, expected {self.kv_lora_rank} or {cache_rank}"
+                        f"{width}, expected {self.kv_lora_rank} or {cache_rank}"
                     )
+                # Inferring the width could fold two semantic rows into one physical row.
+                if current_k_nope.numel() != num_tokens * self.num_kv_heads * width:
+                    raise ValueError(
+                        f"MLA DCP decode got current-token NoPE KV with shape {tuple(current_k_nope.shape)}, "
+                        f"expected {num_tokens} tokens with {self.num_kv_heads} KV heads"
+                    )
+                current_k_nope = current_k_nope.view(num_tokens, self.num_kv_heads, width)
+                if width < cache_rank:
+                    current_k_nope = torch.nn.functional.pad(current_k_nope, (0, cache_rank - width))
             else:
                 current_k_nope = current_k_nope.view(num_tokens, self.num_kv_heads, self.kv_lora_rank)
             current_k_nope = current_k_nope.contiguous()
@@ -816,9 +819,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             attn_output = attn_output[..., : self.kv_lora_rank]
         return self._v_up_proj_batch_major(attn_output)
 
-    def _view_dcp_decode_nope_cache(
-        self, k_nope: torch.Tensor, block_size: int, cache_rank: int
-    ) -> torch.Tensor:
+    def _view_dcp_decode_nope_cache(self, k_nope: torch.Tensor, block_size: int, cache_rank: int) -> torch.Tensor:
         """Reshape the NoPE part of the paged KV cache.
 
         The result has the shape [num_blocks, num_kv_heads, block_size, cache_rank].
@@ -826,6 +827,11 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         ``cache_rank`` that does not match the cache would change the block count
         silently instead of failing.
         """
+        if cache_rank < self.kv_lora_rank:
+            raise ValueError(
+                "MLA physical KV cache rank cannot be smaller than its "
+                f"semantic rank: cache={cache_rank}, semantic={self.kv_lora_rank}"
+            )
         if k_nope.shape[-1] != cache_rank:
             raise ValueError(
                 "MLA DCP decode got a NoPE KV cache of width "
@@ -878,11 +884,6 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         # [num_blocks, num_kv_heads, block_size, self.kv_lora_rank/self.qk_rope_head_dim]
         num_heads = q_nope.size(1)
         cache_rank = getattr(self, "kv_cache_lora_rank", self.kv_lora_rank)
-        if cache_rank < self.kv_lora_rank:
-            raise ValueError(
-                "MLA physical KV cache rank cannot be smaller than its "
-                f"semantic rank: cache={cache_rank}, semantic={self.kv_lora_rank}"
-            )
         # Use DCP-local computed token counts to build sequence lengths and masks.
         k_nope = self._view_dcp_decode_nope_cache(k_nope, block_size, cache_rank)
         k_pe = k_pe.view(-1, self.num_kv_heads, block_size, self.qk_rope_head_dim)
@@ -926,9 +927,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             # Mistral 4 pads its physical MLA KV cache (e.g. 256 -> 512); the
             # FIA kernel requires query/key D in {128, 512} with RoPE, so pad
             # the absorbed query the same way the non-DCP decode path does.
-            q_nope = torch.nn.functional.pad(
-                q_nope, (0, cache_rank - self.kv_lora_rank), "constant", 0
-            )
+            q_nope = torch.nn.functional.pad(q_nope, (0, cache_rank - self.kv_lora_rank), "constant", 0)
 
         common_kwargs = {
             "query_rope": q_pe,
