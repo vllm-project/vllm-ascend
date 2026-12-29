@@ -1121,7 +1121,7 @@ class NPUModelRunner(GPUModelRunner):
 
         req_ids = batch_req_state.req_ids
 
-        self._update_seq_lens_cpu(scheduler_output, batch_req_state)
+        exact_lengths = self._update_seq_lens_cpu(scheduler_output, batch_req_state)
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
@@ -1351,6 +1351,17 @@ class NPUModelRunner(GPUModelRunner):
             prompt_lens=prompt_lens,
             # extra attributes for ascend npus.
             seq_lens_np=self.input_buffers.seq_lens_np,
+            # Both prepare_pos_seq_lens and the CPU mirror clear inactive rows.
+            # Padded FIA query boundaries do not add tokens to the KV lengths.
+            has_exact_decode_lengths=(
+                exact_lengths
+                and not adaptive_verification_active
+                and batch_desc.cg_mode == CUDAGraphMode.FULL
+                and 0 < num_reqs <= num_reqs_padded <= self.max_num_reqs
+                and len(seq_lens) == num_reqs_padded
+                and self.pcp_manager is None
+                and self.parallel_config.decode_context_parallel_size == 1
+            ),
             attn_state=attn_state,
             **mamba_prefill_checkpoint_fields(scheduler_output, req_ids),
         )
@@ -1707,7 +1718,10 @@ class NPUModelRunner(GPUModelRunner):
         self,
         scheduler_output: SchedulerOutput,
         batch_req_state: BatchReqState,
-    ):
+    ) -> bool:
+        """Return whether every DFlash row was refreshed from the corrected counts."""
+        exact = False
+        batch_counts = None
         req_ids = batch_req_state.req_ids
         req_id_to_index = self.req_states.req_id_to_index
         # PCP already consumes this NumPy counter, so update it in place.
@@ -1719,19 +1733,33 @@ class NPUModelRunner(GPUModelRunner):
             self._sync_num_computed_tokens()
             cached_req_ids = scheduler_output.scheduled_cached_reqs.req_ids
             if cached_req_ids:
-                cached_indices = np.fromiter(
-                    (req_id_to_index[req_id] for req_id in cached_req_ids),
-                    dtype=np.int64,
-                    count=len(cached_req_ids),
+                spec = getattr(self, "speculative_config", None)
+                exact = (
+                    getattr(spec, "method", None) == "dflash"
+                    and not spec.enable_adaptive_verification
+                    and self.parallel_config.pipeline_parallel_size == 1
+                    and len(cached_req_ids) == len(req_ids)
+                    and (cached_req_ids == req_ids or set(cached_req_ids) == set(req_ids))
                 )
-                d2h_num_computed_tokens_cpu = self.num_computed_tokens_cpu.numpy()
-                num_computed_tokens_cpu[cached_indices] = d2h_num_computed_tokens_cpu[cached_indices]
+                if exact:
+                    # The same request set updates the same slots in any order.
+                    cached_indices = batch_req_state.idx_mapping_np
+                else:
+                    cached_indices = np.fromiter(
+                        (req_id_to_index[req_id] for req_id in cached_req_ids),
+                        dtype=np.int64,
+                        count=len(cached_req_ids),
+                    )
+                refreshed = self.num_computed_tokens_cpu.numpy()[cached_indices]
+                num_computed_tokens_cpu[cached_indices] = refreshed
+                if exact:
+                    batch_counts = refreshed
 
-        # Without a CPU consumer, retain the upstream optimistic upper bound.
-        # prepare_pos_seq_lens still reads exact rejection-corrected NPU state.
-        self.input_buffers.seq_lens_np[: len(req_ids)] = (
-            num_computed_tokens_cpu[batch_req_state.idx_mapping_np] + batch_req_state.num_scheduled_tokens
-        )
+        if batch_counts is None:
+            # Partial refreshes still need the full batch in request order.
+            batch_counts = num_computed_tokens_cpu[batch_req_state.idx_mapping_np]
+        np.add(batch_counts, batch_req_state.num_scheduled_tokens, out=self.input_buffers.seq_lens_np[: len(req_ids)])
+        return exact
 
     def _pad_query_start_loc_for_fia(
         self,

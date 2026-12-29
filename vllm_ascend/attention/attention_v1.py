@@ -24,6 +24,7 @@ import torch_npu
 import vllm.envs as envs_vllm
 from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
+from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (  # type: ignore
@@ -424,7 +425,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             and common_attn_metadata.num_input_tokens > actual_seq_lengths_q[-1]
         ):
             actual_seq_lengths_q = actual_seq_lengths_q + [common_attn_metadata.num_input_tokens]
-        seq_lens_list = seq_lens.tolist()
+        seq_lens_list = self._host_lengths(common_attn_metadata, seq_lens)
         # Sequence-parallel (or cudagraph) padding makes the model runner insert a
         # dummy padding request into query_start_loc to satisfy the FIA TND-layout
         # constraint (sum of q lengths == hidden_states.shape[0]), bumping the
@@ -506,6 +507,25 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         metadata.pcp_local_num_input_tokens = local_num_input_tokens
         if metadata.num_prefills > 0:
             metadata.attn_state = AscendAttentionState.ChunkedPrefill
+
+    def _host_lengths(self, common: AscendCommonAttentionMetadata, lengths: torch.Tensor) -> list[int]:
+        """Validate once per builder. Only the current batch can supply exact lengths."""
+        values = getattr(common, "exact_decode_lengths", None)
+        if (
+            values is None
+            or common.encoder_seq_lens is not None
+            or lengths is not common.seq_lens
+            or len(values) != len(lengths)
+        ):
+            return lengths.tolist()
+
+        verified = getattr(self, "_verified_snapshot", None)
+        if verified is None:
+            reference = lengths.tolist()
+            self._verified_snapshot = values == reference
+            logger.info("Verifier length snapshot verified=%s", self._verified_snapshot)
+            return reference
+        return values if verified else lengths.tolist()
 
     def build_for_graph_capture(
         self,

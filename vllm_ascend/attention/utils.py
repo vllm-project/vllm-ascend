@@ -516,6 +516,9 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0
 
+    # Read-only snapshot shared by the current verifier batch's attention groups.
+    exact_decode_lengths: list[int] | None = None
+
     # Ascend attaches a context to target batches. Main also marks dummy
     # batches that use partitioned slot mappings without a global context.
     _pcp_partitioned: bool = field(default=False, init=False, repr=False)
@@ -533,6 +536,8 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             # dataclasses.replace would copy the derived True when switching
             # from a target context to replicated draft attention.
             kwargs.setdefault("pcp_partitioned", self._pcp_partitioned)
+        if self.exact_decode_lengths is not None and ("seq_lens" in kwargs or "seq_lens_cpu" in kwargs):
+            kwargs.setdefault("exact_decode_lengths", None)
         return super().replace(**kwargs)
 
     # TODO: Remove it when vLLM no longer uses this function.

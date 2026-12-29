@@ -2695,6 +2695,34 @@ def test_v41_capture_keeps_compressed_indexer_branches(monkeypatch, capture, ful
     assert builder.extra_kwargs["full_graph_mode"] is (capture or full_graph)
 
 
+@pytest.mark.parametrize("has_snapshot", [False, True])
+def test_exact_decode_lengths_are_shared_only_for_the_current_batch(has_snapshot):
+    builders = [_PrefillStateBuilder(), _PrefillStateBuilder()]
+    lengths = np.array([11, 25, 99], dtype=np.int32)
+    attn_utils.build_attn_metadata(
+        attn_groups=[[_metadata_test_group([f"layer.{i}"], builder)] for i, builder in enumerate(builders)],
+        num_reqs=2,
+        num_tokens=2,
+        query_start_loc_gpu=torch.arange(3, dtype=torch.int32),
+        query_start_loc_cpu=torch.arange(3, dtype=torch.int32),
+        max_query_len=1,
+        seq_lens=torch.tensor([11, 25], dtype=torch.int32),
+        max_seq_len=27,
+        block_tables=(torch.zeros((2, 1), dtype=torch.int32),) * 2,
+        slot_mappings=(torch.zeros(2, dtype=torch.int32),) * 2,
+        kv_cache_config=_empty_kv_cache_config(2),
+        seq_lens_np=lengths if has_snapshot else None,
+        seq_lens_cpu_upper_bound=torch.tensor([13, 27], dtype=torch.int32),
+        has_exact_decode_lengths=True,
+        full_graph_mode=True,
+    )
+    first, second = (builder.common_attn_metadata for builder in builders)
+    lengths[0] = 42
+    assert first.exact_decode_lengths == ([11, 25] if has_snapshot else None)
+    assert second.exact_decode_lengths is first.exact_decode_lengths
+    assert first.replace(seq_lens=torch.tensor([17, 31])).exact_decode_lengths is None
+
+
 def test_build_attn_metadata_reuses_explicit_slot_mapping_rows():
     from vllm_ascend.worker.v2.block_table import AscendBlockTables
     from vllm_ascend.worker.v2.model_states.default import AscendModelState

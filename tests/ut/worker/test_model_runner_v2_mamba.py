@@ -432,6 +432,7 @@ def test_prepare_attn_keeps_actual_counts_separate_from_padding(
         mamba_prefill_checkpoints=None,
         num_tokens=2 * (num_spec + 1),
         num_tokens_after_padding=4 * (num_spec + 1),
+        has_exact_decode_lengths=True,
         is_prefilling_np=np.array([False, False, False, False]),
         prefill_runs_as_decode_np=np.array([False, False, False, False]),
         idx_mapping=torch.tensor([0, 1, 99, 99]),
@@ -462,6 +463,7 @@ def test_prepare_attn_keeps_actual_counts_separate_from_padding(
     kwargs = mock_build_attn_metadata.call_args.kwargs
     assert kwargs["num_actual_reqs"] == 2
     assert kwargs["num_actual_tokens"] == 2 * (num_spec + 1)
+    assert kwargs["has_exact_decode_lengths"] is (num_spec > 0 and graph_mode == CUDAGraphMode.FULL)
     graph_requests = 4 if graph_mode == CUDAGraphMode.FULL else 2
     assert kwargs["num_reqs"] == graph_requests
     assert kwargs["num_tokens"] == graph_requests * (num_spec + 1)
@@ -501,6 +503,7 @@ def test_prepare_attn_classifies_one_token_prompt_tails(
         num_reqs=3,
         num_reqs_after_padding=3,
         mamba_prefill_checkpoints=None,
+        has_exact_decode_lengths=True,
         num_tokens=6 + 2 * num_draft_tokens,
         num_tokens_after_padding=6 + 2 * num_draft_tokens,
         is_prefilling_np=np.array([True, True, False]),
@@ -535,6 +538,7 @@ def test_prepare_attn_classifies_one_token_prompt_tails(
         kv_cache_config=MagicMock(),
     )
     metadata = mock_build_attn_metadata.call_args.kwargs["model_specific_attn_metadata"]
+    assert not mock_build_attn_metadata.call_args.kwargs["has_exact_decode_lengths"]
     assert metadata.is_prefilling.tolist() == [False, True, False]
     expected_drafts = num_draft_tokens
     assert metadata.num_decode_draft_tokens_cpu.tolist() == [expected_drafts, -1, expected_drafts]
