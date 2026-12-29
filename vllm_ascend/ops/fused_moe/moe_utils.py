@@ -62,8 +62,8 @@ _QUANT_SETTING_MAP: dict[QuantType, tuple[int, int | None, int | None]] = {
 
 def async_all_to_all(input_, output_split_sizes, input_split_sizes, group, event=None):
     if output_split_sizes is None:
-        # Equal split (all2all)
-        a2a_out = torch.empty_like(input_)
+        # Match the contiguous send layout even for dense transposed views.
+        a2a_out = torch.empty_like(input_, memory_format=torch.contiguous_format)
     else:
         # Unequal split (all2all-v)
         a2a_out = input_.new_empty(
