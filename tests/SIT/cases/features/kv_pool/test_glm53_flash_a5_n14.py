@@ -86,9 +86,13 @@ MTP_CONFIG = {
 }
 ACCEPTANCE_AB_RATIO = 0.65
 CASE_NAME = "a5_glm53_flash_tp8_memcache_tier3_130k"
-MEMCACHE_DRAM_SIZE = "16GB"
+# Each of the 8 TP workers runs a LocalService; 2GB each gives the unified
+# pool a 16GiB DRAM tier. MLA KV is replicated across TP ranks and saved once
+# per block by rotating leaders, so one 133K prompt adds about 1.08GiB to the
+# pool; the 24 pressure prompts (~26GiB) exceed the tier and force eviction.
+MEMCACHE_DRAM_SIZE = "2GB"
 UBSIO_MEM_SIZE_GB = 10
-TIER3_DRAIN_TIMEOUT_S = 120
+TIER3_DRAIN_TIMEOUT_S = 300
 PRESSURE_PROMPTS = 24
 PRESSURE_SETTLE_SECONDS = 5.0
 PRESSURE_SEED_BASE = 55000
