@@ -1067,7 +1067,7 @@ presets:
       ## Deployment
 
       Reserve two 64 GB NPUs on one host and keep TCP port `8000` free.
-      The generated Docker command exposes devices 0鈥?. Ensure the mapped
+      The generated Docker command exposes devices 0-7. Ensure the mapped
       devices exist and set `ASCEND_RT_VISIBLE_DEVICES=0,1` to the pair
       allocated to this service. Adjust both mappings and IDs if needed.
 
