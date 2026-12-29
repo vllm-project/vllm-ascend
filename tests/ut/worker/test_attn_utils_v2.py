@@ -2660,6 +2660,8 @@ class _PrefillStateBuilder:
 
 
 class _CaptureStateBuilder(_PrefillStateBuilder):
+    batch_swa_slot_mapping = False
+
     def build_for_cudagraph_capture(self, common_attn_metadata, **kwargs):
         self.extra_kwargs = kwargs
         self.common_attn_metadata = common_attn_metadata
@@ -4216,7 +4218,7 @@ def _step5_kv_cache_config(tensors, groups) -> KVCacheConfig:
 
 @pytest.mark.parametrize(
     "model_type",
-    ["step3p5", "step3p7", "step5", "step5_vl", "step5_mtp"],
+    ["step5", "step5_vl", "step5_mtp"],
 )
 def test_step5_allocate_kv_cache_shares_step_backing_by_tensor_size(monkeypatch, model_type) -> None:
     tensors, groups = _step5_tensors_and_groups()

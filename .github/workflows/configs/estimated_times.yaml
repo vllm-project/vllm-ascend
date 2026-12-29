@@ -68,7 +68,7 @@ estimated_times:
   tests/e2e/pull_request/one_card/model_runner_v2/test_uva.py: 80
   tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_8B.py: 320
   tests/e2e/pull_request/one_card/pooling/test_classification.py: 260
-  tests/e2e/pull_request/one_card/pooling/test_d3.py: 370
+  tests/e2e/pull_request/one_card/pooling/test_d3.py: 240
   tests/e2e/pull_request/one_card/pooling/test_embedding.py: 700
   tests/e2e/pull_request/one_card/pooling/test_scoring.py: 610
   tests/e2e/pull_request/one_card/spec_decode/test_dflash.py: 350
@@ -178,9 +178,9 @@ estimated_times:
   tests/e2e/pull_request/four_card/_310p/test_dense_model_310p.py: 300
   tests/e2e/pull_request/four_card/_310p/test_moe_model_310p.py: 400
   tests/e2e/pull_request/two_card/test_dcp_q_replication.py: 360
-  tests/e2e/pull_request/four_card/context_parallel/test_accuracy_v2.py: 1050
+  tests/e2e/pull_request/four_card/context_parallel/test_accuracy_v2.py: 800
   tests/e2e/pull_request/four_card/context_parallel/test_deepseek_v4.py: 810
-  tests/e2e/pull_request/four_card/context_parallel/test_prefix_caching_cp.py: 210
+  tests/e2e/pull_request/four_card/context_parallel/test_mla_cp.py: 700
   tests/e2e/pull_request/four_card/model_runner_v2/test_deepseek_v4.py: 1630
   tests/e2e/pull_request/four_card/model_runner_v2/test_qwen35_pp_mtp.py: 340
   tests/e2e/pull_request/four_card/model_runner_v2/test_qwen38_pp_mtp_prefix_cache.py: 990

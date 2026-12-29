@@ -14,6 +14,9 @@
 a2:
   single_node:
     test_config:
+      - name: engram-same-pod-rdma
+        os: linux-aarch64-a2b3-2
+        tests: tests/e2e/nightly/single_node/test_engram_hixl_read.py
       # YAML-driven tests
       - name: qwen3-vl-32b-instruct-w8a8
         os: linux-aarch64-a2b3-2
@@ -89,8 +92,8 @@ a3:
         config_file_path: QWEN3_235B_PD_3_5K_1_5k.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
         size: 3
-      - name: MiniMax-M3_1-Flash-w4a8-PP-prefix-PD
-        config_file_path: MiniMax-M3_1-Flash-w4a8-PP-prefix-PD.yaml
+      - name: MiniMax-M3_1-Flash-w4a8c8-PP-PD
+        config_file_path: MiniMax-M3_1-Flash-w4a8c8-PP-PD.yaml
         config_base_path: tests/SIT/cases/models/configs/MiniMax
         size: 3
   double_node:

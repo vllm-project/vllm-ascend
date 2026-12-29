@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 import torch
+from vllm.model_executor.layers.quantization.dequant_linear import DequantLinearMethod
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.model_executor.utils import replace_parameter, retire_parameter
 
@@ -10,6 +11,22 @@ from vllm_ascend.models.glm54.layout import Glm54Layout, normalize_glm54_weight_
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.fp8_block import resolve_block_scales
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
+
+
+class Glm54MXFP8IndexerProjection(DequantLinearMethod):
+    """Decode the Indexer wk scale before Core dequantizes the weight on device."""
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if layer.weight.dtype != torch.float8_e4m3fn:
+            return super().process_weights_after_loading(layer)
+        # Ascend cannot cast E8M0 to FP32 directly. Preserve the checkpoint bytes for reloads.
+        scale = layer.weight_scale
+        encoded = scale.data
+        scale.data = encoded.cpu().view(torch.float8_e8m0fnu).float().to(encoded.device)
+        try:
+            super().process_weights_after_loading(layer)
+        finally:
+            scale.data = encoded
 
 
 class Glm54MXFP8KVProjection(AscendLinearMethod):
