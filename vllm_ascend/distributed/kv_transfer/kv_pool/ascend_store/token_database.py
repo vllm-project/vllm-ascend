@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections.abc import Callable, Iterable, Sequence
-from itertools import compress
+from itertools import accumulate, compress
 from typing import Any
 
 from vllm.utils.math_utils import cdiv
@@ -46,6 +47,7 @@ class ChunkedTokenDatabase:
             "state": {},
         }
         self.partitions = partitions
+        self._group_pp_ranges: dict[int, list[tuple[int, int, int]]] = {}
         self.hash_block_size = self.block_size[0] if hash_block_size is None else hash_block_size
         self._key_prefix_cache: dict[tuple[int, str, str], str] = {}
         self.cache_coordinator: Any | None = None
@@ -157,6 +159,7 @@ class ChunkedTokenDatabase:
         group_num_layers: dict[int, int] | None = None,
         group_layer_cache_entry_offsets: dict[int, list[int]] | None = None,
         group_cache_entry_segments: dict[int, list[tuple[int, int]]] | None = None,
+        group_physical_layers: dict[int, list[int]] | None = None,
     ) -> None:
         if cache_role == "state":
             # Keep the interface for future explicit state groups, but this
@@ -193,6 +196,20 @@ class ChunkedTokenDatabase:
             self.group_block_stride = strides_by_group
             self.group_layer_cache_entry_offsets = group_layer_cache_entry_offsets or {}
             self.group_cache_entry_segments = segments_by_group
+            # Project global Prefill stage boundaries onto the group's sorted physical
+            # layers, then onto descriptors. Extra layers (e.g. MTP) stay on the last stage.
+            pp_ranges: dict[int, list[tuple[int, int, int]]] = {}
+            if self.partitions and len(self.partitions) > 1:
+                boundaries = list(accumulate(self.partitions[:-1]))
+                for group_id, layers in (group_physical_layers or {}).items():
+                    offsets = self.group_layer_cache_entry_offsets[group_id]
+                    cuts = [0, *(offsets[bisect_left(layers, boundary)] for boundary in boundaries), offsets[-1]]
+                    pp_ranges[group_id] = [
+                        (rank, start, end)
+                        for rank, (start, end) in enumerate(zip(cuts, cuts[1:]))
+                        if start < end
+                    ]
+            self._group_pp_ranges = pp_ranges
             # Publish the completed snapshot once. Transfer threads only read it.
             self._full_block_layouts = layouts
         if group_cache_families is not None:
@@ -465,6 +482,16 @@ class ChunkedTokenDatabase:
         new_key = []
         new_addr = []
         new_size = []
+
+        # Existence probes have empty buffers but must expand exactly the same keys as PUT.
+        ranges = self._group_pp_ranges.get(kv_cache_group_id) if cache_role == "kv" else None
+        if ranges is not None:
+            for logical_key, addresses, sizes in zip(key, addr, size):
+                for rank, start, end in ranges:
+                    new_key.append(logical_key.replace("@pp_rank:0", f"@pp_rank:{rank}", 1))
+                    new_addr.append(addresses[start:end])
+                    new_size.append(sizes[start:end])
+            return new_key, new_addr, new_size
 
         group_num_layers = self.group_num_layers.get(cache_role, {}).get(kv_cache_group_id, 0)
         for i, (addr_list, size_list) in enumerate(zip(addr, size)):
