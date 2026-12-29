@@ -275,39 +275,25 @@ class BaseDeviceAdaptor:
         qli_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
         topk: int = 2048,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Select DCP candidates on A2/A3 with INT8 or unquantized indexer keys."""
+        """Select DCP candidates on A2/A3 with INT8 indexer keys."""
         if enable_sparse_li_c4:
             raise RuntimeError("C4 lightning indexer is only supported on A5 devices.")
 
         key = kv_cache[indexer_k_cache_idx]
-        if enable_sparse_li_c8:
-            assert q_li_shape_ori is not None and q_li_scale is not None
-            if q_li.dtype != torch.int8 or key.dtype != torch.int8:
-                raise NotImplementedError("DCP QLI requires INT8 query and key tensors on this device")
-            return _run_dcp_qli(
-                q_li.view(q_li_shape_ori),
-                key,
-                weights.to(torch.float16),
-                q_li_scale.reshape(q_li_shape_ori[:-1]).to(torch.float16),
-                kv_cache[indexer_scale_cache_idx].squeeze(2),
-                attn_metadata,
-                qli_inputs,
-                quant_mode=_QLI_QUANT_MODE_INT8,
-                topk=topk,
-                initialize_outputs=visible_lengths is None,
-            )
-
-        assert visible_lengths is not None
-        assert attn_metadata.query_start_loc is not None and attn_metadata.actual_seq_lengths_key is not None
-        return torch.ops._C_ascend.npu_lightning_indexer_v2(
-            q_li.contiguous(),
+        if not enable_sparse_li_c8 or q_li.dtype != torch.int8 or key.dtype != torch.int8:
+            raise NotImplementedError("DCP QLI requires INT8 query and key tensors on this device")
+        assert q_li_shape_ori is not None and q_li_scale is not None
+        return _run_dcp_qli(
+            q_li.view(q_li_shape_ori),
             key,
-            weights.float().contiguous(),
-            attn_metadata.query_start_loc,
-            attn_metadata.actual_seq_lengths_key,
-            attn_metadata.block_table,
-            visible_lengths.view(-1),
-            topk,
+            weights.to(torch.float16),
+            q_li_scale.reshape(q_li_shape_ori[:-1]).to(torch.float16),
+            kv_cache[indexer_scale_cache_idx].squeeze(2),
+            attn_metadata,
+            qli_inputs,
+            quant_mode=_QLI_QUANT_MODE_INT8,
+            topk=topk,
+            initialize_outputs=visible_lengths is None,
         )
 
     @staticmethod

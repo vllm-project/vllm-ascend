@@ -28,6 +28,8 @@ from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, LegacyMLAAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 
 _KERNEL_BLOCK_SIZE = 128
 
@@ -257,14 +259,18 @@ def test_sfa_indexer_metadata_builder_emits_full_slot_mapping_under_pcp(mock_cos
 
 
 @pytest.fixture
-def unquantized_dcp_indexer(mock_dcp_metadata, monkeypatch):
+def unquantized_dcp_indexer(mock_dcp_metadata, monkeypatch, request):
     mock_dcp_metadata(2, rank=1)
     cfg = Mock()
     monkeypatch.setattr(indexer_module, "get_ascend_config", lambda: cfg)
     cfg.is_sparse_li_c8_layer.return_value = False
     cfg.is_sparse_li_c4_layer.return_value = False
     cfg.enable_sparse_sfa_turboquant = False
-    monkeypatch.setattr(indexer_module, "DeviceOperator", BaseDeviceAdaptor)
+    device = getattr(request, "param", AscendDeviceType.A5)
+    monkeypatch.setattr(indexer_module, "get_current_hardware_profile", lambda: get_hardware_profile(device))
+    monkeypatch.setattr(
+        indexer_module, "DeviceOperator", A5DeviceAdaptor if device == AscendDeviceType.A5 else BaseDeviceAdaptor
+    )
     spec = AscendSFAIndexerCacheSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
     builder = _make_builder(dcp_size=2, capture_size=8, indexer_spec=spec)
     config = builder.vllm_config
@@ -273,7 +279,6 @@ def unquantized_dcp_indexer(mock_dcp_metadata, monkeypatch):
     config.cache_config.cache_dtype = "auto"
     monkeypatch.setattr(indexer_module, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(indexer_module, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
-    monkeypatch.setattr(indexer_module, "enable_sfa_dcp_sharded_indexer", lambda: True)
     source = MagicMock(n_head=32, head_dim=128, topk_tokens=2)
     cache = torch.zeros(4, 128, 1, 128, dtype=torch.bfloat16)
     source.k_cache.kv_cache = (cache,)
@@ -302,8 +307,19 @@ def test_sharded_indexer_config_limits(unquantized_dcp_indexer, max_len, head_co
             AscendSFAIndexerBackend(source, 0)
 
 
+@pytest.mark.parametrize("unquantized_dcp_indexer", [AscendDeviceType.A2, AscendDeviceType.A3], indirect=True)
+def test_unquantized_indexer_requires_dcp_disabled_on_a2_a3(unquantized_dcp_indexer):
+    builder, source = unquantized_dcp_indexer
+    with pytest.raises(NotImplementedError, match="requires an INT8 indexer cache"):
+        AscendSFAIndexerBackend(source, 0)
+
+    builder.vllm_config.parallel_config.decode_context_parallel_size = 1
+    backend = AscendSFAIndexerBackend(source, 0)
+    assert not backend.enable_sparse_li_quant
+
+
 @patch("vllm_ascend.attention.indexer.get_cos_and_sin_mla")
-def test_unquantized_dcp_uses_local_cache_and_per_row_visibility(mock_cos_sin, unquantized_dcp_indexer, monkeypatch):
+def test_a5_unquantized_dcp_uses_local_cache_and_per_row_visibility(mock_cos_sin, unquantized_dcp_indexer, monkeypatch):
     builder, source = unquantized_dcp_indexer
     cache = source.k_cache.kv_cache[0]
     mock_cos_sin.return_value = (torch.zeros(4, 1, 1, 8), torch.zeros(4, 1, 1, 8))
@@ -322,8 +338,8 @@ def test_unquantized_dcp_uses_local_cache_and_per_row_visibility(mock_cos_sin, u
     backend._project_k = Mock(return_value=(hidden[:, None, :], hidden[:, :32]))
     backend.write_cache = Mock()
 
-    def select(query, key, weights, offsets, lengths, table, visible, topk):
-        assert key is cache and query.dtype == key.dtype and weights.dtype == torch.float32
+    def select(query, weights, key, table, offsets, lengths, visible, *, topk):
+        assert key is cache and query.dtype == key.dtype
         assert offsets.dtype == torch.int32 and offsets.tolist() == [0, 2, 4]
         assert lengths.tolist() == [0, 3] and visible.tolist() == [0, 0, 2, 3]
         ids = visible[:, None, None] - torch.arange(1, topk + 1, dtype=torch.int32)
@@ -334,7 +350,7 @@ def test_unquantized_dcp_uses_local_cache_and_per_row_visibility(mock_cos_sin, u
         assert visible_lengths.tolist() == [0, 0, 2, 3]
         return ids
 
-    monkeypatch.setattr(torch.ops._C_ascend, "npu_lightning_indexer_v2", select, raising=False)
+    monkeypatch.setattr(A5DeviceAdaptor, "_indexer_select_unquantized_dcp_candidates", select)
     monkeypatch.setattr("vllm_ascend.attention.context_parallel.sharded_indexer.distributed_topk", merge)
     result = backend(hidden, hidden, hidden, metadata)
     assert result[:, 0].tolist() == [[-1, -1], [-1, -1], [1, 0], [2, 1]]

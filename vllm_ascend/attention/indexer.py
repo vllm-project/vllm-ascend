@@ -52,7 +52,7 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.rotary_embedding import apply_indexer_rope, get_cos_and_sin_mla
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
@@ -418,6 +418,19 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
 
+        self._sharded_dcp = enable_sfa_dcp_sharded_indexer(vllm_config)
+        # TODO: Allow unquantized indexing once FlashInfer Ascend provides DCP candidates on A2/A3.
+        if (
+            self._sharded_dcp
+            and not self.enable_sparse_li_quant
+            and get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.STANDARD
+        ):
+            raise NotImplementedError(
+                "Sharded SFA indexing on Atlas A2/A3 requires an INT8 indexer cache. "
+                "Use a checkpoint with INT8 indexer support and set indexer_kv_dtype='int8', "
+                "or set decode_context_parallel_size=1."
+            )
+
         config = self.k_cache.get_kv_cache_config(vllm_config)
         assert config is not None
         source = config.spec
@@ -443,7 +456,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             and self.c8_k_cache_dtype == torch.int8  # INT8 config uses FP16 scales; C8 may also be FP8.
             and self.head_dim & (self.head_dim - 1) == 0  # Full-row tl.arange requires a power-of-two width.
         )
-        self._sharded_dcp = enable_sfa_dcp_sharded_indexer()
         self._local_topk = False
         # Keep the config reference so the indexer sees the interleave resolved by EngineCore.
         self._parallel_config = vllm_config.parallel_config
