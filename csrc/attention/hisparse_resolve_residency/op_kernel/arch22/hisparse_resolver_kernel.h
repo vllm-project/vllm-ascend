@@ -4594,19 +4594,45 @@ public:
 
     __aicore__ inline void ProcessLegacyEntry()
     {
-        for (int32_t block = GetBlockIdx(); block < rows; block += GetBlockNum()) {
-            ResetGroupState();
-            ProcessLegacyBlock(block);
-        }
-    }
-
-    __aicore__ inline void ProcessLegacyBlock(int32_t block)
-    {
+        const int32_t core = GetBlockIdx();
+        const int32_t cores = GetBlockNum();
         int32_t validRows = rows;
         if (d.pointers[18]) {
             validRows = Read<int32_t>(d.pointers[18]);
             validRows = validRows < 0 ? 0 : (validRows > rows ? rows : validRows);
         }
+        // With one resident wave, striding by rows pins six-row requests to
+        // just 8 of 48 cores. Distribute contiguous requests by group ordinal.
+        if (d.pointers[1] && rows > 2 * kTile && cores < rows) {
+            int32_t skip = core;
+            for (int32_t row = 0; row < validRows;) {
+                const int32_t start = row;
+                const int32_t req = Request(row++);
+                while (row < validRows && Request(row) == req) ++row;
+                if (skip-- != 0) continue;
+                skip = cores - 1;
+                ResetGroupState();
+                first = start;
+                end = row;
+                if (BindRow(first, validRows)) ProcessSingleGroup();
+                else Publish(false);
+            }
+            for (int32_t row = validRows + core; row < rows; row += cores) {
+                ResetGroupState();
+                first = row;
+                end = row + 1;
+                Publish(false);
+            }
+            return;
+        }
+        for (int32_t block = core; block < rows; block += cores) {
+            ResetGroupState();
+            ProcessLegacyBlock(block, validRows);
+        }
+    }
+
+    __aicore__ inline void ProcessLegacyBlock(int32_t block, int32_t validRows)
+    {
         const bool grouped = d.pointers[1] && rows <= 2 * kTile;
         first = block;
         end = first + 1;

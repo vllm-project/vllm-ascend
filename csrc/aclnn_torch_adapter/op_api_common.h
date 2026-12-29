@@ -703,9 +703,6 @@ typedef void (*UnInitHugeMemThreadLocal)(void *, bool);
 typedef void (*ReleaseHugeMem)(void *, bool);
 
 #define EXEC_NPU_CMD(aclnn_api, ...)                                          \
-  EXEC_NPU_CMD_IMPL(aclnn_api, nullptr, __VA_ARGS__)
-
-#define EXEC_NPU_CMD_IMPL(aclnn_api, scratch_ptr, ...)                        \
   do {                                                                        \
     static const auto getWorkspaceSizeFuncAddr =                              \
         GetOpApiFuncAddr(#aclnn_api "GetWorkspaceSize");                      \
@@ -741,17 +738,7 @@ typedef void (*ReleaseHugeMem)(void *, bool);
     void *workspace_addr = nullptr;                                           \
     /* Keep workspace alive until OpCommand::Run() completes. */              \
     at::Tensor workspace_tensor;                                              \
-    const at::Tensor* supplied = (scratch_ptr);                               \
-    if (workspace_size && supplied) {                                         \
-      if (supplied->nbytes() < workspace_size) {                              \
-        ReleaseConvertTypes(converted_params);                                \
-        auto release = reinterpret_cast<ReleaseHugeMem>(releaseMemAddr);      \
-        if (release) release(nullptr, false);                                 \
-        if (unInitMemFunc) unInitMemFunc(nullptr, false);                     \
-        TORCH_CHECK(false, "Insufficient workspace for " #aclnn_api);         \
-      }                                                                       \
-      workspace_addr = supplied->data_ptr();                                  \
-    } else if (workspace_size != 0) {                                         \
+    if (workspace_size != 0) {                                                \
       at::TensorOptions options =                                             \
           at::TensorOptions(torch_npu::utils::get_npu_device_type());         \
       workspace_tensor = at::empty({workspace_size}, options.dtype(kByte));   \
