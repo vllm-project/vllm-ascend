@@ -1339,7 +1339,7 @@ class TestAscendConfig(TestBase):
         return_value=get_hardware_profile(AscendDeviceType.A3),
     )
     def test_ascend_compilation_config_mla_output_gate_compile(self, _mock_profile):
-        self.assertFalse(AscendCompilationConfig().enable_mla_output_gate_compile)
+        self.assertTrue(AscendCompilationConfig().enable_mla_output_gate_compile)
         self.assertTrue(AscendCompilationConfig(enable_mla_output_gate_compile="true").enable_mla_output_gate_compile)
 
     @patch(
