@@ -505,19 +505,6 @@ def test_native_prefill_suffix_contract(monkeypatch, cann_ops, rows, heads, has_
         convert.assert_not_called()
 
 
-def test_hc_preserves_inactive_rows():
-    from vllm_ascend.models.qwen4_exp.ops import combine_final
-
-    x = torch.arange(12, dtype=torch.float16).view(3, 4)
-    block = torch.ones(1, 2)
-    for gate in (None, torch.ones(1, 2), torch.ones(3, 2)):
-        out = combine_final(x, block, gate, 2)
-        torch.testing.assert_close(out[0], x[0] + 1)
-        torch.testing.assert_close(out[1:], x[1:])
-    with pytest.raises(ValueError, match="active residual"):
-        combine_final(x, block, torch.ones(2, 2), 2)
-
-
 def test_ple_eager_lookup_keeps_ids_on_host():
     embedding = Mock(spec=Ascend310PPLEHostEmbedding)
     embedding.use_310p_graph_rows = False

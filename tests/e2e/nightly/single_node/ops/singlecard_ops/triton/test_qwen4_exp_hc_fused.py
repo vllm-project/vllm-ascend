@@ -114,7 +114,7 @@ def test_nz_combine_and_mix_graph(rows, norm, nz_enabled):
         module.combine_and_mix(x, block, injection)
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
-    with patch.object(hc_fused.hc_ops, norm, wraps=getattr(hc_fused.hc_ops, norm)) as selected:
+    with patch.object(hc_fused, norm, wraps=getattr(hc_fused, norm)) as selected:
         with torch.npu.graph(graph):
             residual, mixed, gate = module.combine_and_mix(x, block, injection)
         selected.assert_called_once()

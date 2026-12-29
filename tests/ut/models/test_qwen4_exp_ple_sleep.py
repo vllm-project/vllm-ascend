@@ -54,16 +54,18 @@ def _make_textgr_down_projection(use_combine):
 
 @pytest.mark.parametrize("use_combine", [True, False])
 def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch, use_combine):
-    from vllm_ascend.models.qwen4_exp import hc_fused
-
-    monkeypatch.setattr(hc_fused, "_textgr_available", hc_fused._textgr_available.__wrapped__)
     seen: dict[str, Any] = {}
 
     def fake_op(hidden, w_down, w_up, *, w_gate, gamma, **_kwargs):
         seen.update(w_down=w_down, w_up=w_up, w_gate=w_gate, gamma=gamma)
         return (torch.zeros((1, hidden.shape[1], 8)), torch.zeros((1, hidden.shape[1], 2)))
 
-    monkeypatch.setitem(sys.modules, "cann_ops_transformer", ModuleType("cann_ops_transformer"))
+    parts = ("cann_ops_transformer", "ops", "mhc", "text_gated_residual", "text_gated_residual")
+    for idx in range(1, len(parts) + 1):
+        mod = ModuleType(".".join(parts[:idx]))
+        if idx == len(parts):
+            mod.text_gated_residual_op_builder = object()  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, mod.__name__, mod)
     monkeypatch.setattr(torch.ops, "cann_ops_transformer", SimpleNamespace(text_gated_residual=fake_op), raising=False)
 
     down = _make_textgr_down_projection(use_combine)
@@ -79,7 +81,7 @@ def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch
         self.input_mix_weight_up = up
 
     with patch.object(AscendTextGatedResidual.__bases__[0], "__init__", fake_init):
-        module = AscendTextGatedResidual(SimpleNamespace(params_dtype=torch.bfloat16))
+        module = AscendTextGatedResidual()
 
     assert down.skip_weight_nz_conversion and up.skip_weight_nz_conversion
     if use_combine:
@@ -115,18 +117,6 @@ def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch
         assert seen["w_gate"] is None and injection is None
 
 
-def test_missing_textgr_uses_upstream_hc(monkeypatch):
-    from vllm_ascend.models.qwen4_exp import hc_fused
-
-    monkeypatch.setitem(sys.modules, "cann_ops_transformer", None)
-    monkeypatch.setattr(hc_fused, "_textgr_available", hc_fused._textgr_available.__wrapped__)
-    module = AscendTextGatedResidual.__new__(AscendTextGatedResidual)
-    torch.nn.Module.__init__(module)
-    module._textgr_enabled = True
-    module.prepare_textgr_weights()
-    assert not module._textgr_enabled
-
-
 def test_textgr_disabled_preserves_nz_conversion():
     down = _make_textgr_down_projection(use_combine=True)
     up = torch.nn.Linear(4, 16, bias=False, dtype=torch.bfloat16)
@@ -140,7 +130,7 @@ def test_textgr_disabled_preserves_nz_conversion():
         self.input_mix_weight_up = up
 
     with patch.object(AscendTextGatedResidual.__bases__[0], "__init__", fake_init):
-        module = AscendTextGatedResidual(SimpleNamespace(params_dtype=torch.bfloat16))
+        module = AscendTextGatedResidual()
 
     assert module._textgr_enabled is False
     assert not hasattr(down, "skip_weight_nz_conversion")
@@ -202,12 +192,13 @@ def test_textgr_nz_reload_preserves_addresses_without_buffer_backups(monkeypatch
     assert module._textgr_nz_down is None and module._textgr_nz_up is None
 
 
-def test_310p_hc_applies_sigmoid_only_to_upstream_logits(monkeypatch):
+def test_310p_hc_applies_sigmoid_only_to_fallback_logits(monkeypatch):
     from vllm.models.qwen4_exp.amd import hyperconnection
 
     from vllm_ascend.models.qwen4_exp import hc_fused, ops
 
-    monkeypatch.setattr(hc_fused, "hc_ops", ops)
+    monkeypatch.setattr(hc_fused, "use_qwen4_compatibility_backend", lambda: True)
+    monkeypatch.setattr(hc_fused, "combine_final", ops.combine_final)
     monkeypatch.setattr(hyperconnection, "hc_combine", ops.hc_combine)
     module = AscendTextGatedResidual.__new__(AscendTextGatedResidual)
     torch.nn.Module.__init__(module)
@@ -218,10 +209,23 @@ def test_310p_hc_applies_sigmoid_only_to_upstream_logits(monkeypatch):
     weights = 2 * torch.sigmoid(logits / 2)
     expected = weights.repeat_interleave(2, dim=1)
 
-    module._textgr_enabled = False
-    monkeypatch.setattr(hc_fused.GatedResidual, "mix", lambda self, x: (x, x, logits))
-    _, _, injection = module.mix(state)
-    assert injection is logits
-    torch.testing.assert_close(module.combine(state, block, injection), expected)
     module._textgr_enabled = True
     torch.testing.assert_close(module.combine(state, block, weights), expected)
+
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", None)
+    module.prepare_textgr_weights()
+    assert not module._textgr_enabled
+    torch.testing.assert_close(module.combine(state, block, logits), expected)
+
+
+def test_hc_preserves_inactive_rows():
+    from vllm_ascend.models.qwen4_exp.ops import combine_final
+
+    x = torch.arange(12, dtype=torch.float16).view(3, 4)
+    block = torch.ones(1, 2)
+    for gate in (None, torch.ones(1, 2), torch.ones(3, 2)):
+        out = combine_final(x, block, gate, 2)
+        torch.testing.assert_close(out[0], x[0] + 1)
+        torch.testing.assert_close(out[1:], x[1:])
+    with pytest.raises(ValueError, match="active residual"):
+        combine_final(x, block, torch.ones(2, 2), 2)

@@ -30,7 +30,7 @@ def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, exp
         "_hc_combine_final_norm": Mock(return_value=(combined, normalized)),
         "_hc_combine_final_norm_segmented": Mock(return_value=(combined, normalized)),
     }
-    scope = {"GatedResidual": object, "torch": torch, "hc_ops": SimpleNamespace(**selectors)}
+    scope = {"GatedResidual": object, "torch": torch, **selectors}
     constants = [
         n
         for n in tree.body
@@ -82,7 +82,7 @@ def test_textgr_decomposition_preserves_bf16_boundaries(rows, width, channels, r
     def hc_gate_mix(x, gate, count):
         return (x.float() * gate.float().sigmoid()).reshape(rows, count, width).mean(1).to(x.dtype)
 
-    scope = {"torch": torch, "F": F}
+    scope = {"torch": torch, "F": F, "hc_silu": hc_silu, "hc_gate_mix": hc_gate_mix}
     hc_source = path.parents[2] / "ops/triton/qwen4_exp/hc.py"
     helper = next(
         example
@@ -90,9 +90,6 @@ def test_textgr_decomposition_preserves_bf16_boundaries(rows, width, channels, r
         if isinstance(example, ast.FunctionDef) and example.name == "_hc_down_silu_inject"
     )
     exec(compile(ast.Module(body=[helper], type_ignores=[]), str(hc_source), "exec"), scope)
-    scope["hc_ops"] = SimpleNamespace(
-        hc_silu=hc_silu, hc_gate_mix=hc_gate_mix, _hc_down_silu_inject=scope["_hc_down_silu_inject"]
-    )
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
     rng = torch.Generator().manual_seed(319)
     hidden = width * channels
@@ -173,7 +170,8 @@ def test_partial_block_rows_use_supported_combine_fallback(rows):
     scope = {
         "GatedResidual": object,
         "torch": torch,
-        "hc_ops": SimpleNamespace(_hc_combine_final_norm=unsupported, _hc_combine_final_norm_segmented=unsupported),
+        "_hc_combine_final_norm": unsupported,
+        "_hc_combine_final_norm_segmented": unsupported,
     }
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
     layer = object.__new__(scope[node.name])

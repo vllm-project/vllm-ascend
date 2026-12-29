@@ -53,13 +53,18 @@ from vllm_ascend.utils import vllm_version_is
 from . import (
     ple_embedding,  # noqa: F401 - register the OOT host embedding before model construction
 )
-from .hc_fused import AscendTextGatedResidual, hc_ops, prepare_model_textgr_weights
+from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
 from .ple import AscendPCPPLELayer, AscendPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
 from .topk_buffer import share_target_topk_buffers
 
 if TYPE_CHECKING:
     from torch import Tensor
+
+if use_qwen4_compatibility_backend():
+    from . import ops as hc_ops
+else:
+    from vllm_ascend.ops.triton.qwen4_exp import hc as hc_ops
 
 # Keep the upstream model and weight loader authoritative. HyperConnection's
 # CUDA glue functions are module globals, so replace them before importing the
