@@ -334,7 +334,7 @@ def test_existing_batch_hook_clears_stale_pool_before_a_failed_forward(load_hook
 
         def execute_model(self, scheduler_output, **kwargs):
             self.gather_batch_req_state(scheduler_output, kwargs["dummy_run"])
-            if vllm_version_is("0.35.0"):
+            if vllm_version_is("0.36.0"):
                 assert "num_dummy_reqs" not in kwargs
             else:
                 assert "num_dummy_reqs" in kwargs

@@ -974,6 +974,45 @@ def test_scheduler_warmup_precedes_metadata_builder(
         assert not builder.scheduler_buffers
 
 
+@pytest.mark.parametrize(
+    "device,arch,installed,expected",
+    [
+        ("A3", "DFlashDraftModel", True, True),
+        ("A2", "DFlashDraftModel", True, False),
+        ("A3", "DFlash2DraftModel", True, False),
+        ("A3", "DFlashDraftModel", False, False),
+    ],
+)
+def test_dflash_fa3_selection(selection, device, arch, installed, expected):
+    r = selection
+    r.device = r.profiles.AscendDeviceType[device]
+    r.installed = installed
+    r.config.cache_config.cache_dtype = "int8"
+    r.config.speculative_config.method = "dflash"
+    r.config.speculative_config.draft_model_config.architectures = [arch]
+    sys.modules["vllm.compilation"].backends.model_tag = "dflash_head"
+    assert ("flash_attention_v3" in r.select()) is expected
+
+
+@pytest.mark.parametrize("tag", ["backbone", "dflash_head"])
+@pytest.mark.parametrize("layer_dtype", ["auto", "bfloat16", "int8"])
+def test_dflash_fa3_uses_layer_cache_dtype(selection, tag, layer_dtype):
+    r = selection
+    r.device = r.profiles.AscendDeviceType.A3
+    target = NS(hf_config=NS(architectures=["Qwen3_5MoeForConditionalGeneration"]))
+    r.config.model_config = r.config.speculative_config.target_model_config = target
+    r.config.speculative_config.method = "dflash"
+    r.config.speculative_config.draft_model_config.architectures = ["DFlashDraftModel"]
+    # The draft can own an unquantized cache even when the target uses INT8.
+    r.config.cache_config.cache_dtype = layer_dtype if tag == "backbone" else "int8"
+    sys.modules["vllm.compilation"].backends.model_tag = tag
+    r.selector.kv_cache_dtype = layer_dtype
+    if layer_dtype == "int8":
+        assert r.select() == "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
+    else:
+        assert "flash_attention_v3" in r.select()
+
+
 def test_glm_dflash_missing_loader_tag_falls_back(selection):
     from vllm.compilation import backends
 

@@ -110,6 +110,8 @@ def prepare_union_layout(
     """
     signature: tuple[int, int, tuple[int, ...]] | None = None
     step_signature: tuple[int, int, tuple[int, ...], int, int] | None = None
+    # The same candidate width applies to every batch, with or without packed tail columns.
+    candidate_slots = plan.prepared_union_batches[0].candidate_slots if plan.prepared_union_batches else None
     if dense_layouts is not None:
         signature = (num_pages, lengths.data_ptr(), lengths.stride())
         cached = dense_layouts.get(signature)
@@ -119,6 +121,7 @@ def prepare_union_layout(
         indices,
         table,
         0,
+        candidate_slots=candidate_slots,
         superset_page_budget_ok=superset_page_budget_ok,
     ):
         step_signature = (num_pages, lengths.data_ptr(), lengths.stride(), slots.data_ptr(), slots.shape[0])
@@ -150,6 +153,7 @@ def prepare_union_layout(
             requests,
             table,
             table.shape[1] if dense_layouts is not None else 0,
+            candidate_slots=candidate_slots,
             history_lengths=_history_lengths(table, lengths, plan) if packed_prefill else None,
             active_table_cols=active_table_cols,
             superset_page_budget_ok=superset_page_budget_ok,
