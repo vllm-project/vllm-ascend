@@ -394,6 +394,8 @@ class HardwareProfile:
     # Minimum per-rank token stride where eager AllGather W4A8 MoE uses
     # microbatch SDMA pipelining. None disables the pipeline.
     moe_allgather_microbatch_min_tokens: int | None = None
+    # Serialize layerwise KV masks with one byte per block before scanning for runs.
+    normalize_layerwise_bool_masks: bool = False
 
     def supports(self, capability: HardwareCapability) -> bool:
         """Return whether the exact documented ``capability`` contract is available."""
@@ -478,6 +480,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
     {
         AscendDeviceType.A2: HardwareProfile(
             _device_type=AscendDeviceType.A2,
+            normalize_layerwise_bool_masks=True,
             hixl_reader_requires_device_roce=True,
             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN}),
             w4a8_gmm2_tuning_min_rows=6145,
@@ -516,6 +519,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         ),
         AscendDeviceType.A3: HardwareProfile(
             _device_type=AscendDeviceType.A3,
+            normalize_layerwise_bool_masks=True,
             flash_attn_npu_3_models=frozenset(
                 {
                     FlashAttentionNpu3Model.MINIMAX,
