@@ -1,0 +1,8 @@
+pr: 29293
+entries:
+  - category: dependency
+    text: >-
+      Users of A2, A3 and A5 Ubuntu and openEuler images receive FlashInfer
+      Ascend 0.1.0.dev20261229+master.961664a and the December 29, 2026
+      ops-transformer 9.3.0 packages. Pull the updated image for your hardware
+      to use the bundled dependencies.
