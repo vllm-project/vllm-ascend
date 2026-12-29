@@ -28,6 +28,21 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * worker/patch_encoder_budget.py:
+#   Target: vllm.multimodal.encoder_budget.MultiModalBudget.__init__.
+#   Why: Upstream constructs `tower_modalities` as an unordered set, so
+#        `mm_max_toks_per_item` inherits a per-process PYTHONHASHSEED order.
+#        On TP > 1 multi-modality models, workers can encode modalities in
+#        different orders during `measure_encoder_output_widths()` (EC
+#        producer / `ec_both`) or extra-modality profiling, causing HCCL
+#        AllReduce size mismatch (`EI0005`).
+#   How: Wrap `MultiModalBudget.__init__` in place to sort
+#        `mm_max_toks_per_item`, `mm_max_items_per_prompt`, and
+#        `mm_max_items_per_batch` by modality name after initialization.
+#   Related PR: https://github.com/vllm-project/vllm/pull/77194
+#   Future plan: Remove once both the release and verified-main vLLM pins
+#                include upstream PR #77194.
+# --------------------------------
 # * vllm_ascend/hisparse/host_pool.py (HiSparse backend initialization):
 #   Target: vllm.v1.hisparse.runtime.allocate_pinned_host_pool.
 #   Why: AIV mapping alone does not enable DMA to pageable Host storage.
@@ -84,6 +99,7 @@
 #       requests simultaneously in a single scheduling session. This can impact the overall system throughput
 #       and performance in some scenarios.
 #    How：
+#       Use the scheduler's native local prefix lookup before connector loads.
 #       Set --additional-config '{"enable_balance_scheduling": true}' or
 #       set environmental variable VLLM_ASCEND_BALANCE_SCHEDULING=1 (deprecated).
 #    Related PR (if no, explain why):
@@ -282,6 +298,14 @@
 #   Use the native coordinator and manager grouping for prefix lookups.
 #   Align cache hits to compression boundaries of non-cacheable layers, and
 #   disable prefix caching when every group is private to the request.
+#
+# ** 9a. File: platform/patch_single_type_kv_cache_manager.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   Target: AscendKVCacheConfigBuilder.get_kv_cache_groups and KVCacheManager connector lookup on v0.35.0/v0.36.0.
+#   Why: Partial draft hits need window-aware lookup and a common attention boundary.
+#   How: Wrap grouping to select the DFlash window backport only for explicit --prefix-match-unit.
+#   Related PR: https://github.com/vllm-project/vllm/pull/67547 and vllm-project/vllm#66132
+#   Future plan: Drop the connector fix once all supported versions include #66132 and the window patch after #67547.
 #
 # ** 10a. File: platform/patch_mamba_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

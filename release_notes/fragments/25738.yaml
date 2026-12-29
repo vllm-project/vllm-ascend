@@ -1,0 +1,12 @@
+pr: 25738
+entries:
+  - category: performance
+    text: >-
+      DeepSeek-V4.1-Flash on Ascend A2 and A3 now shares a unified BF16
+      inverse-rotation fused Engram gate for checkpoints with a shared rotation
+      block. On eight Ascend A2 cards (W4A8, DP8/EP8, concurrency 8), median
+      time to first token decreased by 1.6% for 8K and 16K prompts in eager
+      mode; on Ascend A3, the fused gate is 1.50x faster at 8,192 tokens
+      compared with FP32 inverse rotation.
+    model: DeepSeek-V4.1-Flash
+    hardware: [A2, A3]

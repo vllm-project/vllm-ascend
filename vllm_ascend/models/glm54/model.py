@@ -10,7 +10,9 @@ from vllm.model_executor.models import deepseek_v2
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV2Model, DeepseekV2MoE
 from vllm.model_executor.models.interfaces import SupportsMRoPE
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder, get_sparse_mla_index_group_max_rows
 
+from vllm_ascend.hisparse.utils import is_hisparse_enabled
 from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
 from vllm_ascend.models.glm54.attention import use_loop_indices
 from vllm_ascend.models.glm54.config import validate_glm54_config
@@ -92,9 +94,11 @@ class Glm54Model(DeepseekV2Model):
             raise ValueError("GLM-5.4 loop layers require a preceding full indexer")
         sources: dict[int, DeepseekV2DecoderLayer] = {}
         current_buffer = buffer
+        hisparse = is_hisparse_enabled(vllm_config)
+        index_group_builder = None
 
         def build_slot(prefix):
-            nonlocal current_buffer
+            nonlocal current_buffer, index_group_builder
             slot = extract_layer_index(prefix)
             physical = layout.physical_layer(slot)
             if layout.first_loop_end <= slot < layout.coda_start:
@@ -103,12 +107,16 @@ class Glm54Model(DeepseekV2Model):
             retained = is_anchor and first_anchor <= slot < layout.first_loop_end
             if is_anchor:
                 current_buffer = torch.empty_like(buffer) if retained else buffer
+                if hisparse:
+                    index_group_builder = SparseMLAIndexGroupBuilder(
+                        current_buffer, get_sparse_mla_index_group_max_rows(vllm_config)
+                    )
             layer = DeepseekV2DecoderLayer(
                 vllm_config=vllm_config,
                 config=decoder_config,
                 prefix=prefix,
                 topk_indices_buffer=current_buffer,
-                index_group_builder=None,
+                index_group_builder=index_group_builder,
             )
             if retained:
                 layer.self_attn.mla_attn.impl.retain_loop_topk()
