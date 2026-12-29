@@ -1,0 +1,4 @@
+pr: 21323
+entries:
+  - category: feature
+    text: Added opt-in layerwise and shared-pool receive queue profiling for Ascend Store, with per-rank dependency timelines, PD ready/copy_lock wait stages, and head-of-line blocking analysis.

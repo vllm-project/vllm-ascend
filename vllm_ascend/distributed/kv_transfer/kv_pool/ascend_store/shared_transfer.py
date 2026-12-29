@@ -45,6 +45,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     StoreLayerLoadTask,
     StoreLayerTask,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.recv_trace import (
+    close_recv_trace,
+    maybe_attach_recv_trace,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, block_hash_to_str
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
     MemCacheAllocationError,
@@ -345,6 +349,7 @@ class SharedPoolTransfer:
     def __init__(self, worker):
         self.worker = worker
         extra = worker.vllm_config.kv_transfer_config.kv_connector_extra_config
+        self._extra_config = extra
         self.layerwise = shared_pool_uses_layerwise(worker.vllm_config)
         self.io = MemcacheStoreLayoutIO(worker.m_store, int(extra.get("store_lease_ttl_ms", 600000)))
         self._coalesce_prefix_reads = (
@@ -780,6 +785,22 @@ class SharedPoolTransfer:
                 num_layers=len(groups),
                 group_builders=[],
             )
+            maybe_attach_recv_trace(
+                self._receiver,
+                worker,
+                self._extra_config,
+                channel="shared_pool",
+                metrics_probe=lambda: {
+                    "npu_allocated_bytes": torch.npu.memory_allocated(),
+                    "npu_peak_allocated_bytes": torch.npu.max_memory_allocated(),
+                    "npu_reserved_bytes": torch.npu.memory_reserved(),
+                    "step_lease_keys": len(self.io._references),
+                    "send_queue_depth": self._sender.request_queue.qsize() if self._sender is not None else None,
+                    "recv_queue_depth": self._receiver.request_queue.qsize() if self._receiver is not None else None,
+                    "backend_queue_depth": None,
+                },
+                send_queue_depth_probe=lambda: self._sender.request_queue.qsize() if self._sender is not None else None,
+            )
             self._receiver.start()
             while not self._receiver.ready_event.wait(timeout=0.1):
                 if not self._receiver.is_alive():
@@ -1052,6 +1073,7 @@ class SharedPoolTransfer:
             if self._receiver is not None:
                 self._receiver.stop()
                 self._receiver.join()
+                close_recv_trace(self._receiver)
         try:
             self.io.retry_cleanup()
             if self.regions:
