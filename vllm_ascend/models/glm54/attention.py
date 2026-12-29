@@ -595,6 +595,21 @@ class LoopAttentionImpl:
             and (attn_metadata.num_actual_tokens == 0 or attn_metadata.cum_query_lens.numel() == 0)
         ):
             return output.zero_()
+        from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector, wait_for_kv_layer_from_connector
+
+        # Window attention bypasses the layer transfer hooks in AscendSFAImpl._forward_impl.
+        wait_for_kv_layer_from_connector(layer_name)
+        result = self._forward_window(hidden_states, kv_cache, attn_metadata, output)
+        maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
+        return result
+
+    def _forward_window(
+        self,
+        hidden_states: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, ...],
+        attn_metadata: AscendSFAMetadata,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
         metadata = get_forward_context().attn_metadata
         assert isinstance(metadata, dict)
         main = metadata[self.source.layer_name]
