@@ -28,6 +28,12 @@ In the second terminal, send a prompt to the model.
 <!-- doctest: quickstart-standard-online-completion -->
 
 ```bash
+# Send a text completion request to the OpenAI-compatible endpoint:
+#   model       - ID of the served model (as passed to vllm serve)
+#   prompt      - input text to complete
+#   max_tokens  - upper limit on generated tokens
+#   temperature - 0 means deterministic (greedy) decoding
+# Expected result: the response body contains the generated text in choices[0].text
 curl --fail http://localhost:8000/v1/completions \
     -H "Content-Type: application/json" \
     -d '{

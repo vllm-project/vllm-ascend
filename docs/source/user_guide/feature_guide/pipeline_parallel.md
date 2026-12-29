@@ -197,6 +197,7 @@ Model families with `SupportsPP` implementations on Ascend:
 | DeepSeek-V4.1 | Text and multimodal variants (Ascend implementation) |
 | GLM-5.2 | Text variant (Ascend implementation) |
 | MiniMax-M3 | Sparse text and multimodal variants (Ascend implementation) |
+| Mistral Large 4 | Multimodal model on Ascend 950 (A5) only. Only supported for one case `VLLM_PP_LAYER_PARTITION=35,37`. |
 | Qwen3.6 | Dense text and MoE variants (upstream implementation) |
 | Kimi K3 | Text and multimodal variants (upstream implementation with an Ascend adapter) |
 
@@ -326,7 +327,7 @@ the model and hardware requirements in the relevant feature guide.
 | MTP | Supported. |
 | EAGLE3 | Supported only for MiniMax-M3 sparse models; the upstream restriction is lifted for these architectures. |
 | DFlash | Not supported. |
-| DSpark | Supported only for DeepSeek-V4 and GLM-5.2 MoE-DSA models. The drafter taps intermediate target layers, and the tapped hidden states are relayed across PP stages. |
+| DSpark | Supported only for DeepSeek-V4, GLM-5.2 MoE-DSA, and Mistral Large 4 models. The drafter taps intermediate target layers, and the tapped hidden states are relayed across PP stages. |
 | PCP (Prefill Context Parallel) | Supported. |
 | DCP (Decode Context Parallel) | Supported; use `MooncakeConnectorV2` for KV transfer. |
 | LayerSplit (KVPP) | Supported with eager or `PIECEWISE` execution; full graph modes cannot be combined with KVPP. An intermittent output-mismatch issue in the e2e test is under investigation. See the [KVPP guide](kvpp.md). |
