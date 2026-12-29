@@ -61,7 +61,7 @@ def build_token_dispatch_input_fixture(
     mc2_mask: torch.Tensor | None = None,
 ) -> MoETokenDispatchInput:
     mxfp_spec = None
-    if quant_type in (QuantType.W8A8MXFP, QuantType.W4A4MXFP, QuantType.W4A16MXFP):
+    if quant_type in (QuantType.W8A8MXFP, QuantType.W4A4MXFP, QuantType.W4A4HIF4, QuantType.W4A16MXFP):
         mxfp_spec = MoEMxfpParams(act_quant_type=act_quant_type)
     return MoETokenDispatchInput(
         hidden_states=hidden_states,
@@ -626,13 +626,23 @@ def test_allgather_token_dispatch_quant_mode_without_dynamic_scale(_scale_alg):
             "expect_dynamic_scale": False,
         },
         {
-            # A non-dispatch MXFP scheme still receives its incoming scale;
-            # only locally quantized HiFloat4 suppresses it.
+            # A non-dispatch MXFP scheme still receives its incoming scale
+            # and advertises its activation dtype.
             "quant_type": QuantType.W4A16MXFP,
             "act_quant_type": MXFP4_TEST_DTYPE,
             "pertoken_scale": torch.randn(3, 4),
             "expected_quant_mode": -1,
             "expected_act_quant_type": MXFP4_TEST_DTYPE,
+            "expect_dynamic_scale": False,
+        },
+        {
+            # HiFloat4 quantizes its activations after dispatch, so it keeps
+            # the dispatch unquantized and does not advertise an activation
+            # dtype or dynamic scale.
+            "quant_type": QuantType.W4A4HIF4,
+            "act_quant_type": MXFP4_TEST_DTYPE,
+            "expected_quant_mode": -1,
+            "expected_act_quant_type": None,
             "expect_dynamic_scale": False,
         },
     ]
