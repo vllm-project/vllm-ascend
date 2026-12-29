@@ -21,6 +21,9 @@ def test_can_use_add_rms_norm_qkv_accepts_supported_shapes():
     x2, residual2, gamma2, weight2 = _make_inputs(hidden=2048)
     assert can_use_add_rms_norm_qkv(x2, residual2, gamma2, weight2, 1e-6)
 
+    x3, residual3, gamma3, weight3 = _make_inputs(hidden=16, total_out=12288)
+    assert can_use_add_rms_norm_qkv(x3, residual3, gamma3, weight3, 1e-6)
+
 
 def test_can_use_add_rms_norm_qkv_rejects_unsupported_inputs():
     x, residual, gamma, weight = _make_inputs()

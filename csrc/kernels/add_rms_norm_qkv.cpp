@@ -24,7 +24,7 @@
 
 namespace {
 constexpr uint32_t kMaxHidden = 2048;
-constexpr uint32_t kMaxRowsPerBlock = 128;
+constexpr uint32_t kMaxRowsPerBlock = 512;
 constexpr uint32_t kBufferNum = 2;
 constexpr uint32_t kVectorCores = 40;
 }  // namespace

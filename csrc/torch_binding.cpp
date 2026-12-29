@@ -2912,7 +2912,7 @@ std::tuple<at::Tensor, at::Tensor> npu_add_rms_norm_qkv(
 {
     constexpr int64_t kMaxHidden = 2048;
     constexpr int64_t kVectorCores = 40;
-    constexpr int64_t kMaxRowsPerBlock = 128;
+    constexpr int64_t kMaxRowsPerBlock = 512;
     TORCH_CHECK(x.dim() == 2 && x.size(0) == 1,
                 "npu_add_rms_norm_qkv currently supports single-token decode (T=1) only");
     TORCH_CHECK(x.scalar_type() == at::kBFloat16 && residual.scalar_type() == at::kBFloat16 &&
