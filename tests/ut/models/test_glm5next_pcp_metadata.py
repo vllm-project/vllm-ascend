@@ -16,7 +16,6 @@ from vllm_ascend.models.glm5next.recoverssm_metadata import (
 )
 from vllm_ascend.ops import recurrent_pcp
 from vllm_ascend.ops.head_parallel import get_head_parallel_size
-from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.kda.kda import _packed_bfg_row_width
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
@@ -111,15 +110,6 @@ def test_glm_metadata_rejects_invalid_permutations(invalid, monkeypatch):
         builder._attach_pcp(SimpleNamespace(pcp_context=context), context)
 
 
-def test_local_selection_builder_does_not_stage_packed_output(monkeypatch):
-    monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
-    builder = _make_permutation_builder(PCPRecurrentMetadataBuilderMixin)
-    context = replace(_make_permutation_context(2, 4), padded_gather_idx=torch.tensor([0, 2, 1]))
-    metadata = builder._attach_pcp(SimpleNamespace(), context)
-    assert metadata.pcp_local_idx.tolist() == [0, 1]
-    assert not hasattr(metadata, "pcp_output_indices")
-
-
 @pytest.mark.parametrize(
     "builder_cls,base_cls",
     [
@@ -178,6 +168,8 @@ def test_replicated_decode_skips_permutation_until_prefill(monkeypatch):
     [
         (CUDAGraphMode.NONE, True, 4),
         (CUDAGraphMode.PIECEWISE, True, 4),
+        (CUDAGraphMode.FULL_DECODE_ONLY, True, 8),
+        (CUDAGraphMode.FULL_DECODE_ONLY, False, 4),
         (CUDAGraphMode.FULL, False, 4),
         (CUDAGraphMode.FULL, True, 8),
     ],

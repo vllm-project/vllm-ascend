@@ -35,7 +35,7 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.ops.recurrent_pcp import PCPProjectionMetadataBuilderMixin
+from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.fla.utils import (
     prepare_chunk_indices,
     prepare_chunk_offsets,
@@ -1684,7 +1684,7 @@ class AscendGDNAttentionBackend(GDNAttentionBackend):
         return True
 
 
-class AscendGDNPCPMetadataBuilder(PCPProjectionMetadataBuilderMixin, AscendGDNAttentionMetadataBuilder):
+class AscendGDNPCPMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNAttentionMetadataBuilder):
     def _attach_pcp(self, metadata, context):
         metadata = super()._attach_pcp(metadata, context)
         if context is not None and self.pcp_size > 1 and self._is_pcp_decode_sharded:

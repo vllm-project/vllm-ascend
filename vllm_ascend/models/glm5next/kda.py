@@ -48,7 +48,7 @@ from vllm_ascend.ops.head_parallel import (
     load_head_shard,
 )
 from vllm_ascend.ops.recurrent_pcp import (
-    PCPProjectionMetadataBuilderMixin,
+    PCPRecurrentMetadataBuilderMixin,
     finish_recurrent_pcp_projection,
     gather_fixed_recurrent_pcp_tokens,
     select_recurrent_pcp_tokens,
@@ -75,7 +75,7 @@ if TYPE_CHECKING:
     from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
 
 
-class Glm5NextPCPMetadataMixin(PCPProjectionMetadataBuilderMixin):
+class Glm5NextPCPMetadataMixin(PCPRecurrentMetadataBuilderMixin):
     """GLM uses only the scheduled token rows in eager mode."""
 
     _skip_replicated_decode_gather = True
