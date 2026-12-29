@@ -16,10 +16,13 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import cast
 
 import torch
+from vllm.config import get_current_vllm_config
 from vllm.distributed import get_ep_group
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
@@ -320,6 +323,30 @@ class DeepGemmFusedMC2CommImpl(MC2CommImpl):
         )
 
 
+def _chunked_mega_moe(
+    op: Callable[..., tuple[torch.Tensor, torch.Tensor]],
+    chunk_size: int,
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *args,
+    **kwargs,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # MC2 pads to a common row count across EP ranks. Using local valid
+    # tokens instead could make ranks issue different numbers of collectives.
+    num_tokens = hidden_states.shape[0]
+    if num_tokens <= chunk_size:
+        return op(hidden_states, topk_ids, topk_weights, *args, **kwargs)
+
+    outputs, counts = [], []
+    for start in range(0, num_tokens, chunk_size):
+        rows = slice(start, start + chunk_size)
+        output, expert_tokens = op(hidden_states[rows], topk_ids[rows], topk_weights[rows], *args, **kwargs)
+        outputs.append(output)
+        counts.append(expert_tokens)
+    return torch.cat(outputs, dim=0), torch.stack(counts).sum(dim=0, dtype=counts[0].dtype)
+
+
 class FusedMC2CommImpl(MC2CommImpl):
     """This implementation is for the scenarios listed below:
     1. `enable_expert_parallel=True`.
@@ -335,7 +362,8 @@ class FusedMC2CommImpl(MC2CommImpl):
     def __init__(self, moe_config):
         super().__init__(moe_config)
         self._mega_moe_hccl_state_stale = False
-        self.enable_fused_mc2 = get_ascend_config().enable_fused_mc2
+        ascend_config = get_ascend_config()
+        self.enable_fused_mc2 = ascend_config.enable_fused_mc2
         if self.enable_fused_mc2 == 1 and is_mega_moe_supported():
             self.mega_moe_symm_buffer = None
             self.get_symm_buffer_for_mega_moe, self.mega_moe = moe_utils.load_cann_mega_moe_ops()
@@ -362,6 +390,18 @@ class FusedMC2CommImpl(MC2CommImpl):
                 situ_beta=moe_config.activation_situ_beta,
                 situ_linear_beta=moe_config.activation_situ_linear_beta,
             )
+            # TODO(cann/ops-transformer#10476): Large Kimi K3.1 batches can
+            # stall in MegaMoe combine under skewed routing on Ascend 950 EP32.
+            # Limit the 128-row chunking workaround to the affected topology
+            # since extra collectives can slow down other models; remove this
+            # once the CANN MegaMoe fix is included in the minimum CANN version.
+            if (
+                moe_config.ep_size == 32
+                and is_950()
+                and not ascend_config.megamoe_shared_expert_fusion
+                and get_current_vllm_config().model_config.hf_config.model_type == "kimi_k31"
+            ):
+                self.mega_moe = partial(_chunked_mega_moe, self.mega_moe, 128)
         if self.enable_fused_mc2 == 1:
             self.expert_token_nums = torch.zeros([self.moe_config.num_local_experts], dtype=torch.int32, device="npu")
         else:

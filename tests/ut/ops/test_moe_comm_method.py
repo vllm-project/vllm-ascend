@@ -21,6 +21,7 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import (
     AlltoAllCommImpl,
     FusedMC2CommImpl,
     MC2CommImpl,
+    _chunked_mega_moe,
 )
 from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithMC2
 from vllm_ascend.quantization.methods.base import QuantType
@@ -491,6 +492,86 @@ class TestMoECommMethod(TestBase):
             hidden_states=mock_apply_mlp.return_value[0],
             combine_metadata=mock_td_instance.token_dispatch.return_value.combine_metadata,
         )
+
+    def test_chunked_mega_moe_passthrough_and_tiling(self):
+        seen_chunks: list[int] = []
+
+        def fake_mega_moe(hidden_states, topk_ids, topk_weights, *args, scale=1.0):
+            rows = hidden_states.shape[0]
+            seen_chunks.append(rows)
+            out = hidden_states * scale + topk_weights[:, :1]
+            counts = torch.bincount(topk_ids.flatten() % 4, minlength=4).to(torch.int32)
+            return out, counts
+
+        for num_tokens, expected_chunks in (
+            (1, [1]),
+            (128, [128]),
+            (129, [128, 1]),
+            (256, [128, 128]),
+            (480, [128, 128, 128, 96]),
+        ):
+            with self.subTest(num_tokens=num_tokens):
+                seen_chunks.clear()
+                hidden = torch.arange(num_tokens * 8, dtype=torch.float32).reshape(num_tokens, 8)
+                ids = (torch.arange(num_tokens * 2, dtype=torch.int32).reshape(num_tokens, 2) * 3) % 16
+                weights = torch.full((num_tokens, 2), 0.5, dtype=torch.float32)
+
+                out, counts = _chunked_mega_moe(fake_mega_moe, 128, hidden, ids, weights, "symm_buf", scale=2.0)
+
+                self.assertEqual(seen_chunks, expected_chunks)
+                torch.testing.assert_close(out, hidden * 2.0 + 0.5)
+                expected_counts = torch.bincount(ids.flatten() % 4, minlength=4).to(torch.int32)
+                self.assertEqual(counts.dtype, torch.int32)
+                self.assertTrue(torch.equal(counts, expected_counts))
+
+    def test_fused_mc2_comm_wraps_mega_moe_only_for_k31_a5_ep32(self):
+        def raw_mega_moe(*args, activation="swiglu", activation_params=None, **kwargs):
+            return args[0], torch.zeros(2, dtype=torch.int32)
+
+        self.mock_ascend_config.enable_fused_mc2 = 1
+        self.moe_config.activation = "situ"
+        self.moe_config.activation_situ_beta = 4.0
+        self.moe_config.activation_situ_linear_beta = 25.0
+        self.moe_config.swiglu_limit = None
+        self.moe_config.swiglu_alpha = None
+        self.moe_config.swiglu_beta = None
+
+        cases = [
+            (32, True, False, "kimi_k31", True),
+            (16, True, False, "kimi_k31", False),
+            (32, False, False, "kimi_k31", False),
+            (32, True, True, "kimi_k31", False),
+            (32, True, False, "deepseek_v3", False),
+        ]
+        for ep_size, on_950, shared_fusion, model_type, should_wrap in cases:
+            with self.subTest(ep=ep_size, on_950=on_950, shared=shared_fusion, model=model_type):
+                self.moe_config.ep_size = ep_size
+                self.mock_ascend_config.megamoe_shared_expert_fusion = shared_fusion
+                mock_vllm_cfg = MagicMock()
+                mock_vllm_cfg.model_config.hf_config.model_type = model_type
+
+                with (
+                    patch.object(FusedMC2CommImpl, "_get_token_dispatcher"),
+                    patch.object(FusedMC2CommImpl, "_get_prepare_finalize"),
+                    patch("vllm_ascend.ops.fused_moe.moe_comm_method.is_mega_moe_supported", return_value=True),
+                    patch(
+                        "vllm_ascend.ops.fused_moe.moe_utils.load_cann_mega_moe_ops",
+                        return_value=(MagicMock(), raw_mega_moe),
+                    ),
+                    patch("vllm_ascend.ops.fused_moe.moe_comm_method.is_950", return_value=on_950),
+                    patch(
+                        "vllm_ascend.ops.fused_moe.moe_comm_method.get_current_vllm_config",
+                        return_value=mock_vllm_cfg,
+                    ),
+                    patch("vllm_ascend.ops.fused_moe.moe_comm_method.torch.zeros"),
+                ):
+                    comm = FusedMC2CommImpl(self.moe_config)
+
+                if should_wrap:
+                    self.assertIs(getattr(comm.mega_moe, "func", None), _chunked_mega_moe)
+                    self.assertEqual(comm.mega_moe.args, (raw_mega_moe, 128))
+                else:
+                    self.assertIs(comm.mega_moe, raw_mega_moe)
 
 
 def test_allgather_post_expert_finalize():
