@@ -245,7 +245,8 @@ def project_checkpoint_output(out_proj, hidden_states, metadata):
         prefix, _ = out_proj(hidden_states[:cut])
         suffix, _ = out_proj(hidden_states[cut:])
         return torch.cat((prefix, suffix), dim=0)
-    return out_proj(hidden_states)[0]
+    out, _ = out_proj(hidden_states)
+    return out
 
 
 def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initial_state):

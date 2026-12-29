@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_ascend.attention import gdn
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops import gdn_checkpoint
@@ -175,8 +176,6 @@ def test_initialize_gdn_checkpoints(monkeypatch, producer):
 
 @pytest.mark.parametrize("available,tp_size,enabled", [(True, 1, True), (False, 1, False), (True, 2, False)])
 def test_chunk32_checkpoint_requires_fla_on_tp1_producer(monkeypatch, available, tp_size, enabled):
-    from vllm_ascend.attention import gdn
-
     config = SimpleNamespace(gdn_internal_prefill_checkpoints=True)
     monkeypatch.setattr(gdn_checkpoint, "get_ascend_config", lambda: config)
     monkeypatch.setattr(
