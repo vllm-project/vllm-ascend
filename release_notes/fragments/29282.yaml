@@ -1,0 +1,9 @@
+pr: 29282
+entries:
+  - category: performance
+    text: >-
+      On A3 and A5, setting `weight_nz_mode=2` now also packs the untied BF16
+      or FP16 LM head of dense Qwen3.5 models, including Qwen3.8-27B, into
+      FRACTAL_NZ at load time when both shard dimensions are multiples of 16.
+      MTP reuses the packed weight when it shares the target LM head.
+    hardware: [A3, A5]
