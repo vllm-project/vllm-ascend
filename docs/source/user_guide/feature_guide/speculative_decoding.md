@@ -34,10 +34,6 @@ See [DFlash](#dflash) for draft checkpoint and graph requirements, [Sampling Con
 
     In the rare cases where decode uses FIA with the TND layout, set `num_speculative_tokens` to at most `15`.
 
-!!! warning "Dense models with data parallelism"
-
-    In v0.34.0, when serving a non-MoE (dense) target model with `--data-parallel-size > 1` (`data_parallel_size > 1`) and a compiled draft model (such as `mtp`, `qwen3_5_mtp`, `eagle`, `eagle3`, `dflash`, or `dspark`), independent DP replicas can collide on the draft compilation-cache directory (`rank_*_0/...`) and fail during startup profiling with a cross-device tensor mismatch error. Export `VLLM_DISABLE_COMPILE_CACHE=1` before starting the service to skip disk compilation-cache reuse across DP replicas; steady-state inference performance, memory usage, and accuracy are unaffected.
-
 ## Feature Usage
 
 ### Configuration Examples

@@ -115,7 +115,7 @@ For complete installation commands and package index URLs, see the [Installation
 
 ### Known Issues
 
-- **Dense models with data parallelism and speculative decoding:** When a non-MoE (dense) target model (such as `Qwen3.8-27B` or `Qwen3.6-27B`) is served with `--data-parallel-size > 1` and draft-model speculative decoding (such as `mtp`, `qwen3_5_mtp`, or `eagle3`), independent DP replicas can resolve to the same draft compilation-cache directory (`rank_*_0/...`) and fail during draft profiling at startup with a cross-device tensor mismatch error. **Workaround:** Set `export VLLM_DISABLE_COMPILE_CACHE=1` before launching `vllm serve` (see [Speculative Decoding](feature_guide/speculative_decoding.md)); this only skips disk compilation-cache reuse at cold start or restart and does not affect steady-state throughput, latency, memory usage, or accuracy.
+- **Dense models with data parallelism and speculative decoding:** When a non-MoE (dense) target model (such as `Qwen3.8-27B` or `Qwen3.6-27B`) is served with `--data-parallel-size > 1` and draft-model speculative decoding (such as `mtp`, `qwen3_5_mtp`, or `eagle3`), independent DP replicas can resolve to the same draft compilation-cache directory (`rank_*_0/...`) and fail during draft profiling at startup with a cross-device tensor mismatch error. **Workaround:** Set `export VLLM_DISABLE_COMPILE_CACHE=1` before launching `vllm serve`; this only skips disk compilation-cache reuse at cold start or restart and does not affect steady-state throughput, latency, memory usage, or accuracy.
 
 ## v0.32.0rc1 - 2026.11.10
 
