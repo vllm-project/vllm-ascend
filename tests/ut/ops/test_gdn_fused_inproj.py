@@ -99,7 +99,8 @@ def test_fused_projection_matches_two_gemms_and_gdn_prepare():
 
     assert torch.allclose(mixed_qkvz, torch.nn.functional.linear(x, qkvz_before), atol=5e-2, rtol=2e-2)
     assert torch.allclose(ba, torch.nn.functional.linear(x, ba_before), atol=5e-2, rtol=2e-2)
-    assert supports_gdn_prepare(mixed_qkvz, ba, 8192, 16, 128)
+    # qkvz width splits into 6144 QKV + 2048 Z (16 v heads x 128 head dim).
+    assert supports_gdn_prepare(mixed_qkvz, ba, 8192 - 16 * 128, 16, 128)
     assert mixed_qkvz.stride(0) == 8224 and ba.stride(0) == 8224
 
 
