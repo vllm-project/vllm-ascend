@@ -107,6 +107,41 @@
 #    Future Plan:
 #       Remove this patch when vLLM merge the PR.
 #
+# ** 1a. File: platform/patch_compressed_prefix_cache.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.v1.core.kv_cache_utils` (`resolve_kv_cache_block_sizes`,
+#      `resolve_cache_hit_alignment_tokens`, `resolve_partial_hash_hit_alignment`)
+#   2. `vllm.v1.core.block_pool.BlockPool` (`cache_full_blocks`,
+#      `cache_partial_block`)
+#   3. `vllm.v1.core.single_type_kv_cache_manager` (`SingleTypeKVCacheManager`,
+#      `FullAttentionManager`)
+#   4. `vllm.v1.core.kv_cache_coordinator` (`KVCacheCoordinator`,
+#      `HybridKVCacheCoordinator`)
+#   5. `vllm.v1.core.kv_cache_manager.KVCacheManager` (`get_computed_blocks`)
+#   6. `vllm.v1.core.sched.scheduler.Scheduler._get_local_prefix_cache_hit`
+#    Why:
+#       Upstream vLLM only enables sub-block prefix-cache recovery for Mamba
+#       hybrid layouts. Non-Mamba compressed hybrid KV models (such as
+#       DeepSeek-V4 C4/C128 + SWA) have physical C128 pages of 4096-16384 tokens
+#       on Ascend (--block-size 32/64/128), truncating prefix hits to 4096+
+#       tokens (0% hit rate below 4096 tokens).
+#    How:
+#       Thin, upgrade-safe wrappers that decouple hash granularity (H),
+#       compression-aligned recovery granularity (A), and physical page size (B)
+#       for local non-Mamba compressed hybrid layouts without changing physical
+#       pages, KV capacity, or existing Ascend schedulers. Non-compressed,
+#       Mamba, connector-enabled, KV-event, and v0.36.0 priority paths delegate
+#       directly to upstream originals. Probes upstream symbols defensively so
+#       missing internals degrade to a no-op with a warning.
+#    Related PR (if no, explain why):
+#       Reference upstream vLLM PR: https://github.com/vllm-project/vllm/pull/78244
+#       and upstream KV Cache Manager overhaul RFC:
+#       https://github.com/vllm-project/vllm/issues/75715.
+#    Future Plan:
+#       TODO(https://github.com/vllm-project/vllm-ascend/issues/28831):
+#       Re-evaluate and remove once upstream KV Cache Manager overhaul (#75715)
+#       or native small-block compressed attention lands.
+#
 # ** 2. File: platform/patch_distributed.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `torch.distributed.all_reduce`, `torch.distributed.broadcast`

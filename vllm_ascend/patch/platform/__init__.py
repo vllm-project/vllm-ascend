@@ -116,6 +116,23 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 
 import vllm_ascend.patch.platform.patch_single_type_kv_cache_manager  # noqa: F401,E402
 
+# ** File: platform/patch_compressed_prefix_cache.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   Thin, upgrade-safe wrappers over vLLM v1 KV cache core (`kv_cache_utils`,
+#   `BlockPool`, `SingleTypeKVCacheManager`/`FullAttentionManager`,
+#   `HybridKVCacheCoordinator`, `KVCacheManager`, `Scheduler`) that decouple
+#   hash (H), compression-aligned recovery (A), and physical page (B) sizes for
+#   local non-Mamba compressed hybrid KV caches (e.g. DeepSeek-V4 C4/C128 + SWA).
+#   Non-compressed, Mamba, connector, KV-event, and v0.36.0 priority paths
+#   delegate directly to upstream originals; missing upstream symbols degrade
+#   safely to a no-op.
+#   Related: https://github.com/vllm-project/vllm/pull/78244,
+#   https://github.com/vllm-project/vllm/issues/75715.
+#   TODO(https://github.com/vllm-project/vllm-ascend/issues/28831):
+#   Remove once upstream KV Cache Manager overhaul (#75715) or native
+#   small-block compressed attention lands.
+
+import vllm_ascend.patch.platform.patch_compressed_prefix_cache  # noqa: F401,E402
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 
 import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402

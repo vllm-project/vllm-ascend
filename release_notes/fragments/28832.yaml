@@ -1,0 +1,13 @@
+pr: 28832
+entries:
+  - category: performance
+    text: >-
+      For local non-Mamba compressed hybrid KV caches (such as DeepSeek-V4-Flash),
+      prefix caching now reuses shared prefixes at 128-token boundaries on Ascend
+      across --block-size 32/64/128 without changing the physical KV cache page
+      size, improving 4x Ascend 950DT shared-prefix throughput by 2.32x-8.07x and
+      cutting median TTFT by 73.8%-89.4% (connector-enabled, KV-event-enabled,
+      vLLM v0.36.0 priority scheduling, and non-compressed layouts remain
+      unchanged).
+    model: DeepSeek-V4-Flash
+    hardware: [A2, A3, A5]

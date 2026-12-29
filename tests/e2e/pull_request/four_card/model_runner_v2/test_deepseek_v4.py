@@ -75,6 +75,7 @@ def test_deepseek_v4_mtp_full_decode_only():
         quantization="ascend",
         tokenizer_mode="deepseek_v4",
         block_size=128,
+        enable_prefix_caching=True,
         enforce_eager=False,
         compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY"},
         disable_log_stats=False,
@@ -87,6 +88,31 @@ def test_deepseek_v4_mtp_full_decode_only():
     ) as runner:
         runner.model.generate(prompts, sampling_params)
         metrics = runner.model.get_metrics()
+
+        # Verify compressed hybrid sub-block prefix-cache recovery (< 16,384
+        # logical C128 page at block_size=128) reusing this loaded engine.
+        from vllm.v1.core.block_pool import BlockPool
+
+        prefix_len = 1408  # 11 * 128
+        tokenizer = runner.model.get_tokenizer()
+        base_ids = tokenizer.encode("The quick brown fox jumps over the lazy dog. " * 400)
+        assert len(base_ids) >= prefix_len + 32
+        prefix_ids = base_ids[:prefix_len]
+        distinct_tokens = list(dict.fromkeys(base_ids[10:64]))
+        assert len(distinct_tokens) >= 2
+        tail_a = [distinct_tokens[0]] * 16
+        # MTP incorporates num_speculative_tokens lookahead tokens into block
+        # hashes, so share those lookahead tokens after the 1,408 boundary.
+        tail_b = tail_a[:num_speculative_tokens] + [distinct_tokens[1]] * (16 - num_speculative_tokens)
+        probe_sampling = SamplingParams(max_tokens=1, temperature=0.0, seed=0)
+        runner.model.generate([{"prompt_token_ids": prefix_ids + tail_a}], probe_sampling)
+        warm_outputs = runner.model.generate([{"prompt_token_ids": prefix_ids + tail_b}], probe_sampling)
+        num_cached = getattr(warm_outputs[0], "num_cached_tokens", None)
+        assert num_cached is not None, "RequestOutput.num_cached_tokens is unavailable"
+        if hasattr(BlockPool, "is_block_unmaterialized"):
+            assert num_cached == prefix_len, f"Expected compressed sub-block hit {prefix_len}, got {num_cached}"
+        else:
+            assert num_cached == 0, f"Expected 0 without unmaterialized-block tracking, got {num_cached}"
 
     acceptance_per_pos = calculate_acceptance_per_pos(
         metrics,
