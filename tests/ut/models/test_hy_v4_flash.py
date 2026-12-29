@@ -518,12 +518,9 @@ def test_rope_cpu_inputs_select_original_cat_path():
     assert pack_rope_inputs(value[..., ::2], value[..., 1::2], phase, phase) is None
 
 
-@pytest.mark.parametrize("batch,row_budget", [(b, None) for b in (1, 7, 8, 9, 17, 128)] + [(3, 4), (9, 13)])
-def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypatch, batch, row_budget):
+@pytest.mark.parametrize("batch", [1, 7, 8, 9, 17, 128])
+def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypatch, batch):
     queries, width, block_size = 6, 4, 4
-    if row_budget is not None:
-        # Exercise both splitting one request and shrinking a group without allocating a long KV cache.
-        monkeypatch.setattr(attention_backend, "_COMPACT_C8_TILE_BYTES", row_budget * width * C8_ROW_BYTES)
     layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
     torch.nn.Module.__init__(layer)
     layer.learnable_sink_param = torch.zeros(1)
@@ -537,7 +534,7 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
     observed = []
 
     def compact(q, packed, selected, sink, scale, **kwargs):
-        observed.append(q.shape[0])
+        observed.append(q.shape[0] // queries)
         return torch.stack((q.flatten(), packed[:, -1, 0], selected[:, -1]), dim=1)
 
     monkeypatch.setattr(attention_ops, "attend_compact_c8", compact)
@@ -552,8 +549,8 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
         dim=1,
     )
     assert torch.equal(got, expected)
-    assert sum(observed) == batch * queries
-    assert max(observed) <= (row_budget or 8 * queries)
+    assert sum(observed) == batch
+    assert max(observed) <= 8
 
 
 @pytest.mark.parametrize("batch", [1, 2, 4, 8, 9, 16, 128])

@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.spec_decode.dfly.target_reuse import DFlyTargetAttention
 
 FP8 = torch.float8_e4m3fn
-# Bound DFly slot staging independently of the QSFA query limit and the eager path's expanded KV.
+# HY4 QSFA handles at most 768 decode rows. Bound the eager path's expanded KV separately.
 _MAX_QSFA_ROWS = 768
 _HY4_QSFA_LOCAL_HEADS = (4, 8, 16, 32)
 ATTENTION_BATCH_CHUNK = 8
@@ -235,7 +235,6 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
             and source.kv_storage_width == query_kv.shape[-1] == C8_ROW_BYTES
             and query.dtype == torch.bfloat16
             and self.local_heads in _HY4_QSFA_LOCAL_HEADS
-            # This builder supplies a full causal tail, with one local slot per draft token.
             and 0 < width <= _LOCAL_TILE
             and hasattr(torch.ops._C_ascend, "npu_hy4_kv_quant_sparse_flash_attention")
         )
