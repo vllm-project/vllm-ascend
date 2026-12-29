@@ -506,9 +506,14 @@ class TestSuiteResultsAttachment:
 
     def test_find_suite_runs_extracts_dispatched_run_ids_from_target_url(self, monkeypatch):
         # repository_dispatch runs do not appear under actions/runs?head_sha=<pr_sha>
-        monkeypatch.setattr(cgs, "gh_request", lambda url, token: {"workflow_runs": []})
+        pr_run = {"event": "pull_request", "display_title": "Update PR #42"}
+        runs = [
+            {**pr_run, "id": 50, "path": ".github/workflows/pr_cancel_command.yml"},
+            {**pr_run, "id": 100, "path": cgs.SUITE_PATH},
+        ]
+        monkeypatch.setattr(cgs, "gh_request", lambda url, token: {"workflow_runs": runs})
         suites = {
-            "ci-basic": cgs.SuiteInput(state="success", target_url="https://github.com/o/r/actions/runs/100"),
+            "ci-basic": cgs.SuiteInput(state="success", target_url="https://github.com/o/r/actions/runs/205"),
             "ci-e2e": cgs.SuiteInput(state="failure", target_url="https://github.com/o/r/actions/runs/205"),
         }
         assert cgs.find_suite_runs("o/r", "deadbeef", "tok", suites=suites) == [205, 100]

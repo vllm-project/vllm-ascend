@@ -33,10 +33,15 @@ from vllm.platforms import Platform, PlatformEnum
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
 from vllm_ascend.ascend_config import AscendLogConfig, get_ascend_config, init_ascend_config
-from vllm_ascend.attention.backend_selector import _select_attn_backend_cls
+from vllm_ascend.attention.backend_selector import _resolve_tree_fa3_backend, _select_attn_backend_cls
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     _validate_initial_dcp_kv_interleave,
     prepare_producer_dcp_pool_identity,
+)
+from vllm_ascend.attention.tree_attention.common_tree import (
+    enforce_tree_scheduler,
+    get_tree_spec_config,
+    max_decode_width,
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -79,6 +84,9 @@ from vllm_ascend.utils import (
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+    from vllm.inputs import EngineInput
+    from vllm.pooling_params import PoolingParams
+    from vllm.sampling_params import SamplingParams
     from vllm.utils import FlexibleArgumentParser
     from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
     from vllm.v1.attention.backends.mla.prefill.selector import MLAPrefillSelectorConfig
@@ -218,10 +226,6 @@ class NPUPlatform(Platform):
         return True
 
     @classmethod
-    def is_uva_available(cls) -> bool:
-        return "pinned_mem_register:True" in os.environ.get("PYTORCH_NPU_ALLOC_CONF", "")
-
-    @classmethod
     def get_moe_backends(cls) -> dict[str, type[Any]]:
         from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DEEPGEMM_MEGA_MOE_OPT_BACKEND, DeepGemmExperts
 
@@ -340,9 +344,24 @@ class NPUPlatform(Platform):
         _, total_memory = torch.npu.mem_get_info(device_id)
         return total_memory
 
+    # TODO(vllm-project/vllm#71940): [PATCH] Drop this hook when InputProcessor covers all MegaTree sampling limits.
+    @classmethod
+    def validate_request(cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams) -> None:
+        super().validate_request(processed_inputs, params)
+        tree = get_tree_spec_config()
+        if tree is not None:
+            # SamplingParams imports vllm.config, which resolves the platform during startup.
+            from vllm.sampling_params import SamplingParams
+
+            if isinstance(params, SamplingParams):
+                tree.validate_sampling_params(params)
+
     @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
         backend = _select_attn_backend_cls(attn_selector_config)
+        # TODO(vllm-project/vllm#71940): [PATCH] Keep FA3 routing when adopting check_spec_tree_support.
+        backend = _resolve_tree_fa3_backend(backend, attn_selector_config)
+
         # Upstream rejects a dtype the selected backend cannot store from
         # get_valid_backends, which get_attn_backend_cls calls
         # (vllm/platforms/rocm.py:594). Ascend selects its backend with a lookup
@@ -545,6 +564,10 @@ class NPUPlatform(Platform):
             HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
             return
 
+        # TODO(vllm-project/vllm): [PATCH] Drop this copy once hybrid block sizing includes the full tree width.
+        tree = get_tree_spec_config(vllm_config)
+        if tree is not None:
+            vllm_config = tree.target_config(vllm_config)
         super()._align_hybrid_block_size(vllm_config, backend_cls)
 
         if vllm_config.model_config.use_mla and vllm_config.model_config.hf_config.model_type == "kimi_k31":
@@ -668,8 +691,10 @@ class NPUPlatform(Platform):
                 vllm_config.kv_transfer_config.engine_id = f"{vllm_config.kv_transfer_config.engine_id}-{uuid4().hex}"
                 vllm_config.kv_transfer_config._engine_id_patched = True
 
+            from vllm_ascend.hisparse.config import reconcile_hisparse_auto_host_mem_config
             from vllm_ascend.models import configure_kv_transfer
 
+            reconcile_hisparse_auto_host_mem_config(vllm_config)
             configure_kv_transfer(vllm_config)
 
         # Capture the pool identity after quantization detection and before worker startup.
@@ -1465,6 +1490,17 @@ def _configure_scheduler(vllm_config: VllmConfig, ascend_config) -> None:
             )
             vllm_config.scheduler_config = recompute_scheduler_config
 
+    # These policies replace the scheduler later in _setup_worker_and_scheduler or patch schedule() directly.
+    enforce_tree_scheduler(
+        vllm_config,
+        has_scheduler_override=(
+            scheduler_extension_config.enable_balance_scheduling
+            or scheduler_extension_config.batch_job_sched_config.enabled
+            or dyntra_lb_config.enabled
+            or decoder_append
+        ),
+    )
+
 
 def _validate_decoder_append_prefill_policies(vllm_config, config) -> None:
     """Reject unimplemented policy combinations, not standalone scheduler use.
@@ -1903,9 +1939,5 @@ def _get_reduced_cg_cap(vllm_config: VllmConfig) -> int | None:
     if max_num_seqs is None:
         return None
 
-    decode_query_len = 1
-    speculative_config = getattr(vllm_config, "speculative_config", None)
-    if speculative_config and speculative_config.num_speculative_tokens:
-        decode_query_len += speculative_config.num_speculative_tokens
-
+    decode_query_len = max_decode_width(vllm_config)
     return min(max_num_seqs * decode_query_len, 512)
