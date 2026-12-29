@@ -25,7 +25,7 @@
 # 另有 30 篇仅保留历史链接。
 # 保留的其他示例不代表该版本的支持范围。
 
-# 渲染基线为 2026-12-29 的 vllm-project/recipes main（632eef2）。
+# 渲染基线为 2026-12-29 的 vllm-project/recipes main（214af18）。
 # https://github.com/vllm-project/recipes/blob/main/SCHEMA.md
 # https://github.com/vllm-project/recipes/blob/main/src/lib/overlay-merge.js
 
@@ -398,7 +398,9 @@ guide_sections:
 # ---------------------------------------------------------------------------
 # B01–B20  权重、量化、特性与前端
 
-# 新增变体必须显式限定到适用的 Ascend 硬件。
+# 新增变体必须显式限定到适用的 Ascend 硬件。新变体不会继承 default 变体的镜像。
+# 在每个变体的 hardware_overrides 下按完整硬件 ID 设置镜像、启动命令和安装方式。
+# 使用 A04、A05 或 A07 时，按硬件替换 B04 中对应的设置。
 # vram_minimum_gb 按 ceil(常驻权重字节数 / 1e9 × 1.2) 估算，包含 MoE 的全部常驻专家。
 # 再按实际上下文、KV 缓存和并发核对显存。
 # 需要 ModelScope 时在变体上设置 hub。
@@ -418,6 +420,11 @@ guide_sections:
 #     supported_hardware: [ascend_910c]
 #     tp: 2
 #     extra_args: ["--enable-expert-parallel"]
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B01
 
 # B02  复用已有 FP8 变体
@@ -447,6 +454,11 @@ guide_sections:
 #     vram_minimum_gb: 40
 #     supported_hardware: [ascend_910c]
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 #   ascend_w8a8_mxfp8:
 #     model_id: example-org/example-w8a8-mxfp8
 #     hub: modelscope
@@ -455,6 +467,11 @@ guide_sections:
 #     vram_minimum_gb: 40
 #     supported_hardware: [ascend_950dt]
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B03
 
 # B04  W4A8 默认权重与 Python 前端限制
@@ -477,6 +494,15 @@ guide_sections:
 #     tp: {ascend_910b: 2, ascend_910c: 2}
 #     supported_frontends: [python]
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_910b:
+#         docker_image: "registry.example.org/ascend/serve:<a2-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 #   ascend_w4a8_mxfp:
 #     model_id: example-org/example-w4a8-mxfp
 #     hub: modelscope
@@ -486,6 +512,11 @@ guide_sections:
 #     supported_hardware: [ascend_950dt]
 #     supported_frontends: [python]
 #     extra_args: ["--quantization", "ascend", "--dtype", "bfloat16"]
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B04
 
 # B05  W8A8C8 与 INT8 KV 缓存
@@ -501,6 +532,11 @@ guide_sections:
 #     vram_minimum_gb: 40
 #     supported_hardware: [ascend_910b]
 #     extra_args: ["--quantization", "ascend", "--kv-cache-dtype", "int8"]
+#     hardware_overrides:
+#       ascend_910b:
+#         docker_image: "registry.example.org/ascend/serve:<a2-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B05
 
 # B06  可切换与固定的 MTP 配置
@@ -517,6 +553,11 @@ guide_sections:
 #     supported_hardware: [ascend_950dt]
 #     default_modes: {spec_decoding: mtp}
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 #   ascend_w8a8_mtp:
 #     model_id: example-org/example-w8a8-mtp
 #     hub: modelscope
@@ -526,6 +567,11 @@ guide_sections:
 #     supported_hardware: [ascend_910c]
 #     default_modes: {spec_decoding: mtp}
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 #   ascend_w4a8_mtp:
 #     model_id: example-org/example-w4a8-mtp
 #     hub: modelscope
@@ -539,6 +585,11 @@ guide_sections:
 #       - "ascend"
 #       - "--speculative-config"
 #       - '{"method":"mtp","num_speculative_tokens":2}'
+#     hardware_overrides:
+#       ascend_910b:
+#         docker_image: "registry.example.org/ascend/serve:<a2-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B06
 
 # B07  原生 MXFP8 与固定的 1M 上下文布局
@@ -565,6 +616,11 @@ guide_sections:
 #     supported_hardware: [ascend_950dt_8x]
 #     tp: 4
 #     extra_args: ["--quantization", "mxfp8", "--dtype", "bfloat16"]
+#     hardware_overrides:
+#       ascend_950dt_8x:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 #   ascend_mxfp8_1m:
 #     model_id: example-org/example-mxfp8
 #     hub: modelscope
@@ -593,6 +649,11 @@ guide_sections:
 #       - "0"
 #       - "1"
 #       - "2"
+#     hardware_overrides:
+#       ascend_950dt_8x:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B07
 
 # B08  工具调用与单一 MTP 方法
@@ -721,6 +782,11 @@ guide_sections:
 #       - "--enable-prefix-caching"
 #       - "--prefix-match-unit"
 #       - "16"
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B13
 
 # B14  压缩 FP8 权重与分组 CPU 卸载
@@ -752,6 +818,11 @@ guide_sections:
 #       - "--offload-prefetch-step"
 #       - "1"
 #       - "--no-async-scheduling"
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B14
 
 # B15  310P3 单卡 TP1 预分片 W8A8SC 权重
@@ -781,6 +852,11 @@ guide_sections:
 #       - '{"ascend_compilation_config":{"enable_npugraph_ex":false}}'
 #       - "--compilation-config"
 #       - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,32]}'
+#     hardware_overrides:
+#       ascend_310p3:
+#         docker_image: "registry.example.org/ascend/serve:<310p-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B15
 
 # B16  W4A4 MXFP4 权重与两个 TP4 稠密模型副本
@@ -798,6 +874,11 @@ guide_sections:
 #     supported_hardware: [ascend_950dt]
 #     tp: 4
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # presets:
 #   dense_replicas:
 #     label: TP4 x DP2
@@ -835,6 +916,11 @@ guide_sections:
 #       - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[2,16]}'
 #       - "--additional-config"
 #       - '{"ascend_compilation_config":{"enable_npugraph_ex":false}}'
+#     hardware_overrides:
+#       ascend_310p3:
+#         docker_image: "registry.example.org/ascend/serve:<310p-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B17
 
 # B18  W4A4C8 权重配合 FP8 KV 与索引器缓存
@@ -876,6 +962,9 @@ guide_sections:
 # 在 950DT 上提前为主机内存池预留静态大页。在 KV Offload 中启用 HiSparse 或指定 features=hisparse。
 # 保持 DCP=1，关闭 sparse_kv_offload_config，避免重复设置注意力或 KV 参数。
 # 按硬件、每个副本的上下文长度和并发量配置 host_pool_gib。PCP 大于 1 时为各工作进程分别预留内存。
+# 共享模型先按 E10 核对基础配方的硬件、策略和变体限制。即使 selection.adjusted 为空，
+# 也要确认启动命令的 --kv-transfer-config 包含 HiSparseConnector，
+# 且 --attention-config 包含 hisparse_config。
 # BEGIN B19
 # features:
 #   hisparse:
@@ -1444,6 +1533,9 @@ guide_sections:
 # 外部均衡时 Prefill 有两个端点，Decode 有四个。
 # 内部均衡让每个单节点 DEP 池只暴露一个端点。
 # 各配置点独立继承预设，两侧需选择一致的连接器。
+# vLLM-Ascend v0.35.0 已弃用 MooncakeHybridConnector。hybrid 仅用于复现旧配置。
+# 迁移时参照 external，两端都用 MooncakeConnectorV2，将 kv_connector_extra_config
+# 中的 use_layerwise 设为 false（默认值），保留各自的 kv_port。
 # BEGIN D01
 # presets:
 #   pd_dedicated:
@@ -1467,7 +1559,13 @@ guide_sections:
 #         tp: 2
 #         data_parallel_lb: external
 #     points:
-#       external: {label: One port per rank, default: true}
+#       external:
+#         label: One port per rank
+#         default: true
+#         json_args:
+#           --kv-transfer-config:
+#             MooncakeConnectorV2:
+#               kv_connector_extra_config: {use_layerwise: false}
 #       internal:
 #         label: One port per role
 #         roles:
@@ -1479,7 +1577,7 @@ guide_sections:
 #           prefill: {nodes: 2, tp: 8}
 #           decode: {nodes: 2, tp: 4}
 #       hybrid:
-#         label: Hybrid connector
+#         label: Legacy hybrid connector (deprecated in v0.35.0)
 #         roles:
 #           prefill:
 #             json_args:
@@ -2505,11 +2603,17 @@ guide_sections:
 
 # D25  同机部署，两端分别设置 Engram、图模式和草稿解码
 # 选择内置 DFly 权重的 FP8 MoE 模型。
-# 两端都需提供端点配置目录。需要额外的拓扑文件时参照 A08。
+# 按 A08 配置拓扑文件。在宿主机 /srv/example-ub 下为每张物理卡准备 ub_endpoint_npu_<id>.json。
+# docker_pd_volumes 将该目录只读挂载到两端，路径须与 ascend_local_comm_res_path 一致。
 # Prefill 采用 Eager 模式。
 # Decode 的四个本地 rank 共享卸载到主机的表，每次预测五个 token。
 # 请核对运行时支持情况。
 # BEGIN D25
+# variants:
+#   default:
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_pd_volumes: [/srv/example-ub]
 # presets:
 #   pd_draft:
 #     label: Shared TP4 Prefill and DP4 Decode with DFly
@@ -3279,11 +3383,17 @@ guide_sections:
 # END E07
 
 # E08  对话同时输入图片和本地视频
-# 替换 E04 的媒体数量限制。
-# 在需要访问视频的各台服务端按相同路径只读挂载专用媒体目录。
+# 替换 E04 的媒体数量限制，将 docker_volumes 合入同一硬件配置，保留镜像设置。
+# 在各服务端的 /srv/example-media 下放置 sample.mp4，容器按相同路径只读挂载该目录。
+# 更换目录时同步修改挂载路径、--allowed-local-media-path 和 file:// 地址。
 # 请求体按字面值发送，渲染前填入实际的 JPEG 数据。
 # 此处的随机压测只覆盖文本。
 # BEGIN E08
+# variants:
+#   default:
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_volumes: [/srv/example-media]
 # model:
 #   base_args:
 #     - "--limit-mm-per-prompt"
@@ -3350,7 +3460,9 @@ guide_sections:
 # E10  在完整配方中声明 HiSparse 开关
 # 昇腾仓维护的完整配方可将 B19 合入此特性，并将 hisparse 追加到默认关闭的特性列表。
 # 仅向兼容变体开放。只有完整配方可声明连接器并限定策略与硬件。PD 分离场景另见 D32。
-# 共享模型的 Huawei 字段放在 overlay，仅当基础配方已定义兼容特性时使用 B19。
+# 共享模型的 Huawei 字段放在 overlay。若基础配方的 features.hisparse.hardware 默认值为
+# unsupported，目标硬件必须已获支持。B19 的 hardware_overrides 无法放开该限制，
+# 需先由基础配方维护者调整特性的适用范围。
 # BEGIN E10
 # features:
 #   hisparse:
@@ -3407,8 +3519,7 @@ guide_sections:
 # F3  预设选择与客户端请求
 
 # 显式指定 preset 时可省略 variant，由渲染器选择兼容变体。仅指定硬件可能无法选中绑定其他变体的预设。
-# 按 C04 同时给出预设、策略和配置点。#1299 处理只指定硬件的链接。
-# https://github.com/vllm-project/recipes/pull/1299
+# 按 C04 同时给出预设、策略和配置点。
 
 # 采用 B20 时，显式选择被排除的变体或与硬件、变体不兼容的预设，动态 JSON 和 Markdown 会返回 HTTP 422 且不输出命令。
 # 请求成功时检查 selection.adjusted 中的策略和节点数回退。

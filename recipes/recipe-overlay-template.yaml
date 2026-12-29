@@ -24,7 +24,7 @@
 # releases/v0.34.0. Another 30 pages only link to older guides. Other examples do not imply
 # support in that release.
 
-# Renderer baseline on 2026-12-29, vllm-project/recipes main at 632eef2.
+# Renderer baseline on 2026-12-29, vllm-project/recipes main at 214af18.
 # https://github.com/vllm-project/recipes/blob/main/SCHEMA.md
 # https://github.com/vllm-project/recipes/blob/main/src/lib/overlay-merge.js
 
@@ -388,8 +388,11 @@ guide_sections:
 # ---------------------------------------------------------------------------
 # B01–B20  Checkpoints, quantization, features and frontends
 
-# Restrict every new variant to its Ascend profiles. For vram_minimum_gb use the renderer
-# convention of ceil(resident weight bytes / 1e9 × 1.2), including all resident MoE experts.
+# Restrict each new variant to its Ascend profiles. New variants do not inherit the default
+# variant's image. Set the image, serve command and install options under hardware_overrides
+# for each exact hardware ID. When using A04, A05 or A07, replace the matching B04 settings.
+# For vram_minimum_gb use the renderer convention of ceil(resident weight bytes / 1e9 × 1.2),
+# including all resident MoE experts.
 # Check capacity again with the target context, KV cache and concurrency.
 # Set hub on the variant to select ModelScope. Inspect the generated VLLM_USE_MODELSCOPE
 # setting and the cache mount. Check inherited features, modes and variants against the base
@@ -408,6 +411,11 @@ guide_sections:
 #     supported_hardware: [ascend_910c]
 #     tp: 2
 #     extra_args: ["--enable-expert-parallel"]
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B01
 
 # B02  Extend an existing FP8 variant
@@ -437,6 +445,11 @@ guide_sections:
 #     vram_minimum_gb: 40
 #     supported_hardware: [ascend_910c]
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 #   ascend_w8a8_mxfp8:
 #     model_id: example-org/example-w8a8-mxfp8
 #     hub: modelscope
@@ -445,6 +458,11 @@ guide_sections:
 #     vram_minimum_gb: 40
 #     supported_hardware: [ascend_950dt]
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B03
 
 # B04  W4A8 defaults and a Python-only frontend
@@ -467,6 +485,15 @@ guide_sections:
 #     tp: {ascend_910b: 2, ascend_910c: 2}
 #     supported_frontends: [python]
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_910b:
+#         docker_image: "registry.example.org/ascend/serve:<a2-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 #   ascend_w4a8_mxfp:
 #     model_id: example-org/example-w4a8-mxfp
 #     hub: modelscope
@@ -476,6 +503,11 @@ guide_sections:
 #     supported_hardware: [ascend_950dt]
 #     supported_frontends: [python]
 #     extra_args: ["--quantization", "ascend", "--dtype", "bfloat16"]
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B04
 
 # B05  W8A8C8 with an INT8 KV cache
@@ -491,6 +523,11 @@ guide_sections:
 #     vram_minimum_gb: 40
 #     supported_hardware: [ascend_910b]
 #     extra_args: ["--quantization", "ascend", "--kv-cache-dtype", "int8"]
+#     hardware_overrides:
+#       ascend_910b:
+#         docker_image: "registry.example.org/ascend/serve:<a2-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B05
 
 # B06  Selectable and fixed MTP configurations
@@ -507,6 +544,11 @@ guide_sections:
 #     supported_hardware: [ascend_950dt]
 #     default_modes: {spec_decoding: mtp}
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 #   ascend_w8a8_mtp:
 #     model_id: example-org/example-w8a8-mtp
 #     hub: modelscope
@@ -516,6 +558,11 @@ guide_sections:
 #     supported_hardware: [ascend_910c]
 #     default_modes: {spec_decoding: mtp}
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 #   ascend_w4a8_mtp:
 #     model_id: example-org/example-w4a8-mtp
 #     hub: modelscope
@@ -529,6 +576,11 @@ guide_sections:
 #       - "ascend"
 #       - "--speculative-config"
 #       - '{"method":"mtp","num_speculative_tokens":2}'
+#     hardware_overrides:
+#       ascend_910b:
+#         docker_image: "registry.example.org/ascend/serve:<a2-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B06
 
 # B07  Native MXFP8 and a fixed 1M context layout
@@ -556,6 +608,11 @@ guide_sections:
 #     supported_hardware: [ascend_950dt_8x]
 #     tp: 4
 #     extra_args: ["--quantization", "mxfp8", "--dtype", "bfloat16"]
+#     hardware_overrides:
+#       ascend_950dt_8x:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 #   ascend_mxfp8_1m:
 #     model_id: example-org/example-mxfp8
 #     hub: modelscope
@@ -584,6 +641,11 @@ guide_sections:
 #       - "0"
 #       - "1"
 #       - "2"
+#     hardware_overrides:
+#       ascend_950dt_8x:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B07
 
 # B08  Tool calling and single-method MTP
@@ -707,6 +769,11 @@ guide_sections:
 #       - "--enable-prefix-caching"
 #       - "--prefix-match-unit"
 #       - "16"
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B13
 
 # B14  Compressed FP8 weights with grouped CPU offloading
@@ -739,6 +806,11 @@ guide_sections:
 #       - "--offload-prefetch-step"
 #       - "1"
 #       - "--no-async-scheduling"
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B14
 
 # B15  TP1 sharded W8A8SC weights on 310P3
@@ -767,6 +839,11 @@ guide_sections:
 #       - '{"ascend_compilation_config":{"enable_npugraph_ex":false}}'
 #       - "--compilation-config"
 #       - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,32]}'
+#     hardware_overrides:
+#       ascend_310p3:
+#         docker_image: "registry.example.org/ascend/serve:<310p-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B15
 
 # B16  W4A4 MXFP4 weights with two dense TP4 replicas
@@ -784,6 +861,11 @@ guide_sections:
 #     supported_hardware: [ascend_950dt]
 #     tp: 4
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # presets:
 #   dense_replicas:
 #     label: TP4 x DP2
@@ -821,6 +903,11 @@ guide_sections:
 #       - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[2,16]}'
 #       - "--additional-config"
 #       - '{"ascend_compilation_config":{"enable_npugraph_ex":false}}'
+#     hardware_overrides:
+#       ascend_310p3:
+#         docker_image: "registry.example.org/ascend/serve:<310p-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B17
 
 # B18  W4A4C8 weights with FP8 KV and indexer caches
@@ -862,6 +949,9 @@ guide_sections:
 # sparse_kv_offload_config and remove duplicate attention or KV flags.
 # Size host_pool_gib for each replica's context and concurrency on that hardware. With PCP
 # above 1, budget a separate pool per worker.
+# For shared models, check the owner's hardware, strategy and variant restrictions in E10.
+# Even when selection.adjusted is empty, verify that the command includes HiSparseConnector
+# in --kv-transfer-config and hisparse_config in --attention-config.
 # BEGIN B19
 # features:
 #   hisparse:
@@ -1419,6 +1509,9 @@ guide_sections:
 # With external balancing, Prefill exposes two endpoints and Decode exposes four. Internal
 # balancing gives each single-node DEP pool one endpoint. Each point inherits the preset
 # independently, so keep the connector choice consistent across both roles.
+# vLLM-Ascend v0.35.0 deprecated MooncakeHybridConnector. Use hybrid only to reproduce
+# older deployments. To migrate, follow external and use MooncakeConnectorV2 on both roles
+# with kv_connector_extra_config.use_layerwise set to false (the default). Keep each kv_port.
 # BEGIN D01
 # presets:
 #   pd_dedicated:
@@ -1442,7 +1535,13 @@ guide_sections:
 #         tp: 2
 #         data_parallel_lb: external
 #     points:
-#       external: {label: One port per rank, default: true}
+#       external:
+#         label: One port per rank
+#         default: true
+#         json_args:
+#           --kv-transfer-config:
+#             MooncakeConnectorV2:
+#               kv_connector_extra_config: {use_layerwise: false}
 #       internal:
 #         label: One port per role
 #         roles:
@@ -1454,7 +1553,7 @@ guide_sections:
 #           prefill: {nodes: 2, tp: 8}
 #           decode: {nodes: 2, tp: 4}
 #       hybrid:
-#         label: Hybrid connector
+#         label: Legacy hybrid connector (deprecated in v0.35.0)
 #         roles:
 #           prefill:
 #             json_args:
@@ -2468,11 +2567,17 @@ guide_sections:
 # END D24
 
 # D25  Co-located roles with different Engram, graph and draft settings
-# Choose an FP8 MoE checkpoint with embedded DFly weights. See A08 for topology files. Supply
-# the endpoint directory on both sides. Prefill uses eager execution. Decode shares the
-# offloaded table across four local ranks and drafts five tokens. Check the runtime supports
-# these settings.
+# Choose an FP8 MoE checkpoint with embedded DFly weights. See A08 for topology files.
+# On the host, place ub_endpoint_npu_<id>.json for each physical NPU in /srv/example-ub.
+# docker_pd_volumes mounts this directory read-only for both roles. Keep the path in sync
+# with ascend_local_comm_res_path. Prefill uses eager execution. Decode shares the offloaded
+# table across four local ranks and drafts five tokens. Check runtime support.
 # BEGIN D25
+# variants:
+#   default:
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_pd_volumes: [/srv/example-ub]
 # presets:
 #   pd_draft:
 #     label: Shared TP4 Prefill and DP4 Decode with DFly
@@ -3229,10 +3334,17 @@ guide_sections:
 # END E07
 
 # E08  One image and one local video in a chat request
-# Replace E04's media limits. Mount a dedicated read-only media directory at the same path on
-# every server that needs the file. Client JSON is literal. Supply the JPEG data before
-# rendering. The random benchmark below measures text only.
+# Replace E04's media limits and merge docker_volumes into the same profile, keeping its
+# image settings. Place sample.mp4 in /srv/example-media on each server. Docker mounts the
+# directory read-only at the same path. If it changes, update the mount, the value of
+# --allowed-local-media-path and the file:// URL together. Client JSON is literal. Supply
+# the JPEG data before rendering. The random benchmark below measures text only.
 # BEGIN E08
+# variants:
+#   default:
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_volumes: [/srv/example-media]
 # model:
 #   base_args:
 #     - "--limit-mm-per-prompt"
@@ -3300,8 +3412,9 @@ guide_sections:
 # For an Ascend-owned recipe, merge B19 into this feature and append hisparse to the owner's
 # opt-in list. Limit it to compatible variants. Only the owner can declare the connector and
 # gate it by strategy and hardware. D32 covers disaggregated serving separately.
-# For shared models keep Huawei keys in the overlay. Use B19 only when the owner already
-# defines a compatible feature.
+# For shared models, keep Huawei keys in the overlay. If the owner's features.hisparse.hardware
+# defaults to unsupported, the target profile must be allowed. B19's hardware_overrides cannot
+# lift this restriction. Ask the owner to extend the feature's hardware support first.
 # BEGIN E10
 # features:
 #   hisparse:
@@ -3359,8 +3472,7 @@ guide_sections:
 
 # An explicit preset can select a compatible variant when variant is omitted. A hardware-only
 # link can miss a preset that requires a different variant. Include the preset, strategy and
-# point as in C04. #1299 addresses the hardware-only case.
-# https://github.com/vllm-project/recipes/pull/1299
+# point as in C04.
 
 # With B20, an excluded variant or a preset incompatible with the hardware or variant returns
 # HTTP 422 without commands for dynamic JSON and Markdown. Check selection.adjusted for
