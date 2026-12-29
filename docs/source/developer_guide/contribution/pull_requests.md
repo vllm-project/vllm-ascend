@@ -110,7 +110,7 @@ A pull request is reviewed by maintainers and by bots. The bots tell you what to
 
 ### Start CI
 
-CI runs when the pull request is opened. Pushing a new commit does not start it again, so that intermediate commits do not occupy the NPU runners. Comment on the pull request to run it:
+Opening or reopening the pull request starts the basic checks. For PRs targeting `main`, a push cancels the previous PR CI run without starting tests on the new commit.
 
 - `/ci run` runs the PR gate on the latest commit, with the test scope that the labels of the pull request select. Do this after each push.
 - `/ci rerun` reruns only the failed jobs, for example after a flaky failure.
@@ -126,7 +126,7 @@ Whether the E2E suite runs on your pull request depends on a label. Only users w
 | --- | --- |
 | None | The pre-commit checks and the recommended unit tests. E2E tests do not run. |
 | `ready-precise` | The E2E tests that cover the changed lines, on NPU runners. |
-| `main2main` | The full suite, once against the verified vLLM main commit and once against the matched release tag. |
+| `main2main` | PRs targeting `main` run the full suite against both the verified vLLM main commit and the matched release tag. PRs targeting release branches test only the release tag. |
 
 A pull request that changes source code cannot merge until a labeled run has passed. Source code means `vllm_ascend/`, `csrc/`, the build files, `tools/`, and the PR E2E tests under `tests/e2e/pull_request/`. A pull request that only changes the unit tests under `tests/ut/` needs no label: pre-commit and the CPU unit tests are enough. If nobody has added a label, ask for `ready-precise` in a comment. [How CI works](./ci.md) explains what each label selects and which paths count as source.
 

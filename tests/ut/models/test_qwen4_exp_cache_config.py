@@ -1736,7 +1736,8 @@ def test_qsa_only_pp_rank_or_mtp_plans_without_gdn() -> None:
 
 
 @pytest.mark.parametrize("override", [None, 7])
-def test_platform_builder_preserves_private_draft_pool_accounting(override) -> None:
+@pytest.mark.parametrize("use_subclass", [False, True])
+def test_platform_builder_preserves_private_draft_pool_accounting(override, use_subclass) -> None:
     groups = _groups()
     layer = "model.layers.48.self_attn.attn"
     attention = dict(block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
@@ -1748,8 +1749,12 @@ def test_platform_builder_preserves_private_draft_pool_accounting(override) -> N
         from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, SlidingWindowManager
         from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
+        class CustomDFlashManager(DFlashSlidingWindowManager):
+            pass
+
         spec = AttentionSpec(**attention)
-        draft = KVCacheGroup.from_layers({layer: DFlashSlidingWindowManager.layer_config(spec, sliding_window=1024)})
+        draft_manager = CustomDFlashManager if use_subclass else DFlashSlidingWindowManager
+        draft = KVCacheGroup.from_layers({layer: draft_manager.layer_config(spec, sliding_window=1024)})
         target = KVCacheGroup.from_layers({layer: SlidingWindowManager.layer_config(spec, sliding_window=1024)})
 
     with pytest.raises(ValueError, match="unsupported"):
@@ -1979,3 +1984,68 @@ def test_unified_allocation_materializes_three_state_gdn_views_without_aliasing(
             torch.testing.assert_close(
                 view[block_id], torch.full_like(view[block_id], float(block_id * 10 + view_id + 1))
             )
+
+
+def test_qwen4_dspark_draft_groups_use_private_slots_and_preserve_qsa_owners() -> None:
+    """DSpark draft_prefix_only groups keep private slots, MTP QSA stays in target, draft ring rejects."""
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+
+    target_specs = _ungrouped_qwen_specs()
+    # Mark a target QSA main owner as draft (MTP QSA) to verify it stays paired with its QSA group.
+    target_specs["model.layers.3.self_attn.attn"] = replace(
+        target_specs["model.layers.3.self_attn.attn"], is_draft=True
+    )
+    draft_specs: dict[str, KVCacheSpec] = {
+        "draft_model.layers.0.self_attn.attn": SlidingWindowSpec(
+            block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16, sliding_window=2048, is_draft=True
+        ),
+        "draft_model.layers.1.self_attn.attn": FullAttentionSpec(
+            block_size=256, num_kv_heads=2, head_size=128, dtype=torch.bfloat16, is_draft=True
+        ),
+    }
+    runtime = SimpleNamespace(
+        additional_config=None,
+        model_config=SimpleNamespace(
+            max_model_len=135168,
+            hf_config=SimpleNamespace(model_type="qwen4_exp"),
+            hf_text_config=SimpleNamespace(model_type="qwen4_exp_text"),
+            supports_kv_cache_grouping=False,
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        cache_config=SimpleNamespace(
+            mamba_cache_mode="align",
+            num_gpu_blocks_override=3,
+            prefix_cache_retention_interval=None,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+        ),
+        max_in_flight_tokens=4096,
+        attention_config=SimpleNamespace(hisparse_config=None),
+        speculative_config=SimpleNamespace(method="dspark"),
+        kv_transfer_config=None,
+    )
+    builder = AscendKVCacheConfigBuilder()
+    target_groups = builder.get_kv_cache_groups(runtime, make_layer_cache_configs(target_specs))
+    groups = builder.get_kv_cache_groups(runtime, make_layer_cache_configs({**target_specs, **draft_specs}))
+    draft_gids = tuple(i for i, g in enumerate(groups) if any(n in draft_specs for n in g.layer_names))
+    assert len(draft_gids) == 2
+    assert all(getattr(groups[gid], "draft_prefix_only", False) for gid in draft_gids)
+    assert all("model.ple" not in groups[gid].layer_names for gid in draft_gids)
+    expected_extra = sum(spec.page_size_bytes for spec in draft_specs.values())
+    assert builder._get_pool_bytes_per_block(runtime, groups) == (
+        builder._get_pool_bytes_per_block(runtime, target_groups) + expected_extra
+    )
+
+    plan = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
+    assert plan.dspark_draft_only_group_ids == draft_gids
+    descriptors = {owner: tensor for tensor in plan.kv_cache_tensors for owner in tensor.layers}
+    main_offsets = {descriptors[n].offset for n in target_specs if n.endswith(".attn")}
+    for name, spec in draft_specs.items():
+        desc = descriptors[name]
+        assert desc.block_stride == spec.page_size_bytes and desc.offset not in main_offsets
+
+    ring_spec = CircularBufferSpec(block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="unsupported=.*draft.ring"):
+        get_qwen4_exp_pool_bytes_per_block(
+            [*_groups(), KVCacheGroupSpec(["draft.ring"], ring_spec, is_eagle_group=True)]
+        )

@@ -353,16 +353,20 @@ def test_gather_batch_preserves_pd_tail_and_flashmla_request_order(uses_flashmla
 
 
 @pytest.mark.parametrize(
-    "computed_prefill,draft_tokens,expected_mask,expected_graph_eligible,expected_dispatch_tokens",
+    "dcp_size,computed_prefill,draft_tokens,expected_mask,expected_graph_eligible,expected_dispatch_tokens",
     [
-        (127, 0, [True, False], True, 1),
-        (127, 3, [True, False], True, 4),
-        (0, 0, None, False, 2),
-        (0, 3, None, False, 6),
+        (1, 127, 0, [True, False], True, 1),
+        (1, 127, 3, [True, False], True, 4),
+        (1, 0, 0, None, False, 2),
+        (1, 0, 3, None, False, 6),
+        (2, 127, 0, [True, False], True, 2),
+        (2, 127, 5, [True, False], True, 12),
+        (2, 0, 5, None, False, 10),
     ],
 )
 @pytest.mark.parametrize("backend", ["mla", "flashmla", "other"])
 def test_gather_pcp_classifies_only_cached_one_token_prefill_as_decode(
+    dcp_size,
     computed_prefill,
     expected_mask,
     expected_graph_eligible,
@@ -371,20 +375,22 @@ def test_gather_pcp_classifies_only_cached_one_token_prefill_as_decode(
     draft_tokens,
 ):
     runner = _make_runner()
+    runner.dcp_size = dcp_size
     runner.model_config.use_mla = backend != "other"
     runner._target_uses_flashmla = backend == "flashmla"
     runner.vllm_config = SimpleNamespace(
         model_config=runner.model_config,
         parallel_config=ParallelConfig(
             prefill_context_parallel_size=2,
-            decode_context_parallel_size=1,
+            decode_context_parallel_size=dcp_size,
         ),
     )
     runner.pcp_manager = AscendPCPManager(
         2,
         0,
         torch.device("cpu"),
-        shard_decode_requests=True,
+        shard_decode_requests=dcp_size == 1,
+        dcp_world_size=dcp_size,
     )
     runner.pcp_manager.vllm_config = runner.vllm_config
     batch_state = _make_batch_state(
@@ -1481,6 +1487,7 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
     ascend_config = SimpleNamespace(
         finegrained_tp_config=FinegrainedTPConfig(),
         dump_config_path=None,
+        tree_spec_config=None,
     )
     copy_stream = object()
     parent_offloader = None
@@ -1549,7 +1556,11 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         parallel_config=SimpleNamespace(enable_eplb=False, pipeline_parallel_size=2 if use_pp else 1),
         offload_config=OffloadConfig(),
     )
-    ascend_config = SimpleNamespace(eplb_config=SimpleNamespace(load_collection_phase="all"), dump_config_path=None)
+    ascend_config = SimpleNamespace(
+        eplb_config=SimpleNamespace(load_collection_phase="all"),
+        dump_config_path=None,
+        tree_spec_config=None,
+    )
 
     # Complete the fake with the fields NPUModelRunner reads (mirrors FinegrainedTPConfig).
     ascend_config.finegrained_tp_config = FinegrainedTPConfig(
@@ -1664,7 +1675,11 @@ def test_init_spec_pp_full_graph_and_speculator(method, scheduled_tokens):
         parallel_config=SimpleNamespace(enable_eplb=True, pipeline_parallel_size=2),
         offload_config=OffloadConfig(),
     )
-    ascend_config = SimpleNamespace(eplb_config=SimpleNamespace(load_collection_phase="decode"), dump_config_path=None)
+    ascend_config = SimpleNamespace(
+        eplb_config=SimpleNamespace(load_collection_phase="decode"),
+        dump_config_path=None,
+        tree_spec_config=None,
+    )
 
     # Complete the fake with the fields NPUModelRunner reads (mirrors FinegrainedTPConfig).
     ascend_config.finegrained_tp_config = FinegrainedTPConfig(

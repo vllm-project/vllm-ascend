@@ -12,9 +12,11 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
-from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
-from vllm_ascend.models.glm54.attention import LoopAttentionImpl
-from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig
+from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadata
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, map_window_slots, scaled_window_table
+from vllm_ascend.models.glm54.attention import Glm54HiSparseImpl, Glm54SFAMetadataBuilder, LoopAttentionImpl
+from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig, window_cache_spec
 
 
 class DampGate(nn.Module):
@@ -104,6 +106,48 @@ def use_model_rope(positions, frequency, axes, dtype, layer_names: tuple[str, ..
         context.attn_metadata = original
 
 
+class Glm54WindowBackend(AscendSFABackend):
+    @staticmethod
+    def get_builder_cls():
+        # The window stays local and has neither DCP shards nor HiSparse swap state.
+        return Glm54SFAMetadataBuilder
+
+
+class HiSparseLoopAttentionImpl:
+    """Consume the first pass selection without writing through its Host cache."""
+
+    uses_physical_c8_window_pages = True
+
+    def __init__(self, source, window):
+        self.source = source
+        self.window = window
+        self.block_stride = 1
+        impl = source.impl
+        impl.use_index_cache = True
+        impl.has_kv_reuse_cache = True
+
+    def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output):
+        if attn_metadata is None or not attn_metadata.num_actual_tokens or not attn_metadata.cum_query_lens.numel():
+            return output.zero_()
+        from vllm_ascend.models.glm54.hisparse import make_two_bank_attention
+
+        impl = self.source.impl
+        context = get_forward_context()
+        metadata = context.attn_metadata[self.source.layer_name]
+        count = attn_metadata.num_actual_tokens
+        slots = attn_metadata.slot_mapping[:count]
+        table = attn_metadata.block_table
+        stride = self.block_stride
+        if stride != 1:
+            slots = map_window_slots(slots, kv_cache[0].shape[1], stride)
+            table = scaled_window_table(table, stride, context.additional_kwargs.setdefault("glm54_window_tables", {}))
+
+        attend = make_two_bank_attention(self.source, kv_cache, metadata, table, self.window)
+        return impl.forward_window(
+            hidden_states, kv_cache, attn_metadata, output, main_metadata=metadata, slots=slots, attend=attend
+        )
+
+
 class LoopKVCache(nn.Module, AttentionLayerBase):
     """An engine-managed window with its own page table and no parameters."""
 
@@ -118,17 +162,40 @@ class LoopKVCache(nn.Module, AttentionLayerBase):
         self.kv_cache = torch.tensor([])
         self.kv_lora_rank = source.kv_lora_rank
         self.qk_rope_head_dim = source.qk_rope_head_dim
-        self.impl = LoopAttentionImpl(source, window)
+        self.impl: HiSparseLoopAttentionImpl | LoopAttentionImpl
+        if isinstance(source.impl, Glm54HiSparseImpl):
+            self.impl = HiSparseLoopAttentionImpl(source, window)
+        else:
+            self.impl = LoopAttentionImpl(source, window)
         context[prefix] = self
 
     def get_attn_backend(self):
-        return self.impl.source.get_attn_backend()
+        return Glm54WindowBackend
+
+    def _window_spec(self, vllm_config: VllmConfig):
+        source = self.impl.source
+        spec = source.get_kv_cache_spec(vllm_config)
+        if isinstance(source.impl, Glm54HiSparseImpl):
+            return AscendMLAAttentionSpec(
+                block_size=spec.block_size,
+                num_kv_heads=spec.num_kv_heads,
+                head_size=C8_ROW_BYTES,
+                dtype=source.impl.c8_cache_dtype,
+                cache_dtype_str=spec.cache_dtype_str,
+                kv_lora_rank=self.kv_lora_rank,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                cache_sparse_sfa_c8=True,
+                block_stride_alignment=spec.block_size * C8_ROW_BYTES,
+                dcp_sharded=False,
+            )
+        return spec
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig):
-        return self.impl.source.get_kv_cache_spec(vllm_config)
+        return window_cache_spec(vllm_config, self._window_spec(vllm_config))
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> Glm54WindowLayerConfig:
-        config = SlidingWindowManager.layer_config(self.get_kv_cache_spec(vllm_config), sliding_window=self.impl.window)
+        spec = Glm54WindowLayerConfig.layout_spec(vllm_config, self._window_spec(vllm_config))
+        config = SlidingWindowManager.layer_config(spec, sliding_window=self.impl.window)
         return Glm54WindowLayerConfig(
             spec=config.spec,
             manager_config=config.manager_config,

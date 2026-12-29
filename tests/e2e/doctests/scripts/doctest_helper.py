@@ -90,7 +90,6 @@ DOCTEST_MARKERS_BY_FILE = {
         "quickstart-standard-online-serve",
         "quickstart-standard-online-model-list",
         "quickstart-standard-online-completion",
-        "quickstart-standard-online-stop",
     ),
     "docs/source/getting_started/quick_start/offline/qwen3-0.6b-310p.inc.md": (
         "quickstart-300i-duo-offline",
@@ -100,7 +99,6 @@ DOCTEST_MARKERS_BY_FILE = {
         "quickstart-300i-duo-online-serve",
         "quickstart-300i-duo-online-model-list",
         "quickstart-300i-duo-online-completion",
-        "quickstart-300i-duo-online-stop",
     ),
     "docs/source/getting_started/installation/cann_image/atlas-a2.inc.md": (
         "installation-cann-image-a2-ubuntu",
@@ -134,7 +132,6 @@ QUICKSTART_A2_MARKERS = (
     "quickstart-standard-online-serve",
     "quickstart-standard-online-model-list",
     "quickstart-standard-online-completion",
-    "quickstart-standard-online-stop",
 )
 
 QUICKSTART_310P_MARKERS = (
@@ -145,7 +142,6 @@ QUICKSTART_310P_MARKERS = (
     "quickstart-300i-duo-online-serve",
     "quickstart-300i-duo-online-model-list",
     "quickstart-300i-duo-online-completion",
-    "quickstart-300i-duo-online-stop",
 )
 
 INSTALLATION_COMMON_MARKERS = (
