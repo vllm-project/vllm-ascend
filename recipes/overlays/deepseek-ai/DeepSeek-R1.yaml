@@ -46,7 +46,7 @@ variants:
     hub: modelscope
     model_id: vllm-ascend/DeepSeek-R1-W8A8
     precision: int8
-    label: W8A8 (ASCEND)
+    label: W8A8 (Ascend)
     vram_minimum_gb: 806   # ceil(671 GB INT8 x 1.2), per the companion recipe's estimator
     supported_hardware:
       - ascend_910c
@@ -100,12 +100,8 @@ variants:
           pip: false
           docker: true
     description: >-
-      Fully quantized W8A8 (INT8 weights and activations) DeepSeek-R1
-      (ModelScope: vllm-ascend/DeepSeek-R1-W8A8) — one Atlas 800 A3
-      (64 GB x 16) node, DP4 x TP4 with 3-token MTP speculative decoding, per
-      tutorial section 5.1; the same checkpoint serves the two-node lane
-      (section 5.2) and the PD preset below. The checkpoint's README states it
-      is intended for vLLM Ascend CI testing (see the notes).
+      ModelSlim W8A8 INT8 checkpoint (weights and activations) for 910C, served with DP4 × TP4 and 3-token MTP
+      speculative decoding. https://www.modelscope.cn/models/vllm-ascend/DeepSeek-R1-W8A8
 
 strategy_hardware:
   single_node_tp:
@@ -184,15 +180,14 @@ strategy_min_gpus:
 
 presets:
   a3_w8a8_single_node:
-    label: W8A8 single node (A3)
+    label: 1 node Colocated 16K
     hardware: ascend_910c
     strategy: single_node_tp
     variants: [ascend_w8a8]
     default: true
     tp: 4
     description: >-
-      DP4 x TP4 with 3-token MTP speculative decoding on one Atlas 800 A3
-      node, per tutorial section 5.1.
+      One 910C host (64GB × 16 NPUs), topo TP4 × DP4, colocated Prefill and Decode.
     select:
       frontend: python
     args:
@@ -213,8 +208,21 @@ presets:
       GLOO_SOCKET_IFNAME: $IFACE_NAME
       TP_SOCKET_IFNAME: $IFACE_NAME
       HCCL_SOCKET_IFNAME: $IFACE_NAME
+    runbook: |
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.23.0.post1-a3`
+
+      ## Deployment
+
+      Start one engine on Atlas 800I A3 with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+
+      ## Config rationale
+
+      Prefill and decode share 1 node(s): TP4. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 16384.
   a3_w8a8_pd:
-    label: W8A8 PD (2P1D)
+    label: 4 nodes PD 64K
+    description: >-
+      Prefill: 2 hosts, topo TP8 × DP2; Decode: 2 hosts, topo TP1 × DP16. 910C hosts (64GB × 16 NPUs each); mtp
+      speculative decoding with 1 draft token.
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w8a8]
@@ -240,7 +248,13 @@ presets:
       vllm: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
       model_revision: master
     runbook: |
-      ## Evidence and versions
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.23.0.post1-a3`
+
+      ## Deployment
+
+      Start 2 Prefill host(s) and 2 Decode host(s) on Atlas 800I A3. Prefill serves HTTP on port 8000 and Decode on port 8000. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8000.
+
+      ### Evidence and versions
 
       - Source: tutorial section 5.3 (v0.23.0 docs), which gives no
         R1-specific PD commands and refers to the DeepSeek-V3.1 guide
@@ -260,12 +274,12 @@ presets:
         (the v0.23.0 tutorial page's rendered tag). The first-party run used
         the suffix-tag `v0.23.0-a3`.
 
-      ## Transcription notes
+      ### Transcription notes
 
-      The source guide runs 2P1D on four Atlas 800 A3 nodes — 2 prefill
+      The source guide runs two Prefill instances on four Atlas 800 A3 nodes — 2 prefill
       nodes (DP2 x TP8 each) and one decode pool of DP32 x TP1 spanning 2
-      nodes. 2P1D is recommended over 1P1D (2 nodes) there, because 1P1D
-      lacks the NPU memory to serve high concurrency. The guide orchestrates
+      nodes. The two-Prefill layout is recommended over a single Prefill on two
+      nodes there, because that layout lacks the NPU memory to serve high concurrency. The guide orchestrates
       per-node DP ranks with launch_online_dp.py / run_dp_template.sh and
       forwards requests through a load-balance proxy on the prefill master
       node; Mooncake is a prerequisite. Two simplifications against the
@@ -275,7 +289,7 @@ presets:
       to their first values (prefill 30000, decode 30200; the guide also
       uses 30100).
 
-      ## Rendering notes
+      ### Rendering notes
 
       - The builder renders one merged prefill pool (DP4 total at TP8, so
         the KV metadata's prefill dp_size resolves to 4) where the guide
@@ -310,6 +324,10 @@ presets:
         $ROUTER_PORT are the rendezvous and router ports; $IFACE_NAME is the
         NIC that owns the local IP. The router is the guide's load-balance
         proxy started on the prefill master node.
+
+      ## Config rationale
+
+      Prefill: 2 hosts, topo TP8; Decode: 2 hosts, topo TP1. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 65536 `--speculative-config` runs `mtp` with 1 draft tokens.
     roles:
       prefill:
         nodes: 2

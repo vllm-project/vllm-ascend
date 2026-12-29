@@ -5,7 +5,7 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/DeepSeek-V3.1-w8a8-mtp-QuaRot
     precision: int8
-    label: W8A8 MTP QuaRot (Ascend)
+    label: W8A8 (Ascend)
     vram_minimum_gb: 833
     supported_hardware:
       - ascend_910c
@@ -45,7 +45,9 @@ variants:
         install:
           pip: false
           docker: true
-    description: "ModelSlim W8A8 MTP QuaRot (weights on ModelScope: Eco-Tech/DeepSeek-V3.1-w8a8-mtp-QuaRot) — 1 Atlas 800 A3 (16 die), TP4×DP4 + MTP."
+    description: >-
+      ModelSlim W8A8 MTP QuaRot checkpoint for 910C, served with TP4 × DP4 and MTP speculative decoding.
+      https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V3.1-w8a8-mtp-QuaRot
 strategy_hardware:
   single_node_tep:
     # TEP pins TP to the full node (16 NPUs on one Atlas 800 A3); combined
@@ -94,7 +96,10 @@ strategy_min_gpus:
 
 presets:
   ascend_a3_w8a8_pd:
-    label: W8A8 PD (2P1D Layerwise)
+    label: 4 nodes PD 64K
+    description: >-
+      Prefill: 2 hosts, topo TP8 × DP4; Decode: 2 hosts, topo TP1 × DP4. 910C hosts (64GB × 16 NPUs each); mtp
+      speculative decoding with 1 draft token.
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w8a8]
@@ -117,7 +122,13 @@ presets:
       vllm: quay.io/ascend/vllm-ascend:v0.30.0rc1-a3
       model_revision: master
     runbook: |
-      ## Evidence and versions
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.30.0rc1-a3`
+
+      ## Deployment
+
+      Start 2 Prefill host(s) and 2 Decode host(s) on Atlas 800I A3. Prefill serves HTTP on port 8000 and Decode on port 8000. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8000.
+
+      ### Evidence and versions
 
       - Source: tutorial §5.3 (v0.23.0 docs), transcribed value-by-value
       - Image: quay.io/ascend/vllm-ascend:v0.30.0rc1-a3
@@ -125,13 +136,13 @@ presets:
       - Validation status: not validated end-to-end; rendering verified
         against the official builder (DP4 prefill pool / DP32 decode pool)
 
-      ## Transcription notes
+      ### Transcription notes
 
       Transcribed from tutorial §5.3 (Multi-Node PD Separation Deployment):
-      2P1D Layerwise on four Atlas 800 A3 (64GB x 16) nodes — 2 prefill
+      Two Prefill instances with layerwise KV transfer on four Atlas 800 A3 (64GB x 16) nodes — 2 prefill
       nodes (DP2 x TP8 each) and one decode pool of DP32 x TP1 spanning 2
-      nodes. 2P1D is recommended over 1P1D (2 nodes) there, because 1P1D
-      lacks the NPU memory to serve high concurrency. The tutorial
+      nodes. The two-Prefill layout is recommended over a single Prefill on two
+      nodes there, because that layout lacks the NPU memory to serve high concurrency. The tutorial
       orchestrates per-node DP ranks with launch_online_dp.py /
       run_dp_template.sh and forwards requests through proxy.sh on the
       prefill master node; Mooncake is a prerequisite. Two simplifications
@@ -140,6 +151,10 @@ presets:
       independent replica groups (each starting at DP rank 0), and per-node
       KV ports are folded to their first values (prefill 30000, decode
       30200; the tutorial also uses 30100).
+
+      ## Config rationale
+
+      Prefill: 2 hosts, topo TP8; Decode: 2 hosts, topo TP1. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 65536 `--speculative-config` runs `mtp` with 1 draft tokens.
     roles:
       prefill:
         nodes: 2

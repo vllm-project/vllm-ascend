@@ -83,12 +83,12 @@ variants:
   ascend_w4a8:
     model_id: Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8
     hub: modelscope
-    label: W4A8 (Ascend)
+    label: W4A8 1017 (Ascend)
     precision: int4
     vram_minimum_gb: 529
     description: >-
-      ModelSlim W4A8 with INT8 Engram tables for colocated and PD deployments.
-      A2 uses eight devices per node and A3 uses sixteen.
+      ModelSlim W4A8 checkpoint with INT8 Engram tables for colocated and PD serving on 910B (8 devices per node) and
+      910C (16 per node). https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8
     supported_hardware: [ascend_910b, ascend_910c]
     supported_frontends: [python]
     supported_features: [tool_calling, reasoning, spec_decoding]
@@ -160,8 +160,8 @@ variants:
     precision: int4
     vram_minimum_gb: 529
     description: >-
-      ModelSlim W4A8 with INT8 Engram tables for colocated and PD deployments.
-      A2 uses eight devices per node and A3 uses sixteen.
+      ModelSlim W4A8 checkpoint (1214 release) with INT8 Engram tables for colocated and PD serving on 910B and 910C.
+      https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8
     supported_hardware: [ascend_910b, ascend_910c]
     supported_frontends: [python]
     supported_features: [tool_calling, reasoning, spec_decoding]
@@ -283,9 +283,11 @@ variants:
       ascend_950dt: 1
 presets:
   ascend_a2_w4a8_colocated:
-    label: DP2 × TP8
+    label: 2 nodes Colocated 1024K
     hardware: ascend_910b
-    description: One DP2 × TP8 engine across two Atlas 800I A2 servers, one TP8 DP rank per server with expert parallelism.
+    description: >-
+      Two 910B hosts (64GB × 8 NPUs each), topo TP8 × DP2, colocated Prefill and Decode; dspark speculative decoding
+      with 5 draft tokens.
     strategy: multi_node_dep
     variants: [ascend_w4a8, ascend_w4a8_1214]
     default: true
@@ -334,12 +336,23 @@ presets:
     source:
       label: v0.34 RC A2 two-node colocated serving
       href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L3034-L3116
-    runbook: >-
-      This example uses two Atlas 800I A2 servers in a colocated deployment.
-      The deployment runs two DP ranks with TP8 (DP2 × TP8), one DP rank per
-      server, so each DP rank uses all 8 logical devices on its server.
+    runbook: |
+      Measured on Atlas 800I A2 with `quay.io/ascend/vllm-ascend:v0.34.0rc1`
+
+      ## Deployment
+
+      Start one engine on Atlas 800I A2 with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+
+      This example uses two Atlas 800I A2 servers in a colocated deployment. The deployment runs two DP ranks with TP8 (DP2 × TP8), one DP rank per server, so each DP rank uses all 8 logical devices on its server.
+
+      ## Config rationale
+
+      Prefill and decode share 2 node(s): one engine per node. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 1048576 `--speculative-config` runs `dspark` with 5 draft tokens.
   ascend_a3_w4a8_colocated:
-    label: DP4 × TP4
+    label: 1 node Colocated 146K
+    description: >-
+      One 910C host (64GB × 16 NPUs), topo TP4 × DP4, colocated Prefill and Decode; dspark speculative decoding with 5
+      draft tokens.
     hardware: ascend_910c
     strategy: single_node_dep
     variants: [ascend_w4a8, ascend_w4a8_1214]
@@ -379,8 +392,21 @@ presets:
     source:
       label: v0.34 RC A3 single-node serving
       href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L267-L323
+    runbook: |
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
+
+      ## Deployment
+
+      Start one engine on Atlas 800I A3 with `vllm serve` and the preset args; the API listens on port 8900. Wait for the HTTP health check to answer before sending requests.
+
+      ## Config rationale
+
+      Prefill and decode share 1 node(s): one engine per node. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 150000 `--speculative-config` runs `dspark` with 5 draft tokens.
   ascend_a5_mxfp_colocated:
-    label: DP8 × TP1
+    label: 1 node Colocated 1024K
+    description: >-
+      One 950DT host (96GB × 8 NPUs), topo TP1 × DP8, colocated Prefill and Decode; dspark speculative decoding with 5
+      draft tokens.
     hardware: ascend_950dt
     strategy: single_node_dep
     variants: [default, fp8_1214]
@@ -407,10 +433,22 @@ presets:
     source:
       label: v0.34 RC 950DT single-node serving
       href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L218-L265
+    runbook: |
+      Measured on 950DT with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`
+
+      ## Deployment
+
+      Start one engine on 950DT with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+
+      ## Config rationale
+
+      Prefill and decode share 1 node(s): one engine per node. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 1048576 `--speculative-config` runs `dspark` with 5 draft tokens.
   ascend_a2_w4a8_pd:
-    label: 1P1D(DP2/PCP4 + DP8/TP1)
+    label: 2 nodes PD 1024K
     hardware: ascend_910b
-    description: Two-node PD over MooncakeConnectorV2 with Prefill DP2/TP1/PCP4 and Decode DP8/TP1 on Atlas 800I A2 servers.
+    description: >-
+      Prefill: 1 host, topo TP1 × PCP4 × DP2; Decode: 1 host, topo TP1 × DP8. 910B hosts (64GB × 8 NPUs each); dspark
+      speculative decoding with 5 draft tokens.
     strategy: pd_cluster
     variants: [ascend_w4a8, ascend_w4a8_1214]
     default: true
@@ -449,12 +487,18 @@ presets:
       HCCL_OP_EXPANSION_MODE: AIV
     # The renderer omits PP1 by default. Mirror the A2 launcher templates in #26051.
     args: ['--gpu-memory-utilization', '0.97', '--pipeline-parallel-size', '1']
-    runbook: >-
-      This example uses two Atlas 800I A2 servers: one Prefill server and one
-      Decode server. The Prefill role runs two DP ranks with TP1 and PCP4
-      (DP2/TP1/PCP4), so each DP rank uses four logical devices. The Decode
-      role runs eight DP ranks with TP1 (DP8/TP1), so each DP rank uses one
-      logical device. Both layouts consume all 8 logical devices on their server.
+    runbook: |
+      Measured on Atlas 800I A2 with `quay.io/ascend/vllm-ascend:v0.34.0rc1`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on Atlas 800I A2. Prefill serves HTTP on port 7100 and Decode on port 7100. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 2999.
+
+      This example uses two Atlas 800I A2 servers: one Prefill server and one Decode server. The Prefill role runs two DP ranks with TP1 and PCP4 (DP2/TP1/PCP4), so each DP rank uses four logical devices. The Decode role runs eight DP ranks with TP1 (DP8/TP1), so each DP rank uses one logical device. Both layouts consume all 8 logical devices on their server.
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP1 × PCP4; Decode: 1 host, topo TP1. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 1048576 `--speculative-config` runs `dspark` with 5 draft tokens.
     roles:
       prefill:
         nodes: 1
@@ -538,7 +582,10 @@ presets:
           '--kv-transfer-config':
             kv_port: '30100'
   ascend_a3_w4a8_pd:
-    label: 1P1D(DP4/PCP4 or DP16/PCP1 + DP16/TP1)
+    label: 2 nodes PD 1024K
+    description: >-
+      Prefill: 1 host, topo TP1 × DP4 × PCP4; Decode: 1 host, topo TP1 × DP16. 910C hosts (64GB × 16 NPUs each);
+      dspark speculative decoding with 5 draft tokens.
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w4a8, ascend_w4a8_1214]
@@ -651,26 +698,28 @@ presets:
       label: DeepSeek-V4.1-Flash v0.34.0rc §5.2.1 · A3 1P1D
       href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5211-prepare-the-dp-launcher
       revision: &dsv41_a3_pd_revision ab46ccf9057fdc5812b03b9dd531ce6218ce2230
-    runbook: >-
-      Use two dedicated sixteen-device nodes with `fastokens>=0.3.5` in both containers.
-      Before running Docker on each host, export the ordered list of all sixteen NPUs, for example
-      `export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15`.
-      Docker passes this list to the DP supervisor, which assigns devices to each rank.
-      Before starting each role, run `unset https_proxy http_proxy` and
-      `export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/local/lib/"` inside the container.
-      The native DP supervisor starts four Prefill endpoints on ports 7100–7103 with PCP4 or sixteen on
-      ports 7100–7115 with [DP16](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#922-a3-prefill-dp16).
-      Decode uses ports 7100–7115 in both cases. The runtime must include PCP-aware DP supervisor device
-      sharding. Check all worker health endpoints before starting the Ascend
-      proxy. In the generated proxy command, bind `--host` to the Prefill IP and add `--workers 4`.
+    runbook: |
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on Atlas 800I A3. Prefill serves HTTP on port 7100 and Decode on port 7100. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 1999.
+
+      Use two dedicated sixteen-device nodes with `fastokens>=0.3.5` in both containers. Before running Docker on each host, export the ordered list of all sixteen NPUs, for example `export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15`. Docker passes this list to the DP supervisor, which assigns devices to each rank. Before starting each role, run `unset https_proxy http_proxy` and `export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/local/lib/"` inside the container. The native DP supervisor starts four Prefill endpoints on ports 7100–7103 with PCP4 or sixteen on ports 7100–7115 with [DP16](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#922-a3-prefill-dp16). Decode uses ports 7100–7115 in both cases. The runtime must include PCP-aware DP supervisor device sharding. Check all worker health endpoints before starting the Ascend proxy. In the generated proxy command, bind `--host` to the Prefill IP and add `--workers 4`.
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP1 × DP4 × PCP4; Decode: 1 host, topo TP1. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 1048576 `--speculative-config` runs `dspark` with 5 draft tokens.
   ascend_a5_pd: &dsv41_950dt_pd_1017
-    label: 1P1D(DP8/TP1 + DP8/TP1)
+    label: 2 nodes PD 1024K
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [default]
     default: true
     router_port: 1999
-    description: Direct Mooncake V2 KV transfer between two eight-NPU nodes.
+    description: >-
+      Prefill: 1 host, topo TP1 × DP8; Decode: 1 host, topo TP1 × DP8. 950DT hosts (96GB × 8 NPUs each); dspark
+      speculative decoding with 5 draft tokens.
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -784,14 +833,20 @@ presets:
       label: v0.34 950DT DP8 Prefill and DP8 Decode
       href: https://github.com/vllm-project/vllm-ascend/blob/4e3ea9db6b7a13a9ca2347a68ddd3f6f6b0f74be/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L408-L868
       revision: &dsv41_950dt_dp8_revision 4e3ea9db6b7a13a9ca2347a68ddd3f6f6b0f74be
-    runbook: >-
-      By default the supervisor starts eight endpoints per role on
-      ports 7100–7107. The separate DP groups each use RPC port 12321.
-      Prefill and Decode start KV transfer at ports 26010 and 27010,
-      respectively. Check every worker's /health endpoint before starting the
-      Ascend proxy. Add `--workers 4` to the generated proxy command.
+    runbook: |
+      Measured on 950DT with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on 950DT. Prefill serves HTTP on port 7100 and Decode on port 7100. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 1999.
+
+      By default the supervisor starts eight endpoints per role on ports 7100–7107. The separate DP groups each use RPC port 12321. Prefill and Decode start KV transfer at ports 26010 and 27010, respectively. Check every worker's /health endpoint before starting the Ascend proxy. Add `--workers 4` to the generated proxy command.
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP1; Decode: 1 host, topo TP1. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 1048576 `--speculative-config` runs `dspark` with 5 draft tokens.
   ascend_a5_pd_1214:
-    label: 1P1D(DP8/TP1 + DP8/TP1)
+    label: 2 nodes PD 1024K
     default: true
     hardware: ascend_950dt
     strategy: pd_cluster
@@ -799,8 +854,8 @@ presets:
     image: quay.io/ascend/vllm-ascend:nightly-main-a5
     router_port: 1999
     description: >-
-      Run 1P1D with DeepGEMM and DeepSelect on two eight-NPU nodes.
-      Decode defaults to deep_gemm_mega_moe. On Atlas 950 SuperPoD, you can use deep_gemm_mega_moe_opt to improve performance.
+      Prefill: 1 host, topo TP1 × DP8; Decode: 1 host, topo TP1 × DP8 (8 per host). 950DT hosts (96GB × 8 NPUs each);
+      dspark speculative decoding with 5 draft tokens.
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -925,7 +980,13 @@ presets:
       label: DeepSeek-V4.1-Flash §5.3 · 950DT FP8 (1214) 1P1D
       href: https://github.com/vllm-project/vllm-ascend/blob/ee2000eb6311834dce7b1e0a68e8d3430d6fa918/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L390-L880
       revision: ee2000eb6311834dce7b1e0a68e8d3430d6fa918
-    runbook: |-
+    runbook: |
+      Measured on 950DT with `quay.io/ascend/vllm-ascend:nightly-main-a5`
+
+      ## Deployment
+
+      One 950DT host runs Prefill (P, TP1 × DP8: eight DP ranks on ports 7100-7107, `--max-num-seqs 16`, `--max-num-batched-tokens 8192`, `--enforce-eager`, `--swa-bounded-replay`, `--enable-eplb`) and one 950DT host runs Decode (D, TP1 × DP8: eight DP ranks on ports 7100-7107, `--max-num-seqs 86`, `--max-num-batched-tokens 1024`, `--gpu-memory-utilization 0.92`, FULL_DECODE_ONLY graphs); the Ascend router listens on 1999. Only the first rank on each host serves HTTP; the remaining seven run headless (rank start 1, HTTP port unused). Set `$PREFILL_NODE_1`, `$DECODE_NODE_1` and `$IFACE_NAME`, keep `VLLM_USE_V2_MODEL_RUNNER=1`, `VLLM_USE_FASTOKENS=1` and `OMP_NUM_THREADS=1`, and install the patched FlashMLA and JIT cache packages on 36-Cube-core 950 NPUs before starting the workers. Wait for P:7100 and D:7100, then run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host and start the router on 1999.
+
       **Patch for Ascend 950 NPUs with 36 Cube cores**
 
       **NPUs with 28 Cube cores do not support this configuration.**
@@ -958,12 +1019,18 @@ presets:
       Prefill and Decode start KV transfer at ports 26010 and 27010,
       respectively. Check every worker's /health endpoint before starting the
       Ascend proxy. Add `--workers 4` to the generated proxy command.
+
+      ## Config rationale
+
+      Prefill: 1 host (P), topo TP1 × DP8 (one DP8 group, external data-parallel load balancing); Decode: 1 host (D), topo TP1 × DP8. Prefill runs `--enforce-eager` with `--max-num-seqs 16` and `--max-num-batched-tokens 8192`; Decode runs FULL_DECODE_ONLY graphs with `--max-num-seqs 86`, `--max-num-batched-tokens 1024` and `--gpu-memory-utilization 0.92`. `--kv-cache-dtype` is the model default and `kv_offload` is off, so KV moves directly over MooncakeConnectorV2 `--speculative-config` runs `dspark` with 5 draft tokens.
   ascend_950dt_memcache_pool:
-    label: Memcache 1P1D(DP8/TP1 + DP8/TP1)
+    label: 2 nodes PD Memcache 1024K
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [default]
-    description: One eight-NPU Prefill host and one eight-NPU Decode host, each contributing 200 GB of DRAM to the pool.
+    description: >-
+      Prefill: 1 host, topo TP1 × DP8; Decode: 1 host, topo TP1 × DP8. 950DT hosts (96GB × 8 NPUs each); dspark
+      speculative decoding with 5 draft tokens; KV offloaded to the MemCache pool.
     image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
     select: &dsv41_memcache_selection
       pd_router: ascend
@@ -1189,6 +1256,12 @@ presets:
         env:
           MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
     runbook: |
+      Measured on 950DT with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on 950DT. Prefill serves HTTP on port 8000 and Decode on port 8000. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 1999.
+
       Prepare both hosts with the [Memcache backend guide](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/user_guide/feature_guide/kv_cache_pool_ascend_store.html#scenario-2-memcache-backend).
       For SSD, commission the dedicated empty device on each host as described in [§5.3.1.1](https://github.com/vllm-project/vllm-ascend/blob/2f3a99760213fbd3661f5d0c134e97453966a378/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1778-L1864).
       Every reused SSD LocalService configuration must explicitly set `ubsio.standalone.force_new_disk = false`.
@@ -1200,14 +1273,20 @@ presets:
       increases and the Prefill log reports a successful external load. On MetaService's port 18000, confirm
       `memcache_get_hits_dram_total` increases. Restore `--enable-prefix-caching` after the check.
       [Verification commands (§5.3.1.4)](https://github.com/vllm-project/vllm-ascend/blob/2f3a99760213fbd3661f5d0c134e97453966a378/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2071-L2135).
+
+      Prepare the MemCache pool on the participating hosts P and D before launch: write `meta.conf` on P and `mmc-local.conf` on both hosts under `${MEMCACHE_CONFIG_DIR}`, export `MMC_META_CONFIG_PATH` on P and `MMC_LOCAL_CONFIG_PATH` on every member, and start MetaService on P (`tcp://<HOST_P>:5000`, config store `:6000`); each worker reserves 25GB DRAM.
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP1; Decode: 1 host, topo TP1. `--kv-cache-dtype` is the model default and `kv_offload` is ascend_store_memcache; `--max-model-len` is 1048576. `kv_offload` is `ascend_store_memcache`: KV is offloaded to the DRAM pool on P and D, so Prefill prefixes are reused across hosts `--speculative-config` runs `dspark` with 5 draft tokens.
   ascend_950dt_memcache_pool_1214:
-    label: Memcache 1P1D(DP8/TP1 + DP8/TP1)
+    label: 2 nodes PD Memcache 1024K
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [fp8_1214]
     description: >-
-      Run 1P1D with an HBM, DRAM and SSD KV cache pool on two eight-NPU hosts.
-      Decode defaults to deep_gemm_mega_moe. On Atlas 950 SuperPoD, you can use deep_gemm_mega_moe_opt to improve performance.
+      Prefill: 1 host, topo TP1 × DP8; Decode: 1 host, topo TP1 × DP8. 950DT hosts (96GB × 8 NPUs each); dspark
+      speculative decoding with 5 draft tokens; KV offloaded to the MemCache pool.
     image: quay.io/ascend/vllm-ascend:nightly-main-a5
     select: *dsv41_memcache_selection
     source:
@@ -1352,6 +1431,12 @@ presets:
         env:
           MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
     runbook: |
+      Measured on 950DT with `quay.io/ascend/vllm-ascend:nightly-main-a5`
+
+      ## Deployment
+
+      One 950DT host runs Prefill (P, TP1 × DP8, HTTP port 7100, `--max-num-seqs 16`, `--gpu-memory-utilization 0.90`, `--enforce-eager`, `--swa-bounded-replay`, `--enable-eplb`) and one 950DT host runs Decode (D, TP1 × DP8, HTTP port 7100, `--max-num-seqs 86`, `--gpu-memory-utilization 0.92`, FULL_DECODE_ONLY graphs); every Prefill and Decode instance serves HTTP on port 7100, so there is no headless instance; the Ascend router listens on 1999 with `--workers 4`. Prepare the MemCache pool on the participating hosts P and D before starting the workers: `meta.conf` on P (`tcp://<HOST_P>:5000`, config store `:6000`, metrics `:18000`) and `mmc-local.conf` on both hosts (`device_urma`, `world_size 256`, 20GB DRAM per worker with `max.dram.size 128GB`, SSD tier enabled through `ubsio.disk.path ${SSD_DEVICE_PATH}` with `ubsio.mem.size_in_gb 5`, `ubsio.standalone.device_count 8` and `ubsio.standalone.force_new_disk true`); export `MMC_META_CONFIG_PATH` on P and `MMC_LOCAL_CONFIG_PATH` on every member, start MetaService on P and wait for ports 5000 and 6000, and set `SSD_DEVICE_PATH` to a dedicated empty SSD on each host (set `force_new_disk false` before reusing an existing pool). Wait for P:7100 and D:7100, then run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host and start the router on 1999 with `--workers 4`.
+
       **Patch for Ascend 950 NPUs with 36 Cube cores**
 
       **NPUs with 28 Cube cores do not support this configuration.**
@@ -1385,8 +1470,12 @@ presets:
 
       Send a long prompt to populate the pool. Reuse its prefix with a different suffix on a Prefill rank that does not have the prefix in HBM.
       Check [external hits across all Prefill ranks and MetaService DRAM get hits (§5.4.1.4)](https://github.com/vllm-project/vllm-ascend/blob/ee2000eb6311834dce7b1e0a68e8d3430d6fa918/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2243-L2265).
+
+      ## Config rationale
+
+      `kv_offload` is set to `ascend_store_memcache`. Prefill: 1 host (P), topo TP1 × DP8 (eight DP ranks); Decode: 1 host (D), topo TP1 × DP8 (eight DP ranks). The pool is `ascend_store_memcache` with the SSD tier: KV spills from the 20GB DRAM pool per worker to the dedicated SSD on P and D, so Prefill KV blocks are reused across requests while Decode receives KV over MooncakeConnectorV2. `--kv-cache-dtype` is the model default; `--max-num-seqs 16` on Prefill and `86` on Decode `--speculative-config` runs `dspark` with 5 draft tokens.
   ascend_a3_memcache_pool: &dsv41_a3_memcache
-    label: Memcache 1P1D(DP4/PCP4 + DP16/TP1)
+    label: 2 nodes PD Memcache 1024K
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w4a8, ascend_w4a8_1214]
@@ -1395,7 +1484,9 @@ presets:
       label: DeepSeek-V4.1-Flash v0.34.0rc §5.3.2
       href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#532-memcache-kv-cache-pool
       revision: *dsv41_a3_pd_revision
-    description: A MetaService and two standalone capacity providers serve four Prefill and sixteen Decode ranks on two 16-NPU hosts.
+    description: >-
+      Prefill: 1 host, topo TP1 × PCP4 × DP4; Decode: 1 host, topo TP1 × DP16. 910C hosts (64GB × 16 NPUs each);
+      dspark speculative decoding with 5 draft tokens; KV offloaded to the MemCache pool.
     select: *dsv41_memcache_selection
     router_port: 1999
     pd_launch:
@@ -1631,20 +1722,26 @@ presets:
           - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"weight_nz_mode":2,"recompute_scheduler_enable":true,"enable_fused_mc2":3}'
           - --kv-transfer-config
           - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_port":"30100","engine_id":"1","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"30100"},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}'
-    runbook: >-
-      Use the same W4A8 checkpoint on both hosts. Keep the vLLM clients at 0GB of DRAM.
-      Each standalone provider contributes 80GB by default. Reserve host memory for vLLM and the OS.
-      Set MEMCACHE_INSTALL_PATH to the Location reported by pip show memcache_hybrid on that host.
-      Wait for both standalone providers to print “Successfully initialized Memcache” before starting any vLLM process.
-      Run one native multi-port DP launch on each host. The Ascend supervisor in the selected v0.34.0rc1 image
-      assigns four NPUs to each Prefill rank and one to each Decode rank.
-      After all four Prefill and sixteen Decode endpoints are healthy, start the proxy.
-      Through the proxy, send two long requests with the same prefix and different suffixes. Check every Prefill rank
-      for increased external_prefix_cache_hits_total and successful Memcache get/load. Confirm Decode receives the transferred KV.
+    runbook: |
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on Atlas 800I A3. Prefill serves HTTP on port 8000 and Decode on port 8000. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 1999.
+
+      Use the same W4A8 checkpoint on both hosts. Keep the vLLM clients at 0GB of DRAM. Each standalone provider contributes 80GB by default. Reserve host memory for vLLM and the OS. Set MEMCACHE_INSTALL_PATH to the Location reported by pip show memcache_hybrid on that host. Wait for both standalone providers to print “Successfully initialized Memcache” before starting any vLLM process. Run one native multi-port DP launch on each host. The Ascend supervisor in the selected v0.34.0rc1 image assigns four NPUs to each Prefill rank and one to each Decode rank. After all four Prefill and sixteen Decode endpoints are healthy, start the proxy. Through the proxy, send two long requests with the same prefix and different suffixes. Check every Prefill rank for increased external_prefix_cache_hits_total and successful Memcache get/load. Confirm Decode receives the transferred KV.
+
+      Prepare the MemCache pool on the participating hosts P and D before launch: `meta.conf` on P, `mmc-local.conf` (vLLM clients) and `mmc-local-standalone.conf` (capacity provider, 80GB DRAM) on each host; export `MMC_META_CONFIG_PATH` and `MMC_LOCAL_CONFIG_PATH` and start MetaService on P (`tcp://<HOST_P>:5000`, config store `:6000`).
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP1 × PCP4; Decode: 1 host, topo TP1. `--kv-cache-dtype` is the model default and `kv_offload` is ascend_store_memcache; `--max-model-len` is 1048576. `kv_offload` is `ascend_store_memcache` with a standalone capacity provider on each host, so KV lives in the 80GB DRAM pool beside the engines `--speculative-config` runs `dspark` with 5 draft tokens.
   ascend_a3_memcache_dp16:
     <<: *dsv41_a3_memcache
-    label: Memcache 1P1D(DP16/PCP1 + DP16/TP1)
-    description: Benchmark long prompts with sixteen TP1 ranks on each of two A3 hosts and two standalone providers.
+    label: 2 nodes PD Memcache 1024K
+    description: >-
+      Prefill: 1 host, topo TP1 × DP16; Decode: 1 host, topo TP1 × DP16. 910C hosts (64GB × 16 NPUs each); dspark
+      speculative decoding with 5 draft tokens; KV offloaded to the MemCache pool.
     source:
       label: DeepSeek-V4.1-Flash v0.34.0rc §9.2.2 · A3 Prefill DP16
       href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#922-a3-prefill-dp16
@@ -1659,14 +1756,22 @@ presets:
             host: p
             args: [--prefill-context-parallel-size, '1']
       decode: *dsv41_a3_decode
-    runbook: >-
-      Prepare [the two A3 capacity providers](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#532-memcache-kv-cache-pool)
-      and set MEMCACHE_INSTALL_PATH on each host to the Location reported by pip show memcache_hybrid.
-      Wait for both providers to print “Successfully initialized Memcache” before starting Prefill, then Decode.
-      Each role now uses sixteen independent TP1 ranks on ports 7100–7115. Check every endpoint on both hosts
-      before starting the proxy on 1999. Check external prefix hits across all sixteen Prefill ranks.
+    runbook: |
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on Atlas 800I A3. Prefill serves HTTP on port 8000 and Decode on port 8000. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 1999.
+
+      Prepare [the two 910C capacity providers](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#532-memcache-kv-cache-pool) and set MEMCACHE_INSTALL_PATH on each host to the Location reported by pip show memcache_hybrid. Wait for both providers to print “Successfully initialized Memcache” before starting Prefill, then Decode. Each role now uses sixteen independent TP1 ranks on ports 7100–7115. Check every endpoint on both hosts before starting the proxy on 1999. Check external prefix hits across all sixteen Prefill ranks.
+
+      Prepare the MemCache pool on the participating hosts P and D before launch: `meta.conf` on P, `mmc-local.conf` (vLLM clients) and `mmc-local-standalone.conf` (capacity provider, 80GB DRAM) on each host; export `MMC_META_CONFIG_PATH` and `MMC_LOCAL_CONFIG_PATH` and start MetaService on P (`tcp://<HOST_P>:5000`, config store `:6000`).
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP1; Decode: 1 host, topo TP1. `--kv-cache-dtype` is the model default and `kv_offload` is ascend_store_memcache; `--max-model-len` is 1048576. `kv_offload` is `ascend_store_memcache` with a standalone capacity provider on each host, so KV lives in the 80GB DRAM pool beside the engines `--speculative-config` runs `dspark` with 5 draft tokens.
   ascend_a2_memcache_pool:
-    label: Memcache 1P1D(DP2/PCP4 + DP8/TP1)
+    label: 2 nodes PD Memcache 1024K
     hardware: ascend_910b
     strategy: pd_cluster
     variants: [ascend_w4a8, ascend_w4a8_1214]
@@ -1675,7 +1780,9 @@ presets:
       label: DeepSeek-V4.1-Flash v0.34.0rc §5.3.3 · A2 Memcache
       href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#533-memcache-kv-cache-pool
       revision: *a2_pd_revision
-    description: Two eight-NPU W4A8 hosts use batch KV transfer and embedded device_rdma LocalServices with 50 GB of DRAM on the Prefill host and 200 GB on the Decode host.
+    description: >-
+      Prefill: 1 host, topo TP1 × PCP4 × DP2; Decode: 1 host, topo TP1 × DP8. 910B hosts (64GB × 8 NPUs each); dspark
+      speculative decoding with 5 draft tokens; KV offloaded to the MemCache pool.
     select: *dsv41_memcache_selection
     remove_env: [PYTHONUNBUFFERED]
     router_port: 2999
@@ -1872,8 +1979,20 @@ presets:
           - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"enable_flashcomm1":false,"multistream_overlap_shared_expert":true,"recompute_scheduler_enable":true}'
           - --kv-transfer-config
           - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"30100","kv_connector_extra_config":{"pull_transfer_mode":"batch"}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"1","save_decode_cache":true,"use_layerwise":false}}]}}'
-    runbook: >-
+    runbook: |
+      Measured on Atlas 800I A2 with `quay.io/ascend/vllm-ascend:v0.34.0rc1`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on Atlas 800I A2. Prefill serves HTTP on port 8000 and Decode on port 8000. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 2999.
+
       This example uses two Atlas 800I A2 servers: one Prefill server and one Decode server. The Prefill role runs two DP ranks with TP1 and PCP4 (DP2/TP1/PCP4), so each DP rank uses four logical devices. The Decode role runs eight DP ranks with TP1 (DP8/TP1), so each DP rank uses one logical device. Both layouts consume all 8 logical devices on their server. Mooncake transfers KV cache from the Prefill engines to the Decode engines. Each DP rank exposes its own API port.
+
+      Prepare the MemCache pool on the participating hosts P and D before launch: `meta.conf` on P and `mmc-local.conf` on both hosts (25GB DRAM per worker) under `${MEMCACHE_CONFIG_DIR}`; export `MMC_META_CONFIG_PATH` on P and `MMC_LOCAL_CONFIG_PATH` on every member, and start MetaService on P (`tcp://<HOST_P>:5000`, config store `:6000`).
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP1 × PCP4; Decode: 1 host, topo TP1. `--kv-cache-dtype` is the model default and `kv_offload` is ascend_store_memcache; `--max-model-len` is 1048576. `kv_offload` is `ascend_store_memcache`: KV is offloaded to the DRAM pool on P and D, so Prefill prefixes are reused across hosts `--speculative-config` runs `dspark` with 5 draft tokens.
 guide_sections:
   ascend: |
     ## Ascend

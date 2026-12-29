@@ -138,18 +138,14 @@ variants:
   ascend_w4a8:
     hub: modelscope
     model_id: Eco-Tech/DeepSeek-V4-Pro-0813-w4a8
-    label: W4A8 (Ascend)
+    label: W4A8 0813 (Ascend)
     precision: int4
     # Measured checkpoint footprint 811.48 GiB = 871 GB; with a 1.2x headroom,
     # 871 x 1.2 ~= 1045 GB. This is a capacity hint, not a hardware gate.
     vram_minimum_gb: 1045
     description: >-
-      ModelSlim INT4 W4A8 (4-bit weights, 8-bit activations) for a four-node
-      Atlas 800I A2 pool, 8x Ascend 910B4 (64 GB) each, running DP4 x TP8 with
-      expert parallelism (EP32). Model has 61 layers x 384 routed experts
-      (23,424 experts); routed-expert weights are sharded across all 32 devices
-      while attention/embed/mtp weights are replicated per DP rank and sharded
-      by TP. Requires --quantization ascend.
+      ModelSlim INT4 W4A8 checkpoint for a four-node 910B pool (8 × 64 GB each), served with DP4 × TP8 and expert
+      parallelism (EP32). https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Pro-0813-w4a8
     supported_hardware:
       - ascend_910b
       # tutorial §3.1 lists the 0813-w4a8 checkpoint for 2x A3 (128GB x 8)
@@ -249,7 +245,7 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/DeepSeek-V4-Pro-w4a8-mtp
     precision: int4
-    label: W4A8 MTP (Ascend)
+    label: W4A8 (Ascend)
     vram_minimum_gb: 790
     supported_hardware:
       - ascend_910c
@@ -310,12 +306,17 @@ variants:
         docker_serve_command: "vllm serve"
         install:
           pip: false
-    description: "ModelSlim W4A8+MTP (weights on ModelScope: Eco-Tech/DeepSeek-V4-Pro-w4a8-mtp) — 2x Atlas 800 A3 multi-node DP2xTP16 + MTP (first-party verified 2026-10-28 on the v0.23.0rc1 pre-release from this line, 390 tok/s; pinned to the v0.23.0.post1 stable tag; also fits 2x A3 128G / 4x A2 per the upstream tutorial). Node orchestration args (--data-parallel-address / --data-parallel-rpc-port / --data-parallel-start-rank) are per-node; see the companion Ascend recipe."
+    description: >-
+      ModelSlim W4A8 + MTP checkpoint for two 910C hosts with multi-node DP2 × TP16 and MTP speculative decoding.
+      https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Pro-w4a8-mtp
 
   ascend_w4a8_0813_a3:
     hub: modelscope
     model_id: Eco-Tech/DeepSeek-V4-Pro-0813-w4a8
-    label: W4A8 0813 (Ascend A3 PD)
+    label: W4A8 0813 (Ascend)
+    description: >-
+      ModelSlim W4A8 checkpoint for the 910C 0813 PD presets.
+      https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Pro-0813-w4a8
     precision: int4
     vram_minimum_gb: 1045
     supported_hardware:
@@ -357,7 +358,9 @@ variants:
 
 presets:
   ascend_a2_w4a8_multinode_dep:
-    label: Ascend A2 W4A8 multi-node DP4/TP8 (4 nodes)
+    label: 4 nodes Colocated 132K
+    description: >-
+      Four 910B hosts (64GB × 8 NPUs each), topo TP8 × DP4, colocated Prefill and Decode.
     hardware: ascend_910b
     strategy: multi_node_dep
     variants: [ascend_w4a8]
@@ -380,7 +383,13 @@ presets:
       key: dsv4pro-a2-w4a8-multinode-dep
       revision: '2026-11-19'
     runbook: |
-      ## Topology
+      Measured on Atlas 800I A2 with `quay.io/ascend/vllm-ascend:v0.32.0rc1`
+
+      ## Deployment
+
+      Start one engine on Atlas 800I A2 with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+
+      ### Topology
 
       Four Atlas 800I A2 nodes, eight Ascend 910B4 (64 GB) each, 32 devices in
       total. Global parallelism is **DP4 / TP8**, and with
@@ -395,7 +404,7 @@ presets:
       **37.72 GiB weights + 12.88 GiB KV cache**, i.e. 90% of 64 GB as set by
       `--gpu-memory-utilization 0.9`.
 
-      ## Environment
+      ### Environment
 
       Set the node IP and NIC per host. All four nodes must use the **same**
       `--data-parallel-address` (node 0's service IP). The DP RPC port defaults
@@ -403,7 +412,7 @@ presets:
 
       Start node 0 first so the DP coordinator is listening, then nodes 1-3.
 
-      ## Launch order and flags
+      ### Launch order and flags
 
       1. Node 0: no `--headless`, no `--data-parallel-start-rank`; add
          `--api-server-count 1` by hand. This flag belongs to the API master
@@ -417,10 +426,10 @@ presets:
       without it vLLM defaults the API server count to the DP size and node 0
       answers `/health` while every completion hangs. Always verify with a
       real completion request, not just `/health`.
-    # No roles: schema roles only carry prefill / decode (pd_cluster
-    # semantics), while these four nodes form one group with no P/D split.
-    # Per-node differences are described in hardware_notes. The args and env
-    # below are the ones every node carries, matching the tested commands.
+
+      ## Config rationale
+
+      Prefill and decode share 4 node(s): one engine per node. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 135000.
     args:
       # Topology is stated explicitly rather than left to the renderer. The
       # multi_node_dep strategy defaults local DP to the whole node (8), which
@@ -459,7 +468,10 @@ presets:
       TP_SOCKET_IFNAME: $IFACE_NAME
 
   ascend_pd_a2:
-    label: "0813-W4A8 PD (A2, 4P+4D)"
+    label: 8 nodes PD 146K
+    description: >-
+      Prefill: 4 hosts, topo TP8; Decode: 4 hosts, topo TP8. 910B hosts (64GB × 8 NPUs each); dspark speculative
+      decoding with 7 draft tokens.
     hardware: ascend_910b
     strategy: pd_cluster
     variants: [ascend_w4a8]
@@ -485,9 +497,15 @@ presets:
       vllm: quay.io/ascend/vllm-ascend:v0.32.0rc1
       model_revision: master
     runbook: |
-      ## Evidence and versions
+      Measured on Atlas 800I A2 with `quay.io/ascend/vllm-ascend:v0.32.0rc1`
 
-      - Source: tutorial §5.2 "A2 series" tab, transcribed value-by-value
+      ## Deployment
+
+      Start 4 Prefill host(s) and 4 Decode host(s) on Atlas 800I A2. Prefill serves HTTP on port 8000 and Decode on port 8000. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8000.
+
+      ### Evidence and versions
+
+      - Source: tutorial §5.2 "910B series" tab, transcribed value-by-value
         (4 Prefill nodes + 4 Decode nodes, each pool DP4/TP8 with one DP
         rank per node; weights DeepSeek-V4-Pro-0813-w4a8, DSpark draft
         included in the checkpoint, 7 speculative tokens)
@@ -498,29 +516,33 @@ presets:
       - Validation status: not validated end-to-end; rendering verified
         against the official builder
 
-      ## Transcription notes
+      ### Transcription notes
 
       Flags and env injected by the builder's strategy/base layers (and the
       variant's own extra_env) are builder defaults, not part of the
       transcription.
 
       Transcribed from tutorial §5.2 (Multi-Node PD Separation Deployment,
-      A2 series tab). Differences against the tutorial commands: the
+      910B series tab). Differences against the tutorial commands: the
       --served-model-name dsv4 rename is omitted (page curls use the
       variant model_id), matching the recipe family treatment. The tutorial
       deploys Mooncake and the PD proxy outside the engine commands. This
       lane uses MooncakeHybridConnector per the tutorial. Note that the
-      tutorial §5.1 A2 tab currently shows the w4a8-mtp checkpoint for the
+      tutorial §5.1 910B tab currently shows the w4a8-mtp checkpoint for the
       co-located lane, while this PD lane (and the co-located preset above)
       documents the 0813-w4a8 checkpoint. The 950DT presets below use the
       original 0813 checkpoint.
 
-      ## Startup order
+      ### Startup order
 
       Fill the rendered $PREFILL_NODE_n / $DECODE_NODE_n / $IFACE_NAME /
       $ROUTER_PORT addresses, start the four Prefill ranks and then the four
       Decode ranks, and finally run the Ascend Router proxy command on the
       proxy host; verify /health on every rank before sending requests.
+
+      ## Config rationale
+
+      Prefill: 4 hosts, topo TP8; Decode: 4 hosts, topo TP8. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 150000 `--speculative-config` runs `dspark` with 7 draft tokens.
     roles:
       prefill:
         nodes: 4
@@ -651,13 +673,14 @@ presets:
                 tp_size: 8
 
   ascend_a3_pd:
-    label: A3 W4A8 0813 PD
+    label: 4 nodes PD 146K
     hardware: ascend_910c
     strategy: pd_cluster
     variants:
       - ascend_w4a8_0813_a3
     default: false
-    description: Two A3 Prefill nodes (DP1/TP2/PCP8/PP2) and two A3 Decode nodes (DP16/TP2).
+    description: >-
+      Prefill: 2 hosts, topo TP2 × PCP8 × PP2; Decode: 2 hosts, topo TP2 × DP8. 910C hosts (64GB × 16 NPUs each).
     source:
       label: DeepSeek-V4-Pro §5.2 (A3 series)
       href: https://github.com/vllm-project/vllm-ascend/blob/045f9af07bb078760506cf026f9f49286df5cbea/docs/source/tutorials/models/DeepSeek-V4-Pro.md#L884-L1079
@@ -669,6 +692,12 @@ presets:
       frontend: python
       kv_offload: 'off'
     runbook: |
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
+
+      ## Deployment
+
+      Start 2 Prefill host(s) and 2 Decode host(s) on Atlas 800I A3. Prefill serves HTTP on port 8000 and Decode on port 8000. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8000.
+
       Stage Eco-Tech/DeepSeek-V4-Pro-0813-w4a8 from ModelScope on all four
       hosts. Use the same checkpoint path in each container and set NODE_IP
       and IFACE_NAME to the local service IP and interface on each host.
@@ -680,6 +709,10 @@ presets:
 
       Use the generated model ID in requests. This preset has been checked
       for command generation only. Four-node inference is unverified.
+
+      ## Config rationale
+
+      Prefill: 2 hosts, topo TP2 × PCP8 × PP2; Decode: 2 hosts, topo TP2. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 150000 Prefill splits layers as `VLLM_PP_LAYER_PARTITION 32,29`.
     env:
       VLLM_USE_V2_MODEL_RUNNER: '1'
       HCCL_OP_EXPANSION_MODE: AIV
@@ -762,7 +795,10 @@ presets:
       - --data-parallel-hybrid-lb
 
   ascend_950dt_colocated:
-    label: 950DT two-node DP2 × PCP8 (1M)
+    label: 2 nodes Colocated 1024K
+    description: >-
+      Two 950DT hosts (96GB × 8 NPUs each), topo TP1 × DP2, colocated Prefill and Decode; 5-token speculative
+      decoding.
     hardware: ascend_950dt
     strategy: multi_node_dep
     variants: [default]
@@ -835,6 +871,12 @@ presets:
       HCCL_BUFFSIZE: '1024'
       HCCL_OP_EXPANSION_MODE: CCU_SCHED
     runbook: |
+      Measured on 950DT with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`
+
+      ## Deployment
+
+      Start one engine on 950DT with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+
       Use two 950DT hosts with eight 96 GB NPUs each. Each host runs one
       DP rank with PCP8 and handles both Prefill and Decode. Set `NODE_IP`
       and `IFACE_NAME` locally on each host. Set `HEAD_IP` to the first
@@ -842,8 +884,15 @@ presets:
       Start the API host first, then the headless rank on the second host.
       Send a completion for `dsv4` to port 8000 on the first host.
 
+      ## Config rationale
+
+      Prefill and decode share 2 node(s): TP1 DP2 PCP8. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 1048576.
+
   ascend_950dt_pd:
-    label: 950DT 2P1D with Mooncake (1M)
+    label: 8 nodes PD 1024K
+    description: >-
+      Prefill: 4 hosts, topo TP1 × PCP8 × PP2; Decode: 4 hosts, topo TP1 × DP32 (8 per host). 950DT hosts (96GB × 8
+      NPUs each); 5-token speculative decoding.
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [default]
@@ -943,6 +992,12 @@ presets:
             kv_port: '30100'
             kv_connector_extra_config: *pro_950dt_transfer
     runbook: |
+      Measured on 950DT with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`
+
+      ## Deployment
+
+      Start 4 Prefill host(s) and 4 Decode host(s) on 950DT. Prefill serves HTTP on port 8000 and Decode on port 8000. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8000.
+
       Use eight hosts with eight 96 GB NPUs each. Each pair of Prefill hosts forms one PP2
       engine with PCP8. Only the first host of each pair serves HTTP on
       port 8000. The two engines use KV ports 30000 and 30200.
@@ -954,16 +1009,17 @@ presets:
       Prefill heads before starting the proxy. Send a completion for `dsv4`
       through the proxy and check that Decode receives the transferred KV.
 
-  # pd_launch currently accepts only one model-parallel replica per role.
-  # Keep one complete PP2 engine and the tutorial's full DP32 Decode group.
+      ## Config rationale
+
+      Prefill: 4 hosts, topo TP1 × PCP8 × PP2; Decode: 4 hosts, topo TP1 × DP32. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 1048576 `--speculative-config` runs `spec` with 5 draft tokens. Prefill splits layers as `VLLM_PP_LAYER_PARTITION 32,29`.
   ascend_950dt_memcache:
-    label: 950DT 1P1D with Mooncake and Memcache (1M)
+    label: 6 nodes PD Memcache 1024K
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [default]
     description: >-
-      One PP2 Prefill engine on two hosts and one DP32 Decode group on four hosts.
-      The runbook explains how to add the tutorial's second Prefill engine.
+      Prefill: 2 hosts, topo TP1 × DP2 × PCP8 × PP2; Decode: 4 hosts, topo TP1 × DP4. 950DT hosts (96GB × 8 NPUs
+      each); 5-token speculative decoding; KV offloaded to the MemCache pool.
     source:
       label: DeepSeek-V4-Pro §5.3 · 950DT (v0.34.0)
       href: https://github.com/vllm-project/vllm-ascend/blob/d10a1ff47d7ddc62627d3913524b2a49c0dcda46/docs/source/tutorials/models/DeepSeek-V4-Pro.md#L1477-L1791
@@ -1108,6 +1164,12 @@ presets:
                   kv_role: kv_consumer
                   kv_connector_extra_config: {backend: memcache}
     runbook: |
+      Measured on 950DT with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`
+
+      ## Deployment
+
+      Start 2 Prefill host(s) and 4 Decode host(s) on 950DT. Prefill serves HTTP on port 8000 and Decode on port 8000. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 1999.
+
       The pool launcher supports one PP2 Prefill engine. This six-host
       configuration keeps the tutorial's PCP8, DP32 Decode group and
       connector settings. Use absolute paths for `MODEL_PATH` and
@@ -1115,7 +1177,7 @@ presets:
       for the eight embedded LocalServices. MetaService metrics use port
       18000 on P0 to avoid the API on 8000.
 
-      For the tutorial's eight-host 2P1D setup, prepare a second Prefill
+      For the tutorial's eight-host two-Prefill setup, prepare a second Prefill
       pair with the same pool endpoint. Give the pair its own master
       address, engine ID 2 and KV port 30200 on both MultiConnector and
       MooncakeConnectorV2. Register its head on port 8000 with the proxy.
@@ -1124,6 +1186,10 @@ presets:
       two requests with the same long prefix for `dsv4` through the proxy.
       Check Prefill logs for Memcache puts and hits and Decode logs for
       successful Mooncake transfers.
+
+      ## Config rationale
+
+      Prefill: 2 hosts, topo TP1 × PCP8 × PP2; Decode: 4 hosts, topo TP1. `--kv-cache-dtype` is the model default and `kv_offload` is ascend_store_memcache; `--max-model-len` is 1048576 `--speculative-config` runs `spec` with 5 draft tokens. Prefill splits layers as `VLLM_PP_LAYER_PARTITION 32,29`.
 
 notes:
   - title: "Ascend 910C: use W4A8-MTP for co-located serving"

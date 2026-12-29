@@ -7,7 +7,9 @@ variants:
     label: W8A8 (Ascend)
     precision: int8
     vram_minimum_gb: 341
-    description: ModelSlim INT8 W8A8 checkpoint for one Atlas 800T A3 node (16× Ascend 910C), using DP4+TP4 with expert parallelism. Requires --quantization ascend.
+    description: >-
+      ModelSlim INT8 W8A8 checkpoint for one 910C host (64 GB × 16), served with DP4 × TP4 and expert parallelism.
+      https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp
     supported_hardware:
       - ascend_910c
     tp:
@@ -72,9 +74,8 @@ variants:
     precision: int8
     vram_minimum_gb: 341
     description: >-
-      ModelSlim INT8 W8A8 quantization of the official DeepSeek-V4-Flash-0731
-      release for one Atlas 800I A2 node (8x Ascend 910B4, 64 GB each), using
-      TP8 with expert parallelism. Requires --quantization ascend.
+      ModelSlim INT8 W8A8 quantization of the official DeepSeek-V4-Flash-0731 release for one 910B host (8 × 64 GB),
+      served with TP8 and expert parallelism. https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Flash-0731-w8a8
     supported_hardware:
       - ascend_910b
     supported_frontends:
@@ -354,19 +355,26 @@ features:
 # on the page, in `?preset=`, and under /<hf_id>/presets/<key>.json.
 presets:
   ascend_910b_w8a8_0731:
-    label: "W8A8 0731 (TP8+EP, measured)"
+    label: 1 node Colocated 781K
     hardware: ascend_910b
     strategy: single_node_tep
     variants: [ascend_w8a8_0731]
     default: true
-    description: "Measured single-node lane on 8x Ascend 910B4: 800k context, block 128, int8 indexer KV, DSpark k=7, GMU 0.95."
+    description: >-
+      One 910B host (64GB × 8 NPUs), colocated Prefill and Decode.
     source:
       label: "vllm-ascend#22746 measured run"
       href: "https://github.com/vllm-project/vllm-ascend/pull/22746"
     image:
       vllm: "quay.io/ascend/vllm-ascend:v0.32.0rc1"
     runbook: |
-      ## Evidence
+      Measured on Atlas 800I A2 with `quay.io/ascend/vllm-ascend:v0.32.0rc1`
+
+      ## Deployment
+
+      Start one engine on Atlas 800I A2 with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+
+      ### Evidence
 
       - Hardware: one Atlas 800I A2 node, 8x Ascend 910B4 (64 GB HBM each).
       - Runtime: vLLM 0.32.0 with vLLM Ascend 0.32.0rc1 (CANN 9.2.1, driver 26.0.rc1).
@@ -377,20 +385,23 @@ presets:
       - `/v1/models` reports `max_model_len=800000`; `/v1/chat/completions`
         returns `finish_reason: stop`.
 
-      ## Scope
+      ### Scope
 
       This preset records the lane that was actually run for this variant on
       `ascend_910b`. It is not evidence for FP8 (Preview), NVFP4 (RedHat),
       single-node DEP, PD, or any multi-node shape.
-  # Single-node A3 lane: one vllm serve process across all 16 dies, selecting
-  # the Python frontend so the page opens straight onto the measured shape.
+
+      ## Config rationale
+
+      Prefill and decode share 1 node(s): one engine per node. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 800000.
   ascend_a3_mixed:
-    label: "W8A8 MTP (single node)"
+    label: 1 node Colocated 1024K
     hardware: ascend_910c
     strategy: single_node_tep
     variants: [ascend_w8a8]
     default: true
-    description: "One Atlas 800T A3 node (16x Ascend 910C): DP4+TP4 with expert parallelism, MTP k=1, 1M context, and the int8 Lightning Indexer KV cache."
+    description: >-
+      One 910C host (64GB × 16 NPUs), topo TP1 × DP4, colocated Prefill and Decode.
     select:
       frontend: python
     # HCCL still builds communicators across the 16 local dies, so the engine
@@ -405,13 +416,24 @@ presets:
       label: "vLLM Ascend DeepSeek-V4-Flash tutorial"
       href: "https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4-Flash.html"
       key: dsv4-a3-w8a8
+    runbook: |
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.30.0rc2-a3`
+
+      ## Deployment
+
+      Start one engine on Atlas 800I A3 with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+
+      ## Config rationale
+
+      Prefill and decode share 1 node(s): one engine per node. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 1048576.
   ascend_a3_w8a8_pd:
-    label: "W8A8 1P1D"
+    label: 2 nodes PD 1024K
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w8a8]
     default: true
-    description: "Two Atlas 800T A3 nodes: one prefill node (DP4 x TP4 with expert parallelism) and one decode node (DP16 x TP1) exchanging KV cache over Mooncake behind the Ascend proxy."
+    description: >-
+      Prefill: 1 host, topo TP4 × DP4; Decode: 1 host, topo TP1 × DP4. 910C hosts (64GB × 16 NPUs each).
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -519,7 +541,13 @@ presets:
               prefill: { dp_size: 4, tp_size: 4 }
               decode: { dp_size: 16, tp_size: 1 }
     runbook: |
-      ## Topology
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on Atlas 800I A3. Prefill serves HTTP on port 8000 and Decode on port 8000. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8000.
+
+      ### Topology
 
       One prefill node and one decode node, both 16-die Atlas 800T A3 and both on
       `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3` with the ModelSlim W8A8-MTP
@@ -529,7 +557,7 @@ presets:
       120, runs full decode graphs, and enables `recompute_scheduler_enable` so
       the prefill pool rebuilds KV when decode runs out of cache.
 
-      ## Deploy
+      ### Deploy
 
       Point `HCCL_IF_IP`/`VLLM_HOST_IP` at each node's own address and give both
       nodes the same management NIC in `HCCL_SOCKET_IFNAME`. The Mooncake hybrid
@@ -537,8 +565,12 @@ presets:
       between the two nodes, start both pools, and check `/health` on every
       endpoint before starting the Ascend proxy.
 
-      ## Verify
+      ### Verify
 
       Because the reasoning parser routes the thinking trace to a separate field,
       allow at least 2048 output tokens when smoke testing the proxy — a short
       budget ends at `finish_reason=length` with an empty `content`.
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP4; Decode: 1 host, topo TP1. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 1048576.
