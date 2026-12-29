@@ -39,7 +39,7 @@ def create_transform(name: str) -> KVTransform | None:
     """Build a registered transform; importing SFA lazily keeps quantizers out of startup."""
     if not isinstance(name, str) or not name:
         return None
-    from .sfa import TRANSFORMS
+    from .kv_converters import TRANSFORMS
 
     factory = TRANSFORMS.get(name)
     return factory() if factory is not None else None

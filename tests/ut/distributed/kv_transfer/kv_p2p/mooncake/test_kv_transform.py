@@ -20,7 +20,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import (  #
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transform import create_transform  # noqa: E402
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transform import executor as runtime  # noqa: E402
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transform.sfa import (  # noqa: E402
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transform.kv_converters import (  # noqa: E402
     TRANSFORMS,
     TurboQuantLatent,
 )
