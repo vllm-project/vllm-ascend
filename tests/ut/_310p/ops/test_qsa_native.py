@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_ascend._310p.models.qwen4_exp import qsa_metadata, qsa_native, qsa_sparse, rope
+from vllm_ascend._310p.models.qwen4_exp import qsa_cache, qsa_metadata, qsa_native, qsa_sparse, rope
 from vllm_ascend._310p.models.qwen4_exp.native_decode_schedule import (
     NativeDecodeSchedule,
     split_page_table,
@@ -16,7 +16,7 @@ from vllm_ascend._310p.models.qwen4_exp.native_decode_schedule import (
 from vllm_ascend._310p.models.qwen4_exp.native_qsa_prepare import axis_masks, native_slots, rope_schedule
 from vllm_ascend._310p.models.qwen4_exp.ple import Ascend310PNGramEmbedding
 from vllm_ascend._310p.models.qwen4_exp.ple_embedding import Ascend310PPLEHostEmbedding
-from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch, QSADecodeRow, TorchKVSelection
+from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch, QSADecodeRow
 from vllm_ascend._310p.models.qwen4_exp.qsa_native import native_decode
 from vllm_ascend.ops import gbsa
 
@@ -33,31 +33,51 @@ def cann_ops(monkeypatch):
     return ops
 
 
-def test_eager_dense_rows_skip_empty_requests_and_padding(monkeypatch):
-    cache = (torch.zeros(3, 2, 1, 1), torch.zeros(3, 2, 1, 1))
-    main = SimpleNamespace(slot_mapping=torch.tensor([2, 3, 0, -1]), block_table=torch.tensor([[1], [2], [0]]))
+def test_native_batches_skip_empty_requests_and_padding():
     raw = SimpleNamespace(
         num_actual_tokens=3,
         logical_positions=torch.tensor([0, 1, 0, -1]),
         query_start_loc=torch.tensor([0, 2, 2, 3, 4]),
     )
-    q = torch.zeros(4, 1, 1)
-    v = torch.tensor([2.0, 4.0, 9.0, 7.0]).view_as(q)
-    out = torch.ones_like(q)
-    args = (None, None, None, q, q, v, cache, out, main, raw, None, 1.0)
-    with pytest.raises(ValueError, match="indexer budget"):
-        qsa_sparse.variable_paged_qsa(*args, 1)
-    assert not cache[1].any()
-    qsa_sparse.variable_paged_qsa(*args, 2)
-    torch.testing.assert_close(out.flatten(), torch.tensor([2.0, 3.0, 9.0, 0.0]))
-    torch.testing.assert_close(cache[1].flatten(), torch.tensor([9.0, 0.0, 2.0, 4.0, 0.0, 0.0]))
+    plan = qsa_metadata.build_request_plan(raw)
+    (batch,) = qsa_metadata.native_batches(plan, "cpu")
+    assert batch[:3] == (False, slice(0, 3), [0, 2])
+    assert batch[-2:] == ([0, 2, 3], [2, 1])
 
-    # Enabling indexer history must not change the dense prefix or read padding.
-    update = Mock(return_value=(q, cache[0]))
-    monkeypatch.setattr(qsa_sparse, "_update_indexer", update)
-    qsa_sparse.variable_paged_qsa(None, q, raw.logical_positions, q, q, v, cache, out, main, raw, main, 1.0, 2)
-    assert [r[:3] for r in update.call_args.args[-2]] == [(0, 0, 2), (2, 2, 3)]
-    torch.testing.assert_close(out.flatten(), torch.tensor([2.0, 3.0, 9.0, 0.0]))
+
+def test_native_batch_limits_preserve_page_rows_and_causal_lengths():
+    raw = SimpleNamespace(num_actual_tokens=257, logical_positions=torch.arange(257), query_start_loc=torch.arange(258))
+    batches = list(qsa_metadata.native_batches(qsa_metadata.build_request_plan(raw), "cpu"))
+    assert [b[2] for b in batches] == [slice(0, 256), slice(256, 257)]
+    assert batches[-1][-2:] == ([0, 1], [257])
+
+
+def test_native_length_and_index_page_limits():
+    raw = SimpleNamespace(
+        num_actual_tokens=1, logical_positions=torch.tensor([131087]), query_start_loc=torch.tensor([0, 1])
+    )
+    qsa_metadata.build_request_plan(raw)
+    raw.logical_positions.add_(1)
+    with pytest.raises(ValueError, match="131088"):
+        qsa_metadata.build_request_plan(raw)
+    for width in (96, 128, 160):
+        cache = torch.empty(1, width, 1, 128)
+        qsa_native._check_index_pages(cache, 512)
+        with pytest.raises(ValueError, match="logical pages"):
+            qsa_native._check_index_pages(cache, 513)
+    with pytest.raises(ValueError, match="groups per page"):
+        qsa_native._check_index_pages(torch.empty(1, 32, 1, 128), 1)
+
+
+def test_prepared_verification_splits_only_between_requests(monkeypatch):
+    n = 257 * 4
+    ids = torch.arange(n)
+    batch = QSADecodeBatch(tuple(QSADecodeRow(*(x.view(1) for _ in range(5)), 96) for x in ids), query_len=4)
+    calls = Mock()
+    monkeypatch.setattr(qsa_sparse, "_prepared_sparse_chunk", calls)
+    qsa_sparse.prepared_paged_qsa(None, ids, ids, ids, ids, ids, None, ids, batch, 1.0, 2048)
+    assert [len(call.args[3]) for call in calls.call_args_list] == [1024, 4]
+    assert torch.equal(torch.cat([call.args[1] for call in calls.call_args_list]), ids)
 
 
 def _run_native_decode(groups, *, scale=1 / 16):
@@ -122,56 +142,29 @@ def test_schedule_refreshes_counts(cann_ops, bs, heads):
         assert cann_ops.generic_block_sparse_attention_metadata.call_args.args[1] is count
 
 
-@pytest.mark.parametrize(
-    "short,budget,ratio,dtype,page,phases,expected",
-    [
-        (False, 2048, 4, torch.float16, 128, [False, True], [1, 1, 1]),
-        (False, 2048, 4, torch.float32, 128, [False, True], [0, 0, 0]),
-        (False, 2048, 4, torch.float16, 128, [False, None], [1, 0, 0]),
-        (False, 2048, 4, torch.float16, 128, [], [0, 0, 0]),
-        (True, 2048, 4, torch.float16, 128, [False, True], [1, 1]),
-        (True, 1024, 4, torch.float16, 128, [False, True], [1, 1]),
-        (True, 4096, 4, torch.float16, 128, [False, True], [1, 1]),
-        (True, 2048, 2, torch.float16, 128, [False, True], [0, 0]),
-    ],
-)
-def test_eager_dispatch_respects_request_plan(monkeypatch, short, budget, ratio, dtype, page, phases, expected):
-    monkeypatch.setattr(qsa_native, "is_available", lambda: True)
-    positions = torch.tensor([127, 127] if short else [4096, 2047, 2048])
-    n = len(positions)
-    raw = SimpleNamespace(
-        num_actual_tokens=n, num_decodes=1, logical_positions=positions, query_start_loc=torch.tensor([0, 1, n])
-    )
+@pytest.mark.parametrize("phases,expected", [([False, True], [False, True]), ([False, None], [False]), ([], [False])])
+def test_eager_dispatch_respects_request_plan(monkeypatch, phases, expected):
+    positions = torch.tensor([4096, 2047, 2048])
+    raw = SimpleNamespace(num_actual_tokens=3, logical_positions=positions, query_start_loc=torch.tensor([0, 1, 3]))
     raw.qsa_310_request_plan = qsa_metadata.build_request_plan(raw, phases)
-    main = SimpleNamespace(
-        slot_mapping=torch.arange(n),
-        block_table=torch.tensor([[2], [5]]),
-    )
+    main = SimpleNamespace(slot_mapping=torch.arange(3), block_table=torch.tensor([[2], [5]]))
     comp = SimpleNamespace(block_table=torch.tensor([[3], [9]]))
-    x = torch.zeros(n, 1, 256, dtype=dtype)
-    cache = x.new_zeros(6, page, 1, 256)
-    monkeypatch.setattr(qsa_sparse, "_update_indexer", lambda *args: (x.new_zeros(n, 4, 128), x))
-    if not short:
-        # These requests have logical lengths beyond the small test cache.
-        monkeypatch.setattr(qsa_sparse, "_dense_request", lambda *args: None)
-        monkeypatch.setattr(
-            qsa_sparse,
-            "_selected_tokens",
-            lambda q, *args: (torch.zeros(len(q), 1, dtype=torch.long), torch.ones(len(q), 1, dtype=torch.bool)),
-        )
+    x = torch.zeros(3, 1, 256, dtype=torch.float16)
+    cache = x.new_zeros(6, 384, 1, 256)
+    monkeypatch.setattr(qsa_sparse, "_update_indexer", lambda *args: (x.new_zeros(3, 4, 128), x))
     select = Mock()
     attention = Mock(side_effect=lambda q, *args, **kwargs: torch.ones_like(q))
     monkeypatch.setattr(qsa_native, "select_groups", select)
     monkeypatch.setattr(qsa_native, "native_attention", attention)
     out = torch.empty_like(x)
-    indexer = SimpleNamespace(compress_ratio=ratio)
-    qsa_sparse.variable_paged_qsa(indexer, x, positions, x, x, x, (cache, cache), out, main, raw, comp, 1 / 16, budget)
-    assert out[:, 0, 0].tolist() == expected
-    if expected[0]:
-        query, _, table, cu_q, lengths, topk = select.call_args_list[0].args
-        assert len(query) == 1 and table.tolist() == [[3]] and attention.call_args_list[0].args[2].tolist() == [[2]]
-        assert cu_q.tolist() == [0, 1] and lengths.item() == positions[0].item() + 1
-        assert topk == budget // ratio
+    qsa_sparse.variable_paged_qsa(
+        SimpleNamespace(compress_ratio=4), x, positions, x, x, x, (cache, cache), out, main, raw, comp, 1 / 16, 2048
+    )
+    assert torch.all(out == 1)
+    assert [c.kwargs["prefill"] for c in attention.call_args_list] == expected
+    assert [c.args[4].tolist() for c in select.call_args_list] == (
+        [[4097], [2049]] if len(expected) == 2 else [[4097, 2049]]
+    )
 
 
 @pytest.mark.parametrize("width", [4, 64, 96, 128, 160, 384])
@@ -184,7 +177,7 @@ def test_graph_slot_stores_update_physical_pages(width, gap):
     expected = backing.clone()
     for slot, row in zip(slots.tolist(), rows, strict=True):
         expected[slot // width, slot % width] = row
-    qsa_sparse._write_graph_slots(cache, slots, rows)
+    qsa_cache._write_graph_slots(cache, slots, rows)
     torch.testing.assert_close(backing, expected, rtol=0, atol=0)
 
 
@@ -279,7 +272,7 @@ def test_native_verify_batches_queries_and_commits_one_group(cann_ops, width):
     )
     cann_ops.lightning_indexer.return_value = (torch.zeros(n, 1, 512, dtype=torch.int32), None)
     cann_ops.generic_block_sparse_attention.return_value = (q, None)
-    inputs = QSADecodeBatch(rows, use_native=True, query_len=width)
+    inputs = QSADecodeBatch(rows, query_len=width)
     qsa_sparse.prepared_paged_qsa(idx, q, positions, q, q, q, cache, torch.empty_like(q), inputs, 1 / 16, 2048)
     cann_ops.lightning_indexer.assert_called_once()
     cann_ops.generic_block_sparse_attention.assert_called_once()
@@ -302,17 +295,11 @@ def test_native_hnd_pages_preserve_storage():
 
 
 def test_native_batch_keeps_all_requests_in_order():
-    rows = tuple(QSADecodeRow(*(torch.tensor([i]) for _ in range(5))) for i in range(33))
-    batch = QSADecodeBatch(rows, use_native=True)
+    rows = tuple(QSADecodeRow(*(torch.tensor([i]) for _ in range(5)), group_page_size=96) for i in range(33))
+    batch = QSADecodeBatch(rows)
     inputs, schedule = batch.native_inputs()
     assert inputs.positions.tolist() == list(range(33))
     assert batch.native_inputs()[0] is inputs and batch.native_inputs()[1] is schedule
-
-
-def test_torch_graph_rejects_page_tables_before_cache_access():
-    row = QSADecodeRow(*(torch.zeros(1, dtype=torch.long) for _ in range(5)), group_page_size=128)
-    with pytest.raises(ValueError, match="native schedule"):
-        qsa_sparse._prepared_sparse_chunk(*([None] * 8), row, 1 / 16, 2048, None)
 
 
 @pytest.mark.parametrize("ratio", [1, 2, 3, 4, 5])
@@ -341,29 +328,15 @@ def test_qsa_mapping_uses_live_boundaries_and_preserves_padding(monkeypatch):
     assert qsa_metadata.build_qsa_metadata(common, buf.clone()) is result
 
 
-def test_torch_qsa_writes_through_gapped_pages():
-    storage = torch.zeros(2, 2, 3, 1, 4)
-    cache = tuple(t[:, :2] for t in storage)
-    q = torch.ones(1, 1, 4)
-    out = torch.empty_like(q)
-    inputs = TorchKVSelection(torch.tensor([2]), torch.tensor([[2]]), torch.tensor([[True]]))
-    qsa_sparse._torch_paged_attention(q, q, q * 2, cache, out, inputs, 0.5)
-    torch.testing.assert_close(out, q * 2)
-    torch.testing.assert_close(storage[0, 1, :1], q)
-    torch.testing.assert_close(storage[1, 1, :1], out)
-    assert not storage[:, :, 2].any()
-
-
-def test_visible_group_expansion_handles_partial_and_empty_groups():
-    positions = torch.tensor([0, 2, 3, 4, 7, 9])
-    best = torch.tensor([[0, 1]]).expand(len(positions), -1)
-    tokens, valid = qsa_sparse._expand_visible_groups(best, positions, (positions + 1) // 4, 4)
-    for row, pos in enumerate(positions.tolist()):
-        assert tokens[row, valid[row]].tolist() == list(range(pos + 1))
-
-
 @pytest.mark.parametrize("pos", [2, 3, 4, 7])
-def test_ring_history_only_used_on_completed_groups(pos):
+def test_ring_history_only_used_on_completed_groups(monkeypatch, pos):
+    def commit(idx, inputs, schedule, iq, key, axes, slot, *args, group_update, **kwargs):
+        raw[1, pos % 4] = key[0]
+        rope[1, pos % 4] = axes
+        group_slot, value = group_update
+        groups[group_slot // 2, group_slot % 2] = value
+
+    monkeypatch.setattr(qsa_native, "native_decode", commit)
     raw = torch.full((2, 5, 1, 2), float("nan"))
     rope = torch.full((2, 5, 1, 3), -999, dtype=torch.long)
     groups = torch.full((2, 3, 1, 2), 11.0)
@@ -381,12 +354,12 @@ def test_ring_history_only_used_on_completed_groups(pos):
         compressed_key_cache=SimpleNamespace(kv_cache=groups[:, :2]),
     )
     row = QSADecodeRow(
-        torch.tensor([pos]), torch.tensor([1]), torch.tensor([pos]), torch.arange(8), torch.tensor([2, 3])
+        torch.tensor([pos]), torch.tensor([1]), torch.tensor([pos]), torch.tensor([0]), torch.tensor([1]), 2
     )
     cache = (torch.zeros(2, 4, 1, 2), torch.zeros(2, 4, 1, 2))
     axes = torch.tensor([[1], [3], [5]])
     qsa_sparse._prepared_sparse_chunk(
-        idx, token, axes, token, token, token, cache, torch.empty_like(token), row, 1.0, 8, None
+        idx, token, axes, token, token, token, cache, torch.empty_like(token), QSADecodeBatch((row,)), 1.0, 8, None
     )
     pooled, anchor = normalize.call_args.args
     assert torch.isfinite(pooled).all()
@@ -410,22 +383,24 @@ def test_mtp_verify_refreshes_mixed_boundaries(width):
     )
 
     def plan():
-        return qsa_metadata.build_request_plan(raw, [True, False], speculative=True)[1]
+        return qsa_metadata.build_request_plan(raw, [True, False])[1]
 
-    assert [r.native_phase for r in plan()] == ["prefill", "decode"]
+    assert [r.is_prefill for r in plan()] == [True, False]
     raw.logical_positions[-1] += 1
-    assert plan()[1].native_phase is None
+    with pytest.raises(ValueError, match="contiguous"):
+        plan()
     raw.query_start_loc[1] = width + 1
-    assert plan()[1].native_phase == "decode"
+    assert not plan()[1].is_prefill
 
 
 def test_draft_reuses_compacted_selection_without_li(cann_ops):
     compact = torch.empty(4, 515, dtype=torch.int32)
-    qsa_sparse._save_draft_rows(compact, torch.arange(3, 7), 4)
+    saved = qsa_sparse._save_draft_rows(compact, torch.arange(3, 7), 4)
+    saved.fill_(-1)
+    saved[:, 0] = 0
     groups, lengths = qsa_sparse._draft_selection(compact[[3, 0]], torch.tensor([8, 5]), 4)
     assert lengths.tolist() == [7, 4]
-    tokens, valid = qsa_sparse._expand_saved_groups(groups, lengths, 4)
-    assert [row[mask].tolist() for row, mask in zip(tokens, valid)] == [list(range(7)), list(range(4))]
+    assert groups[:, 0].tolist() == [0, 0]
     schedule = NativeDecodeSchedule.allocate(8, 1, 4096, "cpu", 2)
     prepared = schedule.prepare(lengths, indices=groups)
     cann_ops.generic_block_sparse_attention.return_value = (None, None)
@@ -433,24 +408,6 @@ def test_draft_reuses_compacted_selection_without_li(cann_ops):
     cann_ops.lightning_indexer_metadata.assert_not_called()
     cann_ops.lightning_indexer.assert_not_called()
     assert cann_ops.generic_block_sparse_attention.call_args.args[4].tolist() == [[1, 1]]
-
-
-def test_variable_boundaries_are_refreshed_without_a_fixed_plan():
-    raw = SimpleNamespace(
-        num_actual_tokens=3,
-        logical_positions=torch.tensor([0, 1, 0, -1]),
-        query_start_loc=torch.tensor([0, 2, 2, 3, 4]),
-    )
-    main = SimpleNamespace(slot_mapping=torch.tensor([2, 3, 4]), block_table=torch.tensor([[1], [0], [2], [0]]))
-    x = torch.zeros(3, 1, 1)
-    v = torch.tensor([2.0, 4.0, 6.0]).view_as(x)
-    out = torch.empty_like(x)
-    cache = (torch.zeros(3, 2, 1, 1), torch.zeros(3, 2, 1, 1))
-    qsa_sparse.variable_paged_qsa(None, None, None, x, x, v, cache, out, main, raw, None, 1.0, 2)
-    assert out.flatten().tolist() == [2.0, 3.0, 6.0]
-    raw.logical_positions[1] = 0
-    qsa_sparse.variable_paged_qsa(None, None, None, x, x, v, cache, out, main, raw, None, 1.0, 2)
-    assert out.flatten().tolist() == [2.0, 2.0, 6.0]
 
 
 @pytest.mark.parametrize("rows,has_union", [(1, True), (17, True), (17, False)])
@@ -532,54 +489,41 @@ def test_mrope_requires_cached_axes():
     assert qsa_sparse._rope_cache(indexer) is None
 
 
-def test_torch_batch_keeps_gqa_masks_per_request():
-    x = torch.randn(3, 4, 8)
-    kv = torch.randn(3, 2, 8)
-    cache = tuple(torch.randn(3, 4, 2, 8) for _ in range(2))
-    selection = TorchKVSelection(
-        torch.tensor([1, 5, 9]),
-        torch.arange(12).view(3, 4),
-        torch.arange(4)[None, :] <= torch.tensor([1, 2, 3])[:, None],
-    )
-    out = torch.empty_like(x)
-    qsa_sparse._torch_paged_attention(x, kv, kv, cache, out, selection, 0.5)
-    for row in range(3):
-        for head in range(4):
-            keys, values = (t[row, : row + 2, head // 2] for t in cache)
-            ref = (x[row, head] * 0.5 @ keys.T).softmax(-1) @ values
-            torch.testing.assert_close(out[row, head], ref)
-
-
 @pytest.mark.parametrize("prefill", [False, True])
 def test_packed_qsa_reads_96_group_pages_directly(monkeypatch, cann_ops, prefill):
     cann_ops.union_sparse_gen.side_effect = lambda ids, counts, **kw: (ids, counts, None)
     cann_ops.lightning_indexer.side_effect = lambda q, *a, **kw: (torch.zeros(len(q), 1, 512, dtype=torch.int32), None)
     cann_ops.generic_block_sparse_attention.side_effect = lambda q, *a, **kw: (q, None)
-    width = 1025 if prefill else 4
+    width = 4097 if prefill else 4
     positions = torch.cat((torch.arange(3), torch.arange(2046, 2046 + width)))
     rows = positions.numel()
     x = torch.ones(rows, 1, 256, dtype=torch.float16)
-    cache = x.new_empty(10, 384, 1, 256)
+    cache = x.new_empty(17, 384, 1, 256)
     index = x.new_empty(rows, 4, 128)
-    groups = x.new_empty(10, 96, 1, 128)
+    groups = x.new_empty(17, 96, 1, 128)
     monkeypatch.setattr(qsa_sparse, "_update_indexer", lambda *args: (index, groups))
     offsets = [0, 3, rows]
     raw = SimpleNamespace(num_actual_tokens=rows, logical_positions=positions, query_start_loc=torch.tensor(offsets))
-    raw.qsa_310_request_plan = qsa_metadata.build_request_plan(raw, [prefill, prefill], speculative=True)
-    main = SimpleNamespace(slot_mapping=torch.arange(rows), block_table=torch.arange(10).expand(2, -1))
+    raw.qsa_310_request_plan = qsa_metadata.build_request_plan(raw, [prefill, prefill])
+    main = SimpleNamespace(slot_mapping=torch.arange(rows), block_table=torch.arange(17).expand(2, -1))
     output = torch.empty_like(x)
     qsa_sparse.variable_paged_qsa(
         SimpleNamespace(compress_ratio=4), x, positions, x, x, x, (cache, cache), output, main, raw, main, 1 / 16, 2048
     )
     torch.testing.assert_close(output, x)
-    cann_ops.lightning_indexer.assert_called_once()
-    call = cann_ops.lightning_indexer.call_args
-    assert call.args[1].data_ptr() == groups.data_ptr() and call.args[1].shape[1] == 96
-    assert call.kwargs["cu_seqlens_q"].tolist() == offsets
-    assert call.kwargs["seqused_k"].tolist() == [0, (2046 + width) // 4]
-    assert call.kwargs["cmp_residual_k"].tolist() == [3, (2046 + width) % 4]
+    expected = [([0, 3], [3]), ([0, 4096], [6142]), ([0, 1], [6143])] if prefill else [([0, 3, 7], [3, 2050])]
     assert cann_ops.union_sparse_gen.called == prefill
-    assert cann_ops.generic_block_sparse_attention.call_args.kwargs["seqused_kv"].tolist() == [3, 2046 + width]
+    for call, gb, (cu, lengths) in zip(
+        cann_ops.lightning_indexer.call_args_list,
+        cann_ops.generic_block_sparse_attention.call_args_list,
+        expected,
+        strict=True,
+    ):
+        assert call.args[1].data_ptr() == groups.data_ptr() and call.args[1].shape[1] == 96
+        assert call.kwargs["cu_seqlens_q"].tolist() == cu
+        assert call.kwargs["seqused_k"].tolist() == [k // 4 for k in lengths]
+        assert call.kwargs["cmp_residual_k"].tolist() == [k % 4 for k in lengths]
+        assert gb.kwargs["seqused_kv"].tolist() == lengths
 
 
 def _hash_layer(initial):
@@ -655,4 +599,4 @@ def test_native_prefill_includes_residual_only_requests(length):
         num_actual_tokens=length, logical_positions=torch.arange(length), query_start_loc=torch.tensor([0, length])
     )
     _, requests = qsa_metadata.build_request_plan(raw, [True])
-    assert requests[0].native_phase == "prefill"
+    assert requests[0].is_prefill

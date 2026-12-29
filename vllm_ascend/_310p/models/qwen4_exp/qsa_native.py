@@ -33,7 +33,7 @@ from .qsa_cache import (
 
 @cache
 def is_available() -> bool:
-    """Resolve the LI and GBSA bindings before choosing the cache and graph paths."""
+    """Resolve the LI and GBSA bindings before allocating the cache."""
     try:
         import cann_ops_transformer  # noqa: F401
         from cann_ops_transformer.ops.attention.generic_block_sparse_attention import generic_block_sparse_attention
@@ -46,7 +46,7 @@ def is_available() -> bool:
             and callable(gbsa._gbsa_metadata_op())
         )
     except (ImportError, AttributeError, OSError, RuntimeError) as exc:
-        logger.warning_once("CANN QSA unavailable, using Torch: %s", exc)
+        logger.warning_once("CANN QSA unavailable: %s", exc)
         return False
 
 
@@ -69,8 +69,14 @@ def supports_layout(query, cache, index_query, scale):
     )
 
 
+def _check_index_pages(cache, table_width):
+    if cache.shape[1] not in (96, 128, 160) or not 1 <= table_width <= 512:
+        raise ValueError("310P LightningIndexer requires 96/128/160 groups per page and 1-512 logical pages")
+
+
 def select_groups(query, cache, table, cu_q, lengths, topk):
     """Run one packed LI call with independent request boundaries."""
+    _check_index_pages(cache, table.shape[1])
     weights = torch.full(query.shape[:2], INDEXER_WEIGHT, device=query.device, dtype=torch.float32)
     args, metadata = prepare_li(weights, topk, cu_q.to(torch.int32), lengths)
     groups = run_li(
@@ -206,6 +212,8 @@ def native_decode(
             return rows.view(batch, -1)[query_len - 1 :: query_len].to(torch.int32).contiguous()
 
         index_table = None if saved is not None else request_pages(group_rows)
+        if index_table is not None:
+            _check_index_pages(physical_groups, index_table.shape[1])
         table = split_page_table(request_pages(kv_rows), main_page // GBSA_PAGE)
         schedule = NativeDecodeSchedule.allocate(
             query.shape[1],

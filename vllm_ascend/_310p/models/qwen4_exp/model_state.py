@@ -9,7 +9,6 @@ from vllm_ascend._310p.worker.v2.model_state import Ascend310PMambaHybridModelSt
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 
 from .ple_history import PLEHistory
-from .qsa import use_native_qsa
 from .qsa_metadata import build_request_plan
 from .qsa_state import QSAPageState
 
@@ -25,15 +24,13 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
                 module.rotary_emb.cos_sin_cache.shape[0] for layer in layers for module in (layer, layer.indexer)
             )
         self._graph_qsa_layers = tuple(layer for layer in layers if not layer.is_mtp_qsa)
-        self._resolve_qsa_backend()
         self._decode_graph = not vllm_config.model_config.enforce_eager
-        budget = vllm_config.model_config.hf_text_config.indexer_budget
-        self._graph_arange = torch.arange(budget, device=device, dtype=torch.int64)
+        self._uses_sparse_qsa_graph = bool(self._graph_qsa_layers) and self._decode_graph
+        self._graph_device = device
         max_requests = vllm_config.scheduler_config.max_num_seqs
         self._graph_query_len = vllm_config.num_speculative_tokens + 1
         capacity = max_requests * self._graph_query_len
         self._graph_qsa_capacity = capacity
-        self._visible_kv = None
         self._qsa_compress_ratio = vllm_config.model_config.hf_text_config.indexer_compress_ratio
         if not self._decode_graph:
             return
@@ -47,18 +44,8 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
                 embedding.init_310p_graph_rows(capacity, layer.ngram_heads, device)
                 self._graph_ple_layers.append(layer)
 
-    _qsa_initial_max_len = 0
     _graph_ple_layers = ()
-    _use_native_qsa_decode = False
     _qsa_rows = None
-
-    def _resolve_qsa_backend(self):
-        config = self.vllm_config
-        self._qsa_initial_max_len = config.model_config.max_model_len
-        self._use_native_qsa_decode = bool(self._graph_qsa_layers) and use_native_qsa(config, self._graph_qsa_layers)
-        self._uses_sparse_qsa_graph = (
-            self._use_native_qsa_decode and not config.model_config.enforce_eager
-        ) or self._qsa_initial_max_len > config.model_config.hf_text_config.indexer_budget
 
     def add_request(self, req_index, new_req_data):
         # Raw index keys are request-private. A cache hit must never need
@@ -127,10 +114,6 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
         ubatch_idx=0,
     ):
         batch = input_batch
-        # KV auto-fit runs after model loading, including for eager-only workers.
-        # Refresh before choosing metadata, even when there is no graph capture.
-        if self._qsa_initial_max_len and self.vllm_config.model_config.max_model_len < self._qsa_initial_max_len:
-            self._resolve_qsa_backend()
         if not for_capture and not getattr(batch, "is_dummy", False) and kv_cache_config is not None:
             self._validate_qsa_pages(batch, kv_cache_config)
         active = self._decode_graph and (for_capture or cudagraph_mode == CUDAGraphMode.FULL)
@@ -200,5 +183,5 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
                 capture,
                 padding_base,
                 capacity=self._graph_qsa_capacity // self._graph_query_len,
-                device=self._graph_arange.device,
+                device=self._graph_device,
             )

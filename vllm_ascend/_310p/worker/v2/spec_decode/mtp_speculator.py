@@ -69,13 +69,12 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
             and getattr(cfg, "mtp_num_hidden_layers", 0) == 1
             and self.vllm_config.lora_config is None
         ):
-            from vllm_ascend._310p.models.qwen4_exp.qsa import use_native_qsa
             from vllm_ascend.models.qwen4_exp.qsa import AscendQwen4ExpQSAAttention
 
             from .aclgraph import DraftQsaDecode
 
             layers = [x for x in self.model.modules() if isinstance(x, AscendQwen4ExpQSAAttention)]
-            if len(layers) != 1 or not layers[0].is_mtp_qsa or not layers[0]._needs_indexer_cache:
+            if len(layers) != 1 or not layers[0].is_mtp_qsa:
                 return
             manager = DraftQsaDecode(
                 self.vllm_config,
@@ -87,7 +86,6 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
             )
             manager.speculator = self
             manager.layer = layers[0]
-            manager.use_native = use_native_qsa(self.draft_vllm_config, layers)
             manager.update_stream = self.update_stream
             self.decode_cudagraph_manager = manager
 
@@ -98,10 +96,15 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
         # Ascend W8A8 has no HF quantization_config; platform auto-detect re-runs
         # get_quant_config during VllmConfig.replace(), which requires dict overrides.
         # Copy so we do not mutate the shared SpeculativeConfig.draft_model_config.
+        spec_config = self.speculative_config
         model_config_for_vllm = draft_model_config
         if not isinstance(getattr(draft_model_config, "hf_overrides", None), dict):
             model_config_for_vllm = copy.copy(draft_model_config)
             model_config_for_vllm.hf_overrides = {}
+            # Keep draft identity for refresh_block_size without mutating the
+            # target's SpeculativeConfig or overriding its shared cache layout.
+            spec_config = copy.copy(spec_config)
+            spec_config.draft_model_config = model_config_for_vllm
 
         parallel_config = get_mtp_draft_parallel_config(self.vllm_config)
         engram_config = self.vllm_config.engram_config
@@ -111,6 +114,7 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
         draft_vllm_config = replace(
             self.vllm_config,
             model_config=model_config_for_vllm,
+            speculative_config=spec_config,
             parallel_config=parallel_config,
             quant_config=self.vllm_config.quant_config,
             engram_config=engram_config,

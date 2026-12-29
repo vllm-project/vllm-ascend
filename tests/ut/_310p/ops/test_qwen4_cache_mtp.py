@@ -19,16 +19,15 @@ from vllm_ascend._310p.models.qwen4_exp.ple import (
     ple_conv,
     prepare_ple_graph_inputs,
 )
-from vllm_ascend._310p.models.qwen4_exp.qsa import configure_paged_qsa, use_native_qsa
+from vllm_ascend._310p.models.qwen4_exp.qsa import configure_paged_qsa
 from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch, QSADecodeRow, stage_device_rows
-from vllm_ascend._310p.models.qwen4_exp.qsa_metadata import QSARequest, build_request_plan
+from vllm_ascend._310p.models.qwen4_exp.qsa_metadata import build_request_plan
 from vllm_ascend._310p.models.qwen4_exp.qsa_sparse import (
-    _select_top_groups,
-    _selected_tokens,
     _update_indexer,
     prepared_paged_qsa,
 )
 from vllm_ascend._310p.worker.v2.model_state import Ascend310PMambaHybridModelState
+from vllm_ascend.models.qwen4_exp.attention_dispatch import QSARequest
 
 
 def _qsa_config(drafts=0, *, limit=4096, budget=2048, ratio=4, eager=True):
@@ -47,23 +46,10 @@ def _qsa_config(drafts=0, *, limit=4096, budget=2048, ratio=4, eager=True):
     )
 
 
-@pytest.mark.parametrize("budget,ratio,expected", [(2048, 4, True), (1024, 4, True), (4096, 4, True), (2048, 2, False)])
-def test_native_decode_budget(monkeypatch, budget, ratio, expected):
-    monkeypatch.setattr(qsa_native, "is_available", lambda: True)
-    cfg = _qsa_config(limit=8192, budget=budget, ratio=ratio, eager=False)
-    layer = SimpleNamespace(
-        _needs_indexer_cache=True, num_heads=16, num_kv_heads=1, head_dim=256, impl=SimpleNamespace(scale=1 / 16)
-    )
-    assert use_native_qsa(cfg, [layer]) is expected
-    layer._needs_indexer_cache = False
-    assert not use_native_qsa(cfg, [layer])
-    layer._needs_indexer_cache = True
-    layer.num_heads = 17
-    assert not use_native_qsa(cfg, [layer])
-    layer.num_heads, layer.impl.scale = 8, 0.2
-    assert not use_native_qsa(cfg, [layer])
-    cfg.model_config.hf_text_config.indexer_n_heads = 8
-    assert use_native_qsa(cfg) is expected
+@pytest.mark.parametrize("budget,ratio", [(1024, 4), (2048, 2), (0, 4)])
+def test_native_decode_budget(budget, ratio):
+    with pytest.raises(ValueError, match="LightningIndexer"):
+        configure_paged_qsa(SimpleNamespace(), _qsa_config(budget=budget, ratio=ratio))
 
 
 def test_native_gbsa_metadata_does_not_require_cann_metadata(monkeypatch):
@@ -77,15 +63,10 @@ def test_native_gbsa_metadata_does_not_require_cann_metadata(monkeypatch):
     assert not qsa_native.is_available.__wrapped__()
 
 
-def test_missing_cann_keeps_torch_index_cache_only_for_long_context(monkeypatch):
-    monkeypatch.setitem(sys.modules, "cann_ops_transformer", None)
-    monkeypatch.setattr(qsa_native, "is_available", qsa_native.is_available.__wrapped__)
-    for limit in (1024, 4096):
-        cfg = _qsa_config(limit=limit)
-        layer = SimpleNamespace()
-        configure_paged_qsa(layer, cfg)
-        assert not use_native_qsa(cfg)
-        assert layer._needs_indexer_cache == (limit > layer._indexer_budget)
+def test_qsa_requires_native_ops_even_for_short_sequences(monkeypatch):
+    monkeypatch.setattr(qsa_native, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="LightningIndexer"):
+        configure_paged_qsa(SimpleNamespace(), _qsa_config(limit=128))
 
 
 @pytest.mark.parametrize("drafts", [0, 1, 2, 3, 4])
@@ -98,7 +79,7 @@ def test_long_qsa_dispatch(monkeypatch, drafts):
             configure_paged_qsa(layer, config)
         return
     configure_paged_qsa(layer, config)
-    assert layer._needs_indexer_cache and use_native_qsa(config)
+    assert layer._indexer_budget == 2048
     if drafts:
         config.model_config.enforce_eager = False
         config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
@@ -165,7 +146,7 @@ def test_qsa_prefix_and_rejected_keys(drafts, tail):
     def append(start, values):
         pos = torch.arange(start, start + len(values))
         raw = SimpleNamespace(block_table=torch.tensor([[1]]), logical_positions=pos, slot_mapping=8 + pos % 8)
-        request = QSARequest(0, 0, len(values), None)
+        request = QSARequest(0, 0, len(values), False)
         _update_indexer(indexer, values.view(-1, 1, 1), pos, raw, compressed, [request], pos.tolist())
 
     if tail:
@@ -175,13 +156,6 @@ def test_qsa_prefix_and_rejected_keys(drafts, tail):
     append(first + 1, torch.arange(first + 1, 24).float())
     assert torch.equal(shared, groups[1])
     assert torch.equal(groups[2, :2, 0, 0], torch.tensor([17.5, 21.5]))
-    positions = torch.arange(20, 21 + drafts)
-    ids, valid = _selected_tokens(
-        torch.ones(len(positions), 1, 1), groups, compressed.block_table[0], positions, 4, 8, positions[-1].item()
-    )
-    for row, pos in enumerate(positions.tolist()):
-        end = (pos + 1) // 4 * 4
-        assert sorted(ids[row, valid[row]].tolist()) == list(range(end - 8, pos + 1))
 
 
 @pytest.mark.parametrize("drafts", [1, 2, 3])
@@ -291,16 +265,16 @@ def test_graph_token_request_mapping(width):
         "groups": SimpleNamespace(block_table=comp),
     }
     layer = _draft_layer()
-    storage = torch.zeros(len(owners), 33, dtype=torch.long)
-    rows = [x.split([1, 1, 1, 24, 6]) for x in storage]
-    stage_device_rows(storage, layer, metadata, torch.arange(24), torch.arange(6), 4, multi_query=True)
+    storage = torch.zeros(len(owners), 9, dtype=torch.long)
+    rows = [x.split([1, 1, 1, 3, 3]) for x in storage]
+    stage_device_rows(storage, layer, metadata, torch.arange(3), torch.arange(3), 4, multi_query=True)
     for i, (pos, ring, slot, keys, groups) in enumerate(rows):
         req = owners[i]
         assert (pos.item(), ring.item(), slot.item()) == (positions[i], raw[req, 0], slots[i])
         live = torch.arange(24).clamp_max(pos.item())
         closed = torch.arange(6).clamp_max((pos.item() + 1) // 4 - 1)
-        assert torch.equal(keys, main[req, live // 8] * 8 + live % 8)
-        assert torch.equal(groups, comp[req, closed // 2] * 2 + closed % 2)
+        assert torch.equal(keys[live // 8], main[req, live // 8])
+        assert torch.equal(groups[closed // 2], comp[req, closed // 2])
 
 
 @pytest.mark.parametrize("offsets,rows", [([0, 5], 13), ([0, 4], 16), ([0, 6], 16), ([0, 5], 11), ([0], 16)])
@@ -316,7 +290,12 @@ def test_ple_checkpoint_layout(offsets, rows):
 
 @pytest.mark.parametrize("width", [2, 3, 4])
 @pytest.mark.parametrize("tail", range(4))
-def test_graph_sparse_verify_causal_and_rollback(width, tail):
+def test_graph_sparse_verify_causal_and_rollback(monkeypatch, width, tail):
+    def commit(indexer, inputs, schedule, iq, token, position_row, slot, *args, group_update, **kwargs):
+        ring.view(-1, 1, 1).index_copy_(0, slot, token)
+        groups.view(-1, 1, 1).index_copy_(0, *group_update)
+
+    monkeypatch.setattr(qsa_native, "native_decode", commit)
     ring = torch.full((2, 8, 1, 1), torch.nan)
     groups = torch.full((2, 8, 1, 1), torch.nan)
     cache = (torch.zeros(2, 32, 1, 1), torch.full((2, 32, 1, 1), torch.nan))
@@ -341,19 +320,21 @@ def test_graph_sparse_verify_causal_and_rollback(width, tail):
                 p.view(1),
                 torch.tensor([1]),
                 (32 + p).view(1),
-                32 + torch.arange(32).clamp_max(p.item()),
-                8 + torch.arange(8).clamp_max((p.item() + 1) // 4 - 1),
+                torch.tensor([1]),
+                torch.tensor([1]),
+                8,
             )
             for p in positions
         )
         values = proposed.view(-1, 1, 1)
         zero = torch.zeros_like(values)
         out = torch.empty_like(values)
-        prepared_paged_qsa(idx, values, positions, zero, zero, values, cache, out, QSADecodeBatch(rows), 1.0, 8)
-        for i, pos in enumerate(positions.tolist()):
-            closed = (pos + 1) // 4 * 4
-            # Positive, increasing group means select the two newest groups.
-            torch.testing.assert_close(out[i, 0, 0], sequence[closed - 8 : pos + 1].mean())
+        prepared_paged_qsa(
+            idx, values, positions, zero, zero, values, cache, out, QSADecodeBatch(rows, query_len=width), 1.0, 2048
+        )
+        closed = len(sequence) // 4
+        torch.testing.assert_close(groups[1, :closed, 0, 0], sequence[: 4 * closed].reshape(-1, 4).mean(1))
+        torch.testing.assert_close(ring[1, positions % 8, 0, 0], proposed)
 
     verify(prefix, torch.tensor([float(start)] + [1000.0] * (width - 1)))
     verify(torch.arange(start + 1).float(), torch.arange(start + 1, start + width + 1).float())
@@ -395,45 +376,11 @@ def test_ple_graph_groups_keep_independent_buffers():
     assert captured["b"].tolist() == [7, 8]
 
 
-def test_sparse_topk_is_independent_of_capture_padding():
-    scores = torch.zeros(3, 513)
-    scores[0, 505:] = 1
-    scores[1, 511] = 1
-    scores[1, 512] = torch.nextafter(torch.tensor(1.0), torch.tensor(2.0))
-    scores[2, 300:] = -torch.inf
-    padded = torch.nn.functional.pad(scores, (0, 4096 - scores.shape[-1]), value=-torch.inf)
-
-    eager = _select_top_groups(scores, 512)
-    graph = _select_top_groups(padded, 512)
-    torch.testing.assert_close(eager, graph)
-    assert eager[0, :8].tolist() == list(range(505, 513))
-    assert eager[1, :2].tolist() == [512, 511]
-    assert eager[2, :300].tolist() == list(range(300))
-
-
-def test_prefill_tile_uses_host_boundary_without_scalar_reads(monkeypatch):
-    q = torch.zeros(2, 4, 2)
-    groups = torch.zeros(2, 4, 1, 2)
-    table = torch.tensor([1, 0])
-
-    def reject_item(*args):
-        raise AssertionError("unexpected scalar read")
-
-    with monkeypatch.context() as scoped:
-        scoped.setattr(torch.Tensor, "item", reject_item)
-        prefix, mask = _selected_tokens(q, groups, table, torch.tensor([8, 9]), 4, 8, 9)
-        sparse, valid = _selected_tokens(q, groups, table, torch.tensor([11, 12]), 4, 8, 12)
-    assert prefix.shape == (2, 10)
-    assert mask.sum(1).tolist() == [9, 10]
-    assert sparse[0, valid[0]].tolist() == list(range(8))
-    assert sparse[1, valid[1]].tolist() == [*range(8), 12]
-
-
 @pytest.mark.parametrize("arch", ["Qwen4ExpMTP", "Qwen4MoeMTP", "OtherMTP"])
 def test_qwen4_draft_config(monkeypatch, arch):
     from vllm_ascend._310p.worker.v2.spec_decode import mtp_speculator as mod
 
-    draft = SimpleNamespace(architectures=[arch], model="draft", hf_overrides={})
+    draft = SimpleNamespace(architectures=[arch], model="draft", hf_overrides=lambda cfg: cfg)
     target = SimpleNamespace(model_config=SimpleNamespace(model="target"), quant_config=None, engram_config=object())
     spec = SimpleNamespace(speculative_config=SimpleNamespace(draft_model_config=draft), vllm_config=target)
     obj = mod.AscendMTPSpeculator310.__new__(mod.AscendMTPSpeculator310)
@@ -447,6 +394,16 @@ def test_qwen4_draft_config(monkeypatch, arch):
     monkeypatch.setattr(mod, "get_mtp_draft_parallel_config", lambda cfg: None)
     monkeypatch.setattr(mod, "replace", lambda cfg, **kw: SimpleNamespace(**kw))
     result = mod.AscendMTPSpeculator310._create_draft_vllm_config(spec)
+    assert result.speculative_config.draft_model_config is result.model_config
+    assert spec.speculative_config.draft_model_config is draft and callable(draft.hf_overrides)
+    assert result.model_config.hf_overrides == {}
+    from vllm_ascend.utils import refresh_block_size
+
+    result.cache_config = SimpleNamespace(block_size=512, enable_prefix_caching=True)
+    result.scheduler_config = SimpleNamespace(enable_chunked_prefill=True)
+    result.speculative_config.target_model_config = target.model_config
+    refresh_block_size(result)
+    assert result.cache_config.block_size == 512
     assert result.engram_config is (target.engram_config if arch == "OtherMTP" else None)
 
 
@@ -482,7 +439,6 @@ def test_draft_replay_refreshes_position_and_physical_slot(monkeypatch):
     manager = object.__new__(mod.DraftQsaDecode)
     manager.max_num_reqs = 1
     manager.layer = _draft_layer()
-    manager.use_native = True
     meta = {
         "main": SimpleNamespace(block_table=torch.tensor([[2, 4]])),
         "raw": SimpleNamespace(block_table=torch.tensor([[3]])),
@@ -500,7 +456,6 @@ def test_draft_replay_refreshes_position_and_physical_slot(monkeypatch):
     desc = mod.BatchExecutionDescriptor(CUDAGraphMode.FULL, 1, 1)
     manager.bind_rows(desc, meta)
     monkeypatch.setattr(mod.CudaGraphManager, "run_fullgraph", lambda *_: None)
-    assert meta["main"].qsa_310_decode_inputs.use_native
     row = meta["main"].qsa_310_decode_inputs.rows[0]
     manager.run_fullgraph(desc)
     assert (row.positions.item(), row.main_slots.item(), row.raw_pages.item()) == (7, 23, 3)

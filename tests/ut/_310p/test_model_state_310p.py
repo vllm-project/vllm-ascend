@@ -10,7 +10,6 @@ import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
 
-from vllm_ascend._310p.models.qwen4_exp import qsa_native
 from vllm_ascend._310p.models.qwen4_exp.model_state import AscendQwen4Exp310ModelState
 from vllm_ascend._310p.models.qwen4_exp.native_qsa_prepare import native_slots
 from vllm_ascend._310p.models.qwen4_exp.ple import (
@@ -24,7 +23,6 @@ from vllm_ascend._310p.models.qwen4_exp.ple import (
 )
 from vllm_ascend._310p.models.qwen4_exp.ple_embedding import Ascend310PPLEHostEmbedding
 from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch
-from vllm_ascend._310p.models.qwen4_exp.qsa_sparse import prepared_paged_qsa
 from vllm_ascend._310p.worker.v2.model_state import (
     Ascend310PMambaHybridModelState,
     Ascend310PModelState,
@@ -152,18 +150,16 @@ def _model_config(limit, budget=2048, *, eager=False, drafts=0):
     )
 
 
-def _graph_state(limit, capacity=1, *, budget=2048, native=False, query_len=1):
+def _graph_state(limit, capacity=1, *, budget=2048, query_len=1):
     state = object.__new__(AscendQwen4Exp310ModelState)
     state.vllm_config = _model_config(limit, budget, drafts=query_len - 1)
     state._graph_qsa_capacity = capacity
     state._graph_query_len = query_len
-    state._graph_arange = torch.arange(budget)
+    state._graph_device = torch.device("cpu")
     state._qsa_compress_ratio = 4
     state._graph_ple = {}
     state._graph_qsa_layers = ()
-    state._visible_kv = None
     state._decode_graph = True
-    state._use_native_qsa_decode = native
     return state
 
 
@@ -172,7 +168,6 @@ def _paged_layer(width, group_width, pages=8):
     return SimpleNamespace(
         layer_name="main",
         is_mtp_qsa=False,
-        _needs_indexer_cache=True,
         num_heads=8,
         num_kv_heads=1,
         head_dim=256,
@@ -185,53 +180,17 @@ def _paged_layer(width, group_width, pages=8):
     )
 
 
-@pytest.mark.parametrize("limit", [1024, 9473])
-def test_torch_graph_uses_final_context(limit):
-    state = _graph_state(32768)
-    state.vllm_config.model_config.max_model_len = limit
-    state._init_qsa_graph_inputs()
-    if limit <= 2048:
-        assert state._qsa_rows is None
-    else:
-        assert state._qsa_rows[0].kv_rows.numel() == limit
-        assert state._qsa_rows[0].group_rows.numel() == limit // 4
-
-
 @pytest.mark.parametrize("limit,mtp", [(131072, 0), (65538, 1), (6400, 2), (1024, 3)])
-def test_qsa_auto_fit_refreshes_dispatch(monkeypatch, limit, mtp):
-    monkeypatch.setattr(qsa_native, "is_available", lambda: True)
+def test_qsa_auto_fit_sizes_page_tables(limit, mtp):
     width = 1 + mtp
     state = _graph_state(262144, capacity=width, query_len=width)
     state._graph_qsa_layers = (_paged_layer(128, 96),)
-    state._resolve_qsa_backend()
     state.vllm_config.model_config.max_model_len = limit
     batch = SimpleNamespace(num_tokens_after_padding=width, num_reqs_after_padding=1)
     with patch.object(AscendQwen4ExpModelState, "prepare_attn", return_value={"main": SimpleNamespace()}):
         meta = state.prepare_attn(batch, CUDAGraphMode.FULL, (), None, [], None, for_capture=True)
     assert meta["main"].qsa_310_decode_inputs.query_len == width
-    assert state._use_native_qsa_decode and state._qsa_rows[0].kv_rows.numel() == (limit + 127) // 128
-
-
-def test_qsa_verify_reuses_visible_kv_buffers_without_indexer():
-    state = _graph_state(4, 2, budget=4, query_len=2)
-    cache = (torch.zeros(2, 2, 1, 1), torch.zeros(2, 2, 1, 1))
-    state._graph_qsa_layers = [
-        SimpleNamespace(
-            layer_name="main", kv_cache=cache, indexer=SimpleNamespace(raw_key_cache=SimpleNamespace(prefix="raw"))
-        )
-    ]
-    batch = SimpleNamespace(num_tokens_after_padding=2, num_tokens=2, num_reqs=1, seq_lens_np=np.array([2]))
-    metadata = dict(
-        main=SimpleNamespace(slot_mapping=torch.tensor([2, 3]), block_table=torch.tensor([[1, 0]])),
-        raw=SimpleNamespace(logical_positions=torch.tensor([0, 1]), token_to_req=torch.tensor([0, 0])),
-    )
-    captured = state._prepare_qsa_inputs(batch, metadata, True, None)
-    replay = state._prepare_qsa_inputs(batch, metadata, False, None)
-    assert captured.selection.indices.data_ptr() == replay.selection.indices.data_ptr()
-    q = torch.zeros(2, 1, 1)
-    out = torch.empty_like(q)
-    prepared_paged_qsa(None, None, None, q, q, torch.tensor([2.0, 4.0]).view_as(q), cache, out, captured, 1.0, 4)
-    assert out.flatten().tolist() == [2.0, 3.0]
+    assert state._qsa_rows[0].kv_rows.numel() == (limit + 127) // 128
 
 
 def test_qwen4_ple_ngram_context_uses_accepted_host_tokens():
@@ -282,7 +241,7 @@ def test_qwen4_qsa_shared_groups_reject_split_cache_roles():
 
 def test_native_replay_refreshes_qsa_tables(monkeypatch):
     monkeypatch.setattr("vllm_ascend.models.qwen4_exp.model_state.use_qwen4_compatibility_backend", lambda: True)
-    state = _graph_state(12, budget=4, native=True)
+    state = _graph_state(12, budget=4)
     state._align_mode = state.prefix_caching = False
     state._graph_qsa_layers = (_paged_layer(4, 1, 9),)
     state._init_qsa_graph_inputs()
@@ -329,7 +288,6 @@ def test_native_replay_refreshes_qsa_tables(monkeypatch):
         state.prepare_attn(batch, CUDAGraphMode.NONE, tables, None, groups, None)
         assert prepare.call_args.args[5] is groups
         assert not state.skip_runner_mrope_slices
-        assert main.qsa_310_decode_inputs.use_native
     assert state._native_replay_layout(groups[:-2]) is None
     assert state._native_replay_layout([groups[0], groups[1] * 2, *groups[2:]]) is None
     assert state._native_replay_layout(groups + [groups[0]]) is None
@@ -338,14 +296,14 @@ def test_native_replay_refreshes_qsa_tables(monkeypatch):
 
 @pytest.mark.parametrize("main,group", [(256, 96), (128, 128)])
 def test_native_qsa_shared_tables_require_matching_page_sizes(main, group):
-    state = _graph_state(4096, native=True)
+    state = _graph_state(4096)
     state._graph_qsa_layers = (_paged_layer(128, 96), _paged_layer(main, group))
     with pytest.raises(ValueError, match="page sizes"):
         state._init_qsa_graph_inputs()
 
 
 def test_native_qsa_stages_compact_main_pages_with_remaps():
-    state = _graph_state(9473, 2, native=True)
+    state = _graph_state(9473, 2)
     layer = _paged_layer(384, 96)
     state._graph_qsa_layers = (layer,)
     state._init_qsa_graph_inputs()
@@ -364,10 +322,9 @@ def test_native_qsa_stages_compact_main_pages_with_remaps():
         assert state._qsa_rows[1].kv_rows.tolist() == [1] * 25
 
 
-@pytest.mark.parametrize("native", [True, False])
-def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch, native):
+def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch):
     monkeypatch.setattr("vllm_ascend.models.qwen4_exp.model_state.use_qwen4_compatibility_backend", lambda: True)
-    state = _graph_state(13, 4, budget=4, native=native)
+    state = _graph_state(13, 4, budget=4)
     state.prefix_caching = False
     layer = _paged_layer(4, 2, 32)
     state._graph_qsa_layers = (layer,)
@@ -385,8 +342,7 @@ def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch, na
                 main.slot_mapping[i] = main.block_table[i, p // 4] * 4 + p % 4
             state.prepare_attn(batch, CUDAGraphMode.FULL, (), None, [], None)
             inputs = main.qsa_310_decode_inputs
-            assert state._visible_kv is None
-            assert inputs.use_native == native and not inputs.schedules
+            assert not inputs.schedules
             assert inputs.rows[0] is state._qsa_rows[0]
             assert len(inputs.rows) == n
             for i, row in enumerate(inputs.rows):
@@ -395,13 +351,11 @@ def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch, na
                 p = int(raw.logical_positions[i])
                 assert (pos.item(), page.item(), slot.item()) == (p, i, int(main.slot_mapping[i]))
                 col = torch.arange(13).clamp_max(p)
-                if native:
-                    kv = kv[col // 4] * 4 + col % 4
+                kv = kv[col // 4] * 4 + col % 4
                 assert torch.equal(kv, main.block_table[i, col // 4] * 4 + col % 4)
                 col = torch.arange(3).clamp_max(max(0, (p + 1) // 4 - 1))
-                if native:
-                    assert row.group_page_size == 2
-                    groups = groups[col // 2] * 2 + col % 2
+                assert row.group_page_size == 2
+                groups = groups[col // 2] * 2 + col % 2
                 assert torch.equal(groups, comp.block_table[i, col // 2] * 2 + col % 2)
         batch.is_single_token_decode = False
         state.prepare_attn(batch, CUDAGraphMode.FULL, (), None, [], None)
@@ -421,10 +375,7 @@ def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch, na
         assert initial.tolist() == [True, True, False, False]
         for page, row in enumerate(main.qsa_310_decode_inputs.rows[2:], start=30):
             assert row.raw_pages.item() == page and row.main_slots.item() == page * 4
-            assert (
-                row.kv_rows.eq(page if native else page * 4).all()
-                and row.group_rows.eq(page if native else page * 2).all()
-            )
+            assert row.kv_rows.eq(page).all() and row.group_rows.eq(page).all()
 
 
 def test_ple_commits_pending_ids_before_history_read():
@@ -568,7 +519,7 @@ def test_decode_ple_hash_batch_matches_reference():
 
 @pytest.mark.parametrize("width", [96, 128, 160])
 def test_compact_group_tables_match_expanded_slots_with_remaps(width):
-    state = _graph_state(4097, 2, native=True)
+    state = _graph_state(4097, 2)
     layer = _paged_layer(4 * width, width)
     state._graph_qsa_layers = (layer,)
     state._init_qsa_graph_inputs()
@@ -595,8 +546,7 @@ def test_compact_group_tables_match_expanded_slots_with_remaps(width):
 
 
 @pytest.mark.parametrize("initial_limit", [1024, 131072])
-def test_enforced_eager_preserves_prefill_flags(monkeypatch, initial_limit):
-    monkeypatch.setattr(qsa_native, "is_available", lambda: True)
+def test_enforced_eager_preserves_prefill_flags(initial_limit):
     config = _model_config(initial_limit, eager=True)
     config.scheduler_config = SimpleNamespace(max_num_seqs=2)
     layer = _paged_layer(4, 2)
@@ -611,7 +561,6 @@ def test_enforced_eager_preserves_prefill_flags(monkeypatch, initial_limit):
     with patch.object(AscendQwen4ExpModelState, "__init__", init):
         state = AscendQwen4Exp310ModelState(config, None, None, torch.device("cpu"))
     assert state.rope_state.position_limit == 24
-    assert state._use_native_qsa_decode
     config.model_config.max_model_len = 1024
     batch = SimpleNamespace(is_prefilling_np=np.array([False, True]))
     raw = SimpleNamespace(
@@ -621,8 +570,8 @@ def test_enforced_eager_preserves_prefill_flags(monkeypatch, initial_limit):
     with patch.object(AscendQwen4ExpModelState, "prepare_attn", return_value={"main": main, "raw": raw}):
         state.prepare_attn(batch, CUDAGraphMode.NONE, (), None, [], None)
         assert main.qsa_310_decode_inputs is None
-        assert [r.native_phase for r in raw.qsa_310_request_plan[1]] == ["decode", "prefill"]
-        assert state._use_native_qsa_decode and not state.uses_sparse_qsa_graph
+        assert [r.is_prefill for r in raw.qsa_310_request_plan[1]] == [False, True]
+        assert not state.uses_sparse_qsa_graph
 
         # An unpadded decode can reuse prepared inputs without capturing a graph.
         groups = [[SimpleNamespace(layer_names=[name])] for name in ("main", "raw", "compressed")]
@@ -632,13 +581,11 @@ def test_enforced_eager_preserves_prefill_flags(monkeypatch, initial_limit):
         batch.seq_lens_np = np.array([8, 8])
         batch.block_tables_np = (np.array([[1, 2], [3, 4]]), np.array([[1], [2]]), np.array([[1], [2]]))
         state.prepare_attn(batch, CUDAGraphMode.NONE, (), None, groups, None)
-        assert main.qsa_310_decode_inputs.use_native
         assert [row.main_slots.item() for row in main.qsa_310_decode_inputs.rows] == [11, 19]
 
         batch.seq_lens_np[0] = 2
         raw.logical_positions[0] = 1
         state.prepare_attn(batch, CUDAGraphMode.NONE, (), None, groups, None)
-        assert main.qsa_310_decode_inputs.use_native
         assert main.qsa_310_decode_inputs.rows[0].positions.item() == 1
 
 
@@ -747,7 +694,7 @@ def test_310p_ple_graph_skips_host_hash_and_preserves_reduction():
 
 @pytest.mark.parametrize("live,bucket", [(1, 8), (3, 4), (32, 40), (33, 40)])
 def test_qsa_padding_is_private_and_replaces_stale_rows(live, bucket):
-    state = _graph_state(512, bucket, budget=4, native=True)
+    state = _graph_state(512, bucket, budget=4)
     state.configure_graph_padding([bucket], 50)
     layer = _paged_layer(128, 128, 50 + bucket)
     state._graph_qsa_layers = (layer,)
@@ -777,7 +724,7 @@ def test_qsa_padding_reservation_uses_largest_reachable_gap():
     state.configure_graph_padding([16, 1, 2, 4, 4, 8], 100)
     assert state.graph_padding_capacity == 3
     with pytest.raises(ValueError, match="reserved cache pages"):
-        state._fill_padding_rows(np.empty((4, 5)), 128, 128)
+        state._fill_padding_rows(np.empty((4, 5)), 128)
     state.configure_graph_padding([1, 2, 3, 4], 100)
     assert state.graph_padding_capacity == 0
 
@@ -803,9 +750,7 @@ def test_manager_pages_exclude_padding_and_recheck_remaps(width):
         raw_key_cache=SimpleNamespace(prefix="raw", key_cache=torch.empty(7, 1, 4, 2)),
         compressed_key_cache=SimpleNamespace(prefix="groups", kv_cache=torch.empty(7, 1, width // 4, 2)),
     )
-    layer = SimpleNamespace(
-        layer_name="main", indexer=indexer, kv_cache=(torch.empty(7, width, 1, 2),), _needs_indexer_cache=True
-    )
+    layer = SimpleNamespace(layer_name="main", indexer=indexer, kv_cache=(torch.empty(7, width, 1, 2),))
     state.qsa_prepared_input_adapter = SimpleNamespace(_layers=(layer,))
     config = SimpleNamespace(
         num_blocks=7, kv_cache_groups=[SimpleNamespace(layer_names=[x]) for x in ("main", "raw", "groups")]
@@ -852,22 +797,6 @@ def test_ple_rejects_mixed_verify_before_buffer_mutation():
     state = torch.arange(12).reshape(3, 4, 1)
     commit_decode_history(state, torch.tensor([2, 1, 0]), [1, 0, 1], 3)
     assert state.flatten().tolist() == [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 11]
-
-
-def test_short_qsa_padding_uses_private_pages():
-    state = _graph_state(4, 4, budget=4)
-    state._graph_qsa_layers = (_paged_layer(4, 1, 6),)
-    state.configure_graph_padding([1, 4], 4)
-    state._init_qsa_graph_inputs()
-    batch = SimpleNamespace(num_reqs=2, seq_lens_np=np.array([2, 1]))
-    metadata = dict(
-        main=SimpleNamespace(slot_mapping=torch.tensor([5, 8]), block_table=torch.tensor([[1], [2]])),
-        raw=SimpleNamespace(logical_positions=torch.tensor([1, 0]), token_to_req=torch.tensor([0, 1])),
-    )
-    selection = state._stage_visible_kv(batch, metadata, 4, 2)
-    assert selection.slots.tolist() == [5, 8, 16, 20]
-    assert selection.indices[2:].tolist() == [[16] * 4, [20] * 4]
-    assert selection.visible[2:].sum().item() == 2
 
 
 @pytest.mark.parametrize("accepted", [1, 2])

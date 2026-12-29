@@ -2454,7 +2454,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         # their independent projections.
         self._reuse_quant_310p = (
             use_310p_fp16
-            and self._needs_indexer_cache
             and not self.is_mtp_qsa
             and vllm_config.lora_config is None
             and can_reuse_qsa_dynamic_quant(self.qkv_proj, self.indexer.index_qk_proj, on_310p=True)

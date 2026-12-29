@@ -4,7 +4,8 @@ import numpy as np
 import torch
 
 from .qsa_cache import _page_major_index_cache, main_pages
-from .qsa_inputs import QSADecodeBatch, TorchKVSelection, allocate_decode_rows, decode_page_sizes, stage_device_rows
+from .qsa_inputs import QSADecodeBatch, allocate_decode_rows, decode_page_sizes, stage_device_rows
+from .qsa_metadata import LI_MAX_CONTEXT
 
 
 class QSAPageState:
@@ -45,18 +46,17 @@ class QSAPageState:
                     continue
                 main_capacity = min(cache.shape[0] for cache in layer.kv_cache)
                 layout.add((ids[layer.layer_name], main_pages(layer.kv_cache)[0].shape[1], 1, main_capacity))
-                if layer._needs_indexer_cache:
-                    indexer = layer.indexer
-                    layout.add((ids[indexer.raw_key_cache.prefix], 0, 1, indexer.raw_key_cache.key_cache.shape[0]))
-                    groups = _page_major_index_cache(indexer.compressed_key_cache.kv_cache)
-                    layout.add(
-                        (
-                            ids[indexer.compressed_key_cache.prefix],
-                            groups.shape[1],
-                            indexer.compress_ratio,
-                            groups.shape[0],
-                        )
+                indexer = layer.indexer
+                layout.add((ids[indexer.raw_key_cache.prefix], 0, 1, indexer.raw_key_cache.key_cache.shape[0]))
+                groups = _page_major_index_cache(indexer.compressed_key_cache.kv_cache)
+                layout.add(
+                    (
+                        ids[indexer.compressed_key_cache.prefix],
+                        groups.shape[1],
+                        indexer.compress_ratio,
+                        groups.shape[0],
                     )
+                )
             self._page_layout = layout
             self._page_config = config
         for idx, width, ratio, capacity in self._page_layout:
@@ -66,6 +66,8 @@ class QSAPageState:
                 if not batch.num_scheduled_tokens[row]:
                     continue
                 length = int(batch.seq_lens_np[row])
+                if length > LI_MAX_CONTEXT:
+                    raise ValueError(f"310P LightningIndexer supports at most {LI_MAX_CONTEXT} tokens per request")
                 pages = 1 if not width else max(1, (length // ratio + width - 1) // width)
                 live = table[row, :pages]
                 if length <= 0 or live.size != pages:
@@ -86,40 +88,29 @@ class QSAPageState:
         self.graph_padding_capacity = max((b - a - 1 for a, b in zip(buckets, buckets[1:])), default=0)
         self._padding_base = num_blocks
 
-    def _fill_padding_rows(self, rows, width, group_width):
+    def _fill_padding_rows(self, rows, width):
         if len(rows) > self.graph_padding_capacity:
             raise ValueError("QSA padding exceeds reserved cache pages")
         pages = np.arange(self._padding_base, self._padding_base + len(rows), dtype=np.int64)
         # A dummy query sees only its own position zero. Never pass PAD_SLOT_ID
         # to index_copy_, or rely on concurrent writes to the same null page.
-        split = 3 + self._graph_main_columns.numel()
         rows[:, 0] = 0
         rows[:, 1] = pages
         rows[:, 2] = pages * width
-        rows[:, 3:split] = (pages if self._use_native_qsa_decode else rows[:, 2])[:, None]
-        rows[:, split:] = (pages if self._use_native_qsa_decode else pages * group_width)[:, None]
+        rows[:, 3:] = pages[:, None]
 
     def _init_qsa_graph_inputs(self) -> None:
         # vLLM may reduce max_model_len after measuring KV cache capacity.
         # Use that final value at graph capture and keep the buffers for replay.
         max_len = self.vllm_config.model_config.max_model_len
         capacity = self._graph_qsa_capacity
-        device = self._graph_arange.device
-        budget = self._graph_arange.numel()
-        if max_len <= budget and not self._use_native_qsa_decode:
-            self._visible_kv = TorchKVSelection(
-                torch.zeros(capacity, device=device, dtype=torch.int64),
-                torch.zeros((capacity, budget), device=device, dtype=torch.int64),
-                torch.ones((capacity, budget), device=device, dtype=torch.bool),
-            )
-            return
         self._graph_qsa_storage, self._qsa_rows, self._graph_main_columns, self._graph_group_columns = (
             allocate_decode_rows(
                 capacity,
                 max_len,
                 self._qsa_compress_ratio,
-                device,
-                native_layers=self._graph_qsa_layers if self._use_native_qsa_decode else (),
+                self._graph_device,
+                layers=self._graph_qsa_layers,
             )
         )
 
@@ -144,7 +135,7 @@ class QSAPageState:
             dst[last_page + 1 :] = dst[last_page]
 
         if count < len(rows):
-            self._fill_padding_rows(rows[count:], width, group_width)
+            self._fill_padding_rows(rows[count:], width)
         for row, dst in enumerate(rows[:count]):
             pos = int(batch.seq_lens_np[row]) - 1
             pages(dst[3:split], tables[main_idx][row], pos // width)
@@ -215,7 +206,7 @@ class QSAPageState:
             # Verification boundaries and accepted lengths may change on device.
             return groups, None
         tables = getattr(batch, "block_tables_np", None)
-        if capture or not self._use_native_qsa_decode or not self._graph_qsa_layers or tables is None:
+        if capture or not self._graph_qsa_layers or tables is None:
             return groups, None
         if getattr(batch, "is_dummy", False):
             # Dummy batches bypass the runner's single-token classification.
@@ -240,10 +231,8 @@ class QSAPageState:
             raise ValueError("310P Qwen4 prepared decode exceeds its configured capacity")
         live = 0 if capture else batch.num_tokens
 
-        if self._qsa_rows is None and self._visible_kv is None:
-            self._init_qsa_graph_inputs()
         if self._qsa_rows is None:
-            return QSADecodeBatch(selection=self._stage_visible_kv(batch, metadata, tokens, live))
+            self._init_qsa_graph_inputs()
         if (
             live
             and live != tokens
@@ -256,12 +245,12 @@ class QSAPageState:
             raise ValueError("Invalid padded QSA Decode layout")
         rows = self._qsa_rows[:tokens]
         query_len = self._graph_query_len
-        if self._use_native_qsa_decode and query_len > 1:
+        if query_len > 1:
             if tokens == batch.num_reqs_after_padding:
                 query_len = 1
             elif tokens != batch.num_reqs_after_padding * query_len:
                 raise ValueError("QSA verification graphs require a uniform number of queries per request")
-        if capture and self._use_native_qsa_decode and query_len > 1:
+        if capture and query_len > 1:
             # Dummy verification must expose at least Q valid positions per request.
             storage = self._graph_qsa_storage[:tokens]
             storage.zero_()
@@ -275,7 +264,7 @@ class QSAPageState:
                 if live < tokens:
                     storage = self._graph_qsa_storage[live:tokens]
                     tail = torch.empty_like(storage, device="cpu")
-                    self._fill_padding_rows(tail.numpy(), *decode_page_sizes(layer))
+                    self._fill_padding_rows(tail.numpy(), decode_page_sizes(layer)[0])
                     storage.copy_(tail)
 
                 stage_device_rows(
@@ -285,43 +274,7 @@ class QSAPageState:
                     self._graph_main_columns,
                     self._graph_group_columns,
                     self._qsa_compress_ratio,
-                    native=self._use_native_qsa_decode,
                     multi_query=query_len > 1 or live > batch.num_reqs,
                 )
         # Schedules contain per-forward tensors. Share only the stable row views.
-        return QSADecodeBatch(rows, use_native=self._use_native_qsa_decode, query_len=query_len)
-
-    def _stage_visible_kv(self, batch, metadata, tokens, live):
-        """Short Torch contexts, including multi-query MTP, need only main KV."""
-        buffers = self._visible_kv
-        slot = buffers.slots[:tokens]
-        indices = buffers.indices[:tokens]
-        visible = buffers.visible[:tokens]
-        if live < tokens:
-            if live:
-                if tokens - live > self.graph_padding_capacity:
-                    raise ValueError("QSA padding exceeds reserved cache pages")
-                width = main_pages(self._graph_qsa_layers[0].kv_cache)[0].shape[1]
-                torch.arange(self._padding_base, self._padding_base + tokens - live, out=slot[live:])
-                slot[live:].mul_(width)
-                indices[live:].copy_(slot[live:, None])
-            else:
-                slot.zero_()
-                indices.zero_()
-            visible[live:].zero_()
-            visible[live:, 0] = True
-        if live and self._graph_qsa_layers:
-            layer = self._graph_qsa_layers[0]
-            main = metadata[layer.layer_name]
-            side = metadata[layer.indexer.raw_key_cache.prefix]
-            page = main_pages(layer.kv_cache)[0].shape[1]
-            if int(batch.seq_lens_np[: batch.num_reqs].max()) > self._graph_arange.numel():
-                raise ValueError("310P Qwen4 Decode ACLGraph exceeds the dense QSA budget")
-            pos = side.logical_positions[:live].long().unsqueeze(1)
-            req = side.token_to_req[:live].long()
-            visible[:live].copy_(self._graph_arange <= pos)
-            col = torch.minimum(self._graph_arange, pos)
-            pages = main.block_table.index_select(0, req).gather(1, col // page)
-            indices[:live].copy_(pages * page + col % page)
-            slot[:live].copy_(main.slot_mapping[:live])
-        return TorchKVSelection(slot, indices, visible)
+        return QSADecodeBatch(rows, query_len=query_len)

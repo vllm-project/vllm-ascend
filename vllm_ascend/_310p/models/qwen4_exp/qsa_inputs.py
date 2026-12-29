@@ -9,20 +9,13 @@ from .qsa_cache import _page_major_index_cache, main_pages
 
 
 @dataclass(frozen=True)
-class TorchKVSelection:
-    slots: torch.Tensor
-    indices: torch.Tensor
-    visible: torch.Tensor
-
-
-@dataclass(frozen=True)
 class QSADecodeRow:
     positions: torch.Tensor
     raw_pages: torch.Tensor
     main_slots: torch.Tensor
     kv_rows: torch.Tensor
     group_rows: torch.Tensor
-    group_page_size: int | None = None
+    group_page_size: int
 
 
 def decode_page_sizes(layer):
@@ -31,18 +24,14 @@ def decode_page_sizes(layer):
     return main.shape[1], groups.shape[1]
 
 
-def allocate_decode_rows(capacity, length, ratio, device, *, native_layers=()):
-    """Native attention consumes page IDs. Torch needs individual token slots."""
-    main_width = length
-    group_width = max(1, length // ratio)
-    group_page = None
-    if native_layers:
-        widths = {decode_page_sizes(layer) for layer in native_layers}
-        if len(widths) != 1:
-            raise ValueError("Shared QSA page tables require matching main and index page sizes across layers")
-        page, group_page = widths.pop()
-        main_width = (main_width + page - 1) // page
-        group_width = (group_width + group_page - 1) // group_page
+def allocate_decode_rows(capacity, length, ratio, device, *, layers):
+    """Allocate page IDs, not one slot per token in the full context."""
+    widths = {decode_page_sizes(layer) for layer in layers}
+    if len(widths) != 1:
+        raise ValueError("Shared QSA page tables require matching main and index page sizes across layers")
+    page, group_page = widths.pop()
+    main_width = (length + page - 1) // page
+    group_width = (max(1, length // ratio) + group_page - 1) // group_page
     sizes = (1, 1, 1, main_width, group_width)
     storage = torch.zeros((capacity, sum(sizes)), device=device, dtype=torch.long)
     rows = tuple(QSADecodeRow(*row.split(sizes), group_page) for row in storage)
@@ -51,18 +40,10 @@ def allocate_decode_rows(capacity, length, ratio, device, *, native_layers=()):
 
 @dataclass(frozen=True)
 class QSADecodeBatch:
-    """Each step supplies either per-query KV selections or indexer rows."""
-
-    rows: tuple[QSADecodeRow, ...] = ()
-    use_native: bool = False
-    selection: TorchKVSelection | None = None
+    rows: tuple[QSADecodeRow, ...]
     query_len: int = 1
     # Share derived tensors across QSA layers within one forward or capture.
     schedules: dict = field(default_factory=dict, compare=False)
-
-    def __post_init__(self):
-        if bool(self.rows) == (self.selection is not None) or (self.use_native and not self.rows):
-            raise ValueError("Expected either indexer rows or a Torch KV selection")
 
     def native_inputs(self) -> tuple[QSADecodeRow, dict]:
         if "rows" not in self.schedules:
@@ -90,7 +71,6 @@ def stage_device_rows(
     group_cols,
     ratio,
     *,
-    native=False,
     multi_query=False,
     draft_positions=None,
 ):
@@ -131,6 +111,5 @@ def stage_device_rows(
             (main_table, main_cols, pos, page, dst[:, 3:split]),
             (group_table, group_cols, last_group, group_page, dst[:, split:]),
         ):
-            live = torch.minimum(cols, last // width if native else last)
-            pages = table[span].gather(1, live if native else live // width)
-            out.copy_(pages if native else pages.long() * width + live % width)
+            live = torch.minimum(cols, last // width)
+            out.copy_(table[span].gather(1, live))

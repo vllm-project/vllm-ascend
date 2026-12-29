@@ -301,8 +301,6 @@ class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
 class DraftQsaDecode(AutoRegressiveAclGraphManager310):
     """Single-layer, one token per live request, dedicated draft scratch."""
 
-    use_native: bool
-
     def dispatch(self, num_reqs, num_tokens, *args, **kwargs):
         desc = super().dispatch(num_reqs, num_tokens, *args, **kwargs)
         if num_reqs != num_tokens or desc.num_tokens != num_reqs:
@@ -314,8 +312,6 @@ class DraftQsaDecode(AutoRegressiveAclGraphManager310):
 
         if not hasattr(self, "scratch"):
             length = self.speculator.max_model_len
-            if not self.use_native:
-                length = max(length, self.layer._indexer_budget)
             if self.speculator.share_mtp_topk_indices:
                 # No prefill has populated the shared indices during capture.
                 self.layer.topk_indices_buffer[: self.max_num_reqs].fill_(-1)
@@ -325,11 +321,9 @@ class DraftQsaDecode(AutoRegressiveAclGraphManager310):
                 length,
                 self.ratio,
                 self.speculator.device,
-                native_layers=(self.layer,) if self.use_native else (),
+                layers=(self.layer,),
             )
-        metadata[self.layer.layer_name].qsa_310_decode_inputs = QSADecodeBatch(
-            self.rows[: desc.num_tokens], use_native=self.use_native
-        )
+        metadata[self.layer.layer_name].qsa_310_decode_inputs = QSADecodeBatch(self.rows[: desc.num_tokens])
 
     def run_fullgraph(self, desc):
         from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import stage_device_rows
@@ -343,7 +337,6 @@ class DraftQsaDecode(AutoRegressiveAclGraphManager310):
             self.cols,
             self.groups,
             self.ratio,
-            native=self.use_native,
             draft_positions=spec.input_buffers.seq_lens[:n].long() - 1,
         )
         logger.info_once("ACL graph replay is active for the 310P Qwen4 MTP draft decode.")
