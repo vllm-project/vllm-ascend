@@ -108,7 +108,7 @@ class TestMooncakeDCP(unittest.TestCase):
                 np.testing.assert_array_equal(array[[3, 4]], saved[name][[1, 2]])
         self.assertFalse(store.open_reads)
 
-    def test_stacked_dcp_v41_swa_has_one_writer(self):
+    def test_stacked_dcp_v41_swa_has_one_writer_per_key(self):
         def make_rank(dcp, pcp_rank, tp_rank, version="deepseek_v41"):
             fields = dict(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16)
             kv = AscendMLAAttentionSpec(**fields, model_version=version)
@@ -149,12 +149,19 @@ class TestMooncakeDCP(unittest.TestCase):
                     [w._make_layerwise_full_key(0, "ab") for w in workers if w._is_layerwise_save_owner(0)],
                     kv_keys,
                 )
-                swa_keys = scheduler._make_layerwise_hit_check_keys(2, "ab")
-                self.assertEqual(len(swa_keys), 1)
-                self.assertEqual({w._make_layerwise_full_key(2, "ab") for w in workers}, set(swa_keys))
-                swa_writers = [w for w in workers if w._is_layerwise_save_owner(2)]
-                self.assertEqual([w.dcp_rank for w in swa_writers], [0])
-                self.assertIsNone(swa_writers[0]._layerwise_save_mask(swa_keys, 2))
+
+                hashes = ("00", "01", "02", "03")
+                swa_keys = [key for h in hashes for key in scheduler._make_layerwise_hit_check_keys(2, h)]
+                self.assertEqual(len(set(swa_keys)), len(hashes))
+                writer_keys = []
+                for worker in workers:
+                    keys = [worker._make_layerwise_full_key(2, h) for h in hashes]
+                    self.assertEqual(keys, swa_keys)
+                    self.assertTrue(worker._is_layerwise_save_owner(2))
+                    mask = worker._layerwise_save_mask(keys, 2)
+                    self.assertIsNotNone(mask)
+                    writer_keys.extend(key for key, owned in zip(keys, mask, strict=True) if owned)
+                self.assertCountEqual(writer_keys, swa_keys)
                 self.doCleanups()
 
     def test_inconsistent_dcp_rank_is_rejected(self):
