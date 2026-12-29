@@ -760,12 +760,14 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         positions: torch.Tensor,
         raw_metadata: QSAIndexerMetadataProtocol,
         compressed_metadata: QSAIndexerMetadataProtocol,
+        *,
+        allow_fp8: bool = False,
     ) -> bool:
         """Check whether this Indexer layer can dispatch try_qsa_indexer_prepare."""
         inst_d = getattr(self, "__dict__", {})
         idx_fmt = getattr(self, "qsa_indexer_format", None)
         int8 = idx_fmt is QSAIndexerFormat.INT8_DYNAMIC
-        fp8 = idx_fmt is QSAIndexerFormat.FP8_E4M3
+        fp8 = allow_fp8 and idx_fmt is QSAIndexerFormat.FP8_E4M3
         if (
             type(self) is not AscendQSAIndexer
             or any(
@@ -819,9 +821,11 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         raw_metadata: QSAIndexerMetadataProtocol,
         compressed_metadata: QSAIndexerMetadataProtocol,
         num_tokens: int,
+        *,
+        allow_fp8: bool = False,
     ) -> tuple[bool, tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None] | None:
         """Fuse INT8 C8 / FP8 Indexer QLI query quantization and 4:1 key group compression when eligible."""
-        if not self._can_fuse_indexer_prepare(positions, raw_metadata, compressed_metadata):
+        if not self._can_fuse_indexer_prepare(positions, raw_metadata, compressed_metadata, allow_fp8=allow_fp8):
             return None
         comp_cache = self.compressed_key_cache.kv_cache
         fp8_scales = None
@@ -901,7 +905,10 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             if prepared_input is not None:
                 prepared_input = qsa_dynamic_quant_prefix(prepared_input, num_tokens)
         if projected_index_query is None or projected_index_key is None:
-            can_fuse = self._can_fuse_indexer_prepare(positions, raw_metadata, compressed_metadata)
+            allow_fp8 = raw_index_qk is not None
+            can_fuse = self._can_fuse_indexer_prepare(
+                positions, raw_metadata, compressed_metadata, allow_fp8=allow_fp8
+            )
             if raw_index_qk is None and not can_fuse:
                 projection_input = hidden_states if prepared_input is None else prepared_input
                 query, token_k = self.project_qk(projection_input, positions)
@@ -912,7 +919,9 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                     projection_input = hidden_states if prepared_input is None else prepared_input
                     qk, _ = self.index_qk_proj(projection_input)
                 fused_idx = (
-                    self._try_fused_indexer_prepare(qk, positions, raw_metadata, compressed_metadata, num_tokens)
+                    self._try_fused_indexer_prepare(
+                        qk, positions, raw_metadata, compressed_metadata, num_tokens, allow_fp8=allow_fp8
+                    )
                     if can_fuse
                     else None
                 )
