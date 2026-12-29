@@ -690,7 +690,7 @@ def test_request_padding_preserves_seq_len_guard() -> None:
     guarded = buffers.seq_lens.new_full((buffers.seq_lens.numel() + 1,), -17)
     buffers.seq_lens = guarded[:-1]
 
-    for count in (len(case["req_lens"]), 1):
+    for count in (data.input_batch.num_reqs, 1):
         current = {**case, "num_reqs_override": count}
         buffers.query_start_loc.fill_(-1)
         guarded.fill_(-17)
