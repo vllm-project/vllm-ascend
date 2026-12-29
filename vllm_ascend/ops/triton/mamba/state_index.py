@@ -226,13 +226,13 @@ def _fused_gather_conv_ssm_kernel(
     if blk < conv_blocks:
         offs = blk * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offs < conv_elems
-        vals = tl.load(conv_cache_ptr + slot * conv_stride0 + offs, mask=mask & do_load, other=0.0).to(tl.bfloat16)
-        tl.store(conv_ws_ptr + r.to(tl.int64) * conv_elems + offs, vals, mask=mask)
+        conv_vals = tl.load(conv_cache_ptr + slot * conv_stride0 + offs, mask=mask & do_load, other=0.0).to(tl.bfloat16)
+        tl.store(conv_ws_ptr + r.to(tl.int64) * conv_elems + offs, conv_vals, mask=mask)
     else:
         offs = (blk - conv_blocks) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offs < ssm_elems
-        vals = tl.load(ssm_cache_ptr + slot * ssm_stride0 + offs, mask=mask & do_load, other=0.0).to(tl.float32)
-        tl.store(ssm_ws_ptr + r.to(tl.int64) * ssm_elems + offs, vals, mask=mask)
+        ssm_vals = tl.load(ssm_cache_ptr + slot * ssm_stride0 + offs, mask=mask & do_load, other=0.0).to(tl.float32)
+        tl.store(ssm_ws_ptr + r.to(tl.int64) * ssm_elems + offs, ssm_vals, mask=mask)
 
 
 @triton.jit
@@ -260,13 +260,13 @@ def _fused_scatter_conv_ssm_kernel(
     if blk < conv_blocks:
         offs = blk * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offs < conv_elems
-        vals = tl.load(conv_ws_ptr + r.to(tl.int64) * conv_elems + offs, mask=mask, other=0.0)
-        tl.store(conv_cache_ptr + slot * conv_stride0 + offs, vals, mask=mask)
+        conv_vals = tl.load(conv_ws_ptr + r.to(tl.int64) * conv_elems + offs, mask=mask, other=0.0)
+        tl.store(conv_cache_ptr + slot * conv_stride0 + offs, conv_vals, mask=mask)
     else:
         offs = (blk - conv_blocks) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offs < ssm_elems
-        vals = tl.load(ssm_ws_ptr + r.to(tl.int64) * ssm_elems + offs, mask=mask, other=0.0)
-        tl.store(ssm_cache_ptr + slot * ssm_stride0 + offs, vals.to(ssm_cache_ptr.dtype.element_ty), mask=mask)
+        ssm_vals = tl.load(ssm_ws_ptr + r.to(tl.int64) * ssm_elems + offs, mask=mask, other=0.0)
+        tl.store(ssm_cache_ptr + slot * ssm_stride0 + offs, ssm_vals.to(ssm_cache_ptr.dtype.element_ty), mask=mask)
 
 
 def _launch_fused_conv_ssm(
