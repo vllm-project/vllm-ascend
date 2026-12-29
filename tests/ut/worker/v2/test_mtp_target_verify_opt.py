@@ -280,6 +280,7 @@ def _make_sample_runner():
     runner.adaptive_verification = None
     runner.batch_sharder = None
     runner.pcp_manager = None
+    runner.spec_tree = None
     runner.req_states = SimpleNamespace(prefill_len=SimpleNamespace(gpu=torch.zeros(1, dtype=torch.int32)))
     return runner, kwargs
 
