@@ -50,7 +50,7 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.memory import (
     SafeP2PDeliveryError,
 )
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend import (
-    AscendDeferredStoreBackend,
+    AscendMooncakeEmbeddingStoreBackend,
 )
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.transfer import (
     AscendMooncakeTransfer,
@@ -60,7 +60,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 
-_TRANSFER_WORKERS = 4
+_GET_P2P_WORKERS = 4
 # Store-borrowed slabs and uncertain transfers retain their EC-side owners
 # until process exit, alongside the native Store-side owners.
 _PROCESS_LIFETIME_EC_OWNERS: list[tuple[Any, Any]] = []
@@ -155,7 +155,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         # this constructor returns. Reuse control/lifecycle initialization and
         # replace device objects before services, registration or native I/O.
         super().__init__(vllm_config)
-        self._output_store: AscendDeferredStoreBackend | None = None
+        self._output_store: AscendMooncakeEmbeddingStoreBackend | None = None
         self._buffer_device = config.buffer_device
         self._transfer = AscendMooncakeTransfer(get_ip(), device_index)
         self._consumer_memory = AscendConsumerMemoryPool(
@@ -174,7 +174,9 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             allocator=AscendContiguousAllocator(config.pool_size),
         )
         self._producer_pushes = AscendProducerPushManager(self._push_ready.set)
-        self._get_executor = ThreadPoolExecutor(max_workers=_TRANSFER_WORKERS, thread_name_prefix="ec-mooncake-get-p2p")
+        self._get_p2p_executor = ThreadPoolExecutor(
+            max_workers=_GET_P2P_WORKERS, thread_name_prefix="ec-mooncake-get-p2p"
+        )
         self._use_store_independent_te = False
         self._control_thread = threading.local()
 
@@ -199,11 +201,11 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         identifiers: dict[str, str],
         payloads: dict[str, torch.Tensor],
     ) -> list[Future[None]]:
-        """Send a complete Store GET batch through the existing push manager."""
+        """Deliver restored payloads directly from the registered NPU pool."""
         loaded = {identifiers[key]: payload for key, payload in payloads.items()}
         future = self._producer_pushes.submit_loaded_batch(
             loaded,
-            self._get_executor,
+            self._get_p2p_executor,
             partial(self._push_batch, loaded_payloads=loaded),
         )
         return [future] if future is not None else []
@@ -247,7 +249,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             output_store.shutdown()
             raise
 
-    def _initialize_output_store(self) -> AscendDeferredStoreBackend:
+    def _initialize_output_store(self) -> AscendMooncakeEmbeddingStoreBackend:
         """Initialize the selected engine topology and bind the fixed slab."""
 
         from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend import (
@@ -284,7 +286,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             if staging is None:
                 raise RuntimeError("Producer staging slab is unavailable")
             store_client.bind_staging_buffer(staging)
-            return AscendDeferredStoreBackend(
+            return AscendMooncakeEmbeddingStoreBackend(
                 store_client,
                 namespace,
                 max_pending_items=max_items,
@@ -306,7 +308,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
                     self._store_loader.shutdown()
             except BaseException as error:
                 get_error = error
-            self._get_executor.shutdown(wait=True)
+            self._get_p2p_executor.shutdown(wait=True)
             super().close()
         finally:
             self._retain_native_owners()
@@ -326,9 +328,9 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         """Keep uncertain native users alive and wake blocked allocators."""
         self._producer_memory.poison()
         _PROCESS_LIFETIME_EC_OWNERS.append((self._transfer, (self._producer_memory, *owners)))
-        deferred_store = getattr(self, "_output_store", None)
-        if deferred_store is not None:
-            deferred_store.store_client._poison(owners)
+        store = getattr(self, "_output_store", None)
+        if store is not None:
+            store.store_client._poison(owners)
 
     def _write_staged_sources(
         self,
@@ -369,9 +371,9 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
                 [tensor.nbytes for tensor, _ in items],
             )
 
-        deferred_store = getattr(self, "_output_store", None)
+        store = getattr(self, "_output_store", None)
         try:
-            if deferred_store is not None and staged.regions:
+            if store is not None and staged.regions:
                 indices = [i for i, header in enumerate(staged.headers) if header is not None]
 
                 def retain_put(selected: list[int]) -> Callable[[bool], None]:
@@ -385,7 +387,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
 
                     return release
 
-                deferred_store.submit_deferred(
+                store.submit_deferred(
                     [pushes[i].spec.mm_hash for i in indices],
                     [staged.tensors[i] for i in indices],
                     retain=retain_put,
@@ -519,7 +521,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
     ) -> None:
         """Send loaded or staged payloads while preserving Store and P2P ownership."""
         started_at = time.monotonic()
-        deferred_store = getattr(self, "_output_store", None)
+        store = getattr(self, "_output_store", None)
         failure: Exception | None = None
         reads_settled = True
         written, duration = 0, 0.0
@@ -560,8 +562,8 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             self._producer_pushes.settle_all(pushes)
             self._abandon_pushes(pushes)
         finally:
-            if deferred_store is not None:
-                deferred_store.submit_deferred([push.spec.mm_hash for push in pushes])
+            if store is not None:
+                store.submit_deferred([push.spec.mm_hash for push in pushes])
             if failure is not None:
                 self._producer_pushes.fail(pushes, failure)
                 if loaded_payloads is not None:

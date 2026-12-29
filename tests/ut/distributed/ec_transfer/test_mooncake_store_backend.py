@@ -6,14 +6,14 @@ import pytest
 import torch
 
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import store_backend as module
-from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend import AscendDeferredStoreBackend
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend import AscendMooncakeEmbeddingStoreBackend
 
 
 def test_core_deferred_put_queries_once_and_releases_shared_readers():
     client = MagicMock()
     client.batch_exists.return_value = [True, False]
     client.put_registered_tensors.return_value = [0]
-    backend = AscendDeferredStoreBackend(client, "namespace", max_pending_bytes=1024)
+    backend = AscendMooncakeEmbeddingStoreBackend(client, "namespace", max_pending_bytes=1024)
     backend.prepare_saves(dict.fromkeys(("first", "second")))
     first, second = torch.ones(1, 32), torch.zeros(1, 32)
     backend.save_output("first", first)
@@ -52,7 +52,7 @@ def test_core_limits_refund_pool_and_fallback_preserves_original_tensor():
     client = MagicMock()
     client.batch_exists.return_value = [False]
     client.exists.return_value = False
-    backend = AscendDeferredStoreBackend(
+    backend = AscendMooncakeEmbeddingStoreBackend(
         client, "ns", max_pending_bytes=4096, max_pending_items=2, max_put_pool_bytes=256
     )
     backend.prepare_saves(dict.fromkeys(("a", "b", "c")))
@@ -110,7 +110,7 @@ def test_core_admission_cannot_publish_before_npu_event_is_bound():
     tensor.is_contiguous.return_value = True
     tensor.untyped_storage.return_value = backing.untyped_storage()
     client.exists.return_value = False
-    backend = AscendDeferredStoreBackend(client, "ns", max_pending_bytes=4096)
+    backend = AscendMooncakeEmbeddingStoreBackend(client, "ns", max_pending_bytes=4096)
     backend.prepare_saves({"image": None})
     entered, finish, attempted = Event(), Event(), Event()
 

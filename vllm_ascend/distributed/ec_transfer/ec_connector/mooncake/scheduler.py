@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Use core demand admission with Worker-owned NPU pool receive addresses."""
+"""Reuse core cache admission; let the Worker allocate NPU receive buffers."""
 
 from __future__ import annotations
 

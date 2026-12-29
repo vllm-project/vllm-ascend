@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Store engine setup, deferred publication and asynchronous ownership."""
+"""Ascend Store setup and NPU publication readiness."""
 
 from __future__ import annotations
 
@@ -158,7 +158,7 @@ def create_ascend_mooncake_embedding_store_client(
     )
 
 
-class AscendDeferredStoreBackend(MooncakeEmbeddingStoreBackend):
+class AscendMooncakeEmbeddingStoreBackend(MooncakeEmbeddingStoreBackend):
     """Reuse core publication state and budgets, adapting only NPU readiness."""
 
     store_client: AscendMooncakeEmbeddingStoreClient

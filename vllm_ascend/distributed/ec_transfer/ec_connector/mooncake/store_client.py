@@ -77,9 +77,8 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
             max_workers=1,
             thread_name_prefix="ec-mooncake-get-completion",
         )
-        # Called synchronously after validating a whole GET chunk, before
-        # submitting its cache copies. One callback preserves native P2P
-        # batching instead of scheduling one executor task per Store object.
+        # Called after payload validation and before cache copies. Returned
+        # Futures retain the pool memory until direct P2P readers finish.
         self.on_get_payloads: Callable[[dict[str, torch.Tensor]], list[Future[None]]] | None = None
 
     def load_tensors(

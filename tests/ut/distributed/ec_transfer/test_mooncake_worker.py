@@ -12,7 +12,7 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import (
     worker as worker_module,
 )
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend import (
-    AscendDeferredStoreBackend,
+    AscendMooncakeEmbeddingStoreBackend,
 )
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.worker import (
     AscendECMooncakeWorker,
@@ -47,7 +47,7 @@ def _make_lifecycle_worker() -> AscendECMooncakeWorker:
     worker = object.__new__(AscendECMooncakeWorker)
     worker.is_producer = True
     worker._store_loader = None
-    worker._get_executor = MagicMock()
+    worker._get_p2p_executor = MagicMock()
     worker._output_store = None
     worker._producer_memory = MagicMock()
     worker._producer_memory.capacity = 1024
@@ -118,7 +118,7 @@ def _make_capacity_worker(capacity):
     ]
     store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
     store.batch_put_from_multi_buffers.side_effect = lambda keys, *args: [0] * len(keys)
-    worker._output_store = backend = AscendDeferredStoreBackend(client, "namespace", max_pending_bytes=8192)
+    worker._output_store = backend = AscendMooncakeEmbeddingStoreBackend(client, "namespace", max_pending_bytes=8192)
     return worker, backend, store
 
 
@@ -224,7 +224,7 @@ def test_unknown_write_in_later_wave_retains_lease_and_never_notifies():
         del worker_module._PROCESS_LIFETIME_EC_OWNERS[retained:]
 
 
-def test_direct_get_batch_writes_multiple_payloads_in_one_native_call():
+def test_loaded_pool_payloads_share_one_p2p_write():
     from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import ECMooncakePushSpec
 
     from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.worker import AscendProducerPushManager
@@ -289,22 +289,22 @@ def test_direct_get_batch_writes_multiple_payloads_in_one_native_call():
     assert not manager.pending
 
 
-def test_shutdown_keeps_direct_send_dependencies_alive_until_async_get_settles():
+def test_shutdown_drains_store_loads_before_p2p_dependencies():
     worker = _make_lifecycle_worker()
     worker._retain_native_owners = MagicMock()
     worker._store_loader = MagicMock()
-    worker._get_executor = MagicMock()
+    worker._get_p2p_executor = MagicMock()
     order = []
 
     def finish_get():
         order.append("get")
         worker._control_executor.shutdown.assert_not_called()
-        worker._get_executor.shutdown.assert_not_called()
+        worker._get_p2p_executor.shutdown.assert_not_called()
         worker._control_client.close.assert_not_called()
         raise RuntimeError("fatal GET")
 
     worker._store_loader.shutdown.side_effect = finish_get
-    worker._get_executor.shutdown.side_effect = lambda **kwargs: order.append("send")
+    worker._get_p2p_executor.shutdown.side_effect = lambda **kwargs: order.append("send")
     with pytest.raises(RuntimeError, match="fatal GET"):
         worker.close()
     assert order == ["get", "send"]

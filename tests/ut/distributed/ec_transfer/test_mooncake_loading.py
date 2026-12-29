@@ -13,7 +13,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client impor
 from tests.ut.distributed.ec_transfer.test_mooncake_store_client import _client
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import store_client as client_module
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.loading import AscendStoreLoadWorker
-from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend import AscendDeferredStoreBackend
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend import AscendMooncakeEmbeddingStoreBackend
 
 
 @pytest.fixture
@@ -35,7 +35,7 @@ def pool_get():
         return list(sizes)
 
     native.batch_get_into.side_effect = get
-    backend = AscendDeferredStoreBackend(client, "namespace", max_pending_bytes=4096)
+    backend = AscendMooncakeEmbeddingStoreBackend(client, "namespace", max_pending_bytes=4096)
     executor = AscendStoreLoadWorker(client, "namespace")
     empty = torch.empty
     with patch.object(torch, "empty", side_effect=lambda *a, **kw: empty(*a, **{**kw, "device": "cpu"})):

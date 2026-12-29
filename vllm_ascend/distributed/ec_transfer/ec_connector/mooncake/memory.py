@@ -82,9 +82,6 @@ class AscendConsumerMemoryPool(ConsumerMemoryPool):
         transfer: MooncakeTransfer,
         allocator: AscendContiguousAllocator,
     ) -> None:
-        # The exact #56242 baseline does not accept an injected allocator.
-        # Replace the unprepared default allocator immediately after upstream
-        # initializes the pool's lifecycle bookkeeping.
         """Use the Ascend allocator with upstream receive-buffer bookkeeping."""
         super().__init__(capacity, transfer)
         self._allocator = allocator
@@ -110,7 +107,6 @@ class AscendProducerMemoryPool(ProducerMemoryPool):
         transfer: MooncakeTransfer,
         allocator: AscendContiguousAllocator,
     ) -> None:
-        # The exact #56242 baseline does not accept an injected allocator.
         """Initialize fixed staging storage and allocation waiters."""
         super().__init__(capacity, transfer)
         self._allocator = allocator

@@ -30,7 +30,7 @@ def _producer_config():
 
 
 @pytest.mark.parametrize("kind", ["hit", "lookup_miss", "get_miss", "oversized"])
-def test_pool_scheduler_loads_capacity_prefix_then_remaining_image(request, kind):
+def test_selected_images_share_core_reservations_and_report_per_image(request, kind):
     from vllm.distributed.ec_transfer.ec_connector.mooncake import scheduler as core_scheduler
     from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import ECMooncakeWorkerMetadata
     from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
@@ -142,7 +142,7 @@ def test_explicit_cpu_prefetch_is_rejected_without_mutating_engine_config():
     assert config.ec_transfer_config.ec_connector_extra_config["store_prefetch"] is False
 
 
-def test_real_factory_resolves_ascend_worker_with_core_store_scheduler():
+def test_factory_resolves_ascend_connector():
     from vllm.config import ECTransferConfig
 
     from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.scheduler import AscendECMooncakeScheduler
@@ -154,7 +154,7 @@ def test_real_factory_resolves_ascend_worker_with_core_store_scheduler():
         assert connector_module.AscendECMooncakeScheduler is AscendECMooncakeScheduler
 
 
-def test_real_worker_constructs_without_a_core_cpu_loader():
+def test_worker_uses_core_load_lifecycle_with_npu_adapter():
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
     from vllm.distributed.ec_transfer.ec_connector.mooncake import worker as core_worker
 
