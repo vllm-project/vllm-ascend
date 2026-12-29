@@ -16,6 +16,8 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+from collections.abc import Sequence
+
 import torch
 from vllm.triton_utils import triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -24,6 +26,7 @@ from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm_ascend.ops.triton.block_table.compute_slot_mappings import (
     _compute_slot_mappings_kernel,
 )
+from vllm_ascend.worker.v2.kvpp_blocks import KVPPBlockTable
 
 _SLOT_MAPPING_VIEW_CACHE_SIZE = 32
 
@@ -32,6 +35,7 @@ class AscendBlockTables(BlockTables):
     """Block table for Ascend NPUs."""
 
     block_sizes_tensor: torch.Tensor
+    kvpp_blocks: KVPPBlockTable | None = None
 
     def __init__(
         self,
@@ -96,6 +100,14 @@ class AscendBlockTables(BlockTables):
         view = slot_mappings if slot_mappings.shape[1] == num_tokens_padded else slot_mappings[:, :num_tokens_padded]
         views_by_size[num_tokens_padded] = view
         return view
+
+    def append_block_ids(self, req_index: int, new_block_ids: tuple[Sequence[int], ...], overwrite: bool) -> None:
+        super().append_block_ids(req_index, new_block_ids, overwrite)
+        if self.kvpp_blocks is not None:
+            # The parent has checked the row capacity and advanced its host cursor.
+            ids = new_block_ids[0]
+            end = int(self.num_blocks.np[0, req_index])
+            self.kvpp_blocks.update(req_index, end, ids, overwrite, self.redirect_writes_to_null_block)
 
     def compute_slot_mappings(
         self,

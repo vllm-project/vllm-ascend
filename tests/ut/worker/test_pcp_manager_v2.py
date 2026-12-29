@@ -1685,4 +1685,7 @@ def test_draft_uses_own_padding_and_slots_but_keeps_global_kvpp_history(mode, du
     assert kwargs["num_actual_tokens"] == 5
     assert kwargs["num_input_tokens"] == draft_extent
     assert kwargs["slot_mappings"] is draft_slots
-    assert state.kvpp_runtime.prepare_forward.call_args_list == [call(True), call(not dummy)]
+    assert state.kvpp_runtime.prepare_forward.call_args_list == [
+        call(True, target),
+        call(not dummy, batch if dummy else target),
+    ]

@@ -1365,7 +1365,7 @@ def test_kvpp_history_ignores_padding_and_dummy_work(
     events: list[object] = []
     runner.kvpp = SimpleNamespace(
         scheduler=object() if enabled else None,
-        prepare_forward=lambda history: events.append(("prepare", history)),
+        prepare_forward=lambda history, batch: events.append(("prepare", history)),
         complete_forward=lambda: events.append("complete"),
     )
     state = default.AscendModelState.__new__(default.AscendModelState)

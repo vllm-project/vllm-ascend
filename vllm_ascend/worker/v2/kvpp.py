@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.distributed.kv_transfer import get_kv_transfer_group
@@ -14,6 +14,11 @@ from vllm_ascend.core.kv_cache_placement import (
 )
 from vllm_ascend.distributed.kvpp import BroadcastKVPPTransport
 from vllm_ascend.distributed.parallel_state import get_kvpp_group
+from vllm_ascend.worker.v2.kvpp_blocks import KVPPBlockTable, block_views
+
+if TYPE_CHECKING:
+    from vllm_ascend.worker.v2.block_table import AscendBlockTables
+    from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 
 def _uses_layerwise_store(transfer: Any) -> bool:
@@ -35,8 +40,9 @@ def _uses_layerwise_store(transfer: Any) -> bool:
 class KVPPRuntime:
     """Bind contiguous cache storage to the shared layer prefetch scheduler."""
 
-    def __init__(self, scheduler: KVPPScheduler | None = None) -> None:
+    def __init__(self, scheduler: KVPPScheduler | None = None, tables: AscendBlockTables | None = None) -> None:
         self.scheduler = scheduler
+        self._tables = tables
 
     @classmethod
     def create_from_kv_cache(
@@ -46,6 +52,7 @@ class KVPPRuntime:
         kv_cache_config: Any,
         static_forward_context: dict[str, Any],
         kv_caches: dict[str, Any] | None = None,
+        block_tables: Any = None,
     ) -> KVPPRuntime:
         config = KVPPConfig.from_vllm_config(vllm_config)
         if config.size <= 1:
@@ -62,6 +69,15 @@ class KVPPRuntime:
             raise ValueError("KVPP requires an initialized KVPP allocation plan on kv_cache_config.")
         if not plan.layer_owner_ranks:
             return cls()
+        views: dict[str, list[torch.Tensor]] | None = None
+        packed_blocks = 0
+        if config.active_block_broadcast:
+            if not hasattr(block_tables, "kvpp_blocks") or len(kv_cache_config.kv_cache_groups) != 1:
+                raise ValueError("Active KVPP broadcast requires a single full-attention block table.")
+            if plan.max_active_blocks is None:
+                raise ValueError("Active KVPP broadcast requires a workspace budget.")
+            packed_blocks = min(kv_cache_config.num_blocks, plan.max_active_blocks)
+            views = {}
         layer_buffers = {}
         for name, bundle in plan.layer_bundles.items():
             if name not in plan.layer_owner_ranks:
@@ -74,17 +90,35 @@ class KVPPRuntime:
             # The allocator binds every component to this contiguous layer span.
             raw = torch.empty(0, dtype=torch.int8, device=first.device).set_(storage, base, (size,), (1,))
             layer_buffers[name] = raw
+            if views is not None:
+                views[name] = block_views(raw, bundle, plan.logical_cache_spec, kv_caches, kv_cache_config.num_blocks)
+        if views is not None:
+            block_tables.kvpp_blocks = KVPPBlockTable(
+                block_tables.block_tables[0].gpu.shape,
+                kv_cache_config.kv_cache_groups[0].block_size,
+                kv_cache_config.num_blocks,
+                block_tables.device,
+                packed_blocks,
+            )
         scheduler = KVPPScheduler(
-            transport=BroadcastKVPPTransport(group, plan.layer_owner_ranks, layer_buffers),
+            transport=BroadcastKVPPTransport(group, plan.layer_owner_ranks, layer_buffers, views, packed_blocks),
             attention_layer_names=tuple(layer_buffers),
             layerwise=_uses_layerwise_store(vllm_config.kv_transfer_config),
         )
         for name in layer_buffers:
             static_forward_context[name].impl.layerwise_kv_cache_hook = scheduler
-        return cls(scheduler)
+        return cls(scheduler, block_tables if views is not None else None)
 
-    def prepare_forward(self, has_history: bool) -> None:
+    def prepare_forward(self, has_history: bool, batch: AscendInputBatch | None = None) -> None:
         if self.scheduler is not None:
+            if self._tables is not None:
+                # Warmup writes to the null block, which never carries live KV.
+                has_history = has_history and not self._tables.redirect_writes_to_null_block
+                ids = None
+                if has_history:
+                    assert batch is not None and self._tables.kvpp_blocks is not None
+                    ids = self._tables.kvpp_blocks.select(batch)
+                self.scheduler.transport.block_ids = ids
             self.scheduler.schedule_forward(has_history)
 
     def complete_forward(self) -> None:

@@ -35,9 +35,9 @@ def token_prompt(tokenizer, text, length):
 )
 @wait_until_npu_memory_free()
 def test_kvpp_combined_features():
-    """Compare KVPP off/on outputs with TP, EP, chunk, prefix and MTP."""
+    """Compare KVPP off, full and active outputs with TP, EP, chunk, prefix and MTP."""
     results = []
-    for enabled in (False, True):
+    for enabled, active in ((False, False), (True, False), (True, True)):
         with VllmRunner(
             maybe_model_redirect(MODEL),
             dtype="auto",
@@ -58,7 +58,7 @@ def test_kvpp_combined_features():
             seed=42,
             disable_log_stats=False,
             speculative_config={"method": "mtp", "num_speculative_tokens": 1, "enforce_eager": True},
-            additional_config={"enable_kvpp": enabled},
+            additional_config={"enable_kvpp": enabled, "kvpp_active_block_broadcast": active},
         ) as runner:
             tokenizer = runner.model.get_tokenizer()
             prefix = token_prompt(tokenizer, "Explain how computers store historical information. ", PREFIX_LENGTH)
@@ -79,10 +79,11 @@ def test_kvpp_combined_features():
                 assert len(output.outputs[0].token_ids) == MAX_TOKENS
                 outputs.append(output)
             results.append(outputs)
-    assert [output.prompt_token_ids for output in results[0]] == [output.prompt_token_ids for output in results[1]]
-    check_outputs_equal(
-        outputs_0_lst=[(list(output.outputs[0].token_ids), output.outputs[0].text) for output in results[0]],
-        outputs_1_lst=[(list(output.outputs[0].token_ids), output.outputs[0].text) for output in results[1]],
-        name_0="KVPP off",
-        name_1="KVPP on",
-    )
+    for mode, outputs in zip(("full", "active"), results[1:], strict=True):
+        assert [output.prompt_token_ids for output in results[0]] == [output.prompt_token_ids for output in outputs]
+        check_outputs_equal(
+            outputs_0_lst=[(list(output.outputs[0].token_ids), output.outputs[0].text) for output in results[0]],
+            outputs_1_lst=[(list(output.outputs[0].token_ids), output.outputs[0].text) for output in outputs],
+            name_0="KVPP off",
+            name_1=f"KVPP {mode}",
+        )

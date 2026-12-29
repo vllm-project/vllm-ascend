@@ -179,6 +179,7 @@ class KVPPConfig:
     """Configuration for KV layer parallelism on Ascend."""
 
     size: int = 1
+    active_block_broadcast: bool = False
 
     @classmethod
     def from_vllm_config(cls, vllm_config: VllmConfig) -> KVPPConfig:
@@ -186,12 +187,20 @@ class KVPPConfig:
         enabled = validate_additional_config_bool(
             additional_config.get("enable_kvpp", False), "additional_config.enable_kvpp"
         )
+        active = validate_additional_config_bool(
+            additional_config.get("kvpp_active_block_broadcast", False), "additional_config.kvpp_active_block_broadcast"
+        )
         if not enabled:
+            if active:
+                raise ValueError("kvpp_active_block_broadcast requires enable_kvpp.")
             return cls()
         parallel_config = vllm_config.parallel_config
         # With DCP disabled, MLA caches are replicated after PCP's KV gather.
         # Share layer ownership over that replica domain, not across DP or PP.
-        return cls(size=parallel_config.tensor_parallel_size * parallel_config.prefill_context_parallel_size)
+        size = parallel_config.tensor_parallel_size * parallel_config.prefill_context_parallel_size
+        if active and size <= 1:
+            raise ValueError("kvpp_active_block_broadcast requires a KVPP group of at least two ranks.")
+        return cls(size=size, active_block_broadcast=active)
 
     def validate(self, vllm_config: VllmConfig) -> None:
         parallel_config = vllm_config.parallel_config
@@ -2429,6 +2438,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         "tree_spec_config",
         # Factory-injected: derived from additional_config.enable_kvpp + TP.
         "enable_kvpp",
+        "kvpp_active_block_broadcast",
         "kvpp_config",
         # Factory-only input: materialized by _resolve_dump_config_path and
         # replaced with the validated dump_config_path field below.

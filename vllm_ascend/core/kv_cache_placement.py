@@ -7,6 +7,7 @@ from typing import Any
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -39,6 +40,7 @@ class KVPPPhysicalCachePlan:
     layer_owner_ranks: dict[str, int]
     layer_bundles: dict[str, tuple[str, ...]]
     kvpp_rank: int
+    max_active_blocks: int | None = None
 
     def get_num_blocks(self, available_bytes: int) -> int:
         persistent_bytes = 0
@@ -51,6 +53,14 @@ class KVPPPhysicalCachePlan:
             if owner is not None:
                 scratch_bytes = max(scratch_bytes, size)
         bytes_per_block = persistent_bytes + KVPP_SCRATCH_BUFFER_COUNT * scratch_bytes
+        if self.max_active_blocks is not None and scratch_bytes:
+            # A packed row and its int64 index grow with the cache only until
+            # one global batch can no longer reference all physical blocks.
+            packed_bytes = scratch_bytes + 8
+            blocks = available_bytes // (bytes_per_block + packed_bytes)
+            if blocks < self.max_active_blocks:
+                return blocks
+            available_bytes -= self.max_active_blocks * packed_bytes
         return available_bytes // bytes_per_block if bytes_per_block else 0
 
 
@@ -162,11 +172,20 @@ def create_kvpp_cache_allocation_plan(
         or len({spec.block_size for spec in logical_spec.values()}) > 1
     ):
         raise ValueError("KVPP requires one full-attention cache group with a common block size.")
+    max_active_blocks = None
+    if logical_spec and KVPPConfig.from_vllm_config(vllm_config).active_block_broadcast:
+        # Count partial tails per request, before PCP partitioning. Only
+        # computed history is sent, so speculative lookahead adds no rows.
+        block_size = next(iter(logical_spec.values())).block_size
+        max_active_blocks = vllm_config.scheduler_config.max_num_seqs * cdiv(
+            vllm_config.model_config.max_model_len, block_size
+        )
     return KVPPPhysicalCachePlan(
         logical_cache_spec=logical_spec,
         layer_owner_ranks=map_kvpp_layers_to_owners(vllm_config, logical_spec),
         layer_bundles=build_layer_cache_bundles(logical_spec, find_draft_layers(vllm_config, logical_spec)),
         kvpp_rank=kvpp_rank,
+        max_active_blocks=max_active_blocks,
     )
 
 

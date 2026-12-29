@@ -704,6 +704,7 @@ class NPUModelRunner(GPUModelRunner):
             vllm_config=self.vllm_config,
             kv_cache_config=self.kv_cache_config,
             static_forward_context=self.compilation_config.static_forward_context,
+            block_tables=self.block_tables,
         )
         self.model_state.kvpp_runtime = self.kvpp
 

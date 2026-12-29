@@ -532,6 +532,10 @@ An example of additional configuration is as follows:
 
 ### KV pipeline parallelism (KVPP)
 
+| Key | Type | Default | Values | Behavior |
+| --- | --- | --- | --- | --- |
+| `kvpp_active_block_broadcast` | bool | `false` | `true`, `false` | With `enable_kvpp=true`, TP × PCP greater than one and a single full-attention cache group, send only the physical blocks containing prior KV for the scheduled batch. Leave disabled for whole-layer broadcasts. |
+
 Set `enable_kvpp: true` in `--additional-config` to distribute persistent KV-cache layers across TP and PCP ranks within the same DP replica and PP stage. The group size is TP × PCP: TP4 + PCP2 uses eight ranks, and TP1 + PCP2 also enables KVPP. DP replicas and PP stages use separate groups.
 
 KVPP supports non-hybrid MLA/SFA models with eager execution or `PIECEWISE` graphs. Full graph modes and DCP are not supported. For `PIECEWISE`, set `--compilation-config '{"cudagraph_mode":"PIECEWISE"}'`; for eager execution, use `--enforce-eager` instead.
