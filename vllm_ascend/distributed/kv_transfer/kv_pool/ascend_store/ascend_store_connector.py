@@ -480,6 +480,18 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         return transfer
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        # Freeze the process heap once per layerwise worker connector on its first request
+        # to avoid scanning long-lived objects during large KV transfers.
+        if (
+            self.use_layerwise
+            and self.connector_worker is not None
+            and getattr(connector_metadata, "requests", None)
+            and not getattr(self, "_frc_frozen", False)
+        ):
+            from vllm.utils.gc_utils import freeze_gc_heap
+
+            freeze_gc_heap()
+            self._frc_frozen = True
         super().bind_connector_metadata(connector_metadata)
         if self.shared_pool_enabled:
             self._get_shared_transfer().prepare_step(connector_metadata)
