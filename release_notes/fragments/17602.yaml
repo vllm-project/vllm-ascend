@@ -2,11 +2,7 @@ pr: 17602
 entries:
   - category: performance
     text: >-
-      Improved gated normalization with adaptive row tiling and single-group
-      parameter reuse on Ascend configurations with at least 192 KiB of UB,
-      adapting persistent execution to the runtime vector-core count.
-      Eligible BF16 RMSNorm with SiLU post-gating supports smaller row tiles
-      through 8192 channels per group. FP32 normalization parameters can use eligible
-      adaptive row tiles with lower-precision activations. LayerNorm excludes padded
-      columns from its reductions. Grouped inputs use adaptive BASE tiles when eligible
-      and retain BASE/BM64 otherwise. No configuration change is required.
+      Gated LayerNorm and RMSNorm now adapt row tiles to input size and available
+      on-chip memory. Single-group inputs can reuse weights across tiles, including
+      with packed 3D gates and mixed-precision parameters. LayerNorm now excludes
+      padded columns from its reductions. No configuration change is required.

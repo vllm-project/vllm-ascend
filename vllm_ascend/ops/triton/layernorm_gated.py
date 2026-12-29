@@ -27,26 +27,23 @@ GROUPED_BASE_BM_CAP = 16
 BASE_BM_CAP = 32
 HOIST_BM_CAP = 32
 
-# Resource estimates are calibrated against B3 evidence, independently of P.
-# P comes from the initialized runtime; it controls workload selection and grid.
-# The existing UB getter may supply its compatibility default, not SoC identity.
-# Larger reported capacities do not expand the calibrated budget or mode scope.
+# Use a fixed B3-calibrated budget on devices reporting at least 192 KiB
+# through the shared UB getter (including its compatibility default).
+# The runtime vector-core count P controls workload selection and grid size.
 CALIBRATED_UB_BYTES = 192 * 1024
-# Each route's width feasibility follows its estimate; no separate BN whitelist.
+# Each route derives its supported width from the UB estimate.
 # At BN16384 even the lightest BM1 exceeds the budget: BASE 264 / HOIST 328 KiB.
 
-# Effective working-set model in bytes, not exact compiler allocation or a bound:
+# Estimated working set in bytes:
 # F = 4*BM*BN (FP32 matrix), V = 4*BN (parameter vector). Charge C = 2*BM*BN
 # if any of X, Z or output uses FP16/BF16, otherwise C = 0.
-# Parameter vectors compute in FP32 regardless of their storage dtype; an FP32
-# weight must not turn a BF16 activation tile into an FP32-input estimate.
+# Parameter vectors use FP32 independently of activation dtype.
 # BASE  = (3+z)*F + (1+z*(1-p))*C + (1+b)*V + R
 # HOIST = (5+2*z+b)*F + (1+int(z or b))*C + R
 # z/b/p mean gate/bias/normalize-before-gate. Coefficients summarize live stages
 # and backend reuse assumptions, calibrated against compile/device evidence.
-# HOIST's broadcast parameters are included in F; do not count them again as V.
-# R covers unmodeled statistics, alignment and scratch. 8 KiB is an empirical
-# reserve, not a measured fixed compiler overhead or a uniquely fitted value.
+# F includes broadcast parameters for HOIST. R reserves 8 KiB for
+# statistics, alignment and temporary storage based on B3 measurements.
 UB_RESERVE_BYTES = 8 * 1024
 
 # Empirical B3 tuning. Scale BASE tiles with K = ceil(P/4): BM8 improves

@@ -10,10 +10,10 @@
     - RMSNorm: `rstd = rsqrt(sum(x^2) / N_group + eps)`, `y = x * rstd * weight + bias`; bias is omitted when absent.
     - With gate tensor `z`, use `gate(z) = z * sigmoid(z)` for `swish`/`silu`, or `sigmoid(z)` for `sigmoid`. Apply `x *= gate(z)` before normalization when `norm_before_gate=False`, or `y *= gate(z)` after the affine transform when true.
 - **Algorithm flow**:
-  1. Select a row tile and execution path, and allocate output and statistics.
+  1. Select a row tile and schedule, reuse or allocate the output, and allocate statistics.
   2. BASE processes one row tile per program. HOIST loads weight and optional bias once per program and reuses them in a grid-stride row loop.
   3. Normalize, apply affine transformation and optional gating, then store masked outputs and group-major statistics. LayerNorm masks padded columns before reduction and divides by the actual group width.
-- **Callers**: `AscendRMSNormGated` in `vllm_ascend/ops/layernorm.py` uses `LayerNormFn` to flatten leading dimensions, call this wrapper and restore the output shape. On GDN's direct-output `forward_oot` path, input rows are flattened to `[T*H_local,D_v]`. The unit-last-stride 3D gate is preserved without copying. The norm-scatter branch uses a separate kernel. FLA's separately registered `FusedRMSNormGated` is a different path.
+- **Callers**: On GDN's direct-output path, `AscendRMSNormGated.forward_oot` uses `LayerNormFn` to flatten activations to `[T*H_local,D_v]`, preserve the 3D gate view and restore the output shape.
 - **Supported modes**: Forward inference on Atlas A2, Atlas A3 and 950PR/950DT (A5), LayerNorm or RMSNorm, optional gate/bias and both gate orders. All devices share the resource and workload rules below.
 
 ## Parameters
@@ -36,24 +36,21 @@ Pass `bias=None` to omit the bias. Arguments after `eps` have defaults.
 
 ## Constraints
 
-- Input `x` is `[M,N]` with positive `M` and `N_group`; `N` must be divisible by `group_size`. `group_size=None` normalizes the full row. Define `G=N/N_group`; `weight` and optional `bias` have shape `[N]`, and optional `out` matches `x`. Gate `z` matches `x` or is `[T,H,N]` with `T*H=M`; both kernels use separate token and head strides for 3D gates. All tensors require unit last-dimension stride.
-- Each tensor may independently use fp16, bf16 or fp32. The working-set model charges conversion space unless `x`, optional `z` and `out` are all fp32. Device compatibility and non-overlapping output storage are caller preconditions; supplied `out` is overwritten and reused, while inputs and parameters remain unchanged.
-- Adaptive BASE supports one or more groups; HOIST requires one group. For 3D gates, row `r` reads token `r // H` and head `r % H`. The wrapper first checks a conservative stride bound for narrow single-group inputs. The full check uses `max(head_stride, ceil(token_stride / H))` for the gate. Both require a known positive vector-core count `P`, UB capacity of at least 192 KiB, and signed 32-bit offsets including padded lanes and actual row strides. Other inputs retain BASE/BM64 and its upstream resource limitations. BASE also retains the `65536 / element_size` feature-width guard.
-- In the NPU branch, the wrapper calls the existing cached `init_device_properties_triton()` before reading P and UB. Device properties are queried only while the cache is uninitialized. The shared UB getter retains its existing detection/default behavior, including the 192 KiB compatibility default. Initialization/query errors propagate.
-- Graph capture and replay are managed by the caller. Replay reuses captured execution rather than rerunning the Python selector.
-- Statistics are fp32 in group-major layout `group*M+row`; RMSNorm returns `mean=None`. Use finite floating inputs and positive finite `eps`. This module has no backward implementation.
+- Use positive row and group sizes with `N` divisible by `N_group`. All tensors require unit last stride and may independently use fp16, bf16 or fp32. Use finite inputs, positive finite `eps` and compatible devices. Supply non-overlapping output storage. The wrapper reuses `out` and preserves inputs and parameters.
+- The NPU wrapper calls the cached `init_device_properties_triton()` before reading `P` and UB capacity. The shared UB getter includes a 192 KiB compatibility default. Initialization and query errors propagate.
+- Adaptive scheduling requires positive `P`, at least 192 KiB of reported UB and signed 32-bit offsets for all accesses, including padded lanes. Inputs outside these limits use the original BASE/BM64 path with its existing UB limits. BASE retains the `65536 / element_size` feature-width guard.
+- Statistics use group-major indexing (`group * M + row`). Graph replay reuses the schedule selected at capture. The wrapper supports forward inference only.
 
 ## Origin and Differences
 
 - **Origin**: Extends the vLLM Ascend gated normalization forward kernel, adapted from Flash Linear Attention and the Triton LayerNorm tutorial.
 - **Differences**:
-    - Independently selects the largest power-of-two row tile fitting the fixed 192 KiB budget using an empirical working-set estimate. Single-group tiles are capped at BM32 and grouped BASE at BM16; the original fallback remains BASE/BM64. The coefficients and 8 KiB reserve are empirical, not compiler allocation measurements; larger reported capacities do not enlarge the budget. See the constants and formulas in `layernorm_gated.py`.
-    - For one group, let `K = ceil(P / 4)`. BASE targets BM8 through `8*K` rows, BM16 through `16*K`, then BM32, subject to UB and padded-offset limits. The padded offsets must first fit at the resource-limited BM capped at 16. Grouped BASE uses that tile. For a single group, if increasing to BM32 would overflow, BASE keeps the smaller tile.
-    - For one group, use HOIST if `ceil(M / BASE_BM) > P` and its own tile fits the UB and offset limits. This caps the number of programs at P while allowing each program to process multiple tiles. The decision uses the selected BASE tile even if HOIST needs a smaller one. HOIST launches `min(P, ceil(M / HOIST_BM))` programs. At P=40 and BASE_BM=32, M=1280 stays on BASE and M=1281 switches when HOIST is eligible.
-    - At BN up to 128, both BM32 caps fit the model even with conversion, bias and gating before normalization. The wrapper derives this width once and skips per-call tile sizing when the offset bound also fits. Otherwise it runs the full selection logic.
-    - When a packed token has exactly one row tile of heads, both kernels address the token directly using the tile index. Other head counts use per-row token and head indices.
-    - Uses the existing cached device initializer and getters, preserving the public signature, activation aliases and statistics layout.
-    - Both LayerNorm kernels explicitly clear padded columns before the mean reduction, including after pre-gating.
+    - BASE and HOIST each select the largest power-of-two tile that fits a fixed 192 KiB budget, up to BM32. The working-set model and its 8 KiB reserve are calibrated against B3 compilation and device results. The model budgets conversion space unless all activation tensors (`x`, optional `z` and `out`) use fp32. See `_ub_cost` in `layernorm_gated.py`.
+    - BASE first checks padded offsets at the resource-limited tile capped at BM16. Grouped inputs use this tile. For one group, let `K = ceil(P / 4)`. BASE targets BM8 through `8*K` rows, BM16 through `16*K`, then BM32 within the resource limit. If BM32 overflows the offset range, BASE keeps the smaller tile.
+    - For one group, HOIST takes over when `M > P * BASE_BM` and its tile meets the UB and offset limits. It launches `min(P, ceil(M / HOIST_BM))` programs. With P=40 and BASE_BM=32, one wave covers 1,280 rows. A 32-head packed gate crosses that limit at 41 tokens (1,312 rows).
+    - For single-group inputs through BN128, both BM32 tiles fit every modeled mode. A conservative stride check lets the wrapper skip per-call sizing when offsets fit.
+    - Both kernels address 3D gates using token and head strides. When `H=BM`, the tile index identifies the token directly. Otherwise row `r` maps to token `r // H` and head `r % H`.
+    - LayerNorm clears padded columns after optional pre-gating and before reducing the mean.
 
 ## Test Cases
 
