@@ -53,9 +53,15 @@ for raw in ({}, {"selected_kv_config": {"enabled": False}}):
     vc = ns(additional_config=raw)
     assert not SelectedKVConfig.is_enabled(cfg) and not SelectedKVConfig.is_enabled_in_vllm_config(vc)
     cfg.selected_kv_config.validate_deployment(vc, cfg)
+# AscendConfig imports the MegaTree configuration at module scope.
+observed = (attempts | set(sys.modules)) - {
+    "vllm_ascend.attention",
+    "vllm_ascend.attention.tree_attention",
+    "vllm_ascend.attention.tree_attention.common_tree",
+}
 for r in ("vllm.config", "vllm.distributed.kv_transfer", "vllm_ascend.distributed.kv_transfer",
           "vllm_ascend.attention", "vllm_ascend.worker"):
-    assert not any(n == r or n.startswith(r + ".") for n in attempts | set(sys.modules)), r"""
+    assert not any(n == r or n.startswith(r + ".") for n in observed), r"""
     subprocess.run([sys.executable, "-c", script], check=True, timeout=30)
 
 
