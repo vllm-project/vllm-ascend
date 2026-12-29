@@ -1,0 +1,10 @@
+pr: 29016
+entries:
+  - category: performance
+    hardware: [A2, A3]
+    text: >-
+      Reduced QSA sparse-attention prefill and decode overhead on Atlas A2 and
+      Atlas A3 for Qwen4-35B-A3B and Qwen3.8-Flash-Next INT8 C8 deployments by
+      fusing multi-head Union sparse-input broadcast and writing gated attention
+      outputs directly without intermediate copy kernels (saving ~130 us per QSA
+      layer on Atlas A3 128K chunked prefill without configuration changes).
