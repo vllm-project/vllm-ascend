@@ -119,14 +119,16 @@ def test_config_modules_do_not_load_vllm_config():
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
-def test_draft_tp_prefetch_bytes():
+def test_draft_tp_prefetch_bytes() -> None:
     import pytest
 
-    assert AscendConfig().draft_tp_prefetch_bytes == 0
-    assert AscendConfig(draft_tp_prefetch_bytes=512).draft_tp_prefetch_bytes == 512
+    offload = SparseKVOffloadConfig()
+    assert AscendConfig(sparse_kv_offload_config=offload).draft_tp_prefetch_bytes == 0
+    config = AscendConfig(sparse_kv_offload_config=offload, draft_tp_prefetch_bytes=512)
+    assert config.draft_tp_prefetch_bytes == 512
     for value in (-512, 511, True, "512"):
-        with pytest.raises(ValueError):
-            AscendConfig(draft_tp_prefetch_bytes=value)
+        with pytest.raises(ValidationError, match="draft_tp_prefetch_bytes"):
+            AscendConfig(sparse_kv_offload_config=offload, draft_tp_prefetch_bytes=value)
 
 
 class TestAscendLogConfig(TestBase):
