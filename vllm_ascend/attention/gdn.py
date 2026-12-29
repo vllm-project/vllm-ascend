@@ -20,6 +20,7 @@ from inspect import signature
 
 import torch
 import torch_npu
+from vllm.logger import init_logger
 from einops import rearrange
 from fla_npu.ops.ascendc import (
     causal_conv1d_fn,
@@ -65,6 +66,8 @@ from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
 from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import gdn_layer_norm_scatter_npu
 from vllm_ascend.utils import npu_stream_switch
+
+logger = init_logger(__name__)
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _GDN_BA_STREAM: torch.npu.Stream | None = None
@@ -1499,15 +1502,96 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output_fake(
     return None
 
 
-@eager_break_during_capture
-def qwen_gdn_packed_attention_core_norm_with_output(
-    mixed_qkvz: torch.Tensor,
-    mixed_ba: torch.Tensor,
-    core_attn_out: torch.Tensor,
-    layer_name: str,
-    is_prefill: bool,
-) -> None:
-    layer = get_forward_context().no_compile_layers[layer_name]
+from vllm_ascend.models.qwen4_exp.p2_capture import (
+    MetaKeyInterner,
+    allow_triton_block_batching_during_capture,
+    get_p2_graph_pool,
+    seq_digest as _p2_seq_digest,
+    tensor_key as _p2_tensor_key,
+)
+
+_P2_STATS = {"gdn_capture": 0, "gdn_replay": 0, "gdn_fallback": 0}
+_P2_GDN_META_INTERNER = MetaKeyInterner(64)
+_P2_GDN_META_CACHE: dict[int, tuple[object, int]] = {}
+
+
+def _p2_gdn_pool():
+    return get_p2_graph_pool()
+
+
+def _p2_gdn_enabled(layer) -> bool:
+    flag = getattr(layer, "_p2_gdn_capture_enabled", None)
+    if flag is None:
+        try:
+            from vllm_ascend.ascend_config import get_ascend_config
+
+            flag = bool(
+                getattr(
+                    get_ascend_config().ascend_compilation_config,
+                    "enable_prefill_piecewise_gdn_capture",
+                    False,
+                )
+            )
+        except Exception:
+            flag = False
+        layer._p2_gdn_capture_enabled = flag
+    return flag
+
+
+def _p2_gdn_meta_raw_key(meta, pre, chunk, conv):
+    return (
+        meta.num_prefills,
+        meta.num_decodes,
+        getattr(meta, "num_spec_decodes", 0),
+        meta.num_prefill_tokens,
+        meta.num_decode_tokens,
+        meta.num_actual_tokens,
+        _p2_tensor_key(getattr(meta, "prefill_query_start_loc", None)),
+        _p2_tensor_key(getattr(meta, "prefill_state_indices", None)),
+        _p2_tensor_key(getattr(meta, "prefill_has_initial_state", None)),
+        _p2_tensor_key(getattr(meta, "non_spec_query_start_loc", None)),
+        _p2_tensor_key(getattr(meta, "non_spec_state_indices_tensor", None)),
+        _p2_tensor_key(getattr(conv, "query_start_loc", None)),
+        _p2_tensor_key(getattr(conv, "cache_indices", None)),
+        _p2_tensor_key(getattr(conv, "initial_state_mode", None)),
+        _p2_seq_digest(getattr(chunk, "cu_seqlens_host", None)),
+        _p2_seq_digest(getattr(chunk, "chunk_indices_chunk64_host", None)),
+        _p2_seq_digest(getattr(chunk, "chunk_indices_chunk32_host", None)),
+        _p2_seq_digest(getattr(chunk, "cu_seqlens_kern", None)),
+        _p2_tensor_key(getattr(chunk, "keep_meta", None)),
+    )
+
+
+def _p2_gdn_metadata_signature(layer, meta, mixed_qkvz, mixed_ba, core_attn_out):
+    pre = getattr(meta, "non_spec_prefill_metadata", None)
+    chunk = getattr(pre, "chunk", None)
+    conv = getattr(pre, "causal_conv1d", None)
+    meta_token = _P2_GDN_META_INTERNER.cached_step_token(
+        _P2_GDN_META_CACHE,
+        meta,
+        lambda: _p2_gdn_meta_raw_key(meta, pre, chunk, conv),
+    )
+    static_key = getattr(layer, "_p2_gdn_static_key", None)
+    if static_key is None:
+        kv = getattr(layer, "kv_cache", None)
+        if isinstance(kv, (tuple, list)):
+            kv_keys = tuple(_p2_tensor_key(x) for x in kv)
+        elif isinstance(kv, torch.Tensor):
+            kv_keys = _p2_tensor_key(kv)
+        else:
+            kv_keys = None
+        static_key = kv_keys
+        layer._p2_gdn_static_key = static_key
+    return (
+        _p2_tensor_key(mixed_qkvz),
+        _p2_tensor_key(mixed_ba),
+        _p2_tensor_key(core_attn_out),
+        meta_token,
+        static_key,
+    )
+
+
+def _p2_gdn_body(layer, mixed_qkvz, mixed_ba, core_attn_out) -> None:
     qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
     mixed_qkv, z, b, a, _ = fused_gdn_prepare(
         mixed_qkvz,
@@ -1518,6 +1602,75 @@ def qwen_gdn_packed_attention_core_norm_with_output(
         core_attn_out=core_attn_out,
     )
     layer._forward_core(mixed_qkv, b, a, core_attn_out, z=z)
+
+
+@eager_break_during_capture
+def qwen_gdn_packed_attention_core_norm_with_output(
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    layer_name: str,
+    is_prefill: bool,
+) -> None:
+    layer = get_forward_context().no_compile_layers[layer_name]
+    ctx = get_forward_context()
+    attn_metadata = getattr(ctx, "attn_metadata", None)
+    meta = attn_metadata.get(layer_name) if isinstance(attn_metadata, dict) else None
+    if (
+        _p2_gdn_enabled(layer)
+        and isinstance(meta, GDNAttentionMetadata)
+        and meta.num_prefills == 1
+        and meta.num_decodes == 0
+        and getattr(meta, "num_spec_decodes", 0) == 0
+        and getattr(meta, "checkpoint", None) is None
+        and getattr(meta, "non_spec_prefill_metadata", None) is not None
+        and not torch.npu.is_current_stream_capturing()
+    ):
+        try:
+            sig = _p2_gdn_metadata_signature(layer, meta, mixed_qkvz, mixed_ba, core_attn_out)
+            cache = getattr(layer, "_p2_gdn_graph_cache", None)
+            if cache is None:
+                cache = {"graphs": {}, "order": [], "pending": set(), "failed": False}
+                layer._p2_gdn_graph_cache = cache
+            graphs = cache["graphs"]
+            if sig in graphs:
+                graphs[sig].replay()
+                _P2_STATS["gdn_replay"] += 1
+                if sum(_P2_STATS.values()) % 30000 == 0:
+                    logger.info("P2 GDN stats: %s", _P2_STATS)
+                return
+            if not cache["failed"] and sig in cache["pending"] and len(graphs) < 2:
+                graph = torch.npu.NPUGraph()
+                try:
+                    with allow_triton_block_batching_during_capture(), torch.npu.graph(
+                        graph, pool=_p2_gdn_pool()
+                    ):
+                        _p2_gdn_body(layer, mixed_qkvz, mixed_ba, core_attn_out)
+                    graph.replay()
+                except Exception:
+                    cache["failed"] = True
+                    logger.exception("P2 GDN capture failed for %s; falling back to eager.", layer_name)
+                else:
+                    graphs[sig] = graph
+                    cache["order"].append(sig)
+                    if len(cache["order"]) > 2:
+                        graphs.pop(cache["order"].pop(0), None)
+                    _P2_STATS["gdn_capture"] += 1
+                    logger.info_once("P2 GDN captured layer=%s tokens=%d" % (layer_name, meta.num_actual_tokens))
+                    return
+            cache["pending"].add(sig)
+            if len(cache["pending"]) > 64:
+                cache["pending"] = {sig}
+            _P2_STATS["gdn_fallback"] += 1
+            if sum(_P2_STATS.values()) % 30000 == 0:
+                logger.info("P2 GDN stats: %s", _P2_STATS)
+        except Exception:
+            logger.exception("P2 GDN capture wrapper failed for %s; falling back to eager.", layer_name)
+    else:
+        _P2_STATS["gdn_fallback"] += 1
+        if sum(_P2_STATS.values()) % 30000 == 0:
+            logger.info("P2 GDN stats: %s", _P2_STATS)
+    _p2_gdn_body(layer, mixed_qkvz, mixed_ba, core_attn_out)
 
 
 def qwen_gdn_packed_attention_core_norm_with_output_fake(

@@ -240,6 +240,9 @@ class AscendCompilationConfig:
     fuse_norm_quant: bool = True
     fuse_qknorm_rope: bool = True
     fuse_muls_add: bool = True
+    # P2 opt-in: capture GDN / QSA attention bodies in private prefill ACL graphs.
+    enable_prefill_piecewise_gdn_capture: bool = False
+    enable_prefill_piecewise_qsa_capture: bool = False
 
     @model_validator(mode="before")
     @classmethod

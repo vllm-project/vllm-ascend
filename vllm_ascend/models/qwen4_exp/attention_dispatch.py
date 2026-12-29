@@ -131,10 +131,11 @@ def prepare_qsa_union_batches(
     *,
     candidate_slots: int,
     gbsa_metadata_config=None,
+    persistent_cache: dict | None = None,
 ) -> QSARequestPlan:
     """Materialize request-invariant Union metadata once per model step."""
     prepared: list[QSAUnionPreparedBatch] = []
-    for batch in request_plan.union_batches:
+    for batch_index, batch in enumerate(request_plan.union_batches):
         cu_q_cpu = torch.tensor(batch.query_starts, dtype=torch.int64, device="cpu")
         request_indices = batch.request_indices
         first = request_indices[0]
@@ -172,21 +173,67 @@ def prepare_qsa_union_batches(
             capacity = min(8 * (candidate_slots + 1), max(1, (max_kv_length + 3) // 4))
             cap_start = ((cap_start + 127) // 128) * 128
             words = cap_start + groups * kh
-            staging = torch.empty(words, dtype=torch.int32, device="cpu")
-            staging[cap_start:].zero_()
         else:
-            staging = torch.empty(cap_start, dtype=torch.int32, device="cpu")
+            words = cap_start
+        cache_key = None
+        entry = None
+        if persistent_cache is not None:
+            cache_key = (
+                batch_index,
+                seq_lens.device,
+                tuple(batch.query_starts),
+                request_indices,
+                num_rows,
+                max_query_length,
+                fixed_kv_length,
+                gbsa_metadata_config,
+                candidate_slots,
+                selected_table.shape[1],
+                cap_start,
+                words,
+                groups if gbsa_metadata_config is not None else 0,
+                capacity if gbsa_metadata_config is not None else 0,
+            )
+            entry = persistent_cache.get(cache_key)
+            if entry is None:
+                staging = torch.empty(words, dtype=torch.int32, device="cpu")
+                packed = torch.empty(words, dtype=torch.int32, device=seq_lens.device)
+                capacity_idx = (
+                    torch.empty((kh, groups, capacity), dtype=torch.int32, device=seq_lens.device)
+                    if gbsa_metadata_config is not None
+                    else None
+                )
+                entry = {
+                    "staging": staging,
+                    "packed": packed,
+                    "capacity_idx": capacity_idx,
+                    "metadata": None,
+                }
+                persistent_cache[cache_key] = entry
+        if entry is not None:
+            staging = entry["staging"]
+            packed = entry["packed"]
+            capacity_idx = entry["capacity_idx"]
+        else:
+            staging = torch.empty(words, dtype=torch.int32, device="cpu")
+            packed = torch.empty(words, dtype=torch.int32, device=seq_lens.device)
+            capacity_idx = (
+                torch.empty((kh, groups, capacity), dtype=torch.int32, device=seq_lens.device)
+                if gbsa_metadata_config is not None
+                else None
+            )
+        if gbsa_metadata_config is not None:
+            staging[cap_start:].zero_()
         staging[:boundary_words].view(torch.int64).copy_(cu_q_cpu)
         staging[boundary_words:count_offset].zero_()
         staging[count_offset:cap_start].fill_(candidate_slots)
-        packed = staging.to(device=seq_lens.device)
+        packed.copy_(staging)
         cu_q = packed[:boundary_words].view(torch.int64)
         sparse_counts = packed[count_offset : count_offset + num_rows].view(1, num_rows)
         metadata = None
         if gbsa_metadata_config is not None:
             # Union schedules query groups with zero placeholder counts. Each layer supplies its actual counts to GBSA.
-            capacity_idx = torch.empty((kh, groups, capacity), dtype=torch.int32, device=seq_lens.device)
-            metadata = gbsa.generic_block_sparse_attention_metadata(
+            generated = gbsa.generic_block_sparse_attention_metadata(
                 capacity_idx,
                 packed[cap_start:].view(kh, groups),
                 qh,
@@ -197,6 +244,21 @@ def prepare_qsa_union_batches(
                 max_seqlen_kv=selected_table.shape[1] * 128,
                 **_build_union_gbsa_kwargs(cu_q, selected_lengths, layout),
             )
+            if entry is not None:
+                metadata_buf = entry.get("metadata")
+                if metadata_buf is None:
+                    metadata_buf = generated
+                    entry["metadata"] = metadata_buf
+                    metadata = metadata_buf
+                else:
+                    if metadata_buf.shape != generated.shape:
+                        metadata_buf = generated
+                        entry["metadata"] = metadata_buf
+                    else:
+                        metadata_buf.copy_(generated)
+                    metadata = metadata_buf
+            else:
+                metadata = generated
         prepared.append(
             QSAUnionPreparedBatch(
                 sparse_counts=sparse_counts,
