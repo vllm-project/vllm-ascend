@@ -1,0 +1,4 @@
+pr: 24641
+entries:
+  - category: dependency
+    text: Ascend images use vLLM v0.35.0 and include fastokens 0.3.6 for workloads using VLLM_USE_FASTOKENS=1.

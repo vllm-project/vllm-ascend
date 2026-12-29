@@ -53,13 +53,17 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
+from vllm_ascend.ops.gdn_checkpoint import (
+    ensure_gdn_checkpoint_workspace,
+    project_checkpoint_output,
+    run_gdn_checkpoint_prefill,
+)
+from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fla_fused_gdn_prepare
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import supports_gdn_prepare
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
-from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
@@ -374,7 +378,7 @@ def _rearrange_decode_qkv(
     *,
     allow_strided: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Split decode QKV, preserving views for the native fused recurrent API.
+    """Split decode QKV, preserving views for fused recurrent and RecoverSSM kernels.
 
     Packed rows may have padding and a storage offset. The native API accepts
     those views when each head is contiguous and the DMA row gap fits uint32.
@@ -743,6 +747,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 scatter_idx=metadata.pcp_scatter_idx,
                 scatter_mask=metadata.pcp_scatter_mask,
             )
+        elif getattr(self, "_ascend_checkpoint_chunk32", False) and self._exports_checkpoints:
+            out = project_checkpoint_output(self.out_proj, core_attn_out, metadata)
         else:
             out, _ = self.out_proj(core_attn_out)
             if pcp_group is not None:
@@ -761,9 +767,14 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         norm_scatter_out: torch.Tensor | None = None,
         norm_scatter_idx: torch.Tensor | None = None,
         norm_scatter_mask: torch.Tensor | None = None,
-    ):
+        *,
+        skip_spec: bool = False,
+    ) -> None:
         """
         Core attention computation (called by custom op).
+
+        ``skip_spec`` matches the upstream signature; the CUDA fused-MTP
+        caller that sets it is never selected on Ascend.
         """
         forward_context = get_forward_context()
         attn_metadata: AttentionMetadata = forward_context.attn_metadata
@@ -802,10 +813,14 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         b = b[:num_actual_tokens]
         a = a[:num_actual_tokens]
 
-        # Select the recurrent backend before splitting QKV so only the native
-        # fused API receives strided views; fallback inputs remain contiguous.
+        # Select the input layout before splitting QKV. The original Triton
+        # path keeps contiguous heads and a separate output buffer.
         use_recoverssm = has_spec_decode and getattr(self, "use_gdn_recoverssm", False)
-        use_upstream_recurrent = has_spec_decode and attn_metadata.spec_decode_metadata.use_upstream_recurrent
+        use_tilelang = use_recoverssm and uses_tilelang_gdn_recovery(getattr(self, "vllm_config", None))
+        # The native recurrent op requires BF16 Q/K/V even with its fused preprocessing disabled.
+        use_upstream_recurrent = has_spec_decode and (
+            mixed_qkv.dtype == torch.float16 or attn_metadata.spec_decode_metadata.use_upstream_recurrent
+        )
         recurrent_dt_bias = getattr(self, "_recurrent_dt_bias_fp32", self.dt_bias)
         fuse_recurrent = (
             # The upstream fallback consumes preprocessed gate/beta and Q/K.
@@ -1004,7 +1019,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self.value_dim // self.tp_size,
                 self.head_k_dim,
                 self.head_v_dim,
-                allow_strided=fuse_recurrent,
+                allow_strided=fuse_recurrent or use_tilelang,
             )
         else:
             query_spec, key_spec, value_spec = None, None, None
@@ -1084,10 +1099,15 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         num_decode_tokens = attn_metadata.num_decode_tokens
 
         # 2.1: Process the multi-query part
+        verify_out: torch.Tensor | None = None
         if has_spec_decode:
             if use_recoverssm:
                 assert a_spec is not None
                 assert b_spec is not None
+                assert value_spec is not None
+                # With gated normalization, the final buffer must not alias its input.
+                if use_tilelang and not is_mixed_batch and z is None:
+                    verify_out = core_attn_out[:num_actual_tokens].unsqueeze(0)
                 core_attn_out_spec = gdn_recoverssm_verify(
                     self.A_log,
                     a_spec,
@@ -1101,6 +1121,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     query_start_loc=spec_causal_conv1d_meta.query_start_loc,
                     state_indices=spec_state_indices_tensor[:, 0],
                     spec_query_len=self.num_spec + 1,
+                    use_tilelang=use_tilelang,
+                    out=verify_out,
                 )
             else:
                 assert g_spec is not None
@@ -1151,36 +1173,57 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             core_attn_out_spec, last_recurrent_state = None, None
 
-        # 2.2: Process non-spec-decode part in mixed non-spec batches
-        if split_non_spec:
-            assert g_non_spec is not None
-            assert beta_non_spec is not None
+        # 2.2: Run ordinary decode and the decode prefix of a split batch.
+        if split_non_spec or (attn_metadata.num_decodes > 0 and attn_metadata.num_prefills == 0):
+            assert g_non_spec is not None and beta_non_spec is not None
             if split_conv:
                 assert decode_conv_qkv is not None
                 query_decode, key_decode, value_decode = decode_conv_qkv
-            else:
+            elif split_non_spec:
                 query_decode = query_non_spec[:, :num_decode_tokens]
                 key_decode = key_non_spec[:, :num_decode_tokens]
                 value_decode = value_non_spec[:, :num_decode_tokens]
-            actual_seq_lengths = attn_metadata.non_spec_decode_metadata.actual_seq_lengths
+            else:
+                query_decode, key_decode, value_decode = query_non_spec, key_non_spec, value_non_spec
+
+            g_decode = g_non_spec[:, :num_decode_tokens] if split_non_spec else g_non_spec
+            beta_decode = beta_non_spec[:, :num_decode_tokens] if split_non_spec else beta_non_spec
             if not fuse_recurrent:
+                # Head-first convolution can leave strided views at the L2 norm boundary.
                 query_decode = l2norm_fwd(query_decode.contiguous())
                 key_decode = l2norm_fwd(key_decode.contiguous())
-            core_attn_out_decode = recurrent_gated_delta_rule(
-                query_decode.squeeze(0),
-                key_decode.squeeze(0),
-                value_decode.squeeze(0),
-                ssm_state,
-                g=g_non_spec[:, :num_decode_tokens].squeeze(0),
-                beta=beta_non_spec[:, :num_decode_tokens].squeeze(0),
-                scale=key_decode.shape[-1] ** -0.5,
-                actual_seq_lengths=actual_seq_lengths,
-                ssm_state_indices=_flatten_recurrent_state_indices(
-                    non_spec_state_indices_tensor,
-                    num_decode_tokens,
-                ),
-                **recurrent_fusion_kwargs,
-            ).unsqueeze(0)
+            decode_metadata = attn_metadata.non_spec_decode_metadata
+            if query_decode.dtype == torch.float16:
+                query_start_loc = decode_metadata.causal_conv1d.query_start_loc
+                if split_non_spec:
+                    # Exclude prefills in a split batch; ordinary decode keeps graph padding rows.
+                    query_start_loc = query_start_loc[: attn_metadata.num_decodes + 1]
+                core_attn_out_decode, _ = fused_recurrent_gated_delta_rule(
+                    q=query_decode,
+                    k=key_decode,
+                    v=value_decode,
+                    g=g_decode,
+                    beta=beta_decode,
+                    initial_state=ssm_state,
+                    cu_seqlens=query_start_loc,
+                    ssm_state_indices=non_spec_state_indices_tensor,
+                )
+            else:
+                core_attn_out_decode = recurrent_gated_delta_rule(
+                    query_decode.squeeze(0),
+                    key_decode.squeeze(0),
+                    value_decode.squeeze(0),
+                    ssm_state,
+                    g=g_decode.squeeze(0),
+                    beta=beta_decode.squeeze(0),
+                    scale=key_decode.shape[-1] ** -0.5,
+                    actual_seq_lengths=decode_metadata.actual_seq_lengths,
+                    ssm_state_indices=_flatten_recurrent_state_indices(
+                        non_spec_state_indices_tensor,
+                        num_decode_tokens,
+                    ),
+                    **recurrent_fusion_kwargs,
+                ).unsqueeze(0)
         else:
             core_attn_out_decode = None
 
@@ -1218,8 +1261,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 HardwareCapability.FLA_GDN_PREFILL
             )
             fla_gdn_prefill_op = _get_fla_gdn_prefill_op() if use_fla_gdn_prefill else None
-            use_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
-                HardwareCapability.FLA_GDN_PREFILL_CHUNK32
+            use_chunk32 = (use_checkpoint_prefill and getattr(self, "_ascend_checkpoint_chunk32", False)) or (
+                fla_gdn_prefill_op is not None
+                and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
             )
             if not use_chunk32 and (use_recoverssm or (split_non_spec and not fuse_recurrent)):
                 # RecoverSSM already prepared the non-spec gates. Without spec
@@ -1349,28 +1393,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     [core_attn_out_decode, core_attn_out_non_spec],
                     dim=1,
                 )
-        elif attn_metadata.num_decodes > 0:
-            actual_seq_lengths = attn_metadata.non_spec_decode_metadata.actual_seq_lengths
-            if not fuse_recurrent:
-                query_non_spec = l2norm_fwd(query_non_spec)
-                key_non_spec = l2norm_fwd(key_non_spec)
-            core_attn_out_non_spec = recurrent_gated_delta_rule(
-                query_non_spec.squeeze(0),
-                key_non_spec.squeeze(0),
-                value_non_spec.squeeze(0),
-                ssm_state,
-                g=g_non_spec.squeeze(0) if g_non_spec is not None else g_non_spec,
-                beta=beta_non_spec.squeeze(0) if beta_non_spec is not None else beta_non_spec,
-                scale=key_non_spec.shape[-1] ** -0.5,
-                actual_seq_lengths=actual_seq_lengths,
-                ssm_state_indices=_flatten_recurrent_state_indices(
-                    non_spec_state_indices_tensor,
-                    num_decode_tokens,
-                ),
-                **recurrent_fusion_kwargs,
-            ).unsqueeze(0)
         else:
-            core_attn_out_non_spec, last_recurrent_state = None, None
+            core_attn_out_non_spec = core_attn_out_decode
 
         # 3. Merge core attention output
         if has_spec_decode and core_attn_out_non_spec is not None:
@@ -1387,7 +1411,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             recurrent_out = core_attn_out_non_spec.squeeze(0)
         if z is None:
-            core_attn_out[:num_actual_tokens] = recurrent_out
+            if verify_out is None or core_attn_out_spec is not verify_out:
+                core_attn_out[:num_actual_tokens] = recurrent_out
         elif norm_scatter_out is not None:
             if norm_scatter_idx is None or norm_scatter_mask is None:
                 raise ValueError("GDN norm-scatter output requires scatter indices and validity")

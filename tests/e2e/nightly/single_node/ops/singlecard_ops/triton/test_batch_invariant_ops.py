@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
@@ -15,7 +17,7 @@ from vllm_ascend.ops.triton.batch_invariant.matmul import (
     matmul_persistent,
     mm_batch_invariant,
 )
-from vllm_ascend.ops.triton.batch_invariant.mean import mean_batch_invariant, mean_dim
+from vllm_ascend.ops.triton.batch_invariant.mean import mean_batch_invariant
 from vllm_ascend.ops.triton.batch_invariant.rmsnorm import rms_norm
 from vllm_ascend.ops.triton.batch_invariant.softmax import softmax_batch_invariant
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
@@ -123,7 +125,7 @@ def test_mean_kernel_precision(dtype, shape, dim, keepdim):
     torch.manual_seed(SEED)
     input_ = (torch.randn(shape, dtype=torch.float32) * 0.5).to(dtype=dtype, device=DEVICE)
 
-    actual = mean_dim(input_, dim=dim, keepdim=keepdim, dtype=dtype)
+    actual = mean_batch_invariant(input_, dim=[dim], keepdim=keepdim)
     expected = input_.cpu().float().mean(dim=dim, keepdim=keepdim).to(dtype)
 
     assert_kernel_close(actual, expected)
@@ -276,6 +278,8 @@ def test_mean_batch_invariant_multiple_dims(dtype, keepdim):
     """Guard the wrapper's multi-dimension reduction path."""
     torch.manual_seed(SEED)
     input_ = (torch.randn((3, 17, 65), dtype=torch.float32) * 0.5).to(dtype=dtype, device=DEVICE)
+    # The sum of this sample overflows FP16 if cast before division.
+    input_[0].fill_(10000.0)
 
     actual = mean_batch_invariant(input_, dim=[1, 2], keepdim=keepdim, dtype=None)
     expected = input_.cpu().float().mean(dim=(1, 2), keepdim=keepdim).to(dtype)
@@ -371,3 +375,49 @@ def test_addmm_batch_invariant_alpha_beta_precision(dtype, alpha, beta):
     expected = (expected + beta * input_.cpu().float()).to(dtype)
 
     assert_kernel_close(actual, expected)
+
+
+def _check_mean_dispatch(_rank):
+    import vllm_ascend.batch_invariant as bi
+
+    init_device_properties_triton()
+    x = torch.full((1, 8), 10000.0, dtype=torch.float16, device=DEVICE)
+    with patch.object(bi, "mean_batch_invariant", wraps=mean_batch_invariant) as spy:
+        bi.enable_batch_invariant_mode()
+        actual = torch.mean(x, dim=1)
+        spy.assert_called_once()
+        torch.testing.assert_close(actual.cpu(), torch.tensor([10000.0], dtype=torch.float16), rtol=0, atol=0)
+
+        torch.manual_seed(SEED)
+        batch = torch.randn((5, 3, 1031), device=DEVICE)
+        single = torch.mean(batch[:1], dim=(1, 2))
+        batched = torch.mean(batch, dim=(1, 2))
+        torch.testing.assert_close(single.cpu(), batched[:1].cpu(), rtol=0, atol=0)
+
+        # Converting this integer to FP32 would lose the low bit.
+        integer = torch.tensor([16777217], dtype=torch.int32, device=DEVICE)
+        torch.testing.assert_close(torch.mean(integer, dim=0).cpu(), integer[0].cpu())
+
+        values = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+        device_values = values.to(DEVICE)
+        for dim, dtype in [(None, None), ((), None), (-1, torch.float16), ((-1, 1), torch.bfloat16)]:
+            expected = values.mean(dim=dim, keepdim=True, dtype=dtype)
+            result = torch.mean(device_values, dim=dim, keepdim=True, dtype=dtype)
+            torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+        for value, dim in [(values[0, 0, 0], 0), (values[:0], 1)]:
+            result = torch.mean(value.to(DEVICE), dim=dim)
+            torch.testing.assert_close(result.cpu(), value.mean(dim=dim))
+
+        with pytest.raises(RuntimeError):
+            torch.mean(device_values, dim=(1, -2))
+        with pytest.raises(IndexError):
+            torch.mean(device_values, dim=3)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+def test_mean_batch_invariant_dispatch():
+    # Registration and the AscendC monkey patches are process-wide.
+    torch.multiprocessing.spawn(_check_mean_dispatch, nprocs=1)

@@ -67,10 +67,12 @@ def chunk_scaled_dot_kkt_fwd_kernel(
         p_beta = tl.make_block_ptr(beta + i_h * bt_stride + bos, (T,), (1,), (i_t * BT,), (BT,), (0,))
         b_beta = tl.load(p_beta, boundary_check=(0,))
 
+        # int64 so that bos * stride does not overflow int32 for large batches.
+        bos64 = bos.to(tl.int64)
         b_A = tl.zeros([BT, BT], dtype=tl.float32)
         for i_k in range(tl.cdiv(K, BK)):
             p_k = tl.make_block_ptr(
-                k + (bos * Hg + i_h // (H // Hg)) * K, (T, K), (Hg * K, 1), (i_t * BT, i_k * BK), (BT, BK), (1, 0)
+                k + (bos64 * Hg + i_h // (H // Hg)) * K, (T, K), (Hg * K, 1), (i_t * BT, i_k * BK), (BT, BK), (1, 0)
             )
             b_k = tl.load(p_k, boundary_check=(0, 1))
             b_A += tl.dot(b_k, tl.trans(b_k))
@@ -83,7 +85,7 @@ def chunk_scaled_dot_kkt_fwd_kernel(
 
         b_A *= b_beta[:, None]
         b_A = tl.where(o_t_fp32[:, None] > o_t_fp32[None, :], b_A, 0)
-        p_A = tl.make_block_ptr(A + (bos * H + i_h) * BT, (T, BT), (BT * H, 1), (i_t * BT, 0), (BT, BT), (1, 0))
+        p_A = tl.make_block_ptr(A + (bos64 * H + i_h) * BT, (T, BT), (BT * H, 1), (i_t * BT, 0), (BT, BT), (1, 0))
         tl.store(p_A, b_A.to(p_A.dtype.element_ty), boundary_check=(0, 1))
 
 

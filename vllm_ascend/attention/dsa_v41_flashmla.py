@@ -298,7 +298,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         return metadata.flat_slot_mapping[: latent.shape[0]]
 
     def _write_prefill_swa(self, attn, metadata, latent, slots):
-        if self.kv_ops.idle_dp_step():
+        if getattr(metadata, "is_runtime_idle_dp", False):
             return
         self.kv_ops.fused_norm_rope_write(
             attn.dsa_attn.swa_cache_layer.kv_cache,

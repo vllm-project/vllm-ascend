@@ -6,13 +6,20 @@ from dataclasses import replace
 from itertools import chain, zip_longest
 
 import torch
-from vllm.config import VllmConfig
+from vllm import envs as vllm_envs
+from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+from vllm.config.cache import _layout_from_name
+from vllm.config.utils import hash_config
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.attention.backends.utils import record_kv_cache_layout
 
 # Both supported versions expose planning helpers in kv_cache_planning.
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheTensor,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
@@ -28,11 +35,10 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.utils import vllm_version_is
 
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
+DSV41_INT8_CACHE_DTYPE = "dsv41_int8"
+LONG_KV_INT8_QUANT_GROUP_SIZE = 64
+INT8_LONG_KV_SLOTS = 2
 STATE_RING_ROWS = 32
 
 # Fixed dimensions accepted by the packaged mixed-quant attention ABI.
@@ -44,10 +50,59 @@ INDEX_FOLD_ROWS = 8
 FLASHMLA_SWA_BYTES = 528
 FLASHMLA_LONG_BYTES = 288
 
+# Single-head V4.1 caches in place_deepseek_v41_cache's layer-major pool are
+# byte-identical in LBNHC and LBHNC; keep LBNHC first as the default order.
+SUPPORTED_KV_CACHE_LAYOUTS: tuple[KVCacheLayout, ...] = (
+    KVCacheLayout.LBNHC,
+    KVCacheLayout.LBHNC,
+)
+
 
 def uses_a5_packed_cache() -> bool:
     """Select the V4.1 cache ABI from the detected hardware profile."""
     return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
+
+
+def validate_topology(parallel: ParallelConfig) -> None:
+    if parallel.pipeline_parallel_size != 1:
+        raise ValueError("V4.1 producer DCP requires PP=1.")
+
+
+def validate_kv_interleave(model_config: ModelConfig, interleave: int) -> None:
+    """V4.1 relies on the platform's whole-block check after block-size resolution."""
+
+
+def validate_producer_dcp_cache_layout(config: VllmConfig) -> None:
+    if not uses_a5_packed_cache():
+        raise ValueError("V4.1 producer DCP requires the A5 packed cache layout.")
+    if config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41:
+        raise ValueError("V4.1 producer DCP is incompatible with the FlashMLA backend.")
+    # V4.1 producer DCP shards long-context/index pages while keeping SWA
+    # replicated inside place_deepseek_v41_cache's layer-major single-backing
+    # pool. Pin the resolved layer-major layout here so engine-core
+    # resolve_kv_cache_layout does not misclassify mixed dcp_sharded + mixed
+    # page-size specs as a replicated draft requiring block-outermost layout.
+    requested = config.cache_config.kv_cache_layout or vllm_envs.VLLM_KV_CACHE_LAYOUT
+    layout = SUPPORTED_KV_CACHE_LAYOUTS[0] if requested is None else _layout_from_name(requested)
+    if layout not in SUPPORTED_KV_CACHE_LAYOUTS:
+        raise ValueError(
+            f"KV cache layout {requested!r} is not supported for DeepSeek V4.1 producer DCP; "
+            f"valid layouts: {[m.name for m in SUPPORTED_KV_CACHE_LAYOUTS]}."
+        )
+    if config.cache_config.kv_cache_layout is None:
+        record_kv_cache_layout(config.cache_config, layout.name)
+
+
+def prepare_pool_model_identity(config: VllmConfig) -> None:
+    """Preserve the scheduler's pool identity across worker-local HF config changes."""
+    model = config.model_config
+    if not hasattr(model, "_ascend_cp_pool_model_hash"):
+        model._ascend_cp_pool_model_hash = hash_config(model)
+
+    # DSpark normalizes the draft HF config in place, changing the speculative hash too.
+    spec = config.speculative_config
+    if spec is not None and spec.use_dspark() and not hasattr(spec, "_ascend_cp_pool_spec_hash"):
+        spec._ascend_cp_pool_spec_hash = hash_config(spec)
 
 
 def make_swa_cache_spec(
@@ -76,8 +131,15 @@ def make_swa_cache_spec(
     )
 
 
-def make_mla_cache_spec(*, block_size, head_size, compress_ratio, use_flashmla=False):
-    if uses_a5_packed_cache():
+def make_mla_cache_spec(*, block_size, head_size, compress_ratio, int8_long_kv=False, use_flashmla=False):
+    if int8_long_kv:
+        if uses_a5_packed_cache() or head_size != MLA_HEAD_DIM:
+            raise ValueError(f"INT8 long KV requires A2/A3 and head size {MLA_HEAD_DIM}")
+        head_size += (head_size // LONG_KV_INT8_QUANT_GROUP_SIZE) * torch.float32.itemsize
+        dtype = torch.int8
+        # The FP32 scales occupy the last 32 bytes of the same row.
+        scale_dtype = torch.float32
+    elif uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
         # Two FP4 values per byte, followed by one BF16 scale per 16 values.
@@ -98,6 +160,7 @@ def make_mla_cache_spec(*, block_size, head_size, compress_ratio, use_flashmla=F
         tokens_per_state=compress_ratio,
         model_version="deepseek_v41",
         scale_dtype=scale_dtype,
+        cache_dtype_str=DSV41_INT8_CACHE_DTYPE if int8_long_kv else None,
     )
 
 
@@ -145,7 +208,7 @@ def is_deepseek_v41_cache(specs_or_groups):
     else:
         specs = []
         for item in specs_or_groups:
-            if not vllm_version_is("0.34.0") and isinstance(item, KVCacheGroup):
+            if isinstance(item, KVCacheGroup):
                 specs.extend(item.kv_cache_specs.values())
                 continue
             spec = getattr(item, "kv_cache_spec", item)
@@ -204,8 +267,57 @@ def get_layer_tuples(specs):
     return page_sizes, layer_tuples
 
 
+def _has_int8_long_kv(specs):
+    return any(
+        isinstance(spec, AscendMLAAttentionSpec) and spec.cache_dtype_str == DSV41_INT8_CACHE_DTYPE
+        for spec in specs.values()
+    )
+
+
+def _long_index_pairs(specs):
+    sources = sorted((n for n in specs if n.endswith(".long_kv_cache")), key=_layer_number)
+    return [(src, src.rsplit(".", 1)[0] + ".indexer.k_cache") for src in sources]
+
+
+def _int8_long_kv_groups(specs):
+    rings = sorted((n for n, s in specs.items() if isinstance(s, CircularBufferSpec)), key=_layer_number)
+    swa = [n for n, s in specs.items() if isinstance(s, AscendSlidingWindowMLASpec)]
+    target = sorted((n for n in swa if ".mtp." not in f".{n}"), key=_layer_number)
+    draft = sorted((n for n in swa if ".mtp." in f".{n}"), key=_draft_layer_number)
+    # Preserve the long-KV source as the representative spec for the scheduler.
+    groups = [list(chain.from_iterable(_long_index_pairs(specs)))]
+    for names in (rings, target, draft):
+        groups.extend(names[i : i + INT8_LONG_KV_SLOTS] for i in range(0, len(names), INT8_LONG_KV_SLOTS))
+    return [{name: specs[name] for name in names} for names in groups]
+
+
+def _int8_long_kv_slots(specs, groups):
+    # Keep each source beside its index. Place the largest pair first so one
+    # C1 and three C2 sources fit below the two full-size SWA pages.
+    pairs = _long_index_pairs(specs)
+
+    def pair_bytes(pair):
+        return sum(specs[n].unpadded_page_size_bytes for n in pair)
+
+    slots: list[list[str]] = [[] for _ in range(INT8_LONG_KV_SLOTS)]
+    sizes = [0] * INT8_LONG_KV_SLOTS
+    for pair in sorted(pairs, key=lambda p: (-pair_bytes(p), _layer_number(p[0]))):
+        slot = min(range(INT8_LONG_KV_SLOTS), key=sizes.__getitem__)
+        slots[slot].extend(pair)
+        sizes[slot] += pair_bytes(pair)
+    for group in groups:
+        if isinstance(specs[group.layer_names[0]], AscendMLAAttentionSpec):
+            continue
+        for slot, name in enumerate(group.layer_names):
+            slots[slot].append(name)
+            sizes[slot] = max(sizes[slot], specs[name].unpadded_page_size_bytes)
+    return [size for size in sizes if size], [slot for slot in slots if slot]
+
+
 def _group_layer_specs(specs):
     """Merge full-context resources and pad layer tuples without mutating inputs."""
+    if _has_int8_long_kv(specs):
+        return _int8_long_kv_groups(specs)
     if specs and all(isinstance(spec, AscendSlidingWindowMLASpec) for spec in specs.values()):
         return [{name: spec} for name, spec in specs.items()]
     page_sizes, layer_tuples = get_layer_tuples(specs)
@@ -276,7 +388,7 @@ def make_cache_groups(grouped_specs):
 def _specs_from_groups(groups):
     specs = {}
     for group in groups:
-        if not vllm_version_is("0.34.0") and not isinstance(group, KVCacheGroupSpec):
+        if not isinstance(group, KVCacheGroupSpec):
             specs.update(group.kv_cache_specs)
             continue
         for name in group.layer_names:
@@ -290,6 +402,8 @@ def _specs_from_groups(groups):
 def _get_worker_layer_tuples(groups):
     """Pack scheduler groups whose width may exceed the stage's KV source count."""
     specs = _specs_from_groups(groups)
+    if _has_int8_long_kv(specs):
+        return _int8_long_kv_slots(specs, groups)
     if specs and all(isinstance(spec, AscendSlidingWindowMLASpec) for spec in specs.values()):
         # Preserve main's independent slots for SWA-only backbones and drafts.
         _, slots = get_layer_tuples(specs)
@@ -330,6 +444,7 @@ def get_deepseek_v41_kv_cache_config(
 def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -> KVCacheConfig:
     """Place stage-local resource pages within one shared backing pool."""
     specs = _specs_from_groups(groups)
+    int8_long_kv = _has_int8_long_kv(specs)
     page_sizes, layer_tuples = _get_worker_layer_tuples(groups)
     backing_size = num_blocks * sum(page_sizes)
     tensors: list[KVCacheTensor] = []
@@ -340,6 +455,11 @@ def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -
         component_offset = 0
         for name in layer_names:
             spec = specs[name]
+            if int8_long_kv and isinstance(spec, CircularBufferSpec) and page_size != spec.unpadded_page_size_bytes:
+                raise ValueError(
+                    f"INT8 long KV requires contiguous C2 ring pages for {name}, "
+                    f"got a {page_size}-byte stride for a {spec.unpadded_page_size_bytes}-byte page."
+                )
             is_mla = isinstance(spec, AscendMLAAttentionSpec)
             tensors.append(
                 KVCacheTensor(

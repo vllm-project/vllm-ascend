@@ -141,6 +141,7 @@ def _fixture(names=("cancel",), *, admit=True):
     connector.is_consumer = True
     connector.is_producer = False
     upstream = Scheduler.__new__(Scheduler)
+    upstream.kv_checksum = None
     upstream._pending_encoder_input_ids = {}
     upstream.requests = {request.request_id: request for request in requests.values()}
     upstream.running = []

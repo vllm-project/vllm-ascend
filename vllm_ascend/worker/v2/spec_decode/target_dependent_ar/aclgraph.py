@@ -82,7 +82,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
 
         # Upstream constructs graph managers without a speculator reference.
         # AscendTargetDependentARSpeculator attaches it after construction so replay
-        # can rebuild draft metadata and update graph parameters.
+        # can consume current draft metadata and update graph parameters.
         self.speculator: Any = None
 
     def _exclude_alltoall_full_graphs(self, vllm_config: VllmConfig) -> None:
@@ -95,7 +95,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         # AllToAll synchronizes on the host and cannot run in FULL graphs.
         rejected = set()
         for num_tokens in {desc.num_tokens for desc in full_descs}:
-            default_route, layer_routes = select_draft_moe_comm_routes(num_tokens, draft_config)
+            default_route, layer_routes = select_draft_moe_comm_routes(num_tokens, draft_config, full_mode)
             routes = layer_routes.values() if layer_routes else (default_route,)
             if MoECommType.ALLTOALL in routes:
                 rejected.add(num_tokens)
@@ -140,7 +140,19 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         """
 
         with communicator_switch(), model_capture_wrapper(self.speculator, self.is_draft_model_prefill):
-            # vLLM 0.34 passes warmup. Main prepares the same inputs without it.
+            if not self.is_draft_model_prefill and self.speculator.supports_decode_metadata_update:
+                super().capture(
+                    forward_fn,
+                    model_state,
+                    input_buffers,
+                    block_tables,
+                    attn_groups,
+                    kv_cache_config,
+                    progress_bar_desc=progress_bar_desc,
+                    specialize_spec_tokens=self.speculator.speculative_config.uses_dynamic_speculative_decoding(),
+                )
+                return
+
             def create_forward_fn(desc: BatchExecutionDescriptor, warmup: bool = False):
                 num_tokens = desc.num_tokens
                 num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
@@ -194,22 +206,20 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             "ACL graph replay is active for the V2 draft model (%s, logged once per phase).",
             "prefill" if self.is_draft_model_prefill else "decode",
         )
-        assert self.update_stream is not None
-        draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
-            desc.num_reqs,
-            desc.num_tokens,
-            self.is_draft_model_prefill,
-        )
-        if not self.graphs[desc].tasks:
+        if not self.is_draft_model_prefill and self.speculator.supports_decode_metadata_update:
             return super().run_fullgraph(desc)
-        return self._updatable_graph_replay(desc, draft_attn_metadatas)
+        if self.graphs[desc].tasks:
+            metadata = self.speculator.draft_graph_replay_metadata
+            assert metadata is not None, "FIA graph replay requires attention metadata from the draft builder."
+            return self._updatable_graph_replay(desc, metadata)
+        return super().run_fullgraph(desc)
 
-    def _updatable_graph_replay(self, desc, draft_attn_metadatas):
+    def _updatable_graph_replay(self, desc, attn_metadata):
         graph = self.graphs[desc]
         assert isinstance(graph, UpdatableGraph)
         source = self.speculator.build_param_source(
             desc.num_reqs,
-            draft_attn_metadatas[0],
+            attn_metadata,
             self.is_draft_model_prefill,
             num_tokens=desc.num_tokens,
         )

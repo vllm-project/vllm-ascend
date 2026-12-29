@@ -1,0 +1,8 @@
+pr: 25878
+entries:
+  - category: performance
+    text: >-
+      Qwen3.5 BF16 target attention uses fewer kernel launches per layer.
+      On Ascend A3, preparing 4,096 tokens for attention took 196.762 microseconds
+      instead of 288.134 in the MRoPE operator benchmark. End-to-end throughput
+      was not measured.

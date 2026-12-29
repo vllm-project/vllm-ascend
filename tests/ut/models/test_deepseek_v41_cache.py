@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa: E402
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
@@ -16,12 +17,22 @@ pytest.importorskip(
 
 import torch
 import torch_npu
-from vllm.config import set_current_vllm_config
+from vllm import envs as vllm_envs
+from vllm.config import CacheConfig, CUDAGraphMode, set_current_vllm_config
 from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
+from vllm.v1.attention.backends.utils import (
+    get_supported_kv_cache_layouts,
+    record_kv_cache_layout,
+    resolve_kv_cache_layout,
+)
 
 # vLLM #61183 moved the KV-cache planning helpers to `kv_cache_planning` on main.
 from vllm.v1.core import kv_cache_planning, kv_cache_utils
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.worker.gpu.input_batch import set_dummy_context
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification
+from vllm.v1.worker.utils import AttentionGroup
 
 from tests.deepseek_v41_utils import (
     allocate_cache_views,
@@ -43,8 +54,9 @@ from vllm_ascend.attention.dsa_v41 import (
     pad_sparse_indices,
     scatter_cache_sk,
 )
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layer_layouts
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec, get_group_layer_layouts
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
@@ -62,16 +74,17 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_index_cache_spec,
     make_mla_cache_spec,
     make_swa_cache_spec,
+    validate_producer_dcp_cache_layout,
 )
+from vllm_ascend.models.deepseek_v41.calibration import C2Calibration
 from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 from vllm_ascend.models.deepseek_v41.model import AscendDeepseekV41SWACache, build_layer_plan
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
+from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
 def _planner_groups(groups):
-    if vllm_version_is("0.34.0"):
-        return groups
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
     return [
@@ -83,8 +96,6 @@ def _planner_groups(groups):
 
 
 def _pool_bytes_per_block(runtime, groups):
-    if vllm_version_is("0.34.0"):
-        return AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(runtime, groups)
     return kv_cache_planning._pool_bytes_per_block_from_builder(
         AscendKVCacheConfigBuilder(), runtime, _planner_groups(groups)
     )
@@ -114,6 +125,7 @@ def mock_npu_rms_norm(monkeypatch):
     vllm_config.compilation_config.custom_ops = ["all"]
     vllm_config.quant_config = None
     vllm_config.parallel_config.prefill_context_parallel_size = 1
+    vllm_config.parallel_config.decode_context_parallel_size = 1
     with set_current_vllm_config(vllm_config):
         yield
 
@@ -147,8 +159,11 @@ def config():
 @pytest.fixture
 def runtime(config):
     return SimpleNamespace(
+        additional_config={},
         model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(model_type="deepseek_v41"), hf_text_config=config, enforce_eager=True
+            hf_config=SimpleNamespace(model_type="deepseek_v41"),
+            hf_text_config=config,
+            enforce_eager=True,
         ),
         cache_config=SimpleNamespace(
             block_size=64,
@@ -175,6 +190,87 @@ def runtime(config):
 
 def collect_specs(runtime, prefix="model"):
     return build_v41_cache_specs(runtime.model_config.hf_text_config, runtime, prefix)
+
+
+@pytest.mark.parametrize("int8_long_kv, draft, num_groups", [(False, False, 10), (True, False, 20), (True, True, 2)])
+def test_swa_slots_keep_group_addresses_across_capture_and_replay(
+    runtime, monkeypatch, int8_long_kv, draft, num_groups
+):
+    from vllm_ascend.models.deepseek_v41 import cache_config
+    from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: False)
+    runtime.cache_config.block_size = 128
+    runtime.cache_config.cache_dtype = INT8_SWA_BF16 if int8_long_kv else "auto"
+    config = make_cache_config(256, block_size=128, int8_long_kv=int8_long_kv, draft_layers=3 if draft else 0)
+    backend = dsa_v41.DeepseekV41CacheBackend if draft else dsa_v41.DeepseekV41SWABackend
+    builder_cls = backend.get_builder_cls()
+    groups = config.kv_cache_groups
+    attn_groups: list[list[SimpleNamespace]] = [[] for _ in groups]
+    swa_groups = []
+    for gid, group in enumerate(groups):
+        layers = get_group_layer_layouts(group)
+        names = list(layers)
+        spec = layers[names[0]]
+        if not isinstance(spec, AscendSlidingWindowMLASpec) or names[0].startswith("mtp.") != draft:
+            continue
+        if not draft:
+            assert len(names) == 40 // num_groups
+        swa_groups.append((gid, names))
+        builder = builder_cls(spec, names, runtime, torch.device("cpu"))
+        attn_groups[gid].append(
+            SimpleNamespace(
+                layer_names=names,
+                metadata_builders=[builder],
+                get_metadata_builder=lambda _, b=builder: b,
+                _with_kernel_block_table=lambda common: common,
+                build_metadata=builder.build,
+            )
+        )
+    assert len(swa_groups) == num_groups
+
+    def build(tokens, offset, capture=False):
+        slots = torch.arange(len(groups))[:, None] * 128 + torch.arange(12)[None, :] + offset
+        slots[:, tokens - 1] = -1
+        starts = torch.tensor([0, tokens], dtype=torch.int32)
+        tables = [torch.tensor([[i]], dtype=torch.int32) for i in range(len(groups))]
+        with patch.object(
+            builder_cls, "_batch_swa_slots", autospec=True, side_effect=builder_cls._batch_swa_slots
+        ) as batch:
+            result = build_attn_metadata(
+                attn_groups=attn_groups,
+                num_reqs=1,
+                num_tokens=tokens,
+                num_actual_tokens=tokens - 1,
+                query_start_loc_gpu=starts,
+                query_start_loc_cpu=starts,
+                max_query_len=tokens,
+                seq_lens=starts[1:],
+                max_seq_len=tokens,
+                block_tables=tables,
+                slot_mappings=slots[:, :tokens],
+                kv_cache_config=config,
+                for_cudagraph_capture=capture,
+                full_graph_mode=True,
+            )
+        assert batch.call_count == int(int8_long_kv and not draft)
+        addresses = []
+        for gid, names in swa_groups:
+            metadata = result[names[0]]
+            assert all(result[name] is metadata for name in names)
+            flat = slots[gid, :tokens]
+            expected = torch.stack((flat // 128, flat % 128), dim=-1).int()
+            expected[-1].fill_(-1)
+            torch.testing.assert_close(metadata.block_table, tables[gid])
+            torch.testing.assert_close(metadata.slot_mapping, expected)
+            torch.testing.assert_close(metadata.flat_slot_mapping, flat)
+            addresses.append((metadata.slot_mapping.data_ptr(), metadata.flat_slot_mapping.data_ptr()))
+        assert len(set(addresses)) == num_groups
+        return addresses
+
+    pointers = build(8, 126, capture=True)
+    assert build(3, 251) == pointers
+    assert build(8, 127) == pointers
 
 
 @pytest.mark.parametrize("packed", [False, True])
@@ -227,8 +323,6 @@ def test_swa_only_reduced_backbone_uses_independent_slots(config, runtime, packe
 
     if packed_groups:
         groups = make_cache_groups(group_cache_specs(specs))
-    elif vllm_version_is("0.34.0"):
-        groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, specs)
     else:
         groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, make_layer_cache_configs(specs))
     assert is_deepseek_v41_cache(groups)
@@ -292,6 +386,42 @@ def test_twelve_groups_share_four_layer_slots(config, runtime):
                 assert scale.data_ptr() - key.data_ptr() == num_states * spec.head_size
                 assert scale.shape == (blocks, num_states, 1, 1)
         slot_offset += blocks * page_size
+
+
+@pytest.mark.parametrize("block_size", [32, 64, 96, 128])
+@pytest.mark.parametrize("int8_long_kv", [False, True])
+def test_long_kv_page_allocation(config, runtime, monkeypatch, block_size, int8_long_kv):
+    from vllm_ascend.models.deepseek_v41 import cache_config
+
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: False)
+    config.head_dim, config.index_head_dim = 512, 128
+    runtime.cache_config.block_size = block_size
+    specs = collect_specs(runtime)
+    for name, spec in list(specs.items()):
+        if name.endswith(".long_kv_cache"):
+            specs[name] = make_mla_cache_spec(
+                block_size=block_size,
+                head_size=512,
+                compress_ratio=spec.tokens_per_state,
+                int8_long_kv=int8_long_kv,
+            )
+    groups = cache_config.group_layer_configs(make_layer_cache_configs(specs))
+    cache = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=2)
+    _, views = allocate_cache_views(cache)
+    for name, tensor in views.items():
+        if name.endswith(".long_kv_cache"):
+            index_k, index_scale = views[name.removesuffix(".long_kv_cache") + ".indexer.k_cache"]
+            physical_rows = block_size // specs[name].tokens_per_state
+            assert specs[name].cache_dtype_str == ("dsv41_int8" if int8_long_kv else None)
+            assert tensor.shape == (2, physical_rows, 1, 544 if int8_long_kv else 512)
+            assert tensor.dtype == (torch.int8 if int8_long_kv else torch.bfloat16)
+            assert index_k.data_ptr() - tensor.data_ptr() == physical_rows * tensor.shape[-1] * tensor.element_size()
+            assert index_scale.dtype == torch.float16
+        elif name.endswith(".swa_cache"):
+            assert tensor.shape[-1] == 512 and tensor.dtype == torch.bfloat16
+        elif int8_long_kv and name.endswith(".compressor.state_cache"):
+            # Both local pooling and PCP tail writes use the dense C2 ring layout.
+            assert tensor.squeeze(-2).is_contiguous()
 
 
 def test_candidate_source_folded_index_cache_is_in_same_physical_slot(runtime):
@@ -370,7 +500,7 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
         Mock(side_effect=AssertionError("legacy backend shapes")),
     )
     caches = attn_utils.allocate_kv_cache_main(
-        planned, torch.device("cpu"), None, [g.kv_cache_spec.block_size for g in groups]
+        planned, torch.device("cpu"), KVCacheLayout.LBNHC, [g.kv_cache_spec.block_size for g in groups]
     )
     assert len(allocations) == 1
     backing = allocations[0]
@@ -379,14 +509,15 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
         assert backing.data_ptr() % (2 * 1024 * 1024) == 0
     placements = {d.layers[0]: d for d in planned.kv_cache_tensors}
     for name, cache in caches.items():
-        expected_type = tuple if getattr(layer_specs[name], "scale_dim", 0) else torch.Tensor
-        assert isinstance(cache, expected_type)
+        assert isinstance(cache, tuple)
+        assert len(cache) == (2 if getattr(layer_specs[name], "scale_dim", 0) else 1)
         layers[name].bind_kv_cache(cache)
-        assert layers[name].kv_cache is cache
-        first = cache[0] if isinstance(cache, tuple) else cache
+        expected_type = tuple if getattr(layer_specs[name], "scale_dim", 0) else torch.Tensor
+        assert isinstance(layers[name].kv_cache, expected_type)
+        first = cache[0]
         assert first.untyped_storage().data_ptr() == backing.untyped_storage().data_ptr()
         assert first.data_ptr() - backing.data_ptr() == placements[name].offset
-    views = caches
+    views = {name: layer.kv_cache for name, layer in layers.items()}
     assert views[folded].stride(0) * views[folded].element_size() == placements[folded].block_stride
     views[folded][1].fill_(7)
     assert torch.count_nonzero(views[long_kv]) == 0
@@ -406,6 +537,86 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
     expected[index_start : index_start + data_bytes].view(data.dtype).fill_(3)
     expected[index_start + data_bytes : index_start + data_bytes + scale_bytes].view(scales.dtype).fill_(5)
     torch.testing.assert_close(backing, expected)
+
+
+def test_producer_dcp_resolves_layer_major_layout_and_allocates_unified_pool(runtime, monkeypatch):
+    from vllm_ascend.worker.v2 import attn_utils
+
+    monkeypatch.setattr("vllm_ascend.models.deepseek_v41.cache_config.uses_a5_packed_cache", lambda: True)
+    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", None)
+    runtime.cache_config = CacheConfig(block_size=128)
+    runtime.parallel_config.prefill_context_parallel_size = 2
+    runtime.parallel_config.decode_context_parallel_size = 2
+    runtime.attention_config.backend = None
+    runtime.model_config.hf_text_config.model_type = "deepseek_v41_text"
+
+    specs = collect_specs(runtime)
+    for name, spec in specs.items():
+        if isinstance(spec, AscendSlidingWindowMLASpec):
+            specs[name] = make_swa_cache_spec(
+                block_size=spec.block_size,
+                window_size=128,
+                head_size=512,
+                dtype=torch.bfloat16,
+                cache_dtype="auto",
+            )
+        elif isinstance(spec, AscendMLAAttentionSpec):
+            ratio = spec.tokens_per_state
+            specs[name] = (
+                make_index_cache_spec(block_size=spec.block_size, head_size=128, compress_ratio=ratio)
+                if spec.scale_dim
+                else make_mla_cache_spec(block_size=spec.block_size, head_size=512, compress_ratio=ratio)
+            )
+    folded = "model.layers.20.self_attn.indexer.k_cache_folded"
+    index = folded.removesuffix("_folded")
+    long_kv = folded.removesuffix(".indexer.k_cache_folded") + ".long_kv_cache"
+    swa = "model.layers.0.self_attn.swa_cache"
+    specs[folded] = make_folded_index_cache_spec(block_size=runtime.cache_config.block_size)
+
+    layers = {name: DeepseekV41CacheLayer(runtime, name, spec) for name, spec in specs.items()}
+    assert layers[long_kv].spec.dcp_sharded is True
+    assert layers[index].spec.dcp_sharded is True
+    assert layers[folded].spec.dcp_sharded is True
+    assert layers[swa].spec.dcp_sharded is False
+    layer_configs = [layer.get_kv_cache_config(runtime) for layer in layers.values()]
+    backends = [layer.get_attn_backend() for layer in layers.values()]
+    supported_layouts = [[layout.name for layout in get_supported_kv_cache_layouts(backends)]]
+    assert supported_layouts == [["LBNHC", "LBHNC"]]
+
+    # Without pinning the layer-major layout, upstream misclassifies mixed
+    # dcp_sharded specs (sharded long KV/index + replicated SWA) as needing a
+    # block-outermost layout that DeepseekV41CacheBackend rejects.
+    with pytest.raises(ValueError, match="block-outer KV cache layout"):
+        resolve_kv_cache_layout(runtime, supported_layouts, layer_configs)
+
+    validate_producer_dcp_cache_layout(runtime)
+    layout = resolve_kv_cache_layout(runtime, supported_layouts, layer_configs)
+    assert layout is KVCacheLayout.LBNHC
+    # Worker set_kv_cache_layout RPC records the same resolved layout idempotently.
+    record_kv_cache_layout(runtime.cache_config, layout.name)
+
+    dcp_specs = {name: layer.spec for name, layer in layers.items()}
+    groups = make_cache_groups(group_cache_specs(dcp_specs))
+    planned = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=2)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(attn_utils, "_allocate_kv_cache", Mock(side_effect=AssertionError("legacy allocation")))
+    monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", Mock(side_effect=AssertionError("legacy reshape")))
+
+    caches = attn_utils.allocate_kv_cache_main(
+        planned, torch.device("cpu"), layout, [g.kv_cache_spec.block_size for g in groups]
+    )
+    placements = {d.layers[0]: d for d in planned.kv_cache_tensors}
+    backing_ptrs = {cache[0].untyped_storage().data_ptr() for cache in caches.values()}
+    assert len(backing_ptrs) == 1
+    backing_ptr = next(iter(backing_ptrs))
+    for name, cache in caches.items():
+        layers[name].bind_kv_cache(cache)
+        assert cache[0].data_ptr() - backing_ptr == placements[name].offset
+    assert layers[folded].kv_cache.stride(0) * layers[folded].kv_cache.element_size() == placements[folded].block_stride
+    layers[folded].kv_cache[1].fill_(7)
+    assert torch.count_nonzero(layers[long_kv].kv_cache) == 0
+    assert all(torch.count_nonzero(part) == 0 for part in layers[index].kv_cache)
 
 
 def test_production_layout_matches_design(config, runtime):
@@ -518,7 +729,7 @@ def test_upstream_entrypoint_and_admission_use_slot_reservation(runtime):
     assert _pool_bytes_per_block(runtime, groups) == page
     assert _max_memory_usage_bytes_from_groups(runtime, groups) == demand * page
     assert kv_cache_utils.get_max_concurrency_for_kv_cache_config(runtime, config) == 100 / demand
-    scheduler_config = kv_cache_utils.generate_scheduler_kv_cache_config([config])
+    scheduler_config = replace(config, kv_cache_tensors=[])
     assert kv_cache_utils.get_max_concurrency_for_kv_cache_config(runtime, scheduler_config) == 100 / demand
 
 
@@ -1364,7 +1575,7 @@ def test_ring_source_reuses_prepared_store_coordinates(monkeypatch, num_tokens, 
     attn = SimpleNamespace(
         compressor=SimpleNamespace(wkv=lambda x: x, wgate=lambda x: x, pool_projected=pool),
         indexer=SimpleNamespace(update_keys=update_keys),
-        long_kv_cache=SimpleNamespace(kv_cache=torch.empty(0)),
+        long_kv_cache=SimpleNamespace(kv_cache=torch.empty(0), spec=SimpleNamespace(cache_dtype_str=None)),
         head_dim=8,
         nope_head_dim=6,
     )
@@ -1466,14 +1677,9 @@ def test_state_page_reuse_does_not_require_request_reset(config):
 def test_state_registers_circular_manager(runtime):
     from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 
-    from vllm_ascend.core.kv_cache_compat import KVCacheSpecRegistry
-
     spec = CircularBufferSpec(block_size=32, num_kv_heads=1, head_size=16, head_size_v=0, dtype=torch.float32)
-    if vllm_version_is("0.34.0"):
-        assert KVCacheSpecRegistry.get_manager_class(spec) is CircularBufferManager
-    else:
-        layer = DeepseekV41CacheLayer(runtime, "compressor.state_cache", spec)
-        assert layer.get_kv_cache_config(runtime).manager_cls is CircularBufferManager
+    layer = DeepseekV41CacheLayer(runtime, "compressor.state_cache", spec)
+    assert layer.get_kv_cache_config(runtime).manager_cls is CircularBufferManager
 
 
 @torch.inference_mode()
@@ -1850,3 +2056,108 @@ def test_v41_query_bound_is_independent_of_adaptive_policy(method, enabled, num_
 def test_v41_query_bound_without_speculation():
     config = SimpleNamespace(speculative_config=None)
     assert AscendDSAV41MetadataBuilder.get_varlen_cudagraph_max_query_len(config, object()) == 1
+
+
+@pytest.mark.parametrize(
+    "mode,history,tokens,max_len,expected",
+    [
+        (CUDAGraphMode.FULL, 128, 4, 130, [65, 65]),
+        (CUDAGraphMode.FULL, 8192, 2, 8194, [4096, 4096]),
+        (CUDAGraphMode.PIECEWISE, 129, 3, 131, [65, 65]),
+        (CUDAGraphMode.NONE, 8192, 3, 130, [64, 65]),
+    ],
+)
+def test_c2_calibration_history_and_ring_pages(runtime, monkeypatch, mode, history, tokens, max_len, expected):
+    monkeypatch.setattr(dsa_v41.DeviceOperator, "get_dsv41_packed_cache_ops", lambda: None)
+    monkeypatch.setattr(dsa_v41, "get_cos_and_sin_dsa", lambda *args, **kwargs: ({}, {}))
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.model_states.default.get_ascend_config", lambda: SimpleNamespace(xlite_graph_config=None)
+    )
+    runtime.model_config.max_model_len = max_len
+    specs = collect_specs(runtime)
+    runtime.speculative_config = SimpleNamespace(enable_adaptive_verification=True, num_speculative_tokens=2)
+    state = AscendModelState.__new__(AscendModelState)
+    state.model = state.decoder_replay = None
+    state.vllm_config = runtime
+    state.model_config = runtime.model_config
+    prefix = "model.layers.2.self_attn."
+    roles = (
+        ("long_kv_cache", dsa_v41.DeepseekV41AttentionBackend, dsa_v41.AscendDSAV41AttentionMetadataBuilder),
+        ("indexer.k_cache", dsa_v41.DeepseekV41IndexerBackend, dsa_v41.AscendDSAV41IndexerMetadataBuilder),
+        ("swa_cache", dsa_v41.DeepseekV41SWABackend, dsa_v41.AscendDSAV41SWAMetadataBuilder),
+        ("compressor.state_cache", dsa_v41.DeepseekV41StateBackend, dsa_v41.AscendDSAV41StateMetadataBuilder),
+    )
+    groups, attn_groups = [], []
+    for i, (suffix, backend, builder_cls) in enumerate(roles):
+        name = prefix + suffix
+        spec = specs[name]
+        groups.append(KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec))
+        builder = builder_cls(spec, [name], runtime, torch.device("cpu"))
+        attn_groups.append(
+            [
+                AttentionGroup(
+                    backend=backend,
+                    layer_names=[name],
+                    kv_cache_spec=spec,
+                    kv_cache_group_id=i,
+                    metadata_builders=[builder],
+                )
+            ]
+        )
+    config = KVCacheConfig(num_blocks=5, kv_cache_tensors=[], kv_cache_groups=groups)
+    buffers = AscendInputBuffers(4, 8, torch.device("cpu"))
+    full = mode == CUDAGraphMode.FULL
+    padded = full and tokens == 4
+    if mode == CUDAGraphMode.PIECEWISE:
+        buffers.dummy_batch_shape = (2, tokens)
+    with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
+        batch = AscendInputBatch.make_dummy(
+            3 if padded else 2,
+            5 if padded or buffers.dummy_batch_shape else tokens,
+            buffers,
+            max_query_len=2,
+            uniform_token_count=2 if padded else None,
+        )
+    tables = tuple(torch.zeros((batch.num_reqs_after_padding, width), dtype=torch.int32) for width in (3, 3, 3, 1))
+    slots = torch.full((4, batch.num_tokens_after_padding), -1, dtype=torch.int64)
+
+    def build():
+        with patch("vllm_ascend.worker.v2.model_states.default.expert_offload.prepare_capture"):
+            return state.prepare_attn(batch, mode, tables, slots, attn_groups, config, for_capture=full)
+
+    build()
+    scheduled = batch.num_scheduled_tokens.copy()
+    set_dummy_context(
+        batch,
+        SimpleNamespace(block_sizes=[64, 64, 64, 32]),
+        history,
+        [5] * 4,
+        state.max_model_len,
+        input_block_tables=tables,
+    )
+    calibration = C2Calibration((3,), 5)
+    state.c2_calibration = calibration
+    metadata = build()
+    assert batch.num_scheduled_tokens.tolist() == scheduled.tolist()
+    assert batch.seq_lens_np.tolist() == batch.seq_lens.tolist()
+    for suffix in ("long_kv_cache", "indexer.k_cache"):
+        cache = metadata[prefix + suffix]
+        assert cache.cache_seq_lens.tolist() == expected + [0] * padded
+        assert cache.max_cache_seq_len == max(expected)
+    ring = metadata[prefix + "compressor.state_cache"]
+    assert ring.c2_ring_metadata[1].tolist() == scheduled.tolist() + [0] * padded
+    assert ring.c2_ring_metadata[4].tolist() == [3, 4] + [0] * padded
+    assert ring.c2_complete_mask.tolist() == (batch.positions % 2 == 1).tolist()
+    assert all(table.max() < 3 for table in tables[:-1])
+    swa = metadata[prefix + "swa_cache"]
+    assert (slots == -1).all() and (swa.flat_slot_mapping == -1).all()
+    if full:
+        # Neither an idle DP rank during profiling nor a later dummy replay
+        # should acquire scratch pages.
+        for active_calibration, idle_dp in ((calibration, True), (None, False)):
+            state.c2_calibration = active_calibration
+            state.is_runtime_idle_dp_run = idle_dp
+            tables[-1].zero_()
+            replay = build()
+            assert not tables[-1].any()
+            assert not replay[prefix + "compressor.state_cache"].c2_complete_mask.any()

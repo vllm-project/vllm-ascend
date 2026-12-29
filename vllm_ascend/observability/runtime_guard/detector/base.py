@@ -125,8 +125,25 @@ class ConfigBackedDetector(AnomalyDetector):
         self._apply_detector_section(section)
         self._applied_config_version = version
 
+    def _validate_detector_update(self, section: dict[str, Any]) -> bool:
+        """Optional pre-apply gate, run before the ``enabled`` flip.
+
+        Returning False rejects the whole section update atomically: the
+        detector keeps its previous enabled state and previous values
+        instead of a half-applied ``enabled + stale values`` state
+        (Orla-see review on #24781). Config-level validation
+        (``DetectorSchema.cross_field_validate`` via
+        ``validate_registered_detectors``) is the primary gate; this hook
+        is the apply-side defense for direct callers. Default: accept.
+        """
+        return True
+
     def _apply_detector_section(self, section: dict[str, Any] | None) -> None:
         if not isinstance(section, dict):
+            return
+        # Validate before committing anything: a rejected update must leave
+        # both the enabled state and the values untouched (atomic apply).
+        if not self._validate_detector_update(section):
             return
         was_enabled = bool(self._enabled)
         self._enabled = bool(section.get("enabled", self._enabled))
