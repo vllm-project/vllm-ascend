@@ -49,6 +49,7 @@ from tests.e2e.pull_request.kv_pool_watch import (
     build_pool_accuracy_prompt,
     expected_pool_hit_tokens,
     extract_pool_answer,
+    reset_local_prefix_cache,
     resolve_model_path,
     run_pool_ab,
     run_pool_hit_sequence,
@@ -261,9 +262,9 @@ def _leg(use_pool: bool, case_name: str, underfs_root: str, state: dict[str, Any
             "max_model_len": MAX_MODEL_LEN,
             "max_num_seqs": CONCURRENCY,
             "max_num_batched_tokens": 8192,
-            # A/B legs: the pool leg must not stack the local prefix cache;
-            # the control leg is the local prefix-cache baseline.
-            "enable_prefix_caching": not use_pool,
+            # GLM hybrid Mamba block alignment requires prefix caching enabled;
+            # the pool leg resets its local cache every round so hits stay pool-only.
+            "enable_prefix_caching": True,
             "disable_hybrid_kv_cache_manager": False,
             "disable_log_stats": False,
             "enable_chunked_prefill": True,
@@ -429,6 +430,7 @@ def test_glm53_flash_a5_memcache_ssd_130k(tmp_path: Path) -> None:
             prompt_ids=prompt_ids,
             lcm_block_size=CACHE_ALIGNMENT_TOKENS,
             min_hit_tokens=expected_hits,
+            reset_local_cache=True,
             answer_secret=POOL_SECRET,
             pressure_prompts=pressure_prompts,
             pressure_settle_seconds=PRESSURE_SETTLE_SECONDS,
@@ -473,6 +475,7 @@ def test_glm53_flash_a5_memcache_ssd_130k(tmp_path: Path) -> None:
         while time.monotonic() < deadline and _metric(_read_memcache_metrics(), "memcache_evict_running") != 0:
             time.sleep(1)
 
+        reset_local_prefix_cache(runner)
         before_memcache = _read_memcache_metrics()
         before_pool = snapshot_metrics(runner)
         outputs = runner.generate_greedy([tier3_prompt_ids], MAX_OUTPUT_TOKENS)
@@ -520,7 +523,7 @@ def test_glm53_flash_a5_memcache_ssd_130k(tmp_path: Path) -> None:
             perf_prompt_tokens=PERF_PROMPT_TOKENS,
             perf_shared_tokens=PERF_SHARED_TOKENS,
             perf_seed_block_tokens=PERF_SEED_BLOCK_TOKENS,
-            perf_reset_local=False,
+            perf_reset_local=True,
             perf_seed_concurrency=True,
             perf_assert_equal_hits=True,
             throughput_ratio=TIER3_THROUGHPUT_LIMIT,
