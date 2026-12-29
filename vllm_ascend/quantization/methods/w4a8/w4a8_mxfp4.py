@@ -59,6 +59,9 @@ from ..registry import register_scheme
 SITU_MX_DST_TYPE_E4M3FN = 36
 
 
+# TODO: Support partial parameter preservation during layerwise reload.
+# Layerwise reload writes back the entire layer, which can overwrite
+# preserved MXFP4 weights or scales with zeros.
 @register_scheme("W4A8_MXFP", "linear")
 class AscendW4A8MXFPDynamicLinearMethod(AscendLinearScheme):
     """Linear method for Ascend W4A8_MXFP (Microscaling) quantization."""
