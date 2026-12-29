@@ -140,12 +140,25 @@ separate images.
       --name deepseek-v41 \
       --net=host \
       --ipc=host \
-      --device /dev/loop0 \
       -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
       -v /etc/hccn.conf:/etc/hccn.conf \
       -v "$MODEL_ROOT:$MODEL_ROOT" \
       "$IMAGE" bash
     ```
+
+    A DRAM-only pool does not need any block device. For a MemCache SSD
+    backend, pass the dedicated device you want to use instead of relying on a
+    fixed name:
+
+    ```shell
+    --device "${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}"
+    ```
+
+    `SSD_DEVICE_PATH` names the blank block device for that deployment, for
+    example a dedicated NVMe partition or a loop device created on the host.
+    Set it only when the pool actually uses SSD caching: a freshly installed host
+    has no loop devices until the `loop` module is loaded, so passing one
+    unconditionally fails container creation.
 
 === "A2 series"
 
