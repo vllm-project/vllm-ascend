@@ -1,18 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import inspect
+import json
 import sys
+import tempfile
+import unittest
+from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock, patch
 
-import pytest
 import torch
-import vllm.distributed as vllm_dist
 
 from vllm_ascend.attention import megagdn_prefill as mg
-from vllm_ascend.attention import utils as attn_utils
+from vllm_ascend.device.device_config import AscendDeviceType
+from vllm_ascend.ops.triton.mamba import state_index
 
 
-def _layer(h: int, k: int, v: int, tp: int, *, reduce: bool = True) -> NS:
+def _layer(h: int, k: int, v: int, tp: int, *, reduce: bool = True, kv_len: int = 2) -> NS:
     lk, lv = k // tp, v // tp
     c, z = (2 * lk + lv) * 128, lv * 128
     out_w = torch.zeros(h, z, dtype=torch.bfloat16)
@@ -23,68 +27,91 @@ def _layer(h: int, k: int, v: int, tp: int, *, reduce: bool = True) -> NS:
     m.in_proj_qkvz = NS(weight=torch.zeros(h, c + z, dtype=torch.int8), weight_scale=torch.ones(c + z))
     m.in_proj_ba = NS(weight=torch.zeros(2 * lv, h, dtype=torch.bfloat16))
     m.out_proj = NS(weight=out_w, reduce_results=reduce)
-    m.conv1d = NS(weight=torch.zeros(c, 1, 4, dtype=torch.bfloat16))
+    packed_conv = torch.zeros(4, c, dtype=torch.bfloat16)
+    m.conv1d = NS(get_parameter=lambda _name: packed_conv)
     m.A_log, m.dt_bias = torch.zeros(lv), torch.zeros(lv)
-    m.kv_cache = (torch.zeros(4, 3, c, dtype=torch.bfloat16), torch.zeros(4, lv, 128, 128))
+    kv = [torch.zeros(4, 3, c, dtype=torch.bfloat16), torch.zeros(4, lv, 128, 128)]
+    m.kv_cache = tuple(kv + ([torch.zeros(4, lv, 4, 257)] if kv_len == 3 else []))
     return m
 
 
-def test_geometries_and_unavailable_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    cases = [((2048, 16, 32), 1, (2048, 16, 32)), ((2048, 16, 32), 2, (2048, 8, 16)), ((2560, 16, 48), 4, None)]
-    cases += [((2560, 16, 48), 1, (2560, 16, 48)), ((2560, 16, 48), 2, (2560, 8, 24))]
-    monkeypatch.setattr(mg, "_MEGAGDN_AVAILABLE", None)
-    monkeypatch.setitem(sys.modules, "flashinfer", None)
-    assert not mg.is_megagdn_available()
-    for geom, tp, expected in cases:
-        layer = _layer(*geom, tp)
-        assert mg.geometry(layer, geom[0]) == expected
-        x = torch.zeros(4, geom[0], dtype=torch.bfloat16)
-        assert mg.prefill(layer, x, None, NS(num_prefill_tokens=4), NS(attn_metadata={})) is None
+def _fake_prefill(*_a, qkvz_layout="flat_sigmoid", backend="ascendc", validate_request_metadata=False, **_kw):
+    return None
 
 
-def test_short_seq_fallback_gate() -> None:
-    cases = [(32, 64, 8192, True), (48, 64, 8192, True), (32, 32, 4096, False)]
-    cases += [(32, 64, 16384, False), (16, 64, 8192, False), (24, 64, 8192, False)]
-    for v, reqs, tokens, fallback in cases:
-        assert mg.should_fallback_short_seq(v, reqs, tokens) is fallback
+class TestMegaGDNPrefill(unittest.TestCase):
+    def tearDown(self) -> None:
+        mg.is_megagdn_available.cache_clear()
 
+    def test_availability_a3_and_readonly_op_package_scan(self) -> None:
+        with patch.object(mg, "get_ascend_device_type", return_value=AscendDeviceType.A2):
+            self.assertFalse(mg.is_megagdn_available())
+        mg.is_megagdn_available.cache_clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "pkg_a3"
+            pkg.mkdir()
+            kid = "ascendc/qwen/mega_gdn_prefill/catlass/op_package/Ascend910C"
+            (pkg / "op-package.json").write_text(json.dumps({"recipe": {"kernel_id": kid}}), encoding="utf-8")
+            load_guard = Mock(side_effect=AssertionError("load_op_packages must not be called"))
+            mods = {
+                "flashinfer.qwen": NS(mega_gdn_prefill=_fake_prefill),
+                "flashinfer.jit.discovery": NS(op_package_search_paths=lambda: (Path(tmp),)),
+                "flashinfer.jit.op_package": NS(load_op_packages=load_guard),
+            }
+            p_a3 = patch.object(mg, "get_ascend_device_type", return_value=AscendDeviceType.A3)
+            with p_a3, patch.dict(sys.modules, mods):
+                self.assertTrue(mg.is_megagdn_available())
+                load_guard.assert_not_called()
 
-def test_hybrid_slice_routing_and_non_contiguous_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    qsl, off = torch.tensor([0, 2, 4, 7, 10], dtype=torch.int32), torch.tensor([0, 3, 6], dtype=torch.int32)
-    base = dict(num_prefill_tokens=6, num_decodes=0, num_decode_tokens=0, num_spec_decodes=2, num_spec_decode_tokens=4)
-    kw = dict(**base, num_actual_tokens=10, prefill_query_start_loc_cpu=off, query_start_loc_cpu=qsl)
-    res = mg.resolve_contiguous_slice(**kw, spec_sequence_masks_cpu=torch.tensor([True, True, False, False]))
-    assert res is not None and res[1:] == (4, 10, 0, 4, False, True)
-    assert mg.resolve_contiguous_slice(**kw, spec_sequence_masks_cpu=torch.tensor([True, False, True, False])) is None
-    layer = _layer(2048, 16, 32, tp=2)
-    meta = mg.MegaGDNPrefillMeta(True, 2, 6, 4, 10, 0, 4, False, True, off, torch.arange(4), torch.empty(0).long())
-    idx, warm = torch.tensor([0, 1], dtype=torch.int32), torch.tensor([False, True])
-    m = NS(**base, num_actual_tokens=10, megagdn_meta=meta, prefill_state_indices=idx, prefill_has_initial_state=warm)
-    ctx = NS(attn_metadata={layer.prefix: m})
-    core_mock, dec_mock, save_mock = Mock(), Mock(side_effect=lambda xd, od, dm: od.fill_(1.0)), Mock()
-    monkeypatch.setattr(mg, "_MEGAGDN_AVAILABLE", True)
-    monkeypatch.setattr(mg, "_run_core", core_mock)
-    monkeypatch.setattr(attn_utils, "maybe_save_kv_layer_to_connector", save_mock)
-    out = mg.prefill(layer, torch.zeros(12, 2048, dtype=torch.bfloat16), None, m, ctx, run_native_decode_fn=dec_mock)
-    assert out is not None and dec_mock.call_args.args[0].shape == (4, 2048)
-    assert dec_mock.call_args.args[2]._megagdn_defer_connector_save and core_mock.call_args.args[1].shape == (6, 2048)
-    assert ctx.attn_metadata[layer.prefix] is m and save_mock.call_count == 1 and (out[10:] == 0).all()
+    def test_geometries_short_seq_gate_and_slot0_guard(self) -> None:
+        geoms = [((2048, 16, 32), 1, (2048, 16, 32)), ((2048, 16, 32), 2, (2048, 8, 16)), ((2560, 16, 48), 4, None)]
+        geoms += [((2560, 16, 48), 1, (2560, 16, 48)), ((2560, 16, 48), 2, (2560, 8, 24))]
+        for geom, tp, expected in geoms:
+            with self.subTest(geom=geom, tp=tp):
+                self.assertEqual(mg.geometry(_layer(*geom, tp), geom[0]), expected)
+        gates = [(32, 64, 8192, True), (48, 64, 8192, True), (32, 32, 4096, False)]
+        gates += [(32, 64, 16384, False), (16, 64, 8192, False), (24, 64, 8192, False)]
+        for v, reqs, tokens, fallback in gates:
+            with self.subTest(v=v, reqs=reqs, tokens=tokens):
+                self.assertIs(mg.should_fallback_short_seq(v, reqs, tokens), fallback)
+        for fn in (state_index._fused_gather_conv_ssm_kernel, state_index._fused_scatter_conv_ssm_kernel):
+            src = getattr(fn, "src", None) or inspect.getsource(getattr(fn, "fn", fn))
+            self.assertIn("(slot > 0) & (slot < cache_cap)", src)
 
+    def test_hybrid_slice_2d_slots_and_kvcache_len(self) -> None:
+        qsl, off = torch.tensor([0, 2, 4, 7, 10], dtype=torch.int32), torch.tensor([0, 3, 6], dtype=torch.int32)
+        m = NS(num_prefill_tokens=6, num_decodes=0, num_decode_tokens=0, num_spec_decodes=2, num_spec_decode_tokens=4)
+        m.num_actual_tokens = 10
+        good = mg.resolve_contiguous_slice(m, qsl, off, torch.tensor([True, True, False, False]))
+        self.assertEqual(good[1:] if good else None, (4, 10, 0, 4, False, True))
+        self.assertIsNone(mg.resolve_contiguous_slice(m, qsl, off, torch.tensor([True, False, True, False])))
+        layer3, x = _layer(2048, 16, 32, tp=2, kv_len=3), torch.zeros(12, 2048, dtype=torch.bfloat16)
+        self.assertIsNotNone(mg._prepare_layer_state(layer3, x, is_hybrid_spec=False))
+        self.assertIsNone(mg._prepare_layer_state(layer3, x, is_hybrid_spec=True))
+        meta = mg.MegaGDNPrefillMeta(2, 6, 4, 10, 0, 4, False, True, off)
+        m.prefill_state_indices = torch.tensor([[1, 9], [2, 8]], dtype=torch.int32)
+        m.prefill_has_initial_state = torch.tensor([False, True])
+        resolved = mg._resolve_prefill_tensors(m, meta, torch.device("cpu"), NS())
+        assert resolved is not None
+        self.assertTrue(torch.equal(resolved[0], torch.tensor([1, 2], dtype=torch.int32)))
 
-@pytest.mark.parametrize("reduce", [True, False])
-def test_qwen4_tp2_square_out_proj_and_reduce_guard(monkeypatch: pytest.MonkeyPatch, reduce: bool) -> None:
-    layer, x = _layer(2048, 16, 32, tp=2, reduce=reduce), torch.zeros(4, 2048, dtype=torch.bfloat16)
-    prep = mg._prepare_layer_state(layer, x)
-    assert prep is not None
-    shape, c, cv, hs, weights = prep
-    assert weights[8] is not None and weights[8].shape == (2048, 2048)
-    assert float(weights[8][0, 1]) == 3.0 and float(weights[8][1, 0]) == 0.0
-    ar = Mock(side_effect=lambda t: t + 1)
-    monkeypatch.setattr(vllm_dist, "tensor_model_parallel_all_reduce", ar)
-    monkeypatch.setattr(mg, "_fused_gather_conv_ssm_kernel", MagicMock())
-    monkeypatch.setattr(mg, "_fused_scatter_conv_ssm_kernel", MagicMock())
-    monkeypatch.setattr(mg, "_ensure_native_binding", Mock(return_value=(Mock(), 1)))
-    out, slots = torch.zeros_like(x), torch.zeros(1, dtype=torch.int32)
-    offs, warm = torch.tensor([0, 4], dtype=torch.int32), torch.zeros(1, dtype=torch.bool)
-    mg._run_core(layer, x, out, cv, hs, slots, offs, warm, shape, c, 1, weights)
-    assert ar.call_count == int(reduce) and float(out[0, 0]) == float(reduce)
+    def test_qwen4_tp2_square_out_proj_reduce_and_binding_fallback(self) -> None:
+        for reduce in (True, False):
+            with self.subTest(reduce=reduce):
+                layer, x = _layer(2048, 16, 32, tp=2, reduce=reduce), torch.zeros(4, 2048, dtype=torch.bfloat16)
+                prep = mg._prepare_layer_state(layer, x)
+                assert prep is not None
+                shape, cv, hs, fw = prep
+                self.assertEqual((fw[7].shape, float(fw[7][0, 1]), float(fw[7][1, 0])), ((2048, 2048), 3.0, 0.0))
+                pub, ar = Mock(side_effect=lambda *a, out, **kw: out.fill_(1.0)), Mock(side_effect=lambda t: t + 1)
+                owners = {1: "mega_gdn_prefill_a", 2: "mega_gdn_prefill_b"}
+                mods = {"flashinfer.qwen": NS(mega_gdn_prefill=pub), "flashinfer.aclnn._native": NS(_owners=owners)}
+                p_bind = patch.multiple(mg, _NATIVE_BIND_PROBED=False, _NATIVE_EXEC=None, _NATIVE_TOKEN=None)
+                p_triton = patch.multiple(mg, fused_gather_conv_ssm=Mock(), fused_scatter_conv_ssm_=Mock())
+                p_ar = patch("vllm.distributed.tensor_model_parallel_all_reduce", ar)
+                with patch.dict(sys.modules, mods), p_bind, p_triton, p_ar:
+                    out, i32 = torch.zeros_like(x), torch.int32
+                    t = (torch.ones(1, dtype=i32), torch.tensor([0, 4], dtype=i32), torch.zeros(1).bool())
+                    mg._run_core(layer, x, out, cv, hs, t, shape, fw)
+                    exp = (2, int(reduce), 2.0 if reduce else 1.0)
+                    self.assertEqual((pub.call_count, ar.call_count, float(out[0, 0])), exp)

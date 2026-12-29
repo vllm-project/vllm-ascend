@@ -594,22 +594,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         ):
             from vllm_ascend.attention.megagdn_prefill import prefill as megagdn_prefill
 
-            def _run_native_decode(
-                x_dec: torch.Tensor,
-                out_dec: torch.Tensor,
-                dm: GDNAttentionMetadata,
-            ) -> torch.Tensor:
-                dm._megagdn_in_native_decode = True
-                return self.forward(x_dec, out_dec)
-
-            fused = megagdn_prefill(
-                self,
-                hidden_states,
-                output,
-                metadata,
-                fwd_ctx,
-                run_native_decode_fn=_run_native_decode,
-            )
+            fused = megagdn_prefill(self, hidden_states, output, metadata, fwd_ctx, self.forward)
             if fused is not None:
                 return fused
         # Qwen4Exp sets reduce_results=False when the decoder expects HC sequence shards.
