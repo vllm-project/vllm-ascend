@@ -23,7 +23,11 @@ from vllm.forward_context import ForwardContext, override_forward_context  # noq
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens  # noqa: E402
 
 from vllm_ascend.ascend_config import AscendConfig  # noqa: E402
-from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl, AscendSFADCPMetadata, DCPContext  # noqa: E402
+from vllm_ascend.attention.context_parallel.sfa_cp import (  # noqa: E402
+    AscendSFADCPImpl,
+    AscendSFADCPMetadata,
+    DCPContext,
+)
 from vllm_ascend.attention.context_parallel.sfa_dcp_on_demand import (  # noqa: E402
     AscendSFADCPSelectedContext,
     _bind_index_groups,

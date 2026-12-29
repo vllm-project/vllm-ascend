@@ -187,9 +187,7 @@ class _IndexGroup:
         self.source.invalidate()
         return not capturing
 
-    def publish(
-        self, impl: AscendSFADCPImpl, topk_indices: torch.Tensor, metadata: AscendSFAMetadata | None
-    ) -> None:
+    def publish(self, impl: AscendSFADCPImpl, topk_indices: torch.Tensor, metadata: AscendSFAMetadata | None) -> None:
         if (
             self.leader is not impl
             or not self.followers

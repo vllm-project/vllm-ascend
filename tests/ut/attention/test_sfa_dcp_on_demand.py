@@ -501,7 +501,13 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
                 patch.object(sfa_cp, "get_ascend_config", return_value=options),
                 patch.object(sfa_v1, "get_cos_and_sin_mla", return_value=(None, None)),
                 patch.multiple(
-                    demand, _bind_index_groups=unexpected, can_use_on_demand=unexpected, WireBufferPool=unexpected
+                    demand,
+                    _bind_index_groups=unexpected,
+                    can_use_on_demand=unexpected,
+                    WireBufferPool=unexpected,
+                    _current_stream=unexpected,
+                    _in_graph=unexpected,
+                    torch_npu=SimpleNamespace(get_npu_format=unexpected),
                 ),
                 patch.object(torch.npu, "Event", unexpected),
                 patch.object(torch.distributed, "all_reduce", unexpected),
