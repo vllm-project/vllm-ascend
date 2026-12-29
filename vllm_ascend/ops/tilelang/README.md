@@ -58,6 +58,11 @@ and resolves per-device kernels without storing them in the context.
 | [candidate_block_max.py](candidate_block_max.py) | DeepSeek V4.1 C1 indexer | [Candidate block scores](docs/candidate_block_max.md) |
 | [candidate_compact_lengths.py](candidate_compact_lengths.py) | DeepSeek V4.1 C1 indexer | [Visible token counts](docs/candidate_compact_lengths.md) |
 | [restore_candidate_indices.py](restore_candidate_indices.py) | DeepSeek V4.1 C1 indexer | [Logical token indices](docs/restore_candidate_indices.md) |
+| [pool_key_indexer/pool_key_indexer.py](pool_key_indexer/pool_key_indexer.py) | [KeyPool indexer](../../attention/indexer_kpool.py) dispatch | [PoolKeyIndexer](docs/pool_key_indexer.md) |
+| [pool_key_indexer/pool_cache_layout.py](pool_key_indexer/pool_cache_layout.py) | Pool cache layout and update eligibility | [PoolKeyIndexer](docs/pool_key_indexer.md) |
+| [pool_key_indexer/pool_cache_update.py](pool_key_indexer/pool_cache_update.py) | Pooled key and tail cache updates | [PoolKeyIndexer](docs/pool_key_indexer.md) |
+| [pool_key_indexer/pool_score.py](pool_key_indexer/pool_score.py) | Query scores for visible pools | [PoolKeyIndexer](docs/pool_key_indexer.md) |
+| [pool_key_indexer/pool_topk_select.py](pool_key_indexer/pool_topk_select.py) | Pool selection and token indices | [PoolKeyIndexer](docs/pool_key_indexer.md) |
 | [gdn_recoverssm/_jit.py](gdn_recoverssm/_jit.py) | `vllm_ascend.ops.tilelang.gdn_recoverssm` (shared `AscendTileLangJitKernel` adapter) | [docs/gdn_recoverssm.md](docs/gdn_recoverssm.md) |
 | [gdn_recoverssm/verify.py](gdn_recoverssm/verify.py) | `vllm_ascend.ops.tilelang.gdn_recoverssm_adapter` (A5 GDN RecoverSSM verify) | [docs/gdn_recoverssm.md](docs/gdn_recoverssm.md) |
 | [gdn_recoverssm/commit.py](gdn_recoverssm/commit.py) | `vllm_ascend.ops.tilelang.gdn_recoverssm_adapter` (A5 GDN RecoverSSM commit) | [docs/gdn_recoverssm.md](docs/gdn_recoverssm.md) |

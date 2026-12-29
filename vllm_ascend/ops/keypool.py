@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""KeyPool operator interface and Triton/CANN implementations for GLM-Next."""
+"""KeyPool operator interface and implementations for GLM-Next."""
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from vllm import envs as vllm_envs
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.tilelang.pool_key_indexer.pool_cache_layout import supports_pool_update
 
 # Ascend NPU / Triton-Ascend 16-bit launch grid (blockDim) limit.
 PURE_TRITON_KEYPOOL_MAX_PROGRAMS = 65535
@@ -91,8 +92,8 @@ class KeyPoolOp(ABC):
         indexer_metadata: Any,
         cache_metadata: Any,
         tail_metadata: Any,
-    ) -> None:
-        """Compute pooled keys and update compressed/tail caches in place."""
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Update both caches and optionally return the quantized query and score factors."""
 
 
 class CANNKeyPoolOp(KeyPoolOp):
@@ -328,6 +329,10 @@ class TritonFusedKeyPoolOp(KeyPoolOp):
             self._key_gate_weight[: self.head_dim].copy_(key)
             self._key_gate_weight[self.head_dim :].copy_(gate)
 
+    def project(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        assert self._key_gate_weight is not None
+        return F.linear(hidden_states, self._key_gate_weight)
+
     def is_eligible(
         self,
         hidden_states: torch.Tensor,
@@ -371,7 +376,7 @@ class TritonFusedKeyPoolOp(KeyPoolOp):
         indexer_metadata: Any,
         cache_metadata: Any,
         tail_metadata: Any,
-    ) -> None:
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
         if not self.is_eligible(hidden_states, indexer_cache, tail_cache, indexer_metadata, tail_metadata):
             self._fallback.update_caches(
                 hidden_states,
@@ -382,12 +387,11 @@ class TritonFusedKeyPoolOp(KeyPoolOp):
                 cache_metadata,
                 tail_metadata,
             )
-            return
-        assert self._key_gate_weight is not None
+            return None
         assert self._fused_keypool_and_write_caches is not None
         norm_weight, norm_bias = self.k_norm.weight, self.k_norm.bias
         norm_eps = getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", 1e-6))
-        token_kv = F.linear(hidden_states, self._key_gate_weight)
+        token_kv = self.project(hidden_states)
         self._fused_keypool_and_write_caches(
             token_kv,
             tail_cache,
@@ -400,6 +404,98 @@ class TritonFusedKeyPoolOp(KeyPoolOp):
             self.compress_ape,
             norm_eps,
             tail_metadata.decode_query_bound,
+        )
+        return None
+
+
+class TileLangKeyPoolOp(TritonFusedKeyPoolOp):
+    """Extend the packed decode path to FP8 pool updates outside short decode."""
+
+    def __init__(self, *, tilelang_ops: Any, num_heads: int, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._ops = tilelang_ops
+        self._num_heads = num_heads
+
+    def supports_layout(self, key, scales, tail, *, hidden=None, page_rows=None) -> bool:
+        weight = self._key_gate_weight
+        return (
+            weight is not None
+            and weight.dtype == torch.bfloat16
+            and weight.device == key.device
+            and self.k_norm.weight is not None
+            and self.k_norm.bias is not None
+            and supports_pool_update(
+                key,
+                scales,
+                tail,
+                self.compress_ape,
+                self._num_heads,
+                self.head_dim,
+                self.pool_size,
+                hidden=hidden,
+                page_rows=page_rows,
+            )
+        )
+
+    def update_caches(
+        self,
+        hidden_states: torch.Tensor,
+        indexer_cache: torch.Tensor,
+        tail_cache: torch.Tensor,
+        indexer_scale_cache: torch.Tensor | None,
+        indexer_metadata: Any,
+        cache_metadata: Any,
+        tail_metadata: Any,
+        *,
+        query: torch.Tensor | None = None,
+        weights: torch.Tensor | None = None,
+        keys_projected: bool = False,
+        pairwise_prob_sum: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        inputs = tail_metadata.cann_inputs
+        scales = None
+        if (
+            not indexer_metadata.is_pcp_prefill
+            and (not tail_metadata.decode_query_bound or indexer_metadata.pcp_hidden_restore_indices is not None)
+            and indexer_scale_cache is not None
+        ):
+            scales = indexer_scale_cache.view(*indexer_cache.shape[:2])
+        if scales is not None and self.supports_layout(
+            indexer_cache, scales, tail_cache, hidden=hidden_states, page_rows=inputs.page_rows
+        ):
+            result = self._ops.prepare_pool_update(
+                hidden_states,
+                self._key_gate_weight,
+                self.k_norm.weight,
+                self.k_norm.bias,
+                getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", 1e-6)),
+                self.compress_ape,
+                indexer_cache,
+                scales,
+                tail_cache,
+                cache_metadata.query_start_loc,
+                cache_metadata.start_pos,
+                cache_metadata.slot_mapping,
+                inputs.history_indices,
+                inputs.write_indices,
+                inputs.retained_indices,
+                query=query,
+                weights=weights,
+                keys_projected=keys_projected,
+                pairwise_prob_sum=pairwise_prob_sum,
+            )
+            if result is not NotImplemented:
+                return result
+        if keys_projected:
+            raise RuntimeError("Projected PCP keys require the TileLang pooled-cache layout.")
+        return super().update_caches(
+            hidden_states,
+            indexer_cache,
+            tail_cache,
+            indexer_scale_cache,
+            indexer_metadata,
+            cache_metadata,
+            tail_metadata,
         )
 
 
@@ -414,6 +510,8 @@ def build_keypool_op(
     compress_ape: torch.Tensor,
     k_norm: Any,
     tail_cache: Any = None,
+    tilelang_ops: Any = None,
+    num_heads: int = 0,
 ) -> KeyPoolOp:
     """Build the KeyPool operator chain for the active model/runtime config."""
     common = dict(
@@ -431,5 +529,7 @@ def build_keypool_op(
         cache_dtype=cache_dtype,
         offload_config=offload_config,
     ):
+        if tilelang_ops is not None:
+            return TileLangKeyPoolOp(fallback=cann_op, tilelang_ops=tilelang_ops, num_heads=num_heads, **common)
         return TritonFusedKeyPoolOp(fallback=cann_op, **common)
     return cann_op

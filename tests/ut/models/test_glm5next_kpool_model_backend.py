@@ -4,7 +4,6 @@
 import importlib.util
 import weakref
 from dataclasses import replace
-from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -27,8 +26,9 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.glm5next.attention import Indexer
 from vllm_ascend.ops import cann_keypool
-from vllm_ascend.ops.keypool import CANNKeyPoolOp, TritonFusedKeyPoolOp
+from vllm_ascend.ops.keypool import CANNKeyPoolOp, TileLangKeyPoolOp, TritonFusedKeyPoolOp
 from vllm_ascend.ops.mla import IndexerWrapper
+from vllm_ascend.ops.tilelang.pool_key_indexer.pool_key_indexer import PoolWarmupLayout
 
 
 def test_glm_indexer_rejects_unsupported_cache_dtype_before_constructing_layers():
@@ -198,16 +198,27 @@ def test_kpool_weight_postprocessing_keeps_nd_before_fp32_cast(monkeypatch, weig
 
 
 @pytest.mark.parametrize(
-    "device,dcp_size",
-    [(AscendDeviceType.A2, 1), (AscendDeviceType.A3, 1), (AscendDeviceType.A5, 1), (AscendDeviceType.A5, 8)],
+    "device,dcp_size,dtype,warmup,eager,enabled",
+    [
+        (AscendDeviceType.A2, 1, torch.float8_e4m3fn, True, False, False),
+        (AscendDeviceType.A3, 1, torch.float8_e4m3fn, True, False, False),
+        (AscendDeviceType.A5, 8, torch.float8_e4m3fn, True, False, False),
+        (AscendDeviceType.A5, 1, torch.float8_e4m3fn, True, False, True),
+        (AscendDeviceType.A5, 1, torch.float8_e4m3fn, False, False, False),
+        (AscendDeviceType.A5, 1, torch.float8_e4m3fn, False, True, False),
+        (AscendDeviceType.A5, 1, torch.float8_e4m3fn, True, True, True),
+        (AscendDeviceType.A5, 1, torch.bfloat16, True, False, False),
+    ],
 )
-@pytest.mark.parametrize("quantized", [False, True])
-def test_fp8_backend_initialization_does_not_gate_on_device_capability(monkeypatch, device, dcp_size, quantized):
+def test_pool_backend_selects_tilelang_automatically(monkeypatch, device, dcp_size, dtype, warmup, eager, enabled):
     source = SimpleNamespace(
         vllm_config=SimpleNamespace(
-            parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=dcp_size)
+            kernel_config=SimpleNamespace(enable_jit_warmup=warmup),
+            kv_transfer_config=None,
+            model_config=SimpleNamespace(enforce_eager=eager),
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=dcp_size),
         ),
-        n_head=1,
+        n_head=32,
         head_dim=128,
         topk_tokens=2048,
         q_lora_rank=128,
@@ -218,36 +229,55 @@ def test_fp8_backend_initialization_does_not_gate_on_device_capability(monkeypat
         softmax_scale=1.0,
         index_kpool_compress_ape=torch.zeros(4, 128),
         index_kpool_compress_gate=torch.zeros(128, 128),
-        k_cache=SimpleNamespace(dtype=torch.float8_e4m3fn if quantized else torch.bfloat16),
+        k_cache=SimpleNamespace(dtype=dtype),
         tail_cache=SimpleNamespace(),
         topk_indices_buffer=None,
     )
-    profile = get_hardware_profile(device)
-    hardware = SimpleNamespace(
-        attention_backend_family=profile.attention_backend_family, supports=MagicMock(wraps=profile.supports)
-    )
+    family = get_hardware_profile(device).attention_backend_family
+    hardware = SimpleNamespace(attention_backend_family=family, supports=MagicMock())
     monkeypatch.setattr(backend_module, "get_current_hardware_profile", lambda: hardware)
-    init = MagicMock()
-    monkeypatch.setattr(Glm5NextKPoolIndexerBackend, "_init_cann_ops", init)
-    backend = Glm5NextKPoolIndexerBackend(source, qk_rope_head_dim=0)
+    monkeypatch.setattr(backend_module.vllm_envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(backend_module, "is_ascend_tilelang_available", lambda: device == AscendDeviceType.A5)
+    with (
+        patch.object(backend_module, "import_module") as load_ops,
+        patch.object(Glm5NextKPoolIndexerBackend, "_init_cann_ops") as init,
+    ):
+        backend = Glm5NextKPoolIndexerBackend(source, qk_rope_head_dim=0)
     assert backend.k_cache is source.k_cache
     assert backend.topk_output_width == 2051
+    assert isinstance(backend._keypool_op, TileLangKeyPoolOp) == enabled
+    assert load_ops.called == enabled
+    assert backend._tilelang_pool_ops is (load_ops.return_value if enabled else None)
+    register = load_ops.return_value.pool_key_kernel.return_value.register_warmup
+    if enabled:
+        register.assert_called_once_with(backend._bound_pool_layout, source.vllm_config)
+    else:
+        register.assert_not_called()
     init.assert_called_once_with()
     hardware.supports.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    "cache_dtype,batch_invariant,expected",
-    [(torch.float8_e4m3fn, False, TritonFusedKeyPoolOp), (torch.bfloat16, True, CANNKeyPoolOp)],
+    "cache_dtype,batch_invariant,offload,expected",
+    [
+        (torch.float8_e4m3fn, False, False, TritonFusedKeyPoolOp),
+        (torch.bfloat16, True, False, CANNKeyPoolOp),
+        (torch.float8_e4m3fn, False, True, CANNKeyPoolOp),
+    ],
 )
-def test_decode_projection_packing_follows_cache_dtype_and_batch_invariance(cache_dtype, batch_invariant, expected):
+def test_decode_projection_packing_follows_cache_dtype_and_batch_invariance(
+    cache_dtype, batch_invariant, offload, expected
+):
+    config = SimpleNamespace(uva=SimpleNamespace(cpu_offload_gb=1)) if offload else None
     with patch("vllm.envs.VLLM_BATCH_INVARIANT", batch_invariant):
         op = keypool_module.build_keypool_op(
             **dict(
                 head_dim=128,
                 pool_size=4,
                 cache_dtype=cache_dtype,
-                offload_config=None,
+                offload_config=config,
+                tilelang_ops=MagicMock() if offload else None,
+                num_heads=32,
                 wk_weights_proj=nn.Identity(),
                 compress_gate=torch.zeros(1),
                 compress_ape=torch.zeros(1),
@@ -255,6 +285,103 @@ def test_decode_projection_packing_follows_cache_dtype_and_batch_invariance(cach
             )
         )
     assert isinstance(op, expected)
+
+
+@pytest.fixture
+def pool_backend(monkeypatch):
+    monkeypatch.setattr(keypool_module.vllm_envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(
+        keypool_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    op = Glm5NextKPoolIndexerBackend.__new__(Glm5NextKPoolIndexerBackend)
+    nn.Module.__init__(op)
+    op.n_head, op.head_dim, op.index_kpool, op.topk_tokens = 32, 128, 4, 2048
+    op.topk_indices_buffer = None
+    op._tilelang_pool_ops = MagicMock()
+    op._head_weight_f32 = None
+    op.wk_weights_proj = SimpleNamespace(weight=torch.zeros(160, 3, dtype=torch.bfloat16))
+    op.index_kpool_compress_gate = torch.ones(128, 3, dtype=torch.bfloat16)
+    op.index_kpool_compress_ape = torch.zeros(4, 128)
+    op.k_norm = nn.LayerNorm(128)
+    key = torch.empty(2, 128, 1, 128, dtype=torch.float8_e4m3fn)
+    op.k_cache = SimpleNamespace(kv_cache=(key, torch.ones(2, 128, 1, 1)))
+    op.tail_cache = SimpleNamespace(prefix="tail", kv_cache=torch.empty(2, 8, 256), ring_capacity=8, compress_ratio=4)
+    op._keypool_op = keypool_module.build_keypool_op(
+        head_dim=op.head_dim,
+        pool_size=op.index_kpool,
+        cache_dtype=key.dtype,
+        offload_config=None,
+        wk_weights_proj=op.wk_weights_proj,
+        compress_gate=op.index_kpool_compress_gate,
+        compress_ape=op.index_kpool_compress_ape,
+        k_norm=op.k_norm,
+        tail_cache=op.tail_cache,
+        tilelang_ops=op._tilelang_pool_ops,
+        num_heads=op.n_head,
+    )
+    return op
+
+
+@pytest.mark.parametrize(
+    "mode,pcp,width",
+    [(CUDAGraphMode.FULL_DECODE_ONLY, 1, 5), (CUDAGraphMode.PIECEWISE, 4, 5), (CUDAGraphMode.NONE, 1, 1)],
+)
+def test_pool_warmup_uses_ready_weights_and_bound_pages(pool_backend, mode, pcp, width):
+    op = pool_backend
+    op.k_cache.prefix = "model.mtp.layers.0.indexer.k_cache" if width > 1 else "model.layers.0.indexer.k_cache"
+    op.k_cache.get_kv_cache_config = MagicMock()
+    op._tilelang_pool_ops.PoolWarmupLayout = PoolWarmupLayout
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=32, max_num_batched_tokens=192),
+        model_config=SimpleNamespace(
+            enforce_eager=not mode, max_model_len=16384, hf_config=SimpleNamespace(num_hidden_layers=2)
+        ),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp, pcp_shard_decode_requests=pcp > 1),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=mode,
+            decode_cudagraph_capture_request_sizes=[1, 7, 32],
+            prefill_cudagraph_capture_token_sizes=[8, 64],
+            max_cudagraph_capture_size=192,
+            max_decode_cudagraph_capture_tokens=192,
+        ),
+        kv_transfer_config=SimpleNamespace(is_kv_producer=pcp > 1, is_kv_consumer=pcp == 1),
+        speculative_config=SimpleNamespace(enable_adaptive_verification=False, enforce_eager=False)
+        if width > 1
+        else None,
+        get_decode_cudagraph_query_lens=lambda q: {q: 32},
+        get_draft_decode_cudagraph_request_sizes=lambda: [11],
+        uniform_decode_query_len=width,
+    )
+    with patch.object(backend_module.KVCacheGroup, "from_layers") as group:
+        group.return_value.block_size = 2048
+        group.return_value.block_table_width.return_value = 8
+        assert op._bound_pool_layout(config).tail is None
+        op.process_weights_after_loading()
+        layout = op._bound_pool_layout(config)
+    assert layout.key is op.k_cache.kv_cache[0] and layout.tail is op.tail_cache.kv_cache
+    assert layout.scales.data_ptr() == op.k_cache.kv_cache[1].data_ptr() and layout.columns == 32
+    assert layout.projected_widths == ({0, 1, width} if pcp > 1 else set())
+    assert (width * 32, 32, False) in layout.batches
+    if mode == CUDAGraphMode.FULL_DECODE_ONLY:
+        assert {(35, 7, True), (11, 11, True)} <= layout.batches
+    else:
+        assert not any(full for _, _, full in layout.batches)
+    assert ((64, 32, False) in layout.batches) == (mode == CUDAGraphMode.PIECEWISE)
+
+
+@pytest.mark.parametrize("rollback", [True, False])
+def test_pool_reuses_packed_weights_on_reload(pool_backend, rollback):
+    op = pool_backend
+    op.tail_cache.ring_capacity = 8 if rollback else 4
+    op.process_weights_after_loading()
+    packed = op._keypool_op._key_gate_weight
+    if rollback:
+        assert packed is op._keypool_op._fallback._kg_weight
+    weight = op.wk_weights_proj.weight.add_(3)
+    gate = op.index_kpool_compress_gate.add_(4)
+    op.process_weights_after_loading()
+    assert op._keypool_op._key_gate_weight is packed
+    torch.testing.assert_close(packed, torch.cat((weight[:128], gate)), rtol=0, atol=0)
 
 
 def test_bound_cache_resolves_complete_tuple_for_virtual_engine(monkeypatch):
@@ -321,7 +448,6 @@ def test_backend_uses_normalized_q_c_and_separate_tail_metadata(
     backend.topk_indices_buffer = torch.empty(64, 16, dtype=torch.int32)
     backend.softmax_scale = 0.5
     backend._head_weight_f32 = None
-    backend._kg_weight = None
     recorder = _RecordingKPool()
     backend._forward_cann = recorder.forward
     tail_metadata = _tail_metadata()
@@ -386,6 +512,219 @@ def test_cann_backend_reports_missing_operator_dependencies(monkeypatch, missing
     assert missing in [call.args[0] for call in loader.call_args_list]
 
 
+@pytest.fixture
+def fp8_pool_backend(monkeypatch, pool_backend):
+    op = pool_backend
+    op.wq_b = MagicMock(return_value=(torch.ones(8, op.n_head * op.head_dim), None))
+    op.softmax_scale = 0.5
+    op._prepare_keypool_state = MagicMock()
+    op._key_pool = MagicMock()
+    op._write_keypool_caches = MagicMock()
+    op._fused_write = MagicMock()
+    op._keypool_op.bind_ops(
+        prepare_keypool_state=op._prepare_keypool_state,
+        key_pool=op._key_pool,
+        gather_retained_hidden=MagicMock(),
+        write_keypool_caches=op._write_keypool_caches,
+        fused_keypool_and_write_caches=op._fused_write,
+    )
+    op._pool_key_indexer = MagicMock(return_value=(None, None))
+    op._pool_key_indexer_quantized = MagicMock(return_value=(None, None))
+    op._pack_keypool_indices = MagicMock()
+    tail = _tail_metadata()
+    tail.block_size = op.tail_cache.kv_cache.shape[1]
+    tail.cann_inputs = SimpleNamespace(
+        history_indices=torch.arange(8).view(2, 4),
+        write_indices=torch.tensor([[0, 1], [8, 9]]),
+        retained_indices=None,
+        page_rows=tail.block_size,
+    )
+    context = SimpleNamespace(attn_metadata={"tail": tail}, additional_kwargs={})
+    monkeypatch.setattr(backend_module, "get_forward_context", lambda: context)
+    metadata = _indexer_metadata()
+    metadata.block_size = op.k_cache.kv_cache[0].shape[1]
+    metadata.query_start_loc = torch.tensor([0, 4, 8])
+    metadata.cum_query_lens = metadata.query_start_loc[1:]
+    metadata.start_pos = metadata.pool_tail = torch.zeros(2, dtype=torch.int64)
+    metadata.pooled_slot_mapping = torch.tensor([0, metadata.block_size])
+    return op, metadata, context
+
+
+@pytest.mark.parametrize(
+    "mode,bound,page_rows,writer",
+    [
+        (CUDAGraphMode.FULL, 5, 8, "triton"),
+        (CUDAGraphMode.FULL, 0, 8, "tilelang"),
+        (CUDAGraphMode.NONE, 0, 4, "cann"),
+    ],
+)
+def test_pool_capture_resolves_selection_before_cache_writes(fp8_pool_backend, mode, bound, page_rows, writer):
+    op, metadata, context = fp8_pool_backend
+    context.cudagraph_runtime_mode = mode
+    context.additional_kwargs["capturing"] = mode == CUDAGraphMode.NONE
+    tail = context.attn_metadata["tail"]
+    tail.decode_query_bound = bound
+    tail.cann_inputs.page_rows = page_rows
+    op._pcp_producer = True
+    metadata.max_visible_pools = 1
+    metadata.uniform_score_tiles = torch.empty(4, dtype=torch.int64)
+    hidden = torch.ones(8, 3, dtype=torch.bfloat16)
+    tiled = op._tilelang_pool_ops
+    tiled.prepare_pool_selection.side_effect = RuntimeError("selector unavailable")
+    with pytest.raises(RuntimeError, match="selector unavailable"):
+        op(hidden, hidden, hidden, metadata)
+    writers = {"triton": op._fused_write, "tilelang": tiled.prepare_pool_update, "cann": op._write_keypool_caches}
+    assert not any(write.called for write in writers.values())
+    op._prepare_keypool_state.assert_not_called()
+
+    tiled.prepare_pool_selection.side_effect = None
+    output = op(hidden, hidden, hidden, metadata)
+    assert output is tiled.pool_key_indexer_from_supported_layout.return_value
+    writers[writer].assert_called_once()
+    assert sum(write.call_count for write in writers.values()) == 1
+    assert tiled.supports_pool_score_workspace.call_args.kwargs["full_graph"]
+    assert tiled.prepare_pool_selection.call_args.kwargs["pcp_producer"]
+    launch = tiled.pool_key_indexer_from_supported_layout.call_args.kwargs
+    assert launch["prepared"] is (tiled.prepare_pool_update.return_value if writer == "tilelang" else None)
+    assert launch["plan"] is tiled.prepare_pool_selection.return_value
+    assert launch["uniform_score_tiles"] is metadata.uniform_score_tiles
+    assert launch["max_visible_pools"] is None
+
+
+def test_pool_misses_fall_back_before_any_write(fp8_pool_backend):
+    op, metadata, context = fp8_pool_backend
+    context.cudagraph_runtime_mode = CUDAGraphMode.NONE
+    tiled = op._tilelang_pool_ops
+    tiled.prepare_pool_selection.return_value = None
+    tiled.prepare_pool_update.return_value = NotImplemented
+    hidden = torch.ones(8, 3, dtype=torch.bfloat16)
+    op(hidden, hidden, hidden, metadata)
+    assert tiled.prepare_pool_update.call_args.kwargs["query"] is None
+    op._write_keypool_caches.assert_called_once()
+    op._fused_write.assert_not_called()
+    op._pool_key_indexer.assert_called_once()
+    tiled.pool_key_indexer_from_supported_layout.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE])
+def test_replicated_decode_scores_only_live_rows(fp8_pool_backend, mode):
+    op, metadata, context = fp8_pool_backend
+    context.cudagraph_runtime_mode = mode
+    context.attn_metadata["tail"].decode_query_bound = 3
+    metadata.num_actual_tokens = 6
+    metadata.positions = torch.tensor([0, 1, 2, 0, 1, 2, -1, -1])
+    metadata.query_start_loc = torch.tensor([0, 3, 6], dtype=torch.int32)
+    metadata.cum_query_lens = metadata.query_start_loc[1:].long()
+    metadata.uniform_score_tiles = torch.tensor([0, 0, 2, 4])
+    op.wq_b.return_value = (torch.ones(6, op.n_head * op.head_dim), None)
+    hidden = torch.ones(6, 3, dtype=torch.bfloat16)
+    op(hidden, hidden, hidden, metadata)
+
+    op._fused_write.assert_called_once()
+    tiled = op._tilelang_pool_ops
+    tiled.prepare_pool_update.assert_not_called()
+    op._write_keypool_caches.assert_not_called()
+    launch = tiled.pool_key_indexer_from_supported_layout.call_args
+    assert metadata.positions.shape == (8,) and torch.equal(launch.args[6], metadata.positions[:6])
+    hint = tiled.prepare_pool_selection.call_args.args[8]
+    assert torch.equal(hint, torch.tensor([0])) and launch.kwargs["uniform_score_tiles"] is hint
+
+
+@pytest.mark.parametrize("compute_topk,tiled_score", [(False, False), (True, False), (True, True)])
+def test_projected_pcp_update_uses_global_rows_and_native_rounding(fp8_pool_backend, compute_topk, tiled_score):
+    op, metadata, context = fp8_pool_backend
+    context.cudagraph_runtime_mode = CUDAGraphMode.NONE
+    starts = torch.tensor([0, 8, 16], dtype=torch.int32)
+    metadata.write_metadata = replace(
+        metadata, query_start_loc=starts, cum_query_lens=starts[1:].long(), slot_mapping=torch.arange(16)
+    )
+    metadata.pcp_hidden_restore_indices = torch.arange(16)
+    context.attn_metadata["tail"].decode_query_bound = 5
+    inputs = context.attn_metadata["tail"].cann_inputs
+    inputs.retained_indices = torch.tensor([[6, 7], [14, 15]])
+    tiled = op._tilelang_pool_ops
+    tiled.supports_pool_score_workspace.return_value = tiled_score
+    hidden = torch.ones(8, 3, dtype=torch.bfloat16)
+    gathered = backend_module._ProjectedPoolGather(lambda: torch.ones(16, 256, dtype=torch.bfloat16))
+    op(hidden, hidden, gathered, metadata, compute_topk=compute_topk)
+    update = tiled.prepare_pool_update.call_args
+    assert update.kwargs["pairwise_prob_sum"] == (not tiled_score)
+    assert update.args[9:12] == (starts, metadata.write_metadata.start_pos, metadata.write_metadata.slot_mapping)
+    assert update.args[12:15] == (inputs.history_indices, inputs.write_indices, inputs.retained_indices)
+
+
+@pytest.mark.parametrize("mode,hisparse", [(CUDAGraphMode.NONE, False), (CUDAGraphMode.PIECEWISE, True)])
+def test_pcp_rechecks_visibility_and_padding_in_one_bucket(fp8_pool_backend, mode, hisparse):
+    op, metadata, context = fp8_pool_backend
+    context.cudagraph_runtime_mode = mode
+    metadata.is_pcp_prefill = True
+    metadata.pcp_queries_cover_pool = True
+    global_starts = torch.tensor([0, 8, 16])
+    metadata.write_metadata = replace(metadata, query_start_loc=global_starts, cum_query_lens=global_starts[1:])
+    hidden = torch.ones(8, 3)
+
+    def pack(indices, scoring, topk, pool, output):
+        width = topk + pool - 1
+        output[:, width:].fill_(-1)
+        return output[:, :width].unsqueeze(1)
+
+    if hisparse:
+        op.use_hisparse = True
+        op.topk_indices_buffer = torch.zeros(8, 2176, dtype=torch.int32)
+        op._pack_keypool_indices.side_effect = pack
+
+    def step(bound, *, compute_topk=True):
+        metadata.max_visible_pools = bound
+        result = op(hidden, hidden, lambda: torch.ones(16, 3), metadata, compute_topk=compute_topk)
+        if hisparse and compute_topk:
+            assert result.shape == (8, 1, 2176) and result.data_ptr() == op.topk_indices_buffer.data_ptr()
+            assert (result[..., 2051:] == -1).all()
+        return result
+
+    with patch.object(torch.Tensor, "item", side_effect=AssertionError("unexpected device synchronization")):
+        step(511)
+        op.wq_b.assert_not_called()
+        ids, scoring, _, _, output = op._pack_keypool_indices.call_args.args
+        assert scoring is metadata and output.shape == (8, 2176 if hisparse else 2051)
+        assert ids.stride(0) == 0 and torch.equal(ids, torch.arange(2048).expand(8, -1))
+
+        step(512)
+        op._pool_key_indexer_quantized.assert_called_once()
+        metadata.num_actual_tokens = 4
+        metadata.query_start_loc = metadata.query_start_loc[:2]
+        metadata.cum_query_lens = metadata.cum_query_lens[:1]
+        metadata.block_table = metadata.block_table[:1]
+        metadata.seq_lens = metadata.seq_lens[:1]
+        metadata.pool_tail = metadata.pool_tail[:1]
+        step(32768)
+        op._pool_key_indexer.assert_called_once()
+        assert step(511, compute_topk=False) is None
+
+    writes = op._write_keypool_caches.call_args_list
+    assert len(writes) == 4 and all(write.args[5] is metadata.write_metadata for write in writes)
+    op._tilelang_pool_ops.prepare_pool_selection.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE])
+def test_pcp_keeps_sentinel_for_capture_or_unproven_work(fp8_pool_backend, mode):
+    op, metadata, context = fp8_pool_backend
+    context.cudagraph_runtime_mode = mode
+    context.additional_kwargs["capturing"] = mode == CUDAGraphMode.NONE
+    metadata.is_pcp_prefill = True
+    metadata.pcp_queries_cover_pool = mode != CUDAGraphMode.PIECEWISE
+    metadata.max_visible_pools = 1 if metadata.pcp_queries_cover_pool else None
+    hidden = torch.ones(8, 3)
+    op(hidden, hidden, hidden, metadata)
+    op._pool_key_indexer.assert_called_once()
+
+
+def test_fp8_pool_score_table_uses_physical_pages():
+    table = torch.tensor([[20, 21, 22, 23, -1, -1, -1, -1]], dtype=torch.int32)
+    assert backend_module._pool_score_block_table(table, 32, 32) is table
+    pages = backend_module._pool_score_block_table(table, 32, 128)
+    torch.testing.assert_close(pages, torch.tensor([[5, -1]], dtype=torch.int32))
+
+
 @pytest.mark.parametrize("compute_topk", [False, True])
 @pytest.mark.parametrize("quantized", [False, True])
 @pytest.mark.parametrize(
@@ -428,6 +767,8 @@ def test_cann_indexer_writes_caches_before_optional_selection(
         parameter.data = torch.full_like(parameter, value)
     op.index_kpool_compress_ape = torch.empty(4, 2)
     op._cann_pool_key_indexer = MagicMock()
+    if pcp:
+        op._tilelang_pool_ops = MagicMock()
     storage = torch.full((20, 22), 77, dtype=torch.int32)
     op.topk_indices_buffer = storage[::2, :11] if reuse_output else None
     pooled = torch.empty(2, 2, dtype=torch.bfloat16)
@@ -468,6 +809,7 @@ def test_cann_indexer_writes_caches_before_optional_selection(
     metadata.keypool_state_table = torch.empty(2, 2, dtype=torch.int32)
     metadata.keypool_start_offsets = torch.empty(2, dtype=torch.int32)
     if pcp:
+        metadata.is_pcp_prefill = True
         metadata.write_metadata = replace(
             metadata,
             query_start_loc=torch.tensor([0, 8], dtype=torch.int32),
@@ -538,7 +880,11 @@ def test_cann_indexer_writes_caches_before_optional_selection(
     elif use_dcp:
         assert result is packed
         assert names[3:] == ["select_dcp_pools", "pack_keypool_indices"]
-        assert op._select_dcp_pools.call_args.args[4] is metadata.dcp_selection
+        call = op._select_dcp_pools.call_args
+        assert call.args[0] is op._pool_key_indexer
+        assert call.args[4] is metadata.dcp_selection
+        assert call.args[5] == op._pool_key_indexer_quantized
+        assert call.kwargs["k_descale"].data_ptr() == scale_cache.data_ptr()
         pack = op._pack_keypool_indices.call_args
         torch.testing.assert_close(pack.args[0], merged_ids)
         assert pack.args[1] is metadata
@@ -555,9 +901,8 @@ def test_cann_indexer_writes_caches_before_optional_selection(
         assert op._pack_keypool_indices.call_args.args[1] is metadata
         assert op._pack_keypool_indices.call_args.args[0].shape[0] == query_rows
         if quantized:
-            select = op._pool_key_indexer.call_args.args[0]
-            assert select.func == op._pool_key_indexer_quantized
-            assert select.keywords["k_descale"].data_ptr() == scale_cache.data_ptr()
+            assert op._pool_key_indexer.call_args.args[0] == op._pool_key_indexer_quantized
+            assert op._pool_key_indexer.call_args.kwargs["k_descale"].data_ptr() == scale_cache.data_ptr()
         else:
             assert op._pool_key_indexer.call_args.args[0] is op._cann_pool_key_indexer
         assert op._pool_key_indexer.call_args.args[1].shape == (query_rows, 1, 2)
@@ -599,7 +944,6 @@ def test_backend_restores_pcp_keys_before_kpool_cache_write(
     backend.topk_indices_buffer = None
     backend.softmax_scale = 0.5
     backend._head_weight_f32 = None
-    backend._kg_weight = None
     recorder = _RecordingKPool()
     backend._forward_cann = recorder.forward
     tail_metadata = _tail_metadata()
@@ -710,10 +1054,66 @@ def test_pending_gather_retains_contiguous_send_until_wait(monkeypatch):
 
     monkeypatch.setattr(backend_module, "all_gather_async", launch)
     backend = Glm5NextKPoolIndexerBackend.__new__(Glm5NextKPoolIndexerBackend)
-    metadata = SimpleNamespace(pcp_hidden_restore_indices=torch.arange(8), pcp_local_token_count=4)
+    metadata = SimpleNamespace(
+        pcp_hidden_restore_indices=torch.arange(8), pcp_local_token_count=4, is_pcp_prefill=False
+    )
     finish = backend.prepare_pcp_hidden(value, metadata)
     assert callable(finish)
     torch.testing.assert_close(finish(), torch.cat((value, value)))
+
+
+@pytest.mark.parametrize(
+    "local_rows,prefill,page_rows,ready,projected",
+    [
+        (2, False, 8, True, True),
+        (0, False, 8, True, True),
+        (2, False, 4, True, False),
+        (2, True, 8, True, False),
+        (2, False, 8, False, False),
+    ],
+)
+def test_tilelang_pcp_gather_dispatch_with_padding(
+    monkeypatch, pool_backend, local_rows, prefill, page_rows, ready, projected
+):
+    pool_backend.process_weights_after_loading()
+    pool_backend._tilelang_pool_ops.projected_update_ready.return_value = ready
+    tail = SimpleNamespace(cann_inputs=SimpleNamespace(page_rows=page_rows, retained_indices=None, write_indices=None))
+    monkeypatch.setattr(backend_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"tail": tail}))
+    monkeypatch.setattr(backend_module, "get_pcp_group", lambda: None)
+    local = torch.arange(local_rows * 3).view(local_rows, 3).bfloat16()
+    send = nn.functional.linear(local, pool_backend._keypool_op._key_gate_weight) if projected else local
+    expected = nn.functional.pad(send, (0, 0, 0, 3 - local_rows))
+    remote = torch.full_like(expected, 2)
+    monkeypatch.setattr(backend_module, "all_gather_async", lambda rows, group: (torch.cat((rows, remote)), None))
+    restore = torch.tensor([3, 0, 4, 1, 2])
+    metadata = SimpleNamespace(pcp_hidden_restore_indices=restore, pcp_local_token_count=3, is_pcp_prefill=prefill)
+    finish = pool_backend.prepare_pcp_hidden(local, metadata)
+    assert isinstance(finish, backend_module._ProjectedPoolGather) == projected
+    torch.testing.assert_close(finish(), torch.cat((expected, remote))[restore])
+
+
+def test_segmented_pcp_gather_restores_rank_order_for_a_short_last_slice(monkeypatch):
+    monkeypatch.setattr(backend_module, "_PCP_PROJECTED_ROWS_PER_GATHER", 4)
+    original = torch.arange(3 * 10 * 2).view(3, 10, 2)
+    chunks = iter(original.split(4, dim=1))
+    waits = []
+
+    def gather(send, group, output):
+        chunk = next(chunks)
+        torch.testing.assert_close(send, chunk[0])
+
+        def wait():
+            output.copy_(chunk.flatten(0, 1))
+            waits.append(len(send))
+
+        return output, SimpleNamespace(wait=wait)
+
+    monkeypatch.setattr(backend_module, "all_gather_async", gather)
+    order = torch.tensor([29, 8, 18, 4, 0, 20, 17, 9, 19])
+    finish = backend_module._gather_projected_pool_rows(original[0], order, SimpleNamespace(world_size=3))
+    assert not waits
+    torch.testing.assert_close(finish(), original.view(-1, 2)[order])
+    assert waits == [4, 4, 2]
 
 
 def test_pcp_hidden_prefetch_leaves_non_pcp_layout_unchanged(monkeypatch):
@@ -798,7 +1198,7 @@ def test_glm_nonempty_indexer_quantizes_fp8_after_padding(monkeypatch, quantized
         torch.ops, "cann_ops_transformer", SimpleNamespace(key_pool=MagicMock(), pool_key_indexer=native)
     )
     backend._init_cann_ops()
-    select = partial(backend._pool_key_indexer_quantized, k_descale=k_descale) if quantized else native
+    select = backend._pool_key_indexer_quantized if quantized else native
 
     with pytest.MonkeyPatch.context() as sync_guard:
         sync_guard.setattr(torch.Tensor, "item", MagicMock(side_effect=AssertionError("unexpected synchronization")))
@@ -814,6 +1214,7 @@ def test_glm_nonempty_indexer_quantizes_fp8_after_padding(monkeypatch, quantized
             topk=4,
             pool_size=pool_size,
             return_value=return_value,
+            k_descale=k_descale if quantized else None,
         )
 
     prepare.assert_called_once_with(query, weights, ends, lengths, tails, table)

@@ -47,6 +47,7 @@ def pool_key_indexer_nonempty(
     layout_k="PA_BBND",
     mask_mode=3,
     return_value=False,
+    k_descale=None,
 ):
     """Keep CANN's TND indexer out of its unsafe zero-work paths.
 
@@ -63,6 +64,11 @@ def pool_key_indexer_nonempty(
     query_padded, weights_padded, query_ends, key_lengths, tails, tables = prepare_nonempty_keypool_inputs(
         query, weights, actual_seq_q, actual_seq_k, pool_tail_k, block_table
     )
+    options = {}
+    if k_descale is not None:
+        options["k_descale"] = k_descale
+    if return_value:
+        options["return_value"] = True
     indices, values = op(
         query_padded,
         pool_key,
@@ -76,6 +82,6 @@ def pool_key_indexer_nonempty(
         topk=topk,
         pool_size=pool_size,
         mask_mode=mask_mode,
-        **({"return_value": True} if return_value else {}),
+        **options,
     )
     return indices[:tokens], values[:tokens] if return_value else values
