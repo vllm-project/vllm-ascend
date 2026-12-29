@@ -68,6 +68,7 @@ def _runtime(num_layers, num_buffers, model_type="glm5_next_text", **extra):
             hf_text_config=SimpleNamespace(model_type=model_type),
         ),
         cache_config=SimpleNamespace(num_gpu_blocks_override=None),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         kv_transfer_config=KVTransferConfig(
             kv_connector="AscendStoreConnector",
             kv_role="kv_producer",
