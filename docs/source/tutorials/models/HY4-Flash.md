@@ -175,7 +175,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
         --seed 1024
     ```
 
-    The single-node command lets vLLM choose the capture sizes. Section 5.2 explicitly sets 24 Decode capture sizes and a 768-token capture limit.
+    The single-node command lets vLLM choose the capture sizes.
 
 ### 5.2 PD Disaggregation (1P1D)
 
@@ -194,8 +194,6 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
     | Coordinator | D | — | — | 8000 | — | — | — |
 
     The examples use the shared launcher [`examples/external_online_dp/launch_online_dp.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py). It starts one `vllm serve` process per local DP rank and passes the rank-specific device, API port, DP rank, and parallelism values to the role template. Copy the launcher to the working directory, or run the commands below from `examples/external_online_dp`, and save both role templates in that directory.
-
-    On 28-Cube-core devices, check that the FlashInfer PoolKeyIndexer and its metadata operator use the same core count. A 32-core schedule can stall during Decode graph capture. The 28-core validation used a locally rebuilt operator pair with the full capture list below.
 
     **Prefill Node (P)**
 
@@ -608,7 +606,7 @@ done
 
 ### 7.2 Text Evaluation
 
-The following historical results were collected with TP8 + EP and FP8 weights, BF16 computation, FP8 KV, and DFly 5, with prefix caching and asynchronous scheduling enabled. They do not measure the W4A8 deployment in Section 5.1. The evaluation used `max-model-len 131072`; the deployment examples now use `1048576`, so raise the limit for longer-context evaluation.
+The following table shows the evaluation results with `max-model-len 131072`.
 
 | Dataset | Hardware | Score | max-model-len | max-num-seqs | max_out_len | batch_size | generation_kwargs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -673,9 +671,9 @@ For common environment and installation issues, refer to the [Public FAQs](../..
 
 ### 10.1 Engram Tables Are Replicated Across DP Ranks
 
-**Symptom:** Host-memory use increases when starting Prefill DP4 or Decode DP8.
+**Symptom:** Host-memory use increases when starting DP8.
 
-**Resolution:** Keep `"cpu_offload":true` and `"dp_shared_memory":true` in both roles' `--engram-config`. Prefill runs DP4 and Decode runs DP8, so both roles share the Engram tables across their local DP ranks, as shown in [Section 5.2](#52-pd-disaggregation-1p1d).
+**Resolution:** Keep `"cpu_offload":true` and `"dp_shared_memory":true` in both roles' `--engram-config`. Decode shares the Engram tables across its eight local DP ranks, as shown in [Section 5.2](#52-pd-disaggregation-1p1d).
 
 ### 10.2 Model Loading Is Still in Progress or Startup Fails
 
