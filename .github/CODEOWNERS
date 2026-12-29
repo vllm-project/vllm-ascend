@@ -161,7 +161,7 @@
 /vllm_ascend/ops/kda_state_copy_plan.py @Dawn952 @hust17yixuan
 /vllm_ascend/ops/kimi_pixel_norm.py @Dawn952 @hust17yixuan
 /vllm_ascend/ops/layernorm.py @zzzzwwjj
-/vllm_ascend/ops/linear.py @yangwei-7252 @xuchi-0808
+/vllm_ascend/ops/linear.py @joy-oung @xuchi-0808
 /vllm_ascend/ops/mla.py @Dawn952 @hust17yixuan
 /vllm_ascend/ops/mm_encoder_attention.py @zzzzwwjj
 /vllm_ascend/ops/mmrs.py @z00995494
@@ -175,8 +175,8 @@
 /vllm_ascend/ops/transformers_rms_norm.py @zzzzwwjj
 /vllm_ascend/ops/triton_ple.py @ShyRa1n
 /vllm_ascend/ops/dsa.py @lcfenglinwan @GDzhu01 @linfeng-yuan
-/vllm_ascend/ops/linear_op.py @yangwei-7252 @xuchi-0808
-/vllm_ascend/ops/vocab_parallel_embedding.py @yangwei-7252 @xuchi-0808
+/vllm_ascend/ops/linear_op.py @joy-oung @xuchi-0808
+/vllm_ascend/ops/vocab_parallel_embedding.py @joy-oung @xuchi-0808
 /vllm_ascend/ops/tilelang/ @Biuapha @lijiahang226 @Bybbbb11 @ShyRa1n
 /vllm_ascend/ops/triton @ShyRa1n @ZT-AIA @yiz-liu
 /vllm_ascend/ops/triton/eplb.py @freyfwt
