@@ -748,7 +748,7 @@ Set `ock.mmc.local_service.protocol` in `mmc.conf` (or a custom `mmc-local.conf`
 | A5 with UBoE on Atlas 850(E) or 650(E) | `device_uboe` or `device_urma` | In the MemFabric 1.3 series, use `device_uboe` starting with 1.3.1. For 1.5.0 or later, use `device_urma` and export `MF_DEVICE_URMA_ENABLE_UBOE=1` before starting each LocalService. |
 | Atlas 850(E), Atlas 650(E) or A5 UBX with 1825 RoCE | `device_rdma` | Verify the 1825 RoCE network on each host. On MemFabric 1.5.0 or later, export `MF_HYBM_RDMA_USE_HCOMM=1`. |
 
-For host transports, use `host_rdma` with a CX NIC, `host_tcp` over TCP/IP or `host_shm` for a single host. On Memcache 1.5.0 or later, colon-separated layered protocols such as `device_sdma:device_rdma` can combine intra-node and inter-node transports. Check the [MemFabric hardware support table](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/#a5) for the exact server model, driver and network requirements.
+For host transports, use `host_rdma` with a CX NIC, `host_tcp` over TCP/IP or `host_shm` for a single host. On MemCache 1.5.0 or later, colon-separated layered protocols such as `device_sdma:device_rdma` can combine intra-node and inter-node transports. Check the [MemFabric hardware support table](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/#a5) for the exact server model, driver and network requirements.
 
 ### Configuration Examples
 

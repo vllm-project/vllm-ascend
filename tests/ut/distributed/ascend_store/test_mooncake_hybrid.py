@@ -494,12 +494,26 @@ class TestMooncakeHybrid(unittest.TestCase):
         scheduler.put_step = 1
         scheduler.num_mamba_speculative_blocks_by_group = {}
         scheduler.grouped_block_size = [16, 32]
+        kv_cache_config = KVCacheConfig(
+            num_blocks=4,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroupSpec(
+                    ["model.layers.0.kv"],
+                    FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                ),
+                KVCacheGroupSpec(
+                    ["model.layers.1.kv"],
+                    FullAttentionSpec(block_size=32, num_kv_heads=1, head_size=1, dtype="uint8"),
+                ),
+            ],
+        )
         with patch.object(mooncake_layerwise, "hybrid_layout_id", return_value="layout"):
             scheduler.layerwise_keys = scheduler.layerwise_backend.bind_layerwise_keys(
                 vllm_config=SimpleNamespace(
                     parallel_config=SimpleNamespace(pipeline_parallel_size=1, tensor_parallel_size=2)
                 ),
-                kv_cache_config=None,
+                kv_cache_config=kv_cache_config,
                 model_name=scheduler.model_name,
                 use_hybrid=True,
                 grouped_block_size=scheduler.grouped_block_size,

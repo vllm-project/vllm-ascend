@@ -9,9 +9,11 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, MLAAttentionSpec, SparseCacheRole
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
+from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolSpec, AscendIndexerKPoolTailSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     _BlockRegion,
     _contiguous_page_ranges,
@@ -23,6 +25,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     _MemFabricPushWorker,
     _MLAComponent,
     _QSAHiSparsePullThread,
+    _resolve_hisparse_cache_kind,
     validate_hisparse_pd_config,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import transport
@@ -36,8 +39,10 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import (
 )
 
 from .mooncake.helpers import (
+    make_attention_spec,
     make_circular_spec,
     make_full_spec,
+    make_group,
     make_mamba_spec,
     make_metadata_groups,
     make_pp_metadata,
@@ -101,7 +106,8 @@ def make_consumer_worker(config, context, *, qsa=False, rank=0, tp_size=1):
         compilation_config=NS(static_forward_context=context),
     )
     with patch.object(MooncakePullConnectorWorker, "__init__", return_value=None):
-        worker = _HiSparsePDWorker(vllm_config, "consumer", config, is_qsa=qsa)
+        cache_kind = _resolve_hisparse_cache_kind(config, is_qsa=qsa)
+        worker = _HiSparsePDWorker(vllm_config, "consumer", config, cache_kind=cache_kind)
     worker.vllm_config = vllm_config
     worker.kv_transfer_config = NS(is_kv_consumer=True)
     worker.tp_rank, worker.tp_size, worker.pcp_rank = rank, tp_size, 0
@@ -232,6 +238,7 @@ def test_hisparse_token_major_attention_bytes(heads, mode):
         worker.nhd_layers = ("attention",)
         worker.layer_name_to_spec_index = {"attention": 0}
         worker.kv_cache_specs = [spec]
+        worker.kv_cache_config = NS(kv_cache_groups=[make_group(spec)])
         worker.tp_size = worker.pcp_size = worker.dcp_size = 1
         worker.tp_rank = worker.pcp_rank = worker.dcp_rank = 0
         assert worker._compute_transfer_partition(
@@ -381,6 +388,7 @@ def test_qsa_push_maps_two_indexer_pages(indexer_layout):
     worker._layer_indices = worker.layer_name_to_spec_index = {"indexer": 0}
     worker.dcp_size = 1
     worker.kv_cache_specs = [_qsa_indexer_spec(512)]
+    worker.kv_cache_config = NS(kv_cache_groups=[make_group(worker.kv_cache_specs[0])])
     worker.transfer_metadata = make_transfer_metadata(layer_block_sizes=[512])
     pp = make_pp_metadata(
         layer_names=["indexer"],
@@ -671,8 +679,8 @@ def test_memfabric_layout_validation_distinguishes_p_and_d():
         validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
     cache.hisparse_host_num_blocks = 32
     cache.kv_cache_groups = [
-        NS(enable_kv_transfer=True, host_resident=True, role="hisparse_source"),
-        NS(enable_kv_transfer=True, host_resident=False, role="hisparse_indexer"),
+        KVCacheGroupSpec(["source"], make_full_spec(), host_resident=True, role="hisparse_source"),
+        KVCacheGroupSpec(["indexer"], make_sfa_indexer_spec(), role="hisparse_indexer"),
     ]
     validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
     with pytest.raises(ValueError, match="ordinary Prefill KV"):
@@ -687,8 +695,8 @@ def qsa_pd_cache():
     groups = [
         KVCacheGroupSpec(["source"], make_full_spec(), host_resident=True, role="hisparse_source"),
         KVCacheGroupSpec(["indexer"], make_sfa_indexer_spec(), role="hisparse_indexer"),
-        KVCacheGroupSpec(["ring"], make_circular_spec()),
-        KVCacheGroupSpec(["gdn"], make_mamba_spec()),
+        KVCacheGroup.from_layers({"ring": CircularBufferManager.layer_config(make_attention_spec())}),
+        KVCacheGroup.from_layers({"gdn": MambaManager.layer_config(make_mamba_spec())}),
     ]
     return NS(kv_cache_groups=groups, host_group_ids=(0,), hisparse_host_num_blocks=4, hisparse_shared_host_pool=False)
 
@@ -703,9 +711,17 @@ def test_qsa_pd_requires_all_state_owners(qsa_pd_cache, state, missing):
         groups.append(KVCacheGroupSpec(["unrelated"], make_full_spec()))
         error = "raw-key ring and GDN state"
     else:
-        groups.append(replace(owner, layer_names=["other"], enable_kv_transfer=False))
+        groups.append(replace(owner, kv_cache_specs={"other": owner.kv_cache_specs[state]}, enable_kv_transfer=False))
         error = "state transfer for layer 'other'"
     with pytest.raises(ValueError, match=error):
+        validate_hisparse_pd_config(NS(is_kv_consumer=True), qsa_pd_cache, qsa=True)
+
+
+def test_qsa_pd_requires_ring_policy_even_with_the_same_attention_layout(qsa_pd_cache):
+    ring = qsa_pd_cache.kv_cache_groups[2]
+    validate_hisparse_pd_config(NS(is_kv_consumer=True), qsa_pd_cache, qsa=True)
+    qsa_pd_cache.kv_cache_groups[2] = replace(ring, manager_config=FullAttentionManager.config())
+    with pytest.raises(ValueError, match="raw-key ring and GDN state"):
         validate_hisparse_pd_config(NS(is_kv_consumer=True), qsa_pd_cache, qsa=True)
 
 
@@ -899,10 +915,12 @@ def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p
     worker._layer_indices = {layer: 0}
     worker.layer_name_to_spec_index = {layer: 0}
     worker.kv_cache_specs = [spec]
+    worker.kv_cache_config = NS(kv_cache_groups=[make_group(spec)])
     worker.vllm_config = NS(model_config=NS())
     worker.transfer_metadata = NS(
         layer_names=[layer],
         nhd_layers=(layer,) if nhd else (),
+        group_indices=[0],
         kv_caches_base_addr=[[ctypes.addressof(buf) for buf in src]],
         block_lens=[sizes_p],
         block_shapes=[[(spec.block_size, size // spec.block_size) for size in sizes_p]],
@@ -937,7 +955,7 @@ def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p
 @pytest.mark.parametrize("nhd", [False, True])
 def test_qsa_push_interleaves_partial_kv_rows_in_host_page(heads, start, end, nhd):
     tokens, width, padding = 4, 2, 16
-    spec = replace(make_full_spec(block_size=tokens), num_kv_heads=heads, head_size=1, head_size_v=1)
+    spec = replace(make_attention_spec(block_size=tokens), num_kv_heads=heads, head_size=1, head_size_v=1)
     # Reference data is token-major [page, token, head, component, byte].
     rows = np.random.default_rng(42).integers(256, size=(2, tokens, heads, 2, width), dtype=np.uint8)
     planes = [rows[:, :, :, component] for component in range(2)]
@@ -961,6 +979,14 @@ def test_qsa_push_interleaves_partial_kv_rows_in_host_page(heads, start, end, nh
         offset = [2, 0][page] * d_stride + row * row_bytes
         expected[offset : offset + row_bytes] = rows[page, row].tobytes()
     assert dst.raw[: len(expected)] == expected
+
+
+def test_qsa_push_rejects_invalid_native_layout():
+    spec = replace(make_attention_spec(block_size=4), num_kv_heads=1, head_size=1, head_size_v=1)
+    src = [ctypes.create_string_buffer(16)]
+    dst = [ctypes.create_string_buffer(16)]
+    with pytest.raises(ValueError, match="separate K and V planes for full attention"):
+        _push_addresses("main", spec, [], src, dst, [16], [16], [16], [16])
 
 
 @pytest.mark.parametrize("packed", [False, True])
@@ -1234,3 +1260,181 @@ def test_contiguous_page_ranges(
     local_starts, remote_starts, counts = _contiguous_page_ranges(local_ids, remote_ids)
     assert all(arr.dtype == np.uint64 for arr in (local_starts, remote_starts, counts))
     assert (local_starts.tolist(), remote_starts.tolist(), counts.tolist()) == expected
+
+
+def _pooled_kpool_spec(
+    block_size: int = 128,
+    *,
+    dtype: torch.dtype = torch.int8,
+    scale_dtype: torch.dtype = torch.float16,
+    head_size: int = 128,
+) -> AscendIndexerKPoolSpec:
+    return AscendIndexerKPoolSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=head_size,
+        dtype=dtype,
+        scale_dim=1,
+        scale_dtype=scale_dtype,
+        tokens_per_state=4,
+        cache_role=SparseCacheRole.INDEXER,
+        state_content_bytes=head_size + scale_dtype.itemsize,
+    )
+
+
+def _pooled_pd_cache():
+    groups = [
+        KVCacheGroupSpec(["source"], make_full_spec(block_size=128), host_resident=True, role="hisparse_source"),
+        KVCacheGroupSpec(["indexer"], _pooled_kpool_spec(2048), role="hisparse_indexer"),
+        KVCacheGroupSpec(
+            ["tail"],
+            AscendIndexerKPoolTailSpec(
+                block_size=4,
+                ring_capacity=9,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.float32,
+                sliding_window=4,
+                compress_ratio=4,
+            ),
+        ),
+        KVCacheGroupSpec(["kda"], make_mamba_spec()),
+    ]
+    return NS(kv_cache_groups=groups, host_group_ids=(0,), hisparse_host_num_blocks=4, hisparse_shared_host_pool=False)
+
+
+def test_pooled_hisparse_pd_validation_and_state_binding():
+    cache = _pooled_pd_cache()
+    validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
+
+    # Disabling KDA or tail state transfer must be rejected.
+    for idx, layer in ((2, "tail"), (3, "kda")):
+        bad = replace(cache.kv_cache_groups[idx], enable_kv_transfer=False)
+        bad_cache = NS(
+            **(
+                vars(cache)
+                | {"kv_cache_groups": [*cache.kv_cache_groups[:idx], bad, *cache.kv_cache_groups[idx + 1 :]]}
+            )
+        )
+        with pytest.raises(ValueError, match=f"state transfer for layer '{layer}'"):
+            validate_hisparse_pd_config(NS(is_kv_consumer=True), bad_cache)
+
+    # Bound views for KDA and tail replace raw slab buffers while preserving KPool indexer views.
+    worker = make_consumer_worker(cache, {}, qsa=False)
+    indexer_views = (torch.empty(2, 512, 1, 128, dtype=torch.int8), torch.empty(2, 512, 1, 1, dtype=torch.float16))
+    tail_views = (torch.empty(2, 9, 256, dtype=torch.float32),)
+    kda_views = (torch.empty(2, 8, 32, dtype=torch.bfloat16), torch.empty(2, 2, 4, 4, dtype=torch.bfloat16))
+    worker.vllm_config = NS(
+        compilation_config=NS(
+            static_forward_context={
+                "tail": NS(kv_cache=tail_views),
+                "kda": NS(kv_cache=kda_views),
+            }
+        )
+    )
+    source = torch.empty(4, 128, 1, 64, dtype=torch.int8)
+    caches = {"source": source, "indexer": indexer_views, "tail": torch.empty(2, 64), "kda": torch.empty(2, 64)}
+    worker._prepare_destination_caches(caches, {0, 1, 2, 3})
+    assert caches["indexer"] is indexer_views
+    assert caches["tail"] == tail_views
+    assert caches["kda"] == kda_views
+
+
+@pytest.mark.parametrize("p_split", [False, True], ids=["p_packed", "p_split"])
+@pytest.mark.parametrize(
+    "dtype,scale_dtype",
+    [(torch.int8, torch.float16), (torch.float8_e4m3fn, torch.float32)],
+    ids=["int8_fp16", "fp8_fp32"],
+)
+def test_pooled_hisparse_indexer_push_and_pull_components(p_split, dtype, scale_dtype):
+    from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend
+
+    # 8-token kernel page -> 2 pooled states; D packs 2 pages (16 tokens, 4 states) per block.
+    head_size = 8
+    spec = _pooled_kpool_spec(block_size=8, dtype=dtype, scale_dtype=scale_dtype, head_size=head_size)
+    key_page = 2 * head_size * dtype.itemsize
+    scale_page = 2 * scale_dtype.itemsize
+    page_bytes = key_page + scale_page
+    d_block_bytes = 2 * page_bytes
+    d_stride = d_block_bytes + 32
+
+    cache = NS(
+        kv_cache_groups=[
+            KVCacheGroupSpec(["source"], make_full_spec(block_size=8), host_resident=True, role="hisparse_source"),
+            KVCacheGroupSpec(
+                ["indexer"],
+                _pooled_kpool_spec(16, dtype=dtype, scale_dtype=scale_dtype, head_size=head_size),
+                role="hisparse_indexer",
+            ),
+        ],
+        host_group_ids=(0,),
+        hisparse_host_num_blocks=4,
+        hisparse_shared_host_pool=False,
+    )
+    consumer = make_consumer_worker(
+        cache, {"indexer": NS(get_attn_backend=lambda: AscendIndexerKPoolBackend)}, qsa=False
+    )
+    consumer.xfer_handshake_metadata = make_transfer_metadata(
+        layer_names=["indexer"],
+        group_indices=[1],
+        layer_block_sizes=[16],
+        block_lens=[[d_block_bytes]],
+        block_strides=[[d_stride]],
+    )
+    consumer._set_host_handshake_layout()
+    layout = consumer.xfer_handshake_metadata
+    assert layout.block_size_scales == [[2]]
+
+    p_ids, d_ids = [0, 1, 2], [3, 4, 1]
+    if p_split:
+        p_key_buf = ctypes.create_string_buffer(3 * (key_page + 8))
+        p_scale_buf = ctypes.create_string_buffer(3 * (scale_page + 4))
+        p_bufs = [p_key_buf, p_scale_buf]
+        p_lens = [key_page, scale_page]
+        p_strides = [key_page + 8, scale_page + 4]
+    else:
+        p_buf = ctypes.create_string_buffer(3 * (page_bytes + 16))
+        p_bufs = [p_buf]
+        p_lens = [page_bytes]
+        p_strides = [page_bytes + 16]
+    d_buf = ctypes.create_string_buffer(3 * d_stride)
+    d_base = ctypes.addressof(d_buf)
+
+    req = _push_request(p_ids, d_ids, 0, len(p_ids) * spec.block_size)
+    writes = _push_addresses(
+        "indexer", spec, [req], p_bufs, [d_buf], p_lens, [d_block_bytes], p_strides, [d_stride], scales=[[2]]
+    )
+
+    p_bases = [ctypes.addressof(b) for b in p_bufs]
+    expected_src_k = [p_bases[0] + i * p_strides[0] for i in p_ids]
+    expected_src_s = (
+        [p_bases[1] + i * p_strides[1] for i in p_ids]
+        if p_split
+        else [p_bases[0] + key_page + i * p_strides[0] for i in p_ids]
+    )
+    expected_dst_k = [d_base + (p // 2) * d_stride + (p % 2) * key_page for p in d_ids]
+    expected_dst_s = [d_base + (p // 2) * d_stride + 2 * key_page + (p % 2) * scale_page for p in d_ids]
+    expected = (
+        expected_src_k + expected_src_s,
+        expected_dst_k + expected_dst_s,
+        [key_page] * 3 + [scale_page] * 3,
+    )
+    assert writes == expected
+
+    producer = make_pp_metadata(block_lens=[p_lens], block_strides=[p_strides], tp_base_addrs={0: [p_bases]})
+    pull = make_thread(
+        thread_cls=_HiSparsePullThread,
+        kv_cache_specs=[replace(spec, block_size=16)],
+        layer_block_sizes=[16],
+        block_size_scales=[[2]],
+        block_lens=[[d_block_bytes]],
+        block_strides=[[d_stride]],
+        kv_caches_base_addr=[[d_base]],
+    )
+    local_chunks: list[npt.NDArray[np.uint64]] = []
+    remote_chunks: list[npt.NDArray[np.uint64]] = []
+    len_chunks: list[npt.NDArray[np.uint64]] = []
+    pull._append_spec_transfer_addresses(
+        0, 0, 0, 1, 1, 1, {(0, 0): [("r", d_ids, p_ids)]}, producer, local_chunks, remote_chunks, len_chunks
+    )
+    assert _flatten_chunks(remote_chunks, local_chunks, len_chunks) == expected

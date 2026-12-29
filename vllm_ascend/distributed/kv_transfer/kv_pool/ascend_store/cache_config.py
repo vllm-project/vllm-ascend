@@ -14,8 +14,6 @@ from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
 
-from vllm_ascend.utils import vllm_version_is
-
 
 def is_kv_save_role(kv_role: str, save_decode_cache: bool) -> bool:
     return kv_role in ("kv_producer", "kv_both") or save_decode_cache
@@ -34,6 +32,23 @@ def is_capacity_only(vllm_config: VllmConfig) -> bool:
         and "store_tp_size" not in extra
         and not vllm_config.cache_config.enable_prefix_caching
     )
+
+
+def validate_hisparse_decode_store(config: VllmConfig) -> None:
+    """Check the expanded AscendStore config before constructing any connector."""
+    if not is_capacity_only(config):
+        raise ValueError(
+            "HiSparse Decode requires capacity-only AscendStore: set enable_lookup=false, "
+            "save_decode_cache=false, omit store_tp_size and use --no-enable-prefix-caching on Decode"
+        )
+    transfer = config.kv_transfer_config
+    assert transfer is not None
+    store = transfer.kv_connector_extra_config
+    if (
+        str(store.get("backend", "mooncake")).lower() not in ("memcache", "mooncake")
+        or store.get("use_layerwise", False) is not False
+    ):
+        raise ValueError("HiSparse Decode requires backend=memcache or mooncake, use_layerwise=false")
 
 
 class PoolCachePolicy:
@@ -169,6 +184,16 @@ def infer_tp_mismatch_info(
         and num_kv_heads >= effective_tp_size
         and num_kv_heads % effective_tp_size == 0
     )
+    # Both peers must cover the same key ranks with whole sub-keys per local rank.
+    smaller_tp_size = min(local_tp_size, peer_tp_size)
+    if enabled and effective_tp_size % smaller_tp_size != 0:
+        raise ValueError(
+            f"AscendStore TP mismatch (local_tp={local_tp_size}, peer_tp={peer_tp_size}): "
+            f"each TP rank must own whole KV sub-keys, but {effective_tp_size} sub-keys cannot be "
+            f"split evenly across {smaller_tp_size} ranks. "
+            "AscendStore cannot assemble a sub-key from multiple ranks. "
+            "The larger TP size must be an integer multiple of the smaller TP size."
+        )
     local_heads_per_rank = num_kv_heads // local_tp_size if local_tp_size <= num_kv_heads else 1
     effective_heads_per_rank = num_kv_heads // effective_tp_size if enabled else local_heads_per_rank
     num_sub_keys = local_heads_per_rank // effective_heads_per_rank if enabled else 1
@@ -208,18 +233,15 @@ def _get_layer_compress_ratio(
 
 def _get_group_spec_ratios(group: KVCacheGroup) -> set[int | None]:
     # Projected PP groups still need the whole group's physical layouts.
-    specs = group.distinct_specs if vllm_version_is("0.35.0") else group.kv_cache_specs.values()
+    specs = group.kv_cache_specs.values()
     return {getattr(spec, "compress_ratio", None) for spec in specs}
 
 
 def infer_group_cache_families(
-    kv_cache_groups: Sequence[KVCacheGroup] | None,
+    kv_cache_groups: Sequence[KVCacheGroup],
     compress_ratios: Sequence[int] | None,
     hf_config: Any | None = None,
 ) -> list[str]:
-    if kv_cache_groups is None:
-        return ["default"]
-
     families: list[str] = []
     for group in kv_cache_groups:
         spec_ratios = _get_group_spec_ratios(group)
@@ -248,10 +270,9 @@ def infer_group_cache_families(
     return families
 
 
-def uses_hybrid_kv_cache(scheduler_config: Any, kv_cache_groups: Sequence[KVCacheGroup] | None) -> bool:
+def uses_hybrid_kv_cache(scheduler_config: Any, kv_cache_groups: Sequence[KVCacheGroup]) -> bool:
     return bool(
-        kv_cache_groups
-        and not getattr(scheduler_config, "disable_hybrid_kv_cache_manager", False)
+        not getattr(scheduler_config, "disable_hybrid_kv_cache_manager", False)
         and len(kv_cache_groups) > 1
         and (
             any(not issubclass(group.manager_cls, FullAttentionManager) for group in kv_cache_groups)
@@ -262,7 +283,7 @@ def uses_hybrid_kv_cache(scheduler_config: Any, kv_cache_groups: Sequence[KVCach
 
 def infer_group_block_sizes(
     cache_block_size: int,
-    kv_cache_groups: Sequence[KVCacheGroup] | None,
+    kv_cache_groups: Sequence[KVCacheGroup],
     *,
     dcp_size: int = 1,
 ) -> list[int]:
@@ -273,23 +294,16 @@ def infer_group_block_sizes(
     return [resolve_dcp_kv_block_size(group, dcp_size) for group in kv_cache_groups]
 
 
-def get_sharded_mamba_group_ids(kv_cache_config: KVCacheConfig | None) -> set[int]:
+def get_sharded_mamba_group_ids(kv_cache_config: KVCacheConfig) -> set[int]:
     """Return IDs of Mamba cache groups whose states are not TP-replicated."""
-    if kv_cache_config is None:
-        return set()
     return {
         group_id
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
-        if any(
-            isinstance(spec, MambaSpec) and not spec.tp_replicated
-            for spec in (group.distinct_specs if vllm_version_is("0.35.0") else group.kv_cache_specs.values())
-        )
+        if any(isinstance(spec, MambaSpec) and not spec.tp_replicated for spec in group.kv_cache_specs.values())
     }
 
 
-def infer_cacheable_group_ids(kv_cache_groups: Sequence[KVCacheGroup] | None) -> list[int]:
-    if not kv_cache_groups:
-        return [0]
+def infer_cacheable_group_ids(kv_cache_groups: Sequence[KVCacheGroup]) -> list[int]:
     group_ids = [i for i, group in enumerate(kv_cache_groups) if group.prefix_cacheable]
     assert group_ids, "AscendStore requires at least one prefix-cacheable KV cache group"
     return group_ids

@@ -4,6 +4,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import torch
 from vllm.config import ParallelConfig
@@ -15,9 +16,14 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     KVCacheTensor,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
-from vllm_ascend.core.kv_cache_placement import register_kvpp_draft_layers
+from vllm_ascend.core.kv_cache_placement import (
+    apply_kvpp_kv_cache_plan,
+    create_kvpp_cache_allocation_plan,
+    register_kvpp_draft_layers,
+)
 
 
 def layer_name(index):
@@ -208,6 +214,22 @@ def attach_kvpp_backends(layers, specs, *, drafts=()):
                     **common_backend_attrs,
                 )
             layer.get_attn_backend = lambda b=backend: b
+
+
+def allocate_kvpp_test_cache(config, specs, rank, *, num_blocks=3, drafts=()):
+    """Bind the physical plan to CPU tensors using the worker's native allocator."""
+    from vllm_ascend.worker.v2 import attn_utils
+
+    context = config.compilation_config.static_forward_context
+    attach_kvpp_backends(context, specs, drafts=drafts)
+    plan = create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs, drafts), rank)
+    cache = apply_kvpp_kv_cache_plan(make_cache_config(specs, num_blocks), plan)
+    with (
+        patch.object(attn_utils, "get_current_vllm_config", return_value=config),
+        patch.object(attn_utils, "get_layers_from_vllm_config", return_value=context),
+    ):
+        tensors = attn_utils.allocate_kv_cache_main(cache, torch.device("cpu"), KVCacheLayout.LBNHC, [2])
+    return plan, cache, tensors
 
 
 def make_attention_cache_case(packed, *, mla_cache_layout: str | None = None):
