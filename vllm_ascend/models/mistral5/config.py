@@ -65,13 +65,12 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
         if parallel.tensor_parallel_size not in (1, 2, 4, 8):
             raise ValueError("Mistral 5 requires tensor parallel size 1, 2, 4 or 8")
         if (
-            parallel.enable_expert_parallel
-            or parallel.data_parallel_size != 1
+            parallel.data_parallel_size != 1
             or parallel.pipeline_parallel_size != 1
             or parallel.decode_context_parallel_size != 1
             or parallel.prefill_context_parallel_size != 1
         ):
-            raise ValueError("Mistral 5 supports tensor parallelism only")
+            raise ValueError("Mistral 5 supports tensor parallelism with optional expert parallelism only")
         # vLLM resolves --enforce-eager after this hook. Keep graph capture opt-in.
         if not vllm_config.model_config.enforce_eager:
             compilation = vllm_config.compilation_config
