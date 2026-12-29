@@ -11,7 +11,7 @@ from vllm.model_executor.layers.rotary_embedding.bailing_mrope import BailingMRo
 from vllm.models.bailing_v3 import BailingMoeV3VLForConditionalGeneration
 from vllm.v1.worker.gpu.mm.rope import RopeState
 
-from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLAMetadata
+from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLAMetadata, ModelMLARotary
 from vllm_ascend.ops.rotary_embedding import get_mla_rotary_buffers
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 
@@ -26,7 +26,7 @@ def _update_rotary(rope: BailingMRotaryEmbedding, positions: torch.Tensor) -> No
 
 
 @dataclass
-class _BailingTargetRotary:
+class _BailingTargetRotary(ModelMLARotary):
     rope: BailingMRotaryEmbedding
     rope_state: RopeState
 
@@ -42,16 +42,17 @@ class _BailingTargetRotary:
 
 
 @dataclass
-class _BailingDraftRotary:
+class _BailingDraftRotary(ModelMLARotary):
     rope: BailingMRotaryEmbedding
-    idx_mapping: torch.Tensor
     delta: torch.Tensor
+    idx_mapping: torch.Tensor | None = None
 
     def update(self, attn_metadata: AscendMLAMetadata) -> None:
         decode = attn_metadata.decode
         # The first draft pass reuses the target coefficients.
         if decode is None or decode.draft_index == 0:
             return
+        assert self.idx_mapping is not None
         n = decode.cos.shape[0]
         slots = self.idx_mapping[:n]
         # Keep KV positions unchanged. Padded requests can have stale positions.
@@ -68,7 +69,7 @@ class AscendBailingMoeV3ModelState(AscendMambaHybridModelState):
         # Bailing target and MTP layers share the text RoPE returned by get_rope.
         # The first MTP pass keeps the target row order despite shifted token IDs.
         self.rope: BailingMRotaryEmbedding | None = None
-        self.draft_impls = []
+        self.draft_rotary: _BailingDraftRotary | None = None
         target_bound = False
         for layer in layers.values():
             rope = layer.impl.rotary_emb
@@ -78,36 +79,31 @@ class AscendBailingMoeV3ModelState(AscendMambaHybridModelState):
                 self.rope = rope
             elif rope is not self.rope:
                 raise ValueError("Bailing MLA layers must share the same rotary embedding")
-            layer.impl.model_writes_cos_sin = True
             if layer.is_draft_layer:
-                self.draft_impls.append(layer.impl)
+                if self.draft_rotary is None:
+                    # Graph replay needs a stable address even when the upstream request buffers rotate.
+                    delta = torch.zeros(self.max_num_reqs, dtype=torch.int32, device=device)
+                    self.draft_rotary = _BailingDraftRotary(rope, delta)
+                layer.impl.model_rotary = self.draft_rotary
             elif not target_bound:
                 # Bailing registers target layers in execution order. All share the first layer's coefficients.
                 assert self.rope_state is not None
-                layer.impl.rotary_updater = _BailingTargetRotary(rope, self.rope_state)
+                layer.impl.model_rotary = _BailingTargetRotary(rope, self.rope_state)
                 target_bound = True
-
-        # The upstream request buffers can rotate between batches. Graph
-        # replay needs stable addresses for the current per-request values.
-        self.mtp_delta = None
-        if self.draft_impls:
-            self.mtp_delta = torch.zeros(self.max_num_reqs, dtype=torch.int32, device=device)
+            else:
+                layer.impl.model_rotary = ModelMLARotary()
 
     def initialize_kv_cache(self, kv_cache_config, block_tables) -> None:
         super().initialize_kv_cache(kv_cache_config, block_tables)
-        # The runner binds the drafter's mapping after model load, before graph capture.
-        if self.draft_impls:
-            assert self.rope is not None and self.mtp_delta is not None
-            # Each step of a merged draft graph must capture its own refresh.
-            updater = _BailingDraftRotary(self.rope, self.draft_idx_mapping, self.mtp_delta)
-            for impl in self.draft_impls:
-                impl.rotary_updater = updater
+        # The runner supplies the mapping after model load. Draft builders already share this object.
+        if self.draft_rotary is not None:
+            self.draft_rotary.idx_mapping = self.draft_idx_mapping
 
     def apply_staged_writes(self) -> None:
         super().apply_staged_writes()
-        if self.mtp_delta is not None:
+        if self.draft_rotary is not None:
             assert self.rope_state is not None
-            self.mtp_delta.copy_(self.rope_state.prefill_delta.gpu)
+            self.draft_rotary.delta.copy_(self.rope_state.prefill_delta.gpu)
 
 
 class AscendBailingMoeV3VLForConditionalGeneration(BailingMoeV3VLForConditionalGeneration):

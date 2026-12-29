@@ -948,7 +948,7 @@ class TestAscendMLAMetadataBuilder(TestBase):
                     "self_attn": SimpleNamespace(
                         impl=SimpleNamespace(
                             use_mla_rope=layer_uses_rope,
-                            model_writes_cos_sin=False,
+                            model_rotary=None,
                             use_flashmla=False,
                             use_quant_flashmla=False,
                         )
@@ -1186,7 +1186,7 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         self.mock_vllm_config.speculative_config = None
         static_forward_context = self.mock_vllm_config.compilation_config.static_forward_context
         static_forward_context.__getitem__.return_value.impl.rope_metadata_source = None
-        static_forward_context.__getitem__.return_value.impl.model_writes_cos_sin = False
+        static_forward_context.__getitem__.return_value.impl.model_rotary = None
         self.mock_device = torch.device("cpu")
         # Avoid real ModelConfig: it inspects architectures via a subprocess
         # that requires NPU tooling on CPU CI.
@@ -1206,7 +1206,7 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
     def tearDown(self):
         self.parent_init_patcher.stop()
 
-    def _bailing_state(self):
+    def _bailing_state_and_builders(self):
         if vllm_version_is("0.36.0"):
             self.skipTest("The Ascend Bailing VL model requires vllm.models.bailing_v3")
 
@@ -1251,11 +1251,14 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         ):
             state = state_cls(config, SimpleNamespace(), None, self.mock_device)
             state.draft_idx_mapping = torch.full((state.max_num_reqs,), -1, dtype=torch.long)
+            # V2 creates both builders before initialize_kv_cache binds the draft index mapping.
+            target = AscendMLAMetadataBuilder(self.kv_cache_spec, list(layers), config, self.mock_device)
+            draft = AscendMLAMetadataBuilder(self.kv_cache_spec, ["draft"], config, self.mock_device)
             state.initialize_kv_cache(None, None)
-        return state
+        return state, target, draft
 
     def test_bailing_first_target_layer_refreshes_mixed_batch_once(self):
-        state = self._bailing_state()
+        state, builder, _ = self._bailing_state_and_builders()
         starts = torch.tensor([0, 1, 2, 5])
         indices = torch.tensor([11, 5, 0, 1, 2, 0])
         common = AscendCommonAttentionMetadata(
@@ -1273,7 +1276,6 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
             seq_lens=None,
             attn_state=AscendAttentionState.ChunkedPrefill,
         )
-        builder = AscendMLAMetadataBuilder(self.kv_cache_spec, ["target"], self.mock_vllm_config, self.mock_device)
         builder.attn_mask_builder = MagicMock()
         builder.chunked_prefill_enabled = False
         with patch("vllm_ascend.attention.mla_v1.split_decodes_and_prefills", return_value=(2, 1, 2, 3)):
@@ -1303,9 +1305,8 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         self.assertTrue((metadata.prefill.cos[-1] == 1).all() and (metadata.prefill.sin[-1] == 0).all())
 
     def test_mtp_rotary_uses_live_slots_and_preserves_kv_positions(self):
-        state = self._bailing_state()
-        impl = state.draft_impls[0]
-        builder = AscendMLAMetadataBuilder(self.kv_cache_spec, ["draft"], self.mock_vllm_config, self.mock_device)
+        state, _, builder = self._bailing_state_and_builders()
+        impl = self.mock_vllm_config.compilation_config.static_forward_context["draft"].impl
         builder.attn_mask_builder = MagicMock()
         common = AscendCommonAttentionMetadata(
             query_start_loc=torch.arange(5),
@@ -1350,7 +1351,7 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         check_step(1, [2, 5], [12, 7], [12, -1])  # unfinished image chunk
 
         # A new text request reuses slot 5 after the upstream buffer rotates.
-        state.rope_state.prefill_delta.gpu = torch.zeros_like(state.mtp_delta)
+        state.rope_state.prefill_delta.gpu = torch.zeros_like(state.rope_state.prefill_delta.gpu)
         state.apply_staged_writes()
         check_step(1, [5, 2], [12, 12], [12, 12])
 
