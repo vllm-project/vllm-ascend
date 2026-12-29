@@ -365,7 +365,6 @@ presets:
       - '--gpu-memory-utilization'
       - '0.9'
       - '--async-scheduling'
-      - '--no-swa-bounded-replay'
       - '--compilation-config'
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - '--additional-config'
