@@ -17,7 +17,6 @@ from vllm_ascend.worker.v2.block_table import AscendBlockTables
 def test_encoder_only_zero_cache_groups_initialize_and_compute(monkeypatch) -> None:
     """Exercise the real block-table construction used by an encoder producer."""
     original_zeros = torch.zeros
-    monkeypatch.setattr(patch_uva, "is_pageable_uva_staging_enabled", lambda: False)
 
     def zeros_without_pinning(*args, **kwargs):
         kwargs.pop("pin_memory", None)
@@ -60,7 +59,15 @@ def test_encoder_only_zero_cache_groups_initialize_and_compute(monkeypatch) -> N
 
 
 def test_pageable_block_table_flush_queues_metadata_uploads(monkeypatch) -> None:
-    monkeypatch.setattr(patch_uva, "is_pageable_uva_staging_enabled", lambda: True)
+    original_zeros = torch.zeros
+
+    def pageable_zeros(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return original_zeros(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "zeros", pageable_zeros)
+    # Select the Ascend wrapper in the pool, with no mapped view in the wrapper.
+    monkeypatch.setattr(patch_uva, "is_uva_available", lambda: False)
     monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: True)
     monkeypatch.setattr(patch_uva, "_zeros_on_npu", torch.zeros_like)
     uploads = []
@@ -98,7 +105,28 @@ def test_pageable_block_table_flush_queues_metadata_uploads(monkeypatch) -> None
     assert written == [[1, 1], [0, 0], [12, 13, 21], [2, 3], [0, 1]]
     assert tables.num_blocks.gpu.tolist() == [[0, 2], [0, 1]]
 
-    # Unrelated UVA writes still use the pageable copy policy.
+    # Outside a block-table flush, the normal copy path is unchanged.
     uploads.clear()
     tables.num_blocks.pool.copy_to_uva(tables.num_blocks.np)
     assert not uploads
+
+
+def test_pinned_block_table_rows_reuse_existing_storage(monkeypatch) -> None:
+    monkeypatch.setattr(patch_uva, "is_uva_available", lambda: False)
+    monkeypatch.setattr(patch_uva, "_zeros_on_npu", torch.zeros_like)
+    original_zeros = torch.zeros
+
+    def zeros_without_pinning(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return original_zeros(*args, **kwargs)
+
+    def unexpected_snapshot(*args, **kwargs):
+        raise AssertionError("Pinned rows must use the original copy path")
+
+    monkeypatch.setattr(torch, "zeros", zeros_without_pinning)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(patch_uva, "async_tensor_h2d", unexpected_snapshot)
+    buf = patch_uva.UvaBufferWrapper((4, 1), torch.int32)
+    buf.np[1:3] = 42
+    with patch_uva.async_pageable_uva_copies():
+        assert buf.uva().flatten().tolist() == [0, 42, 42, 0]

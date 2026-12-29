@@ -14,7 +14,6 @@ def buffer(monkeypatch):
     buf._cpu = torch.zeros(16, dtype=torch.int64)
     buf._np = buf._cpu.numpy()
     buf._uva = torch.zeros_like(buf._cpu)
-    buf._pin_memory = True
     buf._use_real_uva = False
     buf._modified_indices = set()
     buf._dirty_prefix_end = 0

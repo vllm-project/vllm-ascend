@@ -29,8 +29,6 @@ import vllm.v1.worker.gpu.buffer_utils
 from vllm.logger import logger
 from vllm.utils.torch_utils import async_tensor_h2d
 
-from vllm_ascend.ascend_config import is_pageable_uva_staging_enabled
-
 _ASYNC_PAGEABLE_UVA_COPIES = ContextVar("async_pageable_uva_copies", default=False)
 
 
@@ -179,12 +177,11 @@ class UvaBufferWrapper:
     """
 
     def __init__(self, size: int | Sequence[int], dtype: torch.dtype):
-        self._pin_memory = not is_pageable_uva_staging_enabled()
-        self._cpu: torch.Tensor = torch.zeros(size, dtype=dtype, device="cpu", pin_memory=self._pin_memory)
+        self._cpu: torch.Tensor = torch.zeros(size, dtype=dtype, device="cpu", pin_memory=True)
         self._np: np.ndarray = self._cpu.numpy()
         self._modified_indices: set[int] = set()
         self._dirty_prefix_end = 0
-        requested_real_uva = self._pin_memory and is_uva_available()
+        requested_real_uva = is_uva_available()
         if requested_real_uva:
             import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401
 
@@ -220,11 +217,11 @@ class UvaBufferWrapper:
     def _copy_contiguous_rows(self, start: int, end: int) -> None:
         source = _int64_storage(self._cpu[start:end])
         target = _int64_storage(self._uva[start:end])
-        if not self._pin_memory and _ASYNC_PAGEABLE_UVA_COPIES.get():
-            # A pinned snapshot permits reuse of the pageable mirror after submission.
+        if _ASYNC_PAGEABLE_UVA_COPIES.get() and not source.is_pinned():
+            # Stage pageable metadata before the caller reuses the CPU mirror.
             async_tensor_h2d(source, out=target)
         else:
-            target.copy_(source, non_blocking=self._pin_memory)
+            target.copy_(source, non_blocking=True)
 
     def _sync_dirty_rows(self) -> None:
         if self._use_real_uva:
@@ -245,14 +242,12 @@ class UvaBufferWrapper:
                 # Explicitly re-pin the CPU source so that non_blocking is
                 # not silently degraded. uint64 is copied through its int64
                 # storage because NPU rejects DT_UINT64 in the copy kernel.
-                src = self._cpu[dirty_rows]
-                if self._pin_memory:
-                    src = src.pin_memory()
+                src = self._cpu[dirty_rows].pin_memory()
                 if src.dtype == torch.uint64:
-                    copied = _int64_storage(src).to(device="npu", non_blocking=self._pin_memory)
+                    copied = _int64_storage(src).to(device="npu", non_blocking=True)
                     _int64_storage(self._uva)[dirty_rows] = copied
                 else:
-                    self._uva[dirty_rows] = src.to(device="npu", non_blocking=self._pin_memory)
+                    self._uva[dirty_rows] = src.to(device="npu", non_blocking=True)
         self._modified_indices.clear()
         self._dirty_prefix_end = 0
 
