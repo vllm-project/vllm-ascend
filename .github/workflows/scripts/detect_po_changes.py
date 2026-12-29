@@ -154,14 +154,18 @@ def _split_list_paragraph(paragraph: str) -> list[str]:
     lines = [line for line in paragraph.split("\n") if line.strip()]
     if len(lines) < 2:
         return [paragraph]
+    # A content-tab label glued to the end of a list (no blank line before it,
+    # e.g. "...responses.\n=== \"A3 Series\"") is a separate block: emit it on
+    # its own instead of letting it block the split.
+    tail: list[str] = []
+    if TAB_RE.match(lines[-1].strip()):
+        tail = [lines.pop().strip()]
     # Allow one leading prose line before the list (e.g. a "Key Parameter
     # Descriptions:" lead-in); every other line must be a list item.
     body = lines[1:] if not LIST_ITEM_RE.match(lines[0]) else lines
-    if not body or not all(LIST_ITEM_RE.match(line) for line in body):
+    if len(body) < 2 or not all(LIST_ITEM_RE.match(line) for line in body):
         return [paragraph]
-    if len(body) < 2:
-        return [paragraph]
-    return [line.strip() for line in lines]
+    return [line.strip() for line in lines] + tail
 
 
 def _flush_paragraph(current: list[str], paragraphs: list[str]) -> None:
