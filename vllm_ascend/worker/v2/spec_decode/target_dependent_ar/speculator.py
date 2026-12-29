@@ -365,16 +365,22 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         generate_draft.
         """
         if (
-            num_speculative_tokens is not None
-            and not dummy_run
+            not is_profile
             and self.dp_size > 1
             and not should_skip_dp_coordination()
         ):
             # The scheduler's max_model_len clamp is rank-local; agree the
             # minimum across DP ranks so no rank exits the multi-step
             # draft decode (and its DP collectives) before the others.
-            # Dummy/profile runs pass no count and already draft in
-            # lockstep at the full step count.
+            # Every rank must join the all-reduce: an idle rank runs
+            # propose() as a dummy run, and skipping it would hang the
+            # real ranks inside the collective. A dummy rank carries no
+            # clamped count, so it contributes the full step count,
+            # which never raises the agreed minimum. Profile runs are
+            # the only exception: they pass no count on any rank, so
+            # skipping the agreement there is uniform.
+            if num_speculative_tokens is None:
+                num_speculative_tokens = self.num_speculative_steps
             num_speculative_tokens = agree_num_speculative_tokens_across_dp(
                 num_speculative_tokens,
                 self.dp_size,
