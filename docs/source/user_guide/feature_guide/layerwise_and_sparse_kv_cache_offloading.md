@@ -24,6 +24,7 @@ configurations.
 | [DeepSeek-V4-Flash](../../tutorials/models/DeepSeek-V4-Flash.md) | `deepseek_v4` | MemCache or Mooncake Store. For Mooncake Store, use PP=PCP=1. |
 | [DeepSeek-V4-Pro](../../tutorials/models/DeepSeek-V4-Pro.md) | `deepseek_v4` | MemCache |
 | [Qwen3.8-Flash-Next](../../tutorials/models/Qwen3.8-Flash-Next.md) (Qwen4Exp) | `qwen4_exp` or `qwen4_exp_text` | MemCache or Mooncake Store |
+| [Kimi K3.1 Pro](../../tutorials/models/Kimi-K3.1-Pro.md) | `kimi_linear` | MemCache |
 
 ### Sparse Decode Offload
 
@@ -203,6 +204,11 @@ Decode keeps its active KV cache in NPU memory.
 | `layerwise_num_shared_buffers` | Set an explicit count such as `4` to reuse buffers across eligible layers. The count must be small enough for eligible cache entries to share a slot. Omit the option for regular layerwise pooling. Independent layers keep dedicated buffers. |
 | `layerwise_prefetch_layers` | Positive integer that sets how many layers ahead AscendStore submits KV loads. For shared-buffer Prefill offload, the default is `min(layerwise_num_shared_buffers, 8)`. |
 | `layerwise_independent_layers` | Model layer indices that keep dedicated buffers. Defaults to `[0]`. Set to `"all"` to give each layer a dedicated buffer. |
+
+For Kimi K3.1 Pro, the main KV cache and indexer cache share block IDs but
+use separate buffers. With `layerwise_num_shared_buffers` set to `3`, the
+fourth eligible sparse layer reuses the first layer's main and indexer
+buffers after the save completes. Draft layers keep their own buffers.
 
 For Qwen3.8-Flash-Next, eligible caches include QSA main K/V, GDN convolution
 and recurrent state, and compressed indexer K/V. The uncompressed indexer,

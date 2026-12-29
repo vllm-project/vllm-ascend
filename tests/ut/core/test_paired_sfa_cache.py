@@ -23,6 +23,12 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import plan_layerwise_cache_reuse
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    apply_layerwise_kv_cache_plan,
+    get_cache_views,
+    get_layerwise_reuse_backing_bytes,
+)
 from vllm_ascend.models.kimi_k3 import paired_sfa_cache
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_cache_config,
@@ -406,6 +412,41 @@ def test_paired_sfa_builder_characterization():
         (4 * 29048832, 1007616, 4 * 1007616, 0),
         (4 * 29048832, 202752, 4 * 202752, 24 * 4 * 1007616),
     ]
+
+
+def test_kimi_k31_layerwise_reuse_rotates_main_and_indexer_pages():
+    config, specs = make_config(), make_specs()
+    config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
+    config.model_config.get_total_num_hidden_layers = lambda: 93
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="AscendStoreConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={"backend": "memcache", "use_layerwise": True, "layerwise_num_shared_buffers": 3},
+    )
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(config, make_layer_cache_configs(specs))
+    native = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=2)
+    layout = plan_layerwise_cache_reuse(native, config)
+    assert layout is not None
+    assert layout.reused_cache_names == set(specs) - {"model.layers.0.linear_attn"}
+
+    # The fourth sparse layer must wait for the first before overwriting either page.
+    assert layout.prefetch_layer_map[15] == (3,)
+    worker = apply_layerwise_kv_cache_plan(native, config.kv_transfer_config, layout)
+    views = get_cache_views(worker, specs, layout.cache_view_sizes)
+    main, *_, indexer = native.kv_cache_tensors
+    for component in (main, indexer):
+        slots = [views[name][1:] for name in component.layers]
+        assert len(set(slots)) == 3
+        assert slots[3:] == slots[:-3]
+    intervals = sorted({(start, end) for _, start, end in views.values()})
+    assert len(intervals) == 7
+    assert all(end <= next_start for (_, end), (next_start, _) in zip(intervals, intervals[1:]))
+
+    # One resident KDA page plus three slots each for main/KDA and indexer.
+    per_block = 4 * main.block_stride + 3 * indexer.block_stride
+    assert builder._get_pool_bytes_per_block(config, groups) == per_block
+    assert get_layerwise_reuse_backing_bytes(native) == native.num_blocks * per_block
 
 
 def test_paired_sfa_dspark_planner_is_pure_and_preserves_input_dict():
