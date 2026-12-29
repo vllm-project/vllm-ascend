@@ -29,7 +29,12 @@ jobs:
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           python3 -m pip install --no-deps 'ruff==0.14.0'
-          git diff --no-renames --name-only --diff-filter=AM -z "$BASE_SHA" HEAD -- '*.py' '*.pyi' > "$RUNNER_TEMP/paths"
+          # Match the top-level exclusions in .pre-commit-config.yaml.
+          git diff --no-renames --name-only --diff-filter=AM -z "$BASE_SHA" HEAD -- \
+            '*.py' '*.pyi' \
+            ':(top,exclude).agents/**' \
+            ':(top,exclude).claude/**' \
+            ':(top,exclude).gemini/**' > "$RUNNER_TEMP/paths"
           xargs -0 -r ruff check --output-format github -- < "$RUNNER_TEMP/paths"
           xargs -0 -r ruff format --check -- < "$RUNNER_TEMP/paths"
 
