@@ -527,6 +527,7 @@ class TestNPUWorker(TestBase):
             worker = NPUWorker()
             worker.vllm_config = SimpleNamespace(is_mm_encoder_only=True)
             worker.rank = 1
+            worker.local_rank = 0
 
             worker.init_device()
 
