@@ -293,3 +293,263 @@ class TestModelOwnedQuantization(TestCase):
         self.assertFalse(method.use_mxfp8)
         self.assertFalse(hasattr(layer, "weight_scale_inv"))
         torch.testing.assert_close(layer.weight, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "tokens,local,expected",
+    [
+        (None, 7, [24]),
+        (0, 0, []),
+        (1, 1, [6]),
+        (6, 6, [6]),
+        (7, 7, [24]),
+        (24, 9, [24]),
+        (49, 49, [96]),
+        (96, 96, [96]),
+        (97, 97, [96, 6]),
+        (193, 7, [96, 96, 6]),
+        (192, 0, [96, 96]),
+        (513, 513, [96] * 6),
+    ],
+)
+def test_latent_moe_dispatch_uses_dp_max(monkeypatch, tokens, local, expected):
+    from vllm_ascend.models.hy_v4_flash import moe
+
+    monkeypatch.setattr(moe, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=tokens))
+    monkeypatch.setattr(moe.HYV4FlashMoE, "forward", lambda *args: pytest.fail("unexpected native MoE"))
+    layer = object.__new__(moe.AscendFlashMoE)
+    torch.nn.Module.__init__(layer)
+    layer.gate = lambda x: (x + 1, None)
+    runtime = SimpleNamespace(sizes=(6, 24, 96), world=1)
+    layer.latent_moe = moe.LatentMoELayer(runtime, {}, {})
+    calls = []
+
+    def launch(x, logits, bias, scale, capacity):
+        assert len(x) <= capacity
+        if x.numel():
+            torch.testing.assert_close(logits, x + 1)
+        calls.append(capacity)
+        return x + 2
+
+    monkeypatch.setattr(layer.latent_moe, "_launch", launch)
+    layer.expert_bias = None
+    layer._router_scale = 3.998
+    x = torch.arange(local * 4, dtype=torch.float32).reshape(1, local, 4)
+    torch.testing.assert_close(layer(x), x + 2)
+    assert calls == expected
+
+
+def test_latent_moe_workspace_bound():
+    from vllm_ascend.models.hy_v4_flash.latent_moe import _program_sizes
+
+    layout = SimpleNamespace(max_output=8 * 16, intermediate=1536)
+    sizes = _program_sizes((6, 96, 8192, 16384), layout)
+    assert sizes[:2] == (6, 96)
+    assert len(sizes) == 3
+    assert sizes[-1] * 128 * 3072 < 2**31 <= (sizes[-1] + 1) * 128 * 3072
+
+
+def test_latent_moe_owns_only_packed_storage():
+    from vllm_ascend.models.hy_v4_flash.latent_moe import install_weights
+
+    def module(*names):
+        m = torch.nn.Module()
+        m.quant_method = object()
+        for name in names:
+            m.register_parameter(name, torch.nn.Parameter(torch.ones(2), requires_grad=False))
+        return m
+
+    routed = module("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
+    shared = SimpleNamespace(gate_up_proj=module("weight", "weight_scale"), down_proj=module("weight", "weight_scale"))
+    moe = SimpleNamespace(
+        experts=SimpleNamespace(routed_experts=routed),
+        shared_experts=shared,
+        gate=module("weight"),
+        routed_expert_down_proj=module("weight"),
+        routed_expert_up_proj=module("weight"),
+        combine_output_norm=module("weight"),
+    )
+    names = (
+        "weights",
+        "weight_scales",
+        "weight2",
+        "weight_scales2",
+        "shared_weight1",
+        "shared_scale1",
+        "shared_weight2",
+        "shared_scale2",
+        "down_weight",
+        "up_weight",
+        "norm_weight",
+    )
+    packed = {name: torch.full((3,), i, dtype=torch.uint8) for i, name in enumerate(names)}
+    modules = [routed, shared.gate_up_proj, shared.down_proj, moe.routed_expert_down_proj, moe.routed_expert_up_proj]
+    params = [p for m in [*modules, moe.combine_output_norm] for p in m.parameters()]
+    install_weights(moe, packed)
+    assert all(m.quant_method is None for m in modules)
+    assert moe.gate.quant_method is not None
+    for param, name in zip(params, names, strict=True):
+        assert param.data_ptr() == packed[name].data_ptr()
+
+
+@pytest.mark.parametrize("world", [1, 2, 4, 8])
+def test_latent_moe_configuration(runtime, monkeypatch, world):
+    from vllm_ascend.models.hy_v4_flash import latent_moe
+
+    monkeypatch.setattr("vllm_ascend.device.device_config.is_950", lambda: True)
+    runtime.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
+    runtime.load_config = SimpleNamespace(load_format="auto")
+    runtime.model_config.enable_sleep_mode = False
+    pc = runtime.parallel_config
+    pc.enable_expert_parallel = world > 1
+    pc.data_parallel_size = pc.data_parallel_size_local = world
+    pc.enable_elastic_ep = False
+    pc.expert_placement_strategy = "linear"
+    pc.eplb_config = SimpleNamespace(num_redundant_experts=0)
+    cfg = SimpleNamespace(
+        hidden_size=3072,
+        routed_expert_hidden_size=1536,
+        expert_hidden_dim=1536,
+        num_experts=512,
+        num_shared_experts=1,
+        num_experts_per_tok=16,
+        route_norm=True,
+        swiglu_limit=10,
+        sandwich_norm=True,
+        rms_norm_eps=1e-5,
+    )
+    latent_moe.validate_config(runtime, cfg)
+    if world > 1:
+        pc.enable_expert_parallel = False
+        with pytest.raises(ValueError, match="expert parallelism"):
+            latent_moe.validate_config(runtime, cfg)
+        pc.enable_expert_parallel = True
+        pc.data_parallel_size_local = world // 2
+        with pytest.raises(ValueError, match="single-node"):
+            latent_moe.validate_config(runtime, cfg)
+        pc.data_parallel_size_local = world
+    pc.enable_eplb = True
+    with pytest.raises(ValueError, match="EPLB"):
+        latent_moe.validate_config(runtime, cfg)
+    pc.enable_eplb = False
+    cfg.num_experts_per_tok = 8
+    with pytest.raises(ValueError, match="layout"):
+        latent_moe.validate_config(runtime, cfg)
+
+
+def test_latent_moe_padding_and_output_lifetime(monkeypatch):
+    from vllm_ascend.models.hy_v4_flash import latent_moe as dsl
+
+    rows, k = 12, dsl.TOP_K
+    tensors = {
+        "x": torch.ones(rows, 4),
+        "topk_ids": torch.full((rows * k,), -1, dtype=torch.int32),
+        "topk_weights": torch.ones(rows, k),
+        "output": torch.zeros(rows, 4),
+    }
+    dummy = torch.arange(k, dtype=torch.int32)
+    program = SimpleNamespace(
+        tensors=tensors,
+        dummy=dummy,
+        artifact=lambda block_num: tensors["output"].copy_(tensors["x"]),
+    )
+    runtime = SimpleNamespace(programs={rows: program}, workers=32, sizes=(rows,))
+    layer = dsl.LatentMoELayer(runtime, {}, {rows: ()})
+    probs = torch.full((1, k), 1 / k)
+    ids = dummy.flip(0).unsqueeze(0)
+    monkeypatch.setattr(dsl.torch_npu, "npu_moe_gating_top_k", lambda logits, **kwargs: (probs, ids, None))
+    x = torch.full((1, 4), 2.0)
+    output = layer.forward(x, torch.ones(1, 512), None, 3.998, rows)
+    torch.testing.assert_close(tensors["topk_ids"].view(rows, k), torch.cat((ids, dummy.expand(rows - 1, k))))
+    torch.testing.assert_close(tensors["topk_weights"][:1], probs)
+    assert not tensors["topk_weights"][1:].any()
+    assert not tensors["x"][1:].any()
+    tensors["output"].zero_()
+    torch.testing.assert_close(output, x)
+
+    # With remote tokens but no local requests, the rank must still launch
+    # the padded kernel to process assignments from other ranks.
+    from vllm_ascend.models.hy_v4_flash import moe
+
+    runtime.sizes = (rows,)
+    monkeypatch.setattr(moe, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=rows))
+    monkeypatch.setattr(dsl.torch_npu, "npu_moe_gating_top_k", lambda *args, **kwargs: pytest.fail("idle top-k"))
+    idle = object.__new__(moe.AscendFlashMoE)
+    torch.nn.Module.__init__(idle)
+    idle.latent_moe = layer
+    idle.gate = lambda x: pytest.fail("idle gate")
+    idle.expert_bias = None
+    idle._router_scale = 1.0
+    tensors["output"].fill_(1)
+    assert idle(x[:0]).shape == (0, 4)
+    assert not tensors["output"].any()
+    assert not tensors["topk_weights"].any()
+
+
+def test_latent_moe_target_sizes(runtime):
+    from vllm_ascend.models.hy_v4_flash.latent_moe import decode_sizes
+
+    runtime.scheduler_config = SimpleNamespace(max_num_batched_tokens=128, max_num_seqs=20)
+    runtime.uniform_decode_query_len = 6
+    runtime.get_decode_cudagraph_query_lens = lambda query: {query: 20}
+    cc = runtime.compilation_config
+    cc.decode_cudagraph_capture_request_sizes = [16, 1, 4, 4, 32]
+    cc.max_cudagraph_capture_size = 128
+    cc.max_decode_cudagraph_capture_tokens = 100
+    assert decode_sizes(runtime) == (6, 24, 96)
+    runtime.speculative_config = SimpleNamespace(enable_adaptive_verification=True)
+    runtime.get_varlen_decode_cudagraph_token_sizes = lambda query: [query, 2, 32, 2]
+    assert decode_sizes(runtime) == (2, 6, 32)
+    cc.cudagraph_mode = CUDAGraphMode.NONE
+    assert decode_sizes(runtime) == (120,)
+
+
+def test_latent_moe_pack_once_across_sizes(monkeypatch):
+    from vllm_ascend.models.hy_v4_flash import latent_moe as dsl
+
+    calls = []
+
+    def pack(layout, moe):
+        calls.append(moe)
+        return {"weight": torch.ones(1)}
+
+    monkeypatch.setattr(dsl, "pack_layer", pack)
+    sizes = (6, 24, 96)
+    layout = SimpleNamespace(world=4, experts_per_rank=128)
+    programs = {size: SimpleNamespace(layout=layout, bind=lambda w: (w["weight"],)) for size in sizes}
+    runtime = SimpleNamespace(sizes=sizes, programs=programs, rank=2)
+    moe = SimpleNamespace(ep_size=4, ep_rank=2, n_local_physical_experts=128)
+    layer = dsl.LatentMoERuntime.bind(runtime, moe)
+    assert calls == [moe]
+    assert all(layer.args[size][0] is layer.weights["weight"] for size in sizes)
+
+    moe.ep_rank = 1
+    with pytest.raises(ValueError, match="expert mapping"):
+        dsl.LatentMoERuntime.bind(runtime, moe)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("world", [1, 2, 4, 8])
+def test_latent_moe_ep_shard(monkeypatch, world):
+    from vllm_ascend.models.hy_v4_flash import latent_moe as dsl
+
+    group = object()
+    monkeypatch.setattr(dsl.dist, "get_world_size", lambda g: world if g is group else 0)
+    monkeypatch.setattr(dsl.dist, "get_rank", lambda g: world - 1 if g is group else -1)
+    assert dsl._ep_topology(group, world) == (world, world - 1)
+    with pytest.raises(ValueError, match="EP to match DP"):
+        dsl._ep_topology(group, world * 2)
+
+    # Compact projection dimensions retain the real number of experts per rank.
+    local = 512 // world
+    gmm = SimpleNamespace(experts=local, n=64, k=128, scale_groups=4)
+    weight = torch.zeros(local, 64, 64, dtype=torch.uint8)
+    scales = torch.arange(local * 64 * 4, dtype=torch.uint8).reshape(local, 64, 4)
+    data, packed = dsl._routed_weights(gmm, weight, scales)
+    assert data.shape == weight.shape
+    assert packed.shape == (local, 64, 2, 2)
+    torch.testing.assert_close(packed.flatten(2), scales)
+    with pytest.raises(ValueError, match="weight shape"):
+        dsl._routed_weights(gmm, weight[:-1], scales)
+    with pytest.raises(ValueError, match="scales"):
+        dsl._routed_weights(gmm, weight, scales[:-1])

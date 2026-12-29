@@ -946,6 +946,9 @@ class AscendConfig:
     runtime_config: Any = None
     mc2_comm_alg: Literal["", "fullmesh", "hierarchy", "fullmesh_v2"] = ""
 
+    enable_catccos_latent_moe: bool = False
+    """Use CatCCOS LatentMoE on dedicated HY4-Flash decode workers."""
+
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
     # Derived from enable_fused_mc2=3: MegaMoE runs the shared expert inside
@@ -1057,6 +1060,9 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.enable_catccos_latent_moe:
+            if vc.model_config.hf_text_config.model_type != "hy_v4_flash" or self.enable_fused_mc2:
+                raise ValueError("enable_catccos_latent_moe requires HY4-Flash with enable_fused_mc2=0")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

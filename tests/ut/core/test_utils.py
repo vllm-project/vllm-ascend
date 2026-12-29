@@ -767,6 +767,13 @@ def test_finegrained_tp_enable_requires_weight_sharding(knob, enable_fn, size, e
         assert getattr(utils, enable_fn)() is enabled
 
 
+def test_catccos_requires_dp_coordination(monkeypatch):
+    ascend = SimpleNamespace(get_mc2_comm_alg=lambda: "fullmesh", enable_catccos_latent_moe=True)
+    monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
+    monkeypatch.setattr(utils, "is_moe_model", lambda _: False)
+    assert not utils.should_skip_allreduce_across_dp_group(SimpleNamespace())
+
+
 @pytest.mark.parametrize("qkv_size,shared_size", [(1, 1), (2, 1), (4, 1), (1, 8)])
 @pytest.mark.parametrize("is_draft", [False, True])
 @pytest.mark.parametrize(

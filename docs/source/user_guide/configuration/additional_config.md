@@ -67,6 +67,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `mlapo_keep_prefill_weights`        | bool | `False` | When True, keep MLAPO prefill weights on NPU instead of freeing them on kv_consumer (decode-only D) nodes. D nodes have normal local-prefill paths (recompute / fallback / preempt) that crash when the weights are freed (issue #11882). Enable this to trade NPU memory for stability. |
 | `weight_nz_mode`                    | int  | `1`     | Weight NZ mode. `0` disables NZ, `1` enables NZ only for quantized weights, and `2` also enables NZ for BF16/FP16 weights when supported. The legacy `VLLM_ASCEND_ENABLE_NZ` environment variable is no longer supported. |
 | `fp8_mode`                          | str  | `"mxfp8"` | How a block-wise FP8 checkpoint (`quant_method: "fp8"`) is executed. `"mxfp8"` re-quantizes the weights to MXFP8, one E8M0 scale per 32 elements. `"native"` keeps the checkpoint's float8 weights and their 128x128 block scales for the block-wise FP8 matmul. `"mxfp8"` remains the default because it is currently the faster of the two; both this option and the MXFP8 implementation will be deprecated and removed once the native path is optimized. See [Native FP8 checkpoints](../feature_guide/quantization.md#3-native-fp8-checkpoints-no-quantization-step-needed). |
+| `enable_catccos_latent_moe` | bool | `false` | Enable [CatCCOS LatentMoE](#catccos-latentmoe) for dedicated HY4-Flash decode workers on Ascend 950. |
 | `enable_fused_mc2`                  | int  | `0`     | Fused MC2 configuration. `0` disables the fused path, `1` selects dispatch-FFN-combine, and `2` selects CANN MegaMoe when the model and parallel configuration support it. On A2 (INT quant paths) in PD-mixed serving (no KV connector configured) MegaMoe is gated by the token count rather than the batch kind: a batch with at most `max_num_seqs * (1 + num_speculative_tokens)` tokens takes the fused operator (decode steps, mixed batches and short prefills alike), and larger batches run the plain dispatch-FFN-combine operator when the EP size is at most 32 or the non-fused MC2/ALLGATHER path otherwise, with both weight layouts retained at load time. Captured ACL graphs apply the same bound at their captured size. Deployments with a KV connector (PD disaggregation or transfer features) and A3/A5 keep the fused operator for every batch. Supported fused modes (`1`, `2`, and `3`) fall back to `0` when the target model or MTP draft uses per-layer SwiGLU limits. On 950 DT&950PR products, SiTU models require a CANN MegaMoe wrapper exposing `activation` and `activation_params`; both SiTU parameters are bound from the MoE configuration during initialization. While CANN MegaMoe is active (`2` or `3` with the operator available and selected by the runtime routing, which requires expert parallelism within 2 to 64 ranks), it keeps the device AI CPU (KFC) communication resources for its own reduce-scatter, so the sequence-parallel GEMM+ReduceScatter fused kernel (both the layer operator and the graph fusion pass) is disabled wherever MegaMoe runs on A2, A3 and A5, and those projections use plain matrix multiplication plus ReduceScatter (aligned decode batches keep the sharded direct write). Model-specific fused MM+ReduceScatter paths that bypass the generic implementation (for example the Kimi K3 O-projection path) are not covered by this guard. Plain dispatch-FFN-combine (`1`) does not hold those resources and keeps the fusion. The legacy `VLLM_ASCEND_ENABLE_FUSED_MC2` environment variable is no longer supported. |
 | `enable_transpose_kv_cache_by_block`| bool | `True`  | Whether to enable transpose KV cache by block. The legacy `VLLM_ASCEND_FUSION_OP_TRANSPOSE_KV_CACHE_BY_BLOCK` environment variable is no longer supported. |
 | `enable_flashcomm1`                 | bool | `False` | Whether to enable SP MoE. See [Sequence Parallelism](../feature_guide/sequence_parallelism.md). |
@@ -606,3 +607,53 @@ Legacy transfer and speculative scheduling modes that cannot preserve the
 checkpoint boundary keep the existing prefill fallback.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
+
+## CatCCOS LatentMoE
+
+Set `--additional-config '{"enable_catccos_latent_moe":true}'` on the decode instance only.
+Use a single Ascend 950 node with TP1, PP1, linear expert placement and
+a BF16 HY4-Flash ModelSlim W4A8_MXFP checkpoint. Keep EPLB, LoRA, sleep mode
+and fused MC2 disabled. Dummy loading and weight reload are unsupported.
+
+The adapter uses the actual EP group for communication and kernel layout.
+CatCCOS supports groups of 1, 2, 4 or 8 ranks. Set the data parallel size to
+the number of ranks and enable expert parallelism for multi-rank deployments.
+Each rank holds a contiguous shard of the 512 routed experts and a full copy
+of the shared expert. A single rank needs no EP communication but still uses
+SHMEM. Smaller groups increase the per-rank weight footprint. Check that
+the full model fits before sizing the KV cache.
+
+The option selects the DSL for both ACLGraph and eager execution. During
+checkpoint loading each MoE layer replaces its planar weights with the packed
+DSL layout. This uses temporary memory while packing a layer. The model keeps
+one expert layout across all sizes. Disable the option and restart the worker
+to use the standard MoE implementation.
+
+This experimental option requires the [CatCCOS LatentMoE source](https://gitcode.com/cann/catccos/pull/388)
+at commit `8b612649b156204b37d724adf5bb1499ce7dda30`.
+Follow the CatCCOS build instructions for Catlass TLA DSL, AscendNPU IR and SHMEM.
+Add the trusted checkout's `python/tla_dist_dsl` directory to every worker's
+`PYTHONPATH` so that `examples.latent_moe` is importable. The Python wheel alone
+does not include the examples. Reserve SHMEM for this runtime.
+
+Each worker compiles one kernel per distinct target decode ACLGraph token count
+during weight loading. The adapter uses the target request sizes, query lengths and
+token limits. Adaptive verification uses the variable-length decode grid. In eager
+mode the single capacity is the smaller of the scheduler token budget and the
+maximum request count times the decode query length.
+
+Workers coordinate the maximum token count across DP ranks. Large batches
+run as consecutive chunks using the largest compiled kernel and the smallest
+fitting kernel for the last chunk. For example, with 6 and 48 token kernels,
+a maximum of 97 rows runs as 48, 48 and 1 row padded to 6. Every rank
+participates in all three launches, including ranks with no local rows.
+This also covers profiling, graph warmup and batches without a matching graph.
+Graph sizes beyond the kernel's indexing limit use the same chunking rule.
+
+The first load builds SHMEM bitcode and kernels in a Catlass cache keyed by EP size, rank and worker count
+under `VLLM_CACHE_ROOT/catccos_latent_moe`. Layers reuse compiled kernels.
+Each layer packs weights once across all sizes. Large local intermediate buffers
+are shared across sizes. Each size keeps separate communication windows and
+synchronization state. More sizes increase startup time and memory usage.
+Budget for at least 256 MiB of SHMEM per worker in addition to the kernel
+workspace and packed weights.

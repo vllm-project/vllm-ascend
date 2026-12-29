@@ -1756,6 +1756,10 @@ def should_skip_allreduce_across_dp_group(
     if ascend_config.get_mc2_comm_alg() == "hierarchy":
         return False
 
+    # CatCCOS ranks must agree on the number and sizes of DSL launches.
+    if getattr(ascend_config, "enable_catccos_latent_moe", False):
+        return False
+
     # Check the worker's active MegaMoE setting before the dense drafter fast path.
     # Requiring enable_fused_mc2 prevents downgraded or non-MegaMoE configs from
     # inheriting a stale package-presence probe.
