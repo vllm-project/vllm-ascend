@@ -12,15 +12,19 @@ from vllm_ascend.ops.fused_moe import moe_comm_method as comm
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
 
 
-@pytest.mark.parametrize(
-    "ep_size,requested,target_declares,draft_declares",
-    [(1, False, False, False), (8, False, True, False), (8, True, True, False), (8, True, True, True)],
-)
-def test_model_snapshots_and_layer_lookup_survive_draft_registration(
-    monkeypatch, ep_size, requested, target_declares, draft_declares
-):
+def _patch_comm_stubs(
+    monkeypatch,
+    *,
+    requested: bool = True,
+    is_opt: bool | None = None,
+    full_fp4: bool | None = None,
+) -> None:
     monkeypatch.setattr(comm, "_MoECommMethods", {})
     monkeypatch.setattr(comm, "is_deepgemm_mega_moe_requested", lambda: requested)
+    if is_opt is not None:
+        monkeypatch.setattr(comm, "is_optimized_deepgemm_mega_moe_requested", lambda: is_opt)
+    if full_fp4 is not None:
+        monkeypatch.setattr(comm, "is_deepgemm_mega_moe_full_fp4_enabled", lambda: full_fp4)
     for name in (
         "AllGatherCommImpl",
         "AlltoAllCommImpl",
@@ -31,6 +35,31 @@ def test_model_snapshots_and_layer_lookup_survive_draft_registration(
         monkeypatch.setattr(comm, name, lambda config, name=name: SimpleNamespace(moe_config=config, backend=name))
     monkeypatch.setattr(comm, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
     monkeypatch.setattr(comm, "deepgemm_device_supported", lambda _: True)
+
+
+def _setup_comm_for_test(
+    monkeypatch,
+    quant_type,
+    mma_type: str,
+    *,
+    is_opt: bool = False,
+    full_fp4: bool = False,
+) -> SimpleNamespace:
+    _patch_comm_stubs(monkeypatch, requested=True, is_opt=is_opt, full_fp4=full_fp4)
+    cfg = SimpleNamespace(ep_group=object(), ep_size=8, num_experts=384, num_local_experts=48)
+    packed = DeepGemmPackedWeights(1, mma_type=mma_type)
+    comm.setup_moe_comm_method(cfg, quant_type, packed_weights=packed)
+    return cfg
+
+
+@pytest.mark.parametrize(
+    "ep_size,requested,target_declares,draft_declares",
+    [(1, False, False, False), (8, False, True, False), (8, True, True, False), (8, True, True, True)],
+)
+def test_model_snapshots_and_layer_lookup_survive_draft_registration(
+    monkeypatch, ep_size, requested, target_declares, draft_declares
+):
+    _patch_comm_stubs(monkeypatch, requested=requested)
     target = SimpleNamespace(ep_group=object(), ep_size=ep_size, num_experts=384, num_local_experts=384 // ep_size)
     draft_experts = target.num_experts if requested and not draft_declares else 128
     draft = SimpleNamespace(
@@ -95,3 +124,62 @@ def test_local_prepare_preserves_an_empty_rank(monkeypatch):
     assert prepared.hidden_states is tokens and prepared.router_logits is logits
     assert local.pad_and_split_input_ids(ids) is ids
     assert local.finalize(tokens, False) is tokens
+
+
+@pytest.mark.parametrize(
+    ("quant_type", "mma_type", "is_opt", "expected"),
+    [
+        (comm.QuantType.W4A8MXFP, "fp8xfp4", False, "DeepGemmFusedMC2CommImpl"),
+        (comm.QuantType.W4A8MXFP, "fp8xfp4", True, "DeepGemmFusedMC2CommImpl"),
+        (comm.QuantType.W8A8MXFP, "fp8xfp8", False, "DeepGemmFusedMC2CommImpl"),
+        (comm.QuantType.W8A8MXFP, "fp8xfp8", True, "FusedMC2CommImpl"),
+        (comm.QuantType.W4A4MXFP, "fp4xfp4", False, "DeepGemmFusedMC2CommImpl"),
+        (comm.QuantType.W4A4MXFP, "fp4xfp4", True, "FusedMC2CommImpl"),
+        (comm.QuantType.NONE, "fp8xfp4", False, "FusedMC2CommImpl"),
+    ],
+)
+def test_setup_moe_comm_method_supports_w4a4_only_on_standard_deepgemm_backend(
+    monkeypatch, quant_type, mma_type, is_opt, expected
+):
+    cfg = _setup_comm_for_test(monkeypatch, quant_type, mma_type, is_opt=is_opt)
+
+    assert cfg.deepgemm_mega_moe is (expected == "DeepGemmFusedMC2CommImpl")
+    assert comm.get_moe_comm_method(MoECommType.FUSED_MC2, cfg).backend == expected
+
+
+@pytest.mark.parametrize(
+    ("quant_type", "mma_type"),
+    [
+        (comm.QuantType.W4A8MXFP, "fp4xfp4"),
+        (comm.QuantType.W4A4MXFP, "fp8xfp4"),
+        (comm.QuantType.NONE, "fp4xfp4"),
+    ],
+)
+def test_setup_moe_comm_method_ignores_mismatched_packed_weights_mma_type(monkeypatch, quant_type, mma_type):
+    cfg = _setup_comm_for_test(monkeypatch, quant_type, mma_type)
+
+    assert cfg.deepgemm_mega_moe is False
+    assert cfg.deepgemm_packed_weights is None
+    assert comm.get_moe_comm_method(MoECommType.FUSED_MC2, cfg).backend == "FusedMC2CommImpl"
+
+
+@pytest.mark.parametrize(
+    ("quant_type", "declared_mma", "full_fp4", "expected_mma", "expected_enabled"),
+    [
+        (comm.QuantType.W4A4MXFP, "fp4xfp4", False, "fp4xfp4", True),
+        (comm.QuantType.W4A4MXFP, "fp4xfp4", True, "fp4xfp4_full", True),
+        (comm.QuantType.W4A4MXFP, "fp4xfp4_full", False, "fp4xfp4_full", True),
+        (comm.QuantType.W4A8MXFP, "fp8xfp4", True, "fp8xfp4", True),
+        (comm.QuantType.W4A8MXFP, "fp4xfp4_full", True, None, False),
+    ],
+)
+def test_setup_moe_comm_method_full_fp4_opt_in(
+    monkeypatch, quant_type, declared_mma, full_fp4, expected_mma, expected_enabled
+):
+    cfg = _setup_comm_for_test(monkeypatch, quant_type, declared_mma, full_fp4=full_fp4)
+
+    assert cfg.deepgemm_mega_moe is expected_enabled
+    if expected_mma is None:
+        assert cfg.deepgemm_packed_weights is None
+    else:
+        assert cfg.deepgemm_packed_weights == DeepGemmPackedWeights(1, mma_type=expected_mma)

@@ -57,6 +57,7 @@ from vllm_ascend.ascend_config import (
     draft_config_context,
     get_ascend_config,
     init_ascend_config,
+    is_deepgemm_mega_moe_full_fp4_enabled,
     is_mega_moe_supported,
 )
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -1006,6 +1007,7 @@ class TestAscendConfig(TestBase):
         self.assertEqual(ascend_config.weight_nz_mode, 1)
         # 0 = let the MegaMoe operator auto-compute the receive capacity.
         self.assertEqual(ascend_config.mega_moe_max_tokens, 0)
+        self.assertFalse(ascend_config.deepgemm_mega_moe_full_fp4)
 
         ascend_compilation_config = ascend_config.ascend_compilation_config
         self.assertTrue(ascend_compilation_config.fuse_norm_quant)
@@ -2543,6 +2545,23 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         vc = VllmConfig()
         vc.additional_config = {"mega_moe_max_tokens": "131072"}
         self.assertEqual(init_ascend_config(vc).mega_moe_max_tokens, 131072)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_deepgemm_mega_moe_full_fp4_config_and_helper(self, mock_fix):
+        vc = VllmConfig()
+        self.assertFalse(is_deepgemm_mega_moe_full_fp4_enabled(vc))
+        vc.additional_config = {"deepgemm_mega_moe_full_fp4": "true"}
+        self.assertTrue(is_deepgemm_mega_moe_full_fp4_enabled(vc))
+        cfg = init_ascend_config(vc)
+        self.assertTrue(cfg.deepgemm_mega_moe_full_fp4)
+        self.assertTrue(is_deepgemm_mega_moe_full_fp4_enabled())
+
+        clear_ascend_config()
+        bad_vc = VllmConfig()
+        bad_vc.additional_config = {"deepgemm_mega_moe_full_fp4": 2}
+        with self.assertRaises(ValueError):
+            init_ascend_config(bad_vc)
 
     @_clean_up
     @patch("vllm_ascend.ascend_config._MEGA_MOE_SUPPORTED", True)

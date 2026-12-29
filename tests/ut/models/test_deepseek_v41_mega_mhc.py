@@ -107,6 +107,124 @@ def test_direct_fp8_outputs_reject_two_scale_layouts():
     load.assert_not_called()
 
 
+def test_standard_fp8_and_fp4_outputs_use_caller_destinations():
+    args = inputs("cpu")
+    rows, hidden = args[0].shape
+    activation = torch.empty(args[0].shape, dtype=torch.float8_e4m3fn)
+    scale = torch.empty((rows, hidden // 64), dtype=torch.int16)
+    fp4 = torch.empty((rows, hidden // 2), dtype=torch.int8)
+    fp4_scale = torch.empty((rows, hidden // 64), dtype=torch.int16)
+    dependency = MagicMock()
+    with (
+        patch.object(adapter, "load_deepgemm", return_value=dependency),
+        patch.object(adapter, "is_optimized_deepgemm_mega_moe_requested", return_value=False),
+    ):
+        _, y, _, _, _ = adapter.mega_mhc_into(
+            *args, out_fp8=activation, out_scale=scale, out_fp4=fp4, out_fp4_scale=fp4_scale
+        )
+    call = dependency.mega_mhc.call_args
+    assert call.kwargs["y_bf16"] is y
+    assert call.kwargs["y_fp8"] is activation
+    assert call.kwargs["y_routed_sf"] is scale
+    assert call.kwargs["y_gemm_sf"] is None
+    assert call.kwargs["y_fp4"] is fp4
+    assert call.kwargs["y_fp4_routed_sf"] is fp4_scale
+    assert "fp8_scale_alg" not in call.kwargs
+
+
+def test_standard_fp8_and_fp4_forwards_fp8_scale_alg():
+    args = inputs("cpu")
+    rows, hidden = args[0].shape
+    activation = torch.empty(args[0].shape, dtype=torch.float8_e4m3fn)
+    scale = torch.empty((rows, hidden // 64), dtype=torch.int16)
+    fp4 = torch.empty((rows, hidden // 2), dtype=torch.int8)
+    fp4_scale = torch.empty((rows, hidden // 64), dtype=torch.int16)
+    dependency = MagicMock()
+    with (
+        patch.object(adapter, "load_deepgemm", return_value=dependency),
+        patch.object(adapter, "is_optimized_deepgemm_mega_moe_requested", return_value=False),
+    ):
+        adapter.mega_mhc_into(
+            *args,
+            out_fp8=activation,
+            out_scale=scale,
+            out_fp4=fp4,
+            out_fp4_scale=fp4_scale,
+            fp8_scale_alg=0,
+        )
+    call = dependency.mega_mhc.call_args
+    assert call.kwargs["fp8_scale_alg"] == 0
+
+
+def test_standard_fp4_only_output_allows_missing_fp8():
+    args = inputs("cpu")
+    rows, hidden = args[0].shape
+    fp4 = torch.empty((rows, hidden // 2), dtype=torch.int8)
+    fp4_scale = torch.empty((rows, hidden // 64), dtype=torch.int16)
+    dependency = MagicMock()
+    with (
+        patch.object(adapter, "load_deepgemm", return_value=dependency),
+        patch.object(adapter, "is_optimized_deepgemm_mega_moe_requested", return_value=False),
+    ):
+        adapter.mega_mhc_into(*args, out_fp4=fp4, out_fp4_scale=fp4_scale, fp8_scale_alg=0)
+    call = dependency.mega_mhc.call_args
+    assert call.kwargs["y_fp8"] is None
+    assert call.kwargs["y_routed_sf"] is None
+    assert call.kwargs["y_gemm_sf"] is None
+    assert call.kwargs["y_fp4"] is fp4
+    assert call.kwargs["y_fp4_routed_sf"] is fp4_scale
+    assert "fp8_scale_alg" not in call.kwargs
+
+
+def test_pod_fp4_outputs_keep_pod_argument_names():
+    args = inputs("cpu")
+    rows, hidden = args[0].shape
+    activation = torch.empty(args[0].shape, dtype=torch.float8_e4m3fn)
+    scale = torch.empty((rows, hidden // 64), dtype=torch.int16)
+    fp4 = torch.empty((rows, hidden // 2), dtype=torch.int8)
+    fp4_scale = torch.empty((rows, hidden // 64), dtype=torch.int16)
+    pod = MagicMock()
+    with (
+        patch.object(adapter, "load_deepgemm") as standard,
+        patch.object(adapter, "_load_deepgemm_pod", return_value=pod),
+        patch.object(adapter, "is_optimized_deepgemm_mega_moe_requested", return_value=True),
+    ):
+        adapter.mega_mhc_into(
+            *args,
+            out_fp8=activation,
+            out_scale=scale,
+            out_fp4=fp4,
+            out_fp4_scale=fp4_scale,
+            fp8_scale_alg=0,
+        )
+    standard.assert_not_called()
+    call = pod.mega_mhc.call_args
+    assert call.kwargs["y_fp8"] is activation
+    assert call.kwargs["y_fp8_routed_sf"] is scale
+    assert call.kwargs["y_fp8_gemm_sf"] is None
+    assert call.kwargs["y_fp4"] is fp4
+    assert call.kwargs["y_routed_sf"] is fp4_scale
+    assert "fp8_scale_alg" not in call.kwargs
+
+
+@pytest.mark.parametrize("missing", ["fp4", "fp4_scale"])
+def test_fp4_outputs_require_both_destinations(missing):
+    args = inputs("cpu")
+    rows, hidden = args[0].shape
+    fp4 = torch.empty((rows, hidden // 2), dtype=torch.int8)
+    fp4_scale = torch.empty((rows, hidden // 64), dtype=torch.int16)
+    if missing == "fp4":
+        fp4 = None
+    else:
+        fp4_scale = None
+    with (
+        patch.object(adapter, "load_deepgemm") as load,
+        pytest.raises(ValueError, match="both activation and scale"),
+    ):
+        adapter.mega_mhc_into(*args, out_fp4=fp4, out_fp4_scale=fp4_scale)
+    load.assert_not_called()
+
+
 @pytest.fixture
 def clear_deepgemm_cache():
     deepgemm._get_deepgemm.cache_clear()
