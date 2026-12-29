@@ -158,9 +158,9 @@ def test_shutdown_waits_for_accepted_reads(pull_shutdown, monkeypatch):
         receiver.executor.submit(lambda: None)
 
 
-def test_shutdown_after_receiver_start_failure(pull_shutdown):
+def test_shutdown_after_receiver_start_failure(pull_shutdown, monkeypatch):
     connector, worker, receiver = pull_shutdown
-    worker._recving_thread = None
+    monkeypatch.setattr(worker, "_recving_thread", None)
     with (
         patch.object(pull_worker.MooncakeBaseConnectorWorker, "register_kv_caches"),
         patch.object(worker, "_create_recving_thread", return_value=receiver),
