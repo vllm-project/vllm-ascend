@@ -26,7 +26,7 @@ def get_hf_image_processor_config(
         local_dir = model
         if not Path(model).is_dir():
             # ModelScope is optional and only needed for remote IDs.
-            from modelscope.hub.snapshot_download import snapshot_download
+            from modelscope.hub.snapshot_download import snapshot_download  # type: ignore[import-untyped]
 
             local_dir = snapshot_download(model_id=str(model), revision=revision, allow_file_pattern=["*config*.json"])
         return config.get_image_processor_config(str(local_dir), token=hf_token, revision=revision, **kwargs)
