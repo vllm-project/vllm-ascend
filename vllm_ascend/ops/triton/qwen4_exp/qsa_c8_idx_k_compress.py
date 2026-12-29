@@ -587,8 +587,9 @@ def try_qsa_indexer_prepare(
     iq_size = index_num_q_heads * index_head_size
     num_reqs = query_start_loc.numel() - 1
     fp8_index = fp8_scale_cache is not None
+    int_dtypes = (torch.int32, torch.int64)
     pos_ok = (positions.ndim == 1 or (positions.ndim == 2 and positions.shape[0] in (1, 3))) and (
-        positions.shape[-1] >= num_live_tokens and positions.stride(-1) == 1
+        positions.shape[-1] >= num_live_tokens and positions.stride(-1) == 1 and positions.dtype in int_dtypes
     )
     if fp8_scale_cache is not None and (
         fp8_scale_cache.shape != compressed_cache.shape[:3]
@@ -610,8 +611,11 @@ def try_qsa_indexer_prepare(
         or not pos_ok
         or cos_sin.ndim != 2
         or cos_sin.shape[0] == 0
-        or (cos_sin.shape[1], cos_sin.stride(1)) != (rope_dim, 1)
-        or (index_q_weight.shape, index_k_weight.shape) != ((index_head_size,), (index_head_size,))
+        or (cos_sin.dtype, cos_sin.shape[1], cos_sin.stride(1)) != (torch.bfloat16, rope_dim, 1)
+        or any(
+            w.shape != (index_head_size,) or w.dtype != torch.bfloat16 or not w.is_contiguous()
+            for w in (index_q_weight, index_k_weight)
+        )
     ):
         return None
     comp_w = index_head_size + (0 if fp8_index else INT8_C8_SCALE_BYTES)
@@ -633,6 +637,7 @@ def try_qsa_indexer_prepare(
         or k_work_metadata.ndim != 2
         or k_work_metadata.shape[1] != 2
         or k_work_metadata.shape[0] == 0
+        or k_work_metadata.dtype not in int_dtypes
         or compressed_cache.ndim != 4
         or not all(compressed_cache.shape[:2])
         or (compressed_cache.dtype, compressed_cache.shape[2:], compressed_cache.stride(-1))
@@ -646,6 +651,7 @@ def try_qsa_indexer_prepare(
         or compressor_state_table.ndim != 2
         or compressor_state_table.shape[0] < num_reqs
         or compressor_state_table.shape[1] == 0
+        or compressor_state_table.dtype not in int_dtypes
         or any(
             t.device != dev
             for t in (
@@ -659,7 +665,10 @@ def try_qsa_indexer_prepare(
                 compressor_state_table,
             )
         )
-        or any(v.ndim != 1 or v.shape[0] < n or v.stride(0) != 1 or v.device != dev for v, n in vec_inputs)
+        or any(
+            v.ndim != 1 or v.shape[0] < n or v.stride(0) != 1 or v.dtype not in int_dtypes or v.device != dev
+            for v, n in vec_inputs
+        )
     ):
         return None
 

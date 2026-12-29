@@ -762,34 +762,37 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
     ) -> bool:
         """Check whether this Indexer layer can dispatch try_qsa_indexer_prepare."""
         inst_d = getattr(self, "__dict__", {})
-        section = getattr(self.rotary_emb, "mrope_section", None)
-        rope_ok = (
-            getattr(self.rotary_emb, "rotary_dim", None) == 64
-            and getattr(self.rotary_emb, "is_neox_style", False)
+        if (
+            type(self) is not AscendQSAIndexer
+            or any(
+                k in inst_d
+                for k in ("forward", "_update_and_compress", "_select", "project_qk", "prepare_projected_qk")
+            )
+            or getattr(self, "qsa_indexer_format", None) is not QSAIndexerFormat.INT8_DYNAMIC
+            or getattr(self, "hisparse_enabled", False)
+            or not use_qsa_hotpath()
+            or getattr(raw_metadata, "pcp_context", None) is not None
+            or getattr(compressed_metadata, "qsa_dcp_batches", None) is not None
+        ):
+            return False
+        comp_obj = getattr(self, "compressed_key_cache", None)
+        rotary = getattr(self, "rotary_emb", None)
+        if not isinstance(getattr(comp_obj, "kv_cache", None), torch.Tensor) or rotary is None:
+            return False
+        section = getattr(rotary, "mrope_section", None)
+        return bool(
+            getattr(rotary, "rotary_dim", None) == 64
+            and getattr(rotary, "is_neox_style", False)
             and (
                 (positions.ndim == 1 and section is None and positions.device.type == "npu")
                 or (
-                    getattr(self.rotary_emb, "mrope_interleaved", False)
+                    getattr(rotary, "mrope_interleaved", False)
                     and section is not None
                     and list(section) == [11, 11, 10]
                     and positions.ndim in (1, 2)
                     and (positions.ndim == 1 or positions.shape[0] == 3)
                 )
             )
-        )
-        return (
-            type(self) is AscendQSAIndexer
-            and not any(
-                k in inst_d
-                for k in ("forward", "_update_and_compress", "_select", "project_qk", "prepare_projected_qk")
-            )
-            and use_qsa_hotpath()
-            and not self.hisparse_enabled
-            and rope_ok
-            and isinstance(self.compressed_key_cache.kv_cache, torch.Tensor)
-            and getattr(self, "qsa_indexer_format", None) is QSAIndexerFormat.INT8_DYNAMIC
-            and getattr(raw_metadata, "pcp_context", None) is None
-            and getattr(compressed_metadata, "qsa_dcp_batches", None) is None
         )
 
     def _try_fused_indexer_prepare(

@@ -378,33 +378,84 @@ def test_qsa_c8_indexer_prepare_matches_unfused_chain(niq: int, tiled: bool, sli
 
 
 def test_qsa_indexer_prepare_topk_preserves_project_qk_fallback() -> None:
-    """Verify prepare_topk delegates to self.project_qk when raw_index_qk is absent and fusion is ineligible."""
-    calls: list[str] = []
+    """Verify prepare_topk delegates to self.project_qk on minimal __new__ stubs without rotary_emb."""
+    from vllm_ascend.models.qwen4_exp.c8_formats import QSAIndexerFormat
+
     hidden = torch.zeros((4, 64), dtype=torch.bfloat16)
     pos = torch.arange(4, dtype=torch.int64)
     out = torch.zeros((3, 8), dtype=torch.int32)
     meta = SimpleNamespace(num_actual_tokens=3, pcp_context=None, qsa_dcp_batches=None)
 
-    idx = AscendQSAIndexer.__new__(AscendQSAIndexer)
-    torch.nn.Module.__init__(idx)
-    idx.skip_topk = True
-    idx.hisparse_enabled = False
-    idx.rotary_emb = SimpleNamespace(
-        rotary_dim=64, is_neox_style=True, mrope_section=[11, 11, 10], mrope_interleaved=True
-    )
-    idx.compressed_key_cache = SimpleNamespace(kv_cache=torch.zeros((1, 32, 1, 132), dtype=torch.int8))
-    idx._metadata = lambda: (meta, meta)  # type: ignore[method-assign]
+    for with_c8_format in (False, True):
+        calls: list[str] = []
+        idx = AscendQSAIndexer.__new__(AscendQSAIndexer)
+        torch.nn.Module.__init__(idx)
+        idx.skip_topk = True
+        if with_c8_format:
+            idx.qsa_indexer_format = QSAIndexerFormat.INT8_DYNAMIC
+        idx._metadata = lambda: (meta, meta)  # type: ignore[method-assign]
 
-    def _fail_proj(_x: torch.Tensor) -> tuple[torch.Tensor, None]:
-        raise AssertionError("index_qk_proj must not bypass project_qk")
+        def _fail_proj(_x: torch.Tensor) -> tuple[torch.Tensor, None]:
+            raise AssertionError("index_qk_proj must not bypass project_qk")
 
-    def _project_qk(x: torch.Tensor, _p: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        calls.append(f"project_qk:{x.shape[0]}")
-        return x[:, :16], x[:, 16:32]
+        def _project_qk(
+            x: torch.Tensor, _p: torch.Tensor, _calls: list[str] = calls
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            _calls.append(f"project_qk:{x.shape[0]}")
+            return x[:, :16], x[:, 16:32]
 
-    idx.index_qk_proj = _fail_proj  # type: ignore[assignment]
-    idx.project_qk = _project_qk  # type: ignore[method-assign]
-    idx._update_and_compress = lambda *a, **kw: calls.append("update")  # type: ignore[method-assign]
+        idx.index_qk_proj = _fail_proj  # type: ignore[assignment]
+        idx.project_qk = _project_qk  # type: ignore[method-assign]
+        idx._update_and_compress = lambda *a, _c=calls, **kw: _c.append("update")  # type: ignore[method-assign]
 
-    ret, dcp = idx.prepare_topk(hidden, pos, out)
-    assert ret is out and dcp is None and calls == ["project_qk:3", "update"]
+        ret, dcp = idx.prepare_topk(hidden, pos, out)
+        assert ret is out and dcp is None and calls == ["project_qk:3", "update"]
+        assert not hasattr(idx, "rotary_emb") and not hasattr(idx, "compressed_key_cache")
+
+
+@torch.inference_mode()
+def test_qsa_indexer_prepare_rejects_non_contiguous_or_non_bf16_weights() -> None:
+    """Verify non-contiguous or non-BF16 Indexer RMSNorm weights fall back without mutating caches."""
+    init_device_properties_triton()
+    rows, niq, idim, rdim, ratio, state_sz = 4, 4, 128, 64, 4, 6
+    qk = torch.ones((rows, (niq + 1) * idim), dtype=torch.bfloat16, device="npu")
+    pos = torch.arange(rows, dtype=torch.int64, device="npu")
+    cos_sin = torch.ones((32, rdim), dtype=torch.bfloat16, device="npu")
+    iq_w = torch.zeros(idim, dtype=torch.bfloat16, device="npu")
+    ik_w = torch.zeros(idim, dtype=torch.bfloat16, device="npu")
+    strided_w = torch.zeros(2 * idim, dtype=torch.bfloat16, device="npu")[::2]
+    raw_cache = torch.zeros((1, state_sz, 1, idim), dtype=torch.bfloat16, device="npu")
+    rope_cache = torch.zeros((1, state_sz, 1, 3), dtype=torch.int64, device="npu")
+    state_table = torch.zeros((1, 1), dtype=torch.int32, device="npu")
+    raw_slots = torch.arange(rows, dtype=torch.int64, device="npu")
+    qstart = torch.tensor([0, rows], dtype=torch.int32, device="npu")
+    lpos = torch.arange(rows, dtype=torch.int64, device="npu")
+    cslots = torch.tensor([-1, -1, -1, 0], dtype=torch.int64, device="npu")
+    kwork = torch.tensor([[0, 0]], dtype=torch.int32, device="npu")
+    comp_cache = torch.zeros((1, 32, 1, 132), dtype=torch.int8, device="npu")
+
+    for bad_qw, bad_kw in ((strided_w, ik_w), (iq_w, strided_w), (iq_w.float(), ik_w), (iq_w, ik_w.float())):
+        res = try_qsa_indexer_prepare(
+            qk,
+            positions=pos,
+            cos_sin=cos_sin,
+            index_q_weight=bad_qw,
+            index_k_weight=bad_kw,
+            compressor_state_cache=raw_cache,
+            rope_position_cache=rope_cache,
+            compressor_state_table=state_table,
+            raw_slots=raw_slots,
+            query_start_loc=qstart,
+            logical_positions=lpos,
+            compressed_slots=cslots,
+            k_work_metadata=kwork,
+            compressed_cache=comp_cache,
+            num_live_tokens=rows,
+            index_num_q_heads=niq,
+            index_head_size=idim,
+            index_q_eps=1e-6,
+            index_k_eps=1e-6,
+            rope_dim=rdim,
+        )
+        assert res is None
+        assert all(torch.count_nonzero(t).item() == 0 for t in (raw_cache, rope_cache, comp_cache))
