@@ -181,8 +181,7 @@ def _hit_round(
         last = delta
         time.sleep(3)
     raise AssertionError(
-        f"kv_pool_hit {tag}: expected >= {expected} pool hits, "
-        f"last hits={last.hits:.0f} queries={last.queries:.0f}"
+        f"kv_pool_hit {tag}: expected >= {expected} pool hits, last hits={last.hits:.0f} queries={last.queries:.0f}"
     )
 
 
@@ -201,15 +200,14 @@ def run_pool_hit_watch(config: Any, ranks: list[Any]) -> None:
     prompt, disjoint = _build_prompts(model, plan)
     expected = expected_hit_tokens(len(prompt), plan.block_size, plan.lcm_block_size)
     print(
-        f"[kv_pool_hit] prompt_tokens={len(prompt)} expected_hits={expected} "
-        f"prefill_ranks={len(prefill_urls)}",
+        f"[kv_pool_hit] prompt_tokens={len(prompt)} expected_hits={expected} prefill_ranks={len(prefill_urls)}",
         flush=True,
     )
 
     # R1: cold write.
     first = _complete(proxy_url, api_model, prompt, plan.max_tokens)
     _assert_secret(first, plan, "R1")
-    print(f"[kv_pool_hit] R1 cold write ok secret={plan.secret}", flush=True)
+    print("[kv_pool_hit] R1 cold write ok", flush=True)
 
     # R2/R3: local prefix caching is off, so every repeat must be a pool hit.
     second = _hit_round(
