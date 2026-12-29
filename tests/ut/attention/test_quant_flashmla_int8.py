@@ -144,12 +144,12 @@ def test_int8_forward_scales_query_rope_onto_the_descale_grid():
 
     assert AscendMLAImpl._forward_quant_flashmla_int8(impl, preprocessed, fused_cache, flash) == "projected"
 
-    kwargs = attention_op.call_args.kwargs
+    args, kwargs = attention_op.call_args
     assert kwargs["q_rope"].dtype == torch.bfloat16
     # The kernel multiplies the fused dot by q_descale * k_descale, so the
     # query RoPE is pre-divided by the per-token-head query descale.
     assert torch.all(kwargs["q_rope"] == 4.0)
-    assert kwargs["q_descale"].shape == (2, 8)
+    assert args[2].shape == (2, 8)
 
 
 def _int8_writer_impl(capacity=257, use_mla_rope=True):
@@ -279,7 +279,9 @@ def test_int8_writer_scatters_nope_kv_without_rope_tables(monkeypatch):
     assert torch.all(current_nope == 1)
     assert len(scatters) == 2
     nope_call, rope_call = scatters
-    assert nope_call[1] is nope_plane and rope_call[1] is rope_plane
+    assert nope_call[1] is nope_plane
+    # The RoPE plane is scattered through an int8 view of the same storage.
+    assert rope_call[1].data_ptr() == rope_plane.data_ptr()
     assert nope_call[0].dtype == rope_call[0].dtype == torch.int8
     pages, positions = nope_call[2]
     assert pages.tolist() == [0, 2, 0]
