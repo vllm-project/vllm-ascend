@@ -1,7 +1,0 @@
-pr: 29249
-entries:
-  - category: bugfix
-    text: >-
-      Fixed an issue where reloading Kimi K3 MXFP8 shared expert weights
-      could leave the gate and up projections in the wrong layout or skip
-      updates to their weights and scales.
