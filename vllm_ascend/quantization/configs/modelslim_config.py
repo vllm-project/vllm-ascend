@@ -185,7 +185,6 @@ UPDATED_PACKED_MODULES_MAPPING: dict[str, dict[str, list[str]]] = {
         "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
         "fused_qkvbfg_a_proj": ["q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj"],
-        "in_proj_qkvbfg_a": ["q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj"],
     },
     "glm5_next_mtp": {
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -774,9 +773,8 @@ class AscendModelSlimConfig(QuantizationConfig):
 
     def has_glm5_kda_hif8_recipe(self, prefix: str) -> bool:
         """Validate only KDA linears that explicitly opt into HiF8."""
-        mapping = UPDATED_PACKED_MODULES_MAPPING["glm5_next"]
         parent, _, leaf = prefix.rpartition(".")
-        shards = mapping.get(leaf, [leaf])
+        shards = self.packed_modules_mapping.get(leaf, [leaf])
         recipes = {}
         for shard in shards:
             name = self.quant_prefix_mapper("glm5_next", f"{parent}.{shard}")

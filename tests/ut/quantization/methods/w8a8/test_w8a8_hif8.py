@@ -41,7 +41,7 @@ class TestHIF8Gate(TestBase):
         profile.supports_weight_format.return_value = False
         with (
             patch(
-                "vllm_ascend.quantization.methods.base.get_current_hardware_profile",
+                f"{MODULE}.get_current_hardware_profile",
                 return_value=profile,
             ),
             self.assertRaises(NotImplementedError) as ctx,
@@ -55,7 +55,7 @@ class TestHIF8Gate(TestBase):
         profile.supports_weight_format.return_value = True
         with (
             patch(
-                "vllm_ascend.quantization.methods.base.get_current_hardware_profile",
+                f"{MODULE}.get_current_hardware_profile",
                 return_value=profile,
             ),
             patch(f"{MODULE}.get_current_vllm_config", return_value=_mock_quant_config()),

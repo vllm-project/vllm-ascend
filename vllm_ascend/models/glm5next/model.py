@@ -963,6 +963,10 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 class Glm5NextForCausalLM(nn.Module, HasInnerState, SupportsPP, DeepseekV2MixtureOfExperts, IsHybrid, SupportsEagle3):
     supports_replayssm: ClassVar[Literal[True]] = True
 
+    packed_modules_mapping = {
+        "in_proj_qkvbfg_a": ["q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj"],
+    }
+
     # Text-only exports can use the same nested KDA gates as the multimodal
     # wrapper. Map both the ModelSlim description and the actual weights.
     hf_to_vllm_mapper = WeightsMapper(orig_to_new_substr={".self_attn.forget_gate.": ".self_attn."})
@@ -1075,6 +1079,11 @@ class Glm5NextForCausalLM(nn.Module, HasInnerState, SupportsPP, DeepseekV2Mixtur
 )
 class Glm5NextForConditionalGeneration(Glm4vForConditionalGeneration, HasInnerState, IsHybrid, SupportsEagle3):
     supports_replayssm: ClassVar[Literal[True]] = True
+    packed_modules_mapping = {
+        **Glm4vForConditionalGeneration.packed_modules_mapping,
+        **Glm5NextForCausalLM.packed_modules_mapping,
+    }
+
     # The text model (KDA + dense-MLA + MoE) is a hybrid mamba model. The
     # multimodal wrapper must declare the same interfaces so vLLM treats it as
     # hybrid (auto-aligns mamba/attention block sizes, sizes the mamba state

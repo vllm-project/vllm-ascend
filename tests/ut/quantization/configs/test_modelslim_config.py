@@ -14,6 +14,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.model_loader.reload import layerwise
+from vllm.model_executor.model_loader.utils import configure_quant_config
 from vllm.model_executor.models.utils import WeightsMapper
 
 from tests.ut.base import TestBase
@@ -1206,6 +1207,7 @@ class TestQuantPrefixMapper(TestBase):
         prefix = "model.layers.0.self_attn"
         packed = f"{prefix}.in_proj_qkvbfg_a"
         config = AscendModelSlimConfig({})
+        configure_quant_config(config, Glm5NextForCausalLM)
         self.assertFalse(config.has_glm5_kda_hif8_recipe(packed))
         leaves = ("q_proj", "k_proj", "v_proj", "b_proj", "forget_gate.f_a_proj", "g_a_proj")
         description = {f"language_model.{prefix}.{leaf}.weight": "W8A8_HIF8" for leaf in leaves}
@@ -1217,7 +1219,7 @@ class TestQuantPrefixMapper(TestBase):
             path.write_text(json.dumps(description))
             config.maybe_update_config(directory)
             self.assertEqual(json.loads(path.read_text()), description)
-        config.apply_vllm_mapper(Glm5NextForCausalLM.hf_to_vllm_mapper)
+        configure_quant_config(config, Glm5NextForCausalLM)
         self.assertTrue(config.has_glm5_kda_hif8_recipe(packed))
         self.assertTrue(config.has_glm5_kda_hif8_recipe(f"{prefix}.f_b_proj"))
         self.assertFalse(config.has_glm5_kda_hif8_recipe(f"{prefix}.g_b_proj"))
@@ -1251,6 +1253,7 @@ class TestQuantPrefixMapper(TestBase):
                 desc[f"{prefix}.f_b_proj.weight"] = "W8A8_HIF8"
                 desc[f"{prefix}.g_b_proj.weight"] = "W8A8_DYNAMIC"
                 config = AscendModelSlimConfig(desc)
+                configure_quant_config(config, Glm5NextForCausalLM)
                 self.assertFalse(config.has_glm5_kda_hif8_recipe(packed))
                 self.assertTrue(config.has_glm5_kda_hif8_recipe(f"{prefix}.f_b_proj"))
                 self.assertFalse(config.has_glm5_kda_hif8_recipe(f"{prefix}.g_b_proj"))
@@ -1259,13 +1262,14 @@ class TestQuantPrefixMapper(TestBase):
         prefix = "model.layers.0.self_attn"
         packed = f"{prefix}.in_proj_qkvbfg_a"
         # Bare ModelSlim keys are valid too. Do not decide from q_proj alone.
-        desc = {f"{prefix}.g_a_proj": "W8A8_HIF8"}
+        config = AscendModelSlimConfig({f"{prefix}.g_a_proj": "W8A8_HIF8"})
+        configure_quant_config(config, Glm5NextForCausalLM)
         with self.assertRaisesRegex(KeyError, "q_proj"):
-            AscendModelSlimConfig(desc).has_glm5_kda_hif8_recipe(packed)
+            config.has_glm5_kda_hif8_recipe(packed)
         for leaf in ("q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj"):
-            desc[f"{prefix}.{leaf}.weight"] = "W8A8_DYNAMIC"
+            config.quant_description[f"{prefix}.{leaf}.weight"] = "W8A8_DYNAMIC"
         with self.assertRaisesRegex(ValueError, "in_proj_qkvbfg_a"):
-            AscendModelSlimConfig(desc).has_glm5_kda_hif8_recipe(packed)
+            config.has_glm5_kda_hif8_recipe(packed)
 
     def test_glm5_quant_prefix_matches_modelslim_checkpoint(self):
         runtime_prefix = "language_model.model.layers.0.mlp.gate_up_proj"

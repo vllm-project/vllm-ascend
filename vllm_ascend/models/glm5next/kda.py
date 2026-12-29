@@ -269,20 +269,15 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         vllm_config: VllmConfig,
         prefix: str = "",
     ) -> None:
-        # Keep the base attention state in BF16. Native FP8 checkpoints omit KDA scales.
         self.use_recoverssm = use_glm_recoverssm(vllm_config)
-        saved_quant_config = vllm_config.quant_config
-        try:
-            vllm_config.quant_config = None
-            super().__init__(config, vllm_config, prefix)
-        finally:
-            vllm_config.quant_config = saved_quant_config
+        super().__init__(config, vllm_config, prefix)
 
         def projection_config(name: str):
-            has_recipe = getattr(saved_quant_config, "has_glm5_kda_hif8_recipe", None)
+            # Keep KDA projections in BF16 unless ModelSlim explicitly quantizes them with HiF8.
+            has_recipe = getattr(self.quant_config, "has_glm5_kda_hif8_recipe", None)
             if callable(has_recipe) and has_recipe(f"{prefix}.{name}"):
-                return saved_quant_config
-            return self.quant_config
+                return self.quant_config
+            return None
 
         if config.linear_head_dim != 128 or vllm_config.model_config.dtype != torch.bfloat16:
             raise ValueError("GLM AscendC KDA requires BF16 activations and head_dim=128.")
@@ -409,7 +404,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             projection_size,
             self.hidden_size,
             bias=False,
-            quant_config=saved_quant_config,
+            quant_config=self.quant_config,
             prefix=f"{prefix}.o_proj",
         )
 

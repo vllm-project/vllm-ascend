@@ -46,11 +46,12 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import is_internal_npu_format, maybe_trans_nz
 
-from ..base import AscendLinearScheme, PreparedLinearInput, require_hif8_weight_format
+from ..base import AscendLinearScheme, PreparedLinearInput
 from ..registry import register_scheme
 from .w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod
 
@@ -71,6 +72,17 @@ DEFAULT_HIF8_ACT_QUANT_MODE = "dynamic_pertensor"
 # the kernel for the format maximum. 16 is the value the GLM-5.3-Flash recipe
 # uses.
 DEFAULT_HIF8_DST_TYPE_MAX = 16.0
+
+
+def require_hif8_weight_format() -> None:
+    """Reject unsupported devices before loading HiFloat8 weights."""
+    if get_current_hardware_profile().supports_weight_format(WeightFormat.HIF8):
+        return
+    raise NotImplementedError(
+        "W8A8_HIF8 checkpoints use the Ascend HiFloat8 matmul, which runs on Ascend 950PR/950DT "
+        "only. Re-quantize the checkpoint with ModelSlim (e.g. W8A8_DYNAMIC) or deploy on an "
+        "Ascend 950 device."
+    )
 
 
 def _resolve_hif8_options() -> tuple[str, float]:
