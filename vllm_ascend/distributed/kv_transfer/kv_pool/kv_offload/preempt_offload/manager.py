@@ -37,20 +37,20 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 
-# TODO: Remove when v0.35.0 support ends. It predates the block ID and
-# hash metadata APIs used by preempt offload (vllm-project/vllm-ascend#28316).
-class _V035BlockHashInfo(NamedTuple):
+# TODO: Remove the block pool adapter once all supported vLLM releases expose
+# hash metadata and reference counting by block ID (vllm-project/vllm-ascend#28316).
+class _LegacyBlockHashInfo(NamedTuple):
     block_hash: "BlockHashWithGroupId | None"
     num_tokens: int | None
 
 
-class _V035BlockAccess:
+class _LegacyBlockAccess:
     def __init__(self, pool: BlockPool) -> None:
         self._pool = pool
 
-    def get_block_hash_info(self, block_id: int) -> _V035BlockHashInfo:
+    def get_block_hash_info(self, block_id: int) -> _LegacyBlockHashInfo:
         block = self._pool.blocks[block_id]
-        return _V035BlockHashInfo(block.block_hash, block.block_hash_num_tokens)
+        return _LegacyBlockHashInfo(block.block_hash, block.block_hash_num_tokens)
 
     def touch_block_ids(self, block_ids: Iterable[int]) -> None:
         self._pool.touch([self._pool.blocks[bid] for bid in block_ids])
@@ -136,7 +136,7 @@ class PreemptOffloadScheduler:
             hash_block_size=hash_block_size,
         )
         self.cpu_block_pool: BlockPool = self.cpu_coordinator.block_pool
-        self._kv_cache_manager: KVCacheManager | _V035BlockAccess | None = None
+        self._kv_cache_manager: KVCacheManager | _LegacyBlockAccess | None = None
 
         self._preempted_req_states: dict[str, PreemptedRequestState] = {}
         self._preempt_store_event_to_reqs: dict[int, list[str]] = {}
@@ -227,10 +227,11 @@ class PreemptOffloadScheduler:
         return aligned_group_block_ids[:logical_num_blocks]
 
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
-        if vllm_version_is("0.35.0"):
-            self._kv_cache_manager = _V035BlockAccess(kv_cache_manager.block_pool)
-        else:
+        required_methods = ("get_block_hash_info", "touch_block_ids", "free_block_ids")
+        if all(callable(getattr(kv_cache_manager, name, None)) for name in required_methods):
             self._kv_cache_manager = kv_cache_manager
+        else:
+            self._kv_cache_manager = _LegacyBlockAccess(kv_cache_manager.block_pool)
 
     def has_preempted_request(self, req_id: str) -> bool:
         return req_id in self._preempted_req_states

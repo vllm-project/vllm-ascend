@@ -439,8 +439,7 @@ def test_preempt_offload_shares_only_full_hashed_blocks():
         21: SimpleNamespace(block_hash=None, num_tokens=None),
         23: SimpleNamespace(block_hash=b"shared", num_tokens=32),
     }.__getitem__
-    with patch.object(preempt_manager, "vllm_version_is", return_value=False):
-        scheduler.bind_kv_cache_manager(manager)
+    scheduler.bind_kv_cache_manager(manager)
     scheduler.cpu_block_pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
     scheduler._store_event_counter = 0
     scheduler._preempt_store_event_to_blocks = {}
@@ -496,12 +495,15 @@ def test_preempt_offload_mamba_keeps_only_private_tail_blocks():
     scheduler._kv_cache_manager.get_block_hash_info.assert_not_called()
 
 
-def test_preempt_offload_bound_manager_preserves_hash_and_refcount():
+@pytest.mark.parametrize("missing_api", [None, "get_block_hash_info", "touch_block_ids", "free_block_ids"])
+def test_preempt_offload_bound_manager_preserves_hash_and_refcount(monkeypatch, missing_api):
     pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
     block = pool.get_new_blocks(1)[0]
     block.set_block_hash(BlockHashWithGroupId(b"shared"), 32)
     manager = KVCacheManager.__new__(KVCacheManager)
     manager.block_pool = pool
+    if missing_api is not None:
+        monkeypatch.setattr(manager, missing_api, None, raising=False)
     connector = PreemptOffloadConnectorV1.__new__(PreemptOffloadConnectorV1)
     connector.scheduler_manager = PreemptOffloadScheduler.__new__(PreemptOffloadScheduler)
     connector.bind_kv_cache_manager(manager)
