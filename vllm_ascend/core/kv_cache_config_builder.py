@@ -294,7 +294,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
         specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
-            return group_layer_configs(configs)
+            return group_layer_configs(configs, vllm_config=vllm_config)
 
         def default_groups(config, layouts):
             native = super(AscendKVCacheConfigBuilder, self).get_kv_cache_groups(
@@ -435,7 +435,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if (pools := _get_native_replicated_draft_pools(native_groups)) is not None:
             return sum(_upstream_pool_bytes_per_block(vllm_config, pool) for pool in pools)
         if is_deepseek_v41_cache(kv_cache_groups):
-            return get_deepseek_v41_pool_bytes_per_block(kv_cache_groups)
+            return get_deepseek_v41_pool_bytes_per_block(kv_cache_groups, vllm_config=vllm_config)
         if _get_glm5_next_cache_layout(kv_cache_groups) is not None:
             return get_glm5_next_pool_bytes_per_block(kv_cache_groups)
         if tq_cache.uses_turboquant_groups(kv_cache_groups):
