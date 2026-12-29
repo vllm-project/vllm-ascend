@@ -655,6 +655,98 @@ _HC_ROWPAIR_MAX_CHANNELS = 8
 _HC_ROWPAIR_MAX_GROUP_DIM = 4096
 
 
+@lru_cache(maxsize=1)
+def _get_num_vector_cores() -> int:
+    try:
+        from vllm_ascend.ops.triton.triton_utils import (
+            get_vectorcore_num,
+            init_device_properties_triton,
+        )
+
+        init_device_properties_triton()
+        return int(get_vectorcore_num())
+    except Exception:
+        return 40
+
+
+@triton.jit(do_not_specialize=["M", "NUM_PROGS"])
+def _hc_combine_final_fused_4x_kernel(
+    res_ptr,
+    block_ptr,
+    inj_ptr,
+    out_ptr,
+    M,
+    NUM_PROGS,
+    D: tl.constexpr,
+    HAS_INJECTION: tl.constexpr,
+) -> None:
+    pid = tl.program_id(0)
+    per = (M + NUM_PROGS - 1) // NUM_PROGS
+    t = (pid * per).to(tl.int64)
+    t_end = tl.minimum(t + per, M.to(tl.int64))
+    offs = tl.arange(0, D)
+    h_offs = tl.arange(0, 4)
+    while t < t_end:
+        bf = tl.load(block_ptr + t * D + offs).to(tl.float32)
+        res4 = tl.load(res_ptr + t * (4 * D) + h_offs[:, None] * D + offs[None, :]).to(tl.float32)
+        if HAS_INJECTION:
+            w = tl.load(inj_ptr + t * 4 + h_offs).to(tl.float32)[:, None]
+            out4 = (res4 + bf[None, :] * w).to(tl.bfloat16)
+        else:
+            out4 = (res4 + bf[None, :]).to(tl.bfloat16)
+        tl.store(out_ptr + t * (4 * D) + h_offs[:, None] * D + offs[None, :], out4)
+        t += 1
+
+
+@triton.jit(do_not_specialize=["M", "NUM_PROGS"])
+def _hc_combine_final_shared_4x_kernel(
+    res_ptr,
+    routed_ptr,
+    shared_ptr,
+    gate_sig_ptr,
+    inj_ptr,
+    out_ptr,
+    M,
+    NUM_PROGS,
+    D: tl.constexpr,
+) -> None:
+    pid = tl.program_id(0)
+    per = (M + NUM_PROGS - 1) // NUM_PROGS
+    t = (pid * per).to(tl.int64)
+    t_end = tl.minimum(t + per, M.to(tl.int64))
+    offs = tl.arange(0, D)
+    h_offs = tl.arange(0, 4)
+    while t < t_end:
+        g = tl.load(gate_sig_ptr + t).to(tl.float32)
+        s = tl.load(shared_ptr + t * D + offs).to(tl.float32)
+        r = tl.load(routed_ptr + t * D + offs).to(tl.float32)
+        bf = (r + (s * g).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+        w = tl.load(inj_ptr + t * 4 + h_offs).to(tl.float32)[:, None]
+        res4 = tl.load(res_ptr + t * (4 * D) + h_offs[:, None] * D + offs[None, :]).to(tl.float32)
+        out4 = (res4 + bf[None, :] * w).to(tl.bfloat16)
+        tl.store(out_ptr + t * (4 * D) + h_offs[:, None] * D + offs[None, :], out4)
+        t += 1
+
+
+def _can_use_hc_4x_fast(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor | None,
+    hc_count: int,
+) -> bool:
+    return (
+        hc_count == 4
+        and residual.ndim == 2
+        and residual.shape[1] == 8192
+        and block_output.shape == (residual.shape[0], 2048)
+        and residual.dtype == torch.bfloat16
+        and block_output.dtype == torch.bfloat16
+        and residual.is_contiguous()
+        and block_output.is_contiguous()
+        and (injection is None or (injection.is_contiguous() and injection.shape == (residual.shape[0], 4)))
+    )
+
+
 def _hc_combine_final(
     residual: torch.Tensor,
     block_output: torch.Tensor,
@@ -665,6 +757,20 @@ def _hc_combine_final(
     if block_output.device != residual.device or (injection is not None and injection.device != residual.device):
         raise ValueError("HC combine inputs must be on the same NPU device")
     rows, group_dim, block_rows = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
+    if rows and block_rows == rows and _can_use_hc_4x_fast(residual, block_output, injection, hc_count):
+        output = residual.new_empty(residual.shape)
+        np_g = min(rows, _get_num_vector_cores())
+        _hc_combine_final_fused_4x_kernel[(np_g,)](
+            residual,
+            block_output,
+            residual if injection is None else injection,
+            output,
+            rows,
+            np_g,
+            D=2048,
+            HAS_INJECTION=injection is not None,
+        )
+        return output
     if (
         _textgr_decomposed_nz_supported()
         and rows >= _HC_ROWPAIR_MIN_ROWS
@@ -726,6 +832,46 @@ def _fallback_hc_combine_final(
     return (residual_grouped + block).flatten(-2).to(residual.dtype)
 
 
+def _hc_combine_final_inplace_impl(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor | None,
+    hc_count: int,
+) -> None:
+    rows = residual.shape[0]
+    if not rows:
+        return
+    np_g = min(rows, _get_num_vector_cores())
+    _hc_combine_final_fused_4x_kernel[(np_g,)](
+        residual,
+        block_output,
+        residual if injection is None else injection,
+        residual,
+        rows,
+        np_g,
+        D=2048,
+        HAS_INJECTION=injection is not None,
+    )
+
+
+def _hc_combine_final_inplace_fake(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor | None,
+    hc_count: int,
+) -> None:
+    del residual, block_output, injection, hc_count
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_ascend_hc_combine_final_inplace",
+    op_func=_hc_combine_final_inplace_impl,
+    fake_impl=_hc_combine_final_inplace_fake,
+    mutates_args=["residual"],
+    dispatch_key="PrivateUse1",
+)
+
+
 def combine_final(
     residual: torch.Tensor,
     block_output: torch.Tensor,
@@ -735,6 +881,10 @@ def combine_final(
     """Write back final injection weights without applying another sigmoid."""
     if residual.device.type != "npu":
         return _fallback_hc_combine_final(residual, block_output, injection, hc_count)
+    hc_count_i = int(hc_count)
+    if _can_use_hc_4x_fast(residual, block_output, injection, hc_count_i):
+        torch.ops.vllm.qwen4_exp_ascend_hc_combine_final_inplace(residual, block_output, injection, hc_count_i)
+        return residual
     return torch.ops.vllm.qwen4_exp_ascend_hc_combine_final(residual, block_output, injection, hc_count)
 
 
@@ -1322,3 +1472,136 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
 ]
+
+
+def _can_use_hc_shared_4x_fast(
+    residual: torch.Tensor,
+    routed_out: torch.Tensor,
+    shared_out: torch.Tensor,
+    gate_sig: torch.Tensor,
+    injection: torch.Tensor,
+    hc_count: int,
+) -> bool:
+    return (
+        residual.device.type == "npu"
+        and hc_count == 4
+        and residual.ndim == 2
+        and residual.shape[1] == 8192
+        and routed_out.shape == (residual.shape[0], 2048)
+        and shared_out.shape == (residual.shape[0], 2048)
+        and residual.dtype == torch.bfloat16
+        and routed_out.dtype == torch.bfloat16
+        and shared_out.dtype == torch.bfloat16
+        and gate_sig.dtype == torch.bfloat16
+        and residual.is_contiguous()
+        and routed_out.is_contiguous()
+        and shared_out.is_contiguous()
+        and injection.is_contiguous()
+        and injection.shape == (residual.shape[0], 4)
+    )
+
+
+def _hc_combine_final_shared_1d_impl(
+    residual: torch.Tensor,
+    routed_out: torch.Tensor,
+    shared_out: torch.Tensor,
+    gate_sig: torch.Tensor,
+    injection: torch.Tensor,
+    hc_count: int,
+) -> torch.Tensor:
+    m = residual.shape[0]
+    if m == 0:
+        return residual
+    if _can_use_hc_shared_4x_fast(residual, routed_out, shared_out, gate_sig, injection, hc_count):
+        gs = gate_sig.reshape(-1)
+        if not gs.is_contiguous():
+            gs = gs.contiguous()
+        out = torch.empty_like(residual)
+        np_g = min(m, _get_num_vector_cores())
+        _hc_combine_final_shared_4x_kernel[(np_g,)](
+            residual, routed_out, shared_out, gs, injection, out, m, np_g, D=2048
+        )
+        return out
+    block_output = routed_out + gate_sig * shared_out
+    return combine_final(residual, block_output, injection, hc_count)
+
+
+def _hc_combine_final_shared_1d_fake(
+    residual: torch.Tensor,
+    routed_out: torch.Tensor,
+    shared_out: torch.Tensor,
+    gate_sig: torch.Tensor,
+    injection: torch.Tensor,
+    hc_count: int,
+) -> torch.Tensor:
+    del routed_out, shared_out, gate_sig, injection, hc_count
+    return torch.empty_like(residual)
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_ascend_hc_combine_final_shared_1d",
+    op_func=_hc_combine_final_shared_1d_impl,
+    mutates_args=[],
+    fake_impl=_hc_combine_final_shared_1d_fake,
+)
+
+
+def _hc_combine_final_shared_1d_inplace_impl(
+    residual: torch.Tensor,
+    routed_out: torch.Tensor,
+    shared_out: torch.Tensor,
+    gate_sig: torch.Tensor,
+    injection: torch.Tensor,
+    hc_count: int,
+) -> None:
+    m = residual.shape[0]
+    if m == 0:
+        return
+    gs = gate_sig.reshape(-1)
+    if not gs.is_contiguous():
+        gs = gs.contiguous()
+    np_g = min(m, _get_num_vector_cores())
+    _hc_combine_final_shared_4x_kernel[(np_g,)](
+        residual, routed_out, shared_out, gs, injection, residual, m, np_g, D=2048
+    )
+
+
+def _hc_combine_final_shared_1d_inplace_fake(
+    residual: torch.Tensor,
+    routed_out: torch.Tensor,
+    shared_out: torch.Tensor,
+    gate_sig: torch.Tensor,
+    injection: torch.Tensor,
+    hc_count: int,
+) -> None:
+    del residual, routed_out, shared_out, gate_sig, injection, hc_count
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_ascend_hc_combine_final_shared_1d_inplace",
+    op_func=_hc_combine_final_shared_1d_inplace_impl,
+    fake_impl=_hc_combine_final_shared_1d_inplace_fake,
+    mutates_args=["residual"],
+    dispatch_key="PrivateUse1",
+)
+
+
+def combine_final_shared_1d(
+    residual: torch.Tensor,
+    routed_out: torch.Tensor,
+    shared_out: torch.Tensor,
+    gate_sig: torch.Tensor,
+    injection: torch.Tensor,
+    hc_count: int,
+) -> torch.Tensor:
+    hc_count_i = int(hc_count)
+    if residual.device.type != "npu":
+        return _fallback_hc_combine_final(residual, routed_out + gate_sig * shared_out, injection, hc_count_i)
+    if _can_use_hc_shared_4x_fast(residual, routed_out, shared_out, gate_sig, injection, hc_count_i):
+        torch.ops.vllm.qwen4_exp_ascend_hc_combine_final_shared_1d_inplace(
+            residual, routed_out, shared_out, gate_sig, injection, hc_count_i
+        )
+        return residual
+    return torch.ops.vllm.qwen4_exp_ascend_hc_combine_final_shared_1d(
+        residual, routed_out, shared_out, gate_sig, injection, hc_count_i
+    )
