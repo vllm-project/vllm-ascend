@@ -174,35 +174,44 @@ class TestTokenDispatcherWithMC2(TestBase):
         self.assertEqual(self.dispatcher.global_bs, 0)
         self.get_comm_name.assert_called_once_with(0)
 
-    def test_small_a2_ep_skips_unused_hccl_group_through_refresh(self):
-        self.mock_hardware_profile.return_value = get_hardware_profile(AscendDeviceType.A2)
-        self.mock_ascend_config.enable_fused_mc2 = 0
-        with patch("vllm_ascend.ops.fused_moe.token_dispatcher.get_mc2_tokens_capacity", return_value=128):
-            for ep_size, fused in ((2, False), (2, True), (15, False)):
-                with self.subTest(ep_size=ep_size, fused=fused):
-                    self.mc2_group.world_size = ep_size
+    @patch("vllm_ascend.ops.fused_moe.token_dispatcher.get_mc2_tokens_capacity", return_value=128)
+    def test_hccl_group_lifecycle_by_dispatcher(self, _capacity):
+        # Both dispatchers are registered for the same model configuration.
+        for device, ep_size, enable_fused_mc2, ordinary_eager, fused_eager in (
+            (AscendDeviceType.A3, 1, 1, False, False),
+            (AscendDeviceType.A2, 2, 0, False, False),
+            (AscendDeviceType.A2, 2, 1, False, True),
+            (AscendDeviceType.A2, 15, 0, False, False),
+            (AscendDeviceType.A2, 16, 0, True, False),
+            (AscendDeviceType.A2, 16, 1, True, True),
+            (AscendDeviceType.A3, 2, 0, True, False),
+        ):
+            self.mock_hardware_profile.return_value = get_hardware_profile(device)
+            self.mc2_group.world_size = ep_size
+            self.mock_ascend_config.enable_fused_mc2 = enable_fused_mc2
+            for fused, eager in ((False, ordinary_eager), (True, fused_eager)):
+                with self.subTest(device=device, ep_size=ep_size, enabled=enable_fused_mc2, fused=fused):
                     self.get_comm_name.reset_mock()
-                    self.get_comm_name.side_effect = RuntimeError("hcclGetRootInfo failed")
+                    self.get_comm_name.side_effect = ["initial", "restored"]
                     dispatcher = TokenDispatcherWithMC2(fused_mc2=fused)
+                    if eager:
+                        self.get_comm_name.assert_called_once_with(0)
+                    else:
+                        dispatcher.refresh_hccl_group()
+                        self.get_comm_name.assert_not_called()
+                    self.assertEqual(dispatcher.moe_all_to_all_group_name, "initial")
+                    self.get_comm_name.assert_called_once_with(0)
                     dispatcher.refresh_hccl_group()
-                    self.get_comm_name.assert_not_called()
-                    # Explicit MC2 use must still propagate the backend failure.
-                    with self.assertRaisesRegex(RuntimeError, "hcclGetRootInfo"):
-                        _ = dispatcher.moe_all_to_all_group_name
+                    self.assertEqual(dispatcher.moe_all_to_all_group_name, "restored")
 
-    def test_a2_mc2_eligible_groups_are_initialized_before_forward(self):
+    def test_deferred_mc2_lookup_propagates_hccl_failure(self):
         self.mock_hardware_profile.return_value = get_hardware_profile(AscendDeviceType.A2)
-        for ep_size, enable_fused_mc2 in ((16, 0), (2, 1)):
-            with self.subTest(ep_size=ep_size, enable_fused_mc2=enable_fused_mc2):
-                self.mc2_group.world_size = ep_size
-                self.mock_ascend_config.enable_fused_mc2 = enable_fused_mc2
-                self.get_comm_name.reset_mock()
-                self.get_comm_name.side_effect = ["initial", "restored"]
-                dispatcher = TokenDispatcherWithMC2()
-                self.get_comm_name.assert_called_once_with(0)
-                self.assertEqual(dispatcher.moe_all_to_all_group_name, "initial")
-                dispatcher.refresh_hccl_group()
-                self.assertEqual(dispatcher.moe_all_to_all_group_name, "restored")
+        self.mc2_group.world_size = 2
+        self.mock_ascend_config.enable_fused_mc2 = 0
+        self.get_comm_name.side_effect = RuntimeError("hcclGetRootInfo failed")
+        dispatcher = TokenDispatcherWithMC2()
+        with self.assertRaisesRegex(RuntimeError, "hcclGetRootInfo"):
+            _ = dispatcher.moe_all_to_all_group_name
 
     def test_lmhead_sync_keeps_dispatch_and_combine_masks_paired(self):
         for lmhead in (False, True):

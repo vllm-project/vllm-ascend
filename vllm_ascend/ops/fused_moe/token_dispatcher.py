@@ -122,14 +122,16 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         self.ep_world_size = mc2_group.world_size
         profile = get_current_hardware_profile()
         ascend_config = get_ascend_config()
-        # Both dispatchers are built even when the density policy can only use
-        # AllGather. Looking up an HCCL name creates the communicator.
-        skip_mc2_init = (
-            profile.moe_comm_policy is MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY
-            and self.ep_world_size < DENSITY_MC2_MIN_EP_SIZE
-            and not ascend_config.enable_fused_mc2
-        )
-        self._hccl_group_name = None if skip_mc2_init else self._get_hccl_group_name()
+        # Looking up the name creates an HCCL communicator. Both dispatchers
+        # are constructed, but the density threshold only applies to ordinary MC2.
+        if fused_mc2:
+            can_use_mc2 = bool(ascend_config.enable_fused_mc2)
+        else:
+            can_use_mc2 = (
+                profile.moe_comm_policy is not MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY
+                or self.ep_world_size >= DENSITY_MC2_MIN_EP_SIZE
+            )
+        self._hccl_group_name = self._get_hccl_group_name() if self.ep_world_size > 1 and can_use_mc2 else None
         self.need_extra_args = profile.supports(HardwareCapability.MOE_DISPATCH_EXTRA_ARGS)
         self.need_shared_expert_args = profile.supports(HardwareCapability.MOE_DISPATCH_SHARED_EXPERT_ARGS)
         self.mc2_comm_alg = ascend_config.get_mc2_comm_alg()
