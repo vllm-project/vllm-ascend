@@ -18,7 +18,7 @@ This document covers environment and model preparation, single-node PD aggregati
 
 Refer to the [Supported Models](../../user_guide/support_matrix/supported_models.md) page for the support matrix and the [Feature Guide](../../user_guide/feature_guide/index.md) for feature configuration.
 
-Hy4-Flash is supported on 950DT products. Prefill-decode (PD) disaggregation remains experimental (🔵). Section 5 uses Ascend W4A8 weights for single-node serving and Decode, and W4A4 weights for Prefill. Both roles use BF16 computation and FP8 KV caches.
+Hy4-Flash is supported on 950DT products. Section 5 uses Ascend W4A8 weights for single-node serving and Decode, and W4A4 weights for Prefill. Both roles use BF16 computation and FP8 KV caches.
 
 DFly 5 uses the checkpoint's embedded draft model to propose up to five tokens per decode step. Set `--speculative-config '{"method":"dfly","num_speculative_tokens":5}'` on the single-node service or the separate Decode service. The Prefill service does not run DFly.
 
@@ -62,13 +62,13 @@ Choose the Hy4-Flash image for your container environment:
 
 | Image Variant | Image |
 | --- | --- |
-| Ubuntu | [quay.io/ascend/vllm-ascend:hy4.1-flash-a5](https://quay.io/repository/ascend/vllm-ascend?tab=tags&tag=hy4.1-flash-a5) |
-| openEuler | [quay.io/ascend/vllm-ascend:hy4.1-flash-a5-openeuler](https://quay.io/repository/ascend/vllm-ascend?tab=tags&tag=hy4.1-flash-a5-openeuler) |
+| Ubuntu | [quay.io/ascend/vllm-ascend:hy4-flash-a5](https://quay.io/repository/ascend/vllm-ascend?tab=tags&tag=hy4.1-flash-a5) |
+| openEuler | [quay.io/ascend/vllm-ascend:hy4-flash-a5-openeuler](https://quay.io/repository/ascend/vllm-ascend?tab=tags&tag=hy4.1-flash-a5-openeuler) |
 
-Run the following on each host. The examples use the Ubuntu image with vLLM 0.35.0. Set `MODEL_DIR` to the W4A8 directory for single-node serving or Decode, or to the W4A4 directory for Prefill. Use a unique container name on each host.
+Run the following on each host. Set `MODEL_DIR` to the W4A8 directory for single-node serving or Decode, or to the W4A4 directory for Prefill. Use a unique container name on each host.
 
 ```bash
-export IMAGE="quay.io/ascend/vllm-ascend:hy4.1-flash-a5"
+export IMAGE="<IMAGE>"
 export CONTAINER_NAME=hy4_flash
 export MODEL_DIR="<LOCAL_CHECKPOINT_DIRECTORY>"
 export WORK_DIR="<DEPLOYMENT_DIRECTORY>"
