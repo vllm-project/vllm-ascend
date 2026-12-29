@@ -1530,6 +1530,7 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
     for step in range(2):
         remap.reset_mock()
         prepare.reset_mock()
+        builder.local_page_limit_buffer.fill_(-1)
         common.block_table_tensor.add_(step)
         metadata = (
             group.build_metadata_for_cudagraph_capture(common)
@@ -1538,8 +1539,14 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
         )
         assert (metadata.num_decodes, metadata.num_prefills) == (active, split[1])
         torch.testing.assert_close(common.seq_lens, input_lengths, rtol=0, atol=0)
+        assert metadata.slot_mapping.data_ptr() == builder.index_slot_mapping.data_ptr()
+        assert metadata.slot_mapping.numel() == common.slot_mapping.numel()
         decode = metadata.decode
         if active:
+            assert decode.context_lens.data_ptr() == builder.context_len_buffer.data_ptr()
+            assert decode.local_seq_lens.data_ptr() == builder.local_seq_lens_buffer.data_ptr()
+            assert decode.local_page_limits.data_ptr() == builder.local_page_limit_buffer.data_ptr()
+            assert decode.local_page_limits.numel() == active * query_len
             slots = common.slot_mapping, metadata.slot_mapping
             lens = decode.seq_lens, decode.context_lens, decode.local_seq_lens
             prepare.assert_called_once_with(
@@ -1549,6 +1556,7 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
         else:
             prepare.assert_not_called()
             remap.assert_called_once_with(common.slot_mapping, metadata.slot_mapping, tp, rank)
+            assert not builder.local_page_limit_buffer.any()
         buffers = [metadata.slot_mapping, builder.context_len_buffer]
         if metadata.prefill is not None:
             buffers += [metadata.prefill.cu_seqlens_q, metadata.prefill.context_lens]

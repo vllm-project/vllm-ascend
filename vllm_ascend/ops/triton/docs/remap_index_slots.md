@@ -9,6 +9,11 @@ For nonnegative slot `s`, page `p = s // 128` belongs to rank `p % shards`.
 The owner writes `(p // shards) * 128 + s % 128`; negative and nonowner slots
 write `-1`. Larger scheduling spans contain consecutive local pages.
 
+Both entry points keep the source integer width for slot arithmetic.
+For every valid slot, `0 <= local_slot <= s`. The store converts the result
+to the output dtype. The caller must ensure that the local slot fits that
+dtype when supplying an INT32 output for an INT64 source.
+
 `AscendMiniMaxM3IndexerMetadataBuilder` validates page/TP geometry, reads the
 Index K group's native slot mapping and slices its separate persistent INT64
 output to the same length. Raw slots derive from allocated scheduling blocks
@@ -46,4 +51,8 @@ The three independent extents are
 Only the four outputs above are mutated. Prefill-only batches use the
 slot-only entry. Runtime lengths, capacity and rank are unspecialized.
 Run `pytest tests/e2e/pull_request/ops/singlecard_ops/triton/test_remap_index_slots.py -k prepare_index_decode`
-for exact integer comparison against the page-ownership reference, including shrinking batches.
+for exact comparisons against an independent CPU reference. The test covers
+INT32 and INT64 source boundaries, INT64 output, mixed batches and shrinking batches.
+The graph replay test changes input values at fixed addresses for all four CP ranks.
+It checks all four outputs, including the unused part of an 8,192-entry limit
+buffer, with four requests of eight tokens each and INT32 input slots.
