@@ -180,6 +180,7 @@ Standalone DCP reuses only the TP ranks and does not increase the world size.
     - `decode_context_parallel_size == tensor_parallel_size`
 - For GQA/MQA models:
     - Decode Context Parallelism (DCP) is not supported. GQA/MQA models must keep `decode_context_parallel_size=1`.
+    - This includes Qwen3.5 Dense and MoE target models. Their full-attention layers use GQA, so keep DCP at 1 even when using PCP.
 
 #### Combining PCP and DCP { #combining-pcp-and-dcp }
 
