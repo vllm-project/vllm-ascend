@@ -183,10 +183,24 @@ def qsa_masked_sigmoid_mul_out(
         raise ValueError("QSA source rows must cover live tokens with matching width")
     if visible_mask.numel() < live:
         raise ValueError("QSA visible_mask must cover all live rows")
+    try:
+        out_2d = output.view(rows, width)
+    except RuntimeError:
+        # Non-view-flattenable 3D slices (e.g. base[:, :, :3] from [R, H, 4])
+        # cannot be flattened via reshape() without silently writing to a copy.
+        if live > 0:
+            gated = (
+                src[:live].reshape(live, width).float() * torch.sigmoid(gate[:live].reshape(live, width).float())
+            ).to(output.dtype).view_as(output[:live])
+            vis = visible_mask.reshape(-1)[:live].bool().view(live, *([1] * (output.ndim - 1)))
+            torch.where(vis, gated, output.new_zeros(()), out=output[:live])
+        if rows > live:
+            output[live:].zero_()
+        return
     _run_qsa_sigmoid_mul(
         src.reshape(src.shape[0], width),
         gate.reshape(rows, width),
-        output.reshape(rows, width),
+        out_2d,
         live,
         visible_mask=visible_mask,
     )

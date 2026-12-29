@@ -169,6 +169,35 @@ def test_qsa_sigmoid_mul_out_and_masked_out(rows: int, live: int) -> None:
     assert torch.count_nonzero(masked_out[live:]).item() == 0
 
 
+def test_qsa_masked_sigmoid_mul_out_non_viewable_3d_slice_updates_in_place() -> None:
+    """Verify non-view-flattenable 3D output slices (e.g. base[:, :, :3]) update caller storage in place."""
+    rows, live = 4, 3
+    base = torch.full((rows, 2, 4), -13.0, dtype=torch.bfloat16, device="npu")
+    out_slice = base[:, :, :3]
+    src = torch.tensor(
+        [
+            [[2.0, -4.0, 6.0], [1.0, -3.0, 5.0]],
+            [[-2.0, 4.0, -6.0], [3.0, 1.0, -1.0]],
+            [[4.0, 2.0, 1.0], [2.0, 4.0, 8.0]],
+        ],
+        dtype=torch.bfloat16,
+        device="npu",
+    )
+    gate = torch.zeros((rows, 2, 3), dtype=torch.bfloat16, device="npu")
+    gate[live:] = float("nan")
+    vis = torch.tensor([True, False, True], device="npu").view(live, 1, 1)
+
+    qsa_masked_sigmoid_mul_out(src, gate, vis, out_slice, live)
+
+    expected = torch.zeros_like(out_slice)
+    gated = (src.float() * torch.sigmoid(gate[:live].float())).to(out_slice.dtype)
+    expected[:live] = torch.where(vis, gated, torch.zeros_like(gated))
+    assert_gate_close(out_slice, expected)
+    assert torch.count_nonzero(out_slice[1]).item() == 0
+    assert torch.count_nonzero(out_slice[live:]).item() == 0
+    assert torch.equal(base[:, :, 3], torch.full((rows, 2), -13.0, dtype=torch.bfloat16, device="npu"))
+
+
 def test_qsa_masked_sigmoid_mul_out_rejects_short_mask_or_source() -> None:
     src = torch.ones((4, 2, 16), dtype=torch.bfloat16, device="npu")
     gate = torch.zeros((4, 2, 16), dtype=torch.bfloat16, device="npu")
