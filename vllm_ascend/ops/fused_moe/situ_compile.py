@@ -15,7 +15,7 @@
 # This file is a part of the vllm-ascend project.
 """Optional locally-compiled SITU activation for MoE routed experts.
 
-Disabled by default via ``ascend_compilation_config.enable_situ_compile``.
+Enabled by default via ``ascend_compilation_config.enable_situ_compile``; set it to false to opt out.
 The mathematical formula is identical to ``moe_mlp._apply_situ``; the
 implementation differs only in rounding behavior, replicating the A5 CANN
 kernels (piecewise tanh, FMA via addcmul, reciprocal multiply, one precise
