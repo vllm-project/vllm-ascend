@@ -1,4 +1,4 @@
-# Concurrent Q quantization and PCP cache replication on A3
+# Native Q quantization and fused PCP cache replication on A3
 
 The standalone benchmark measures whether quantizing Q locally can overlap
 with peer KV writes over NPU IPC. It supports PCP2 and PCP4. The serving
@@ -22,9 +22,12 @@ other keys in both JSON objects and pass each option only once.
 --additional-config '{"enable_qfa_pcp2_fusion":true}'
 ```
 
-For eligible prefill-only batches, each sender quantizes its Q locally and
-writes K, K descales and V into both caches using each receiver's slot
-mapping. This replaces the KV payload AllGather and separate scatter.
+For eligible prefill-only batches, each sender uses all vector cores
+(48 on A3) for KV quantization and scatter into its local and peer caches.
+The kernel writes K, K descales and V using each receiver's slots. This
+replaces the KV payload AllGather and separate scatter. After the cache
+write fence and notification, the native NPU operator quantizes the actual
+Q rows and the caller transposes their descales to contiguous NT layout.
 Each pipeline stage uses its own PCP group. A device AllGather still
 exchanges slot mappings once per step, and an AllReduce after each
 layer's writes ensures both ranks finish before attention reads the cache.
@@ -33,8 +36,8 @@ scatter path.
 
 1. **Establish a baseline.** Use a working PCP2 INT8 QFA deployment with collective KV exchange. Setting `enable_qfa_pcp2_fusion` to `false` (the default) preserves the existing backend. If that backend rejects PCP, use a known working collective baseline and record both revisions.
 2. **Check outputs.** Replay identical token IDs with greedy sampling. Compare generated token IDs with the baseline for a full chunk, a prompt ending in a partial chunk and a multi-token continuation that reads the populated cache. Investigate mismatches before comparing speed.
-3. **Confirm dispatch.** Look for `QFA PCP2 fused prefill` in worker logs. Profile a warmed-up prefill on both ranks of a pipeline stage and check for `_qfa_pcp_prepare` before QFA. A trace with only the fallback path cannot measure the fusion.
-4. **Measure end to end.** With profiling off, replay eight distinct 131,072-token prompts at concurrency eight with one output token each. Allow room for the output token in the model context. Keep pipeline parallelism, chunk size, cache settings and request order fixed. Warm up both runs, avoid prefix-cache hits and repeat each trial. Report input tokens/s and time to first token across trials, along with the observed variation.
+3. **Confirm dispatch.** Look for `QFA PCP2 fused prefill dispatched with 48 KV programs and native Q` in worker logs. Profile a warmed-up prefill on both ranks of a pipeline stage and check for `_qfa_pcp_prepare` before QFA. A trace with only the fallback path cannot measure the fusion.
+4. **Measure end to end.** With profiling off, replay eight distinct 131,072-token prompts at concurrency eight with one output token each. Allow room for the output token in the model context. Keep pipeline parallelism, chunk size, cache settings and request order fixed. Reset the prefix cache before each trial. Report the first trial separately if it includes compilation. Report input tokens/s and time to first token across trials, along with the observed variation.
 
 ## Run the standalone benchmark
 
@@ -79,7 +82,14 @@ between modes. The cache includes two guard pages.
 | `kv_local_*` | KV quantization, reordering and one local cache write |
 | `kv_peer_*` | The same operations with one remote destination |
 | `kv_local_pair_*` | Write two distinct local buffers using both receivers' slots |
-| `kv_ipc_*` | Write the local cache and the peer cache using the same slots |
+| `kv_ipc_full`, `kv_ipc_split` | Write the local cache and the peer cache using the same slots |
+| `kv_ipc_native_q` | Full-grid KV quantization and IPC scatter followed by native Q quantization and contiguous NT descales |
+
+The combined case measures both operations on one stream within the same
+event interval. It includes native output allocation. Only the experimental
+split cases use `--q-programs`. Serving also exchanges slot tables, fences
+the writers with HCCL and notifies the cache consumer. These costs are
+outside the microbenchmark.
 
 The `full` suffix gives the branch all vector programs. The `split`
 suffix uses its allocation from the concurrent launch. At 48 programs

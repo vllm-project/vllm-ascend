@@ -54,6 +54,7 @@ class TestPcpQkv(unittest.TestCase):
                 }
                 extra = {
                     "native_q": ("none", ()),
+                    "kv_ipc_native_q": ("ipc", ((0, 48),)),
                     "q_full": ("none", ((48, 0),)),
                     "q_split": ("none", ((q, 0),)),
                     "kv_local_full": ("local", ((0, 48),)),
@@ -69,7 +70,9 @@ class TestPcpQkv(unittest.TestCase):
                     plan = cases(48, split, breakdown)
                     self.assertEqual(len(plan), len(expected))
                     self.assertEqual({c.name: (c.target, c.launches) for c in plan}, expected)
-                    writers = set(controls) | ({"native_q", "q_full", "q_split"} if breakdown else set())
+                    native = {"native_q", "kv_ipc_native_q"} if breakdown else set()
+                    self.assertEqual({c.name for c in plan if c.native_q}, native)
+                    writers = set(controls) | native | ({"q_full", "q_split"} if breakdown else set())
                     self.assertEqual({c.name for c in plan if c.writes_q}, writers)
 
     def test_invalid_shapes_and_empty_worker_pools(self):

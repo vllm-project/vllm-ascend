@@ -74,10 +74,11 @@ class Case:
     name: str
     target: str
     launches: tuple[tuple[int, int], ...]
+    native_q: bool = False
 
     @property
     def writes_q(self):
-        return not self.launches or any(nq > 0 for nq, _ in self.launches)
+        return self.native_q or any(nq > 0 for nq, _ in self.launches)
 
 
 def cases(cores, split, breakdown):
@@ -85,7 +86,8 @@ def cases(cores, split, breakdown):
     nq, nkv = split
     result = []
     if breakdown:
-        result.append(Case("native_q", "none", ()))
+        result.append(Case("native_q", "none", (), native_q=True))
+        result.append(Case("kv_ipc_native_q", "ipc", ((0, cores),), native_q=True))
         for budget, q_count, kv_count in (("full", cores, cores), ("split", nq, nkv)):
             result.append(Case(f"q_{budget}", "none", ((q_count, 0),)))
             for target in ("local", "peer", "local_pair", "ipc"):

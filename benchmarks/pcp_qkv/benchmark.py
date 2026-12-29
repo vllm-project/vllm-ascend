@@ -187,7 +187,7 @@ def _destinations(cache, scratch, addresses, slots, rank):
 
 
 def run(layout, q_programs, repeats, breakdown=False, warmup=3):
-    """Measure synchronized PCP workers, excluding allocation, validation and JIT."""
+    """Measure synchronized PCP workers, including native Q allocations but excluding setup, checks and JIT."""
     rank = dist.get_rank()
     device = torch.device("npu", torch.npu.current_device())
     cores = torch.npu.get_device_properties(device).vector_core_num
@@ -232,9 +232,6 @@ def run(layout, q_programs, repeats, breakdown=False, warmup=3):
         targets = _destinations(cache, scratch, addresses, slots, rank)
 
         def launch(case):
-            if not case.launches:
-                native, scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.int8)
-                return native, scale.t().contiguous()
             ptrs, dest_slots, sender_rank = targets[case.target]
             for programs in case.launches:
                 prepare_qfa_pcp(
@@ -249,8 +246,11 @@ def run(layout, q_programs, repeats, breakdown=False, warmup=3):
                     BLOCK,
                     pitch,
                     programs=programs,
-                    out=(q8, qs),
+                    out=None if case.native_q else (q8, qs),
                 )
+            if case.native_q:
+                native, scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.int8)
+                return native, scale.t().contiguous()
             return q8, qs
 
         for case in cases(cores, split, breakdown):
@@ -267,7 +267,8 @@ def run(layout, q_programs, repeats, breakdown=False, warmup=3):
             _check(case, outputs, buffers, expected)
             if rank == 0:
                 print(
-                    f"{layout} {case.name} split={split} max_rank_median_us={median:.2f} "
+                    f"{layout} {case.name} launches={case.launches} native_q={case.native_q} "
+                    f"max_rank_median_us={median:.2f} "
                     f"fenced_us={wall:.2f} p90_us={p90:.2f} rank_medians_us={per_rank} check=PASS",
                     flush=True,
                 )

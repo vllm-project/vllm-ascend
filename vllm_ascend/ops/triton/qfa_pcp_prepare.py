@@ -208,6 +208,7 @@ def prepare_qfa_pcp(
 
     The caller owns the mappings and fences both ranks before consuming KV.
     slots[receiver, token] is the physical slot of this sender's token there.
+    With zero Q programs the Q path is compiled out and no Q buffers are allocated.
     Explicit KV-only benchmarks can supply a single destination to isolate one store path.
     """
     q_tokens, q_heads, width = query.shape
