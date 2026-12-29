@@ -2,10 +2,10 @@
 # P runs 4 DP engines on dies 0-3, D runs one DP2 service on dies 4-5.
 test_cases:
   - name: "Qwen3.6-35B-A3B-w4a8c8-A3"
-    model: &model "/root/.cache/modelscope/hub/models/Eco-Tech/Qwen3___6-35B-A3B-w4a8c8"
+    model: &model "Eco-Tech/Qwen3.6-35B-A3B-w4a8c8"
     service_mode: "pd"
     envs:
-      VLLM_USE_MODELSCOPE: "false"
+      VLLM_USE_MODELSCOPE: "true"
       VLLM_USE_V2_MODEL_RUNNER: "1"
       VLLM_USE_FASTOKENS: "1"
       VLLM_SERVER_DEV_MODE: "1"
