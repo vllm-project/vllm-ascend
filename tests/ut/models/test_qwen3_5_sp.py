@@ -8,8 +8,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from vllm_ascend.models import qwen3_5, qwen3_5_sp
-from vllm_ascend.models.qwen3_5_sp import enable_dense_sp
+from vllm_ascend.models.qwen3_5 import model as qwen3_5
+from vllm_ascend.models.qwen3_5 import sp_config
+from vllm_ascend.models.qwen3_5.sp_config import enable_dense_sp
 from vllm_ascend.utils import enable_sp
 
 
@@ -98,7 +99,7 @@ class TestEnableDenseSp:
         # their GDN stack instead), so the predicate must stay off there.
         monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)
         profile = SimpleNamespace(supports=lambda capability: False)
-        monkeypatch.setattr(qwen3_5_sp, "get_current_hardware_profile", lambda: profile)
+        monkeypatch.setattr(sp_config, "get_current_hardware_profile", lambda: profile)
         assert not enable_dense_sp(_make_vllm_config())
         assert not enable_sp(_make_vllm_config())
 
@@ -367,7 +368,7 @@ def test_adapt_local_decoder_preserves_weights_and_context(dense_sp, monkeypatch
     placeholder = torch.nn.Identity()
     layers = torch.nn.ModuleList([layer, placeholder])
     weights = dict(layers.named_parameters())
-    qwen3_5._adapt_decoder_layers(layers, _make_vllm_config(enable_flashcomm1=dense_sp))
+    qwen3_5.adapt_decoder_layers(layers, _make_vllm_config(enable_flashcomm1=dense_sp))
     assert isinstance(layers[0], qwen3_5.AscendQwen3_5DecoderLayer)
     assert layers[0].use_attn_reduce_scatter_for_moe is dense_sp
     assert layers[0].self_attn.o_proj.reduce_results is not dense_sp

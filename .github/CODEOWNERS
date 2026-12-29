@@ -320,7 +320,7 @@
 /vllm_ascend/models/lfm2_vl.py @do420
 /vllm_ascend/models/llama_eagle3.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/llama_eagle3_vwn.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
-# /vllm_ascend/models/qwen3_5_vl.py
+# /vllm_ascend/models/qwen3_5/
 /vllm_ascend/models/quarot_utils.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/qwen3_dflash2.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/qwen3_dspark.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman

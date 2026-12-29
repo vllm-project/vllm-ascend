@@ -10,8 +10,9 @@ from vllm.model_executor.models.qwen3_next import Qwen3NextAttention, Qwen3NextF
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
-from vllm_ascend.models.qwen3_5_sp import enable_dense_sp
 from vllm_ascend.models.qwen_gdn_recoverssm import gdn_mamba_state_dtype_from_config, gdn_mamba_state_shape_from_config
+
+from .sp_config import enable_dense_sp
 
 
 def _uses_multimodal_rope(attention: Qwen3NextAttention) -> bool:
@@ -178,7 +179,8 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
         return hidden_states, residual
 
 
-def _adapt_decoder_layers(layers: torch.nn.ModuleList, vllm_config: VllmConfig) -> None:
+def adapt_decoder_layers(layers: torch.nn.ModuleList, vllm_config: VllmConfig) -> None:
+    """Specialize local layers shared by text, multimodal and draft models."""
     if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
         return
 
@@ -203,7 +205,7 @@ def _adapt_decoder_layers(layers: torch.nn.ModuleList, vllm_config: VllmConfig) 
         layers[index] = decoder
 
 
-class _QwenGDNStateMixin:
+class QwenGDNStateMixin:
     @classmethod
     def get_mamba_state_shape_from_config(cls, config):
         return gdn_mamba_state_shape_from_config(config)
@@ -213,17 +215,17 @@ class _QwenGDNStateMixin:
         return gdn_mamba_state_dtype_from_config(config)
 
 
-class AscendQwen3_5ForCausalLM(_QwenGDNStateMixin, Qwen3_5ForCausalLM):
+class AscendQwen3_5ForCausalLM(QwenGDNStateMixin, Qwen3_5ForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-        _adapt_decoder_layers(self.model.layers, vllm_config)
+        adapt_decoder_layers(self.model.layers, vllm_config)
 
 
-class AscendQwen3_5MoeForCausalLM(_QwenGDNStateMixin, Qwen3_5MoeForCausalLM):
+class AscendQwen3_5MoeForCausalLM(QwenGDNStateMixin, Qwen3_5MoeForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-        _adapt_decoder_layers(self.model.layers, vllm_config)
+        adapt_decoder_layers(self.model.layers, vllm_config)
 
 
-class AscendQwen3NextForCausalLM(_QwenGDNStateMixin, Qwen3NextForCausalLM):
+class AscendQwen3NextForCausalLM(QwenGDNStateMixin, Qwen3NextForCausalLM):
     pass

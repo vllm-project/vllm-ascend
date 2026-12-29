@@ -303,12 +303,12 @@ def test_registered_model_and_layer_descriptors_agree(tp, num_spec, enabled, ssm
     from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
 
     from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
-    from vllm_ascend.models.qwen3_5 import (
+    from vllm_ascend.models.qwen3_5.model import (
         AscendQwen3_5ForCausalLM,
         AscendQwen3_5MoeForCausalLM,
         AscendQwen3NextForCausalLM,
     )
-    from vllm_ascend.models.qwen3_5_vl import (
+    from vllm_ascend.models.qwen3_5.vl_model import (
         AscendQwen3_5ForConditionalGeneration,
         AscendQwen3_5MoeForConditionalGeneration,
     )

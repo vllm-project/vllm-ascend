@@ -9,13 +9,13 @@ from vllm.model_executor.models.qwen3_5_mtp import Qwen3_5MoeMTP, Qwen3_5MTP
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.sequence import IntermediateTensors
 
-from vllm_ascend.models.qwen3_5 import _adapt_decoder_layers
+from .model import adapt_decoder_layers
 
 
 class AscendQwen3_5MTP(Qwen3_5MTP):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-        _adapt_decoder_layers(self.model.layers, vllm_config)
+        adapt_decoder_layers(self.model.layers, vllm_config)
 
     def forward(
         self,

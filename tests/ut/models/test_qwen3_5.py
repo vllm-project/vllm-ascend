@@ -1,18 +1,42 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from importlib import import_module
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm import ModelRegistry
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
 from vllm.model_executor.models.qwen3_5_mtp import Qwen3_5MultiTokenPredictor
 from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
-from vllm_ascend.models import qwen3_5, qwen3_5_mtp
+from vllm_ascend.models import register_model
+from vllm_ascend.models.qwen3_5 import model, vl_model
+from vllm_ascend.models.qwen3_5 import mtp as mtp_model
+
+
+def test_registered_qwen_architectures_resolve_to_ascend_models():
+    expected = {
+        "Qwen3_5ForCausalLM": model.AscendQwen3_5ForCausalLM,
+        "Qwen3_5TextModel": model.AscendQwen3_5ForCausalLM,
+        "Qwen3_5MoeForCausalLM": model.AscendQwen3_5MoeForCausalLM,
+        "Qwen3NextForCausalLM": model.AscendQwen3NextForCausalLM,
+        "Qwen3_5ForConditionalGeneration": vl_model.AscendQwen3_5ForConditionalGeneration,
+        "Qwen3_5MoeForConditionalGeneration": vl_model.AscendQwen3_5MoeForConditionalGeneration,
+        "Qwen3_5MTP": mtp_model.AscendQwen3_5MTP,
+        "Qwen3_5MoeMTP": mtp_model.AscendQwen3_5MoeMTP,
+    }
+    registrations: dict[str, str] = {}
+    with patch.object(ModelRegistry, "register_model", side_effect=registrations.__setitem__):
+        register_model()
+
+    for architecture, cls in expected.items():
+        module, name = registrations[architecture].split(":")
+        assert getattr(import_module(module), name) is cls
 
 
 @pytest.mark.parametrize("checkpoint_enabled", [False, True])
@@ -94,9 +118,7 @@ def test_qwen3_5_mrope_inputs(layer_name, axes, cache_dtype, direct):
     )
     with patch.object(torch.ops.vllm, "triton_split_qkv_rmsnorm_mrope", create=True) as split:
         split.return_value = (None, None, None, torch.zeros(4, 4096))
-        qwen3_5.AscendQwen3NextAttention._project_qkv_gate(
-            cast(qwen3_5.AscendQwen3NextAttention, layer), qkv, positions
-        )
+        model.AscendQwen3NextAttention._project_qkv_gate(cast(model.AscendQwen3NextAttention, layer), qkv, positions)
 
     args = split.call_args.kwargs
     if direct:
@@ -116,7 +138,7 @@ def test_qwen3_5_text_attention_uses_standard_rope():
         config=SimpleNamespace(model_type="qwen3_5_moe_text"),
         rotary_emb=SimpleNamespace(),
     )
-    assert not qwen3_5._uses_multimodal_rope(attention)
+    assert not model._uses_multimodal_rope(attention)
 
 
 def test_qwen3_5_multimodal_attention_uses_mrope():
@@ -124,10 +146,10 @@ def test_qwen3_5_multimodal_attention_uses_mrope():
         config=SimpleNamespace(model_type="qwen3_5_moe"),
         rotary_emb=SimpleNamespace(mrope_section=[11, 11, 10]),
     )
-    assert qwen3_5._uses_multimodal_rope(attention)
+    assert model._uses_multimodal_rope(attention)
 
 
-@pytest.mark.parametrize("cls", [qwen3_5_mtp.AscendQwen3_5MTP, qwen3_5_mtp.AscendQwen3_5MoeMTP])
+@pytest.mark.parametrize("cls", [mtp_model.AscendQwen3_5MTP, mtp_model.AscendQwen3_5MoeMTP])
 @pytest.mark.parametrize("last_rank", [True, False])
 def test_mtp_uses_local_inputs_and_selected_step(cls, last_rank):
     mtp = object.__new__(cls)
@@ -145,7 +167,7 @@ def test_mtp_uses_local_inputs_and_selected_step(cls, last_rank):
     predictor.layers = [MagicMock(side_effect=AssertionError("wrong MTP step")), layer]
     predictor.norm = MagicMock(side_effect=lambda x, y: (x + y, None))
 
-    with patch.object(qwen3_5_mtp, "get_pp_group", return_value=SimpleNamespace(is_last_rank=last_rank)):
+    with patch.object(mtp_model, "get_pp_group", return_value=SimpleNamespace(is_last_rank=last_rank)):
         output = mtp(
             input_ids=torch.tensor([1, 2]),
             positions=torch.tensor([0, 1]),

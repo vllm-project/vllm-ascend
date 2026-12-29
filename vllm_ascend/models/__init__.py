@@ -170,21 +170,21 @@ def register_model():
     )
     # Upstream builds target and draft decoders independently.
     for architecture in ("Qwen3_5ForCausalLM", "Qwen3_5MoeForCausalLM", "Qwen3NextForCausalLM"):
-        ModelRegistry.register_model(architecture, f"vllm_ascend.models.qwen3_5:Ascend{architecture}")
-    ModelRegistry.register_model("Qwen3_5TextModel", "vllm_ascend.models.qwen3_5:AscendQwen3_5ForCausalLM")
+        ModelRegistry.register_model(architecture, f"vllm_ascend.models.qwen3_5.model:Ascend{architecture}")
+    ModelRegistry.register_model("Qwen3_5TextModel", "vllm_ascend.models.qwen3_5.model:AscendQwen3_5ForCausalLM")
     for architecture in ("Qwen3_5MTP", "Qwen3_5MoeMTP"):
-        ModelRegistry.register_model(architecture, f"vllm_ascend.models.qwen3_5_mtp:Ascend{architecture}")
+        ModelRegistry.register_model(architecture, f"vllm_ascend.models.qwen3_5.mtp:Ascend{architecture}")
 
     # Ascend Qwen3.5-VL: NPU-side image preprocessing (resize/patchify +
     # fused rescale/normalize); overwrites the upstream architecture mapping,
     # same pattern as AscendDeepseekV4ForConditionalGeneration (see PR #15457).
     ModelRegistry.register_model(
         "Qwen3_5ForConditionalGeneration",
-        "vllm_ascend.models.qwen3_5_vl:AscendQwen3_5ForConditionalGeneration",
+        "vllm_ascend.models.qwen3_5.vl_model:AscendQwen3_5ForConditionalGeneration",
     )
     ModelRegistry.register_model(
         "Qwen3_5MoeForConditionalGeneration",
-        "vllm_ascend.models.qwen3_5_vl:AscendQwen3_5MoeForConditionalGeneration",
+        "vllm_ascend.models.qwen3_5.vl_model:AscendQwen3_5MoeForConditionalGeneration",
     )
     ModelRegistry.register_model(
         "D3ForSequenceClassification",

@@ -6,11 +6,8 @@ from vllm.model_executor.models.d3 import D3ForSequenceClassification, D3Process
 from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
-from vllm_ascend.models.qwen3_5_vl import (
-    AscendQwen3_5VLProcessor,
-    _AscendProcessorMixin,
-    _AscendVLPreprocessMixin,
-)
+from vllm_ascend.models.qwen3_5.vision import AscendQwen3_5VLProcessor, _AscendProcessorMixin
+from vllm_ascend.models.qwen3_5.vl_model import Qwen3_5VLMixin
 
 
 class AscendD3ProcessingInfo(_AscendProcessorMixin, D3ProcessingInfo):
@@ -22,16 +19,12 @@ class AscendD3ProcessingInfo(_AscendProcessorMixin, D3ProcessingInfo):
     info=AscendD3ProcessingInfo,
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
-class AscendD3ForSequenceClassification(_AscendVLPreprocessMixin, D3ForSequenceClassification):
+class AscendD3ForSequenceClassification(Qwen3_5VLMixin, D3ForSequenceClassification):
     """D3 on the Ascend device-side Qwen3.5-VL preprocessing path.
 
-    Reuses upstream `D3ForSequenceClassification` entirely (the `as_seq_cls_model`
-    pooling wrapper, `hf_to_vllm_mapper`, the `readout.safetensors` secondary-weight
-    source, `D3ProcessingInfo`'s image/video size overrides) and mixes in only the
-    Ascend-specific device-side image/video preprocessing, the same way
-    `AscendQwen3_5ForConditionalGeneration` does (see `qwen3_5_vl.py`): D3's backbone
-    is a Qwen3.5-VL model, so it needs the same NPU-side resize/patchify/normalize
-    path, not a reimplementation of it.
+    Keep the upstream classification wrapper and readout weights. The
+    Qwen3.5 backbone shares the device preprocessing and decoder adaptation
+    used by the generative model.
     """
 
     # `is_unused_checkpoint_weight` must stay directly callable on the class (see

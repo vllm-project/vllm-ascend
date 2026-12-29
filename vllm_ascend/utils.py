@@ -1341,7 +1341,7 @@ def enable_sp(vllm_config=None) -> bool:
     if bool(vllm_config.parallel_config.use_sequence_parallel_moe):
         return True
 
-    from vllm_ascend.models.qwen3_5_sp import enable_dense_sp
+    from vllm_ascend.models.qwen3_5.sp_config import enable_dense_sp
 
     return enable_dense_sp(vllm_config)
 
