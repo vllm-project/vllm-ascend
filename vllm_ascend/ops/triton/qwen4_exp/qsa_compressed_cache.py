@@ -52,7 +52,7 @@ def _quantize_compressed_segments(lo, hi, tail):
     return lo, hi, tail, scale
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("num_requests",))
 def _compress_qsa_groups_norm_mrope_store_segments_kernel(
     raw_keys_ptr,
     raw_positions_ptr,

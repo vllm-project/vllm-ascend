@@ -166,19 +166,7 @@ def iter_transfer_chunks(
 
 def _tensor_storage_owner(tensor: torch.Tensor) -> Any:
     """Retain the storage object used by native memory registration."""
-    untyped_storage = getattr(tensor, "untyped_storage", None)
-    if callable(untyped_storage):
-        try:
-            return untyped_storage()
-        except Exception:
-            pass
-    storage = getattr(tensor, "storage", None)
-    if callable(storage):
-        try:
-            return storage()
-        except Exception:
-            pass
-    raise RuntimeError("RFork could not retain the original storage owner for a registered tensor")
+    return tensor.untyped_storage()
 
 
 def _append_unique_addresses(addresses: list[int], new_addresses: list[int]) -> None:
@@ -286,6 +274,7 @@ class RForkTransferBackend:
         self.weight_formats = None
         self.registered_structural_digest = None
         self.registered_weight_blocks = []
+        self.excluded_weight_blocks = []
         self.registered_memory_addresses = []
         self._registered_transferable_tensors = None
         self._registered_transferable_storages = None

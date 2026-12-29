@@ -1,0 +1,12 @@
+pr: 28580
+entries:
+  - category: breaking
+    text: >-
+      Deprecated `additional_config.enable_kv_nz` and removed its internal
+      MLA KV-cache NZ layout path, which only applied to retired legacy dense
+      MLA models (such as DeepSeek-V3 / R1) and does not affect currently
+      supported models. Passing `enable_kv_nz` is now a no-op that emits a
+      startup deprecation warning and is scheduled for removal in 27Q1
+      (2027 Q1). Existing configs that still pass `enable_kv_nz` continue to
+      start on standard non-NZ layouts and should remove it from
+      `additional_config` before 27Q1.

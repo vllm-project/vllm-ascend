@@ -115,9 +115,9 @@ def native_attention(query, cache, page_table, groups, visible, scale, cu_q, seq
     groups = torch.where(live, groups, -1)
     sparse = groups.unsqueeze(0)
     counts = live.sum(dim=-1, dtype=torch.int32).view(1, rows)
-    if prefill and (union_op := _union_op()) is not None:
+    if prefill and _union_op() is not None:
         from vllm_ascend.models.qwen4_exp.attention_dispatch import QSAUnionPreparedBatch
-        from vllm_ascend.models.qwen4_exp.gbsa_union import _run_union_gbsa, _union_from_groups
+        from vllm_ascend.models.qwen4_exp.gbsa_union import _cann_union_inputs, _run_union_gbsa
 
         prepared = QSAUnionPreparedBatch(
             cu_q=cu_q,
@@ -128,6 +128,7 @@ def native_attention(query, cache, page_table, groups, visible, scale, cu_q, seq
             max_query_length=max_query,
             fixed_q_length=max_query if len(set(widths)) == 1 else None,
             fixed_kv_length=lengths[0] if len(set(lengths)) == 1 else None,
+            candidate_slots=groups.shape[1],
             sparse_counts=counts,
         )
         return _run_union_gbsa(
@@ -135,7 +136,7 @@ def native_attention(query, cache, page_table, groups, visible, scale, cu_q, seq
             query,
             key,
             value,
-            _union_from_groups(groups, prepared, union_op),
+            _cann_union_inputs(groups, prepared),
             cu_q,
             seq_kv,
             table,

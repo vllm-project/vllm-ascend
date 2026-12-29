@@ -21,11 +21,8 @@ def _cann_union_inputs(compact_indices: torch.Tensor, prepared: Any) -> tuple[to
     """Translate Qwen compact rows into the CANN UnionSparseGen input contract."""
     from cann_ops_nn import union_sparse_gen
 
-    # The last three columns are saved residual token positions, not block IDs.
-    return _union_from_groups(compact_indices[:, :-3], prepared, union_sparse_gen)
-
-
-def _union_from_groups(blocks: torch.Tensor, prepared: Any, union_sparse_gen):
+    # Direct LI rows contain only block IDs. Packed rows also carry three residual tokens.
+    blocks = compact_indices if compact_indices.shape[1] == prepared.candidate_slots else compact_indices[:, :-3]
     indices = blocks.contiguous().unsqueeze(0)
     # CANN ignores negative IDs. Read the full prefix even when holes precede valid IDs.
     counts = prepared.sparse_counts
