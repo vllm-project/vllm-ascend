@@ -580,6 +580,8 @@ Refer to [vLLM Benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more
 | Long Context (256k+) | Single-Node (950DT Products) | 8 | 1 | 8 | 32 | 16384 | 262144 | 3 | On |
 
 > For complete startup commands and parameter descriptions, please refer to the deployment examples in [Section 5](#5-online-service-deployment).
+>
+> In v0.34.0, when deploying multi-DP (`--data-parallel-size > 1`) configurations together with MTP speculative decoding, export `VLLM_DISABLE_COMPILE_CACHE=1` before launching `vllm serve` to avoid draft compilation-cache collisions across independent DP replicas at startup (steady-state performance and accuracy are unaffected).
 
 ### 9.2 Tuning Guidelines
 
