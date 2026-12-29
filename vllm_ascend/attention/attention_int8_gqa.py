@@ -299,7 +299,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         # (``self.reshape_and_cache(q, k, v, kv_cache, meta, output)``), so it
         # lands in ``*args`` here, not ``kwargs``.
         output = args[0] if args else kwargs.get("output")
-        if key is None or value is None:
+        if key is None or value is None or (not attn_metadata.pcp_partitioned and attn_metadata.num_actual_tokens == 0):
             return query, key, value, output
 
         if len(kv_cache) != 3:
@@ -308,9 +308,14 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             )
         k_nz, k_descale, v_nz = kv_cache
 
-        if attn_metadata.uses_pcp_sharded_layout:
+        if attn_metadata.pcp_partitioned:
             local_tokens = attn_metadata.pcp_local_num_input_tokens
             assert local_tokens is not None
+            if key.shape[0] < local_tokens or value.shape[0] < local_tokens:
+                raise RuntimeError(
+                    "PCP GQA input is shorter than the rank-local padded batch: "
+                    f"key={key.shape[0]}, value={value.shape[0]}, expected at least {local_tokens}."
+                )
             (key, value), slot_mapping = _gather_prefill_cache_inputs(
                 (key[:local_tokens], value[:local_tokens]),
                 attn_metadata.slot_mapping,
@@ -408,7 +413,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         # KV-sharing consumer layers reuse another layer's cache; writing
         # their (dummy) K/V would corrupt the shared slots.
         if (
-            (num_tokens > 0 or attn_metadata.uses_pcp_sharded_layout)
+            (num_tokens > 0 or attn_metadata.pcp_partitioned)
             and key is not None
             and value is not None
             and self.kv_sharing_target_layer_name is None
