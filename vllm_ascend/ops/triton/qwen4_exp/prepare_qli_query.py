@@ -2,6 +2,7 @@
 """INT8 C8 query quantization and head padding for Qwen4Exp LightningIndexerV2."""
 
 import math
+from functools import cache
 
 import torch
 from vllm.triton_utils import tl, triton
@@ -13,10 +14,7 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
 from vllm_ascend.ops.triton.qwen4_exp.c8_utils import round_c8_symmetric
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
-# TODO: Restore 4/8/16 once all supported A2/A3 images ship
-# https://gitcode.com/cann/ops-transformer/pull/19298. Older INT8 metadata
-# rejects those widths, and 24 is not a power of two for tl.arange.
-QLI_V2_HEAD_TILES = (32, 64)
+QLI_V2_HEAD_TILES = (4, 8, 16, 32, 64)
 _MAX_HEAD_BLOCK = 16
 
 
@@ -76,18 +74,53 @@ def _quantize_and_pad_qli_query(
                 tl.store(padded_scales + dest_rows, scale.to(tl.float16), active)
 
 
-def qli_padded_query_heads(heads: int) -> int:
-    """Return the smallest QLI v2 head tile (32/64) covering ``heads``."""
+@cache
+def _qli_small_tile(tile: int, device: torch.device) -> int:
+    """Probe the installed INT8 metadata operator once per device and tile."""
+    import cann_ops_transformer  # noqa: F401
+
+    # TODO: Drop this probe once all supported images include
+    # https://gitcode.com/cann/ops-transformer/pull/19298. Package versions
+    # alone do not identify the installed CANN operator build.
+    cu = torch.arange(2, device=device, dtype=torch.int32)
+    try:
+        torch.ops.cann_ops_transformer.quant_lightning_indexer_metadata(
+            tile,
+            1,
+            128,
+            512,
+            batch_size=1,
+            quant_mode=2,
+            max_seqlen_q=1,
+            max_seqlen_k=512,
+            cu_seqlens_q=cu,
+            seqused_k=torch.ones(1, device=device, dtype=torch.int32),
+            cmp_residual_k=cu[:1],
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=3,
+            cmp_ratio=4,
+        )
+    except RuntimeError as exc:
+        message = str(exc)
+        if "EZ1001" not in message or "num_heads_q should be" not in message or f"got {tile}" not in message:
+            raise
+        return 32
+    return tile
+
+
+def qli_padded_query_heads(heads: int, device: torch.device) -> int:
+    """Use the same supported tile for metadata and the packed query."""
     for tile in QLI_V2_HEAD_TILES:
         if heads <= tile:
-            return tile
+            return _qli_small_tile(tile, device) if tile < 32 else tile
     raise ValueError(f"INT8 QLI supports at most 64 query heads, got {heads}")
 
 
 def prepare_qli_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize Q and prepare the 32/64-head layout consumed by QLI v2."""
+    """Quantize Q and prepare the head layout consumed by QLI v2."""
     tokens, heads, dim = query.shape
-    padded_heads = qli_padded_query_heads(heads)
+    padded_heads = qli_padded_query_heads(heads, query.device)
     shape = (tokens, padded_heads)
     padded_codes = torch.empty((*shape, dim), dtype=torch.int8, device=query.device)
     padded_scales = torch.empty(shape, dtype=torch.float16, device=query.device)

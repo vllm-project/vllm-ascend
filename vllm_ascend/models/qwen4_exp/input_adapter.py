@@ -173,6 +173,10 @@ class Qwen4ExpPreparedInputAdapter:
             return
         self._layers = (*self._layers, *added)
         for layer in added:
+            # Resolve the device capability outside graph capture, including
+            # layers that use the per-row QLI path without prepared metadata.
+            if getattr(getattr(layer, "indexer", None), "qsa_indexer_format", None) is QSAIndexerFormat.INT8_DYNAMIC:
+                qli_padded_query_heads(int(layer.indexer.index_n_heads), layer.q_norm.weight.device)
             layer.is_mtp_qsa = is_draft or getattr(layer, "is_mtp_qsa", False) or layer.layer_name.startswith("mtp.")
             rotary = layer.rotary_emb
             if (
@@ -370,7 +374,7 @@ class Qwen4ExpPreparedInputAdapter:
             else int(getattr(metadata, "storage_block_size", GBSA_PAGE_SIZE // GBSA_COMPRESS_RATIO))
         )
         max_seqlen_k = int(block_table.shape[1] * states)
-        num_heads_q = qli_padded_query_heads(int(layer.indexer.index_n_heads))
+        num_heads_q = qli_padded_query_heads(int(layer.indexer.index_n_heads), metadata.seq_lens.device)
         block_topk = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
         requests = int(metadata.seq_lens.shape[0])
         lengths = metadata.seq_lens[:requests]

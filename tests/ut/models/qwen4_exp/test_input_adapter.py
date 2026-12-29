@@ -83,14 +83,26 @@ class _RotaryDelegate(torch.nn.Module):
         return "fallback-q", "fallback-k"
 
 
-@pytest.mark.parametrize("heads, expected", [(4, 32), (32, 32), (33, 64), (64, 64)])
-def test_int8_qli_metadata_matches_query_layout(monkeypatch, heads, expected):
+@pytest.fixture
+def qli_probe():
+    from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import _qli_small_tile
+
+    _qli_small_tile.cache_clear()
+    yield
+    _qli_small_tile.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "heads, legacy, expected",
+    [(4, False, 4), (4, True, 32), (5, False, 8), (16, True, 32), (32, True, 32), (33, False, 64), (64, True, 64)],
+)
+def test_int8_qli_metadata_matches_query_layout(monkeypatch, qli_probe, heads, legacy, expected):
     from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query
 
     factory, _ = _load_adapter(monkeypatch)
     layer = AscendQwen4ExpQSAAttention()
     layer.indexer.index_n_heads = heads
-    adapter = factory([layer])
+    layer.indexer.qsa_indexer_format = input_adapter.QSAIndexerFormat.INT8_DYNAMIC
     metadata = SimpleNamespace(
         num_actual_tokens=1,
         block_table=torch.zeros(1, 1, dtype=torch.int32),
@@ -102,19 +114,35 @@ def test_int8_qli_metadata_matches_query_layout(monkeypatch, heads, expected):
 
     def generate(width, *args, **kwargs):
         widths.append(width)
+        if legacy and width < 32:
+            raise RuntimeError(f"EZ1001: num_heads_q should be 64, 24/32 for the fast template, but got {width}")
         return torch.zeros(1, dtype=torch.int32)
 
     monkeypatch.setattr(torch.ops.cann_ops_transformer, "quant_lightning_indexer_metadata", generate, raising=False)
+    adapter = factory([layer])
+    probe = [max(4, 1 << (heads - 1).bit_length())] if heads <= 16 else []
+    assert widths == probe
     adapter._prepare_int8_lightning(layer, metadata, full_graph=False, prepared_this_step={})
-    assert widths == [expected]
     # Empty input exercises allocation without launching Triton on CPU.
     for tensor in prepare_qli_query(torch.empty(0, heads, 128)):
         assert tensor.shape[1] == expected
+    assert widths == [*probe, expected]
+
+
+def test_int8_qli_propagates_unrelated_error(monkeypatch, qli_probe):
+    _load_adapter(monkeypatch)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("EZ1001: invalid quant_mode")
+
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "quant_lightning_indexer_metadata", fail, raising=False)
+    with pytest.raises(RuntimeError, match="invalid quant_mode"):
+        input_adapter.qli_padded_query_heads(4, torch.device("cpu"))
 
 
 def test_int8_qli_rejects_oversized_queries():
     with pytest.raises(ValueError, match="at most 64"):
-        input_adapter.qli_padded_query_heads(65)
+        input_adapter.qli_padded_query_heads(65, torch.device("cpu"))
 
 
 def test_qli_read64_refreshes_paired_pages_and_falls_back_for_strided_cache():
@@ -653,6 +681,7 @@ def test_lightning_metadata_does_not_alias_between_cache_formats(monkeypatch):
         torch.ops.cann_ops_transformer, "quant_lightning_indexer_metadata", quant_metadata, raising=False
     )
     layer = AscendQwen4ExpQSAAttention()
+    layer.indexer.index_n_heads = 32  # Test schedule reuse independently of the small-tile probe.
     adapter = adapter_cls([layer])
     monkeypatch.setattr(input_adapter, "request_batched_decode_width", lambda metadata, rows: rows)
     metadata = SimpleNamespace(

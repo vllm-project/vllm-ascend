@@ -29,7 +29,7 @@ prepare TND metadata inputs when needed, and fuse paged INT8 cache writes.
 | Parameter | Direction | Shape and dtype | Meaning |
 | --- | --- | --- | --- |
 | `query` | Input | BF16 `[N, H_q, 128]` | Indexer query (`0 < H_q <= 64`) |
-| `padded_codes` | Output | INT8 `[N, H_pad, 128]` | Quantized query padded to `{32, 64}` |
+| `padded_codes` | Output | INT8 `[N, H_pad, 128]` | Quantized query padded to a supported tile in `{4, 8, 16, 32, 64}` |
 | `padded_scales`, `weights` | Output | FP16 `[N, H_pad]` each | Per-head FP16 scales (`1.0` on pad) and `1 / sqrt(128)` weights (`0.0` on pad) |
 
 `prepare_qli_metadata_inputs(block_table, token_to_req, query_positions, sequence_lengths, compress_ratio)`
@@ -101,7 +101,7 @@ unit inner-dimension strides specialized for contiguous vector DMA and keeping
 - Runtime INT8 C8 execution requires CANN >= 9.3.0 with a `cann_ops_transformer`
   operator package supporting GBSA `quant_mode=7` (`INT8_QK_DYNAMIC_V_STATIC`)
   and `quant_lightning_indexer` / `quant_lightning_indexer_metadata`
-  `quant_mode=2` (`num_heads_q` in `[1, 64]`).
+  `quant_mode=2` with 32 and 64 query heads. Smaller tiles are optional.
 - All query, KV, and fused/unfused indexer quantization kernels use `tl.div_rn`
   and `nearbyint` in FP32 so halfway values match PyTorch round-to-nearest-even.
 - Valid destination slots within one cache-store launch must be distinct;
@@ -112,8 +112,9 @@ unit inner-dimension strides specialized for contiguous vector DMA and keeping
 
 Developed for vLLM-Ascend Qwen4Exp A2/A3 INT8 C8 execution alongside
 [qsa.md](qsa.md) and [union_cache.md](union_cache.md). INT8 QLI metadata and query
-buffers use the same 32- or 64-head width. Older A2/A3 metadata rejects smaller
-power-of-two tiles. Inactive heads receive zero weight.
+buffers use the same head width. Probe each required small tile once per device
+before capture. Keep that tile if accepted and pad to 32 only on the legacy
+head-count validation error. Inactive heads receive zero weight.
 
 ## Test cases
 

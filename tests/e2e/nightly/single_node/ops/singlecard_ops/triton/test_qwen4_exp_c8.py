@@ -78,12 +78,15 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
 
     qli_q = torch.randn(rows, 4, 128, dtype=torch.bfloat16, device="npu")
     qli_codes, qli_scales, weights = prepare_qli_query(qli_q)
-    assert qli_codes.shape == (rows, 32, 128)
-    assert qli_scales.shape == weights.shape == (rows, 32)
+    padded = qli_codes.shape[1]
+    assert padded in (4, 32)
+    assert qli_codes.shape == (rows, padded, 128)
+    assert qli_scales.shape == weights.shape == (rows, padded)
     assert torch.all(weights[:, :4] > 0)
-    assert torch.all(weights[:, 4:] == 0)
-    assert torch.all(qli_scales[:, 4:] == 1)
-    assert torch.all(qli_codes[:, 4:] == 0)
+    if padded > 4:
+        assert torch.all(weights[:, 4:] == 0)
+        assert torch.all(qli_scales[:, 4:] == 1)
+        assert torch.all(qli_codes[:, 4:] == 0)
 
     table = torch.tensor([[3, 1], [2, 0]], dtype=torch.int32, device="npu")
     reqs = torch.arange(rows, dtype=torch.int32, device="npu")
