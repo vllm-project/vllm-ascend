@@ -4,7 +4,7 @@
 
 - **Function** — Quantize local KV and scatter K, K descale and V into each receiver's PA_NZ packet.
 - **Formula** — For each Q or K token and head, let `a = max(abs(x))`. Store `a / 127` in FP32 and `round(x * 127 / max(a, 1e-30))` clipped to [-127, 127] in INT8. For V, divide by the calibrated per-head scale, round to nearest even and saturate to [-128, 127].
-- **Algorithm flow** — Serving assigns all vector programs to KV quantization and local and peer writes. A tile covers eight rows of one head. Eight consecutive slots in one page use 256-byte stores per fragment. Other tiles use each row's slot and mask padding. After publication, the caller uses native Q quantization and transposes the descales to NT layout.
+- **Algorithm flow** — Serving assigns all vector programs to KV quantization and local and peer writes. A tile covers eight rows of one head. Eight consecutive slots in one page use 256-byte stores per fragment. For other tiles, the kernel checks each physical slot before writing all eight 32-byte fragments of that row and its FP32 K descale. It skips padding and out-of-range slots. After publication, the caller uses native Q quantization and transposes the descales to NT layout.
 - **Supported modes** — A3, single trusted host, BF16 inputs, INT8 QFA, TP1, PCP2, no graph capture or sleep. PCP4 and serial scheduling controls are benchmark-only.
 
 ## Parameters

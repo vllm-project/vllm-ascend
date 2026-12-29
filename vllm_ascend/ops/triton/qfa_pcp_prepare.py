@@ -5,6 +5,8 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.triton_utils import extract_slice
+
 
 @triton.jit
 def _dynamic_rows(values):
@@ -50,15 +52,19 @@ def _publish(
         tl.store(ks_base + page // 4 + head * BLOCK + pos + rows, scale)
     else:
         # Prefix hits, page boundaries, reordered requests and -1 padding can all split a tile.
-        safe = tl.where(valid, slots, 0)
-        pages = (safe // BLOCK).to(tl.int64) * PITCH
-        pos_rows = safe % BLOCK
-        offsets = pages[:, None] + head * WIDTH * BLOCK + pos_rows[:, None] * 32 + tl.arange(0, 32)[None, :]
-        dst = fragments[:, None] * (BLOCK * 32) + tl.reshape(offsets, (1, ROWS * 32))
-        mask = tl.reshape(tl.broadcast_to(valid[:, None], (ROWS, 32)), (1, ROWS * 32))
-        tl.store(k_base + dst, key, mask=mask)
-        tl.store(v_base + dst, value, mask=mask)
-        tl.store(ks_base + pages // 4 + head * BLOCK + pos_rows, scale, mask=valid)
+        # A masked 2-D scatter can drop fragments on A3. Predicate the entire
+        # token instead, then store all 32-byte lanes without a payload mask.
+        for row in range(0, tl.minimum(ROWS, tokens - start)):
+            slot = tl.load(slots_ptr + start + row)
+            if (slot >= 0) & (slot < capacity):
+                row_page = (slot // BLOCK).to(tl.int64) * PITCH
+                row_pos = slot % BLOCK
+                base = row_page + head * WIDTH * BLOCK + row_pos * 32
+                dst = base + fragments[:, None] * (BLOCK * 32) + tl.arange(0, 32)[None, :]
+                tl.store(k_base + dst, extract_slice(key, (0, row * 32), (WIDTH // 32, 32), (1, 1)))
+                tl.store(v_base + dst, extract_slice(value, (0, row * 32), (WIDTH // 32, 32), (1, 1)))
+                scale_dst = row_page // 4 + head * BLOCK + row_pos + tl.arange(0, 1)
+                tl.store(ks_base + scale_dst, extract_slice(scale, (row,), (1,), (1,)))
 
 
 @triton.jit
