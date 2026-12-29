@@ -404,7 +404,9 @@ class AscendMistralIndexer(MistralIndexer):
         self.k_cache.get_attn_backend = _get_attn_backend
 
     def get_ascend_indexer_backend_cls(self):
-        return AscendMistralIndexerBackend
+        from .prefix_serving_candidate import MistralPrefixIndexerBackend
+
+        return MistralPrefixIndexerBackend
 
 
 class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
