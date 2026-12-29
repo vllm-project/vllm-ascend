@@ -30,7 +30,9 @@ def make_scheduler(compress_ratio):
     scheduler.pcp_size = scheduler.dcp_size = 1
     group = KVCacheGroup.from_layers({"attention": FullAttentionManager.layer_config(spec)})
     scheduler.group_transfer_info = [scheduler._get_group_transfer_info(group)]
-    scheduler.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(hash_block_size=32))
+    scheduler.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(hash_block_size=32), num_hash_lookahead_tokens=0
+    )
     return scheduler
 
 

@@ -119,6 +119,7 @@ def test_push_retains_source_blocks_and_prefix_origin(chosen, range_load, num_ex
         pytest.skip("Range loading was introduced by vLLM #54240")
     classes = facade()
     push = object.__new__(classes["MooncakePushConnector"])
+    push.requires_full_blocks_on_update_after_alloc = True
     scheduler = SimpleNamespace(kv_transfer_config=SimpleNamespace(is_kv_producer=True), _reqs_need_send_layerwise={})
     scope = execute(
         "kv_p2p/mooncake/push_scheduler.py",

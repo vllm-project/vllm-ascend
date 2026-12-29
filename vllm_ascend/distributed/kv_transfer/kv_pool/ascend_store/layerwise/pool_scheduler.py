@@ -357,7 +357,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             if token_len <= 0:
                 return 0
         if self.cache_coordinator is not None:
-            if self.use_eagle:
+            if self.use_eagle and not self.num_hash_lookahead_tokens:
                 final_block_start = (request.num_tokens - 1) // self.lcm_block_size * self.lcm_block_size
                 token_len = min(token_len, final_block_start)
                 if token_len <= 0:
