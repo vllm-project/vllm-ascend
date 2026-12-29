@@ -321,6 +321,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     - `--quantization ascend` enables Ascend quantization for the W8A8 model used in this example.
     - `--compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'` enables the hybrid full and piecewise ACLGraph mode.
     - `--enable-auto-tool-choice` and `--tool-call-parser qwen3_xml` enable automatic tool selection and parse Qwen tool calls into OpenAI-compatible `tool_calls` responses.
+
 === "A3 Series"
 
     ```shell
