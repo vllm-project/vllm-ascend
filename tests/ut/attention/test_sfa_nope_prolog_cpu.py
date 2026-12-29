@@ -346,19 +346,21 @@ def test_glm_prefill_prolog_dispatch(state, monkeypatch, dim, tokens, mode, use_
     if mode == "old_runner":
         prepare.side_effect = TypeError("unexpected keyword argument 'prepare'")
     elif mode == "missing_runner":
-        prepare.return_value = None
+        prepare.side_effect = KeyError("unregistered kernel_id")
     flash = Mock()
-    glm = None if mode == "missing_package" else SimpleNamespace(mla_prolog_v3=flash)
-    if mode == "missing_op":
-        glm = SimpleNamespace()
-    elif mode == "old_op":
+    glm = SimpleNamespace(flash_kda=Mock())
+    if mode == "old_op":
         glm.mla_prolog_v3 = lambda token_x: None
-    monkeypatch.setitem(sys.modules, "flashinfer.glm", glm)
+    elif mode != "missing_op":
+        glm.mla_prolog_v3 = flash
+    package = None if mode == "missing_package" else SimpleNamespace(glm=glm)
+    monkeypatch.setitem(sys.modules, "flashinfer", package)
     monkeypatch.setitem(sys.modules, "flashinfer.runtime", runtime)
     monkeypatch.setitem(sys.modules, "flashinfer.runtime.runner", SimpleNamespace(selected_runner=prepare))
     impl._glm_prefill_prolog = impl._resolve_glm_prefill_prolog()
-    if mode == "a5":
+    if mode in ("a5", "missing_op", "missing_package"):
         runtime.current_hardware.assert_not_called()
+        prepare.assert_not_called()
 
     npu = state.scope["torch_npu"]
     npu.npu = SimpleNamespace(is_current_stream_capturing=lambda: mode == "capture")

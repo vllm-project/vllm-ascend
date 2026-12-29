@@ -126,7 +126,13 @@ def _load_glm_prefill_prolog() -> Callable | None:
     from inspect import signature
 
     try:
-        from flashinfer.glm import mla_prolog_v3
+        from flashinfer import glm
+
+        # The GLM namespace predates MLA Prolog V3 in flashinfer-ascend wheels.
+        mla_prolog_v3 = getattr(glm, "mla_prolog_v3", None)
+        if not callable(mla_prolog_v3):
+            return None
+
         from flashinfer.runtime import current_hardware
         from flashinfer.runtime.runner import selected_runner
 
@@ -136,7 +142,7 @@ def _load_glm_prefill_prolog() -> Callable | None:
         kernel_id = f"ascendc/glm/mla_prolog_v3/native/{soc}"
         # Older wheels may export the operator without supporting a pinned kernel.
         signature(mla_prolog_v3).bind_partial(kernel_id=kernel_id)
-        if selected_runner(kernel_id, prepare=True) is None:
+        if not callable(selected_runner(kernel_id, prepare=True)):
             return None
     except ImportError:
         return None
