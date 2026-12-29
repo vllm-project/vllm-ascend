@@ -1340,6 +1340,9 @@ def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(query_rows
     positions = query_rows * topk
     union = min(positions, hot_size)
     torch.ops._C_ascend.hisparse_resolver_validate_scratch(hot_size, union)
+    size = torch.ops._C_ascend.hisparse_resolver_workspace_size(hot_size, union, query_rows)
+    assert (size > 0) == (union < 16384)
+    workspace = torch.empty(size, dtype=torch.uint8, device="npu") if size else None
     blocks = hot_size // block + 1
     indices = (torch.arange(positions, dtype=torch.int32) % union).view(query_rows, topk).npu()
     requests = torch.zeros(query_rows, dtype=torch.int32, device="npu")
@@ -1359,7 +1362,7 @@ def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(query_rows
     stream = torch.Stream(device="npu") if cross_stream else None
     ready = torch.Event() if cross_stream else None
 
-    def resolve_once():
+    def resolve_once(scratch=workspace):
         _resolve_op()(
             indices,
             table,
@@ -1388,7 +1391,14 @@ def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(query_rows
             block,
             union,
             blocks * block if compact else 0,
+            workspace=scratch,
         )
+
+    if compact and size:
+        with pytest.raises(RuntimeError, match="Insufficient workspace"):
+            resolve_once(workspace[:1])
+        with pytest.raises(RuntimeError, match="contiguous bytes"):
+            resolve_once(workspace[::2])
 
     def forward():
         if stream is None:
