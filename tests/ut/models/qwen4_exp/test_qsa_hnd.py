@@ -21,10 +21,10 @@ from vllm_ascend.ops.triton.qwen4_exp import qsa as triton_qsa
     ],
 )
 def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_shape: tuple[int, ...]) -> None:
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheTensor
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
     from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
@@ -35,7 +35,7 @@ def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_
     block_stride = (manager_block_size // kernel_size) * 2 * page_bytes
     backing = torch.zeros(num_blocks * block_stride, dtype=torch.int8)
     layer_name = "language_model.model.layers.3.self_attn.attn"
-    main_spec = FullAttentionSpec(
+    main_spec = AttentionSpec(
         block_size=manager_block_size,
         num_kv_heads=heads,
         head_size=head_size,
@@ -53,7 +53,7 @@ def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_
                 offset=0,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec([layer_name], main_spec)],
+        kv_cache_groups=[KVCacheGroup.from_layers({layer_name: FullAttentionManager.layer_config(main_spec)})],
     )
     attn_groups = [
         SimpleNamespace(
@@ -199,11 +199,11 @@ def test_qsa_store_cache_rows_passes_1d_grid_and_strides(monkeypatch, is_hnd: bo
 
 
 def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_override(monkeypatch) -> None:
-    from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+    from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager, MambaManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec, MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
-    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, KVCacheGroupSpec
     from vllm_ascend.models.qwen4_exp.cache_config import get_qwen4_exp_kv_cache_config
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend
     from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
@@ -211,19 +211,20 @@ def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_overr
     # Ensure no environment override requests HND.
     monkeypatch.setattr("vllm.envs.VLLM_KV_CACHE_LAYOUT", "NHD")
 
-    main_spec = FullAttentionSpec(
+    main_spec = AttentionSpec(
         block_size=256,
         num_kv_heads=2,
         head_size=64,
         head_size_v=64,
         dtype=torch.bfloat16,
     )
-    raw_spec = CircularBufferSpec(
+    raw_spec = AttentionSpec(
         block_size=8,
         num_kv_heads=1,
         head_size=32,
         head_size_v=0,
         dtype=torch.bfloat16,
+        dcp_sharded=False,
     )
     compressed_spec = MLAAttentionSpec(
         block_size=256,
@@ -242,10 +243,10 @@ def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_overr
     compressed_layer = "language_model.model.layers.3.self_attn.indexer.compressed_key_cache"
     gdn_layer = "language_model.model.layers.0.linear_attn"
     kv_cache_groups = [
-        KVCacheGroupSpec([qsa_layer], main_spec),
-        KVCacheGroupSpec([raw_layer], raw_spec),
-        KVCacheGroupSpec([compressed_layer], compressed_spec),
-        KVCacheGroupSpec([gdn_layer], gdn_spec),
+        KVCacheGroup.from_layers({qsa_layer: FullAttentionManager.layer_config(main_spec)}),
+        KVCacheGroup.from_layers({raw_layer: CircularBufferManager.layer_config(raw_spec)}),
+        KVCacheGroup.from_layers({compressed_layer: FullAttentionManager.layer_config(compressed_spec)}),
+        KVCacheGroup.from_layers({gdn_layer: MambaManager.layer_config(gdn_spec)}),
     ]
     vllm_config = SimpleNamespace(
         additional_config={},

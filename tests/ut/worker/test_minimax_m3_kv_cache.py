@@ -9,16 +9,10 @@ import torch
 from vllm.config import KVTransferConfig
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core import kv_cache_config_builder as builder_module
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    SlidingWindowSpec,
-    get_group_layer_layouts,
-)
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -51,7 +45,7 @@ def test_indexer_views_split_scheduler_blocks_into_kernel_pages(
     config = KVCacheConfig(
         num_blocks=2,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
+        kv_cache_groups=[KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec)})],
     )
     group = SimpleNamespace(
         kernel_block_size=None,
@@ -91,20 +85,16 @@ def _minimax_groups(config, tp):
         num_kv_heads=1, head_dim=128, kv_cache_torch_dtype=torch.bfloat16, kv_cache_dtype="auto"
     )
     shards = tp if config.attention_config.indexer_decode_cp else 1
-    specs = {
-        "main": MiniMaxM3SparseAttention.get_kv_cache_spec(attention, config),
-        "draft": SlidingWindowSpec(block_size=128, sliding_window=128, **args),
-        "main.index_cache": AscendSFAIndexerCacheSpec(
-            block_size=128 * shards, indexer_cp_size=shards, max_tp_shards=shards, **args
+    main = MiniMaxM3SparseAttention.get_kv_cache_config(attention, config)
+    assert main.spec.block_size == (128 * shards if config.scheduler_config.disable_hybrid_kv_cache_manager else 128)
+    layers = {
+        "main": main,
+        "draft": SlidingWindowManager.layer_config(AttentionSpec(block_size=128, **args), sliding_window=128),
+        "main.index_cache": FullAttentionManager.layer_config(
+            AscendSFAIndexerCacheSpec(block_size=128 * shards, indexer_cp_size=shards, max_tp_shards=shards, **args)
         ),
     }
-    assert specs["main"].block_size == (
-        128 * shards if config.scheduler_config.disable_hybrid_kv_cache_manager else 128
-    )
-    draft = specs["draft"]
-    specs = {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
-    specs["draft"] = SlidingWindowManager.layer_config(draft, sliding_window=128)
-    return AscendKVCacheConfigBuilder().get_kv_cache_groups(config, specs, resolve_dcp_interleave=False)
+    return AscendKVCacheConfigBuilder().get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
 
 
 def _config(tp, max_len):
@@ -163,15 +153,12 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
             block_size=1024, indexer_cp_size=4, num_kv_heads=1, head_size=64, dtype=torch.int8
         ),
         "c8": AscendMiniMaxM3Int8CacheSpec(**args, dtype=torch.int8),
-        **{f"bf16.{i}": FullAttentionSpec(**args, dtype=torch.bfloat16) for i in range(6)},
-        **{
-            f"draft.{i}": SlidingWindowSpec(**args, dtype=torch.bfloat16, sliding_window=4096, is_draft=True)
-            for i in range(5)
-        },
+        **{f"bf16.{i}": AttentionSpec(**args, dtype=torch.bfloat16) for i in range(6)},
+        **{f"draft.{i}": AttentionSpec(**args, dtype=torch.bfloat16) for i in range(5)},
     }
     layers = {
-        name: replace(SlidingWindowManager.layer_config(spec, sliding_window=spec.sliding_window), is_draft=True)
-        if isinstance(spec, SlidingWindowSpec)
+        name: replace(SlidingWindowManager.layer_config(spec, sliding_window=4096), is_draft=True)
+        if name.startswith("draft.")
         else FullAttentionManager.layer_config(spec)
         for name, spec in specs.items()
     }
@@ -236,7 +223,7 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
     config.cache_config.get_resolved_kv_cache_layout = lambda: layout
     shards = tp if enabled else 1
     groups = _minimax_groups(config, tp)
-    layouts = {name: spec for group in groups for name, spec in get_group_layer_layouts(group).items()}
+    layouts = {name: spec for group in groups for name, spec in group.kv_cache_specs.items()}
     by_name = {name: group for group in groups for name in group.layer_names}
     page_bytes = 128 * 128 * torch.bfloat16.itemsize
     if not hybrid:
@@ -248,7 +235,8 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
         }
     else:
         assert by_name["draft"] is not by_name["main"]
-        assert layouts["main"].block_size == layouts["draft"].block_size == layouts["draft"].sliding_window == 128
+        assert layouts["main"].block_size == layouts["draft"].block_size == 128
+        assert by_name["draft"].manager_config.params.sliding_window == 128
         assert issubclass(by_name["main"].manager_cls, FullAttentionManager)
         assert issubclass(by_name["draft"].manager_cls, SlidingWindowManager)
         if layout == KVCacheLayout.LBNHC:

@@ -11,6 +11,7 @@ like every other group so per-id spans of different groups can only
 intersect at identical block ids.
 """
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -20,16 +21,8 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, KVCacheLayerConfig
 
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-    get_group_layer_layouts,
-)
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.step5.cache_config import (
     _padded_page,
@@ -40,22 +33,6 @@ from vllm_ascend.models.step5.cache_config import (
     is_step5_groups,
     is_step5_kv_cache_spec,
 )
-
-
-def _manager_groups(groups):
-    converted = []
-    for group in groups:
-        configs = {}
-        for name, spec in get_group_layer_layouts(group).items():
-            if isinstance(spec, SlidingWindowSpec):
-                configs[name] = SlidingWindowManager.layer_config(spec, sliding_window=spec.sliding_window)
-            elif isinstance(spec, CircularBufferSpec):
-                configs[name] = CircularBufferManager.layer_config(spec)
-            else:
-                configs[name] = FullAttentionManager.layer_config(spec)
-        converted.append(KVCacheGroup.from_layers(configs, host_resident=group.host_resident))
-    return converted
-
 
 BLOCK = 128
 # 96 KiB main DSA page: 2 (k+v) x 4 kv heads x 48 head_size x bf16 x 128 tok.
@@ -75,8 +52,8 @@ SUMMARY0 = f"{L0}.sparse_summary_cache"
 SUMMARY2 = f"{L2}.sparse_summary_cache"
 
 
-def _main_spec() -> FullAttentionSpec:
-    return FullAttentionSpec(
+def _main_spec() -> AttentionSpec:
+    return AttentionSpec(
         block_size=BLOCK,
         num_kv_heads=4,
         head_size=48,
@@ -85,19 +62,8 @@ def _main_spec() -> FullAttentionSpec:
     )
 
 
-def _sw_spec() -> SlidingWindowSpec:
-    return SlidingWindowSpec(
-        block_size=BLOCK,
-        num_kv_heads=4,
-        head_size=48,
-        head_size_v=48,
-        dtype=torch.bfloat16,
-        sliding_window=4096,
-    )
-
-
-def _summary_spec() -> FullAttentionSpec:
-    return FullAttentionSpec(
+def _summary_spec() -> AttentionSpec:
+    return AttentionSpec(
         block_size=BLOCK,
         num_kv_heads=1,
         head_size=16,
@@ -105,46 +71,45 @@ def _summary_spec() -> FullAttentionSpec:
     )
 
 
-def _ring_spec() -> CircularBufferSpec:
-    return CircularBufferSpec(
+def _ring_spec() -> AttentionSpec:
+    return AttentionSpec(
         block_size=BLOCK,
         num_kv_heads=1,
         head_size=384,
         head_size_v=0,
         dtype=torch.bfloat16,
+        dcp_sharded=False,
         block_stride_alignment=RING_ALIGNMENT,
     )
 
 
-def _step5_kv_cache_spec() -> dict[str, KVCacheSpec]:
+def _step5_layer_configs() -> dict[str, KVCacheLayerConfig]:
     """Two DSA layers with summaries, one sliding-window layer, one ring."""
     return {
-        L0: _main_spec(),
-        L2: _main_spec(),
-        L1: _sw_spec(),
-        SUMMARY0: _summary_spec(),
-        SUMMARY2: _summary_spec(),
-        RING: _ring_spec(),
+        L0: FullAttentionManager.layer_config(_main_spec()),
+        L2: FullAttentionManager.layer_config(_main_spec()),
+        L1: SlidingWindowManager.layer_config(_main_spec(), sliding_window=4096),
+        SUMMARY0: FullAttentionManager.layer_config(_summary_spec()),
+        SUMMARY2: FullAttentionManager.layer_config(_summary_spec()),
+        RING: CircularBufferManager.layer_config(_ring_spec()),
     }
 
 
-def _fake_orig_get_kv_cache_groups(vllm_config, kv_cache_spec):
+def _fake_orig_get_kv_cache_groups(vllm_config, kv_cache_spec: dict[str, KVCacheLayerConfig]) -> list[KVCacheGroup]:
     """Upstream-style grouping: full layers together, one SW group."""
     assert all(not name.endswith((".csa_tail_ring", ".sparse_summary_cache")) for name in kv_cache_spec)
-    full = [name for name, spec in kv_cache_spec.items() if type(spec) is FullAttentionSpec]
-    sliding = [name for name, spec in kv_cache_spec.items() if isinstance(spec, SlidingWindowSpec)]
-    groups = []
+    full = {name: cfg for name, cfg in kv_cache_spec.items() if cfg.manager_cls is FullAttentionManager}
+    sliding = {name: cfg for name, cfg in kv_cache_spec.items() if cfg.manager_cls is SlidingWindowManager}
+    groups: list[KVCacheGroup] = []
     if full:
-        uniform = UniformTypeKVCacheSpecs.from_specs({name: kv_cache_spec[name] for name in full})
-        groups.append(KVCacheGroupSpec(full, uniform))
+        groups.append(KVCacheGroup.from_layers(full))
     if sliding:
-        uniform = UniformTypeKVCacheSpecs.from_specs({name: kv_cache_spec[name] for name in sliding})
-        groups.append(KVCacheGroupSpec(sliding, uniform))
+        groups.append(KVCacheGroup.from_layers(sliding))
     return groups
 
 
-def _planned_groups() -> list[KVCacheGroupSpec]:
-    groups = get_step5_kv_cache_groups(None, _step5_kv_cache_spec(), _fake_orig_get_kv_cache_groups)
+def _planned_groups() -> list[KVCacheGroup]:
+    groups = get_step5_kv_cache_groups(None, _step5_layer_configs(), _fake_orig_get_kv_cache_groups)
     assert groups is not None
     return groups
 
@@ -173,34 +138,32 @@ def _planner_vllm_config():
 
 
 def test_is_step5_detection_matches_aux_suffixes() -> None:
-    assert is_step5_kv_cache_spec(_step5_kv_cache_spec())
-    assert is_step5_kv_cache_spec({RING: _ring_spec()})
-    assert is_step5_kv_cache_spec({SUMMARY0: _summary_spec()})
-    assert not is_step5_kv_cache_spec({L0: _main_spec(), L1: _sw_spec()})
+    configs = _step5_layer_configs()
+    assert is_step5_kv_cache_spec(configs)
+    assert is_step5_kv_cache_spec({RING: configs[RING]})
+    assert is_step5_kv_cache_spec({SUMMARY0: configs[SUMMARY0]})
+    assert not is_step5_kv_cache_spec({L0: configs[L0], L1: configs[L1]})
 
     assert is_step5_groups(_planned_groups())
-    assert not is_step5_groups([KVCacheGroupSpec([L0], _main_spec())])
+    assert not is_step5_groups([KVCacheGroup.from_layers({L0: configs[L0]})])
 
 
 def test_grouping_merges_summary_into_parent_group_and_keeps_ring_separate() -> None:
     groups = _planned_groups()
 
     assert [group.layer_names for group in groups] == [
-        # Parents lead the merged group so the scheduler representative spec
-        # is the DSA FullAttentionSpec, not the 4 KiB summary.
+        # Parents lead the merged group so representative-spec lookups land on
+        # the DSA layer, not the 4 KiB summary.
         [L0, L2, SUMMARY0, SUMMARY2],
         [L1],
         [RING],
     ]
-    merged = groups[0].kv_cache_spec
-    assert isinstance(merged, UniformTypeKVCacheSpecs)
-    assert merged.kv_cache_specs[L0].page_size_bytes == MAIN_PAGE
-    assert merged.kv_cache_specs[SUMMARY0].page_size_bytes == SUMMARY_PAGE
-    # The ring keeps its own group and stays a CircularBufferSpec.
-    assert isinstance(groups[2].kv_cache_spec, UniformTypeKVCacheSpecs)
-    ring_spec = groups[2].kv_cache_spec.kv_cache_specs[RING]
-    assert isinstance(ring_spec, CircularBufferSpec)
-    assert ring_spec.page_size_bytes == RING_PAGE
+    assert groups[0].manager_cls is FullAttentionManager
+    assert groups[0].kv_cache_specs[L0].page_size_bytes == MAIN_PAGE
+    assert groups[0].kv_cache_specs[SUMMARY0].page_size_bytes == SUMMARY_PAGE
+    # The ring keeps its own circular-buffer group.
+    assert groups[2].manager_cls is CircularBufferManager
+    assert groups[2].kv_cache_specs[RING].page_size_bytes == RING_PAGE
 
 
 def test_grouping_returns_none_without_step5_aux_layers() -> None:
@@ -210,20 +173,22 @@ def test_grouping_returns_none_without_step5_aux_layers() -> None:
         calls.append(kv_cache_spec)
         return []
 
-    specs = {L0: _main_spec(), L1: _sw_spec()}
-    assert get_step5_kv_cache_groups(None, specs, tracking_orig) is None
+    configs = _step5_layer_configs()
+    plain = {L0: configs[L0], L1: configs[L1]}
+    assert get_step5_kv_cache_groups(None, plain, tracking_orig) is None
     assert calls == []
 
 
 def test_grouping_isolates_orphan_summary_layers() -> None:
     orphan = "model.layers.9.self_attn.sparse_summary_cache"
-    specs = {
-        L0: _main_spec(),
-        SUMMARY0: _summary_spec(),
-        RING: _ring_spec(),
-        orphan: _summary_spec(),
+    configs = _step5_layer_configs()
+    subset = {
+        L0: configs[L0],
+        SUMMARY0: configs[SUMMARY0],
+        RING: configs[RING],
+        orphan: FullAttentionManager.layer_config(_summary_spec()),
     }
-    groups = get_step5_kv_cache_groups(None, specs, _fake_orig_get_kv_cache_groups)
+    groups = get_step5_kv_cache_groups(None, subset, _fake_orig_get_kv_cache_groups)
     assert groups is not None
     assert [group.layer_names for group in groups] == [
         [L0, SUMMARY0],
@@ -233,8 +198,8 @@ def test_grouping_isolates_orphan_summary_layers() -> None:
 
 
 def test_grouping_splits_aux_layers_with_mixed_geometry() -> None:
-    """Aux layers the wrapper cannot merge fall back to one group each."""
-    small = FullAttentionSpec(
+    """Aux layers that cannot share a block table fall back to one group each."""
+    small = AttentionSpec(
         block_size=64,
         num_kv_heads=1,
         head_size=16,
@@ -242,13 +207,14 @@ def test_grouping_splits_aux_layers_with_mixed_geometry() -> None:
     )
     orphan_a = "model.layers.8.self_attn.sparse_summary_cache"
     orphan_b = "model.layers.9.self_attn.sparse_summary_cache"
-    specs = {
-        L0: _main_spec(),
-        SUMMARY0: _summary_spec(),
-        orphan_a: _summary_spec(),
-        orphan_b: small,
+    configs = _step5_layer_configs()
+    subset = {
+        L0: configs[L0],
+        SUMMARY0: configs[SUMMARY0],
+        orphan_a: FullAttentionManager.layer_config(_summary_spec()),
+        orphan_b: FullAttentionManager.layer_config(small),
     }
-    groups = get_step5_kv_cache_groups(None, specs, _fake_orig_get_kv_cache_groups)
+    groups = get_step5_kv_cache_groups(None, subset, _fake_orig_get_kv_cache_groups)
     assert groups is not None
     assert [group.layer_names for group in groups] == [
         [L0, SUMMARY0],
@@ -258,7 +224,7 @@ def test_grouping_splits_aux_layers_with_mixed_geometry() -> None:
 
 
 def test_padded_page_pads_to_block_stride_alignment() -> None:
-    odd = FullAttentionSpec(
+    odd = AttentionSpec(
         block_size=BLOCK,
         num_kv_heads=1,
         head_size=63,
@@ -282,16 +248,15 @@ def test_max_memory_usage_sums_group_demands_times_envelope() -> None:
     # DSA/summary group: 64 ids at 8192 tokens; SW saturates at its admission
     # cap cdiv(min(4095 + 8192, 8192), 128) + 1 = 65; ring holds 1 bucket.
     expected = (64 + 65 + 1) * (2 * MAIN_PAGE + 2 * SUMMARY_PAGE)
-    assert get_step5_max_memory_usage(vllm_config, _manager_groups(_planned_groups())) == expected
+    assert get_step5_max_memory_usage(vllm_config, _planned_groups()) == expected
 
 
 def test_max_memory_usage_skips_host_resident_groups() -> None:
     vllm_config = _vllm_config(max_model_len=8192)
     groups = _planned_groups()
-    sw_name, sw_spec = groups[1].layer_names, groups[1].kv_cache_spec
-    groups[1] = KVCacheGroupSpec(sw_name, sw_spec, host_resident=True)
+    groups[1] = replace(groups[1], host_resident=True)
     expected = (64 + 1) * (2 * MAIN_PAGE + 2 * SUMMARY_PAGE)
-    assert get_step5_max_memory_usage(vllm_config, _manager_groups(groups)) == expected
+    assert get_step5_max_memory_usage(vllm_config, groups) == expected
 
 
 def test_config_from_groups_aliases_one_envelope_backing() -> None:
@@ -329,7 +294,7 @@ def test_config_from_groups_ring_only_layout_stacks_from_byte_zero() -> None:
     # A ring-only layout: the ring IS the envelope, and its stack starts at
     # byte 0 like every other group -- no per-class start shift remains now
     # that the ring shares the attention stride class.
-    ring_group = KVCacheGroupSpec([RING], _ring_spec())
+    ring_group = KVCacheGroup.from_layers({RING: CircularBufferManager.layer_config(_ring_spec())})
     vllm_config = _vllm_config()
     config = get_step5_kv_cache_config_from_groups(vllm_config, [ring_group], num_blocks=3)
 
@@ -352,7 +317,7 @@ def test_builder_and_generic_planner_dispatch_step5_groups_to_step5_planner() ->
     planned = builder.get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=7)
     assert planned.num_blocks == 7
     expected_usage = (64 + 65 + 1) * envelope
-    assert planning._max_memory_usage_bytes_from_groups(builder, vllm_config, _manager_groups(groups)) == expected_usage
+    assert planning._max_memory_usage_bytes_from_groups(builder, vllm_config, groups) == expected_usage
 
 
 def test_builder_pool_bytes_keeps_default_layout_without_step5_aux_layers() -> None:
@@ -361,13 +326,16 @@ def test_builder_pool_bytes_keeps_default_layout_without_step5_aux_layers() -> N
     per-block bytes)."""
     builder = AscendKVCacheConfigBuilder.__new__(AscendKVCacheConfigBuilder)
     vllm_config = _planner_vllm_config()
+    configs = _step5_layer_configs()
 
-    plain_groups = [KVCacheGroupSpec([L0], _main_spec()), KVCacheGroupSpec([L1], _sw_spec())]
+    plain_groups = [KVCacheGroup.from_layers({L0: configs[L0]}), KVCacheGroup.from_layers({L1: configs[L1]})]
     assert builder._get_pool_bytes_per_block(vllm_config, plain_groups) is None
 
     # Adding one summary layer flips the same groups onto the step5 envelope.
-    merged = UniformTypeKVCacheSpecs.from_specs({L0: _main_spec(), SUMMARY0: _summary_spec()})
-    step_groups = [KVCacheGroupSpec([L0, SUMMARY0], merged), KVCacheGroupSpec([L1], _sw_spec())]
+    step_groups = [
+        KVCacheGroup.from_layers({L0: configs[L0], SUMMARY0: configs[SUMMARY0]}),
+        KVCacheGroup.from_layers({L1: configs[L1]}),
+    ]
     assert builder._get_pool_bytes_per_block(vllm_config, step_groups) == MAIN_PAGE + SUMMARY_PAGE
 
 
@@ -379,11 +347,9 @@ def test_step5_builder_characterization() -> None:
     vllm_config.cache_config.get_resolved_kv_cache_layout = lambda: SimpleNamespace(
         is_layer_compact=True, is_block_compact=True, is_block_outermost=False
     )
-    from tests.ut.kvpp_utils import make_layer_cache_configs
 
-    specs = _step5_kv_cache_spec()
     builder = AscendKVCacheConfigBuilder()
-    inputs = make_layer_cache_configs(specs)
+    inputs = _step5_layer_configs()
     groups = builder.get_kv_cache_groups(vllm_config, inputs)
     plan = builder.get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=3)
 
