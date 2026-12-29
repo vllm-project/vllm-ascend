@@ -1,0 +1,35 @@
+--- a/vllm_ascend/ops/layernorm.py
++++ b/vllm_ascend/ops/layernorm.py
+@@ -120,6 +120,23 @@
+
+
+ class AscendGemmaRMSNorm(GemmaRMSNorm):
++    def _static_gamma28(self):
++        if torch.compiler.is_compiling():
++            if hasattr(self, "_gamma28_value"):
++                return self._gamma28_value
++            return 1.0 + self.weight
++        # Explicitly limited to immutable inference weights. Never cache during capture.
++        w = self.weight
++        if torch.is_grad_enabled() or w.device.type != "npu" or w.dtype != torch.bfloat16:
++            return 1.0 + w
++        key = (w.data_ptr(), None if w.is_inference() else w._version, w.device, w.shape)
++        if getattr(self, "_gamma28_key", None) != key:
++            if torch.npu.is_current_stream_capturing():
++                return 1.0 + w
++            self._gamma28_value = 1.0 + w
++            self._gamma28_key = key
++        return self._gamma28_value
++
+     def forward_oot(
+         self,
+         x: torch.Tensor,
+@@ -128,7 +145,7 @@
+         import torch_npu
+
+         if residual is not None:
+-            x, _, residual = torch_npu.npu_add_rms_norm(x, residual, 1.0 + self.weight, self.variance_epsilon)
++            x, _, residual = torch_npu.npu_add_rms_norm(x, residual, self._static_gamma28(), self.variance_epsilon)
+             return x, residual
+
+         x = DeviceOperator.npu_gemma_rms_norm(x, self.weight, self.variance_epsilon)
