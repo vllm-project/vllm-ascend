@@ -181,7 +181,7 @@ class QSFAGather:
         # cache. In particular, TP8 must not borrow the wheel's evictable pad
         # buffer. Query, output and scratch then all come from the graph pool.
         query = _pack_query(q, rope) if capturing else torch.cat((q, rope), dim=-1)
-        keepalive = [] if capturing else None
+        keepalive: list[object] | None = [] if capturing else None
         out = self.gather_qsfa_kernel(
             query,
             host_cache.data_ptr(),

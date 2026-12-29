@@ -50,12 +50,10 @@ def prepare_mla_scales(owner):
         return None
     fused_scale = getattr(getattr(owner, "fused_qkv_a_proj", None), "weight_scale", None)
     uq_scale = getattr(getattr(owner, "q_proj", None), "weight_scale", None)
-    sources = (
-        getattr(owner, "weight_dq_scale", None),
-        getattr(owner, "weight_uq_qr_scale", None),
-        getattr(owner, "weight_dkv_kr_scale", None),
-    )
-    if fused_scale is None or uq_scale is None or any(scale is None for scale in sources):
+    dq = getattr(owner, "weight_dq_scale", None)
+    uq_qr = getattr(owner, "weight_uq_qr_scale", None)
+    dkv_kr = getattr(owner, "weight_dkv_kr_scale", None)
+    if fused_scale is None or uq_scale is None or dq is None or uq_qr is None or dkv_kr is None:
         return None
     fused = fused_scale.detach()
     uq = uq_scale.detach()
@@ -64,7 +62,7 @@ def prepare_mla_scales(owner):
     # Split once per physical layer. The detached UQ view retains its storage.
     rank = owner.q_lora_rank
     packed = tuple(t.contiguous().view(torch.float8_e8m0fnu) for t in (fused[:, :rank], uq, fused[:, rank:]))
-    return tuple(_storage(t.view(torch.float8_e8m0fnu)) for t in sources), packed
+    return tuple(_storage(t.view(torch.float8_e8m0fnu)) for t in (dq, uq_qr, dkv_kr)), packed
 
 
 def mla_weight_scales(owner, dq, uq, dkv):

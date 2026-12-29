@@ -175,7 +175,7 @@ class TestGlm54Catlass(unittest.TestCase):
         rope = self.rope.repeat(1, 8, 1)
         executor = Mock()
         compiled = ref(executor)
-        temporaries = []
+        temporaries: list[ref[torch.Tensor]] = []
 
         def launch(packed, *args, keepalive, **kwargs):
             out = packed[..., :512].contiguous()

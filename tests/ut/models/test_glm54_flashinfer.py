@@ -116,7 +116,7 @@ class TestFlashInferGLM54(unittest.TestCase):
         config = NS(jit_disabled=Mock(return_value=False))
         with (
             patch.object(fi, "get_current_hardware_profile") as profile,
-            patch.dict(sys.modules, {"flashinfer.config": config, "catlass.tla": NS()}),
+            patch.dict(sys.modules, {"flashinfer.config": config}),
         ):
             for supported, disabled, installed in (
                 (True, False, True),
@@ -124,10 +124,12 @@ class TestFlashInferGLM54(unittest.TestCase):
                 (True, True, True),
                 (True, False, False),
             ):
-                with self.subTest(supported=supported, disabled=disabled, installed=installed):
+                with (
+                    self.subTest(supported=supported, disabled=disabled, installed=installed),
+                    patch.dict(sys.modules, {"catlass.tla": NS() if installed else None}),
+                ):
                     profile.return_value.supports.return_value = supported
                     config.jit_disabled.return_value = disabled
-                    sys.modules["catlass.tla"] = NS() if installed else None
                     fi.catlass_available.cache_clear()
                     self.assertEqual(fi.catlass_available(), supported and not disabled and installed)
 

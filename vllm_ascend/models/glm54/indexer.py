@@ -136,7 +136,10 @@ class Glm54IndexerBackend(AscendSFAIndexerBackend):
         spec = super()._build_cache_spec(source, vllm_config)
         if not self.enable_sparse_li_mxfp8:
             return spec
-        return replace(spec, dtype=torch.float8_e4m3fn, scale_dim=self.head_dim // 32, scale_dtype=torch.float8_e8m0fnu)
+        # The dtype field is inherited from vLLM's AttentionSpec.
+        return replace(  # type: ignore[call-arg]
+            spec, dtype=torch.float8_e4m3fn, scale_dim=self.head_dim // 32, scale_dtype=torch.float8_e8m0fnu
+        )
 
     def _quantize_transformed_li_tensor(self, x, *, defer_scale_cast=False):
         if not self.enable_sparse_li_mxfp8:
