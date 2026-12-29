@@ -13,9 +13,9 @@ Our solution aims to minimize the impact of these pauses. EPLB feature provides 
 
 #### Why EPLB Can Degrade Performance at Low Load
 
-When redundant experts are configured (`num_redundant_experts > 0`), each EP rank hosts `r = num_redundant_experts / EP` additional physical expert slots and reads `r / E_loc` more expert weights from HBM on every MoE step (even in `mode="static"` with zero migration overhead).
+When redundant experts are configured (`num_redundant_experts > 0`), each expert-parallel (`EP`) rank hosts `r = num_redundant_experts / EP` extra physical expert slots and reads `r / E_loc` more expert weights from HBM on every MoE step (where `E_loc` is the base number of experts per die), even in `mode="static"` with zero migration overhead.
 In the memory-bound low-load regime, the hottest rank is still bounded by weight loading rather than compute, so extra redundant slots add HBM weight-read traffic without reducing step latency.
-Redundant EPLB starts delivering net speedup only once the hottest rank enters the compute-bound regime (or cross-node all-to-all Incast bandwidth limit) and straggler reduction outweighs the extra weight-loading cost.
+Redundant EPLB delivers net speedup only once the hottest rank enters the compute-bound regime (or hits a cross-node all-to-all Incast bandwidth limit) and straggler reduction outweighs the extra weight-loading cost.
 
 #### Quantitative Break-Even Estimate
 
@@ -31,9 +31,11 @@ B_loc,crit = (E / EP + r) * M_ridge / (rho_0 * k)
 ```
 
 - `E`: total routed experts per MoE layer; `k`: active routed experts per token (`top_k`).
-- `EP`: expert parallel size (`E / EP` is the base number of experts per die `E_loc`); `r`: redundant expert slots added per die (`num_redundant_experts / EP`, non-negative integer).
-- `rho_0`: pre-EPLB **rank-level** peak-to-mean token load ratio (`max_rank_tokens / mean_rank_tokens >= 1`). Measure it on your target workload by temporarily enabling `--eplb-config.log_balancedness true` and taking `rho_0 = 1 / balancedness` (averaged over steady-state MoE layers).
-- `M_ridge`: single-expert compute-to-bandwidth ridge point (`tokens / expert`), approximated by `P_eff * b_w / (2 * B_eff)` (where `b_w` is bytes per weight parameter, and the factor `2` comes from `1 MAC = 2 FLOPs`):
+- `EP`: expert parallel size (`E_loc = E / EP` is the base number of experts per die); `r`: redundant expert slots added per die (`num_redundant_experts / EP`, non-negative integer).
+- `rho_0`: pre-EPLB **rank-level** peak-to-mean token load ratio (`max_rank_tokens / mean_rank_tokens >= 1`). Measure it on your target workload with `--enable-eplb` (keeping `num_redundant_experts=0`) in either of two ways:
+    - Enable `--eplb-config.log_balancedness true`, and average `rho_0 = 1 / balancedness` across steady-traffic steps **before the first rearrangement** (roughly the first `step_interval / 4` steps by default, or with `step_interval` temporarily raised; each log line already aggregates all MoE layers).
+    - Set `additional_config.eplb_config.expert_placement_path` and read the `initial EPLB baseline peak_to_mean_ratio` logged before the first rearrangement (see the Placement Export section below).
+- `M_ridge`: single-expert compute-to-bandwidth ridge point (`tokens / expert`), approximated by `P_eff * b_w / (2 * B_eff)`, where `P_eff` is the effective per-die MoE compute throughput for that format (`FLOP/s`), `B_eff` is the effective per-die HBM bandwidth (`bytes/s`), `b_w` is the average bytes per weight parameter (including block-scale overhead for MXFP), and `2` comes from `1 MAC = 2 FLOPs`. Approximate reference values under typical effective MoE GEMM and HBM utilization:
 
 | Hardware (per die) | `W4A8` (INT) | `W8A8` (INT) | `W4A4 MXFP` | `W4A8 MXFP` | `W8A8 MXFP` | `BF16` |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -49,7 +51,9 @@ For production deployments, target `B_loc >= 1.15 * B_loc,crit` (roughly `>= 10%
     - High-load P nodes (large uncached prefill sequences) or high-load wide-EP D nodes where `B_loc` exceeds `B_loc,crit`.
     - Cross-node deployments over lower-bandwidth fabrics (such as RoCE), where all-to-all Incast congestion can make EPLB profitable earlier than the compute-only `B_loc,crit` estimate above.
 - **Not recommended (when `num_redundant_experts > 0`)**:
-    - Workloads clearly below `B_loc,crit`. As a quick rule of thumb for typical 256-expert Top-8 deployments, this roughly corresponds to P nodes with `< 1024` uncached input tokens per die, or D nodes with `> 8` experts per die (`> 16` on 950DT Products) or low per-die token load (`< 128` tokens).
+    - Workloads clearly below `B_loc,crit`. As a quick rule of thumb for typical 256-expert Top-8 deployments:
+        - **P nodes**: `< 1024` uncached input tokens per die under narrow EP (~32 experts per die, e.g., `EP = 8`); under wider EP (~8 experts per die, e.g., `EP = 32`), the threshold is much lower (roughly `100–430` tokens per die depending on hardware, format, and `rho_0`).
+        - **D nodes**: `> 8` experts per die (`> 16` on 950DT Products), or low per-die token load (`< 128` tokens).
     - HBM-constrained long-context decode workloads where reserving redundant expert slots reduces maximum achievable concurrency.
 - **Zero-redundancy placement (`num_redundant_experts = 0`, such as on Atlas A2)**:
     - Adds no extra weight-read traffic, so low-load regression is much smaller, though gains remain minimal while the hottest rank stays memory-bound.
