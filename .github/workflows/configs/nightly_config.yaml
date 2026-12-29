@@ -296,6 +296,10 @@ a5:
       - name: kv-pool-glm53-flash-w8a8-mxfp8-memcache-a5
         os: linux-a5-wlcb-8
         tests: tests/SIT/cases/features/kv_pool/test_glm53_flash_w8a8_mxfp8_memcache_a5.py
+      # A5 N14: GLM-5.3-Flash TP8 memcache layerwise + file-tier3 pool watch.
+      - name: a5-glm53-flash-memcache-ssd-130k
+        os: linux-a5-8
+        tests: tests/SIT/cases/features/kv_pool/test_glm53_flash_a5_n14.py
       - name: Kimi-K3-W4A8-E256-A5-GSM8K-First100
         os: linux-a5-8
         config_file_path: Kimi-K3-W4A8-E256-A5.yaml
