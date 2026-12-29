@@ -116,6 +116,8 @@ def test_dp_pcp_split_table_round_trip_preserves_query_and_head_order(runtime, m
         expected = ids[:, 0, 0].view(-1, 1, 1) * 100 + torch.arange(8).view(1, 8, 1)
         torch.testing.assert_close(output, expected)
         assert parallel.gather_engram_hashes(ids, dp_shared_memory=True) is ids
+
+
 @pytest.mark.parametrize(
     "dp_size,pcp_size,engram_size,counts,expected_slices",
     [
