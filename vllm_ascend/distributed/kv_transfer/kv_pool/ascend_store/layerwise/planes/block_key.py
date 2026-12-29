@@ -294,6 +294,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         result: dict[int, list[ReqMeta]] = {group: [] for group in range(worker.num_kv_cache_groups)}
         get_slots: list[tuple[ReqMeta, str, int, int | None]] = []
         tracker = worker._layerwise_session_tracker
+        windows = getattr(worker, "replicated_windows", ())
         worker._current_layerwise_request_ids = {request.req_id for request in requests}
         worker._current_layerwise_last_chunk_req_ids = {request.req_id for request in requests if request.is_last_chunk}
         for request in requests:
@@ -303,7 +304,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 if not worker.use_eagle and len(worker.cacheable_group_ids) == worker.num_kv_cache_groups:
                     cached_tokens = request.load_spec.pool_hit_tokens
             resident_prefix = (
-                self._retain_running_prefix
+                (self._retain_running_prefix or (windows and not worker.has_shared_kv))
                 and request.load_spec is None
                 and 0 < cached_tokens <= request.computed_prefix_tokens
             )
@@ -338,22 +339,33 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
 
                 if not resident_prefix:
                     start = request.load_spec.vllm_cached_tokens // block_size if request.load_spec is not None else 0
-                    load_end = min(len(ids), cached_tokens // block_size)
-                    entries = (
-                        [
-                            (key(index), index)
-                            for index in range(start, min(load_end, len(hashes)))
-                            if selected(load_mask, index)
-                        ]
-                        if request.load_spec is not None and request.load_spec.can_load
-                        else []
-                    )
+                    strict_window = group in windows
+                    load_end = cached_tokens // block_size
+                    if not strict_window:
+                        load_end = min(len(ids), load_end)
+                    entries = []
+                    if request.load_spec is not None and request.load_spec.can_load:
+                        end = load_end if strict_window else min(load_end, len(hashes))
+                        for index in range(start, end):
+                            if not selected(load_mask, index):
+                                continue
+                            if index >= len(hashes):
+                                raise RuntimeError(
+                                    f"Missing window hash: req={request.req_id} group={group} block={index}"
+                                )
+                            entries.append((key(index), index))
                     entries = tracker.prepare_load_entries(request.req_id, entries, group_id=group)
-                    entries = [
-                        (name, index)
-                        for name, index in entries
-                        if start <= index < load_end and selected(load_mask, index) and ids[index] != NULL_BLOCK_ID
-                    ]
+                    valid = []
+                    for name, index in entries:
+                        if not start <= index < load_end or not selected(load_mask, index):
+                            continue
+                        if strict_window and (index >= len(ids) or not 0 < ids[index] < worker.num_blocks):
+                            raise RuntimeError(
+                                f"Missing window destination: req={request.req_id} group={group} block={index}"
+                            )
+                        if ids[index] != NULL_BLOCK_ID:
+                            valid.append((name, index))
+                    entries = valid
                     view.transfer.load_block_keys = [None] * (max((index for _, index in entries), default=-1) + 1)
                     for name, index in entries:
                         view.transfer.load_block_keys[index] = name
@@ -439,4 +451,8 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                     request.req_id, ((name, index) for name, index in key_indices if name in started), group_id=group
                 )
         worker._open_layerwise_get_sessions(get_slots)
+        if windows and any(
+            index is not None and view.transfer.load_block_keys[index] is None for view, _, _, index in get_slots
+        ):
+            raise RuntimeError("Mooncake refusing incomplete hybrid prefix restore")
         return result

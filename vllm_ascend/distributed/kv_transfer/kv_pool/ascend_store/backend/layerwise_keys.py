@@ -79,6 +79,7 @@ class LayerwiseKeyBuilder:
     namespace: str = ""
     # PP stage owners per group. Groups absent here fall back to every stage.
     owner_stages: dict[int, tuple[int, ...]] = field(default_factory=dict)
+    replicated_windows: frozenset[int] = frozenset()
 
     def make_full_key(
         self,

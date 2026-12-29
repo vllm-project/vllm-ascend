@@ -5,6 +5,7 @@
 
 import unittest
 from itertools import product
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -12,12 +13,56 @@ import numpy as np
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
 from tests.ut.distributed.ascend_store import test_mooncake_hybrid as hybrid_tests
 from tests.ut.distributed.ascend_store import test_mooncake_pipeline as pipeline_tests
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_layerwise import replicated_window_groups
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import LoadSpec, ReqMeta
 
 
 class TestMooncakeDCP(unittest.TestCase):
+    def test_replicated_window_layout(self):
+        parallel = SimpleNamespace(
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=8,
+            decode_context_parallel_size=8,
+        )
+        transfer = SimpleNamespace(kv_role="kv_producer", kv_connector_extra_config={})
+        config = SimpleNamespace(parallel_config=parallel, kv_transfer_config=transfer)
+        main = SimpleNamespace(
+            ascend_layout_policy=SimpleNamespace(replicated_window_pooling=True), block_size=128, dcp_sharded=True
+        )
+        window = SimpleNamespace(manager_cls=SlidingWindowManager, dcp_sharded=False)
+        plan = SimpleNamespace(kv_cache_groups=[main, window])
+        for pcp, dcp in ((1, 1), (8, 1), (8, 8)):
+            parallel.prefill_context_parallel_size = pcp
+            parallel.decode_context_parallel_size = dcp
+            self.assertEqual(replicated_window_groups(config, plan, [128 * dcp, 128]), {1})
+        self.assertFalse(replicated_window_groups(config, plan, [1024, 1024]))
+        parallel.decode_context_parallel_size = 4
+        self.assertFalse(replicated_window_groups(config, plan, [512, 128]))
+        parallel.decode_context_parallel_size = 8
+        transfer.kv_connector_extra_config["layerwise_num_shared_buffers"] = 2
+        self.assertFalse(replicated_window_groups(config, plan, [1024, 128]))
+        transfer.kv_connector_extra_config.clear()
+        transfer.kv_role = "kv_consumer"
+        self.assertFalse(replicated_window_groups(config, plan, [1024, 128]))
+
+    def test_resident_main_prefix_extends_remote_hit(self):
+        scheduler = SimpleNamespace(
+            block_key_hybrid=True,
+            layerwise_keys=SimpleNamespace(replicated_windows={1}),
+            layerwise_offload=False,
+            _lookup_layerwise_with_coordinator=lambda request, length, local=0: length if local == 1024 else 0,
+        )
+        lookup = LayerwiseKVPoolScheduler._get_block_key_layerwise_hit_tokens
+        self.assertEqual(lookup(scheduler, object(), 2048, 1024), 2048)
+        scheduler.layerwise_offload = True
+        self.assertEqual(lookup(scheduler, object(), 2048, 1024), 0)
+
     @patch.dict("os.environ", {"VLLM_PP_LAYER_PARTITION": "3,4"})
     def test_roundtrip_requires_every_head_and_dcp_shard(self):
         for tp, pcp, dcp, mla in (

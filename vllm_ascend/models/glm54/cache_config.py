@@ -24,6 +24,9 @@ from vllm_ascend.core.kv_cache_interface import (
 class Glm54CacheLayoutPolicy:
     """Pack independent window groups over the full group's MLA prefix."""
 
+    # The main group owns the shards. Window groups are replicated on PCP ranks.
+    replicated_window_pooling = True
+
     @staticmethod
     def group_layers(vllm_config: VllmConfig, configs: dict[str, KVCacheLayerConfig]) -> list[KVCacheGroup]:
         return get_glm54_kv_cache_groups(vllm_config, configs)

@@ -374,6 +374,9 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         num_computed_tokens: int,
     ) -> int:
         if self.block_key_hybrid:
+            keys = getattr(self, "layerwise_keys", None)
+            if keys is not None and keys.replicated_windows and not self.layerwise_offload:
+                return self._lookup_layerwise_with_coordinator(request, token_len, num_computed_tokens)
             return self._lookup_layerwise_with_coordinator(request, token_len)
         return self._lookup_block_key_contiguous(request, token_len, num_computed_tokens)
 

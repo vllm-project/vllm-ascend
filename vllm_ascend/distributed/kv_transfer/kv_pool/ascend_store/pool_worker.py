@@ -1137,6 +1137,8 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
 
     def _group_tp_replication_factor(self, group_id: int) -> int:
         pcp_size = max(1, self.pcp_size)
+        if group_id in getattr(self, "replicated_windows", ()):
+            return pcp_size
         if self.use_kvpp or group_id in self.sharded_mamba_group_ids:
             return 1
         align_state = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]

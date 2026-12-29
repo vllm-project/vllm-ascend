@@ -2,3 +2,9 @@ pr: 29158
 entries:
   - category: bugfix
     text: Reduced long pauses during large prefix loads with layerwise KV transfers enabled in AscendStoreConnector.
+  - category: feature
+    text: >-
+      GLM-5.4 prefill workers can use Mooncake layerwise pooling with TP=1,
+      PP=1 and matching PCP and DCP sizes. Set `use_layerwise` to `true`
+      in `AscendStoreConnector` and leave `layerwise_num_shared_buffers`
+      unset to keep each layer's KV cache resident.

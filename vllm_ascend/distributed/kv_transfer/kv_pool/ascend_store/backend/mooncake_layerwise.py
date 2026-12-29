@@ -141,6 +141,33 @@ def validate_pp_groups(
         )
 
 
+def replicated_window_groups(config: Any, plan: KVCacheConfig, spans: list[int]) -> frozenset[int]:
+    """Recognize a resident prefill layout with one main group and overlaid windows."""
+    groups = getattr(plan, "kv_cache_groups", ())
+    if len(groups) < 2 or len(groups) != len(spans):
+        return frozenset()
+    main = groups[0]
+    policy = getattr(main, "ascend_layout_policy", None)
+    if getattr(policy, "replicated_window_pooling", False) is not True:
+        return frozenset()
+    parallel = config.parallel_config
+    transfer = config.kv_transfer_config
+    dcp = parallel.decode_context_parallel_size
+    if (
+        transfer.kv_role != "kv_producer"
+        or transfer.kv_connector_extra_config.get("layerwise_num_shared_buffers") is not None
+        or parallel.tensor_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+        or (dcp > 1 and (parallel.prefill_context_parallel_size != dcp or not main.dcp_sharded))
+        or spans != [main.block_size * dcp] + [main.block_size] * (len(groups) - 1)
+    ):
+        return frozenset()
+    for group in groups[1:]:
+        if not issubclass(group.manager_cls, SlidingWindowManager) or (dcp > 1 and group.dcp_sharded):
+            return frozenset()
+    return frozenset(range(1, len(groups)))
+
+
 def validate_dcp_groups(kv_cache_config: KVCacheConfig) -> None:
     """Reject cache groups that cannot be sharded across DCP ranks."""
     groups: Sequence[KVCacheGroup] = kv_cache_config.kv_cache_groups

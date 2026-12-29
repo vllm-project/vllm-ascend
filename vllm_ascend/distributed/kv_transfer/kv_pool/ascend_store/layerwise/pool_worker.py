@@ -178,6 +178,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if self.layerwise_backend is not None and self.layerwise_data_plane is not None
             else None
         )
+        self.replicated_windows = self.layerwise_keys.replicated_windows if self.layerwise_keys else frozenset()
         # The plane routes the plane-specific parts of each transfer step; it
         # resolves worker helpers at call time, so post-init flag adjustments
         # in tests keep affecting it.
@@ -817,6 +818,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if not is_kv_save_role(self.kv_role, self.save_decode_cache):
             return False
 
+        if getattr(self, "replicated_windows", ()):
+            return self._group_uses_dcp_keys(group_id) or self.pcp_rank == 0
+
         # With PCP, the block mask selects a writer among replicas that share keys.
         if self.pcp_size > 1 and not self._group_uses_dcp_keys(group_id):
             return True
@@ -834,6 +838,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def _layerwise_save_mask(self, keys: Iterable[str], group_id: int = 0) -> list[bool] | None:
         if (
             self.pcp_size == 1
+            or getattr(self, "replicated_windows", ())
             or self._group_uses_dcp_keys(group_id)
             or self.use_kvpp
             or group_id in self.sharded_mamba_group_ids
