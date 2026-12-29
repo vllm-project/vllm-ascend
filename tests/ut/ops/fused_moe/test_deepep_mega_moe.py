@@ -27,7 +27,7 @@ from vllm_ascend.device import device_config
 from vllm_ascend.ops.fused_moe import deepep_mega_moe, deepgemm_mega_moe, moe_comm_method
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts, DeepGemmPackedWeights
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import AscendW4A8MXFP4DynamicFusedMoEMethod
+from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import AscendW4A8MXFPDynamicFusedMoEMethod
 from vllm_ascend.quantization.quant_type import QuantType
 
 
@@ -608,7 +608,7 @@ def test_w4a8_mxfp4_process_weights_uses_resolved_experts_cls():
             ep_group=SimpleNamespace(),
         ),
     )
-    method = AscendW4A8MXFP4DynamicFusedMoEMethod.__new__(AscendW4A8MXFP4DynamicFusedMoEMethod)
+    method = AscendW4A8MXFPDynamicFusedMoEMethod.__new__(AscendW4A8MXFPDynamicFusedMoEMethod)
     method.process_weights_after_loading(layer)
     custom_cls.assert_called_once_with(layer)
     assert layer._deepgemm_mega_moe is sentinel
