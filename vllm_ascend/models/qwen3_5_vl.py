@@ -273,23 +273,47 @@ class _AscendVLPreprocessMixin:
         return resized
 
     def _patchify_images(self, resized, grid_thw):
-        """List of (C, rh, rw) images -> concatenated (gh*gw, C*tps*ps*ps) patches."""
+        """List of (C, rh, rw) images -> concatenated (gh*gw, C*tps*ps*ps) patches.
+
+        Allocate the final output once and write each image directly into its
+        slice through a strided view. That avoids both the per-image
+        ``expand(...).reshape(...)`` materialization and the final ``torch.cat``
+        copy, halving device memory traffic for multi-image batches.
+        """
         c, tps, ps, ms = self._c, self._tps, self._ps, self._ms
+        grids = grid_thw.tolist()
         patch_dim = c * tps * ps * ps
-        patches = []
-        for img, (_, gh, gw) in zip(resized, grid_thw.tolist()):
+        total_patches = sum(gh * gw for _, gh, gw in grids)
+        if not resized or total_patches == 0:
+            # Empty batch (e.g. profiling with no images).
+            return torch.empty((0, patch_dim), dtype=torch.float32, device=self.visual.device)
+        out = torch.empty((total_patches, patch_dim), dtype=resized[0].dtype, device=self.visual.device)
+        offset = 0
+        for img, (_, gh, gw) in zip(resized, grids):
             # patchify: (C, rh, rw) -> (gh*gw, C*tps*ps*ps), HF layout.
-            # Drop the batch dim before unsqueeze/expand: keeping it (as HF's
-            # batched patchify does) creates a 9-D tensor, which CANN rejects
+            # Drop the batch dim before unsqueeze: keeping it (as HF's batched
+            # patchify does) creates a 9-D tensor, which CANN rejects
             # ("self tensor cannot be larger than 8 dimensions").
             x = img.reshape(c, gh // ms, ms, ps, gw // ms, ms, ps)
-            x = x.permute(1, 4, 2, 5, 0, 3, 6)
-            x = x.unsqueeze(5).expand(-1, -1, -1, -1, -1, tps, -1, -1)
-            patches.append(x.reshape(gh * gw, patch_dim))
-        if not patches:
-            # Empty batch (e.g. profiling with no images): torch.cat([]) raises.
-            return torch.empty((0, patch_dim), dtype=torch.float32, device=self.visual.device)
-        return torch.cat(patches)
+            x = x.permute(1, 4, 2, 5, 0, 3, 6).unsqueeze(5)
+            # x is (gh//ms, gw//ms, ms, ms, c, 1, ps, ps); the temporal dim is
+            # broadcast by copy_ onto the out slice's tps repeated blocks.
+            n = gh * gw
+            out[offset : offset + n].as_strided(
+                size=(gh // ms, gw // ms, ms, ms, c, tps, ps, ps),
+                stride=(
+                    gw * ms * patch_dim,
+                    ms * ms * patch_dim,
+                    ms * patch_dim,
+                    patch_dim,
+                    tps * ps * ps,
+                    ps * ps,
+                    ps,
+                    1,
+                ),
+            ).copy_(x)
+            offset += n
+        return out
 
     def _resize_and_patchify(self, image_input, grid_thw):
         """Flat raw uint8 -> per-image resize -> patchify -> concat patches."""
