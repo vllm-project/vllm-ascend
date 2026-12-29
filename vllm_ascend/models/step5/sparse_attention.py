@@ -57,6 +57,7 @@ from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import AttentionSpec, compute_layer_kv_cache_shape_bytes
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.utils import KVCacheRuntimeShapes, get_blnhc_kv_cache_shapes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.models.step5.ops.generic_block_sparse_attention import (
@@ -117,6 +118,22 @@ class AscendStep5SparseSummaryCacheLayer(Step5SparseSummaryCacheLayer):
         if isinstance(kv_cache, tuple):
             (kv_cache,) = kv_cache
         super().bind_kv_cache(kv_cache)
+
+
+class AscendStep5SWABackend(AscendAttentionBackend):
+    """Keep the dense SWA kernels when FA3 is unavailable and DSA requires BLNHC."""
+
+    @classmethod
+    def get_runtime_shapes_and_dtypes(
+        cls,
+        spec: AttentionSpec,
+        num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        if layout is KVCacheLayout.BLNHC:
+            return get_blnhc_kv_cache_shapes(spec, num_blocks, kernel_block_size)
+        return AscendAttentionBackend.get_runtime_shapes_and_dtypes(spec, num_blocks, layout, kernel_block_size)
 
 
 class AscendStep5DSABackend(AttentionBackend):

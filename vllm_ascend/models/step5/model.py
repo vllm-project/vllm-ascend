@@ -91,6 +91,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector, wait_for_kv_layer_from_connector
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -103,6 +104,7 @@ from vllm_ascend.models.step5.sparse_attention import (
     AscendStep5DSABackend,
     AscendStep5DSAImpl,
     AscendStep5SparseSummaryCacheLayer,
+    AscendStep5SWABackend,
 )
 from vllm_ascend.ops.triton.step5.fused_add_rms_norm import (
     can_use_fused_add_rms_norm_cast,
@@ -761,8 +763,6 @@ class AscendStep5Attention(nn.Module):
             dtype=norm_dtype,
         )
 
-        # The vLLM Attention layer resolves the backend through the platform
-        # selector (AscendFlashAttentionBackend for GQA/SWA on NPU).
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -773,6 +773,9 @@ class AscendStep5Attention(nn.Module):
             prefix=f"{prefix}.attn",
             per_layer_sliding_window=sliding_window,
         )
+        # Only the generic fallback needs Step5's page-local K/V views.
+        if self.attn.attn_backend is AscendAttentionBackend:
+            self.attn.attn_backend = AscendStep5SWABackend
 
         self.use_fused_qknorm_rope = self.use_rope and self.head_dim == 192
         if self.use_fused_qknorm_rope:

@@ -13,8 +13,10 @@ import torch
 from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 import vllm_ascend.models.step5.model as step5_model
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.models.step5.model import (
     AscendStep5Attention,
     AscendStep5DSAAttention,
@@ -383,7 +385,7 @@ def dense_attn_env(monkeypatch):
 
     def fake_attention(*args, **kwargs):
         built["attention"] = dict(args=args, kwargs=kwargs)
-        return SimpleNamespace()
+        return SimpleNamespace(attn_backend=built.get("backend", AscendAttentionBackend))
 
     monkeypatch.setattr(step5_model, "QKVParallelLinear", fake_linear)
     monkeypatch.setattr(step5_model, "RowParallelLinear", fake_linear)
@@ -415,6 +417,25 @@ def _make_dense(**overrides):
     )
     kwargs.update(overrides)
     return AscendStep5Attention(**kwargs)
+
+
+def test_tp2_swa_accepts_dsa_layout_without_fa3(dense_attn_env, monkeypatch):
+    monkeypatch.setattr(step5_model, "get_tensor_model_parallel_world_size", lambda: 2)
+    layer = _make_dense(num_kv_heads=2)
+    spec = AttentionSpec(block_size=128, num_kv_heads=layer.num_kv_heads, head_size=192, dtype=torch.bfloat16)
+    backend = layer.attn.attn_backend
+    shapes, dtypes = backend.get_runtime_shapes_and_dtypes(spec, 3, layout=KVCacheLayout.BLNHC)
+    assert shapes == ((3, 128, 1, 192),) * 2
+    assert dtypes == (torch.bfloat16,) * 2
+    assert backend.get_impl_cls() is AscendAttentionBackend.get_impl_cls()
+
+
+def test_dense_attention_preserves_specialized_backend(dense_attn_env):
+    class SpecializedBackend(AscendAttentionBackend):
+        pass
+
+    dense_attn_env["backend"] = SpecializedBackend
+    assert _make_dense().attn.attn_backend is SpecializedBackend
 
 
 def test_dense_attention_enables_fused_qknorm_rope_at_192(dense_attn_env):

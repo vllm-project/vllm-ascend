@@ -25,6 +25,7 @@ from vllm_ascend.models.step5.sparse_attention import (
     AscendStep5CSATailRing,
     AscendStep5DSABackend,
     AscendStep5SparseSummaryCacheLayer,
+    AscendStep5SWABackend,
 )
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 
@@ -182,11 +183,12 @@ def _plan_and_allocate(
         ),
     ],
 )
-def test_step5_blnhc_allocation_shares_one_backing_and_preserves_strides(monkeypatch, kv_transfer) -> None:
-    backends = {layer.get_attn_backend() for layer in _attn_layers().values()}
-    assert AscendFlashAttentionBackend.supported_kv_cache_layouts() is None
+@pytest.mark.parametrize("swa_backend", [AscendFlashAttentionBackend, AscendStep5SWABackend])
+def test_step5_blnhc_allocation_shares_one_backing_and_preserves_strides(monkeypatch, kv_transfer, swa_backend) -> None:
+    backends = {layer.get_attn_backend() for layer in _attn_layers(swa_backend=swa_backend).values()}
+    assert swa_backend.supported_kv_cache_layouts() is None
     assert get_supported_kv_cache_layouts(backends) == [KVCacheLayout.BLNHC]
-    config, caches = _plan_and_allocate(monkeypatch, kv_transfer=kv_transfer)
+    config, caches = _plan_and_allocate(monkeypatch, kv_transfer=kv_transfer, swa_backend=swa_backend)
     block_stride = config.kv_cache_tensors[0].block_stride
     assert block_stride % GBSA_ALIGNMENT == 0
     assert block_stride % RING_ALIGNMENT == 0
