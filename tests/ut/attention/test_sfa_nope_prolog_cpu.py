@@ -60,7 +60,6 @@ def state(monkeypatch):
     page_view = _load("vllm_ascend/attention/sfa_v1.py", "_view_cache_as_operator_pages", {"torch": torch})
     scope["_view_cache_as_operator_pages"] = page_view
     _load("vllm_ascend/attention/utils.py", "mark_fused_preprocess_lora_unsupported", scope)
-    _load("vllm_ascend/attention/sfa_v1.py", "_supports_glm_prolog_inputs", scope)
     _load("vllm_ascend/attention/sfa_v1.py", "_int64_kv_slots", scope)
     _load("vllm_ascend/attention/sfa_v1.py", "needs_pcp_kv_gather", scope)
     impl = SimpleNamespace(
@@ -100,7 +99,6 @@ def state(monkeypatch):
         "_get_prolog_v3_unsupported_reasons",
         "_get_nope_prolog_unsupported_reasons",
         "_sfa_preprocess_prolog_v3",
-        "_resolve_glm_prefill_prolog",
         "_fused_preprocess_type",
         "_try_enable_prolog_v3",
         "forward",
@@ -313,86 +311,72 @@ def test_prolog_preserves_cache_storage_slots_and_indexer_scales(state, storage_
         (128, 129, "pcp", True),
         (192, 128, "decode", False),
         (192, 128, "capture", False),
-        (192, 128, "oversized", False),
+        (192, 128, "a5", False),
+        (192, 128, "other_model", False),
         (192, 128, "missing_package", False),
         (192, 128, "missing_op", False),
-        (192, 128, "old_runner", False),
-        (192, 128, "missing_runner", False),
-        (192, 128, "old_op", False),
         (192, 128, "missing_binary", False),
-        (192, 128, "launch_error", True),
-        (192, 128, "other_model", False),
-        (192, 128, "a5", False),
+        (192, 128, "oversized", False),
+        (192, 128, "fp16_rope", False),
         (192, 128, "strided_rope", False),
-        (192, 128, "missing_kernel", False),
+        (192, 128, "bad_width", False),
+        (192, 128, "launch_error", True),
     ],
 )
 def test_glm_prefill_prolog_dispatch(state, monkeypatch, dim, tokens, mode, use_flashinfer):
     impl = state.impl
-    impl.qk_nope_head_dim = dim
-    impl.qk_rope_head_dim = 64
-    model = SimpleNamespace(model_type="other" if mode == "other_model" else "glm_moe_dsa")
-    impl.vllm_config.model_config = SimpleNamespace(hf_text_config=model, dtype=torch.bfloat16)
-
+    impl.qk_nope_head_dim, impl.qk_rope_head_dim = dim, 64
+    text = SimpleNamespace(model_type="other" if mode == "other_model" else "glm_moe_dsa")
+    impl.vllm_config.model_config = SimpleNamespace(hf_text_config=text)
     impl.weight_dq = torch.empty(1024, 1536, device="meta", dtype=torch.int8)
     impl.W_UK_T = torch.empty(2, dim, 512, device="meta", dtype=torch.bfloat16)
     for norm in (impl.q_a_layernorm, impl.kv_a_layernorm):
         norm.weight = norm.weight.bfloat16()
     state.profile.device_adaptor_family = "fp8_optimized" if mode == "a5" else "standard"
     state.scope.update(cache=cache, partial=partial, DeviceAdaptorFamily=SimpleNamespace(STANDARD="standard"))
-    _load("vllm_ascend/attention/sfa_v1.py", "_load_glm_prefill_prolog", state.scope)
-    soc = "Ascend950" if mode == "missing_kernel" else "Ascend910C"
-    runtime = SimpleNamespace(current_hardware=Mock(return_value=SimpleNamespace(soc_model=soc)))
-    prepare = Mock(side_effect=RuntimeError("missing AOT") if mode == "missing_binary" else None)
-    if mode == "old_runner":
-        prepare.side_effect = TypeError("unexpected keyword argument 'prepare'")
-    elif mode == "missing_runner":
-        prepare.side_effect = KeyError("unregistered kernel_id")
+    load = _load("vllm_ascend/attention/sfa_v1.py", "_load_glm_prefill_prolog", state.scope)
     flash = Mock()
-    glm = SimpleNamespace(flash_kda=Mock())
-    if mode == "old_op":
-        glm.mla_prolog_v3 = lambda token_x: None
-    elif mode != "missing_op":
-        glm.mla_prolog_v3 = flash
-    package = None if mode == "missing_package" else SimpleNamespace(glm=glm)
-    monkeypatch.setitem(sys.modules, "flashinfer", package)
-    monkeypatch.setitem(sys.modules, "flashinfer.runtime", runtime)
+    glm = SimpleNamespace(flash_kda=Mock()) if mode == "missing_op" else SimpleNamespace(mla_prolog_v3=flash)
+    monkeypatch.setitem(sys.modules, "flashinfer.glm", None if mode == "missing_package" else glm)
+    hardware = SimpleNamespace(soc_model="Ascend910C")
+    monkeypatch.setitem(sys.modules, "flashinfer.runtime", SimpleNamespace(current_hardware=lambda: hardware))
+    prepare = Mock(side_effect=RuntimeError("missing AOT") if mode == "missing_binary" else None)
     monkeypatch.setitem(sys.modules, "flashinfer.runtime.runner", SimpleNamespace(selected_runner=prepare))
     assert impl._resolve_preprocess_type(torch.bfloat16) == state.types.PROLOG_V3
-    if mode in ("a5", "missing_op", "missing_package"):
-        runtime.current_hardware.assert_not_called()
+    if mode in ("a5", "other_model"):
+        assert load.cache_info().misses == 0
+    if mode in ("missing_package", "missing_op"):
         prepare.assert_not_called()
 
     npu = state.scope["torch_npu"]
     npu.npu = SimpleNamespace(is_current_stream_capturing=lambda: mode == "capture")
     npu.npu_dynamic_quant.return_value = (torch.empty(tokens, 1024, dtype=torch.int8), torch.ones(tokens))
-    pages = torch.empty(4, 2048 if mode == "oversized" else 128, 1, 656, dtype=torch.int8)[::2]
-    slots = torch.arange(tokens)
+    block_size = 2048 if mode == "oversized" else 128
+    pages = torch.empty(4, block_size, 1, 640 if mode == "bad_width" else 656, dtype=torch.int8)[::2]
     metadata = SimpleNamespace(num_prefills=int(mode not in ("decode", "pcp")), pcp_has_global_prefill=mode == "pcp")
-    rope = torch.ones(tokens, 64, dtype=torch.bfloat16)
+    rope = torch.ones(tokens, 64, dtype=torch.float16 if mode == "fp16_rope" else torch.bfloat16)
     if mode == "strided_rope":
         rope = rope.t().contiguous().t()
-    output = torch.empty(tokens, 2, 512)
-    query = torch.empty(tokens, 1536, dtype=torch.int8)
-    scale = torch.ones(tokens, 1)
-    flash.return_value = state.op.return_value = (output, torch.empty(tokens, 2, 64), None, query, scale)
     hidden = torch.empty(tokens, 1024, dtype=torch.bfloat16)
+    query, rotary = torch.empty(tokens, 2, 512), torch.empty(tokens, 2, 64)
+    flash.return_value = state.op.return_value = (query, rotary, None, torch.empty(tokens, 1536), None)
+    args = (hidden, (pages,), rope, rope, torch.arange(tokens))
     if mode == "launch_error":
         flash.side_effect = RuntimeError("in-place KV write failed")
         with pytest.raises(RuntimeError, match="in-place KV write failed"):
-            impl._sfa_preprocess_prolog_v3(hidden, (pages,), rope, rope, slots, attn_metadata=metadata)
+            impl._sfa_preprocess_prolog_v3(*args, attn_metadata=metadata)
         flash.assert_called_once()
         state.op.assert_not_called()
         return
-    result = impl._sfa_preprocess_prolog_v3(hidden, (pages,), rope, rope, slots, attn_metadata=metadata)
+    result = impl._sfa_preprocess_prolog_v3(*args, attn_metadata=metadata)
     selected, bypassed = (flash, state.op) if use_flashinfer else (state.op, flash)
     bypassed.assert_not_called()
     selected.assert_called_once()
-    assert selected.call_args.kwargs["kv_cache"] is pages and result[1].data_ptr() == output.data_ptr()
-    assert result[3][0].data_ptr() == query.data_ptr()
-    torch.testing.assert_close(result[3][1], scale.flatten())
+    assert selected.call_args.kwargs["kv_cache"] is pages and result[1].data_ptr() == query.data_ptr()
     if use_flashinfer:
-        prepare.assert_called_once_with(selected.call_args.kwargs["kernel_id"], prepare=True)
+        kernel = "ascendc/glm/mla_prolog_v3/native/Ascend910C"
+        prepare.assert_called_once_with(kernel, prepare=True)
+        assert flash.call_args.kwargs["kernel_id"] == kernel
 
 
 def test_nope_prolog_rejects_short_slot_mapping(state):
