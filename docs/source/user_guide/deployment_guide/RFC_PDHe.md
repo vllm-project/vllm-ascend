@@ -137,11 +137,11 @@ WorkerLayout.version 表示 metadata contract 版本，当前由 LAYOUT_METADATA
 
 举例描述：
 
-## 用 A2 Prefill → A5 Decode 举例
+### 用 A2 Prefill → A5 Decode 举例
 
 假设 P 端使用 DeepSeek V4-Flash 的 INT8/BF16 DSA cache，D 端使用 FP8 packed cache。传输某个请求的 KV 时，各对象的关系可以这样理解。
 
-### 1. 从实际 cache 得到 layout 描述
+#### 1. 从实际 cache 得到 layout 描述
 
 P、D 两端都先完成 KV cache 分配。`CacheLayoutPlugin` 根据模型配置和实际 tensor 布局，分别生成 `CacheLayoutDescriptor`。
 
@@ -166,7 +166,7 @@ D kind: deepseek_v4_flash.dsa.fp8_packed.v1
 
 每个 `CacheGroupLayout` 则概括一个 group 的 schema、物理布局和兼容签名。它帮助 provider 表达 group 粒度的布局信息，但当前 worker 之间实际交换的详细 tensor descriptor 主体是 `WorkerLayout`。
 
-### 2. `KVCacheTensorLayout` 描述某个具体 tensor
+#### 2. `KVCacheTensorLayout` 描述某个具体 tensor
 
 以 P 端某层的 indexer key 为例，它的 `KVCacheTensorLayout` 大致描述：
 
@@ -182,7 +182,7 @@ tensor_index = 该 layer 内的 component 序号
 
 同层的 FP16 scale 也会有自己的 component descriptor。由此，descriptor 能说明“有哪些 component、各自在哪里、物理上如何排列”。
 
-### 3. `WorkerLayout` 和 `LayoutOffer` 分别负责详细描述与握手
+#### 3. `WorkerLayout` 和 `LayoutOffer` 分别负责详细描述与握手
 
 每个 worker 把自己的 layout 汇总为 `WorkerLayout`：
 
@@ -211,7 +211,7 @@ WorkerLayout
 
 两者不能互相替代。
 
-### 4. 路由由 source 和 target 两种 layout identity 共同决定
+#### 4. 路由由 source 和 target 两种 layout identity 共同决定
 
 P 端是 source，D 端是 target。`CacheLayoutRegistry` 查找有方向的组合：
 
@@ -228,7 +228,7 @@ target kind: deepseek_v4_flash.dsa.fp8_packed.v1
 - **heterogeneous**：布局不同，但精确的 source→target 转换路线已注册。
 - **unsupported**：路线不存在或信息不一致，拒绝传输，不回退为不安全的直接 DMA。
 
-### 5. `PeerLayout` 把一次计划需要的信息汇总起来
+#### 5. `PeerLayout` 把一次计划需要的信息汇总起来
 
 D 端收到 P 的 Mooncake metadata 和各 worker 的 `WorkerLayout` 后，`TransferPlanner` 校验信息，并构造 `PeerLayout`。它可理解为某次 P/D 配对的工作上下文：
 
@@ -242,7 +242,7 @@ PeerLayout
 
 Mooncake metadata 提供地址、rank topology、layer ownership 等传输信息；layout descriptor 提供格式和 tensor 几何。Planner 把二者结合起来校验。它们分别回答“数据从哪个 worker、哪个地址来”和“这个地址上的数据是什么布局”。
 
-### 6. Strategy 产生计划，Plan 负责映射和执行
+#### 6. Strategy 产生计划，Plan 负责映射和执行
 
 如果路由是异构转换，D 端匹配 `CacheTransferStrategy`。以 DeepSeek V4 为例，strategy 会：
 
@@ -279,7 +279,7 @@ DeepSeekV4CacheMaterializer
 
 D 侧 staging 是临时中转区，不是最终 KV cache。只有 materializer 确认目标 cache 写入完成，V2 才继续完成请求。
 
-## 对象关系图
+#### 对象关系图
 
 ```mermaid
 flowchart LR
@@ -307,7 +307,7 @@ flowchart LR
     Materializer --> Target[D 端 target KV cache]
 ```
 
-## 最容易混淆的几个边界
+#### 最容易混淆的几个边界
 
 | 对象 | 关注的问题 | 不负责什么 |
 |---|---|---|
