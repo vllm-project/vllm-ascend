@@ -327,10 +327,10 @@ class LayerwiseCachePlanner:
                         save_dependencies_by_layer[self.layer_id_by_entry[name]].add(self.layer_id_by_entry[previous])
                         rotated_entry_names.update((previous, name))
                     last_by_group[group_id] = name
-        restore_entries = {}
+        restore_entries: dict[int, tuple[str, ...]] = {}
         kv_cache_tensors: tuple[KVCacheTensor, ...] = ()
         if save_dependencies_by_layer:
-            kv_dependencies = {
+            kv_dependencies: dict[str, tuple[str, ...]] = {
                 reader: (source,)
                 for group in self.config.kv_cache_groups
                 for reader, source in getattr(group, "source_layers", {}).items()

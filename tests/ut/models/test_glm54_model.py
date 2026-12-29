@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import ANY, MagicMock, Mock, call
 
 import pytest
@@ -150,10 +151,11 @@ def test_local_hisparse_transfer(mode, cache_dtype):
     value.cache_config.cache_dtype = cache_dtype
     value.attention_config.hisparse_config = object() if mode == "explicit" else None
     child = {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"}
+    extra_config: dict[str, Any] = {"connectors": [child]} if mode == "multi" else {"host_pool_gib": 8}
     value.kv_transfer_config = KVTransferConfig(
         kv_connector="MultiConnector" if mode == "multi" else "HiSparseConnector",
         kv_role="kv_both",
-        kv_connector_extra_config={"connectors": [child]} if mode == "multi" else {"host_pool_gib": 8},
+        kv_connector_extra_config=extra_config,
     )
     validate_glm54_config(value)
     if mode == "multi":

@@ -970,7 +970,7 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         config = self.kv_cache_config
         context = self.vllm_config.compilation_config.static_forward_context
         host_group_ids = transfer_group_ids.intersection(config.host_group_ids)
-        self._indexer_pages_per_block = {}
+        self._indexer_pages_per_block: dict[str, int] = {}
         source_parts = [
             cache
             for group_id in host_group_ids

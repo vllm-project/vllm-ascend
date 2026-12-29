@@ -626,7 +626,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
 
     def _infer_cache_group_metadata(self, group_id: int, layer_names: list[str]):
         if not hasattr(self, "offsets_by_cache_entry"):
-            self.offsets_by_cache_entry = {}
+            self.offsets_by_cache_entry: dict[str, tuple[int, int]] = {}
         group_addrs: list[int] = []
         group_block_lens: list[int] = []
         group_block_strides: list[int] = []
@@ -796,7 +796,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         self.group_kv_caches_base_addr: dict[int, list[int]] = {}
         self.group_block_len: dict[int, list[int]] = {}
         self.group_block_stride: dict[int, list[int]] = {}
-        self.offsets_by_cache_entry: dict[str, tuple[int, int]] = {}
+        self.offsets_by_cache_entry = {}
         self.group_layer_cache_entry_offsets: dict[int, list[int]] = {}
         self.group_cache_entry_segments: dict[int, list[tuple[int, int]]] = {}
         self.kv_caches = kv_caches

@@ -228,6 +228,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
             if params.get("do_virtual", False):
                 # Health probes complete locally without dispatching P through the proxy.
                 return
+            assert self.metaserver_client is not None
             # The proxy matches external IDs; workers retain the full D ID.
             external_request_id = request.request_id[:-9]
             # D may replay the last prompt token. Align the published table's

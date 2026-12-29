@@ -805,7 +805,9 @@ def test_pull_c8_pages_preserves_shared_slab_padding(indexer, pages, dtype, scal
     peer = remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
     peer.kv_caches_base_addr = [[part.data_ptr() for part in source]]
 
-    local, peer_addrs, sizes = [], [], []
+    local: list[npt.NDArray[np.uint64]] = []
+    peer_addrs: list[npt.NDArray[np.uint64]] = []
+    sizes: list[npt.NDArray[np.uint64]] = []
     callback = thread._append_spec_transfer_addresses(
         0, 0, 0, 1, 2, 1, {(0, 0): [("r", [1, 2], [2, 4])]}, remote, local, peer_addrs, sizes
     )

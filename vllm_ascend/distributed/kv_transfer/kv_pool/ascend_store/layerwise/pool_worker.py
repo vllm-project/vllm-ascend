@@ -256,6 +256,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._reused_layers_by_group: dict[int, set[int]] = {}
         self._recurrent_layers: set[int] = set()
         stage_num_layers = self.num_layers
+        total_layers = getattr(self, "total_layers", None)
         dflash_draft_names = set(getattr(self, "dflash_draft_layer_names", ()))
         self._dflash_draft_start_layer: int | None = None
         # Defaults for partial initialization (unit tests construct the worker
@@ -270,7 +271,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # layer ids derived from its actual stage start, so producers and
         # consumers share one global layer key space regardless of which
         # stage computed the layer.
-        if getattr(self, "pp_size", 1) > 1 and getattr(self, "total_layers", None) is not None:
+        if getattr(self, "pp_size", 1) > 1 and total_layers is not None:
             self.layerwise_key_layers = self.num_layers
             self.layerwise_key_layer_offset = self.pp_layer_offset
             logger.info(
@@ -290,7 +291,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if reuse_layout is not None:
             self._execution_index_by_cache_name = reuse_layout.cache_layer_indices
         else:
-            self._execution_index_by_cache_name = get_loop_layer_indices(layer_specs, self.total_layers, self.hf_config)
+            base_layers = (
+                total_layers
+                if isinstance(total_layers, int)
+                else getattr(self.hf_config, "num_hidden_layers", stage_num_layers)
+            )
+            self._execution_index_by_cache_name = get_loop_layer_indices(layer_specs, base_layers, self.hf_config)
         target_specs = {name: spec for name, spec in layer_specs.items() if name not in draft_names}
         if draft_names and reuse_layout is None and getattr(self, "_dspark_prefix_keys", None) is None:
             # Draft KV stays in the pool and must be saved after the speculator writes it.
@@ -393,10 +399,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         elif self.use_layerwise_transfer:
             stage_start = self.layerwise_key_layer_offset
             stage_layers = range(stage_start, stage_start + stage_num_layers)
-            total_layers = getattr(self, "total_layers", None)
-            base_layers = getattr(self.hf_config, "num_hidden_layers", stage_num_layers)
             layerwise_settings = LayerwiseCacheConfig.parse(
-                total_layers if isinstance(total_layers, int) else base_layers,
+                base_layers,
                 self._extra_config,
                 stage_layers=stage_layers,
             )
@@ -627,11 +631,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # Group ID -> {source entry: local reader layers}.
         self._restore_sources_by_group: dict[int, dict[str, list[int]]] = {}
         layout = getattr(self, "_layerwise_reuse_layout", None)
-        if not self.use_layerwise_transfer or not getattr(layout, "restore_entries", None):
+        restore_entries = getattr(layout, "restore_entries", None)
+        if not self.use_layerwise_transfer or not restore_entries:
             return
 
         readers = defaultdict(list)
-        for layer, names in layout.restore_entries.items():
+        for layer, names in restore_entries.items():
             for name in names:
                 readers[name].append(self._global_to_local_layer[layer])
 
@@ -1436,12 +1441,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         Start with the coordinator's checkpoint mask. Rotating sliding-window
         groups also save the live pages the next step will need.
         """
+        masks: tuple[Sequence[bool] | None, ...] | None = None
         if getattr(self, "block_key_hybrid", False) and request.can_save and request.save_end_token > 0:
             if self.cache_coordinator is None or request.save_end_token % self.cache_transfer_granularity:
                 raise ValueError("Block-key hybrid saves require a coordinator-aligned full-block boundary")
             masks = self.token_database.store_mask(request.save_end_token, request.num_prompt_tokens)
+            assert masks is not None
             return self._include_push_checkpoint(request, masks)
-        masks = None
         if (
             self.cache_coordinator is not None
             and request.save_end_token > 0
@@ -1771,6 +1777,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._attention_saved_layers.clear()
 
     def _bind_entry_reads(self, requests: list[ReqMeta], saves_by_group: dict[int, SharedBlockData]) -> None:
+        assert self._layerwise_reuse_layout is not None
         plane = cast(GvaDataPlane, self._data_plane)
         for group, sources in self._restore_sources_by_group.items():
             # Report failures for the full read, including pages saved in this step.

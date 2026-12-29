@@ -7,7 +7,7 @@ from collections import defaultdict
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import replace
 from itertools import groupby
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 import torch
 from vllm.config import VllmConfig
@@ -178,7 +178,7 @@ class Glm54HiSparseLayout(HiSparseLayout):
                 and spec.uses_packed_sfa_main_cache
             ):
                 alignment = math.lcm(spec.get_block_stride_alignment(), page_alignment)
-                result[name] = replace(spec, block_stride_alignment=alignment)
+                result[name] = replace(cast(KVCacheSpec, spec), block_stride_alignment=alignment)
         return result
 
     def adapt_groups(self, vllm_config, groups):

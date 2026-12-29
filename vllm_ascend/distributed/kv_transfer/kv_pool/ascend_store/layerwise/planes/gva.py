@@ -294,12 +294,12 @@ class GvaDataPlane(LayerwiseDataPlane):
                 start_token = max(start_token, request.load_spec.pool_hit_tokens)
             if start_token >= request.target_token_len:
                 continue
-            block_ids = request.get_block_ids_array(group_id)
-            if block_ids is None:
-                block_ids = request.block_ids_by_group[group_id]
+            ids: np.ndarray | list[int] | None = request.get_block_ids_array(group_id)
+            if ids is None:
+                ids = request.block_ids_by_group[group_id]
             start = start_token // block_size
             stop = (request.target_token_len + block_size - 1) // block_size
-            blocks_to_save.append(np.asarray(block_ids[start:stop], dtype=np.int64))
+            blocks_to_save.append(np.asarray(ids[start:stop], dtype=np.int64))
 
         if not blocks_to_save:
             return None
@@ -598,7 +598,7 @@ class GvaDataPlane(LayerwiseDataPlane):
         block_size = worker.grouped_block_size[group_id]
         blocks_by_request = {}
         for request in requests:
-            ids = request.get_block_ids_array(group_id)
+            ids: np.ndarray | list[int] | None = request.get_block_ids_array(group_id)
             if ids is None:
                 ids = request.block_ids_by_group[group_id]
             count = (request.target_token_len + block_size - 1) // block_size
@@ -619,7 +619,7 @@ class GvaDataPlane(LayerwiseDataPlane):
             if data is None:
                 continue
             assert data.block_gvas_arr is not None
-            positions = np.searchsorted(pages, data.block_ids_arr)
+            positions = np.asarray(np.searchsorted(pages, data.block_ids_arr))
             indices = np.flatnonzero((positions < pages.size) & (data.block_gvas_arr > 0))
             indices = indices[pages[positions[indices]] == data.block_ids_arr[indices]]
             addresses[positions[indices]] = data.block_gvas_arr[indices]

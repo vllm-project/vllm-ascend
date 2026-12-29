@@ -834,7 +834,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             if stream_window:
                 # The retained tables use absolute page indices, even for an
                 # intermediate chunk. D marks unrequested pages with zero.
-                positions = np.arange(start // block_size, cdiv(end, block_size), dtype=np.uint64)
+                positions: npt.NDArray[np.uint64] = np.arange(
+                    start // block_size, cdiv(end, block_size), dtype=np.uint64
+                )
                 remote_ids = np.asarray(remote_blocks, dtype=np.uint64)[positions // remote_scale]
                 selected = remote_ids != 0
                 positions = positions[selected]
