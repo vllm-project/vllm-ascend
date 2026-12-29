@@ -54,7 +54,11 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
-from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
+from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import (
+    gdn_recoverssm_verify,
+    supports_packed_verify,
+    uses_tilelang_gdn_recovery,
+)
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fla_fused_gdn_prepare
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import supports_gdn_prepare
@@ -1004,13 +1008,17 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             mixed_qkv_non_spec = None
 
         if mixed_qkv_spec is not None:
+            # Splitting into contiguous tensors would discard the packed stride required by A3 Verify.
+            packed_verify = use_recoverssm and supports_packed_verify(
+                mixed_qkv_spec, self.num_spec + 1, spec_state_indices_tensor.shape[0], ssm_state, self_kv_cache[2]
+            )
             query_spec, key_spec, value_spec = _rearrange_decode_qkv(
                 mixed_qkv_spec,
                 self.key_dim // self.tp_size,
                 self.value_dim // self.tp_size,
                 self.head_k_dim,
                 self.head_v_dim,
-                allow_strided=fuse_recurrent or use_tilelang,
+                allow_strided=fuse_recurrent or use_tilelang or packed_verify,
             )
         else:
             query_spec, key_spec, value_spec = None, None, None
