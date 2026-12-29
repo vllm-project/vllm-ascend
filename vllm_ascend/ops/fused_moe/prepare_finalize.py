@@ -200,15 +200,6 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
 
                 hidden_states = split_hidden_states[self.tp_rank]
                 router_logits = split_router_logits[self.tp_rank]
-        elif self.lora_context is not None:
-            prepare_lora_indices(
-                self.lora_context,
-                num_tokens=hidden_states.shape[0],
-                pad_size=0,
-                tp_size=self.tp_size,
-                tp_rank=self.tp_rank,
-                already_sharded=True,
-            )
 
         return MoEPrepareOutput(
             hidden_states=hidden_states,

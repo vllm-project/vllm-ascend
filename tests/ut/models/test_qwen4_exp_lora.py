@@ -182,6 +182,7 @@ def test_qwen4_hc_chain_dflash2_aux_and_mtp_isolation(monkeypatch: pytest.Monkey
         vcfg = NS(
             parallel_config=NS(prefill_context_parallel_size=1, use_ubatching=False),
             lora_config=_lcfg() if on else None,
+            compilation_config=NS(mode=0, custom_ops=[], splitting_ops=[], compile_sizes=[]),
         )
         with patch.object(model.AscendQwen4ExpModel.__bases__[0], "__init__", sup):
             return model.AscendQwen4ExpModel(vllm_config=vcfg)  # type: ignore[arg-type]

@@ -19,7 +19,7 @@ from itertools import islice
 from typing import TYPE_CHECKING
 
 import torch
-from typing_extensions import Self
+from typing_extensions import Self  # noqa: UP035
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group

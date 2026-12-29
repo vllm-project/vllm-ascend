@@ -9,7 +9,7 @@ unavailable, delegate the whole operation to upstream, which uses logits.
 
 import weakref
 from collections import OrderedDict
-from functools import lru_cache, wraps
+from functools import wraps
 from typing import Any, cast
 
 import torch
@@ -23,8 +23,6 @@ from vllm.model_executor.utils import refill_derived
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH
-from vllm_ascend.device.device_config import get_ascend_device_type
-from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS
 from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
