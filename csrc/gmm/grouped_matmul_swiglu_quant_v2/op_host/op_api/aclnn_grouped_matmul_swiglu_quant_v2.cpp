@@ -107,7 +107,7 @@ aclnnStatus aclnnGroupedMatmulSwigluQuantWeightNzV2GetWorkspaceSize(const aclTen
 {
     OP_CHECK_COMM_INPUT(workspaceSize, executor);
     L2_DFX_PHASE_1(aclnnGroupedMatmulSwigluQuantWeightNzV2,
-                   DFX_IN(x, weight, weightScale, xScale, groupList),
+                   DFX_IN(x, weight, weightScale, weightAssistMatrix, xScale, groupList),
                    DFX_OUT(output, outputScale));
     // weight在该场景下强制绑定StorageFormat 和 ViewFormat 为NZ
     CHECK_RET(weight != nullptr, ACLNN_ERR_PARAM_NULLPTR);
