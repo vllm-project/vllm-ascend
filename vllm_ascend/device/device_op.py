@@ -73,29 +73,23 @@ def _write_index_key(quant_mode: str, key, slot_mapping, data_cache, scale_cache
 
     One cann_ops_transformer writer serves both formats: FP8 stores one FP32
     scale per row (``round_scale=False`` keeps the per-token scale), MXFP4 one
-    E8M0 byte per 32 values. ``quant_mode`` is ``"mxfp4"`` or ``"fp8"``.
+    E8M0 byte per 32 values. ``quant_mode`` is the string form accepted by the
+    public wrapper (``"mxfp4"`` / ``"fp8"``); the wrapper maps it to the
+    operator-level enum (fp8→1, mxfp4→3).
     """
     if not key.is_contiguous():
         key = key.contiguous()
     from cann_ops_transformer.ops import indexer_quant_cache
 
-    if quant_mode == "fp8":
-        indexer_quant_cache(
-            data_cache,
-            scale_cache,
-            key.reshape(-1, key.shape[-1]),
-            slot_mapping.reshape(-1).to(torch.int32),
-            quant_mode=quant_mode,
-            round_scale=False,
-        )
-    else:
-        indexer_quant_cache(
-            data_cache,
-            scale_cache,
-            key.reshape(-1, key.shape[-1]),
-            slot_mapping.reshape(-1).to(torch.int32),
-            quant_mode=quant_mode,
-        )
+    writer_kwargs = {"round_scale": False} if quant_mode == "fp8" else {}
+    indexer_quant_cache(
+        data_cache,
+        scale_cache,
+        key.reshape(-1, key.shape[-1]),
+        slot_mapping.reshape(-1).to(torch.int32),
+        quant_mode=quant_mode,
+        **writer_kwargs,
+    )
 
 
 if HAS_TRITON:
