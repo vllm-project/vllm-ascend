@@ -7,7 +7,6 @@ from __future__ import annotations
 import json
 import os
 import traceback
-from collections.abc import Mapping
 from concurrent.futures import Future
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -312,13 +311,6 @@ class AscendDeferredStoreBackend(MooncakeEmbeddingStoreBackend):
                     save.state = _SaveState.PREPARED
                     prepared[identifier] = PreparedStoreSave(identifier, save.pool_key, tensor, save)
         return prepared
-
-    if not vllm_version_is("0.36.0"):
-
-        def prepare_saves(self, expected_tensors: Mapping[str, object]) -> None:
-            """Reap finished PUTs and select this step's outputs for publication."""
-            self.reap()
-            self._step_candidates = set(expected_tensors)
 
     def submit_prepared_batch(
         self,

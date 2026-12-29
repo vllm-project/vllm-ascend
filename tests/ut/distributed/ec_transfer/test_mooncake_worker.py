@@ -1108,9 +1108,14 @@ def test_async_get_scopes_payload_callback_and_restores_it(outcome):
 def test_shutdown_keeps_direct_send_dependencies_alive_until_async_get_settles(fatal_get):
     worker = _make_lifecycle_worker()
     worker._retain_native_owners = MagicMock()  # type: ignore[method-assign]
+    worker._release_preserved_reservations = MagicMock()  # type: ignore[method-assign]
     worker._async_store_get = MagicMock()
     worker._get_executor = MagicMock()
     order = []
+    aborted = [MagicMock(), MagicMock()]
+    worker._producer_pushes.abort_retries.return_value = aborted
+    worker._control_client.close.side_effect = lambda: order.append("control_close")
+    worker._cleanup_executor.shutdown.side_effect = lambda **kwargs: order.append(("cleanup", kwargs.get("wait")))
 
     def finish_get():
         order.append("get")
@@ -1127,5 +1132,10 @@ def test_shutdown_keeps_direct_send_dependencies_alive_until_async_get_settles(f
             worker.close()
     else:
         worker.close()
-    assert order == ["get", "send"]
+    if vllm_version_is("0.36.0"):
+        assert order == ["get", "send"]
+    else:
+        worker._producer_pushes.abort_retries.assert_called_once()
+        assert worker._release_preserved_reservations.call_args_list == [call(record) for record in aborted]
+        assert order == ["get", "send", "control_close", ("cleanup", True)]
     worker._control_client.close.assert_called_once()

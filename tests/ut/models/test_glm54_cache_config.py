@@ -126,6 +126,7 @@ def test_init_cache_with_source_layout(monkeypatch, requested, expected, dcp_siz
     config.parallel_config.pipeline_parallel_size = 1
     config.parallel_config.tensor_parallel_size = dcp_size
     config.parallel_config.decode_context_parallel_size = dcp_size
+    config.parallel_config.max_dcp_size = dcp_size
     monkeypatch.setattr(
         current_platform, "get_kv_cache_config_builder_cls", NPUPlatform.get_kv_cache_config_builder_cls
     )
@@ -200,6 +201,7 @@ def test_glm54_rejects_block_outer_layout_before_worker_allocation():
 def test_replicated_draft_keeps_default_layout_restrictions(monkeypatch):
     config = make_config()
     config.parallel_config.decode_context_parallel_size = 4
+    config.parallel_config.max_dcp_size = 4
     config.kv_transfer_config = None
     config.cache_config.kv_cache_layout = None
     config.cache_config.enable_extensible_kv_cache = False
@@ -397,6 +399,7 @@ def test_grouping_depends_on_retention_and_not_registration_order():
 def allocate_worker_cache(monkeypatch, specs, num_blocks, layout=KVCacheLayout.LBNHC, dcp_size=1):
     config = make_config(layout)
     config.parallel_config.decode_context_parallel_size = dcp_size
+    config.parallel_config.max_dcp_size = dcp_size
     config.kv_transfer_config = None
     builder = make_builder(config)
     groups = builder.get_kv_cache_groups(config, make_layer_configs(specs))
