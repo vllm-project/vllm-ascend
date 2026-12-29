@@ -107,6 +107,9 @@ def _qwen_leg(backend: str, use_pool: bool, case_name: str):
             },
         }
         if use_pool:
+            if backend == "memcache":
+                # A5 device_urma needs the in-board full mesh to resolve the local EID.
+                stack.enter_context(patch.dict(os.environ, {"TEST_MF_TRANSPORT_FULL_MESH": "1"}))
             manager = stack.enter_context(_pool_manager(backend, case_name))
             stack.enter_context(patch.dict(os.environ, manager.server_envs))
             kwargs["kv_transfer_config"] = {
