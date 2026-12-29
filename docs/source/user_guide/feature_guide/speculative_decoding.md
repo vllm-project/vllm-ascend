@@ -1047,7 +1047,7 @@ vllm serve Qwen/Qwen3-8B \
   }'
 ```
 
-Ascend 310P does not support positive values of `draft_temperature_scale`.
+Ascend 310P does not support draft temperature scaling.
 
 ### Verifying the Feature
 
