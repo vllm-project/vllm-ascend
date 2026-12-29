@@ -295,6 +295,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         get_slots: list[tuple[ReqMeta, str, int, int | None]] = []
         tracker = worker._layerwise_session_tracker
         windows = getattr(worker, "replicated_windows", ())
+        keep_prefix = self._retain_running_prefix or (bool(windows) and not worker.has_shared_kv)
         worker._current_layerwise_request_ids = {request.req_id for request in requests}
         worker._current_layerwise_last_chunk_req_ids = {request.req_id for request in requests if request.is_last_chunk}
         for request in requests:
@@ -304,9 +305,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 if not worker.use_eagle and len(worker.cacheable_group_ids) == worker.num_kv_cache_groups:
                     cached_tokens = request.load_spec.pool_hit_tokens
             resident_prefix = (
-                (self._retain_running_prefix or (windows and not worker.has_shared_kv))
-                and request.load_spec is None
-                and 0 < cached_tokens <= request.computed_prefix_tokens
+                keep_prefix and request.load_spec is None and 0 < cached_tokens <= request.computed_prefix_tokens
             )
             load_masks = None if resident_prefix else worker._compute_reachable_load_masks(request, cached_tokens)
             for group in worker.cacheable_group_ids:
@@ -341,19 +340,20 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                     start = request.load_spec.vllm_cached_tokens // block_size if request.load_spec is not None else 0
                     strict_window = group in windows
                     load_end = cached_tokens // block_size
+                    # Only inactive history may be missing from an overlaid window.
                     if not strict_window:
                         load_end = min(len(ids), load_end)
                     entries = []
                     if request.load_spec is not None and request.load_spec.can_load:
-                        end = load_end if strict_window else min(load_end, len(hashes))
-                        for index in range(start, end):
-                            if not selected(load_mask, index):
-                                continue
-                            if index >= len(hashes):
-                                raise RuntimeError(
-                                    f"Missing window hash: req={request.req_id} group={group} block={index}"
-                                )
-                            entries.append((key(index), index))
+                        if strict_window and any(
+                            selected(load_mask, i) for i in range(max(start, len(hashes)), load_end)
+                        ):
+                            raise RuntimeError(f"Missing window hash: req={request.req_id} group={group}")
+                        entries = [
+                            (key(index), index)
+                            for index in range(start, min(load_end, len(hashes)))
+                            if selected(load_mask, index)
+                        ]
                     entries = tracker.prepare_load_entries(request.req_id, entries, group_id=group)
                     valid = []
                     for name, index in entries:

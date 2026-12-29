@@ -818,9 +818,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if not is_kv_save_role(self.kv_role, self.save_decode_cache):
             return False
 
-        if getattr(self, "replicated_windows", ()):
-            return self._group_uses_dcp_keys(group_id) or self.pcp_rank == 0
-
         # With PCP, the block mask selects a writer among replicas that share keys.
         if self.pcp_size > 1 and not self._group_uses_dcp_keys(group_id):
             return True
@@ -838,7 +835,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def _layerwise_save_mask(self, keys: Iterable[str], group_id: int = 0) -> list[bool] | None:
         if (
             self.pcp_size == 1
-            or getattr(self, "replicated_windows", ())
             or self._group_uses_dcp_keys(group_id)
             or self.use_kvpp
             or group_id in self.sharded_mamba_group_ids

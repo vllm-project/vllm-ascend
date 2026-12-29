@@ -9,17 +9,23 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
+import torch
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 
 from tests.ut.distributed.ascend_store import test_mooncake_hybrid as hybrid_tests
 from tests.ut.distributed.ascend_store import test_mooncake_pipeline as pipeline_tests
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_layerwise import replicated_window_groups
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_layerwise import (
+    replicated_window_groups,
+    validate_dcp_groups,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import LoadSpec, ReqMeta
+from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig, get_glm54_kv_cache_groups
 
 
 class TestMooncakeDCP(unittest.TestCase):
@@ -27,29 +33,42 @@ class TestMooncakeDCP(unittest.TestCase):
         parallel = SimpleNamespace(
             tensor_parallel_size=1,
             pipeline_parallel_size=1,
-            prefill_context_parallel_size=8,
-            decode_context_parallel_size=8,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
         )
         transfer = SimpleNamespace(kv_role="kv_producer", kv_connector_extra_config={})
-        config = SimpleNamespace(parallel_config=parallel, kv_transfer_config=transfer)
-        main = SimpleNamespace(
-            ascend_layout_policy=SimpleNamespace(replicated_window_pooling=True), block_size=128, dcp_sharded=True
+        config = SimpleNamespace(
+            parallel_config=parallel,
+            kv_transfer_config=transfer,
+            scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         )
-        window = SimpleNamespace(manager_cls=SlidingWindowManager, dcp_sharded=False)
-        plan = SimpleNamespace(kv_cache_groups=[main, window])
-        for pcp, dcp in ((1, 1), (8, 1), (8, 8)):
-            parallel.prefill_context_parallel_size = pcp
-            parallel.decode_context_parallel_size = dcp
-            self.assertEqual(replicated_window_groups(config, plan, [128 * dcp, 128]), {1})
-        self.assertFalse(replicated_window_groups(config, plan, [1024, 1024]))
-        parallel.decode_context_parallel_size = 4
-        self.assertFalse(replicated_window_groups(config, plan, [512, 128]))
-        parallel.decode_context_parallel_size = 8
+        source = "model.layers.0.attn"
+        spec = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+        window = SlidingWindowManager.layer_config(spec, sliding_window=256)
+        layers = {
+            source: FullAttentionManager.layer_config(spec),
+            "model.layers.1.attn": Glm54WindowLayerConfig(
+                manager_config=window.manager_config, spec=window.spec, source_layer_name=source
+            ),
+        }
+        groups = get_glm54_kv_cache_groups(config, layers)
+        plan = SimpleNamespace(kv_cache_groups=groups)
+        self.assertEqual(groups[0].dcp_sharded, groups[1].dcp_sharded)
+        self.assertEqual(replicated_window_groups(config, plan, [128, 128]), {1})
+        self.assertFalse(replicated_window_groups(config, plan, [128, 64]))
+        with patch.dict(groups[0].source_layers, {}, clear=True):
+            self.assertFalse(replicated_window_groups(config, plan, [128, 128]))
         transfer.kv_connector_extra_config["layerwise_num_shared_buffers"] = 2
-        self.assertFalse(replicated_window_groups(config, plan, [1024, 128]))
+        self.assertFalse(replicated_window_groups(config, plan, [128, 128]))
         transfer.kv_connector_extra_config.clear()
         transfer.kv_role = "kv_consumer"
+        self.assertFalse(replicated_window_groups(config, plan, [128, 128]))
+        transfer.kv_role = "kv_producer"
+        parallel.prefill_context_parallel_size = parallel.decode_context_parallel_size = 8
         self.assertFalse(replicated_window_groups(config, plan, [1024, 128]))
+        self.assertFalse(replicated_window_groups(config, plan, [1024, 1024]))
+        with self.assertRaisesRegex(ValueError, "sliding-window"):
+            validate_dcp_groups(plan)
 
     def test_resident_main_prefix_extends_remote_hit(self):
         scheduler = SimpleNamespace(

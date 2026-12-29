@@ -147,23 +147,25 @@ def replicated_window_groups(config: Any, plan: KVCacheConfig, spans: list[int])
     if len(groups) < 2 or len(groups) != len(spans):
         return frozenset()
     main = groups[0]
-    policy = getattr(main, "ascend_layout_policy", None)
-    if getattr(policy, "replicated_window_pooling", False) is not True:
+    sources = getattr(main, "source_layers", None)
+    if not isinstance(sources, dict) or not sources:
         return frozenset()
     parallel = config.parallel_config
     transfer = config.kv_transfer_config
-    dcp = parallel.decode_context_parallel_size
+    # Overlaid windows inherit the source spec. Never reinterpret a DCP shard as a replica.
     if (
         transfer.kv_role != "kv_producer"
         or transfer.kv_connector_extra_config.get("layerwise_num_shared_buffers") is not None
         or parallel.tensor_parallel_size != 1
         or parallel.pipeline_parallel_size != 1
-        or (dcp > 1 and (parallel.prefill_context_parallel_size != dcp or not main.dcp_sharded))
-        or spans != [main.block_size * dcp] + [main.block_size] * (len(groups) - 1)
+        or parallel.decode_context_parallel_size != 1
+        or any(span != main.block_size for span in spans)
     ):
         return frozenset()
     for group in groups[1:]:
-        if not issubclass(group.manager_cls, SlidingWindowManager) or (dcp > 1 and group.dcp_sharded):
+        if not issubclass(group.manager_cls, SlidingWindowManager) or not group.layer_names:
+            return frozenset()
+        if any(sources.get(name) not in main.kv_cache_specs for name in group.layer_names):
             return frozenset()
     return frozenset(range(1, len(groups)))
 

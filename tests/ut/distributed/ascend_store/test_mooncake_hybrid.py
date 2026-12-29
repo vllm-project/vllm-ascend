@@ -615,6 +615,18 @@ class TestMooncakeHybrid(unittest.TestCase):
         self.assertFalse(errors)
         self.assertFalse(store.open_reads)
 
+    def test_window_replicas_share_one_writer_per_key(self):
+        keys = [f"window-{i}" for i in range(32)]
+        masks = []
+        for rank in range(2):
+            worker, *_ = self.make_hybrid(pcp_size=2, pcp_rank=rank, glm54_window=True)
+            self.assertTrue(worker._is_layerwise_save_owner(2))
+            mask = worker._layerwise_save_mask(keys, 2)
+            self.assertIsNotNone(mask)
+            self.assertTrue(any(mask))
+            masks.append(mask)
+        self.assertTrue(all(sum(owners) == 1 for owners in zip(*masks, strict=True)))
+
     def test_glm54_cold_hit_requires_live_window_pages_only(self):
         worker, store, _, _, _ = self.make_hybrid(glm54_window=True)
         request = self.save_prefix(worker)
