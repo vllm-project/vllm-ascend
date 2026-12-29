@@ -1,0 +1,9 @@
+pr: 28432
+entries:
+  - category: bugfix
+    text: >-
+      Shared Engram readers on Atlas A2 can now connect to an owner in the same pod
+      without a RoCE resource file. If the connection fails before the first lookup,
+      the reader reports the original error without aborting during shutdown.
+      Upgrade both endpoints with a matching `libengram_hixl.so` that exports
+      `engram_hixl_create_roce`.
