@@ -171,6 +171,37 @@ def test_sort_free_binary_partition_fast_path_skips_torch_cat():
     assert torch.equal(got_pad_spec, ref_index[4:])
 
 
+def test_sort_free_binary_partition_single_non_blocking_copy_to_target_device():
+    mask = torch.tensor([False, True, False, True, False, True], dtype=torch.bool)
+    target_device = torch.device("meta")
+    orig_cat = torch.cat
+    to_calls: list[tuple[Any, Any]] = []
+
+    class _SpyTensor:
+        def __init__(self, inner: torch.Tensor) -> None:
+            self._inner = inner
+            self.device = inner.device
+
+        def to(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+            to_calls.append((kwargs.get("device"), kwargs.get("non_blocking")))
+            return self._inner.to(*args, **kwargs)
+
+    with patch.object(
+        ascend_gdn_attn_builder.torch,
+        "cat",
+        side_effect=lambda tensors, *args, **kwargs: _SpyTensor(orig_cat(tensors, *args, **kwargs)),
+    ):
+        got_non_spec, got_spec = ascend_gdn_attn_builder._sort_free_binary_partition(mask, 3, device=target_device)
+
+    assert to_calls == [(target_device, True)]
+    assert got_non_spec.device == target_device
+    assert got_spec.device == target_device
+    assert got_non_spec.shape == (3,)
+    assert got_spec.shape == (3,)
+    assert got_non_spec.dtype == torch.int64
+    assert got_spec.dtype == torch.int64
+
+
 def _assert_reused_gdn_metadata_matches(actual, expected):
     if isinstance(expected, torch.Tensor):
         torch.testing.assert_close(actual, expected)
@@ -3218,6 +3249,49 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     builder.decode_cudagraph_max_bs = 4
     assert builder._can_pad_spec_decode(4, 4)
     assert not builder._can_pad_spec_decode(4, 16)
+
+
+def test_mixed_batch_build_partitions_tokens_on_cpu_without_argsort() -> None:
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=3,
+    )
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[2, 4, 3], query_lens=[2, 4, 3]),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    with (
+        patch.object(ascend_gdn_attn_builder.torch, "argsort") as argsort_mock,
+        patch.object(
+            ascend_gdn_attn_builder.torch,
+            "repeat_interleave",
+            wraps=torch.repeat_interleave,
+        ) as repeat_mock,
+        patch.object(
+            ascend_gdn_attn_builder.torch,
+            "nonzero",
+            wraps=torch.nonzero,
+        ) as nonzero_mock,
+    ):
+        metadata = builder.build(
+            0,
+            common,
+            torch.ones(3, dtype=torch.int32),
+            torch.tensor([-1, 3, -1], dtype=torch.int32),
+        )
+
+    argsort_mock.assert_not_called()
+    repeat_mock.assert_called_once()
+    assert repeat_mock.call_args.args[0].device.type == "cpu"
+    assert repeat_mock.call_args.args[1].device.type == "cpu"
+    assert nonzero_mock.call_count >= 2
+    assert all(call.args[0].device.type == "cpu" for call in nonzero_mock.call_args_list)
+    assert metadata.non_spec_token_indx is not None
+    assert metadata.spec_token_indx is not None
+    assert metadata.non_spec_token_indx.tolist() == [0, 1, 6, 7, 8]
+    assert metadata.spec_token_indx.tolist() == [2, 3, 4, 5]
 
 
 @pytest.mark.parametrize("queue_indices", [True, False])
