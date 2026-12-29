@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""UVA view and MRV2 wrapper component tests."""
+"""UVA view component tests."""
 
 import gc
 import importlib
 import os
 import weakref
-from importlib.metadata import PackageNotFoundError, version
 
 import numpy as np
 import pytest
@@ -14,7 +13,6 @@ from vllm.v1.worker.gpu import buffer_utils
 
 pytest.importorskip("torch_npu")
 importlib.import_module("vllm_ascend.vllm_ascend_C")
-patch_uva = importlib.import_module("vllm_ascend.patch.worker.patch_uva")
 
 try:
     import triton  # type: ignore[import-untyped, import-not-found]
@@ -22,11 +20,6 @@ try:
 except ImportError:
     triton = None
     tl = None
-
-try:
-    triton_ascend_version: str | None = version("triton-ascend")
-except PackageNotFoundError:
-    triton_ascend_version = None
 
 pytestmark = pytest.mark.skipif(
     not hasattr(torch, "npu") or not torch.npu.is_available(), reason="requires an Ascend NPU"
@@ -36,7 +29,7 @@ requires_registered_pinned = pytest.mark.skipif(
     reason="requires mapped pinned CPU memory",
 )
 requires_triton_uva = pytest.mark.skipif(
-    triton is None or triton_ascend_version is None or triton_ascend_version in ("3.2.1", "3.2.2"),
+    triton is None,
     reason="requires a Triton-Ascend launcher that accepts mapped host memory",
 )
 
@@ -146,32 +139,19 @@ def test_npu_view_returns_none_for_unpinned_input():
         torch.ops._C_ascend.get_npu_view_from_cpu_tensor(torch.ones(4, device="npu"))
 
 
-def test_fallback_copies_modified_prefix_and_sparse_rows(monkeypatch):
-    monkeypatch.setattr(patch_uva, "is_uva_available", lambda: False)
-    buffer = patch_uva.UvaBufferWrapper((4, 2), torch.int32)
-
-    buffer.cpu[:2] = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
-    torch.testing.assert_close(buffer.uva().cpu(), buffer.cpu._tensor)
-
-    buffer.cpu[3] = torch.tensor([5, 6], dtype=torch.int32)
-    torch.testing.assert_close(buffer.uva().cpu(), buffer.cpu._tensor)
-
-
-def test_unmapped_storage_uses_fallback(monkeypatch):
-    monkeypatch.setattr(patch_uva, "is_uva_available", lambda: True)
+@requires_registered_pinned
+def test_unmapped_storage_raises(monkeypatch):
+    monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: True)
     monkeypatch.setattr(torch.ops._C_ascend, "get_npu_view_from_cpu_tensor", lambda _: None)
-    buffer = patch_uva.UvaBufferWrapper((2, 2), torch.int32)
 
-    assert not buffer._use_real_uva
-    buffer.np[0] = [7, 8]
-    torch.testing.assert_close(buffer.uva().cpu(), buffer.cpu._tensor)
+    with pytest.raises(RuntimeError, match="pinned_mem_register:True"):
+        buffer_utils.UvaBuffer((2, 2), torch.int32)
 
 
 @pytest.mark.parametrize("max_concurrency", [2, 3])
 @pytest.mark.parametrize("input_type", ["list", "numpy", "tensor"])
 def test_pool_fallback_growth_shrink_and_round_robin(monkeypatch, max_concurrency, input_type):
-    monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: True)
-    monkeypatch.setattr(patch_uva, "is_uva_available", lambda: False)
+    monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: False)
     pool = buffer_utils.UvaBufferPool((2, 2), torch.int32, max_concurrency=max_concurrency)
 
     for step, length in enumerate((2, 5, 1, 6, 3)):
@@ -195,10 +175,9 @@ def test_pool_fallback_growth_shrink_and_round_robin(monkeypatch, max_concurrenc
 
 @requires_registered_pinned
 def test_real_path_uses_npu_typed_view(monkeypatch):
-    monkeypatch.setattr(patch_uva, "is_uva_available", lambda: True)
-    buffer = patch_uva.UvaBufferWrapper((4, 2), torch.int32)
+    monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: True)
+    buffer = buffer_utils.UvaBuffer((4, 2), torch.int32)
 
-    assert buffer._use_real_uva
     assert buffer.cpu.device.type == "cpu"
     assert buffer.uva().device.type == "npu"
     assert buffer.uva().shape == buffer.cpu.shape
@@ -207,7 +186,6 @@ def test_real_path_uses_npu_typed_view(monkeypatch):
 @requires_registered_pinned
 def test_pool_real_path_returns_mapped_view(monkeypatch):
     monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: True)
-    monkeypatch.setattr(patch_uva, "is_uva_available", lambda: True)
     pool = buffer_utils.UvaBufferPool((2, 2), torch.int32, max_concurrency=2)
 
     result = pool.copy_to_uva(np.array([[1, 2], [3, 4]], dtype=np.int32))
