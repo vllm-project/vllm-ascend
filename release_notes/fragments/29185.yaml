@@ -1,0 +1,4 @@
+pr: 29185
+entries:
+  - category: dependency
+    text: Updated the CANN base image to the 9.3.0_latest tags for A2 (910B), A3, A5 (950), and 310P Docker images on Ubuntu 22.04 and openEuler 24.03. Docker image builds now also print the installed CANN OPP version.
