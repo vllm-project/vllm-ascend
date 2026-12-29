@@ -1,4 +1,4 @@
 pr: 29059
 entries:
   - category: feature
-    text: Added the `ascend_compilation_config.enable_situ_compile` setting for compiling SITU activations in non-fused MoE routed experts with the `triton_experimental` backend. It is enabled by default, with compilation failures falling back to the eager implementation with a warning; set it to `false` to use the eager implementation directly.
+    text: SITU activations in non-fused MoE routed experts are now compiled with the `triton_experimental` backend. Compilation failures fall back to the eager implementation with a warning.

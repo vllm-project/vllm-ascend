@@ -78,16 +78,13 @@ class TestSituCompileFallback(unittest.TestCase):
 
 
 class TestSituBranch(unittest.TestCase):
-    def test_unified_activation_uses_compiled_path_when_enabled(self):
+    def test_unified_activation_uses_compiled_path(self):
         mlp_compute_input = SimpleNamespace(
             activation=MoEActivation.SITU,
             activation_situ_beta=4.0,
             activation_situ_linear_beta=25.0,
         )
-        with (
-            patch(f"{MOE_MLP}.situ_compile_enabled", return_value=True),
-            patch(f"{MOE_MLP}.apply_situ_compiled", return_value="out") as mock_compiled,
-        ):
+        with patch(f"{MOE_MLP}.apply_situ_compiled", return_value="out") as mock_compiled:
             hidden_states = torch.randn(4, 16)
             out = _unified_apply_activation(mlp_compute_input, hidden_states, quant_method=None)
         self.assertEqual(out, "out")

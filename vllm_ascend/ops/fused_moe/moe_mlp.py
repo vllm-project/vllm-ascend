@@ -23,7 +23,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.ops.activation import AscendSwigluOAIAndMul, AscendSwigluStepAndMul
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
-from vllm_ascend.ops.fused_moe.situ_compile import apply_situ_compiled, situ_compile_enabled
+from vllm_ascend.ops.fused_moe.situ_compile import apply_situ_compiled
 
 
 def maybe_record_event() -> torch.npu.Event | None:
@@ -87,18 +87,11 @@ def _unified_apply_activation(
 
     if activation == MoEActivation.SITU:
         beta = 1.0 if mlp_compute_input.activation_situ_beta is None else mlp_compute_input.activation_situ_beta
-        if situ_compile_enabled():
-            hidden_states = apply_situ_compiled(
-                hidden_states,
-                beta=beta,
-                linear_beta=mlp_compute_input.activation_situ_linear_beta,
-            )
-        else:
-            hidden_states = _apply_situ(
-                hidden_states,
-                beta=beta,
-                linear_beta=mlp_compute_input.activation_situ_linear_beta,
-            )
+        hidden_states = apply_situ_compiled(
+            hidden_states,
+            beta=beta,
+            linear_beta=mlp_compute_input.activation_situ_linear_beta,
+        )
     elif activation == MoEActivation.SWIGLUOAI:
         w1, _ = quant_method.get_mlp_weights(mlp_compute_input.layer)
         _, _, hidden_size = w1.shape

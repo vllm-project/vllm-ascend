@@ -13,9 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
-"""Optional locally-compiled SITU activation for MoE routed experts.
+"""Locally-compiled SITU activation for MoE routed experts.
 
-Enabled by default via ``ascend_compilation_config.enable_situ_compile``; set it to false to opt out.
+The compiled path is used directly; no configuration switch is required.
 The mathematical formula is identical to ``moe_mlp._apply_situ``; the
 implementation differs only in rounding behavior, replicating the A5 CANN
 kernels (piecewise tanh, FMA via addcmul, reciprocal multiply, one precise
@@ -29,9 +29,6 @@ from functools import lru_cache
 import torch
 from vllm.logger import logger
 from vllm.model_executor.utils import maybe_disable_graph_partition
-
-from vllm_ascend.ascend_config import get_ascend_config
-
 
 @torch.library.custom_op("vllm_ascend::situ_precise_mul", mutates_args=())
 def situ_precise_mul(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
@@ -96,15 +93,6 @@ def fused_situ(hidden_states: torch.Tensor, *, beta: float, linear_beta: float |
     if linear_beta is not None:
         up = linear_beta * cann_tanh(up * (1.0 / linear_beta))
     return (gate * up).to(hidden_states.dtype)
-
-
-def situ_compile_enabled() -> bool:
-    try:
-        return get_ascend_config().ascend_compilation_config.enable_situ_compile
-    except RuntimeError:
-        # Ascend config not initialized yet (e.g. unit-test contexts): keep the
-        # default eager path.
-        return False
 
 
 @lru_cache(maxsize=1)

@@ -330,7 +330,6 @@ Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/ru
 | `fuse_norm_quant`  | bool | `True` | Whether to enable fuse_norm_quant pass. |
 | `fuse_qknorm_rope` | bool | `True` | Whether to enable fuse_qknorm_rope pass. If Triton is not in the environment, set it to False. |
 | `fuse_muls_add` | bool | `True` | Whether to enable fuse_muls_add pass.|
-| `enable_situ_compile` | bool | `True` | Whether to compile the SITU activation (`hidden_act="situ"`, e.g. Kimi-K3) with the `triton_experimental` inductor backend, fusing the elementwise chain into one kernel. Only affects unquantized, non-fused MoE routed experts; quantized-fused activation, shared experts, and dense layers are unchanged. The compiled formula replicates A5 CANN rounding, so it requires A5 hardware; other devices fall back to the eager implementation with a warning. Measured small decode-phase gains (TPOT / output throughput) on Kimi-K3 BF16; TTFT may regress slightly. Set to `false` to use the eager implementation. |
 
 **ascend_warmup_config**
 
