@@ -46,6 +46,8 @@ class _SFA(KVTransform):
 class _ToTQ4(_SFA):
     """Packs a BF16 ``(latent, rope)`` row into the fused TQ4 page."""
 
+    target = "tq4"
+
     def __init__(self):
         self.quantizer = TurboQuantLatent()
 
