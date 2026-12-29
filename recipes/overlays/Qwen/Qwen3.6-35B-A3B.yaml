@@ -932,8 +932,6 @@ presets:
 
       Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`.
 
-      Run Prefill and Decode on the same host. Prefill HTTP port: 8100. Decode HTTP port: 8200. Once the workers are ready, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host and start the proxy on port 9000.
-
       Set `HOST_PD0` to the service IP and `IFACE_NAME` to its interface.
       Follow the 910C prerequisites in section 5.3. Set `MEMCACHE_CONFIG_DIR`
       before starting the container. Prefill and Decode load
@@ -941,22 +939,26 @@ presets:
       cache the model on the host first. Source `memcache-env.sh` from the
       tutorial in each service and worker shell inside the container.
 
-      For a new pool, select **Prepare new pool**. In Pool Config, create
-      all three files. The standalone provider contributes 30 GB of DRAM
-      and each embedded client contributes 0 GB. In Pool Service, start
-      MetaService, check its endpoints, then start the standalone LocalService
-      in another shell. Confirm that it registered its DRAM. Keep both running.
-      For an existing pool, select **Use existing pool** and run the file
-      and endpoint checks.
+      For a new pool, select **Prepare new pool** and create
+      `mmc-meta.conf`, `mmc-local.conf` and `mmc-standalone.conf`.
+      Start MetaService at `tcp://127.0.0.1:32100` with the config store
+      at `tcp://127.0.0.1:32200`. Verify HTTP 200 at
+      `http://127.0.0.1:32300/metrics`. Start the standalone LocalService
+      and wait for its 30 GB DRAM registration. Each embedded client
+      contributes 0 GB. Keep both services running.
 
-      Choose one worker layout for the running pool. For a validation run,
-      start Prefill and Decode here and wait for ports 8100 and 8200 before
-      starting Ascend Router on port 9000. For four independent Prefills,
+      For an existing pool, select **Use existing pool** and verify the
+      configuration files and endpoints without restarting MetaService
+      or the standalone LocalService.
+
+      Once the pool is ready, choose one worker layout. For a validation run,
+      start Prefill and Decode on this host. Check Prefill on port 8100
+      and Decode on port 8200, then run
+      `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` in the router
+      shell and start Ascend Router on port 9000. For four independent Prefills,
       switch after Pool Service to the [4P MemCache preset](?hardware=ascend_910c&variant=ascend_w4a8c8_a3&strategy=pd_cluster&preset=ascend_a3_w4a8c8_memcache_pd)
       and use its worker and router commands. Check external cache hits
       with two requests that share a long prefix.
-
-      Prepare the MemCache pool on the participating host PD0 before launch: `mmc-meta.conf`, `mmc-local.conf` (vLLM clients) and `mmc-standalone.conf` (30GB DRAM provider) under `${MEMCACHE_CONFIG_DIR}`; export `MMC_META_CONFIG_PATH` and `MMC_LOCAL_CONFIG_PATH`, and start MetaService on PD0 (`tcp://<HOST_PD0>:32100`, config store `:32200`).
 
       ## Config rationale
 
@@ -1097,17 +1099,27 @@ presets:
 
       Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`.
 
-      Run Prefill and Decode on the same host. Prefill HTTP port: 30060. Decode HTTP port: 30050. Once the workers are ready, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host and start the proxy on port 8000.
+      Reserve 128 GB of host DRAM per embedded LocalService. The two
+      instances require 256 GB for MemCache in addition to memory for
+      both serving processes.
 
-      This example allocates `128GB` of host DRAM per LocalService instance. Size
-      the pool for the prefix lengths under test and the total host memory
-      available after reserving memory for both serving processes.
+      Prepare `mmc-meta.conf` and `mmc-local.conf` under `${MEMCACHE_CONFIG_DIR}`.
+      Set `MMC_META_CONFIG_PATH` for MetaService and `MMC_LOCAL_CONFIG_PATH`
+      for workers. Start MetaService at `tcp://127.0.0.1:55037` with the
+      config store at `tcp://127.0.0.1:56037`. Verify HTTP 200 at
+      `http://127.0.0.1:58037/metrics` before starting the workers.
 
-      Prepare the MemCache pool on the participating host PD0 before launch: `mmc-meta.conf` and `mmc-local.conf` (128GB DRAM per worker) under `${MEMCACHE_CONFIG_DIR}`; export `MMC_META_CONFIG_PATH` and `MMC_LOCAL_CONFIG_PATH`, and start MetaService on PD0 (`tcp://<HOST_PD0>:55037`, config store `:56037`).
+      Start Prefill and Decode on the same host. Check Prefill on port 30060
+      and Decode on port 30050, then run
+      `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` in the proxy
+      shell and start the proxy on port 8000.
 
       ## Config rationale
 
-      Prefill: 1 instance, topo TP1; Decode on the same host, topo TP1. The W8A8C8 variant sets `--kv-cache-dtype mxfp8`; the W8A8 variant does not set this flag. `--max-model-len` is 262144. `kv_offload` is `ascend_store_memcache`: KV is offloaded to the 128GB DRAM pool on PD0, so KV is shared between the Prefill and Decode engines on the same host.
+      Prefill and Decode each use TP1 on the same host. The W8A8C8 variant
+      sets `--kv-cache-dtype mxfp8`. The W8A8 variant omits this flag.
+      Both use `--max-model-len 262144` and `ascend_store_memcache` for
+      KV sharing through the two embedded LocalService instances.
 
   ascend_910b_measured:
     label: 1 node Colocated 132K

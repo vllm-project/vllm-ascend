@@ -57,7 +57,8 @@ variants:
     precision: fp16
     label: FP16 (Ascend)
     description: >-
-      Native FP16 checkpoint for 310P3.
+      Uses the original Qwen/Qwen3-ASR-1.7B checkpoint with FP16 execution
+      on 310P3 (`--dtype float16`).
     vram_minimum_gb: 8
     supported_hardware: [ascend_310p3]
     supported_frontends: [python]
