@@ -128,7 +128,7 @@ class DevicePrefetchTest(unittest.TestCase):
         self.assertEqual(len(getattr(graph, fs._DEVICE_WAITS_ATTR)), 2)
 
     def test_c8_plan_lives_through_last_attention(self):
-        trace = []
+        trace: list[int | str] = []
         compute = NS(stream_id=2, device="npu", npu_stream=2, wait_event=trace.append)
         producer = NS(stream_id=1, device="npu", wait_event=trace.append)
         npu = NS(Event=lambda: NS(record=lambda stream: trace.append("release")), current_stream=lambda: compute)
