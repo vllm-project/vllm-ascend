@@ -14,6 +14,7 @@ from vllm.models.mistral.mistral5.nvidia.gdp import (  # type: ignore[import-not
 )
 
 from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 
 from .gdp_metadata import NanoGDPBackend
@@ -196,8 +197,12 @@ class NanoGDP(MistralGDPAttention):
         offsets = metadata.non_spec_query_start_loc
         slots = metadata.non_spec_state_indices_tensor[: offsets.numel() - 1].long()
         # MTP reserves extra convolution columns even for a prefill-only
-        # batch. Copy only active rows from the sliced cache.
-        if self.num_spec:
+        # batch. Copy only active rows from the sliced cache. On A2, indexing a
+        # strided hybrid cache can materialize the full pool for every layer.
+        pack_states = conv_cache.device.type == "npu" and get_current_hardware_profile().supports(
+            HardwareCapability.NANO_PACKED_GDP_STATE
+        )
+        if self.num_spec or pack_states:
             history, state = read_gdp_states(conv_cache, state_cache, slots, offsets)
             history = history.transpose(1, 2)
         else:
@@ -229,7 +234,7 @@ class NanoGDP(MistralGDPAttention):
                 prefill.step_chunks,
             )
         # Use the same masked stores during graph warmup, which runs in eager mode.
-        if self.num_spec or (
+        if self.num_spec or pack_states or (
             not metadata.num_prefills and self.vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
         ):
             write_decode_states(conv_cache, state_cache, history, state, slots, offsets)
