@@ -1759,16 +1759,22 @@ class TestNPUWorkerWeightUpdate(TestBase):
         self.assertFalse(worker.has_incomplete_weight_update())
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
-    def test_start_weight_update_rejects_reentry(self, mock_get_ascend_config):
+    def test_start_weight_update_reentry(self, mock_get_ascend_config):
         mock_get_ascend_config.return_value.weight_nz_mode = 0
         engine = MagicMock()
         worker = self._make_worker(engine=engine)
         worker.start_weight_update()
 
-        with self.assertRaisesRegex(RuntimeError, "already active"):
+        if vllm_version_is("0.36.0"):
+            with self.assertRaisesRegex(RuntimeError, "already active"):
+                worker.start_weight_update()
+            engine.start_weight_update.assert_called_once_with()
+        else:
             worker.start_weight_update()
-
-        engine.start_weight_update.assert_called_once_with()
+            engine.reset_weight_update_target.assert_called_once_with()
+            self.assertEqual(engine.start_weight_update.call_count, 2)
+            self.assertTrue(worker._weight_update_active)
+            self.assertTrue(worker.has_incomplete_weight_update())
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_start_weight_update_rejects_nz(self, mock_get_ascend_config):
