@@ -11,6 +11,15 @@ Starting from [PR #9064](https://github.com/vllm-project/vllm-ascend/pull/9064),
 - **Current Support**: The migration is complete. The legacy environment variables have been removed from the runtime and no longer take effect; only `--additional-config` is supported
 - **Recommendation**: Migrate existing environment variable configurations to the corresponding `--additional-config` keys
 
+### HiSparse connector migration
+
+Set [`enable_hisparse_urma_prefetch`](../feature_guide/hisparse.md#a5-local-urma-prefetch)
+in `HiSparseConnector.kv_connector_extra_config` under `--kv-transfer-config`.
+This option takes effect only when HiSparse is enabled. It accepts JSON
+`true` or `false` (default). Set it to `true` to require local URMA prefetch
+on colocated or P/D Decode workers. HiSparse rejects the old
+`hisparse_shared_urma` key during initialization, even when set to `false`.
+
 ## How to use
 
 With either online mode or offline mode, users can use additional configuration. Take Qwen3 as an example:

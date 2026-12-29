@@ -209,28 +209,33 @@ def test_batch_resolver_rejects_invalid_follower_order(order, match):
     assert not case.dispatch.gather_follower(case.group.followers[0].cache_ops, None, None, None)
 
 
-def test_disabled_hisparse_short_circuits_before_runtime_probe():
+def test_missing_config_or_transfer_skips_urma_runtime_probe():
     disabled = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
     with patch.object(urma_group, "_urma_runtime_error", return_value=None) as probe:
-        assert not urma_group.resolve_urma_mode(None).enabled
-        assert not urma_group.resolve_urma_mode(disabled).enabled
+        assert not urma_group.resolve_urma_prefetch_enabled(None)
+        assert not urma_group.resolve_urma_prefetch_enabled(disabled)
         probe.assert_not_called()
 
 
-def test_non_a5_disables_collocated_prefetch():
+def test_non_a5_rejects_collocated_opt_in_only():
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=SimpleNamespace()),
         model_config=SimpleNamespace(enforce_eager=False),
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
         kv_transfer_config=None,
     )
-    urma_group._select_urma_mode.cache_clear()
+    urma_group._validate_urma_prefetch.cache_clear()
     fake_profile = SimpleNamespace(supports=lambda _cap: False)
     try:
         with patch.object(urma_group, "get_current_hardware_profile", return_value=fake_profile):
-            assert urma_group.resolve_urma_mode(config) is urma_group.UrmaMode.DISABLED
+            assert not urma_group.resolve_urma_prefetch_enabled(config)
+            config.kv_transfer_config = SimpleNamespace(
+                kv_connector="HiSparseConnector", kv_connector_extra_config={"enable_hisparse_urma_prefetch": True}
+            )
+            with pytest.raises(RuntimeError, match="Ascend 950"):
+                urma_group.resolve_urma_prefetch_enabled(config)
     finally:
-        urma_group._select_urma_mode.cache_clear()
+        urma_group._validate_urma_prefetch.cache_clear()
 
 
 def test_shared_runtime_probe_does_not_require_local():

@@ -3,8 +3,7 @@
 """Stage follower URMA prefetch for four-layer HiSparse FULL decode groups on Ascend 950."""
 
 from contextvars import ContextVar
-from dataclasses import dataclass
-from enum import Enum, auto
+from dataclasses import dataclass, field
 from functools import cache, lru_cache
 from typing import Any
 
@@ -15,49 +14,18 @@ from vllm.logger import logger
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.hisparse.cache_ops import _cache_layout
+from vllm_ascend.hisparse.config import parse_urma_prefetch_enabled
+from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
 from vllm_ascend.utils import vllm_version_is
 
 
-class UrmaMode(Enum):
-    DISABLED = auto()
-    COLLOCATED = auto()
-    PD_MTE = auto()
-    PD_URMA = auto()
-    PD_URMA_AUTO = auto()
+def resolve_urma_prefetch_enabled(config) -> bool:
+    """Validate explicit URMA opt-in for layer construction, profiling and allocation."""
+    if config is None or not parse_urma_prefetch_enabled(config):
+        return False
 
-    @property
-    def enabled(self) -> bool:
-        return self in (UrmaMode.COLLOCATED, UrmaMode.PD_URMA, UrmaMode.PD_URMA_AUTO)
-
-    @property
-    def is_pd_urma(self) -> bool:
-        return self in (UrmaMode.PD_URMA, UrmaMode.PD_URMA_AUTO)
-
-    @property
-    def explicit(self) -> bool:
-        return self is UrmaMode.PD_URMA
-
-
-def resolve_urma_mode(config) -> UrmaMode:
-    """Share the deployment decision across layer construction, profiling and allocation."""
-    from .host_pool import memfabric_pd_options
-
-    if config is None:
-        return UrmaMode.DISABLED
-    transfer = getattr(config, "kv_transfer_config", None)
-    pd, extra = memfabric_pd_options(transfer)
-    pd_policy = None
     parallel = None
-    if extra is not None:
-        if "hisparse_shared_urma" in extra:
-            requested = extra["hisparse_shared_urma"]
-            if not isinstance(requested, bool):
-                raise ValueError("MooncakeConnectorV2 hisparse_shared_urma must be a JSON boolean")
-            if not requested:
-                return UrmaMode.PD_MTE
-            pd_policy = "required"
-        else:
-            pd_policy = "auto"
+    if uses_memfabric_pd(config.kv_transfer_config):
         p = config.parallel_config
         parallel = (
             p.tensor_parallel_size,
@@ -65,49 +33,65 @@ def resolve_urma_mode(config) -> UrmaMode:
             p.prefill_context_parallel_size,
             p.decode_context_parallel_size,
         )
-    elif pd:
-        # A producer has no Decode-side follower pool.
-        return UrmaMode.DISABLED
-
-    if config.attention_config.hisparse_config is None:
-        if pd_policy == "required":
-            raise ValueError("hisparse_shared_urma=true requires HiSparse")
-        return UrmaMode.DISABLED
     graph = config.compilation_config.cudagraph_mode
-    return _select_urma_mode(
-        pd_policy, parallel, config.model_config.enforce_eager, graph is not None and graph.has_full_cudagraphs()
+    _validate_urma_prefetch(
+        parallel, config.model_config.enforce_eager, graph is not None and graph.has_full_cudagraphs()
     )
+    if graph is not None and graph.separate_routine():
+        _validate_urma_decode_graphs(config)
+    return True
+
+
+def _validate_urma_decode_graphs(config) -> None:
+    # The combined capture grid can contain only prefill or draft graphs.
+    compilation = config.compilation_config
+    sizes = getattr(compilation, "decode_cudagraph_capture_request_sizes", None)
+    if sizes is None:
+        return
+    if not sizes:
+        raise ValueError(
+            "enable_hisparse_urma_prefetch=true requires at least one FULL decode graph. "
+            "Leave decode_cudagraph_capture_request_sizes unset or provide a nonempty list."
+        )
+    if getattr(compilation, "max_cudagraph_capture_size", None) is None:
+        return  # Core has not resolved the capture grid yet.
+
+    from vllm.config.compilation import decode_cudagraph_capture_max_tokens, decode_cudagraph_capture_shapes
+
+    from .urma_prefetch import MAX_URMA_ROWS
+
+    query_len = config.uniform_decode_query_len
+    if config.speculative_config is not None and config.speculative_config.enable_adaptive_verification:
+        tokens = config.get_varlen_decode_cudagraph_token_sizes(query_len)
+    else:
+        # Match Core's clipping at the token budget for each target query length.
+        shapes = decode_cudagraph_capture_shapes(
+            sizes, config.get_decode_cudagraph_query_lens(query_len), decode_cudagraph_capture_max_tokens(compilation)
+        )
+        tokens = [n * q for n, q in shapes]
+    if not any(0 < n <= MAX_URMA_ROWS for n in tokens):
+        raise ValueError(
+            f"enable_hisparse_urma_prefetch=true requires a FULL target decode graph with at most {MAX_URMA_ROWS} "
+            "tokens. Check decode_cudagraph_capture_request_sizes and max_decode_cudagraph_capture_tokens."
+        )
 
 
 @lru_cache(maxsize=32)
-def _select_urma_mode(
-    pd_policy: str | None, pd_parallel: tuple[int, int, int, int] | None, eager: bool, full_graph: bool
-) -> UrmaMode:
-    """Cache immutable inputs only. A collocated worker owns its pool even under TP."""
-    required = pd_policy == "required"
-    auto_pd = pd_policy == "auto"
-    if pd_policy is not None and pd_parallel != (1, 1, 1, 1):
-        if required:
-            raise ValueError(f"hisparse_shared_urma=true requires TP=PP=PCP=DCP=1, got {pd_parallel}")
-        return UrmaMode.PD_MTE
+def _validate_urma_prefetch(pd_parallel: tuple[int, int, int, int] | None, eager: bool, full_graph: bool) -> None:
+    """Cache immutable inputs only. A collocated worker can own a private pool even under TP."""
+    if pd_parallel is not None and pd_parallel != (1, 1, 1, 1):
+        raise ValueError(
+            "enable_hisparse_urma_prefetch=true requires TP=PP=PCP=DCP=1 on P/D Decode workers. "
+            f"Got (TP, PP, PCP, DCP) = {pd_parallel}. Disable URMA prefetch to keep this configuration."
+        )
     if eager or not full_graph:
-        if required:
-            raise ValueError("hisparse_shared_urma=true requires FULL graph capture with enforce_eager=False")
-        return UrmaMode.PD_MTE if auto_pd else UrmaMode.DISABLED
-
+        raise ValueError(
+            "enable_hisparse_urma_prefetch=true requires FULL graph capture for decode with enforce_eager=False. "
+            "Use FULL_DECODE_ONLY or FULL_AND_PIECEWISE."
+        )
     reason = _urma_runtime_error()
     if reason is not None:
-        if required:
-            raise RuntimeError(f"hisparse_shared_urma=true requires SHARED+AICPU: {reason}")
-        if auto_pd:
-            logger.info_once("HiSparse PD URMA auto-disabled (%s); using SHARED+MTE.", reason)
-            return UrmaMode.PD_MTE
-        return UrmaMode.DISABLED
-    if required:
-        return UrmaMode.PD_URMA
-    if auto_pd:
-        return UrmaMode.PD_URMA_AUTO
-    return UrmaMode.COLLOCATED
+        raise RuntimeError(f"enable_hisparse_urma_prefetch=true requires SHARED+AICPU: {reason}")
 
 
 def _urma_runtime_error() -> str | None:
@@ -160,8 +144,7 @@ def prepare_urma_descriptor_banks(leaders, vllm_config, manager) -> None:
         group._ascend_urma_profiled = True
         group._ascend_urma_bind_round = None
 
-    mode = resolve_urma_mode(vllm_config)
-    if not mode.enabled:
+    if not resolve_urma_prefetch_enabled(vllm_config):
         return
 
     from .urma_prefetch import profile_descriptor_bank
@@ -172,8 +155,7 @@ def prepare_urma_descriptor_banks(leaders, vllm_config, manager) -> None:
         runtime = leader.runtime
         group = runtime.index_group
         if (
-            getattr(group, "_ascend_urma_producer_failed", False)
-            or len(group.followers) != 3
+            len(group.followers) != 3
             or len(leader.index_group_caches) != 4
             or any(member.draft_layer for member in leader.index_group_caches)
             or any(
@@ -187,116 +169,85 @@ def prepare_urma_descriptor_banks(leaders, vllm_config, manager) -> None:
         if group._ascend_urma_bank is not None:
             ready_groups.append(group)
 
-    if not ready_groups:
-        if mode.explicit:
-            if eligible == 0:
-                raise RuntimeError("hisparse_shared_urma=true found no eligible 1+3 FP8 C8 HiSparse decode groups")
-            raise RuntimeError(
-                f"hisparse_shared_urma=true failed to allocate URMA descriptor banks for all {eligible} eligible groups"
-            )
-        fallback = "SHARED+MTE" if mode is UrmaMode.PD_URMA_AUTO else "mapped host"
-        logger.info(
-            "HiSparse URMA profiled 0/%d ready groups (mode=%s, eligible=%d); skipping AICPU pool and using %s.",
-            len(leaders),
-            mode.name.lower(),
-            eligible,
-            fallback,
+    if eligible == 0:
+        raise RuntimeError("enable_hisparse_urma_prefetch=true found no eligible 1+3 FP8 C8 HiSparse decode groups")
+    if len(ready_groups) != eligible:
+        raise RuntimeError(
+            f"enable_hisparse_urma_prefetch=true failed to allocate URMA descriptor banks "
+            f"for {eligible - len(ready_groups)} of {eligible} eligible groups"
         )
-        return
 
-    bind_round = _BindRound(len(ready_groups), mode.explicit)
+    bind_round = _BindRound(len(ready_groups))
     for group in ready_groups:
         group._ascend_urma_bind_round = bind_round
-    logger.info(
-        "HiSparse URMA profiled %d/%d ready groups (mode=%s, eligible=%d).",
-        len(ready_groups),
-        len(leaders),
-        mode.name.lower(),
-        eligible,
-    )
+    logger.info("HiSparse URMA profiled %d/%d ready groups.", len(ready_groups), len(leaders))
 
 
 @dataclass
 class _BindRound:
-    """Count a group once, after a failure or after all three followers join."""
+    """Count a group once all three followers have joined."""
 
     total: int
-    explicit: bool
-    completed: int = 0
-    bound: int = 0
+    bound: set[int] = field(default_factory=set)
 
-    def finish_group(self, success: bool) -> None:
-        self.completed += 1
-        self.bound += int(success)
-        if self.completed < self.total:
-            return
-        bound = self.bound
-        self.completed = self.bound = 0  # Core can unbind and rebind without profiling again.
-        if bound == 0:
-            if self.explicit:
-                raise RuntimeError(f"hisparse_shared_urma=true failed to bind any of {self.total} URMA-ready groups")
-            logger.warning(
-                "HiSparse URMA bound 0/%d ready groups (mode=auto); keeping active Host pool DVA on AIV gather path.",
-                self.total,
-            )
-            return
-        logger.info(
-            "HiSparse URMA bound %d/%d ready groups (mode=%s).",
-            bound,
-            self.total,
-            "explicit" if self.explicit else "auto",
-        )
+    def finish_group(self, group) -> None:
+        self.bound.add(id(group))
+        if len(self.bound) == self.total:
+            logger.info("HiSparse URMA bound %d/%d ready groups.", len(self.bound), self.total)
+            self.bound.clear()  # Core can unbind and rebind without profiling again.
 
 
 def bind_urma_group(runtime, ops) -> None:
     """Only report a group as bound when the leader and all followers share one dispatcher."""
     group = runtime.index_group
-    if ops.host_mapping._urma_pool is None or getattr(group, "_ascend_urma_bank", None) is None:
+    if getattr(group, "_ascend_urma_bank", None) is None:
         return
-    if runtime is group.leader:
-        group._ascend_urma_pending = {id(follower) for follower in group.followers}
-    elif id(runtime) not in group._ascend_urma_pending:
-        return  # Already failed this group on an earlier member.
-    else:
-        group._ascend_urma_pending.remove(id(runtime))
-
-    _bind_urma_member(runtime, ops)
-    if ops.urma_group is None:
-        group._ascend_urma_pending.clear()
+    bind_round = group._ascend_urma_bind_round
+    try:
+        _bind_urma_member(runtime, ops)
+        if runtime is group.leader:
+            bind_round.bound.discard(id(group))
+            group._ascend_urma_pending = {id(follower) for follower in group.followers}
+        else:
+            group._ascend_urma_pending.remove(id(runtime))
+    except Exception:
+        # Core unbinds all groups on failure, even those already counted.
+        bind_round.bound.clear()
+        raise
     if not group._ascend_urma_pending:
-        group._ascend_urma_bind_round.finish_group(ops.urma_group is not None)
+        bind_round.finish_group(group)
 
 
 def _bind_urma_member(runtime, ops) -> None:
     group = runtime.index_group
+    if getattr(ops.host_mapping, "_urma_pool", None) is None:
+        raise RuntimeError("A profiled HiSparse URMA group requires an AICPU host pool")
     if not get_current_hardware_profile().supports(HardwareCapability.HISPARSE_URMA_PREFETCH):
-        return
+        raise RuntimeError("HiSparse URMA prefetch is unavailable on the current device")
     try:
         row_bytes, _, _, _ = _cache_layout(runtime.host_cache, runtime.hot.cache)
-    except ValueError:
-        return
-    if (
-        runtime.kv_dtype != torch.float8_e4m3fn
-        or row_bytes != 656
-        or group.shared_topk.swap_host_physical_rows.numel() >= 2**31
-    ):
-        return
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid HiSparse URMA cache layout: {exc}") from exc
+    if runtime.kv_dtype != torch.float8_e4m3fn or row_bytes != 656:
+        raise RuntimeError(f"HiSparse URMA requires 656-byte FP8 C8 rows, got {row_bytes} bytes and {runtime.kv_dtype}")
+    if group.shared_topk.swap_host_physical_rows.numel() >= 2**31:
+        raise RuntimeError("HiSparse URMA swap plan exceeds the int32 indexing limit")
     if runtime is not group.leader:
         leader_ops = group.leader.cache_ops
-        if ops.host_mapping._urma_pool is getattr(leader_ops.host_mapping, "_urma_pool", None):
-            ops.urma_group = leader_ops.urma_group
+        if leader_ops is None or leader_ops.urma_group is None:
+            raise RuntimeError("Bind the HiSparse URMA leader before its followers")
+        if ops.host_mapping._urma_pool is not getattr(leader_ops.host_mapping, "_urma_pool", None):
+            raise RuntimeError("HiSparse URMA follower and leader must share the same AICPU host pool")
+        ops.urma_group = leader_ops.urma_group
         return
 
     from .urma_prefetch import prepare_prefetch
 
-    try:
-        workspace = prepare_prefetch(runtime)
-    except (RuntimeError, MemoryError, OSError, ValueError) as exc:
-        logger.warning_once("HiSparse URMA workspace unavailable (%s), using AIV gather.", str(exc))
-        return
-    if workspace is not None:
-        ops.urma_prefetch_workspace = workspace
-        ops.urma_group = UrmaGroup()
+    workspace = prepare_prefetch(runtime)
+    if workspace is None:
+        raise RuntimeError("HiSparse URMA leader lost its profiled descriptor bank")
+    ops.urma_prefetch_workspace = workspace
+    ops.urma_group = UrmaGroup()
 
 
 @cache
@@ -325,18 +276,7 @@ def register_urma_index_layer(builder, has_indexer, vllm_config, *, row_width, k
     if has_indexer or group is None:
         logical = builder.logical_topk_indices
         rows = builder.max_decode_rows + 1
-        # Only stream creation can safely retry before Core mutates the group.
-        try:
-            producer = shared_copy_stream(logical.device)
-        except (RuntimeError, OSError, TypeError, AttributeError) as exc:
-            if resolve_urma_mode(vllm_config).explicit:
-                raise
-            logger.warning_once("HiSparse URMA producer unavailable (%s), using a standard index group.", str(exc))
-            fallback, index = builder.register_layer(
-                has_indexer, vllm_config, row_width=row_width, kv_cache_dtype=kv_cache_dtype
-            )
-            fallback.cache(index).runtime.index_group._ascend_urma_producer_failed = True
-            return fallback, index
+        producer = shared_copy_stream(logical.device)
         group = HiSparseMLAIndexGroup(
             logical_topk_indices=logical,
             physical_topk_indices=logical.new_empty((rows, logical.shape[1])),

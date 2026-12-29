@@ -113,6 +113,86 @@ to HiSparse over HCCS.
 AccOffload extension. If it is missing, source the CANN environment and run
 `mfcli kernel install --soc-version A3`.
 
+#### A5 local URMA prefetch
+
+Local URMA prefetch is **off by default** for both colocated serving and
+disaggregated Decode. It copies missing KV rows from host memory to the local
+NPU for follower layers. You can use cross-node KV transfer without enabling it.
+
+**Check the deployment before enabling prefetch.**
+
+- **Model and graphs.** Use an Ascend 950 and an SFA model such as GLM-5.2 with
+  FP8 C8 KV rows (656 bytes) and at least one non-draft index group with one
+  leader and three followers. Enable HiSparse and capture FULL decode graphs
+  with `FULL_DECODE_ONLY` or `FULL_AND_PIECEWISE`. Leave `--enforce-eager` off.
+  Omit `decode_cudagraph_capture_request_sizes` or provide a nonempty list
+  in `--compilation-config`. An empty list disables decode capture. Prefill, mixed
+  batches, ineligible groups and batches with more than 1,024 decode tokens
+  stay on the standard path.
+- **Parallelism.** Each worker needs a private pool. For P/D, use
+  `TP=PP=PCP=DCP=1` on Decode and `transfer_backend=memfabric` on
+  `MooncakeConnectorV2`. DP can exceed 1. Leave prefetch off for TP-shared
+  host pools, including P/D Decode with TP > 1. Colocated TP workers can
+  opt in when they have independent pools.
+- **Host kernel.** Run `uname -r` on the worker host. On openEuler 24.03 LTS
+  SP3 aarch64, we verified `kernel-6.6.0-145.3.43.174.oe2403sp3.aarch64`.
+  Earlier builds such as `6.6.0-145.3.41.172` showed intermittent `ipourma0`
+  transmit timeouts (`NETDEV WATCHDOG` or `queue stopped`). If the
+  [ipourma fixes](https://github.com/vllm-project/vllm-ascend/pull/26131)
+  are missing, upgrade the host kernel using your OS update repository,
+  reboot and recheck `uname -r`. Other kernels can carry equivalent backports.
+  Updating the container leaves the running host kernel unchanged.
+- **Host memory.** [Reserve static huge pages](#reserve-static-huge-pages-on-a5-950pr-and-950dt)
+  for all local pools. Eight 64 GiB reservations require 262,144 free
+  2 MiB pages plus headroom for other users.
+- **CANN and HComm.** For small-row bandwidth, use a build with the
+  [HComm multi-channel URMA fix](https://gitcode.com/cann/hcomm/pull/7934).
+  We tested CANN `9.3.0.P035` and `9.3.0.P036` with `MF_HYBM_URMA_CHANNEL_NUM=6`.
+- **MemFabric.** Use the paired `memfabric-hybrid` and `memcache-hybrid`
+  versions pinned by your vLLM Ascend revision. Run `mfcli kernel info` to
+  check the AICPU kernel. For UBoE, see the [P/D requirements](#prefill-and-decode-disaggregation).
+
+Use an [A5 nightly image](../../developer_guide/contribution/nightly_ci_test.md)
+that contains this option. Check the actual revisions before launching.
+For example, on openEuler, run the following on the host.
+
+```bash
+image=swr.cn-north-12.myhuaweicloud.com/atlas_inference/vllm-ascend:nightly-ci-main-a5-openeuler
+docker pull "$image"
+docker run --rm --entrypoint cat "$image" /usr/share/vllm-ascend/build-info.json
+```
+
+For main-to-main testing, use the vLLM Core revision in
+`.github/vllm-main-verified.commit`. If FULL capture fails with
+`NPU graphs must be captured on a non-default stream`, check for a
+mismatched Core installation, as observed with vLLM 0.35.0.
+
+**Enable local prefetch.** Add the JSON boolean alongside `host_pool_gib`
+in the existing `HiSparseConnector` in `--kv-transfer-config`. For colocated
+serving, use the standalone connector or its entry in `MultiConnector`.
+For P/D, keep `"transfer_backend": "memfabric"` on both `MooncakeConnectorV2`
+endpoints. Enable prefetch only on the Decode-side `HiSparseConnector` child
+as shown below.
+
+```json
+{
+  "kv_connector": "HiSparseConnector",
+  "kv_role": "kv_consumer",
+  "kv_connector_extra_config": {
+    "host_pool_gib": 56,
+    "enable_hisparse_urma_prefetch": true
+  }
+}
+```
+
+When you configure `HiSparseConnector`, vLLM supplies a default HiSparse
+configuration if you omit `hisparse_config` from `--attention-config`.
+Remove `hisparse_shared_urma` from existing HiSparse configurations.
+HiSparse rejects this old key during initialization even if it is `false`.
+With the new key set to `true`, unsupported configurations and prefetch
+initialization failures stop startup. Omit the key or set it to `false` to
+use the standard path.
+
 ### Colocated Prefill and Decode
 
 Set `MODEL_PATH` to a checkpoint that supports 1M tokens (1,048,576 tokens). The C8
@@ -162,6 +242,10 @@ Adjust `host_pool_gib` for your model, KV cache format, and concurrency.
         }
       }'
     ```
+
+    For [local URMA prefetch](#a5-local-urma-prefetch) with TP > 1 (e.g. TP8),
+    replace `"transfer_backend": "memfabric"` in this standalone `HiSparseConnector`
+    with `"enable_hisparse_urma_prefetch": true` to keep a private pool per rank.
 
     For a model using BF16 HiSparse, set `--kv-cache-dtype bfloat16` and
     `"indexer_kv_dtype": "bf16"`. Recalculate the host pool size for BF16.
@@ -265,6 +349,16 @@ Use matching TP sizes and keep PP, PCP and DCP at 1 on both hosts. Set
 `transfer_backend` and `memfabric_transfer_protocol` on **both**
 `MooncakeConnectorV2` endpoints. On Decode, put `HiSparseConnector` first
 in `MultiConnector` and set `host_pool_gib` there.
+
+`memfabric_transfer_protocol` controls cross-node transfer independently of
+[local URMA prefetch](#a5-local-urma-prefetch). For native UB super-plane
+transfer, leave `MF_DEVICE_URMA_ENABLE_UBOE` unset. For UBoE, set
+`MF_DEVICE_URMA_ENABLE_UBOE=1` on both hosts. To use UBoE and local prefetch
+together, use a build with the
+[MemFabric coexistence fix](https://gitcode.com/Ascend/memfabric_hybrid/commit/67aade95e51ec720872b4f8b53bc260d1aba1b45)
+or a backport. With `1.5.0.dev20261221`, local channel creation can fail
+even when cross-node transfer works. We verified coexistence with MemFabric
+`1.5.0.dev20261225`. Leave local prefetch off on affected builds.
 
 On A5, [reserve static huge pages](#reserve-static-huge-pages-on-a5-950pr-and-950dt)
 before starting Decode.
@@ -479,6 +573,12 @@ counter. The counter can stay at zero when selected rows are already on the NPU.
 curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:hisparse_cache_misses_total'
 ```
 
+With local URMA prefetch enabled, check **each worker** for nonzero
+`HiSparse URMA bound` and `HiSparse URMA captured` counts. P/D Decode
+workers also log `SHARED+AICPU pool ready`. Confirm
+`HybmUrmaDeviceCopyMultiLane` in a steady-state Decode trace. A failed
+URMA copy during graph replay cannot be retried with AIV gather.
+
 #### Monitoring AscendStore prefix reuse
 
 For disaggregated serving, check the counters on Prefill.
@@ -518,6 +618,7 @@ export MC_TENT_CONF='{"transports":{"memfabric":{"enable":true}},"policy":[{"nam
 | `hisparse_config.auto_total_host_mem_gib` | Total host memory budget in GiB for automatic HiSparse configuration (`HiSparseConnector` + `OffloadingConnector` for Indexer under prefix caching). For MLA with private host pools, this budget covers HiSparse and the Indexer **per rank** (with TP=8 on one node, setting `64` GiB can consume close to `512` GiB of host memory). Users of A3 HDK 25.5.1 (which needs `"transfer_backend":"memfabric"`) or `AscendStoreConnector` must use explicit `--kv-transfer-config`. |
 | `eager_host_mirror` | Keep `true` for this foundation; Core maintains the Host KV mirror. |
 | `host_pool_gib` | Host pool size in GiB. With PCP > 1, budget this amount per worker for the planned context lengths and concurrency. |
+| `enable_hisparse_urma_prefetch` (`HiSparseConnector`) | Boolean in `kv_connector_extra_config`, default `false`. Set to `true` to require [A5 local URMA prefetch](#a5-local-urma-prefetch). |
 | `device_buffer_size` | Per-request Hot capacity in KV rows. It must hold the deduplicated union of rows selected during speculative verification and fit the resolver's on-chip UB budget. |
 | `kv_cache_dtype` / `indexer_kv_dtype` | Select Main and Indexer KV formats independently from model-weight quantization. |
 | `use_layerwise` (`MooncakeConnectorV2`) | Set in `kv_connector_extra_config` on both Prefill and Decode. With `false` (default), Decode pulls KV from Prefill. With `true`, Prefill pushes each layer's KV to Decode as it becomes ready. |

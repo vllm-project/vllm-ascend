@@ -129,10 +129,10 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, vllm_config:
             runtime._ascend_profiled_cache_ops = workspace, _allocate_attention_lengths(runtime)
 
     # Reserve optional banks only after all mandatory per-group storage is in place.
-    if leaders and vllm_config is not None:
+    if vllm_config is not None:
         from vllm_ascend.hisparse.urma_group import prepare_urma_descriptor_banks
 
-        prepare_urma_descriptor_banks(leaders, vllm_config, current_workspace_manager())
+        prepare_urma_descriptor_banks(leaders, vllm_config, current_workspace_manager() if leaders else None)
 
     for device, groups in prefetch_groups.items():
         stream = get_aux_stream(device, "hisparse_prefetch")
@@ -287,7 +287,7 @@ class AscendHiSparseBackend(HiSparseBackend):
             _bind_overlap_host_cache(runtime, ops)
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops
-        if getattr(ops.host_mapping, "_urma_pool", None) is not None:
+        if getattr(group, "_ascend_urma_bank", None) is not None:
             from vllm_ascend.hisparse.urma_group import bind_urma_group
 
             bind_urma_group(runtime, ops)

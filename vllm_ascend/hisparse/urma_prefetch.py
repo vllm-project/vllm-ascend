@@ -46,7 +46,7 @@ def profile_descriptor_bank(group, manager) -> None:
     try:
         producer_ptr = urma_sync._pointer(stream)
     except (RuntimeError, OSError) as exc:
-        logger.warning_once("HiSparse URMA producer unavailable (%s), using AIV gather.", str(exc))
+        logger.warning_once("HiSparse URMA producer unavailable (%s).", str(exc))
         group._ascend_urma_bank = None
         return
 
@@ -55,7 +55,7 @@ def profile_descriptor_bank(group, manager) -> None:
             with stream:
                 bank = allocate_descriptor_bank(plan.device, capacity)
         except (RuntimeError, MemoryError, OSError) as exc:
-            logger.warning_once("HiSparse URMA descriptor allocation failed (%s), using AIV gather.", str(exc))
+            logger.warning_once("HiSparse URMA descriptor allocation failed (%s).", str(exc))
             return None
         return _ProfiledBank(producer_ptr, capacity, bank)
 
@@ -93,13 +93,13 @@ def prepare_prefetch(runtime) -> UrmaPrefetchWorkspace | None:
         return None
     rows, topk = group.shared_topk.swap_host_physical_rows.shape
     pool = runtime.registered_host_pool._hisparse_registration._urma_pool
-    if (
-        pool is None
-        or pool.device != bank.tensor.device
-        or bank.producer_ptr != urma_sync._pointer(group.copy_stream)
-        or bank.capacity != min(rows, MAX_URMA_ROWS) * topk
-    ):
-        return None
+    if pool is None or pool.device != bank.tensor.device:
+        raise RuntimeError("HiSparse URMA requires an AICPU host pool on the descriptor bank's device")
+    if bank.producer_ptr != urma_sync._pointer(group.copy_stream):
+        raise RuntimeError("HiSparse URMA copy stream changed since profiling")
+    capacity = min(rows, MAX_URMA_ROWS) * topk
+    if bank.capacity != capacity:
+        raise RuntimeError(f"HiSparse URMA descriptor bank capacity changed from {bank.capacity} to {capacity}")
     return UrmaPrefetchWorkspace(pool, topk, bank)
 
 
