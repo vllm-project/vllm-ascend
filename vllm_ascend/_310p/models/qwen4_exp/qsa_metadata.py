@@ -5,6 +5,7 @@
 
 from dataclasses import replace
 from itertools import groupby
+from typing import NamedTuple
 
 import torch
 from vllm.models.qwen4_exp.common import qsa_indexer
@@ -51,20 +52,35 @@ def _bounded_batches(requests):
         yield batch
 
 
+class NativeBatch(NamedTuple):
+    prefill: bool
+    span: slice
+    reqs: slice | list[int]
+    cu_q: torch.Tensor
+    seq_kv: torch.Tensor
+    cu_q_cpu: torch.Tensor
+    seq_kv_cpu: torch.Tensor
+    lengths: tuple[int, int | None, int | None]
+
+
 def native_batches(plan, device):
     """Pack adjacent Prefill or Decode requests, preserving sparse page-table row IDs."""
-    logical, requests = plan
+    bases, requests = plan
     for prefill, requests_in_phase in groupby(requests, key=lambda r: r.is_prefill):
         for batch in _bounded_batches(requests_in_phase):
             start = batch[0].query_start
             span = slice(start, batch[-1].query_end)
-            lengths = [logical[r.query_end - 1] + 1 for r in batch]
+            lengths = [bases[r.request_index] + r.query_end for r in batch]
             offsets = [0] + [r.query_end - start for r in batch]
-            cu_q = torch.tensor(offsets, dtype=torch.int64, device=device)
-            seq_kv = torch.tensor(lengths, dtype=torch.int32, device=device)
+            cu_cpu = torch.tensor(offsets, dtype=torch.int64, device="cpu")
+            kv_cpu = torch.tensor(lengths, dtype=torch.int32, device="cpu")
+            widths = [r.query_end - r.query_start for r in batch]
+            fixed_q = widths[0] if prefill and len(set(widths)) == 1 else None
+            fixed_kv = lengths[0] if prefill and len(set(lengths)) == 1 else None
             ids = [r.request_index for r in batch]
             reqs = slice(ids[0], ids[-1] + 1) if ids[-1] - ids[0] + 1 == len(ids) else ids
-            yield prefill, span, reqs, cu_q, seq_kv, offsets, lengths
+            info = max(widths), fixed_q, fixed_kv
+            yield NativeBatch(prefill, span, reqs, cu_cpu.to(device), kv_cpu.to(device), cu_cpu, kv_cpu, info)
 
 
 def _device_rows(raw, phases):
@@ -96,22 +112,18 @@ def build_request_plan(raw, phases=None, *, request_plan=None, computed=None):
         and (not request_plan.requests or request_plan.requests[-1].request_index < len(computed))
     )
     if scheduled:
-        logical = []
         requests = request_plan.requests
     else:
         logical, requests = _device_rows(raw, phases)
 
+    # Each request has a constant logical-to-packed offset, even after LI splits it.
+    bases = {}
     for request in requests:
         req, first, stop = request.request_index, request.query_start, request.query_end
-        if scheduled:
-            start = int(computed[req])
-            logical.extend(range(start, start + stop - first))
-        # LI derives each start from the final KV length. Reject invalid rows
-        # before writing the ring instead of silently dropping a request.
-        if logical[first] < 0 or (
-            not scheduled and logical[first:stop] != list(range(logical[first], logical[first] + stop - first))
-        ):
+        start = int(computed[req]) if scheduled else logical[first]
+        if start < 0 or (not scheduled and logical[first:stop] != list(range(start, start + stop - first))):
             raise ValueError(f"310P QSA requires contiguous logical positions for request {req}")
-        if logical[stop - 1] >= LI_MAX_CONTEXT:
+        bases[req] = start - first
+        if bases[req] + stop > LI_MAX_CONTEXT:
             raise ValueError(f"310P LightningIndexer supports at most {LI_MAX_CONTEXT} tokens per request")
-    return logical, requests
+    return bases, requests

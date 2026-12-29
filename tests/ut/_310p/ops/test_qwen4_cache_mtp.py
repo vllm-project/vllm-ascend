@@ -20,7 +20,7 @@ from vllm_ascend._310p.models.qwen4_exp.ple import (
     prepare_ple_graph_inputs,
 )
 from vllm_ascend._310p.models.qwen4_exp.qsa import configure_paged_qsa
-from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch, QSADecodeRow, stage_device_rows
+from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch, stage_device_rows
 from vllm_ascend._310p.models.qwen4_exp.qsa_metadata import build_request_plan
 from vllm_ascend._310p.models.qwen4_exp.qsa_sparse import (
     _update_indexer,
@@ -30,17 +30,14 @@ from vllm_ascend._310p.worker.v2.model_state import Ascend310PMambaHybridModelSt
 from vllm_ascend.models.qwen4_exp.attention_dispatch import QSARequest
 
 
-def _qsa_config(drafts=0, *, limit=4096, budget=2048, ratio=4, eager=True):
+def _qsa_config(drafts=0, *, budget=2048, ratio=4):
     return SimpleNamespace(
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(indexer_budget=budget, indexer_compress_ratio=ratio),
             dtype=torch.float16,
-            max_model_len=limit,
-            enforce_eager=eager,
+            enforce_eager=False,
         ),
-        compilation_config=SimpleNamespace(
-            cudagraph_mode=CUDAGraphMode.NONE if eager else CUDAGraphMode.FULL_DECODE_ONLY
-        ),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
         speculative_config=SimpleNamespace(num_speculative_tokens=drafts) if drafts else None,
         cache_config=SimpleNamespace(cache_dtype="auto"),
     )
@@ -63,30 +60,22 @@ def test_native_gbsa_metadata_does_not_require_cann_metadata(monkeypatch):
     assert not qsa_native.is_available.__wrapped__()
 
 
-def test_qsa_requires_native_ops_even_for_short_sequences(monkeypatch):
-    monkeypatch.setattr(qsa_native, "is_available", lambda: False)
-    with pytest.raises(RuntimeError, match="LightningIndexer"):
-        configure_paged_qsa(SimpleNamespace(), _qsa_config(limit=128))
-
-
-@pytest.mark.parametrize("drafts", [0, 1, 2, 3, 4])
+@pytest.mark.parametrize("drafts", range(5))
 def test_long_qsa_dispatch(monkeypatch, drafts):
-    monkeypatch.setattr(qsa_native, "is_available", lambda: True)
-    config = _qsa_config(drafts)
+    monkeypatch.setattr(qsa_native, "is_available", lambda: False)
     layer = SimpleNamespace()
+    config = _qsa_config(drafts)
     if drafts > 3:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="MTP"):
             configure_paged_qsa(layer, config)
         return
     configure_paged_qsa(layer, config)
     assert layer._indexer_budget == 2048
-    if drafts:
-        config.model_config.enforce_eager = False
-        config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+    with pytest.raises(ValueError, match="FULL_DECODE_ONLY"):
         configure_paged_qsa(layer, config)
-        config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
-        with pytest.raises(ValueError, match="FULL_DECODE_ONLY"):
-            configure_paged_qsa(layer, config)
+    config.model_config.enforce_eager = True
+    configure_paged_qsa(layer, config)
 
 
 @pytest.mark.parametrize("prefix", [False, True])
@@ -147,7 +136,7 @@ def test_qsa_prefix_and_rejected_keys(drafts, tail):
         pos = torch.arange(start, start + len(values))
         raw = SimpleNamespace(block_table=torch.tensor([[1]]), logical_positions=pos, slot_mapping=8 + pos % 8)
         request = QSARequest(0, 0, len(values), False)
-        _update_indexer(indexer, values.view(-1, 1, 1), pos, raw, compressed, [request], pos.tolist())
+        _update_indexer(indexer, values.view(-1, 1, 1), pos, raw, compressed, [request], {0: start}, groups)
 
     if tail:
         append(16, torch.arange(16.0, 16 + tail))
@@ -239,7 +228,6 @@ def test_qsa_single_tensor_zeroing(logical, width):
 
 def _draft_layer():
     return SimpleNamespace(
-        _indexer_budget=8,
         layer_name="main",
         kv_cache=(torch.empty(10, 8, 1, 1),),
         indexer=SimpleNamespace(
@@ -291,7 +279,8 @@ def test_ple_checkpoint_layout(offsets, rows):
 @pytest.mark.parametrize("width", [2, 3, 4])
 @pytest.mark.parametrize("tail", range(4))
 def test_graph_sparse_verify_causal_and_rollback(monkeypatch, width, tail):
-    def commit(indexer, inputs, schedule, iq, token, position_row, slot, *args, group_update, **kwargs):
+    def commit(indexer, inputs, projection, axes, slot, qkv, cache, output, scale, group_update, *args):
+        _, token = projection
         ring.view(-1, 1, 1).index_copy_(0, slot, token)
         groups.view(-1, 1, 1).index_copy_(0, *group_update)
 
@@ -315,23 +304,12 @@ def test_graph_sparse_verify_causal_and_rollback(monkeypatch, width, tail):
     def verify(history, proposed):
         sequence = torch.cat((history, proposed))
         positions = torch.arange(len(history), len(sequence))
-        rows = tuple(
-            QSADecodeRow(
-                p.view(1),
-                torch.tensor([1]),
-                (32 + p).view(1),
-                torch.tensor([1]),
-                torch.tensor([1]),
-                8,
-            )
-            for p in positions
-        )
+        pages = torch.ones_like(positions)
+        inputs = QSADecodeBatch(positions, pages, 32 + positions, pages[:, None], pages[:, None], 8, width)
         values = proposed.view(-1, 1, 1)
         zero = torch.zeros_like(values)
         out = torch.empty_like(values)
-        prepared_paged_qsa(
-            idx, values, positions, zero, zero, values, cache, out, QSADecodeBatch(rows, query_len=width), 1.0, 2048
-        )
+        prepared_paged_qsa(idx, values, positions, zero, zero, values, cache, out, inputs, 1.0, 2048)
         closed = len(sequence) // 4
         torch.testing.assert_close(groups[1, :closed, 0, 0], sequence[: 4 * closed].reshape(-1, 4).mean(1))
         torch.testing.assert_close(ring[1, positions % 8, 0, 0], proposed)
@@ -456,14 +434,14 @@ def test_draft_replay_refreshes_position_and_physical_slot(monkeypatch):
     desc = mod.BatchExecutionDescriptor(CUDAGraphMode.FULL, 1, 1)
     manager.bind_rows(desc, meta)
     monkeypatch.setattr(mod.CudaGraphManager, "run_fullgraph", lambda *_: None)
-    row = meta["main"].qsa_310_decode_inputs.rows[0]
+    row = meta["main"].qsa_310_decode_inputs
     manager.run_fullgraph(desc)
     assert (row.positions.item(), row.main_slots.item(), row.raw_pages.item()) == (7, 23, 3)
     seq.add_(1)
     meta["raw"].block_table.fill_(5)
     manager.run_fullgraph(desc)
     assert (row.positions.item(), row.main_slots.item(), row.raw_pages.item()) == (8, 32, 5)
-    assert row.kv_rows.tolist() == [2, 4] and row.group_rows.tolist() == [6, 6]
+    assert row.kv_rows.tolist() == [[2, 4]] and row.group_rows.tolist() == [[6, 6]]
 
 
 def test_qsa_scheduler_rows_match_device_with_empty_request():

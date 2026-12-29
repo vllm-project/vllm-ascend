@@ -4,6 +4,7 @@
 """Qwen4 QSA configuration and execution dispatch on 310P."""
 
 import torch
+from vllm.logger import logger
 
 from . import qsa_native
 from .native_decode_schedule import (
@@ -34,7 +35,7 @@ def configure_paged_qsa(self, vllm_config):
     ):
         raise ValueError("310P LightningIndexer requires 4Q/1K, D128, compression 4 and TopK 512. QSA requires D256.")
     if not qsa_native.is_available():
-        raise RuntimeError("310P Qwen4 requires CANN LightningIndexerV2 and GBSA with metadata support.")
+        logger.warning_once("310P Qwen4 CANN LI/GBSA bindings unavailable, using Torch paged QSA.")
     if vllm_config.cache_config.cache_dtype not in ("auto", "float16"):
         raise ValueError("310P QSA requires FP16 KV cache.")
     spec = vllm_config.speculative_config
@@ -45,9 +46,6 @@ def configure_paged_qsa(self, vllm_config):
 
 
 def run_paged_qsa(self, hidden_states, positions, query, key, value, output, metadata, main_metadata, side_metadata):
-    # Reject incompatible projections before updating either cache.
-    if any(t.dtype != torch.float16 for t in (query, key, value, *self.kv_cache)):
-        raise ValueError("310P FP16 QSA requires matching K/V projections and cache dtype")
     compact = None
     if self.is_mtp_qsa:
         from vllm_ascend.models.qwen4_exp.qsa import _compact_qsa_indices

@@ -23,13 +23,28 @@ def _live_slots(slots):
     return live, slots.index_select(0, live)
 
 
-def _write_graph_slots(cache, slots, rows):
-    """Write through physical pages, including views with gaps between pages."""
+def _flat_pages(cache):
     width = cache.shape[1]
     if cache.shape[0] == 1 or cache.stride(0) == width * cache.stride(1):
-        cache.view(-1, *cache.shape[2:]).index_copy_(0, slots, rows)
+        return cache.view(-1, *cache.shape[2:])
+    return None
+
+
+def read_slots(cache, slots):
+    # Flattening a gapped cache would copy every page for just a few history rows.
+    flat = _flat_pages(cache)
+    if flat is not None:
+        return flat.index_select(0, slots)
+    return cache[slots // cache.shape[1], slots % cache.shape[1]]
+
+
+def _write_graph_slots(cache, slots, rows):
+    """Write through physical pages, including views with gaps between pages."""
+    flat = _flat_pages(cache)
+    if flat is not None:
+        flat.index_copy_(0, slots, rows)
     else:
-        cache[slots // width, slots % width] = rows
+        cache[slots // cache.shape[1], slots % cache.shape[1]] = rows
 
 
 def _write_slots(cache, mapping, rows):

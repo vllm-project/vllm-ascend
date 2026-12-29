@@ -11,7 +11,6 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend._310p.models.qwen4_exp.model_state import AscendQwen4Exp310ModelState
-from vllm_ascend._310p.models.qwen4_exp.native_qsa_prepare import native_slots
 from vllm_ascend._310p.models.qwen4_exp.ple import (
     Ascend310PNGramEmbedding,
     Qwen4ExpNGramEmbedding,
@@ -22,7 +21,6 @@ from vllm_ascend._310p.models.qwen4_exp.ple import (
     prepare_ple_graph_inputs,
 )
 from vllm_ascend._310p.models.qwen4_exp.ple_embedding import Ascend310PPLEHostEmbedding
-from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch
 from vllm_ascend._310p.worker.v2.model_state import (
     Ascend310PMambaHybridModelState,
     Ascend310PModelState,
@@ -135,8 +133,8 @@ def test_model_state_only_refreshes_seq_lens_for_full_runtime() -> None:
         torch.testing.assert_close(capture_seq_lens, input_batch.seq_lens)
 
 
-def _row_tensors(row):
-    return row.positions, row.raw_pages, row.main_slots, row.kv_rows, row.group_rows
+def _row_tensors(batch, i=0):
+    return batch.positions[i], batch.raw_pages[i], batch.main_slots[i], batch.kv_rows[i], batch.group_rows[i]
 
 
 def _model_config(limit, budget=2048, *, eager=False, drafts=0):
@@ -190,7 +188,7 @@ def test_qsa_auto_fit_sizes_page_tables(limit, mtp):
     with patch.object(AscendQwen4ExpModelState, "prepare_attn", return_value={"main": SimpleNamespace()}):
         meta = state.prepare_attn(batch, CUDAGraphMode.FULL, (), None, [], None, for_capture=True)
     assert meta["main"].qsa_310_decode_inputs.query_len == width
-    assert state._qsa_rows[0].kv_rows.numel() == (limit + 127) // 128
+    assert state._qsa_rows.kv_rows[0].numel() == (limit + 127) // 128
 
 
 def test_qwen4_ple_ngram_context_uses_accepted_host_tokens():
@@ -270,7 +268,7 @@ def test_native_replay_refreshes_qsa_tables(monkeypatch):
             batch.block_tables_np = tuple(t.numpy() if t is not None else None for t in tables)
             state.prepare_attn(batch, CUDAGraphMode.FULL, tables, None, groups, None)
             assert prepare.call_args.args[5] == [[], groups[1], [], groups[3]]
-            pos, raw, slot, kv, compressed = _row_tensors(state._qsa_rows[0])
+            pos, raw, slot, kv, compressed = _row_tensors(state._qsa_rows)
             assert (pos.item(), raw.item(), slot.item()) == (8, page, 24)
             assert kv.tolist() == [4, 2, 6]
             assert compressed.tolist() == [page, 7, 7]
@@ -307,19 +305,19 @@ def test_native_qsa_stages_compact_main_pages_with_remaps():
     layer = _paged_layer(384, 96)
     state._graph_qsa_layers = (layer,)
     state._init_qsa_graph_inputs()
-    assert state._qsa_rows[0].kv_rows.numel() == 25
-    address = state._qsa_rows[0].kv_rows.data_ptr()
+    assert state._qsa_rows.kv_rows[0].numel() == 25
+    address = state._qsa_rows.kv_rows[0].data_ptr()
     for first_page in (0, 2):
         tables = (np.array([[first_page, 3], [1, 0]]), np.array([[0], [1]]), np.array([[0, 1], [2, 3]]))
         batch = SimpleNamespace(
             num_reqs=2, num_tokens_after_padding=2, seq_lens_np=np.array([385, 384]), block_tables_np=tables
         )
         state._stage_native_rows(batch, (0, 1, 2), layer)
-        _, _, slot, main_pages, _ = _row_tensors(state._qsa_rows[0])
+        _, _, slot, main_pages, _ = _row_tensors(state._qsa_rows)
         assert main_pages.data_ptr() == address
         assert main_pages.tolist() == [first_page] + [3] * 24
         assert slot.item() == 3 * 384
-        assert state._qsa_rows[1].kv_rows.tolist() == [1] * 25
+        assert state._qsa_rows.kv_rows[1].tolist() == [1] * 25
 
 
 def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch):
@@ -343,18 +341,17 @@ def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch):
             state.prepare_attn(batch, CUDAGraphMode.FULL, (), None, [], None)
             inputs = main.qsa_310_decode_inputs
             assert not inputs.schedules
-            assert inputs.rows[0] is state._qsa_rows[0]
-            assert len(inputs.rows) == n
-            for i, row in enumerate(inputs.rows):
-                pos, page, slot = row.positions, row.raw_pages, row.main_slots
-                kv, groups = row.kv_rows, row.group_rows
+            assert inputs.kv_rows.data_ptr() == state._qsa_rows.kv_rows.data_ptr()
+            assert inputs.positions.numel() == n
+            for i in range(n):
+                pos, page, slot, kv, groups = _row_tensors(inputs, i)
                 p = int(raw.logical_positions[i])
                 assert (pos.item(), page.item(), slot.item()) == (p, i, int(main.slot_mapping[i]))
                 col = torch.arange(13).clamp_max(p)
                 kv = kv[col // 4] * 4 + col % 4
                 assert torch.equal(kv, main.block_table[i, col // 4] * 4 + col % 4)
                 col = torch.arange(3).clamp_max(max(0, (p + 1) // 4 - 1))
-                assert row.group_page_size == 2
+                assert inputs.group_page_size == 2
                 groups = groups[col // 2] * 2 + col % 2
                 assert torch.equal(groups, comp.block_table[i, col // 2] * 2 + col % 2)
         batch.is_single_token_decode = False
@@ -373,9 +370,11 @@ def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch):
         slots, initial, _ = ple.ple_310_graph_inputs
         assert slots.tolist() == [4, 7, 30, 31]
         assert initial.tolist() == [True, True, False, False]
-        for page, row in enumerate(main.qsa_310_decode_inputs.rows[2:], start=30):
-            assert row.raw_pages.item() == page and row.main_slots.item() == page * 4
-            assert row.kv_rows.eq(page).all() and row.group_rows.eq(page).all()
+        inputs = main.qsa_310_decode_inputs
+        for i, page in enumerate((30, 31), start=2):
+            _, raw_page, slot, kv, groups = _row_tensors(inputs, i)
+            assert raw_page.item() == page and slot.item() == page * 4
+            assert kv.eq(page).all() and groups.eq(page).all()
 
 
 def test_ple_commits_pending_ids_before_history_read():
@@ -523,7 +522,7 @@ def test_compact_group_tables_match_expanded_slots_with_remaps(width):
     layer = _paged_layer(4 * width, width)
     state._graph_qsa_layers = (layer,)
     state._init_qsa_graph_inputs()
-    assert state._qsa_rows[0].group_page_size == width
+    assert state._qsa_rows.group_page_size == width
     assert state._graph_group_columns.numel() == (1024 + width - 1) // width
     for n in (1, 4, 4 * width, 4 * width + 1, 4 * width + 3, 4 * width + 4):
         for next_page in (2, 5):
@@ -535,12 +534,11 @@ def test_compact_group_tables_match_expanded_slots_with_remaps(width):
                 block_tables_np=(table, np.array([[0], [1]]), table),
             )
             state._stage_native_rows(batch, (0, 1, 2), layer)
-            rows = state._qsa_rows
-            inputs, schedule = QSADecodeBatch(rows, True).native_inputs()
+            rows = state._qsa_rows.select(slice(2))
             last = max(0, n // 4 - 1)
             expected = table[:, last // width] * width + last % width
-            assert native_slots(inputs, 96, schedule)[3].tolist() == expected.tolist()
-            assert rows[0].group_rows.tolist() == [3] + [next_page if last >= width else 3] * (
+            assert rows.native_slots(96)[3].tolist() == expected.tolist()
+            assert rows.group_rows[0].tolist() == [3] + [next_page if last >= width else 3] * (
                 state._graph_group_columns.numel() - 1
             )
 
@@ -581,12 +579,12 @@ def test_enforced_eager_preserves_prefill_flags(initial_limit):
         batch.seq_lens_np = np.array([8, 8])
         batch.block_tables_np = (np.array([[1, 2], [3, 4]]), np.array([[1], [2]]), np.array([[1], [2]]))
         state.prepare_attn(batch, CUDAGraphMode.NONE, (), None, groups, None)
-        assert [row.main_slots.item() for row in main.qsa_310_decode_inputs.rows] == [11, 19]
+        assert main.qsa_310_decode_inputs.main_slots.tolist() == [11, 19]
 
         batch.seq_lens_np[0] = 2
         raw.logical_positions[0] = 1
         state.prepare_attn(batch, CUDAGraphMode.NONE, (), None, groups, None)
-        assert main.qsa_310_decode_inputs.rows[0].positions.item() == 1
+        assert main.qsa_310_decode_inputs.positions[0].item() == 1
 
 
 def test_ple_verify_uses_query_boundaries_and_real_tokens():
@@ -707,8 +705,8 @@ def test_qsa_padding_is_private_and_replaces_stale_rows(live, bucket):
         )
         state._stage_native_rows(batch, (0, 1, 2), layer)
         assert state._graph_qsa_storage.data_ptr() == pointer
-        for i, row in enumerate(state._qsa_rows):
-            pos, raw, slot, main, groups = _row_tensors(row)
+        for i in range(bucket):
+            pos, raw, slot, main, groups = _row_tensors(state._qsa_rows, i)
             if i < n:
                 assert (pos.item(), raw.item(), slot.item()) == (7, i + 1, (i + 1) * 128 + 7)
             else:

@@ -5,17 +5,54 @@ from dataclasses import dataclass, field
 
 import torch
 
+from .native_decode_schedule import GROUP_SIZE
 from .qsa_cache import _page_major_index_cache, main_pages
 
 
 @dataclass(frozen=True)
-class QSADecodeRow:
+class QSADecodeBatch:
+    """Column views into one persistent page buffer, with per-forward schedules."""
+
     positions: torch.Tensor
     raw_pages: torch.Tensor
     main_slots: torch.Tensor
     kv_rows: torch.Tensor
     group_rows: torch.Tensor
     group_page_size: int
+    query_len: int = 1
+    schedules: dict = field(default_factory=dict, compare=False)
+
+    def select(self, span, query_len=1):
+        return QSADecodeBatch(
+            self.positions[span],
+            self.raw_pages[span],
+            self.main_slots[span],
+            self.kv_rows[span],
+            self.group_rows[span],
+            self.group_page_size,
+            query_len,
+        )
+
+    def native_slots(self, ring_width):
+        """All layers in this schedule share page tables, never their KV contents."""
+        pos, raw_page, group_rows = self.positions, self.raw_pages, self.group_rows
+        page_size = self.group_page_size
+        schedule = self.schedules
+        key = ("slots", ring_width)
+        if key not in schedule:
+            start = pos - (GROUP_SIZE - 1)
+            base = raw_page * ring_width
+            offsets = torch.arange(GROUP_SIZE - 1, device=pos.device)
+            history = (base[:, None] + (start[:, None] + offsets) % ring_width).flatten()
+            # Partial rows keep the previous completed group, even across page boundaries.
+            length = pos.to(torch.int32) + 1
+            groups = length // GROUP_SIZE
+            complete = groups * GROUP_SIZE == length
+            index = (groups - 1).clamp_min(0).long()
+            page = group_rows.gather(1, (index // page_size).unsqueeze(1)).flatten()
+            slot = page * page_size + index % page_size
+            schedule[key] = start, history, complete.view(-1, 1, 1), slot, base + pos % ring_width
+        return schedule[key]
 
 
 def decode_page_sizes(layer):
@@ -32,35 +69,16 @@ def allocate_decode_rows(capacity, length, ratio, device, *, layers):
     page, group_page = widths.pop()
     main_width = (length + page - 1) // page
     group_width = (max(1, length // ratio) + group_page - 1) // group_page
-    sizes = (1, 1, 1, main_width, group_width)
-    storage = torch.zeros((capacity, sum(sizes)), device=device, dtype=torch.long)
-    rows = tuple(QSADecodeRow(*row.split(sizes), group_page) for row in storage)
+    storage = torch.zeros((capacity, 3 + main_width + group_width), device=device, dtype=torch.long)
+    rows = QSADecodeBatch(
+        storage[:, 0],
+        storage[:, 1],
+        storage[:, 2],
+        storage[:, 3 : 3 + main_width],
+        storage[:, 3 + main_width :],
+        group_page,
+    )
     return storage, rows, torch.arange(main_width, device=device), torch.arange(group_width, device=device)
-
-
-@dataclass(frozen=True)
-class QSADecodeBatch:
-    rows: tuple[QSADecodeRow, ...]
-    query_len: int = 1
-    # Share derived tensors across QSA layers within one forward or capture.
-    schedules: dict = field(default_factory=dict, compare=False)
-
-    def native_inputs(self) -> tuple[QSADecodeRow, dict]:
-        if "rows" not in self.schedules:
-            rows = self.rows
-            self.schedules["rows"] = (
-                rows[0]
-                if len(rows) == 1
-                else QSADecodeRow(
-                    positions=torch.cat([row.positions for row in rows]),
-                    raw_pages=torch.cat([row.raw_pages for row in rows]),
-                    main_slots=torch.cat([row.main_slots for row in rows]),
-                    kv_rows=torch.cat([row.kv_rows for row in rows]),
-                    group_rows=torch.cat([row.group_rows for row in rows]),
-                    group_page_size=rows[0].group_page_size,
-                )
-            )
-        return self.schedules["rows"], self.schedules
 
 
 def stage_device_rows(
@@ -74,7 +92,7 @@ def stage_device_rows(
     multi_query=False,
     draft_positions=None,
 ):
-    """Write directly into the stable storage backing the captured per-token views."""
+    """Write directly into the stable storage backing the captured batch views."""
     main = metadata[layer.layer_name]
     side = metadata[layer.indexer.raw_key_cache.prefix]
     main_table = main.block_table

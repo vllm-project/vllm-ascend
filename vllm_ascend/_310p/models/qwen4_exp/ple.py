@@ -78,6 +78,12 @@ def ple_ngram_ids(
     return ids if return_cpu else ids.to(device=input_ids.device)
 
 
+def host_ngram_ids(layer, tokens, starts, history):
+    return ple_ngram_ids(
+        tokens, starts, history, *layer.hash_constants_cpu, layer.eos_token_id, layer.heads_per_ngram, return_cpu=True
+    )
+
+
 def ple_gate(
     key: torch.Tensor,
     value: torch.Tensor,
@@ -378,15 +384,7 @@ class Ascend310PNGramEmbedding(Qwen4ExpNGramEmbedding):
                 return super().forward(input_ids, query_start_loc, ngram_context)
             # Keep IDs on the host from hashing through local lookup. Only the
             # resulting local embeddings need to reach the device for ETP.
-            ids = ple_ngram_ids(
-                input_ids,
-                query_start_loc,
-                ngram_context,
-                *self.hash_constants_cpu,
-                self.eos_token_id,
-                self.heads_per_ngram,
-                return_cpu=True,
-            )
+            ids = host_ngram_ids(self, input_ids, query_start_loc, ngram_context)
             rows = embedding.lookup_host_rows(ids).to(input_ids.device)
         return embedding._reduce_etp_embeddings(rows).flatten(-2)
 

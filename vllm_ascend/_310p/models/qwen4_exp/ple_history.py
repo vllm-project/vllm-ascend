@@ -122,7 +122,7 @@ class PLEHistory:
         return context
 
     def _stage_ple_rows(self, batch, states, history):
-        from .ple import ple_ngram_ids
+        from .ple import host_ngram_ids
 
         if self._can_stage_decode_ple(batch):
             tokens, history = self._decode_ple_inputs(batch, states, history)
@@ -133,13 +133,5 @@ class PLEHistory:
             if starts is None:
                 starts = batch.query_start_loc.cpu()
         for layer in self._graph_ple_layers:
-            ids = ple_ngram_ids(
-                tokens,
-                starts,
-                history,
-                *layer.hash_constants_cpu,
-                layer.eos_token_id,
-                layer.heads_per_ngram,
-                return_cpu=True,
-            )
+            ids = host_ngram_ids(layer, tokens, starts, history)
             layer.ngram_embedding.stage_310p_graph_rows(ids, non_blocking=True)

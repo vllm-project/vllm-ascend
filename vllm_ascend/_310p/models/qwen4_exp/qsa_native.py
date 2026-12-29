@@ -7,6 +7,10 @@ import torch
 from vllm.logger import logger
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
+from vllm_ascend.models.qwen4_exp.attention_dispatch import QSAUnionPreparedBatch
+from vllm_ascend.models.qwen4_exp.gbsa import run_gbsa
+from vllm_ascend.models.qwen4_exp.gbsa_union import _cann_union_inputs, _run_union_gbsa
+from vllm_ascend.models.qwen4_exp.lightning_indexer import run_li
 from vllm_ascend.ops import gbsa
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import resolve_qsa_kv_layout
 
@@ -14,12 +18,11 @@ from .native_decode_schedule import (
     GBSA_PAGE,
     GROUP_SIZE,
     INDEXER_HEAD_DIM,
+    INDEXER_Q_HEADS,
     INDEXER_WEIGHT,
     NativeDecodeSchedule,
     prepare_gbsa,
     prepare_li,
-    run_gbsa,
-    run_li,
     split_page_table,
     supports_native_heads,
 )
@@ -27,6 +30,7 @@ from .qsa_cache import (
     _page_major_index_cache,
     _supports_direct_main_pages,
     _write_graph_slots,
+    read_slots,
     write_main_kv,
 )
 
@@ -57,16 +61,7 @@ def _union_op():
     except (ImportError, AttributeError, OSError, RuntimeError) as exc:
         logger.warning_once("CANN UnionSparseGen unavailable, using standard GBSA: %s", exc)
         return None
-    return union_sparse_gen
-
-
-def supports_layout(query, cache, index_query, scale):
-    return (
-        query.dtype == index_query.dtype == cache[0].dtype == cache[1].dtype == torch.float16
-        and query.shape[-1] == cache[0].shape[-1]
-        and index_query.shape[-1] == INDEXER_HEAD_DIM
-        and supports_native_heads(query.shape[1], cache[0].shape[2], cache[0].shape[-1], scale)
-    )
+    return union_sparse_gen if callable(union_sparse_gen) else None
 
 
 def _check_index_pages(cache, table_width):
@@ -76,7 +71,6 @@ def _check_index_pages(cache, table_width):
 
 def select_groups(query, cache, table, cu_q, lengths, topk):
     """Run one packed LI call with independent request boundaries."""
-    _check_index_pages(cache, table.shape[1])
     weights = torch.full(query.shape[:2], INDEXER_WEIGHT, device=query.device, dtype=torch.float32)
     args, metadata = prepare_li(weights, topk, cu_q.to(torch.int32), lengths)
     groups = run_li(
@@ -101,48 +95,60 @@ def _gbsa_pages(cache):
     return tuple(canonicalize_singleton_dim_strides(t.view(-1, GBSA_PAGE, *t.shape[2:])) for t in cache)
 
 
-def native_attention(query, cache, page_table, groups, visible, scale, cu_q, seq_kv, offsets, lengths, *, prefill):
+def validate_pages(qkv, cache, output, scale, projection, group_cache, table_width):
+    """Validate both cache layouts before the first ring, group or main KV write."""
+    query, key, value = qkv
+    index_query, token_key = projection
+    rows = query.shape[0]
+    if (
+        query.ndim != 3
+        or output.shape != query.shape
+        or index_query.shape != (rows, INDEXER_Q_HEADS, INDEXER_HEAD_DIM)
+        or token_key.shape != (rows, 1, INDEXER_HEAD_DIM)
+        or key.shape != (rows, *cache[0].shape[2:])
+        or value.shape != key.shape
+        or group_cache.shape[-1] != INDEXER_HEAD_DIM
+        or query.shape[-1] != key.shape[-1]
+        or any(x.dtype != torch.float16 for x in (*qkv, *cache, *projection, group_cache, output))
+        or not supports_native_heads(query.shape[1], key.shape[1], key.shape[-1], scale)
+    ):
+        raise ValueError("Invalid FP16 QSA projections, request boundaries or paged KV layout")
+    _check_index_pages(group_cache, table_width)
+    key_pages, value_pages = _gbsa_pages(cache)
+    heads, layout = resolve_qsa_kv_layout(key_pages)
+    return key_pages, value_pages, heads, layout, cache[0].shape[1] // GBSA_PAGE
+
+
+def native_attention(query, pages, page_table, groups, visible, scale, batch, output, *, save=None):
     """Route Prefill to Union and packed verification/decode to standard GBSA."""
+    cu_q, seq_kv = batch.cu_q, batch.seq_kv
     rows, num_heads, head_dim = query.shape
-    key, value = _gbsa_pages(cache)
-    num_kv_heads, layout = resolve_qsa_kv_layout(key)
-    table = split_page_table(page_table, cache[0].shape[1] // GBSA_PAGE)
-    widths = [end - start for start, end in zip(offsets, offsets[1:])]
-    max_query = max(widths)
+    key, value, num_kv_heads, layout, page_ratio = pages
+    table = split_page_table(page_table, page_ratio)
+    max_query, fixed_q, fixed_kv = batch.lengths
     groups = groups.to(torch.int32).contiguous()
     # LI returns a valid prefix followed by -1 padding for each query.
     live = (groups >= 0) & (groups < (visible // GROUP_SIZE)[:, None])
     groups = torch.where(live, groups, -1)
+    if save is not None:
+        save.copy_(groups)
     sparse = groups.unsqueeze(0)
     counts = live.sum(dim=-1, dtype=torch.int32).view(1, rows)
-    if prefill and _union_op() is not None:
-        from vllm_ascend.models.qwen4_exp.attention_dispatch import QSAUnionPreparedBatch
-        from vllm_ascend.models.qwen4_exp.gbsa_union import _cann_union_inputs, _run_union_gbsa
-
+    if batch.prefill and _union_op() is not None:
         prepared = QSAUnionPreparedBatch(
             cu_q=cu_q,
             seq_lens=seq_kv,
             block_table=table,
-            cu_q_cpu=torch.tensor(offsets, dtype=torch.int64, device="cpu"),
-            seq_lens_cpu=torch.tensor(lengths, dtype=torch.int32, device="cpu"),
+            cu_q_cpu=batch.cu_q_cpu,
+            seq_lens_cpu=batch.seq_kv_cpu,
             max_query_length=max_query,
-            fixed_q_length=max_query if len(set(widths)) == 1 else None,
-            fixed_kv_length=lengths[0] if len(set(lengths)) == 1 else None,
+            fixed_q_length=fixed_q,
+            fixed_kv_length=fixed_kv,
             candidate_slots=groups.shape[1],
             sparse_counts=counts,
         )
-        return _run_union_gbsa(
-            gbsa,
-            query,
-            key,
-            value,
-            _cann_union_inputs(groups, prepared),
-            cu_q,
-            seq_kv,
-            table,
-            None,
-            max_query_length=max_query,
-        )
+        union = _cann_union_inputs(groups, prepared)
+        return _run_union_gbsa(gbsa, query, key, value, union, cu_q, seq_kv, table, output, max_query_length=max_query)
     if num_kv_heads > 1:
         sparse = sparse.expand(num_kv_heads, -1, -1).contiguous()
         counts = counts.expand(num_kv_heads, -1).contiguous()
@@ -151,71 +157,98 @@ def native_attention(query, cache, page_table, groups, visible, scale, cu_q, seq
     )
     result = run_gbsa(query.contiguous(), key, value, sparse, counts, table, scale, args, metadata)
     logger.info_once("310P native QSA ran eager GBSA")
-    return result
+    return output.copy_(result)
 
 
-def native_decode(
-    indexer,
-    inputs,
-    native_schedules,
-    index_query,
-    token_key,
-    position_row,
-    raw_slot,
-    query,
-    key,
-    value,
-    cache,
-    output,
-    scale,
-    *,
-    group_update,
-    query_len=1,
-    topk=512,
-    saved=None,
-):
+def torch_attention(index, main, visible, output, scale, topk, *, saved=None, save=None, limit=None):
+    """Missing-package path for a packed request or a fixed-width graph batch.
+
+    The graph uses fixed capacities and only tensor-valued causal masks. Eager
+    requests can limit the selection workspace to their actual history.
+    """
+    iq, group_cache, group_table = index
+    query, cache, table = main
+    ratio = GROUP_SIZE
+    page, heads, dim = cache[0].shape[1:]
+    width = group_cache.shape[1]
+    capacity = max(1, min(group_table.shape[1] * width, (limit or table.shape[1] * page) // ratio))
+    columns = torch.arange(capacity, device=query.device)
+    offsets = torch.arange(ratio, device=query.device)
+    rows = query.shape[0]
+    table = table.expand(rows, -1)
+    group_table = group_table.expand(rows, -1)
+    # A packed prefill shares the same compressed prefix across all its queries.
+    shared_keys = None
+    if limit is not None and saved is None and capacity > topk:
+        slots = group_table[0, columns // width].long() * width + columns % width
+        shared_keys = read_slots(group_cache, slots).squeeze(1)
+    # Bound gathered history for long prefills and large verification batches.
+    score_width = iq.shape[1] if shared_keys is not None else iq.shape[-1]
+    chunk = max(1, (1 << 22) // max(capacity * score_width, (topk + 1) * ratio * heads * dim))
+    for start in range(0, rows, chunk):
+        span = slice(start, start + chunk)
+        lengths = visible[span, None].long()
+        full = lengths // ratio
+        n = lengths.shape[0]
+        if saved is not None:
+            groups = saved[span].long()
+        elif capacity <= topk:
+            groups = columns.expand(n, -1)
+        else:
+            if shared_keys is None:
+                # Mask padded page IDs before the fixed-shape graph gather.
+                ids = torch.where(columns < full, columns, 0)
+                slots = group_table[span].gather(1, ids // width).long() * width + ids % width
+                keys = read_slots(group_cache, slots.flatten()).view(n, capacity, -1)
+            else:
+                keys = shared_keys
+            scores = ((iq[span] * INDEXER_WEIGHT) @ keys.transpose(-1, -2)).float().relu_().sum(1)
+            scores.masked_fill_(columns >= full, -torch.inf)
+            groups = scores.argsort(dim=1, descending=True, stable=True)[:, :topk]
+        groups = torch.where((groups >= 0) & (groups < full), groups, -1)
+        if save is not None:
+            save[span].fill_(-1)
+            save[span, : groups.shape[1]].copy_(groups)
+        complete = (groups[..., None] * ratio + offsets).flatten(1)
+        tokens = torch.cat((complete, full * ratio + offsets[:-1]), dim=1)
+        valid = (tokens >= 0) & (tokens < lengths)
+        tokens = torch.where(valid, tokens, 0)
+        slots = table[span].gather(1, tokens // page).long() * page + tokens % page
+        k, v = (read_slots(x, slots.flatten()).view(n, -1, heads, dim).transpose(1, 2) for x in cache)
+        q = query[span].reshape(n, heads, -1, dim)
+        logits = ((q * scale) @ k.transpose(-1, -2)).float()
+        logits.masked_fill_(~valid[:, None, None, :], -torch.inf)
+        # Capture can start with an empty saved MTP selection.
+        if saved is not None:
+            logits.masked_fill_(~valid.any(dim=1)[:, None, None, None], 0)
+            v = torch.where(valid[:, None, :, None], v, 0)
+        result = logits.softmax(-1).to(v.dtype) @ v
+        output[span].copy_(result.reshape_as(query[span]))
+
+
+def native_decode(indexer, inputs, projection, axes, slot, qkv, cache, output, scale, group_update, topk, saved=None):
+    query, key, value = qkv
+    index_query, token_key = projection
+    native_schedules, query_len = inputs.schedules, inputs.query_len
     pos = inputs.positions
-    main_slot, kv_rows, group_rows = inputs.main_slots, inputs.kv_rows, inputs.group_rows
+    kv_rows, group_rows = inputs.kv_rows, inputs.group_rows
     physical_groups = _page_major_index_cache(indexer.compressed_key_cache.kv_cache)
-    main_page, kv_heads, head_dim = cache[0].shape[1:]
-    cache_k, cache_v = _gbsa_pages(cache)
-    _, layout = resolve_qsa_kv_layout(cache_k)
-    group_page = physical_groups.shape[1]
     batch = pos.numel()
-    if (
-        index_query.ndim != 3
-        or index_query.shape[0] != batch
-        or token_key.shape != (batch, 1, INDEXER_HEAD_DIM)
-        or query.ndim != 3
-        or query.shape[0] != batch
-        or output.shape != query.shape
-        or not supports_layout(query, cache, index_query, scale)
-        or physical_groups.shape[-1] != INDEXER_HEAD_DIM
-        or key.shape != (batch, kv_heads, head_dim)
-        or value.shape != key.shape
-        or batch % query_len
-    ):
-        raise ValueError("Invalid FP16 QSA projections, request boundaries or paged KV layout")
-    schema = (
-        query.shape[1],
-        kv_heads,
-        head_dim,
-        layout,
-        group_page,
-        main_page,
-        topk,
-        index_query.shape[1],
-        saved is not None,
-    )
-    if schema not in native_schedules:
+    if not batch or batch % query_len or batch != query.shape[0]:
+        raise ValueError("QSA requires complete, uniform query spans")
+    pages = validate_pages(qkv, cache, output, scale, projection, physical_groups, group_rows.shape[1])
+    cache_k, cache_v, kv_heads, layout, page_ratio = pages
+    head_dim = query.shape[-1]
+    native = is_available()
+    # Projection dimensions and the shared page widths were checked above.
+    schema = (query.shape[1:], kv_heads, layout, page_ratio, topk, saved is not None)
+    if native and schema not in native_schedules:
         # Only the last query sees every page needed by its request.
         def request_pages(rows):
-            return rows.view(batch, -1)[query_len - 1 :: query_len].to(torch.int32).contiguous()
+            return rows[query_len - 1 :: query_len].to(torch.int32).contiguous()
 
         index_table = None if saved is not None else request_pages(group_rows)
-        if index_table is not None:
-            _check_index_pages(physical_groups, index_table.shape[1])
-        table = split_page_table(request_pages(kv_rows), main_page // GBSA_PAGE)
+        table = split_page_table(request_pages(kv_rows), page_ratio)
         schedule = NativeDecodeSchedule.allocate(
             query.shape[1],
             kv_heads,
@@ -230,7 +263,6 @@ def native_decode(
         )
         prepared = schedule.prepare(pos + 1) if saved is None else schedule.prepare(saved[1], indices=saved[0])
         native_schedules[schema] = schedule, prepared, index_table, table
-    schedule, prepared, index_table, table = native_schedules[schema]
     rope_cache = indexer.raw_key_cache.rope_position_cache
     packed = None
     if rope_cache is not None:
@@ -246,18 +278,22 @@ def native_decode(
             packed = storage.view(-1, 1, storage.shape[-1])
     if packed is not None:
         # Preserve the three int64 MRoPE positions as bytes in the packed row.
-        rope_bytes = position_row[:, None, :].to(torch.int64).contiguous().view(packed.dtype)
-        packed.index_copy_(0, raw_slot, torch.cat((token_key, rope_bytes), dim=-1))
+        rope_bytes = axes[:, None, :].to(torch.int64).contiguous().view(packed.dtype)
+        packed.index_copy_(0, slot, torch.cat((token_key, rope_bytes), dim=-1))
     else:
-        _write_graph_slots(_page_major_index_cache(indexer.raw_key_cache.key_cache), raw_slot, token_key)
+        _write_graph_slots(_page_major_index_cache(indexer.raw_key_cache.key_cache), slot, token_key)
         if rope_cache is not None:
-            _write_graph_slots(
-                _page_major_index_cache(rope_cache), raw_slot, position_row[:, None, :].to(rope_cache.dtype)
-            )
+            _write_graph_slots(_page_major_index_cache(rope_cache), slot, axes[:, None, :].to(rope_cache.dtype))
 
     _write_graph_slots(physical_groups, *group_update)
-    write_main_kv(cache, main_slot, key, value)
-    _, result = schedule.run_layer(
+    write_main_kv(cache, inputs.main_slots, key, value)
+    if not native:
+        index = index_query, physical_groups, group_rows
+        main = query, cache, kv_rows
+        selected, visible = (None, pos + 1) if saved is None else saved
+        return torch_attention(index, main, visible, output, scale, topk, saved=selected)
+    schedule, prepared, index_table, table = native_schedules[schema]
+    result = schedule.run_layer(
         prepared,
         index_query.contiguous(),
         canonicalize_singleton_dim_strides(physical_groups),

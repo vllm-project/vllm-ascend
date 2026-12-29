@@ -4,7 +4,7 @@ import numpy as np
 import torch
 
 from .qsa_cache import _page_major_index_cache, main_pages
-from .qsa_inputs import QSADecodeBatch, allocate_decode_rows, decode_page_sizes, stage_device_rows
+from .qsa_inputs import allocate_decode_rows, decode_page_sizes, stage_device_rows
 from .qsa_metadata import LI_MAX_CONTEXT
 
 
@@ -243,7 +243,6 @@ class QSAPageState:
             )
         ):
             raise ValueError("Invalid padded QSA Decode layout")
-        rows = self._qsa_rows[:tokens]
         query_len = self._graph_query_len
         if query_len > 1:
             if tokens == batch.num_reqs_after_padding:
@@ -277,4 +276,4 @@ class QSAPageState:
                     multi_query=query_len > 1 or live > batch.num_reqs,
                 )
         # Schedules contain per-forward tensors. Share only the stable row views.
-        return QSADecodeBatch(rows, query_len=query_len)
+        return self._qsa_rows.select(slice(tokens), query_len)

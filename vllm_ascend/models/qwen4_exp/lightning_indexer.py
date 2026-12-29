@@ -313,6 +313,21 @@ def lightning_indexer_kwargs(cu_q, groups, residual, ratio) -> dict[str, Any]:
     )
 
 
+def lightning_metadata(heads, dim, topk, requests, common, **quant):
+    ops = torch.ops.cann_ops_transformer
+    op = ops.quant_lightning_indexer_metadata if quant.get("quant_mode") else ops.lightning_indexer_metadata
+    return op(heads, 1, dim, topk, batch_size=requests, **quant, **common)
+
+
+def run_li(query, keys, weights, topk, table, common, metadata, *scales, **quant):
+    ops = torch.ops.cann_ops_transformer
+    op = ops.quant_lightning_indexer if quant.get("quant_mode") else ops.lightning_indexer
+    indices, _ = op(
+        query, keys, weights, *scales, topk, block_table=table, metadata=metadata, return_value=0, **quant, **common
+    )
+    return indices
+
+
 def _prepare_request_batched_lightning_v2(
     query: torch.Tensor,
     compressed_key_cache: QSAIndexerCache,
@@ -500,10 +515,6 @@ def qsa_select_paged_tokens_lightning_v2(
         decode_width=decode_width,
     )
     block_topk = token_topk // compress_ratio
-    ops = torch.ops.cann_ops_transformer
-    metadata_op = ops.quant_lightning_indexer_metadata if quant_mode else ops.lightning_indexer_metadata
-    indexer_op = ops.quant_lightning_indexer if quant_mode else ops.lightning_indexer
-
     metadata = getattr(attn_metadata, field, None)
     prepared_rows = (
         attn_metadata.num_actual_tokens
@@ -511,7 +522,7 @@ def qsa_select_paged_tokens_lightning_v2(
         else int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
     )
     if metadata is None or rows != prepared_rows:
-        metadata = metadata_op(q_in.shape[1], 1, _HEAD_DIM, block_topk, batch_size=requests, **meta_kwargs, **common)
+        metadata = lightning_metadata(q_in.shape[1], _HEAD_DIM, block_topk, requests, common, **meta_kwargs)
     if (
         not quant_mode
         and hisparse_page_tables is not None
@@ -525,17 +536,8 @@ def qsa_select_paged_tokens_lightning_v2(
         )
     ):
         k_in, block_table = _remap_bf16_indexer_pages(k_in, block_table[:requests], hisparse_page_tables)
-    groups, _ = indexer_op(
-        q_in,
-        k_in,
-        weights,
-        *quant_args,
-        block_topk,
-        **quant_kwargs,
-        block_table=block_table[:requests],
-        metadata=metadata,
-        return_value=0,
-        **common,
+    groups = run_li(
+        q_in, k_in, weights, block_topk, block_table[:requests], common, metadata, *quant_args, **quant_kwargs
     )
     groups = groups.squeeze(1)
     if union_only:

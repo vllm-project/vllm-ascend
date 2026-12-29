@@ -5,9 +5,8 @@ from dataclasses import dataclass
 
 import torch
 
-from vllm_ascend.models.qwen4_exp.gbsa import gbsa_kwargs
-from vllm_ascend.models.qwen4_exp.lightning_indexer import lightning_indexer_kwargs
-from vllm_ascend.ops import gbsa
+from vllm_ascend.models.qwen4_exp.gbsa import gbsa_kwargs, gbsa_metadata, run_gbsa
+from vllm_ascend.models.qwen4_exp.lightning_indexer import lightning_indexer_kwargs, lightning_metadata, run_li
 from vllm_ascend.ops.triton.qwen4_exp import qsa_layout
 
 GROUP_SIZE = qsa_layout.GBSA_COMPRESS_RATIO
@@ -32,49 +31,12 @@ def supports_native_heads(q_heads: int, kv_heads: int, head_dim: int, scale: flo
 def prepare_li(weights, topk, cu_q, lengths):
     groups = lengths // GROUP_SIZE
     args = lightning_indexer_kwargs(cu_q, groups, lengths - groups * GROUP_SIZE, GROUP_SIZE)
-    metadata = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
-        weights.shape[1], 1, INDEXER_HEAD_DIM, topk, batch_size=lengths.numel(), **args
-    )
-    return args, metadata
-
-
-def run_li(query, keys, weights, topk, table, args, metadata):
-    indices, _ = torch.ops.cann_ops_transformer.lightning_indexer(
-        query, keys, weights, topk, block_table=table, metadata=metadata, return_value=0, **args
-    )
-    return indices
+    return args, lightning_metadata(weights.shape[1], INDEXER_HEAD_DIM, topk, lengths.numel(), args)
 
 
 def prepare_gbsa(sparse, counts, heads, dim, max_q, max_kv, cu_q, lengths, layout):
     args = gbsa_kwargs(cu_q, lengths, layout)
-    metadata = gbsa.generic_block_sparse_attention_metadata(
-        sparse,
-        counts,
-        heads,
-        sparse.shape[0],
-        dim,
-        [1, GROUP_SIZE],
-        max_seqlen_q=max_q,
-        max_seqlen_kv=max_kv,
-        **args,
-    )
-    return args, metadata
-
-
-def run_gbsa(q, k, v, sparse, counts, table, scale, args, metadata):
-    result, _ = gbsa.generic_block_sparse_attention(
-        q,
-        k,
-        v,
-        sparse,
-        counts,
-        [1, GROUP_SIZE],
-        metadata=metadata,
-        block_table=table,
-        softmax_scale=scale,
-        **args,
-    )
-    return result
+    return args, gbsa_metadata(sparse, counts, heads, dim, max_q, max_kv, args)
 
 
 @dataclass(frozen=True)
@@ -156,8 +118,7 @@ class NativeDecodeSchedule:
         else:
             indices = indices.unsqueeze(1)
         sparse = indices.transpose(0, 1).expand(self.n_kv_heads, -1, -1).contiguous()
-        out = run_gbsa(q, k, v, sparse, count, page_table, self.head_dim**-0.5, gb, gb_meta)
-        return indices.squeeze(1), out
+        return run_gbsa(q, k, v, sparse, count, page_table, self.head_dim**-0.5, gb, gb_meta)
 
 
 def split_page_table(manager_table, pages_per_block):
