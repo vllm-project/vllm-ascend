@@ -1,0 +1,9 @@
+pr: 24877
+entries:
+  - category: feature
+    text: >-
+      Users can now enable DSpark speculative decoding for Qwen3.8-Flash-Next
+      (Qwen4Exp) on vLLM main using `--speculative-config '{"method": "dspark",
+      "model": "<draft>", "num_speculative_tokens": N}'` (off by default).
+    model: Qwen3.8-Flash-Next
+    hardware: [A2, A5]
