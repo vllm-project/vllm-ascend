@@ -644,10 +644,10 @@ def test_indexer_select_projected_forwards_max_model_len(monkeypatch):
     assert kwargs == {"indices_output": out, "lengths_output": lens, "max_model_len": 131072}
 
 
-def test_noncausal_dspark_swa_writes_directly_into_persistent_buffers(monkeypatch):
+def _make_dspark_swa_builder(max_tokens: int = 16):
     builder = dsa_v41.AscendDSAV41MetadataBuilder.__new__(dsa_v41.AscendDSAV41MetadataBuilder)
     builder._window_size = 128
-    builder._max_tokens = 16
+    builder._max_tokens = max_tokens
     builder._dspark_num_query_per_req = 4
     builder._dspark_swa_indices = None
     builder._dspark_swa_lengths = None
@@ -658,6 +658,48 @@ def test_noncausal_dspark_swa_writes_directly_into_persistent_buffers(monkeypatc
     builder.common_v41_batch_metadata = {}
     builder.common_v41_smla_metadata = {}
     builder.vllm_config = SimpleNamespace(speculative_config=SimpleNamespace(num_speculative_tokens=3))
+    return builder
+
+
+def _run_dspark_swa_step(
+    builder,
+    query_start_loc: list[int],
+    seq_lens: list[int],
+    num_actual_tokens: int | None = None,
+):
+    num_reqs = len(seq_lens)
+    num_tokens = query_start_loc[-1] if num_actual_tokens is None else num_actual_tokens
+    qsl_t = torch.tensor(query_start_loc, dtype=torch.int32)
+    seq_t = torch.tensor(seq_lens, dtype=torch.int32)
+    common = SimpleNamespace(
+        causal=False,
+        max_seq_len=max(seq_lens, default=0),
+        replay_start=None,
+        block_table_tensor=torch.zeros((max(num_reqs, 1), 4), dtype=torch.int32),
+        query_start_loc=qsl_t,
+    )
+    req = dsa_v41.AscendDSAV41Metadata(
+        block_table=torch.zeros((num_reqs, 4), dtype=torch.int32),
+        query_start_loc=qsl_t,
+        seq_lens=seq_t,
+        slot_mapping=torch.full((num_tokens,), -1, dtype=torch.int64),
+        compress_ratio=1,
+        storage_block_size=128,
+        is_compressor_state=False,
+        cache_kind="swa",
+        num_actual_tokens=num_tokens,
+        num_input_tokens=num_tokens,
+        num_reqs=num_reqs,
+    )
+    builder._prepare_query_inputs(common, req)
+    return req
+
+
+@pytest.mark.parametrize("use_triton", [False, True])
+def test_noncausal_dspark_swa_writes_directly_into_persistent_buffers(monkeypatch, use_triton):
+    builder = _make_dspark_swa_builder(max_tokens=16)
+    monkeypatch.setattr(dsa_v41, "dspark_swa_indices_uses_triton", lambda _device: use_triton)
+    expected_tail = (1,) if use_triton else ()
 
     copy_calls = []
     orig_copy = torch.Tensor.copy_
@@ -676,40 +718,17 @@ def test_noncausal_dspark_swa_writes_directly_into_persistent_buffers(monkeypatc
         assert kwargs["use_logical_indices"] is True
         assert kwargs["num_query_per_req"] == 4
         assert indices_output is not None and lengths_output is not None
+        assert lengths_output.shape == (args[6], *expected_tail)
         indices_output.fill_(step)
         lengths_output.fill_(step + 10)
         return indices_output, lengths_output
 
     monkeypatch.setattr(dsa_v41, "build_dspark_swa_indices", fake_build)
 
-    def run_step(num_tokens: int):
-        common = SimpleNamespace(
-            causal=False,
-            max_seq_len=32,
-            replay_start=None,
-            block_table_tensor=torch.zeros((2, 4), dtype=torch.int32),
-            query_start_loc=torch.tensor([0, num_tokens], dtype=torch.int32),
-        )
-        req = dsa_v41.AscendDSAV41Metadata(
-            block_table=torch.zeros((1, 4), dtype=torch.int32),
-            query_start_loc=torch.tensor([0, num_tokens], dtype=torch.int32),
-            seq_lens=torch.tensor([16], dtype=torch.int32),
-            slot_mapping=torch.full((num_tokens,), -1, dtype=torch.int64),
-            compress_ratio=1,
-            storage_block_size=128,
-            is_compressor_state=False,
-            cache_kind="swa",
-            num_actual_tokens=num_tokens,
-            num_input_tokens=num_tokens,
-            num_reqs=1,
-        )
-        builder._prepare_query_inputs(common, req)
-        return req
-
-    first = run_step(4)
+    first = _run_dspark_swa_step(builder, [0, 4], [16])
     assert builder._dspark_swa_indices is not None and builder._dspark_swa_lengths is not None
     assert builder._dspark_swa_indices.shape == (16, 1, 256)
-    assert builder._dspark_swa_lengths.shape == (16, 1)
+    assert builder._dspark_swa_lengths.shape == (16, *expected_tail)
     assert first.ori_sparse_indices is not None and first.ori_topk_length is not None
     assert first.ori_sparse_indices.data_ptr() == builder._dspark_swa_indices.data_ptr()
     assert first.ori_topk_length.data_ptr() == builder._dspark_swa_lengths.data_ptr()
@@ -717,25 +736,155 @@ def test_noncausal_dspark_swa_writes_directly_into_persistent_buffers(monkeypatc
     assert torch.all(first.ori_topk_length == 11)
 
     # Same size replay reuses the exact cached prefix view objects without copy_.
-    second = run_step(4)
+    second = _run_dspark_swa_step(builder, [0, 4], [16])
     assert second.ori_sparse_indices is first.ori_sparse_indices
     assert second.ori_topk_length is first.ori_topk_length
     assert torch.all(second.ori_sparse_indices == 2)
     assert torch.all(second.ori_topk_length == 12)
 
     # Different active size and zero-token step keep the same backing storage.
-    third = run_step(2)
+    third = _run_dspark_swa_step(builder, [0, 2], [16])
     assert third.ori_sparse_indices is not None and third.ori_topk_length is not None
     assert third.ori_sparse_indices.shape == (2, 1, 256)
-    assert third.ori_topk_length.shape == (2, 1)
+    assert third.ori_topk_length.shape == (2, *expected_tail)
     assert third.ori_sparse_indices.data_ptr() == builder._dspark_swa_indices.data_ptr()
     assert third.ori_topk_length.data_ptr() == builder._dspark_swa_lengths.data_ptr()
 
-    empty = run_step(0)
+    empty = _run_dspark_swa_step(builder, [0, 0], [16], num_actual_tokens=0)
     assert empty.ori_sparse_indices is not None and empty.ori_topk_length is not None
     assert empty.ori_sparse_indices.shape == (0, 1, 256)
-    assert empty.ori_topk_length.shape == (0, 1)
+    assert empty.ori_topk_length.shape == (0, *expected_tail)
     assert copy_calls == []
+
+
+def test_noncausal_dspark_swa_growth_preserves_rank_and_reuses_buffers_cpu_fallback(monkeypatch):
+    builder = _make_dspark_swa_builder(max_tokens=4)
+    seen_outputs: list[tuple[torch.Tensor | None, torch.Tensor | None]] = []
+    real_build = dsa_v1.build_dspark_swa_indices
+
+    def spy_build(*args, indices_output=None, lengths_output=None, **kwargs):
+        seen_outputs.append((indices_output, lengths_output))
+        return real_build(*args, indices_output=indices_output, lengths_output=lengths_output, **kwargs)
+
+    monkeypatch.setattr(dsa_v41, "build_dspark_swa_indices", spy_build)
+
+    # Step 1: fits in initial capacity on CPU eager fallback -> 1D lengths.
+    first = _run_dspark_swa_step(builder, [0, 3, 4], [260, 5])
+    assert builder._dspark_swa_indices is not None and builder._dspark_swa_lengths is not None
+    assert builder._dspark_swa_indices.shape == (4, 1, 256)
+    assert builder._dspark_swa_lengths.shape == (4,)
+    assert first.ori_topk_length is not None
+    assert first.ori_topk_length.shape == (4,)
+    assert first.ori_topk_length.tolist() == [131, 131, 131, 5]
+    assert seen_outputs[-1][0] is first.ori_sparse_indices
+    assert seen_outputs[-1][1] is first.ori_topk_length
+
+    # Step 2: exceeds initial capacity -> grows while keeping 1D rank and direct output views.
+    grown = _run_dspark_swa_step(builder, [0, 4, 8], [260, 10])
+    assert builder._dspark_swa_indices.shape == (8, 1, 256)
+    assert builder._dspark_swa_lengths.shape == (8,)
+    assert grown.ori_sparse_indices is not None and grown.ori_topk_length is not None
+    assert grown.ori_topk_length.shape == (8,)
+    assert grown.ori_topk_length.tolist() == [132, 132, 132, 132, 10, 10, 10, 10]
+    assert grown.ori_sparse_indices.data_ptr() == builder._dspark_swa_indices.data_ptr()
+    assert grown.ori_topk_length.data_ptr() == builder._dspark_swa_lengths.data_ptr()
+    assert seen_outputs[-1][0] is grown.ori_sparse_indices
+    assert seen_outputs[-1][1] is grown.ori_topk_length
+
+    grown_indices_ptr = builder._dspark_swa_indices.data_ptr()
+    grown_lengths_ptr = builder._dspark_swa_lengths.data_ptr()
+
+    # Step 3 & 4: subsequent steps continue zero-copy reuse into the grown buffers.
+    after = _run_dspark_swa_step(builder, [0, 3, 4], [260, 5])
+    assert after.ori_sparse_indices is not None and after.ori_topk_length is not None
+    assert after.ori_topk_length.shape == (4,)
+    assert after.ori_topk_length.tolist() == [131, 131, 131, 5]
+    assert after.ori_sparse_indices.data_ptr() == grown_indices_ptr
+    assert after.ori_topk_length.data_ptr() == grown_lengths_ptr
+    assert seen_outputs[-1][0] is after.ori_sparse_indices
+    assert seen_outputs[-1][1] is after.ori_topk_length
+
+    repeat = _run_dspark_swa_step(builder, [0, 3, 4], [260, 5])
+    assert repeat.ori_sparse_indices is after.ori_sparse_indices
+    assert repeat.ori_topk_length is after.ori_topk_length
+
+    # Fallback recovery: if lengths_buf ever has a stale mismatched rank, fallback
+    # normalizes it back to 1D and the following step resumes direct view reuse.
+    builder._dspark_swa_lengths = torch.empty((8, 1), dtype=torch.int32)
+    recovered = _run_dspark_swa_step(builder, [0, 3, 4], [260, 5])
+    assert seen_outputs[-1] == (None, None)
+    assert builder._dspark_swa_lengths.shape == (8,)
+    assert recovered.ori_topk_length is not None
+    assert recovered.ori_topk_length.shape == (4,)
+    assert recovered.ori_topk_length.tolist() == [131, 131, 131, 5]
+
+    resumed = _run_dspark_swa_step(builder, [0, 3, 4], [260, 5])
+    assert seen_outputs[-1][0] is resumed.ori_sparse_indices
+    assert seen_outputs[-1][1] is resumed.ori_topk_length
+    assert resumed.ori_topk_length is recovered.ori_topk_length
+
+
+def test_noncausal_dspark_swa_growth_preserves_2d_rank_on_triton_path(monkeypatch):
+    builder = _make_dspark_swa_builder(max_tokens=4)
+    monkeypatch.setattr(dsa_v41, "dspark_swa_indices_uses_triton", lambda _device: True)
+
+    copy_calls = []
+    orig_copy = torch.Tensor.copy_
+
+    def tracked_copy(self, src, *args, **kwargs):
+        copy_calls.append((self, src))
+        return orig_copy(self, src, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", tracked_copy)
+
+    step = 0
+
+    def fake_triton_build(*args, indices_output=None, lengths_output=None, **kwargs):
+        nonlocal step
+        step += 1
+        num_tokens = args[6]
+        assert indices_output is not None and lengths_output is not None
+        assert indices_output.shape == (num_tokens, 1, 256)
+        assert lengths_output.shape == (num_tokens, 1)
+        indices_output.fill_(step)
+        lengths_output.fill_(step + 20)
+        return indices_output, lengths_output
+
+    monkeypatch.setattr(dsa_v41, "build_dspark_swa_indices", fake_triton_build)
+
+    first = _run_dspark_swa_step(builder, [0, 4], [16])
+    assert builder._dspark_swa_indices is not None and builder._dspark_swa_lengths is not None
+    assert builder._dspark_swa_indices.shape == (4, 1, 256)
+    assert builder._dspark_swa_lengths.shape == (4, 1)
+    assert first.ori_topk_length is not None and first.ori_topk_length.shape == (4, 1)
+
+    grown = _run_dspark_swa_step(builder, [0, 4, 10], [16, 20])
+    assert builder._dspark_swa_indices.shape == (10, 1, 256)
+    assert builder._dspark_swa_lengths.shape == (10, 1)
+    assert grown.ori_sparse_indices is not None and grown.ori_topk_length is not None
+    assert grown.ori_topk_length.shape == (10, 1)
+    assert grown.ori_sparse_indices.data_ptr() == builder._dspark_swa_indices.data_ptr()
+    assert grown.ori_topk_length.data_ptr() == builder._dspark_swa_lengths.data_ptr()
+    assert torch.all(grown.ori_topk_length == 22)
+
+    grown_indices_ptr = builder._dspark_swa_indices.data_ptr()
+    grown_lengths_ptr = builder._dspark_swa_lengths.data_ptr()
+
+    after = _run_dspark_swa_step(builder, [0, 4], [16])
+    assert after.ori_sparse_indices is not None and after.ori_topk_length is not None
+    assert after.ori_topk_length.shape == (4, 1)
+    assert after.ori_sparse_indices.data_ptr() == grown_indices_ptr
+    assert after.ori_topk_length.data_ptr() == grown_lengths_ptr
+    assert torch.all(after.ori_topk_length == 23)
+    assert copy_calls == []
+
+
+def test_dspark_swa_indices_uses_triton_helper(monkeypatch):
+    monkeypatch.setattr(dsa_v1, "build_dspark_swa_indices_triton", lambda *a, **kw: None)
+    assert dsa_v1.dspark_swa_indices_uses_triton(SimpleNamespace(type="npu")) is True
+    assert dsa_v1.dspark_swa_indices_uses_triton(torch.device("cpu")) is False
+    monkeypatch.setattr(dsa_v1, "build_dspark_swa_indices_triton", None)
+    assert dsa_v1.dspark_swa_indices_uses_triton(SimpleNamespace(type="npu")) is False
 
 
 @pytest.mark.parametrize("use_buffer", [False, True])

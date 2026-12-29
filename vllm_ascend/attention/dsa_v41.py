@@ -37,6 +37,7 @@ from vllm_ascend.attention.dsa_v1 import (
     AscendDSABackend,
     aligned_dspark_index_width,
     build_dspark_swa_indices,
+    dspark_swa_indices_uses_triton,
     dsv4_dsa_overlap_stream,
     get_dspark_num_query_per_req,
 )
@@ -1507,36 +1508,49 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         )
         index_width = aligned_dspark_index_width(window_size, query_width)
         query_start_loc = common.query_start_loc[: req.num_reqs + 1]
+        # Triton writes 2D [T, 1] lengths; the PyTorch fallback returns 1D [T].
+        expected_lengths_tail = (1,) if dspark_swa_indices_uses_triton(query_start_loc.device) else ()
+        indices_buf = self._dspark_swa_indices
+        lengths_buf = self._dspark_swa_lengths
+        buffers_match_contract = (
+            indices_buf is not None
+            and lengths_buf is not None
+            and indices_buf.shape[1:] == (1, index_width)
+            and indices_buf.dtype == torch.int32
+            and indices_buf.device == query_start_loc.device
+            and lengths_buf.shape[1:] == expected_lengths_tail
+            and lengths_buf.dtype == torch.int32
+            and lengths_buf.device == query_start_loc.device
+        )
         # Full draft graphs retain these addresses from capture. Preallocate
-        # persistent buffers so the Triton kernel writes directly into stable
-        # prefix views without per-step temporary allocations or copies.
-        if self._dspark_swa_indices is None:
+        # (and grow if needed) persistent buffers matching the active path's
+        # output contract so build_dspark_swa_indices writes directly into
+        # stable prefix views without per-step temporary allocations or copies.
+        if (
+            indices_buf is None
+            or lengths_buf is None
+            or (
+                buffers_match_contract
+                and (req.num_actual_tokens > indices_buf.shape[0] or req.num_actual_tokens > lengths_buf.shape[0])
+            )
+        ):
             capacity = max(self._max_tokens, req.num_actual_tokens)
-            self._dspark_swa_indices = torch.empty(
+            indices_buf = torch.empty(
                 (capacity, 1, index_width),
                 dtype=torch.int32,
                 device=query_start_loc.device,
             )
-            self._dspark_swa_lengths = torch.empty(
-                (capacity, 1),
+            lengths_buf = torch.empty(
+                (capacity, *expected_lengths_tail),
                 dtype=torch.int32,
                 device=query_start_loc.device,
             )
-        indices_buf = self._dspark_swa_indices
-        lengths_buf = self._dspark_swa_lengths
-        assert indices_buf is not None and lengths_buf is not None
+            self._dspark_swa_indices = indices_buf
+            self._dspark_swa_lengths = lengths_buf
+            buffers_match_contract = True
         indices_view: torch.Tensor | None = None
         lengths_view: torch.Tensor | None = None
-        if (
-            req.num_actual_tokens <= indices_buf.shape[0]
-            and req.num_actual_tokens <= lengths_buf.shape[0]
-            and indices_buf.shape[1:] == (1, index_width)
-            and indices_buf.dtype == torch.int32
-            and indices_buf.device == query_start_loc.device
-            and lengths_buf.shape[1:] == (1,)
-            and lengths_buf.dtype == torch.int32
-            and lengths_buf.device == query_start_loc.device
-        ):
+        if buffers_match_contract:
             indices_view, lengths_view = self._dspark_swa_replay_views.get(
                 (indices_buf, lengths_buf),
                 req.num_actual_tokens,
@@ -1557,7 +1571,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         )
         if indices_view is None or built_indices is not indices_view or built_lengths is not lengths_view:
             # Keep persistent addresses even if a fallback/test double returns
-            # fresh tensors or a batch exceeds the initial capacity.
+            # fresh tensors or a batch changes shape/device/capacity.
             if (
                 indices_buf.shape[0] < built_indices.shape[0]
                 or indices_buf.shape[1:] != built_indices.shape[1:]
@@ -1568,7 +1582,13 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 or lengths_buf.dtype != built_lengths.dtype
                 or lengths_buf.device != built_lengths.device
             ):
-                capacity = max(self._max_tokens, built_indices.shape[0])
+                capacity = max(
+                    self._max_tokens,
+                    indices_buf.shape[0],
+                    lengths_buf.shape[0],
+                    built_indices.shape[0],
+                    built_lengths.shape[0],
+                )
                 indices_buf = built_indices.new_empty((capacity, *built_indices.shape[1:]))
                 lengths_buf = built_lengths.new_empty((capacity, *built_lengths.shape[1:]))
                 self._dspark_swa_indices = indices_buf

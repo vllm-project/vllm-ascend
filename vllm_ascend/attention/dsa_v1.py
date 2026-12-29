@@ -578,6 +578,11 @@ def aligned_dspark_index_width(window_size: int, block_size: int, alignment: int
 _aligned_dspark_index_width = aligned_dspark_index_width
 
 
+def dspark_swa_indices_uses_triton(device: torch.device) -> bool:
+    """Whether logical-index DSpark SWA building takes the 2D Triton fast path."""
+    return build_dspark_swa_indices_triton is not None and device.type == "npu"
+
+
 def build_dspark_swa_indices(
     block_table: torch.Tensor,
     num_speculative_tokens: int,
@@ -621,8 +626,7 @@ def build_dspark_swa_indices(
 
     if (
         use_logical_indices
-        and build_dspark_swa_indices_triton is not None
-        and query_start_loc.device.type == "npu"
+        and dspark_swa_indices_uses_triton(query_start_loc.device)
         and num_decode_tokens is not None
         and not (indices_output is not None and buffer is not None)
     ):
@@ -703,7 +707,7 @@ def build_dspark_swa_indices(
         else:
             raise ValueError(
                 "DSpark SWA lengths output shape does not match active metadata: "
-                f"output={tuple(lengths_output.shape)}, active={tuple(expected_2d)}"
+                f"output={tuple(lengths_output.shape)}, active={tuple(expected_1d)} or {tuple(expected_2d)}"
             )
         per_token_lens = lengths_output
 
