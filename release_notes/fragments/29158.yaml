@@ -1,0 +1,4 @@
+pr: 29158
+entries:
+  - category: bugfix
+    text: Reduced long pauses during large prefix loads with layerwise KV transfers enabled in AscendStoreConnector.

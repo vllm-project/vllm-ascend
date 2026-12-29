@@ -24,6 +24,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 )
 from vllm.forward_context import ForwardContext
 from vllm.logger import logger
+from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.v1.attention.backend import AttentionMetadata  # type: ignore
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -177,6 +178,7 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
 
 class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     shared_pool_enabled = False
+    _gc_heap_frozen = False
 
     @classmethod
     def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:
@@ -480,18 +482,16 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         return transfer
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
-        # Freeze the process heap once per layerwise worker connector on its first request
-        # to avoid scanning long-lived objects during large KV transfers.
+        # Empty steps can precede real work. Freeze only on the first busy worker step
+        # so later collections skip long-lived objects during large KV transfers.
         if (
             self.use_layerwise
+            and not self._gc_heap_frozen
             and self.connector_worker is not None
             and getattr(connector_metadata, "requests", None)
-            and not getattr(self, "_frc_frozen", False)
         ):
-            from vllm.utils.gc_utils import freeze_gc_heap
-
             freeze_gc_heap()
-            self._frc_frozen = True
+            self._gc_heap_frozen = True
         super().bind_connector_metadata(connector_metadata)
         if self.shared_pool_enabled:
             self._get_shared_transfer().prepare_step(connector_metadata)

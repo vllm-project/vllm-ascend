@@ -1069,6 +1069,31 @@ class TestAscendStoreConnectorLayerwise(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "expects a mamba hybrid model state"):
             connector.prepare_mamba_state_copy(object())
 
+    def test_freeze_heap_once_on_first_nonempty_layerwise_step(self):
+        for layerwise in (False, True):
+            with self.subTest(layerwise=layerwise), patch.object(self.connector_mod, "freeze_gc_heap") as freeze:
+                connector = self._make_shared_layer_connector()
+                connector.use_layerwise = layerwise
+                connector.bind_connector_metadata(types.SimpleNamespace(requests=[]))
+                freeze.assert_not_called()
+
+                for _ in range(2):
+                    connector.bind_connector_metadata(types.SimpleNamespace(requests=[object()]))
+                if layerwise:
+                    freeze.assert_called_once_with()
+                else:
+                    freeze.assert_not_called()
+
+    def test_failed_heap_freeze_can_be_retried(self):
+        connector = self._make_shared_layer_connector()
+        metadata = types.SimpleNamespace(requests=[object()])
+        with patch.object(self.connector_mod, "freeze_gc_heap") as freeze:
+            freeze.side_effect = [RuntimeError("freeze failed"), None]
+            with self.assertRaisesRegex(RuntimeError, "freeze failed"):
+                connector.bind_connector_metadata(metadata)
+            connector.bind_connector_metadata(metadata)
+            self.assertEqual(freeze.call_count, 2)
+
     def _make_shared_layer_connector(self, mamba_state=True):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
             get_physical_layer_index,
