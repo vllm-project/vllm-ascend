@@ -457,7 +457,8 @@ def test_packed_custom_op_keeps_prepare_outputs_inside_boundary():
     )
 
 
-def test_fla_prefill_uses_host_metadata_with_strided_ssm_cache():
+@pytest.mark.parametrize("gated", [False, True])
+def test_fla_prefill_uses_host_metadata_with_strided_ssm_cache(gated):
     model = _GDNForwardWrapper()
     ssm_storage = torch.zeros(16)
     model.ssm_state = torch.as_strided(
@@ -495,7 +496,19 @@ def test_fla_prefill_uses_host_metadata_with_strided_ssm_cache():
     # Fused prefill paths are gated on bfloat16 inputs; use bf16 so the
     # request keeps dispatching to the fused FLA prefill path.
     mixed_qkv = torch.arange(4, dtype=torch.bfloat16).reshape(2, 2)
-    core_attn_out = torch.empty(2, 1, 2)
+    core_attn_out = torch.zeros(3, 1, 2)
+    gate = torch.arange(24, dtype=torch.float32).reshape(3, 8)[:, -2:].view(3, 1, 2) if gated else None
+    recurrent = torch.full((1, 2, 1, 2), 5.0)
+
+    def check_norm(x, z, *, out):
+        # The core must feed the recurrent storage straight to norm. A copy
+        # through the destination before norm would overwrite these zeros.
+        assert x.data_ptr() == recurrent.data_ptr()
+        assert z.data_ptr() == gate.data_ptr() and z.shape == (2, 1, 2)
+        assert out.data_ptr() == core_attn_out.data_ptr()
+        assert torch.count_nonzero(out) == 0
+        return torch.mul(x, z, out=out)
+
     gating = (
         torch.zeros(1, 2, 1),
         torch.ones(1, 2, 1),
@@ -515,10 +528,11 @@ def test_fla_prefill_uses_host_metadata_with_strided_ssm_cache():
     def fla_prefill(**kwargs):
         assert kwargs["prebuilt_meta"] is chunk_metadata
         assert kwargs["fused_fwd"] is fused_op
-        return kwargs["v"].clone(), kwargs["initial_state"] + 1
+        return recurrent, kwargs["initial_state"] + 1
 
     with (
         override_forward_context(forward_context),
+        patch.object(model.norm, "forward_oot", side_effect=check_norm) as norm,
         patch("vllm_ascend.attention.gdn.get_pcp_group", return_value=SimpleNamespace(world_size=1)),
         patch(
             "vllm_ascend.attention.gdn.get_current_hardware_profile",
@@ -540,7 +554,13 @@ def test_fla_prefill_uses_host_metadata_with_strided_ssm_cache():
             torch.zeros(2, 1),
             torch.zeros(2, 1),
             core_attn_out,
+            z=gate,
         )
+
+    assert norm.call_count == int(gated)
+    expected = recurrent[0] * gate[:2] if gated else recurrent[0]
+    torch.testing.assert_close(core_attn_out[:2], expected)
+    assert torch.count_nonzero(core_attn_out[2:]) == 0
 
     gather_mock.assert_called_once()
     scatter_mock.assert_called_once()
