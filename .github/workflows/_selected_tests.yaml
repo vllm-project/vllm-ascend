@@ -495,8 +495,11 @@ jobs:
         run: |
           set -euo pipefail
           uv pip install -r requirements-dev.txt
+          # Reinstall triton-ascend last so its files win over upstream triton in the shared triton/ dir.
+          uv pip install --force-reinstall --no-deps 'triton-ascend==3.6.0.post4'
           uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261210
           uv pip install -e .
+          python3 -c "import triton, triton.language"
 
       - name: Uninstall Triton for 310P tests
         if: ${{ matrix.group.npu_type != 'cpu' && matrix.group.npu_type == '310p' }}
