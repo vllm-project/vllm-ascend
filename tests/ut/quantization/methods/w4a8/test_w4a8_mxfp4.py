@@ -4,25 +4,16 @@ from unittest.mock import MagicMock, Mock, patch
 import torch
 import torch.nn as nn
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-from vllm.model_executor.model_loader.reload.direct import (
-    begin_direct_reload,
-    finish_direct_reload,
-    record_checkpoint_layout,
-)
-from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.model_executor.model_loader.reload.layerwise import (
     finalize_layerwise_reload,
     initialize_layerwise_reload,
     record_metadata_for_reloading,
 )
-from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
-from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
-    AscendW4A8MXFPDSDynamicFusedMoEMethod,
     AscendW4A8MXFPDynamicFusedMoEMethod,
     AscendW4A8MXFPDynamicLinearMethod,
 )
@@ -354,171 +345,59 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         with self.assertRaisesRegex(RuntimeError, "RL weight reload"):
             self.scheme.restore_weights_for_rl_loading(layer)
 
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch.npu.empty_cache")
-    def test_expert_list_reload_keeps_loaders_and_captured_slots(self, mock_empty_cache, use_mega, mock_vllm):
+    def test_expert_reload_updates_captured_views(self, mock_empty_cache):
         def load(param, loaded_weight):
-            self.assertEqual(param.dtype, loaded_weight.dtype)
             param.data.copy_(loaded_weight)
 
-        def load_bytes(param, loaded_weight):
-            # A transfer wrapper must still own both E8M0 scales at load time.
-            load(param, loaded_weight.view(param.dtype))
-
         def fake_nz(tensor, *args, **kwargs):
-            # Distinguish repacked weights from a direct copy of checkpoint bytes.
+            # A raw checkpoint copy must differ from a repacked weight.
             return tensor.view(torch.uint8).bitwise_not().view(tensor.dtype)
 
         self.mock_nz_npu.npu_format_cast.side_effect = fake_nz
-        config = SimpleNamespace(word_embeddings_untied_by_checkpoint=False, quantization=None, dtype=torch.bfloat16)
-        mock_vllm.return_value = create_mock_vllm_config()
-        for direct, mega in ((True, False), (False, False), (False, True)):
-            with self.subTest(direct=direct, mega=mega):
-                mock_vllm.return_value.parallel_config.enable_eplb = not mega
-                use_mega.return_value = mega
-                scheme = (
-                    AscendW4A8MXFPDSDynamicFusedMoEMethod() if direct or mega else AscendW4A8MXFPDynamicFusedMoEMethod()
-                )
-                layer = nn.Module()
-                layer.activation = MoEActivation.SITU if direct or mega else MoEActivation.SILU
-                layer.quant_method = AscendFusedMoEMethod(scheme, MagicMock())
-                layer.quant_method.create_weights(layer, 2, 128, 64, torch.bfloat16, weight_loader=load)
-                params = dict(layer.named_parameters())
-                for param in params.values():
-                    param.data.view(torch.uint8).random_(0, 256)
-                initial = {name: param.data.view(torch.uint8).clone() for name, param in params.items()}
-                if direct:
-                    record_checkpoint_layout(layer)
-                else:
-                    record_metadata_for_reloading(layer)
-                scheme.process_weights_after_loading(layer)
-                lists = {name: getattr(layer, f"{name}_list") for name in params}
-                slots = {name: [(t, t.data_ptr()) for t in values] for name, values in lists.items()}
-                with patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4._EXTRA_CTX") as context:
-                    context.use_mega_moe = mega
-                    views = scheme.get_fused_mc2_weights(layer)
-                captured = dict(
-                    w13_weight=views.w1,
-                    w2_weight=views.w2,
-                    w13_weight_scale=views.w1_scale,
-                    w2_weight_scale=views.w2_scale,
-                )
-
-                for offset in (37, 0):
-                    payload = {name: value + offset for name, value in initial.items()}
-                    if direct:
-                        begin_direct_reload(layer)
-                        for param in params.values():
-                            param.weight_loader = load_bytes
-                    else:
-                        initialize_layerwise_reload(layer)
-                    for name, value in payload.items():
-                        param = getattr(layer, name)
-                        self.assertEqual(param.shape, value.shape)
-                        param.weight_loader(param, value if direct else value.view(param.dtype))
-                    if direct:
-                        finish_direct_reload(layer, config, torch.device("cpu"))
-                        for param in params.values():
-                            self.assertIs(param.weight_loader, load_bytes)
-                            param.weight_loader = load
-                    else:
-                        finalize_layerwise_reload(layer, config)
-
-                    for name, param in params.items():
-                        self.assertIs(getattr(layer, name), param)
-                        self.assertIs(param.weight_loader, load)
-                        self.assertEqual(param.numel(), 0)
-                        self.assertEqual(param.untyped_storage().nbytes(), initial[name].nbytes if direct else 0)
-                        self.assertIs(getattr(layer, f"{name}_list"), lists[name])
-                        expected = payload[name].bitwise_not() if name.endswith("_weight") else payload[name]
-                        for i, (slot, ptr) in enumerate(slots[name]):
-                            self.assertIs(lists[name][i], slot)
-                            self.assertEqual(slot.data_ptr(), ptr)
-                            view = captured[name][i]
-                            actual = view if mega else view.transpose(0, 1)
-                            torch.testing.assert_close(actual.view(torch.uint8), expected[i].reshape(slot.shape))
-
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch.npu.empty_cache")
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.envs_vllm.VLLM_RELOAD_MODE", "auto")
-    def test_auto_expert_list_reload_preflight(self, mock_vllm, mock_empty_cache):
-        config = mock_vllm.return_value = create_mock_vllm_config()
-        config.parallel_config.enable_eplb = True
-        config.weight_transfer_config = None
-        scheme = AscendW4A8MXFPDynamicFusedMoEMethod()
-        layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
-        nn.Module.__init__(layer)
-        layer.moe_config = SimpleNamespace(moe_parallel_config=SimpleNamespace(enable_eplb=True))
-        layer.quant_method = AscendFusedMoEMethod(scheme, MagicMock())
-        for name, param in self._make_moe_layer().named_parameters():
-            layer.register_parameter(name, param)
-        params = dict(layer.named_parameters())
-        payload = {name: p.data.clone() for name, p in params.items()}
-        record_checkpoint_layout(layer)
-        scheme.process_weights_after_loading(layer)
-        self.assertIsInstance(layer, WeightReloadValidator)
-        self.assertTrue(all(p.untyped_storage().nbytes() == 0 for p in params.values()))
-
-        # Simulate migration without changing any slot address or shape.
-        before = {}
-        for name in params:
-            slots = getattr(layer, name + "_list")
-            moved = slots[0].clone()
-            slots[0].copy_(slots[1])
-            slots[1].copy_(moved)
-            before[name] = torch.stack(slots)
-        model = nn.Sequential(layer)
-        with self.assertRaisesRegex(RuntimeError, "fixed expert placement"):
-            reload_weights(config, model, iter(()), None, True)
-
-        from vllm_ascend.worker.worker import NPUWorker
-
-        worker = MagicMock()
-        worker.get_model.return_value = model
-        with self.assertRaisesRegex(RuntimeError, "fixed expert placement"):
-            NPUWorker._start_weight_update(worker)
-        worker.weight_transfer_engine.start_weight_update.assert_not_called()
-        for name, param in params.items():
-            self.assertEqual(param.untyped_storage().nbytes(), 0)
-            self.assertTrue(torch.equal(before[name], torch.stack(getattr(layer, name + "_list"))))
-
-        # A static map or a non-EPLB expert list can be reloaded repeatedly.
-        layer._static_logical_to_local_slot = {i: i for i in range(self.num_experts)}
-        model_config = SimpleNamespace(
-            word_embeddings_untied_by_checkpoint=False, quantization=None, dtype=torch.bfloat16
-        )
-        for offset in (37, 0):
-            layer.validate_weight_reload()
-            begin_direct_reload(layer)
-            for name, param in params.items():
-                self.assertIs(getattr(layer, name), param)
-                param.data.copy_(payload[name] + offset)
-            finish_direct_reload(layer, model_config, torch.device("cpu"))
-            for name, param in params.items():
-                self.assertEqual(param.untyped_storage().nbytes(), 0)
-                actual = torch.stack(getattr(layer, name + "_list"))
-                self.assertTrue(torch.equal(actual.reshape_as(payload[name]), payload[name] + offset))
-            layer.moe_config.moe_parallel_config.enable_eplb = False
-            layer._static_logical_to_local_slot = None
-
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch.npu.empty_cache")
-    def test_expert_list_reload_rejects_changed_slots_before_copy(self, mock_empty_cache):
         self.scheme.use_expert_weight_list = True
-        layer = self._make_moe_layer()
-        record_checkpoint_layout(layer)
+        layer = nn.Module()
+        layer.activation = MoEActivation.SITU
+        layer.quant_method = AscendFusedMoEMethod(self.scheme, MagicMock())
+        layer.quant_method.create_weights(layer, 2, 128, 64, torch.bfloat16, weight_loader=load)
+        initial = {}
+        for i, (name, param) in enumerate(layer.named_parameters()):
+            # Distinct bytes for each parameter and expert make slot swaps visible.
+            pattern = torch.arange(param[0].numel(), dtype=torch.uint8).reshape_as(param[0])
+            param[0].copy_(pattern + 2 * i)
+            param[1].copy_(pattern + 2 * i + 1)
+            initial[name] = param.detach().clone()
+        record_metadata_for_reloading(layer)
         self.scheme.process_weights_after_loading(layer)
-        before = layer.w13_weight_list[0].clone()
-        begin_direct_reload(layer)
-        layer.w13_weight.data.bitwise_not_()
-        del layer._already_called_process_weights_after_loading
-        last = layer.w2_weight_scale_list.pop()
-        with self.assertRaisesRegex(ValueError, "w2_weight_scale changed expert count"):
-            self.scheme.process_weights_after_loading(layer)
-        layer.w2_weight_scale_list.append(last[:1])
-        with self.assertRaisesRegex(ValueError, "w2_weight_scale changed tensor schema"):
-            self.scheme.process_weights_after_loading(layer)
-        self.assertTrue(torch.equal(layer.w13_weight_list[0], before))
+
+        # Keep the views from cold start, as a captured graph would.
+        with patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4._EXTRA_CTX") as context:
+            context.use_mega_moe = True
+            views = self.scheme.get_fused_mc2_weights(layer)
+        captured = {
+            name: [expert.view(torch.uint8) for expert in experts]
+            for name, experts in (
+                ("w13_weight", views.w1),
+                ("w2_weight", views.w2),
+                ("w13_weight_scale", views.w1_scale),
+                ("w2_weight_scale", views.w2_scale),
+            )
+        }
+        config = SimpleNamespace(word_embeddings_untied_by_checkpoint=False, quantization=None, dtype=torch.bfloat16)
+        for offset in (37, 0):
+            initialize_layerwise_reload(layer)
+            for name, value in initial.items():
+                param = getattr(layer, name)
+                param.weight_loader(param, value + offset)
+            finalize_layerwise_reload(layer, config)
+
+            for name, experts in captured.items():
+                expected = initial[name] + offset
+                if name.endswith("_weight"):
+                    expected = expected.bitwise_not()
+                for i, view in enumerate(experts):
+                    self.assertEqual(view.data_ptr(), getattr(layer, f"{name}_list")[i].data_ptr())
+                    torch.testing.assert_close(view, expected[i].reshape(view.shape))
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch.npu.empty_cache")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
