@@ -3,6 +3,5 @@ entries:
   - category: performance
     text: >-
       Qwen4Exp prefill workers in disaggregated deployments now read supported C4 and C8 KV caches
-      directly, avoiding temporary BF16 copies. Compatible layers share attention scheduling
-      metadata to reduce prefill overhead. C4 requires a CANN package with the ops-transformer
-      !20889 fix to prevent incorrect zero outputs.
+      directly, avoiding temporary BF16 copies. With C8, compatible layers also share attention
+      scheduling metadata to reduce prefill overhead.
