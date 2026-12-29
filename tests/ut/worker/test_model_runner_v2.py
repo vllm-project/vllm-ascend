@@ -3132,16 +3132,10 @@ def _kimi_dflash_device_length_runner(draft_backend=AscendMLABackend, dcp_size=1
 
 @pytest.mark.parametrize("cann", [False, True])
 def test_dense_dflash2_keeps_target_cpu_lengths(cann, monkeypatch):
-    from vllm_ascend.device.hardware import AscendDeviceType
-    from vllm_ascend.device.hardware_profile import get_hardware_profile
-
-    profile = get_hardware_profile(AscendDeviceType.A5 if cann else AscendDeviceType.A3)
+    profile = SimpleNamespace(flash_attn_npu_3_models=())
     monkeypatch.setattr("vllm_ascend.attention.backend_selector.get_current_hardware_profile", lambda: profile)
-    fa3 = type(
-        "AscendFlashAttentionBackend",
-        (AscendAttentionBackend,),
-        {"__module__": "vllm_ascend.attention.flash_attention_v3"},
-    )
+    fa3 = Mock()
+    fa3.full_cls_name.return_value = ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
     runner, _, _ = _kimi_dflash_device_length_runner(AscendFlashAttentionBackend if cann else fa3)
     runner.model_config.hf_config.architectures = [runner.model_config.architecture]
     spec = runner.speculative_config

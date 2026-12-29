@@ -21,7 +21,7 @@ def selector_runtime(monkeypatch):
     names = {
         "is_flash_attn_draft",
         "supports_cann_device_lengths",
-        "_draft_uses_c8",
+        "_select_flash_attn_backend",
         "_is_supported_flash_attn_draft",
         "_validate_flash_attn_backend",
         "_validate_minimax_dspark_flash_attn",
@@ -49,12 +49,13 @@ def selector_runtime(monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm.v1.attention.backend", backend)
     namespace = {
         "torch": torch,
-        "HardwareCapability": SimpleNamespace(DEVICE_LENGTH_FLASH_ATTN=object()),
+        "_uses_gemma4_fa3": lambda *_: False,
+        "HardwareCapability": SimpleNamespace(DEVICE_LENGTH_FLASH_ATTN=object(), FLASH_ATTN_NPU_3=object()),
         "get_current_hardware_profile": lambda: SimpleNamespace(supports=lambda _: runtime.supported),
     }
     module = ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[]))
     exec(compile(module, str(source), "exec", flags=__future__.annotations.compiler_flag), namespace)
-    runtime.select = namespace["_validate_flash_attn_backend"]
+    runtime.select = namespace["_select_flash_attn_backend"]
     runtime.backends = backends
     runtime.config = SimpleNamespace(
         model_config=SimpleNamespace(

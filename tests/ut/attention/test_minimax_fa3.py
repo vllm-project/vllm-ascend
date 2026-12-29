@@ -150,7 +150,7 @@ def selection(monkeypatch, profiles):
     execute_nodes(
         path,
         {
-            "_validate_flash_attn_npu_3",
+            "_select_flash_attn_backend",
             "_validate_fa3_common_constraints",
             "_validate_fa3_global_constraints",
             "_uses_gemma4_fa3",
@@ -159,7 +159,6 @@ def selection(monkeypatch, profiles):
             "_uses_step5_fa3",
             "_uses_qwen_fa3",
             "is_flash_attn_draft",
-            "_draft_uses_c8",
             "supports_fa3_device_lengths",
             "_is_supported_flash_attn_draft",
             "_select_attn_backend_cls",
@@ -985,8 +984,8 @@ def test_scheduler_warmup_precedes_metadata_builder(
     "device,arch,installed,expected",
     [
         ("A3", "DFlashDraftModel", True, True),
-        ("A2", "DFlashDraftModel", True, False),
-        ("A3", "DFlash2DraftModel", True, False),
+        ("A2", "DFlashDraftModel", True, True),
+        ("A3", "DFlash2DraftModel", True, True),
         ("A3", "DFlashDraftModel", False, False),
     ],
 )

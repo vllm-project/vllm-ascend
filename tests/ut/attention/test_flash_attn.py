@@ -15,7 +15,7 @@ from vllm.v1.attention.selector import AttentionSelectorConfig
 
 from vllm_ascend.attention import fa_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.attention.backend_selector import _select_attn_backend_cls, _validate_flash_attn_backend
+from vllm_ascend.attention.backend_selector import _select_attn_backend_cls
 from vllm_ascend.attention.fa_v1 import (
     AscendFlashAttentionBackend,
     AscendFlashAttentionImpl,
@@ -304,13 +304,10 @@ def test_flash_attn_is_selected_for_supported_glm53_dflash2_targets(select_flash
 
 
 @pytest.mark.parametrize("tag", ["backbone", "eagle_head", "dflash2_candidate_selector"])
-def test_flash_attn_requires_live_dflash_loader_tag(monkeypatch, select_flash_attn, dflash2_config, tag):
-    from vllm.compilation import backends
-
-    monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: dflash2_config)
-    monkeypatch.setattr(backends, "model_tag", tag)
+def test_flash_attn_requires_live_dflash_loader_tag(select_flash_attn, dflash2_config, tag):
+    select, _ = select_flash_attn
     selector = AttentionSelectorConfig(head_size=128, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
-    assert not _validate_flash_attn_backend((False, False, False), selector)
+    assert not select(dflash2_config, selector, tag)
 
 
 @pytest.mark.parametrize("enforce_eager", [False, True])

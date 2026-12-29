@@ -89,9 +89,8 @@ def test_mla_provider_requires_uniform_draft_groups(monkeypatch, a3_sinks, expec
     ],
 )
 @pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("gqa", [False, True])
 def test_v2_loader_selects_flash_attn_and_restores_target_context(
-    monkeypatch, causal, gqa, target_model_type, device, fa3_installed, expected_backend
+    monkeypatch, causal, target_model_type, device, fa3_installed, expected_backend
 ):
     from vllm.compilation import backends
     from vllm.config import AttentionConfig, CacheConfig, set_current_vllm_config
@@ -112,7 +111,6 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
     )
     draft_config = SimpleNamespace(
         architectures=["DFlash2DraftModel"],
-        model_arch_config=SimpleNamespace(total_num_attention_heads=32, total_num_kv_heads=8 if gqa else 32),
         dtype=torch.bfloat16,
         hf_config=SimpleNamespace(num_hidden_layers=6, is_causal=causal),
     )
@@ -185,7 +183,6 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
         assert config.model_config is target_config
         assert config.cache_config.cache_dtype == "fp8"
         assert not config.attention_config.use_non_causal
-        # Both GQA and MHA drafts leave only the target in the shared cache.
         assert select.cache_info().currsize == 1
         assert select.cache_info().hits == 1
     finally:
