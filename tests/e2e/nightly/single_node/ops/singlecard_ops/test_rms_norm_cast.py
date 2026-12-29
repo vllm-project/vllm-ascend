@@ -20,10 +20,9 @@ def _tolerances(dtype: torch.dtype) -> tuple[float, float]:
     reason="RmsNormCast is configured for Ascend A2/A3",
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("num_tokens", [1, 16, 128])
-def test_rms_norm_cast(dtype: torch.dtype, num_tokens: int):
+@pytest.mark.parametrize(("num_tokens", "hidden_size"), [(1, 7168), (16, 7168), (128, 7168), (257, 5120), (512, 5120)])
+def test_rms_norm_cast(dtype: torch.dtype, num_tokens: int, hidden_size: int):
     torch.manual_seed(7)
-    hidden_size = 7168
     epsilon = 1e-6
     x = torch.randn(num_tokens, hidden_size, dtype=dtype, device="npu")
     gamma = torch.randn(hidden_size, dtype=dtype, device="npu")

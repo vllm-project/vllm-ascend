@@ -1,0 +1,7 @@
+pr: 29267
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 Flash on Ascend A2/A3 now fuses mHC and RMSNorm on
+      both prefill and decode workers in disaggregated deployments. Eligible
+      decoder layers use fewer operator launches without configuration changes.

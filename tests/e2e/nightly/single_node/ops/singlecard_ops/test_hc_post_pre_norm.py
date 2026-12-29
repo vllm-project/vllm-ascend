@@ -27,6 +27,7 @@ from vllm_ascend.utils import enable_custom_op
         (256, False),
         (257, False),
         (512, False),
+        (513, True),
         (1024, False),
         (4097, False),
     ],

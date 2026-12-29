@@ -45,7 +45,6 @@ def _layer(layer_cls=DeepseekV41DecoderLayer) -> DeepseekV41DecoderLayer:
     layer.hc_sinkhorn_iters = 3
     layer.norm_eps = 1e-6
     layer.hc_eps = 1e-6
-    layer._is_disaggregated_pd = False
     layer.use_deepgemm_mega_mhc = False
     layer.use_pcp = False
     layer.engram = None
@@ -110,7 +109,6 @@ def _cross_layer_fixture(layer_type, idx):
     layer = layer_type.__new__(layer_type)
     torch.nn.Module.__init__(layer)
     layer.layer_idx = idx
-    layer._is_disaggregated_pd = False
     layer.use_deepgemm_mega_mhc = True
     layer.engram = None
     layer.hc_mult = 4
@@ -524,36 +522,15 @@ def test_v41_forward_gathers_attention_and_keeps_moe_sharded(monkeypatch, o_proj
     assert layer.mlp.call_args.kwargs["already_sequence_parallel"] is True
 
 
-@pytest.mark.parametrize(
-    ("connector", "role", "child_role", "enabled"),
-    [
-        (None, None, None, True),
-        ("MooncakeConnectorV2", "kv_producer", None, False),
-        ("MooncakeConnectorV2", "kv_consumer", None, False),
-        ("AscendStoreConnector", "kv_both", None, True),
-        ("MultiConnector", "kv_both", "kv_producer", False),
-        ("MultiConnector", "kv_both", "kv_consumer", False),
-        ("MultiConnector", "kv_both", "kv_both", True),
-        ("MultiConnector", "kv_both", None, True),
-        ("DecodeBenchConnector", "kv_both", None, False),
-    ],
-)
+@pytest.mark.parametrize("tokens", [1, 33])
 @pytest.mark.parametrize("draft", [False, True])
-def test_v41_mhc_deployment(monkeypatch, connector, role, child_role, enabled, draft):
-    transfer = None
-    if connector:
-        transfer = SimpleNamespace(
-            kv_connector=connector,
-            kv_role=role,
-            kv_connector_extra_config={"connectors": [{"kv_role": child_role}]} if child_role else None,
-        )
+def test_v41_fuses_ffn_and_cross_layer_mhc(monkeypatch, tokens, draft):
     from vllm_ascend.models.deepseek_v41.dspark import DeepseekV41DSparkDecoderLayer
 
     layer = _layer(DeepseekV41DSparkDecoderLayer if draft else DeepseekV41DecoderLayer)
-    layer._is_disaggregated_pd = deepseek_v41_module._is_disaggregated_pd(transfer)
-    x = torch.empty(1, 5120, dtype=torch.bfloat16)
+    x = torch.empty(tokens, 5120, dtype=torch.bfloat16)
     residual = x[:, None].expand(-1, 4, -1)
-    mixes = MHCMixes(torch.ones(1, 4), torch.ones(1, 4), torch.eye(4)[None])
+    mixes = MHCMixes(torch.ones(tokens, 4), torch.ones(tokens, 4), torch.eye(4).expand(tokens, -1, -1))
     layer.hc_ffn_fn = layer.hc_attn_fn = torch.empty(24, 20480)
     layer.hc_ffn_scale = layer.hc_attn_scale = torch.ones(3)
     layer.hc_ffn_base = layer.hc_attn_base = torch.zeros(24)
@@ -569,10 +546,11 @@ def test_v41_mhc_deployment(monkeypatch, connector, role, child_role, enabled, d
     state = deepseek_v41_module.DecoderMHCState()
     updated = layer._prepare_cross_layer_input(x, residual, mixes, state, layer.hc_post)
     assert updated is residual
-    assert (state.attention_inputs is not None) == enabled
-    assert op.call_count == (2 if enabled else 0)
-    assert layer.hc_post.call_count == 2 * int(not enabled)
-    assert layer.hc_pre.call_count == norm.call_count == int(not enabled)
+    assert state.attention_inputs is not None
+    assert op.call_count == 2
+    layer.hc_post.assert_not_called()
+    layer.hc_pre.assert_not_called()
+    norm.assert_not_called()
     layer.mlp.assert_called_once()
 
 

@@ -44,8 +44,22 @@ public:
             y_fp32_gm_.SetGlobalBuffer((__gm__ float*)y_fp32, num_row_ * num_col_);
         }
 
-        pipe_->InitBuffer(x_buf_, num_col_aligned_ * sizeof(T));
-        pipe_->InitBuffer(gamma_buf_, num_col_aligned_ * sizeof(T));
+        // Two input/output slots and one FP32 gamma, activation and work row.
+        constexpr uint32_t bytesPerCol = 4 * sizeof(T) + (WriteFp32 ? 5 : 3) * sizeof(float);
+        constexpr uint32_t reduceBytes = NUM_PER_REP_FP32 * sizeof(float);
+        double_buffer_ = !IsSame<T, half>::value && row_end_ > row_begin_ + 1 &&
+            num_col_aligned_ * bytesPerCol + reduceBytes <= TOTAL_UB_SIZE;
+        if (double_buffer_) {
+            pipe_->InitBuffer(input_queue_, 2, num_col_aligned_ * sizeof(T));
+            pipe_->InitBuffer(output_queue_, 2, num_col_aligned_ * sizeof(T));
+            if constexpr (WriteFp32) {
+                pipe_->InitBuffer(fp32_queue_, 2, num_col_aligned_ * sizeof(float));
+            }
+            pipe_->InitBuffer(gamma_buf_, num_col_aligned_ * sizeof(float));
+        } else {
+            pipe_->InitBuffer(x_buf_, num_col_aligned_ * sizeof(T));
+            pipe_->InitBuffer(gamma_buf_, num_col_aligned_ * sizeof(T));
+        }
         pipe_->InitBuffer(fp32_buf_, num_col_aligned_ * sizeof(float));
         pipe_->InitBuffer(work_buf_, num_col_aligned_ * sizeof(float));
         pipe_->InitBuffer(reduce_buf_, NUM_PER_REP_FP32 * sizeof(float));
@@ -54,6 +68,10 @@ public:
     __aicore__ inline void Process()
     {
         if (row_begin_ >= num_row_) {
+            return;
+        }
+        if (double_buffer_) {
+            ProcessBuffered();
             return;
         }
         LocalTensor<T> gamma_local = gamma_buf_.Get<T>();
@@ -69,22 +87,9 @@ public:
     }
 
 private:
-    __aicore__ inline void ProcessRow(uint32_t row,
-                                      LocalTensor<T>& gamma_local)
+    __aicore__ inline void Normalize(LocalTensor<float> x_fp32, LocalTensor<float> work)
     {
-        LocalTensor<T> x_local = x_buf_.Get<T>();
-        LocalTensor<float> x_fp32 = fp32_buf_.Get<float>();
-        LocalTensor<float> work = work_buf_.Get<float>();
         LocalTensor<float> reduce = reduce_buf_.Get<float>();
-        const uint32_t offset = row * num_col_;
-
-        DataCopyCustom<T>(x_local, x_gm_[offset], num_col_);
-        event_t x_ready = static_cast<event_t>(
-            GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
-        SetFlag<HardEvent::MTE2_V>(x_ready);
-        WaitFlag<HardEvent::MTE2_V>(x_ready);
-        Cast(x_fp32, x_local, RoundMode::CAST_NONE, num_col_);
-        PipeBarrier<PIPE_V>();
         Mul(work, x_fp32, x_fp32, num_col_);
         PipeBarrier<PIPE_V>();
         Muls(work, work, inv_num_col_, num_col_);
@@ -111,6 +116,79 @@ private:
 
         Muls(x_fp32, x_fp32, rstd, num_col_);
         PipeBarrier<PIPE_V>();
+    }
+
+    __aicore__ inline void LoadInput(const GlobalTensor<T> &src)
+    {
+        auto input = input_queue_.AllocTensor<T>();
+        DataCopyCustom<T>(input, src, num_col_);
+        input_queue_.EnQue(input);
+    }
+
+    __aicore__ inline void ProcessBuffered()
+    {
+        // Reuse an input slot for gamma before prefetching activation rows.
+        LoadInput(gamma_gm_);
+        auto gamma = input_queue_.DeQue<T>();
+        auto gammaFp32 = gamma_buf_.Get<float>();
+        Cast(gammaFp32, gamma, RoundMode::CAST_NONE, num_col_);
+        PipeBarrier<PIPE_V>();
+        input_queue_.FreeTensor(gamma);
+
+        auto xFp32 = fp32_buf_.Get<float>();
+        auto work = work_buf_.Get<float>();
+        LoadInput(x_gm_[row_begin_ * num_col_]);
+        for (uint32_t row = row_begin_; row < row_end_; ++row) {
+            const uint32_t offset = row * num_col_;
+            if (row + 1 < row_end_) {
+                LoadInput(x_gm_[offset + num_col_]);
+            }
+            auto input = input_queue_.DeQue<T>();
+            Cast(xFp32, input, RoundMode::CAST_NONE, num_col_);
+            PipeBarrier<PIPE_V>();
+            input_queue_.FreeTensor(input);
+
+            Normalize(xFp32, work);
+            Mul(xFp32, xFp32, gammaFp32, num_col_);
+            PipeBarrier<PIPE_V>();
+            auto y = output_queue_.AllocTensor<T>();
+            Cast(y, xFp32, RoundMode::CAST_RINT, num_col_);
+            PipeBarrier<PIPE_V>();
+            if constexpr (WriteFp32) {
+                // Widen the rounded BF16 result to match the router's Tensor.float().
+                auto router = fp32_queue_.AllocTensor<float>();
+                Cast(router, y, RoundMode::CAST_NONE, num_col_);
+                PipeBarrier<PIPE_V>();
+                fp32_queue_.EnQue(router);
+            }
+            output_queue_.EnQue(y);
+            auto output = output_queue_.DeQue<T>();
+            DataCopyCustom<T>(y_gm_[offset], output, num_col_);
+            output_queue_.FreeTensor(output);
+            if constexpr (WriteFp32) {
+                auto router = fp32_queue_.DeQue<float>();
+                DataCopyCustom<float>(y_fp32_gm_[offset], router, num_col_);
+                fp32_queue_.FreeTensor(router);
+            }
+        }
+    }
+
+    __aicore__ inline void ProcessRow(uint32_t row,
+                                      LocalTensor<T>& gamma_local)
+    {
+        LocalTensor<T> x_local = x_buf_.Get<T>();
+        LocalTensor<float> x_fp32 = fp32_buf_.Get<float>();
+        LocalTensor<float> work = work_buf_.Get<float>();
+        const uint32_t offset = row * num_col_;
+
+        DataCopyCustom<T>(x_local, x_gm_[offset], num_col_);
+        event_t x_ready = static_cast<event_t>(
+            GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
+        SetFlag<HardEvent::MTE2_V>(x_ready);
+        WaitFlag<HardEvent::MTE2_V>(x_ready);
+        Cast(x_fp32, x_local, RoundMode::CAST_NONE, num_col_);
+        PipeBarrier<PIPE_V>();
+        Normalize(x_fp32, work);
         if constexpr (IsSame<T, half>::value) {
             Cast(x_local, x_fp32, RoundMode::CAST_NONE, num_col_);
             PipeBarrier<PIPE_V>();
@@ -144,6 +222,10 @@ private:
     }
 
     TPipe* pipe_;
+    bool double_buffer_;
+    TQue<QuePosition::VECIN, 2> input_queue_;
+    TQue<QuePosition::VECOUT, 1> output_queue_;
+    TQue<QuePosition::VECOUT, 1> fp32_queue_;
     TBuf<TPosition::VECCALC> x_buf_;
     TBuf<TPosition::VECCALC> gamma_buf_;
     TBuf<TPosition::VECCALC> fp32_buf_;

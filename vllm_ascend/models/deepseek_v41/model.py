@@ -1170,17 +1170,6 @@ def prepare_mega_gate_image_mask(input_ids: torch.Tensor | None, config) -> torc
     return deepseek_v4_image_token_mask(input_ids.reshape(-1), base)
 
 
-def _is_disaggregated_pd(transfer) -> bool:
-    if transfer is None:
-        return False
-    pd_roles = ("kv_producer", "kv_consumer")
-    if transfer.kv_role in pd_roles or transfer.kv_connector == "DecodeBenchConnector":
-        return True
-    return transfer.kv_connector == "MultiConnector" and any(
-        child.get("kv_role") in pd_roles for child in (transfer.kv_connector_extra_config or {}).get("connectors", [])
-    )
-
-
 def _uses_masked_mc2_graph(vllm_config, moe_config, is_draft_layer: bool) -> bool:
     from vllm_ascend.ascend_forward_context import use_cann_megamoe
     from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
@@ -1252,7 +1241,6 @@ class DeepseekV41DecoderLayer(nn.Module):
             prefix=f"{prefix}.mlp",
             is_draft_layer=is_draft_layer,
         )
-        self._is_disaggregated_pd = _is_disaggregated_pd(getattr(vllm_config, "kv_transfer_config", None))
         self.use_deepgemm_mega_mhc = (
             config.hc_mult == 4
             and config.hidden_size % 1024 == 0
@@ -1373,7 +1361,6 @@ class DeepseekV41DecoderLayer(nn.Module):
             self.hc_sinkhorn_iters,
             hc_post=self.hc_post,
             hc_pre=self.hc_pre,
-            is_disaggregated=self._is_disaggregated_pd,
             deepgemm_enabled=self.use_deepgemm_mega_mhc,
             return_fp32=not self.use_deepgemm_mega_mhc and self.mlp.needs_fp32_router_input,
         )
@@ -1403,7 +1390,6 @@ class DeepseekV41DecoderLayer(nn.Module):
             self.hc_eps,
             self.hc_sinkhorn_iters,
             hc_post=hc_post,
-            is_disaggregated=self._is_disaggregated_pd,
             deepgemm_enabled=self.use_deepgemm_mega_mhc,
             can_pack_qkv=self._can_emit_packed_attention_input,
         )
