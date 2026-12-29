@@ -246,3 +246,43 @@ def test_ineligible_layout_delegates_to_parent(runtime, case):
     assert layer.weight.is_contiguous() and layer.weight_scale.is_contiguous()
     expected_weight = weight.T.unsqueeze(0) if case == "_single_group_gmm_nz" else weight.T
     torch.testing.assert_close(layer.weight.float(), expected_weight.float(), rtol=0, atol=0)
+
+    # For K < N the transposed fallback weight would now look eligible for NK NZ.
+    scale = layer.weight_scale.detach().clone()
+    method.process_weights_after_loading(layer)
+    assert not layer._mxfp8_shared_nk_nz_layout
+    torch.testing.assert_close(layer.weight.float(), expected_weight.float(), rtol=0, atol=0)
+    torch.testing.assert_close(layer.weight_scale, scale)
+
+
+@pytest.mark.parametrize("k", [128, 160])
+@pytest.mark.parametrize("manual_restore", [True, False])
+def test_nk_restore_and_reload(runtime, k, manual_restore):
+    shared = make_shared(runtime, k=k)
+    runtime.scope["_configure_shared_expert_mxfp8"](shared)
+    layer = shared.gate_up_proj
+    method = layer.quant_method.quant_method
+    weight = layer.weight.detach().clone()
+    scale = layer.weight_scale.detach().clone()
+    method.process_weights_after_loading(layer)
+    captured_weight, captured_scale = layer.weight.detach(), layer.weight_scale.detach()
+
+    if manual_restore:
+        method.restore_weights_for_rl_loading(layer)
+        torch.testing.assert_close(layer.weight.float(), weight.float(), rtol=0, atol=0)
+        torch.testing.assert_close(layer.weight_scale, scale)
+    else:
+        # vLLM clears the standard post-load guard when it restores checkpoint tensors.
+        layer._already_called_process_weights_after_loading = False
+
+    # Replace both checkpoint tensors so only repacking can refresh the captured views.
+    new_weight = (-weight.float()).to(weight.dtype)
+    new_scale = scale + 1
+    layer.weight.data = new_weight
+    layer.weight_scale.data = new_scale
+    method.process_weights_after_loading(layer)
+    assert layer.weight.data_ptr() == captured_weight.data_ptr()
+    assert layer.weight_scale.data_ptr() == captured_scale.data_ptr()
+    torch.testing.assert_close(captured_weight.float(), new_weight.T.float(), rtol=0, atol=0)
+    expected_scale = F.pad(new_scale, (0, scale.shape[1] % 2))
+    torch.testing.assert_close(captured_scale, expected_scale.reshape(weight.shape[0], -1, 2).transpose(0, 1))
