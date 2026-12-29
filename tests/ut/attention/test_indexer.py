@@ -110,6 +110,57 @@ def _make_common_metadata() -> AscendCommonAttentionMetadata:
     )
 
 
+@pytest.mark.parametrize(
+    ("partitioned", "decode_tokens", "capturing", "page_size", "use_flashinfer"),
+    [
+        (True, 0, False, 128, True),
+        (False, 0, False, 128, False),
+        (True, 1, False, 128, False),
+        (True, 3, False, 128, False),
+        (True, 0, True, 128, False),
+        (True, 0, False, 64, False),
+    ],
+)
+def test_flashinfer_qli_pcp_dispatch(monkeypatch, partitioned, decode_tokens, capturing, page_size, use_flashinfer):
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: capturing)
+    indices = torch.empty(3, 1, 2048, dtype=torch.int32)
+    op = Mock(return_value=(indices, torch.empty(0)))
+    backend = SimpleNamespace(_flashinfer_qli=op, topk_tokens=2048)
+    metadata = SimpleNamespace(
+        pcp_partitioned=partitioned,
+        num_decode_tokens=decode_tokens,
+        num_actual_tokens=3,
+        query_start_loc=torch.tensor([0, 1, 3], dtype=torch.int32),
+        actual_seq_lengths_key=torch.tensor([128, 192], dtype=torch.int32),
+        block_table=torch.arange(8, dtype=torch.int32).view(2, 4)[:, :2],
+    )
+    key = torch.empty(4, page_size, 1, 128, dtype=torch.int8)
+    key_scale = torch.empty(4, page_size, 1, 1, dtype=torch.float16)
+    query = torch.empty(96, 128, dtype=torch.int8)
+    weights = torch.randn(3, 64)[:, ::2]
+    scales = torch.ones(96, dtype=torch.float16)
+    result = AscendSFAIndexerBackend._try_flashinfer_qli(
+        backend, query, scales, (3, 32, 128), weights, (key, key_scale), metadata
+    )
+    if not use_flashinfer:
+        assert result is None
+        op.assert_not_called()
+        return
+
+    assert result is indices
+    op.assert_called_once()
+    q, k, w, qs, ks, offsets, lengths, table = op.call_args.args
+    assert q.shape == (3, 32, 128) and qs.shape == (3, 32)
+    assert k is key and ks.data_ptr() == key_scale.data_ptr()
+    assert ks.shape == (4, 128, 1)
+    assert w.is_contiguous() and table.is_contiguous()
+    torch.testing.assert_close(w, weights.half())
+    torch.testing.assert_close(offsets, metadata.query_start_loc)
+    torch.testing.assert_close(lengths, metadata.actual_seq_lengths_key)
+    torch.testing.assert_close(table, metadata.block_table)
+    assert op.call_args.kwargs == {"topk": 2048, "mask_mode": 3, "backend": "ascendc"}
+
+
 def test_sfa_indexer_backend_contract():
     assert AscendSFAIndexerBackend.accept_output_buffer
     assert AscendSFAIndexerBackend.get_name() == "ASCEND_SFA_INDEXER"

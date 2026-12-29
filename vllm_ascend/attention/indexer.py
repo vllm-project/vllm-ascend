@@ -438,6 +438,23 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         # Match the builder's physical PCP setting even for replicated drafts.
         # Step metadata decides whether to gather or trim to the live cache rows.
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+        if (
+            model_type == "glm_moe_dsa"
+            and self.pcp_size > 1
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
+            and self.enable_sparse_li_c8
+            and self.c8_k_cache_dtype == torch.int8
+            and (self.n_head, self.head_dim, self.topk_tokens) == (32, 128, 2048)
+            and get_ascend_config().enable_flashinfer_qli
+            and get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+        ):
+            try:
+                from flashinfer import quant_lightning_indexer
+            except ImportError as exc:
+                raise ImportError("enable_flashinfer_qli requires FlashInfer Ascend with Arch22 QLI support.") from exc
+
+            self._flashinfer_qli = quant_lightning_indexer
+
         self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self._use_fused_cache_store = (
             self.supports_fused_cache_store()
@@ -1018,6 +1035,37 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             cache[key] = cached
         return cached[1:]
 
+    _flashinfer_qli: Callable | None = None
+
+    def _try_flashinfer_qli(self, query, query_scale, query_shape, weights, kv_cache, metadata):
+        """Use Arch22 SplitKFast only for pure PCP prefill with PA128 caches."""
+        if (
+            not metadata.pcp_partitioned
+            or metadata.num_decode_tokens
+            or not metadata.num_actual_tokens
+            or metadata.query_start_loc is None
+            or kv_cache[INDEXER_K_CACHE_SLOT].shape[1:] != (128, 1, 128)
+            or torch.npu.is_current_stream_capturing()
+        ):
+            return None
+
+        # FlashInfer takes B+1 cumulative offsets including zero. The native
+        # torch_npu op takes B end offsets. Keep paged cache views zero-copy.
+        indices, _ = self._flashinfer_qli(
+            query.view(query_shape).contiguous(),
+            kv_cache[INDEXER_K_CACHE_SLOT],
+            weights.to(torch.float16).contiguous(),
+            query_scale.view(query_shape[:-1]).contiguous(),
+            kv_cache[INDEXER_SCALE_CACHE_SLOT].squeeze(2),
+            metadata.query_start_loc.contiguous(),
+            metadata.actual_seq_lengths_key.contiguous(),
+            metadata.block_table.contiguous(),
+            topk=self.topk_tokens,
+            mask_mode=3,
+            backend="ascendc",
+        )
+        return indices
+
     def _forward_q(
         self,
         hidden_states: torch.Tensor,
@@ -1312,6 +1360,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 return_local=self._local_topk,
                 visible_lengths=pack_visible_lengths,
             )
+        if self._flashinfer_qli is not None:
+            indices = self._try_flashinfer_qli(q_li, q_li_scale, q_li_shape_ori, weights, kv_cache, indexer_metadata)
+            if indices is not None:
+                return indices
         return DeviceOperator.indexer_select_post_process(
             q_li,
             q_li_scale,
