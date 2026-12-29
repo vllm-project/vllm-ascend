@@ -39,6 +39,13 @@ from vllm_ascend.attention.dsa_v1 import (
     dsv4_dsa_overlap_stream,
     get_dspark_num_query_per_req,
 )
+from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
+    metadata_size_int8,
+    mixed_quant_sparse_flash_mla_int8,
+    mixed_quant_sparse_flash_mla_metadata_int8,
+    pad_sparse_indices,
+    write_attention_cache_int8,
+)
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     is_dcp_enabled,
@@ -54,9 +61,14 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import (
+    INT8_KV_RECORD_BYTES,
     STATE_RING_ROWS,
     SUPPORTED_KV_CACHE_LAYOUTS,
+    has_compressed_cache,
+    operator_compress_ratio,
     uses_a5_packed_cache,
+    uses_int8_packed_cache,
+    uses_int8_packed_ratio,
 )
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
@@ -348,11 +360,27 @@ def scatter_cache_sk(
     torch.ops._C_ascend.npu_scatter_nd_update_sk(cache, indices, updates)
 
 
-def pad_sparse_indices(indices: torch.Tensor, topk: int) -> torch.Tensor:
-    """Convert V4.1's compact [T, K] selection into SMLA [T, 1, topk]."""
-    if indices.shape[-1] < topk:
-        indices = F.pad(indices, (0, topk - indices.shape[-1]), value=-1)
-    return indices.unsqueeze(1).contiguous().int()
+def _packed_cache_ready(backend, *caches: torch.Tensor | None, uses_int8: bool = False) -> bool:
+    if uses_int8:
+        return all(
+            cache is not None
+            and cache.dtype == torch.int8
+            and cache.shape[-1] == INT8_KV_RECORD_BYTES
+            for cache in caches
+        )
+    return backend is not None
+
+
+def _write_cache(attn, cache, cache_metadata, slots, values, *, kind: str) -> None:
+    """Write cache rows through the layer's selected packed or standard writer."""
+    uses_int8 = bool(getattr(attn, "uses_int8_packed_cache", False))
+    backend = getattr(attn, "packed_cache_ops", None)
+    if not _packed_cache_ready(backend, cache, uses_int8=uses_int8):
+        scatter_cache_sk(cache, slots, values)
+        return
+    flat_slots = cache_metadata.flat_slot_mapping[: values.shape[0]]
+    writer = write_attention_cache_int8 if uses_int8 else backend.write_attention_cache
+    writer(cache, flat_slots, values, kind=kind)
 
 
 class AscendDSAV41Impl:
@@ -406,25 +434,18 @@ class AscendDSAV41Impl:
         if not value.shape[0]:
             return
         cache = attn.dsa_attn.swa_cache_layer.kv_cache
-        backend = getattr(attn, "packed_cache_ops", None)
-        if backend is not None:
-            backend.write_attention_cache(
-                cache,
-                metadata.flat_slot_mapping[: value.shape[0]],
-                value,
-                kind="win",
-            )
-            return
-        scatter_cache_sk(cache, metadata.slot_mapping, value)
+        _write_cache(attn, cache, metadata, metadata.slot_mapping, value, kind="win")
 
     @staticmethod
     def _write_swa_cache_on_main_stream(attn, metadata):
         # Replicated-cache collectives and packaged A5 prefill/mixed writes
         # run on the current stream after the independent Q/KV work joins.
         # A missing prefill classification also cannot qualify as pure decode.
+        cache = attn.dsa_attn.swa_cache_layer.kv_cache
+        uses_int8 = bool(getattr(attn, "uses_int8_packed_cache", False))
+        packed = _packed_cache_ready(getattr(attn, "packed_cache_ops", None), cache, uses_int8=uses_int8)
         return metadata.global_metadata is not None or (
-            getattr(attn, "packed_cache_ops", None) is not None
-            and (metadata.num_prefills > 0 or metadata.num_decodes != metadata.num_reqs)
+            packed and (metadata.num_prefills > 0 or metadata.num_decodes != metadata.num_reqs)
         )
 
     @classmethod
@@ -711,20 +732,8 @@ class AscendDSAV41Impl:
             )
         latent = latent.view(-1, 1, attn.head_dim)
         AscendDSAV41Impl._apply_rotary(attn, latent, source_cos, source_sin)
-        backend = getattr(attn, "packed_cache_ops", None)
-        if backend is not None:
-            backend.write_attention_cache(
-                attn.long_kv_cache.kv_cache,
-                compressor_metadata.cache.flat_slot_mapping[:num_tokens],
-                latent.squeeze(1),
-                kind="cmp",
-            )
-        else:
-            scatter_cache_sk(
-                attn.long_kv_cache.kv_cache,
-                long_slots,
-                latent.squeeze(1),
-            )
+        cache = attn.long_kv_cache.kv_cache
+        _write_cache(attn, cache, compressor_metadata.cache, long_slots, latent.squeeze(1), kind="cmp")
 
     def _supply_cache_pages(self, attn, metadata, forward_context):
         """Allow a parallel worker without queries to participate in cache reads."""
@@ -864,22 +873,41 @@ class AscendDSAV41Impl:
         if source_cache is None and self.role.has_long_context:
             source_cache = get_forward_context().no_compile_layers[self.long_kv_source_prefix].kv_cache
         backend = getattr(attn, "packed_cache_ops", None)
-        if backend is not None:
+        swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache
+        has_compressed = has_compressed_cache(self.role.compress_ratio)
+        uses_int8 = bool(getattr(attn, "uses_int8_packed_cache", False))
+        caches = (swa_cache, source_cache) if has_compressed else (swa_cache,)
+        packed_ready = _packed_cache_ready(backend, *caches, uses_int8=uses_int8)
+        if packed_ready:
             compressed_lengths = None
-            if self.role.has_long_context and attn.shared_state.topk_lengths is not None:
+            if has_compressed and attn.shared_state.topk_lengths is not None:
                 compressed_lengths = attn.shared_state.topk_lengths[: q.shape[0]]
-            return backend.qsmla(
-                q,
-                attn.dsa_attn.swa_cache_layer.kv_cache,
-                source_cache,
-                metadata,
-                compressed_indices,
+            shared_kwargs = dict(
                 compressed_lengths=compressed_lengths,
                 window_size=attn.window_size,
                 sinks=attn.attn_sink,
                 softmax_scale=attn.softmax_scale,
             )
-        has_compressed = self.role.compress_ratio in (1, 2)
+            if uses_int8:
+                return mixed_quant_sparse_flash_mla_int8(
+                    q,
+                    swa_cache,
+                    source_cache if has_compressed else None,
+                    metadata,
+                    compressed_indices if has_compressed else None,
+                    compress_ratio=operator_compress_ratio(self.role.compress_ratio),
+                    # DSpark draft impls have topology=None.
+                    index_topk=self.topology.index_topk if has_compressed else None,
+                    **shared_kwargs,
+                )
+            return backend.qsmla(
+                q,
+                swa_cache,
+                source_cache,
+                metadata,
+                compressed_indices,
+                **shared_kwargs,
+            )
         ratio = self.role.compress_ratio if has_compressed else 0
         num_reqs = metadata.swa.num_reqs
         query_start_loc = metadata.swa.query_start_loc[: num_reqs + 1]
@@ -905,7 +933,7 @@ class AscendDSAV41Impl:
         )
         swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache
         if metadata.swa.replay_block_table is not None:
-            # Rebase only SWA: A3 CSA cannot mask its missing prefix with
+            # Rebase only SWA: INT8 CSA cannot mask its missing prefix with
             # sparse ori indices. Compressed KV retains its causal coordinates.
             swa_cache = swa_cache[metadata.swa.replay_cache_blocks, metadata.swa.replay_cache_offsets]
             swa_cache = swa_cache.reshape(-1, metadata.swa.storage_block_size, 1, swa_cache.shape[-1])
@@ -1048,6 +1076,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             if kv_cache_spec.block_size != logical_block_size:
                 kv_cache_spec = kv_cache_spec.copy_with_new_block_size(logical_block_size)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self._v41_layer_names = tuple(layer_names)
+        self._v41_layer_compress_ratio = self._resolve_layer_compress_ratio()
         max_tokens = getattr(vllm_config.scheduler_config, "max_num_batched_tokens", 4096)
         max_reqs = getattr(vllm_config.scheduler_config, "max_num_seqs", 256)
         self.common_v41_metadata: dict[Hashable, Any] = {}
@@ -1073,8 +1103,10 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 self._cache_kind = "index_k" if kv_cache_spec.scale_dim else "long_kv"
         else:
             raise TypeError(f"Unsupported V4.1 cache spec: {type(kv_cache_spec).__name__}")
+        cache_dtype = vllm_config.cache_config.cache_dtype
         self._device_backend = DeviceOperator.get_dsv41_packed_cache_ops()
         self._uses_a5_packed_cache = self._device_backend is not None
+        self._uses_int8_packed_cache = bool(uses_int8_packed_cache(cache_dtype))
         text_config = vllm_config.model_config.hf_text_config
         window_size = int(get_config_value(text_config, "sliding_window", 0))
         self._window_size = window_size
@@ -1109,16 +1141,29 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._cmp_residual = torch.zeros(max_reqs, dtype=torch.int32, device=device)
         self._smla_metadata = torch.zeros(query_metadata_size, dtype=torch.int32, device=device)
         self._qli_metadata = torch.zeros(query_metadata_size, dtype=torch.int32, device=device)
-        if self._supports_device_ops and self._uses_a5_packed_cache and self._cache_kind == "swa":
-            self._a5_causal_swa_indices = torch.empty((max_tokens, 1, window_size), dtype=torch.int32, device=device)
+        packed_swa = self._supports_device_ops and self._cache_kind == "swa"
+        if packed_swa and self._uses_a5_packed_cache:
+            a5_metadata_size = getattr(self._device_backend, "metadata_size", V41_METADATA_BUFFER_SIZE)
+            self._a5_smla_metadata = torch.empty(
+                int(a5_metadata_size),
+                dtype=torch.int32,
+                device=device,
+            )
+            self._a5_causal_swa_indices = torch.empty(
+                (max_tokens, 1, window_size), dtype=torch.int32, device=device
+            )
             self._a5_causal_swa_lengths = torch.empty((max_tokens, 1), dtype=torch.int32, device=device)
-            self._a5_smla_metadata = torch.empty(V41_METADATA_BUFFER_SIZE, dtype=torch.int32, device=device)
             self._a5_smla_length_rows = torch.empty((max_tokens, 1), dtype=torch.int32, device=device)
         else:
+            self._a5_smla_metadata = None
             self._a5_causal_swa_indices = None
             self._a5_causal_swa_lengths = None
-            self._a5_smla_metadata = None
             self._a5_smla_length_rows = None
+        self._int8_smla_metadata = (
+            torch.empty(int(metadata_size_int8()), dtype=torch.int32, device=device)
+            if packed_swa and self._uses_int8_packed_cache
+            else None
+        )
         self._a5_smla_plans: dict[int, torch.Tensor] = {}
         self._a5_smla_plan_lengths: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._c2_ring_metadata = torch.zeros(5 * compressor_reqs, dtype=torch.int32, device=device)
@@ -1149,6 +1194,21 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         # FULL warmup/capture so producers and consumer waits share one graph.
         self._device_metadata_in_graph = False
         self._device_metadata_tasks: tuple[DeviceMetadataTask, ...] = ()
+
+    def _resolve_layer_compress_ratio(self) -> int:
+        for name in self._v41_layer_names:
+            _, sep, rest = name.partition(".layers.")
+            if not sep:
+                continue
+            head = rest.split(".", 1)[0]
+            # isdigit() alone accepts non-ASCII numerals that int() rejects.
+            if not (head.isascii() and head.isdigit()):
+                continue
+            layer_idx = int(head)
+            config = self.vllm_config.model_config.hf_text_config
+            ratios = tuple(config.compress_ratios)[: int(config.num_hidden_layers)]
+            return int(ratios[layer_idx]) if layer_idx < len(ratios) else 0
+        return 0
 
     @classmethod
     def get_cudagraph_support(
@@ -1790,6 +1850,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
         index_topk = int(get_config_value(text_config, "index_topk"))
         operator_ratio = 0 if req.cache_kind == "swa" else req.compress_ratio
         metadata_tokens = req.num_input_tokens if self._device_metadata_in_graph else req.num_actual_tokens
+        int8_smla = self._uses_int8_packed_cache and uses_int8_packed_ratio(self._v41_layer_compress_ratio)
         if (
             self._uses_a5_packed_cache
             and req.cache_kind == "swa"
@@ -1831,7 +1892,9 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     continue
                 if plan_ratio not in self._a5_smla_plans:
                     self._a5_smla_plans[plan_ratio] = (
-                        self._a5_smla_metadata if plan_ratio == 0 else torch.empty_like(self._a5_smla_metadata)
+                        self._a5_smla_metadata
+                        if plan_ratio == 0
+                        else torch.empty_like(self._a5_smla_metadata)
                     )
                     self._a5_smla_plan_lengths[plan_ratio] = (
                         torch.empty_like(self._a5_smla_length_rows),
@@ -1907,7 +1970,60 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                 )
             req.smla_metadata = req.a5_smla_plans.get(0)
 
-        if self._supports_device_ops and not self._uses_a5_packed_cache and req.cache_kind in {"swa", "long_kv"}:
+        if int8_smla and req.cache_kind == "swa" and self._int8_smla_metadata is not None:
+            a3_packed_ratio = int(getattr(self.kv_cache_spec, "packed_int8_compress_ratio", 0))
+
+            def build_int8_smla_metadata() -> None:
+                if metadata_tokens == 0 or req.num_reqs == 0:
+                    self._int8_smla_metadata.zero_()
+                    return
+                seq_lens = req.seq_lens[: req.num_reqs]
+                ori_seq_lens = (
+                    req.replay_seq_lens[: req.num_reqs] if req.replay_seq_lens is not None else seq_lens
+                )
+                has_cmp = has_compressed_cache(a3_packed_ratio)
+                if has_cmp:
+                    cmp_seq_lens = torch.div(
+                        seq_lens, a3_packed_ratio, rounding_mode="floor"
+                    ).to(torch.int32)
+                    cmp_residual = torch.remainder(seq_lens, a3_packed_ratio).to(torch.int32)
+                else:
+                    cmp_seq_lens = None
+                    cmp_residual = None
+                value = mixed_quant_sparse_flash_mla_metadata_int8(
+                    num_heads_q=n_local_heads,
+                    head_dim=head_dim,
+                    num_reqs=req.num_reqs,
+                    cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int().contiguous(),
+                    seq_lens=ori_seq_lens,
+                    cmp_seq_lens=cmp_seq_lens,
+                    cmp_residual=cmp_residual,
+                    max_seqlen_q=int(getattr(common, "max_query_len", 0)),
+                    max_seqlen_ori_kv=max_ori_seq_len,
+                    max_seqlen_cmp_kv=int(req.max_cache_seq_len) // a3_packed_ratio if has_cmp else 0,
+                    index_topk=index_topk if has_cmp else 0,
+                    compress_ratio=operator_compress_ratio(a3_packed_ratio),
+                    ori_mask_mode=req.ori_mask_mode,
+                    ori_win_left=req.ori_win_left,
+                    ori_win_right=req.ori_win_right,
+                    has_cmp_kv=has_cmp,
+                )
+                self._int8_smla_metadata.copy_(value)
+
+            req.smla_metadata = self._publish_task(
+                self.common_v41_smla_metadata,
+                "smla:a3-int8",
+                self._int8_smla_metadata,
+                DeviceMetadataStage.ATTENTION,
+                build_int8_smla_metadata,
+            )
+
+        if (
+            self._supports_device_ops
+            and not self._uses_a5_packed_cache
+            and not (int8_smla and req.cache_kind == "swa")
+            and req.cache_kind in {"swa", "long_kv"}
+        ):
             has_compressed = operator_ratio in (1, 2)
             cmp_seq_lens = req.cache_seq_lens if has_compressed else None
             cmp_residual = req.cmp_residual

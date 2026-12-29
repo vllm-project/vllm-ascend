@@ -131,6 +131,8 @@ from .cache_config import (
     make_mla_cache_spec,
     make_swa_cache_spec,
     uses_a5_packed_cache,
+    uses_int8_packed_cache,
+    uses_int8_packed_ratio,
 )
 from .compressor import DeepseekV41Compressor
 from .decoder_replay_layers import make_decoder_replay
@@ -809,7 +811,12 @@ class V41PPCacheHandler(PPDependencyTransport):
         for source in sorted(set(incoming.cache_sources + outgoing.cache_sources)):
             ratio = config.compress_ratios[source]
             block_size = vllm_config.cache_config.block_size
-            long_spec = make_mla_cache_spec(block_size=block_size, head_size=config.head_dim, compress_ratio=ratio)
+            long_spec = make_mla_cache_spec(
+                block_size=block_size,
+                head_size=config.head_dim,
+                compress_ratio=ratio,
+                cache_dtype=getattr(vllm_config.cache_config, "cache_dtype", None),
+            )
             index_spec = make_index_cache_spec(
                 block_size=block_size, head_size=config.index_head_dim, compress_ratio=ratio
             )
@@ -890,7 +897,19 @@ def make_pp_cache_transport(vllm_config, config, prefix, start_layer, end_layer,
 class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
     """Ascend SWA cache registered with the V4.1 allocator."""
 
-    def __init__(self, head_dim, window_size, dtype, prefix, cache_config, bounded_replay=False, *, use_flashmla=False):
+    def __init__(
+        self,
+        head_dim,
+        window_size,
+        dtype,
+        prefix,
+        cache_config,
+        bounded_replay=False,
+        *,
+        use_flashmla=False,
+        packed_int8=False,
+        packed_int8_compress_ratio=0,
+    ):
         block_size = cache_config.block_size
         spec = make_swa_cache_spec(
             block_size=block_size,
@@ -900,6 +919,8 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
             cache_dtype=cache_config.cache_dtype,
             bounded_replay=bounded_replay,
             use_flashmla=use_flashmla,
+            packed_int8=packed_int8,
+            packed_int8_compress_ratio=packed_int8_compress_ratio,
         )
         super().__init__(get_current_vllm_config(), prefix, spec)
         self.head_dim = head_dim
@@ -935,6 +956,8 @@ class DeepseekV41SWAAttention(nn.Module):
         use_yarn=False,
         use_flashmla=False,
         register_inner_attention=True,
+        swa_packed_int8=False,
+        swa_packed_int8_compress_ratio=0,
     ):
         super().__init__()
         self.layer_idx = int(prefix.split(".")[-2])
@@ -960,6 +983,8 @@ class DeepseekV41SWAAttention(nn.Module):
             use_flashmla=use_flashmla,
         )
         kv_cache_dtype = kv_cache_dtype_str_to_dtype(vllm_config.cache_config.cache_dtype, vllm_config.model_config)
+        if uses_int8_packed_cache(vllm_config.cache_config.cache_dtype) and not swa_packed_int8:
+            kv_cache_dtype = vllm_config.model_config.dtype
         swa_cache_layer = self.swa_cache_cls(
             head_dim=self.head_dim,
             window_size=self.window_size,
@@ -972,6 +997,8 @@ class DeepseekV41SWAAttention(nn.Module):
             # strict addition to the target's group.
             bounded_replay=resolve_bounded_replay(vllm_config, cache_config),
             **({"use_flashmla": True} if use_flashmla else {}),
+            packed_int8=swa_packed_int8,
+            packed_int8_compress_ratio=swa_packed_int8_compress_ratio,
         )
 
         dsa_modules = DSAModules(
@@ -1045,6 +1072,10 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
 
             impl_class = get_v41_cp_classes()[1]
             long_cache_cls = DeepseekV41CacheLayer
+        uses_int8_packed = (
+            uses_int8_packed_cache(vllm_config.cache_config.cache_dtype)
+            and uses_int8_packed_ratio(role.compress_ratio)
+        )
         super().__init__(
             vllm_config=vllm_config,
             config=config,
@@ -1058,6 +1089,8 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
             use_flashmla=use_flashmla,
             # Producer DCP uses the nested DSA impl for projections; v41_attn executes attention.
             register_inner_attention=vllm_config.parallel_config.decode_context_parallel_size == 1,
+            swa_packed_int8=uses_int8_packed,
+            swa_packed_int8_compress_ratio=role.compress_ratio,
         )
         block_size = vllm_config.cache_config.block_size
         self.role = role
@@ -1065,6 +1098,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         self.shared_state: DeepseekV41SharedAttentionState | None = None
         self.prefix = prefix
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
+        self.uses_int8_packed_cache = bool(uses_int8_packed)
         width = config.head_dim
         self.softmax_scale = width**-0.5
         if role.is_kv_source:
@@ -1076,6 +1110,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
                     head_size=width,
                     compress_ratio=role.compress_ratio,
                     use_flashmla=use_flashmla,
+                    cache_dtype=vllm_config.cache_config.cache_dtype,
                 ),
             )
         self.compressor = (
@@ -2712,7 +2747,10 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         # A5's packaged cache operators are qualified for eager prefill and
         # full-graph decode. Runtime NONE must bypass the compiled model rather
         # than entering a piecewise torch.compile path.
-        self.requires_uncompiled_fallback = DeviceOperator.get_dsv41_packed_cache_ops() is not None
+        self.requires_uncompiled_fallback = (
+            DeviceOperator.get_dsv41_packed_cache_ops() is not None
+            or uses_int8_packed_cache(vllm_config.cache_config.cache_dtype)
+        )
 
         self.model = self.model_cls(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         with ExitStack() as rollback:

@@ -740,3 +740,4 @@ def test_c4_selector_metadata_config_uses_logical_head_dim(topk):
         spec, SimpleNamespace(index_n_heads=32, index_head_dim=128, index_topk=topk)
     )
     assert config == QLIMetadataConfig(32, 128, 5, topk=topk)
+

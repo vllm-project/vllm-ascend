@@ -217,6 +217,7 @@ def test_v41_draft_routes_to_v41():
     config = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context={}),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=8),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
     )
     with (
         patch.object(DeepseekV41SWAAttention, "__init__", initialize_base),
@@ -524,6 +525,7 @@ def test_draft_constructor_uses_upstream_head_contracts(monkeypatch, draft_vocab
         parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
         model_config=SimpleNamespace(dtype=torch.float16),
         quant_config=quant_config,
+        cache_config=SimpleNamespace(cache_dtype="auto"),
     )
     module = deepseek_v41_dspark_module
     draft_impls = []
@@ -597,6 +599,7 @@ def test_draft_main_proj_keeps_modelslim_quant_contract(monkeypatch, checkpoint_
         parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
         model_config=SimpleNamespace(dtype=torch.float16),
         quant_config=quant_config,
+        cache_config=SimpleNamespace(cache_dtype="auto"),
     )
     module = deepseek_v41_dspark_module
 

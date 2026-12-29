@@ -460,7 +460,7 @@ def builders(monkeypatch):
                 cudagraph_capture_sizes=graph_sizes,
                 cudagraph_mode=CUDAGraphMode.NONE if decode_sharded else CUDAGraphMode.FULL_DECODE_ONLY,
             ),
-            cache_config=SimpleNamespace(block_size=8),
+            cache_config=SimpleNamespace(block_size=8, cache_dtype="auto"),
             model_config=SimpleNamespace(
                 architecture="DeepseekV41ForCausalLM",
                 hf_text_config=SimpleNamespace(
@@ -469,7 +469,10 @@ def builders(monkeypatch):
                     head_dim=2,
                     qk_rope_head_dim=2,
                     index_topk=3,
-                ),
+                    # Layer 0 of the backbone; SWA-only ratio for the default builders.
+                    compress_ratios=[0],
+                    num_hidden_layers=1,
+                )
             ),
         )
         common = dict(block_size=8, num_kv_heads=1, head_size=2, dtype=torch.float32)

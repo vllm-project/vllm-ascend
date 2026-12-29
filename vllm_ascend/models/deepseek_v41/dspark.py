@@ -4,6 +4,7 @@
 
 import typing
 from collections.abc import Iterable
+from dataclasses import replace
 
 import regex as re
 import torch
@@ -35,7 +36,7 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend, DeepseekV41CacheLayer, scatter_cache_sk
-from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.attention.mixed_quant_sparse_flash_mla import write_attention_cache_int8
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -46,6 +47,10 @@ from vllm_ascend.models.deepseek_v4.dspark import (
     _context_kv_layer_modules,
     _duplicate_context_wkv_weights,
     _init_draft_attention,
+)
+from vllm_ascend.models.deepseek_v41.cache_config import (
+    INT8_KV_RECORD_BYTES,
+    uses_int8_packed_cache,
 )
 from vllm_ascend.models.deepseek_v41.model import (
     AscendDeepseekV41SWACache,
@@ -95,16 +100,9 @@ class DeepseekV41DSparkSWACache(AscendDeepseekV41SWACache):
     # TODO: Extract DeepseekV41DraftSWASpec construction from this cache subclass.
     def get_kv_cache_spec(self, vllm_config):
         spec = super().get_kv_cache_spec(vllm_config)
-        return AscendSlidingWindowMLASpec(
-            block_size=spec.block_size,
-            num_kv_heads=spec.num_kv_heads,
-            head_size=spec.head_size,
-            dtype=spec.dtype,
-            sliding_window=spec.sliding_window,
-            cache_dtype_str=spec.cache_dtype_str,
-            model_version=spec.model_version,
-            bounded_replay=spec.bounded_replay,
-        )
+        # Draft SWA stays bf16: drop the INT8 packed-cache marker instead of
+        # rebuilding the spec field by field, so new fields are never lost.
+        return replace(spec, packed_int8_compress_ratio=0)
 
     def get_attn_backend(self):
         if self.spec.cache_dtype_str == "dsv41_flashmla_swa_fp8_e8m0":
@@ -135,7 +133,12 @@ class DeepseekV41DSparkAttention(DeepseekV41SWAAttention):
             impl_cls = get_v41_cp_classes()[1]
         super().__init__(*args, **kwargs)
         self.is_native_flashmla_draft = use_flashmla
+        cache_dtype = vllm_config.cache_config.cache_dtype
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
+        # Draft SWA stays bf16 (see DeepseekV41DSparkSWACache.get_kv_cache_spec),
+        # so the draft layer never selects the INT8 packed-cache path even when
+        # the target runs with --kv-cache-dtype int8.
+        self.uses_int8_packed_cache = False
         self.softmax_scale = self.scale
         self.shared_state = None
         prefix = kwargs["prefix"]
@@ -160,7 +163,7 @@ class DeepseekV41DSparkAttention(DeepseekV41SWAAttention):
             index_k_source_prefix=None,
         )
         self.v41_layer_name = f"{prefix}.v41_attn"
-        context = kwargs["vllm_config"].compilation_config.static_forward_context
+        context = vllm_config.compilation_config.static_forward_context
         self.kv_transfer_cache_names = tuple(
             name
             for name, cache in context.items()
@@ -241,7 +244,11 @@ class DeepseekV41DSparkModel(torch.nn.Module):
             quant_method = vllm_config.quant_config.get_name()
         main_proj_quant_config = (
             vllm_config.quant_config
-            if DeviceOperator.get_dsv41_packed_cache_ops() is not None and quant_method in ("fp8", "ascend")
+            if (
+                DeviceOperator.get_dsv41_packed_cache_ops() is not None
+                or uses_int8_packed_cache(vllm_config.cache_config.cache_dtype)
+            )
+            and quant_method in ("fp8", "ascend")
             else None
         )
         self.main_proj = ColumnParallelLinear(
@@ -290,6 +297,17 @@ class DeepseekV41DSparkModel(torch.nn.Module):
             return
         cache = attn.dsa_attn.swa_cache_layer
         values = shared_kv.squeeze(1)
+        cache_tensor = cache.kv_cache[0] if isinstance(cache.kv_cache, (list, tuple)) else cache.kv_cache
+        if (
+            getattr(attn, "uses_int8_packed_cache", False)
+            and cache_tensor.dtype == torch.int8
+            and cache_tensor.shape[-1] == INT8_KV_RECORD_BYTES
+        ):
+            # The draft proposer supplies 1-D linear physical slots; the INT8
+            # packed writer requires 1-D int32/int64 slots (unlike the bf16
+            # scatter below, which converts 1-D slots to [block, offset] pairs).
+            write_attention_cache_int8(cache_tensor, slot_mapping, values, kind="win")
+            return
         if attn.packed_cache_ops is not None:
             # A5's cache is physically packed and must be updated through the
             # device-routed writer.  The draft proposer already supplies linear

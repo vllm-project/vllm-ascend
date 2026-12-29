@@ -2043,3 +2043,98 @@ def test_c2_calibration_history_and_ring_pages(runtime, monkeypatch, mode, histo
             replay = build()
             assert not tables[-1].any()
             assert not replay[prefix + "compressor.state_cache"].c2_complete_mask.any()
+
+
+def test_uses_int8_packed_cache_requires_the_dtype_the_profile_and_no_a5(monkeypatch):
+    import vllm_ascend.models.deepseek_v41.cache_config as cc
+    from vllm_ascend.device.hardware_profile import HardwareCapability
+
+    def profile(*capabilities):
+        return SimpleNamespace(supports=lambda cap: cap in capabilities)
+
+    monkeypatch.setattr(cc, "get_current_hardware_profile", lambda: profile(HardwareCapability.NATIVE_INT8_SPARSE))
+    assert cc.uses_int8_packed_cache("int8") is True
+
+    # A5 owns its packed ABI; INT8 must stand down.
+    monkeypatch.setattr(
+        cc,
+        "get_current_hardware_profile",
+        lambda: profile(HardwareCapability.NATIVE_INT8_SPARSE, HardwareCapability.DSV41_PACKED_CACHE),
+    )
+    assert cc.uses_int8_packed_cache("int8") is False
+
+
+@pytest.mark.parametrize(
+    ("caches", "expected"),
+    [
+        pytest.param(("int8-608",), True, id="packed"),
+        # A DSpark draft layer inherits the packed backend but its source slot
+        # resolves to None, so the writer must stand down.
+        pytest.param(("int8-608", None), False, id="missing-source"),
+    ],
+)
+def test_packed_cache_ready_requires_every_int8_cache(caches, expected):
+    from vllm_ascend.attention.dsa_v41 import _packed_cache_ready
+
+    tensors = {"int8-608": torch.zeros(2, 4, 1, 608, dtype=torch.int8)}
+    resolved = tuple(None if name is None else tensors[name] for name in caches)
+    assert _packed_cache_ready(None, *resolved, uses_int8=True) is expected
+
+
+def test_resolve_layer_compress_ratio_skips_unparsable_names_and_keeps_looking():
+    builder = object.__new__(AscendDSAV41MetadataBuilder)
+    builder._v41_layer_names = ("model.layers.abc.self_attn.swa_cache", "model.layers.2.self_attn.swa_cache")
+    text_config = SimpleNamespace(compress_ratios=[1, 1, 2, 2], num_hidden_layers=4)
+    builder.vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=text_config))
+    assert builder._resolve_layer_compress_ratio() == 2
+
+
+def test_swa_cache_spec_packs_int8_into_the_fixed_record(monkeypatch):
+    import vllm_ascend.models.deepseek_v41.cache_config as cc
+
+    monkeypatch.setattr(cc, "uses_a5_packed_cache", lambda: False)
+    monkeypatch.setattr(cc, "uses_int8_packed_cache", lambda dtype=None: True)
+
+    spec = cc.make_swa_cache_spec(
+        block_size=128,
+        window_size=128,
+        head_size=cc.MLA_HEAD_DIM,
+        dtype=torch.bfloat16,
+        cache_dtype="int8",
+        packed_int8=True,
+    )
+
+    assert spec.head_size == cc.INT8_KV_RECORD_BYTES == 608
+    assert spec.dtype == torch.int8
+    assert spec.cache_dtype_str == "int8_bf16_rope_scale"
+
+
+@pytest.mark.parametrize("compress_ratio", [1, 2])
+def test_mla_cache_spec_packs_int8_for_compressed_ratios(compress_ratio, monkeypatch):
+    import vllm_ascend.models.deepseek_v41.cache_config as cc
+
+    monkeypatch.setattr(cc, "uses_a5_packed_cache", lambda: False)
+    monkeypatch.setattr(cc, "uses_int8_packed_cache", lambda dtype=None: True)
+
+    spec = cc.make_mla_cache_spec(
+        block_size=128,
+        head_size=cc.MLA_HEAD_DIM,
+        compress_ratio=compress_ratio,
+        cache_dtype="int8",
+    )
+
+    assert spec.head_size == cc.INT8_KV_RECORD_BYTES
+    assert spec.dtype == torch.int8
+    assert spec.tokens_per_state == compress_ratio
+
+
+def test_mla_cache_spec_falls_back_for_uncompressed_layers(monkeypatch):
+    import vllm_ascend.models.deepseek_v41.cache_config as cc
+
+    monkeypatch.setattr(cc, "uses_a5_packed_cache", lambda: False)
+    monkeypatch.setattr(cc, "uses_int8_packed_cache", lambda dtype=None: True)
+
+    spec = cc.make_mla_cache_spec(block_size=128, head_size=cc.MLA_HEAD_DIM, compress_ratio=0, cache_dtype="int8")
+
+    assert spec.head_size == cc.MLA_HEAD_DIM
+    assert spec.dtype == torch.bfloat16

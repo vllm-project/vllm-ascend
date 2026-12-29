@@ -501,6 +501,8 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
     cache_dtype_str: str | None = None
     # DeepseekV4-only: see MLAAttentionSpec.model_version.
     alignment: int | None = None  # Default to None for no padding.
+    # 0 = pure SWA layer, else its CSA compression ratio.
+    packed_int8_compress_ratio: int = 0
     model_version: str | None = None
     indexes_kv_by_block_stride: bool = False
     bounded_replay: bool = False
