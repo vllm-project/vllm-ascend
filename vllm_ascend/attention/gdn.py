@@ -53,7 +53,11 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
+from vllm_ascend.ops.gdn_checkpoint import (
+    ensure_gdn_checkpoint_workspace,
+    project_checkpoint_output,
+    run_gdn_checkpoint_prefill,
+)
 from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fla_fused_gdn_prepare
@@ -743,6 +747,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 scatter_idx=metadata.pcp_scatter_idx,
                 scatter_mask=metadata.pcp_scatter_mask,
             )
+        elif getattr(self, "_ascend_checkpoint_chunk32", False) and self._exports_checkpoints:
+            out = project_checkpoint_output(self.out_proj, core_attn_out, metadata)
         else:
             out, _ = self.out_proj(core_attn_out)
             if pcp_group is not None:
@@ -1255,8 +1261,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 HardwareCapability.FLA_GDN_PREFILL
             )
             fla_gdn_prefill_op = _get_fla_gdn_prefill_op() if use_fla_gdn_prefill else None
-            use_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
-                HardwareCapability.FLA_GDN_PREFILL_CHUNK32
+            use_chunk32 = (use_checkpoint_prefill and getattr(self, "_ascend_checkpoint_chunk32", False)) or (
+                fla_gdn_prefill_op is not None
+                and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
             )
             if not use_chunk32 and (use_recoverssm or (split_non_spec and not fuse_recurrent)):
                 # RecoverSSM already prepared the non-spec gates. Without spec
