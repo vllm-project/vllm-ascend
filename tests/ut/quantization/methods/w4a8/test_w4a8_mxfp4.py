@@ -4,10 +4,13 @@ from unittest.mock import MagicMock, Mock, patch
 import torch
 import torch.nn as nn
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.model_loader.reload import layerwise, meta
+from vllm.model_executor.utils import copy_weight_
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
+    AscendW4A8MXFPDSDynamicFusedMoEMethod,
     AscendW4A8MXFPDynamicFusedMoEMethod,
     AscendW4A8MXFPDynamicLinearMethod,
 )
@@ -166,6 +169,70 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         self.mock_nz_npu = nz_npu_patcher.start()
         self.mock_nz_npu.float4_e2m1fn_x2 = 296
         self.mock_nz_npu.npu_format_cast.side_effect = lambda tensor, *args, **kwargs: tensor
+
+    @staticmethod
+    def _make_deepseek_layer():
+        scheme = AscendW4A8MXFPDSDynamicFusedMoEMethod()
+        layer = nn.Module()
+        dims = (2, 128, 128, torch.bfloat16)
+        for name, tensor in (scheme.get_weight(*dims) | scheme.get_dynamic_quant_param(*dims)).items():
+            layer.register_parameter(name, nn.Parameter(tensor, requires_grad=False))
+        return scheme, layer
+
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config", create_mock_vllm_config)
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe", lambda _: False)
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu.npu_format_cast", lambda t, *_: t)
+    def test_deepseek_scale_reload_preserves_e8m0_bytes(self):
+        scheme, layer = self._make_deepseek_layer()
+        layerwise.record_metadata_for_reloading(layer)
+        info = layerwise.get_layerwise_info(layer)
+        scheme.process_weights_after_loading(layer)
+
+        # vLLM replaces the parameters but keeps the previous packing flag.
+        for step in (1, 2):
+            meta.restore_layer_on_meta(layer, info)
+            meta.materialize_layer(layer, info)
+            expected = {}
+            for name in ("w13_weight_scale", "w2_weight_scale"):
+                scale = getattr(layer, name)
+                self.assertEqual(scale.dtype, torch.uint8)
+                self.assertEqual(torch.count_nonzero(scale).item(), 0)
+                codes = torch.arange(scale.numel()).to(torch.uint8).reshape_as(scale) + step
+                copy_weight_(scale, codes.view(torch.float8_e8m0fnu))
+                expected[name] = (scale, scale.data_ptr(), codes)
+
+            scheme.process_weights_after_loading(layer)
+            scheme.process_weights_after_loading(layer)
+            for name, (scale, ptr, codes) in expected.items():
+                self.assertIs(getattr(layer, name), scale)
+                self.assertEqual(scale.data_ptr(), ptr)
+                self.assertEqual(scale.dtype, torch.float8_e8m0fnu)
+                packed = codes.unflatten(-1, (-1, 2)).transpose(1, 2)
+                self.assertEqual(scale.stride(), packed.stride())
+                self.assertTrue(torch.equal(scale.view(torch.uint8), packed))
+
+        scheme.restore_weights_for_rl_loading(layer)
+        for name, (scale, _, codes) in expected.items():
+            self.assertIs(getattr(layer, name), scale)
+            self.assertEqual(scale.dtype, torch.uint8)
+            self.assertTrue(torch.equal(scale, codes))
+
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config", create_mock_vllm_config)
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch.npu.empty_cache")
+    def test_deepseek_expert_list_uses_e8m0(self, mock_empty_cache):
+        scheme, layer = self._make_deepseek_layer()
+        scheme.use_expert_weight_list = True
+        layer.w13_weight_scale.fill_(127)
+        layer.w2_weight_scale.fill_(128)
+        scheme.process_weights_after_loading(layer)
+        scheme.process_weights_after_loading(layer)
+        for scales, code in ((layer.w13_weight_scale_list, 127), (layer.w2_weight_scale_list, 128)):
+            for scale in scales:
+                self.assertEqual(scale.dtype, torch.float8_e8m0fnu)
+                self.assertTrue(torch.all(scale.view(torch.uint8) == code))
+        mock_empty_cache.assert_called_once()
+        with self.assertRaisesRegex(RuntimeError, "expert lists"):
+            scheme.restore_weights_for_rl_loading(layer)
 
     def test_validate_weight_shapes_for_routed_mxfp4(self):
         layer = nn.Module()
