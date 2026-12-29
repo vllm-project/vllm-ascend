@@ -30,7 +30,14 @@ from vllm.v1.core.kv_cache_planning import (
     _max_memory_usage_bytes_from_groups,
     _pool_bytes_per_block_from_builder,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupRole, MambaSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheGroupRole,
+    MambaSpec,
+    MLAAttentionSpec,
+    SparseCacheRole,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
@@ -143,8 +150,7 @@ def test_kimi_k31_grouping_precedes_generic_hybrid_promotion(monkeypatch):
     inputs = builder_inputs(specs)
     with pytest.raises(ValueError, match="requires the hybrid KV cache manager"):
         AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
-    expected_kwargs = {"layer_configs": inputs}
-    paired.assert_called_once_with(runtime, specs, **expected_kwargs)
+    paired.assert_called_once_with(runtime, inputs)
     group_generic.assert_not_called()
 
 
@@ -152,7 +158,8 @@ def test_kimi_k31_builder_uses_paired_grouping_and_pool_accounting(monkeypatch):
     runtime = make_runtime()
     runtime.model_config.hf_config.model_type = "kimi_k31"
     specs = generic_specs()
-    groups = [KVCacheGroupSpec(["layer.a"], specs["layer.a"])]
+    inputs = builder_inputs(specs)
+    groups = [KVCacheGroup.from_layers({"layer.a": inputs["layer.a"]})]
     paired = Mock(return_value=groups)
     bytes_per_block = 14487552
     pool = Mock(return_value=bytes_per_block)
@@ -163,11 +170,9 @@ def test_kimi_k31_builder_uses_paired_grouping_and_pool_accounting(monkeypatch):
     monkeypatch.setattr(builder_module, "paired_sfa_pool_bytes", pool)
     monkeypatch.setattr(builder_module, "paired_sfa_cache_config", place)
     builder = AscendKVCacheConfigBuilder()
-    inputs = builder_inputs(specs)
     resolved = builder.get_kv_cache_groups(runtime, inputs)
-    expected_kwargs = {"layer_configs": inputs}
-    paired.assert_called_once_with(runtime, specs, **expected_kwargs)
-    assert [get_group_layer_layouts(group) for group in resolved] == [{"layer.a": specs["layer.a"]}]
+    paired.assert_called_once_with(runtime, inputs)
+    assert resolved is groups
     assert builder._get_pool_bytes_per_block(runtime, resolved) == bytes_per_block
     pool.assert_called_once_with(groups)
     assert builder.get_kv_cache_config_from_groups(runtime, resolved, num_blocks) is expected
@@ -482,6 +487,42 @@ def test_hybrid_hisparse_rejects_unsupported_attention():
         AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, builder_inputs(specs))
 
 
+def test_decode_capacity_preserves_native_resident_admission():
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import is_hisparse_ascendstore_enabled
+
+    runtime = make_hisparse_runtime(layout=KVCacheLayout.BLHNC)
+    runtime.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "HiSparseConnector",
+                    "kv_role": "kv_consumer",
+                    "kv_connector_extra_config": {"host_pool_gib": 1},
+                },
+                {
+                    "kv_connector": "MooncakeConnectorV2",
+                    "kv_role": "kv_consumer",
+                    "kv_connector_extra_config": {"transfer_backend": "memfabric"},
+                },
+                {"kv_connector": "AscendStoreConnector", "kv_role": "kv_consumer"},
+            ],
+        },
+    )
+    assert not is_hisparse_ascendstore_enabled(runtime, SimpleNamespace(hisparse_host_num_blocks=8))
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(runtime, builder_inputs(sparse_attention_specs()))
+    assert not any(
+        getattr(spec, "requires_aligned_device_slab", False)
+        for group in groups
+        for spec in group.kv_cache_specs.values()
+    )
+    runtime.kv_transfer_config.kv_connector_extra_config["connectors"].pop()
+    control = builder.get_kv_cache_groups(runtime, builder_inputs(sparse_attention_specs()))
+    assert [group.manager_cls for group in groups] == [group.manager_cls for group in control]
+
+
 def test_hybrid_hisparse_groups_recurrent_layers_by_resolved_device_stride():
     runtime = make_hisparse_runtime()
     sparse = sparse_attention_specs()
@@ -692,7 +733,7 @@ def test_kimi_grouping_requires_matching_dcp_layout(draft_sharded):
         "language_model.model.layers.1.state": state,
         "model.layers.0.attn": draft,
     }
-    groups = builder_module._get_kimi_k3_dspark_mixed_kv_cache_groups(specs)
+    groups = builder_module._get_kimi_k3_dspark_mixed_kv_cache_groups(builder_inputs(specs))
     if draft_sharded:
         assert groups is not None
         assert set(groups[0].layer_names) == {"language_model.model.layers.0.attn", "model.layers.0.attn"}

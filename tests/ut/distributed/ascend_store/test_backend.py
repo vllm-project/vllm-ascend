@@ -2297,6 +2297,34 @@ class TestMemcacheBackendMethods(unittest.TestCase):
                 "V100R001C21B035",
             )
 
+    def test_memcache_meta_prefetch_configured(self):
+        key = "ock.mmc.storage.prefetch.enabled"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            files = {
+                "enabled": f"# {key} = false\n{key} = true\n",
+                "disabled": f"{key} = false\n",
+                "unset": "ock.mmc.local_service.protocol = device_sdma\n",
+            }
+            paths = {}
+            for name, content in files.items():
+                path = os.path.join(tmp_dir, f"{name}.conf")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(content)
+                paths[name] = path
+            paths["missing"] = os.path.join(tmp_dir, "missing.conf")
+
+            cases = [
+                ({"MMC_META_CONFIG_PATH": paths["enabled"]}, True),
+                ({"MMC_META_CONFIG_PATH": paths["disabled"], "MMC_LOCAL_CONFIG_PATH": paths["enabled"]}, False),
+                ({"MMC_LOCAL_CONFIG_PATH": paths["enabled"]}, True),
+                ({"MMC_LOCAL_CONFIG_PATH": paths["unset"]}, False),
+                ({}, False),
+                ({"MMC_META_CONFIG_PATH": paths["missing"]}, False),
+            ]
+            for env, expected in cases:
+                with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
+                    self.assertIs(memcache_module.memcache_meta_prefetch_configured(), expected)
+
     def test_register_buffer(self):
         b = self._make_backend()
         b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])

@@ -1,3 +1,22 @@
+# Type labels derived from the standard title prefix.
+bug:
+  - '/^\[Bug\]/i'
+documentation:
+  - '/^\[Doc\]/i'
+usage:
+  - '/^\[Usage\]/i'
+installation:
+  - '/^\[Installation\]/i'
+performance:
+  - '/^\[(Performance|Perf)\]/i'
+feature request:
+  - '/^\[Feature\]/i'
+new model:
+  - '/^\[New Model\]/i'
+# Fallback for RFCs created without the issue template, which already adds
+# the RFC label itself.
+rfc:
+  - '/^\[RFC\]/i'
 core-features:
   - '/((pd|(prefill[- ]?decode))\s+disaggregation|kv cache pool|aclgraph|cpu binding|quantization)/i'
 pd-disaggregation:
@@ -31,17 +50,28 @@ flashcomm:
 rl:
   - '/(\b(verl|rl)\b)/i'
 llm-model:
-  - '/(deepseek(?:[- ]*(?:r1|v3(?:\.2)?))?\S*|(kimi k2|kimik2|kimi-k2)(?!\.5)|(kimi k2\.5|kimik2\.5|kimi-k2\.5)|glm5|glm-5|glm 5|qwen3-next\S*|\bglm[- ]?4\.[0-9]+(?![^v\s]*v)\S*)/i'
+  - '/(deepseek(?:[- ]*(?:r1|v3(?:\.2)?|v4(?:\.1)?))?\S*|(kimi k2|kimik2|kimi-k2)(?!\.5)|(kimi k2\.5|kimik2\.5|kimi-k2\.5)|kimi[ -]?k3\S*|glm5|glm-5|glm 5|qwen3-next\S*|qwen4\S*|\bglm[- ]?4\.[0-9]+(?![^v\s]*v)\S*)/i'
 deepseek:
-  - '/(deepseek(?:[- ]*(?:r1|v3(?:\.2)?))?\S*)/i'
+  - '/(deepseek(?:[- ]*(?:r1|v3(?:\.2)?|v4(?:\.1)?))?\S*)/i'
+deepseek-v3.2:
+  - '/(deepseek[ .-]?v3\.2\S*)/i'
+# DeepSeek-V4 and DeepSeek-V4.1 are distinct models; keep their labels apart.
+deepseek-v4:
+  - '/(deepseek[ .-]?v4(?!\.1)\S*|dsv4(?!\.))/i'
+deepseek-v4.1:
+  - '/(deepseek[ .-]?v4\.1\S*|dsv4\.1)/i'
 kimi-k2:
   - '/((kimi k2|kimik2|kimi-k2)(?!\.5))/i'
 kimi-k2.5:
   - '/((kimi k2\.5|kimik2\.5|kimi-k2\.5))/i'
-glm5:
+kimi-k3:
+  - '/(kimi[ -]?k3\S*)/i'
+glm-5:
   - '/(glm5|glm-5|glm 5)/i'
 qwen3-next:
   - '/(qwen3-next\S*)/i'
+qwen4:
+  - '/(qwen4\S*)/i'
 glm-4:
   - '/(\bglm[- ]?4\.[0-9]+(?![^v\s]*v)\S*)/i'
 gqa-model:
@@ -62,14 +92,26 @@ multimodal-understanding:
   - '/(glm-?4\.\S*v\b|qwen3\.5\S*|deepseek-ocr\S*)/i'
 glm-4v:
   - '/(glm-?4\.\S*v\b)/i'
-qwen-3.5:
+qwen3.5:
   - '/(qwen3\.5\S*)/i'
+qwen3.6:
+  - '/(qwen3\.6\S*)/i'
+qwen3.8-flash-next:
+  - '/(qwen3\.8\S*)/i'
+qwen3-vl:
+  - '/(qwen3[ .-]?vl\S*)/i'
+qwen3-omni:
+  - '/(qwen3-Omni\S*)/i'
+qwen3-embedding:
+  - '/(qwen3[ .-]?embedding\S*)/i'
+qwen2.5-vl:
+  - '/(qwen2\.5[ .-]?vl\S*)/i'
 deepseek-ocr:
   - '/(deepseek-ocr\S*)/i'
 audio-model:
   - '/(qwen3-tts\S*)/i'
-omni-model:
-  - '/(qwen3-Omni\S*)/i'
+mrv2:
+  - '/(\bmrv2\b)/i'
 multimodal-unified-autoregress:
   - '/(hunyuan\S*|\bemu\S*)/i'
 paddle:

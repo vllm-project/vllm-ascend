@@ -404,6 +404,7 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
             if (
                 getattr(layer, "activation", None) == MoEActivation.SWIGLUOAI_UNINTERLEAVE
                 and swiglu_limit > 0
+                and not vllm_config.parallel_config.enable_eplb
                 and can_use_gmm_swiglu_oai_mx_quant(vllm_config, n=n, k=2 * packed_k)
             ):
                 # PR 16147 consumes one batched transposed-B NZ buffer.

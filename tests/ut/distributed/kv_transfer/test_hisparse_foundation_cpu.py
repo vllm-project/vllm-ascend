@@ -1156,7 +1156,8 @@ def test_c8_prefetch_shares_aux_stream_and_avoids_capture_alias(monkeypatch, pre
     assert first.index_group.copy_stream is switched
 
 
-def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
+@pytest.mark.parametrize("gather,k,topk", [(False, 128, 128), (False, 2048, 1024), (True, 2048, 2048)])
+def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch, gather, k, topk):
     """Exercise Core's swap and wait logic with synchronous CPU copies."""
     stream = MagicMock()
     compute = Mock()
@@ -1167,8 +1168,7 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
     monkeypatch.setattr(hisparse_ops, "_load_resolver", lambda: native)
     monkeypatch.setattr(hisparse_ops, "_check_packed_cache", lambda cache: None)
     monkeypatch.setattr(hisparse_ops.triton, "cdiv", lambda a, b: (a + b - 1) // b, raising=False)
-    k = 128
-    row = torch.zeros((1, k), dtype=torch.int32)
+    row = torch.zeros((1, topk), dtype=torch.int32)
     page = torch.zeros((1, 1), dtype=torch.int32)
     shared = NS(
         physical_topk_indices=row.clone(),
@@ -1183,18 +1183,18 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
         followers=[],
         copy_stream=stream,
         logical_topk_ready=None,
-        device_global_indices=row.clone(),
-        lru_slots=row.short(),
+        device_global_indices=torch.zeros((1, k), dtype=torch.int32),
+        lru_slots=torch.zeros((1, k), dtype=torch.int16),
         swap_stats=None,
     )
-    workspace = hisparse_ops.ResolverWorkspace(1, k, k, torch.device("cpu"), overlap=True)
+    workspace = hisparse_ops.ResolverWorkspace(1, k, k, torch.device("cpu"), overlap=True, gather=gather)
 
     monkeypatch.setattr(hisparse_runtime, "get_hisparse_backend", Mock())
     monkeypatch.setattr(hisparse_runtime, "HiSparseIndexGroup", lambda *args: group)
     config = NS(
         device_buffer_size=k,
         max_union_rows=k,
-        top_k=k,
+        top_k=topk,
         eager_host_mirror=False,
     )
     config.in_units = lambda unit: config
@@ -1214,10 +1214,10 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
         runtime.hot_block_table = page
         runtime.cache_ops = hisparse_ops.HiSparseNPUOps(cast(Any, NS()), workspace, attention_capacity=k)
         runtime.cache_ops.overlap_host_cache = runtime.host_cache.unsqueeze(1)
-        runtime.cache_ops.hisparse_gather_compact = gather  # type: ignore[method-assign]
+        runtime.cache_ops.hisparse_gather_compact = copy_miss  # type: ignore[method-assign]
         return runtime
 
-    def gather(host, hot, src, dst, counts):
+    def copy_miss(host, hot, src, dst, counts):
         assert counts.item() == 1
         hot[0, dst[0, 0]] = host[src[0, 0]]
 
@@ -1241,7 +1241,7 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
         group.leader.begin_forward()
         _, plan, _ = handle.resolve_residency(page[0], row.fill_(step), k, page[0] + 1, prefetch_followers=True)
         assert resolver.c8.call_args.args[4] is table
-        assert plan.shape == (1, k + 8) and plan[0, 0] == step
+        assert plan.shape == (1, 3 * topk + 9 if gather else topk + 8) and plan[0, 0] == step
         assert stream.wait_stream.call_count == step + 1
         events = [
             follower._layer_ready_event if vllm_version_is("0.36.0") else follower._layer_ready_events[None]

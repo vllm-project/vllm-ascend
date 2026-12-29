@@ -230,23 +230,19 @@ class AscendPCPManager(PCPManager):
         # size is shared by all drafts and says nothing about their aux rows.
         self._is_draft_prefill_sharded = isinstance(speculator, TargetDependentARSpeculator)
 
-    # TODO(vllm-project/vllm#69512): Remove the local short-prefill
-    # classification, dispatch sizing, and PCP partitioning overrides
-    # once all supported vLLM versions provide equivalent behavior.
+    # TODO(vllm-project/vllm#69512): Remove the local classification and mask
+    # handoff once all supported versions use the same one-token rule for
+    # dispatch and partitioning with both sharded and replicated PCP decode.
     def prepare_pcp_batch_req_state(self, batch_state):
-        """Classify cached one-token prompt tails as PCP decode work.
+        """Run one-token prompt extensions with a computed prefix as PCP decode.
 
-        Request lifecycle state remains in ``is_prefilling_np``. The separate
-        mask controls graph dispatch and PCP partitioning for every attention
-        backend. Fresh prompts normally stay on the prefill path.
-        A PD consumer recomputes the last prompt token as decode, so DCP
-        must replicate that query before attention splits the local batch.
+        Keep the prefill lifecycle intact. PCP-only assigns each decode to one
+        rank, while PCP+DCP replicates it so every rank sees the full query.
+        A PD consumer can also recompute a single token without a cached prefix.
         """
         if batch_state is None or not batch_state.has_prefill:
             return batch_state
         pd_recompute = self.dcp_world_size > 1 and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
-        if not self.shard_decode_requests and not pd_recompute:
-            return batch_state
 
         num_new_tokens = batch_state.num_scheduled_tokens
         num_draft_tokens = getattr(batch_state, "num_draft_tokens_np", None)
