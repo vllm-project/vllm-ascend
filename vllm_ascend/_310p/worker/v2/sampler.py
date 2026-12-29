@@ -255,7 +255,7 @@ class Ascend310PSampler:
         unset = (self._top_k_np <= 0) | (self._top_k_np > self.vocab_size)
         self._top_k_np[unset] = self.vocab_size
         self.top_k_cpu[unset] = self.vocab_size
-        self.sampling_states.top_k.gpu[unset] = self.vocab_size
+        self.sampling_states.top_k.gpu.copy_(self.top_k_cpu, non_blocking=True)
 
     def needs_cpu_token_history(self, idx_mapping_np: np.ndarray) -> bool:
         return bool(np.any(self._use_penalty[idx_mapping_np]) or np.any(self._use_bad_words[idx_mapping_np]))
