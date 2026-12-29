@@ -6,17 +6,9 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+from vllm_ascend.ops.triton.qwen4_exp.gate import _vector_cores
 
 _BROADCAST_UNION_BLOCK = 8192
-
-
-def _vector_cores() -> int:
-    try:
-        return get_vectorcore_num()
-    except AssertionError:
-        init_device_properties_triton()
-        return get_vectorcore_num()
 
 
 @triton.jit

@@ -1158,34 +1158,31 @@ def _prepare_step_union_layout(
     )
 
 
-_MAX_FUSED_GATE_WIDTH = 8192
-
-
 def _apply_qsa_gate_out(
     output: torch.Tensor, gate_out: torch.Tensor | None, num_tokens: int, *, src: torch.Tensor | None = None
 ) -> None:
     if gate_out is None:
         return
     rows = output.shape[0]
+    flat_out, flat_gate = output.view(rows, -1), gate_out.view(rows, -1)
     live = min(max(int(num_tokens), 0), rows)
     sep = src is not None and (live == 0 or src.data_ptr() != output.data_ptr())
-    if output.device.type == "npu" and not sep:
-        torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(output.view(rows, -1), gate_out.view(rows, -1), live)
+    if output.device.type == "npu" and not sep and flat_out.shape[1] <= 8192:
+        torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(flat_out, flat_gate, live)
         return
     s = src if (sep and src is not None) else output
-    _qsa_gate.qsa_sigmoid_mul_out(s.view(s.shape[0], -1), gate_out.view(rows, -1), output.view(rows, -1), live)
+    _qsa_gate.qsa_sigmoid_mul_out(s.view(s.shape[0], -1), flat_gate, flat_out, live)
 
 
 def _can_fuse_c8_output_gate(layer: Any) -> bool:
     impl = getattr(layer, "impl", None)
-    width = int(getattr(layer, "num_heads", 0)) * int(getattr(layer, "head_dim", 0))
     return (
         use_qsa_hotpath()
         and layer_kv_format(layer, getattr(impl, "kv_cache_dtype", "auto"))
         in (QSAKVCacheFormat.INT8_C8, QSAKVCacheFormat.MXFP8_C8)
         and getattr(layer, "hisparse_cache", None) is None
         and getattr(layer, "o_rot", None) is None
-        and 0 < width <= _MAX_FUSED_GATE_WIDTH
+        and int(getattr(layer, "num_heads", 0)) * int(getattr(layer, "head_dim", 0)) > 0
         and (impl is None or (type(impl) is AscendQSAImpl and "forward" not in getattr(impl, "__dict__", {})))
     )
 

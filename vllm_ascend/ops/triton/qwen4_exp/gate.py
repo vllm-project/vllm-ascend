@@ -199,24 +199,13 @@ def qsa_sigmoid_mul_(output: torch.Tensor, gate: torch.Tensor, num_actual_tokens
     _launch_gate_kernel(output.unsqueeze(1), gate.unsqueeze(1), output.unsqueeze(1), num_actual_tokens)
 
 
-def qsa_sigmoid_mul_out(src: torch.Tensor, gate: torch.Tensor, output: torch.Tensor, num_actual_tokens: int) -> None:
-    """Gate leading live rows from ``src`` directly into ``output``; zero remaining rows."""
-    if output.shape != gate.shape:
-        raise ValueError("QSA output and gate must have the same shape")
-    rows, width = output.shape
-    if rows == 0 or width == 0:
-        return
-    live = min(max(int(num_actual_tokens), 0), rows)
-    if src.shape[0] < live or (live > 0 and src.shape[1] != width):
-        raise ValueError("QSA source rows must cover live tokens with matching width")
-    src_3d = src[:live].unsqueeze(1) if live > 0 else output.unsqueeze(1)
-    _launch_gate_kernel(src_3d, gate.unsqueeze(1), output.unsqueeze(1), live)
-
-
-def qsa_masked_sigmoid_mul_out(
-    src: torch.Tensor, gate: torch.Tensor, visible_mask: torch.Tensor, output: torch.Tensor, num_actual_tokens: int
+def _gate_out_impl(
+    src: torch.Tensor,
+    gate: torch.Tensor,
+    output: torch.Tensor,
+    num_actual_tokens: int,
+    visible_mask: torch.Tensor | None = None,
 ) -> None:
-    """Fuse zero-fill, visibility masking, and output sigmoid gating in one launch."""
     if output.ndim not in (2, 3):
         raise ValueError("QSA output must be 2D [rows, width] or 3D [rows, heads, head_dim]")
     rows = output.shape[0]
@@ -226,15 +215,29 @@ def qsa_masked_sigmoid_mul_out(
     if rows == 0 or width == 0:
         return
     live = min(max(int(num_actual_tokens), 0), rows)
-    if src.shape[0] < live or (src.shape[0] > 0 and src[0].numel() != width):
+    if src.shape[0] < live or (live > 0 and src[0].numel() != width):
         raise ValueError("QSA source rows must cover live tokens with matching width")
-    flat_vis = visible_mask.reshape(-1)
-    if flat_vis.numel() < live:
-        raise ValueError("QSA visible_mask must cover all live rows")
+    flat_vis = None
+    if visible_mask is not None:
+        flat_vis = visible_mask.reshape(-1)
+        if flat_vis.numel() < live:
+            raise ValueError("QSA visible_mask must cover all live rows")
     out_3d = output.unsqueeze(1) if output.ndim == 2 else output
     _, heads, head_dim = out_3d.shape
     src_3d = _as_3d_rows(src[:live], live, heads, head_dim) if live > 0 else out_3d
     _launch_gate_kernel(src_3d, _as_3d_rows(gate, rows, heads, head_dim), out_3d, live, flat_vis=flat_vis)
+
+
+def qsa_sigmoid_mul_out(src: torch.Tensor, gate: torch.Tensor, output: torch.Tensor, num_actual_tokens: int) -> None:
+    """Gate leading live rows from ``src`` directly into ``output``; zero remaining rows."""
+    _gate_out_impl(src, gate, output, num_actual_tokens)
+
+
+def qsa_masked_sigmoid_mul_out(
+    src: torch.Tensor, gate: torch.Tensor, visible_mask: torch.Tensor, output: torch.Tensor, num_actual_tokens: int
+) -> None:
+    """Fuse zero-fill, visibility masking, and output sigmoid gating in one launch."""
+    _gate_out_impl(src, gate, output, num_actual_tokens, visible_mask=visible_mask)
 
 
 def _qsa_sigmoid_mul_fake(output: torch.Tensor, gate: torch.Tensor, num_actual_tokens: int) -> None:
