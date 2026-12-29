@@ -8,9 +8,14 @@ import numpy as np
 import pytest
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import SharedBlockData
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import make_data_plane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import ChunkedTokenDatabase
+
+
+def _shared_block(block_id, base):
+    return SharedBlockData(np.array([block_id]), np.array([base]), [], [])
 
 
 def _bind_token_database(worker):
@@ -81,9 +86,10 @@ def test_unsharded_object_contains_group_payload_without_global_padding(layer_en
     assert builder.layer_byte_offset == 0
 
     base = 1_000_000_000
+    shared = _shared_block(1, base)
     copied_bytes = 0
     for layer in range(len(layer_entries)):
-        _, sizes, gvas = builder._build_transfer_arrays(np.array([1]), np.array([base]), layer)
+        _, sizes, gvas = builder._build_transfer_arrays(shared, layer)
         for size, gva in zip(sizes, gvas, strict=True):
             assert gva == base + copied_bytes
             copied_bytes += int(size)
@@ -114,8 +120,9 @@ def test_pp_group_payload_is_packed_into_contiguous_dcp_shards(offset, dcp_size,
     assert builder.layer_byte_offset == (dcp_rank * stride if shared_dcp else 0)
 
     base = 1_000_000_000
+    shared = _shared_block(1, base)
     for layer in range(7):
-        _, sizes, gvas = builder._build_transfer_arrays(np.array([1]), np.array([base]), layer)
+        _, sizes, gvas = builder._build_transfer_arrays(shared, layer)
         assert gvas.tolist() == [
             base + builder.layer_byte_offset + layer * mib,
             base + builder.layer_byte_offset + layer * mib + 3 * mib // 4,
@@ -139,9 +146,10 @@ def test_pp_physical_copies_fit_allocated_object(layer_entries, offset, block_id
     builder = worker._build_group_layer_builders()[0]
     allocated, _ = worker._data_plane.group_object_layout(0)
     base = 1_000_000_000
+    shared = _shared_block(block_id, base)
     copied_bytes = 0
     for layer, entries in enumerate(layer_entries):
-        addrs, sizes, gvas = builder._build_transfer_arrays(np.array([block_id]), np.array([base]), layer)
+        addrs, sizes, gvas = builder._build_transfer_arrays(shared, layer)
         assert len(gvas) == len(entries)
         assert np.all(gvas >= base)
         assert np.all(gvas + sizes <= base + allocated)
@@ -168,8 +176,9 @@ def test_dcp_stride_matches_stage_payload_including_mtp(dcp_rank):
     stride = 37 * mib
     assert allocated == 4 * stride
     base = 1_000_000_000
+    shared = _shared_block(0, base)
     for layer in range(37):
-        _, sizes, gvas = builder._build_transfer_arrays(np.array([0]), np.array([base]), layer)
+        _, sizes, gvas = builder._build_transfer_arrays(shared, layer)
         assert np.all(gvas >= base + dcp_rank * stride)
         assert np.all(gvas + sizes <= base + (dcp_rank + 1) * stride)
     assert builder.layer_byte_offset == dcp_rank * stride
@@ -235,9 +244,11 @@ def test_pp_payload_round_trips_between_different_local_blocks(dcp_size):
     allocated, _ = writer._data_plane.group_object_layout(0)
     pool = np.full(allocated, 255, dtype=np.uint8)
     base = pool.ctypes.data
+    write_block = _shared_block(1, base)
+    read_block = _shared_block(2, base)
     for writer_builder, _, source, _ in transfers:
         for layer in range(len(entries)):
-            addrs, sizes, gvas = writer_builder._build_transfer_arrays(np.array([1]), np.array([base]), layer)
+            addrs, sizes, gvas = writer_builder._build_transfer_arrays(write_block, layer)
             assert np.all(gvas >= base)
             assert np.all(gvas + sizes <= base + allocated)
             for addr, size, gva in zip(addrs, sizes, gvas, strict=True):
@@ -245,7 +256,7 @@ def test_pp_payload_round_trips_between_different_local_blocks(dcp_size):
 
     for _, reader_builder, source, restored in transfers:
         for layer in range(len(entries)):
-            addrs, sizes, gvas = reader_builder._build_transfer_arrays(np.array([2]), np.array([base]), layer)
+            addrs, sizes, gvas = reader_builder._build_transfer_arrays(read_block, layer)
             assert np.all(gvas >= base)
             assert np.all(gvas + sizes <= base + allocated)
             for addr, size, gva in zip(addrs, sizes, gvas, strict=True):
