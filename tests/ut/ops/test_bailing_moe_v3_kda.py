@@ -9,7 +9,7 @@ from vllm.forward_context import override_forward_context
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 from vllm_ascend import utils
-from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
+from vllm_ascend.attention import gdn_attn_builder as gdn
 
 if utils.vllm_version_is("0.36.0"):
     pytest.skip("Bailing KDA requires vllm#75175", allow_module_level=True)
@@ -77,25 +77,21 @@ def test_mtp_and_prefill_share_one_connector_transfer(layer):
 
 @pytest.mark.parametrize("speculative,n,valid", [(False, 2, 2), (True, 4, 3)], ids=["decode", "mtp"])
 def test_decode_state_indices_accepted_tokens_and_padding(layer, speculative, n, valid):
-    metadata = SimpleNamespace()
     if speculative:
         starts, accepted = torch.tensor([0, 3, 3]), torch.tensor([2, 0])
         pages = torch.tensor([[1, 2, 3], [-1, -1, -1]])
-        conv = SimpleNamespace(query_start_loc=starts, cache_indices=pages[:, 0], num_accepted_tokens=accepted)
+        conv = gdn.GDNSpecCausalConv1dMetadata(starts, pages[:, 0].contiguous(), accepted)
+        metadata = GDNAttentionMetadata(0, 0, 0, 0, num_spec_decodes=1, num_spec_decode_tokens=3, num_actual_tokens=3)
         metadata.spec_sequence_masks = torch.tensor([True, False])
-        metadata.spec_query_start_loc = starts
-        metadata.spec_state_indices_tensor = pages
-        metadata.spec_decode_metadata = SimpleNamespace(spec_causal_conv1d=conv)
+        metadata.spec_query_start_loc, metadata.spec_state_indices_tensor = starts, pages
+        metadata.spec_decode_metadata = gdn.GDNSpecDecodeMetadata(conv, None)
     else:
         starts, accepted = torch.tensor([0, 1, 2]), None
         pages = torch.tensor([3, 2])
-        conv = SimpleNamespace(query_start_loc=starts, cache_indices=pages)
-        metadata.spec_sequence_masks = None
-        metadata.num_prefills = 0
-        metadata.num_decodes = 2
-        metadata.non_spec_query_start_loc = starts
-        metadata.non_spec_state_indices_tensor = pages
-        metadata.non_spec_decode_metadata = SimpleNamespace(causal_conv1d=conv)
+        conv = gdn.GDNCausalConv1dMetadata(starts, pages, None)
+        metadata = GDNAttentionMetadata(0, 0, n, n, 0, 0, num_actual_tokens=n)
+        metadata.non_spec_query_start_loc, metadata.non_spec_state_indices_tensor = starts, pages
+        metadata.non_spec_decode_metadata = gdn.GDNDecodeMetadata(conv, gdn._build_actual_seq_lengths(starts, n))
     x = torch.arange(n * 7, dtype=torch.float32).reshape(n, 7) - 9
     beta = x[:, 6:].unsqueeze(0)
 
@@ -132,18 +128,14 @@ def test_mixed_decode_and_prefill_skip_empty_page(layer):
     # Decode on page 3, empty page 2, resumed prefill on page 4, fresh prefill on page 1.
     starts, pages = torch.tensor([0, 1, 1, 3, 5]), torch.tensor([3, 2, 4, 1])
     flags = torch.tensor([True, False, True, False])
-    conv = SimpleNamespace(query_start_loc=starts, cache_indices=pages, initial_state_mode=flags)
-    chunk = _build_non_spec_chunked_prefill_metadata(None, starts[1:] - 1, pages.device, build_device_metadata=False)
-    metadata = SimpleNamespace(
-        num_decodes=1,
-        num_decode_tokens=1,
-        num_prefills=3,
-        non_spec_query_start_loc=starts,
-        non_spec_state_indices_tensor=pages,
-        prefill_state_indices=pages[1:],
-        prefill_has_initial_state=flags[1:],
-        non_spec_prefill_metadata=SimpleNamespace(causal_conv1d=conv, chunk=chunk),
+    conv = gdn.GDNCausalConv1dMetadata(starts, pages, flags)
+    chunk = gdn._build_non_spec_chunked_prefill_metadata(
+        None, starts[1:] - 1, pages.device, build_device_metadata=False
     )
+    metadata = GDNAttentionMetadata(3, 4, 1, 1, 0, 0, num_actual_tokens=5)
+    metadata.non_spec_query_start_loc, metadata.non_spec_state_indices_tensor = starts, pages
+    metadata.prefill_state_indices, metadata.prefill_has_initial_state = pages[1:], flags[1:]
+    metadata.non_spec_prefill_metadata = gdn.GDNPrefillMetadata(conv, chunk)
     x = torch.arange(30.0).view(5, 6)
     gate = torch.arange(1.0, 11.0).view(1, 5, 1, 2)
 
