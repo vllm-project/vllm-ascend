@@ -538,8 +538,7 @@ class AscendSFABackend(AttentionBackend):
             from vllm_ascend.attention.sfa_hisparse import AscendHiSparseMetadataBuilder
 
             return AscendHiSparseMetadataBuilder
-        ascend_config = get_ascend_config()
-        if ascend_config.sparse_kv_offload_config.enabled:
+        if get_ascend_config().sparse_kv_offload_config.enabled:
             from vllm_ascend.attention.sfa_kv_offload import AscendSFAKVOffloadMetadataBuilder
 
             return AscendSFAKVOffloadMetadataBuilder
@@ -552,14 +551,6 @@ class AscendSFABackend(AttentionBackend):
 
             if is_pcp_enabled(vllm_config):
                 return AscendSFAPCPDCPMetadataBuilder
-            if getattr(ascend_config, "sfa_dcp_on_demand_kv", False) is True:
-                from vllm_ascend.attention.context_parallel.sfa_dcp_on_demand import (
-                    AscendSFADCPSelectedMetadataBuilder,
-                    is_on_demand_config,
-                )
-
-                if is_on_demand_config(vllm_config):
-                    return AscendSFADCPSelectedMetadataBuilder
             return AscendSFADCPMetadataBuilder
         return AscendSFAMetadataBuilder
 
@@ -579,23 +570,13 @@ class AscendSFABackend(AttentionBackend):
             from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 
             return AscendHiSparseImpl
-        ascend_config = get_ascend_config()
-        if ascend_config.sparse_kv_offload_config.enabled:
+        if get_ascend_config().sparse_kv_offload_config.enabled:
             from vllm_ascend.attention.sfa_kv_offload import AscendSFAKVOffloadImpl
 
             return AscendSFAKVOffloadImpl
-        vllm_config = get_current_vllm_config()
-        if enable_sfa_dcp(vllm_config):
+        if enable_sfa_dcp(get_current_vllm_config()):
             from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl
 
-            if getattr(ascend_config, "sfa_dcp_on_demand_kv", False) is True and not is_pcp_enabled(vllm_config):
-                from vllm_ascend.attention.context_parallel.sfa_dcp_on_demand import (
-                    AscendSFADCPSelectedImpl,
-                    is_on_demand_config,
-                )
-
-                if is_on_demand_config(vllm_config):
-                    return AscendSFADCPSelectedImpl
             return AscendSFADCPImpl
         return AscendSFAImpl
 
@@ -714,6 +695,9 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
     understand this class
     """
 
+    # Installed only by backends with extra work after a regular build.
+    _finalize_metadata: Callable[[Any, AscendSFAMetadata, AscendCommonAttentionMetadata], None] | None = None
+
     def __init__(
         self,
         kv_cache_spec,
@@ -802,6 +786,10 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
                 local_slots = torch.cat((rank_slots[0, :num_replicated_tokens], local_slots[num_replicated_tokens:]))
             metadata.pcp_prolog_local_slots = local_slots
             metadata.pcp_prolog_global_slots = rank_slots[:, num_replicated_tokens:].reshape(-1)
+        # Capture can build dummy prefill metadata before the stream starts
+        # capturing. Draft builds use the view directly and never finalize.
+        if self._finalize_metadata is not None and not kwargs.get("_for_graph_capture", False):
+            self._finalize_metadata(self, metadata, common_attn_metadata)
         return metadata
 
     def build_for_drafting(
@@ -917,6 +905,8 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         common_attn_metadata: AscendCommonAttentionMetadata,
         **kwargs: Any,
     ) -> AscendSFAMetadata:
+        if self._finalize_metadata is not None:
+            kwargs["_for_graph_capture"] = True
         return self.build(
             common_prefix_len=0,
             common_attn_metadata=common_attn_metadata,
@@ -998,6 +988,8 @@ class AscendSFAImpl(MLAAttentionImpl):
     # None in the KV lane means this layer borrows the cache.
     prepare_native_inputs_hook: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor | None]] | None = None
     use_mistral_k_rope: bool = False
+    # An optional observer of writes to the shared IndexCache buffer.
+    _index_group: Any = None
 
     def __init__(
         self,
@@ -1045,6 +1037,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.layerwise_kv_cache_hook: Any = None
 
         ascend_config = get_ascend_config()
+        if self.supports_dcp and getattr(ascend_config, "sfa_dcp_on_demand_kv", False) is True:
+            self._on_demand_candidate = True
         self.vllm_config = get_current_vllm_config()
         self.use_pcp = is_pcp_enabled(self.vllm_config)
         self.is_pcp_decode_sharded = self.vllm_config.parallel_config.pcp_shard_decode_requests
@@ -1871,6 +1865,9 @@ class AscendSFAImpl(MLAAttentionImpl):
         return topk_indices
 
     def _update_indexcache_topk_indices(self, topk_indices: torch.Tensor, attn_metadata: M | None = None) -> None:
+        group = self._index_group
+        if group is not None and not group.before_write():
+            group = None
         if self.topk_indices_buffer is None:
             return
         num_tokens = topk_indices.shape[0]
@@ -1881,6 +1878,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             assert topk_indices_to_cache.shape[1] == 1
             topk_indices_to_cache = topk_indices_to_cache.squeeze(1)
         topk_indices_buffer.copy_(topk_indices_to_cache)
+        if group is not None:
+            group.publish(self, topk_indices, attn_metadata)
 
     def _tq_rotate_query(self, ql_nope: torch.Tensor, q_pe: torch.Tensor) -> torch.Tensor:
         assert self.turboquant is not None
@@ -2264,14 +2263,21 @@ class AscendSFAImpl(MLAAttentionImpl):
         attn_metadata: M,
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        assert output is not None, "Output tensor must be provided."
-        if self._parallel_o_proj is None:
-            return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
-        pcp_partitioned = attn_metadata is not None and attn_metadata.pcp_partitioned
-        has_prefill = pcp_partitioned and self._has_pcp_prefill_for_o_proj(attn_metadata)
-        needs_global_metadata = pcp_partitioned and (has_prefill or self.is_pcp_decode_sharded)
-        with self._parallel_o_proj.batch(needs_global_metadata=needs_global_metadata, has_prefill=has_prefill):
-            return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
+        try:
+            assert output is not None, "Output tensor must be provided."
+            if self._parallel_o_proj is None:
+                return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
+            pcp_partitioned = attn_metadata is not None and attn_metadata.pcp_partitioned
+            has_prefill = pcp_partitioned and self._has_pcp_prefill_for_o_proj(attn_metadata)
+            needs_global_metadata = pcp_partitioned and (has_prefill or self.is_pcp_decode_sharded)
+            with self._parallel_o_proj.batch(needs_global_metadata=needs_global_metadata, has_prefill=has_prefill):
+                return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
+        except BaseException:
+            self._on_forward_error(attn_metadata)
+            raise
+
+    def _on_forward_error(self, attn_metadata: M | None) -> None:
+        """Allow backends to drain asynchronous work when a later stage fails."""
 
     def _forward_impl(
         self,

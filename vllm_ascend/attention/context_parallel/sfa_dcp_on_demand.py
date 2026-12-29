@@ -12,7 +12,6 @@ changes the compact table or the indices consumed by SFA.
 from __future__ import annotations
 
 import weakref
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -25,9 +24,8 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
-from vllm.v1.kv_cache_interface import AttentionSpec
 
-from vllm_ascend.ascend_config import AscendConfig, get_ascend_config
+from vllm_ascend.ascend_config import AscendConfig
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.sfa_cp import (
     AscendSFADCPImpl,
@@ -60,7 +58,7 @@ _INT32_MAX = torch.iinfo(torch.int32).max
 
 
 def is_on_demand_config(config: VllmConfig) -> bool:
-    """Class selection can run before the worker has selected its device."""
+    """Check the model and parallel layout without probing a worker device."""
     parallel = config.parallel_config
     return (
         parallel.decode_context_parallel_size == parallel.tensor_parallel_size
@@ -129,12 +127,6 @@ def _in_graph() -> bool:
     ) or torch.npu.is_current_stream_capturing()
 
 
-@dataclass
-class AscendSFADCPSelectedMetadata(AscendSFADCPMetadata):
-    on_demand: AscendSFADCPSelectedContext | None = None
-    _step: object = field(default_factory=object, init=False, repr=False)
-
-
 @dataclass(slots=True)
 class _IndexSource:
     """All producers overwriting the same model buffer share one generation."""
@@ -179,9 +171,91 @@ class _IndexSource:
 @dataclass(slots=True)
 class _IndexGroup:
     source: _IndexSource
-    leader: AscendSFADCPSelectedImpl | None  # None only for a stage receiving PP TopK.
+    leader: AscendSFADCPImpl | None  # None only for a stage receiving PP TopK.
     builder: Any
-    followers: list[AscendSFADCPSelectedImpl] = field(default_factory=list)
+    followers: list[AscendSFADCPImpl] = field(default_factory=list)
+
+    def before_write(self) -> bool:
+        """Order every overwrite after the previous readers, including Full."""
+        capturing = _in_graph()
+        if capturing:
+            self.source.stream = None
+        else:
+            self.source.use_on(_current_stream(self.source.buffer.device))
+        # Also retire stale addresses if the buffer was detached or rebound,
+        # or if the subsequent copy fails.
+        self.source.invalidate()
+        return not capturing
+
+    def publish(
+        self, impl: AscendSFADCPImpl, topk_indices: torch.Tensor, metadata: AscendSFAMetadata | None
+    ) -> None:
+        if (
+            self.leader is not impl
+            or not self.followers
+            or not impl.runtime_has_indexer
+            or impl.skip_topk
+            or not impl.use_index_cache
+            or not isinstance(metadata, AscendSFADCPMetadata)
+            or metadata.on_demand is None
+            or impl.topk_indices_buffer is not self.source.buffer
+            or topk_indices.shape[0] < metadata.num_actual_tokens
+            or topk_indices.shape[-1] != self.source.buffer.shape[-1]
+        ):
+            return
+        step, layers = _step_for(impl, metadata)
+        if step is None:
+            return
+        publication = self.source.publish(self, step, metadata.num_actual_tokens)
+        follower = self.followers[0]
+        target = layers.get(follower.layer_name) if layers is not None else None
+        if not isinstance(target, AscendSFADCPMetadata) or target.on_demand is None:
+            return
+        if self.current_publication(follower, target) is None:
+            return
+        # The follower's layout identifies Full pages to exclude from the
+        # union. Both KV transfers still wait for the follower's cache write.
+        selection = target.on_demand
+        selection.invalidate()
+        stream = self.source.stream
+        selection._use_layout(stream)
+        publication.prefetch = weakref.ref(selection)
+        selection._stage(publication, target, stream)
+
+    def current_publication(self, impl: AscendSFADCPImpl, metadata: AscendSFADCPMetadata) -> _Publication | None:
+        if (
+            self.leader is impl
+            or not impl.skip_topk
+            or impl.runtime_has_indexer
+            or impl._is_mtp_layer
+            or impl.enable_sparse_sfa_turboquant
+            or impl.topk_indices_buffer is not self.source.buffer
+            or not _valid_topk(self.source.buffer, metadata)
+            or _in_graph()
+        ):
+            return None
+        step, layers = _step_for(impl, metadata)
+        if step is None:
+            return None
+        current = self.source.current
+        if (
+            self.leader is None
+            and self.followers[0] is impl
+            and layers is not None
+            and layers.get(impl.layer_name) is metadata
+            and (current is None or current.step is not step)
+        ):
+            # PP imports directly into this stage's IndexCache before the first
+            # local layer executes. Only that layer can expose the new input.
+            self.source.invalidate()
+            current = self.source.publish(self, step, metadata.num_actual_tokens)
+        if current is None or current.group is not self or current.step is not step:
+            return None
+        return current if current.rows == metadata.num_actual_tokens else None
+
+    def use_for_full(self) -> None:
+        if not _in_graph():
+            self.source.use_on(_current_stream(self.source.buffer.device))
 
 
 @dataclass(slots=True)
@@ -192,12 +266,12 @@ class _Publication:
     prefetch: weakref.ReferenceType[AscendSFADCPSelectedContext] | None = None
 
 
-def _step_for(
-    impl: AscendSFADCPSelectedImpl, metadata: AscendSFADCPSelectedMetadata
-) -> tuple[object | None, dict | None]:
+def _step_for(impl: AscendSFADCPImpl, metadata: AscendSFADCPMetadata) -> tuple[object | None, dict | None]:
     """Identify a single forward and microbatch without retaining its tensors on the model."""
+    if metadata.on_demand is None:
+        return None, None
     if not is_forward_context_available():
-        return metadata._step, None
+        return metadata.on_demand.step, None
     forward = get_forward_context()
     layers = forward.attn_metadata
     if isinstance(layers, list):
@@ -206,14 +280,14 @@ def _step_for(
             return None, None
         layers = matches[0]
     if not isinstance(layers, dict):
-        return metadata._step, None
+        return metadata.on_demand.step, None
     if impl.layer_name in layers and layers[impl.layer_name] is not metadata:
         return None, None
     steps = forward.additional_kwargs.setdefault("sfa_dcp_on_demand_steps", {})
     return steps.setdefault(id(layers), object()), layers
 
 
-def _receives_pp_topk(config: VllmConfig, impl: AscendSFADCPSelectedImpl) -> bool:
+def _receives_pp_topk(config: VllmConfig, impl: AscendSFADCPImpl) -> bool:
     parallel = config.parallel_config
     if parallel.pipeline_parallel_size <= 1:
         return False
@@ -234,7 +308,7 @@ def _bind_index_groups(config: VllmConfig) -> None:
     storage_owners: dict[tuple[torch.device, int], torch.Tensor] = {}
     for layer in config.compilation_config.static_forward_context.values():
         impl = getattr(layer, "impl", None)
-        if not isinstance(impl, AscendSFADCPSelectedImpl) or impl._is_mtp_layer:
+        if not isinstance(impl, AscendSFADCPImpl) or impl._on_demand_candidate is not True or impl._is_mtp_layer:
             continue
         buffer = impl.topk_indices_buffer
         if buffer is None:
@@ -271,59 +345,37 @@ def _bind_index_groups(config: VllmConfig) -> None:
         impl._index_group = group
 
 
-class AscendSFADCPSelectedMetadataBuilder(AscendSFADCPMetadataBuilder):
-    def __init__(
-        self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-        metadata_cls: type[AscendSFAMetadata] | None = None,
-        supports_dcp_with_varlen: bool = True,
-    ) -> None:
-        super().__init__(
-            kv_cache_spec,
-            layer_names,
-            vllm_config,
-            device,
-            metadata_cls or AscendSFADCPSelectedMetadata,
-            supports_dcp_with_varlen,
-        )
-        _bind_index_groups(vllm_config)
-        layers = vllm_config.compilation_config.static_forward_context
-        groups = [
-            group
-            for name in layer_names
-            if isinstance(impl := getattr(layers[name], "impl", None), AscendSFADCPSelectedImpl)
-            and (group := impl._index_group) is not None
-            and any(not follower.enable_sparse_sfa_turboquant for follower in group.followers)
-        ]
-        eligible = bool(groups) and all(group.source.native_mark is not None for group in groups)
-        self._on_demand_config: AscendConfig | None = (
-            get_ascend_config() if _group_can_use_on_demand(self, eligible) else None
-        )
+def prepare_on_demand(builder: AscendSFADCPMetadataBuilder, layer_names: list[str]) -> bool:
+    """Bind all model layers in order, then vote once for this cache group."""
+    config = builder.vllm_config
+    if not is_on_demand_config(config):
+        return False
+    _bind_index_groups(config)
+    layers = config.compilation_config.static_forward_context
+    groups = [
+        group
+        for name in layer_names
+        if isinstance(impl := getattr(layers[name], "impl", None), AscendSFADCPImpl)
+        and (group := impl._index_group) is not None
+        and any(not follower.enable_sparse_sfa_turboquant for follower in group.followers)
+    ]
+    eligible = bool(groups) and all(group.source.native_mark is not None for group in groups)
+    return _group_can_use_on_demand(builder, eligible)
 
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: AscendCommonAttentionMetadata,
-        fast_build: bool = False,
-        **kwargs,
-    ) -> AscendSFAMetadata:
-        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build, **kwargs)
-        if (
-            self._on_demand_config is not None
-            and isinstance(metadata, AscendSFADCPSelectedMetadata)
-            and not _in_graph()
-        ):
-            metadata.on_demand = AscendSFADCPSelectedContext.create(
-                metadata,
-                common_attn_metadata.query_start_loc_cpu,
-                self._on_demand_config,
-                self.cp_kv_cache_interleave_size,
-                self.dcp_size,
-            )
-        return metadata
+
+def finalize_on_demand(
+    builder: AscendSFADCPMetadataBuilder, metadata: AscendSFAMetadata, common: AscendCommonAttentionMetadata
+) -> None:
+    """Attach the protocol only to a completed ordinary DCP prefill build."""
+    if isinstance(metadata, AscendSFADCPMetadata) and not _in_graph():
+        assert builder._on_demand_config is not None
+        metadata.on_demand = AscendSFADCPSelectedContext.create(
+            metadata,
+            common.query_start_loc_cpu,
+            builder._on_demand_config,
+            builder.cp_kv_cache_interleave_size,
+            builder.dcp_size,
+        )
 
 
 def _query_bounds(
@@ -630,6 +682,7 @@ class AscendSFADCPSelectedContext:
         full_ids: torch.Tensor | None,
         dcp_size: int,
     ) -> None:
+        self.step = object()
         self.dcp_size = dcp_size
         self.ranges = ranges
         self.ids = ids
@@ -722,7 +775,7 @@ class AscendSFADCPSelectedContext:
                 self.plan.dest.record_stream(stream)
             self.stream = stream
 
-    def _stage(self, publication: _Publication, metadata: AscendSFADCPSelectedMetadata, stream) -> None:
+    def _stage(self, publication: _Publication, metadata: AscendSFADCPMetadata, stream) -> None:
         """Mark the Selected union and enqueue one INT32 count per owner without reading KV."""
         assert self.pending is None and self.plan is None
         source = publication.group.source
@@ -787,9 +840,9 @@ class AscendSFADCPSelectedContext:
 
     def on_cache_written(
         self,
-        impl: AscendSFADCPSelectedImpl,
+        impl: AscendSFADCPImpl,
         kv_cache: tuple[torch.Tensor, ...],
-        metadata: AscendSFADCPSelectedMetadata,
+        metadata: AscendSFADCPMetadata,
         *,
         before_query: bool = False,
     ) -> bool:
@@ -797,7 +850,8 @@ class AscendSFADCPSelectedContext:
         if self.transfer is not None:
             # Split pure Selected has already launched at the end of exec_kv.
             return True
-        publication = impl._current_publication(metadata)
+        group = impl._index_group
+        publication = group.current_publication(impl, metadata) if group is not None else None
         if publication is None:
             self.invalidate()
             return False
@@ -854,160 +908,4 @@ class AscendSFADCPSelectedContext:
             return fields
         except BaseException:
             self.abort()
-            raise
-
-
-class AscendSFADCPSelectedImpl(AscendSFADCPImpl):
-    """Specialize only the KV gather. DCP still owns cache writes, attention and projection."""
-
-    _index_group_builder: Any = None
-    _index_group: _IndexGroup | None = None
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self._index_group_builder = kwargs.get("index_group_builder")
-
-    def _current_publication(self, metadata: AscendSFADCPSelectedMetadata) -> _Publication | None:
-        group = self._index_group
-        if (
-            group is None
-            or group.leader is self
-            or not self.skip_topk
-            or self.runtime_has_indexer
-            or self._is_mtp_layer
-            or self.enable_sparse_sfa_turboquant
-            or self.topk_indices_buffer is not group.source.buffer
-            or not _valid_topk(group.source.buffer, metadata)
-            or _in_graph()
-        ):
-            return None
-        step, layers = _step_for(self, metadata)
-        if step is None:
-            return None
-        current = group.source.current
-        if (
-            group.leader is None
-            and group.followers[0] is self
-            and layers is not None
-            and layers.get(self.layer_name) is metadata
-            and (current is None or current.step is not step)
-        ):
-            # PP imports directly into this stage's IndexCache before the first
-            # local layer executes. Only that layer can expose the new input.
-            group.source.invalidate()
-            current = group.source.publish(group, step, metadata.num_actual_tokens)
-        if current is None or current.group is not group or current.step is not step:
-            return None
-        return current if current.rows == metadata.num_actual_tokens else None
-
-    def _update_indexcache_topk_indices(
-        self, topk_indices: torch.Tensor, attn_metadata: AscendSFAMetadata | None = None
-    ) -> None:
-        group = self._index_group
-        capturing = group is not None and _in_graph()
-        if group is not None:
-            if capturing:
-                group.source.stream = None
-            else:
-                # Even a leader without followers overwrites the shared buffer.
-                group.source.use_on(_current_stream(group.source.buffer.device))
-            group.source.invalidate()
-        super()._update_indexcache_topk_indices(topk_indices, attn_metadata)
-        if (
-            group is None
-            or group.leader is not self
-            or not group.followers
-            or not self.runtime_has_indexer
-            or self.skip_topk
-            or not self.use_index_cache
-            or not isinstance(attn_metadata, AscendSFADCPSelectedMetadata)
-            or attn_metadata.on_demand is None
-            or self.topk_indices_buffer is not group.source.buffer
-            or topk_indices.shape[0] < attn_metadata.num_actual_tokens
-            or topk_indices.shape[-1] != group.source.buffer.shape[-1]
-            or capturing
-        ):
-            return
-        step, layers = _step_for(self, attn_metadata)
-        if step is None:
-            return
-        publication = group.source.publish(group, step, attn_metadata.num_actual_tokens)
-        follower = group.followers[0]
-        target = layers.get(follower.layer_name) if layers is not None else None
-        if not isinstance(target, AscendSFADCPSelectedMetadata) or target.on_demand is None:
-            return
-        if follower._current_publication(target) is None:
-            return
-        # The follower's layout already identifies Full pages to exclude from
-        # the union. Both KV transfers still wait for the follower's cache write.
-        selection = target.on_demand
-        selection.invalidate()
-        stream = group.source.stream
-        selection._use_layout(stream)
-        publication.prefetch = weakref.ref(selection)
-        selection._stage(publication, target, stream)
-
-    def exec_kv(
-        self,
-        kv_no_split: torch.Tensor,
-        cos: torch.Tensor | None,
-        sin: torch.Tensor | None,
-        kv_cache: tuple,
-        slots: torch.Tensor,
-        attn_metadata: AscendSFAMetadata,
-        *,
-        defer_wait: bool = False,
-    ) -> tuple | Callable[[], tuple]:
-        result = super().exec_kv(kv_no_split, cos, sin, kv_cache, slots, attn_metadata, defer_wait=defer_wait)
-        if self.skip_topk and not defer_wait and isinstance(attn_metadata, AscendSFADCPSelectedMetadata):
-            if attn_metadata.on_demand is not None:
-                # Split caches are already committed. Packed caches can only
-                # overlap address planning with the query projection here.
-                attn_metadata.on_demand.on_cache_written(self, kv_cache, attn_metadata, before_query=True)
-        return result
-
-    def _on_kv_cache_written(self, kv_cache: tuple[torch.Tensor, ...], attn_metadata: AscendSFAMetadata) -> None:
-        if isinstance(attn_metadata, AscendSFADCPSelectedMetadata) and attn_metadata.on_demand is not None:
-            if attn_metadata.on_demand.on_cache_written(self, kv_cache, attn_metadata):
-                return
-        super()._on_kv_cache_written(kv_cache, attn_metadata)
-
-    def _finish_dcp_kv_gather(self, kv_cache, attn_metadata: AscendSFADCPMetadata) -> tuple[torch.Tensor, ...]:
-        if isinstance(attn_metadata, AscendSFADCPSelectedMetadata) and attn_metadata.on_demand is not None:
-            selection = attn_metadata.on_demand
-            if selection.transfer is not None:
-                return selection.finish()
-            if attn_metadata.dcp_context is not None and attn_metadata.dcp_context.gather_context is None:
-                selection.invalidate()
-        # A Full prefill follower still consumes the shared TopK in native SFA.
-        if self.skip_topk and self._index_group is not None:
-            source = self._index_group.source
-            if not _in_graph():
-                source.use_on(_current_stream(source.buffer.device))
-        return super()._finish_dcp_kv_gather(kv_cache, attn_metadata)
-
-    def forward(
-        self,
-        layer_name,
-        hidden_states: torch.Tensor,
-        kv_cache: tuple[torch.Tensor, ...],
-        attn_metadata: AscendSFAMetadata,
-        output: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        try:
-            return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
-        except BaseException:
-            try:
-                if self._index_group is not None:
-                    self._index_group.source.invalidate()
-            finally:
-                if isinstance(attn_metadata, AscendSFADCPSelectedMetadata):
-                    context = attn_metadata.dcp_context
-                    try:
-                        if attn_metadata.on_demand is not None:
-                            attn_metadata.on_demand.abort()
-                    finally:
-                        if context is not None and context.gather_context is not None:
-                            gather, context.gather_context = context.gather_context, None
-                            gather.wait()
             raise

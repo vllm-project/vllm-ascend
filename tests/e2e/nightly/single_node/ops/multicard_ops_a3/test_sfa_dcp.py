@@ -23,11 +23,9 @@ from vllm.forward_context import ForwardContext, override_forward_context  # noq
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens  # noqa: E402
 
 from vllm_ascend.ascend_config import AscendConfig  # noqa: E402
-from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl, DCPContext  # noqa: E402
+from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl, AscendSFADCPMetadata, DCPContext  # noqa: E402
 from vllm_ascend.attention.context_parallel.sfa_dcp_on_demand import (  # noqa: E402
     AscendSFADCPSelectedContext,
-    AscendSFADCPSelectedImpl,
-    AscendSFADCPSelectedMetadata,
     _bind_index_groups,
     can_use_on_demand,
 )
@@ -266,34 +264,38 @@ def _on_demand_batch(rank, mixed, *, shared_only=False):
     if mixed:
         lengths[1] = 2048 if shared_only else 1024
         local[2, -1] = history_pages + 1
-    seq = lengths.npu()
-    local = local.npu()
-    columns = torch.arange(local.shape[1] * RANKS, dtype=torch.int32, device="npu")
-    ids, table = build_sfa_dcp_compact_kv_metadata(local, columns, RANKS, block, block, seq_lens=seq)
-    assert ids.numel() == history_pages + (2 if mixed else 1)
-    slots = torch.full((queries * requests,), -1, dtype=torch.int32, device="npu")
-    local_seq = get_dcp_local_seq_lens(seq, dcp_size=RANKS, dcp_rank=rank, cp_kv_cache_interleave_size=block)
-    dcp = DCPContext(slots, local, local_seq, ids, table)
-    metadata = AscendSFADCPSelectedMetadata(
-        num_actual_tokens=slots.numel(),
-        num_input_tokens=slots.numel(),
-        num_prefills=requests,
-        slot_mapping=slots,
-        seq_lens=seq,
-        seq_lens_cpu=lengths,
-        cum_query_lens=starts[1:].npu(),
-        block_table=table,
-        sin=None,
-        cos=None,
-        block_size=block,
-        dcp_context=dcp,
-    )
+
+    def build_metadata():
+        # Give each path its own compact dictionary and asynchronous gather state.
+        seq, pages = lengths.npu(), local.npu()
+        columns = torch.arange(pages.shape[1] * RANKS, dtype=torch.int32, device="npu")
+        ids, table = build_sfa_dcp_compact_kv_metadata(pages, columns, RANKS, block, block, seq_lens=seq)
+        assert ids.numel() == history_pages + (2 if mixed else 1)
+        slots = torch.full((queries * requests,), -1, dtype=torch.int32, device="npu")
+        local_seq = get_dcp_local_seq_lens(seq, dcp_size=RANKS, dcp_rank=rank, cp_kv_cache_interleave_size=block)
+        return AscendSFADCPMetadata(
+            num_actual_tokens=slots.numel(),
+            num_input_tokens=slots.numel(),
+            num_prefills=requests,
+            slot_mapping=slots,
+            seq_lens=seq,
+            seq_lens_cpu=lengths.clone(),
+            cum_query_lens=starts[1:].npu(),
+            block_table=table,
+            sin=None,
+            cos=None,
+            block_size=block,
+            dcp_context=DCPContext(slots, pages, local_seq, ids, table),
+        )
+
+    baseline, metadata = build_metadata(), build_metadata()
     options = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False), sfa_dcp_on_demand_kv=True)
     metadata.on_demand = AscendSFADCPSelectedContext.create(metadata, starts, options, block, RANKS)
-    assert metadata.on_demand is not None
+    assert baseline.dcp_context is not metadata.dcp_context
+    assert baseline.on_demand is None and metadata.on_demand is not None
     topk = torch.full((requests, queries, 2048), -1, dtype=torch.int32)
-    selected = torch.zeros(RANKS, ids.numel(), block, dtype=torch.bool)
-    compact = table.cpu().long()
+    selected = torch.zeros(RANKS, baseline.dcp_context.kv_gather_block_ids.numel(), block, dtype=torch.bool)
+    compact = baseline.dcp_context.kv_gather_block_table.cpu().long()
     for request in range(requests):
         for row in range(queries):
             if request == 1:
@@ -314,7 +316,7 @@ def _on_demand_batch(rank, mixed, *, shared_only=False):
     if mixed:
         full.view(-1, block)[compact[1, : int(lengths[1]) // block]] = True
         selected &= ~full
-    return metadata, topk.view(-1, 1, 2048).npu(), selected, full
+    return baseline, metadata, topk.view(-1, 1, 2048).npu(), selected, full
 
 
 def _on_demand_cache(pages, rank, dtype, rng):
@@ -338,12 +340,14 @@ def _on_demand_cache(pages, rank, dtype, rng):
     )
 
 
-def _on_demand_layers(rank, group, dtype, buffer):
-    # The native baseline has no on-demand hooks. Bind the real leader and
-    # followers in model order, including all five timed layers.
-    def layer(cls, index):
-        impl = cls.__new__(cls)
-        impl.layer_name = f"model.layers.{index}.attn"
+def _on_demand_layers(rank, group, dtype, topk, *, enabled):
+    buffer = torch.full_like(topk, -1)
+    prefix = "model" if enabled else "baseline"
+
+    def layer(index):
+        impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
+        impl.layer_name = f"{prefix}.layers.{index}.attn"
+        impl._on_demand_candidate = enabled
         impl.dcp_rank, impl.dcp_size, impl.dcp_group = rank, RANKS, group
         impl.has_indexer, impl._is_mtp_layer = True, False
         impl.enable_sparse_sfa_c8 = dtype.itemsize == 1
@@ -355,10 +359,11 @@ def _on_demand_layers(rank, group, dtype, buffer):
         impl.skip_topk = index > 0
         return impl
 
-    layers = [layer(AscendSFADCPSelectedImpl, i) for i in range(8)]
-    context = {impl.layer_name: SimpleNamespace(impl=impl) for impl in layers}
-    _bind_index_groups(SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=context)))
-    return layer(AscendSFADCPImpl, 1), layers
+    layers = [layer(i) for i in range(8)]
+    if enabled:
+        context = {impl.layer_name: SimpleNamespace(impl=impl) for impl in layers}
+        _bind_index_groups(SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=context)))
+    return layers
 
 
 def _require_on_demand_support(group):
@@ -404,18 +409,23 @@ def test_on_demand_followers_against_full(context, batch, dtype):
     rank, group, _ = context
     _require_on_demand_support(group)
     mixed = batch != "selected"
-    metadata, topk, selected, full = _on_demand_batch(rank, mixed, shared_only=batch == "shared")
-    buffer = torch.full_like(topk, -1)
-    native, layers = _on_demand_layers(rank, group, dtype, buffer)
-    by_layer = {impl.layer_name: metadata for impl in layers}
+    baseline, metadata, topk, selected, full = _on_demand_batch(rank, mixed, shared_only=batch == "shared")
+    native = _on_demand_layers(rank, group, dtype, topk, enabled=False)
+    layers = _on_demand_layers(rank, group, dtype, topk, enabled=True)
+    by_layer = {impl.layer_name: baseline for impl in native}
+    by_layer.update({impl.layer_name: metadata for impl in layers})
     with (
         override_forward_context(ForwardContext(no_compile_layers={}, attn_metadata=by_layer, slot_mapping={})),
         patch.object(dist, "all_reduce", side_effect=AssertionError("unexpected runtime AllReduce")),
     ):
+        native[0]._update_indexcache_topk_indices(topk, baseline)
         layers[0]._update_indexcache_topk_indices(topk, metadata)
+        assert native[0].topk_indices_buffer is not layers[0].topk_indices_buffer
+        assert native[1]._index_group is None and layers[1]._index_group is not None
         assert metadata.on_demand.pending is not None
-        elapsed = _compare_followers(native, layers[1:], metadata, topk, selected, full, dtype)
-        assert torch.equal(buffer.cpu(), topk.cpu())
+        elapsed = _compare_followers(native[1:], layers[1:], baseline, metadata, topk, selected, full, dtype)
+        for owner in (native[0], layers[0]):
+            assert torch.equal(owner.topk_indices_buffer.cpu(), topk.cpu())
 
     # Reporting only. Reduce both CPU timings outside the measured intervals and the KV protocol.
     dist.reduce(elapsed, dst=0, op=dist.ReduceOp.MAX, group=group.cpu_group)
@@ -424,32 +434,33 @@ def test_on_demand_followers_against_full(context, batch, dtype):
             print(f"DCP{RANKS} {batch=} {dtype=} {enabled=} slowest rank {ms:.3f} ms/follower")
 
 
-def _compare_followers(native, followers, metadata, topk, selected, full, dtype):
-    rank, group = native.dcp_rank, native.dcp_group
+def _compare_followers(native, followers, baseline, metadata, topk, selected, full, dtype):
+    rank, group = native[0].dcp_rank, native[0].dcp_group
     dcp, selection = metadata.dcp_context, metadata.on_demand
     pages = dcp.kv_gather_block_ids.numel()
     live = (selected | full).flatten().nonzero().flatten().int().npu()
     rng = torch.Generator().manual_seed(941 + rank)
 
-    def gather(impl, cache, *, attend=False):
-        impl._on_kv_cache_written(cache, metadata)
-        if impl is native:
-            assert dcp.gather_context is not None and selection.transfer is None
+    def gather(impl, batch, cache, *, attend=False):
+        impl._on_kv_cache_written(cache, batch)
+        if batch is baseline:
+            assert baseline.on_demand is None and baseline.dcp_context.gather_context is not None
+            assert selection.transfer is None
         else:
             assert selection.transfer is not None and dcp.gather_context is None
         if attend:
-            indices = topk if impl is native else impl._get_indexcache_topk_indices(len(topk))
+            indices = impl._get_indexcache_topk_indices(len(topk))
             return impl._execute_sparse_flash_attention_process(
-                query, rope, cache, indices, metadata, metadata.cum_query_lens, metadata.seq_lens
+                query, rope, cache, indices, batch, batch.cum_query_lens, batch.seq_lens
             )
-        return tuple(x.contiguous() for x in impl._finish_dcp_kv_gather(cache, metadata))
+        return tuple(x.contiguous() for x in impl._finish_dcp_kv_gather(cache, batch))
 
-    query_dtype = torch.bfloat16 if native.enable_sparse_sfa_c8 else dtype
+    query_dtype = torch.bfloat16 if native[0].enable_sparse_sfa_c8 else dtype
     query, rope = [torch.randn(topk.shape[0], 64, width, dtype=query_dtype, generator=rng).npu() for width in (512, 64)]
     for i, follower in enumerate(followers[:2]):
         cache = _on_demand_cache(pages, rank, dtype, rng)
-        reference = gather(native, cache)
-        result = gather(follower, cache)
+        reference = gather(native[i], baseline, cache)
+        result = gather(follower, metadata, cache)
         if i == 0:
             plan = selection.plan
             counts = selected.flatten(1).sum(1)
@@ -469,27 +480,26 @@ def _compare_followers(native, followers, metadata, topk, selected, full, dtype)
             got = field.view(torch.uint8).flatten(0, 1)
             raw = expected.view(torch.uint8).flatten(0, 1)
             assert torch.equal(got.index_select(0, live).cpu(), raw.index_select(0, live).cpu())
-            if native.enable_sparse_sfa_c8:
+            if native[i].enable_sparse_sfa_c8:
                 # Check clear-once semantics for unused rows in every C8 page.
                 holes = (~(selected | full)).flatten().nonzero().flatten()[::128].int().npu()
                 assert not got.index_select(0, holes).cpu().any()
         if dtype != torch.float8_e4m3fn:
             # Exercise the normal DCP consumer, including contiguous restoration.
             tolerance = 2**-9 if query_dtype == torch.float16 else 2**-6
-            expected_output = gather(native, cache, attend=True).float()
-            output = gather(follower, cache, attend=True).float()
+            expected_output = gather(native[i], baseline, cache, attend=True).float()
+            output = gather(follower, metadata, cache, attend=True).float()
             torch.testing.assert_close(output, expected_output, rtol=tolerance, atol=tolerance)
             assert (output - expected_output).abs().max().item() <= (0.1 if query_dtype == torch.float16 else 1)
 
     # Include contiguous restoration on both paths and exclude SFA and validation.
-    timed = followers[2:]
     elapsed = []
-    for enabled in (False, True):
+    for timed, batch in ((native[2:], baseline), (followers[2:], metadata)):
         torch.npu.synchronize()
         dist.barrier(group=group.cpu_group)
         start = time.perf_counter()
         for follower in timed:
-            gather(follower if enabled else native, cache)
+            gather(follower, batch, cache)
         torch.npu.synchronize()
         elapsed.append((time.perf_counter() - start) * 1000 / len(timed))
     return torch.tensor(elapsed, device="cpu")

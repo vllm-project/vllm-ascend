@@ -1,7 +1,7 @@
 import math
 from collections.abc import Callable
-from dataclasses import dataclass, replace
-from typing import TypeVar
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import torch
 from vllm.config import VllmConfig
@@ -10,6 +10,7 @@ from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 import vllm_ascend.ops.triton.dcp.dcp_a2a  # noqa: F401
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import (
     DCPImplMixin,
@@ -52,6 +53,10 @@ from vllm_ascend.utils import (
     model_uses_kpool_indexer,
 )
 
+if TYPE_CHECKING:
+    from vllm_ascend.ascend_config import AscendConfig
+    from vllm_ascend.attention.context_parallel.sfa_dcp_on_demand import AscendSFADCPSelectedContext, _IndexGroup
+
 
 @dataclass(slots=True)
 class DCPGatherContext:
@@ -86,6 +91,8 @@ class AscendSFADCPMetadata(AscendSFAMetadata):
     """SFA metadata fields used only by the DCP execution path."""
 
     dcp_context: DCPContext | None = None
+    # In-flight work belongs to this build, never to a replaced metadata view.
+    on_demand: "AscendSFADCPSelectedContext | None" = field(default=None, init=False, repr=False, compare=False)
 
 
 M = TypeVar("M", bound=AscendSFAMetadata)
@@ -130,6 +137,8 @@ class AscendSFADCPMetadataBuilder(
     DCPMetadataBuilderMixin,
     AscendSFAMetadataBuilder,
 ):
+    _on_demand_config: "AscendConfig | None" = None
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,
@@ -211,6 +220,18 @@ class AscendSFADCPMetadataBuilder(
             dtype=torch.int32,
             device=device,
         )
+
+        if layer_names:
+            options = get_ascend_config()
+            if getattr(options, "sfa_dcp_on_demand_kv", False) is True:
+                from vllm_ascend.attention.context_parallel.sfa_dcp_on_demand import (
+                    finalize_on_demand,
+                    prepare_on_demand,
+                )
+
+                if prepare_on_demand(self, layer_names):
+                    self._on_demand_config = options
+                    self._finalize_metadata = finalize_on_demand
 
     def _get_dcp_local_seq_lens(self, seq_lens: torch.Tensor) -> torch.Tensor:
         return get_dcp_local_seq_lens(
@@ -428,6 +449,8 @@ class AscendSFADCPMetadataBuilder(
         }:
             raise NotImplementedError("Currently we only support building dummy metadata for DecodeOnly state")
 
+        if self._finalize_metadata is not None:
+            kwargs["_for_graph_capture"] = True
         attn_metadata = self.build(
             common_prefix_len=0,
             common_attn_metadata=common_attn_metadata,
@@ -562,6 +585,9 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
     """DCP execution, inheriting the shared ordinary and PCP preprocessing."""
 
     can_return_lse_for_decode: bool = True
+    _on_demand_candidate: bool = False
+    _index_group_builder: Any = None
+    _index_group: "_IndexGroup | None" = None
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -577,6 +603,14 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         if cp_kv_cache_interleave_size <= 0:
             raise RuntimeError(f"Invalid cp_kv_cache_interleave_size: {cp_kv_cache_interleave_size}")
         self._dcp_index_topk = _get_sfa_indexer_output_width(self.vllm_config, self.topk_indices_buffer)
+        # Capture the model tag now: replicated draft and target layers can
+        # share a static forward context when cache groups are bound later.
+        if self._on_demand_candidate:
+            from vllm_ascend.attention.context_parallel.sfa_dcp_on_demand import is_on_demand_config
+
+            self._on_demand_candidate = is_on_demand_config(self.vllm_config)
+            if self._on_demand_candidate:
+                self._index_group_builder = kwargs.get("index_group_builder")
 
     def _fused_preprocess_type(self) -> PreprocessType | None:
         # K3.1 without PCP writes owner-masked DCP slots directly through PROLOG_V3.
@@ -599,7 +633,14 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             assert isinstance(attn_metadata, AscendSFADCPMetadata)
             assert attn_metadata.dcp_context is not None
             slots = attn_metadata.dcp_context.slot_mapping
-        return super().exec_kv(kv_no_split, cos, sin, kv_cache, slots, attn_metadata, defer_wait=defer_wait)
+        result = super().exec_kv(kv_no_split, cos, sin, kv_cache, slots, attn_metadata, defer_wait=defer_wait)
+        if self._index_group is not None and self.skip_topk and not defer_wait:
+            assert isinstance(attn_metadata, AscendSFADCPMetadata)
+            if attn_metadata.on_demand is not None:
+                # Only split caches are committed here. Packed and mixed
+                # batches can overlap planning with the query projection.
+                attn_metadata.on_demand.on_cache_written(self, kv_cache, attn_metadata, before_query=True)
+        return result
 
     def _get_sfa_kv_slot_mapping(self, attn_metadata: M) -> torch.Tensor:
         assert isinstance(attn_metadata, AscendSFADCPMetadata)
@@ -621,7 +662,29 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         assert isinstance(attn_metadata, AscendSFADCPMetadata)
         assert attn_metadata.dcp_context is not None
         if attn_metadata.dcp_context.kv_gather_block_ids is not None:
+            if self._index_group is not None and attn_metadata.on_demand is not None:
+                if attn_metadata.on_demand.on_cache_written(self, kv_cache, attn_metadata):
+                    return
             self._record_dcp_kv_gather_context(kv_cache, attn_metadata)
+
+    def _on_forward_error(self, attn_metadata: M | None) -> None:
+        if not self._on_demand_candidate:
+            return
+        try:
+            if self._index_group is not None:
+                self._index_group.source.invalidate()
+        finally:
+            if isinstance(attn_metadata, AscendSFADCPMetadata):
+                context = attn_metadata.dcp_context
+                try:
+                    if attn_metadata.on_demand is not None:
+                        attn_metadata.on_demand.abort()
+                finally:
+                    # Publishing layers and Full fallbacks can also have work
+                    # in flight when query preparation or the indexer fails.
+                    if context is not None and context.gather_context is not None:
+                        gather, context.gather_context = context.gather_context, None
+                        gather.wait()
 
     @staticmethod
     def _has_pcp_prefill_for_o_proj(attn_metadata: M) -> bool:
@@ -754,6 +817,16 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
     def _finish_dcp_kv_gather(self, kv_cache, attn_metadata: AscendSFADCPMetadata) -> tuple[torch.Tensor, ...]:
         dcp_context = attn_metadata.dcp_context
         assert dcp_context is not None
+        if self._index_group is not None:
+            selection = attn_metadata.on_demand
+            if selection is not None:
+                if selection.transfer is not None:
+                    return selection.finish()
+                if dcp_context.gather_context is None:
+                    selection.invalidate()
+            if self.skip_topk:
+                # Native Full still reads the shared TopK in the SFA kernel.
+                self._index_group.use_for_full()
         gather_context = dcp_context.gather_context
         dcp_context.gather_context = None
         if gather_context is None:
