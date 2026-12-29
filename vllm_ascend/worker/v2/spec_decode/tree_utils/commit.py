@@ -31,7 +31,7 @@ def _commit_rows(
 class AscendKeyValueCommit:
     def __init__(self, tree: AscendTreeState):
         self.tree = tree
-        self.layers = {}
+        self.layers: dict[int, tuple[int, torch.Tensor]] = {}
 
     def bind_kv_caches(self, kv_config, caches):
         self.layers.clear()
@@ -49,6 +49,7 @@ class AscendKeyValueCommit:
     def commit(self, batch, num_sampled):
         path = self.tree.path
         slots = self.tree.slot_mappings
+        assert path is not None and slots is not None
         for group, cache in self.layers.values():
             _commit_rows[(path.shape[0], triton.cdiv(cache.stride(1), 256))](
                 cache,
@@ -72,6 +73,7 @@ class AscendMambaCommit:
         idx_mapping = batch.idx_mapping
         tree = self.tree
         path = tree.path
+        assert path is not None
         n = idx_mapping.shape[0]
         taps = tree.width - 1
         depth = num_sampled[:n, None] - taps + tree.initial

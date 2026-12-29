@@ -4,7 +4,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend import _build_info
+from vllm_ascend import _build_info  # type: ignore
 
 
 @triton.jit(do_not_specialize=["B"])

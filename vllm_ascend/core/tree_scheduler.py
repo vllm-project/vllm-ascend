@@ -13,11 +13,16 @@ from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_confi
 class TreeScheduler(Scheduler):
     """Reserve target tree rows while keeping the DFlash2 draft depth unchanged."""
 
+    num_spec_tokens: int
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.draft_depth = self.num_spec_tokens
-        self.num_spec_tokens = get_tree_spec_config(self.vllm_config).budget
+        tree_cfg = get_tree_spec_config(self.vllm_config)
+        assert tree_cfg is not None and tree_cfg.budget is not None
+        self.num_spec_tokens = tree_cfg.budget
         # Keep DFlash2's original KV lookahead beyond the target query.
+        assert self.num_lookahead_tokens is not None
         step_tokens = 1 + self.num_spec_tokens + self.num_lookahead_tokens
         self._spec_decode_step_blocks = sum(
             cdiv(step_tokens, block_size)

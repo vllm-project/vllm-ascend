@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bind recurrent verification and both cache commits to one target tree."""
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 import torch
 from vllm.model_executor.layers.attention import Attention
@@ -9,9 +11,16 @@ from vllm.model_executor.layers.mamba.abstract import MambaBase
 from .commit import AscendKeyValueCommit, AscendMambaCommit
 from .tree import AscendTreeState
 
+if TYPE_CHECKING:
+    from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
+
+    _TreeVerifyBase = AscendMambaHybridModelState
+else:
+    _TreeVerifyBase = object
+
 
 # TODO(vllm-project/vllm#71962): [PATCH] Reuse TreeVerifyMixin layer grouping once it supports early GDN binding.
-class AscendTreeVerifyMixin:
+class AscendTreeVerifyMixin(_TreeVerifyBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.tree = AscendTreeState(

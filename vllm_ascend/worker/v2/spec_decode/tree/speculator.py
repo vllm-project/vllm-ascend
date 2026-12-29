@@ -19,6 +19,7 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
     """DFlash2 with the MegaTree head and vLLM tree state hooks."""
 
     _speculator_name = "DFlash2Tree"
+    draft_tokens: torch.Tensor
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)

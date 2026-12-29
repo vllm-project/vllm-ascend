@@ -70,6 +70,7 @@ class TreeRejectionSampler:
         num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
         num_reqs = input_batch.num_reqs
         parents = input_batch.spec_tree_parents
+        assert parents is not None
         width = self.path.shape[1]
         sampled = torch.zeros((num_reqs, width), dtype=torch.long, device=logits.device)
         path = self.path[:num_reqs].fill_(-1)
