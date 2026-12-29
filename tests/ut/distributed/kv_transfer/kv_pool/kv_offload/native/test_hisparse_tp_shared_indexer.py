@@ -386,3 +386,36 @@ def test_multi_connector_shared_region_tp_consistency_and_dp_isolation(
         for w in workers:
             w.shutdown()
     assert all(not Path(path).exists() for path, _ in recorded_inodes.values())
+
+
+def test_npu_device_runtime_registers_shared_region_capability(monkeypatch: pytest.MonkeyPatch) -> None:
+    """register_connector() advertises shared_region=True via DeviceRuntimeFactory."""
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+    from vllm.platforms import PlatformEnum
+    from vllm.v1.kv_offload.cpu.platforms.factory import DeviceRuntimeFactory, get_device_runtime
+
+    from vllm_ascend.distributed.kv_transfer import register_connector
+
+    monkeypatch.setattr(KVConnectorFactory, "_registry", {})
+    monkeypatch.setattr(factory.OffloadingSpecFactory, "_registry", dict(factory.OffloadingSpecFactory._registry))
+    monkeypatch.setattr(
+        DeviceRuntimeFactory,
+        "_registry",
+        {**DeviceRuntimeFactory._registry, PlatformEnum.OOT: lambda: object},
+    )
+    register_connector()
+
+    runtime = DeviceRuntimeFactory.get_runtime(PlatformEnum.OOT)
+    assert isinstance(runtime, npu.NPURuntime)
+    assert runtime.capabilities.shared_region is True
+    assert runtime.capabilities.cpu_offload is False
+    assert runtime.capabilities.async_init is False
+    assert runtime.register_host(0, 64) is False
+    with pytest.raises(RuntimeError, match="NPUOffloadingWorker"):
+        runtime.create_copy_engine(device_to_cpu=True, host_memory_is_pinned=False, page_sizes=(4096,))
+
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.cpu.platforms.factory.current_platform",
+        NS(_enum=PlatformEnum.OOT),
+    )
+    assert get_device_runtime().capabilities.shared_region is True

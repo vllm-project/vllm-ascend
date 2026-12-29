@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from threading import Lock
 from typing import Any, ClassVar
 from uuid import uuid4
@@ -16,6 +16,8 @@ from vllm.v1.kv_offload import base as offload_base
 from vllm.v1.kv_offload.base import CanonicalKVCaches, OffloadingManager, OffloadingWorker
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu import spec as cpu_spec
+from vllm.v1.kv_offload.cpu.engines.base import CopyEngine
+from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime, RuntimeCapabilities
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec as _CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering import spec as tiering_spec
@@ -46,6 +48,27 @@ def _reject_canonical_layout(spec_name: str, config: OffloadingConfig) -> None:
         )
     if config.canonical_kv_replicas != 1:
         raise ValueError(f"canonical_kv_replicas={config.canonical_kv_replicas} is not supported by {spec_name}.")
+
+
+class NPURuntime(DeviceRuntime):
+    """Ascend NPU capabilities for vLLM's native CPU offload planner.
+
+    Worker transfers run through ``NPUOffloadingWorker`` rather than upstream
+    ``CopyEngine``; advertising ``shared_region=True`` lets upstream budget
+    planners (such as HiSparse ``auto_total_host_mem_gib``) account for the
+    TP-shared ``/dev/shm`` region used by replicated layouts.
+    """
+
+    capabilities: ClassVar[RuntimeCapabilities] = RuntimeCapabilities(shared_region=True)
+
+    def create_copy_engine(
+        self,
+        *,
+        device_to_cpu: bool,
+        host_memory_is_pinned: bool,
+        page_sizes: Sequence[int],
+    ) -> CopyEngine:
+        raise RuntimeError("CPU offload copy engine is handled by NPUOffloadingWorker on Ascend NPU.")
 
 
 class _NPUWorkerMixin:
