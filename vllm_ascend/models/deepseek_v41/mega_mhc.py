@@ -34,7 +34,19 @@ def _build_flashinfer_outputs(
         out_scale = torch.empty((rows, hidden // 64), dtype=torch.int16, device=x.device)
     elif out_gemm_scale is not None:
         padded = round_up(rows, 4)
-        out_scale = out_gemm_scale.as_strided((padded, hidden // 64), (hidden // 64, 1))
+        cols = hidden // 64
+        if (
+            out_gemm_scale.dtype != torch.int16
+            or out_gemm_scale.shape != (rows, cols)
+            or out_gemm_scale.stride() != (1, padded)
+            or out_gemm_scale.untyped_storage().nbytes()
+            < (out_gemm_scale.storage_offset() + padded * cols) * out_gemm_scale.element_size()
+        ):
+            raise ValueError(
+                f"FlashInfer MegaMHC requires int16 GEMM scales of shape ({rows}, {cols}) "
+                f"with stride (1, {padded}) and storage for {padded} rows"
+            )
+        out_scale = out_gemm_scale.as_strided((padded, cols), (cols, 1))
     assert out_scale is not None
 
     new_residual, y, new_post, new_comb, new_pre = base_outputs

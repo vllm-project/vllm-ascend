@@ -85,15 +85,13 @@ def resolve_mega_mhc_backend() -> Literal["flashinfer", "deepgemm"] | None:
         return None
     from vllm_ascend.ascend_config import is_deepep_mega_moe_requested
 
-    order: tuple[Literal["flashinfer", "deepgemm"], ...] = (
-        ("flashinfer", "deepgemm") if is_deepep_mega_moe_requested() else ("deepgemm", "flashinfer")
-    )
-    for backend in order:
-        if (backend == "flashinfer" and _has_flashinfer_mega_mhc()) or (
-            backend == "deepgemm" and _get_deepgemm() is not None
-        ):
-            return backend
-    return None
+    if is_deepep_mega_moe_requested():
+        if _has_flashinfer_mega_mhc():
+            return "flashinfer"
+        return "deepgemm" if _get_deepgemm() is not None else None
+    if _get_deepgemm() is not None:
+        return "deepgemm"
+    return "flashinfer" if _has_flashinfer_mega_mhc() else None
 
 
 def supports_deepgemm_mega_mhc() -> bool:

@@ -20,7 +20,6 @@ from vllm_ascend.ascend_config import (
     DEEPGEMM_MEGA_MOE_OPT_BACKEND,
     get_ascend_config,
     is_activation_4bit_mega_moe_requested,
-    is_optimized_deepgemm_mega_moe_requested,
 )
 from vllm_ascend.device.device_config import get_npu_cube_core_num
 from vllm_ascend.ops.fused_moe.eplb import map_to_physical_for_ascend
@@ -112,9 +111,7 @@ class _BaseMegaMoEExperts:
         self.mma_type = packed_weights.mma_type
         if self.mma_type not in ("fp8xfp4", "fp8xfp8"):
             raise ValueError(f"Unsupported DeepGEMM MegaMoE mma_type: {self.mma_type}")
-        self.use_activation_4bit = is_activation_4bit_mega_moe_requested(
-            config
-        ) or is_optimized_deepgemm_mega_moe_requested(config)
+        self.use_activation_4bit = is_activation_4bit_mega_moe_requested(config)
         if self.use_activation_4bit and self.mma_type != "fp8xfp4":
             raise ValueError("Activation-4bit MegaMoE only supports W4A8 MXFP4 routed weights")
         self.expert_tokens = (

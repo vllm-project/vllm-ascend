@@ -66,8 +66,8 @@ class FakeSymmBuffer:
         return {
             "y_fp8": self.x[:count],
             "y_fp8_routed_sf": self.x_sf[:count].view(torch.int16),
-            "y_fp4": self.x_fp4[:count],
-            "y_routed_sf": self.x_fp4_sf[:count],
+            "y_fp4": self.x_fp4[:count].view(torch.int8),
+            "y_routed_sf": self.x_fp4_sf[:count].view(torch.int16),
         }
 
 
@@ -348,6 +348,46 @@ def test_deepep_symm_buffer_base_reuse_and_apply():
         assert res.routed_out.shape == (0, 128)
         assert target1.buffer.topk_idx[0].tolist() == [-1, -1]
         assert mm.fp8_fp4_mega_moe.call_args.args[0].shape == (1, 128)
+
+
+def test_deepep_opt_a4_mx_activation_output_and_masked_row():
+    if not hasattr(torch, "float8_e8m0fnu"):
+        pytest.skip("torch.float8_e8m0fnu is unavailable in this PyTorch build")
+    FakeSymmBuffer.instances.clear()
+    mm, _, modules = _make_fake_mm()
+    group = SimpleNamespace(world_size=4, device_group="dev", cpu_group="cpu")
+    cfg = _make_config(moe_backend=DEEPEP_MEGA_MOE_OPT_BACKEND)
+    with (
+        patch.dict(sys.modules, {**modules, "deep_gemm_pod": None}),
+        patch("vllm.platforms.current_platform", NPUPlatform),
+        patch.object(deepgemm_mega_moe, "get_current_vllm_config", return_value=cfg),
+        patch.object(deepep_mega_moe, "get_current_vllm_config", return_value=cfg),
+        patch.object(deepgemm_mega_moe, "get_ep_group", return_value=group),
+        patch.object(deepgemm_mega_moe, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(deepgemm_mega_moe, "get_ascend_config", return_value=_make_ascend_config()),
+        patch.object(deepep_mega_moe, "get_ascend_config", return_value=_make_ascend_config()),
+        patch.object(deepep_mega_moe, "load_deepgemm_mega_gate", return_value=MagicMock()),
+        patch.object(deepep_mega_moe, "get_node_count", return_value=1),
+    ):
+        experts = DeepEpMegaMoEExperts(_make_layer(num_experts=8, topk=2))
+        x = torch.zeros((4, 128), dtype=torch.bfloat16)
+        mx = experts.mx_activation_output(x)
+        assert mx is not None and len(mx) == 4
+        assert mx[0].dtype == torch.float8_e4m3fn
+        assert mx[1].dtype == torch.int16
+        assert mx[2].dtype == torch.int8
+        assert mx[3].dtype == torch.int16
+
+        res = experts.apply(
+            _make_layer(num_experts=8, topk=2),
+            torch.empty((0, 128), dtype=torch.bfloat16),
+            torch.empty((0, 2), dtype=torch.float32),
+            torch.empty((0, 2), dtype=torch.int32),
+        )
+        assert res.routed_out.shape == (0, 128)
+        assert experts.buffer.x_fp4[0].sum().item() == 0
+        assert experts.buffer.x_fp4_sf[0].view(torch.uint8).tolist() == [127] * 4
+        mm.fp4_fp4_mega_moe.assert_called_once()
 
 
 def test_w4a8_mxfp4_process_weights_uses_resolved_experts_cls():

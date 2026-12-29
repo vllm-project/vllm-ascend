@@ -312,6 +312,15 @@ def test_flashinfer_qkv_scale_view_matches_fake(flashinfer_op):
     assert scale[1, 3].item() == 7
 
 
+def test_flashinfer_rejects_mismatched_gemm_scale_stride(flashinfer_op):
+    args = inputs("cpu", tokens=5, hidden=2048)
+    fp8 = torch.empty((5, 2048), dtype=torch.float8_e4m3fn)
+    bad_scale = torch.empty_strided((5, 32), (1, 32), dtype=torch.int16)
+    with pytest.raises(ValueError, match="FlashInfer MegaMHC requires int16 GEMM scales"):
+        adapter.mega_mhc_into(*args, out_fp8=fp8, out_gemm_scale=bad_scale)
+    flashinfer_op.assert_not_called()
+
+
 def test_non_flashinfer_path_keeps_deepgemm_pod_and_gemm_alignment():
     args = inputs("cpu", tokens=5, hidden=2048)
     packed = torch.empty((5, 1024), dtype=torch.int8)
