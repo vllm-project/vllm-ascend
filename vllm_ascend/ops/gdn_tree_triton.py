@@ -3,6 +3,7 @@
 
 import torch
 from vllm.triton_utils import tl, triton
+
 from vllm_ascend import _build_info
 
 
