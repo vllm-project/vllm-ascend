@@ -38,6 +38,7 @@ except ImportError:
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
+from vllm_ascend.attention.mega_gdn import mega_gdn_forward, supports_mega_gdn
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
@@ -464,8 +465,16 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
             self.use_replayssm = False
         initialize_packed_conv_weight(self)
         initialize_gdn_checkpoints(self)
+        self._use_mega_gdn = supports_mega_gdn(self)
 
     _GDN_PATCH_TARGET.__init__ = _gdn_init_with_packed_weight
     _GDN_PATCH_TARGET.forward = AscendGatedDeltaNetAttention.forward
     _GDN_PATCH_TARGET._forward_core = AscendGatedDeltaNetAttention._forward_core
     _GDN_PATCH_TARGET._warmup_prefill_kernels = AscendGatedDeltaNetAttention._warmup_prefill_kernels
+
+    def _gdn_forward_with_mega_gdn(self, hidden_states: torch.Tensor, output: torch.Tensor = None):
+        if getattr(self, "_use_mega_gdn", False):
+            return mega_gdn_forward(self, hidden_states, output)
+        return AscendGatedDeltaNetAttention.forward(self, hidden_states, output)
+
+    _GDN_PATCH_TARGET.forward = _gdn_forward_with_mega_gdn
