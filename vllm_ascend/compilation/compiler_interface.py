@@ -83,34 +83,41 @@ def fusion_pass_compile(
     return compiled_fn, None
 
 
-def _target_decode_token_sizes(vllm_config: VllmConfig) -> list[int] | None:
-    """Mirror the target graph manager without including single-token draft grids."""
+def _decode_token_sizes_by_prefix(vllm_config: VllmConfig) -> dict[str, list[int]]:
+    """Match each model's static kernel sizes to its FULL_DECODE_ONLY warmups."""
     config = vllm_config.compilation_config
+    spec = vllm_config.speculative_config
     requests = getattr(config, "decode_cudagraph_capture_request_sizes", None)
-    if (
-        config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
-        or requests is None
-        or not vllm_config.speculative_config
-    ):
-        return None
+    if config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY or requests is None or spec is None:
+        return {}
 
-    # Only split grids need the target shapes separated from the shared token list.
+    # These helpers are available in vLLM versions with split capture grids.
     from vllm.config.compilation import decode_cudagraph_capture_max_tokens, decode_cudagraph_capture_shapes
 
+    max_tokens = decode_cudagraph_capture_max_tokens(config)
     query_len = vllm_config.uniform_decode_query_len
-    if vllm_config.speculative_config.enable_adaptive_verification:
-        return vllm_config.get_varlen_decode_cudagraph_token_sizes(query_len)
+    if spec.enable_adaptive_verification:
+        target = vllm_config.get_varlen_decode_cudagraph_token_sizes(query_len)
+    else:
+        query_lens = vllm_config.get_decode_cudagraph_query_lens(query_len)
+        shapes = decode_cudagraph_capture_shapes(requests, query_lens, max_tokens)
+        target = sorted({n * q for n, q in shapes})
 
-    query_lens = vllm_config.get_decode_cudagraph_query_lens(query_len)
-    shapes = decode_cudagraph_capture_shapes(requests, query_lens, decode_cudagraph_capture_max_tokens(config))
-    return sorted({n * q for n, q in shapes})
+    sizes = {"backbone": target}
+    if not spec.enforce_eager:
+        # EAGLE/MTP shares the target grid on its first pass, then decodes one token per request.
+        draft_shapes = decode_cudagraph_capture_shapes(
+            vllm_config.get_draft_decode_cudagraph_request_sizes(),
+            {1: vllm_config.scheduler_config.max_num_seqs},
+            max_tokens,
+        )
+        sizes["eagle_head"] = sorted(set(target).union(n for n, _ in draft_shapes))
+    return sizes
 
 
-def _compute_decode_cudagraph_batch_sizes(
-    vllm_config: VllmConfig, target_token_sizes: list[int] | None = None
-) -> list[int]:
-    if target_token_sizes is not None:
-        return target_token_sizes
+def _compute_decode_cudagraph_batch_sizes(vllm_config: VllmConfig, token_sizes: list[int] | None = None) -> list[int]:
+    if token_sizes is not None:
+        return token_sizes
 
     num_spec_tokens = vllm_config.speculative_config.num_speculative_tokens if vllm_config.speculative_config else 0
     uniform_decode_query_len = num_spec_tokens + 1
@@ -126,7 +133,7 @@ def _configure_backend(
     ascend_compilation_config: AscendCompilationConfig,
     vllm_config: VllmConfig,
     process_kwargs_options: Callable | None = None,
-    target_token_sizes: list[int] | None = None,
+    token_sizes: list[int] | None = None,
 ) -> None:
     if process_kwargs_options is not None:
         # npugraph_ex (both old and new): build options dict and use _process_kwargs_options.
@@ -161,7 +168,7 @@ def _configure_backend(
                 options["_vllm_aclnn_static_kernel_sym_range"] = sym_range
             else:
                 options["_vllm_aclnn_static_kernel_sym_range"] = _compute_decode_cudagraph_batch_sizes(
-                    vllm_config, target_token_sizes
+                    vllm_config, token_sizes
                 )
             if ascend_compilation_config.enable_super_kernel:
                 options["super_kernel_optimize"] = True
@@ -176,7 +183,7 @@ def _configure_backend(
         if ascend_compilation_config.enable_static_kernel:
             config.experimental_config.aclgraph._aclnn_static_shape_kernel = True
             config.experimental_config.aclgraph._aclnn_static_shape_kernel_sym_value_range = (
-                _compute_decode_cudagraph_batch_sizes(vllm_config, target_token_sizes)
+                _compute_decode_cudagraph_batch_sizes(vllm_config, token_sizes)
             )
 
 
@@ -190,7 +197,7 @@ def npugraph_ex_compile(
     compile_range: Range,
     key: str | None = None,
     cache_dir: str | None = None,
-    target_token_sizes: list[int] | None = None,
+    token_sizes: list[int] | None = None,
 ) -> tuple[Callable | None, Any | None]:
     # Try npugraph_ex first, fall back to torchair for backward compatibility.
     try:
@@ -210,7 +217,7 @@ def npugraph_ex_compile(
             ascend_compilation_config,
             vllm_config,
             process_kwargs_options=_process_kwargs_options,
-            target_token_sizes=target_token_sizes,
+            token_sizes=token_sizes,
         )
         import npugraph_ex.npu_fx_compiler as nfx
 
@@ -255,7 +262,7 @@ def npugraph_ex_compile(
 
         torch.npu.set_compile_mode(jit_compile=False)
         config = torchair.CompilerConfig()
-        _configure_backend(config, ascend_compilation_config, vllm_config, target_token_sizes=target_token_sizes)
+        _configure_backend(config, ascend_compilation_config, vllm_config, token_sizes=token_sizes)
         backend = torchair.get_npu_backend(compiler_config=config)
         # torch.compile requires the output of the fx graph to be a tuple
         if not graph_returns_tuple(graph):
@@ -273,8 +280,7 @@ class AscendCompiler(CompilerInterface):
     """
 
     name = "AscendCompiler"
-    _target_grid: list[int] | None = None
-    _target_token_sizes: list[int] | None = None
+    _token_sizes: list[int] | None = None
 
     def compile_factors(self, vllm_config: VllmConfig) -> dict[str, Any]:
         self.vllm_config = vllm_config
@@ -286,14 +292,14 @@ class AscendCompiler(CompilerInterface):
             "enable_static_kernel": ascend_compilation_config.enable_static_kernel,
             "enable_super_kernel": ascend_compilation_config.enable_super_kernel,
         }
-        self._target_grid = None
+        self._sizes_by_prefix: dict[str, list[int]] = {}
         if ascend_compilation_config.enable_npugraph_ex and ascend_compilation_config.enable_static_kernel:
-            # The model prefix is supplied after hashing, so include both possible ranges.
+            # vLLM supplies the model prefix after hashing, so hash all possible ranges.
             if not vllm_config.compilation_config.cudagraph_mode.requires_piecewise_compilation():
                 factors["decode_token_sizes"] = _compute_decode_cudagraph_batch_sizes(vllm_config)
-            self._target_grid = _target_decode_token_sizes(vllm_config)
-            if self._target_grid is not None:
-                factors["target_decode_token_sizes"] = self._target_grid
+            self._sizes_by_prefix = _decode_token_sizes_by_prefix(vllm_config)
+            if self._sizes_by_prefix:
+                factors["decode_token_sizes_by_prefix"] = self._sizes_by_prefix
         logger.info("AscendCompiler hash factors: %s", factors)
         return factors
 
@@ -301,9 +307,7 @@ class AscendCompiler(CompilerInterface):
         """Initialize cache settings and runtime state before compiling or loading a graph."""
         self.cache_dir = cache_dir
         self.disable_cache = disable_cache
-        # vLLM passes the model tag as the cache prefix. A draft graph (e.g.
-        # eagle_head) can legitimately capture sizes missing from the backbone.
-        self._target_token_sizes = self._target_grid if prefix == "backbone" else None
+        self._token_sizes = self._sizes_by_prefix.get(prefix)
         ascend_compilation_config = get_ascend_config().ascend_compilation_config
         if ascend_compilation_config.enable_npugraph_ex and ascend_compilation_config.enable_static_kernel:
             initialize_static_kernel_runtime(self.vllm_config)
@@ -352,7 +356,7 @@ class AscendCompiler(CompilerInterface):
                 compile_range,
                 key,
                 cache_dir,
-                target_token_sizes=self._target_token_sizes,
+                token_sizes=self._token_sizes,
             )
         else:
             return fusion_pass_compile(graph, example_inputs, compiler_config, compile_range, key)
@@ -398,7 +402,7 @@ class AscendCompiler(CompilerInterface):
                 compile_range,
                 key,
                 getattr(self, "cache_dir", None),
-                target_token_sizes=self._target_token_sizes,
+                token_sizes=self._token_sizes,
             )
             return compiled_fn
 

@@ -33,6 +33,7 @@ from vllm_ascend.compilation.compiler_interface import (  # noqa: E402
     AscendCompiler,
     _compute_decode_cudagraph_batch_sizes,
     _configure_backend,
+    _decode_token_sizes_by_prefix,
     npugraph_ex_compile,
 )
 
@@ -109,16 +110,18 @@ def test_sym_range_uses_decode_batch_sizes_otherwise(mode):
     "prefix, query_lens, budget, expected",
     [
         ("backbone", {4: 8}, 32, [4, 8, 16, 32]),
-        ("eagle_head", {4: 8}, 32, [4, 5, 6, 8, 16, 32]),
-        ("eagle_head", {4: 10}, 32, [4, 5, 6, 8, 10, 16, 32]),
-        ("eagle_head", {4: 12}, 32, [4, 5, 6, 8, 10, 12, 16, 32]),
+        ("eagle_head", {4: 8}, 32, [1, 2, 3, 4, 5, 6, 8, 16, 32]),
+        ("eagle_head", {4: 10}, 32, [1, 2, 3, 4, 5, 6, 8, 10, 16, 32]),
+        ("eagle_head", {4: 12}, 32, [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 32]),
+        ("eagle_head", {4: 8}, 7, [1, 2, 3, 4, 5, 6, 7]),
+        ("other", {4: 8}, 32, [4, 5, 6, 8, 16, 32]),
         ("backbone", {4: 12}, 32, [4, 8, 16, 32]),
         ("backbone", {4: 8}, 13, [4, 8, 12]),
         ("backbone", {4: 2, 2: 3}, 32, [2, 4, 6, 8]),
     ],
 )
 def test_split_decode_static_kernel_grid(monkeypatch, prefix, query_lens, budget, expected):
-    """A 12-token draft size is valid only when vLLM actually includes it."""
+    """Compile and cache-miss recompilation must use the same model's warmup sizes."""
     from vllm_ascend.compilation import compiler_interface as ci
 
     max_num_seqs = max(query_lens.values())
@@ -132,9 +135,12 @@ def test_split_decode_static_kernel_grid(monkeypatch, prefix, query_lens, budget
             max_decode_cudagraph_capture_tokens=budget,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
-        speculative_config=SimpleNamespace(num_speculative_tokens=3, enable_adaptive_verification=False),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=3, enable_adaptive_verification=False, enforce_eager=False
+        ),
         uniform_decode_query_len=4,
         get_decode_cudagraph_query_lens=lambda q: query_lens,
+        get_draft_decode_cudagraph_request_sizes=lambda: draft_sizes,
     )
     ascend = SimpleNamespace(enable_npugraph_ex=True, enable_static_kernel=True, enable_super_kernel=False)
     monkeypatch.setattr(ci, "get_ascend_config", lambda: SimpleNamespace(ascend_compilation_config=ascend))
@@ -143,10 +149,7 @@ def test_split_decode_static_kernel_grid(monkeypatch, prefix, query_lens, budget
     factors = compiler.compile_factors(config)
     compiler.initialize_cache("", disable_cache=True, prefix=prefix)
 
-    if prefix == "backbone":
-        assert factors["target_decode_token_sizes"] == expected
-    else:
-        assert factors["decode_token_sizes"] == expected
+    assert factors["decode_token_sizes_by_prefix"].get(prefix, factors["decode_token_sizes"]) == expected
 
     options = {}
 
@@ -179,19 +182,21 @@ def test_mtp5_uses_resolved_token_sizes():
     assert _compute_decode_cudagraph_batch_sizes(config) == [6, 8, 10, 12, 14, 16, 48, 56, 60, 64]
 
 
-def test_target_decode_grid_uses_varlen_capture_sizes():
-    from vllm_ascend.compilation.compiler_interface import _target_decode_token_sizes
-
+def test_adaptive_target_with_eager_draft():
     config = SimpleNamespace(
-        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
-        speculative_config=SimpleNamespace(enable_adaptive_verification=True),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            max_cudagraph_capture_size=8,
+            max_decode_cudagraph_capture_tokens=8,
+        ),
+        speculative_config=SimpleNamespace(enable_adaptive_verification=True, enforce_eager=True),
         uniform_decode_query_len=4,
         get_varlen_decode_cudagraph_token_sizes=MagicMock(return_value=[1, 3, 6, 8]),
     )
     # A legacy unified grid has no separate target override.
-    assert _target_decode_token_sizes(config) is None
+    assert _decode_token_sizes_by_prefix(config) == {}
     config.compilation_config.decode_cudagraph_capture_request_sizes = [1, 2]
-    assert _target_decode_token_sizes(config) == [1, 3, 6, 8]
+    assert _decode_token_sizes_by_prefix(config) == {"backbone": [1, 3, 6, 8]}
     config.get_varlen_decode_cudagraph_token_sizes.assert_called_once_with(4)
 
 
