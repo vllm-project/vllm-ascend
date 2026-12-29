@@ -109,7 +109,11 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.6-35B-A3B-w8a8
     precision: int8
-    label: W8A8 (Ascend A2)
+    label: W8A8 (Ascend)
+    description: >-
+      Eco-Tech provides this dynamic W8A8 checkpoint for Ascend inference.
+      This configuration targets Atlas 800I A2.
+      https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8
     vram_minimum_gb: 42
     supported_hardware: [ascend_910b]
     supported_frontends: [python]
@@ -1006,11 +1010,10 @@ presets:
       available after reserving memory for both serving processes.
 
   ascend_910b_measured:
-    label: Measured config - single-node TP2 + EP (MTP)
+    label: 1 node Colocated 132K
     description: >-
-      Based on an internal 0.34.0 A2 CI build (cann9.3.0, r213) aligned to the
-      v0.34.0rc1 release. Uses 16384 batched tokens to match the Atlas 800I A2
-      W8A8 tutorial configuration.
+      Prefill and decode share two Ascend 910B NPUs on one Atlas 800I A2
+      host with TP2, expert parallelism and three MTP draft tokens by default.
     hardware: ascend_910b
     strategy: single_node_tp
     default: true
@@ -1058,6 +1061,33 @@ presets:
       OPENBLAS_NUM_THREADS: '1'
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
       VLLM_USE_MODELSCOPE: 'True'
+    runbook: |
+      Target platform: Atlas 800I A2 (Ascend 910B) with `quay.io/ascend/vllm-ascend:v0.34.0rc1`.
+
+      ## Deployment
+
+      Reserve two 64 GB NPUs on one host and keep TCP port `8000` free.
+      The generated Docker command exposes devices 0鈥?. Ensure the mapped
+      devices exist and set `ASCEND_RT_VISIBLE_DEVICES=0,1` to the pair
+      allocated to this service. Adjust both mappings and IDs if needed.
+
+      Make the W8A8 weights available through ModelScope or pass a local
+      checkpoint path mounted inside the container. If the image does not
+      initialize CANN and ATB, source their setup scripts in the serving shell.
+      Run the generated Serve command. Check that `GET /v1/models` on port
+      `8000` lists `qwen3.6`, then send a short chat request to that model.
+
+      ## Config rationale
+
+      Prefill and decode share one TP2 group with expert parallelism.
+      `--quantization ascend` loads the W8A8 checkpoint. KV cache dtype
+      follows the runtime default. No external KV pool is required.
+
+      `--max-num-batched-tokens 16384` limits tokens per scheduler step.
+      Larger prefill batches can increase activation memory usage.
+      `--max-model-len 135168` limits input and output tokens per request.
+      The preset enables three MTP draft tokens by default. Check memory
+      usage, acceptance rate and latency at the intended concurrency.
 
 notes:
   - title: Choose the A3 W4A8C8 layout for one host
