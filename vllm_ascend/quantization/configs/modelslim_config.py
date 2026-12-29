@@ -1210,18 +1210,6 @@ class AscendModelSlimConfig(QuantizationConfig):
         if get_mapper is not None and not self._mapper_applied:
             self.apply_vllm_mapper(get_mapper(text_config))
 
-        from vllm.compilation import backends
-
-        # DFlash and DFlash2 retain the target's quant_config. Record the
-        # draft's C8 flag on the loader's private config before backend selection.
-        config = get_current_vllm_config_or_none()
-        if (
-            config is not None
-            and backends.model_tag == "dflash_head"
-            and config.speculative_config.draft_model_config.model == model_name
-        ):
-            config._ascend_dflash_uses_c8 = self.enable_c8_quant
-
     def _load_quant_description(self, model_name: str, revision: str | None) -> None:
         from vllm_ascend.quantization.utils import get_model_file
 

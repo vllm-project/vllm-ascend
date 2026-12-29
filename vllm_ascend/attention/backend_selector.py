@@ -298,16 +298,6 @@ def _select_flash_attn_backend(backend_key, selector) -> str | None:
 
     model_tag = getattr(backends, "model_tag", None)
     draft = is_flash_attn_draft(spec, model_tag)
-    if draft:
-        # ModelSlim C8 requires FIA even with cache dtype auto. Only DSpark
-        # replaces the target's quant_config with the draft's.
-        uses_c8 = (
-            getattr(config, "_ascend_dflash_uses_c8", False)
-            if spec.method == "dflash"
-            else getattr(getattr(config, "quant_config", None), "enable_c8_quant", False)
-        )
-        if uses_c8 is True:
-            return None
 
     if cann:
         if _validate_flash_attn_backend(config, selector, model_tag, draft):

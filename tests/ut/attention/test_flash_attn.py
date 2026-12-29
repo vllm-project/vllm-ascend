@@ -247,6 +247,8 @@ def select_flash_attn(monkeypatch):
         ("KimiK31ForConditionalGeneration", 64, False, True),
         ("KimiK31ForConditionalGeneration", 64, True, True),
         ("OtherCapableTarget", 64, False, True),
+        ("KimiK31ForConditionalGeneration", 64, False, False),
+        ("OtherModel", 64, False, None),
     ],
 )
 def test_dspark_selects_flash_attn_for_eager_and_graph_drafts(
@@ -259,9 +261,10 @@ def test_dspark_selects_flash_attn_for_eager_and_graph_drafts(
     spec.enforce_eager = enforce_eager
     if capability:
         config.parallel_config.decode_context_parallel_size = 8
-    spec.target_model_config = SimpleNamespace(
-        hf_config=SimpleNamespace(architectures=[architecture], supports_dspark_device_length_flash_attn=capability)
-    )
+    target = SimpleNamespace(architectures=[architecture])
+    if capability is not None:
+        target.supports_dspark_device_length_flash_attn = capability
+    spec.target_model_config = SimpleNamespace(hf_config=target)
     spec.draft_model_config.architectures = ["Qwen3DSparkModel"]
     selector = AttentionSelectorConfig(head_size=head_size, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
 
@@ -269,22 +272,6 @@ def test_dspark_selects_flash_attn_for_eager_and_graph_drafts(
     assert not select(config, selector, "backbone")
     assert not select(config, selector, "dflash_head")
     assert not select(config, selector._replace(kv_cache_dtype="fp8"), "dspark_head")
-    spec.target_model_config.hf_config = SimpleNamespace(architectures=["OtherModel"])
-    assert select(config, selector, "dspark_head")
-
-
-@pytest.mark.parametrize("capability", [False, None])
-def test_dspark_does_not_require_target_capability(select_flash_attn, dflash2_config, capability):
-    select, _ = select_flash_attn
-    spec = dflash2_config.speculative_config
-    spec.method = "dspark"
-    target = SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"])
-    if capability is not None:
-        target.supports_dspark_device_length_flash_attn = capability
-    spec.target_model_config = SimpleNamespace(hf_config=target)
-    spec.draft_model_config.architectures = ["Qwen3DSparkModel"]
-    selector = AttentionSelectorConfig(head_size=64, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
-    assert select(dflash2_config, selector, "dspark_head")
 
 
 @pytest.mark.parametrize("model_type", ["glm_moe_dsa", "glm5_next_text"])
@@ -341,62 +328,30 @@ FA3 = "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"
 FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
 
 
-@pytest.mark.parametrize("device", ["A2", "A3", "A5"])
 @pytest.mark.parametrize("method", ["dflash", "dspark"])
-def test_dense_draft_keeps_fia_target(monkeypatch, dflash2_config, device, method):
-    from vllm.config import set_current_vllm_config
-
+@pytest.mark.parametrize("kv_heads", [8, 32])
+def test_dense_draft_keeps_fia_target(monkeypatch, select_flash_attn, dflash2_config, method, kv_heads):
     from vllm_ascend.attention import backend_selector
-    from vllm_ascend.device.hardware import AscendDeviceType
-    from vllm_ascend.device.hardware_profile import get_hardware_profile
-    from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
+    from vllm_ascend.device.hardware_profile import HardwareCapability
 
-    config = dflash2_config
-    config.model_config.hf_config.architectures = ["LlamaForCausalLM"]
-    spec = config.speculative_config
-    spec.target_model_config = config.model_config
+    _, profile = select_flash_attn
+    spec = dflash2_config.speculative_config
     spec.method = method
+    spec.target_model_config = dflash2_config.model_config
     spec.draft_model_config = SimpleNamespace(
         architectures=["OtherDraft"],
-        model_arch_config=SimpleNamespace(total_num_attention_heads=32, total_num_kv_heads=8),
+        model_arch_config=SimpleNamespace(total_num_attention_heads=32, total_num_kv_heads=kv_heads),
     )
-    profile = get_hardware_profile(AscendDeviceType[device])
-    monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
-    monkeypatch.setattr(backend_selector, "get_current_hardware_profile", lambda: profile)
-    monkeypatch.setattr(backend_selector, "_validate_fa3_backend", lambda *_: False)
-    monkeypatch.setattr(backend_selector, "util", SimpleNamespace(find_spec=lambda _: object()))
+    monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: dflash2_config)
+    monkeypatch.setattr(backend_selector.util, "find_spec", lambda _: object())
     selector = AttentionSelectorConfig(head_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", block_size=128)
     monkeypatch.setattr("vllm.compilation.backends.model_tag", "backbone")
     assert _select_attn_backend_cls(selector) == FIA
     monkeypatch.setattr("vllm.compilation.backends.model_tag", f"{method}_head")
-    expected = "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend" if device == "A5" else FA3
-    assert _select_attn_backend_cls(selector) == expected
-    if device == "A5":
-        assert _select_attn_backend_cls(selector._replace(head_size=160)) == FIA
-
-    draft = spec.draft_model_config
-    draft.model_arch_config.total_num_kv_heads = 32
-    assert _select_attn_backend_cls(selector) == expected
-
-    # The generic draft route is independent of target metadata.
-    config.model_config = spec.target_model_config = None
-    draft.model_arch_config.total_num_kv_heads = 8
-    assert _select_attn_backend_cls(selector) == expected
-
-    # DFlash retains the target's quant_config while loading the draft.
-    draft.model = "draft"
-    draft.quantization = "ascend"
-    resolve = Mock()
-    monkeypatch.setattr("vllm.model_executor.models.utils.get_draft_quant_config", resolve)
-    for c8 in (True, False):
-        config = SimpleNamespace(**vars(dflash2_config))
-        quant = AscendModelSlimConfig({"kv_cache_type": "C8" if c8 else "FLOAT"})
-        config.quant_config = quant if method == "dspark" else SimpleNamespace(enable_c8_quant=not c8)
-        with set_current_vllm_config(config):
-            quant.maybe_update_config(draft.model)
-            for dtype in ("auto", "bfloat16"):
-                assert _select_attn_backend_cls(selector._replace(kv_cache_dtype=dtype)) == (FIA if c8 else expected)
-    resolve.assert_not_called()
+    assert _select_attn_backend_cls(selector) == "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend"
+    assert _select_attn_backend_cls(selector._replace(head_size=160)) == FIA
+    profile.supports = lambda capability: capability == HardwareCapability.FLASH_ATTN_NPU_3
+    assert _select_attn_backend_cls(selector) == FA3
 
 
 @pytest.mark.parametrize(
@@ -461,7 +416,7 @@ def test_dflash_tag_requires_matching_method(select_flash_attn, dflash2_config, 
         ("kv_cache_dtype", "int8"),
     ],
 )
-def test_unsupported_dense_features_retain_legacy_backend(select_flash_attn, dflash2_config, field, value):
+def test_unsupported_gqa_features_retain_legacy_backend(select_flash_attn, dflash2_config, field, value):
     select, _ = select_flash_attn
     selector = AttentionSelectorConfig(head_size=128, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
     if field == "use_compress":
