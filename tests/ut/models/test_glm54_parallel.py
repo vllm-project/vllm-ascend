@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 import vllm.envs as vllm_envs
-from test_glm54_model import config
 
+from tests.ut.glm54_utils import config
 from vllm_ascend.models.glm54 import config as glm54_config
 from vllm_ascend.models.glm54.config import validate_glm54_config
 from vllm_ascend.models.glm54.layout import (

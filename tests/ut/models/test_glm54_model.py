@@ -25,6 +25,7 @@ from vllm.model_executor.models.utils import PPMissingLayer, extract_layer_index
 from vllm.sequence import IntermediateTensors
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
+from tests.ut.glm54_utils import config
 from vllm_ascend.ascend_forward_context import override_mrv2_in_dummy_run
 from vllm_ascend.attention import indexer as indexer_module
 from vllm_ascend.attention import sfa_v1
@@ -76,44 +77,6 @@ def standard_device_profile(monkeypatch):
 def loop_stages_not_overlapped(monkeypatch):
     # These tests build no Ascend config, which the switch is read from: it reads as off.
     monkeypatch.setattr(glm54_config, "overlap_loop_stages", lambda *_: False)
-
-
-def config():
-    return SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=None),
-        model_config=SimpleNamespace(
-            hf_config=glm54_config.GlmLoopTextConfig(
-                first_k_dense_replace=2,
-                loop_prelude_layers=2,
-                loop_layers=2,
-                loop_coda_layers=2,
-                loop_cycles=2,
-                loop_swa_window=128,
-                num_hidden_layers=6,
-                q_lora_rank=128,
-                kv_lora_rank=512,
-                qk_rope_head_dim=64,
-                num_attention_heads=16,
-            ),
-            enforce_eager=True,
-            dtype=torch.bfloat16,
-        ),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=1,
-            pipeline_parallel_size=1,
-            data_parallel_size=1,
-            prefill_context_parallel_size=1,
-            decode_context_parallel_size=1,
-            enable_expert_parallel=False,
-            use_sequence_parallel_moe=False,
-        ),
-        cache_config=SimpleNamespace(cache_dtype="auto", enable_prefix_caching=False),
-        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE, static_forward_context={}),
-        quant_config=None,
-        speculative_config=None,
-        kv_transfer_config=None,
-        additional_config={},
-    )
 
 
 @pytest.mark.parametrize("field", ["enforce_eager", "tp_heads", "quant", "mtp", "pd", "dtype", "cache", "dbo"])
