@@ -43,7 +43,7 @@ from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffe
 
 if TYPE_CHECKING or not vllm_version_is("0.36.0"):
 
-    @dataclass(frozen=True, slots=True)
+    @dataclass(frozen=True)
     class RankSegment:
         """Global and rank-local row ranges consumed by DSA and Qwen4 PLE."""
 

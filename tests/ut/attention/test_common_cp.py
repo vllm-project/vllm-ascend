@@ -143,7 +143,6 @@ class TestDCPQReplicationConfig(unittest.TestCase):
                         ) as get_tp:
                             if model in ("sparse", "lora"):
                                 self.assertFalse(use_dcp_q_replicate(config))
-                                get_tp.assert_not_called()
                             else:
                                 self.assertIs(use_dcp_q_replicate(config), q_tp == 1)
-                                get_tp.assert_called_once_with(ParallelGroup.Q_PROJ)
+                            get_tp.assert_called_once_with(ParallelGroup.Q_PROJ)

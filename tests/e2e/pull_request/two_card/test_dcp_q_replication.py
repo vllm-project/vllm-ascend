@@ -27,6 +27,7 @@ from tests.e2e.pull_request.four_card.context_parallel.test_accuracy_v2 import (
     MAX_NUM_SEQS,
     InferenceCase,
 )
+from vllm_ascend.utils import vllm_version_is
 
 DCP_Q_REPLICATE_MLA_MODEL = "deepseek-ai/DeepSeek-V2-Lite"
 
@@ -38,8 +39,6 @@ class DCPQReplicationWorker:
 
     def check_dcp_q_replication(self, enabled: bool) -> int:
         from vllm.distributed import get_dcp_group
-
-        from vllm_ascend.utils import vllm_version_is
 
         group = get_dcp_group()
         assert group.world_size == 2
