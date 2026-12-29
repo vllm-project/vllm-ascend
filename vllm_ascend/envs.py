@@ -49,6 +49,9 @@ def _bool_env(name: str, default: bool) -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Opt-in MXFP8 verification. The default preserves the CANN layout policy.
+    "VLLM_ASCEND_SHARE_VERIFY_PLAN": lambda: _bool_env("VLLM_ASCEND_SHARE_VERIFY_PLAN", False),
+    "VLLM_ASCEND_QFA_VERIFY_LAYOUT": lambda: os.getenv("VLLM_ASCEND_QFA_VERIFY_LAYOUT", "default"),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

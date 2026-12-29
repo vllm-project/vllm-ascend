@@ -33,11 +33,11 @@ def _expand_layer_tables(
 class TableBatch:
     """Pointers refer to graph-owned, stable tables. Rebuild if storage changes."""
 
-    def __init__(self, pairs, ratio, pitch):
-        self.groups = len(pairs)
+    def __init__(self, pairs, addr, ratio, pitch):
+        self.groups = len(pairs) // 2
         self.ratio = ratio
         self.pitch = pitch
-        self.addr = tuple(t.data_ptr() for t in pairs)
+        self.addr = addr
         x, y = pairs[:2]
         self.cols = x.shape[1]
         self.src_pitch = x.stride(0)
@@ -49,7 +49,7 @@ class TableBatch:
         _expand_layer_tables[(self.cores,)](
             self.ptrs,
             rows,
-            self.groups // 2,
+            self.groups,
             self.cols,
             self.src_pitch,
             self.dst_pitch,
@@ -59,17 +59,19 @@ class TableBatch:
         )
 
 
-def map_target_tables(attn_groups, tables, backend):
+def map_target_tables(attn_groups, tables, targets):
     """Return stable output views for a compatible set, otherwise defer to vLLM."""
     entries = [
         (g, tables[i])
         for i, groups in enumerate(attn_groups)
         for g in groups
-        if getattr(g, "backend", None) is backend and g.kernel_block_size is not None
+        if id(g) in targets and g.kernel_block_size is not None
     ]
     if len(entries) < 2:
         return {}
     first, table = entries[0]
+    if table is None or table.ndim != 2 or first.kernel_block_size <= 0:
+        return {}
     rows, cols = table.shape
     ratio = first.kv_cache_spec.block_size // first.kernel_block_size
     pitch = first.kernel_block_stride or ratio
@@ -78,7 +80,7 @@ def map_target_tables(attn_groups, tables, backend):
     pairs = []
     outputs = {}
     for group, src in entries:
-        if group.kernel_block_table is None:
+        if src is None or group.kernel_block_table is None or group.kernel_block_table.ndim != 3:
             return {}
         dst = group.kernel_block_table[0, :rows, : cols * ratio]
         if (
@@ -99,18 +101,22 @@ def map_target_tables(attn_groups, tables, backend):
             return {}
         pairs.extend((src, dst))
         outputs[id(group)] = dst
+    addr = tuple(t.data_ptr() for t in pairs)
+    destinations = set(addr[1::2])
+    if len(destinations) != len(entries) or not destinations.isdisjoint(addr[::2]):
+        return {}
     owner = first.get_metadata_builder(0)
     batch = getattr(owner, "_ascend_table_batch", None)
     if (
         batch is None
-        or batch.addr != tuple(t.data_ptr() for t in pairs)
+        or batch.addr != addr
         or batch.cols != cols
         or batch.ratio != ratio
         or batch.pitch != pitch
         or batch.src_pitch != table.stride(0)
         or batch.dst_pitch != pairs[1].stride(0)
     ):
-        batch = TableBatch(pairs, ratio, pitch)
+        batch = TableBatch(pairs, addr, ratio, pitch)
         owner._ascend_table_batch = batch
     batch.run(rows)
     return outputs

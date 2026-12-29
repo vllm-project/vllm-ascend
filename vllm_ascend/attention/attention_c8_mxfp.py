@@ -26,7 +26,6 @@ shared by the backend and the model runner.
 """
 
 import math
-import os
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -40,6 +39,7 @@ from vllm.v1.attention.backend import (  # type: ignore
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend import envs
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -483,7 +483,7 @@ QFA_MASK_MODE_NO_MASK = 0
 QFA_MASK_MODE_CAUSAL = 3
 QFA_LAYOUT_TND = "TND"
 QFA_LAYOUT_N2TGD = "N2TGD"
-QFA_VERIFY_LAYOUT = os.getenv("VLLM_ASCEND_QFA_VERIFY_LAYOUT", "default")
+QFA_VERIFY_LAYOUT = envs.VLLM_ASCEND_QFA_VERIFY_LAYOUT
 QFA_LAYOUT_PA_NZ = "PA_NZ"
 # MXFP8 takes the q scale in one of two layouts, and the choice selects the
 # kernel: TND (Q_T, Q_N, D/64, 2) compiles the prefill template, N2TGD
@@ -648,7 +648,9 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             return attn_metadata.attn_mask
         return attn_metadata.attn_mask.to(torch.int8)
 
-    def _qfa_query_scale_for_layout(self, query_scale: torch.Tensor, max_seqlen_q: int) -> tuple[torch.Tensor, str]:
+    def _qfa_query_scale_for_layout(
+        self, query_scale: torch.Tensor, max_seqlen_q: int, *, decode_only: bool = False
+    ) -> tuple[torch.Tensor, str]:
         """Return the q scale in the layout that selects the right QFA kernel.
 
         TND ``(Q_T, Q_N, D/64, 2)`` compiles the prefill template; N2TGD
@@ -666,26 +668,30 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         if self.num_kv_heads == 0 or query_scale.shape[1] % self.num_kv_heads != 0:
             return query_scale, QFA_LAYOUT_TND
         group_size = query_scale.shape[1] // self.num_kv_heads
-        # Opt in only on the A5 16:1 GQA six-row verification geometry.
-        direct = (
-            QFA_VERIFY_LAYOUT == "direct"
-            and group_size == 16
-            and max_seqlen_q == 6
-            and self.num_kv_heads == 1
-            and self.head_size == 256
-        )
-        if not direct and group_size * max_seqlen_q > QFA_QSCALE_N2TGD_MAX_G_TIMES_QS:
-            return query_scale, QFA_LAYOUT_TND
+        # Above the usual crossover, only opt in to a complete verification
+        # window whose packed scale can be passed as a view without a copy.
+        extended = group_size * max_seqlen_q > QFA_QSCALE_N2TGD_MAX_G_TIMES_QS
+        if extended:
+            if QFA_VERIFY_LAYOUT != "direct" or not decode_only or max_seqlen_q <= 1:
+                return query_scale, QFA_LAYOUT_TND
+            spec = getattr(getattr(self, "vllm_config", None), "speculative_config", None)
+            if (
+                getattr(spec, "num_speculative_tokens", None) != max_seqlen_q - 1
+                or query_scale.shape[1] != self.num_heads
+                or group_size != self.num_heads
+                or not query_scale.is_contiguous()
+            ):
+                return query_scale, QFA_LAYOUT_TND
+            # The group spans the complete head axis, so N2 is a singleton.
+            return query_scale.view(torch.uint8).unsqueeze(0), QFA_LAYOUT_N2TGD
         # Permute through a uint8 byte view: float8 transpose/contiguous fall
         # back to AICPU. _run_qfa bitcasts back to E8M0 at the call boundary.
         scale_bytes = query_scale.view(torch.uint8)
         num_tokens = scale_bytes.shape[0]
-        n2tgd = (
-            scale_bytes.view(num_tokens, self.num_kv_heads, group_size, *scale_bytes.shape[2:])
-            .permute(1, 0, 2, 3, 4)
-            .contiguous()
+        n2tgd = scale_bytes.view(num_tokens, self.num_kv_heads, group_size, *scale_bytes.shape[2:]).permute(
+            1, 0, 2, 3, 4
         )
-        return n2tgd, QFA_LAYOUT_N2TGD
+        return n2tgd.contiguous(), QFA_LAYOUT_N2TGD
 
     def _run_qfa(
         self,
@@ -814,7 +820,11 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
 
         # Both operators have to agree on the q scale layout: it is what
         # picks the kernel, and the metadata plan is computed for that kernel.
-        query_scale, layout_q_descale = self._qfa_query_scale_for_layout(query_scale, max_seqlen_q)
+        query_scale, layout_q_descale = self._qfa_query_scale_for_layout(
+            query_scale,
+            max_seqlen_q,
+            decode_only=QFA_VERIFY_LAYOUT == "direct" and getattr(attn_metadata, "num_prefills", None) == 0,
+        )
 
         qfa_metadata = self._get_qfa_metadata(
             attn_metadata,

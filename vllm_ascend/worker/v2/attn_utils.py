@@ -19,7 +19,6 @@
 
 
 import math
-import os
 from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
@@ -61,10 +60,11 @@ from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, layer_kernel_block_size, select_common_block_size
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec
-from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder, AscendAttentionState, AscendMetadata
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
@@ -238,6 +238,9 @@ def initialize_kernel_block_table_buffers(
         group.kernel_block_table = expanded
 
 
+SHARE_VERIFY_PLAN = envs.VLLM_ASCEND_SHARE_VERIFY_PLAN
+
+
 def build_attn_metadata(
     *,
     attn_groups: list[list[AttentionGroup]],
@@ -351,25 +354,18 @@ def build_attn_metadata(
         slot_mapping_rows if slot_mapping_rows is not None else slot_mappings
     )
     kv_cache_groups = kv_cache_config.kv_cache_groups
-    # Scope sharing to one build (one capture or eager step). K-scale
-    # slots, block tables and per-layer cache views stay group-specific.
-    qfa_plans = {} if os.getenv("VLLM_ASCEND_SHARE_VERIFY_PLAN") == "1" else None
-    decode_templates = {}
-    mapped_tables = {}
-    share_decode = (
-        qfa_plans is not None
-        and not for_cudagraph_capture
-        and common_metadata_callback is None
-        and len(kv_cache_groups) > 1
-        and active_seq_lens.device.type == "npu"
-        and pcp_context is None
-    )
-    if share_decode:
-        from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackend
-        from vllm_ascend.worker.v2.batched_tables import map_target_tables
+    verify = None
+    if SHARE_VERIFY_PLAN and len(kv_cache_groups) > 1 and pcp_context is None:
+        from vllm_ascend.worker.v2.qfa_verify import QFAVerifyStep
 
-        if full_graph_mode:
-            mapped_tables = map_target_tables(attn_groups, block_tables, AscendC8MXFPAttentionBackend)
+        verify = QFAVerifyStep.create(
+            attn_groups,
+            block_tables,
+            query_start_loc_gpu,
+            active_seq_lens,
+            reuse=not for_cudagraph_capture and common_metadata_callback is None,
+            full_graph=full_graph_mode,
+        )
     global_groups = kv_cache_config.global_kv_cache_groups
     tq_groups = global_groups or kv_cache_groups
     batch_tq_slots = uses_turboquant_groups(tq_groups)
@@ -553,75 +549,26 @@ def build_attn_metadata(
                         attn_group._with_kernel_block_table(variant_common),
                         **attn_metadata_extra_kwargs,
                     )
+                elif (
+                    verify is not None
+                    and variant_common is common_attn_metadata
+                    and verify.can_reuse(attn_group, variant_common, attn_metadata_extra_kwargs)
+                ):
+                    metadata = verify.build(attn_group, attn_metadata_builder, variant_common)
                 else:
                     if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
                         attn_metadata_extra_kwargs["num_actual_reqs"] = num_actual_reqs
-                    builder = attn_metadata_builder
-                    key = None
-                    if (
-                        share_decode
-                        and not attn_metadata_extra_kwargs
-                        and backend is AscendC8MXFPAttentionBackend
-                        and isinstance(builder, AscendAttentionMetadataBuilder)
-                        and type(builder).build is AscendAttentionMetadataBuilder.build
-                        and type(builder)._split_decodes_and_prefills
-                        is AscendAttentionMetadataBuilder._split_decodes_and_prefills
-                        and builder.metadata_cls is AscendMetadata
-                        and variant_common is common_attn_metadata
-                        and variant_common.seq_lens is active_seq_lens
-                        and variant_common.block_table_tensor is not None
-                        and builder.speculative_config is not None
-                        and builder.speculative_config.speculator_config.parallel_drafting
-                    ):
-                        key = (
-                            type(builder),
-                            id(builder.vllm_config),
-                            getattr(builder, "device_only_qfa_lengths", False),
-                            builder.decode_threshold,
-                            group_causal,
-                            id(common_is_prefilling),
-                        )
-                    template = decode_templates.get(key)
-                    if template is None:
-                        if id(attn_group) in mapped_tables and variant_common.block_table_tensor is block_table:
-                            metadata = builder.build(
-                                0,
-                                replace(variant_common, block_table_tensor=mapped_tables[id(attn_group)]),
-                                **attn_metadata_extra_kwargs,
-                            )
-                        else:
-                            metadata = attn_group.build_metadata(
-                                common_prefix_len=0, common_attn_metadata=variant_common, **attn_metadata_extra_kwargs
-                            )
-                        if (
-                            key is not None
-                            and metadata.num_prefills == 0
-                            and metadata.seq_lens is active_seq_lens
-                            and metadata.block_tables.shape[0] == block_table.shape[0]
-                        ):
-                            decode_templates[key] = metadata
-                    else:
-                        # Mapping and all writable per-layer objects stay independent.
-                        metadata = copy(template)
-                        metadata.block_tables = mapped_tables.get(id(attn_group))
-                        if metadata.block_tables is None:
-                            metadata.block_tables = attn_group.map_to_kernel_block_table(block_table)
-                        metadata.slot_mapping = slot_mapping[:num_actual_tokens]
-                        if template.seq_lens_list is not None:
-                            metadata.seq_lens_list = template.seq_lens_list.copy()
-                        metadata.actual_seq_lengths_q = template.actual_seq_lengths_q.copy()
-                        metadata.qfa_metadata_cache = {}
+                    metadata = attn_group.build_metadata(
+                        common_prefix_len=0,
+                        common_attn_metadata=variant_common,
+                        **attn_metadata_extra_kwargs,
+                    )
                 if is_dsa_builder:
                     # Preserve sharing even if a builder replaces one of the
                     # dictionaries while constructing its metadata.
                     common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
-                if (
-                    qfa_plans is not None
-                    and getattr(metadata, "query_start_loc_gpu", None) is query_start_loc_gpu
-                    and getattr(metadata, "seq_lens_gpu", None) is active_seq_lens
-                    and hasattr(metadata, "qfa_metadata_cache")
-                ):
-                    metadata.qfa_metadata_cache["verify_plans"] = qfa_plans
+                if verify is not None:
+                    verify.attach(attn_group, metadata)
                 for layer_name in variant_names:
                     attn_metadata[layer_name] = metadata
     # Builders queue compatible SWA groups so one launch can refresh their persistent
