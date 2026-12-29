@@ -99,10 +99,11 @@ def _check_capture(rank, config, comm_type, expected, shards, *, sp=False, pre_m
         _EXTRA_CTX.num_tokens = expected.shape[0]
         _EXTRA_CTX.padded_num_tokens = sum(shard.shape[0] for shard in shards)
         _EXTRA_CTX.moe_comm_method = SimpleNamespace(
+            moe_config=SimpleNamespace(pcp_size=1),
             prepare_finalize=SimpleNamespace(
                 replace_allreduce=sp,
                 num_tokens=pre_mc2_rows if sp else expected.shape[0],
-            )
+            ),
         )
         capturer = RoutedExpertsCapturer.__new__(RoutedExpertsCapturer)
         capturer.device_buffer = torch.full((16, 1, 2), -1, dtype=torch.int32, device="npu")
