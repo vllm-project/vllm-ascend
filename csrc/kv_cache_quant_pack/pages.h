@@ -10,7 +10,7 @@ constexpr uint32_t MAX_ROWS = 8;  // Rows in one vector tile.
 constexpr uint32_t MAX_N = MAX_ROWS * WIDTH;
 
 // Direct launches consume the host pointer list here. A short span runs
-// alone. The separate Long table entry point reads device addresses on-chip.
+// alone. The separate G16 table entry point reads device addresses on-chip.
 struct PageBatch {
   uint8_t* pages[MAX_PAGES];
   uint32_t rows;

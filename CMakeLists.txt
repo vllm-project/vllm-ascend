@@ -248,7 +248,7 @@ endif()
 target_link_options(vllm_ascend_C PRIVATE "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/_cann_ops_custom/vendors/custom_transformer/op_api/lib")
 
 if(SOC_VERSION MATCHES "^ascend910b")
-  add_subdirectory(csrc/a2_mx_kv)
+  add_subdirectory(csrc/kv_cache_quant_pack)
 endif()
 
 # A3 shared host Engram uses the optional CANN Fabric-handle API.
