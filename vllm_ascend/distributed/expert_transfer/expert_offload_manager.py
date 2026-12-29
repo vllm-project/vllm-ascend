@@ -833,9 +833,6 @@ def initialize_expert_offload(runner: NPUModelRunner) -> None:
     """Attach the manager and account for the shared pool after native loading."""
     expert_offload_manager = ExpertOffloadManager()
     memory_allocated_before = torch.npu.memory_allocated(runner.device)
-    options = runner.ascend_config.expert_offload_config
-    expert_offload_manager.full_pool.prefetch_enabled = options.prefetch_enabled
-    expert_offload_manager.full_pool.wrap_prefetch = options.wrap_prefetch
     runner.model._expert_offload_manager = expert_offload_manager
     expert_offload_manager.initialize(runner.model)
     expert_offload_manager.initialize_dspark_expert_pool(runner)

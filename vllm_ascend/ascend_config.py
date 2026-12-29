@@ -730,8 +730,6 @@ class ExpertOffloadConfig:
     protected_positions: int | None = None
     suffix_experts: int | None = None
     prefill_host_allocator: Literal["torch", "memfabric"] = "torch"
-    prefetch_enabled: bool = True
-    wrap_prefetch: bool = True
 
     @model_validator(mode="after")
     def _validate_capacity(self):

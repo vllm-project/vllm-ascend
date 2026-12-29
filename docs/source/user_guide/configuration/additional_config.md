@@ -121,14 +121,15 @@ For a complete example and interaction with other output paths, see
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
-The worker selects its expert layout before loading weights. Only a dedicated
-prefill worker with `kv_role="kv_producer"` uses fixed placement across EP
-ranks. This path requires Model Runner V2 and `--enforce-eager`.
+Dedicated prefill workers (`kv_role="kv_producer"`) use fixed expert placement across EP ranks.
+This requires Model Runner V2 and `--enforce-eager`.
 
-Workers with no KV role or `kv_role="kv_both"` use the dynamic cache for
-mixed prefill and decode on a single Ascend 950.
-This path requires compatible quantized experts and does not support tensor,
-data, pipeline, expert or context parallelism. Dedicated KV consumers are unsupported.
+Workers with no KV role or `kv_role="kv_both"` use a dynamic cache for mixed prefill and decode on one Ascend 950.
+This requires compatible quantized experts and excludes tensor, data, pipeline, expert and context parallelism.
+Dedicated KV consumers are unsupported.
+
+Both layouts prefetch experts automatically during prefill. Workers with more than two MoE layers also
+prefetch layers 0 and 1 for the next batch. Dynamic workers wait for outstanding copies before decode.
 
 See the [MoE Expert Offload Guide](../feature_guide/moe_expert_offload.md)
 for a complete launch command, verification steps, and memory tuning.
@@ -136,9 +137,7 @@ for a complete launch command, verification steps, and memory tuning.
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | `enabled` | bool | `false` | Enable expert-weight offload. |
-| `prefill_host_allocator` | str | `"torch"` | For fixed placement, use Torch pinned memory and asynchronous ACL copies, or `"memfabric"` for a HugeTLB pool and AICPU sparse copies. |
-| `prefetch_enabled` | bool | `true` | Overlap expert transfers with prefill computation. |
-| `wrap_prefetch` | bool | `true` | With prefetch enabled and more than two layers, prefetch layers 0 and 1 for the next batch. Dynamic decode waits for outstanding copies. |
+| `prefill_host_allocator` | str | `"torch"` | `"torch"` uses pinned memory and asynchronous ACL copies. `"memfabric"` uses a HugeTLB pool and AICPU sparse copies. Startup fails if you select `"memfabric"` without `kv_role="kv_producer"`. |
 | `num_device_experts` | int or null | `null` | Required when enabled. For `E` local experts per layer, keep `S` resident on each rank. Fixed placement requires `0 < S < E`. Dynamic caching requires `top_k <= S < E`. |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
@@ -150,8 +149,7 @@ The following example reserves 84 slots per layer.
 --additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":84}}'
 ```
 
-If Torch cannot allocate enough pinned memory, startup stops. On dedicated
-prefill workers you can switch to `prefill_host_allocator="memfabric"`.
+If Torch pinned memory allocation fails at startup, dedicated prefill workers can use `prefill_host_allocator="memfabric"`.
 Install the memfabric LOCAL/AICPU runtime and its AICPU kernels on each worker.
 Before starting the workers, reserve 2 MiB HugeTLB pages on each host for all
 local ranks and set `MF_HYBM_ENABLE_4K_PAGE=0` in the worker environment.

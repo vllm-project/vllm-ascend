@@ -66,6 +66,8 @@ def validate_expert_offload_config(
             raise ValueError("prefill expert offload requires eager execution (--enforce-eager)")
         return
 
+    if expert_offload_config.prefill_host_allocator != "torch":
+        raise ValueError('prefill_host_allocator="memfabric" requires kv_role="kv_producer"')
     if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
         raise ValueError("expert offload currently requires Ascend 950 (A5) hardware")
     if not vllm_config.model_config.enforce_eager:
