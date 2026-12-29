@@ -321,7 +321,15 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
                 layer.tree_state = self.tree
                 self.tree.gdn_layers.append(layer)
             elif isinstance(layer, AscendPLELayer):
-                transaction = Qwen4PLETreeTransaction(self.tree)
+                if tree_config.ple_fused_convolution:
+                    taps = layer.conv1d.weight.shape[-1]
+                    dilation = layer.short_conv_dilation
+                    if not 2 <= taps <= 4 or type(dilation) is not int or not 1 <= dilation <= 3:
+                        raise ValueError("Fused tree PLE requires kernel2..4 and dilation1..3")
+                transaction = Qwen4PLETreeTransaction(
+                    self.tree,
+                    use_fused_convolution=tree_config.ple_fused_convolution,
+                )
                 transaction.layer_prefix = layer.prefix
                 layer.tree_transaction = transaction
                 self.tree.ple_transactions.append(transaction)

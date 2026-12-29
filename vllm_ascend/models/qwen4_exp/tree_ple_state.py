@@ -11,8 +11,11 @@ from .tree_ple import accepted_ple_prefix, tree_ple_convolution
 
 
 class Qwen4PLETreeTransaction:
-    def __init__(self, tree):
+    def __init__(self, tree, *, use_fused_convolution=False):
+        if type(use_fused_convolution) is not bool:
+            raise ValueError("use_fused_convolution must be bool")
         self.tree = tree
+        self.use_fused_convolution = use_fused_convolution
         self.pending = []
 
     def verify_reference(
@@ -68,6 +71,25 @@ class Qwen4PLETreeTransaction:
         for name, value in updates.items():
             setattr(view, name, value)
         return view
+
+    def _tree_output(self, layer, inputs, parents, prefix, weights, residual, outer_residual):
+        """Compute once; fused output already contains both residual additions."""
+        if self.use_fused_convolution:
+            from vllm_ascend.ops.ple_tree_triton import tree_ple_fused
+
+            return tree_ple_fused(
+                inputs,
+                parents,
+                prefix,
+                weights,
+                layer.short_conv_dilation,
+                residual=residual.unsqueeze(0) if outer_residual is not None else None,
+                outer_residual=outer_residual.unsqueeze(0) if outer_residual is not None else None,
+            )[0]
+        output = tree_ple_convolution(inputs, parents, prefix, weights, layer.short_conv_dilation)[0]
+        if outer_residual is not None:
+            output = outer_residual + (residual + output).to(residual.dtype)
+        return output
 
     def verify(self, layer, dispatch, *, inputs, residual, outer_residual, metadata, conv_state, conv_weights):
         """Dispatch ordinary rows once; tree rows never enter stock spec conv.
@@ -160,9 +182,15 @@ class Qwen4PLETreeTransaction:
                 )
             x = inputs[start:stop].unsqueeze(0).clone()
             parents = tree.batch.spec_tree_parents[row : row + 1, : stop - start].long()
-            output = tree_ple_convolution(x, parents, prefix, conv_weights, layer.short_conv_dilation)[0]
-            if outer_residual is not None:
-                output = outer_residual[start:stop] + (residual[start:stop] + output).to(residual.dtype)
+            output = self._tree_output(
+                layer,
+                x,
+                parents,
+                prefix,
+                conv_weights,
+                residual[start:stop],
+                None if outer_residual is None else outer_residual[start:stop],
+            )
             residual[start:stop].copy_(output)
             self.pending.append((row, slot, prefix, x, conv_state))
 

@@ -689,3 +689,31 @@ contract and rebuild caches; do not reuse cached pages or persisted APC objects
 created with a different ring capacity. The reservation increases raw-ring memory
 and can affect attention block-size alignment; measure these effects separately
 from speculative decoding benefits.
+
+
+## Experimental fused MTP-tree PLE convolution
+
+`tree_spec_config.ple_fused_convolution` is a strict boolean, default `false`.
+For supported eager BF16 MTP trees, opting in replaces only the PLE tree output
+calculation with the separate single-launch candidate. Existing history gathering
+and APC/accepted-path commit remain unchanged. With an outer residual, the
+operator includes both residual additions; callers do not add them a second time.
+Without an outer residual it returns activated convolution, preserving prior
+transaction semantics. Other rows continue through the existing dispatcher.
+
+The candidate supports positive BNC, BF16 inputs/history/weights, integer parents,
+kernel sizes2..4 and dilation1..3. Unsupported static kernel/dilation settings
+are rejected at tree initialization, and the operator rejects unsupported runtime
+shape/dtype/device combinations. No silent Torch fallback is used when enabled.
+This caller option is preparation for validation: the kernel's complete planned
+validation and whole-model lifecycle/performance checks must finish before use.
+Default-off requests keep the existing Torch tree path.
+
+
+The MTP-only check is a temporary caller-validation scope, not a limitation of
+this tree kernel's arbitrary-parent topology. Future Qwen4 DFlash tree execution
+also needs this PLE operator; extending the option requires explicit DFlash
+capability/metadata, lifecycle and acceptance-commit validation before relaxing
+the configuration guard. Existing `tree_spec_config` fields, including any
+`gdn_fused_preprocessing` and normalization parameters, must be retained when
+integrating this independent patch.

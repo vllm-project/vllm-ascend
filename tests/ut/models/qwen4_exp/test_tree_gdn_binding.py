@@ -76,7 +76,7 @@ class TreeGDNBindingTest(unittest.TestCase):
             AscendPLELayer=AscendPLE,
             AscendQwen4ExpQSAAttention=QSA,
             Qwen4TreeState=Tree,
-            Qwen4PLETreeTransaction=lambda tree: SimpleNamespace(tree=tree),
+            Qwen4PLETreeTransaction=lambda tree, **kwargs: SimpleNamespace(tree=tree, **kwargs),
         )
         exec(compile(ast.Module(body=[method], type_ignores=[]), "<tree initializer>", "exec"), namespace)
         self.initialize = namespace["_initialize_qwen4_tree"]
@@ -88,14 +88,20 @@ class TreeGDNBindingTest(unittest.TestCase):
         layer.prefix = prefix
         return layer
 
-    def bind(self, layers):
+    def bind(self, layers, ple_fused=False):
         state = SimpleNamespace(uses_ngram_embedding=False)
         config = SimpleNamespace(
             model_config=SimpleNamespace(enforce_eager=True),
             speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=1),
             num_speculative_tokens=1,
         )
-        self.initialize(state, config, SimpleNamespace(modules=lambda: iter(layers)), None, None)
+        self.initialize(
+            state,
+            config,
+            SimpleNamespace(modules=lambda: iter(layers)),
+            None,
+            SimpleNamespace(ple_fused_convolution=ple_fused),
+        )
         return state.tree
 
     def test_patched_upstream_and_ascend_bind_same_target_tree(self):
@@ -128,6 +134,20 @@ class TreeGDNBindingTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.bind([layer])
                 self.assertFalse(hasattr(layer, "tree_state"))
+
+    def test_fused_ple_opt_in_is_forwarded_and_static_contract_rejected(self):
+        for taps, dilation, valid in ((4, 3, True), (1, 3, False), (5, 3, False), (4, 0, False), (4, 4, False)):
+            with self.subTest(taps=taps, dilation=dilation):
+                gdn = self.layer(self.qwen, "target.linear_attn")
+                ple = self.layer(self.ple, "target.ple")
+                ple.conv1d = SimpleNamespace(weight=SimpleNamespace(shape=(8192, 1, taps)))
+                ple.short_conv_dilation = dilation
+                if valid:
+                    tree = self.bind([gdn, ple], ple_fused=True)
+                    self.assertTrue(tree.ple_transactions[0].use_fused_convolution)
+                else:
+                    with self.assertRaisesRegex(ValueError, "kernel2..4"):
+                        self.bind([gdn, ple], ple_fused=True)
 
     def test_duplicate_prefix_rejected(self):
         with self.assertRaisesRegex(ValueError, "prefixes must be unique"):
