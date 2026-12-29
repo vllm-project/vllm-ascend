@@ -1,7 +1,6 @@
 from collections.abc import Callable, Hashable
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, replace
-from functools import cache, partial
 from importlib.util import find_spec
 from typing import Any
 
@@ -14,7 +13,6 @@ from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.forward_context import get_forward_context
-from vllm.logger import logger
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.platform_utils import is_pin_memory_available
@@ -58,8 +56,9 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.ops.quant_lightning_indexer import QuantLightningIndexerPrefill
 from vllm_ascend.ops.rotary_embedding import apply_indexer_rope, get_cos_and_sin_mla
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
@@ -87,21 +86,6 @@ def _indexer_qk_stream() -> torch.npu.Stream:
     if _INDEXER_QK_STREAM is None:
         _INDEXER_QK_STREAM = torch_npu.npu.Stream()
     return _INDEXER_QK_STREAM
-
-
-@cache
-def _load_glm_prefill_qli() -> Callable | None:
-    try:
-        from flashinfer import quant_lightning_indexer
-        from flashinfer.runtime import current_hardware
-        from flashinfer.runtime.runner import selected_runner
-
-        kernel_id = f"ascendc/attention/quant_lightning_indexer/native/{current_hardware().soc_model}"
-        selected_runner(kernel_id, prepare=True)
-        return partial(quant_lightning_indexer, kernel_id=kernel_id)
-    except (ImportError, OSError, RuntimeError, ValueError, AttributeError, TypeError, KeyError) as exc:
-        logger.info_once("FlashInfer GLM QLI unavailable, using torch_npu: %s", exc)
-        return None
 
 
 # Slots of the k / scale caches inside an indexer's own ``k_cache.kv_cache``
@@ -348,6 +332,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         scale_shape = (*prefix, spec.scale_dim // 2, 2) if spec.cache_sparse_li_c4 else (*prefix, spec.scale_dim)
         return (key_shape, scale_shape), (spec.dtype, spec.scale_dtype)
 
+    _prefill_qli: QuantLightningIndexerPrefill | None = None
+
     # Bare annotations only: the buffers themselves are registered per instance
     # in ``__init__`` and stay ``None`` until ``process_weights_after_loading``
     # fills them. A class-level ``= None`` default would shadow the registered
@@ -425,7 +411,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         vllm_config = get_current_vllm_config()
         self.enable_sparse_li_c8, self.enable_sparse_li_c4 = self._resolve_cache_quantization(vllm_config)
         if self.enable_sparse_li_c8:
-            self.c8_k_cache_dtype = kv_cache_dtype_str_to_dtype(
+            self.c8_k_cache_dtype: torch.dtype = kv_cache_dtype_str_to_dtype(
                 vllm_config.attention_config.indexer_kv_dtype,
                 vllm_config.model_config,
             )
@@ -455,16 +441,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         # Match the builder's physical PCP setting even for replicated drafts.
         # Step metadata decides whether to gather or trim to the live cache rows.
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-        if (
-            model_type == "glm_moe_dsa"
-            and vllm_config.parallel_config.decode_context_parallel_size == 1
-            and self.enable_sparse_li_c8
-            and self.c8_k_cache_dtype == torch.int8
-            and (self.n_head, self.head_dim, self.topk_tokens) == (32, 128, 2048)
-            and get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.STANDARD
-        ):
-            self._flashinfer_qli = _load_glm_prefill_qli()
-
         self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self._use_fused_cache_store = (
             self.supports_fused_cache_store()
@@ -477,6 +453,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._local_topk = False
         # Keep the config reference so the indexer sees the interleave resolved by EngineCore.
         self._parallel_config = vllm_config.parallel_config
+        self._prefill_qli = QuantLightningIndexerPrefill.for_layer(self, model_type)
         if self._sharded_dcp:
             from vllm_ascend.attention.context_parallel.sharded_indexer import MAX_EXACT_FLOAT32_INTEGER
 
@@ -1045,50 +1022,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             cache[key] = cached
         return cached[1:]
 
-    _flashinfer_qli: Callable | None = None
-
-    def _try_flashinfer_qli(self, query, query_scale, query_shape, weights, kv_cache, metadata):
-        """Use Arch22 SplitKFast only for pure PCP prefill with PA128 caches."""
-        if (
-            self._flashinfer_qli is None
-            or not metadata.pcp_partitioned
-            or metadata.num_decode_tokens
-            or metadata.query_start_loc is None
-            or torch.npu.is_current_stream_capturing()
-        ):
-            return None
-
-        # Arch22 allows padding between pages, but not within a page.
-        key = kv_cache[INDEXER_K_CACHE_SLOT]
-        key_scale = kv_cache[INDEXER_SCALE_CACHE_SLOT].squeeze(2)
-        if (
-            key.shape[1:] != (128, 1, 128)
-            or key.stride()[1:] != (128, 128, 1)
-            or key.stride(0) < 128 * 128
-            or key.stride(0) % 32
-            or key_scale.shape != (key.shape[0], 128, 1)
-            or key_scale.stride()[1:] != (1, 1)
-            or key_scale.stride(0) < 128
-            or key_scale.stride(0) % 16
-        ):
-            return None
-
-        # FlashInfer takes B+1 cumulative offsets including zero. The native
-        # torch_npu op takes B end offsets. Keep paged cache views zero-copy.
-        indices, _ = self._flashinfer_qli(
-            query.contiguous().view(query_shape),
-            key,
-            weights.to(torch.float16).contiguous(),
-            query_scale.contiguous().view(query_shape[:-1]),
-            key_scale,
-            metadata.query_start_loc.contiguous(),
-            metadata.actual_seq_lengths_key.contiguous(),
-            metadata.block_table.contiguous(),
-            topk=self.topk_tokens,
-            mask_mode=3,
-        )
-        return indices
-
     def _forward_q(
         self,
         hidden_states: torch.Tensor,
@@ -1383,10 +1316,12 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 return_local=self._local_topk,
                 visible_lengths=pack_visible_lengths,
             )
-        indices = self._try_flashinfer_qli(q_li, q_li_scale, q_li_shape_ori, weights, kv_cache, indexer_metadata)
-        if indices is not None:
-            return indices
-        return DeviceOperator.indexer_select_post_process(
+        select_topk = DeviceOperator.indexer_select_post_process
+        if self._prefill_qli is not None:
+            select_topk = self._prefill_qli.select(
+                indexer_metadata, kv_cache[INDEXER_K_CACHE_SLOT], kv_cache[INDEXER_SCALE_CACHE_SLOT]
+            )
+        return select_topk(
             q_li,
             q_li_scale,
             q_li_shape_ori,
