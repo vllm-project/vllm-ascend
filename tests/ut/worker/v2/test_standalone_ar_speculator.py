@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
-
 from vllm_ascend.worker.v2.spec_decode.standalone_ar import speculator as module
 
 
@@ -52,7 +51,6 @@ def test_correction_token_is_counted_once_in_standalone_attention(step, target_b
 
 def test_init_replaces_input_buffers_with_ascend_buffers():
     from vllm.v1.worker.gpu.input_batch import InputBuffers
-
     from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
 
     def fake_parent_init(self, vllm_config, device):
@@ -62,9 +60,7 @@ def test_init_replaces_input_buffers_with_ascend_buffers():
 
     device = torch.device("cpu")
     with patch.object(module.StandaloneARSpeculator, "__init__", fake_parent_init):
-        speculator = module.AscendStandaloneARSpeculator(
-            vllm_config=SimpleNamespace(), device=device
-        )
+        speculator = module.AscendStandaloneARSpeculator(vllm_config=SimpleNamespace(), device=device)
 
     assert isinstance(speculator.input_buffers, AscendInputBuffers)
     assert speculator.input_buffers.max_num_reqs == 4
