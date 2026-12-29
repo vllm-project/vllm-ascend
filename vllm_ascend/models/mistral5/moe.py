@@ -3,12 +3,12 @@ import torch
 import torch_npu
 from torch import nn
 from vllm.distributed import get_tensor_model_parallel_world_size, tensor_model_parallel_all_reduce
-from vllm.models.mistral.mistral5.nvidia.mlp import ClampedReLU2FeedForward  # type: ignore[import-not-found]
 
 from .ops import combine_tokens, route_tokens, routed_clamped_relu2
+from .upstream import mlp
 
 
-class NanoFFN(ClampedReLU2FeedForward):
+class NanoFFN(mlp.ClampedReLU2FeedForward):
     def forward(self, hidden_states):
         x, _ = self.w1(hidden_states)
         # Dense and shared FFNs cast after squaring. Routed experts round before ReLU.

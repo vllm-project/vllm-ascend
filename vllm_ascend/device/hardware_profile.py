@@ -128,6 +128,8 @@ class HardwareCapability(Enum):
     # Enable the FP8/C8 attention KV-cache ABI and matching attention preprocess paths.
     # This is not a general statement that every FP8 operation is supported.
     FP8_ATTENTION = auto()
+    # Nano BF16 LI/SFA with per-vector E4M3 rounding emulated in FP32.
+    NANO_SOFTWARE_INDEX_ROUNDING = auto()
     # Fused mapped-Host refill and sparse attention for packed C8 HiSparse decode.
     HISPARSE_C8_OVERLAP = auto()
     CROSS_DP_HBM_ENGRAM = auto()
@@ -494,6 +496,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             capabilities=_STANDARD_CAPABILITIES
             | {
                 HardwareCapability.FLASH_ATTN_NPU_3,
+                HardwareCapability.NANO_SOFTWARE_INDEX_ROUNDING,
                 HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
                 HardwareCapability.ENGRAM_ROTATED_GATE,
                 HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
