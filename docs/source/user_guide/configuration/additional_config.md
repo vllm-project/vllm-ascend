@@ -74,6 +74,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
+| `enable_packed_int8_engram` | bool | `False` | Set to `true` to pack local INT8 G16 Engram tables for HY4 Flash on Ascend 950 with Triton, CPU offload and TP=1. Applies at checkpoint load for colocated serving and decode consumers. See [packed rows](#packed-int8-engram-rows). |
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
@@ -167,6 +168,22 @@ profiling, and incompatible routers use native routing.
 
 For the algorithm, input constraints, and tests, see the
 [expert-pool operator document](https://github.com/vllm-project/vllm-ascend/blob/159767fb7d15bdc21002737c459fe35d1fb4535c/vllm_ascend/ops/triton/docs/deepseek_expert_pool.md).
+
+<span id="packed-int8-engram-rows"></span>**Packed INT8 Engram rows**
+
+For HY4 Flash, use `--engram-config '{"cpu_offload":true}'` with
+`--additional-config '{"enable_packed_int8_engram":true}'` to read a row and its
+scales together. Local DP shared memory is supported. This option requires
+checkpoint weights and cannot be combined with a shared Engram pool or a
+prefill-only producer. Reload the model with the option omitted or set to
+`false` to restore separate tables. The checkpoint stays unchanged.
+
+Packing applies to 16 heads with 96 INT8 channels per head and FP32 scales
+for groups of 16 channels. Budget 128 bytes per row instead of 120 (+6.67%).
+When using DP shared memory, allow for the extra bytes in `/dev/shm`.
+Other layouts retain separate tables. If the loader discovers a different
+group size after loading the codes, both allocations can coexist temporarily
+during conversion (224 bytes per row for that layer).
 
 <span id="engram_config"></span>**engram_config: local storage and shared pools**
 

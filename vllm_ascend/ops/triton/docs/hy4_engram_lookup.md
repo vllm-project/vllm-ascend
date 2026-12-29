@@ -14,6 +14,8 @@ Public host interfaces, including optional defaults and keyword-only controls:
 
 ```text
 try_gather_decode_engram_rows(hashes, weight_ptrs, vocab_ends, outputs, *, scale_ptrs=None)
+try_gather_decode_engram_rows_packed128(hashes, weight_ptrs, vocab_ends, outputs, *, chunk_rows)
+gather_engram_rows_packed128(hashes, ptrs, vocab_end, *, chunk_rows, out=None)
 gather_flash_engram_rows(hashes, weight_ptrs, scale_ptrs, head_start, head_end, vocab_start, vocab_end, *, width, chunk_rows, contiguous_bf16, out=None, int8_group=0)
 fused_lookup_norm(source, hashes, gamma, epsilon, output_dtype)
 apply_lookup_norm(rows, gamma, dtype, eps, *, inverse=None)
@@ -27,7 +29,7 @@ The table groups parameters shared by the interfaces above; a parameter belongs 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | hashes, ids | Input | Global checkpoint row IDs [T,H] or [L,T,H]; invalid/shard-excluded IDs are masked according to entry | Integer | Explicit row/head strides |
-| weight_ptrs, scale_ptrs, codes_ptrs | Input | NPU address tables pointing to live registered read-only host chunks | INT64 pointer tables | Contiguous ND |
+| weight_ptrs, scale_ptrs, codes_ptrs, ptrs | Input | NPU address tables pointing to live registered read-only host chunks | INT64 pointer tables | Contiguous ND |
 | head_start, head_end, local_heads, vocab_start, vocab_end, vocab_ends | Attribute/Input | Head and vocabulary shard boundaries | int / per-layer ends | N/A |
 | width, chunk_rows, group_size, int8_group, contiguous_bf16, row_fp8, clamp_ids, mask_shard | Attribute | Embedding dimension, chunk/quantization geometry and explicit mapped-row modes | int / bool | N/A |
 | source, outputs, out, output, rows, x | Input/Output | Stacked rows, scatter destinations, optional gather destination or RMSNorm activations | BF16/FP32 as selected | [L,T,H,D], [T,H,D] or flattened norm rows |
@@ -40,12 +42,33 @@ The table groups parameters shared by the interfaces above; a parameter belongs 
 
 Read-only host mappings and their scale buffers must remain registered through all outstanding NPU reads and graph replays. A raw INT8 pointer is not a BF16 table: weight and scales are both required with the correct group size. The four-layer optimized gather/scatter paths require exactly four compatible layers. The HY4-local lookup and RMSNorm kernels are isolated from the unchanged public engram_lookup.py and layernorm_gated.py. Normalization controls and row masks must agree with the allocated output shape; inspect each public signature for optional defaults.
 
+### Packed INT8 G16 rows
+
+With `enable_packed_int8_engram`, each TP=1 mapped row holds 96 signed
+INT8 codes, six FP32 scales in their original bit representation and eight
+padding bytes. The loader exposes two strided parameter views backed by one
+registered allocation. Pass its single pointer table per layer to the packed
+wrappers only. They read 32 consecutive INT32 words per row, unpack signed
+bytes and multiply by the scale for each group of 16 channels.
+
+The four-layer wrapper accepts INT32 hashes of shape `[4,T,16]` with unit
+head stride and token stride 16. It respects the layer stride of a sliced
+graph buffer. It returns `False` without writes on incompatible inputs.
+The single-layer wrapper takes INT32 or INT64 hashes of shape `[T,16]` and
+returns `out` or a newly allocated tensor. Both write contiguous FP32
+`[T,16,96]` outputs per layer and zero rows for IDs outside `[0,vocab_end)`.
+An empty token dimension skips the launch. In colocated serving, eager
+prefill uses the single-layer wrapper.
+
 ### JIT specialization and graph lifetime
 
 | Kernel/helper | Explicit compile-time arguments | Decorator controls |
 | --- | --- | --- |
 | `_read_batched_bf16_rows` | `HASH_STRIDE`, `HEAD_START`, `HEADS`, `WIDTH`, `COLS`, `CORES`, `ROWS` | `triton.jit` |
 | `_read_batched_int8_rows` | `HASH_ROW_STRIDE`, `HASH_HEAD_STRIDE`, `HEAD_START`, `HEADS`, `WIDTH`, `GROUP_SIZE`, `COLS`, `CORES`, `ROWS` | `triton.jit` |
+| `_read_packed128_rows` | `CHUNK`, `CORES`, `ROWS` | `triton.jit` |
+| `_decode_four_packed128_rows` | `END0` through `END3`, `CHUNK`, `CORES`, `ROWS` | `triton.jit(do_not_specialize=['count', 'stride'])` |
+| `_single_packed128_rows` | `END`, `CHUNK`, `CORES` | `triton.jit(do_not_specialize=['count'])` |
 | `_decode_four_int8_rows` | `heads`, `width`, `cols`, `end0` through `end3`, `cores` | `triton.jit(do_not_specialize=['count', 'stride'])` |
 | `_decode_engram_rows_kernel` | `LAYER_STRIDE`, `HEADS`, `WIDTH`, `COLS`, `END0`, `END1`, `END2`, `END3`, `CORES`, `ROWS` | `triton.jit(do_not_specialize=['count'])` |
 | `_flash_engram_batched_bf16_kernel` | `HASH_STRIDE`, `HEAD_START`, `HEADS`, `WIDTH`, `COLS`, `CORES`, `ROWS` | `triton.jit` |
@@ -57,7 +80,10 @@ Read-only host mappings and their scale buffers must remain registered through a
 | `_engram_host_uva_gather_dequant_kernel` | `CHUNK`, `WIDTH`, `GROUP`, `HEAD_START`, `LOCAL_HEADS`, `PAD_HEADS`, `QUANTIZED`, `ROW_FP8`, `CLAMP_IDS`, `BLOCK_WIDTH`, `MASK_SHARD` | `triton.jit` |
 | `_layer_norm_fwd_1pass_kernel_npu` | `BLOCK_M`, `BLOCK_N`, `HAS_BIAS`, `HAS_Z`, `NORM_BEFORE_GATE`, `IS_RMS_NORM`, `ACTIVATION`, `GROUPS`, `HAS_ROW_MASK`, `HAS_INVERSE`, `RSTD_MODE`, `RMS_WIDTH` | `triton.heuristics({'HAS_BIAS': lambda args: args['B'] is not None})`; `triton.heuristics({'HAS_Z': lambda args: args['Z'] is not None})`; `triton.heuristics({'HAS_ROW_MASK': lambda args: args['RowMask'] is not None})`; `triton.heuristics({'HAS_INVERSE': lambda args: args['Inverse'] is not None})`; `triton.jit(do_not_specialize=['stride_x_row', 'stride_y_row', 'stride_z_row', 'M', 'N', 'eps'])` |
 
-With four G16 INT8 tables, pass four FP32 scale pointer buffers via `scale_ptrs`.
+The packed path launches 64 programs per layer with two rows per tile for
+four-layer decode and one row per tile for single-layer lookups.
+
+With four separate G16 INT8 tables, pass four FP32 scale pointer buffers via `scale_ptrs`.
 The decode grid is fixed at 32 programs per layer, as for BF16. INT8 programs
 visit four-row tiles in steps of 32. Both the row count and the hash layer stride
 are runtime arguments so contiguous and padded token buckets can share code.
@@ -73,6 +99,10 @@ There is no new standalone warmup registration in this file. Use the same public
 - **Temporary override/removal**: N/A; these model-owned wrappers are not entries replacing an upstream Triton symbol. Follow the model integration retirement plan if a matching upstream implementation becomes reusable.
 
 ## Test Cases
+
+The packed tests compare mapped rows with CPU dequantization and the separate
+table path at zero tolerance. They include a gap between mapped chunks,
+invalid indices, padded strides and output guards.
 
 The existing [NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_engram_lookup.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons; floating arithmetic uses that test's independent reference and explicit tolerance. Review qualification includes the public-wrapper tests; full-model results must be reported separately with their execution SHA.
 
