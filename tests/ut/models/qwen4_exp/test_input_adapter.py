@@ -83,6 +83,40 @@ class _RotaryDelegate(torch.nn.Module):
         return "fallback-q", "fallback-k"
 
 
+@pytest.mark.parametrize("heads, expected", [(4, 32), (32, 32), (33, 64), (64, 64)])
+def test_int8_qli_metadata_matches_query_layout(monkeypatch, heads, expected):
+    from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query
+
+    factory, _ = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    layer.indexer.index_n_heads = heads
+    adapter = factory([layer])
+    metadata = SimpleNamespace(
+        num_actual_tokens=1,
+        block_table=torch.zeros(1, 1, dtype=torch.int32),
+        seq_lens=torch.tensor([8], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+    )
+    monkeypatch.setattr(input_adapter, "request_batched_decode_width", lambda *_: 1)
+    widths = []
+
+    def generate(width, *args, **kwargs):
+        widths.append(width)
+        return torch.zeros(1, dtype=torch.int32)
+
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "quant_lightning_indexer_metadata", generate, raising=False)
+    adapter._prepare_int8_lightning(layer, metadata, full_graph=False, prepared_this_step={})
+    assert widths == [expected]
+    # Empty input exercises allocation without launching Triton on CPU.
+    for tensor in prepare_qli_query(torch.empty(0, heads, 128)):
+        assert tensor.shape[1] == expected
+
+
+def test_int8_qli_rejects_oversized_queries():
+    with pytest.raises(ValueError, match="at most 64"):
+        input_adapter.qli_padded_query_heads(65)
+
+
 def test_qli_read64_refreshes_paired_pages_and_falls_back_for_strided_cache():
     layer = AscendQwen4ExpQSAAttention()
     adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer], max_num_tokens=4)

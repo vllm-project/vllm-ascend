@@ -13,8 +13,10 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
 from vllm_ascend.ops.triton.qwen4_exp.c8_utils import round_c8_symmetric
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
-QLI_V2_HEAD_TILES = (4, 8, 16, 32, 64)
-QLI_V2_MAX_QUERY_HEADS = 64
+# TODO: Restore 4/8/16 once all supported A2/A3 images ship
+# https://gitcode.com/cann/ops-transformer/pull/19298. Older INT8 metadata
+# rejects those widths, and 24 is not a power of two for tl.arange.
+QLI_V2_HEAD_TILES = (32, 64)
 _MAX_HEAD_BLOCK = 16
 
 
@@ -75,15 +77,15 @@ def _quantize_and_pad_qli_query(
 
 
 def qli_padded_query_heads(heads: int) -> int:
-    """Return the smallest QLI v2 head tile (4/8/16/32/64) covering ``heads``."""
+    """Return the smallest QLI v2 head tile (32/64) covering ``heads``."""
     for tile in QLI_V2_HEAD_TILES:
         if heads <= tile:
             return tile
-    return QLI_V2_MAX_QUERY_HEADS
+    raise ValueError(f"INT8 QLI supports at most 64 query heads, got {heads}")
 
 
 def prepare_qli_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize Q and prepare the 4/8/16/32/64-head layout consumed by QLI v2."""
+    """Quantize Q and prepare the 32/64-head layout consumed by QLI v2."""
     tokens, heads, dim = query.shape
     padded_heads = qli_padded_query_heads(heads)
     shape = (tokens, padded_heads)

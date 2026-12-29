@@ -29,7 +29,7 @@ prepare TND metadata inputs when needed, and fuse paged INT8 cache writes.
 | Parameter | Direction | Shape and dtype | Meaning |
 | --- | --- | --- | --- |
 | `query` | Input | BF16 `[N, H_q, 128]` | Indexer query (`0 < H_q <= 64`) |
-| `padded_codes` | Output | INT8 `[N, H_pad, 128]` | Quantized query padded to `{4, 8, 16, 32, 64}` |
+| `padded_codes` | Output | INT8 `[N, H_pad, 128]` | Quantized query padded to `{32, 64}` |
 | `padded_scales`, `weights` | Output | FP16 `[N, H_pad]` each | Per-head FP16 scales (`1.0` on pad) and `1 / sqrt(128)` weights (`0.0` on pad) |
 
 `prepare_qli_metadata_inputs(block_table, token_to_req, query_positions, sequence_lengths, compress_ratio)`
@@ -111,9 +111,9 @@ unit inner-dimension strides specialized for contiguous vector DMA and keeping
 ## Origin and differences
 
 Developed for vLLM-Ascend Qwen4Exp A2/A3 INT8 C8 execution alongside
-[qsa.md](qsa.md) and [union_cache.md](union_cache.md). Unlike the legacy
-32-head-minimum padding, `prepare_qli_query` tiles `H_pad` to `{4, 8, 16, 32, 64}`
-so TP-sharded 4-head and 8-head indexers avoid redundant Cube/Vector work.
+[qsa.md](qsa.md) and [union_cache.md](union_cache.md). INT8 QLI metadata and query
+buffers use the same 32- or 64-head width. Older A2/A3 metadata rejects smaller
+power-of-two tiles. Inactive heads receive zero weight.
 
 ## Test cases
 

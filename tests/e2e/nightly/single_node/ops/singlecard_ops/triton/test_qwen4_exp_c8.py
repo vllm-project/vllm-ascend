@@ -77,8 +77,13 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
     torch.testing.assert_close(q_scales.cpu(), exp_qs.cpu(), rtol=0, atol=0)
 
     qli_q = torch.randn(rows, 4, 128, dtype=torch.bfloat16, device="npu")
-    qli_codes, _, _ = prepare_qli_query(qli_q)
-    assert qli_codes.shape == (rows, 4, 128)
+    qli_codes, qli_scales, weights = prepare_qli_query(qli_q)
+    assert qli_codes.shape == (rows, 32, 128)
+    assert qli_scales.shape == weights.shape == (rows, 32)
+    assert torch.all(weights[:, :4] > 0)
+    assert torch.all(weights[:, 4:] == 0)
+    assert torch.all(qli_scales[:, 4:] == 1)
+    assert torch.all(qli_codes[:, 4:] == 0)
 
     table = torch.tensor([[3, 1], [2, 0]], dtype=torch.int32, device="npu")
     reqs = torch.arange(rows, dtype=torch.int32, device="npu")
@@ -197,6 +202,7 @@ def test_c8_query_rounding_at_half_steps(heads: int, dim: int) -> None:
     actual, scale = quantize_qsa_query(query_npu)
     if dim == 128:
         actual, _, _ = prepare_qli_query(query_npu)
+        actual = actual[:, :heads]
     expected = (query.float() / scale.cpu().unsqueeze(-1)).round().to(torch.int8)
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
