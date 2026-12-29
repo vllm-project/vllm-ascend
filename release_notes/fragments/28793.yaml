@@ -1,0 +1,7 @@
+pr: 28793
+entries:
+  - category: feature
+    text: >-
+      Added an optional Ascend DeepEP MegaMoE backend for A5 EP4 prefill.
+      Set VLLM_ASCEND_MEGAMOE_BACKEND=deepep with the external provider
+      installed to enable it. CANN remains the default.
