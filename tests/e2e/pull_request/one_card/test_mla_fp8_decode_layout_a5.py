@@ -134,7 +134,6 @@ def _case(monkeypatch, num_tokens, speculative, fp8):
     impl.qk_rope_head_dim = ROPE_DIM
     impl.v_head_dim = VALUE_DIM
     impl.scale = (LATENT_DIM + ROPE_DIM) ** -0.5
-    impl.enable_kv_nz = False
     impl.sliding_window = None
     impl.support_fp8_attention = True
     impl.fa_quant_layer = fp8

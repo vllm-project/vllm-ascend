@@ -30,11 +30,12 @@ the MoE wrapper is mapped.
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
+from importlib import import_module
 
 import torch
 from torch import nn
 from vllm import envs
-from vllm.config import get_current_vllm_config_or_none
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.lora.layers.base import BaseLayerWithLoRA
@@ -44,9 +45,11 @@ from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRACon
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import vllm_version_is
 
 _MOE_LORA_INDEX_FIELDS = (
+    "gathered_lora_indices",
     "split_lora_indices",
     "permuted_lora_indices",
     "exchanged_lora_indices",
@@ -174,11 +177,51 @@ def sync_lora_context(quant_method, lora_context):
         quant_method.set_lora_context(lora_context)
 
 
+def _check_cross_dp_ep_lora(config: VllmConfig | None, quant_type: QuantType = QuantType.NONE) -> None:
+    """Reject unsafe quantized dispatch in all modes, then check full graph replay."""
+    if config is None or config.lora_config is None:
+        raise ValueError("Cross-DP EP LoRA requires a LoRA configuration.")
+
+    model = config.model_config
+    # A base-only peer may receive LoRA tokens. Local activation flags can
+    # disagree on scale exchange in AllToAllV and on LoRA deltas in the MLP.
+    if model.quantization is not None or quant_type != QuantType.NONE:
+        raise ValueError("Cross-DP EP LoRA does not support quantized models or quantized experts.")
+
+    mode = config.compilation_config.cudagraph_mode
+    if model.enforce_eager or not mode.has_full_cudagraphs():
+        return
+    if mode != CUDAGraphMode.FULL_DECODE_ONLY:
+        raise ValueError("Cross-DP EP LoRA graph replay requires FULL_DECODE_ONLY.")
+
+    lora, parallel = config.lora_config, config.parallel_config
+    if model.dtype != torch.bfloat16:
+        raise ValueError("Cross-DP EP LoRA AllGather requires an unquantized BF16 model.")
+    if lora.max_loras != 1:
+        raise ValueError("Cross-DP EP LoRA AllGather requires --max-loras 1.")
+
+    if vllm_version_is("0.35.0"):
+        # Only the frontend sees --lora-modules. It must preload the same
+        # fixed adapter on all internal DP engines before accepting traffic.
+        if parallel.local_engines_only or envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING or lora.default_mm_loras:
+            raise ValueError("Cross-DP EP LoRA requires internal DP balancing and one fixed adapter with updates off.")
+        return
+
+    # AsyncLLM coordinates loading on main. Fail closed on versions without that API.
+    try:
+        resolve = import_module("vllm.lora.dp_manager").resolve_dp_lora_mode
+    except (ImportError, AttributeError) as exc:
+        raise ValueError("This vLLM version lacks static DP LoRA coordination.") from exc
+    if resolve(lora, parallel) != "static":
+        raise ValueError("Cross-DP EP LoRA requires upstream static DP coordination.")
+
+
 def _assert_ascend_moe_lora_supported(base_layer: nn.Module) -> None:
     vllm_config = get_current_vllm_config_or_none()
+    moe_config = getattr(base_layer, "moe_config", None)
     enable_eplb = bool(
         (vllm_config is not None and vllm_config.parallel_config.enable_eplb)
-        or getattr(getattr(base_layer, "moe_config", None), "enable_eplb", False)
+        or getattr(moe_config, "enable_eplb", False)
     )
     if enable_eplb:
         raise AssertionError(
@@ -192,6 +235,12 @@ def _assert_ascend_moe_lora_supported(base_layer: nn.Module) -> None:
             "(dispatch_ffn_combine/mega_moe is a single fused C++ op). "
             "Set additional_config.enable_fused_mc2 to 0."
         )
+    parallel = getattr(moe_config, "moe_parallel_config", None)
+    if parallel is not None and parallel.dp_size > 1:
+        # Flattened TP gathers remote activations but only has a local token-to-slot mapping.
+        if not parallel.use_ep:
+            raise ValueError("Cross-DP MoE expert LoRA requires --enable-expert-parallel or --data-parallel-size 1.")
+        _check_cross_dp_ep_lora(vllm_config, getattr(base_layer, "quant_type", QuantType.NONE))
     if getattr(base_layer, "_shared_experts", None) is not None:
         logger.warning_once(
             "Ascend MoE LoRA: shared_experts detected. Routed-expert LoRA "
@@ -200,27 +249,30 @@ def _assert_ascend_moe_lora_supported(base_layer: nn.Module) -> None:
         )
 
 
-def _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids):
-    """Align rank-local expert IDs and adapter slots with the fixed-size dispatch buffer."""
-    num_tokens = topk_ids.shape[0]
-    slots = getattr(lora_context, "gathered_lora_indices", None)
-    if lora_context.dp_size > 1 and (
-        slots is None or getattr(lora_context.punica_wrapper, "moe_lora_slot_ids", None) is None
-    ):
-        raise ValueError("AllGather EP LoRA with DP > 1 requires cross-DP adapter coordination and gathered slots.")
-    if slots is None:
-        slots = lora_context.punica_wrapper.token_lora_indices[:num_tokens]
-        if slots.numel() < num_tokens:
-            slots = torch.nn.functional.pad(slots, (0, num_tokens - slots.numel()), value=-1)
-    elif slots.numel() != num_tokens:
-        raise ValueError("AllGather EP LoRA requires one adapter slot per gathered token.")
+def local_token_slots(lora_context, num_tokens: int) -> torch.Tensor:
+    """Keep padding inactive even when the graph bucket exceeds the live mapping."""
+    slots = lora_context.punica_wrapper.token_lora_indices[:num_tokens]
+    if slots.numel() < num_tokens:
+        slots = torch.nn.functional.pad(slots, (0, num_tokens - slots.numel()), value=-1)
 
-    # A shorter replay only overwrites the live prefix of the captured slot
-    # buffer. The runner's mask is local; cross-DP slots are padded before gather.
-    if lora_context.dp_size == 1 and is_forward_context_available():
+    # Replay can overwrite only the live prefix of a fixed-size bucket.
+    # Apply the rank-local mask before AllGather changes the row layout.
+    if is_forward_context_available():
         padding = get_forward_context().is_padding
         if padding is not None and padding.shape == slots.shape:
             slots = slots.masked_fill(padding, -1)
+    return slots
+
+
+def _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids):
+    """Align rank-local expert IDs and adapter slots with the fixed-size dispatch buffer."""
+    num_tokens = topk_ids.shape[0]
+    if lora_context.dp_size > 1:
+        slots = getattr(lora_context, "gathered_lora_indices", None)
+        if slots is None or slots.numel() != num_tokens:
+            raise ValueError("AllGather EP LoRA requires one cross-DP adapter slot per gathered token.")
+    else:
+        slots = local_token_slots(lora_context, num_tokens)
 
     # Match the contiguous active_expert_range used by AllGather dispatch.
     count = lora_context.local_num_experts
@@ -339,6 +391,7 @@ def moe_lora_apply_w2(lora_context, *, down_out, silu_out, lora_routing):
     # EP rank may receive 0 dispatched tokens; skip LoRA to avoid NPU
     # kernel crashes with empty tensors.
     if expert_per_row.numel() == 0:
+        reset_lora_indices(lora_context)
         return
     lora_context.punica_wrapper.add_lora_fused_moe(
         y=down_out,
@@ -358,6 +411,7 @@ def moe_lora_apply_w2(lora_context, *, down_out, silu_out, lora_routing):
 @dataclass(slots=True)
 class AscendMoELoRAContext(MoELoRAContext):
     use_ep: bool = False
+    gathered_lora_indices: torch.Tensor | None = None
     split_lora_indices: torch.Tensor | None = None
     permuted_lora_indices: torch.Tensor | None = None
     exchanged_lora_indices: torch.Tensor | None = None
