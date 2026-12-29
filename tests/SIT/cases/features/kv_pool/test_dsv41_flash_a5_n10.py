@@ -181,8 +181,7 @@ def _prepare_a5_uboe_runtime() -> None:
     for extra in ("/etc/hccl_rootinfo.json", "/usr/local/Ascend/driver/topo/950/atlas_850_1.json"):
         path = Path(extra)
         print(
-            f"[kv_pool_uboe] {extra} exists={path.exists()} "
-            f"size={path.stat().st_size if path.exists() else -1}",
+            f"[kv_pool_uboe] {extra} exists={path.exists()} size={path.stat().st_size if path.exists() else -1}",
             flush=True,
         )
 
