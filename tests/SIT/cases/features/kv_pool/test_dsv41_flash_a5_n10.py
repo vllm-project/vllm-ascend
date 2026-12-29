@@ -22,6 +22,7 @@ Coverage:
 from __future__ import annotations
 
 import os
+import shutil
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
@@ -319,21 +320,24 @@ def test_dsv41_flash_a5_mooncake_perf(tmp_path: Path) -> None:
             flush=True,
         )
 
-    run_pool_ab(
-        case_name=CASE_NAME,
-        build_leg=lambda use_pool, leg_name: _leg(use_pool, leg_name, ssd_root, state),
-        accuracy=accuracy,
-        hit=hit,
-        prompt_tokens=POOL_PROMPT_TOKENS,
-        prompt_ids=prompt_ids,
-        token_identity=False,
-        pool_first=True,
-        perf_prompt_tokens=POOL_PERF_PROMPT_TOKENS,
-        perf_shared_tokens=POOL_PERF_SHARED_TOKENS,
-        perf_seed_block_tokens=POOL_BLOCK_SIZE,
-        perf_warmup_requests=POOL_PERF_WARMUP_REQUESTS,
-        perf_concurrency=POOL_PERF_CONCURRENCY,
-        perf_repeats=POOL_PERF_REPEATS,
-        throughput_ratio=TIER3_THROUGHPUT_LIMIT,
-        after_perf=verify_tier3,
-    )
+    try:
+        run_pool_ab(
+            case_name=CASE_NAME,
+            build_leg=lambda use_pool, leg_name: _leg(use_pool, leg_name, ssd_root, state),
+            accuracy=accuracy,
+            hit=hit,
+            prompt_tokens=POOL_PROMPT_TOKENS,
+            prompt_ids=prompt_ids,
+            token_identity=False,
+            pool_first=True,
+            perf_prompt_tokens=POOL_PERF_PROMPT_TOKENS,
+            perf_shared_tokens=POOL_PERF_SHARED_TOKENS,
+            perf_seed_block_tokens=POOL_BLOCK_SIZE,
+            perf_warmup_requests=POOL_PERF_WARMUP_REQUESTS,
+            perf_concurrency=POOL_PERF_CONCURRENCY,
+            perf_repeats=POOL_PERF_REPEATS,
+            throughput_ratio=TIER3_THROUGHPUT_LIMIT,
+            after_perf=verify_tier3,
+        )
+    finally:
+        shutil.rmtree(ssd_root, ignore_errors=True)
