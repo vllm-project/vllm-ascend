@@ -11,6 +11,9 @@ Start the vLLM server in the foreground inside the container.
 <!-- doctest: quickstart-300i-duo-online-serve -->
 
 ```bash
+# Start the vLLM online server for Qwen3-0.6B with float16 and FULL_DECODE_ONLY graph mode
+# --max-num-seqs 8 caps concurrent sequences to fit device memory; cudagraph_capture_sizes limits the captured graph sizes to [1,2,4,8]
+# --additional-config disables enable_npugraph_ex, which is unsupported on this hardware path
 vllm serve Qwen/Qwen3-0.6B \
     --dtype float16 \
     --max-num-seqs 8 \
