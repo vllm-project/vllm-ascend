@@ -127,6 +127,7 @@ class HardwareCapability(Enum):
     FLA_GDN_PREFILL_CHUNK32 = auto()
     # Allow FlashInfer AscendC MegaGDN fused decode when its AOT package is
     # installed and model/runtime preconditions pass.
+    # TODO: Enable on Ascend A5 once FlashInfer #181 ships validated A5 kernels.
     FLASHINFER_MEGA_GDN = auto()
     # Enable the FP8/C8 attention KV-cache ABI and matching attention preprocess paths.
     # This is not a general statement that every FP8 operation is supported.

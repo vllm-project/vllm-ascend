@@ -18,6 +18,7 @@
 
 
 import os
+import types
 from functools import wraps
 
 import torch
@@ -466,15 +467,10 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
         initialize_packed_conv_weight(self)
         initialize_gdn_checkpoints(self)
         self._use_mega_gdn = supports_mega_gdn(self)
+        if self._use_mega_gdn:
+            self.forward = types.MethodType(mega_gdn_forward, self)
 
     _GDN_PATCH_TARGET.__init__ = _gdn_init_with_packed_weight
     _GDN_PATCH_TARGET.forward = AscendGatedDeltaNetAttention.forward
     _GDN_PATCH_TARGET._forward_core = AscendGatedDeltaNetAttention._forward_core
     _GDN_PATCH_TARGET._warmup_prefill_kernels = AscendGatedDeltaNetAttention._warmup_prefill_kernels
-
-    def _gdn_forward_with_mega_gdn(self, hidden_states: torch.Tensor, output: torch.Tensor = None):
-        if getattr(self, "_use_mega_gdn", False):
-            return mega_gdn_forward(self, hidden_states, output)
-        return AscendGatedDeltaNetAttention.forward(self, hidden_states, output)
-
-    _GDN_PATCH_TARGET.forward = _gdn_forward_with_mega_gdn

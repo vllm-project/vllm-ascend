@@ -946,7 +946,6 @@ class NPUWorker(GPUWorker):
             else:
                 with context:
                     self.model_runner.load_model()
-        self._refresh_mega_gdn_weights()
 
         # Model loading establishes the receive buffers and their sequence-parallel layout.
         if self._pp_transport is None:
@@ -1526,10 +1525,12 @@ class NPUWorker(GPUWorker):
         refresh_recurrent_gate_biases(self.model_runner.get_model())
 
     def _refresh_mega_gdn_weights(self) -> None:
-        if get_current_hardware_profile().supports(HardwareCapability.FLASHINFER_MEGA_GDN):
-            from vllm_ascend.attention.mega_gdn import refresh_mega_gdn_weights
+        # TODO: Remove once FlashInfer consumes native linear weight layouts directly.
+        if not get_current_hardware_profile().supports(HardwareCapability.FLASHINFER_MEGA_GDN):
+            return
+        from vllm_ascend.attention.mega_gdn import refresh_mega_gdn_weights
 
-            refresh_mega_gdn_weights(getattr(self.model_runner, "model", None))
+        refresh_mega_gdn_weights(self.model_runner.get_model())
 
     def _refresh_after_weight_update(self) -> None:
         self._refresh_recurrent_gate_biases()
