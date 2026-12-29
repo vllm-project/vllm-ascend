@@ -103,6 +103,7 @@ def test_tp1_nhd_handshake_preserves_kvpp_layer_union():
 
 def make_pull_scheduler(*, scheduler_cls=MooncakePullConnectorScheduler) -> MooncakePullConnectorScheduler:
     scheduler = scheduler_cls.__new__(scheduler_cls)
+    scheduler.vllm_config = SimpleNamespace(kv_transfer_config=None, speculative_config=None)
     scheduler.need_truncate = False
     scheduler._logged_mamba_allocation = False
     scheduler.num_speculative_tokens = 0
@@ -1187,7 +1188,9 @@ def prefix_connector():
     result.connector_scheduler = MooncakePullConnectorScheduler.__new__(MooncakePullConnectorScheduler)
     result.connector_scheduler.need_truncate = True
     result.connector_scheduler.kv_cache_config = SimpleNamespace(hash_block_size=128)
-    result.connector_scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
+    result.connector_scheduler.vllm_config = SimpleNamespace(
+        num_hash_lookahead_tokens=0, speculative_config=None, kv_transfer_config=None
+    )
     result.connector_scheduler._heartbeat_thread = None
     return result
 
