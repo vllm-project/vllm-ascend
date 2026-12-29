@@ -10,6 +10,7 @@ from vllm.config import ParallelConfig
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.platforms.interface import set_assigned_physical_gpu_ids
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
 
@@ -113,6 +114,7 @@ class Backend(ABC):
     # Whether the connector must filter existing keys before calling put().
     requires_exists_before_put: bool = True
     strict_get_results: bool = False
+    hisparse_validation_worker_only: bool = False
 
     @classmethod
     def validate_hisparse_colocated_config(cls) -> None:
@@ -145,7 +147,7 @@ class Backend(ABC):
         cls,
         *,
         vllm_config: Any,
-        kv_cache_config: Any,
+        kv_cache_config: KVCacheConfig,
         model_name: str,
         use_hybrid: bool,
         grouped_block_size: list[int],

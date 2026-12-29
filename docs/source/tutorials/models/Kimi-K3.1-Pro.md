@@ -80,7 +80,7 @@ Select an image for the deployment platform and host operating system, and start
 
     Kimi K3.1 Pro is validated on Atlas 800I A3 (64 GB × 16).
 
-    For A3 Decode in [Section 5.4](#54-high-throughput-decode), check the [Docker shared memory requirements](../../user_guide/feature_guide/preempt_offload_connector.md#docker-shared-memory) for `PreemptOffloadConnector` before starting the container. Increase `--shm-size` if the `1g` shown below is insufficient for your deployment. Too little shared memory can prevent the service from starting.
+    For A3 Decode in [Section 5.4](#54-high-throughput-decode), check the [Docker shared memory requirements](../../user_guide/feature_guide/preempt_offload_connector.md#docker-shared-memory) for `PreemptOffloadConnector` before starting the container. Increase `--shm-size` if the `300g` shown below is insufficient for your deployment. Too little shared memory can prevent the service from starting.
 
     Select the complete command for the host operating system and run it on every node. If the model directory is outside `/root/.cache/`, update the mount path accordingly.
 
@@ -91,7 +91,7 @@ Select an image for the deployment platform and host operating system, and start
         docker run --rm \
             -e ASCEND_VISIBLE_DEVICES=0-15 \
             --name kimi-k31 \
-            --shm-size=1g \
+            --shm-size=300g \
             --net=host \
             -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
             -v /root/.cache:/root/.cache \
@@ -105,7 +105,7 @@ Select an image for the deployment platform and host operating system, and start
         docker run --rm \
             -e ASCEND_VISIBLE_DEVICES=0-15 \
             --name kimi-k31 \
-            --shm-size=1g \
+            --shm-size=300g \
             --net=host \
             -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
             -v /root/.cache:/root/.cache \
@@ -123,7 +123,7 @@ Select an image for the deployment platform and host operating system, and start
         docker run --rm \
             -e ASCEND_VISIBLE_DEVICES=0-7 \
             --name kimi-k31 \
-            --shm-size=1g \
+            --shm-size=300g \
             --net=host \
             -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
             -v /root/.cache:/root/.cache \
@@ -137,7 +137,7 @@ Select an image for the deployment platform and host operating system, and start
         docker run --rm \
             -e ASCEND_VISIBLE_DEVICES=0-7 \
             --name kimi-k31 \
-            --shm-size=1g \
+            --shm-size=300g \
             --net=host \
             -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
             -v /root/.cache:/root/.cache \
@@ -1615,6 +1615,8 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
 
     Create `mmc-local.conf` on P0–P3 and D0–D3. Replace `<META_SERVICE_IP>` with the same address on every node. Set `<LOCAL_SSD_DIR>` to a dedicated writable directory on each node. Adjust the DRAM and SSD budgets before startup.
 
+    Use `ubsio.standalone.force_new_disk=true` only for the first startup with fresh storage. Verify that `<LOCAL_SSD_DIR>` is empty and dedicated to this deployment on every node. Set `ubsio.standalone.force_new_disk=false` before restarting or reusing storage.
+
     ```ini
     ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:25100
     ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:26100
@@ -1627,13 +1629,11 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
     ubsio.disk.path =
     ubsio.mem.size_in_gb = 10
     ubsio.standalone.device_count = 8
-    ubsio.standalone.force_new_disk = false
+    ubsio.standalone.force_new_disk = true
     ubsio.underfs.file_system_type = local
     ubsio.underfs.root_path = <LOCAL_SSD_DIR>/
     ubsio.underfs.eviction.policy = lru
     ```
-
-    The example sets `ubsio.standalone.force_new_disk=false`. Keep this setting when reusing storage. Enable it only for fresh storage after verifying that the target directory is empty and dedicated to this deployment.
 
     Create `mmc-meta.conf` on the MetaService host. Keep the service and configuration store endpoints consistent with all eight local files.
 
@@ -3198,12 +3198,12 @@ The following accuracy results were reported for Kimi K3.1 Pro with PD separatio
 
 | Dataset | Version | Metric | Mode | Score (%) | Deployment |
 |---|---|---|---|---|---|
-| GPQA | - | accuracy | gen | 94.95 | 950DT Products, PD separation |
-| MMMU-Pro | - | accuracy | gen | 83.47 | 950DT Products, PD separation |
-| DeepSWE | - | accuracy | gen | 74.34 | 950DT Products, PD separation |
+| GPQA | - | accuracy | gen | 95.96 | 950DT Products, PD separation |
+| MMMU-Pro | - | accuracy | gen | 83.35 | 950DT Products, PD separation |
+| DeepSWE | - | accuracy | gen | 76.99 | 950DT Products, PD separation |
 | GPQA | - | accuracy | gen | 93.94 | Atlas 800I A3, PD separation |
-| MMMU-Pro | - | accuracy | gen | 83.35 | Atlas 800I A3, PD separation |
-| DeepSWE | - | accuracy | gen | 75.22 | Atlas 800I A3, PD separation |
+| MMMU-Pro | - | accuracy | gen | 83.4 | Atlas 800I A3, PD separation |
+| DeepSWE | - | accuracy | gen | 73.45 | Atlas 800I A3, PD separation |
 
 ### 7.1 Using AISBench {: #71-using-aisbench}
 

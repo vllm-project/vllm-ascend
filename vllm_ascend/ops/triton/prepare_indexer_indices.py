@@ -18,6 +18,11 @@ from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
 _FUSED_LENGTHS_MAX_ELEMENTS = 1024 * 512
+_FAST_SORT_SENTINEL = 1 << 23
+# A3 crossover where masked FP32 torch.sort beats Triton prepare_indexer_indices.
+_FAST_SORT_MIN_ELEMENTS = 1024 * 512
+# Cap temporary torch.sort workspace (~96 MiB extra peak) on very large batches.
+_FAST_SORT_MAX_CHUNK_ELEMENTS = 16384 * 512
 
 
 @triton.jit(do_not_specialize=["num_rows", "blocks_per_core"])
@@ -210,6 +215,53 @@ def register_indexer_warmup(topk: int, compress_ratio: int, vllm_config: Any) ->
     _PREPARE_INDEXER_INDICES_KERNEL.register_warmup((topk, compress_ratio, vllm_config))
 
 
+def _can_use_fast_indexer_sort(
+    num_elements: int,
+    compress_ratio: int,
+    max_model_len: int | None,
+) -> bool:
+    """Return True when masked FP32 torch.sort is exact and faster than Triton."""
+    return (
+        max_model_len is not None
+        and max_model_len > 0
+        and num_elements >= _FAST_SORT_MIN_ELEMENTS
+        and max_model_len // compress_ratio <= _FAST_SORT_SENTINEL
+        and not getattr(getattr(torch, "npu", None), "is_current_stream_capturing", lambda: False)()
+    )
+
+
+def _fast_prepare_indexer_indices(
+    selected: torch.Tensor,
+    positions: torch.Tensor,
+    compress_ratio: int,
+    output: torch.Tensor,
+    lengths_output: torch.Tensor | None,
+) -> torch.Tensor:
+    """Mask out-of-window entries, sort in FP32, and restore invalid slots to -1.
+
+    Precondition (enforced by caller context bound): valid token positions satisfy
+    ``positions < max_model_len`` so ``visible <= _FAST_SORT_SENTINEL`` and every
+    retained index is strictly below ``_FAST_SORT_SENTINEL`` (exact in FP32).
+    """
+    num_rows, topk = selected.shape
+    chunk_rows = max(1, _FAST_SORT_MAX_CHUNK_ELEMENTS // topk)
+    sentinel_f = float(_FAST_SORT_SENTINEL)
+    for start in range(0, num_rows, chunk_rows):
+        end = min(start + chunk_rows, num_rows)
+        sel_chunk = selected[start:end]
+        pos_chunk = positions[start:end]
+        visible = torch.div(pos_chunk + 1, compress_ratio, rounding_mode="floor").to(torch.int32).unsqueeze(1)
+        valid = (sel_chunk >= 0) & (sel_chunk < visible)
+        keys = sel_chunk.float()
+        keys.masked_fill_(~valid, sentinel_f)
+        values = torch.sort(keys, dim=-1).values
+        values.masked_fill_(values >= sentinel_f, -1.0)
+        output[start:end].copy_(values)
+        if lengths_output is not None:
+            torch.sum(valid, dim=-1, keepdim=True, dtype=torch.int32, out=lengths_output[start:end])
+    return output
+
+
 def prepare_indexer_indices(
     selected: torch.Tensor,
     positions: torch.Tensor,
@@ -218,6 +270,7 @@ def prepare_indexer_indices(
     *,
     indices_output: torch.Tensor | None = None,
     lengths_output: torch.Tensor | None = None,
+    max_model_len: int | None = None,
 ) -> torch.Tensor:
     """Filter/sort indices into optional graph-stable output buffers."""
     assert selected.ndim == 2 and selected.dtype == torch.int32
@@ -258,6 +311,14 @@ def prepare_indexer_indices(
             )
     if num_rows == 0:
         return output
+    if _can_use_fast_indexer_sort(selected.numel(), compress_ratio, max_model_len):
+        return _fast_prepare_indexer_indices(
+            selected,
+            positions,
+            compress_ratio,
+            output,
+            lengths_output,
+        )
 
     num_cores = get_vectorcore_num()
     block_cols = triton.next_power_of_2(topk)

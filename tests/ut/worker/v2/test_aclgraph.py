@@ -318,7 +318,7 @@ def test_fused_decode_capture_and_replay_delegate_to_upstream():
     manager.speculator = SimpleNamespace(
         supports_decode_metadata_update=True,
         speculative_config=SimpleNamespace(uses_dynamic_speculative_decoding=lambda: True),
-        build_draft_attn_metadatas=MagicMock(),
+        draft_graph_replay_metadata=None,
     )
     manager.is_draft_model_prefill = False
     args = tuple(object() for _ in range(6))
@@ -345,7 +345,7 @@ def test_fused_decode_capture_and_replay_delegate_to_upstream():
     with patch.object(SpeculatorCudaGraphManager, "run_fullgraph", autospec=True, return_value="result") as replay:
         assert manager.run_fullgraph(desc) == "result"
     replay.assert_called_once_with(manager, desc)
-    manager.speculator.build_draft_attn_metadatas.assert_not_called()
+    assert manager.speculator.draft_graph_replay_metadata is None
 
 
 @pytest.mark.parametrize("warmup", [False, True])
@@ -500,7 +500,7 @@ def test_updatable_graph_replay_uses_param_source(use_dcp, architecture, is_pref
     resolved_tasks = object()
     graph.resolve_tasks.return_value = resolved_tasks
     manager.graphs = {desc: graph}
-    steps = [{"draft": object()} for _ in range(1 if is_prefill else 2)]
+    metadata = {"draft": object()}
     source = object()
     manager.speculator = SimpleNamespace(
         use_dcp=use_dcp,
@@ -524,9 +524,9 @@ def test_updatable_graph_replay_uses_param_source(use_dcp, architecture, is_pref
             return_value="result",
         ) as parent_replay,
     ):
-        result = manager._updatable_graph_replay(desc, steps)
+        result = manager._updatable_graph_replay(desc, metadata)
 
-    manager.speculator.build_param_source.assert_called_once_with(2, steps[0], is_prefill, num_tokens=desc.num_tokens)
+    manager.speculator.build_param_source.assert_called_once_with(2, metadata, is_prefill, num_tokens=desc.num_tokens)
     assert result == "result"
     graph.resolve_tasks.assert_called_once_with(source)
     manager.update_stream.wait_stream.assert_called_once_with(current_stream)
@@ -571,3 +571,30 @@ def test_multi_module_param_source_keeps_fia_parameters():
     assert isinstance(source, SharedSource)
     assert source.params is params
     speculator.build_fia_params.assert_called_once_with(2, metadata, False, num_tokens=4)
+
+
+@pytest.mark.parametrize("has_tasks,has_metadata", [(True, True), (True, False), (False, False)])
+def test_full_replay_requires_cached_metadata_only_for_host_tasks(has_tasks, has_metadata):
+    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.is_draft_model_prefill = False
+    metadata = {"draft": object()} if has_metadata else None
+    manager.speculator = SimpleNamespace(supports_decode_metadata_update=False, draft_graph_replay_metadata=metadata)
+    desc = object()
+    manager.graphs = {desc: SimpleNamespace(tasks=[object()] if has_tasks else [])}
+    with (
+        patch.object(manager, "_updatable_graph_replay", return_value="updated") as update,
+        patch.object(SpeculatorCudaGraphManager, "run_fullgraph", return_value="plain") as parent,
+    ):
+        if has_tasks and not has_metadata:
+            with pytest.raises(AssertionError, match="requires attention metadata"):
+                manager.run_fullgraph(desc)
+            parent.assert_not_called()
+            update.assert_not_called()
+        elif has_tasks:
+            assert manager.run_fullgraph(desc) == "updated"
+            update.assert_called_once_with(desc, metadata)
+            parent.assert_not_called()
+        else:
+            assert manager.run_fullgraph(desc) == "plain"
+            parent.assert_called_once_with(desc)
+            update.assert_not_called()
