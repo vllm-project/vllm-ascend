@@ -75,3 +75,24 @@ def check_ascend_device_type() -> None:
             f"Current device type: {runtime_device_type} does not match the installed version's device type: "
             f"{built_device_type}, please check your installation package."
         )
+
+
+def get_npu_cube_core_num() -> int | None:
+    """Return the active NPU device's Cube core count when available."""
+    import torch
+
+    npu = getattr(torch, "npu", None)
+    if npu is None:
+        return None
+    try:
+        properties = npu.get_device_properties(npu.current_device())
+    except (AttributeError, RuntimeError):
+        return None
+    cores = getattr(properties, "cube_core_num", None)
+    return int(cores) if isinstance(cores, int) and not isinstance(cores, bool) else None
+
+
+def is_28_cube_core_device(cube_core_num: int | None = None) -> bool:
+    if cube_core_num is None:
+        cube_core_num = get_npu_cube_core_num()
+    return cube_core_num == 28
