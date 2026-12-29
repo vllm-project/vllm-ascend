@@ -148,7 +148,10 @@ def test_mixed_draft_updates_only_fia_and_reuses_target_lengths():
     speculator.use_dcp = False
     speculator.num_speculative_steps = 3
     speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
-    speculator._get_seq_lens_cpu = MagicMock(return_value=torch.tensor([10, 20, 7]))
+    # Target CPU lengths still include rejected draft tokens, whereas draft input_buffers.seq_lens
+    # holds the rejection-adjusted lengths consumed by FA3.
+    speculator._get_seq_lens_cpu = MagicMock(return_value=torch.tensor([10, 20, 7], dtype=torch.int32))
+    speculator.input_buffers = SimpleNamespace(seq_lens=torch.tensor([8, 19, 0], dtype=torch.int32))
     with patch.object(AscendTargetDependentARSpeculator, "set_attn"):
         speculator.set_attn()
     assert speculator.attn_architecture == "GQA"
@@ -164,10 +167,11 @@ def test_mixed_draft_updates_only_fia_and_reuses_target_lengths():
     assert [(p["layer_name"], p["actual_seq_lengths"]) for p in prefill] == [("swa", [2, 5])]
 
     speculator._update_decode_attn_metadata(metadata, step=2, num_reqs=2)
-    assert fia.seq_lens_cpu.tolist() == [10, 20, 0]
+    assert fia.seq_lens_cpu.tolist() == [8, 19, 0]
+    assert fia.seq_lens_list == [8, 19, 0]
     assert not hasattr(metadata["full"], "seq_lens_cpu")
     decode = speculator.build_fia_params(3, metadata, False)
-    assert [(p["layer_name"], p["actual_seq_lengths_kv"]) for p in decode] == [("swa", [10, 20, 0])] * 2
+    assert [(p["layer_name"], p["actual_seq_lengths_kv"]) for p in decode] == [("swa", [8, 19, 0])] * 2
     assert all(p["block_table"] is fia.block_tables for p in decode)
 
 
@@ -181,7 +185,8 @@ def test_all_fia_draft_reuses_fixed_target_lengths():
     speculator.use_dcp = False
     speculator.num_speculative_steps = 3
     speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
-    speculator._get_seq_lens_cpu = MagicMock(return_value=torch.tensor([10, 20, 7]))
+    speculator._get_seq_lens_cpu = MagicMock(return_value=torch.tensor([10, 20, 7], dtype=torch.int32))
+    speculator.input_buffers = SimpleNamespace(seq_lens=torch.tensor([9, 18, 0], dtype=torch.int32))
     with patch.object(AscendTargetDependentARSpeculator, "set_attn"):
         speculator.set_attn()
 
@@ -199,10 +204,42 @@ def test_all_fia_draft_reuses_fixed_target_lengths():
     )
     metadata = {"full": full, "swa": swa}
     speculator._update_decode_attn_metadata(metadata, step=2, num_reqs=2)
-    assert full.seq_lens_cpu.tolist() == [10, 20, 0]
-    assert swa.seq_lens_cpu.tolist() == [10, 20, 0]
+    assert full.seq_lens_cpu.tolist() == [9, 18, 0]
+    assert swa.seq_lens_cpu.tolist() == [9, 18, 0]
     decode = speculator.build_fia_params(3, metadata, False)
     assert [(p["layer_name"], p["actual_seq_lengths_kv"]) for p in decode] == [
-        ("full", [10, 20, 0]),
-        ("swa", [10, 20, 0]),
+        ("full", [9, 18, 0]),
+        ("swa", [9, 18, 0]),
     ] * 2
+
+
+def test_decode_metadata_update_skips_d2h_during_capture():
+    speculator = AscendGemma4Speculator.__new__(AscendGemma4Speculator)
+    speculator.attn_architecture = "GQA"
+    speculator.attn_groups = [
+        [SimpleNamespace(backend=AscendAttentionBackend, layer_names=["swa"])],
+    ]
+    speculator.draft_attn_layer_names = {"swa"}
+    speculator.use_dcp = False
+    speculator.num_speculative_steps = 3
+    speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
+    speculator._get_seq_lens_cpu = MagicMock(return_value=torch.tensor([10, 20, 7], dtype=torch.int32))
+    speculator.input_buffers = SimpleNamespace(seq_lens=torch.tensor([8, 19, 0], dtype=torch.int32))
+    with patch.object(AscendTargetDependentARSpeculator, "set_attn"):
+        speculator.set_attn()
+
+    swa = SimpleNamespace(
+        actual_seq_lengths_q=[1, 2, 3],
+        seq_lens_list=[0, 0, 0],
+        seq_lens_cpu=torch.zeros(3, dtype=torch.int32),
+        block_tables=torch.arange(6).reshape(3, 2),
+    )
+    with (
+        patch.object(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: True), create=True),
+        patch("vllm_ascend.worker.v2.spec_decode.gemma4.speculator.prepare_draft_fia_lengths") as mock_prepare,
+    ):
+        speculator._update_decode_attn_metadata({"swa": swa}, step=2, num_reqs=2)
+
+    mock_prepare.assert_not_called()
+    assert swa.seq_lens_cpu.tolist() == [10, 20, 0]
+    assert swa.seq_lens_list == [10, 20, 0]

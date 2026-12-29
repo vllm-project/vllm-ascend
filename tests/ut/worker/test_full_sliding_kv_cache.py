@@ -389,7 +389,8 @@ def test_gemma4_unified_kv_cache_rejects_blhnc_layout(monkeypatch):
 
 
 @pytest.mark.parametrize("layout", [KVCacheLayout.BLHNC, KVCacheLayout.BLNHC])
-def test_shared_dense_multi_group_budget_rejects_block_outer_layout(monkeypatch, layout):
+@pytest.mark.parametrize("model_type", ["gemma4_text", "step3p5", "other_dense_hybrid"])
+def test_shared_dense_multi_group_budget_uses_per_layer_sum_for_block_outer_layout(monkeypatch, layout, model_type):
     from vllm_ascend.core import kv_cache_config_builder as builder_module
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -402,18 +403,20 @@ def test_shared_dense_multi_group_budget_rejects_block_outer_layout(monkeypatch,
     builder = builder_module.AscendKVCacheConfigBuilder()
     cache = _cache_config(head_size=512)
     groups = _native_groups(cache)
+    expected_sum = sum(spec.page_size_bytes for spec in _specs(cache).values())
 
     config = _config()
+    config.model_config.hf_text_config.model_type = model_type
     config.cache_config.get_resolved_kv_cache_layout = lambda: layout
-    with pytest.raises(ValueError, match=f"layer-compact and block-compact layout.*{layout.name}"):
-        builder._get_pool_bytes_per_block(config, groups)
-
-    # Multi-group models that budget per-layer sums remain unaffected under block-outer layouts.
-    config.model_config.hf_text_config.model_type = "muse_glimmer_text"
-    expected_sum = sum(spec.page_size_bytes for spec in _specs(cache).values())
+    # Block-outer layouts bypass unified allocation and fall back to per-layer allocation,
+    # so budget per-layer totals instead of rejecting other models or under-budgeting.
     assert builder._get_pool_bytes_per_block(config, groups) == expected_sum
 
-    # A PP stage with only one nonempty group does not trigger the multi-group guard.
-    config.model_config.hf_text_config.model_type = "gemma4_text"
+    # Multi-group models already in _PER_LAYER_MULTI_GROUP_MODEL_TYPES also keep per-layer sums.
+    config.model_config.hf_text_config.model_type = "muse_glimmer_text"
+    assert builder._get_pool_bytes_per_block(config, groups) == expected_sum
+
+    # A PP stage with only one nonempty group does not trigger the multi-group fallback.
+    config.model_config.hf_text_config.model_type = model_type
     single_nonempty_groups = [groups[0], replace(groups[1], kv_cache_specs={})]
     assert builder._get_pool_bytes_per_block(config, single_nonempty_groups) is None

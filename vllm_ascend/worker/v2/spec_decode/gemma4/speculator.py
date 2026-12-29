@@ -20,11 +20,13 @@
 
 from copy import copy
 
+import torch
 from vllm.config import VllmConfig, replace
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.spec_decode.gemma4.speculator import Gemma4Speculator
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
+from vllm_ascend.worker.v2.spec_decode.draft_metadata import prepare_draft_fia_lengths
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
     AscendTargetDependentARSpeculator,
 )
@@ -53,6 +55,16 @@ class AscendGemma4Speculator(AscendTargetDependentARSpeculator, Gemma4Speculator
         if attn_metadata is None or self._fia_layers is None:
             return attn_metadata
         return {name: meta for name, meta in attn_metadata.items() if name in self._fia_layers}
+
+    def _calc_next_seq_lens_cpu(self, seq_lens_cpu, num_reqs, num_reqs_padded, step):
+        # Avoid D2H sync during ACLGraph capture; runtime replay overwrites FIA lengths.
+        is_capturing = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
+        if is_capturing is not None and is_capturing():
+            return super()._calc_next_seq_lens_cpu(seq_lens_cpu, num_reqs, num_reqs_padded, 0)
+        # Copy rejection-adjusted device seq_lens prepared by _prepare_decode_inputs so
+        # FIA layers see the same valid context as FA3 layers.
+        kv_lens, _ = prepare_draft_fia_lengths(self, num_reqs, num_reqs_padded)
+        return kv_lens
 
     def _update_decode_attn_metadata(self, attn_metadata, step, num_reqs=None):
         fia_metadata = self._fia_metadata(attn_metadata)
