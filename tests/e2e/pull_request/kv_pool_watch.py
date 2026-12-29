@@ -12,6 +12,7 @@ import json
 import os
 import random
 import time
+import traceback
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from statistics import fmean
@@ -312,6 +313,58 @@ def reset_local_prefix_cache(runner: Any) -> bool:
     return _reset_local_prefix_cache(runner)
 
 
+def _completion_tail(token_ids: list[int], prompt_tokens: int) -> list[int]:
+    """Return generated token ids without the prompt prefix, capped for logs."""
+    tail = token_ids[prompt_tokens:] if len(token_ids) > prompt_tokens else token_ids
+    return list(tail)[:64]
+
+
+def _log_round_outputs(
+    tag: str,
+    round_tag: str,
+    texts: list[str],
+    token_ids: list[list[int]],
+    prompt_tokens: int,
+) -> None:
+    """Print a round's full completion text and generated token ids before gating."""
+    answers = []
+    for text in texts:
+        try:
+            answers.append(extract_pool_answer(text))
+        except AssertionError as exc:
+            answers.append(f"<error: {exc}>")
+    print(
+        f"[kv_pool] {tag} {round_tag} answers={answers!r} texts={texts!r} "
+        f"completion_ids={[_completion_tail(ids, prompt_tokens) for ids in token_ids]!r} "
+        f"total_lens={[len(ids) for ids in token_ids]!r}",
+        flush=True,
+    )
+
+
+def _log_pool_snapshot(
+    tag: str,
+    round_tag: str,
+    snapshot: PoolSnapshot,
+    before: PoolSnapshot | None = None,
+) -> None:
+    """Print absolute pool counters and, when available, their delta from the prior round."""
+    delta = ""
+    if before is not None:
+        delta = (
+            f" delta_hits={before.delta_hits(snapshot):.0f} "
+            f"delta_queries={before.delta_queries(snapshot):.0f} "
+            f"delta_ratio={before.delta_ratio(snapshot):.4f} "
+            f"delta_load_keys={snapshot.load_keys - before.load_keys:.0f} "
+            f"delta_delayed_blocks={snapshot.delayed_blocks - before.delayed_blocks:.0f}"
+        )
+    print(
+        f"[kv_pool] {tag} {round_tag} snapshot hits={snapshot.hits:.0f} "
+        f"queries={snapshot.queries:.0f} load_keys={snapshot.load_keys:.0f} "
+        f"delayed_blocks={snapshot.delayed_blocks:.0f}{delta}",
+        flush=True,
+    )
+
+
 def assert_distinct_prompts(
     reference: Sequence[int],
     samples: Sequence[Sequence[int]],
@@ -357,6 +410,7 @@ def run_pool_hit_sequence(
     answer_secret: str | None = None,
     pressure_prompts: list[list[int]] | None = None,
     pressure_settle_seconds: float = 0.0,
+    pressure_session_id: str | None = None,
     storage_probe: Callable[[str], None] | None = None,
     tolerance: float = 0.9,
     tag: str = "",
@@ -376,7 +430,9 @@ def run_pool_hit_sequence(
     hit count only when the storage tier serves the spilled pages back. They
     must be independent payloads, which ``assert_distinct_prompts`` enforces:
     a prompt that repeats the cold write reuses its external keys and never
-    grows the working set. ``pressure_settle_seconds`` lets an asynchronously
+    grows the working set. ``pressure_session_id`` pins those prompts to the
+    same prefill rank as the cold-write prompt when the runner supports
+    affinity. ``pressure_settle_seconds`` lets an asynchronously
     offloading backend finish its write-back before the hit rounds read the
     prefix back (0 keeps the sequence tight for synchronous tiers).
     ``storage_probe`` is called with ``"after_r1"`` once the first round has
@@ -434,6 +490,8 @@ def run_pool_hit_sequence(
         assert_distinct_prompts(prompt_a, pressure_prompts, tag=tag)
     cold, cold_texts = _generate(prompt_a)
     snap1 = snapshot_metrics(runner)
+    _log_pool_snapshot(tag, "R1", snap1)
+    _log_round_outputs(tag, "R1", cold_texts, cold, effective_tokens)
     if storage_probe is not None:
         storage_probe("after_r1")
 
@@ -443,7 +501,14 @@ def run_pool_hit_sequence(
     # disjoint content, so they add no external hits to the R1->R2 delta.
     prompts: list[list[int]] = pressure_prompts or []
     for index, pressure_ids in enumerate(prompts):
-        _generate(pressure_ids)
+        previous_session_id = getattr(runner, "session_id_override", None)
+        if pressure_session_id is not None and hasattr(runner, "session_id_override"):
+            runner.session_id_override = pressure_session_id
+        try:
+            _generate(pressure_ids)
+        finally:
+            if pressure_session_id is not None and hasattr(runner, "session_id_override"):
+                runner.session_id_override = previous_session_id
         print(
             f"[kv_pool_pressure] {tag} {index + 1}/{len(prompts)} tokens={len(pressure_ids)}",
             flush=True,
@@ -456,6 +521,8 @@ def run_pool_hit_sequence(
     # R2: first hit
     hit_1, hit_1_texts = _generate(prompt_a)
     snap2 = snapshot_metrics(runner)
+    _log_pool_snapshot(tag, "R2", snap2, snap1)
+    _log_round_outputs(tag, "R2", hit_1_texts, hit_1, effective_tokens)
     ratio_r2 = _assert_hit(snap1, snap2, "R2")
     if check_output:
         _assert_outputs(cold, hit_1, "R2")
@@ -465,6 +532,8 @@ def run_pool_hit_sequence(
     if storage_probe is not None:
         storage_probe("after_r3")
     snap3 = snapshot_metrics(runner)
+    _log_pool_snapshot(tag, "R3", snap3, snap2)
+    _log_round_outputs(tag, "R3", hit_2_texts, hit_2, effective_tokens)
     ratio_r3 = _assert_hit(snap2, snap3, "R3")
     if check_output:
         _assert_outputs(cold, hit_2, "R3")
@@ -477,8 +546,10 @@ def run_pool_hit_sequence(
             )
 
     # R4: disjoint prompt must not hit.
-    _generate(prompt_b)
+    miss, miss_texts = _generate(prompt_b)
     snap4 = snapshot_metrics(runner)
+    _log_pool_snapshot(tag, "R4", snap4, snap3)
+    _log_round_outputs(tag, "R4", miss_texts, miss, len(prompt_b))
     assert_no_hit(snap3, snap4, tag=f"{tag} R4")
 
     summary = {
@@ -756,13 +827,23 @@ def _control_hit_outputs(
     prompt = prompt_ids if prompt_ids is not None else build_pool_prompts(prompt_tokens)[0]
     if reset_local_cache:
         _reset_local_prefix_cache(runner)
-    runner.generate_greedy([prompt], max_tokens)
+    cold = runner.generate_greedy([prompt], max_tokens)
+    cold_outputs = [list(ids) for ids, _ in cold]
+    cold_texts = [text for _, text in cold]
+    _log_round_outputs("control", "B1_cold", cold_texts, cold_outputs, len(prompt))
     if reset_local_cache:
         _reset_local_prefix_cache(runner)
     before = _prefix_cache_hits(runner)
-    outputs = [list(ids) for ids, _ in runner.generate_greedy([prompt], max_tokens)]
+    generated = runner.generate_greedy([prompt], max_tokens)
+    outputs = [list(ids) for ids, _ in generated]
+    texts = [text for _, text in generated]
     after = _prefix_cache_hits(runner)
     local_hits = after - before
+    _log_round_outputs("control", "B2_local_hit", texts, outputs, len(prompt))
+    print(
+        f"[kv_pool_ctrl] local_hits={local_hits:.0f} before={before:.0f} after={after:.0f}",
+        flush=True,
+    )
     assert local_hits > 0, f"CONTROL_DEFECT: B leg got no local prefix-cache hit (prefix_cache_hits Δ{local_hits:.0f})"
     return outputs, local_hits
 
@@ -897,11 +978,14 @@ def run_pool_ab(
 
     def _run(use_pool: bool, leg: str) -> LegOutcome:
         phase = "build"
+        print(f"[kv_pool_ab] leg={leg} use_pool={int(use_pool)} phase={phase}", flush=True)
         try:
             with build_leg(use_pool, f"{case_name}_{leg}") as runner:
                 phase = "accuracy"
+                print(f"[kv_pool_ab] leg={leg} use_pool={int(use_pool)} phase={phase}", flush=True)
                 rates = accuracy(runner)
                 phase = "hit"
+                print(f"[kv_pool_ab] leg={leg} use_pool={int(use_pool)} phase={phase}", flush=True)
                 if use_pool:
                     summary = hit(runner) if hit is not None else {}
                     outputs = summary.get("hit_outputs", [])
@@ -914,6 +998,7 @@ def run_pool_ab(
                     # B leg records local-hit output, not pool hits.
                     hits = 0.0
                 phase = "perf"
+                print(f"[kv_pool_ab] leg={leg} use_pool={int(use_pool)} phase={phase}", flush=True)
                 probe: dict[str, int] = {}
                 throughput = _collect_perf(
                     runner,
@@ -945,14 +1030,23 @@ def run_pool_ab(
         except AssertionError as exc:
             # An assertion while starting the leg is an environment problem;
             # later assertions belong to the accuracy/hit phase.
+            print(
+                f"[kv_pool_ab] leg={leg} phase={phase} assertion failed: {exc}\n{traceback.format_exc()}",
+                flush=True,
+            )
+            env = phase == "build" or isinstance(exc, WatchObservationError)
             return LegOutcome(
                 error=str(exc),
                 phase=phase,
-                env=phase == "build" or isinstance(exc, WatchObservationError),
-                test_defect=isinstance(exc, WatchSetupError),
+                env=env,
+                test_defect=isinstance(exc, WatchSetupError) and not env,
             )
         except Exception as exc:
             # Engine/store failures are ENV_BLOCKED, not pool assertions.
+            print(
+                f"[kv_pool_ab] leg={leg} phase={phase} error: {type(exc).__name__}: {exc}\n{traceback.format_exc()}",
+                flush=True,
+            )
             return LegOutcome(error=f"{type(exc).__name__}: {exc}", phase=phase, env=True)
 
     if pool_first:

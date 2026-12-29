@@ -38,8 +38,10 @@ from tests.e2e.common.multi_node.external_dp.runtime import (
     ExternalDPMooncakeManager,
     ExternalDPProxyLauncher,
     ExternalDPServerManager,
+    RankProcess,
     build_proxy_server_cmd,
     create_kv_pool_manager,
+    rank_label,
     wait_ranks_ready,
 )
 from tests.e2e.common.multi_node.external_dp.utils import read_log_tail, start_logged_process
@@ -129,6 +131,62 @@ STORAGE_TIER_SCRAPE_TIMEOUT_SECONDS = 30
 
 
 LOG_ERROR_TAIL_LINES = int(os.environ.get("KV_POOL_PD_LOG_ERROR_TAIL_LINES", "200"))
+# Mooncake logs this per rank once its pool segment is mounted.
+POOL_MOUNT_MARKER = b"Mounting segment"
+POOL_MOUNT_POLL_SECONDS = float(os.environ.get("KV_POOL_PD_MOUNT_POLL_S", "5"))
+POOL_MOUNT_TIMEOUT_SECONDS = float(os.environ.get("KV_POOL_PD_MOUNT_TIMEOUT_S", "300"))
+
+
+def _template_uses_store_connector(config: ExternalDPConfig, node_index: int) -> bool:
+    """Whether this node's launch template attaches an AscendStoreConnector."""
+    if node_index < 0 or node_index >= len(config.launch_templates):
+        return False
+    arguments = config.launch_templates[node_index].server_cmd_template
+    if "--kv-transfer-config" not in arguments:
+        return False
+    transfer = json.loads(arguments[arguments.index("--kv-transfer-config") + 1])
+    connectors = transfer.get("kv_connector_extra_config", {}).get("connectors", [])
+    return any(connector.get("kv_connector") == "AscendStoreConnector" for connector in connectors)
+
+
+def _wait_pool_mounts(case_name: str, rank_processes: list[RankProcess], *, timeout: float) -> None:
+    """Block until every local rank with a store connector has mounted its pool segment."""
+    if not rank_processes:
+        return
+    pending = {log_file: rank_label(rank) for _process, rank, log_file in rank_processes}
+    started = time.monotonic()
+    while pending:
+        for log_file in list(pending):
+            with contextlib.suppress(OSError):
+                if POOL_MOUNT_MARKER in log_file.read_bytes():
+                    pending.pop(log_file)
+        if not pending:
+            break
+        elapsed = time.monotonic() - started
+        if elapsed >= timeout:
+            labels = ", ".join(sorted(pending.values()))
+            print(f"[kv_pool_pd] leg={case_name} pool segments not mounted after {int(elapsed)}s: {labels}", flush=True)
+            return
+        time.sleep(POOL_MOUNT_POLL_SECONDS)
+    print(
+        f"[kv_pool_pd] leg={case_name} pool segments mounted on all "
+        f"{len(rank_processes)} store-connector local rank(s)",
+        flush=True,
+    )
+
+
+def _wait_pool_mounts_if_needed(config: ExternalDPConfig, case_name: str, rank_processes: list[RankProcess]) -> None:
+    """Wait for this node's store-connector ranks to mount their pool segments."""
+    if config.kv_pool is None or config.kv_pool.type != "mooncake":
+        return
+    mount_ranks = [item for item in rank_processes if _template_uses_store_connector(config, item[1].node_index)]
+    if not mount_ranks:
+        print(
+            f"[kv_pool_pd] leg={case_name} no local rank uses AscendStoreConnector; skip pool mount wait",
+            flush=True,
+        )
+        return
+    _wait_pool_mounts(case_name, mount_ranks, timeout=POOL_MOUNT_TIMEOUT_SECONDS)
 
 
 def _dump_leg_logs(case_name: str, node_index: int) -> None:
@@ -185,6 +243,9 @@ class PoolABCase:
     # default keeps the aggregate of the last five waves.
     trim_perf_waves: bool = False
     reset_pool_leg_local_cache: bool = False
+    # Start the pool leg first by default; cases can opt into the control leg
+    # first to isolate errors on engines that need no pool to come up.
+    pool_first: bool = True
     # --- Tier-3 (DRAM + SSD) supplement, PR #24542's pattern ----------------
     # Distinct cold prompts decoded between R1 and R2 push the oldest pages -
     # the shared prefix - past the pool's eviction watermark and down to the
@@ -192,6 +253,8 @@ class PoolABCase:
     # storage tier serves the spilled pages back. 0 keeps the plain two-tier
     # sequence; the prompts are built on the driver from distinct secrets.
     pressure_prompts: int = 0
+    # Length of each pressure prompt; None keeps the accuracy prompt length.
+    pressure_prompt_tokens: int | None = None
     # Settle window after the pressure prompts for asynchronously offloading
     # backends (mooncake queues its SSD writes off the put path); 0 keeps the
     # sequence tight for synchronous tiers.
@@ -291,6 +354,21 @@ def _leg_config(base: ExternalDPConfig, *, use_pool: bool) -> ExternalDPConfig:
                 ]
         templates.append(NodeTemplate(envs=dict(template.envs), server_cmd_template=arguments))
     return replace(base, launch_templates=templates, kv_pool=base.kv_pool if use_pool else None)
+
+
+def _log_leg_config(config: ExternalDPConfig, *, case_name: str, node_index: int) -> None:
+    """Print the effective connector config of each launch template for CI logs."""
+    pool_type = config.kv_pool.type if config.kv_pool is not None else "none"
+    for index, template in enumerate(config.launch_templates):
+        arguments = template.server_cmd_template
+        kv_transfer_config = "none"
+        if "--kv-transfer-config" in arguments:
+            kv_transfer_config = arguments[arguments.index("--kv-transfer-config") + 1]
+        print(
+            f"[kv_pool_pd] leg={case_name} node={node_index} template={index} "
+            f"pool={pool_type} kv_transfer_config={kv_transfer_config}",
+            flush=True,
+        )
 
 
 # --- leg control channel ----------------------------------------------------
@@ -459,6 +537,8 @@ class _PDWatchClient:
     reset_ranks: list[RankInfo]
     # Set for a pool leg whose mooncake pool has the SSD offload tier.
     storage_tier: MooncakeStorageTierProbe | None = None
+    # Pressure prompts use the cold-write prompt's affinity session.
+    session_id_override: str | None = None
 
     def _completion(self, prompt_ids: list[int], *, max_tokens: int, min_tokens: int = 1) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -472,7 +552,7 @@ class _PDWatchClient:
         response = requests.post(
             f"http://{self.proxy_host}:{self.proxy_port}/v1/completions",
             json=payload,
-            headers={"X-Session-Id": _session_id(prompt_ids)},
+            headers={"X-Session-Id": self.session_id_override or _session_id(prompt_ids)},
             timeout=REQUEST_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
@@ -597,6 +677,7 @@ def _driver_leg(
 ):
     """Start every node and the proxy for one leg, yield the watch client, then tear down."""
     config = _leg_config(base, use_pool=use_pool)
+    _log_leg_config(config, case_name=case_name, node_index=node_index)
     log_root = LOG_ROOT / case_name
     pool_manager = create_kv_pool_manager(
         config=config,
@@ -626,8 +707,9 @@ def _driver_leg(
                     kill_process_group=True,
                 ) as proxy:
                     proxy.wait_ready(timeout=PROXY_READY_TIMEOUT_SECONDS)
-                    # Ranks turn healthy before the KV transfer backend finishes
-                    # mounting, so let it settle before the first request.
+                    # Let the pool backend finish mounting before the first request.
+                    if use_pool:
+                        _wait_pool_mounts_if_needed(config, case_name, manager.rank_processes)
                     settle_seconds = float(os.environ.get("KV_POOL_PD_LEG_SETTLE_S", "60"))
                     if settle_seconds > 0:
                         time.sleep(settle_seconds)
@@ -697,6 +779,7 @@ def _run_follower_legs(
                 use_pool = bool(message.get("use_pool"))
                 leg = str(message["leg"])
                 config = _leg_config(base, use_pool=use_pool)
+                _log_leg_config(config, case_name=leg, node_index=node_index)
                 log_root = LOG_ROOT / leg
                 try:
                     with (
@@ -722,6 +805,9 @@ def _run_follower_legs(
                             rank_processes=manager.rank_processes,
                             startup_diagnostics=True,
                         )
+                        # Report ready only after this node's pool segments are mounted.
+                        if use_pool:
+                            _wait_pool_mounts_if_needed(config, leg, manager.rank_processes)
                         channel.send({"event": "ready"})
                         stop = channel.recv()
                         if stop.get("cmd") != "stop":
@@ -994,6 +1080,7 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
     max_model_len = _max_model_len(config)
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(config.model), trust_remote_code=True)
     prefix = build_pool_accuracy_prompt(tokenizer, case.prompt_tokens, max_model_len, secret=case.secret)
+    pressure_prompt_tokens = case.pressure_prompt_tokens or case.prompt_tokens
     # Tier-3 pressure prompts (PR #24542's pattern): distinct cold payloads of
     # the same shape as the shared prefix. The secret fact sentence repeats
     # throughout build_pool_accuracy_prompt, so a different secret changes the
@@ -1006,7 +1093,7 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
     pressure_secrets = [str(PRESSURE_SECRET_BASE + index) for index in range(max(0, case.pressure_prompts))]
     assert case.secret not in pressure_secrets, "a pressure prompt must not carry the shared prefix's secret"
     pressure_ids = [
-        build_pool_accuracy_prompt(tokenizer, case.prompt_tokens, max_model_len, secret=secret)
+        build_pool_accuracy_prompt(tokenizer, pressure_prompt_tokens, max_model_len, secret=secret)
         for secret in pressure_secrets
     ]
     prefill_ranks = _http_prefill_ranks(ranks)
@@ -1014,16 +1101,31 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
     print(
         f"[kv_pool_pd] prompt_tokens={len(prefix)} "
         f"max_model_len={max_model_len} lcm={case.lcm_block_size} "
+        f"pressure_prompts={len(pressure_ids)} pressure_prompt_tokens={pressure_prompt_tokens} "
         f"prefill_ranks={len(prefill_ranks)} decode_ranks={len(decode_ranks)}",
         flush=True,
     )
 
     def accuracy(runner: Any) -> list[float]:
         outputs = runner.generate_greedy([prefix], max_tokens=case.accuracy_max_tokens)
-        answer = extract_pool_answer(outputs[0][1])
+        token_ids, text = outputs[0]
+        completion_ids = token_ids[len(prefix) :] if len(token_ids) > len(prefix) else token_ids
+        try:
+            answer = extract_pool_answer(text)
+        except AssertionError as exc:
+            print(
+                f"[kv_pool_acc] case={case.case_name} answer extraction failed: {exc} "
+                f"text={text!r} completion_ids={list(completion_ids)[:64]!r} total_tokens={len(token_ids)}",
+                flush=True,
+            )
+            raise
         if answer != case.secret:
             raise AssertionError("KV pool answer does not match the planted secret")
-        print(f"[kv_pool_acc] secret answer_len={len(answer)}", flush=True)
+        print(
+            f"[kv_pool_acc] case={case.case_name} answer_len={len(answer)} "
+            f"completion_ids={list(completion_ids)[:64]!r} total_tokens={len(token_ids)}",
+            flush=True,
+        )
         return [1.0]
 
     def hit(runner: Any) -> dict[str, Any]:
@@ -1058,6 +1160,7 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
                 check_output=case.check_output,
                 pressure_prompts=pressure_ids or None,
                 pressure_settle_seconds=case.pressure_settle_seconds,
+                pressure_session_id=_session_id(prefix) if pressure_ids else None,
                 # Tier-3 evidence: difference the storage-tier counters across
                 # the hit sequence and fail a leg that the storage tier did
                 # not take part in.
@@ -1097,7 +1200,7 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
 
         run_pool_ab(
             case_name=case.case_name,
-            pool_first=True,
+            pool_first=case.pool_first,
             build_leg=build_leg,
             accuracy=accuracy,
             hit=hit,
