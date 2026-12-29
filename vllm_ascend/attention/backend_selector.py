@@ -238,6 +238,11 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     if config is None or config.model_config is None:
         return False
     if _uses_gemma4_fa3(config, selector):
+        if util.find_spec("flash_attn_npu_3") is None:
+            raise ValueError(
+                "A2/A3 Gemma 4 512-dim full attention requires flash_attn_npu_3 (FA3), "
+                "but flash_attn_npu_3 is not installed. Please install flash_attn_npu."
+            )
         # Gemma 4 only uses bidirectional mm_prefix masks on SWA layers, not 512-dim full attention,
         # even when older vLLM releases propagate is_mm_prefix_lm onto every Attention layer.
         if (

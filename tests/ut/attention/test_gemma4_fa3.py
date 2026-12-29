@@ -76,7 +76,7 @@ def test_gemma4_fa3_pipeline_parallel_non_spec_only(selection):
 
     _configure_gemma4(selection, device="A3", installed=True, model_type="gemma4_text", head_size=512, spec_state="mtp")
     selection.config.parallel_config.pipeline_parallel_size = 2
-    with pytest.raises(ValueError, match="flash_attn_npu_3"):
+    with pytest.raises(ValueError, match="supported attention/parallelism settings"):
         selection.select()
 
 
@@ -119,5 +119,6 @@ def test_gemma4_fa3_guards_fail_fast(selection, fault):
     else:
         setattr(selection.selector, fault, True)
 
-    with pytest.raises(ValueError, match="flash_attn_npu_3"):
+    expected_match = "is not installed" if fault == "not_installed" else "supported attention/parallelism settings"
+    with pytest.raises(ValueError, match=expected_match):
         selection.select()
