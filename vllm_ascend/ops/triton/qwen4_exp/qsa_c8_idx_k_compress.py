@@ -63,11 +63,11 @@ def _pool_norm_mrope_quantize_idx_k(
     if FP8_INDEX:
         k_sc = _qsa_indexer_div(tl.max(tl.abs(out_f), axis=1), 448.0)
         k_sc = tl.where(k_sc == 0.0, 1.0, k_sc)
-        k_u8 = _qsa_indexer_div(out_f, k_sc[:, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
-        return k_u8, k_sc
-    k_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(out_f), axis=1), QUANT_MAX), SCALE_MIN)
-    k_i8 = tl.minimum(tl.maximum(round_c8_symmetric(out_f, k_sc[:, None]), -QUANT_MAX), QUANT_MAX).to(tl.int8)
-    return k_i8, k_sc
+        k_q = _qsa_indexer_div(out_f, k_sc[:, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    else:
+        k_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(out_f), axis=1), QUANT_MAX), SCALE_MIN)
+        k_q = tl.minimum(tl.maximum(round_c8_symmetric(out_f, k_sc[:, None]), -QUANT_MAX), QUANT_MAX).to(tl.int8)
+    return k_q, k_sc
 
 
 @triton.jit
@@ -240,8 +240,12 @@ def _compress_and_commit_idx_k_work_item(
                 FP8_INDEX,
             )
         else:
-            qc1 = tl.zeros((1, HEAD_DIM), dtype=tl.uint8 if FP8_INDEX else tl.int8)
-            sc1 = tl.full((1,), 1.0 if FP8_INDEX else SCALE_MIN, dtype=tl.float32)
+            if FP8_INDEX:
+                qc1 = tl.zeros((1, HEAD_DIM), dtype=tl.uint8)
+                sc1 = tl.full((1,), 1.0, dtype=tl.float32)
+            else:
+                qc1 = tl.zeros((1, HEAD_DIM), dtype=tl.int8)
+                sc1 = tl.full((1,), SCALE_MIN, dtype=tl.float32)
         cb1 = cslot // COMP_PAGE
         ct1 = cslot % COMP_PAGE
         tl.store(ccache_ptr + cb1 * s_comp_blk + ct1 * HEAD_DIM + dims_k, qc1.reshape(HEAD_DIM))
@@ -642,6 +646,7 @@ def try_qsa_indexer_prepare(
         or not all(compressed_cache.shape[:2])
         or (compressed_cache.dtype, compressed_cache.shape[2:], compressed_cache.stride(-1))
         != (comp_dtype, (1, comp_w), 1)
+        or (compressed_cache.shape[1] > 1 and compressed_cache.stride(1) != comp_w)
         or compressor_state_cache.ndim != 4
         or compressor_state_cache.shape[0] == 0
         or compressor_state_cache.shape[1] < compress_ratio - 1
@@ -697,7 +702,10 @@ def try_qsa_indexer_prepare(
     if fp8_scale_cache is not None:
         comp_k, comp_s = compressed_cache.view(torch.uint8), fp8_scale_cache
     else:
-        comp_k, comp_s = qsa_int8_c8_indexer_cache_views(compressed_cache)
+        try:
+            comp_k, comp_s = qsa_int8_c8_indexer_cache_views(compressed_cache)
+        except ValueError:
+            return None
     rope_arg = rope_position_cache if rope_position_cache is not None else compressor_state_cache
     pos_s = 0 if (positions.ndim == 1 or positions.shape[0] == 1) else positions.stride(0)
     cores = get_qsa_c8_vector_cores()

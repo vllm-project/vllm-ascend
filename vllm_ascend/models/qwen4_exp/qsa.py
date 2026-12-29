@@ -943,6 +943,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                             main_value_cache=main_value_cache,
                             main_slot_mapping=main_slot_mapping,
                             main_source_row_map=main_source_row_map,
+                            union_only=union_only,
                             prequantized_qli_query=prequantized_qli_query,
                         ),
                         None,

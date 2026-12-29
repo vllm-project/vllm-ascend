@@ -50,11 +50,11 @@ def _rmsnorm_mrope_quantize_qli_query(
     if FP8_INDEX:
         iq_sc = _qsa_indexer_div(tl.max(tl.abs(iq_vals), 1), 448.0)
         iq_sc = tl.where(iq_sc == 0.0, 1.0, iq_sc)
-        iq_u8 = _qsa_indexer_div(iq_vals, iq_sc[:, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
-        return iq_u8, iq_sc
-    iq_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(iq_vals), axis=1), QUANT_MAX), SCALE_MIN)
-    iq_i8 = tl.minimum(tl.maximum(round_c8_symmetric(iq_vals, iq_sc[:, None]), -QUANT_MAX), QUANT_MAX).to(tl.int8)
-    return iq_i8, iq_sc
+        iq_q = _qsa_indexer_div(iq_vals, iq_sc[:, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    else:
+        iq_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(iq_vals), axis=1), QUANT_MAX), SCALE_MIN)
+        iq_q = tl.minimum(tl.maximum(round_c8_symmetric(iq_vals, iq_sc[:, None]), -QUANT_MAX), QUANT_MAX).to(tl.int8)
+    return iq_q, iq_sc
 
 
 @triton.jit(do_not_specialize=("num_live", "pos_stride_axis", "stride_iq_row", "rotary_rows", "rotary_stride"))

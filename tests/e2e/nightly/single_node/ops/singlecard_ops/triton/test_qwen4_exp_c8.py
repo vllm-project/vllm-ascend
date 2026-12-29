@@ -40,9 +40,21 @@ from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pa
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton  # noqa: E402
 from vllm_ascend.worker.v2.attn_utils import create_cache_component_views  # noqa: E402
 
+_PROFILE = get_current_hardware_profile()
+_SUPPORTS_INT8_C8 = _PROFILE.supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION)
+_SUPPORTS_FP8 = _PROFILE.supports(HardwareCapability.FP8_ATTENTION)
+
 pytestmark = pytest.mark.skipif(
-    not get_current_hardware_profile().supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION),
+    not (_SUPPORTS_INT8_C8 or _SUPPORTS_FP8),
+    reason="Requires Ascend A2/A3 INT8 or A5 FP8 sparse attention hardware support",
+)
+_REQUIRES_INT8_C8 = pytest.mark.skipif(
+    not _SUPPORTS_INT8_C8,
     reason="Requires Ascend A2/A3 INT8 sparse attention hardware support",
+)
+_REQUIRES_FP8 = pytest.mark.skipif(
+    not _SUPPORTS_FP8,
+    reason="Requires Ascend A5 FP8 sparse attention hardware support",
 )
 
 
@@ -63,6 +75,7 @@ def _dense_ref(query, kc, vc, ks, table, lengths, v_scale):
     return out
 
 
+@_REQUIRES_INT8_C8
 @pytest.mark.parametrize("layout", ["LBNHC", "LBHNC"])
 @torch.inference_mode()
 def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
@@ -461,18 +474,122 @@ def test_qsa_indexer_prepare_rejects_non_contiguous_or_non_bf16_weights() -> Non
         assert all(torch.count_nonzero(t).item() == 0 for t in (raw_cache, rope_cache, comp_cache))
 
 
+@torch.inference_mode()
+@pytest.mark.parametrize("fp8_mode", [False, True])
+def test_qsa_indexer_prepare_rejects_padded_compressed_token_stride(fp8_mode: bool) -> None:
+    """Verify padded intra-page token strides (e.g. [P, 32, 1, 160][..., :128]) fall back without touching padding."""
+    init_device_properties_triton()
+    rows, niq, idim, rdim, state_sz = 8, 4, 128, 64, 6
+    qk = torch.ones((rows, (niq + 1) * idim), dtype=torch.bfloat16, device="npu")
+    pos = torch.arange(rows, dtype=torch.int64, device="npu")
+    cos_sin = torch.ones((32, rdim), dtype=torch.bfloat16, device="npu")
+    iq_w = torch.zeros(idim, dtype=torch.bfloat16, device="npu")
+    ik_w = torch.zeros(idim, dtype=torch.bfloat16, device="npu")
+    raw_cache = torch.zeros((1, state_sz, 1, idim), dtype=torch.bfloat16, device="npu")
+    rope_cache = torch.zeros((1, state_sz, 1, 3), dtype=torch.int64, device="npu")
+    state_table = torch.zeros((1, 1), dtype=torch.int32, device="npu")
+    raw_slots = torch.arange(rows, dtype=torch.int64, device="npu")
+    qstart = torch.tensor([0, rows], dtype=torch.int32, device="npu")
+    lpos = torch.arange(rows, dtype=torch.int64, device="npu")
+    cslots = torch.tensor([-1, -1, -1, 0, -1, -1, -1, 1], dtype=torch.int64, device="npu")
+    kwork = torch.tensor([[0, 0], [0, 1]], dtype=torch.int32, device="npu")
+
+    comp_w = idim if fp8_mode else idim + 4
+    backing = torch.full((2, 32, 1, 160), 0x5A, dtype=torch.uint8, device="npu")
+    comp_sliced = (
+        backing[..., :comp_w].view(torch.float8_e4m3fn)
+        if fp8_mode
+        else backing[..., :comp_w].view(torch.int8)
+    )
+    fp8_scales = torch.zeros((2, 32, 1), dtype=torch.float32, device="npu") if fp8_mode else None
+
+    res = try_qsa_indexer_prepare(
+        qk,
+        positions=pos,
+        cos_sin=cos_sin,
+        index_q_weight=iq_w,
+        index_k_weight=ik_w,
+        compressor_state_cache=raw_cache,
+        rope_position_cache=rope_cache,
+        compressor_state_table=state_table,
+        raw_slots=raw_slots,
+        query_start_loc=qstart,
+        logical_positions=lpos,
+        compressed_slots=cslots,
+        k_work_metadata=kwork,
+        compressed_cache=comp_sliced,
+        num_live_tokens=rows,
+        index_num_q_heads=niq,
+        index_head_size=idim,
+        index_q_eps=1e-6,
+        index_k_eps=1e-6,
+        rope_dim=rdim,
+        fp8_scale_cache=fp8_scales,
+    )
+    assert res is None
+    assert torch.all(backing == 0x5A).item()
+    assert torch.count_nonzero(raw_cache).item() == 0 and torch.count_nonzero(rope_cache).item() == 0
+    if fp8_scales is not None:
+        assert torch.count_nonzero(fp8_scales).item() == 0
+        if _SUPPORTS_FP8:
+            from vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache import (
+                try_qsa_compress_groups_norm_rope_store,
+            )
+
+            pos_rows = pos[:, None, None].expand(-1, 1, 3).contiguous()
+            raw_k = qk[:, niq * idim :].unsqueeze(1).contiguous()
+            dense_ref = torch.zeros((2, 32, 1, idim), dtype=torch.uint8, device="npu").view(torch.float8_e4m3fn)
+            scales_ref = torch.zeros_like(fp8_scales)
+            assert try_qsa_compress_groups_norm_rope_store(
+                raw_k,
+                pos_rows,
+                raw_cache.clone(),
+                state_table,
+                torch.zeros(rows, dtype=torch.int32, device="npu"),
+                qstart,
+                lpos,
+                cslots,
+                4,
+                rope_cache.clone(),
+                ik_w,
+                cos_sin,
+                dense_ref,
+                1e-6,
+                compressed_scale_cache=scales_ref,
+            )
+            assert try_qsa_compress_groups_norm_rope_store(
+                raw_k,
+                pos_rows,
+                raw_cache,
+                state_table,
+                torch.zeros(rows, dtype=torch.int32, device="npu"),
+                qstart,
+                lpos,
+                cslots,
+                4,
+                rope_cache,
+                ik_w,
+                cos_sin,
+                comp_sliced,
+                1e-6,
+                compressed_scale_cache=fp8_scales,
+            )
+            assert torch.equal(backing[0, :2, :, :idim], dense_ref[0, :2].view(torch.uint8))
+            assert torch.equal(fp8_scales[0, :2], scales_ref[0, :2])
+            assert torch.all(backing[0, 2:] == 0x5A).item()
+            assert torch.all(backing[1] == 0x5A).item()
+            assert torch.all(backing[..., idim:] == 0x5A).item()
+
+
+@_REQUIRES_FP8
 @pytest.mark.parametrize(
     ("n", "h"), [(1, 0), (2, 1), (3, 3), (9, 2), (52, 124), (1274, 129792), (6650, 123136), (8186, 0)]
 )
 @torch.inference_mode()
 def test_mxfp8_indexer_prepare_and_state_commit(n: int, h: int) -> None:
     """Verify A5 FP8 Indexer QLI query prep, 4:1 K compression, and inline COMMIT_STATE ring commits."""
-    from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
     from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_store_key_position_rows, quantize_qsa_indexer_rows
     from vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache import try_qsa_compress_groups_norm_rope_store
-
-    if not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
-        pytest.skip("Requires FP8 attention")
 
     import vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope  # noqa: F401
 
