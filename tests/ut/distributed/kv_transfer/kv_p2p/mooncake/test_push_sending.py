@@ -2350,3 +2350,34 @@ def test_swa_rejects_incompatible_layout(worker, p_page, d_page, p_scale, d_scal
     )
     with pytest.raises(ValueError, match=error):
         worker._build_layer_transfer_request("d-request", state, destination, layer)
+
+
+def test_step_guard_waits_for_mutable_sources_only(worker, monkeypatch):
+    name = "model.layers.0.self_attn.attn"
+    worker._layer_indices[name] = 0
+    worker.layer_name_to_spec_index[name] = 0
+    worker.kv_cache_specs[0].num_retained_tokens = None
+    worker._shared_layer_indices["rotating"] = 0
+    state = push_worker.SendReqInfo("p", metadata=SimpleNamespace(num_prompt_tokens=10))
+    worker._reqs_send_state = {"p": state}
+
+    def pending(layer, *ranges):
+        requests = tuple(SimpleNamespace(request_id="p", start_token=a, end_token=b) for a, b in ranges)
+        return push_worker.LayerTransferBatch(layer, (0, 0, 0), Mock(), requests, Mock(), Mock()), Future()
+
+    aligned = pending(name, (0, 4))
+    final = pending(name, (8, 10))
+    mixed = pending(name, (0, 4), (4, 6))
+    rotating = pending("rotating", (8, 10))
+    mutable = pending("model.layers.0.attn", (0, 4))
+    worker._pending_sends = [aligned, final, mixed, rotating, mutable]
+    waited: list[Future] = []
+    monkeypatch.setattr(push_worker, "wait_futures", waited.extend)
+    worker._wait_for_reusable_sources()
+    assert set(waited) == {mixed[1], rotating[1], mutable[1]}
+    worker.kv_cache_specs[0].is_circular = True
+    assert not worker._can_defer_write(aligned[0])
+    state.error = "cancelled"
+    assert not worker._can_defer_write(final[0])
+    worker._pending_sends.clear()
+    worker._reqs_send_state.clear()
