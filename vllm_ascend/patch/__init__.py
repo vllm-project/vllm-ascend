@@ -538,6 +538,7 @@
 #    Related PR:
 #       https://github.com/vllm-project/vllm-ascend/pull/29117
 #       https://github.com/vllm-project/vllm-ascend/pull/29211
+#       https://github.com/vllm-project/vllm-ascend/pull/29299
 #    Future Plan:
 #       Remove this patch when upstream exposes a compile-factor hook for
 #       plugin-derived tensor shapes; keep the version bump as the cache
