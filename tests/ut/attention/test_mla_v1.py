@@ -1198,7 +1198,10 @@ def test_bailing_rotary_mixed_batch_and_mtp(monkeypatch):
     assert (positions[:, -1] == 99).all()
     torch.testing.assert_close(decode.input_positions, torch.tensor([11, 5]))
 
+    delta_ptr = draft.delta.data_ptr()
+
     def check_step(step, slots, raw, expected):
+        assert draft.delta.data_ptr() == delta_ptr  # Graph replay reads the original address.
         state.draft_idx_mapping[:2] = torch.tensor(slots)
         decode.draft_index = step
         decode.cos = cos[:4]

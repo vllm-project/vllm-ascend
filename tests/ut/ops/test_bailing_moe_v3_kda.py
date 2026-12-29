@@ -56,11 +56,17 @@ def test_mtp_and_prefill_share_one_connector_transfer(layer):
     m.spec_sequence_masks = torch.tensor([False, True])
     m.non_spec_token_indx, m.spec_token_indx = torch.arange(2), torch.arange(2, 5)
     g = torch.arange(10.0).reshape(1, 5, 1, 2)
+
+    def run_group(m, x, g, b, *, speculative):
+        wait.assert_called_once()
+        save.assert_not_called()
+        return -g if speculative else g
+
     with (
         override_forward_context(SimpleNamespace(attn_metadata={layer.prefix: m})),
         patch.object(kda, "wait_for_kv_layer_from_connector") as wait,
         patch.object(kda, "maybe_save_kv_layer_to_connector") as save,
-        patch.object(layer, "_run_group", side_effect=lambda m, x, g, b, speculative: -g if speculative else g),
+        patch.object(layer, "_run_group", run_group),
     ):
         output = torch.empty_like(g)
         layer._forward(torch.zeros(5, 6), g, torch.zeros(1, 5, 1), output)
@@ -69,36 +75,51 @@ def test_mtp_and_prefill_share_one_connector_transfer(layer):
     torch.testing.assert_close(output, torch.cat((g[:, :2], -g[:, 2:]), dim=1))
 
 
-def test_mtp_decode_masks_padding_and_forwards_accepted_tokens(layer):
-    starts, accepted = torch.tensor([0, 3, 3]), torch.tensor([2, 0])
-    pages = torch.tensor([[1, 2, 3], [-1, -1, -1]])
-    conv = SimpleNamespace(query_start_loc=starts, cache_indices=pages[:, 0], num_accepted_tokens=accepted)
-    metadata = SimpleNamespace(
-        spec_sequence_masks=torch.tensor([True, False]),
-        spec_query_start_loc=starts,
-        spec_state_indices_tensor=pages,
-        spec_decode_metadata=SimpleNamespace(spec_causal_conv1d=conv),
-    )
-    x = torch.arange(28.0).reshape(4, 7) - 9
+@pytest.mark.parametrize("speculative,n,valid", [(False, 2, 2), (True, 4, 3)], ids=["decode", "mtp"])
+def test_decode_state_indices_accepted_tokens_and_padding(layer, speculative, n, valid):
+    metadata = SimpleNamespace()
+    if speculative:
+        starts, accepted = torch.tensor([0, 3, 3]), torch.tensor([2, 0])
+        pages = torch.tensor([[1, 2, 3], [-1, -1, -1]])
+        conv = SimpleNamespace(query_start_loc=starts, cache_indices=pages[:, 0], num_accepted_tokens=accepted)
+        metadata.spec_sequence_masks = torch.tensor([True, False])
+        metadata.spec_query_start_loc = starts
+        metadata.spec_state_indices_tensor = pages
+        metadata.spec_decode_metadata = SimpleNamespace(spec_causal_conv1d=conv)
+    else:
+        starts, accepted = torch.tensor([0, 1, 2]), None
+        pages = torch.tensor([3, 2])
+        conv = SimpleNamespace(query_start_loc=starts, cache_indices=pages)
+        metadata.spec_sequence_masks = None
+        metadata.num_prefills = 0
+        metadata.num_decodes = 2
+        metadata.non_spec_query_start_loc = starts
+        metadata.non_spec_state_indices_tensor = pages
+        metadata.non_spec_decode_metadata = SimpleNamespace(causal_conv1d=conv)
+    x = torch.arange(n * 7, dtype=torch.float32).reshape(n, 7) - 9
     beta = x[:, 6:].unsqueeze(0)
 
     def convolution(packed, state, weight, **kwargs):
         assert packed.is_contiguous() and weight is layer._conv_weight
         assert state.shape == (5, 5, 6) and kwargs["num_accepted_tokens"] is accepted
+        torch.testing.assert_close(kwargs["conv_state_indices"], conv.cache_indices)
         return packed + 1
 
     def recurrent(q, k, v, g, b, state, **kwargs):
         assert kwargs["num_accepted_tokens"] is accepted and kwargs["lower_bound"] == layer.lower_bound
+        torch.testing.assert_close(kwargs["ssm_state_indices"], pages)
         torch.testing.assert_close(b, beta.sigmoid())
-        torch.testing.assert_close(torch.cat((q, k, v), -1).view(4, 6), x[:, :6] + 1)
+        torch.testing.assert_close(torch.cat((q, k, v), -1).view(n, 6), x[:, :6] + 1)
         return v, None
 
     with (
         patch("vllm_ascend.models.glm5next.ops.causal_conv1d.causal_conv1d_update", convolution),
         patch("vllm_ascend.ops.kda.recurrent_kda", recurrent),
     ):
-        result = layer._decode(metadata, x[:, :6], torch.zeros(1, 4, 1, 2), beta, None)
-    torch.testing.assert_close(result.view(4, 2), torch.cat((x[:3, 4:6] + 1, torch.zeros(1, 2))))
+        result = layer._decode(metadata, x[:, :6], torch.zeros(1, n, 1, 2), beta, None)
+    expected = x[:, 4:6] + 1
+    expected[valid:] = 0
+    torch.testing.assert_close(result.view(n, 2), expected)
 
 
 def test_mixed_decode_and_prefill_skip_empty_page(layer):
@@ -124,22 +145,25 @@ def test_mixed_decode_and_prefill_skip_empty_page(layer):
         non_spec_prefill_metadata=SimpleNamespace(causal_conv1d=conv, chunk=chunk),
     )
     x = torch.arange(30.0).view(5, 6)
+    gate = torch.arange(1.0, 11.0).view(1, 5, 1, 2)
 
     def decode(q, k, v, g, b, state, **kwargs):
+        torch.testing.assert_close(g, gate[:, :1])
         state[kwargs["ssm_state_indices"]] += 10
         return v, None
 
-    def prefill(q, k, v, *args, initial_state, cu_seqlens, **kwargs):
+    def prefill(q, k, v, g, *args, initial_state, cu_seqlens, **kwargs):
         assert cu_seqlens == (0, 2, 4)
-        torch.testing.assert_close(torch.cat((q, k, v), -1).view(4, 6), x[1:])
+        torch.testing.assert_close(g, gate[:, 1:])
+        torch.testing.assert_close(torch.cat((q, k, v), -1).view(4, 6), x[1:] + 1)
         return k, initial_state + 20
 
     with (
-        patch("vllm_ascend.models.glm5next.ops.causal_conv1d.causal_conv1d_fn", lambda x, *a, **kw: x),
+        patch("vllm_ascend.models.glm5next.ops.causal_conv1d.causal_conv1d_fn", lambda x, *a, **kw: x + 1),
         patch("vllm_ascend.ops.kda.recurrent_kda", decode),
         patch("vllm.third_party.flash_linear_attention.ops.l2norm.l2norm_fwd", lambda x: x),
         patch("vllm_ascend.ops.kda.chunk_kda_fwd", prefill),
     ):
-        result = layer._prefill(metadata, x, torch.zeros(1, 5, 1, 2), torch.ones(1, 5, 1), None)
-    torch.testing.assert_close(result.view(5, 2), torch.cat((x[:1, 4:], x[1:, 2:4])))
+        result = layer._prefill(metadata, x, gate, torch.ones(1, 5, 1), None)
+    torch.testing.assert_close(result.view(5, 2), torch.cat((x[:1, 4:], x[1:, 2:4])) + 1)
     torch.testing.assert_close(layer.kv_cache[1][:, 0, 0, 0], torch.tensor([0.0, 20.0, 2.0, 13.0, 24.0]))

@@ -6,7 +6,7 @@ import vllm.lora.utils as lora_utils
 from torch import nn
 from transformers import PretrainedConfig
 from vllm.config import CacheConfig, CompilationConfig, LoRAConfig, VllmConfig
-from vllm.forward_context import ForwardContext
+from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.lora.layers import LoRAMapping
 from vllm.lora.lora_model import LoRAModel
 from vllm.lora.lora_weights import LoRALayerWeights
@@ -544,16 +544,7 @@ class TestAscendMultiHeadLatentAttention(TestBase):
     @patch("vllm_ascend.ops.mla.IndexerWrapper")
     @patch("vllm_ascend.ops.mla.get_current_vllm_config")
     @patch("vllm_ascend.ops.mla.get_tensor_model_parallel_world_size")
-    @patch("vllm_ascend.ops.mla.get_forward_context")
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    def test_forward(
-        self,
-        mock_get_forward_context_2,
-        mock_get_forward_context,
-        mock_tp_size,
-        mock_get_vllm_config,
-        mock_indexer_cls,
-    ):
+    def test_forward(self, mock_tp_size, mock_get_vllm_config, mock_indexer_cls):
         mock_tp_size.return_value = 1
         mock_vllm_config = MagicMock(spec=VllmConfig)
         mock_vllm_config.model_config.hf_text_config = MagicMock(num_hidden_layers=32, first_k_dense_replace=False)
@@ -584,25 +575,23 @@ class TestAscendMultiHeadLatentAttention(TestBase):
         positions = torch.tensor([0, 1, 2])
         hidden_states = torch.randn(3, self.hidden_size)
 
-        mock_forward_context = MagicMock(spec=ForwardContext)
-        mock_get_forward_context.return_value = mock_forward_context
-        mock_get_forward_context_2.return_value = mock_forward_context
-
         # Exercise the registered op (and its fake implementation during tracing).
-        mock_forward_context.no_compile_layers = {self.prefix: attn}
-        mock_forward_context.attn_metadata = None
+        context = ForwardContext(
+            no_compile_layers=mock_vllm_config.compilation_config.static_forward_context,
+            attn_metadata={},
+            slot_mapping={},
+        )
         cpu_impl = torch.library.Library("vllm", "IMPL", "CPU")
         cpu_impl.impl("mla_forward", mla_forward)
-        output = attn.forward(positions, hidden_states)
+        with override_forward_context(context):
+            self.assertEqual(attn.forward(positions, hidden_states).shape, (3, self.hidden_size))
 
-        self.assertEqual(output.shape, (3, self.hidden_size))
-
-        attn.output_token_shard_size = 2
-        compiled = torch.compile(attn.forward, backend="eager", fullgraph=True)
-        self.assertEqual(compiled(positions, hidden_states).shape, (2, self.hidden_size))
-        self.assertEqual(mock_mla_attn.impl.forward.call_args.kwargs, {})
-        self.assertEqual(compiled(positions, hidden_states, skip_o_proj=True).shape, (3, 8 * self.v_head_dim))
-        self.assertEqual(mock_mla_attn.impl.forward.call_args.kwargs, {"skip_o_proj": True})
+            attn.output_token_shard_size = 2
+            compiled = torch.compile(attn.forward, backend="eager", fullgraph=True)
+            self.assertEqual(compiled(positions, hidden_states, skip_o_proj=True).shape, (3, 8 * self.v_head_dim))
+            self.assertEqual(mock_mla_attn.impl.forward.call_args.kwargs, {"skip_o_proj": True})
+            self.assertEqual(compiled(positions, hidden_states).shape, (2, self.hidden_size))
+            self.assertEqual(mock_mla_attn.impl.forward.call_args.kwargs, {})
 
     def test_skip_topk_property_forwards_to_impl(self):
         """The proposer's set_skip_topk must reach the impl that gates the indexer."""
