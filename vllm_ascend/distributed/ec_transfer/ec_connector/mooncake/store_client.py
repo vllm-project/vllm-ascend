@@ -104,20 +104,6 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
             return super().batch_exists(keys)
 
     @contextmanager
-    def get_payload_callback(
-        self,
-        callback: Callable[[dict[str, torch.Tensor]], list[Future[None]]] | None,
-    ) -> Any:
-        """Bind the direct-send callback for one GET under the serialized I/O lock."""
-        with self._get_io_lock:
-            previous = self.on_get_payloads
-            self.on_get_payloads = callback
-            try:
-                yield
-            finally:
-                self.on_get_payloads = previous
-
-    @contextmanager
     def pool_get_scope(self, callback: Callable[[dict[str, torch.Tensor]], list[Future[None]]] | None) -> Any:
         """Bind one background job without holding the native lock while leasing."""
         previous = getattr(self._get_local, "on_payloads", None)
@@ -193,52 +179,52 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
         if staged is None:
             raise EmbeddingStoreOperationError("Store PUT batch exceeds the fixed staging pool")
         try:
-            for (key, _), tensor, header in zip(items, staged.tensors, staged.headers, strict=True):
-                assert header is not None
-                self.put_prepared_tensor(
-                    key, [header.data_ptr(), tensor.data_ptr()], [header.nbytes, tensor.nbytes], [staged]
-                )
+            results = self.put_registered_tensors(
+                [(key, tensor) for (key, _), tensor in zip(items, staged.tensors, strict=True)]
+            )
+            if any(result < 0 for result in results):
+                raise EmbeddingStoreOperationError("Store PUT rejected")
         finally:
             if not self._poisoned:
                 self._staging_pool.release(staged)
 
     def prepare_put_header(self, tensor: torch.Tensor) -> torch.Tensor:
-        """Build the small CPU header copied alongside the staged payload."""
-        metadata = _encode_mooncake_tensor_metadata(tensor)
-        return torch.frombuffer(bytearray(metadata), dtype=torch.uint8)
+        """Build the header staged in the same NPU region as its payload."""
+        return torch.frombuffer(bytearray(_encode_mooncake_tensor_metadata(tensor)), dtype=torch.uint8)
 
-    def put_prepared_tensor(
-        self,
-        pool_key: str,
-        addresses: list[int],
-        sizes: list[int],
-        owners: list[Any],
-    ) -> None:
-        """PUT buffers within the fixed pool; never register transient ranges."""
-        [result] = self.put_prepared_tensors([(pool_key, addresses, sizes, owners)])
-        if result < 0:
-            raise EmbeddingStoreOperationError(f"failed to put embedding tensor for {pool_key}")
-        logger.info("Stored encoder output in Mooncake Store")
+    def register_put_pool(self, pool: torch.Tensor) -> None:
+        # Shared RoCE/Fabric registration is already owned by EC; only an
+        # independent Store registers the slab in bind_staging_buffer().
+        self.bind_staging_buffer(pool)
 
-    def put_prepared_tensors(
-        self,
-        items: list[tuple[str, list[int], list[int], list[Any]]],
-    ) -> list[int]:
-        """Publish one staged encoder batch with one native Store call."""
+    def put_registered_tensors(self, items: list[tuple[str, torch.Tensor]]) -> list[int]:
+        """Adapt core deferred PUT to header/payload views in the fixed NPU pool."""
         self._check_healthy()
         if not items:
             return []
-        staging = self._staging_pool.tensor
-        if staging is not None and staging.device.type == "npu":
-            torch.npu.set_device(staging.device)
-        if not self._bound:
+        pool = self._staging_pool.tensor
+        if not self._bound or pool is None:
             raise EmbeddingStoreOperationError("Store staging pool is not bound")
-        owners = [owner for _, _, _, item_owners in items for owner in item_owners]
+        if pool.device.type == "npu":
+            torch.npu.set_device(pool.device)
+        width = _MOONCAKE_TENSOR_HEADER.size
+        addresses, sizes = [], []
+        for _, tensor in items:
+            offset = tensor.data_ptr() - pool.data_ptr()
+            if (
+                not tensor.is_contiguous()
+                or tensor.device != pool.device
+                or offset < width
+                or offset + tensor.nbytes > pool.nbytes
+            ):
+                raise ValueError("PUT payload/header is outside the registered pool")
+            addresses.append([tensor.data_ptr() - width, tensor.data_ptr()])
+            sizes.append([width, tensor.nbytes])
         try:
             results = self.store.batch_put_from_multi_buffers(
-                [pool_key for pool_key, _, _, _ in items],
-                [addresses for _, addresses, _, _ in items],
-                [sizes for _, _, sizes, _ in items],
+                [key for key, _ in items],
+                addresses,
+                sizes,
                 self.replicate_config,
             )
             if (
@@ -248,12 +234,12 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
                     type(result) is not int or (result < 0 and result not in _SAFE_PUT_REJECTIONS) for result in results
                 )
             ):
-                raise EmbeddingStoreError("Mooncake I/O completion is unconfirmed; retaining buffers")
+                raise EmbeddingStoreError("PUT completion is unconfirmed")
         except EmbeddingStoreOperationError:
             raise
         except BaseException as error:
-            self._poison(owners)
-            raise EmbeddingStoreError("Mooncake I/O completion is unconfirmed; retaining buffers") from error
+            self._poison([pool, *[tensor for _, tensor in items]])
+            raise EmbeddingStoreError("PUT completion is unconfirmed; retaining pool") from error
         return results
 
     def _load_pool_chunk(self, expected: dict[str, TensorSpec], device: torch.device) -> dict[str, torch.Tensor]:

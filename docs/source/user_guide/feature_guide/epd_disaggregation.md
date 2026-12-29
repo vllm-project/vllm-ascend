@@ -717,21 +717,28 @@ local encoding. Hits reserve normal EncoderCacheManager capacity, sharing
 pending reads across requests. The Manager owns pending state, references and
 rollback. Future images do not independently start reads or reserve capacity.
 The core asynchronous Worker submits one task per admitted image, without
-repeating the existence query. Completed images publish independently. Safe GET misses return to normal encoding; there is no synchronous GET
-fallback.
+repeating the existence query. Completed images publish independently. Safe GET
+misses return to normal encoding; there is no synchronous GET fallback.
 
 PUT and GET share the registered NPU staging pool. Each GET accounts for its
-header, the read-size limit and pool alignment. Temporary pool pressure waits on the
-background thread, outside the native I/O lock. GET leases remain live until
-cache copies and P2P readers finish. PUTs retain individual object regions;
-completed P2P releases unrelated regions without waiting for Store. Cache tensors publish only after copies
-complete. Objects exceeding the read limit or pool capacity fall back to encoding.
+header, the read-size limit and pool alignment. Temporary pool pressure waits
+on the background thread, outside the native I/O lock. GET leases remain live
+until cache copies and P2P readers finish. PUTs retain individual object regions;
+completed P2P releases unrelated regions without waiting for Store. Cache tensors
+publish only after copies complete. Objects exceeding the read limit or pool
+capacity fall back to encoding.
 
 Pending-publication bytes and read-size limits control different resources;
 neither enlarges the EC pool or Store segments. `store_max_put_pool_bytes`
 limits shared staging retention, not every tensor retained by pending PUTs.
 Use `store_read_buffer_bytes` instead of the obsolete `store_cpu_buffer_bytes`
-name. Publication remains best-effort under byte or staging pressure.
+name. Publication remains best-effort under byte or staging pressure. Publication
+queues, budgets, fallback and result retirement use the core Store backend.
+
+The inherited Prometheus exporter also reports Ascend sends: push bytes,
+data-plane write time, and push duration/size histograms are recorded after
+successful writes and completion notifications. These describe E-to-PD delivery,
+not Store GET hit rates or SSD restoration traffic.
 
 ## Separate prefill and decode
 

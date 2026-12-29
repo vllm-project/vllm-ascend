@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
@@ -29,9 +29,6 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.reservation import (
     ConsumerReservationManager,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import make_embedding_key
-from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import (
-    EmbeddingStoreOperationError,
-)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.transfer import (
     ensure_mooncake_available,
 )
@@ -54,8 +51,6 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.memory import (
 )
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend import (
     AscendDeferredStoreBackend,
-    PreparedStorePut,
-    PreparedStoreSave,
 )
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.transfer import (
     AscendMooncakeTransfer,
@@ -199,15 +194,6 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             self._producer_memory.check_healthy()
         super().start_save_caches(metadata, encoder_cache, **kwargs)
 
-    def _get_payload_callback(
-        self,
-        namespace: str,
-        identifiers: Iterable[str],
-    ) -> Callable[[dict[str, torch.Tensor]], list[Future[None]]]:
-        """Capture the key mapping for synchronous or queued GET execution."""
-        keys = {make_embedding_key(namespace, identifier): identifier for identifier in identifiers}
-        return partial(self._send_loaded_payloads, keys)
-
     def _send_loaded_payloads(
         self,
         identifiers: dict[str, str],
@@ -247,7 +233,10 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         self._store_loader = AscendStoreLoadWorker(
             output_store.store_client,
             output_store.namespace,
-            lambda identifier: self._get_payload_callback(output_store.namespace, [identifier]),
+            lambda identifier: partial(
+                self._send_loaded_payloads,
+                {make_embedding_key(output_store.namespace, identifier): identifier},
+            ),
         )
         try:
             super().start_services()
@@ -307,59 +296,20 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             raise
 
     def close(self) -> None:
-        """Drain GET, P2P, and Store work before closing their dependencies."""
+        """Drain GET/P2P dependencies, then reuse core shutdown orchestration."""
         if self._shutdown:
             return
-        self._shutdown = True
-        dispatcher = getattr(self, "_dispatcher", None)
-        if dispatcher is not None:
-            self._dispatch_stop.set()
-            self._push_ready.set()
-            dispatcher.join()
-        if self._control_server is not None:
-            self._reservations.begin_shutdown()
-        self._flush_pending_pushes()
-        for record in self._producer_pushes.cancel_requests(None):
-            self._producer_pushes.submit_cancel(
-                record,
-                self._io_executor,
-                self._cancel_orphaned_reservation,
-            )
         get_error: BaseException | None = None
         try:
-            if self._store_loader is not None:
-                self._store_loader.shutdown()
-        except BaseException as error:
-            get_error = error
-        self._control_executor.shutdown(wait=True)
-        get_executor = getattr(self, "_get_executor", None)
-        if get_executor is not None:
-            get_executor.shutdown(wait=True)
-        self._producer_pushes.submit_batches(
-            self._io_executor,
-            self._push_batch,
-            wait=True,
-        )
-        self._io_executor.shutdown(wait=True)
-        if self._shard_pool is not None:
-            self._shard_pool.shutdown(wait=True)
-        self._control_client.close()
-        if self._output_store is not None:
-            # No producer task can choose or submit a Store path after this
-            # point. Drain Store before releasing its arena or shared engine.
             try:
-                self._output_store.shutdown()
-                self._output_store = None
+                if self._store_loader is not None:
+                    self._store_loader.shutdown()
             except BaseException as error:
-                if get_error is None:
-                    get_error = error
-        drained = True
-        if self._control_server is not None:
-            drained = self._reservations.wait_for_writers(self._shutdown_drain_timeout_s)
-            self._control_server.close()
-        if not drained:
-            logger.error("Timed out waiting for Mooncake EC writers; keeping the consumer receive pool registered")
-        self._retain_native_owners()
+                get_error = error
+            self._get_executor.shutdown(wait=True)
+            super().close()
+        finally:
+            self._retain_native_owners()
         if get_error is not None:
             raise get_error
 
@@ -385,9 +335,8 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         pushes: list[ProducerPushRecord],
         ready: list[tuple[ProducerPushRecord, dict[str, Any]]],
         staged: AscendStagedSources,
-        store_puts: list[PreparedStorePut],
-    ) -> bool:
-        """Submit Store work with selective leases and wait only for EC writes."""
+    ) -> tuple[int, float]:
+        """Publish staged pool views through core PUT and measure only data-plane writes."""
         source_index = {push.spec.transfer_id: index for index, push in enumerate(pushes)}
         shared_index = {push.spec.mm_hash: index for index, push in enumerate(pushes)}
         independent = getattr(self, "_use_store_independent_te", False)
@@ -421,25 +370,27 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             )
 
         deferred_store = getattr(self, "_output_store", None)
-        assert deferred_store is not None or not store_puts
         try:
-            if store_puts:
-                assert deferred_store is not None
-                try:
-                    future = deferred_store.submit_prepared_batch(store_puts)
-                    for put in store_puts:
-                        lease = put.owners[0]
-                        self._producer_memory.release_after(
-                            lease,
-                            [future],
-                            retain=partial(self._retain_transfer_owners, [lease]),
-                            safe_errors=(EmbeddingStoreOperationError, OSError),
-                        )
-                except EmbeddingStoreOperationError as error:
-                    for put in store_puts:
-                        deferred_store.abort_prepared(put.ticket)
-                        self._producer_memory.release(put.owners[0])
-                    logger.warning("Store publication skipped before submission: %s", error)
+            if deferred_store is not None and staged.regions:
+                indices = [i for i, header in enumerate(staged.headers) if header is not None]
+
+                def retain_put(selected: list[int]) -> Callable[[bool], None]:
+                    lease = self._producer_memory.retain(staged, [indices[i] for i in selected])
+
+                    def release(safe: bool) -> None:
+                        if safe:
+                            self._producer_memory.release(lease)
+                        else:
+                            self._retain_transfer_owners([lease])
+
+                    return release
+
+                deferred_store.submit_deferred(
+                    [pushes[i].spec.mm_hash for i in indices],
+                    [staged.tensors[i] for i in indices],
+                    retain=retain_put,
+                    pool_region_bytes=[staged.regions[i][1] for i in indices],
+                )
             sessions = list(by_session.items())
 
             def track_write(index: int, future: Future[None]) -> None:
@@ -447,13 +398,13 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
                 records = list(session_records[sessions[index][0]].values())
                 self._producer_pushes.track_shard_futures(records, [future])
 
+            started = time.monotonic() if self._collect_stats and sessions else 0.0
             self._run_fanout([partial(write, *session) for session in sessions], track_write)
+            duration = time.monotonic() - started if self._collect_stats and sessions else 0.0
+            return sum(t.nbytes for items in by_session.values() for t, _ in items), duration
         except BaseException:
-            if deferred_store is not None and store_puts:
-                owners = [owner for put in store_puts for owner in (*put.owners, put.ticket.tensor)]
-                deferred_store.store_client._poison(owners)
-            return False
-        return True
+            self._retain_transfer_owners([staged])
+            raise
 
     def _resolve_writable_pushes(
         self,
@@ -495,168 +446,70 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
                 ordered.setdefault(push.spec.transfer_id, push)
         return ready, list(ordered.values())
 
-    def _prepare_store_puts(
-        self,
-        stage_pushes: list[ProducerPushRecord],
-        staged: AscendStagedSources,
-        store_saves: dict[str, PreparedStoreSave],
-    ) -> list[PreparedStorePut]:
-        """Pair each prepared Store save with its staged header and payload."""
-        staged_by_hash: dict[str, int] = {}
-        for index, push in enumerate(stage_pushes):
-            staged_by_hash.setdefault(push.spec.mm_hash, index)
-        store = cast(AscendDeferredStoreBackend, self._output_store)
-        store_puts = []
-        try:
-            for identifier, ticket in store_saves.items():
-                index = staged_by_hash[identifier]
-                payload, header = staged.tensors[index], staged.headers[index]
-                assert header is not None
-                if not store.reserve_put_pool(ticket, staged.regions[index][1]):
-                    try:
-                        store.submit_fallback(ticket)
-                    except EmbeddingStoreOperationError as error:
-                        store.abort_prepared(ticket)
-                        logger.warning("Store fallback skipped before submission: %s", error)
-                    continue
-                lease = self._producer_memory.retain(staged, [index])
-                store_puts.append(
-                    PreparedStorePut(
-                        ticket=ticket,
-                        addresses=[header.data_ptr(), payload.data_ptr()],
-                        sizes=[header.nbytes, payload.nbytes],
-                        owners=[lease],
-                    )
-                )
-        except BaseException:
-            for put in store_puts:
-                self._producer_memory.release(put.owners[0])
-            raise
-        return store_puts
-
-    def _push_staged_sources(
-        self,
-        pushes: list[ProducerPushRecord],
-        ready: list[tuple[ProducerPushRecord, dict[str, Any]]],
-        staged: AscendStagedSources,
-        store_saves: dict[str, PreparedStoreSave],
-    ) -> None:
-        """Notify EC independently; retain staged bytes through Store completion."""
-        submitted = False
-        reusable = False
-        try:
-            store_puts = self._prepare_store_puts(pushes, staged, store_saves)
-            submitted = True
-            if not self._write_staged_sources(pushes, ready, staged, store_puts):
-                raise RuntimeError("EC/Store staging completion is unconfirmed")
-            # PUT readers own selective child leases; settled P2P can retire
-            # the original wave without retaining unrelated object regions.
-            self._producer_memory.release(staged)
-            reusable = True
-        finally:
-            if not submitted:
-                self._producer_memory.release(staged)
-            elif not reusable:
-                self._retain_transfer_owners([staged])
-
     def _push_source_waves(
         self,
         sources: list[ProducerPushRecord],
         ready: list[tuple[ProducerPushRecord, dict[str, Any]]],
-        store_saves: dict[str, PreparedStoreSave],
-    ) -> None:
-        """Plan aligned whole-object waves, then retire each lease independently."""
+    ) -> tuple[int, float]:
+        """Bound NPU staging by capacity while core owns all PUT task state."""
         pool = cast(AscendProducerMemoryPool, self._producer_memory)
+        store = self._output_store
+        if store is None:
+            pending = set()
+        else:
+            with store._pending_lock:
+                pending = set(store._deferred)
         independent = getattr(self, "_use_store_independent_te", False)
 
         def source_id(push: ProducerPushRecord) -> str:
-            """Share immutable payloads by hash only in the shared layout."""
             return push.spec.transfer_id if independent else push.spec.mm_hash
 
         required = {source_id(push) for push, _ in ready}
-        unique: dict[str, ProducerPushRecord] = {}
-        for push in sources:
-            unique.setdefault(source_id(push), push)
-        remaining_saves = dict(store_saves)
-        planned: list[ProducerPushRecord] = []
-        headers: list[torch.Tensor | None] = []
-        sizes: list[int] = []
-        # Validate every required object before any wave is submitted. Each
-        # publication gets one header even if independent transfers repeat it.
-        for identifier, push in unique.items():
+        unique = {source_id(push): push for push in sources}
+        planned, headers, sizes = [], [], []
+        for identity, push in unique.items():
             tensor = cast(torch.Tensor, push.source_tensor)
             allocated = round_up(tensor.nbytes, pool._allocator.alignment)
-            ticket = remaining_saves.pop(push.spec.mm_hash, None)
-            if allocated > pool.capacity and identifier in required:
-                raise RuntimeError(f"EC payload for mm_hash={push.spec.mm_hash} exceeds the fixed staging pool")
+            if allocated > pool.capacity and identity in required:
+                raise RuntimeError("EC payload exceeds the fixed NPU pool")
             header = None
-            if ticket is not None:
-                store = cast(AscendDeferredStoreBackend, self._output_store)
-                if allocated <= pool.capacity:
-                    header = store.store_client.prepare_put_header(tensor)
-                    allocated = round_up(tensor.nbytes + header.nbytes, pool._allocator.alignment)
-                if allocated > pool.capacity:
-                    # This ticket has never been submitted. Optional Store
-                    # bytes must not prevent an otherwise valid P2P delivery.
-                    store.abort_prepared(ticket)
-                    header = None
-                    allocated = round_up(tensor.nbytes, pool._allocator.alignment)
-            if identifier not in required and header is None:
-                continue
-            planned.append(push)
-            headers.append(header)
-            sizes.append(allocated)
-
-        start = 0
+            if push.spec.mm_hash in pending and store is not None:
+                pending.remove(push.spec.mm_hash)
+                candidate = store.store_client.prepare_put_header(tensor)
+                size = round_up(tensor.nbytes + candidate.nbytes, pool._allocator.alignment)
+                if size <= pool.capacity:
+                    header, allocated = candidate, size
+            if identity in required or header is not None:
+                planned.append(push)
+                headers.append(header)
+                sizes.append(allocated)
+        start = written = 0
+        duration = 0.0
         while start < len(planned):
             end, allocated = start, 0
             while end < len(planned) and allocated + sizes[end] <= pool.capacity:
                 allocated += sizes[end]
                 end += 1
             wave = planned[start:end]
-            wave_headers = headers[start:end]
-            wave_ids = {source_id(push) for push in wave}
-            wave_ready = [(push, shard) for push, shard in ready if source_id(push) in wave_ids]
-            wave_saves = {
-                push.spec.mm_hash: store_saves[push.spec.mm_hash]
-                for push, header in zip(wave, wave_headers, strict=True)
-                if header is not None
-            }
-            tensors = [cast(torch.Tensor, push.source_tensor) for push in wave]
-            # Store-only work is optional: do not delay completed P2P delivery
-            # waiting for an earlier publication to return its lease.
-            staged = (
-                pool.stage_with_headers(tensors, wave_headers, wait=bool(wave_ready))
-                if wave_saves
-                else pool.stage_wait(tensors)
+            identities = {source_id(push) for push in wave}
+            wave_ready = [(push, shard) for push, shard in ready if source_id(push) in identities]
+            staged = pool.stage_with_headers(
+                [cast(torch.Tensor, push.source_tensor) for push in wave],
+                headers[start:end],
+                wait=bool(wave_ready),
             )
             if staged is None:
-                if not wave_ready:
-                    start = end
-                    continue
-                raise RuntimeError("Could not stage a capacity-bounded EC wave")
-            # P2P completes here; a PUT may retain only this wave's lease.
-            # Reclaiming it never waits for a later wave or the batch Future.
-            self._push_staged_sources(wave, wave_ready, staged, wave_saves)
+                if wave_ready:
+                    raise RuntimeError("Could not stage a capacity-bounded EC wave")
+            else:
+                try:
+                    count, elapsed = self._write_staged_sources(wave, wave_ready, staged)
+                    written += count
+                    duration += elapsed
+                finally:
+                    pool.release(staged)
             start = end
-
-    def _push_store_batch(
-        self,
-        pushes: list[ProducerPushRecord],
-        ready: list[tuple[ProducerPushRecord, dict[str, Any]]],
-        ordered_pushes: list[ProducerPushRecord],
-    ) -> None:
-        """Publish best-effort while delivering capacity-bounded P2P waves."""
-        deferred_store = cast(AscendDeferredStoreBackend, self._output_store)
-        prepared: dict[str, PreparedStoreSave] = {}
-        try:
-            prepared.update(deferred_store.claim_saves(list(dict.fromkeys(push.spec.mm_hash for push in pushes))))
-            # The wave planner deduplicates by the active topology's identity.
-            sources = [*ordered_pushes, *(push for push in pushes if push.spec.mm_hash in prepared)]
-            self._push_source_waves(sources, ready, prepared)
-        finally:
-            for ticket in prepared.values():
-                deferred_store.abort_prepared(ticket)
+        return written, duration
 
     def _push_batch(
         self,
@@ -669,6 +522,8 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         deferred_store = getattr(self, "_output_store", None)
         failure: Exception | None = None
         reads_settled = True
+        written, duration = 0, 0.0
+        collect_stats = self._collect_stats
         try:
             ready, ordered_pushes = self._resolve_writable_pushes(
                 pushes,
@@ -686,16 +541,15 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
                 # From this handoff onward, assume native readers may exist
                 # until every write has returned with confirmed completion.
                 reads_settled = False
-                if not self._write_staged_sources(pushes, ready, loaded_sources, []):
-                    raise RuntimeError("GET P2P completion is unconfirmed")
+                written, duration = self._write_staged_sources(pushes, ready, loaded_sources)
                 reads_settled = True
-            elif deferred_store is not None:
-                self._push_store_batch(pushes, ready, ordered_pushes)
-            elif ready:
-                self._push_source_waves(ordered_pushes, ready, {})
+            else:
+                written, duration = self._push_source_waves([*ordered_pushes, *pushes], ready)
 
             self._producer_pushes.begin_notifying(pushes)
             self._notify_completions(ready)
+            if collect_stats and self._collect_stats and written > 0:
+                self._stats.record_completed_push_batch(written, duration)
             self._producer_pushes.complete(pushes)
         except Exception as exc:
             failure = exc
@@ -706,6 +560,8 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             self._producer_pushes.settle_all(pushes)
             self._abandon_pushes(pushes)
         finally:
+            if deferred_store is not None:
+                deferred_store.submit_deferred([push.spec.mm_hash for push in pushes])
             if failure is not None:
                 self._producer_pushes.fail(pushes, failure)
                 if loaded_payloads is not None:
@@ -731,12 +587,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             acquire_release = acquire
         bound = self._producer_pushes.bind_source(mm_hash, tensor, ready_event, acquire_release)
         if not bound and self._output_store is not None:
-            for ticket in self._output_store.claim_saves([mm_hash]).values():
-                try:
-                    self._output_store.submit_fallback(ticket)
-                except EmbeddingStoreOperationError as error:
-                    self._output_store.abort_prepared(ticket)
-                    logger.warning("Store publication skipped before submission: %s", error)
+            self._output_store.submit_deferred([mm_hash])
 
     def build_connector_worker_meta(self) -> ECMooncakeWorkerMetadata | None:
         """Attach asynchronous GET outcomes to upstream worker metadata."""

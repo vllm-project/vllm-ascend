@@ -1,42 +1,42 @@
-from unittest.mock import MagicMock
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import store_backend as module
-from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend import (
-    AscendDeferredStoreBackend,
-    PreparedStorePut,
-)
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend import AscendDeferredStoreBackend
 
 
-def test_encoder_batch_uses_one_exists_and_at_most_one_put_call():
+def test_core_deferred_put_queries_once_and_releases_shared_readers():
     client = MagicMock()
     client.batch_exists.return_value = [True, False]
-    client.put_prepared_tensors.return_value = [0]
+    client.put_registered_tensors.return_value = [0]
     backend = AscendDeferredStoreBackend(client, "namespace", max_pending_bytes=1024)
     backend.prepare_saves(dict.fromkeys(("first", "second")))
     first, second = torch.ones(1, 32), torch.zeros(1, 32)
     backend.save_output("first", first)
     backend.save_output("second", second)
-
-    prepared = backend.claim_saves(["first", "second"])
-    assert list(prepared) == ["first", "second"]
+    assert set(backend._deferred) == {"first", "second"}
     client.batch_exists.assert_not_called()
+    retired = []
 
-    puts = [
-        PreparedStorePut(prepared["first"], [10], [128], [first]),
-        PreparedStorePut(prepared["second"], [20], [128], [second]),
-    ]
-    backend.submit_prepared_batch(puts).result(timeout=1)
-    backend.reap()
+    def retain(indices):
+        assert indices == [0, 1]
+        return retired.append
 
-    client.batch_exists.assert_called_once_with([prepared["first"].pool_key, prepared["second"].pool_key])
-    put = puts[1]
-    client.put_prepared_tensors.assert_called_once_with([(put.ticket.pool_key, put.addresses, put.sizes, put.owners)])
-    assert backend._pending == {}
-    assert backend._pending_bytes == 0
-    backend.shutdown()
+    try:
+        backend.submit_deferred(["first", "second"], [first, second], retain=retain, pool_region_bytes=[256, 256])
+        backend._executor.submit(lambda: None).result(timeout=3)
+        backend.reap()
+        client.batch_exists.assert_called_once_with(["namespace@id:first", "namespace@id:second"])
+        client.put_registered_tensors.assert_called_once_with([("namespace@id:second", second)])
+        assert retired == [True]
+        assert backend._pending == {} and backend._deferred == set()
+        assert backend._pending_bytes == backend._put_pool_bytes == 0
+    finally:
+        backend.shutdown()
 
 
 @pytest.mark.parametrize("mode,offload,expected", [("embedded", True, True), ("remote", True, False)])
@@ -48,50 +48,103 @@ def test_store_setup_passes_native_ssd_flag_only_to_embedded_owner(mode, offload
     assert store.setup.call_args.kwargs.get("enable_ssd_offload", False) is expected
 
 
-def test_pending_item_limit_and_aligned_put_pool_budget_refund():
+def test_core_limits_refund_pool_and_fallback_preserves_original_tensor():
     client = MagicMock()
     client.batch_exists.return_value = [False]
-    client.put_prepared_tensors.return_value = [0]
+    client.exists.return_value = False
     backend = AscendDeferredStoreBackend(
-        client, "ns", max_pending_bytes=4096, max_pending_items=1, max_put_pool_bytes=256
+        client, "ns", max_pending_bytes=4096, max_pending_items=2, max_put_pool_bytes=256
     )
-    backend.prepare_saves(dict.fromkeys(("a", "b")))
-    backend.save_output("a", torch.ones(8))
-    backend.save_output("b", torch.ones(8))
-    assert set(backend._pending) == {"a"}
-    ticket = backend.claim_saves(["a"])["a"]
-    assert not backend.reserve_put_pool(ticket, 512)
-    assert backend.reserve_put_pool(ticket, 256)
-    assert backend._put_pool_bytes == 256
-    backend.abort_prepared(ticket)
-    assert backend._pending_bytes == backend._put_pool_bytes == 0
-    backend.save_output("b", torch.ones(8))
-    ticket = backend.claim_saves(["b"])["b"]
-    assert backend.reserve_put_pool(ticket, 256)
-    backend.submit_prepared_batch([PreparedStorePut(ticket, [10], [32], [])]).result(timeout=3)
-    backend.reap()
-    assert backend._pending_bytes == backend._put_pool_bytes == 0
-    from threading import Event
+    backend.prepare_saves(dict.fromkeys(("a", "b", "c")))
+    first, second = torch.ones(8), torch.zeros(8)
+    backend.save_output("a", first)
+    backend.save_output("b", second)
+    backend.save_output("c", torch.ones(8))
+    assert set(backend._pending) == {"a", "b"}
+    started, release, fallback_started, fallback_done = Event(), Event(), Event(), Event()
 
-    started, release = Event(), Event()
-
-    def put(key, tensor):
+    def put_staged(items):
         started.set()
         assert release.wait(3)
-        assert torch.equal(tensor, torch.ones(8))
+        assert items == [("ns@id:a", first)]
+        return [0]
 
-    client.put_tensor.side_effect = put
-    client.exists.return_value = False
-    backend.save_output("b", torch.ones(8))
-    ticket = backend.claim_saves(["b"])["b"]
-    assert not backend.reserve_put_pool(ticket, 512)
+    def put_original(key, tensor):
+        fallback_started.set()
+        assert fallback_done.wait(3)
+        assert key == "ns@id:b" and tensor is second
+
+    client.put_registered_tensors.side_effect = put_staged
+    client.put_tensor.side_effect = put_original
+    retained, retired = [], []
+
+    def retain(indices):
+        retained.extend(indices)
+        return retired.append
+
     try:
-        backend.submit_fallback(ticket)
+        backend.submit_deferred(["a", "b"], [first, second], retain=retain, pool_region_bytes=[256, 256])
         assert started.wait(3)
-        assert backend._put_pool_bytes == 0 and backend._pending_bytes > 0
+        assert retained == [0] and backend._put_pool_bytes == 256
+        assert backend._deferred == {"b"}
+        backend.submit_deferred(["b"])
+        release.set()
+        assert fallback_started.wait(3)
+        backend.reap()
+        assert backend._put_pool_bytes == 0 and retired == [True]
+        assert set(backend._pending) == {"b"}
+        assert backend._pending_bytes == second.untyped_storage().nbytes()
     finally:
         release.set()
-        ticket.save.future.result(timeout=3)
-    backend.reap()
-    assert backend._pending_bytes == backend._put_pool_bytes == 0
-    backend.shutdown()
+        fallback_done.set()
+        backend._executor.submit(lambda: None).result(timeout=3)
+        backend.reap()
+        assert backend._pending_bytes == backend._put_pool_bytes == 0
+        backend.shutdown()
+
+
+def test_core_admission_cannot_publish_before_npu_event_is_bound():
+    client, tensor, event = MagicMock(), MagicMock(), MagicMock()
+    backing = torch.ones(8)
+    tensor.device.type = "npu"
+    tensor.is_contiguous.return_value = True
+    tensor.untyped_storage.return_value = backing.untyped_storage()
+    client.exists.return_value = False
+    backend = AscendDeferredStoreBackend(client, "ns", max_pending_bytes=4096)
+    backend.prepare_saves({"image": None})
+    entered, finish, attempted = Event(), Event(), Event()
+
+    def record(*_):
+        entered.set()
+        assert finish.wait(3)
+
+    def publish():
+        attempted.set()
+        backend.submit_deferred(["image"])
+
+    def put(key, value):
+        event.synchronize.assert_called_once()
+        assert value is tensor
+
+    event.record.side_effect = record
+    client.put_tensor.side_effect = put
+    try:
+        with patch.object(torch.npu, "Event", return_value=event), ThreadPoolExecutor(2) as threads:
+            admission = threads.submit(backend.save_output, "image", tensor)
+            try:
+                assert entered.wait(3)
+                publication = threads.submit(publish)
+                assert attempted.wait(3)
+                assert not publication.done()
+                client.put_tensor.assert_not_called()
+            finally:
+                finish.set()
+            admission.result(timeout=3)
+            publication.result(timeout=3)
+        backend._executor.submit(lambda: None).result(timeout=3)
+        backend.reap()
+        assert not backend._pending and backend._pending_bytes == 0
+        client.put_tensor.assert_called_once_with("ns@id:image", tensor)
+    finally:
+        finish.set()
+        backend.shutdown()

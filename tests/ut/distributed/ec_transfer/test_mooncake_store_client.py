@@ -29,35 +29,29 @@ def _client(capacity=1024, **kwargs):
     return client, pool, store
 
 
-def test_prepared_put_only_uses_fixed_pool_and_retains_unknown_completion():
+def test_registered_put_only_uses_fixed_pool_and_retains_unknown_completion():
     client, pool, store = _client(256)
-    lease = pool.reserve_bytes([64], torch.device("cpu"))
-    address = lease.tensors[0].data_ptr()
+    source = torch.ones((1, 8))
+    lease = pool.stage_with_headers([source], [client.prepare_put_header(source)])
     store.batch_put_from_multi_buffers.return_value = [-1]
     with pytest.raises(EmbeddingStoreError):
-        client.put_prepared_tensor("key", [address, address + 24], [24, 32], [lease])
-    assert client._poisoned
-    assert client._unsafe_owners
-    assert lease.regions
+        client.put_registered_tensors([("key", lease.tensors[0])])
+    assert client._poisoned and pool._poisoned
+    assert client._unsafe_owners and lease.regions
     store.unregister_buffer.assert_not_called()
 
 
-def test_prepared_put_batches_objects_in_one_native_call():
+def test_registered_put_batches_objects_in_one_native_call():
     client, pool, store = _client(512)
-    lease = pool.reserve_bytes([64, 64], torch.device("cpu"))
-    first, second = lease.tensors
-    items = [
-        ("first", [first.data_ptr()], [first.nbytes], [lease]),
-        ("second", [second.data_ptr()], [second.nbytes], [lease]),
-    ]
+    sources = [torch.ones((1, 8)), torch.zeros((1, 8))]
+    lease = pool.stage_with_headers(sources, [client.prepare_put_header(tensor) for tensor in sources])
+    items = [(key, tensor) for key, tensor in zip(("first", "second"), lease.tensors, strict=True)]
     store.batch_put_from_multi_buffers.return_value = [0, -705]
-
-    assert client.put_prepared_tensors(items) == [0, -705]
-
+    assert client.put_registered_tensors(items) == [0, -705]
     store.batch_put_from_multi_buffers.assert_called_once_with(
-        ["first", "second"],
-        [[first.data_ptr()], [second.data_ptr()]],
-        [[first.nbytes], [second.nbytes]],
+        [key for key, _ in items],
+        [[header.data_ptr(), tensor.data_ptr()] for header, tensor in zip(lease.headers, lease.tensors, strict=True)],
+        [[24, tensor.nbytes] for tensor in lease.tensors],
         client.replicate_config,
     )
     assert not client._poisoned

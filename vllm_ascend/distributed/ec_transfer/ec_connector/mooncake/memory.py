@@ -60,6 +60,11 @@ class AscendContiguousAllocator(ContiguousAllocator):
         self.tensor = tensor
         self._free = [(0, tensor.nbytes)]
 
+    def close(self, transfer: MooncakeTransfer) -> bool:
+        """Store and the process-wide transfer engine borrow this fixed slab until exit."""
+        transfer.retain_owners([self])
+        return True
+
 
 @dataclass
 class AscendStagedSources(StagedSources):
@@ -109,6 +114,8 @@ class AscendProducerMemoryPool(ProducerMemoryPool):
         """Initialize fixed staging storage and allocation waiters."""
         super().__init__(capacity, transfer)
         self._allocator = allocator
+        # Hold the condition across inherited release and waiter notification.
+        self._lock = threading.RLock()
         self._space_available = threading.Condition(self._lock)
         self._poisoned = False
 
@@ -271,33 +278,19 @@ class AscendProducerMemoryPool(ProducerMemoryPool):
         return self.stage_with_headers(tensors, [None] * len(tensors), wait=True)
 
     def retain(self, staged: AscendStagedSources, indices: list[int] | None = None) -> AscendStagedSources:
-        """Borrow selected object regions independently of the P2P owner."""
-        with self._space_available:
-            if self._poisoned or not staged.regions:
-                raise RuntimeError("Cannot retain an unavailable producer lease")
-            selected = list(range(len(staged.regions))) if indices is None else list(dict.fromkeys(indices))
-            regions = [staged.regions[i] for i in selected]
-            tensors = [staged.tensors[i] for i in selected]
-            headers = [staged.headers[i] if staged.headers else None for i in selected]
-            for offset, _ in regions:
-                self._readers[offset] = self._readers.get(offset, 1) + 1
-            return AscendStagedSources(tensors, regions, headers)
+        """Use core reader accounting and keep matching NPU header views."""
+        selected = list(range(len(staged.tensors))) if indices is None else list(dict.fromkeys(indices))
+        lease = super().retain(staged, selected)
+        return AscendStagedSources(
+            lease.tensors,
+            lease.regions,
+            [staged.headers[i] if staged.headers else None for i in selected],
+        )
 
     def release(self, staged: StagedSources) -> None:
-        """Recycle each object only after its final confirmed reader retires."""
+        """Use core reference-counted release and wake NPU allocation waiters."""
         with self._space_available:
-            if self._poisoned:
-                return
-            retired = []
-            for offset, size in staged.regions:
-                readers = self._readers.get(offset, 1) - 1
-                if readers:
-                    self._readers[offset] = readers
-                else:
-                    self._readers.pop(offset, None)
-                    retired.append((offset, size))
-            self._free_regions(retired)
-            staged.regions.clear()
+            super().release(staged)
             self._space_available.notify_all()
 
     def release_after(
