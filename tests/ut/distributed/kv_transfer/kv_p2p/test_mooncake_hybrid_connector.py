@@ -645,6 +645,56 @@ class TestMooncakeHybridConnectorRegistration(unittest.TestCase):
                 self.assertEqual(receiver.call_args.args[7:10], (logical_ptrs, [block_width * 2] * 2, expected_strides))
                 self.assertEqual([cache.stride() for cache in caches], logical_strides)
 
+    def test_dense_registration_resolves_raw_core_page_component_planes(self):
+        from vllm_ascend.attention.kv_cache_views import KVCacheComponentPlanes
+
+        module = "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector"
+        num_blocks, block_size, head_dim = 4, 2, 8
+        raw_page = torch.empty((num_blocks, 2, block_size, head_dim), dtype=torch.float16)
+        flat = raw_page.view(-1)
+        half = num_blocks * block_size * head_dim
+        k_plane = flat[:half].view(num_blocks, block_size, 1, head_dim)
+        v_plane = flat[half:].view(num_blocks, block_size, 1, head_dim)
+        planes = KVCacheComponentPlanes((k_plane, v_plane))
+
+        worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+        worker.vllm_config = types.SimpleNamespace(
+            model_config=types.SimpleNamespace(is_deepseek_mla=False, hf_text_config=types.SimpleNamespace()),
+            compilation_config=types.SimpleNamespace(
+                static_forward_context={"attn": types.SimpleNamespace(kv_cache=planes)}
+            ),
+        )
+        worker.kv_cache_config = types.SimpleNamespace(
+            num_blocks=num_blocks,
+            kv_cache_tensors=[types.SimpleNamespace(size=raw_page.nbytes, layers=["attn"], shared_by=["attn"])],
+        )
+        worker.use_hybrid = worker.use_mamba = worker.use_compress = False
+        worker.kv_role = "kv_consumer"
+        worker.engine_id = "decode"
+        worker.engine = "engine"
+        worker.te_rpc_port = worker.handshake_port = worker.side_channel_port = 32000
+        worker.block_size = block_size
+        worker.tp_rank = 0
+        worker.tp_size = worker._prefill_pp_size = worker.hma_group_size = 1
+        worker._mamba_ssm_size = (0, 0)
+        worker._prefill_pp_layer_partition = None
+
+        def ready_receiver(*args):
+            args[15].set()
+            return MagicMock()
+
+        with (
+            patch(f"{module}.global_te.register_buffer") as register_buffer,
+            patch(f"{module}.KVCacheRecvingThread", side_effect=ready_receiver),
+            patch(f"{module}.get_ip", return_value="127.0.0.1"),
+        ):
+            worker.register_kv_caches({"attn": raw_page})
+
+        self.assertEqual(worker.kv_caches_base_addr, [k_plane.data_ptr(), v_plane.data_ptr()])
+        self.assertEqual(worker.block_len_per_addr, [k_plane[0].nbytes, v_plane[0].nbytes])
+        self.assertEqual(worker.block_stride_per_addr, [k_plane[0].nbytes, v_plane[0].nbytes])
+        self.assertEqual(register_buffer.call_args.args, ([raw_page.data_ptr()], [raw_page.nbytes]))
+
     def test_dense_pull_copies_payload_without_crossing_block_gaps(self):
         """Copy strided block payloads while preserving gap bytes and validating geometry."""
         module = "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector"

@@ -89,6 +89,11 @@ class UCMConnectorV1(KVConnectorBase_V1, SupportsHMA):
         Args:
             kv_caches: A dictionary mapping layer names to KV cache tensors.
         """
+        from vllm_ascend.attention.kv_cache_binding import resolve_connector_kv_caches
+
+        vllm_config = getattr(self, "_vllm_config", None) or getattr(self, "vllm_config", None)
+        forward_context = getattr(getattr(vllm_config, "compilation_config", None), "static_forward_context", None)
+        kv_caches = resolve_connector_kv_caches(kv_caches, forward_context)
         self._ucm_engine.register_kv_caches(kv_caches)
 
     def set_host_xfer_buffer_ops(self, copy_operation: CopyBlocksOp) -> None:

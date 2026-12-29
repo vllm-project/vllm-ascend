@@ -228,9 +228,17 @@ class SFAPDRD2HConsumerWorker:
     # ------------------------------------------------------------------
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Bind MemFabric destinations owned by SparseKVOffloadManager."""
+        from vllm_ascend.attention.kv_cache_binding import resolve_connector_kv_caches
+
         assert _resolve_kv_transfer_backend(self.vllm_config) == BACKEND_MEMFABRIC, (
             "SfaRemoteD2HConnector D side supports memfabric pull only (set transfer_backend=memfabric)."
         )
+        forward_context = getattr(
+            getattr(getattr(self, "vllm_config", None), "compilation_config", None),
+            "static_forward_context",
+            None,
+        )
+        kv_caches = resolve_connector_kv_caches(kv_caches, forward_context)
         self.offload_manager = get_sparse_kv_offload_manager()
         if not hasattr(self.offload_manager, "offload_layer_names"):
             raise RuntimeError(
@@ -840,7 +848,15 @@ class SFAPDRD2HProducerWorker:
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         # memfabric pull mode only.
+        from vllm_ascend.attention.kv_cache_binding import resolve_connector_kv_caches
+
         assert self._backend == BACKEND_MEMFABRIC, "SfaRemoteD2HConnector P side supports memfabric pull only."
+        forward_context = getattr(
+            getattr(getattr(self, "vllm_config", None), "compilation_config", None),
+            "static_forward_context",
+            None,
+        )
+        kv_caches = resolve_connector_kv_caches(kv_caches, forward_context)
         layer2group_ids: dict[str, int] = {}
         for group_idx, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups):
             for layer_name in kv_cache_group.layer_names:
