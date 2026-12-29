@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import torch
+from vllm.sampling_params import SamplingParams
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.request import Request, RequestStatus
+
+from vllm_ascend.core.scheduler_dynamic_batch import SchedulerDynamicBatch
+
+
+def _make_scheduler(block_size: int) -> SchedulerDynamicBatch:
+    num_blocks = 4
+    spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["layer"], spec)],
+    )
+    config = SimpleNamespace(
+        additional_config={},
+        kv_transfer_config=None,
+        ec_transfer_config=None,
+        kv_events_config=None,
+        speculative_config=None,
+        lora_config=None,
+        observability_config=SimpleNamespace(kv_cache_metrics=False),
+        use_v2_model_runner=False,
+        max_concurrent_batches=1,
+    )
+    config.model_config = SimpleNamespace(
+        max_model_len=2 * block_size, is_encoder_decoder=False, enable_return_routed_experts=False
+    )
+    config.scheduler_config = SimpleNamespace(
+        policy="fcfs",
+        max_num_seqs=1,
+        max_num_scheduled_tokens=None,
+        max_num_batched_tokens=2 * block_size,
+        scheduler_reserve_full_isl=False,
+        SLO_limits_for_dynamic_batch=0,
+        long_prefill_token_threshold=0,
+        enable_chunked_prefill=True,
+    )
+    config.cache_config = SimpleNamespace(num_gpu_blocks=num_blocks, enable_prefix_caching=False)
+    config.parallel_config = SimpleNamespace(
+        data_parallel_index=0, decode_context_parallel_size=1, prefill_context_parallel_size=1, pipeline_parallel_size=1
+    )
+    mm_registry = MagicMock()
+    mm_registry.supports_multimodal_inputs.return_value = False
+    return SchedulerDynamicBatch(config, kv_cache_config, MagicMock(), block_size, mm_registry=mm_registry)
+
+
+def test_schedule_after_async_kv_receive():
+    block_size = 16
+    scheduler = _make_scheduler(block_size)
+    scheduler.connector = MagicMock()
+    scheduler.connector.get_num_new_matched_tokens.return_value = (block_size, True)
+    scheduler.connector.take_events.return_value = ()
+    request = Request(
+        request_id="async-kv",
+        prompt_token_ids=list(range(block_size + 1)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+    )
+    scheduler.add_request(request)
+
+    # The first step reserves a remote block without scheduling model work.
+    first_step = scheduler.schedule()
+    assert first_step.num_scheduled_tokens == {}
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert request.num_computed_tokens == block_size
+
+    # Signal completion as the worker would. Only the uncached token remains.
+    scheduler.finished_recving_kv_req_ids.add(request.request_id)
+    output = scheduler.schedule()
+
+    assert request.status == RequestStatus.RUNNING
+    assert output.num_scheduled_tokens == {request.request_id: 1}
+    assert output.scheduled_new_reqs[0].num_computed_tokens == block_size
+    scheduler.connector.get_num_new_matched_tokens.assert_called_once_with(request, 0)
