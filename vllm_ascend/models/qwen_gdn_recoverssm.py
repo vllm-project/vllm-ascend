@@ -6,7 +6,8 @@ Keep this module free of worker/operator imports: platform validation runs
 before NPU workers and their custom operators are initialized.
 """
 
-from typing import TYPE_CHECKING
+import os
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -56,10 +57,37 @@ def is_gdn_model(config: "VllmConfig") -> bool:
     )
 
 
+def get_gdn_fused_replayssm_options(vllm_config: "VllmConfig | None") -> dict[str, Any]:
+    """Read optional Fused Mode B ReplaySSM settings without worker imports."""
+    additional = getattr(vllm_config, "additional_config", None) if vllm_config is not None else None
+    replay_cfg = additional.get("replayssm_config", {}) if isinstance(additional, dict) else {}
+    if not isinstance(replay_cfg, dict):
+        replay_cfg = {}
+    max_compact_slots = replay_cfg.get("max_compact_slots", None)
+    if max_compact_slots is not None:
+        max_compact_slots = int(max_compact_slots)
+    env_fused = os.environ.get("VLLM_ASCEND_GDN_FUSED_REPLAYSSM", "0").strip().lower() in ("1", "true")
+    fused_modeb = bool(replay_cfg.get("fused_modeb", False)) or env_fused
+    return {
+        "max_compact_slots": max_compact_slots,
+        "fused_modeb": fused_modeb,
+    }
+
+
 def _uses_gdn_recoverssm(vllm_config: "VllmConfig") -> bool:
     spec = vllm_config.speculative_config
     num_spec = spec.num_speculative_tokens if spec is not None else 0
     return vllm_config.cache_config.use_replayssm and is_gdn_model(vllm_config) and (num_spec or 0) > 0
+
+
+def uses_gdn_fused_replayssm(vllm_config: "VllmConfig | None") -> bool:
+    """Return whether Qwen GDN speculative decoding should use Fused Mode B ReplaySSM."""
+    if vllm_config is None or not _uses_gdn_recoverssm(vllm_config):
+        return False
+    cache = getattr(vllm_config, "cache_config", None)
+    if cache is None or getattr(cache, "enable_prefix_caching", False):
+        return False
+    return bool(get_gdn_fused_replayssm_options(vllm_config).get("fused_modeb", False))
 
 
 _GDN_PD_CONNECTORS = frozenset({"MooncakeConnectorV2", "MooncakePullConnector"})
@@ -148,7 +176,11 @@ def gdn_mamba_state_dtype_from_config(vllm_config: "VllmConfig") -> tuple[torch.
         vllm_config.cache_config.mamba_cache_dtype,
         vllm_config.cache_config.mamba_ssm_cache_dtype,
     )
-    return (*dtypes, torch.float32) if _uses_gdn_recoverssm(vllm_config) else dtypes
+    return (
+        (*dtypes, torch.float32)
+        if (_uses_gdn_recoverssm(vllm_config) and not uses_gdn_fused_replayssm(vllm_config))
+        else dtypes
+    )
 
 
 def gdn_mamba_state_shape_from_config(vllm_config: "VllmConfig") -> tuple[tuple[int, ...], ...]:
@@ -168,7 +200,7 @@ def gdn_mamba_state_shape_from_config(vllm_config: "VllmConfig") -> tuple[tuple[
         hf.linear_conv_kernel_dim,
         num_spec,
     )
-    if _uses_gdn_recoverssm(vllm_config):
+    if _uses_gdn_recoverssm(vllm_config) and not uses_gdn_fused_replayssm(vllm_config):
         shapes = (
             *shapes,
             (hf.linear_num_value_heads // tp_size, num_spec + 1, hf.linear_value_head_dim + hf.linear_key_head_dim + 1),
