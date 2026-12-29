@@ -2395,10 +2395,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         **kwargs: Any,
     ) -> None:
         self.fuse_indexer_projection = False
-        if use_qwen4_compatibility_backend():
-            from vllm_ascend._310p.models.qwen4_exp.qsa import configure_paged_qsa
-
-            configure_paged_qsa(self, vllm_config)
         effective_cache_dtype = upstream_qsa.qsa_kv_cache_dtype(vllm_config.cache_config, prefix)
         kv_format = resolve_qsa_kv_cache_format(
             quant_config,

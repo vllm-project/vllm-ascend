@@ -24,8 +24,7 @@ from vllm_ascend.ops import gbsa
 @pytest.fixture
 def cann_ops(monkeypatch):
     ops = Mock()
-    monkeypatch.setattr(qsa_native, "is_available", lambda: True)
-    monkeypatch.setattr(qsa_native, "_union_op", qsa_native._union_op.__wrapped__)
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", ops)
     monkeypatch.setitem(sys.modules, "cann_ops_nn", ops)
     monkeypatch.setattr(torch.ops, "cann_ops_transformer", ops)
     for module in (gbsa, model_gbsa):
@@ -64,12 +63,11 @@ def test_native_length_and_index_page_limits():
     with pytest.raises(ValueError, match="131088"):
         qsa_metadata.build_request_plan(raw)
     for width in (96, 128, 160):
-        cache = torch.empty(1, width, 1, 128)
-        qsa_native._check_index_pages(cache, 512)
+        qsa_metadata.validate_index_pages(width, 512)
         with pytest.raises(ValueError, match="logical pages"):
-            qsa_native._check_index_pages(cache, 513)
+            qsa_metadata.validate_index_pages(width, 513)
     with pytest.raises(ValueError, match="groups per page"):
-        qsa_native._check_index_pages(torch.empty(1, 32, 1, 128), 1)
+        qsa_metadata.validate_index_pages(32, 1)
 
 
 def test_prepared_verification_splits_only_between_requests(monkeypatch):
@@ -78,7 +76,7 @@ def test_prepared_verification_splits_only_between_requests(monkeypatch):
     batch = QSADecodeBatch(ids, ids, ids, ids[:, None], ids[:, None], 96, query_len=4)
     calls = Mock()
     monkeypatch.setattr(qsa_sparse, "_prepared_sparse_chunk", calls)
-    qsa_sparse.prepared_paged_qsa(None, ids, ids, ids, ids, ids, None, ids, batch, 1.0, 2048)
+    qsa_sparse.prepared_paged_qsa(None, ids, ids, ids, ids, ids, None, ids, batch, 1.0)
     assert [len(call.args[3]) for call in calls.call_args_list] == [1024, 4]
     assert torch.equal(torch.cat([call.args[1] for call in calls.call_args_list]), ids)
 
@@ -107,7 +105,6 @@ def test_native_decode_canonicalizes_transposed_singleton_head(monkeypatch):
     groups = torch.zeros(2, 1, 128, 128, dtype=torch.float16)
     schedule = Mock()
     schedule.run_layer.return_value = groups.new_zeros(1, 1, 256)
-    monkeypatch.setattr(qsa_native, "is_available", lambda: True)
     monkeypatch.setattr(NativeDecodeSchedule, "allocate", Mock(return_value=schedule))
     _run_native_decode(groups)
     keys = schedule.run_layer.call_args.args[2]
@@ -117,7 +114,9 @@ def test_native_decode_canonicalizes_transposed_singleton_head(monkeypatch):
 
 @pytest.mark.parametrize("bs,heads", [(1, 1), (3, 2), (5, 2), (8, 2), (31, 2), (32, 2), (33, 2)])
 def test_schedule_refreshes_counts(cann_ops, bs, heads):
-    schedule = NativeDecodeSchedule.allocate(8, heads, 9216, "cpu", bs)
+    schedule = NativeDecodeSchedule.allocate(
+        8, heads, 9216, "cpu", bs, query_len=1, topk=512, index_heads=4, head_dim=256, layout="PA_BBND"
+    )
     assert schedule.sparse_shape.shape == (heads, bs, 512)
     lengths = torch.tensor([1, 3, 4, 2047, 2048, 2049, 3073, 5] * 5)
     for visible in (lengths[:bs], lengths.flip(0)[:bs]):
@@ -215,9 +214,7 @@ def test_native_rope_mask_scope():
 
 
 @pytest.mark.parametrize("width", [2, 3, 4])
-@pytest.mark.parametrize("native", [True, False])
-def test_verify_batches_queries_and_commits_one_group(cann_ops, monkeypatch, width, native):
-    monkeypatch.setattr(qsa_native, "is_available", lambda: native)
+def test_verify_batches_queries_and_commits_one_group(cann_ops, width):
     # Each request closes a group on its second query. Later queries must not undo that write.
     n = 2 * width
     positions = torch.cat((torch.arange(2, 2 + width), torch.arange(6, 6 + width)))
@@ -227,6 +224,7 @@ def test_verify_batches_queries_and_commits_one_group(cann_ops, monkeypatch, wid
     keys = q.new_full((3, 96, 1, 128), -1)
     idx = SimpleNamespace(
         compress_ratio=4,
+        token_topk=1024,
         raw_key_cache=SimpleNamespace(key_cache=raw, rope_position_cache=None),
         compressed_key_cache=SimpleNamespace(kv_cache=keys),
         project_qk=lambda *_: (q.new_zeros(n, 4, 128), q.new_full((n, 1, 128), 6)),
@@ -234,18 +232,14 @@ def test_verify_batches_queries_and_commits_one_group(cann_ops, monkeypatch, wid
     )
     pages = torch.tensor([1, 2]).repeat_interleave(width)
     inputs = QSADecodeBatch(positions, pages, pages * 128 + positions, pages[:, None], pages[:, None], 96, width)
-    cann_ops.lightning_indexer.return_value = (torch.zeros(n, 1, 512, dtype=torch.int32), None)
+    cann_ops.lightning_indexer.return_value = (torch.zeros(n, 1, 256, dtype=torch.int32), None)
     cann_ops.generic_block_sparse_attention.return_value = (q, None)
     out = torch.empty_like(q)
-    qsa_sparse.prepared_paged_qsa(idx, q, positions, q, q, torch.ones_like(q), cache, out, inputs, 1 / 16, 2048)
+    qsa_sparse.prepared_paged_qsa(idx, q, positions, q, q, torch.ones_like(q), cache, out, inputs, 1 / 16)
     assert (keys[1, 0] == 4).all() and (keys[2, 1] == 4).all()
-    if not native:
-        cann_ops.lightning_indexer.assert_not_called()
-        cann_ops.generic_block_sparse_attention.assert_not_called()
-        expected = torch.arange(1, width + 1).repeat(2) / (positions + 1)
-        torch.testing.assert_close(out[:, 0, 0], expected.half())
-        return
     cann_ops.lightning_indexer.assert_called_once()
+    assert cann_ops.lightning_indexer.call_args.args[3] == 256
+    assert cann_ops.lightning_indexer_metadata.call_args.args[3] == 256
     cann_ops.generic_block_sparse_attention.assert_called_once()
     for op in (cann_ops.lightning_indexer, cann_ops.generic_block_sparse_attention):
         assert op.call_args.kwargs["cu_seqlens_q"].tolist() == [0, width, n]
@@ -311,6 +305,7 @@ def test_ring_history_only_used_on_completed_groups(monkeypatch, pos):
     normalize = Mock(side_effect=lambda pooled, anchor: pooled)
     idx = SimpleNamespace(
         compress_ratio=4,
+        token_topk=2048,
         project_qk=lambda *_: (token, token),
         normalize_compressed_keys=normalize,
         raw_key_cache=SimpleNamespace(key_cache=raw[:, :4], rope_position_cache=rope[:, :4]),
@@ -322,7 +317,7 @@ def test_ring_history_only_used_on_completed_groups(monkeypatch, pos):
     cache = (torch.zeros(2, 4, 1, 2), torch.zeros(2, 4, 1, 2))
     axes = torch.tensor([[1], [3], [5]])
     qsa_sparse._prepared_sparse_chunk(
-        idx, token, axes, token, token, token, cache, torch.empty_like(token), row, 1.0, 8, None
+        idx, token, axes, token, token, token, cache, torch.empty_like(token), row, 1.0, None
     )
     pooled, anchor = normalize.call_args.args
     assert torch.isfinite(pooled).all()
@@ -332,14 +327,14 @@ def test_ring_history_only_used_on_completed_groups(monkeypatch, pos):
     assert torch.isnan(raw[:, 4]).all() and (groups[:, 2] == 11).all()
 
 
-@pytest.mark.parametrize("page,group", [(127, 96), (128, 32), (128, 96)])
-def test_prefill_without_package_validates_pages_before_writing(monkeypatch, page, group):
-    monkeypatch.setattr(qsa_native, "is_available", lambda: False)
+@pytest.mark.parametrize("page,group", [(127, 96), (128, 32)])
+def test_prefill_validates_pages_before_writing(page, group):
     q = torch.ones(1, 1, 256, dtype=torch.float16)
     cache = (q.new_zeros(1, page, 1, 256), q.new_zeros(1, page, 1, 256))
     ring, groups = q.new_zeros(1, 4, 1, 128), q.new_zeros(1, group, 1, 128)
     idx = SimpleNamespace(
         compress_ratio=4,
+        token_topk=2048,
         project_qk=lambda *_: (q.new_ones(1, 4, 128), q.new_ones(1, 1, 128)),
         raw_key_cache=SimpleNamespace(key_cache=ring, rope_position_cache=None),
         compressed_key_cache=SimpleNamespace(kv_cache=groups),
@@ -352,12 +347,8 @@ def test_prefill_without_package_validates_pages_before_writing(monkeypatch, pag
         slot_mapping=torch.tensor([0]),
     )
     out = torch.empty_like(q)
-    args = idx, q, meta.logical_positions, q, q, q, cache, out, meta, meta, meta, 1 / 16, 2048
-    if (page, group) == (128, 96):
-        qsa_sparse.variable_paged_qsa(*args)
-        torch.testing.assert_close(out, q)
-        return
-    with pytest.raises(ValueError, match="pages|groups per page"):
+    args = idx, q, meta.logical_positions, q, q, q, cache, out, meta, meta, meta, 1 / 16
+    with pytest.raises(ValueError, match="pages"):
         qsa_sparse.variable_paged_qsa(*args)
     assert not any(x.any() for x in (*cache, ring, groups))
 
@@ -394,7 +385,9 @@ def test_draft_reuses_compacted_selection_without_li(cann_ops):
     groups, lengths = qsa_sparse._draft_selection(compact[[3, 0]], torch.tensor([8, 5]), 4)
     assert lengths.tolist() == [7, 4]
     assert groups[:, 0].tolist() == [0, 0]
-    schedule = NativeDecodeSchedule.allocate(8, 1, 4096, "cpu", 2)
+    schedule = NativeDecodeSchedule.allocate(
+        8, 1, 4096, "cpu", 2, query_len=1, topk=512, index_heads=4, head_dim=256, layout="PA_BBND"
+    )
     prepared = schedule.prepare(lengths, indices=groups)
     cann_ops.generic_block_sparse_attention.return_value = (None, None)
     schedule.run_layer(prepared, *([None] * 7), indices=groups)
@@ -403,12 +396,10 @@ def test_draft_reuses_compacted_selection_without_li(cann_ops):
     assert cann_ops.generic_block_sparse_attention.call_args.args[4].tolist() == [[1, 1]]
 
 
-@pytest.mark.parametrize("rows,has_union", [(1, True), (17, True), (17, False)])
+@pytest.mark.parametrize("rows", [1, 17])
 @pytest.mark.parametrize("heads", [1, 2])
-def test_native_prefill_suffix_contract(monkeypatch, cann_ops, rows, heads, has_union):
-    if not has_union:
-        monkeypatch.setitem(sys.modules, "cann_ops_nn", None)
-    union = rows > 1 and has_union
+def test_native_prefill_suffix_contract(cann_ops, rows, heads):
+    union = rows > 1
     q = torch.zeros(rows, 4, 256, dtype=torch.float16)
     cache = q.new_zeros(9, 384, heads, 256)
     visible = torch.arange(3076 - rows, 3076)
@@ -491,6 +482,7 @@ def test_packed_qsa_reads_96_group_pages_directly(monkeypatch, cann_ops, phases,
     groups = x.new_empty(17, 96, 1, 128)
     indexer = SimpleNamespace(
         compress_ratio=4,
+        token_topk=2048,
         project_qk=lambda *_: (index, index[:, 0:1]),
         compressed_key_cache=SimpleNamespace(kv_cache=groups),
     )
@@ -500,7 +492,7 @@ def test_packed_qsa_reads_96_group_pages_directly(monkeypatch, cann_ops, phases,
     raw.qsa_310_request_plan = qsa_metadata.build_request_plan(raw, phases)
     main = SimpleNamespace(slot_mapping=torch.arange(rows), block_table=torch.arange(17).expand(2, -1))
     output = torch.empty_like(x)
-    qsa_sparse.variable_paged_qsa(indexer, x, positions, x, x, x, (cache, cache), output, main, raw, main, 1 / 16, 2048)
+    qsa_sparse.variable_paged_qsa(indexer, x, positions, x, x, x, (cache, cache), output, main, raw, main, 1 / 16)
     torch.testing.assert_close(output, x)
     expected = [([0, 3], [3]), ([0, 4096], [6142]), ([0, 1], [6143])] if width == 4097 else [([0, 3, 7], [3, 2050])]
     assert cann_ops.union_sparse_gen.call_count == modes.count(3)
@@ -584,21 +576,3 @@ def test_streamed_hash_layout_and_reload(state_dict):
     assert layer.hash_constants_cpu[2].tolist() == [0, 5]
     with pytest.raises(ValueError, match="interval"):
         load("ngram_heads_vocab_sizes", [5, 8])
-
-
-@pytest.mark.parametrize("limit", [None, 13])
-def test_torch_selection_keeps_causal_tail_and_reuses_draft(limit):
-    # Three complete groups, one selected group, one residual token.
-    table = torch.tensor([[0]])
-    keys = torch.tensor([1.0, 3.0, 2.0]).view(1, 3, 1, 1)
-    q = torch.zeros(1, 1, 1)
-    v = torch.arange(13.0).view(1, 13, 1, 1)
-    out = torch.empty_like(q)
-    args = ((q, (torch.zeros_like(v), v), table), torch.tensor([13]), out, 1.0, 1)
-    saved = torch.empty(1, 1, dtype=torch.int32)
-    qsa_native.torch_attention((q + 1, keys, table), *args, save=saved, limit=limit)
-    assert saved.item() == 1
-    torch.testing.assert_close(out, q + 6.8)
-    out.zero_()
-    qsa_native.torch_attention((q, keys, table), *args, saved=saved)
-    torch.testing.assert_close(out, q + 6.8)

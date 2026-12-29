@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """310P Qwen4 prefix reuse and speculative state contracts."""
 
-import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -19,7 +18,7 @@ from vllm_ascend._310p.models.qwen4_exp.ple import (
     ple_conv,
     prepare_ple_graph_inputs,
 )
-from vllm_ascend._310p.models.qwen4_exp.qsa import configure_paged_qsa
+from vllm_ascend._310p.models.qwen4_exp.qsa import validate_qsa_config
 from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch, stage_device_rows
 from vllm_ascend._310p.models.qwen4_exp.qsa_metadata import build_request_plan
 from vllm_ascend._310p.models.qwen4_exp.qsa_sparse import (
@@ -43,39 +42,25 @@ def _qsa_config(drafts=0, *, budget=2048, ratio=4):
     )
 
 
-@pytest.mark.parametrize("budget,ratio", [(1024, 4), (2048, 2), (0, 4)])
+@pytest.mark.parametrize("budget,ratio", [(1025, 4), (2048, 2), (0, 4)])
 def test_native_decode_budget(budget, ratio):
-    with pytest.raises(ValueError, match="LightningIndexer"):
-        configure_paged_qsa(SimpleNamespace(), _qsa_config(budget=budget, ratio=ratio))
-
-
-def test_native_gbsa_metadata_does_not_require_cann_metadata(monkeypatch):
-    monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace())
-    module = SimpleNamespace(generic_block_sparse_attention=Mock())
-    monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops.attention.generic_block_sparse_attention", module)
-    monkeypatch.setattr(torch.ops, "cann_ops_transformer", Mock())
-    monkeypatch.setattr(torch.ops, "_C_ascend", SimpleNamespace(npu_generic_block_sparse_attention_metadata=Mock()))
-    assert qsa_native.is_available.__wrapped__()
-    monkeypatch.setattr(torch.ops, "_C_ascend", SimpleNamespace())
-    assert not qsa_native.is_available.__wrapped__()
+    with pytest.raises(ValueError, match="compression"):
+        validate_qsa_config(_qsa_config(budget=budget, ratio=ratio))
 
 
 @pytest.mark.parametrize("drafts", range(5))
-def test_long_qsa_dispatch(monkeypatch, drafts):
-    monkeypatch.setattr(qsa_native, "is_available", lambda: False)
-    layer = SimpleNamespace()
+def test_qsa_execution_modes(drafts):
     config = _qsa_config(drafts)
     if drafts > 3:
         with pytest.raises(ValueError, match="MTP"):
-            configure_paged_qsa(layer, config)
+            validate_qsa_config(config)
         return
-    configure_paged_qsa(layer, config)
-    assert layer._indexer_budget == 2048
+    validate_qsa_config(config)
     config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
     with pytest.raises(ValueError, match="FULL_DECODE_ONLY"):
-        configure_paged_qsa(layer, config)
+        validate_qsa_config(config)
     config.model_config.enforce_eager = True
-    configure_paged_qsa(layer, config)
+    validate_qsa_config(config)
 
 
 @pytest.mark.parametrize("prefix", [False, True])
@@ -290,6 +275,7 @@ def test_graph_sparse_verify_causal_and_rollback(monkeypatch, width, tail):
     cache = (torch.zeros(2, 32, 1, 1), torch.full((2, 32, 1, 1), torch.nan))
     idx = SimpleNamespace(
         compress_ratio=4,
+        token_topk=2048,
         project_qk=lambda h, p: (torch.ones_like(h), h),
         normalize_compressed_keys=lambda pooled, anchor: pooled,
         raw_key_cache=SimpleNamespace(key_cache=ring, rope_position_cache=None),
@@ -309,7 +295,7 @@ def test_graph_sparse_verify_causal_and_rollback(monkeypatch, width, tail):
         values = proposed.view(-1, 1, 1)
         zero = torch.zeros_like(values)
         out = torch.empty_like(values)
-        prepared_paged_qsa(idx, values, positions, zero, zero, values, cache, out, inputs, 1.0, 2048)
+        prepared_paged_qsa(idx, values, positions, zero, zero, values, cache, out, inputs, 1.0)
         closed = len(sequence) // 4
         torch.testing.assert_close(groups[1, :closed, 0, 0], sequence[: 4 * closed].reshape(-1, 4).mean(1))
         torch.testing.assert_close(ring[1, positions % 8, 0, 0], proposed)

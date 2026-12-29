@@ -300,8 +300,12 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel = vllm_config.parallel_config
-        if use_qwen4_compatibility_backend() and upstream_model.is_hc_sequence_parallel_enabled(vllm_config):
-            raise ValueError("HC sequence parallelism is not supported on 310P.")
+        if use_qwen4_compatibility_backend():
+            from vllm_ascend._310p.models.qwen4_exp.qsa import validate_qsa_config
+
+            if upstream_model.is_hc_sequence_parallel_enabled(vllm_config):
+                raise ValueError("HC sequence parallelism is not supported on 310P.")
+            validate_qsa_config(vllm_config)
         use_pcp = parallel.prefill_context_parallel_size > 1
         head_parallel_group = None
         if use_pcp:

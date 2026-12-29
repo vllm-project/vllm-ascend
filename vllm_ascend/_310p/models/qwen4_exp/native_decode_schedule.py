@@ -14,21 +14,11 @@ GBSA_PAGE = qsa_layout.GBSA_PAGE_SIZE
 INDEXER_HEAD_DIM = qsa_layout.INDEXER_HEAD_DIM
 # Keep the rounded indexer scale to preserve TopK ordering.
 INDEXER_WEIGHT = 181 / 2048
-MAIN_HEAD_DIM = 256
-INDEXER_Q_HEADS = 4
-
-
-def supports_native_heads(q_heads: int, kv_heads: int, head_dim: int, scale: float) -> bool:
-    """Shared LI/GBSA constraints on the local TP shard, independent of page packing."""
-    return (
-        0 < kv_heads <= q_heads <= 16 * kv_heads
-        and q_heads % kv_heads == 0
-        and head_dim > 0
-        and scale == head_dim**-0.5
-    )
 
 
 def prepare_li(weights, topk, cu_q, lengths):
+    import cann_ops_transformer  # noqa: F401
+
     groups = lengths // GROUP_SIZE
     args = lightning_indexer_kwargs(cu_q, groups, lengths - groups * GROUP_SIZE, GROUP_SIZE)
     return args, lightning_metadata(weights.shape[1], INDEXER_HEAD_DIM, topk, lengths.numel(), args)
@@ -59,13 +49,13 @@ class NativeDecodeSchedule:
         n_kv_heads,
         max_seq_len,
         device,
-        batch_size=1,
+        batch_size,
         *,
-        query_len=1,
-        topk=512,
-        index_heads=INDEXER_Q_HEADS,
-        head_dim=MAIN_HEAD_DIM,
-        layout="PA_BBND",
+        query_len,
+        topk,
+        index_heads,
+        head_dim,
+        layout,
     ):
         rows = batch_size * query_len
         return cls(
