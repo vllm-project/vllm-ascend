@@ -1289,7 +1289,7 @@ vLLM Ascend revision.
         --decoder-ports {7100..7115}
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P_IP="<PREFILL_IP>"
@@ -1695,7 +1695,7 @@ vLLM Ascend revision.
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P_IP="<PREFILL_IP>"
@@ -2603,7 +2603,7 @@ Select the tab for the target hardware.
         --decoder-ports {7100..7115}
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P_IP="<PREFILL_IP>"

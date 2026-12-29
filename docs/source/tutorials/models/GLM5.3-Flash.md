@@ -332,9 +332,9 @@ Only the key parameters specific to this model/scenario are described below. `ma
 
 **Model-specific parameters:**
 
-- `--data-parallel-size 1`: Runs a single DP rank. `--tensor-parallel-size` is 8 on 950DT products and 16 on A3 series. This layout is recommended to balance memory capacity and compute efficiency for the w8a8 weights.
+- `--data-parallel-size 1`: Runs a single DP rank. `--tensor-parallel-size` is 8 on 950DT products and 16 on A3 series. This layout is recommended to balance memory capacity and compute efficiency for the W8A8 weights.
 - `--enable-expert-parallel`: Must be enabled for the MoE architecture of GLM-5.3-Flash.
-- `--quantization ascend`: Enables Ascend quantization for the w8a8 quantized weights.
+- `--quantization ascend`: Enables Ascend quantization for the W8A8 quantized weights.
 - `--kv-cache-dtype`: Enables 8-bit KV cache quantization (C8) for Sparse Flash Attention (SFA).
   Use C8 when long contexts or concurrent requests are limited by KV cache memory.
   The complete single-node commands above use `fp8` on 950DT products and `int8` on A3 series.
@@ -770,7 +770,7 @@ For DP>1, the launcher executes the role script without filtering.
         --decoder-ports 8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P0_IP="<P0_IP>"
@@ -1041,7 +1041,7 @@ For DP>1, the launcher executes the role script without filtering.
       --decoder-ports $(seq "$D_PORT0" $((D_PORT0 + D_N - 1)))
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     #!/usr/bin/env bash
@@ -1408,7 +1408,7 @@ For DP>1, the launcher executes the role script without filtering.
       --decoder-ports 9900 9901 9902 9903 9900 9901 9902 9903
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P0_IP="${P0_IP:-<PREFILL_NODE0_IP>}"
@@ -2037,7 +2037,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     ##### Prefill template with Memcache
 
     Save `run_p_pool.sh` on P0 and P1. Set the IP, interface, checkpoint
-    and MemCache paths for each Prefill container.
+    and Memcache paths for each Prefill container.
 
     ```shell
     #!/usr/bin/env bash
@@ -2135,10 +2135,10 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
       }'
     ```
 
-    ##### Decode template with MemCache
+    ##### Decode template with Memcache
 
     Save `run_d_pool.sh` on D0 and D1. Set the node IP, interface,
-    checkpoint and MemCache paths for each Decode container.
+    checkpoint and Memcache paths for each Decode container.
 
     ```shell
     #!/usr/bin/env bash
