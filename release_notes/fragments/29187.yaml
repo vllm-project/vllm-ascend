@@ -1,0 +1,14 @@
+pr: 29187
+entries:
+  - category: feature
+    text: >-
+      DeepSeek deployments can use `-tp.o_proj` to shard attention output weights
+      across tensor parallel ranks, prefill context parallel ranks and a subgroup
+      of data parallel replicas. On DeepSeek V4 and V4.1, the total shard count
+      must divide the number of output groups.
+  - category: config
+    text: >-
+      The DP-only setting `finegrained_tp_config.oproj_tensor_parallel_size`
+      is deprecated. With TP and PCP both set to 1, replace it with
+      `-tp.o_proj` using the same value to use the new projection paths.
+      Existing commands keep their previous behavior and defaults.
