@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """A5 N10: DeepSeek-V4.1-Flash DP8 x TP1 mooncake three-tier perf watch.
 
-Single-node A5 (8x Ascend950DT). HIXL uses the in-board full mesh with
-``comm_resource_config.link_priority=PEER2PEER``; DP8 x TP1 / EP8 keeps every
-collective group at 8 ranks, avoiding the HCCL 4/2-rank
-``AicpuAllGatherSoleMeshConcur`` second-link hang.
+Single-node A5 (8x Ascend950DT). DP8 x TP1 / EP8 keeps every collective group
+at 8 ranks, avoiding the HCCL 4/2-rank ``AicpuAllGatherSoleMeshConcur``
+second-link hang. The mooncake HIXL TransferEngine uses UBoE endpoints
+(``comm_resource_config.protocol_desc=["uboe:device"]``); on A5 single-node
+DSV4.1 DP8 multi-process ``PEER2PEER`` only fits single-process TP8 and hangs
+store setup.
 
 Coverage:
 - pool A/B: leg A = mooncake pool on, local prefix cache off; leg B = pool
@@ -75,7 +77,13 @@ CASE_NAME = "a5_dsv41_dp8_mooncake_tier3_perf"
 # the spill rounds evict the oldest objects to the local SSD directory.
 SSD_POOL_SEGMENT_SIZE = "512MB"
 SSD_OFFLOAD_QUOTA_BYTES = 20 * 1024**3
+# The default 1GiB staging buffer overflows when several 36K-token prompts
+# offload/read back concurrently; size it above the round's working set.
+SSD_OFFLOAD_LOCAL_BUFFER_BYTES = 4 * 1024**3
+SSD_OFFLOAD_BUCKET_BYTES = 64 * 1024**2
 SSD_OFFLOAD_ENVS = {
+    "MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES": str(SSD_OFFLOAD_LOCAL_BUFFER_BYTES),
+    "MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES": str(SSD_OFFLOAD_BUCKET_BYTES),
     "MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES": str(SSD_OFFLOAD_QUOTA_BYTES),
     "MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE": str(SSD_OFFLOAD_QUOTA_BYTES),
     "MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY": "lru",
@@ -99,8 +107,8 @@ SPILL_VARIANT_TOKEN_SPAN = 20000
 POOL_ENV = {
     "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
     "PYTHONHASHSEED": "0",
-    # Single-node A5 pod: no usable out-of-frame CLOS plane.
-    "ASCEND_GLOBAL_RESOURCE_CONFIG": '{"comm_resource_config.link_priority":"PEER2PEER"}',
+    # A5 single-node DSV4.1 DP8 multi-process pool needs UBoE endpoints.
+    "ASCEND_GLOBAL_RESOURCE_CONFIG": '{"comm_resource_config.protocol_desc":["uboe:device"]}',
     "ASCEND_LOCAL_COMM_RES": '{"version":"1.3"}',
     "HCCL_OP_EXPANSION_MODE": "CCU_SCHED",
     "HCCL_BUFFSIZE": "1600",
