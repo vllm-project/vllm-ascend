@@ -47,6 +47,17 @@ def _is_npu_capturing() -> bool:
     return bool(npu and npu.is_available() and npu.is_current_stream_capturing())
 
 
+def _has_valid_recoverssm_cache(kv: Any) -> bool:
+    return (
+        isinstance(kv, (tuple, list))
+        and len(kv) >= 3
+        and all(isinstance(t, torch.Tensor) and t.numel() > 0 for t in kv[:3])
+        and kv[0].dtype == torch.bfloat16
+        and kv[1].dtype in _SSM_DTYPES
+        and kv[2].dtype == torch.float32
+    )
+
+
 def _proj_supported(mod: Any) -> bool:
     w = getattr(mod, "weight", None)
     if w is None or getattr(mod, "bias", None) is not None or getattr(mod, "custom_op", None) is not None:
@@ -85,8 +96,8 @@ def supports_mega_gdn(layer: Any) -> bool:
     ok = ok and getattr(getattr(cfg, "model_config", None), "dtype", torch.bfloat16) == torch.bfloat16
     ok = ok and getattr(ccfg, "mamba_cache_dtype", "auto") in ("auto", "bfloat16")
     ok = ok and getattr(ccfg, "mamba_ssm_cache_dtype", "auto") in ("auto", "bfloat16", "float32")
-    if isinstance(kv, (tuple, list)) and len(kv) >= 3:
-        ok = ok and kv[0].dtype == torch.bfloat16 and kv[1].dtype in _SSM_DTYPES and kv[2].dtype == torch.float32
+    if isinstance(kv, (tuple, list)) and any(isinstance(t, torch.Tensor) and t.numel() > 0 for t in kv):
+        ok = ok and _has_valid_recoverssm_cache(kv)
     return ok
 
 
@@ -149,9 +160,9 @@ def _dispatch_gdn_forward(layer: Any, hidden_states: torch.Tensor, output: torch
     kv, capturing = getattr(layer, "kv_cache", None), bool(getattr(ctx, "capturing", False)) or _is_npu_capturing()
     pure = bool(meta and getattr(meta, "num_spec_decodes", 0) > 0 and not getattr(meta, "num_prefills", 0))
     pure = pure and not getattr(meta, "num_decodes", 0) and getattr(meta, "checkpoint", None) is None
-    if pure and getattr(layer.out_proj, "pcp_group", None) is None and isinstance(kv, (tuple, list)) and len(kv) >= 3:
-        ok_dt = kv[0].dtype == torch.bfloat16 and kv[1].dtype in _SSM_DTYPES and kv[2].dtype == torch.float32
-        if bundle and cmeta and op and hidden_states.ndim == 2 and hidden_states.dtype == torch.bfloat16 and ok_dt:
+    if pure and getattr(layer.out_proj, "pcp_group", None) is None and isinstance(kv, (tuple, list)):
+        ok_in = _has_valid_recoverssm_cache(kv) and hidden_states.ndim == 2 and hidden_states.dtype == torch.bfloat16
+        if ok_in and bundle and cmeta and op:
             loc = cmeta.query_start_loc
             ids = cmeta.cache_indices[:, 0] if cmeta.cache_indices.ndim == 2 else cmeta.cache_indices
             n, rows = int(loc.numel()) - 1, int(hidden_states.shape[0])

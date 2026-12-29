@@ -46,7 +46,10 @@ def find_mega_gdn_decode_aot_package(
         except Exception:
             return None
     for root in (Path(p) for p in search_paths if Path(p).is_dir()):
-        pkgs = (root / "op-package.json", *root.glob("*/op-package.json"), *root.glob("*/*/op-package.json"))
+        if (root / "op-package.json").is_file() or (root / "manifest.json").is_file():
+            pkgs = [root / "op-package.json"]
+        else:
+            pkgs = [c / "op-package.json" for c in sorted(root.iterdir()) if c.is_dir() and not c.name.startswith(".")]
         for pkg in (p for p in pkgs if p.is_file()):
             try:
                 data = json.loads(pkg.read_text(encoding="utf-8"))

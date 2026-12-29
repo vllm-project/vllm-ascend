@@ -1,9 +1,8 @@
 pr: 29294
 entries:
-  - category: performance
+  - category: feature
     text: >-
-      Automatically accelerates Gated DeltaNet (GDN) RecoverSSM speculative
-      decode on Ascend A3 for eligible Qwen4 and Qwen3.8 Flash-Next TP1/TP2
-      deployments when FlashInfer PR #181 and its AOT package are installed,
-      with zero configuration changes required.
+      Added automatic FlashInfer MegaGDN speculative decode support on Ascend A3
+      for eligible Qwen4 and Qwen3.8 Flash-Next TP1 and TP2 deployments when a
+      compatible FlashInfer AOT op-package is installed.
     hardware: [A3]

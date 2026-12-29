@@ -22,11 +22,12 @@ from vllm_ascend.ops import mega_gdn_decode_aot as aot
 
 def _layer(h: int = 2048, k: int = 16, v: int = 32, tp: int = 1, **kw: object) -> NS:
     ssm_dt: torch.dtype = kw.get("ssm_dt", torch.bfloat16)  # type: ignore[assignment]
+    rp_dt: torch.dtype = kw.get("rp_dt", torch.float32)  # type: ignore[assignment]
     lk, lv = k // tp, v // tp
     c, z, p = (2 * lk + lv) * 128, lv * 128, (32 if kw.get("strided") else 0)
     cv = torch.zeros(4, 6 * c + p, dtype=torch.bfloat16)[:, : 6 * c].view(4, 6, c)
     cp = torch.zeros(4, lv * 16384 + p, dtype=ssm_dt)[:, : lv * 16384].view(4, lv, 128, 128)
-    rp = torch.zeros(4, lv * 1028 + p, dtype=torch.float32)[:, : lv * 1028].view(4, lv, 4, 257)
+    rp = torch.zeros(4, lv * 1028 + p, dtype=rp_dt)[:, : lv * 1028].view(4, lv, 4, 257)
     mc, cc = NS(dtype=torch.bfloat16), NS(mamba_cache_dtype="auto", mamba_ssm_cache_dtype=kw.get("ssm_cfg", "auto"))
     cfg = NS(
         model_config=mc,
@@ -47,7 +48,7 @@ def _layer(h: int = 2048, k: int = 16, v: int = 32, tp: int = 1, **kw: object) -
     m.out_proj = NS(weight=torch.zeros(h, z, dtype=torch.bfloat16), reduce_results=kw.get("reduce", True))
     m.out_proj.pcp_group, m.out_proj.quant_method, m.out_proj.custom_op = None, unquant, kw.get("cop")
     m.conv1d = NS(weight=torch.zeros(c, 1, 4, dtype=torch.bfloat16), get_parameter=lambda _n: conv_p)
-    m.A_log, m.dt_bias, m.kv_cache = torch.zeros(lv), torch.zeros(lv), (cv, cp, rp)
+    m.A_log, m.dt_bias, m.kv_cache = torch.zeros(lv), torch.zeros(lv), kw.get("kv", (cv, cp, rp))
     return m
 
 
@@ -90,6 +91,19 @@ class TestMegaGDNDecode(unittest.TestCase):
             self.assertIsNone(aot.find_mega_gdn_decode_aot_package([bad, empty]))
             self.assertEqual(aot.find_mega_gdn_decode_aot_package([bad, empty, good]), good / "op-package.json")
             self.assertIsNone(aot.find_mega_gdn_decode_aot_package([good], target_soc="Ascend910B"))
+            iso, hid = root / "iso", root / "hid"
+            for sub in (iso / "nested" / "sha", hid / ".hidden"):
+                sub.mkdir(parents=True)
+                (sub / "lib.so").write_bytes(b"ok")
+                (sub / "op-package.json").write_text(
+                    json.dumps({"api_library": "lib.so", "recipe": rec}), encoding="utf-8"
+                )
+            self.assertIsNone(aot.find_mega_gdn_decode_aot_package([iso]))
+            self.assertIsNone(aot.find_mega_gdn_decode_aot_package([hid]))
+            self.assertEqual(
+                aot.find_mega_gdn_decode_aot_package([iso / "nested"]),
+                iso / "nested" / "sha" / "op-package.json",
+            )
         self.assertTrue(aot.supports_gate_activation(lambda x, *, gate_activation="silu": x))
         self.assertFalse(aot.supports_gate_activation(lambda x: x))
         roles = [
@@ -118,6 +132,8 @@ class TestMegaGDNDecode(unittest.TestCase):
             ("static_w8a8", (2048, 16, 32, 1), {"q_key": kInt8StaticTensorSym}, False),
             ("lora", (2048, 16, 32, 1), {"lora": NS()}, False),
             ("custom_op", (2048, 16, 32, 1), {"cop": object()}, False),
+            ("unbound_kv", (2048, 16, 32, 1), {"kv": ()}, True),
+            ("bad_rp_bf16", (2048, 16, 32, 1), {"rp_dt": torch.bfloat16}, False),
         ]
         with patch.object(aot, "is_mega_gdn_decode_available", return_value=True):
             with patch.object(aot, "supports_gate_activation", return_value=True):
@@ -160,12 +176,18 @@ class TestMegaGDNDecode(unittest.TestCase):
                 caches = op.call_args.args[8:11]
                 self.assertTrue(all(p is o and not p.is_contiguous() for p, o in zip(caches, layer.kv_cache)))
                 self.assertEqual((ar.call_count, float(out[0, 0])), (int(reduce), 2.0 if reduce else 1.0))
-        for tag, cap, ckpt in (("capture_padded", True, None), ("checkpoint_active", False, NS())):
+        guards = (
+            ("capture_padded", _layer(), True, None),
+            ("checkpoint_active", _layer(), False, NS()),
+            ("unbound_kv", _layer(kv=()), False, None),
+            ("bad_rp_bf16", _layer(rp_dt=torch.bfloat16), False, None),
+        )
+        for tag, layer, cap, ckpt in guards:
             with self.subTest(guard=tag):
                 fb = Mock(return_value=torch.full((16, 2048), 7.0, dtype=torch.bfloat16))
                 bad_op = Mock(side_effect=AssertionError("must fallback"))
                 out = _run_dispatch(
-                    _layer(), torch.zeros(16, 2048, dtype=torch.bfloat16), bad_op, cap=cap, ckpt=ckpt, fb=fb
+                    layer, torch.zeros(16, 2048, dtype=torch.bfloat16), bad_op, cap=cap, ckpt=ckpt, fb=fb
                 )
                 self.assertEqual((fb.call_count, float(out[0, 0])), (1, 7.0))
 
