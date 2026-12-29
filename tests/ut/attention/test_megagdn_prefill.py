@@ -54,7 +54,9 @@ class TestMegaGDNPrefill(unittest.TestCase):
             (pkg / "op-package.json").write_text(json.dumps({"recipe": {"kernel_id": kid}}), encoding="utf-8")
             load_guard = Mock(side_effect=AssertionError("load_op_packages must not be called"))
             mods = {
+                "flashinfer": NS(__path__=[]),
                 "flashinfer.qwen": NS(mega_gdn_prefill=_fake_prefill),
+                "flashinfer.jit": NS(__path__=[]),
                 "flashinfer.jit.discovery": NS(op_package_search_paths=lambda: (Path(tmp),)),
                 "flashinfer.jit.op_package": NS(load_op_packages=load_guard),
             }
@@ -125,7 +127,14 @@ class TestMegaGDNPrefill(unittest.TestCase):
                 self.assertEqual((fw[7].shape, float(fw[7][0, 1]), float(fw[7][1, 0])), ((2048, 2048), 3.0, 0.0))
                 pub, ar = Mock(side_effect=_pub), Mock(side_effect=lambda t: t + 1)
                 owners = {1: "mega_gdn_prefill_a", 2: "mega_gdn_prefill_b"}
-                mods = {"flashinfer.qwen": NS(mega_gdn_prefill=pub), "flashinfer.aclnn._native": NS(_owners=owners)}
+                native = NS(_owners=owners)
+                aclnn, qwen = NS(__path__=[], _native=native), NS(mega_gdn_prefill=pub)
+                mods = {
+                    "flashinfer": NS(__path__=[], qwen=qwen, aclnn=aclnn),
+                    "flashinfer.qwen": qwen,
+                    "flashinfer.aclnn": aclnn,
+                    "flashinfer.aclnn._native": native,
+                }
                 p_bind = patch.multiple(mg, _NATIVE_BIND_PROBED=False, _NATIVE_EXEC=None, _NATIVE_TOKEN=None)
                 p_triton = patch.multiple(mg, fused_gather_conv_ssm=_gather, fused_scatter_conv_ssm_=Mock())
                 p_ar = patch("vllm.distributed.tensor_model_parallel_all_reduce", ar)
