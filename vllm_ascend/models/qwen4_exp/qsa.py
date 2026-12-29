@@ -3144,16 +3144,12 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
 
 
-def _qsa_forward(
-    hidden_states: torch.Tensor, positions: torch.Tensor, layer_name: LayerNameType
-) -> torch.Tensor:
+def _qsa_forward(hidden_states: torch.Tensor, positions: torch.Tensor, layer_name: LayerNameType) -> torch.Tensor:
     layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
     return layer.forward(positions, hidden_states)
 
 
-def _qsa_forward_fake(
-    hidden_states: torch.Tensor, positions: torch.Tensor, layer_name: LayerNameType
-) -> torch.Tensor:
+def _qsa_forward_fake(hidden_states: torch.Tensor, positions: torch.Tensor, layer_name: LayerNameType) -> torch.Tensor:
     return torch.empty_like(hidden_states)
 
 
