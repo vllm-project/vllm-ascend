@@ -1,9 +1,0 @@
-pr: 29159
-entries:
-  - category: hardware
-    model: Qwen3.6-35B-A3B
-    hardware: [A2]
-    text: >-
-      Added the W8A8 Ascend A2 preset for Qwen3.6-35B-A3B, using single-node
-      TP2 + EP with a 16384 batched-token limit. The recipe now selects the A2
-      W8A8 preset by default and includes the corresponding deployment guide.
