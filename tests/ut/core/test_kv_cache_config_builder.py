@@ -383,6 +383,7 @@ def test_pooled_hisparse_cann_cap_worker_sync_and_validation(monkeypatch):
     assert all(g.block_size == 8192 for g in small_states)
 
     model_state = object.__new__(AscendMambaHybridModelState)
+    model_state.recoverssm = None
     model_state.vllm_config, model_state.cache_config = config, config.cache_config
     monkeypatch.setattr(MambaHybridModelState, "initialize_kv_cache", lambda *_: None)
     kv_cfg = KVCacheConfig(num_blocks=16, kv_cache_tensors=[], kv_cache_groups=small_groups, hisparse_host_num_blocks=8)
