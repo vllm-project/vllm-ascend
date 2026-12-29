@@ -1,0 +1,16 @@
+pr: 28965
+entries:
+  - category: feature
+    text: >-
+      Qwen3.6-35B on Ascend 950DT can now use TileLang RecoverSSM with up to
+      seven MTP or DFlash2 draft tokens. Enable `--use-replayssm` and
+      `--mamba-ssm-cache-dtype bfloat16` with BF16 activations. For DFlash2,
+      set `method` to `dflash`, provide a compatible draft checkpoint, and set
+      `num_speculative_tokens` to `7` in `--speculative-config`.
+  - category: performance
+    text: >-
+      Qwen3.6-35B DFlash2 K7 on Ascend 950DT now uses SIMD state recovery with
+      prefix caching enabled or disabled. In a 2P1D, D DP2 benchmark at
+      concurrency 88 with 128K input and 1K output, output throughput improved
+      by 34% with D prefix caching disabled and 38% with it enabled over the
+      previous W8 Generic Commit path, using BF16 SSM state in both cases.

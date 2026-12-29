@@ -39,8 +39,9 @@ from ._jit import (
 )
 from .compact import CompactJitKernel, CompactKey
 
-# The SIMD path unrolls at most four records. Longer windows use the generic kernel.
+# Keep the generic fallback's short-window cutoff independent of W8 SIMD.
 _SIMD_MAX_WINDOW = 4
+_WIDE_SIMD_WINDOW = 8
 _PLAN_THREADS = 32  # One warp handles one request per lane.
 _SIMD_ROW_GROUP = 4  # Update four value rows per vector loop iteration.
 # Smaller tiles reduce the number of live state rows per thread on long windows.
@@ -147,7 +148,8 @@ def commit_keys(
 ) -> tuple[CompactKey | None, StateCommitKey | GenericCommitKey]:
     """Build the same static keys for warmup and launch, without request data."""
     long_window = spec_query_len > _SIMD_MAX_WINDOW
-    if long_window or state_dtype != "bfloat16" or ss[-2:] != (HEAD_DIM, 1) or rs[-1] != 1:
+    simd_window = not long_window or spec_query_len == _WIDE_SIMD_WINDOW
+    if not simd_window or state_dtype != "bfloat16" or ss[-2:] != (HEAD_DIM, 1) or rs[-1] != 1:
         value_tile = _LONG_WINDOW_VALUE_TILE if long_window else _GENERIC_VALUE_TILE
         effective_cap = max(block_cap, _LONG_WINDOW_MIN_BLOCKS) if long_window else block_cap
         generic_key = GenericCommitKey(
@@ -325,15 +327,16 @@ def _make_state_commit_jit() -> Any:
             keys0 = T.simd.alloc_local((window,), "float32")
             keys1 = T.simd.alloc_local((window,), "float32")
             decays = T.simd.alloc_local((window,), "float32")
-            for pos in T.unroll(window, explicit=True):
-                if pos < count:
-                    decays[pos] = T.simd.vld(replay_ub[slot, pos, REPLAY_DECAY_OFFSET], dist="BRC_B32")
-                    key0, key1 = T.simd.vdintlv(
-                        T.simd.vld(replay_ub[slot, pos, REPLAY_KEY_OFFSET]),
-                        T.simd.vld(replay_ub[slot, pos, _KEY_SECOND_HALF]),
-                    )
-                    keys0[pos] = key0
-                    keys1[pos] = key1
+            if window != _WIDE_SIMD_WINDOW:
+                for pos in T.unroll(window, explicit=True):
+                    if pos < count:
+                        decays[pos] = T.simd.vld(replay_ub[slot, pos, REPLAY_DECAY_OFFSET], dist="BRC_B32")
+                        key0, key1 = T.simd.vdintlv(
+                            T.simd.vld(replay_ub[slot, pos, REPLAY_KEY_OFFSET]),
+                            T.simd.vld(replay_ub[slot, pos, _KEY_SECOND_HALF]),
+                        )
+                        keys0[pos] = key0
+                        keys1[pos] = key1
             for vr in T.serial(value_tile // row_group):
                 even_state = T.simd.alloc_local((row_group,), "float32")
                 odd_state = T.simd.alloc_local((row_group,), "float32")
@@ -341,24 +344,61 @@ def _make_state_commit_jit() -> Any:
                     packed = T.simd.vld(state_ub[slot, vr * row_group + r, 0])
                     even_state[r] = T.simd.vcvt(packed, "float32", part=0)
                     odd_state[r] = T.simd.vcvt(packed, "float32", part=1)
-                for pos in T.unroll(window, explicit=True):
-                    if pos < count:
-                        decay = decays[pos]
-                        key0 = keys0[pos]
-                        key1 = keys1[pos]
-                        for r in T.unroll(row_group, explicit=True):
-                            delta = T.simd.vld(replay_ub[slot, pos, vbase + vr * row_group + r], dist="BRC_B32")
-                            even_state[r] = T.simd.vadd(T.simd.vmul(even_state[r], decay), T.simd.vmul(delta, key0))
-                            odd_state[r] = T.simd.vadd(T.simd.vmul(odd_state[r], decay), T.simd.vmul(delta, key1))
-                        if snapshot > 0 and pos + 1 == snapshot:
+                if window == _WIDE_SIMD_WINDOW:
+                    # Stream replay from UB in two groups, keeping the same FP32
+                    # accumulators across position four. Skip the second group on
+                    # short prefixes without reading rejected records.
+                    for part in T.unroll(2, explicit=True):
+                        if count > part * 4:
+                            for local_pos in T.unroll(4, explicit=True):
+                                pos = part * 4 + local_pos
+                                if pos < count:
+                                    decay = T.simd.vld(replay_ub[slot, pos, REPLAY_DECAY_OFFSET], dist="BRC_B32")
+                                    key0, key1 = T.simd.vdintlv(
+                                        T.simd.vld(replay_ub[slot, pos, REPLAY_KEY_OFFSET]),
+                                        T.simd.vld(replay_ub[slot, pos, _KEY_SECOND_HALF]),
+                                    )
+                                    for r in T.unroll(row_group, explicit=True):
+                                        delta = T.simd.vld(
+                                            replay_ub[slot, pos, vbase + vr * row_group + r], dist="BRC_B32"
+                                        )
+                                        # Match the SIMT rounding order: round delta * key,
+                                        # then fuse state * decay + product.
+                                        T.simd.vmadd(even_state[r], decay, T.simd.vmul(delta, key0))
+                                        T.simd.vmadd(odd_state[r], decay, T.simd.vmul(delta, key1))
+                                    # A snapshot rounds a copy, never the live FP32 accumulators.
+                                    # The direct path passes a compile-time zero.
+                                    if pos + 1 == snapshot:
+                                        for r in T.unroll(row_group, explicit=True):
+                                            even = T.simd.vcvt(even_state[r], "bfloat16", part=0)
+                                            odd = T.simd.vcvt(odd_state[r], "bfloat16", part=1)
+                                            packed_boundary = T.simd.vor(  # codespell:ignore vor
+                                                T.reinterpret("uint16x128", even), T.reinterpret("uint16x128", odd)
+                                            )
+                                            T.simd.vsts(
+                                                boundary_state_ub[slot, vr * row_group + r, 0],
+                                                T.reinterpret("bfloat16x128", packed_boundary),
+                                                dist="NORM_B16",
+                                            )
+                else:
+                    for pos in T.unroll(window, explicit=True):
+                        if pos < count:
+                            decay = decays[pos]
+                            key0 = keys0[pos]
+                            key1 = keys1[pos]
                             for r in T.unroll(row_group, explicit=True):
-                                even = T.reinterpret("uint16x128", T.simd.vcvt(even_state[r], "bfloat16", part=0))
-                                odd = T.reinterpret("uint16x128", T.simd.vcvt(odd_state[r], "bfloat16", part=1))
-                                T.simd.vsts(
-                                    boundary_state_ub[slot, vr * row_group + r, 0],
-                                    T.reinterpret("bfloat16x128", T.simd.vor(even, odd)),  # codespell:ignore vor
-                                    dist="NORM_B16",
-                                )
+                                delta = T.simd.vld(replay_ub[slot, pos, vbase + vr * row_group + r], dist="BRC_B32")
+                                even_state[r] = T.simd.vadd(T.simd.vmul(even_state[r], decay), T.simd.vmul(delta, key0))
+                                odd_state[r] = T.simd.vadd(T.simd.vmul(odd_state[r], decay), T.simd.vmul(delta, key1))
+                            if snapshot > 0 and pos + 1 == snapshot:
+                                for r in T.unroll(row_group, explicit=True):
+                                    even = T.reinterpret("uint16x128", T.simd.vcvt(even_state[r], "bfloat16", part=0))
+                                    odd = T.reinterpret("uint16x128", T.simd.vcvt(odd_state[r], "bfloat16", part=1))
+                                    T.simd.vsts(
+                                        boundary_state_ub[slot, vr * row_group + r, 0],
+                                        T.reinterpret("bfloat16x128", T.simd.vor(even, odd)),  # codespell:ignore vor
+                                        dist="NORM_B16",
+                                    )
                 for r in T.unroll(row_group, explicit=True):
                     even = T.reinterpret("uint16x128", T.simd.vcvt(even_state[r], "bfloat16", part=0))
                     odd = T.reinterpret("uint16x128", T.simd.vcvt(odd_state[r], "bfloat16", part=1))
@@ -452,7 +492,22 @@ def _make_state_commit_jit() -> Any:
                                 T.copy(replay[src, head, 0:count, 0:REPLAY_DIM], replay_ub[slot, 0:count, 0:REPLAY_DIM])
                                 T.ascend_set_flag("MTE2_V", slot)
                                 T.ascend_wait_flag("MTE2_V", slot)
-                                if write_boundary and boundary_step < count:
+                                if window == _WIDE_SIMD_WINDOW and write_boundary and boundary_step < count:
+                                    # Only crossing rows need a dynamic snapshot. Avoid seven
+                                    # copies of the entire eight-position recurrence.
+                                    recur(
+                                        state_ub,
+                                        boundary_state_ub,
+                                        replay_ub,
+                                        slot,
+                                        count,
+                                        vbase,
+                                        boundary_step,
+                                        window,
+                                        value_tile,
+                                        row_group,
+                                    )
+                                elif window != _WIDE_SIMD_WINDOW and write_boundary and boundary_step < count:
                                     for snapshot in T.unroll(1, window, explicit=True):
                                         if boundary_step == snapshot:
                                             recur(
