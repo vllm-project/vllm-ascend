@@ -508,14 +508,26 @@ def test_mtp_hc_forward_omits_aux_keyword_without_aux_taps(monkeypatch):
     assert torch.equal(m._mtp_hidden_buffer[:2], torch.full((2, 8), 4.0))
 
 
-def test_target_model_can_fuse_vocab_embedding(monkeypatch) -> None:
+@pytest.mark.parametrize("method,lora", [(None, False), ("eagle3", False), ("mtp", False), ("mtp", True)])
+def test_target_vocab_optimizations_require_mtp(monkeypatch, method, lora) -> None:
     from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 
     from vllm_ascend.models.qwen4_exp import model as qwen4_model
     from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 
-    m = qwen4_model.AscendQwen4ExpModel.__new__(qwen4_model.AscendQwen4ExpModel)
-    torch.nn.Module.__init__(m)
+    def init_backbone(self, **kwargs):
+        nn.Module.__init__(self)
+        self.layers = []
+        self.start_layer = self.end_layer = 0
+
+    base = qwen4_model.AscendQwen4ExpModel.__bases__[0]
+    monkeypatch.setattr(base, "__init__", init_backbone)
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, use_ubatching=False),
+        speculative_config=SimpleNamespace(method=method) if method else None,
+        lora_config=object() if lora else None,
+    )
+    m = qwen4_model.AscendQwen4ExpModel(vllm_config=config)
     m.embed_tokens = SimpleNamespace(
         parallel_mode=VocabParallelMode.STANDARD,
         token_exchange_group=None,
@@ -533,12 +545,28 @@ def test_target_model_can_fuse_vocab_embedding(monkeypatch) -> None:
     ids = torch.tensor([1, 3], dtype=torch.int32)
     reference = torch.zeros(2, 16, dtype=torch.bfloat16)
     fused = torch.ones_like(reference)
-    monkeypatch.setattr(qwen4_model.AscendQwen4ExpModel.__bases__[0], "embed_input_ids", lambda self, x: reference)
+    monkeypatch.setattr(base, "embed_input_ids", lambda self, x: reference)
     monkeypatch.setattr(torch.ops.vllm, "ascend_qwen4_exp_vocab_parallel_embedding", lambda *args: fused)
     monkeypatch.setattr(torch.ops.vllm, "all_reduce", lambda x, group: x)
-    m._fuse_vocab_embedding = False
-    assert m.embed_input_ids(ids) is reference
-    m._fuse_vocab_embedding = True
-    assert m.embed_input_ids(ids) is fused
+    assert m.embed_input_ids(ids) is (fused if method == "mtp" and not lora else reference)
     m.embed_tokens.tp_size = 1
     assert m.embed_input_ids(ids) is reference
+
+    prepare = Mock()
+    monkeypatch.setattr(qwen4_model, "_prepare_lm_head_nz", prepare)
+    text_cls = qwen4_model.AscendQwen4ExpForCausalLM
+    text = text_cls.__new__(text_cls)
+    nn.Module.__init__(text)
+    text.model = m
+    vl_cls = qwen4_model.AscendQwen4ExpForConditionalGeneration
+    vl = vl_cls.__new__(vl_cls)
+    nn.Module.__init__(vl)
+    vl.use_deepstack = False
+    vl.language_model = text
+    for wrapper in (text, vl):
+        wrapper.process_weights_after_loading()
+        if method == "mtp":
+            prepare.assert_called_once_with(text)
+        else:
+            prepare.assert_not_called()
+        prepare.reset_mock()

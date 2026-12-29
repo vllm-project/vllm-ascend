@@ -401,7 +401,10 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     _aux_hidden_state_source: str = "hc_mean"
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        self._fuse_vocab_embedding = vllm_config.lora_config is None
+        spec_config = getattr(vllm_config, "speculative_config", None)
+        # The embedding can live on a different PP stage from the MTP hidden buffer.
+        self._mtp_enabled = getattr(spec_config, "method", None) == "mtp"
+        self._fuse_vocab_embedding = self._mtp_enabled and vllm_config.lora_config is None
         parallel = vllm_config.parallel_config
         use_pcp = parallel.prefill_context_parallel_size > 1
         head_parallel_group = None
@@ -428,9 +431,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         if vllm_version_is("0.36.0"):
             # v0.36.0 has no aux tap API; resolve the DFlash2/DSpark source so
             # the local forward can capture the requested HC state.
-            self._aux_hidden_state_source = _resolve_aux_hidden_state_source(
-                getattr(vllm_config, "speculative_config", None)
-            )
+            self._aux_hidden_state_source = _resolve_aux_hidden_state_source(spec_config)
         model_layers = self.layers[self.start_layer : self.end_layer]
         # The host metadata builder can prepare the first block-table column
         # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
@@ -720,7 +721,8 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
-        _prepare_lm_head_nz(self)
+        if getattr(self.model, "_mtp_enabled", False):
+            _prepare_lm_head_nz(self)
 
     @classmethod
     def get_gdn_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
@@ -792,7 +794,7 @@ class AscendQwen4ExpForConditionalGeneration(
             parent_hook()
         prepare_model_textgr_weights(self)
         language_model = getattr(self, "language_model", None)
-        if language_model is not None:
+        if language_model is not None and getattr(language_model.model, "_mtp_enabled", False):
             _prepare_lm_head_nz(language_model)
 
     @classmethod

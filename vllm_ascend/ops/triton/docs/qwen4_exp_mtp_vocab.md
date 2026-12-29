@@ -16,7 +16,9 @@ two integers per row. The reduction resolves ties in tensor-parallel rank order.
 
 ## Constraints
 
-Use the standard unquantized vocabulary without added tokens. The caller
+The target uses the fused lookup and optional LM-head NZ conversion only
+with MTP. The lookup requires a standard unquantized vocabulary without
+added tokens and no LoRA. The caller
 reduces embeddings across ranks and masks padded logits before local argmax.
 Use vLLM's `greedy_argmax` to select each local candidate. Both selection and
 pair packing treat NaNs as negative infinity, including on all-NaN shards.
@@ -25,14 +27,21 @@ compile-time tile sizes select JIT variants. Outputs use fresh storage.
 
 ## Origin and differences
 
-The local lookup avoids intermediate tensors. The candidate exchange replaces
-the full-logit gather. The wrappers provide PyTorch references on CPU.
+The local lookup avoids intermediate tensors. Both this draft path and
+upstream `LogitsProcessor.get_top_tokens` exchange eight bytes per row per
+rank. Here the pair contains two INT32 values and the gather runs along
+dimension zero. Compare local selection, packing, gather and reduction
+together when measuring the difference. The wrappers provide CPU references.
 
 ## Tests
 
 Run `pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_mtp_vocab.py`
 on Ascend to compare the lookup with unfused NPU operations and check ties,
 signed zeros and NaNs against full-vocabulary sampling on simulated TP2 and TP4.
+
+Run `pytest -q tests/e2e/nightly/single_node/ops/multicard_ops_a3/test_qwen4_mtp_argmax_tp.py`
+on A3 to compare HCCL TP2 and TP4 results with full-vocabulary
+`greedy_argmax` on every rank, including a shard containing only NaNs.
 
 ## Example
 
