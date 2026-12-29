@@ -32,6 +32,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
+from vllm_ascend.ascend_config import SelectedKVConfig
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     get_backend_class,
@@ -96,6 +97,10 @@ def create_kv_pool_worker(
 ) -> BaseKVPoolWorker:
     if "store_tp_size" in vllm_config.kv_transfer_config.kv_connector_extra_config:
         return KVPoolWorker(vllm_config, False, kv_cache_config)
+    if use_layerwise and SelectedKVConfig.is_enabled_in_vllm_config(vllm_config):
+        from vllm_ascend.distributed.kv_transfer.selected_kv_prefill.store import SelectedKVPoolWorker
+
+        return SelectedKVPoolWorker(vllm_config, use_layerwise, kv_cache_config)
     worker_class = LayerwiseKVPoolWorker if use_layerwise else KVPoolWorker
     return worker_class(
         vllm_config,
