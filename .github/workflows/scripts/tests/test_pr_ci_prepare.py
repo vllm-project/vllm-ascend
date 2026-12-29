@@ -9,6 +9,7 @@ import json
 import os
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -16,6 +17,36 @@ import pr_ci_prepare as prep
 
 
 class TestPrCiPrepare(unittest.TestCase):
+    @mock.patch("time.sleep")
+    @mock.patch("urllib.request.urlopen")
+    def test_gh_request_retries_get_timeouts(self, urlopen, sleep) -> None:
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.status = 200
+        response.read.side_effect = [TimeoutError(), b'[{"filename": "test.py"}]']
+        urlopen.side_effect = [urllib.error.URLError(TimeoutError()), response, response]
+
+        self.assertEqual(prep.fetch_pr_changed_files("org/repo", 42, "token"), ["test.py"])
+        self.assertEqual(sleep.call_args_list, [mock.call(2), mock.call(4)])
+
+    def test_gh_request_propagates_failures(self) -> None:
+        for method, error, attempts in (
+            ("GET", urllib.error.URLError(TimeoutError()), 3),
+            ("GET", urllib.error.URLError("unknown host"), 1),
+            ("POST", TimeoutError(), 1),
+            ("PATCH", urllib.error.URLError(TimeoutError()), 1),
+        ):
+            with (
+                self.subTest(method=method, error=error),
+                mock.patch("time.sleep") as sleep,
+                mock.patch("urllib.request.urlopen", side_effect=error) as urlopen,
+            ):
+                with self.assertRaises(type(error)) as raised:
+                    prep.gh_request("https://api.github.com/repos/org/repo/check-runs", "token", method=method)
+                self.assertIs(raised.exception, error)
+                self.assertEqual(urlopen.call_count, attempts)
+                self.assertEqual(sleep.call_count, attempts - 1)
+
     def test_extract_run_id(self) -> None:
         self.assertEqual(
             prep.extract_run_id("https://github.com/vllm-project/vllm-ascend/actions/runs/123456789"),
