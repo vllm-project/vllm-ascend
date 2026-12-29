@@ -13,6 +13,7 @@ import torch
 from vllm.logger import logger
 from vllm.v1.hisparse.backend import HiSparseBackend
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import get_aux_stream
 
 if TYPE_CHECKING:
@@ -87,6 +88,16 @@ def _allocate_attention_lengths(runtime: HiSparseRuntime) -> tuple[torch.Tensor,
     )
 
 
+def _uses_shared_copy_stream(group: HiSparseIndexGroup) -> bool:
+    # Resolver allocations are cached per stream, even for groups without followers.
+    # Keep the per-layer ready events and each group's scratch storage independent.
+    if group.leader.device.type == "npu" and get_current_hardware_profile().supports(
+        HardwareCapability.HISPARSE_SHARED_COPY_STREAM
+    ):
+        return True
+    return getattr(group.leader, "_ascend_c8_cache", None) is not None and bool(group.followers)
+
+
 @torch.inference_mode(False)
 def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, vllm_config: VllmConfig | None = None) -> None:
     """Create real next-binding storage before Worker memory profiling.
@@ -114,7 +125,7 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, vllm_config:
             group._ascend_urma_bank = None
             group._ascend_urma_profiled = False
             leaders.append(cache)
-            if getattr(group.leader, "_ascend_c8_cache", None) is not None and group.followers:
+            if _uses_shared_copy_stream(group):
                 prefetch_groups.setdefault(runtime.device, []).append(group)
         workspace = getattr(group, "_ascend_profiled_resolver", None)
         if workspace is None:
@@ -156,11 +167,7 @@ def ensure_hisparse_prefetch_streams(forward_context: dict[str, Any]) -> None:
         if id(group) in seen:
             continue
         seen.add(id(group))
-        if (
-            getattr(group.leader, "_ascend_c8_cache", None) is not None
-            and group.followers
-            and getattr(group, "_ascend_urma_bank", None) is None
-        ):
+        if _uses_shared_copy_stream(group) and getattr(group, "_ascend_urma_bank", None) is None:
             prefetch_groups.setdefault(runtime.device, []).append(group)
     for device, groups in prefetch_groups.items():
         stream = get_aux_stream(device, "hisparse_prefetch", avoid_current=True)

@@ -24,7 +24,7 @@ class _Producer(nullcontext):
 
 def _leader(ptr=11, rows=2048):
     plan = torch.empty((rows, 8), dtype=torch.int32)
-    runtime = NS(kv_dtype=torch.float8_e4m3fn, row_width=656)
+    runtime = NS(device=plan.device, kv_dtype=torch.float8_e4m3fn, row_width=656)
     group = NS(
         leader=runtime,
         followers=[NS(**vars(runtime)) for _ in range(3)],
