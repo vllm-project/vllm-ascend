@@ -1474,11 +1474,6 @@ class AscendMLAImpl(MLAAttentionImpl):
                             " QuantFlashMLA INT8 has no sliding-window (BAND) mask mode; run the "
                             "windowed DSpark draft with a floating KV cache."
                         )
-                    elif not self.enable_kv_nz:
-                        int8_detail = (
-                            " On A3, int8 KV cache layers also need enable_kv_nz=true in the "
-                            "additional config so the arch22 PA_NZ planes can be allocated."
-                        )
                     elif not use_component_major_mla_pd_layout(self.vllm_config):
                         int8_detail = (
                             " QuantFlashMLA INT8 needs a PD connector that transfers the raw MLA "
@@ -1529,7 +1524,6 @@ class AscendMLAImpl(MLAAttentionImpl):
     def _supports_flashmla(self, supported_q_heads: frozenset[int]) -> bool:
         return (
             get_current_hardware_profile().supports(HardwareCapability.MLA_FLASH)
-            and not self.enable_kv_nz
             and self._supports_flashmla_shape(supported_q_heads)
         )
 
@@ -1578,9 +1572,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             # Its head whitelist only holds powers of two, so a model such as
             # Kimi-K3 (96 heads) is checked against its padded head count and
             # the query is zero-padded at the call site, exactly like the FIA path.
-            if not self.enable_kv_nz or not self._supports_flashmla_shape(
-                supported_heads, num_heads=self.num_heads_padded
-            ):
+            if not self._supports_flashmla_shape(supported_heads, num_heads=self.num_heads_padded):
                 return False
             if self.sliding_window is not None:
                 # arch22 exposes mask modes 0 and 3 only; it has no BAND
