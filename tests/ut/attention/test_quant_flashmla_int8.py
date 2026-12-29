@@ -316,25 +316,35 @@ def _pack_pa_nz(rows: torch.Tensor, lanes: int, block_size: int, pages: int) -> 
     return padded.view(pages, block_size, dims // lanes, lanes).permute(0, 2, 1, 3).unsqueeze(1).contiguous()
 
 
-def _int8_reference_case(mask_mode: int) -> tuple[torch.Tensor, torch.Tensor]:
+def _int8_reference_case(
+    mask_mode: int,
+    seq_lens: tuple[int, ...] = (200,),
+    pages_per_seq: int = 2,
+    seed: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Run arch22 over synthetic PA_NZ planes and build the float reference."""
-    torch.manual_seed(0)
-    heads, block_size, pages, seq_len = 8, 128, 2, 200
+    torch.manual_seed(seed)
+    heads, block_size = 8, 128
     nope_dim = QuantFlashMLAConfig.INT8_HEAD_DIM_QK
     rope_dim = QuantFlashMLAConfig.ROPE_DIM
     k_descale, q_descale, scale = 0.37, 0.05, 0.125
     device = "npu"
+    batch = len(seq_lens)
+    pages = batch * pages_per_seq
+    # Each request owns a page-aligned run of the flat token axis, so a page
+    # never mixes tokens from two requests.
+    starts = [request * pages_per_seq * block_size for request in range(batch)]
 
-    latent = torch.randn(seq_len, nope_dim, device=device)
-    rope = torch.randn(seq_len, rope_dim, device=device)
+    latent = torch.randn(pages * block_size, nope_dim, device=device)
+    rope = torch.randn(pages * block_size, rope_dim, device=device)
     latent_int8 = torch.clamp(torch.round(latent / k_descale), -128, 127).to(torch.int8)
     rope_grid = (rope / k_descale).to(torch.bfloat16)
     k_cache = _pack_pa_nz(latent_int8, 32, block_size, pages)
     k_rope = _pack_pa_nz(rope_grid, 16, block_size, pages)
 
-    query = torch.randn(1, heads, nope_dim, device=device)
-    query_rope = torch.randn(1, heads, rope_dim, device=device)
-    descale = torch.full((1, heads), q_descale, device=device)
+    query = torch.randn(batch, heads, nope_dim, device=device)
+    query_rope = torch.randn(batch, heads, rope_dim, device=device)
+    descale = torch.full((batch, heads), q_descale, device=device)
     q = torch.clamp(torch.round(query / descale.unsqueeze(-1)), -128, 127).to(torch.int8)
     q_rope = (query_rope / descale.unsqueeze(-1)).to(torch.bfloat16)
 
@@ -346,9 +356,9 @@ def _int8_reference_case(mask_mode: int) -> tuple[torch.Tensor, torch.Tensor]:
         quant_mode=QuantFlashMLAConfig.INT8_QUANT_MODE,
     )
     impl = QuantFlashMLAImpl.load(config)
-    cache_seqlens = torch.tensor([seq_len], dtype=torch.int32, device=device)
-    cu_seqlens_q = torch.tensor([0, 1], dtype=torch.int32, device=device)
-    block_table = torch.arange(pages, dtype=torch.int32, device=device).unsqueeze(0)
+    cache_seqlens = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.arange(batch + 1, dtype=torch.int32, device=device)
+    block_table = torch.arange(pages, dtype=torch.int32, device=device).view(batch, pages_per_seq)
     metadata = impl.build_metadata(cache_seqlens, cu_seqlens_q)
     attn_mask = None
     if mask_mode == QuantFlashMLAConfig.CAUSAL_MASK_MODE:
@@ -375,11 +385,37 @@ def _int8_reference_case(mask_mode: int) -> tuple[torch.Tensor, torch.Tensor]:
     # cache are descaled by the kernel, so both sides must use the grid values.
     q_eff = q.float() * descale.unsqueeze(-1)
     q_rope_eff = q_rope.float() * descale.unsqueeze(-1)
-    latent_eff = latent_int8.float() * k_descale
-    rope_eff = rope_grid.float() * k_descale
-    logits = (q_eff @ latent_eff.T + q_rope_eff @ rope_eff.T) * scale
-    expected = torch.softmax(logits, dim=-1) @ latent_eff
-    return output, expected
+    expected = []
+    for request, start in enumerate(starts):
+        length = seq_lens[request]
+        latent_eff = latent_int8[start : start + length].float() * k_descale
+        rope_eff = rope_grid[start : start + length].float() * k_descale
+        logits = (q_eff[request] @ latent_eff.T + q_rope_eff[request] @ rope_eff.T) * scale
+        expected.append(torch.softmax(logits, dim=-1) @ latent_eff)
+    return output, torch.stack(expected)
+
+
+@pytest.mark.skipif(not getattr(torch, "npu", None) or not torch.npu.is_available(), reason="needs an NPU")
+def test_int8_batch_decode_matches_the_float_reference():
+    """Ragged multi-request decode must follow each request's own block table."""
+    output, expected = _int8_reference_case(
+        QuantFlashMLAConfig.NON_CAUSAL_MASK_MODE,
+        seq_lens=(200, 150, 37, 128),
+        pages_per_seq=2,
+        seed=7,
+    )
+    assert output.shape == (4, 8, 512)
+    torch.testing.assert_close(output.float(), expected, atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.skipif(not getattr(torch, "npu", None) or not torch.npu.is_available(), reason="needs an NPU")
+@pytest.mark.parametrize(
+    "mask_mode", [QuantFlashMLAConfig.NON_CAUSAL_MASK_MODE, QuantFlashMLAConfig.CAUSAL_MASK_MODE]
+)
+def test_int8_long_sequence_spans_many_pages(mask_mode):
+    """A 600-token cache is addressed through five pages, not one."""
+    output, expected = _int8_reference_case(mask_mode, seq_lens=(600,), pages_per_seq=5, seed=11)
+    torch.testing.assert_close(output.squeeze(0), expected.squeeze(0), atol=3e-2, rtol=3e-2)
 
 
 @pytest.mark.skipif(not getattr(torch, "npu", None) or not torch.npu.is_available(), reason="needs an NPU")
@@ -446,3 +482,88 @@ def test_int8_writer_scatters_a_latent_into_the_planes():
     # Slot 300 lands on page 2, so page 1 must stay untouched.
     assert int(nope_plane[1].abs().sum()) == 0
     assert int(rope_plane[1].view(torch.int8).abs().sum()) == 0
+
+
+@pytest.mark.skipif(not getattr(torch, "npu", None) or not torch.npu.is_available(), reason="needs an NPU")
+def test_int8_attention_replays_with_refreshed_buffers():
+    """Replay must read the buffers refreshed before it, not the captured ones."""
+    torch.manual_seed(3)
+    heads, block_size, pages = 8, 128, 2
+    nope_dim = QuantFlashMLAConfig.INT8_HEAD_DIM_QK
+    rope_dim = QuantFlashMLAConfig.ROPE_DIM
+    k_descale, q_descale = 0.37, 0.05
+    device = "npu"
+    config = QuantFlashMLAConfig(
+        heads,
+        0.125,
+        mask_mode=QuantFlashMLAConfig.NON_CAUSAL_MASK_MODE,
+        layout_kv=QuantFlashMLAConfig.INT8_KV_LAYOUT,
+        quant_mode=QuantFlashMLAConfig.INT8_QUANT_MODE,
+    )
+    impl = QuantFlashMLAImpl.load(config)
+
+    # Every input lives in a persistent buffer so the captured graph can be
+    # replayed after the host refreshes the contents in place.
+    q = torch.zeros((1, heads, nope_dim), dtype=torch.int8, device=device)
+    q_rope = torch.zeros((1, heads, rope_dim), dtype=torch.bfloat16, device=device)
+    q_descale = torch.full((1, heads), q_descale, dtype=torch.float32, device=device)
+    k_descale_t = torch.tensor([k_descale], device=device)
+    k_cache = torch.zeros((pages, 1, nope_dim // 32, block_size, 32), dtype=torch.int8, device=device)
+    k_rope = torch.zeros((pages, 1, rope_dim // 16, block_size, 16), dtype=torch.bfloat16, device=device)
+    cache_seqlens = torch.zeros((1,), dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    block_table = torch.arange(pages, dtype=torch.int32, device=device).unsqueeze(0)
+    metadata = torch.empty_like(impl.build_metadata(cache_seqlens, cu_seqlens_q))
+
+    def fill(seq_len: int, seed: int) -> None:
+        torch.manual_seed(seed)
+        latent = torch.randn(pages * block_size, nope_dim, device=device)
+        rope = torch.randn(pages * block_size, rope_dim, device=device)
+        latent_int8 = torch.clamp(torch.round(latent / k_descale), -128, 127).to(torch.int8)
+        k_cache.copy_(_pack_pa_nz(latent_int8, 32, block_size, pages))
+        k_rope.copy_(_pack_pa_nz((rope / k_descale).to(torch.bfloat16), 16, block_size, pages))
+        query = torch.randn(1, heads, nope_dim, device=device)
+        query_rope = torch.randn(1, heads, rope_dim, device=device)
+        q.copy_(torch.clamp(torch.round(query / q_descale), -128, 127).to(torch.int8))
+        q_rope.copy_((query_rope / q_descale).to(torch.bfloat16))
+        cache_seqlens.fill_(seq_len)
+        metadata.copy_(impl.build_metadata(cache_seqlens, cu_seqlens_q))
+
+    def run() -> torch.Tensor:
+        return impl.attention(
+            q,
+            k_cache,
+            q_descale=q_descale,
+            k_descale=k_descale_t,
+            block_table=block_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            metadata=metadata,
+            q_rope=q_rope,
+            k_rope=k_rope,
+        )[0]
+
+    fill(200, 0)
+    first = run().clone()
+
+    side_stream = torch.npu.Stream()
+    side_stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(side_stream):
+        for _ in range(3):
+            run()
+    torch.npu.current_stream().wait_stream(side_stream)
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        replayed = run()
+
+    fill(150, 1)
+    graph.replay()
+    torch.npu.synchronize()
+    replayed = replayed.clone()
+
+    refreshed = run()
+    torch.npu.synchronize()
+    # A stale read would reproduce the captured 200-token result instead.
+    assert not torch.allclose(first.float(), refreshed.float(), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(replayed.float(), refreshed.float(), atol=1e-2, rtol=1e-2)
