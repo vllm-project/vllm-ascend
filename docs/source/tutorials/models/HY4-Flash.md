@@ -52,7 +52,7 @@ Set `MODEL_DIR` in Section 4.1 to the directory containing `config.json` on each
 
 Prepare the NPU interconnect by following [Verify inter-node connectivity](../features/pd_disaggregation_mooncake_multi_node.md#2-network-preparation-and-verification).
 
-For PD disaggregation, use HIXL 9.1.0 or later so that UB endpoints are discovered automatically. Set `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` in both role scripts; no per-NPU endpoint directory is required.
+Section 5.2 uses HIXL 9.1.0 or later with `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` on both hosts for automatic UB endpoint discovery. If your cluster provides endpoint files explicitly, mount their directory read-only and configure `ascend_local_comm_res_path` for each role.
 
 ## 4 Installation
 
@@ -62,8 +62,8 @@ Choose the Hy4-Flash image for your container environment:
 
 | Image Variant | Image |
 | --- | --- |
-| Ubuntu | [quay.io/ascend/vllm-ascend:hy4-flash-a5](https://quay.io/repository/ascend/vllm-ascend?tab=tags&tag=hy4.1-flash-a5) |
-| openEuler | [quay.io/ascend/vllm-ascend:hy4-flash-a5-openeuler](https://quay.io/repository/ascend/vllm-ascend?tab=tags&tag=hy4.1-flash-a5-openeuler) |
+| Ubuntu | [quay.io/ascend/vllm-ascend:hy4.1-flash-a5](https://quay.io/repository/ascend/vllm-ascend?tab=tags&tag=hy4.1-flash-a5) |
+| openEuler | [quay.io/ascend/vllm-ascend:hy4.1-flash-a5-openeuler](https://quay.io/repository/ascend/vllm-ascend?tab=tags&tag=hy4.1-flash-a5-openeuler) |
 
 Run the following on each host. Set `MODEL_DIR` to the W4A8 directory for single-node serving or Decode, or to the W4A4 directory for Prefill. Use a unique container name on each host.
 
@@ -98,7 +98,6 @@ docker run \
     -v /usr/local/dcmi:/usr/local/dcmi:ro \
     -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
     -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
-    -v /etc/hixlep:/etc/hixlep:ro \
     -v "$MODEL_DIR":/models/hy4-flash:ro \
     -v "$WORK_DIR":/workspace \
     -w /workspace \
@@ -114,6 +113,8 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
 
 All three commands explicitly enable hybrid KV cache management with `--no-disable-hybrid-kv-cache-manager` and prefix reuse with `--enable-prefix-caching`. The indexer cache dtype defaults to `auto` independently of `--kv-cache-dtype`. To request FP8 on builds with a configurable indexer cache, each command sets `--attention_config.indexer_kv_dtype fp8`.
 
+The examples inherit the HCCL settings from the container environment. On multi-NIC hosts, set `HCCL_IF_IP` to the local address selected for HCCL communication if automatic selection picks the wrong interface. Use the operator expansion mode (`HCCL_OP_EXPANSION_MODE`), network layer (`HCCL_USE_NET_LAYER`), buffer size (`HCCL_BUFFSIZE`) and connection timeout (`HCCL_CONNECT_TIMEOUT`) recommended for your cluster.
+
 ### 5.1 Single-Node Deployment (PD Aggregation)
 
 === "950DT products"
@@ -121,12 +122,10 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
     Use eight NPUs for TP8 with expert parallelism. In this mode one engine processes both Prefill and Decode, so the two phases share one scheduler and one KV cache. No `--kv-transfer-config` is required, unlike the PD disaggregation deployment in [Section 5.2](#52-pd-disaggregation-1p1d).
 
     ```bash
-    export HCCL_OP_EXPANSION_MODE=CCU_MS HCCL_USE_NET_LAYER=0
     export MODEL_PATH="/models/hy4-flash"
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTHONHASHSEED=0
-    export HCCL_BUFFSIZE=1024
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     vllm serve "$MODEL_PATH" \
@@ -187,11 +186,17 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
 
     Mount W4A4 on P and W4A8 on D as described in Section 4.1. Both commands use `--quantization ascend`. Each host resolves `/models/hy4-flash` to its own checkpoint.
 
-    | Role | Host / NPUs | TP | DP | API Ports | Local DP RPC Port | KV handshake ports | Mooncake scheduler ports |
-    | --- | --- | ---: | ---: | --- | ---: | ---: | ---: |
-    | Prefill | P / 0–3 | 1 | 4 | 8100–8103 | 15644 | 30000–30003 | 30004–30007 |
-    | Decode | D / 0–7 | 1 | 8 | 8200–8207 | 15645 | 30100–30107 | 30108–30115 |
-    | Coordinator | D | — | — | 8000 | — | — | — |
+    | Role | Host / NPUs | TP | DP | API Ports | Local DP RPC Port | KV Base Port |
+    | --- | --- | ---: | ---: | --- | ---: | ---: |
+    | Prefill | P / 0–3 | 1 | 4 | 8100–8103 | 15644 | 30000 |
+    | Decode | D / 0–7 | 1 | 8 | 8200–8207 | 15645 | 30100 |
+    | Coordinator | D | — | — | 8000 | — | — |
+
+    The table gives example port assignments. For this TP1 topology, Mooncake allocates one handshake port per DP rank starting at `kv_port`, followed by one scheduler port per rank. The resulting handshake and scheduler ranges are `30000–30003` and `30004–30007` on P, and `30100–30107` and `30108–30115` on D. When choosing different base ports, reserve the corresponding ranges for communication between the two hosts.
+
+    If your firewall restricts dynamically selected MemFabric ports, set `MF_CONFIG_STORE_PORT_START` and `MF_CONFIG_STORE_PORT_END` before starting both launchers. Choose a free range reachable between the hosts. For a UBoE network, also set `MF_DEVICE_URMA_ENABLE_UBOE=1` on both hosts.
+
+    If independent HCCL instances on one host contend for ports, assign a free, non-overlapping HCCL port range to each instance. In the role templates, `$4` is the DP rank and can be used to derive `HCCL_IF_BASE_PORT` from a site-assigned base and stride.
 
     The examples use the shared launcher [`examples/external_online_dp/launch_online_dp.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py). It starts one `vllm serve` process per local DP rank and passes the rank-specific device, API port, DP rank, and parallelism values to the role template. Copy the launcher to the working directory, or run the commands below from `examples/external_online_dp`, and save both role templates in that directory.
 
@@ -206,16 +211,6 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
     MODEL_PATH="/models/hy4-flash"
     export VLLM_HOST_IP="${PREFILL_HOST_IP}"
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-    export HCCL_IF_BASE_PORT=$((48600 + 100 * ${4:-0}))
-    export ASCEND_ENABLE_USE_FABRIC_MEM=1
-    export MF_CONFIG_STORE_PORT_START=42000 MF_CONFIG_STORE_PORT_END=43000
-    export MF_DEVICE_URMA_ENABLE_UBOE=1
-    export HCCL_IF_IP="$VLLM_HOST_IP"
-    export HCCL_BUFFSIZE=1024
-    export HCCL_CONNECT_TIMEOUT=180
-    export HCCL_OP_EXPANSION_MODE=CCU_MS HCCL_USE_NET_LAYER=0
-    export ACL_OP_INIT_MODE=2
-    export VLLM_USE_FASTOKENS=1
     export PYTHONHASHSEED=0
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -304,16 +299,6 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
     MODEL_PATH="/models/hy4-flash"
     export VLLM_HOST_IP="${DECODE_HOST_IP}"
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-    export HCCL_IF_BASE_PORT=$((47600 + 100 * ${4:-0}))
-    export ASCEND_ENABLE_USE_FABRIC_MEM=1
-    export MF_CONFIG_STORE_PORT_START=42000 MF_CONFIG_STORE_PORT_END=43000
-    export MF_DEVICE_URMA_ENABLE_UBOE=1
-    export HCCL_IF_IP="$VLLM_HOST_IP"
-    export HCCL_BUFFSIZE=1024
-    export HCCL_CONNECT_TIMEOUT=180
-    export HCCL_OP_EXPANSION_MODE=CCU_MS HCCL_USE_NET_LAYER=0
-    export ACL_OP_INIT_MODE=2
-    export VLLM_USE_FASTOKENS=1
     export PYTHONHASHSEED=0
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -410,11 +395,10 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
 
     - `MooncakeConnectorV2` supports hybrid KV cache management. Keep the cache dtypes, hybrid cache settings and topology declarations consistent across Prefill and Decode.
     - Both roles disable fused MC2 and FlashComm1. Shared expert DP requires expert parallelism and TP greater than one, so `enable_shared_expert_dp` has no effect on these TP1 ranks.
-    - Decode uses `HCCL_OP_EXPANSION_MODE=CCU_MS`, `PYTHONHASHSEED=0` and recompute scheduling as optional tuning settings. Keep the HCCL settings shown in the scripts on both hosts.
 
     **Start the services**
 
-    Run the following in separate terminals from the directory containing `launch_online_dp.py` and the two role templates. The Prefill and Decode DP groups rendezvous through `127.0.0.1` on their respective hosts on different RPC ports. Set `PREFILL_HOST_IP` and `DECODE_HOST_IP` to reachable data-network addresses. Allow the peer host to reach the API, handshake and scheduler ports for each role, plus the MemFabric store ports `42000`–`43000`. The Coordinator needs access to all twelve APIs. Clients need access to port `8000` on D.
+    Run the launchers in separate terminals from the directory containing `launch_online_dp.py` and the role templates. Set `PREFILL_HOST_IP` and `DECODE_HOST_IP` to addresses reachable between the hosts. Each DP group uses its own host's loopback address for local RPC. The Coordinator needs access to all twelve rank APIs, and clients need access to the Coordinator on port `8000`. If you change the API ports, update the Coordinator endpoint lists and readiness checks to match.
 
     Start the Prefill group on host P (NPUs 0–3, API ports 8100–8103):
 
