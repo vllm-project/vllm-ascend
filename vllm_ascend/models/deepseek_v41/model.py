@@ -33,6 +33,7 @@ from vllm.distributed import (
 )
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import logger
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -743,13 +744,21 @@ def build_layer_plan(config: Any, vllm_config: VllmConfig | None = None) -> Deep
     index_sources = tuple(config.index_source_layer_ids)
     engram_layers = tuple(config.engram_layer_ids)
     # HiF4 has no folded MX-FP4 candidate plane, so it consumes the full TopK
-    # and leaves the folded cache absent.
+    # and leaves the folded cache and candidate buffers absent.
     # TODO: Re-enable the candidate TopK for HiF4 once a HiF4 folded candidate
     # plane and its QLI/QSLI consumer exist.
     candidate_filter_enabled = not indexer_c4.hif4_enabled(vllm_config)
-    candidate_source = int(config.candidate_source_layer_id) if candidate_filter_enabled else -1
-    candidate_topk_blocks = int(config.candidate_topk_blocks)
-    candidate_block_size = int(config.candidate_block_size)
+    requested_candidate_source = getattr(config, "candidate_source_layer_id", -1)
+    candidate_source = -1
+    if candidate_filter_enabled:
+        candidate_source = int(requested_candidate_source)
+    elif requested_candidate_source is not None and int(requested_candidate_source) >= 0:
+        logger.warning_once(
+            "HiF4 indexer cache has no folded candidate plane; candidate filtering is disabled and "
+            "index selection uses the full cache."
+        )
+    candidate_topk_blocks = int(config.candidate_topk_blocks) if candidate_filter_enabled else 0
+    candidate_block_size = int(config.candidate_block_size) if candidate_filter_enabled else 0
     index_topk = int(config.index_topk)
 
     ratios = ratios[:num_layers]

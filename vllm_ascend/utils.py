@@ -306,13 +306,20 @@ def use_deepselect_indexer(vllm_config: VllmConfig | None) -> bool:
     # kernels read the 68-byte MX-FP4 row/E8M0 layout, so HiF4 keeps QLI.
     # TODO: Re-enable DeepSelect for HiF4 once its MQA kernels accept the
     # 72-byte row and float32 query scales; until then HiF4 uses QLI.
+    hif4 = indexer_c4.hif4_enabled(vllm_config)
+    if (
+        hif4
+        and vllm_config is not None
+        and getattr(getattr(vllm_config, "kernel_config", None), "sparse_indexer_topk_backend", None) == "deep_select"
+    ):
+        logger.warning_once("DeepSelect is unavailable for the HiF4 indexer cache; using the QLI indexer instead.")
     if (
         vllm_config is None
         or vllm_config.parallel_config.pipeline_parallel_size != 1
         or vllm_config.parallel_config.prefill_context_parallel_size != 1
         or vllm_config.parallel_config.decode_context_parallel_size != 1
         or vllm_config.kernel_config.sparse_indexer_topk_backend != "deep_select"
-        or indexer_c4.hif4_enabled(vllm_config)
+        or hif4
     ):
         return False
 

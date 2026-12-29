@@ -206,6 +206,7 @@ class DeepseekV41Indexer(nn.Module):
                 _flat_slots(slots, k_cache),
                 values,
                 scales,
+                vllm_config=vllm_config,
             )
             if getattr(self, "k_cache_folded", None) is not None:
                 # The folded view is an MX-FP4 plane with no HiF4 layout;

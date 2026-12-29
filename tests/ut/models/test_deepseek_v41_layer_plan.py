@@ -67,6 +67,8 @@ def test_hif4_disables_folded_candidate_filter(text_config: DeepseekV41Config):
     )
 
     assert hif4.candidate_source_layer_id == -1
+    assert hif4.candidate_topk_blocks == 0
+    assert hif4.candidate_block_size == 0
     assert not any(role.is_candidate_source or role.uses_candidate_filter for role in hif4.layers)
     assert hif4.layer(26).kv_source_layer == 20
 

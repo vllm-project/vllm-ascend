@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import torch
-from vllm.logger import logger
 
 from vllm_ascend.device import indexer_c4
 from vllm_ascend.ops import packaged_attention as ops
@@ -223,13 +222,12 @@ def run_a5_indexer(
     vllm_config=None,
 ):
     hif4 = indexer_c4.hif4_enabled(vllm_config)
-    if hif4 and uses_candidate_filter:
-        # HiF4 has no folded candidate plane; the layer falls back to QLI and
-        # consumes the full TopK instead of candidate-filtered blocks.
+    if hif4:
+        # HiF4 has no folded candidate plane; the layer plan disables candidate
+        # roles and logs the fallback, while this guard keeps direct callers on QLI.
         # TODO: Remove this fallback once HiF4 has a folded candidate plane.
-        logger.warning_once("HiF4 indexer cache has no folded candidate plane; this layer falls back to QLI")
-    uses_candidate_filter = uses_candidate_filter and not hif4
-    is_candidate_source = is_candidate_source and not hif4
+        uses_candidate_filter = False
+        is_candidate_source = False
     if uses_candidate_filter:
         return _qsli(
             query,

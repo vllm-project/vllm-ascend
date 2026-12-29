@@ -5,4 +5,6 @@ entries:
       DeepSeek-V4.1 now supports the HiFloat4 (HiF4) indexer K cache: set
       `attention_config.indexer_kv_dtype: hif4` to store packed HiFloat4 values
       with a float32 scale per 64 values. This requires HiFloat4 support in the
-      CANN/torch_npu stack and the packed cache operator set.
+      CANN/torch_npu stack and the packed cache operator set. With HiF4,
+      candidate filtering and DeepSelect are disabled, so index selection uses
+      QLI over the full indexer cache.
