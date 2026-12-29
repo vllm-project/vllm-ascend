@@ -1,0 +1,10 @@
+pr: 26180
+entries:
+  - category: feature
+    text: >-
+      On Ascend A3, Qwen3.6-35B-A3B can reduce time to first token for long prompts
+      in pure prefill batches with FlashInfer Ascend A3 (tested with `0.1.0dev20261223+master`).
+      Use speculative decoding with `--tensor-parallel-size 1`, `--use-replayssm`
+      and `--mamba-ssm-cache-dtype float32`.
+    model: Qwen3.6-35B-A3B
+    hardware: [A3]

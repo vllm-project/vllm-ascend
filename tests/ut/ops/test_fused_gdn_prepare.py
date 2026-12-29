@@ -169,11 +169,10 @@ def test_launcher_grid_strides_and_empty_batch(launch, tokens):
 @pytest.mark.parametrize("tokens,replicated", [(1, False), (4, False), (1024, False), (1025, False), (1024, True)])
 def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
     source = (ROOT / "vllm_ascend/attention/gdn.py").read_text()
-    cls = next(
-        n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == "AscendGatedDeltaNetAttention"
-    )
-    node = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "forward")
-    node.decorator_list = []
+    nodes = ast.parse(source).body
+    supports_mega = next(n for n in nodes if isinstance(n, ast.FunctionDef) and n.name == "_supports_mega_gdn_prefill")
+    cls = next(n for n in nodes if isinstance(n, ast.ClassDef) and n.name == "AscendGatedDeltaNetAttention")
+    methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in ("forward", "_forward_default")]
     x, ba = inputs(tokens=tokens)
     if replicated:
         ba = ba.repeat(1, 2)
@@ -195,13 +194,19 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
     monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_attention_core_norm_with_output", core, raising=False)
     scope = {
         "torch": torch,
+        "GatedDeltaNetAttention": SimpleNamespace,
         "rearrange": rearrange,
         "supports_gdn_prepare": supports,
         "fla_fused_gdn_prepare": fused,
         "get_forward_context": lambda: SimpleNamespace(attn_metadata={}),
     }
-    exec(compile(ast.Module(body=[node], type_ignores=[]), "gdn.py", "exec"), scope)
-    layer = SimpleNamespace(
+    exec(compile(ast.Module(body=[supports_mega, *methods], type_ignores=[]), "gdn.py", "exec"), scope)
+
+    class Layer(SimpleNamespace):
+        forward = scope["forward"]
+        _forward_default = scope["_forward_default"]
+
+    layer = Layer(
         out_proj=lambda x: (x, None),
         in_proj_qkvz=lambda h: (x, None),
         in_proj_ba=lambda h: (ba, None),
@@ -214,7 +219,7 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
         prefix="test",
         _split_ba_for_tp=lambda ba: (ba[:, :32], ba[:, 32:64]),
     )
-    output = scope["forward"](layer, torch.zeros(tokens, 1, dtype=torch.bfloat16))
+    output = layer.forward(torch.zeros(tokens, 1, dtype=torch.bfloat16))
     assert torch.equal(output, 2 * original_x[:, 8192:])
     assert len(launch) == int(not replicated and tokens > 1)
     assert torch.equal(x, original_x) and torch.equal(ba, original_ba)
@@ -238,3 +243,72 @@ def test_large_batch_dispatch_limits(launch, dtype, width, prefill):
     assert len(launch) == 1
     assert launch[0][4]["BLOCK_ROWS"] == (2 if prefill else 1)
     assert launch[0][4]["BLOCK_COLS"] == (8192 if prefill else 1024)
+
+
+@pytest.mark.parametrize("case", ["int8", "bf16", "lora", "fp8", "packed", "no_scale", "no_pages"])
+def test_mega_gdn_forward(monkeypatch, case):
+    from vllm_ascend.attention import gdn
+
+    def linear(rows, cols, dtype=torch.bfloat16):
+        return SimpleNamespace(weight=torch.empty(rows, cols, dtype=dtype, device="meta"))
+
+    qkvz = linear(2048, 12288, torch.int8)
+    if case != "no_scale":
+        qkvz.weight_scale = torch.empty(12288, device="meta")
+    if case == "bf16":
+        qkvz = linear(12288, 2048)
+    elif case == "fp8":
+        qkvz = linear(2048, 12288, torch.float8_e4m3fn)
+    elif case == "packed":
+        qkvz = linear(6144, 2048, torch.int8)
+    layer = SimpleNamespace(
+        use_gdn_recoverssm=True,
+        hidden_size=2048,
+        num_k_heads=16,
+        num_v_heads=32,
+        tp_size=1,
+        head_k_dim=128,
+        head_v_dim=128,
+        conv_kernel_size=4,
+        gqa_interleaved_layout=False,
+        in_proj_qkvz=qkvz,
+        in_proj_ba=linear(64, 2048),
+        out_proj=linear(2048, 4096),
+        vllm_config=SimpleNamespace(
+            lora_config=object() if case == "lora" else None,
+            cache_config=SimpleNamespace(mamba_ssm_cache_dtype="float32"),
+        ),
+        prefix="test",
+        _forward_default=lambda x, out: out.fill_(2),
+    )
+    meta = SimpleNamespace(mega_prefill_pages=None if case == "no_pages" else object())
+    monkeypatch.setattr(gdn, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"test": meta}))
+    x = torch.ones(2, 2048, dtype=torch.bfloat16)
+    output = torch.zeros(3, 2048, dtype=x.dtype)
+
+    def mega(hidden, target, prefix):
+        assert hidden is x and prefix == layer.prefix
+        if case == "int8":
+            assert target.data_ptr() == output.data_ptr()
+        target.copy_(hidden)
+
+    monkeypatch.setattr(torch.ops.vllm, "ascend_mega_gdn_prefill_with_output", mega, raising=False)
+    result = gdn.AscendGatedDeltaNetAttention.forward(layer, x, None if case == "bf16" else output)
+    if case in {"int8", "bf16"}:
+        assert torch.equal(result, x)
+        assert not output[2].any()
+    else:
+        assert result is output and torch.all(output == 2)
+
+
+def test_mega_gdn_refresh_preserves_graph_addresses():
+    from vllm_ascend.ops.mega_gdn_prefill import refresh_cached_tensors
+
+    weight, bias = torch.ones(2), torch.ones(1)
+    cached = ((weight, None), bias)
+    assert refresh_cached_tensors(cached, ((torch.zeros(2), None), torch.zeros(1)))
+    assert not weight.any() and not bias.any()
+    assert not refresh_cached_tensors(cached, ((torch.ones(2), None), torch.ones(2)))
+    assert not refresh_cached_tensors(cached, ((torch.ones(2), torch.ones(2)), torch.ones(1)))
+    assert not refresh_cached_tensors(cached, None)
+    assert not weight.any() and not bias.any()
