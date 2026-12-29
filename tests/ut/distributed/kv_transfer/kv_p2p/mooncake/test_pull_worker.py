@@ -3891,22 +3891,3 @@ def test_pull_unequal_tp_p_tp4_to_d_tp2_packed_components() -> None:
                 p1_raw[p_blk * p_stride + p_off : p_blk * p_stride + p_off + p_len]
             )
     torch.testing.assert_close(d_raw, expected, atol=0, rtol=0)
-
-
-def test_live_read_plan_reuses_only_whole_nonoverlapping_pages():
-    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pd_fanout import plan
-
-    src = np.array([8192, 4096, 8192], dtype=np.uint64)
-    dst = np.array([40960, 49152, 57344], dtype=np.uint64)
-    sizes = np.full(3, 4096, dtype=np.uint64)
-    (reads, writes, lengths), (local_src, local_dst, local_size) = plan(src, dst, sizes)
-    assert reads.tolist() == [8192, 4096]
-    assert writes.tolist() == [40960, 49152]
-    assert lengths.tolist() == [4096, 4096]
-    assert local_src.tolist() == [40960]
-    assert local_dst.tolist() == [57344]
-    assert local_size.tolist() == [4096]
-    assert plan(src, dst, sizes - 1) is None
-    assert plan(src, dst, np.array([4096, 4096, 8192], dtype=np.uint64)) is None
-    assert plan(src, np.array([40960, 40961, 57344], dtype=np.uint64), sizes) is None
-    assert plan(src[:0], dst[:0], sizes[:0]) is None

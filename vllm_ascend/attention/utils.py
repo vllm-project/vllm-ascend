@@ -1,5 +1,4 @@
 import enum
-import os
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -49,9 +48,6 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
-
-
-QFA_VERIFY_LAYOUT = os.getenv("VLLM_ASCEND_QFA_VERIFY_LAYOUT", "default")
 
 
 def apply_prefill_as_decode_mask(

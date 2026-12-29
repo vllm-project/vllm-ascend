@@ -104,13 +104,6 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.engine = engine
         self.vllm_config = vllm_config
         self.pull_transfer_mode = self._get_pull_transfer_mode(vllm_config)
-        self.live_read_batch = int(vllm_config.kv_transfer_config.get_from_extra_config("live_read_batch", 1))
-        if self.live_read_batch < 1:
-            raise ValueError("live_read_batch must be positive")
-        self._pending_read = None
-        if self.live_read_batch > 1:
-            if self.pull_transfer_mode != "batch" or dcp_size != 1 or pcp_size != 1 or pp_size != 1:
-                raise ValueError("Shared reads require batch mode and unsharded sequence and pipeline.")
         self._process_next = (
             self._process_next_request if self.pull_transfer_mode == "request" else self._process_next_batch
         )
@@ -208,12 +201,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
     ) -> None:
         """Queue requests for one remote engine."""
         if requests:
-            if self.live_read_batch > 1:
-                items = list(requests.items())
-                for i in range(0, len(items), self.live_read_batch):
-                    self.request_queue.put((remote_engine_id, dict(items[i : i + self.live_read_batch])))
-            else:
-                self.request_queue.put((remote_engine_id, requests))
+            self.request_queue.put((remote_engine_id, requests))
 
     def get_and_clear_finished_requests(self) -> KVConnectorTransferResults:
         """Drain completion and failure together for each finished request."""
@@ -249,7 +237,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         # rank staggering; revisit with stripe-aware grouping if asymmetric dual-DCP becomes common.
         initial_offset = self._dp_index + self.tp_rank + self.pcp_rank + getattr(self, "pp_rank", 0)
         start = self._replica_selection_counters.get(remote_engine_id, initial_offset)
-        self._replica_selection_counters[remote_engine_id] = start + (1 if self.live_read_batch > 1 else count)
+        self._replica_selection_counters[remote_engine_id] = start + count
         return start
 
     def _process_next_request(self) -> None:
@@ -290,26 +278,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
 
     def _process_next_batch(self) -> None:
         """Process one queue item with a batch completion barrier."""
-        pending = self._pending_read
-        self._pending_read = None
-        remote_engine_id, requests = self.request_queue.get() if pending is None else pending
-        consumed = 1
-        # Merge only requests already queued for this live producer session.
-        # Do not wait for arrivals or use any completed transfer.
-        while len(requests) < self.live_read_batch:
-            try:
-                other, more = self.request_queue.get_nowait()
-            except queue.Empty:
-                break
-            if (
-                other != remote_engine_id
-                or len(requests) + len(more) > self.live_read_batch
-                or not requests.keys().isdisjoint(more)
-            ):
-                self._pending_read = (other, more)
-                break
-            requests.update(more)
-            consumed += 1
+        remote_engine_id, requests = self.request_queue.get()
         try:
             failed_request_ids: set[str] = set()
             future_to_task: dict[Future[None], tuple[int, int, int, set[str]]] = {}
@@ -357,8 +326,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             # Retain unknown in-flight blocks rather than publish unsafe completion.
             logger.exception("Unexpected Mooncake batch processing failure for remote engine %s", remote_engine_id)
         finally:
-            for _ in range(consumed):
-                self.request_queue.task_done()
+            self.request_queue.task_done()
 
     def _finish_request(self, request_id: str, request: ReqMeta, failed: bool) -> None:
         """Publish completion only after all submitted reads have stopped."""
@@ -841,12 +809,6 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 spec = self.kv_cache_specs[spec_index]
                 layer_pair = (local_layer_index, remote_layer_index)
                 remote_tp_rank_groups = tp_rank_groups_by_layer[layer_pair]
-                if self.live_read_batch > 1 and remote_dcp_size == remote_pcp_size == 1:
-                    # Rotate within the replicas validated for this head shard.
-                    offset = local_layer_index + local_layer_index // 4
-                    remote_tp_rank_groups = [
-                        g[offset % len(g) :] + g[: offset % len(g)] if g else g for g in remote_tp_rank_groups
-                    ]
                 local_dcp_size, layer_remote_dcp_size = self._get_attention_dcp_sizes(
                     spec, remote_layer_index, remote_metadata, is_circular=self._is_circular_layer(local_layer_index)
                 )
@@ -897,7 +859,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         self.block_size_scales[local_layer_index][0],
                         remote_metadata.block_size_scales[remote_layer_index][0],
                         spec,
-                        selection_index_offset if self.live_read_batch > 1 else selection_index,
+                        selection_index,
                         remote_metadata.cp_kv_cache_interleave_size,
                         local_dcp_size,
                         remote_metadata.indexer_replication_sizes[remote_layer_index],
@@ -1564,14 +1526,6 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             }
         )
         transfer_start_time = time.perf_counter()
-        copies = None
-        if self.live_read_batch > 1 and len(request_ids) > 1 and not post_read_actions:
-            from .pd_fanout import plan
-
-            # Mooncake READ calls its local destinations src_addrs.
-            merged = plan(dst_addrs, src_addrs, lengths)
-            if merged is not None:
-                (dst_addrs, src_addrs, lengths), copies = merged
         ret = batch_transfer_sync_read(self.engine, session_id, src_addrs, dst_addrs, lengths)
         if ret < 0:
             if self.vllm_config.parallel_config.enable_fault_tolerance and metadata_snapshot is not None:
@@ -1584,13 +1538,6 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             raise RuntimeError(
                 "Mooncake KV transfer failed for remote "
                 f"PP/PCP/TP rank {remote_pp_rank}/{remote_pcp_rank}/{remote_tp_rank}, ret={ret}"
-            )
-        if copies is not None:
-            from .pd_fanout import scatter
-
-            scatter(copies, self.device)
-            logger.info(
-                "Live KV READ requests=%d wire=%d fanout=%d", len(request_ids), int(lengths.sum()), int(copies[2].sum())
             )
         for action in post_read_actions:
             action()

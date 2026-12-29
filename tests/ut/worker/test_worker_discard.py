@@ -453,15 +453,3 @@ def test_sleep_wake_delegates_loader_hooks(monkeypatch, worker, calls):
         call.synchronize_device(),
     ]
     calls.connector.restore_kv_caches.assert_not_called()
-
-
-def test_mxfp_page_writers_keep_last_exact_alias():
-    from types import SimpleNamespace
-
-    from vllm_ascend.attention.mxfp_v_scale import _last_page_writers
-
-    pages = torch.zeros((4, 4), dtype=torch.uint8)
-    views = [pages, pages[1:], pages.T, pages.view_as(pages), pages[:, :2]]
-    states = [SimpleNamespace(value_scale_cache=view) for view in views]
-    assert [id(state) for state in _last_page_writers(states)] == [id(state) for state in states[1:]]
-    assert _last_page_writers([]) == []

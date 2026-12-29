@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import threading
 from collections.abc import Callable, Hashable, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, replace
@@ -75,10 +74,6 @@ class GraphUpdateTask:
         self.operation(**self.kwargs)
         torch.npu.graph_task_update_end(update_stream)
         self.event.record(update_stream)
-
-
-# Background KV transfer kernels must never join a single-task update.
-launch_guard = threading.RLock()
 
 
 class UpdatableGraph(torch.npu.NPUGraph):
@@ -164,7 +159,7 @@ class UpdatableGraph(torch.npu.NPUGraph):
         resolved_tasks: tuple[GraphUpdateTask, ...],
     ) -> None:
         logger.debug_once("Updating host-side attention metadata with UpdatableGraph.")
-        with launch_guard, torch.npu.stream(update_stream):
+        with torch.npu.stream(update_stream):
             # This is specially designed for PA.
             ws_buffer: dict[Hashable, Any] = {}
             for task in resolved_tasks:

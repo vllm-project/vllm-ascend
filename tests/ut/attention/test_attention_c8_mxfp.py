@@ -528,21 +528,3 @@ class TestC8MXFPQfaMetadataPlan(TestBase):
         # was built for has to be the one the main call then uses.
         _, invocations = self._plans([{"mask_mode": 3}])
         self.assertEqual(invocations[0][1]["mask_mode"], 3)
-
-
-def test_scale_page_refill_uses_async_copy_for_large_batches():
-    from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
-
-    pages = object.__new__(MXFPScalePages)
-    state = MagicMock()
-    device = SimpleNamespace(type="npu")
-    blocks = list(range(2050))
-    with (
-        patch("vllm.utils.torch_utils.async_tensor_h2d", return_value=torch.tensor(blocks)) as copy,
-        patch("torch.arange", return_value=torch.tensor([0, 1])),
-    ):
-        pages.layouts = MagicMock()
-        pages.layouts.items.return_value = [((device, 2), [state])]
-        pages.refill(blocks)
-    copy.assert_called_once_with(blocks, device=device, dtype=torch.long)
-    torch.testing.assert_close(state.refill_pages.call_args.args[0], torch.arange(4100))
