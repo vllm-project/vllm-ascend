@@ -6,12 +6,21 @@ from typing import TYPE_CHECKING
 import torch
 from transformers import GlmMoeDsaConfig, PreTrainedConfig
 from vllm.config import CUDAGraphMode
+from vllm.distributed.utils import get_pp_indices
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
 
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
 from vllm_ascend.hisparse.utils import is_hisparse_enabled
-from vllm_ascend.models.glm54.layout import Glm54Layout, expand_glm54_config, map_quantization_layers
+from vllm_ascend.models.glm54.layout import (
+    Glm54Layout,
+    default_glm54_pp_partition,
+    expand_glm54_config,
+    expanded_index_pattern,
+    glm54_pp_cuts,
+    glm54_stage_plans,
+    map_quantization_layers,
+)
 
 GLM54_INDEX_TOPK = 2048
 
@@ -223,13 +232,119 @@ class Glm54ModelConfig(VerifyAndUpdateConfig):
         validate_glm54_config(vllm_config)
 
 
+def glm54_pp_slot_counts(layout, pp_size):
+    """Slots per pipeline stage, as upstream's ``VLLM_PP_LAYER_PARTITION`` defines them."""
+    ranges = (get_pp_indices(layout.effective_layers, rank, pp_size) for rank in range(pp_size))
+    return [end - start for start, end in ranges]
+
+
+def glm54_loop_pipeline(plans, vllm_config=None):
+    """Whether the stages sharing the loop start each microbatch one step ahead.
+
+    The first loop stage then runs a microbatch's first trip as soon as the engine
+    has issued its step, and every loop stage runs the second trip in the
+    microbatch's own step, handing on the step's own microbatch as usual. The
+    last loop stage hands its result to the stage after it inside that step, so
+    the stage after the loop must have no work of its own in the step to mix it
+    up with: it has to run coda layers only.
+    """
+    if plans[0].loop_stages < 2 or not overlap_loop_stages(vllm_config):
+        return False
+    last = plans[0].loop_first_rank + plans[0].loop_stages - 1
+    return last < len(plans) - 1 and plans[last].coda == (0, 0)
+
+
+def overlap_loop_stages(vllm_config=None) -> bool:
+    """Whether the stages sharing the loop overlap consecutive microbatches.
+
+    Given ``vllm_config``, the key is read from ``additional_config``: the model's config hook
+    runs before the Ascend config is built. Without it, it is read from the built Ascend config.
+    """
+    if vllm_config is None:
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        return get_ascend_config().overlap_loop_stages
+    from vllm_ascend.ascend_config import validate_additional_config_bool
+
+    return validate_additional_config_bool(
+        (getattr(vllm_config, "additional_config", None) or {}).get("overlap_loop_stages", False),
+        "additional_config.overlap_loop_stages",
+    )
+
+
+def _validate_glm54_pp_config(vllm_config, config):
+    """Check what every pipeline stage runs.
+
+    A stage's slots are counted in execution order: a stage that shares the
+    loop runs the same layers in every cycle. Every stage starts on a slot
+    that computes its own top-k indices, except a stage that continues the
+    loop: it may start inside a group of layers sharing one indexer, because
+    the stage before it sends that group's table along. The partition comes
+    from upstream's ``VLLM_PP_LAYER_PARTITION`` and is checked here again in
+    every worker.
+    """
+    parallel = vllm_config.parallel_config
+    pp_size = parallel.pipeline_parallel_size
+    if pp_size == 1:
+        return
+    if vllm_config.model_config.hf_config is not config:
+        raise ValueError("GLM-5.4 multimodal requires PP=1")
+    transfer = vllm_config.kv_transfer_config
+    local_hisparse = (
+        transfer is not None and transfer.kv_connector == "HiSparseConnector" and transfer.kv_role == "kv_both"
+    )
+    if local_hisparse or is_hisparse_enabled(vllm_config):
+        # Not supported: no pipeline of GLM-5.4 stages has been run on the pooled caches HiSparse lays out.
+        raise ValueError("GLM-5.4 with HiSparse requires PP=1")
+    layout = Glm54Layout.from_config(config)
+    indexer_types = getattr(config, "indexer_types", None)
+    pattern = "F" * layout.effective_layers if indexer_types is None else expanded_index_pattern(indexer_types, layout)
+    # Outside the loop a stage must start on a full indexer; inside it may be cut after any layer but the last.
+    cuts = sorted(
+        [
+            *glm54_pp_cuts(layout, pattern, 0, layout.effective_layers),
+            *range(layout.start + 1, layout.first_loop_end),
+        ]
+    )
+    try:
+        example = ",".join(map(str, default_glm54_pp_partition(layout, pattern, pp_size)))
+    except ValueError:
+        example = ""
+    hint = f"; a balanced partition is VLLM_PP_LAYER_PARTITION={example}" if example else ""
+    try:
+        plans = glm54_stage_plans(layout, glm54_pp_slot_counts(layout, pp_size))
+    except ValueError as err:
+        raise ValueError(f"{err}{hint}") from err
+    for rank, plan in enumerate(plans):
+        slots = plan.slots(layout)
+        if not slots:
+            raise ValueError(f"GLM-5.4 pipeline stage {rank} owns no layers; every stage needs at least one{hint}")
+        continues_loop = plan.loop is not None and plan.loop_index > 0
+        if pattern[slots[0]] != "F" and not continues_loop:
+            raise ValueError(
+                f"GLM-5.4 pipeline stage {rank} starts at layer {slots[0]}, which reuses the top-k indices of a "
+                "layer on the previous stage; set VLLM_PP_LAYER_PARTITION so every stage starts on a "
+                "full-indexer layer, or on any layer of the loop once the stages share it "
+                f"(valid cuts: {cuts}{hint})"
+            )
+    if plans[0].loop_stages > 1:
+        if parallel.tensor_parallel_size != 1:
+            raise ValueError("GLM-5.4 pipeline stages that share the loop require TP=1")
+        if not vllm_config.model_config.enforce_eager:
+            raise ValueError("GLM-5.4 pipeline stages that share the loop require eager execution")
+        if overlap_loop_stages(vllm_config) and not glm54_loop_pipeline(plans, vllm_config):
+            raise ValueError(
+                "additional_config.overlap_loop_stages needs a stage after the loop's last one that runs coda "
+                "layers only; e.g. 26,28,28,24 or 26,32,24,24, not 26,32,48"
+            )
+
+
 def validate_glm54_config(vllm_config):
     model = vllm_config.model_config
     config = getattr(model, "hf_text_config", model.hf_config)
     layout = _validate_loop_config(config)
     parallel = vllm_config.parallel_config
-    if parallel.pipeline_parallel_size != 1:
-        raise ValueError("GLM-5.4 currently requires PP=1")
+    _validate_glm54_pp_config(vllm_config, config)
     if config.num_attention_heads % parallel.tensor_parallel_size:
         raise ValueError("GLM-5.4 attention heads must be divisible by TP size")
     if not model.enforce_eager and vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:

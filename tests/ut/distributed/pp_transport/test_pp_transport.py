@@ -9,7 +9,7 @@ import pytest
 import torch
 from vllm.sequence import IntermediateTensors
 
-from vllm_ascend.distributed.pp_transport import create_pp_transport
+from vllm_ascend.distributed.pp_transport import create_pp_transport, post_sampled_receives_at_once
 from vllm_ascend.distributed.pp_transport import pp_util as pp_transport
 from vllm_ascend.distributed.pp_transport.pp_util import resolve_spec_pp_support
 from vllm_ascend.utils import vllm_version_is
@@ -259,3 +259,27 @@ class TestPPTransport(unittest.TestCase):
             transport.send({}, group)
         self.assertIs(caught.exception, error)
         transport.wait_sends()
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3, 4, 8])
+def test_deep_pipeline_posts_sampled_receives_as_soon_as_reserved(depth):
+    """On every stage but the last, vLLM posts a receive of the sampled tokens pp_size steps after reserving
+    it. A warm-up of a few steps then ends with the last stage's broadcasts left without receivers, and
+    its closing synchronization never returns: two stages leave none unposted, deeper ones do."""
+    from vllm.distributed.pp_transport import NcclBroadcast
+
+    device = torch.device("cpu")
+    sampled = NcclBroadcast({"tokens": (torch.int64, 4)}, device)
+    drafts = NcclBroadcast({"drafts": (torch.int64, 4)}, device)
+    handler = SimpleNamespace(broadcasts={"sampled": sampled, "drafts": drafts})
+
+    post_sampled_receives_at_once(handler, depth)
+
+    posted = handler.broadcasts["sampled"]
+    if depth <= 2 or not callable(getattr(sampled, "can_defer_recv", None)):
+        assert posted is sampled
+    else:
+        assert posted is not sampled and posted.can_defer_recv() is False
+        # The broadcast still does its own work: its sends and receives keep the handler's specifications.
+        assert posted.dtypes == sampled.dtypes
+    assert handler.broadcasts["drafts"] is drafts  # drafts are not deferred

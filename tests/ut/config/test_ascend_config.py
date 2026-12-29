@@ -1429,6 +1429,16 @@ class TestAscendConfig(TestBase):
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_overlap_loop_stages(self, mock_fix_incompatible_config):
+        test_vllm_config = VllmConfig()
+        self.assertFalse(init_ascend_config(test_vllm_config).overlap_loop_stages)
+        clear_ascend_config()
+
+        test_vllm_config.additional_config = {"overlap_loop_stages": True}
+        self.assertTrue(init_ascend_config(test_vllm_config).overlap_loop_stages)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_torch_npu_profiler_with_stack_defaults_off(self, mock_fix_incompatible_config):
         test_vllm_config = VllmConfig()
 

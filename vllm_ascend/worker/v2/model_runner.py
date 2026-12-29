@@ -68,6 +68,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
     get_mc2_tokens_capacity,
+    override_mrv2_in_dummy_run,
     override_mrv2_in_profile_run,
     select_moe_comm_method,
     set_mc2_mask,
@@ -107,6 +108,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     init_sparse_kv_offload_manager,
     make_d2h_plan_launch_hook,
 )
+from vllm_ascend.distributed.pp_transport import post_sampled_receives_at_once
 from vllm_ascend.distributed.pp_transport.pp_util import resolve_spec_pp_support
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
@@ -255,6 +257,10 @@ class NPUModelRunner(GPUModelRunner):
                 for broadcast in broadcasts.values():
                     broadcast.group = broadcast_group  # type: ignore[attr-defined]
                 torch.distributed.destroy_process_group(old_broadcast_group)
+        if self.use_pp:
+            # Deeper pipelines stall at the end of the warm-up with receives of sampled tokens left unposted.
+            assert self.pp_handler is not None
+            post_sampled_receives_at_once(self.pp_handler, vllm_config.parallel_config.pipeline_parallel_size)
         # These FIA models need post-rejection host counts on every PP stage.
         # TODO: Remove this extra PP sync when FIA and its metadata builders
         # use device lengths instead of exact CPU lengths.
@@ -866,7 +872,7 @@ class NPUModelRunner(GPUModelRunner):
         if not vllm_version_is("0.36.0"):
             profile_kwargs["num_dummy_reqs"] = num_dummy_reqs
         forward_failed = True
-        with dp_coordination_context:
+        with dp_coordination_context, override_mrv2_in_dummy_run(dummy_run or is_profile):
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             buffers = getattr(self, "input_buffers", None)
             dummy_buffers = buffers if dummy_run and hasattr(buffers, "dummy_batch_shape") else None
