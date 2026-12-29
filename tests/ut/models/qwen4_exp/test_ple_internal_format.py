@@ -470,7 +470,10 @@ def test_legacy_prefill_patch_skips_removed_upstream_method() -> None:
 
 
 @pytest.mark.parametrize("with_outer", [False, True])
-def test_short_conv_fullgraph_resolves_layer_at_runtime(monkeypatch: pytest.MonkeyPatch, with_outer: bool) -> None:
+@pytest.mark.parametrize("backend_name", ["eager", "aot_eager"])
+def test_short_conv_fullgraph_resolves_layer_at_runtime(
+    monkeypatch: pytest.MonkeyPatch, with_outer: bool, backend_name: str
+) -> None:
     # A runtime layer lookup must survive tracing and graph reuse.
     layer = SimpleNamespace(prefix="test.ple")
     context = SimpleNamespace(no_compile_layers={})
@@ -482,7 +485,7 @@ def test_short_conv_fullgraph_resolves_layer_at_runtime(monkeypatch: pytest.Monk
 
     lib = torch.library.Library("vllm", "IMPL", "CPU")
     lib.impl("qwen4_exp_ascend_ple_short_conv_", ple._ascend_ple_short_conv_op)
-    compiled = torch.compile(forward, backend="eager", fullgraph=True)
+    compiled = torch.compile(forward, backend=backend_name, fullgraph=True)
     x = torch.ones(1, 4)
     outer = x * 3 if with_outer else None
     for scale in (1, 2):

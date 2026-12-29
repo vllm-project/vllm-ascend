@@ -26,7 +26,7 @@ def test_compiled_qsa_uses_request_metadata_after_profiling(
         if context.attn_metadata is None:
             return torch.zeros_like(hidden_states)
         scale = context.attn_metadata["scale"]
-        seen.append(scale)
+        seen.append(("original", scale))
         return hidden_states + positions[:, None].to(dtype) * scale
 
     context.no_compile_layers[layer.layer_name] = SimpleNamespace(forward=runtime_forward)
@@ -49,9 +49,18 @@ def test_compiled_qsa_uses_request_metadata_after_profiling(
     positions = torch.arange(hidden.shape[0], dtype=torch.int64)
     first = compiled(positions, hidden)
     torch.testing.assert_close(first, hidden + positions[:, None].to(dtype) * 2)
+
+    def replacement_forward(positions, hidden_states):
+        scale = context.attn_metadata["scale"]
+        seen.append(("replacement", scale))
+        return hidden_states - positions[:, None].to(dtype) * scale
+
+    context.no_compile_layers[layer.layer_name] = SimpleNamespace(forward=replacement_forward)
     context.attn_metadata = {"scale": 3}
-    torch.testing.assert_close(compiled(positions, hidden), hidden + positions[:, None].to(dtype) * 3)
-    assert seen == [2, 3]
+    hidden = torch.ones(5, 4, dtype=dtype)
+    positions = torch.arange(hidden.shape[0], dtype=torch.int64)
+    torch.testing.assert_close(compiled(positions, hidden), hidden - positions[:, None].to(dtype) * 3)
+    assert seen == [("original", 2), ("replacement", 3)]
     assert len(graphs) == 1
     assert any(
         node.target
