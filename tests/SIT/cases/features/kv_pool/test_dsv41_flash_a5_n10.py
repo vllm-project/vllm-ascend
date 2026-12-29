@@ -109,7 +109,7 @@ POOL_ENV = {
     "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS": "3000",
     "OMP_PROC_BIND": "false",
     "OMP_NUM_THREADS": "10",
-    "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+    "PYTORCH_NPU_ALLOC_CONF": "pinned_mem_register:True",
 }
 TIER3_ENV = {**POOL_ENV, **SSD_OFFLOAD_ENVS}
 
