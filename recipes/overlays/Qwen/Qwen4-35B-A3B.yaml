@@ -1057,7 +1057,7 @@ guide_sections:
     export OMP_NUM_THREADS=1
     export OPENBLAS_NUM_THREADS=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
+    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8-mtp \
       --quantization ascend \
       --enable-auto-tool-choice \
       --tool-call-parser qwen4 \
