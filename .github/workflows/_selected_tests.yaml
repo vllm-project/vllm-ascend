@@ -377,7 +377,7 @@ jobs:
         if: ${{ matrix.group.npu_type == 'a2' || matrix.group.npu_type == 'a3' }}
         env:
           NPU_TYPE: ${{ matrix.group.npu_type }}
-        run: uv pip install --no-deps "flashinfer-ascend-${NPU_TYPE}===0.1.0b4"
+        run: uv pip install --no-deps "flashinfer-ascend-${NPU_TYPE}===0.1.0.dev20261229+master.961664a"
 
       - name: Install FlashAttention NPU for A2 and A3 Gemma 4 selected tests
         if: ${{ (matrix.group.npu_type == 'a2' || matrix.group.npu_type == 'a3') && contains(matrix.group.tests, 'test_gemma4') }}
@@ -391,7 +391,7 @@ jobs:
 
       - name: Install FlashInfer Ascend for A5 selected tests
         if: ${{ matrix.group.npu_type == 'a5' }}
-        run: uv pip install --no-deps flashinfer-ascend-a5==0.1.0.dev20261223
+        run: uv pip install --no-deps flashinfer-ascend-a5==0.1.0.dev20261229+master.961664a
 
       - name: Install A5 TileLang
         if: ${{ matrix.group.npu_type == 'a5' }}
