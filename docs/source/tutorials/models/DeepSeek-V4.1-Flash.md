@@ -448,6 +448,11 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
     #### DP8 Prefill and DP8 Decode {: #950dt-dp8-prefill-and-dp8-decode }
 
+    Check the dependencies in the table below. Choose **FlashMLA** for higher
+    performance or **Default (CANN)** for the standard CANN operators.
+    After preparing the DP launcher, use the Prefill and Decode templates
+    from the same tab.
+
     | Setting | FlashMLA | Default (CANN) |
     | --- | --- | --- |
     | Attention, linear layers and sparse indexing | `FLASHMLA_MEGA_ATTN_DSV41`, `deep_gemm` and `deep_select` | Use the default backends |
@@ -2149,6 +2154,12 @@ Select the tab for the target hardware.
 === "950DT&950PR products"
 
     #### 5.4.1 Memcache KV Cache Pool {: #541-memcache-kv-cache-pool }
+
+    Memcache supports both **FlashMLA** and **Default (CANN)**. Follow the
+    [selection guidance in Section 5.3](#950dt-dp8-prefill-and-dp8-decode),
+    then use the Prefill and Decode templates from the corresponding tab
+    below. You can adjust the DRAM size and enable or disable SSD caching
+    with either configuration.
 
     | Setting | FlashMLA | Default (CANN) |
     | --- | --- | --- |
