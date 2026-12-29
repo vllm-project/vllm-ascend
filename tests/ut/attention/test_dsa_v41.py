@@ -336,7 +336,7 @@ def test_qli_preserves_graph_mode_after_defer_scope(monkeypatch, in_graph, num_a
     output = torch.arange(16, dtype=torch.int32) if delivered else torch.ones_like(buffer)
     metadata_op = Mock(return_value=output)
     builder._device_backend = SimpleNamespace(quant_lightning_indexer_metadata=metadata_op)
-    text_config = dict(index_topk=512, index_n_heads=64, index_head_dim=128)
+    text_config: dict[str, object] = dict(index_topk=512, index_n_heads=64, index_head_dim=128)
     if delivered:
         text_config.update(
             compress_ratios=(2,),
