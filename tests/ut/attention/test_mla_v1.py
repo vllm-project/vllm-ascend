@@ -1168,7 +1168,7 @@ def test_bailing_rotary_mixed_batch_and_mtp(monkeypatch):
     monkeypatch.setattr(AscendMambaHybridModelState, "__init__", init_state)
     monkeypatch.setattr(AscendMambaHybridModelState, "initialize_kv_cache", lambda *_: None)
     state = AscendBailingMoeV3ModelState(config, None, None, torch.device("cpu"))
-    # The runner binds the live mapping after the layers have shared their rotary objects.
+    # The speculator shares its live mapping in set_attn(), before KV cache initialization.
     target, next_target, draft = (layer.impl.model_rotary for layer in layers.values())
     state.draft_idx_mapping = torch.full((8,), -1, dtype=torch.long)
     state.initialize_kv_cache(None, None)

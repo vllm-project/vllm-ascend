@@ -95,7 +95,7 @@ class AscendBailingMoeV3ModelState(AscendMambaHybridModelState):
 
     def initialize_kv_cache(self, kv_cache_config, block_tables) -> None:
         super().initialize_kv_cache(kv_cache_config, block_tables)
-        # The runner supplies the mapping after model load. Draft builders already share this object.
+        # The speculator shares its mapping in set_attn(). Draft builders already share this rotary object.
         if self.draft_rotary is not None:
             self.draft_rotary.idx_mapping = self.draft_idx_mapping
 
