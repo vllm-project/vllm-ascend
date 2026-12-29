@@ -53,7 +53,10 @@ PD_ENV_COMMON = {
     "VLLM_USE_V2_MODEL_RUNNER": "1",
     "VLLM_USE_MODELSCOPE": "true",
     "VLLM_ENGINE_READY_TIMEOUT_S": "36000",
-    "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+    # TODO: Drop pinned_mem_register once the runtime image ships a vLLM build
+    # whose is_uva_available() consults NPUPlatform (#27889); v0.36.0 selects
+    # UvaBuffer from pinned-memory availability and fails the NPU mapping.
+    "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True,pinned_mem_register:True",
     "PYTHONHASHSEED": "0",
     # Dev mode exposes /reset_prefix_cache for the A/B watch.
     "VLLM_SERVER_DEV_MODE": "1",
