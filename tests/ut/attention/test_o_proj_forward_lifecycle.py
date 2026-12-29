@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import gc
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -25,14 +27,14 @@ class _LinearMethod(WeightSwitchMixin):
     weight_switch_gather_specs = (WeightSwitchGatherSpec("weight", gather_dim=1),)
 
 
-def _make_projection(layer):
+def _make_projection(layer, *, pool=None):
     group = SimpleNamespace(world_size=2, rank_in_group=0)
     return ParallelOProjection(
         layer.input_size_per_partition,
         layer,
         config=WeightSwitchConfig.from_group(group, shard_axis="input"),
         tp_group=group,
-        pool={},
+        pool={} if pool is None else pool,
         pool_key="lifecycle_test",
         project_full=lambda inputs, output: output,
         decode_sharded=False,
@@ -221,6 +223,48 @@ def test_failed_sfa_prefill_restores_local_weights_and_next_decode(sfa_impl, mon
     assert sfa_impl.o_proj.weight.data_ptr() == local_address
     assert sfa_impl.waits.call_count == 1
     sfa_impl.forward("layer", hidden, (), _metadata(AscendAttentionState.DecodeOnly), output)
+
+
+@pytest.mark.parametrize("impl", [AscendSFAImpl, AscendDSAPCPImpl])
+def test_projection_pool_releases_buffers_after_last_owner(impl):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(dtype=torch.float32),
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+        num_speculative_tokens=0,
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=8, cudagraph_capture_sizes=[8]),
+    )
+
+    def make_owner():
+        layer = torch.nn.Module()
+        layer.input_size_per_partition = 2
+        layer.output_size_per_partition = 3
+        layer.weight = torch.nn.Parameter(torch.ones(3, 2), requires_grad=False)
+        layer.quant_method = _LinearMethod()
+        projection = _make_projection(layer, pool=impl.o_proj_full_pools)
+        projection._prepare_exchange_buffers(config)
+        projection.enabled = True
+        projection.enable()
+        return projection
+
+    def buffers(owner):
+        state = owner._weight_switch_states[0][2]
+        return (
+            owner.all_gather_input,
+            owner.all_gather_output,
+            owner.reduce_scatter_input,
+            owner.reduce_scatter_output,
+            state.gather_parts["weight"].gather_output,
+        )
+
+    first, second = make_owner(), make_owner()
+    assert all(a is b for a, b in zip(buffers(first), buffers(second)))
+    refs = [weakref.ref(tensor) for tensor in buffers(first)]
+    del first
+    gc.collect()
+    assert all(ref() is not None for ref in refs)
+    del second
+    gc.collect()
+    assert all(ref() is None for ref in refs)
 
 
 def test_all_gather_requires_prepared_switches_without_enabling():
