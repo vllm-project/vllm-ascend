@@ -112,6 +112,7 @@ from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
+from vllm_ascend.models.deepseek_v41.encoder_only_prefill import is_dsv41_encoder_only_p_enabled
 from vllm_ascend.models.host_offload import track_host_offload_owners
 from vllm_ascend.observability.runtime_guard.hooks import (
     runtime_guard_sample_tokens,
@@ -1521,15 +1522,20 @@ class NPUModelRunner(GPUModelRunner):
             colocated = transfer is None or (
                 getattr(transfer, "kv_connector", None) == "AscendStoreConnector" and transfer.kv_role == "kv_both"
             )
-            # Mixed colocated batches build FlashMLA Prefill gather ranges
-            # on the host, including decode rows after draft rejection.
+            encoder_only_decode = (
+                getattr(transfer, "kv_connector", None) == "MooncakeConnectorV2"
+                and getattr(transfer, "kv_role", None) == "kv_consumer"
+                and is_dsv41_encoder_only_p_enabled(self.vllm_config)
+            )
+            # Encoder-only D can mix prompt replay with decode, just like colocated serving.
+            # Host FlashMLA gather counts must match device lengths after draft rejection.
             return not (
                 getattr(getattr(self.vllm_config, "attention_config", None), "backend", None)
                 is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
                 and spec is not None
                 and spec.method == "dspark"
                 and self.vllm_config.scheduler_config.async_scheduling
-                and colocated
+                and (colocated or encoder_only_decode)
             )
 
         model_can_skip = getattr(getattr(self, "model_state", None), "can_skip_spec_cpu_length_sync", None)

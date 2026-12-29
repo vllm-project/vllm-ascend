@@ -3132,31 +3132,40 @@ def test_device_only_cpu_lengths_remain_upper_bounds_without_event_wait():
 
 
 @pytest.mark.parametrize(
-    "connector,role,colocated",
-    [(None, None, True), ("AscendStoreConnector", "kv_both", True), ("MooncakeHybridConnector", "kv_consumer", False)],
+    "connector,role,encoder_only,expect_sync",
+    [
+        (None, None, False, True),
+        ("AscendStoreConnector", "kv_both", False, True),
+        ("MooncakeHybridConnector", "kv_consumer", False, False),
+        ("MooncakeConnectorV2", "kv_consumer", False, False),
+        ("MooncakeConnectorV2", "kv_producer", True, False),
+        ("MooncakeConnectorV2", "kv_consumer", True, True),
+    ],
 )
-def test_flashmla_async_dspark_syncs_rejected_lengths_for_colocated_batches(connector, role, colocated):
+def test_flashmla_async_dspark_syncs_rejected_lengths_for_mixed_batches(connector, role, encoder_only, expect_sync):
     runner, output, batch, _ = _prepare_inputs_runner(speculator=True)
     runner.model_config.hf_config.model_type = "deepseek_v41"
     runner.speculative_config = SimpleNamespace(method="dspark")
     runner.vllm_config.attention_config = AttentionConfig(backend="FLASHMLA_MEGA_ATTN_DSV41")
     runner.vllm_config.scheduler_config = SimpleNamespace(async_scheduling=True)
+    runner.vllm_config.additional_config = {"dsv41_encoder_only_prefill": encoder_only}
     runner.vllm_config.kv_transfer_config = (
         None if connector is None else SimpleNamespace(kv_connector=connector, kv_role=role)
     )
-    before = runner.req_states.num_computed_tokens_np.copy()
+    # Two rejected drafts move r0 back across the 512-token SWA page boundary.
+    # The new prefill r1 must ignore the previous occupant's device count.
+    runner.req_states.num_computed_tokens_np[:2] = [507, 0]
+    runner.req_states.num_computed_tokens.gpu[:2] = torch.tensor([505, 42], dtype=torch.int32)
+    batch.num_scheduled_tokens[:] = [6, 175]
+    runner.num_computed_tokens_stream = MagicMock()
 
+    with patch("torch.cuda.current_stream"), patch("torch.npu.stream", return_value=nullcontext()):
+        runner._copy_num_computed_tokens_to_cpu()
     runner._update_seq_lens_cpu(output, batch)
 
-    if colocated:
-        runner.num_computed_tokens_event.synchronize.assert_called_once()
-    else:
-        runner.num_computed_tokens_event.synchronize.assert_not_called()
-    cached = output.scheduled_cached_reqs.req_ids
-    for i, req_id in enumerate(batch.req_ids):
-        index = runner.req_states.req_id_to_index[req_id]
-        counts = runner.num_computed_tokens_cpu if colocated and req_id in cached else before
-        assert runner.input_buffers.seq_lens_cpu[i] == counts[index] + output.num_scheduled_tokens[req_id]
+    assert runner.input_buffers.seq_lens_cpu[:2].tolist() == [511 if expect_sync else 513, 175]
+    assert runner.num_computed_tokens_event.record.call_count == int(expect_sync)
+    assert runner.num_computed_tokens_event.synchronize.call_count == int(expect_sync)
 
 
 def _device_length_runner(model_type="glm_moe_dsa"):

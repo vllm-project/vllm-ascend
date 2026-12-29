@@ -83,6 +83,28 @@ def test_cache_only_platform_selects_scheduler_for_enabled_producer(ascend_confi
     assert config.is_mm_encoder_only is False
 
 
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+def test_packed_handoff_requires_folded_candidate_cache(monkeypatch, ascend_config, role):
+    profile = Mock()
+    profile.supports.return_value = True
+    monkeypatch.setattr(encoder_only_prefill, "get_current_hardware_profile", lambda: profile)
+    config = make_vllm_config(role)
+    config.model_config.hf_text_config.kv_source_layer_ids = [2, 20]
+    config.model_config.hf_text_config.candidate_source_layer_id = 20
+    encoder_only_prefill._validate_dsv41_encoder_only_p_config(config, ascend_config)
+
+    names = [
+        f"model.layers.{layer}.self_attn.{cache}" for layer in (2, 20) for cache in ("long_kv_cache", "indexer.k_cache")
+    ]
+    main = SimpleNamespace(layer_names=names, prefix_cacheable=True)
+    swa = SimpleNamespace(layer_names=["model.layers.20.self_attn.swa_cache"], prefix_cacheable=False)
+    with pytest.raises(ValueError, match="k_cache_folded"):
+        encoder_only_prefill.configure_encoder_only_prefill_transfer_groups(config, [main, swa])
+    names.append("model.layers.20.self_attn.indexer.k_cache_folded")
+    encoder_only_prefill.configure_encoder_only_prefill_transfer_groups(config, [main, swa])
+    assert main.enable_kv_transfer and not swa.enable_kv_transfer
+
+
 @pytest.mark.parametrize(
     ("role", "error"),
     [("kv_producer", "Omit --speculative-config on P"), ("kv_consumer", None)],

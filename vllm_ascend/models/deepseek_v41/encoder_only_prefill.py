@@ -78,8 +78,6 @@ def _validate_dsv41_encoder_only_p_config(vllm_config: VllmConfig, ascend_config
     text_config = model.hf_text_config
     if getattr(text_config, "sliding_window", None) != 128:
         raise ValueError("V4.1 encoder-only prefill requires a 128-token SWA window.")
-    if get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE):
-        raise ValueError("V4.1 encoder-only prefill requires the unpacked Main-KV and Indexer-K cache layout.")
 
     parallel = vllm_config.parallel_config
     if parallel.pipeline_parallel_size != 1 or parallel.prefill_context_parallel_size != 1 or parallel.use_ubatching:
@@ -112,7 +110,8 @@ def configure_encoder_only_prefill_transfer_groups(
     if not is_dsv41_encoder_only_p_enabled(vllm_config):
         return
 
-    source_ids = vllm_config.model_config.hf_text_config.kv_source_layer_ids
+    text_config = vllm_config.model_config.hf_text_config
+    source_ids = text_config.kv_source_layer_ids
     expected = {
         f".layers.{layer_id}.self_attn.{cache}"
         for layer_id in source_ids
@@ -121,13 +120,19 @@ def configure_encoder_only_prefill_transfer_groups(
     if not expected:
         raise ValueError("DeepSeek V4.1 cache-only handoff requires Main KV and Indexer K sources.")
 
+    # The packed indexer also writes a folded candidate cache. Decode needs
+    # this persistent view of the transferred prefix before SWA replay.
+    candidate = getattr(text_config, "candidate_source_layer_id", None)
+    if candidate in source_ids and get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE):
+        expected.add(f".layers.{candidate}.self_attn.indexer.k_cache_folded")
+
     seen: set[str] = set()
     for group in groups:
         selected = [suffix for name in group.layer_names for suffix in expected if name.endswith(suffix)]
         if selected and (
             len(selected) != len(group.layer_names)
             or len(set(selected)) != len(selected)
-            or not getattr(group, "kv_cache_spec", group).prefix_cacheable
+            or not group.prefix_cacheable
             or seen.intersection(selected)
         ):
             raise ValueError("DeepSeek V4.1 cache-only handoff requires separate global KV groups.")
