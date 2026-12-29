@@ -1,0 +1,68 @@
+--- a/vllm_ascend/ascend_forward_context.py
++++ b/vllm_ascend/ascend_forward_context.py
+@@ -348,6 +348,7 @@
+     else:
+         num_tokens_per_tp_rank = min(num_tokens_per_tp_rank, _MC2_TOKENS_PER_RANK_LIMIT)
+     _mc2_tokens_capacity = num_tokens_per_tp_rank * tp_size
++    _mc2_tokens_capacity = max(_mc2_tokens_capacity, vllm_config.scheduler_config.max_num_batched_tokens)
+
+
+ def get_mc2_tokens_capacity():
+@@ -515,6 +516,10 @@
+         )
+         # MC2 and FusedMC2 lack the routed expert LoRA hooks.
+         moe_comm_type = MoECommType.ALLGATHER if full_graph else MoECommType.ALLTOALL
++    elif (not is_draft_model
++          and (num_tokens is None or num_tokens <= vllm_config.scheduler_config.max_num_batched_tokens)):
++        # Use local TP slices for the transformed EP weights, including memory profiling.
++        moe_comm_type = MoECommType.MC2
+     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
+         moe_comm_type = MoECommType.ALLGATHER
+     else:
+--- a/vllm_ascend/ops/linear.py
++++ b/vllm_ascend/ops/linear.py
+@@ -142,6 +142,8 @@
+                 # ND direct reload must preserve the address captured by ACLGraph.
+                 replace_parameter(layer, "weight", weight)
+
++        if layer.prefix.endswith(".shared_expert.gate_up_proj"):
++            skip_weight_nz_conversion = True
+         keep_nd_weight = _should_keep_nd_for_compatibility_weight(layer.weight.data)
+         # must use fp32 to avoid accuracy degradation in dsv4.
+         if getattr(layer, "precast_fp32_weight", False):
+@@ -164,6 +166,10 @@
+         x: torch.Tensor,
+         bias: torch.Tensor | None = None,
+     ) -> torch.Tensor:
++        from decode_shared import shared_linear
++        result = shared_linear(layer, x, bias)
++        if result is not None:
++            return result
+         return torch.ops.vllm.unquantized_gemm(x, layer.weight, bias)
+
+
+--- a/vllm_ascend/quantization/methods/w4a8/w4a8_mxfp4.py
++++ b/vllm_ascend/quantization/methods/w4a8/w4a8_mxfp4.py
+@@ -233,6 +233,9 @@
+         shared_experts: Any | None,
+         shared_experts_input: torch.Tensor | None,
+     ) -> torch.Tensor:
++        if getattr(layer, "_decode_buffer", None) is not None:
++            from decode_experts import run
++            return run(layer,x,topk_weights,topk_ids)
+         moe_comm_method = _EXTRA_CTX.moe_comm_method
+         return moe_comm_method.fused_experts(
+             fused_experts_input=build_fused_experts_input(
+@@ -351,5 +354,12 @@
+         if getattr(layer, "_mxfp4_transformed", False):
+             return
+         moe_config = getattr(layer, "moe_config", None)
++        if self.group_size == 32 and not self.use_expert_weight_list:
++            from decode_experts import bind
++            pool=bind(layer,moe_config)
++            if pool is not None:
++                layer._decode_buffer=pool
++                layer._mxfp4_transformed=True
++                return
+         if getattr(moe_config, "deepgemm_mega_moe", False) is True:
+             from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
