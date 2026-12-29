@@ -149,8 +149,7 @@ def _measure_round(
     after = _snapshot(prefill_urls)
     delta = after - before
     print(
-        f"[kv_pool_hit] {tag} hits={delta.hits:.0f} "
-        f"queries={delta.queries:.0f} load_keys={delta.load_keys:.0f}",
+        f"[kv_pool_hit] {tag} hits={delta.hits:.0f} queries={delta.queries:.0f} load_keys={delta.load_keys:.0f}",
         flush=True,
     )
     return text, delta
