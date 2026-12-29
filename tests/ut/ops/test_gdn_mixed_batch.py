@@ -495,19 +495,20 @@ def test_mixed_non_spec_splits_conv_per_slice(initial_state) -> None:
 
 
 @pytest.mark.parametrize(
-    "speculative,adaptive,recover,dtype,with_norm",
+    "speculative,adaptive,recover,dtype,norm_path",
     [
-        (False, False, False, torch.float16, False),
-        (False, False, False, torch.bfloat16, False),
-        (True, False, False, torch.float32, False),
-        (True, False, True, torch.float32, False),
-        (True, True, False, torch.float32, False),
-        (True, True, True, torch.float32, False),
-        (True, False, False, torch.float32, True),
-        (True, False, True, torch.float32, True),
+        (False, False, False, torch.float16, None),
+        (False, False, False, torch.bfloat16, None),
+        (True, False, False, torch.float32, None),
+        (True, False, True, torch.float32, None),
+        (True, True, False, torch.float32, None),
+        (True, True, True, torch.float32, None),
+        (True, False, False, torch.float32, "separate"),
+        (True, False, True, torch.float32, "separate"),
+        (True, False, True, torch.float32, "fused"),
     ],
 )
-def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover, dtype, with_norm):
+def test_decode_forward_does_not_reconcat_qkv(monkeypatch, speculative, adaptive, recover, dtype, norm_path):
     layer = _make_layer(num_blocks=9)
     layer.use_gdn_recoverssm = recover
     if recover:
@@ -550,7 +551,7 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover, dt
         conv_metadata.cache_indices = metadata.non_spec_state_indices_tensor
         metadata.non_spec_decode_metadata.actual_seq_lengths = torch.tensor([0, 1, 1, 1, 1, 0], dtype=torch.int32)
     output = torch.empty(4, 1, 2, dtype=dtype)
-    z = torch.ones_like(output) if with_norm else None
+    z = torch.ones_like(output) if norm_path else None
     layer.norm = Mock(activation="sigmoid", norm_before_gate=True, group_size=None, bias=None)
     layer.norm.forward_oot.side_effect = lambda x, gate, out: out.copy_(x)
     context = ForwardContext(
@@ -621,13 +622,18 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover, dt
         assert state_indices.shape == (2,) and spec_query_len == layer.num_spec + 1
         torch.testing.assert_close(q, packed[:, :2].reshape(1, 4, 1, 2))
         torch.testing.assert_close(k, packed[:, 2:4].reshape(1, 4, 1, 2))
-        if with_norm:
+        if norm_path == "fused":
             gate, weight, eps = kwargs["sigmoid_norm"]
             torch.testing.assert_close(gate, z)
             assert weight is layer.norm.weight and eps is layer.norm.eps
             return kwargs["out"].copy_(v)
         assert kwargs.get("sigmoid_norm") is None
         return v.clone()
+
+    if norm_path == "fused":
+        monkeypatch.setattr(
+            "vllm_ascend.attention.gdn.prepare_verify_norm", lambda qkv, state, replay, out, norm, *_: norm
+        )
 
     # Reject the inherited concat helper for all real decode inputs.
     original = layer.rearrange_mixed_qkv.side_effect
@@ -652,14 +658,13 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover, dt
         patch(
             "vllm_ascend.device.hardware_profile._CURRENT_HARDWARE_PROFILE", get_hardware_profile(AscendDeviceType.A3)
         ),
-        patch("vllm_ascend.attention.gdn.supports_verify_norm_layout", return_value=True),
         patch("vllm_ascend.ops.tilelang.gdn_recoverssm_adapter._triton_verify", side_effect=verify) as triton,
         patch("vllm_ascend.attention.gdn.maybe_save_kv_layer_to_connector"),
     ):
         AscendGatedDeltaNetAttention._forward_core(layer, packed, torch.zeros(4, 1), torch.zeros(4, 1), output, z=z)
     torch.testing.assert_close(output, packed[:, 4:].reshape(4, 1, 2))
     assert triton.call_count == int(speculative and recover)
-    assert layer.norm.forward_oot.call_count == int(with_norm and not recover)
+    assert layer.norm.forward_oot.call_count == int(norm_path == "separate")
     expect_upstream = not (speculative and recover) and (dtype == torch.float16 or (speculative and adaptive))
     assert native.call_count == int(not expect_upstream and not (speculative and recover))
     assert upstream.call_count == int(expect_upstream)
@@ -1071,7 +1076,7 @@ def test_recurrent_gate_bias_refresh_preserves_loaded_values_and_storage():
     assert "_recurrent_dt_bias_fp32" not in layer.state_dict()
 
 
-def test_supports_verify_norm_layout_guards_mix_requirements(monkeypatch):
+def test_prepare_verify_norm_guards_mix_requirements(monkeypatch):
     from vllm_ascend.ops.triton.gdn import gdn_recoverssm_verify as verify_mod
 
     monkeypatch.setattr(verify_mod, "scope", object())
@@ -1092,8 +1097,7 @@ def test_supports_verify_norm_layout_guards_mix_requirements(monkeypatch):
             state=state,
             replay=replay,
             out=out,
-            z=z,
-            weight=weight,
+            norm=(z, weight, 1e-6),
             starts=starts,
             a_log=a_log,
             bias=bias,
@@ -1102,7 +1106,7 @@ def test_supports_verify_norm_layout_guards_mix_requirements(monkeypatch):
             window=window,
         )
         args.update(overrides)
-        return verify_mod.supports_verify_norm_layout(**args)
+        return verify_mod.prepare_verify_norm(**args)
 
     assert check()
     padded_state = torch.empty(3, hv, dim * dim + 16, dtype=torch.bfloat16)[..., :-16].unflatten(-1, (dim, dim))

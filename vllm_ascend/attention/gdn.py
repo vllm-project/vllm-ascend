@@ -64,7 +64,7 @@ from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fl
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import supports_gdn_prepare
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
-from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import supports_verify_norm_layout
+from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import prepare_verify_norm
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
@@ -1051,22 +1051,19 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             and self.norm.group_size in (None, self.head_v_dim)
             and self.norm.bias is None
         ):
-            gate = z[:num_actual_tokens]
-            if supports_verify_norm_layout(
+            sigmoid_norm = prepare_verify_norm(
                 mixed_qkv_spec,
                 ssm_state,
                 self_kv_cache[2],
                 core_attn_out,
-                gate,
-                self.norm.weight,
+                (z[:num_actual_tokens], self.norm.weight, self.norm.eps),
                 spec_causal_conv1d_meta.query_start_loc,
                 self.A_log,
                 self.dt_bias,
                 num_actual_tokens,
                 self.num_k_heads // self.tp_size,
                 self.num_spec + 1,
-            ):
-                sigmoid_norm = (gate, self.norm.weight, self.norm.eps)
+            )
         if mixed_qkv_spec is not None:
             query_spec, key_spec, value_spec = _rearrange_decode_qkv(
                 mixed_qkv_spec,

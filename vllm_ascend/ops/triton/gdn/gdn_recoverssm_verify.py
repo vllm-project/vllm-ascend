@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Verify a paged GDN window and emit replay records on Ascend."""
 
+from typing import NamedTuple
+
 import torch
 from vllm.triton_utils import tl, triton
 
@@ -14,7 +16,7 @@ from vllm_ascend.ops.triton.triton_utils import (
 )
 
 try:
-    from triton.language.extra.cann.extension import (
+    from triton.language.extra.cann.extension import (  # type: ignore[import-untyped]
         PIPE,
         scope,
         sub_vec_id,
@@ -32,6 +34,8 @@ _HEAD_DIM = tl.constexpr(RECOVERSSM_HEAD_DIM)
 _MIX_SCALE = tl.constexpr(RECOVERSSM_HEAD_DIM**-0.5)
 _MAX_WINDOW = tl.constexpr(RECOVERSSM_MAX_WINDOW)
 _REPLAY_VECTOR_WIDTH = 2 * _HEAD_DIM  # correction and key precede scalar decay
+_REPLAY_RECORD_WIDTH = _REPLAY_VECTOR_WIDTH + 1
+_REPLAY_HEAD_STRIDE = _MAX_WINDOW * _REPLAY_RECORD_WIDTH
 _QK_NORM_EPS = tl.constexpr(1e-6)
 _SOFTPLUS_THRESHOLD = tl.constexpr(RECOVERSSM_SOFTPLUS_THRESHOLD)
 
@@ -89,7 +93,7 @@ def _recurrent_step(
 ):
     prefix *= decay
     pred = k_proj * (prefix * kn)
-    weights = ()
+    weights = ()  # type: tuple
     for u in tl.static_range(T):
         weight = _history_decay(history, decay, u, T)
         weights += (weight,)
@@ -175,14 +179,14 @@ def _mix_kv(k_ptr, v_ptr, tokens, count, head, col, TOKEN_STRIDE: tl.constexpr):
 
 
 @triton.jit
-def _mix_gates(a_ptr, b_ptr, table_a, table_b, start, h, count, SA: tl.constexpr, SB: tl.constexpr):
+def _mix_gates(a_ptr, b_ptr, table_a, table_b, start, h, count, A_STRIDE: tl.constexpr, B_STRIDE: tl.constexpr):
     t = tl.arange(0, _MAX_WINDOW)
     toks = start + t
     hd = h + tl.arange(0, 1)
     neg = extract_slice(table_a, (h,), (1,), (1,))
     bias = extract_slice(table_b, (h,), (1,), (1,))
-    beta = tl.sigmoid(tl.load(b_ptr + toks * SB + hd, t < count, other=0.0).to(tl.float32))
-    x_gate = tl.load(a_ptr + toks * SA + hd, t < count, other=0.0).to(tl.float32) + bias
+    beta = tl.sigmoid(tl.load(b_ptr + toks * B_STRIDE + hd, t < count, other=0.0).to(tl.float32))
+    x_gate = tl.load(a_ptr + toks * A_STRIDE + hd, t < count, other=0.0).to(tl.float32) + bias
     decay = tl.exp(neg * _softplus(x_gate, 1.0, _SOFTPLUS_THRESHOLD))
     return beta, decay
 
@@ -194,7 +198,7 @@ def _mix_recurrence(
     dest,
     state,
     steps,
-    SO: tl.constexpr,
+    OUT_STRIDE: tl.constexpr,
     BANDS: tl.constexpr,
     ROWS: tl.constexpr,
 ):
@@ -209,9 +213,9 @@ def _mix_recurrence(
     row = tl.arange(0, ROWS)[:, None]
     records = extract_slice(records, (0, 0), (ROWS, _REPLAY_VECTOR_WIDTH), (1, 1))
     x = extract_slice(x, (0, 0), (ROWS, _HEAD_DIM), (1, 1))
-    tl.store(rp + row * (_REPLAY_VECTOR_WIDTH + 1) + tl.arange(0, _REPLAY_VECTOR_WIDTH)[None, :], records, row < count)
+    tl.store(rp + row * _REPLAY_RECORD_WIDTH + tl.arange(0, _REPLAY_VECTOR_WIDTH)[None, :], records, row < count)
     z = extract_slice(gate, (0, 0), (ROWS, _HEAD_DIM), (1, 1))
-    tl.store(out + row * SO, _gated_rmsnorm(x, weight, z, eps), row < count)
+    tl.store(out + row * OUT_STRIDE, _gated_rmsnorm(x, weight, z, eps), row < count)
 
 
 @triton.jit
@@ -251,11 +255,11 @@ def _mix_project(
 
 
 @triton.jit
-def _mix_job(offsets_ptr, pages_ptr, row, head, batch, SI: tl.constexpr):
+def _mix_job(offsets_ptr, pages_ptr, row, head, batch, INDEX_STRIDE: tl.constexpr):
     # Cube and Vector walk all rows of a head in the same order, including empty rows.
     start = tl.load(offsets_ptr + row)
     count = tl.load(offsets_ptr + row + 1) - start
-    page = tl.load(pages_ptr + row * SI).to(tl.int64)
+    page = tl.load(pages_ptr + row * INDEX_STRIDE).to(tl.int64)
     wrap = row + 1 == batch
     return start, count, page, tl.where(wrap, 0, row + 1), head + wrap.to(tl.int32)
 
@@ -280,13 +284,13 @@ def _gdn_verify_mix_kernel(
     norm_weight_ptr,
     z_ptr,
     eps,
-    SS: tl.constexpr,
-    REPLAY_STRIDES: tl.constexpr,
-    SA: tl.constexpr,
-    SB: tl.constexpr,
-    SO: tl.constexpr,
-    SI: tl.constexpr,
-    SZ: tl.constexpr,
+    STATE_PAGE_STRIDE: tl.constexpr,
+    REPLAY_PAGE_STRIDE: tl.constexpr,
+    A_STRIDE: tl.constexpr,
+    B_STRIDE: tl.constexpr,
+    OUT_STRIDE: tl.constexpr,
+    INDEX_STRIDE: tl.constexpr,
+    Z_STRIDE: tl.constexpr,
     HK: tl.constexpr,
     GQA: tl.constexpr,
     SLOTS: tl.constexpr,
@@ -315,12 +319,12 @@ def _gdn_verify_mix_kernel(
         row, head = begin % batch, begin // batch
         used = 0
         for _ in range(waves):
-            start, count, page, row, next_head = _mix_job(offsets_ptr, pages_ptr, row, head, batch, SI)
+            start, count, page, row, next_head = _mix_job(offsets_ptr, pages_ptr, row, head, batch, INDEX_STRIDE)
             if (count > 0) & (page > 0):
                 slot = pid * SLOTS + used % SLOTS
                 buffers = (projection_ptr, gram_ptr)
                 src = q_ptr + start * TOKEN_STRIDE + head * _HEAD_DIM
-                state = state_ptr + page * SS + head * WIDTH * _HEAD_DIM
+                state = state_ptr + page * STATE_PAGE_STRIDE + head * WIDTH * _HEAD_DIM
                 # GQA3 needs 17 rows for four tokens, but only 12 for three.
                 if GQA == 3 and not DENSE_WINDOW and count < _MAX_WINDOW:
                     _mix_project(src, state, buffers, count, slot, used, HK, GQA, STORED_ROWS, SLOTS, SHORT_ROWS)
@@ -340,7 +344,7 @@ def _gdn_verify_mix_kernel(
         table_b = tl.load(bias_ptr + ids_h, ids_h < HK * GQA, other=0.0).to(tl.float32)
         wt = tl.load(norm_weight_ptr + tl.arange(0, _HEAD_DIM)[None, :]).to(tl.float32)
         for _ in range(waves):
-            start, count, page, row, next_head = _mix_job(offsets_ptr, pages_ptr, row, head, batch, SI)
+            start, count, page, row, next_head = _mix_job(offsets_ptr, pages_ptr, row, head, batch, INDEX_STRIDE)
             # GQA3 reads heads [0, 1] or [1, 2] for V, Z and the projections.
             # The first partition consumes and writes only head 0.
             part = sid if GQA == 2 else sid ^ (queued & 1)
@@ -351,7 +355,7 @@ def _gdn_verify_mix_kernel(
             channels = tl.arange(0, HEADS_PER_AIV * _HEAD_DIM)[None, :]
             col = first_head * _HEAD_DIM + channels
             if page <= 0:
-                tl.store(out_ptr + tok4 * SO + col, 0.0, (tt < count) & (channels < owned * _HEAD_DIM))
+                tl.store(out_ptr + tok4 * OUT_STRIDE + col, 0.0, (tt < count) & (channels < owned * _HEAD_DIM))
             elif count > 0:
                 slot = pid * SLOTS + queued % SLOTS
                 queued += 1
@@ -359,15 +363,17 @@ def _gdn_verify_mix_kernel(
                 # Dense windows hide K/V loads behind Cube. Short windows release the slot first.
                 if DENSE_WINDOW:
                     keys, values = _mix_kv(k_ptr, v_ptr, tok4, count, head, col, TOKEN_STRIDE)
-                first_beta, first_decay = _mix_gates(a_ptr, b_ptr, table_a, table_b, start, first_head, count, SA, SB)
-                gates = tl.sigmoid(tl.load(z_ptr + tok4 * SZ + col, tt < count, other=0.0).to(tl.float32))
+                first_beta, first_decay = _mix_gates(
+                    a_ptr, b_ptr, table_a, table_b, start, first_head, count, A_STRIDE, B_STRIDE
+                )
+                gates = tl.sigmoid(tl.load(z_ptr + tok4 * Z_STRIDE + col, tt < count, other=0.0).to(tl.float32))
                 qs, ps, gram = _load_mix_tile(projection_ptr, gram_ptr, slot, part, GQA, ROWS, STORED_ROWS)
                 inv_norms = _mix_inverse_norms(gram, BANDS, NORM_ROWS) if NORM_ROWS else None
                 if not DENSE_WINDOW:
                     keys, values = _mix_kv(k_ptr, v_ptr, tok4, count, head, col, TOKEN_STRIDE)
                 for lane in range(owned):
                     h = first_head + lane
-                    out = out_ptr + start * SO + h * _HEAD_DIM + n
+                    out = out_ptr + start * OUT_STRIDE + h * _HEAD_DIM + n
                     offset = lane * _HEAD_DIM
                     vals = extract_slice(values, (0, offset), (_MAX_WINDOW, _HEAD_DIM), (1, 1))
                     zv = extract_slice(gates, (0, offset), (_MAX_WINDOW, _HEAD_DIM), (1, 1))
@@ -376,11 +382,11 @@ def _gdn_verify_mix_kernel(
                     if lane == 0:
                         bs, ds = first_beta, first_decay
                     else:
-                        bs, ds = _mix_gates(a_ptr, b_ptr, table_a, table_b, start, h, count, SA, SB)
-                    rp = replay_ptr + page * REPLAY_STRIDES[0] + h * REPLAY_STRIDES[1]
+                        bs, ds = _mix_gates(a_ptr, b_ptr, table_a, table_b, start, h, count, A_STRIDE, B_STRIDE)
+                    rp = replay_ptr + page * REPLAY_PAGE_STRIDE + h * _REPLAY_HEAD_STRIDE
                     # A column store reduces waits in the GQA3 head loop. GQA2 has a single lane.
                     t = tt if GQA == 3 else tl.arange(0, _MAX_WINDOW)
-                    tl.store(rp + t * REPLAY_STRIDES[2] + _REPLAY_VECTOR_WIDTH, tl.reshape(ds, t.shape), t < count)
+                    tl.store(rp + t * _REPLAY_RECORD_WIDTH + _REPLAY_VECTOR_WIDTH, tl.reshape(ds, t.shape), t < count)
                     inputs = (proj, qp, gram, keys, vals, bs, ds)
                     dest = (rp, wt, zv, out, eps, count)
                     steps = _MAX_WINDOW if DENSE_WINDOW and GQA == 3 else count
@@ -393,9 +399,9 @@ def _gdn_verify_mix_kernel(
                     )
                     first = _mix_step(inputs, inv_norms, initial, 0, BANDS)
                     if steps > 2:
-                        _mix_recurrence(inputs, inv_norms, dest, first, steps, SO, BANDS, _MAX_WINDOW)
+                        _mix_recurrence(inputs, inv_norms, dest, first, steps, OUT_STRIDE, BANDS, _MAX_WINDOW)
                     else:
-                        _mix_recurrence(inputs, inv_norms, dest, first, steps, SO, BANDS, 2)
+                        _mix_recurrence(inputs, inv_norms, dest, first, steps, OUT_STRIDE, BANDS, 2)
             head = next_head
 
 
@@ -457,18 +463,18 @@ def _verify_mix(qkv, gate_inputs, state, replay, starts, indices, out, sigmoid_n
         weight,
         z,
         eps,
-        state.stride(0),
-        replay.stride(),
-        a.stride(0),
-        b.stride(0),
-        out.stride(1),
-        indices.stride(0),
-        z.stride(0),
-        hk,
-        gqa,
-        _SLOTS,
-        stored_rows,
-        dense_window,
+        STATE_PAGE_STRIDE=state.stride(0),
+        REPLAY_PAGE_STRIDE=replay.stride(0),
+        A_STRIDE=a.stride(0),
+        B_STRIDE=b.stride(0),
+        OUT_STRIDE=out.stride(1),
+        INDEX_STRIDE=indices.stride(0),
+        Z_STRIDE=z.stride(0),
+        HK=hk,
+        GQA=gqa,
+        SLOTS=_SLOTS,
+        STORED_ROWS=stored_rows,
+        DENSE_WINDOW=dense_window,
         multibuffer=False,
         enable_fp_fusion=False,
         enable_auto_bind_sub_block=False,
@@ -646,30 +652,41 @@ def validate_gdn_state_replay(checkpoint, replay, hv, dv, dk, spec_query_len):
         raise ValueError("GDN RecoverSSM replay and checkpoint must share a device")
 
 
-def supports_verify_norm_layout(qkv, state, replay, out, z, weight, starts, a_log, bias, tokens, hk, window):
+class _CheckedNorm(NamedTuple):
+    gate: torch.Tensor
+    weight: torch.Tensor
+    eps: float
+
+
+def prepare_verify_norm(qkv, state, replay, out, norm, starts, a_log, bias, tokens, hk, window):
+    """Check MIX metadata once, before attention splits QKV or on a direct Verify call."""
+    z, weight, eps = norm
     hv, dv, dk = state.shape[1:]
     record_width = 2 * dk + 1
-    packed_2d = (
-        qkv.ndim != 2 or not tokens or (qkv.stride(-1) == 1 and (tokens == 1 or qkv.stride(0) == (2 * hk + hv) * dk))
-    )
-    return (
+    # Direct callers supply split views and already passed the common output checks.
+    if qkv.ndim == 2:
+        if out.device != qkv.device or out.stride()[-2:] != (dv, 1):
+            return None
+        if tokens and (qkv.stride(-1) != 1 or (tokens > 1 and qkv.stride(0) != (2 * hk + hv) * dk)):
+            return None
+    if (
         scope is not None
         and hk in _MIX_KEY_HEADS
         and hv in (2 * hk, 3 * hk)
         and dk == dv == RECOVERSSM_HEAD_DIM
         and window == RECOVERSSM_MAX_WINDOW
         and qkv.dtype == state.dtype == out.dtype == torch.bfloat16
-        and packed_2d
         and state.stride()[1:] == (dk * dk, dk, 1)
         and replay.stride()[1:] == (window * record_width, record_width, 1)
-        and out.stride()[-2:] == (dv, 1)
         and starts.stride(0) == a_log.stride(0) == bias.stride(0) == 1
         and z.shape == (tokens, hv, dv)
         and z.stride()[1:] == (dv, 1)
         and weight.shape == (dv,)
         and weight.is_contiguous()
-        and z.device == weight.device == out.device == qkv.device
-    )
+        and z.device == weight.device == qkv.device
+    ):
+        return _CheckedNorm(z, weight, eps)
+    return None
 
 
 def gdn_recoverssm_verify(
@@ -733,29 +750,21 @@ def gdn_recoverssm_verify(
         raise ValueError("GDN RecoverSSM request metadata must use integer tensors")
     if scale is None:
         scale = dk**-0.5
+    norm_checked = isinstance(sigmoid_norm, _CheckedNorm)
     if out is None:
         out = torch.empty_like(v, memory_format=torch.contiguous_format)
-    elif out.device != q.device:
+    elif not norm_checked and out.device != q.device:
         raise ValueError("GDN RecoverSSM output must share the input device")
-    elif out.shape != v.shape or out.stride()[2:] != (dv, 1):
+    elif out.shape != v.shape or (not norm_checked and out.stride()[2:] != (dv, 1)):
         raise ValueError("GDN RecoverSSM output shape or layout is incompatible")
     if sigmoid_norm is not None:
-        z, weight, _ = sigmoid_norm
-        if (
-            not short_window
-            or k.dtype != torch.bfloat16
-            or v.dtype != torch.bfloat16
-            or not use_qk_l2norm_in_kernel
-            or scale != dk**-0.5
-            or softplus_beta != 1.0
-            or softplus_threshold != RECOVERSSM_SOFTPLUS_THRESHOLD
-            or not supports_verify_norm_layout(
+        if not norm_checked:
+            sigmoid_norm = prepare_verify_norm(
                 q,
                 checkpoint_state,
                 replay_cache,
                 out,
-                z,
-                weight,
+                sigmoid_norm,
                 query_start_loc,
                 A_log,
                 dt_bias,
@@ -763,6 +772,15 @@ def gdn_recoverssm_verify(
                 hk,
                 spec_query_len,
             )
+        if (
+            sigmoid_norm is None
+            or not short_window
+            or k.dtype != torch.bfloat16
+            or v.dtype != torch.bfloat16
+            or not use_qk_l2norm_in_kernel
+            or scale != dk**-0.5
+            or softplus_beta != 1.0
+            or softplus_threshold != RECOVERSSM_SOFTPLUS_THRESHOLD
             or not _has_packed_qkv(q, k, v)
         ):
             raise ValueError("Fused sigmoid RMSNorm requires the A3 MTP3 MIX layout")
