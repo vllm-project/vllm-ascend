@@ -506,6 +506,10 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         )
         self.spec_actual_seq_lengths: torch.Tensor | None = None
         self.non_spec_actual_seq_lengths: torch.Tensor | None = None
+        self._megagdn_offsets_cpu: torch.Tensor | None = None
+        self._megagdn_offsets_npu: torch.Tensor | None = None
+        self._megagdn_spec_arange_npu: torch.Tensor | None = None
+        self._megagdn_empty_indx_npu: torch.Tensor | None = None
         if self._USE_COMMON_KERNEL_METADATA:
             self.spec_actual_seq_lengths = torch.empty((sequence_index_capacity + 1,), dtype=torch.int32, device=device)
             self.non_spec_actual_seq_lengths = torch.empty(
@@ -613,6 +617,79 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         self.num_accepted_tokens[:graph_batch_size].zero_()
         if self.spec_actual_seq_lengths is not None:
             self.spec_actual_seq_lengths[: graph_batch_size + 1].zero_()
+
+    def _attach_megagdn_prefill_meta(
+        self,
+        attn_metadata: GDNAttentionMetadata,
+        common_m: CommonAttentionMetadata,
+        prefill_query_start_loc_cpu: torch.Tensor | None,
+        spec_sequence_masks_cpu: torch.Tensor | None,
+    ) -> None:
+        """Pre-validate MegaGDN prefill metadata and contiguous slice on CPU."""
+        from vllm_ascend.attention.megagdn_prefill import (
+            MegaGDNPrefillMeta,
+            is_megagdn_available,
+            resolve_contiguous_slice,
+        )
+
+        attn_metadata.megagdn_meta = None
+        if attn_metadata.num_prefills <= 0 or not is_megagdn_available():
+            return
+
+        resolved = resolve_contiguous_slice(
+            num_prefill_tokens=int(attn_metadata.num_prefill_tokens),
+            num_decodes=int(attn_metadata.num_decodes),
+            num_decode_tokens=int(attn_metadata.num_decode_tokens),
+            num_spec_decodes=int(attn_metadata.num_spec_decodes),
+            num_spec_decode_tokens=int(attn_metadata.num_spec_decode_tokens),
+            num_actual_tokens=int(attn_metadata.num_actual_tokens),
+            prefill_query_start_loc_cpu=prefill_query_start_loc_cpu,
+            query_start_loc_cpu=common_m.query_start_loc_cpu,
+            spec_sequence_masks_cpu=spec_sequence_masks_cpu,
+        )
+        if resolved is None:
+            return
+        off_cpu, p_start, p_end, d_start, d_end, is_hybrid_decode, is_hybrid_spec = resolved
+        num_reqs = int(off_cpu.numel() - 1)
+        dev = common_m.query_start_loc.device
+        cap_needed = num_reqs + 1
+        if self._megagdn_offsets_cpu is None or self._megagdn_offsets_cpu.numel() < cap_needed:
+            cap = max(256, cap_needed * 2)
+            self._megagdn_offsets_cpu = torch.empty(
+                (cap,), dtype=torch.int32, device="cpu", pin_memory=(dev.type != "cpu")
+            )
+            self._megagdn_offsets_npu = torch.empty((cap,), dtype=torch.int32, device=dev)
+        assert self._megagdn_offsets_npu is not None
+        self._megagdn_offsets_cpu[:cap_needed].copy_(off_cpu)
+        offsets_npu = self._megagdn_offsets_npu[:cap_needed]
+        offsets_npu.copy_(self._megagdn_offsets_cpu[:cap_needed], non_blocking=True)
+
+        spec_indx_local: torch.Tensor | None = None
+        empty_indx: torch.Tensor | None = None
+        if is_hybrid_spec:
+            num_spec_tok = int(attn_metadata.num_spec_decode_tokens)
+            if self._megagdn_spec_arange_npu is None or self._megagdn_spec_arange_npu.numel() < num_spec_tok:
+                scap = max(512, num_spec_tok * 2)
+                self._megagdn_spec_arange_npu = torch.arange(scap, dtype=torch.int64, device=dev)
+            if self._megagdn_empty_indx_npu is None:
+                self._megagdn_empty_indx_npu = torch.empty((0,), dtype=torch.int64, device=dev)
+            spec_indx_local = self._megagdn_spec_arange_npu[:num_spec_tok]
+            empty_indx = self._megagdn_empty_indx_npu
+
+        attn_metadata.megagdn_meta = MegaGDNPrefillMeta(
+            valid=True,
+            num_reqs=num_reqs,
+            num_prefill_tokens=int(attn_metadata.num_prefill_tokens),
+            p_start=p_start,
+            p_end=p_end,
+            d_start=d_start,
+            d_end=d_end,
+            is_hybrid_decode=is_hybrid_decode,
+            is_hybrid_spec=is_hybrid_spec,
+            offsets_npu=offsets_npu,
+            spec_token_indx_local=spec_indx_local,
+            empty_token_indx=empty_indx,
+        )
 
     def _attach_non_spec_prefill_metadata(
         self,
@@ -1364,6 +1441,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         )
         self._attach_spec_decode_metadata(attn_metadata)
         self._attach_non_spec_decode_metadata(attn_metadata, non_spec_conv1d_cache_indices)
+        self._attach_megagdn_prefill_meta(attn_metadata, m, prefill_query_start_loc_cpu, spec_sequence_masks_cpu)
         # NPU gathers must use device indices, avoiding host-mask transfers on
         # every cache group. These request-level results remain shared on update.
         attn_metadata.gdn_num_reqs = m.num_reqs
@@ -1902,15 +1980,18 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             non_spec_query_start_loc=non_spec_query if non_spec_rows else None,
         )
         chunk = None
+        prefill_query_cpu = None
         if num_prefills:
             assert non_spec_query_cpu is not None
+            prefill_query_cpu = non_spec_query_cpu[num_decodes:] - num_decode_tokens
             chunk = _build_non_spec_chunked_prefill_metadata(
                 self,
-                non_spec_query_cpu[num_decodes:] - num_decode_tokens,
+                prefill_query_cpu,
                 m.seq_lens.device,
                 build_device_metadata=False,
             )
         self._attach_non_spec_prefill_metadata(metadata, chunk, non_spec_states)
+        self._attach_megagdn_prefill_meta(metadata, m, prefill_query_cpu, spec_sequence_masks_cpu)
         self._attach_spec_decode_metadata(metadata, spec_lengths, self._spec_conv_indices)
         self._attach_non_spec_decode_metadata(metadata, non_spec_states, non_spec_lengths)
         return self._finalize_metadata(metadata, fused=True)
