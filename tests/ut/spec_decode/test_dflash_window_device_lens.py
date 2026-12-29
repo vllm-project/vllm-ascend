@@ -60,8 +60,6 @@ def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, provider, erro
     layers["full"] = SimpleNamespace(impl=full, get_attn_backend=lambda: AscendMLABackend)
 
     spec = _spec(monkeypatch, [0])
-    spec.context_kv_only = False
-    spec.device = torch.device("cpu")
     spec.max_num_tokens = 8
     spec.draft_kv_cache_group_ids = [0]
     spec.draft_attn_layer_names = set(layers)
@@ -116,8 +114,6 @@ def _spec(monkeypatch, lengths):
     spec.use_flashmla = False
     spec.attn_backends = {"draft.0": AscendMLABackend}
     spec.input_buffers.seq_lens = torch.tensor(lengths, dtype=torch.int32)
-    spec.input_batch = SimpleNamespace(num_reqs=2)
-    spec._group_causal = True
     return spec
 
 

@@ -896,7 +896,7 @@ def test_set_attn_detects_architecture():
 
 @pytest.mark.parametrize(
     "verification_width,supports_update",
-    [(1, False), (3, False), (3, True)] + ([] if vllm_version_is("0.36.0") else [(0, False), (0, True)]),
+    [(0, True), (1, False), (3, False), (3, True)],
 )
 def test_capture_respects_target_verification(monkeypatch, verification_width, supports_update):
     """Only a draft metadata build inside capture may rebind the upstream builder."""

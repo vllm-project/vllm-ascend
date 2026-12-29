@@ -67,13 +67,15 @@ def test_init_cudagraph_manager_uses_target_query_shapes(speculator, mode, expec
 
 
 @pytest.mark.parametrize(
-    "any_prefilling,expected_state",
+    "any_prefilling,expected_state,graph_reqs,graph_tokens",
     [
-        (True, AscendAttentionState.ChunkedPrefill),
-        (False, AscendAttentionState.DecodeOnly),
+        (True, AscendAttentionState.ChunkedPrefill, 2, 8),
+        (False, AscendAttentionState.DecodeOnly, 4, 16),
     ],
 )
-def test_build_attn_metadata_selects_state_by_prefill(speculator, monkeypatch, any_prefilling, expected_state):
+def test_build_attn_metadata_selects_state_by_prefill(
+    speculator, monkeypatch, any_prefilling, expected_state, graph_reqs, graph_tokens
+):
     """The build hook must work even without a proposal-wide override."""
 
     class RecordingBuilder:
@@ -98,7 +100,8 @@ def test_build_attn_metadata_selects_state_by_prefill(speculator, monkeypatch, a
         metadata_builders=[cast(Any, RecordingBuilder())],
     )
     speculator.attn_groups = [[group]]
-    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=8, num_reqs=2)
+    # FULL replay pads positions to the graph size, while CPU lengths cover only the two real requests.
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=graph_tokens, num_reqs=graph_reqs)
     bounds = torch.tensor([9, 13, 0, 0], dtype=torch.int32)
     original = upstream.build_attn_metadata
     result = speculator._build_attn_metadata(2, desc, batch.query_start_loc_np, bounds, 0)
@@ -110,7 +113,7 @@ def test_build_attn_metadata_selects_state_by_prefill(speculator, monkeypatch, a
     assert common.attn_state == expected_state
     assert common.is_prefilling.tolist() == [any_prefilling, False]
     torch.testing.assert_close(common.seq_lens_cpu, bounds[:2])
-    assert common.positions.shape == (8,)
+    assert common.positions.shape == (graph_tokens,)
     assert common.positions.data_ptr() == speculator.input_buffers.positions.data_ptr()
 
 
