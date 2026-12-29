@@ -1,0 +1,6 @@
+pr: 29240
+entries:
+  - category: bugfix
+    text: >-
+      Fixed MemCache write failures when saving Decode KV cache with `save_decode_cache=true`
+      for models with multiple cache groups and pipeline-parallel Prefill.
