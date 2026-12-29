@@ -28,11 +28,45 @@ def _run_rank(rank, path, scenario):
         state.async_worker_fatal_error = state.async_worker_recoverable_error = None
         state.async_worker_error = None  # vLLM 0.36.0 release
         model = SimpleNamespace(pending_result=object(), rebalanced=True)
+
+        class _WaitEvent:
+            def __init__(self, error=None):
+                self.error = error
+
+            @property
+            def _recorded(self):
+                return SimpleNamespace(is_set=lambda: False)
+
+            def record(self):
+                pass
+
+            def wait(self, stream=None, timeout=None):
+                if self.error is not None:
+                    raise self.error
+                return True
+
         with (
             patch.object(eplb_state, "get_ep_group", return_value=group),
             patch.object(eplb_state._eplb_state, "get_ep_group", return_value=group),
         ):
-            if scenario == "release_recoverable_error":
+            if scenario == "release_wait_failure":
+                with patch.object(eplb_state, "vllm_version_is", lambda version: version == "0.36.0"):
+                    state.rearrange_epoch = state.ft_reset_epoch
+                    state.rearrange_cpu_group = None
+                    error = RuntimeError("device wait failed") if rank == 0 else None
+                    event = _WaitEvent(error)
+                    adapter = eplb_state._ReleaseRearrangeEvent(event, state)
+                    adapter.record()
+                    if rank == 0:
+                        model.pending_result = None
+                        with pytest.raises(RuntimeError, match="device wait failed"):
+                            adapter.wait(stream=None, timeout=0.1)
+                        assert state.async_worker_recoverable_error == (error, state.ft_reset_epoch)
+                    else:
+                        assert adapter.wait(stream=None, timeout=0.1) is True
+                    with pytest.raises(RuntimeError, match="Async EPLB worker failed"):
+                        state._all_ranks_result_ready(model)
+            elif scenario == "release_recoverable_error":
                 with patch.object(eplb_state, "vllm_version_is", lambda version: version == "0.36.0"):
                     if rank == 0:
                         model.pending_result = None
@@ -71,7 +105,8 @@ def _run_rank(rank, path, scenario):
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires CPU Gloo")
 @pytest.mark.parametrize(
-    "scenario", ["one_rank_error", "fatal_exit", "reset_between_votes", "release_recoverable_error"]
+    "scenario",
+    ["one_rank_error", "fatal_exit", "reset_between_votes", "release_recoverable_error", "release_wait_failure"],
 )
 def test_ft_readiness(tmp_path, scenario):
     torch.multiprocessing.start_processes(

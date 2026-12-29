@@ -23,6 +23,7 @@ from vllm.distributed import get_ep_group, get_eplb_group
 from vllm.distributed import parallel_state as _parallel_state
 from vllm.distributed.eplb import eplb_state as _eplb_state
 from vllm.distributed.eplb.policy import AbstractEplbPolicy
+from vllm.distributed.eplb.policy_process import EplbPolicyProcessError
 from vllm.distributed.parallel_state import (
     get_pp_group,
     get_tensor_model_parallel_rank,
@@ -307,6 +308,52 @@ def _current_async_worker_error(state: Any) -> Exception | None:
     return error
 
 
+class _ReleaseRearrangeEvent:
+    """Release-lane event adapter that keeps the publication snapshot with the signal."""
+
+    def __init__(self, event, state) -> None:
+        self._event = event
+        self._state = state
+        self._active_publication: tuple[int, Any] | None = None
+        self._waited_publication: tuple[int, Any] | None = None
+
+    def __getattr__(self, name):
+        return getattr(self._event, name)
+
+    def _current_publication(self) -> tuple[int, Any]:
+        return (
+            getattr(self._state, "rearrange_epoch", self._state.ft_reset_epoch),
+            getattr(self._state, "rearrange_cpu_group", None),
+        )
+
+    def record(self, *args, **kwargs):
+        ensure = getattr(self._event, "ensure_unrecorded", None)
+        if ensure is not None:
+            ensure()
+        elif self._event._recorded.is_set():
+            raise RuntimeError("CpuGpuEvent.record() called before the previous event was consumed by wait()")
+        # Snapshot before record so a worker woken immediately sees this signal's epoch.
+        self._active_publication = self._current_publication()
+        return self._event.record(*args, **kwargs)
+
+    def wait(self, stream=None, timeout=None):
+        publication = self._active_publication or self._current_publication()
+        try:
+            ready = self._event.wait(stream=stream, timeout=timeout)
+        except Exception as error:
+            self._state._record_release_cycle_error(error, publication[0])
+            raise
+        if not ready:
+            return False
+        self._waited_publication = publication
+        return True
+
+    def take_waited_publication(self) -> tuple[int, Any] | None:
+        publication = self._waited_publication
+        self._waited_publication = None
+        return publication
+
+
 @dataclass
 class _AscendAsyncLayerResult:
     layer_idx: int | None
@@ -466,6 +513,8 @@ class AscendEplbState(_eplb_state.EplbState):
         # vLLM 0.36.0 does not keep a recoverable async-worker error; the cycle
         # hook records one here so its FT readiness vote can report it.
         self.async_worker_recoverable_error: tuple[Exception, int] | None = None
+        if vllm_version_is("0.36.0"):
+            self.rearrange_event = _ReleaseRearrangeEvent(self.rearrange_event, self)
         # vLLM main renamed ``EplbState.cuda_device_index`` to ``device_index``
         # (and passes it to EplbModelState on add_model), so keep both lanes
         # pointing at the attribute upstream actually reads.
@@ -730,6 +779,15 @@ class AscendEplbState(_eplb_state.EplbState):
     def _async_worker_stopping(self) -> bool:
         stop = getattr(self, "async_worker_stop", None)
         return stop is not None and stop.is_set()
+
+    def _record_release_cycle_error(self, error: Exception, epoch: int) -> None:
+        if not getattr(getattr(self, "parallel_config", None), "enable_fault_tolerance", False):
+            return
+        if isinstance(error, EplbPolicyProcessError):
+            return
+        self.async_worker_recoverable_error = (error, epoch)
+        if self.ft_reset_epoch != epoch:
+            self.async_worker_recoverable_error = None
 
     def owner_stats_ready(self, epoch: int, cpu_group) -> PublicationOutcome:
         """Vote once for readiness, active consumers and cancellation on the publication group.

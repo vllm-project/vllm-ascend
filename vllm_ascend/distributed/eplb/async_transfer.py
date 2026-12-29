@@ -153,27 +153,44 @@ def _plan(state, model, stream, epoch, group):
     prepared = snapshot if isinstance(snapshot, AscendEplbStats) else None
     old = None
     cpu_stats = None
-    staging_error = None
+    prepared_stair = None
+    preparation_error = None
+    stream_error = None
     try:
-        old, cpu_stats = _stage_inputs(model, prepared, stream)
+        model.communicator.set_stream(stream)
     except Exception as error:
-        staging_error = error
-    # Enter the distributed planner together even if reset overlapped D2H.
-    if getattr(getattr(state, "parallel_config", None), "enable_fault_tolerance", False):
-        if not _vote(state, epoch, group, model.rebalanced and staging_error is None, staging_error):
-            return None
-    if staging_error is not None:
-        return _PlanOutcome(old, policy_error=staging_error)
+        stream_error = error
+        preparation_error = error
+    if stream_error is None:
+        try:
+            old, cpu_stats = _stage_inputs(model, prepared, stream)
+            if cpu_stats is not None:
+                # STAIR coordinates rank-local subprocesses on the worker's CPU group.
+                # The upstream isolated policy process has no process group.
+                cpu_stats.cpu_group = group
+                if isinstance(state.policy, StairEplbPolicy):
+                    prepared_stair = state.policy.prepare_worker_plan(cpu_stats, old)
+        except Exception as error:
+            preparation_error = error
+    # All ranks finish local preparation (stream setup, staging and STAIR
+    # validation/conversion) before any rank enters a planner collective.
     try:
-        if cpu_stats is not None:
-            # STAIR coordinates rank-local subprocesses on the worker's CPU group.
-            # The upstream isolated policy process has no process group.
-            cpu_stats.cpu_group = group
-            if isinstance(state.policy, StairEplbPolicy):
-                result = state.policy.plan_for_worker(cpu_stats, old)
-                target, sources = result.mapping, result.plan
-            else:
-                target, sources = state.policy.rebalance_experts(cpu_stats, old), None
+        if not _vote(state, epoch, group, model.rebalanced and preparation_error is None, preparation_error):
+            return None
+    except Exception:
+        # HIXL needs the original local stream error to fail closed on the
+        # session after the vote has coordinated peers.
+        if stream_error is not None:
+            raise stream_error
+        raise
+    if preparation_error is not None:
+        return _PlanOutcome(old, policy_error=preparation_error)
+    try:
+        if prepared_stair is not None:
+            result = state.policy.execute_worker_plan(prepared_stair)
+            target, sources = result.mapping, result.plan
+        elif cpu_stats is not None:
+            target, sources = state.policy.rebalance_experts(cpu_stats, old), None
         else:
             target = _async_worker.run_rebalance_experts(model, state, old, stream)
             sources = None
@@ -274,7 +291,6 @@ def transfer_cycle(state, stream, epoch: int, cpu_group) -> None:
             if model.rebalanced:
                 _publish_noop(state, model, epoch, stream)
             continue
-        model.communicator.set_stream(stream)
         planned = _plan(state, model, stream, epoch, cpu_group)
         if planned is None:
             state.cancel_publication(epoch)

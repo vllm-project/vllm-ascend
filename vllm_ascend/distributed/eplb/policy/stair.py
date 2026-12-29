@@ -97,6 +97,18 @@ class StairTarget:
     plan: StairPlan
 
 
+@dataclass(frozen=True)
+class _PreparedStairPlan:
+    logical_load_values: np.ndarray
+    current_placement: np.ndarray
+    last_committed_mean_ratios: np.ndarray
+    node_ids: np.ndarray
+    sample_counts: np.ndarray | None
+    cpu_group: torch.distributed.ProcessGroup
+    current_map_shape: tuple[int, ...]
+    current_map_dtype: torch.dtype
+
+
 _RankChoice = tuple[float, int, float, float, float]  # risk, rank, mean, variance, variance scale
 _PlacementUndoState = tuple[int, int, tuple[float, float, float]]  # rank, slot, previous rank statistics
 
@@ -395,7 +407,27 @@ class StairEplbPolicy(AbstractEplbPolicy):
 
     def plan_for_worker(self, stats: AscendEplbStats, current_map: torch.Tensor) -> StairTarget:
         """Typed local planning entry used by Ascend's worker."""
-        return self._plan_target(stats, old_global_expert_indices=current_map)
+        return self.execute_worker_plan(self.prepare_worker_plan(stats, current_map))
+
+    def prepare_worker_plan(self, stats: AscendEplbStats, current_map: torch.Tensor) -> _PreparedStairPlan:
+        """Validate and convert local worker inputs without entering STAIR collectives."""
+        return self._prepare_plan_target(stats, old_global_expert_indices=current_map)
+
+    def execute_worker_plan(self, prepared: _PreparedStairPlan) -> StairTarget:
+        """Run the collective STAIR planner for a locally prepared snapshot."""
+        plan = self.plan_sharded_rebalance(
+            logical_load_values=prepared.logical_load_values,
+            current_rank_expert_ids=prepared.current_placement,
+            last_committed_mean_ratios=prepared.last_committed_mean_ratios,
+            rank_node_ids=prepared.node_ids,
+            config=self.config,
+            cpu_group=prepared.cpu_group,
+            sample_counts=prepared.sample_counts,
+        )
+        target = torch.from_numpy(plan.rank_expert_ids.reshape(prepared.current_map_shape)).to(
+            dtype=prepared.current_map_dtype
+        )
+        return StairTarget(target, plan)
 
     def _plan_target(
         self,
@@ -410,6 +442,30 @@ class StairEplbPolicy(AbstractEplbPolicy):
         rank_node_ids: np.ndarray | None = None,
     ) -> StairTarget:
         """Plan from upstream EPLB stats or Ascend's prepared load samples."""
+        prepared = self._prepare_plan_target(
+            stats,
+            num_replicas,
+            num_groups,
+            num_nodes,
+            num_ranks,
+            old_global_expert_indices,
+            last_committed_mean_ratios=last_committed_mean_ratios,
+            rank_node_ids=rank_node_ids,
+        )
+        return self.execute_worker_plan(prepared)
+
+    def _prepare_plan_target(
+        self,
+        stats: torch.Tensor | PreparedLoadStats | EplbStats,
+        num_replicas: int | torch.Tensor | None = None,
+        num_groups: int | None = None,
+        num_nodes: int | None = None,
+        num_ranks: int | None = None,
+        old_global_expert_indices: torch.Tensor | None = None,
+        *,
+        last_committed_mean_ratios: np.ndarray | None = None,
+        rank_node_ids: np.ndarray | None = None,
+    ) -> _PreparedStairPlan:
         cpu_group = None
         if isinstance(stats, EplbStats):
             if old_global_expert_indices is None:
@@ -471,17 +527,16 @@ class StairEplbPolicy(AbstractEplbPolicy):
         if cpu_group.size() != num_ranks:
             raise RuntimeError("STAIR topology does not match the stage-local EPLB group")
 
-        plan = self.plan_sharded_rebalance(
+        return _PreparedStairPlan(
             logical_load_values=logical_load_values,
-            current_rank_expert_ids=current_placement,
+            current_placement=current_placement,
             last_committed_mean_ratios=last_committed_mean_ratios,
-            rank_node_ids=node_ids,
-            config=self.config,
+            node_ids=node_ids,
             sample_counts=sample_counts,
             cpu_group=cpu_group,
+            current_map_shape=tuple(current_map.shape),
+            current_map_dtype=current_map.dtype,
         )
-        target = torch.from_numpy(plan.rank_expert_ids.reshape(current_map.shape)).to(dtype=current_map.dtype)
-        return StairTarget(target, plan)
 
     @staticmethod
     def _load_bin_boundaries(num_samples: int, max_bins: int) -> tuple[np.ndarray, np.ndarray]:

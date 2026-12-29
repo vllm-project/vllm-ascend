@@ -494,7 +494,10 @@ def test_async_worker_logs_cycle_statistics_after_consumption(monkeypatch, rank,
         model_state.rebalanced = scenario != "canceled"
         return target
 
-    def plan_for_worker(_stats, current_mapping):
+    def prepare_worker_plan(_stats, current_mapping):
+        return current_mapping
+
+    def execute_worker_plan(current_mapping):
         target = target_for(current_mapping)
         sources = StairPlan(
             target.numpy().reshape(3, 2, 1),
@@ -510,7 +513,8 @@ def test_async_worker_logs_cycle_statistics_after_consumption(monkeypatch, rank,
         model_state.eplb_stats = object()
         return StairTarget(target, sources)
 
-    monkeypatch.setattr(policy, "plan_for_worker", plan_for_worker)
+    monkeypatch.setattr(policy, "prepare_worker_plan", prepare_worker_plan)
+    monkeypatch.setattr(policy, "execute_worker_plan", execute_worker_plan)
 
     def consume_result(*, stream, timeout=None):
         result = model_state.pending_result
@@ -1268,3 +1272,118 @@ def test_drain_async_fails_fast_on_recoverable_error():
 
     with pytest.raises(RuntimeError, match="cannot drain pending rearrangement"):
         state.drain_async()
+
+
+class _FakeReleaseEvent:
+    def __init__(self):
+        self.recorded = False
+        self.wait_error = None
+        self.wait_result = True
+        self.records = 0
+
+    @property
+    def _recorded(self):
+        return SimpleNamespace(is_set=lambda: self.recorded)
+
+    def record(self, *args, **kwargs):
+        self.records += 1
+        self.recorded = True
+
+    def wait(self, stream=None, timeout=None):
+        if self.wait_error is not None:
+            self.recorded = False
+            raise self.wait_error
+        if not self.wait_result:
+            return False
+        self.recorded = False
+        return True
+
+
+def _release_state(epoch=3, ft=True):
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.parallel_config = SimpleNamespace(enable_fault_tolerance=ft)
+    state.ft_reset_epoch = epoch
+    state.rearrange_epoch = epoch
+    state.rearrange_cpu_group = object()
+    state.async_worker_recoverable_error = None
+    state.async_worker_fatal_error = None
+    state.async_worker_error = None
+    return state
+
+
+def test_release_event_snapshots_publication_before_wait():
+    state = _release_state()
+    first_group = state.rearrange_cpu_group
+    event = _FakeReleaseEvent()
+    adapter = state_module._ReleaseRearrangeEvent(event, state)
+
+    adapter.record()
+    state.rearrange_epoch = 4
+    state.rearrange_cpu_group = object()
+
+    assert adapter.wait(stream=None, timeout=0.1) is True
+    assert adapter.take_waited_publication() == (3, first_group)
+    assert adapter.take_waited_publication() is None
+
+
+def test_release_event_wait_failure_records_and_clears_stale_epoch():
+    state = _release_state(epoch=3)
+    event = _FakeReleaseEvent()
+    error = RuntimeError("device wait failed")
+    event.wait_error = error
+    adapter = state_module._ReleaseRearrangeEvent(event, state)
+    adapter.record()
+
+    with pytest.raises(RuntimeError, match="device wait failed"):
+        adapter.wait(stream=None, timeout=0.1)
+    assert state.async_worker_recoverable_error == (error, 3)
+
+    stale_state = _release_state(epoch=2)
+    stale_event = _FakeReleaseEvent()
+    stale_state.rearrange_epoch = 2
+    stale_event.wait_error = RuntimeError("stale wait failed")
+    stale_adapter = state_module._ReleaseRearrangeEvent(stale_event, stale_state)
+    stale_adapter.record()
+    stale_state.ft_reset_epoch = 3
+    with pytest.raises(RuntimeError, match="stale wait failed"):
+        stale_adapter.wait(stream=None, timeout=0.1)
+    assert stale_state.async_worker_recoverable_error is None
+
+
+def test_release_event_timeout_and_unrecorded_guard():
+    state = _release_state()
+    event = _FakeReleaseEvent()
+    event.wait_result = False
+    adapter = state_module._ReleaseRearrangeEvent(event, state)
+    adapter.record()
+    assert adapter.wait(stream=None, timeout=0.1) is False
+    assert state.async_worker_recoverable_error is None
+
+    state2 = _release_state()
+    event2 = _FakeReleaseEvent()
+    adapter2 = state_module._ReleaseRearrangeEvent(event2, state2)
+    adapter2.record()
+    state2.rearrange_epoch = 4
+    with pytest.raises(RuntimeError, match="previous event"):
+        adapter2.record()
+    assert adapter2.wait(stream=None, timeout=0.1) is True
+    assert adapter2.take_waited_publication() == (3, state2.rearrange_cpu_group)
+
+
+def test_release_transfer_cycle_uses_waited_publication_snapshot(monkeypatch):
+    state = _release_state(epoch=2)
+    state.parallel_config = SimpleNamespace(enable_fault_tolerance=False)
+    state._hixl_session = None
+    state.rearrange_epoch = 5
+    old_group = object()
+    state.rearrange_event = SimpleNamespace(take_waited_publication=lambda: (1, old_group))
+    stream = MagicMock()
+    transfer_cycle = MagicMock()
+    monkeypatch.setattr(patch_eplb, "vllm_version_is", lambda target: target == "0.36.0")
+    monkeypatch.setattr(patch_eplb, "transfer_cycle", transfer_cycle)
+
+    patch_eplb._async_worker._transfer_cycle(state, stream, False)
+
+    args = transfer_cycle.call_args.args
+    assert args[0] is state and args[1] is stream
+    assert args[2:] == (1, old_group)

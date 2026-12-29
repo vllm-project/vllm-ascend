@@ -17,7 +17,6 @@ from vllm.config import parallel as _parallel_config
 from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb import async_worker as _async_worker
 from vllm.distributed.eplb import eplb_state as _eplb_state
-from vllm.distributed.eplb.policy_process import EplbPolicyProcessError
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import routed_experts as _routed_experts
 from vllm.model_executor.model_loader import base_loader as _base_loader
@@ -392,10 +391,16 @@ def _patch_changed_layer_transfer() -> None:
         if not isinstance(state, AscendEplbState) or is_profile:
             return original(state, stream, is_profile, *args, **kwargs)
         if vllm_version_is("0.36.0"):
-            # v0.36.0 release only passes the first three arguments; core records the
-            # publication epoch and group on the state before consuming it.
-            epoch = getattr(state, "rearrange_epoch", state.ft_reset_epoch)
-            group = getattr(state, "rearrange_cpu_group", None)
+            # v0.36.0 release only passes the first three arguments. Its event
+            # adapter keeps the publication snapshot with the device signal.
+            event = getattr(state, "rearrange_event", None)
+            take_publication = getattr(event, "take_waited_publication", None)
+            publication = take_publication() if callable(take_publication) else None
+            if isinstance(publication, tuple) and len(publication) == 2:
+                epoch, group = publication
+            else:
+                epoch = getattr(state, "rearrange_epoch", state.ft_reset_epoch)
+                group = getattr(state, "rearrange_cpu_group", None)
         else:
             # Main captures the publication epoch and group before consuming
             # the device signal and passes them to the cycle.
@@ -406,17 +411,11 @@ def _patch_changed_layer_transfer() -> None:
         try:
             return transfer_cycle(state, stream, epoch, group)
         except Exception as error:
-            if (
-                vllm_version_is("0.36.0")
-                and getattr(getattr(state, "parallel_config", None), "enable_fault_tolerance", False)
-                and not isinstance(error, EplbPolicyProcessError)
-            ):
+            if vllm_version_is("0.36.0"):
                 # v0.36.0's worker loop logs and continues after a recoverable
                 # transfer error under FT without recording it. Keep an
                 # epoch-tagged copy so the foreground readiness vote reports it.
-                state.async_worker_recoverable_error = (error, epoch)
-                if state.ft_reset_epoch != epoch:
-                    state.async_worker_recoverable_error = None
+                state._record_release_cycle_error(error, epoch)
             session = getattr(state, "_hixl_session", None)
             if session is not None:
                 session._error = session._error or error
