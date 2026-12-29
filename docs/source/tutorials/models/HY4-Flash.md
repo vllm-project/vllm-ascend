@@ -113,7 +113,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
 
 All three commands explicitly enable hybrid KV cache management with `--no-disable-hybrid-kv-cache-manager` and prefix reuse with `--enable-prefix-caching`. The indexer cache dtype defaults to `auto` independently of `--kv-cache-dtype`. To request FP8 on builds with a configurable indexer cache, each command sets `--attention_config.indexer_kv_dtype fp8`.
 
-The examples inherit the HCCL settings from the container environment. On multi-NIC hosts, set `HCCL_IF_IP` to the local address selected for HCCL communication if automatic selection picks the wrong interface. Use the operator expansion mode (`HCCL_OP_EXPANSION_MODE`), network layer (`HCCL_USE_NET_LAYER`), buffer size (`HCCL_BUFFSIZE`) and connection timeout (`HCCL_CONNECT_TIMEOUT`) recommended for your cluster.
+The Prefill and Decode scripts in Section 5.2 set `HCCL_IF_IP` to the vLLM host address. If your cluster uses a separate HCCL interface, set `HCCL_IF_IP` in each role script to the local address on that interface. Both scripts use `HCCL_BUFFSIZE=1024` and a 180-second connection timeout (`HCCL_CONNECT_TIMEOUT=180`). Adjust these values to suit your cluster.
 
 ### 5.1 Single-Node Deployment (PD Aggregation)
 
@@ -210,6 +210,9 @@ The examples inherit the HCCL settings from the container environment. On multi-
 
     MODEL_PATH="/models/hy4-flash"
     export VLLM_HOST_IP="${PREFILL_HOST_IP}"
+    export HCCL_IF_IP="$VLLM_HOST_IP"
+    export HCCL_BUFFSIZE=1024
+    export HCCL_CONNECT_TIMEOUT=180
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
     export PYTHONHASHSEED=0
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -298,6 +301,9 @@ The examples inherit the HCCL settings from the container environment. On multi-
 
     MODEL_PATH="/models/hy4-flash"
     export VLLM_HOST_IP="${DECODE_HOST_IP}"
+    export HCCL_IF_IP="$VLLM_HOST_IP"
+    export HCCL_BUFFSIZE=1024
+    export HCCL_CONNECT_TIMEOUT=180
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     export PYTHONHASHSEED=0
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
