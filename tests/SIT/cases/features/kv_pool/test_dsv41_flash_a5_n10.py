@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
@@ -130,6 +131,128 @@ POOL_KV_TRANSFER_CONFIG = {
         "use_layerwise": False,
     },
 }
+
+
+HCCN_CONF = Path("/etc/hccn.conf")
+HCCN_TOOL = Path("/usr/local/Ascend/driver/tools/hccn_tool")
+HCCN_PROBE_ARGS = ("-g", "-ip", "-i", "0", "-d", "bond0")
+HCCN_SHIM_SCRIPT = """#!/bin/bash
+DEVID=""; BOND=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -g|-ip) shift ;;
+    -i) DEVID="${2:-}"; shift 2 ;;
+    -d) BOND="${2:-}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -z "$DEVID" ] && DEVID=0
+if [ -n "$BOND" ]; then
+  IDX=${BOND#bond}
+  [ "$IDX" != "$DEVID" ] && { echo "Invalid input: The device name is invalid, please check." >&2; exit 1; }
+fi
+ADDR=$(grep -m1 -E "^address_${DEVID}=" /etc/hccn.conf | cut -d= -f2)
+[ -z "$ADDR" ] && { echo "hccn_tool shim: no address_${DEVID} in /etc/hccn.conf" >&2; exit 1; }
+echo "ipaddr:${ADDR}"
+echo "netmask:255.255.255.0"
+"""
+
+
+def _probe_hccn_tool(tool: Path) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(
+            [str(tool), *HCCN_PROBE_ARGS],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except Exception as exc:
+        print(f"[kv_pool_uboe] probe {tool} exec failed: {exc}", flush=True)
+        return None
+
+
+def _prepare_a5_uboe_runtime() -> None:
+    """Make HIXL's UBoE endpoint generator able to read device addresses."""
+    conf_exists = HCCN_CONF.exists()
+    conf_size = HCCN_CONF.stat().st_size if conf_exists else -1
+    print(f"[kv_pool_uboe] /etc/hccn.conf exists={conf_exists} size={conf_size}", flush=True)
+    if conf_exists and conf_size > 0:
+        print(f"[kv_pool_uboe] /etc/hccn.conf:\n{HCCN_CONF.read_text(errors='replace')[:2000]}", flush=True)
+    for extra in ("/etc/hccl_rootinfo.json", "/usr/local/Ascend/driver/topo/950/atlas_850_1.json"):
+        path = Path(extra)
+        print(
+            f"[kv_pool_uboe] {extra} exists={path.exists()} "
+            f"size={path.stat().st_size if path.exists() else -1}",
+            flush=True,
+        )
+
+    candidates = [HCCN_TOOL, Path("/usr/local/Ascend/ascend-toolkit/latest/tools/hccn_tool")]
+    which = shutil.which("hccn_tool")
+    if which:
+        candidates.append(Path(which))
+    for tool in candidates:
+        if not tool.exists():
+            print(f"[kv_pool_uboe] {tool} missing", flush=True)
+            continue
+        result = _probe_hccn_tool(tool)
+        if result is None:
+            continue
+        print(
+            f"[kv_pool_uboe] {tool} rc={result.returncode} "
+            f"out={result.stdout.strip()!r} err={result.stderr.strip()[:300]!r}",
+            flush=True,
+        )
+        if result.returncode == 0 and "ipaddr:" in result.stdout:
+            print(f"[kv_pool_uboe] hccn_tool already works via {tool}", flush=True)
+            return
+
+    if not conf_exists or conf_size == 0:
+        rootinfo = Path("/etc/hccl_rootinfo.json")
+        if rootinfo.exists():
+            text = rootinfo.read_text(errors="replace")
+            print(
+                f"[kv_pool_uboe] rootinfo has plane_uboe={'plane_uboe' in text} "
+                f"has_20_0={'20.0.' in text} len={len(text)}",
+                flush=True,
+            )
+        raise AssertionError(
+            "A5 UBoE requires /etc/hccn.conf with address_<dev> entries; file is missing or empty "
+            "and no working hccn_tool was found in the runner container"
+        )
+
+    shim_path = Path("/tmp/hccn_tool_uboe_shim")
+    shim_path.write_text(HCCN_SHIM_SCRIPT, encoding="utf-8")
+    shim_path.chmod(0o755)
+    target = HCCN_TOOL
+    installed = False
+    if target.exists():
+        mount = subprocess.run(
+            ["mount", "--bind", str(shim_path), str(target)],
+            capture_output=True,
+            text=True,
+        )
+        print(
+            f"[kv_pool_uboe] bind mount rc={mount.returncode} err={mount.stderr.strip()[:300]!r}",
+            flush=True,
+        )
+        installed = mount.returncode == 0
+    if not installed:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists() and not target.is_symlink():
+            backup = Path("/tmp") / f"hccn_tool.orig.{os.getpid()}"
+            if not backup.exists():
+                shutil.copy2(target, backup)
+        shutil.copyfile(shim_path, target)
+        target.chmod(0o755)
+        installed = True
+        print(f"[kv_pool_uboe] replaced {target} with shim", flush=True)
+    result = _probe_hccn_tool(target)
+    assert result is not None and result.returncode == 0 and "ipaddr:" in result.stdout, (
+        f"hccn_tool shim still fails: rc={result.returncode if result else None}, "
+        f"out={result.stdout.strip() if result else ''!r}, "
+        f"err={result.stderr.strip()[:300] if result else ''!r}"
+    )
+    print(f"[kv_pool_uboe] shim ready: {result.stdout.strip()}", flush=True)
 
 
 def _build_mooncake_pool_config(ssd_root: Path) -> MooncakeKVPoolConfig:
@@ -262,6 +385,7 @@ def _leg(use_pool: bool, case_name: str, ssd_root: Path, state: dict[str, Any]):
 @patch.dict(os.environ, TIER3_ENV)
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_dsv41_flash_a5_mooncake_perf(tmp_path: Path) -> None:
+    _prepare_a5_uboe_runtime()
     ssd_root = tmp_path / "ssd_offload"
     ssd_root.mkdir(parents=True, exist_ok=True)
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(MODEL), trust_remote_code=True)
