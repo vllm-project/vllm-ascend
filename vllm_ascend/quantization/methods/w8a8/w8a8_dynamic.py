@@ -178,19 +178,12 @@ class AscendW8A8DynamicLmHeadMethod(AscendW8A8DynamicLinearMethod):
     format and loads no quantized checkpoint.
     """
 
-    def get_weight(self, input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
-        if params_dtype not in (torch.float16, torch.bfloat16):
-            raise ValueError("Online LM head quantization requires float16 or bfloat16 weights.")
-        return {"weight": torch.empty(output_size, input_size, dtype=params_dtype)}
-
     def get_perchannel_param(self, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
         # npu_dynamic_quant returns FP32 scales; keep them in FP32 for quant_matmul.
         return super().get_perchannel_param(output_size, torch.float32)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         weight = layer.weight.data
-        if weight.dtype not in (torch.float16, torch.bfloat16):
-            raise ValueError("Online LM head quantization requires float16 or bfloat16 weights.")
         quantized_weight = torch.empty_like(weight, dtype=torch.int8)
         weight_scale = torch.empty(weight.shape[0], device=weight.device, dtype=torch.float32)
         # Bound temporary NPU allocations for large vocabulary shards.

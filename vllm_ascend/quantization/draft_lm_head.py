@@ -9,12 +9,7 @@ from typing import TYPE_CHECKING
 
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    kFp8StaticChannelSym,
-    kInt8StaticChannelSym,
-    kMxfp8Static,
-    kNvfp4Static,
-)
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8StaticChannelSym, kMxfp8Static
 
 from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
 
@@ -27,13 +22,6 @@ if TYPE_CHECKING:
 class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
     """Select the online draft-head method supported by the Ascend device."""
 
-    FORMAT_ALIASES = {
-        kFp8StaticChannelSym: "fp8",
-        kNvfp4Static: "nvfp4",
-        kInt8StaticChannelSym: "int8",
-        kMxfp8Static: "mxfp8",
-    }
-
     @classmethod
     def for_draft_lm_head(cls, spec: QuantSpec) -> OnlineQuantizationConfig:
         return _AscendDraftLMHeadConfig(QuantizationConfigArgs(lm_head=spec))
@@ -43,40 +31,26 @@ class _AscendDraftLMHeadConfig(AscendOnlineQuantizationConfig):
     """Only used for the drafter. Verifier layers retain normal online dispatch."""
 
     def get_quant_method(self, layer: Module, prefix: str) -> AscendEmbeddingMethod:
+        from vllm_ascend.quantization.method_adapters import AscendEmbeddingMethod
+        from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLmHeadMethod
+        from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLmHeadMethod
+
         spec = self.args.lm_head
         assert spec is not None
-        formats = {
-            kInt8StaticChannelSym: create_int8_lm_head_method,
-            kMxfp8Static: create_mxfp8_lm_head_method,
-        }
-        factory = formats.get(spec.weight)
-        if factory is None:
-            name = self.FORMAT_ALIASES.get(spec.weight, str(spec))
-            available = [self.FORMAT_ALIASES[kInt8StaticChannelSym]]
+        scheme_cls = {
+            kInt8StaticChannelSym: AscendW8A8DynamicLmHeadMethod,
+            kMxfp8Static: AscendW8A8MXFP8DynamicLmHeadMethod,
+        }.get(spec.weight)
+        if scheme_cls is None:
+            available = ["int8"]
             if get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP8):
-                available.append(self.FORMAT_ALIASES[kMxfp8Static])
+                available.append("mxfp8")
             raise ValueError(
-                f"Unsupported draft_lm_head_quantization {name!r}; supported formats on this platform: {available}"
+                f"Unsupported draft_lm_head_quantization {str(spec)!r}; supported formats on this platform: {available}"
             )
-        method = factory()
+        scheme = scheme_cls()
         if spec.hadamard_size is not None or (
-            "activation" in spec.fields_set and spec.activation != method.quant_method.input_quant_key()
+            "activation" in spec.fields_set and spec.activation != scheme.input_quant_key()
         ):
             raise ValueError(f"Unsupported Ascend draft LM head recipe: {spec}")
-        return method
-
-
-def create_mxfp8_lm_head_method() -> AscendEmbeddingMethod:
-    """Quantize the draft copy into per-group MXFP8 (A5-class devices)."""
-    from vllm_ascend.quantization.method_adapters import AscendEmbeddingMethod
-    from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLmHeadMethod
-
-    return AscendEmbeddingMethod(AscendW8A8MXFP8DynamicLmHeadMethod())
-
-
-def create_int8_lm_head_method() -> AscendEmbeddingMethod:
-    """Quantize the draft copy into per-channel INT8."""
-    from vllm_ascend.quantization.method_adapters import AscendEmbeddingMethod
-    from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLmHeadMethod
-
-    return AscendEmbeddingMethod(AscendW8A8DynamicLmHeadMethod())
+        return AscendEmbeddingMethod(scheme)

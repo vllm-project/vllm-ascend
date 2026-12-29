@@ -17,7 +17,6 @@ from vllm.platforms import current_platform
 import vllm_ascend
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.ops.vocab_parallel_embedding import AscendParallelLMHead, VocabParallelMode, VocabParallelPlan
 from vllm_ascend.quantization.draft_lm_head import AscendOnlineQuantizationConfig
 from vllm_ascend.quantization.method_adapters import AscendEmbeddingMethod
 from vllm_ascend.quantization.methods.registry import get_scheme_class
@@ -27,19 +26,14 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
 )
 
 
-def spec_runtime():
-    return SimpleNamespace(use_v2_model_runner=True, quant_config=None, additional_config={})
-
-
 @pytest.fixture
-def a5_profile():
+def hardware_profile(request):
+    device = getattr(request, "param", AscendDeviceType.A5)
     with (
-        patch(
-            "vllm_ascend.device.hardware_profile._CURRENT_HARDWARE_PROFILE", get_hardware_profile(AscendDeviceType.A5)
-        ),
+        patch("vllm_ascend.device.hardware_profile._CURRENT_HARDWARE_PROFILE", get_hardware_profile(device)),
         patch(
             "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config",
-            return_value=spec_runtime(),
+            return_value=SimpleNamespace(quant_config=SimpleNamespace(quant_description={"group_size": 128})),
         ),
         patch(
             "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_dynamic_mx_quant_scale_alg",
@@ -66,7 +60,17 @@ def test_quantization_plugin_skips_online_import_on_cpu(monkeypatch):
 
 
 @requires_draft_config
-def test_npu_plugin_registers_draft_config():
+@pytest.mark.parametrize(
+    "hardware_profile,fmt,scheme",
+    [
+        (AscendDeviceType.A2, "int8", AscendW8A8DynamicLmHeadMethod),
+        (AscendDeviceType.A3, "int8", AscendW8A8DynamicLmHeadMethod),
+        (AscendDeviceType.A5, "int8", AscendW8A8DynamicLmHeadMethod),
+        (AscendDeviceType.A5, "mxfp8", AscendW8A8MXFP8DynamicLmHeadMethod),
+    ],
+    indirect=["hardware_profile"],
+)
+def test_npu_plugin_builds_fresh_draft_methods(hardware_profile, fmt, scheme):
     from vllm.model_executor.layers.quantization.online.lm_head import lm_head_quant_config
 
     with (
@@ -76,74 +80,48 @@ def test_npu_plugin_registers_draft_config():
         _CUSTOMIZED_METHOD_TO_QUANT_CONFIG.pop("online", None)
         vllm_ascend.register_quantization()
         assert get_quantization_config("online") is AscendOnlineQuantizationConfig
-        spec = QuantizationConfigArgs(draft_lm_head="int8").draft_lm_head
-        method = lm_head_quant_config(spec).get_quant_method(torch.nn.Module(), "lm_head")
-        assert isinstance(method.quant_method, AscendW8A8DynamicLmHeadMethod)
+        config = lm_head_quant_config(QuantizationConfigArgs(draft_lm_head=fmt).draft_lm_head)
+        layer = torch.nn.Module()
+        method = config.get_quant_method(layer, "lm_head")
+        assert type(method) is AscendEmbeddingMethod
+        assert type(method.quant_method) is scheme
+        assert method.quant_method is not config.get_quant_method(layer, "lm_head").quant_method
 
 
 @requires_draft_config
 @pytest.mark.parametrize(
-    "device,weight,name,available",
+    "hardware_profile,weight,available",
     [
-        (AscendDeviceType.A5, "fp8_per_channel_static", "fp8", "['int8', 'mxfp8']"),
-        (AscendDeviceType.A2, "nvfp4", "nvfp4", "['int8']"),
+        (AscendDeviceType.A5, "fp8_per_channel_static", "['int8', 'mxfp8']"),
+        (AscendDeviceType.A2, "nvfp4", "['int8']"),
     ],
+    indirect=["hardware_profile"],
 )
-def test_unsupported_format_lists_available_formats(device, weight, name, available):
-    with (
-        patch("vllm_ascend.device.hardware_profile._CURRENT_HARDWARE_PROFILE", get_hardware_profile(device)),
-        pytest.raises(ValueError) as exc,
-    ):
+def test_unsupported_format_lists_available_formats(hardware_profile, weight, available):
+    with pytest.raises(ValueError) as exc:
         _method(QuantSpec(weight=weight))
     assert str(exc.value) == (
-        f"Unsupported draft_lm_head_quantization {name!r}; supported formats on this platform: {available}"
+        f"Unsupported draft_lm_head_quantization {weight!r}; supported formats on this platform: {available}"
     )
 
 
 @requires_draft_config
-def test_mxfp8_requires_mx_matmul():
-    with (
-        patch(
-            "vllm_ascend.device.hardware_profile._CURRENT_HARDWARE_PROFILE", get_hardware_profile(AscendDeviceType.A2)
-        ),
-        pytest.raises(NotImplementedError, match="MXFP8"),
-    ):
+@pytest.mark.parametrize("hardware_profile", [AscendDeviceType.A2], indirect=True)
+def test_mxfp8_requires_mx_matmul(hardware_profile):
+    with pytest.raises(NotImplementedError, match="MXFP8"):
         _method(QuantSpec(weight="mxfp8"))
 
 
 @requires_draft_config
 @pytest.mark.parametrize("override", [{"activation": None}, {"activation": "fp8_per_token"}, {"hadamard_size": 32}])
-def test_draft_head_rejects_unsupported_recipe(override, a5_profile):
+def test_draft_head_rejects_unsupported_recipe(override, hardware_profile):
     with pytest.raises(ValueError, match="Unsupported Ascend draft LM head recipe"):
         _method(QuantSpec(weight="mxfp8", **override))
 
 
-@requires_draft_config
-def test_mxfp8_factory_builds_lm_head_method(a5_profile):
-    method = _method(QuantSpec(weight="mxfp8", activation="mxfp8"))
-    assert type(method) is AscendEmbeddingMethod
-    assert type(method.quant_method) is AscendW8A8MXFP8DynamicLmHeadMethod
-    # Online copies carry no quant description; the MX group size is fixed.
-    assert method.quant_method.group_size == 32
-
-
-@requires_draft_config
-@pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
-def test_int8_factory_builds_lm_head_method(device):
-    with patch("vllm_ascend.device.hardware_profile._CURRENT_HARDWARE_PROFILE", get_hardware_profile(device)):
-        method = _method(QuantSpec(weight="int8_per_channel_static"))
-    assert type(method) is AscendEmbeddingMethod
-    assert type(method.quant_method) is AscendW8A8DynamicLmHeadMethod
-
-
-@pytest.mark.parametrize(
-    "quant_type,layer_type",
-    [("W8A8_DYNAMIC", "lm_head"), ("W8A8_MXFP8", "lm_head")],
-)
-def test_lm_head_schemes_are_not_registered(quant_type, layer_type):
-    """The online LmHead schemes are factory-owned, not checkpoint formats:
-    registering them would change ModelSlim dispatch for W8A8 checkpoints."""
-    assert get_scheme_class(quant_type, layer_type) is None
+def test_draft_schemes_do_not_override_modelslim():
+    assert get_scheme_class("W8A8_DYNAMIC", "lm_head") is None
+    assert get_scheme_class("W8A8_MXFP8", "lm_head") is None
 
 
 def test_online_int8_copy_converts_per_channel_weights():
@@ -171,7 +149,7 @@ def test_online_int8_copy_converts_per_channel_weights():
     torch.testing.assert_close(head.weight_offset, torch.zeros(3))
 
 
-def test_online_mxfp8_copy_packs_and_pads_scales(a5_profile):
+def test_online_mxfp8_copy_packs_and_pads_scales(hardware_profile):
     head = torch.nn.Module()
     # Three groups per row. The operator returns a fourth, unused scale.
     weight = torch.arange(192, dtype=torch.float16).reshape(2, 96)
@@ -187,7 +165,9 @@ def test_online_mxfp8_copy_packs_and_pads_scales(a5_profile):
         return chunk.to(dst_type), scales
 
     with patch("torch_npu.npu_dynamic_mx_quant", side_effect=quantize):
-        AscendW8A8MXFP8DynamicLmHeadMethod().process_weights_after_loading(head)
+        method = AscendW8A8MXFP8DynamicLmHeadMethod()
+        assert method.group_size == 32
+        method.process_weights_after_loading(head)
 
     expected = torch.tensor([[[1, 2], [4, 5]], [[3, 0], [6, 0]]], dtype=torch.uint8)
     torch.testing.assert_close(head.weight_scale, expected)
@@ -195,33 +175,3 @@ def test_online_mxfp8_copy_packs_and_pads_scales(a5_profile):
     assert head.weight.dtype == torch.float8_e4m3fn
     torch.testing.assert_close(head.weight.float(), weight.to(torch.float8_e4m3fn).float().T)
     torch.testing.assert_close(original_scale, torch.full_like(original_scale, 7))
-
-
-@requires_draft_config
-def test_draft_config_builds_fresh_methods():
-    spec = QuantSpec(weight="int8_per_channel_static")
-    config = AscendOnlineQuantizationConfig.for_draft_lm_head(spec)
-    # Single-rank standard sharding: the full vocabulary lives on this rank.
-    plan = VocabParallelPlan(VocabParallelMode.STANDARD, 0, 1)
-
-    with (
-        patch("vllm_ascend.ops.vocab_parallel_embedding._resolve_vocab_parallel_plan", return_value=plan),
-        patch("vllm_ascend.ops.vocab_parallel_embedding.get_current_vllm_config", return_value=spec_runtime()),
-    ):
-        head = AscendParallelLMHead(
-            32,
-            8,
-            params_dtype=torch.float16,
-            org_num_embeddings=32,
-            quant_config=config,
-            prefix="lm_head",
-        )
-        fresh = config.get_quant_method(head, "lm_head")
-    assert isinstance(head.quant_method, AscendEmbeddingMethod)
-    assert isinstance(fresh.quant_method, AscendW8A8DynamicLmHeadMethod)
-    assert head.quant_method.quant_method is not fresh.quant_method
-    assert head.prefix == "lm_head"
-    assert head.input_size == 8
-    assert head.input_size_per_partition == 8
-    assert head.output_size_per_partition == head.num_embeddings_per_partition
-    assert head.output_partition_sizes == [head.output_size_per_partition]

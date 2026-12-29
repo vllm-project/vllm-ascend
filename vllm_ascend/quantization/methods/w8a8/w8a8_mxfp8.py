@@ -25,6 +25,7 @@ from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation, as_quantized_activation
 from vllm.model_executor.layers.linear import RowParallelLinear
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import MXFP8_BLOCK_SIZE
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.utils import replace_parameter
 from vllm.utils.math_utils import cdiv
@@ -63,9 +64,8 @@ from ..base import (
 )
 from ..registry import register_scheme
 
-# Chunk size and MX group size for online LM head copies (no checkpoint scales).
+# Chunk size for online LM head copies.
 _LM_HEAD_QUANT_CHUNK_ROWS = 4096
-_LM_HEAD_MX_GROUP_SIZE = 32
 _MIN_AVG_ROWS_PER_EXPERT = 513
 
 
@@ -441,18 +441,11 @@ class AscendW8A8MXFP8DynamicLmHeadMethod(AscendW8A8MXFP8DynamicLinearMethod):
 
     def __init__(self):
         super().__init__()
-        # Online copies have no quant_description; fix the MX group size.
-        self.group_size = _LM_HEAD_MX_GROUP_SIZE
-
-    def get_weight(self, input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
-        if params_dtype not in (torch.float16, torch.bfloat16):
-            raise ValueError("Online LM head quantization requires float16 or bfloat16 weights.")
-        return {"weight": torch.empty(output_size, input_size, dtype=params_dtype)}
+        # The target checkpoint's group size does not apply to the draft copy.
+        self.group_size = MXFP8_BLOCK_SIZE
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         weight = layer.weight.data
-        if weight.dtype not in (torch.float16, torch.bfloat16):
-            raise ValueError("Online LM head quantization requires float16 or bfloat16 weights.")
         quantized_weight = torch.empty_like(weight, dtype=torch.float8_e4m3fn)
         # The copy's scale buffer is created after the model is already on the
         # device, and nothing moves it afterwards; rebuild it next to the
