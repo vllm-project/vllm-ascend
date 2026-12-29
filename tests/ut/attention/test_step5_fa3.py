@@ -71,11 +71,12 @@ def test_step5_hardware_and_model_routing(selection, device, installed, arch, sp
     ],
 )
 @pytest.mark.parametrize("pp_size", [1, 4])
-def test_step5_unsupported_configurations_fall_back(selection, fault, pp_size):
+@pytest.mark.parametrize("with_mtp", [False, True])
+def test_step5_unsupported_configurations_fall_back(selection, fault, pp_size, with_mtp):
     r = selection
     r.device = r.profiles.AscendDeviceType.A5
     r.config.model_config = NS(hf_config=NS(architectures=["Step5ForConditionalGeneration"]))
-    r.config.speculative_config = NS(method="mtp", draft_model_config=NS())
+    r.config.speculative_config = NS(method="mtp", draft_model_config=NS()) if with_mtp else None
     r.config.parallel_config.pipeline_parallel_size = pp_size
     if fault == "decode_context_parallel_size":
         r.config.parallel_config.decode_context_parallel_size = 2

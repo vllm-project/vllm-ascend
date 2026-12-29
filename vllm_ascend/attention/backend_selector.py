@@ -240,9 +240,16 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     if _uses_gemma4_fa3(config, selector):
         _require_gemma4_fa3(config, selector)
         return True
+    # Step5 SWA can use FA3 without a speculative or draft model.
+    if _uses_step5_fa3(config):
+        return (
+            config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
+            and _validate_fa3_common_constraints(config, selector)
+            and _validate_fa3_global_constraints(config, allow_local_draft=False, allow_pipeline_parallel=True)
+        )
+
     spec = config.speculative_config
-    step5 = _uses_step5_fa3(config)
-    if not step5 and (spec is None or spec.draft_model_config is None):
+    if spec is None or spec.draft_model_config is None:
         return False
 
     draft_architectures = getattr(spec.draft_model_config, "architectures", None) or ()
@@ -269,12 +276,11 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
             return _validate_fa3_common_constraints(config, selector)
 
     local_glm_dflash = (
-        spec is not None
-        and spec.method == "dflash"
+        spec.method == "dflash"
         and _is_supported_flash_attn_draft(spec, model_tag)
         and not getattr(selector, "use_pcp", False)
     )
-    if not (step5 or local_glm_dflash or _uses_minimax_fa3(config) or _uses_qwen_fa3(config)):
+    if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_qwen_fa3(config)):
         return False
     return (
         config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
