@@ -62,6 +62,11 @@ class TreeSpecConfig:
         # only reject a draft depth that cannot fit in the configured tree.
         if self.budget is not None and spec.num_speculative_tokens > self.budget:
             raise ValueError("MegaTree requires num_speculative_tokens <= tree_spec_config.budget")
+        if self.budget is not None and spec.num_speculative_tokens == 1 and self.budget > self.candidate_size:
+            raise ValueError(
+                "MegaTree requires tree_spec_config.budget <= tree_spec_config.candidate_size "
+                "when num_speculative_tokens == 1"
+            )
         if (
             spec.enable_adaptive_verification
             or spec.uses_dynamic_speculative_decoding()
