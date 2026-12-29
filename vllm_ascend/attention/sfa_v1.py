@@ -1413,6 +1413,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             indexer_wq_b=self.indexer.wq_b if self.has_indexer and not self._nope_native_indexer_query else None,
         )
         self._process_weights_for_fused_prolog_v3()
+        self._glm_prefill_prolog = self._resolve_glm_prefill_prolog()
         return True
 
     def _get_prolog_v3_unsupported_reasons(self) -> list[str]:
@@ -1458,6 +1459,10 @@ class AscendSFAImpl(MLAAttentionImpl):
         return reasons
 
     def _resolve_glm_prefill_prolog(self) -> Callable | None:
+        if self._quant_type is not AscendW8A8DynamicLinearMethod or not self.enable_sparse_sfa_c8:
+            return None
+        if not self.use_rope or self.qk_rope_head_dim != 64 or self.c8_cache_dtype != torch.int8:
+            return None
         # Only arch22 has this kernel. Keep A5 on its native path even with FlashInfer installed.
         if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.STANDARD:
             return None
@@ -1484,7 +1489,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         assert self.q_proj is not None
 
         self._prolog_v3_op = torch_npu.npu_mla_prolog_v3
-        self._glm_prefill_prolog = None
         if not self.use_rope:
             # Resolve in the model worker before graph capture. CANN's V4
             # entry disables RoPE while preserving the learned tail dimension.
@@ -1524,8 +1528,6 @@ class AscendSFAImpl(MLAAttentionImpl):
                     dtype=torch.float32,
                     device=self.weight_dq.device,
                 )
-                if self.use_rope and self.qk_rope_head_dim == 64 and self.c8_cache_dtype == torch.int8:
-                    self._glm_prefill_prolog = self._resolve_glm_prefill_prolog()
         elif qt is AscendW8A8MXFP8DynamicLinearMethod:
             w_scale = self.fused_qkv_a_proj.weight_scale
             w_scale = w_scale.transpose(0, 1)

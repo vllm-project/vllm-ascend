@@ -49,9 +49,6 @@ def test_hisparse_prolog_releases_native_projections(reuse, monkeypatch):
     impl.c8_cache_dtype = torch.int8
     impl._quant_type = AscendW8A8DynamicLinearMethod
     impl.q_lora_rank = 4
-    impl.qk_rope_head_dim = 64
-    # Exercise projection release independently of the installed FlashInfer kernels.
-    monkeypatch.setattr(impl, "_resolve_glm_prefill_prolog", lambda: None)
     impl.fused_qkv_a_proj = NS(weight=torch.ones(8, 8, dtype=torch.int8), weight_scale=torch.ones(8))
     impl.q_proj = NS(weight=torch.ones(4, 8, dtype=torch.int8), weight_scale=torch.ones(8))
 

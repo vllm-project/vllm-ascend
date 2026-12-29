@@ -34,7 +34,7 @@ def test_int8_prolog_writes_match_sfa(capture, hisparse, pcp, monkeypatch):
     graph = None
     try:
         impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
-        impl.vllm_config = NS(model_config=None, attention_config=NS(hisparse_config=NS() if hisparse else None))
+        impl.vllm_config = NS(attention_config=NS(hisparse_config=NS() if hisparse else None))
         impl._quant_type = AscendW8A8DynamicLinearMethod
         impl.use_rope = True
         impl.enable_sparse_sfa_c8 = True

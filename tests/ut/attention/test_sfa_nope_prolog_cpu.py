@@ -329,20 +329,12 @@ def test_prolog_preserves_cache_storage_slots_and_indexer_scales(state, storage_
 )
 def test_glm_prefill_prolog_dispatch(state, monkeypatch, dim, tokens, mode, use_flashinfer):
     impl = state.impl
-    impl._quant_type = state.scope["AscendW8A8DynamicLinearMethod"]
     impl.qk_nope_head_dim = dim
     impl.qk_rope_head_dim = 64
     model = SimpleNamespace(model_type="other" if mode == "other_model" else "glm_moe_dsa")
     impl.vllm_config.model_config = SimpleNamespace(hf_text_config=model, dtype=torch.bfloat16)
 
-    def projection(inputs, outputs):
-        return SimpleNamespace(
-            weight=torch.empty(inputs, outputs, device="meta", dtype=torch.int8),
-            weight_scale=torch.empty(outputs, device="meta"),
-        )
-
-    impl.fused_qkv_a_proj = projection(1024, 1536 + 512 + 64)
-    impl.q_proj = projection(1536, impl.local_num_heads * (dim + 64))
+    impl.weight_dq = torch.empty(1024, 1536, device="meta", dtype=torch.int8)
     impl.W_UK_T = torch.empty(2, dim, 512, device="meta", dtype=torch.bfloat16)
     for norm in (impl.q_a_layernorm, impl.kv_a_layernorm):
         norm.weight = norm.weight.bfloat16()
@@ -366,17 +358,12 @@ def test_glm_prefill_prolog_dispatch(state, monkeypatch, dim, tokens, mode, use_
     monkeypatch.setitem(sys.modules, "flashinfer", package)
     monkeypatch.setitem(sys.modules, "flashinfer.runtime", runtime)
     monkeypatch.setitem(sys.modules, "flashinfer.runtime.runner", SimpleNamespace(selected_runner=prepare))
-    npu = state.scope["torch_npu"]
-    npu.npu_format_cast = lambda tensor, fmt: tensor
-    state.scope.update(ACL_FORMAT_FRACTAL_ND=2, ACL_FORMAT_FRACTAL_NZ=29)
-    prepare_weights = _load(
-        "vllm_ascend/attention/sfa_v1.py", "_process_weights_for_fused_prolog_v3", state.scope, "AscendSFAImpl"
-    )
-    prepare_weights(impl)
+    assert impl._resolve_preprocess_type(torch.bfloat16) == state.types.PROLOG_V3
     if mode in ("a5", "missing_op", "missing_package"):
         runtime.current_hardware.assert_not_called()
         prepare.assert_not_called()
 
+    npu = state.scope["torch_npu"]
     npu.npu = SimpleNamespace(is_current_stream_capturing=lambda: mode == "capture")
     npu.npu_dynamic_quant.return_value = (torch.empty(tokens, 1024, dtype=torch.int8), torch.ones(tokens))
     pages = torch.empty(4, 2048 if mode == "oversized" else 128, 1, 656, dtype=torch.int8)[::2]
