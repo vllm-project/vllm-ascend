@@ -11,6 +11,7 @@ from __future__ import annotations
 import typing
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, contextmanager
+from copy import copy
 from dataclasses import dataclass
 from functools import partial
 from itertools import islice
@@ -87,9 +88,21 @@ from vllm_ascend.attention.dsa_v41 import (
     scatter_cache_sk,
 )
 from vllm_ascend.attention.utils import is_pcp_enabled
+from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.core.kv_cache_interface import resolve_bounded_replay
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.distributed.pp_transport.pp_util import (
+    PPDependencyTransport,
+    PPTransportDataType,
+    PPTransportTensorSpec,
+    add_pp_transport_tensors,
+    get_pp_transport_tensors,
+    pp_cache_write_metadata,
+)
+from vllm_ascend.distributed.pp_transport.pp_util import (
+    make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
+)
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -112,17 +125,6 @@ from vllm_ascend.utils import (
     normalize_deepseek_v41_config,
     oproj_tp_enable,
     speculator_uses_target_hidden_states,
-)
-from vllm_ascend.worker.v2.pp_transport import (
-    PPDependencyTransport,
-    PPTransportDataType,
-    PPTransportTensorSpec,
-    add_pp_transport_tensors,
-    get_pp_transport_tensors,
-    pp_cache_write_metadata,
-)
-from vllm_ascend.worker.v2.pp_transport import (
-    make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
 
 from .cache_config import (
@@ -959,7 +961,12 @@ class DeepseekV41SWAAttention(nn.Module):
             rope_groups=["default"],
             use_flashmla=use_flashmla,
         )
-        kv_cache_dtype = kv_cache_dtype_str_to_dtype(vllm_config.cache_config.cache_dtype, vllm_config.model_config)
+        # Both the SWA cache and its DSA backend consume the layer's dtype.
+        # Keep the shared config intact for long KV and subsequent layers.
+        if cache_config.cache_dtype == INT8_SWA_BF16:
+            cache_config = copy(cache_config)
+            cache_config.cache_dtype = "bfloat16"
+        kv_cache_dtype = kv_cache_dtype_str_to_dtype(cache_config.cache_dtype, vllm_config.model_config)
         swa_cache_layer = self.swa_cache_cls(
             head_dim=self.head_dim,
             window_size=self.window_size,
@@ -1075,6 +1082,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
                     block_size=block_size,
                     head_size=width,
                     compress_ratio=role.compress_ratio,
+                    int8_long_kv=vllm_config.cache_config.cache_dtype == INT8_SWA_BF16,
                     use_flashmla=use_flashmla,
                 ),
             )
