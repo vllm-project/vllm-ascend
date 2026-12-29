@@ -1444,3 +1444,98 @@ def test_w8a8_mxfp8_deepgemm_packed_weights_preconditions(
         assert scheme.deepgemm_packed_weights == DeepGemmPackedWeights(num_shared_experts=1, mma_type="fp8xfp8")
     else:
         assert scheme.deepgemm_packed_weights is None
+
+
+@pytest.mark.parametrize(
+    ("max_tokens_across_dp", "expect_bypass"),
+    [
+        (0, True),
+        (30, True),
+        (512, True),
+        (513, False),
+        (16384, False),
+        (None, False),
+    ],
+)
+def test_moonep_small_batch_bypass_follows_max_tokens_across_dp(
+    context, max_tokens_across_dp, expect_bypass, monkeypatch
+):
+    backend, config, _, dependency = context
+    config.enable_moonep = True
+    config.scheduler_config.max_num_batched_tokens = 16384
+    calls = []
+
+    def kernel(
+        y,
+        l1_weights,
+        l2_weights,
+        sym_buffer,
+        shared_l1_weights=None,
+        shared_l2_weights=None,
+        cumulative_local_expert_recv_stats=None,
+        activation_clamp=None,
+        *,
+        low_latency=None,
+        load_balance=None,
+    ):
+        calls.append({"tokens": y.shape[0], "load_balance": load_balance, "low_latency": low_latency})
+
+    dependency.fp8_fp4_mega_moe = kernel
+    item = layer()
+    adapter = backend.DeepGemmExperts(item)
+    assert adapter._supports_balance_bypass is True
+    # Cold compile must pre-compile both balanced (None) and bypassed (False) specializations.
+    assert [(c["tokens"], c["load_balance"]) for c in calls] == [(0, None), (0, False)]
+    calls.clear()
+
+    monkeypatch.setattr(backend, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=max_tokens_across_dp))
+    with (
+        patch.object(backend.torch_npu, "npu_dynamic_mx_quant", side_effect=_quantize_on_cpu),
+        patch.dict(
+            sys.modules,
+            {"vllm_ascend.ops.fused_moe.moe_comm_method": SimpleNamespace(FusedExpertsResult=SimpleNamespace)},
+        ),
+    ):
+        adapter.apply(
+            item,
+            torch.ones((16, 256), dtype=torch.bfloat16),
+            torch.ones((16, 6)),
+            torch.zeros((16, 6), dtype=torch.int32),
+        )
+    assert len(calls) == 1
+    assert calls[0]["load_balance"] is (False if expect_bypass else None)
+
+
+def test_moonep_bypass_falls_back_to_balanced_without_forward_context(context, monkeypatch):
+    backend, config, _, dependency = context
+    config.enable_moonep = True
+    calls = []
+
+    def kernel(*args, load_balance=None, **kwargs):
+        calls.append(load_balance)
+
+    dependency.fp8_fp4_mega_moe = kernel
+    item = layer()
+    adapter = backend.DeepGemmExperts(item)
+    calls.clear()
+
+    class _NoCtx:
+        @property
+        def max_tokens_across_dp(self):
+            raise AssertionError("Forward context is not set")
+
+    monkeypatch.setattr(backend, "_EXTRA_CTX", _NoCtx())
+    with (
+        patch.object(backend.torch_npu, "npu_dynamic_mx_quant", side_effect=_quantize_on_cpu),
+        patch.dict(
+            sys.modules,
+            {"vllm_ascend.ops.fused_moe.moe_comm_method": SimpleNamespace(FusedExpertsResult=SimpleNamespace)},
+        ),
+    ):
+        adapter.apply(
+            item,
+            torch.ones((8, 256), dtype=torch.bfloat16),
+            torch.ones((8, 6)),
+            torch.zeros((8, 6), dtype=torch.int32),
+        )
+    assert calls == [None]
