@@ -2,6 +2,5 @@ pr: 28423
 entries:
   - category: performance
     text: >-
-      Qwen3.5 with INT8 QFA and BF16 DFlash can fit more KV blocks in the
-      same LBHNC cache budget. The full draft uses separate storage and
-      compatible sliding-window layers reuse target slots.
+      Qwen3.5 with INT8 QFA and BF16 DFlash can fit more KV cache blocks
+      in the same memory budget by reducing padding in the LBHNC layout.
