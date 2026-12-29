@@ -9,13 +9,13 @@
     - `x_i = L[i, t_i]`
     - `rank_i = sum(1[L[i, j] >= x_i] for j in range(V))`
 
-  As in the upstream kernel, out-of-range lanes load negative infinity and are not explicitly excluded from the comparison. For a selected logit other than negative infinity, they do not contribute. For a selected negative-infinity logit, they are counted and the result can exceed `V`; correcting this boundary is outside this PR's scope.
+  The kernel excludes out-of-range lanes from the count even when their load value equals the selected logit. A selected negative-infinity logit therefore ranks `V` in a row without NaNs.
 
 - **Algorithm flow** (processed row by row, independently):
   1. The wrapper obtains the device Vector Core count, sets `P = min(batch_size, vector_cores)`, and launches a one-dimensional grid `(P,)` with `rows_per_core = ceil(batch_size / P)`.
   2. Program `core_id` processes rows from `core_id * rows_per_core` to `(core_id + 1) * rows_per_core`, skipping rows outside the batch.
   3. For each valid row, load the selected token ID and its logit `x_i`. Initialize an int32 counting vector of `BLOCK_SIZE` lanes.
-  4. Scan the vocabulary in fixed `BLOCK_SIZE = 8192` tiles. Load real logits and substitute negative infinity outside the vocabulary, then accumulate `(logits >= x_i)` into the counting vector.
+  4. Scan the vocabulary in fixed `BLOCK_SIZE = 8192` tiles. Load real logits and substitute negative infinity outside the vocabulary, then accumulate `(logits >= x_i) & (block < vocab_size)` into the counting vector.
   5. Reduce the counting vector to a scalar and store the rank as int64.
 - **Supported modes**: The operator is intended for Atlas A2, Atlas A3, and 950PR&950DT Products in the V2 score implementation. Single-operator tests run eagerly. End-to-end model ACL Graph and MTP coverage is not established by these tests.
 
@@ -45,7 +45,7 @@ All eight kernel arguments are required. Grid size and `multibuffer` below are f
 - The wrapper requires a nonempty batch to compute its grid and row assignment.
 - Counts accumulate in int32; the scanned padded width must fit its positive range. The result is stored as int64, but this does not remove the internal counting limit.
 - No vocabulary alignment is required. Partial tiles, multiple tiles, and an exactly aligned vocabulary all use the same formula. `BLOCK_SIZE` must remain a valid Triton tile width; the current launcher fixes it at 8192.
-- For finite selected logits, the rank is in `[1, vocab_size]`. Ties count all equal entries; there is no token-ID tie-break. Selected negative infinity can include out-of-range lanes, as described above. NaN probability distributions are not validated by the committed tests.
+- For logits without NaNs, the rank is in `[1, vocab_size]`. Ties count every equal entry within the vocabulary. NaN probability distributions are not validated by the committed tests.
 - The kernel performs no explicit device-to-host transfer. Its wrapper reads shape metadata and the device core count to construct the launch. Eager correctness tests and a captured kernel microbenchmark do not establish model-level graph or scheduling invariance.
 - There are no optional weights, bias tensors, or operator-specific normalization parameters: N/A.
 

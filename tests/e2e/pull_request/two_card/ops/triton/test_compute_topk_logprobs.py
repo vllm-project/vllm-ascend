@@ -70,23 +70,26 @@ def test_compute_topk_logprobs(batch_size, vocab_size, num_logprobs):
 
 
 def test_selected_token_rank_is_one_based():
-    """Check ranks for a unique maximum, runner-up, and top tie."""
+    """Check ranks for a unique maximum, runner-up, top tie, and masked token."""
     init_device_properties_triton()
 
     vocab_size = 128
     torch.manual_seed(0)
-    logits = torch.randn(3, vocab_size, device="npu", dtype=torch.float32)
+    logits = torch.randn(4, vocab_size, device="npu", dtype=torch.float32)
 
     # Force a two-way top tie.
     logits[2].clamp_(max=6.0)
     logits[2, 5] = 7.0
     logits[2, 9] = 7.0
+    # A masked token ties the load sentinel, but padding is outside the vocabulary.
+    logits[3, 0] = float("-inf")
 
     sampled_token_ids = torch.stack(
         (
             torch.argmax(logits[0]),  # unique argmax -> rank 1
             torch.argsort(logits[1], descending=True)[1],  # runner-up -> rank 2
             torch.tensor(5, device="npu", dtype=torch.int64),  # one of the tie
+            torch.tensor(0, device="npu", dtype=torch.int64),
         )
     ).to(torch.int64)
 
@@ -97,4 +100,5 @@ def test_selected_token_rank_is_one_based():
     assert ranks[0] == 1, f"the argmax must rank 1, got {ranks[0]}"
     assert ranks[1] == 2, f"the runner-up must rank 2, got {ranks[1]}"
     assert ranks[2] == 2, f"each of a two-way top tie must report 2, got {ranks[2]}"
+    assert ranks[3] == vocab_size
     assert all(rank >= 1 for rank in ranks), f"ranks must be 1-based, got {ranks}"
