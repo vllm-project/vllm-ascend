@@ -118,6 +118,10 @@ def test_preempt_offload_connector_metadata_defaults_are_empty():
     assert metadata.preempt_load_event_to_reqs == {}
 
 
+def test_preempt_offload_connector_keeps_core_lookahead():
+    assert PreemptOffloadConnectorV1.supports_lookahead_block_hashes(MagicMock())
+
+
 def test_preempt_offload_connector_scheduler_methods_forward():
     connector = PreemptOffloadConnectorV1.__new__(PreemptOffloadConnectorV1)
     scheduler_manager = MagicMock()

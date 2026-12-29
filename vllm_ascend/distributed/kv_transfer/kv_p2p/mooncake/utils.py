@@ -77,6 +77,19 @@ def align_swa_blocks(
     return local[resident], remote[resident]
 
 
+def select_batch_transfer_params(request) -> None:
+    """Resolve the child before deciding whether P should truncate or send."""
+    params = request.kv_transfer_params
+    if not params or "batch_kv_transfer_params" not in params:
+        return
+    # The proxy keys children by external ID, without the EngineCore suffix.
+    external_id = request.request_id[:-9]
+    child = params["batch_kv_transfer_params"].get(external_id)
+    if child is None:
+        raise ValueError(f"Missing transfer metadata for batch child {external_id}")
+    request.kv_transfer_params = child.copy()
+
+
 def truncate_request_for_prefill(request, *, hash_block_size: int | None = None, lookahead: int = 0) -> None:
     """Leave the last prompt token to D, before P performs prefix lookup.
 
