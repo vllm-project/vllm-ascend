@@ -44,12 +44,14 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBlockRange,
     LayerLoadTask,
+    LayerwiseLoadFailures,
     LayerRangeReqMeta,
     LayerTransferTask,
     SharedBlockData,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
+    AscendStoreKVConnectorWorkerMetadata,
     ChunkedTokenDatabase,
     KeyMetadata,
     LoadSpec,
@@ -159,6 +161,100 @@ class TestMooncakeLayerBatchBuilder(unittest.TestCase):
             keys = [f"k{i}" for i in range(len(sizes))]
             with self.subTest(buffers=buffers, sizes=sizes), self.assertRaisesRegex(ValueError, error):
                 KVTransferThread._normalize_transfer_ranges(keys, buffers, sizes, [[0]] * len(keys))
+
+
+class TestLayerwiseLoadFailures(unittest.TestCase):
+    def test_grouped_worker_metadata_preserves_lease_events(self):
+        left = AscendStoreKVConnectorWorkerMetadata({1: 1}, ({3}, {8}))
+        right = AscendStoreKVConnectorWorkerMetadata({1: 1, 2: 1}, ({4}, set()))
+        combined = left.aggregate(right)
+        self.assertEqual(combined.completed_events, {1: 2, 2: 1})
+        self.assertEqual(combined.invalid_block_ids_by_group, ({3, 4}, {8}))
+        self.assertEqual(left.invalid_block_ids_by_group, ({3}, {8}))
+
+    def test_gva_failed_batch_does_not_publish_queued_writes(self):
+        bad = ReqMeta("bad", block_ids=[2])
+        good = ReqMeta("good", block_ids=[3])
+        bad.transfer.save_keys = ["bad-key"]
+        failures = LayerwiseLoadFailures([bad, good], 1)
+        store = MagicMock()
+        store.batch_write_finish.return_value = [0]
+        args = (store, make_token_database(), 16, 0, 1, 60, threading.Event())
+        receiver = KVCacheStoreLayerRecvingThread(*args, [threading.Event()], [], [], 1)
+        receiver.load_failures = failures
+        receiver._batch_copy = MagicMock(return_value=-1)
+        read = SharedBlockData(np.array([2]), np.array([100]), ["bad"], [True])
+        task = LayerLoadTask((), [LayerTransferTask(0, [], read)], 0)
+        receiver.request_queue.put(task)
+        receiver._handle_request(task)
+        self.assertTrue(receiver.layer_load_finished_events[0].is_set())
+        self.assertEqual(failures.invalid, ({2},))
+        self.assertFalse(receiver.load_disabled.is_set())
+
+        sender = KVCacheStoreLayerSendingThread(*args, 1, [threading.Event()], [MagicMock()])
+        sender.load_failures = failures
+        sender._batch_copy = MagicMock(return_value=0)
+        keys = ["bad-key", "good-key"]
+        write = SharedBlockData(np.array([2, 3]), np.array([100, 200]), ["bad", "good"], [True, True], save_keys=keys)
+        self.assertTrue(sender._copy_gva_layers([LayerTransferTask(0, [], write, write_finish_keys=keys.copy())]))
+        store.batch_write_finish.assert_called_once_with(["good-key"], [0])
+
+    def test_get_exception_blocks_only_affected_saves(self):
+        requests = [
+            ReqMeta("running", block_ids_by_group=[[3], [8]]),
+            ReqMeta("shared", block_ids_by_group=[[4], [8]]),
+            ReqMeta("healthy", block_ids_by_group=[[8], [9]]),
+        ]
+        failures = LayerwiseLoadFailures(requests, 2)
+        store = MagicMock()
+        store.batch_copy_get.side_effect = RuntimeError("GET failed")
+        receiver = KVCacheStoreLayerRecvingThread(
+            store,
+            make_token_database(),
+            16,
+            0,
+            1,
+            60,
+            threading.Event(),
+            [threading.Event()],
+            [],
+            [],
+            1,
+            group_builders=[],
+        )
+        receiver.load_failures = failures
+        meta = LayerRangeReqMeta(["running"], 0, [8], ["bad"], [[100]], [[10]], [[0]])
+        receiver._handle_range_request(meta, SimpleNamespace(is_last_chunks=[False]), group_id=1)
+        self.assertEqual(failures.invalid, (set(), {8}))
+        self.assertEqual(failures.affected, {"running", "shared"})
+        sender = KVCacheStoreLayerSendingThread(
+            store,
+            make_token_database(),
+            16,
+            0,
+            1,
+            60,
+            threading.Event(),
+            1,
+            [threading.Event()],
+            [MagicMock()],
+            group_builders=[],
+        )
+        sender.load_failures = failures
+        store.batch_copy_put.return_value = [10]
+        store.batch_commit.return_value = [0]
+        save = LayerRangeReqMeta(
+            ["running", "shared", "healthy"],
+            0,
+            [3, 4, 8],
+            ["a", "b", "c"],
+            [[100], [200], [300]],
+            [[10]] * 3,
+            [[0]] * 3,
+        )
+        sender._handle_range_request(save, group_id=0)
+        store.batch_commit.assert_called_once_with(["c"])
+        self.assertEqual(store.batch_copy_put.call_args.args[0], ["c"])
 
 
 class TestMooncakeMergedLayerGet(unittest.TestCase):
@@ -330,6 +426,7 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker._invalid_block_ids_lock = threading.Lock()
         worker._invalid_block_ids = set()
         worker._failed_requests = set()
+        worker.kv_send_thread = None
         worker.kv_recv_thread = MagicMock(load_disabled=threading.Event())
         worker.cacheable_group_ids = [0]
         worker._data_plane = make_data_plane(worker)

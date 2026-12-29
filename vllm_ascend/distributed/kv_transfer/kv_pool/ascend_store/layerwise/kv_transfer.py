@@ -28,6 +28,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     LayerLoadTask,
     LayerRangeReqMeta,
     LayerTransferTask,
+    LayerwiseLoadFailures,
     SharedBlockData,
     StoreLayerLoadTask,
     StoreLayerTask,
@@ -47,6 +48,18 @@ def submit_layer_load_window(current, depth, layer_count, next_layer, submit):
     while next_layer < stop and submit(next_layer):
         next_layer += 1
     return next_layer
+
+
+def _gva_vectors(batches: list[LayerBatchReqMeta]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Combine cache groups for one copy, reusing the arrays for a single group."""
+    if len(batches) == 1:
+        batch = batches[0]
+        return batch.gvas_array, batch.addr_array, batch.size_array
+    return (
+        np.concatenate([batch.gvas_array for batch in batches]),
+        np.concatenate([batch.addr_array for batch in batches]),
+        np.concatenate([batch.size_array for batch in batches]),
+    )
 
 
 def _log_range_failure(
@@ -583,6 +596,7 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
         self._put_started_keys_lock = put_started_keys_lock or threading.Lock()
         self._session_tracker = session_tracker
         self.raise_on_transfer_failure = raise_on_transfer_failure
+        self.load_failures: LayerwiseLoadFailures | None = None
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self._active_put_keys: set[str] | None = None
@@ -637,11 +651,28 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
             if self._session_tracker is not None:
                 self._session_tracker.revoke_put_keys(keys)
 
-    def _handle_range_request(self, req_meta: LayerRangeReqMeta, final_group_layer: bool | None = None) -> None:
+    def _revoke_blocked_puts(self, meta: LayerRangeReqMeta, group_id: int) -> None:
+        blocked_ids = self.load_failures.blocked.block_ids if self.load_failures is not None else ()
+        if not blocked_ids:
+            return
+        assert self._active_put_keys is not None
+        blocked = blocked_ids[group_id]
+        keys = [
+            key
+            for key, block in zip(meta.keys, meta.block_ids, strict=True)
+            if block in blocked and key in self._active_put_keys
+        ]
+        self._revoke_range_keys(keys)
+        self._active_put_keys.difference_update(keys)
+
+    def _handle_range_request(
+        self, req_meta: LayerRangeReqMeta, final_group_layer: bool | None = None, group_id: int = 0
+    ) -> None:
         layer_id = req_meta.layer_id
         if self._active_put_keys is None or layer_id == 0:
             self._active_put_keys = set(req_meta.keys)
         assert self._active_put_keys is not None
+        self._revoke_blocked_puts(req_meta, group_id)
         active_indices = [index for index, key in enumerate(req_meta.keys) if key in self._active_put_keys]
         active_keys = [req_meta.keys[index] for index in active_indices]
         if active_keys:
@@ -671,6 +702,8 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
 
         if not (layer_id == self.final_layer_id if final_group_layer is None else final_group_layer):
             return
+        # A prefetched GET may have failed while the PUT was in flight.
+        self._revoke_blocked_puts(req_meta, group_id)
         active_keys = [key for key in req_meta.keys if key in self._active_put_keys]
         if active_keys:
             malformed = False
@@ -711,7 +744,9 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
                 req_meta.layer_id = layer_id
                 self._active_put_keys = self._group_put_keys.get(task.group_id)
                 try:
-                    self._handle_range_request(req_meta, task.final_group_layer or layer_id == self.final_layer_id)
+                    self._handle_range_request(
+                        req_meta, task.final_group_layer or layer_id == self.final_layer_id, task.group_id
+                    )
                 finally:
                     self._group_put_keys[task.group_id] = self._active_put_keys
                 for req_id in req_meta.req_ids:
@@ -793,57 +828,56 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
         if self.save_disabled.is_set():
             return False
         physical_layer = transfer_tasks[0].layer_id
-        has_any_save = False
-        all_gvas = []
-        all_addrs = []
-        all_sizes = []
+        failures = getattr(self, "load_failures", None)
+        blocked_gvas = failures.blocked.gvas if failures is not None else None
+        batches: list[LayerBatchReqMeta] = []
         all_save_keys: list[str] = []
         write_finish_keys: list[str] = []
         for task in transfer_tasks:
             shared = task.shared_block_data
             if shared is None:
                 continue
-            has_any_save = True
+            if blocked_gvas:
+                shared = shared.without_gvas(blocked_gvas)
             builder = self.group_builders[task.group_id] if self.group_builders else self.layer_batch_builder
             req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
             if not isinstance(req_meta, LayerBatchReqMeta):
                 raise TypeError(f"Expected GVA layer metadata, got {type(req_meta).__name__}")
             all_save_keys.extend(shared.save_keys)
             write_finish_keys.extend(task.write_finish_keys)
-            all_gvas.append(req_meta.gvas_array)
-            all_addrs.append(req_meta.addr_array)
-            all_sizes.append(req_meta.size_array)
-        if has_any_save:
-            self.sync_save_events[physical_layer].synchronize()
-            gvas_array = np.concatenate(all_gvas) if len(all_gvas) > 1 else all_gvas[0]
-            addr_array = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]
-            size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
-            res = self._batch_copy(gvas_array, addr_array, size_array, 0)
-            if res != 0:
-                return False
-            if self.save_disabled.is_set():
-                return False
-            if all_save_keys:
-                save_keys = list(dict.fromkeys(all_save_keys))
-                for key in save_keys:
-                    self.write_results[key] = self.write_results.get(key, 0) or res
-            if write_finish_keys:
-                finish_keys = list(dict.fromkeys(write_finish_keys))
-                if any(self.write_results.pop(key, None) != 0 for key in finish_keys):
-                    logger.error("Memcache publication lacks successful copies: keys=%s", finish_keys)
-                    return False
-                # A failed publication response does not prove WRITE_OK failed
-                # remotely. Never compensate it with WRITE_FAIL (key removal).
-                for task in transfer_tasks:
-                    task.write_finish_keys.clear()
-                finish_results = self.m_store.batch_write_finish(finish_keys, [0] * len(finish_keys))
-                if (
-                    finish_results is None
-                    or len(finish_results) != len(finish_keys)
-                    or any(result != 0 for result in finish_results)
-                ):
-                    logger.error("Memcache write publication failed: keys=%s results=%s", finish_keys, finish_results)
-                    return False
+            batches.append(req_meta)
+        if not batches:
+            return True
+
+        self.sync_save_events[physical_layer].synchronize()
+        if self._batch_copy(*_gva_vectors(batches), 0) != 0 or self.save_disabled.is_set():
+            return False
+        for key in all_save_keys:
+            self.write_results.setdefault(key, 0)
+        if not write_finish_keys:
+            return True
+
+        # Only the final save publishes the step. Keep blocked allocations
+        # unpublished until expiry: WRITE_FAIL can delete a shared object.
+        pending = dict.fromkeys(write_finish_keys)
+        if failures is not None:
+            for key in failures.blocked.save_keys:
+                pending.pop(key, None)
+                self.write_results.pop(key, None)
+        if not pending:
+            return True
+        finish_keys = list(pending)
+        if any(self.write_results.pop(key, None) != 0 for key in finish_keys):
+            logger.error("Memcache publication lacks successful copies: keys=%s", finish_keys)
+            return False
+
+        # A failed response does not prove WRITE_OK failed remotely.
+        for task in transfer_tasks:
+            task.write_finish_keys.clear()
+        results = self.m_store.batch_write_finish(finish_keys, [0] * len(finish_keys))
+        if results is None or len(results) != len(finish_keys) or any(result != 0 for result in results):
+            logger.error("Memcache write publication failed: keys=%s results=%s", finish_keys, results)
+            return False
         return True
 
 
@@ -884,6 +918,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         self.final_layer_id = num_layers - 1
         self.external_slot_release_waiter = external_slot_release_waiter
         self.save_failure_checker = save_failure_checker
+        self.load_failures: LayerwiseLoadFailures | None = None
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self._load_abort_event = load_abort_event or threading.Event()
@@ -927,11 +962,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         with self._invalid_block_ids_lock:
             self._invalid_block_ids.update(block_ids)
 
-    def _mark_invalid_range_indices(self, req_meta: LayerRangeReqMeta, indices: list[int]) -> None:
-        with self._invalid_block_ids_lock:
-            self._invalid_block_ids.update(req_meta.block_ids[index] for index in indices)
-
-    def _handle_range_request(self, req_meta: LayerRangeReqMeta, shared: SharedBlockData) -> None:
+    def _handle_range_request(self, req_meta: LayerRangeReqMeta, shared: SharedBlockData, group_id: int = 0) -> None:
         layer_id = req_meta.layer_id
         if self._active_load_indices is None or layer_id == 0:
             self._active_load_indices = set(range(len(req_meta.keys)))
@@ -963,23 +994,30 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             # Session cleanup on the worker thread must wait for an
             # in-flight range read. Recheck abort under the same lock so
             # a queued batch cannot start after cleanup closed the session.
-            malformed = False
             try:
                 with self._load_session_lock:
                     if self._load_abort_event.is_set():
                         return
                     batch_results = self.m_store.batch_copy_get(active_keys, buffers, sizes, offsets)
                 results = require_aligned_batch_results("batch_copy_get", active_keys, batch_results)
-            except BatchResultShapeError as exc:
-                logger.error("Invalid batch_copy_get results at layer %d: %s", layer_id, exc)
-                malformed = True
+            except Exception as exc:
+                # Only store reads are recoverable. Metadata, synchronization
+                # and event errors still take the fatal path below.
+                logger.error("batch_copy_get failed at layer %d: %s", layer_id, exc)
                 results = [-1] * len(active_keys)
-            _emit_range_debug_event("load", layer_id, active_sizes, active_offsets, results)
-            failed_indices = [index for index, result in zip(active_indices, results, strict=True) if result < 0]
-            if failed_indices:
-                if not malformed:
+                failed_indices = list(active_indices)
+            else:
+                failed_indices = [index for index, result in zip(active_indices, results, strict=True) if result < 0]
+                if failed_indices:
                     _log_range_failure("GET", self.tp_rank, req_meta, active_keys, results, len(failed_indices))
-                self._mark_invalid_range_indices(req_meta, failed_indices)
+            _emit_range_debug_event("load", layer_id, active_sizes, active_offsets, results)
+            if failed_indices:
+                failed_blocks = [req_meta.block_ids[i] for i in failed_indices]
+                if self.load_failures is not None:
+                    self.load_failures.record(group_id, failed_blocks)
+                else:
+                    with self._invalid_block_ids_lock:
+                        self._invalid_block_ids.update(failed_blocks)
                 self._active_load_indices.difference_update(failed_indices)
 
         if layer_id == self.final_layer_id:
@@ -1043,7 +1081,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 # Resident and shared layers can select different requests within one group.
                 previous = self._group_load_indices.get(task.group_id)
                 self._active_load_indices = previous[1] if previous is not None and previous[0] is shared else None
-                self._handle_range_request(req_meta, shared)
+                self._handle_range_request(req_meta, shared, task.group_id)
                 if task.final_group_layer:
                     self._group_load_indices.pop(task.group_id, None)
                 else:
@@ -1107,77 +1145,63 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 self.external_slot_release_waiter(layer_id)
             return False
 
-        if len(transfer_tasks) == 0:
-            if self.external_slot_release_waiter is not None:
-                self.external_slot_release_waiter(layer_id)
-            assert not self.layer_load_finished_events[layer_id].is_set()
-            logger.debug("Layer load event set: layer %d", layer_id)
-            return True
-
-        # Build req_meta for all tasks first; if all are None, early return.
-        task_metas: list[tuple[LayerTransferTask, LayerBatchReqMeta]] = []
+        # Keep the submitted block IDs for a failed batch, without rebuilding
+        # the transfer from request metadata after the copy.
+        batches: list[LayerBatchReqMeta] = []
+        submitted: list[tuple[int, np.ndarray]] = []
         for task in transfer_tasks:
-            shared = task.shared_block_data
+            shared = task.shared_block_data or self.build_shared_data(task)
+            if shared is None:
+                continue
             builder = self.group_builders[task.group_id] if self.group_builders else self.layer_batch_builder
-            if shared is not None:
-                built_meta = builder.build_addrs(shared, task.layer_idx_in_group)
-                if not isinstance(built_meta, LayerBatchReqMeta):
-                    raise TypeError(f"Expected GVA layer metadata, got {type(built_meta).__name__}")
-                req_meta: LayerBatchReqMeta | None = built_meta
-            else:
-                candidate_meta = builder.build(task, is_save=False)
-                if candidate_meta is not None and not isinstance(candidate_meta, LayerBatchReqMeta):
-                    raise TypeError(f"Expected GVA layer metadata, got {type(candidate_meta).__name__}")
-                req_meta = candidate_meta
-            if req_meta is not None:
-                task_metas.append((task, req_meta))
+            req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
+            if not isinstance(req_meta, LayerBatchReqMeta):
+                raise TypeError(f"Expected GVA layer metadata, got {type(req_meta).__name__}")
+            batches.append(req_meta)
+            submitted.append((task.group_id, shared.block_ids_arr))
 
-        if not task_metas:
+        if not batches:
             if self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(layer_id)
             assert not self.layer_load_finished_events[layer_id].is_set()
             logger.debug("Layer load event set: layer %d", layer_id)
             return True
 
-        if load_gate is not None:
-            if not self._wait_for_event(load_gate):
-                return False
+        if load_gate is not None and not self._wait_for_event(load_gate):
+            return False
 
-        all_req_ids: set[str] = set()
-        last_chunk_req_ids: set[str] = set()
-        all_gvas = []
-        all_addrs = []
-        all_sizes = []
-        for task, req_meta in task_metas:
-            for req_id, is_last_chunk in zip(req_meta.req_ids, req_meta.is_last_chunks):
-                all_req_ids.add(req_id)
-                if is_last_chunk:
-                    last_chunk_req_ids.add(req_id)
-            all_gvas.append(req_meta.gvas_array)
-            all_addrs.append(req_meta.addr_array)
-            all_sizes.append(req_meta.size_array)
-
-        gvas_array = np.concatenate(all_gvas) if len(all_gvas) > 1 else all_gvas[0]
-        addr_array = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]
-        size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
+        gvas_array, addr_array, size_array = _gva_vectors(batches)
         if self.external_slot_release_waiter is not None:
             self.external_slot_release_waiter(layer_id)
-        res = self._batch_copy(gvas_array, addr_array, size_array, 1, uses_scheduler_lease=data.uses_scheduler_lease)
+        try:
+            res = self._batch_copy(
+                gvas_array, addr_array, size_array, 1, uses_scheduler_lease=data.uses_scheduler_lease
+            )
+        except Exception:
+            logger.exception("Layerwise GVA GET failed at layer %d", layer_id)
+            res = -1
         if layer_id <= 2 or res != 0:
             logger.debug(
                 "load_thread: layer=%d groups=%d blocks=%d res=%d",
                 layer_id,
-                len(all_gvas),
+                len(batches),
                 len(gvas_array),
                 res,
             )
         if res != 0:
-            return False
+            if self.load_failures is None:
+                return False
+            # The GVA batch has a single status. Attribute only its submitted
+            # rows, without disabling independent reads on subsequent layers.
+            for group_id, block_ids in submitted:
+                self.load_failures.record(group_id, block_ids.tolist())
 
         if layer_id == self.final_layer_id:
-            for req_id in all_req_ids:
-                if req_id in last_chunk_req_ids:
-                    self.set_finished_request(req_id)
+            finished = {
+                req_id for batch in batches for req_id, last in zip(batch.req_ids, batch.is_last_chunks) if last
+            }
+            for req_id in finished:
+                self.set_finished_request(req_id)
         assert not self.layer_load_finished_events[layer_id].is_set(), f"thread: {layer_id} load failed "
         logger.debug("Layer load event set: layer %d", layer_id)
         # transfer_tasks aliases KVPoolWorker.layer_load_tasks[layer_id]. Do

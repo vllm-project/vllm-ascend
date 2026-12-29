@@ -14,6 +14,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
+from functools import partial
 
 import torch
 from vllm.logger import logger
@@ -42,6 +43,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
     submit_layer_load_window,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
+    LayerwiseLoadFailures,
     StoreLayerLoadTask,
     StoreLayerTask,
 )
@@ -682,6 +684,10 @@ class SharedPoolTransfer:
         if self.loads or self.saves:
             raise RuntimeError("Previous shared pool step is not drained")
         self.step = metadata
+        if self.layerwise:
+            self.worker.load_failures = LayerwiseLoadFailures(
+                metadata.requests, len(self.worker.kv_cache_config.kv_cache_groups)
+            )
         seen: set[str] = set()
         try:
             for request in metadata.requests:
@@ -716,11 +722,32 @@ class SharedPoolTransfer:
             self._abort_all()
             raise
 
+    def _record_failed_load(self, request):
+        # The session stops at the first failed batch, so the remaining
+        # objects are also incomplete. Keep the local APC prefix intact.
+        blocks: dict[int, set[int]] = {}
+        for layout, _, block, _ in self._chunks(request, writing=False):
+            blocks.setdefault(layout.metadata.kv_cache_group_id, set()).add(block)
+        for gid, ids in blocks.items():
+            self.worker.load_failures.record(gid, ids)
+
     def start_load(self, metadata):
         try:
             for request in metadata.requests:
                 if request.load_spec is not None and request.load_spec.can_load:
-                    session = self.io.begin(self._plans(request, writing=False), writing=False)
+                    plans = self._plans(request, writing=False)
+                    try:
+                        session = self.io.begin(plans, writing=False)
+                    except (RuntimeError, OSError):
+                        if not self.layerwise:
+                            raise
+                        logger.exception("Shared pool layerwise GET failed for %s", request.req_id)
+                        self._record_failed_load(request)
+                        continue
+                    if self.layerwise:
+                        # With deferred save finalization, worker metadata is
+                        # collected before finish_step(). Report at copy time.
+                        session.on_read_failure = partial(self._record_failed_load, request)
                     self.loads.append((request, session))
                     if not self.layerwise:
                         self.io.copy(session)
@@ -923,6 +950,9 @@ class SharedPoolTransfer:
             self._drain_prefetch()
             self.drain_saves()
             for request, session in self.loads:
+                if session.read_failed:
+                    self.io.abort(session)
+                    continue
                 self.io.finish(session)
                 if session.logical_read_segments:
                     logger.info(
@@ -941,10 +971,14 @@ class SharedPoolTransfer:
             for request, session in self.saves:
                 if not self.layerwise:
                     self.io.copy(session)
-                self.io.finish(session)
+                if self.layerwise and request.req_id in self.worker.load_failures.affected:
+                    # Release the pin without publishing incomplete objects.
+                    self.io.abort(session)
+                else:
+                    self.io.finish(session)
+                    logger.info("Ascend shared PUT req=%s objects=%d", request.req_id, len(session.plans))
                 if request.event_id is not None:
                     self.completed_events[request.event_id] = 1
-                logger.info("Ascend shared PUT req=%s objects=%d", request.req_id, len(session.plans))
         finally:
             self._abort_all()
 

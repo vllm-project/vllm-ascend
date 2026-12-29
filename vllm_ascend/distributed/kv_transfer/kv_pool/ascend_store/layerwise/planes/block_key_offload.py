@@ -9,7 +9,6 @@ read. The worker tracks them by the existing request ID.
 
 from __future__ import annotations
 
-from copy import copy
 from typing import TYPE_CHECKING, NamedTuple
 
 from vllm.logger import logger
@@ -23,7 +22,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     get_partial_block_index,
     sliding_window_pages,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.block_key import selected
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.block_key import (
+    make_group_view,
+    selected,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
     block_hash_to_str,
@@ -262,13 +264,7 @@ def prepare_offload_sessions(
         aligned = cached // worker.cache_transfer_granularity * worker.cache_transfer_granularity
         masks = worker._compute_reachable_load_masks(request, aligned)
         for group in groups:
-            view = copy(request)
-            view.transfer.load_block_keys = []
-            view.transfer.load_keys = []
-            view.transfer.save_block_keys = []
-            view.partial_block_index = None
-            view.transfer.save_last_block_key = view.transfer.load_last_block_key = None
-            view.transfer.load_key_block_offset = 0
+            view = make_group_view(request, group)
             hashes = get_block_hashes(request.block_hashes, worker.grouped_block_size[group], worker.hash_block_size)
             mask = masks[group] if masks is not None else None
             has_live_window = _num_retained_tokens(worker, group) is not None
@@ -286,6 +282,9 @@ def prepare_offload_sessions(
     try:
         worker._open_layerwise_get_sessions(get_slots)
         worker._check_hybrid_load_errors()
+        failures = getattr(worker, "load_failures", None)
+        if failures is not None and failures.affected:
+            put_slots = [slot for slot in put_slots if slot[0].req_id not in failures.affected]
         _open_puts(worker, put_slots)
         for views in groups.values():
             for view in views:

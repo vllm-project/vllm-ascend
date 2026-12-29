@@ -1,0 +1,8 @@
+pr: 27471
+entries:
+  - category: bugfix
+    text: >-
+      AscendStore now applies `kv_load_failure_policy` when a layerwise KV
+      read fails for a running request, even if the current step has no new
+      external cache hit. Affected requests can fail or recompute without
+      stopping the engine.

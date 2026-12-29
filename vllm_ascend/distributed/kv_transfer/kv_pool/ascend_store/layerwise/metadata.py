@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Sequence
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import torch
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionLoadGate
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -35,6 +36,82 @@ class StoreLayerTask:
     io: MemcacheStoreLayoutIO
     sessions: tuple[StoreIOSession, ...]
     owners: frozenset[str]
+
+
+class _BlockedWrites(NamedTuple):
+    request_ids: frozenset[str] = frozenset()
+    block_ids: tuple[frozenset[int], ...] = ()
+    gvas: frozenset[int] = frozenset()
+    save_keys: frozenset[str] = frozenset()
+
+    def including(self, owners: list[ReqMeta], num_groups: int) -> _BlockedWrites:
+        blocks = [set(ids) for ids in self.block_ids] or [set() for _ in range(num_groups)]
+        gvas = set(self.gvas)
+        keys = set(self.save_keys)
+        for req in owners:
+            for dest, ids in zip(blocks, req.block_ids_by_group):
+                dest.update(ids)
+            # GVA deduplication gives only one owner a write address.
+            # A healthy writer can share a source page with a failed request.
+            transfer = req.transfer
+            if transfer.save_keys:
+                keys.update(transfer.save_keys)
+                for targets in transfer.block_gvas_by_group_np or ():
+                    gvas.update(targets[targets > 0].tolist())
+                gvas.update(addr for addr in transfer.partial_save_gva_per_group if addr > 0)
+        return _BlockedWrites(
+            request_ids=self.request_ids.union(req.req_id for req in owners),
+            block_ids=tuple(frozenset(ids) for ids in blocks),
+            gvas=frozenset(gvas),
+            save_keys=frozenset(keys),
+        )
+
+
+class LayerwiseLoadFailures:
+    """Track failed GETs for one step and suppress dependent writes.
+
+    Only failed pages are reported. Affected requests must skip writes in
+    every group, including writes already queued before the failure.
+    """
+
+    def __init__(self, requests: list[ReqMeta], num_groups: int):
+        self._requests = requests
+        self._num_groups = num_groups
+        self.invalid: tuple[set[int], ...] = ()
+        self.blocked = _BlockedWrites()
+        self._lock = threading.Lock()
+
+    @property
+    def affected(self) -> frozenset[str]:
+        return self.blocked.request_ids
+
+    def record(self, group: int, block_ids: Iterable[int]) -> None:
+        bad = set(block_ids)
+        bad.discard(NULL_BLOCK_ID)
+        if not bad:
+            return
+        with self._lock:
+            if not self.invalid:
+                self.invalid = tuple(set() for _ in range(self._num_groups))
+            self.invalid[group].update(bad)
+
+            # A deduplicated GET can supply the same page to several requests.
+            owners = [
+                req
+                for req in self._requests
+                if req.req_id not in self.affected
+                and group < len(req.block_ids_by_group)
+                and not bad.isdisjoint(req.block_ids_by_group[group])
+            ]
+            if owners:
+                # Publish one immutable snapshot for the sender's queued layers.
+                self.blocked = self.blocked.including(owners, self._num_groups)
+
+    def take_invalid_blocks(self) -> tuple[set[int], ...]:
+        # Report once. Queued saves still need this step's write exclusions.
+        with self._lock:
+            invalid, self.invalid = self.invalid, ()
+            return invalid
 
 
 @dataclass(frozen=True)
@@ -197,6 +274,14 @@ class SharedBlockData:
     block_keys: list[str] | None = None
     save_keys: list[str] = field(default_factory=list)
     load_keys: list[str] = field(default_factory=list)
+
+    def without_gvas(self, blocked: frozenset[int]) -> SharedBlockData:
+        """Filter write destinations without changing later layers' shared arrays."""
+        assert self.block_gvas_arr is not None
+        keep = ~np.isin(self.block_gvas_arr, list(blocked))
+        if keep.all():
+            return self
+        return replace(self, block_ids_arr=self.block_ids_arr[keep], block_gvas_arr=self.block_gvas_arr[keep])
 
 
 @dataclass
