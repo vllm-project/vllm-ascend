@@ -38,6 +38,8 @@ preprocesses only the selected items, so resize/patchify/normalize run exactly
 once per item no matter how many sub-batches or capture paths consume it.
 """
 
+from collections import defaultdict
+
 import torch
 import torch.nn.functional as F
 from PIL import Image
@@ -231,25 +233,46 @@ class _AscendVLPreprocessMixin:
     def _device_do_normalize(self) -> bool:
         return bool(self.model_config.multimodal_config.mm_device_do_normalize)
 
-    def _resize_and_patchify(self, image_input, grid_thw):
-        """Flat raw uint8 -> per-image resize -> patchify -> concat patches."""
-        # Upload the uint8 payload once and upcast in a single vectorized op:
-        # CANN's antialias bicubic kernel rejects uint8 anyway (the float
-        # kernel differs slightly from the HF/PIL one), and one cast kernel
-        # beats one per image inside the loop.
+    def _resize_images(self, image_input, grid_thw):
+        """Flat raw uint8 -> list of resized (C, rh, rw) FP32 images.
+
+        Upload the uint8 payload once and upcast in a single vectorized op:
+        CANN's antialias bicubic kernel rejects uint8 anyway (the float
+        kernel differs slightly from the HF/PIL one), and one cast kernel
+        beats one per image inside the loop.
+
+        Images sharing both the source (H, W) and the target (rh, rw) are
+        grouped into one batched ``F.interpolate`` call. Each sample is
+        computed independently by the kernel, so the result is identical to
+        resizing them one by one while cutting kernel launches for
+        homogeneous batches (e.g. multiple requests with the same resolution).
+        """
         flat = image_input["pixel_values"].to(self.visual.device, non_blocking=True).float()
         hw_list = image_input["image_hw"].tolist()
-        c, ps, tps, ms = self._c, self._ps, self._tps, self._ms
+        c, ps = self._c, self._ps
         sizes = [c * h * w for h, w in hw_list]
         chunks = flat.split(sizes) if sizes else []
-        patches = []
-        for chunk, (h, w), (_, gh, gw) in zip(chunks, hw_list, grid_thw.tolist()):
-            img = chunk.reshape(1, c, h, w)
+        groups: dict[tuple[int, int, int, int], list[tuple[int, torch.Tensor]]] = defaultdict(list)
+        for idx, (chunk, (h, w), (_, gh, gw)) in enumerate(zip(chunks, hw_list, grid_thw.tolist())):
+            groups[(h, w, gh * ps, gw * ps)].append((idx, chunk.reshape(1, c, h, w)))
+        resized: list[torch.Tensor | None] = [None] * len(chunks)
+        for (_, _, rh, rw), items in groups.items():
             # bicubic + antialias reproduces HF/PIL resize (cosine sim
             # 0.999996); clamp+round replicate the original uint8
             # quantization.
-            img = F.interpolate(img, size=[gh * ps, gw * ps], mode="bicubic", align_corners=False, antialias=True)
-            img = img.clamp(0, 255).round().squeeze(0)
+            batch = torch.cat([img for _, img in items], dim=0) if len(items) > 1 else items[0][1]
+            out = F.interpolate(batch, size=[rh, rw], mode="bicubic", align_corners=False, antialias=True)
+            out = out.clamp(0, 255).round()
+            for j, (idx, _) in enumerate(items):
+                resized[idx] = out[j] if len(items) > 1 else out[0]
+        return resized
+
+    def _patchify_images(self, resized, grid_thw):
+        """List of (C, rh, rw) images -> concatenated (gh*gw, C*tps*ps*ps) patches."""
+        c, tps, ps, ms = self._c, self._tps, self._ps, self._ms
+        patch_dim = c * tps * ps * ps
+        patches = []
+        for img, (_, gh, gw) in zip(resized, grid_thw.tolist()):
             # patchify: (C, rh, rw) -> (gh*gw, C*tps*ps*ps), HF layout.
             # Drop the batch dim before unsqueeze/expand: keeping it (as HF's
             # batched patchify does) creates a 9-D tensor, which CANN rejects
@@ -257,11 +280,15 @@ class _AscendVLPreprocessMixin:
             x = img.reshape(c, gh // ms, ms, ps, gw // ms, ms, ps)
             x = x.permute(1, 4, 2, 5, 0, 3, 6)
             x = x.unsqueeze(5).expand(-1, -1, -1, -1, -1, tps, -1, -1)
-            patches.append(x.reshape(gh * gw, c * tps * ps * ps))
+            patches.append(x.reshape(gh * gw, patch_dim))
         if not patches:
             # Empty batch (e.g. profiling with no images): torch.cat([]) raises.
-            return flat.new_empty((0, c * tps * ps * ps))
+            return torch.empty((0, patch_dim), dtype=torch.float32, device=self.visual.device)
         return torch.cat(patches)
+
+    def _resize_and_patchify(self, image_input, grid_thw):
+        """Flat raw uint8 -> per-image resize -> patchify -> concat patches."""
+        return self._patchify_images(self._resize_images(image_input, grid_thw), grid_thw)
 
     def _parse_and_validate_image_input(self, **kwargs):
         pixel_values = kwargs.pop("pixel_values", None)
