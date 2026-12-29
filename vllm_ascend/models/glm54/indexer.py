@@ -5,6 +5,7 @@ from dataclasses import replace
 
 import torch
 import torch_npu
+from vllm.config import VllmConfig
 
 from vllm_ascend.attention.indexer import (
     AscendSFAIndexerBackend,
@@ -13,8 +14,12 @@ from vllm_ascend.attention.indexer import (
     QLIMetadataConfig,
     get_qli_metadata,
 )
+from vllm_ascend.device import hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.models.glm54 import flashinfer
+from vllm_ascend.models.glm54.config import GLM54_MTP_TYPE
 from vllm_ascend.models.glm54.quantization import configure_indexer_wk
+from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
 
 # validate_glm54_config enforces this shape for MXFP8. The metadata producer
 # and the native fallback must agree even when capture skips CATLASS.
@@ -98,6 +103,27 @@ class Glm54IndexerBackend(AscendSFAIndexerBackend):
         self.indexer_select = None
         if self.enable_sparse_li_mxfp8 and flashinfer.load_qli() is not None:
             self.indexer_select = flashinfer.QliSelector()
+
+    def _resolve_cache_quantization(self, vllm_config: VllmConfig) -> tuple[bool, bool]:
+        quant = vllm_config.quant_config
+        if (
+            vllm_config.model_config.hf_config.model_type != GLM54_MTP_TYPE
+            or quant is None
+            or quant.get_name() != ASCEND_QUANTIZATION_METHOD
+        ):
+            return super()._resolve_cache_quantization(vllm_config)
+        # The target's expanded layer IDs cannot identify the physical predictor.
+        description = getattr(quant, "quant_description", None)
+        if not isinstance(description, dict):
+            return False, False
+        prefix = self.k_cache.prefix.removesuffix(".k_cache")
+        quant_type = description.get(f"{prefix}.quant_type", description.get(f"{prefix}.wq_b.weight"))
+        dtype = vllm_config.attention_config.indexer_kv_dtype
+        c8 = dtype in ("int8", "fp8") and quant_type in ("INT8_DYNAMIC", "W8A8_MXFP8")
+        if dtype == "int8" and quant_type == "W8A8_DYNAMIC":
+            c8 = hardware_profile.get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+        c4 = dtype == "mxfp4" and quant_type == "W8A8_MXFP8"
+        return c8, c4
 
     @property
     def enable_sparse_li_quant(self) -> bool:
