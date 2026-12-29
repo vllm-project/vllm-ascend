@@ -19,6 +19,7 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm_ascend.attention import indexer as indexer_module
 from vllm_ascend.attention import sfa_v1
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata
+from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
 from vllm_ascend.attention.utils import PreprocessType
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
@@ -92,7 +93,7 @@ def config():
     )
 
 
-@pytest.mark.parametrize("field", ["enforce_eager", "pp", "tp_heads", "quant", "mtp", "pd", "dtype", "cache", "dbo"])
+@pytest.mark.parametrize("field", ["enforce_eager", "pp", "tp_heads", "quant", "spec", "pd", "dtype", "cache", "dbo"])
 def test_unsupported_execution_is_rejected(field):
     value = config()
     if field == "enforce_eager":
@@ -103,7 +104,7 @@ def test_unsupported_execution_is_rejected(field):
         value.parallel_config.tensor_parallel_size = 3
     elif field == "quant":
         value.quant_config = object()
-    elif field == "mtp":
+    elif field == "spec":
         value.speculative_config = object()
     elif field == "pd":
         value.kv_transfer_config = SimpleNamespace(kv_connector="OtherConnector")
@@ -117,7 +118,7 @@ def test_unsupported_execution_is_rejected(field):
         validate_glm54_config(value)
 
 
-@pytest.mark.parametrize("mode", ["hisparse", "pcp", "dcp", "eplb", "mtp", "pd"])
+@pytest.mark.parametrize("mode", ["hisparse", "pcp", "dcp", "eplb", "eagle", "pd"])
 def test_text_model_rejects_unsupported_runtime_modes(mode):
     value = config()
     if mode == "hisparse":
@@ -128,12 +129,18 @@ def test_text_model_rejects_unsupported_runtime_modes(mode):
         value.parallel_config.decode_context_parallel_size = 2
     elif mode == "eplb":
         value.parallel_config.enable_eplb = True
-    elif mode == "mtp":
-        value.speculative_config = SimpleNamespace(method="mtp")
+    elif mode == "eagle":
+        value.speculative_config = SimpleNamespace(method="eagle")
     else:
         value.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
     with pytest.raises(ValueError, match="GLM-5.4"):
         validate_glm54_config(value)
+
+
+def test_mtp_is_supported():
+    value = config()
+    value.speculative_config = SimpleNamespace(method="mtp")
+    assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
 
 
 def test_model_rejects_moe_sequence_parallelism_after_platform_setup():
@@ -310,11 +317,35 @@ def test_mxfp8_indexer_wk_decodes_scale_and_preserves_reload_storage(monkeypatch
     torch.testing.assert_close(wk.weight_scale, encoded)
 
 
+def make_sfa_impl(monkeypatch, vllm_config, kv_b_proj, *, hisparse=False):
+    def init(self):
+        self.vllm_config = vllm_config
+        self.kv_b_proj = kv_b_proj
+        self.use_index_cache = False
+        self.c8_cache_dtype = torch.float8_e4m3fn
+        self.num_heads = 1
+
+    base = AscendHiSparseImpl if hisparse else sfa_v1.AscendSFAImpl
+    monkeypatch.setattr(base, "__init__", init)
+    return glm54_attention.Glm54HiSparseSFABackend.get_impl_cls()() if hisparse else Glm54SFAImpl()
+
+
+@pytest.mark.parametrize(
+    "draft,share,hisparse", [(True, True, False), (True, True, True), (True, False, False), (False, True, False)]
+)
+def test_only_mtp_retains_topk_for_iteration_sharing(monkeypatch, draft, share, hisparse):
+    cfg = config()
+    text = cfg.model_config.hf_config
+    text.index_share_for_mtp_iteration = share
+    if draft:
+        cfg.model_config.hf_config = glm54_config.get_glm54_mtp_config(text)
+    impl = make_sfa_impl(monkeypatch, cfg, nn.Module(), hisparse=hisparse)
+    assert impl.use_index_cache == (draft and share)
+
+
 @pytest.mark.parametrize("excluded", [True, False])
 @pytest.mark.parametrize("hisparse", [False, True])
 def test_mxfp8_kv_b_proj_is_dense_before_sfa_absorption(monkeypatch, excluded, hisparse):
-    from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
-
     layer = nn.Module()
     weight = torch.arange(-4, 4).repeat_interleave(32).reshape(4, 64).to(torch.float8_e4m3fn)
     scale = torch.tensor([[125, 127], [128, 126], [129, 128], [126, 127]], dtype=torch.uint8)
@@ -326,15 +357,7 @@ def test_mxfp8_kv_b_proj_is_dense_before_sfa_absorption(monkeypatch, excluded, h
         layer.quant_method = projection(AscendW8A8MXFP8DynamicLinearMethod).quant_method
         layer.quant_method.quant_method.group_size = 32
         layer.weight_scale = nn.Parameter(scale, requires_grad=False)
-    base = AscendHiSparseImpl if hisparse else sfa_v1.AscendSFAImpl
-
-    def init_projection(self):
-        self.kv_b_proj = layer
-        self.c8_cache_dtype = torch.float8_e4m3fn
-        self.num_heads = 1
-
-    monkeypatch.setattr(base, "__init__", init_projection)
-    impl = glm54_attention.Glm54HiSparseSFABackend.get_impl_cls()() if hisparse else Glm54SFAImpl()
+    impl = make_sfa_impl(monkeypatch, config(), layer, hisparse=hisparse)
     if excluded:
         assert isinstance(layer.quant_method, AscendUnquantizedLinearMethod)
     else:

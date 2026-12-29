@@ -10,6 +10,7 @@ import torch_npu  # noqa: F401
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
+from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention
 from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import attend_compact_c8
 from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import gather_packed_c8_rows
 from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import _use_hy4_qsfa, c8_sparse_attention
@@ -306,7 +307,8 @@ def test_hy4_raw_paged_decode_matches_compact_pipeline(slots, block, columns):
         scale,
         fuse_metadata=True,
     )
-    actual = torch.ops._C_ascend.npu_hy4_kv_quant_sparse_flash_attention(
-        query, cache.view(-1, block, 1, 1000), positions.unsqueeze(2), sink, scale, None, block_table=table
-    )
-    torch.testing.assert_close(actual.flatten(0, 1), expected, rtol=0, atol=0)
+    layer = SimpleNamespace(learnable_sink_param=sink, scale=scale, cache_width=cache.size(1))
+    selected = positions.long() if slots == 1 else positions
+    actual = AscendHYV4FlashAttention.attend_paged_c8(layer, query.flatten(0, 1), cache, table, block, selected)
+    assert actual is not None
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

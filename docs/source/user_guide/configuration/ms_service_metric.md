@@ -63,7 +63,7 @@ The hooks run in several processes, so the samples have to be written to a direc
 
 ### Environment Preparation
 
-- vLLM-Ascend is installed and the inference service can be started. Refer to [Quick Start](../getting_started/quick_start.md).
+- vLLM-Ascend is installed and the inference service can be started. Refer to [Quick Start](../../getting_started/quick_start.md).
 - `ms_service_metric` is installed. Install it from the gitcode master source, which is the only build that includes provider discovery and therefore the Ascend-configured series:
 
   ```bash
@@ -280,7 +280,7 @@ Keep configurations and handlers aligned with the vLLM Ascend implementation. A 
 
 ## FAQs
 
-**For general installation, environment, and deployment issues, please refer to the [Public FAQ](../faqs.md). The following only includes troubleshooting issues specific to this feature.**
+**For general installation, environment, and deployment issues, please refer to the [Public FAQ](../../faqs.md). The following only includes troubleshooting issues specific to this feature.**
 
 ### Issue 1: Process Count is 0 and no MS metrics are recorded
 

@@ -171,6 +171,10 @@ a3-560t:
         os: linux-aarch64-a3-800i-16
         config_file_path: DeepSeek-V4-Flash-DSpark-BF16-A3.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
+      - name: DeepSeek-V4.1-Flash-BF16-top32-A3
+        os: linux-aarch64-a3-800i-16
+        config_file_path: DeepSeek-V4.1-Flash-BF16-top32-A3.yaml
+        config_base_path: tests/SIT/cases/models/configs/DeepSeek
       - name: MiniMax-M3-BF16-A3
         os: linux-aarch64-a3-800i-16
         config_file_path: MiniMax-M3-BF16-A3.yaml
@@ -282,6 +286,10 @@ a5:
       - name: kv-pool-qwen38-27b-w8a8-mxfp8-a5
         os: linux-a5-1
         tests: tests/SIT/cases/features/kv_pool/test_qwen38_27b_w8a8_mxfp8_a5.py
+      # A5 single-node KV-pool A/B case (memcache file-tier3 store/readback + eviction).
+      - name: kv-pool-qwen38-27b-w8a8-mxfp8-memcache-a5
+        os: linux-a5-1
+        tests: tests/SIT/cases/features/kv_pool/test_qwen38_27b_w8a8_mxfp8_memcache_a5.py
       - name: Kimi-K3-W4A8-E256-A5-GSM8K-First100
         os: linux-a5-8
         config_file_path: Kimi-K3-W4A8-E256-A5.yaml
