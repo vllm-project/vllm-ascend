@@ -1,4 +1,4 @@
-# qsa_sigmoid_mul_ / qsa_sigmoid_mul_out / qsa_masked_sigmoid_mul_out
+# qsa_sigmoid_mul_/ qsa_sigmoid_mul_out / qsa_masked_sigmoid_mul_out
 
 ## Description
 
@@ -17,8 +17,8 @@
   2. **Generalized row-tile mode (`FLAT = False`)**: Used when `rows < 128` (decode / MTP), inputs are strided or non-view-flattenable 3D slices (`NDIM_3 = True`), `width > 8192` (`MULTI_COL = True`), or `HAS_VISIBLE = True`. Launches `cdiv(rows, BLOCK_ROWS)` programs (`num_warps = 8`), supporting dense 2D inner dims (`UNIT_INNER = True`), general 2D inner strides, in-place 3D `[rows, heads, head_dim]` slice strides `(s_r, s_h, s_d)`, and multi-tile wide rows (`width > 8192`) directly in Triton without any PyTorch fallback.
 - **Supported modes**: FP16, BF16, and FP32 NPU tensors, eager execution and NPU graph capture/replay.
 - **Production callers**:
-  - Non-C8 QSA hotpath (`BF16`, `MXFP4`): `AscendQwen4ExpQSAAttention.forward` in `vllm_ascend/models/qwen4_exp/qsa.py` calls `torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_` in place with physical `rows`.
-  - C8 fused-gate hotpath (`INT8_C8`, `MXFP8_C8` via `_can_fuse_c8_output_gate`): `AscendQwen4ExpQSAAttention.forward` skips the standalone post-attention gate launch and passes `gate_out` into `AscendQSAImpl._dispatch_qsa`, which invokes `qsa_sigmoid_mul_out` directly on separate Union GBSA prefill result buffers and `qsa_masked_sigmoid_mul_out` inside `qsa_gbsa_attention` on C8 decode/GBSA outputs.
+    - Non-C8 QSA hotpath (`BF16`, `MXFP4`): `AscendQwen4ExpQSAAttention.forward` in `vllm_ascend/models/qwen4_exp/qsa.py` calls `torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_` in place with physical `rows`.
+    - C8 fused-gate hotpath (`INT8_C8`, `MXFP8_C8` via `_can_fuse_c8_output_gate`): `AscendQwen4ExpQSAAttention.forward` skips the standalone post-attention gate launch and passes `gate_out` into `AscendQSAImpl._dispatch_qsa`, which invokes `qsa_sigmoid_mul_out` directly on separate Union GBSA prefill result buffers and `qsa_masked_sigmoid_mul_out` inside `qsa_gbsa_attention` on C8 decode/GBSA outputs.
 
 ## Parameters
 
