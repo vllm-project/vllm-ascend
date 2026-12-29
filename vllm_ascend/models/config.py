@@ -32,6 +32,10 @@ def register_model_configs() -> None:
 
         from vllm_ascend.models.glm_moe_dsa_config import AscendGlmMoeDsaConfig
 
+        # TODO(vllm-project/vllm#71466): GLM DSA defaults to Q replication under DCP
+        # on non-ROCm platforms, including unsupported Ascend SFA and LoRA paths.
+        # Remove this registration and AscendGlmMoeDsaConfig once upstream skips
+        # that default on unsupported paths and preserves explicit Q_PROJ overrides.
         register_model_config("GlmMoeDsaForCausalLM", AscendGlmMoeDsaConfig)
 
 
