@@ -1,0 +1,11 @@
+pr: 29189
+entries:
+  - category: feature
+    model: DeepSeek-V4.1-Flash
+    hardware: [A5]
+    text: >-
+      Users on 28-core Ascend 950DT devices can now run DeepSeek V4.1 fused
+      hyper-connections and W4A8/W4A4 MegaMoE through FlashInfer-Ascend and
+      DeepEP with no new CLI flags or environment variables. Install compatible
+      FlashInfer-Ascend, DeepEP, and Ascend DeepGEMM wheels; 32/36-core Ascend
+      950 devices and W8A8MXFP MegaMoE deployments remain unchanged.
