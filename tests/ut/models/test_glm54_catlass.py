@@ -5,6 +5,7 @@ import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from weakref import ref
 
 import torch
 
@@ -131,13 +132,18 @@ class TestGlm54Catlass(unittest.TestCase):
             npu.is_current_stream_capturing.return_value = False
             eager = run(host)
             self.assertIsNone(launch.call_args.kwargs["keepalive"])
+            torch.testing.assert_close(launch.call_args.args[0], torch.cat((self.query, self.rope), dim=-1))
             npu.is_current_stream_capturing.return_value = True
+            launch.return_value = torch.nn.functional.pad(result, (0, 0, 0, 56))
             replay = run(host)
             result.zero_()
+            launch.return_value.zero_()
             torch.testing.assert_close(eager, self.query)
             torch.testing.assert_close(replay, self.query)
             args, kwargs = launch.call_args
-            torch.testing.assert_close(args[0], torch.cat((self.query, self.rope), dim=-1))
+            self.assertEqual(args[0].shape, (3, 64, 576))
+            torch.testing.assert_close(args[0][:, :8], torch.cat((self.query, self.rope), dim=-1))
+            self.assertFalse(args[0][:, 8:].any())
             self.assertEqual(args[1:3], (host.data_ptr(), 256))
             self.assertEqual(args[3].data_ptr(), self.history.data_ptr())
             self.assertEqual(args[3].shape, (3, 128, 1, 656))
@@ -160,6 +166,50 @@ class TestGlm54Catlass(unittest.TestCase):
             self.assertEqual(native.call_count, 2)
             torch.testing.assert_close(native.call_args.kwargs["overlap_inputs"][0], bitmap)
             impl._qsfa_op.assert_not_called()
+
+    @patch.object(catlass, "_supported_query", return_value=True)
+    def test_gather_capture_releases_launch_tensors_and_keeps_executor(self, _):
+        host = torch.zeros(256, 1, 656, dtype=self.history.dtype)
+        query = self.query.repeat(1, 8, 1)
+        rope = self.rope.repeat(1, 8, 1)
+        executor = Mock()
+        compiled = ref(executor)
+        temporaries = []
+
+        def launch(packed, *args, keepalive, **kwargs):
+            out = packed[..., :512].contiguous()
+            if keepalive is not None:
+                scratch = torch.empty(16)
+                temporaries.extend(map(ref, (packed, out, scratch)))
+                # Exercise both the flattened and cached launch payloads. Even
+                # keeping only the argument tuple can indirectly retain storage.
+                inputs = (packed, out, scratch)
+                keepalive.append(packed)
+                keepalive.extend((out, inputs) if packed.shape[0] == 1 else (out, scratch, *inputs))
+                keepalive.extend((compiled(), (packed, scratch)))
+            return out
+
+        gather = catlass.QSFAGather(launch)
+
+        def run(rows, binding):
+            plan = torch.zeros(rows, catlass.gather_plan_width(2048), dtype=torch.int32)
+            return gather(query[:rows], rope[:rows], self.history, self.slots[:rows], plan, binding, 0.0625)
+
+        with patch.object(catlass.torch, "npu", create=True) as npu:
+            for rows in (3, 1, 3):
+                npu.is_current_stream_capturing.return_value = False
+                run(rows, host)
+                npu.is_current_stream_capturing.return_value = True
+                result = run(rows, host)
+                torch.testing.assert_close(result, query[:rows])
+                self.assertTrue(all(t() is None for t in temporaries))
+            del executor
+            self.assertIsNotNone(compiled())
+            self.assertEqual(len(gather._graph_executors), 1)
+            replacement = host.clone()
+            self.assertIsNone(run(3, replacement))
+            self.assertIsNone(compiled())
+            self.assertIsNone(run(1, replacement))
 
     @patch.object(catlass, "_supported_query", return_value=True)
     def test_prefetched_follower_uses_resident_qsfa(self, _):

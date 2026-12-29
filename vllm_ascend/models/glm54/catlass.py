@@ -81,7 +81,7 @@ class QSFAGather:
         self.gather_qsfa_kernel = gather_qsfa_kernel
         self._host_cache_ref: ReferenceType[torch.Tensor] | None = None
         self._warmed_row_counts: set[int] = set()
-        self._graph_keepalive: list = []
+        self._graph_executors: dict[int, Callable] = {}
 
     def __call__(self, q, rope, cache, slots, plan, host_cache, scale):
         if not _supported_query(q, rope):
@@ -116,7 +116,7 @@ class QSFAGather:
             # Rebinding invalidates the old graphs. Never reuse their warmup state or buffers.
             self._host_cache_ref = ref(host_cache)
             self._warmed_row_counts.clear()
-            self._graph_keepalive.clear()
+            self._graph_executors.clear()
         if capturing and rows not in self._warmed_row_counts:
             return None
 
@@ -125,10 +125,13 @@ class QSFAGather:
         gather_plan = plan.view(-1)[native_plan(plan, GLM54_INDEX_TOPK).numel() :]
         host_indices, device_slots, miss_counts = gather_plan.split((slot_count, slot_count, rows))
         host_indices, device_slots = host_indices.view_as(slots), device_slots.view_as(slots)
-        # Use the wheel's graph launch directly inside the caller's ACLGraph.
-        # Keep padded queries, scratch, outputs and executors alive across DSL cache eviction.
+        # A fresh, full-width query makes the address-keyed launch miss the eager
+        # cache. In particular, TP8 must not borrow the wheel's evictable pad
+        # buffer. Query, output and scratch then all come from the graph pool.
+        query = _pack_query(q, rope) if capturing else torch.cat((q, rope), dim=-1)
+        keepalive = [] if capturing else None
         out = self.gather_qsfa_kernel(
-            torch.cat((q, rope), dim=-1),
+            query,
             host_cache.data_ptr(),
             host_cache.shape[0],
             hot_pages,
@@ -138,10 +141,18 @@ class QSFAGather:
             softmax_scale=scale,
             sparse_mode=0,
             decode_batch=True,
-            keepalive=self._graph_keepalive if capturing else None,
+            keepalive=keepalive,
         )
-        if not capturing:
+        if keepalive is None:
             self._warmed_row_counts.add(rows)
+        else:
+            # Replay needs the compiled kernel after DSL cache eviction. The
+            # launch arguments (including DLPack views) are submission-only.
+            # Retaining them would pin graph-pool blocks across layers and sizes.
+            for item in keepalive:
+                if callable(item):
+                    self._graph_executors[id(item)] = item
+            out = out[:, : q.shape[1]]
         # The DSL caches its output by input addresses. Give each caller independent storage.
         return out.clone(memory_format=torch.contiguous_format)
 
