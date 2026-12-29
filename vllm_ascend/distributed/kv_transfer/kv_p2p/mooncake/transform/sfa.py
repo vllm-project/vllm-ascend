@@ -3,7 +3,7 @@
 """SFA main-cache transforms. Indexer pages retain their normal transfer path."""
 
 from types import MappingProxyType
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import torch
 
@@ -19,7 +19,7 @@ class _SFA(KVTransform):
     source: ClassVar[str]
     target: ClassVar[str]
 
-    def layouts(self, spec, producer):
+    def layouts(self, spec: Any, producer: bool) -> tuple[tuple[Plane, ...], tuple[Plane, ...]] | None:
         if not isinstance(spec, AscendMLAAttentionSpec):
             return None
         fmt = self.source if producer else self.target
@@ -44,7 +44,7 @@ class BF16ToTQ4(_SFA):
     def __init__(self):
         self.quantizer = TurboQuantLatent()
 
-    def convert(self, *parts):
+    def convert(self, *parts: torch.Tensor) -> torch.Tensor:
         latent, rope = parts
         # Match the fused attention slot. Decode applies the latent scale
         # to the entire row, including RoPE.
@@ -59,7 +59,7 @@ class C8ToTQ4(BF16ToTQ4):
     source = "c8"
     mode = "c8_to_tq4"
 
-    def convert(self, *parts):
+    def convert(self, *parts: torch.Tensor) -> torch.Tensor:
         (rows,) = parts
         tiles = HEAD_DIM // SFA_QSFA_TILE_SIZE
         scale_bytes = tiles * torch.float32.itemsize
@@ -75,7 +75,8 @@ class BF16ToC8(_SFA):
     target = "c8"
     mode = "bf16_to_c8"
 
-    def convert(self, *parts):
+    def convert(self, *parts: torch.Tensor) -> torch.Tensor:
+        # Lazy import: keep the NPU op dependency out of module import time.
         import torch_npu
 
         latent, rope = parts

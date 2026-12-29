@@ -82,6 +82,8 @@ class TransformExecutor:
         return True
 
     def allocate(self) -> list[torch.Tensor]:
+        if not self.layers:
+            raise ValueError("kv_transform: no convertible layer is bound")
         device = next(iter(self.layers.values())).caches[0].device
         if device.type != "cpu":
             self.stream = torch.npu.Stream(device=device)
@@ -95,7 +97,7 @@ class TransformExecutor:
         return self.buffers
 
     def _warmup(self, device) -> None:
-        if device.type != "npu":
+        if device.type != "npu" or not self.layers:
             return
         if self.stream is not None:
             self.stream.synchronize()
@@ -150,7 +152,7 @@ class TransformExecutor:
             return self._pipeline(layer, local, remote, bases, strides, submit, step)
 
     def _pipeline(self, layer, local, remote, bases, strides, submit, step) -> int:
-        pending: tuple[Any, np.ndarray, np.ndarray, np.ndarray, int] | None = None
+        pending: tuple[Any, np.ndarray, np.ndarray, np.ndarray] | None = None
         index = 0
         try:
             for start in range(0, len(local), step):
@@ -187,7 +189,7 @@ class TransformExecutor:
                     ret = submit(pending[1], pending[2], pending[3]) if self.producer else 0
                     if ret < 0:
                         return ret
-                pending = (event, staging_addrs, peer_addrs, sizes, index)
+                pending = (event, staging_addrs, peer_addrs, sizes)
                 index += 1
             if pending is not None:
                 if pending[0] is not None:
