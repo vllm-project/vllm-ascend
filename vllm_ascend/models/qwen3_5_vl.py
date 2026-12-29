@@ -259,7 +259,7 @@ class _AscendVLPreprocessMixin:
             h, w = hw_list[i]
             rh, rw = grids[i][1] * ps, grids[i][2] * ps
             j = i + 1
-            while j < len(hw_list) and hw_list[j] == (h, w) and grids[j][1] * ps == rh and grids[j][2] * ps == rw:
+            while j < len(hw_list) and hw_list[j] == [h, w] and grids[j][1] * ps == rh and grids[j][2] * ps == rw:
                 j += 1
             batch = flat[offsets[i] : offsets[j]].view(j - i, c, h, w)
             # bicubic + antialias reproduces HF/PIL resize (cosine sim
