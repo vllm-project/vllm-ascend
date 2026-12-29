@@ -562,6 +562,10 @@ class MooncakeBaseConnectorScheduler:
                 request,
                 hash_block_size=self.kv_cache_config.hash_block_size,
                 lookahead=self.vllm_config.num_hash_lookahead_tokens,
+                preserve_mtp=(
+                    self.vllm_config.speculative_config is not None
+                    and self.vllm_config.speculative_config.method == "mtp"
+                ),
             )
 
     def shutdown(self) -> None:

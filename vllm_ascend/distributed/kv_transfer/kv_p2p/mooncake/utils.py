@@ -77,7 +77,9 @@ def align_swa_blocks(
     return local[resident], remote[resident]
 
 
-def truncate_request_for_prefill(request, *, hash_block_size: int | None = None, lookahead: int = 0) -> None:
+def truncate_request_for_prefill(
+    request, *, hash_block_size: int | None = None, lookahead: int = 0, preserve_mtp: bool = False
+) -> None:
     """Leave the last prompt token to D, before P performs prefix lookup.
 
     Shared by direct-transfer and pool-backed PD. Callers decide whether the
@@ -86,6 +88,10 @@ def truncate_request_for_prefill(request, *, hash_block_size: int | None = None,
     params = request.kv_transfer_params
     if params is None or params.get("_p_side_truncated") or request.num_prompt_tokens <= 1:
         return
+    if preserve_mtp:
+        from vllm_ascend.distributed.kv_transfer.mtp_held_token import preserve_mtp_held_token
+
+        preserve_mtp_held_token(request)
     if request.prompt_token_ids is not None:
         request.prompt_token_ids.pop()
     elif request.prompt_embeds is not None:
