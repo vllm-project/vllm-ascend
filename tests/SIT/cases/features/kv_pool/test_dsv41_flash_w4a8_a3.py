@@ -387,6 +387,7 @@ def _run_pd_case(case_name: str) -> None:
     kv_pool = config.kv_pool
     assert kv_pool is not None, "the PD memcache case requires a kv_pool block"
     metrics_url = str(kv_pool.config["meta"]["ock.mmc.meta_service.metrics_url"])
+    secret = POOL_SECRET
 
     def verify_tier3(runner: Any) -> None:
         """Overflow the DRAM tier, then prove the accuracy prefix is served from SSD."""
@@ -443,7 +444,7 @@ def _run_pd_case(case_name: str) -> None:
         # The accuracy prefix was the first block written to the pool, so LRU
         # eviction moved it to SSD. A fresh request may only hit via rewarm.
         tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(PD_MODEL), trust_remote_code=True)
-        prompt_ids = build_pool_accuracy_prompt(tokenizer, PD_ACCURACY_TOKENS, PD_MAX_MODEL_LEN, secret=POOL_SECRET)
+        prompt_ids = build_pool_accuracy_prompt(tokenizer, PD_ACCURACY_TOKENS, PD_MAX_MODEL_LEN, secret=secret)
         expected = expected_hit_token_count(len(prompt_ids), PD_BLOCK_SIZE, PD_LCM_BLOCK_SIZE)
         hits_before = snapshot_metrics(runner)
         outputs = runner.generate_greedy([prompt_ids], max_tokens=SECRET_ACC_MAX_TOKENS)
@@ -455,7 +456,7 @@ def _run_pd_case(case_name: str) -> None:
             tag=f"{case_name} tier3-readback",
         )
         answer = extract_pool_answer(outputs[0][1])
-        assert answer == POOL_SECRET, f"[kv_pool_tier3] case={case_name} readback answer {answer!r} != {POOL_SECRET}"
+        assert answer == secret, f"[kv_pool_tier3] case={case_name} readback answer {answer!r} != {secret}"
         after = _memcache_summary(metrics_url)
         rewarm_before = _memcache_summary_int(summary, "rewarm_bytes_total")
         rewarm_after = _memcache_summary_int(after, "rewarm_bytes_total")
@@ -488,6 +489,7 @@ def _run_pd_case(case_name: str) -> None:
         control_port=PD_CONTROL_PORT,
         block_size=PD_BLOCK_SIZE,
         accuracy_max_tokens=SECRET_ACC_MAX_TOKENS,
+        secret=secret,
         # DSpark cold/hit generation is not bit-identical across legs.
         check_output=False,
         token_identity=False,
