@@ -190,3 +190,41 @@ def test_textgr_nz_reload_preserves_addresses_without_buffer_backups(monkeypatch
     monkeypatch.setattr(hc_mod, "_textgr_decomposed_nz_supported", lambda: False)
     assert not module.prepare_textgr_nz_weights()
     assert module._textgr_nz_down is None and module._textgr_nz_up is None
+
+
+def test_310p_hc_applies_sigmoid_only_to_fallback_logits(monkeypatch):
+    from vllm.models.qwen4_exp.amd import hyperconnection
+
+    from vllm_ascend.models.qwen4_exp import hc_fused, ops
+
+    monkeypatch.setattr(hc_fused, "combine_final", ops.combine_final)
+    monkeypatch.setattr(hyperconnection, "hc_combine", ops.hc_combine)
+    module = AscendTextGatedResidual.__new__(AscendTextGatedResidual)
+    torch.nn.Module.__init__(module)
+    module.hc_count = 2
+    state = torch.zeros(1, 4)
+    block = torch.ones(1, 2)
+    logits = torch.tensor([[0.0, 2.0]])
+    weights = 2 * torch.sigmoid(logits / 2)
+    expected = weights.repeat_interleave(2, dim=1)
+
+    module._textgr_enabled = True
+    torch.testing.assert_close(module.combine(state, block, weights), expected)
+
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual", None)
+    module.prepare_textgr_weights()
+    assert not module._textgr_enabled
+    torch.testing.assert_close(module.combine(state, block, logits), expected)
+
+
+def test_hc_preserves_inactive_rows():
+    from vllm_ascend.models.qwen4_exp.ops import combine_final
+
+    x = torch.arange(12, dtype=torch.float16).view(3, 4)
+    block = torch.ones(1, 2)
+    for gate in (None, torch.ones(1, 2), torch.ones(3, 2)):
+        out = combine_final(x, block, gate, 2)
+        torch.testing.assert_close(out[0], x[0] + 1)
+        torch.testing.assert_close(out[1:], x[1:])
+    with pytest.raises(ValueError, match="active residual"):
+        combine_final(x, block, torch.ones(2, 2), 2)

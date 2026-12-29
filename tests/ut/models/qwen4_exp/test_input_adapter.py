@@ -105,7 +105,65 @@ def test_qli_read64_refreshes_paired_pages_and_falls_back_for_strided_cache():
     assert adapter._prepare_qli_read_table(layer, main, compressed, {}) is None
 
 
+def test_rotary_wrapper_310p_applies_offsets_to_query_and_key(monkeypatch):
+    monkeypatch.setattr(input_adapter, "use_qwen4_compatibility_backend", lambda: True)
+    delegate = _RotaryDelegate()
+    delegate.cos_sin_cache[1, 2:] = 1
+    monkeypatch.setattr(delegate, "_match_cos_sin_cache_dtype", lambda x: delegate.cos_sin_cache.to(x), raising=False)
+    wrapper = input_adapter._Qwen4ExpPreparedRotaryEmbedding(delegate)
+    query = torch.tensor([[1, 2, 3, 4]], dtype=torch.float16)
+    key = query * 2
+
+    wrapper.set_prepared_cos_sin(torch.zeros_like(query))
+    q, k = wrapper(torch.tensor([0]), query, key, offsets=torch.tensor([1]))
+
+    expected = torch.tensor([[-3, -4, 1, 2]], dtype=query.dtype)
+    torch.testing.assert_close(q, expected)
+    torch.testing.assert_close(k, expected * 2)
+    assert delegate.calls == 0
+
+
+@pytest.mark.parametrize("axes", [1, 3])
+def test_310p_prepared_rope_refreshes_shared_rows_without_triton(monkeypatch, axes):
+    from vllm import triton_utils
+
+    monkeypatch.setattr(triton_utils, "HAS_TRITON", False)
+    monkeypatch.setattr(input_adapter, "use_qwen4_compatibility_backend", lambda: True)
+    rotary = _RotaryDelegate()
+    rotary.cos_sin_cache = torch.arange(16 * 8).view(16, 8).float()
+    rotary.head_size = 10
+    rotary.rotary_dim = 8
+    rotary.mrope_section = [2, 1, 1]
+    layers = [AscendQwen4ExpQSAAttention() for _ in range(2)]
+    for layer in layers:
+        layer.rotary_emb = rotary
+        layer.q_norm.weight = torch.empty(1, dtype=torch.float16)
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter(layers, max_num_tokens=4)
+    q = torch.arange(40, dtype=torch.float16).view(2, 20)
+    k = q[:, :10]
+    positions = torch.arange(axes * 2).view(axes, 2).squeeze(0)
+    adapter.prepare_positions(positions, 2)
+    captured = layers[0].rotary_emb._prepared_cos_sin
+    for pos in (positions, positions + 2):
+        adapter.prepare_positions(pos, 2)
+        rows = rotary.cos_sin_cache[pos].half()
+        if axes == 3:
+            rows = torch.stack([rows[i, :, j] for j, i in enumerate([0, 1, 2, 0] * 2)], dim=-1)
+        cos, sin = rows.chunk(2, dim=-1)
+        x, y = q.view(2, 2, 10)[..., :8].chunk(2, dim=-1)
+        expected = q.view(2, 2, 10).clone()
+        expected[..., :4] = x * cos[:, None] - y * sin[:, None]
+        expected[..., 4:8] = y * cos[:, None] + x * sin[:, None]
+        for layer in layers:
+            assert layer.rotary_emb._prepared_cos_sin.data_ptr() == captured.data_ptr()
+            actual_q, actual_k = layer.rotary_emb(pos, q, k)
+            torch.testing.assert_close(actual_q, expected.flatten(1))
+            torch.testing.assert_close(actual_k, expected[:, 0])
+    assert rotary.calls == 0
+
+
 def test_rotary_wrapper_consumes_prepared_rows_without_replacing_upstream_projection(monkeypatch):
+    monkeypatch.setattr(input_adapter, "use_qwen4_compatibility_backend", lambda: False)
     delegate = _RotaryDelegate()
     wrapper = input_adapter._Qwen4ExpPreparedRotaryEmbedding(delegate)
     positions = torch.arange(2)
@@ -123,6 +181,7 @@ def test_rotary_wrapper_consumes_prepared_rows_without_replacing_upstream_projec
 
 
 def test_rotary_wrapper_preserves_delegate_fallback(monkeypatch):
+    monkeypatch.setattr(input_adapter, "use_qwen4_compatibility_backend", lambda: False)
     delegate = _RotaryDelegate()
     wrapper = input_adapter._Qwen4ExpPreparedRotaryEmbedding(delegate)
     monkeypatch.setattr(wrapper, "_can_use_prepared", lambda *args: False)
@@ -442,6 +501,8 @@ def test_model_state_prepares_padded_positions_within_rope_capacity(monkeypatch,
         model_inputs["positions"] = torch.arange(3 * (capacity + 1)).view(3, -1)
 
     monkeypatch.setattr(parent, "prepare_inputs", lambda *_: model_inputs)
+    state.skip_runner_mrope_slices = True
+
     assert state.prepare_inputs(batch, None) is model_inputs
     positions = model_inputs.get("positions", batch.positions)
     prepared = layer._qsa_prepared_cos_sin

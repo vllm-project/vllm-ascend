@@ -186,16 +186,20 @@ class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
                     else None
                 )
                 # Runs outside torch.cuda.graph / acl capture — D2H/H2D allowed.
-                prepare_inputs_to_capture(
-                    num_reqs,
-                    num_tokens,
-                    model_state,
-                    input_buffers,
-                    block_tables,
-                    attn_groups,
-                    kv_cache_config,
-                    full_cudagraph=(desc.cg_mode == CUDAGraphMode.FULL),
-                )
+                if isinstance(self, DraftQsaDecode):
+                    AscendInputBatch.make_dummy(num_reqs, num_tokens, input_buffers, max_query_len=1)
+                    block_tables.get_dummy_block_tables(num_reqs)
+                else:
+                    prepare_inputs_to_capture(
+                        num_reqs,
+                        num_tokens,
+                        model_state,
+                        input_buffers,
+                        block_tables,
+                        attn_groups,
+                        kv_cache_config,
+                        full_cudagraph=(desc.cg_mode == CUDAGraphMode.FULL),
+                    )
                 seq_ub = input_buffers.seq_lens_cpu[:num_reqs]
                 # Stable device slot buffer; content refreshed before each replay.
                 slot_tensor = self.speculator.block_tables.get_dummy_slot_mappings(num_tokens)
@@ -208,6 +212,8 @@ class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
                     step=1,
                     cg_mode=desc.cg_mode,
                 )
+                if isinstance(self, DraftQsaDecode):
+                    self.bind_rows(desc, attn_metadata)
                 # Move capture-stable attn tensors to NPU before graph begin
                 # (pageable H2D inside capture is banned).
                 device = self.speculator.device
@@ -288,5 +294,51 @@ class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
                     if captured.block_tables.data_ptr() != runtime.block_tables.data_ptr():
                         captured.block_tables.copy_(runtime.block_tables, non_blocking=True)
             ms.attn_metadata = pending_attn
+        CudaGraphManager.run_fullgraph(self, desc)
+        return self._decode_step_draft_tokens, self._decode_step_hidden_states
+
+
+class DraftQsaDecode(AutoRegressiveAclGraphManager310):
+    """Single-layer, one token per live request, dedicated draft scratch."""
+
+    def dispatch(self, num_reqs, num_tokens, *args, **kwargs):
+        desc = super().dispatch(num_reqs, num_tokens, *args, **kwargs)
+        if num_reqs != num_tokens or desc.num_tokens != num_reqs:
+            return BatchExecutionDescriptor(CUDAGraphMode.NONE, num_tokens, num_reqs)
+        return desc
+
+    def bind_rows(self, desc, metadata):
+        from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import allocate_decode_rows
+
+        if not hasattr(self, "scratch"):
+            length = self.speculator.max_model_len
+            if self.speculator.share_mtp_topk_indices:
+                # No prefill has populated the shared indices during capture.
+                self.layer.topk_indices_buffer[: self.max_num_reqs].fill_(-1)
+            self.ratio = self.layer.indexer.compress_ratio
+            self.scratch, self.rows, self.cols, self.groups = allocate_decode_rows(
+                self.max_num_reqs,
+                length,
+                self.ratio,
+                self.speculator.device,
+                layers=(self.layer,),
+            )
+        metadata[self.layer.layer_name].qsa_310_decode_inputs = self.rows.select(slice(desc.num_tokens))
+
+    def run_fullgraph(self, desc):
+        from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import stage_device_rows
+
+        spec = self.speculator
+        n = desc.num_tokens
+        stage_device_rows(
+            self.scratch[:n],
+            self.layer,
+            spec._pending_draft_attn_metadata,
+            self.cols,
+            self.groups,
+            self.ratio,
+            draft_positions=spec.input_buffers.seq_lens[:n].long() - 1,
+        )
+        logger.info_once("ACL graph replay is active for the 310P Qwen4 MTP draft decode.")
         CudaGraphManager.run_fullgraph(self, desc)
         return self._decode_step_draft_tokens, self._decode_step_hidden_states

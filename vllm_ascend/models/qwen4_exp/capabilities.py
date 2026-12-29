@@ -6,12 +6,17 @@ from importlib.util import find_spec
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 _QSA_KERNEL_BUNDLE_AVAILABLE = (
     find_spec("vllm_ascend.models.qwen4_exp.qsa_projection_quant") is not None
     and find_spec("vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache") is not None
     and find_spec("vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope") is not None
 )
+
+
+def use_qwen4_compatibility_backend() -> bool:
+    return get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_COMPATIBILITY)
 
 
 @lru_cache(maxsize=1)

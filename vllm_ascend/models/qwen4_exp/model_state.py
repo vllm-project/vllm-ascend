@@ -31,6 +31,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
+from vllm_ascend.models.qwen4_exp.capabilities import use_qwen4_compatibility_backend
 from vllm_ascend.models.qwen4_exp.input_adapter import (
     Qwen4ExpPreparedInputAdapter,
 )
@@ -173,8 +174,13 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         from .qsa import qsa_metadata_build_scope
 
         full_graph = (cudagraph_mode == CUDAGraphMode.FULL) or bool(for_capture)
-        use_triton_indexer = self._should_use_triton_indexer(input_batch, cudagraph_mode, for_capture)
+        compatibility = use_qwen4_compatibility_backend()
+        use_triton_indexer = not compatibility and self._should_use_triton_indexer(
+            input_batch, cudagraph_mode, for_capture
+        )
         with qsa_metadata_build_scope(full_graph=full_graph, use_triton_indexer=use_triton_indexer):
+            # The 310P hybrid state builds its own Mamba metadata.
+            extra = {} if compatibility else {"model_specific_attn_metadata": model_specific_attn_metadata}
             metadata = super().prepare_attn(
                 input_batch,
                 cudagraph_mode,
@@ -184,9 +190,10 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
                 kv_cache_config,
                 for_capture=for_capture,
                 ubatch_idx=ubatch_idx,
-                model_specific_attn_metadata=model_specific_attn_metadata,
+                **extra,
             )
-        self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
+        if not compatibility:
+            self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
         return metadata
 
     def _uses_global_mamba_pcp(self) -> bool:

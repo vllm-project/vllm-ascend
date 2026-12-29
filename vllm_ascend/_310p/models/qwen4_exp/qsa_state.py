@@ -1,0 +1,276 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
+import numpy as np
+import torch
+
+from .qsa_cache import _page_major_index_cache, main_pages
+from .qsa_inputs import allocate_decode_rows, decode_page_sizes, stage_device_rows
+
+
+class QSAPageState:
+    """Own graph page buffers and their per-step address updates."""
+
+    @property
+    def uses_sparse_qsa_graph(self) -> bool:
+        return getattr(self, "_uses_sparse_qsa_graph", False)
+
+    @property
+    def supports_graph_padding(self) -> bool:
+        return self._decode_graph
+
+    graph_padding_capacity = 0
+
+    def _record_capture_seq_lens(self, seq_lens: torch.Tensor) -> None:
+        super()._record_capture_seq_lens(seq_lens)
+        if self.uses_sparse_qsa_graph:
+            # A physical buffer can be shared by multiple capture sizes.
+            if not hasattr(self, "_qsa_seq_lens_by_size"):
+                self._qsa_seq_lens_by_size = {}
+            self._qsa_seq_lens_by_size.setdefault(seq_lens.numel(), {})[seq_lens.data_ptr()] = seq_lens
+
+    def _refresh_capture_seq_lens(self, runtime_seq_lens: torch.Tensor) -> None:
+        targets = getattr(self, "_qsa_seq_lens_by_size", {}).get(runtime_seq_lens.numel())
+        if targets is None:
+            super()._refresh_capture_seq_lens(runtime_seq_lens)
+        else:
+            self._copy_capture_seq_lens(runtime_seq_lens, targets)
+
+    def _validate_qsa_pages(self, batch, config):
+        """Check live manager IDs before indexing the physical cache."""
+        if getattr(self, "_page_config", None) is not config:
+            ids = {name: i for i, group in enumerate(config.kv_cache_groups) for name in group.layer_names}
+            layout = set()
+            for layer in self.qsa_prepared_input_adapter._layers:
+                if layer.layer_name not in ids:
+                    continue
+                main_capacity = min(cache.shape[0] for cache in layer.kv_cache)
+                layout.add((ids[layer.layer_name], main_pages(layer.kv_cache)[0].shape[1], 1, main_capacity))
+                indexer = layer.indexer
+                layout.add((ids[indexer.raw_key_cache.prefix], 0, 1, indexer.raw_key_cache.key_cache.shape[0]))
+                groups = _page_major_index_cache(indexer.compressed_key_cache.kv_cache)
+                layout.add(
+                    (
+                        ids[indexer.compressed_key_cache.prefix],
+                        groups.shape[1],
+                        indexer.compress_ratio,
+                        groups.shape[0],
+                    )
+                )
+            self._page_layout = layout
+            self._page_config = config
+        for idx, width, ratio, capacity in self._page_layout:
+            limit = min(config.num_blocks, capacity)
+            table = batch.block_tables_np[idx]
+            for row in range(batch.num_reqs):
+                if not batch.num_scheduled_tokens[row]:
+                    continue
+                length = int(batch.seq_lens_np[row])
+                pages = 1 if not width else max(1, (length // ratio + width - 1) // width)
+                live = table[row, :pages]
+                if length <= 0 or live.size != pages:
+                    raise ValueError(f"Invalid live QSA manager page count in group {idx}, request {row}")
+                # Small tables are cheaper to reduce as Python integers. Bound conversion for long contexts.
+                if pages <= 128:
+                    values = live.tolist()
+                    low, high = min(values), max(values)
+                else:
+                    low, high = int(live.min()), int(live.max())
+                if low <= 0 or high >= limit:
+                    raise ValueError(f"Invalid live QSA manager page in group {idx}, request {row}")
+
+    def configure_graph_padding(self, sizes, num_blocks):
+        # The smallest compatible bucket follows the previous exact size.
+        # Reserve one private page per missing row, shared across graph sizes.
+        buckets = sorted({0, *(min(n, self._graph_qsa_capacity) for n in sizes if n > 0)})
+        self.graph_padding_capacity = max((b - a - 1 for a, b in zip(buckets, buckets[1:])), default=0)
+        self._padding_base = num_blocks
+
+    def _fill_padding_rows(self, rows, width):
+        if len(rows) > self.graph_padding_capacity:
+            raise ValueError("QSA padding exceeds reserved cache pages")
+        pages = np.arange(self._padding_base, self._padding_base + len(rows), dtype=np.int64)
+        # A dummy query sees only its own position zero. Never pass PAD_SLOT_ID
+        # to index_copy_, or rely on concurrent writes to the same null page.
+        rows[:, 0] = 0
+        rows[:, 1] = pages
+        rows[:, 2] = pages * width
+        rows[:, 3:] = pages[:, None]
+
+    def _init_qsa_graph_inputs(self) -> None:
+        # vLLM may reduce max_model_len after measuring KV cache capacity.
+        # Use that final value at graph capture and keep the buffers for replay.
+        max_len = self.vllm_config.model_config.max_model_len
+        capacity = self._graph_qsa_capacity
+        self._graph_qsa_storage, self._qsa_rows, self._graph_main_columns, self._graph_group_columns = (
+            allocate_decode_rows(
+                capacity,
+                max_len,
+                self._qsa_compress_ratio,
+                self._graph_device,
+                layers=self._graph_qsa_layers,
+            )
+        )
+
+    def _stage_native_rows(self, batch, layout, layer):
+        # Reuse the runner's current gathered CPU page tables, including remaps.
+        main_idx, raw_idx, compressed_idx = layout
+        tables = batch.block_tables_np
+        count = batch.num_reqs
+        width, group_width = decode_page_sizes(layer)
+        main_width = self._graph_main_columns.numel()
+        staging = torch.empty(
+            (batch.num_tokens_after_padding, self._graph_qsa_storage.shape[1]),
+            dtype=torch.int64,
+            device="cpu",
+            pin_memory=self._graph_qsa_storage.device.type == "npu",
+        )
+        rows = staging.numpy()
+        split = 3 + main_width
+
+        def pages(dst, table, last_page):
+            dst[: last_page + 1] = table[: last_page + 1]
+            dst[last_page + 1 :] = dst[last_page]
+
+        if count < len(rows):
+            self._fill_padding_rows(rows[count:], width)
+        for row, dst in enumerate(rows[:count]):
+            pos = int(batch.seq_lens_np[row]) - 1
+            pages(dst[3:split], tables[main_idx][row], pos // width)
+            main_slot = int(dst[3 + pos // width]) * width + pos % width
+            last_group = max((pos + 1) // self._qsa_compress_ratio - 1, 0)
+            pages(dst[split:], tables[compressed_idx][row], last_group // group_width)
+            dst[:3] = pos, tables[raw_idx][row, 0], main_slot
+        self._graph_qsa_storage[: len(staging)].copy_(staging, non_blocking=True)
+
+    def _qsa_cache_names(self):
+        layers = self._graph_qsa_layers
+        return (
+            {layer.layer_name for layer in layers},
+            {layer.indexer.raw_key_cache.prefix for layer in layers},
+            {layer.indexer.compressed_key_cache.prefix for layer in layers},
+        )
+
+    @staticmethod
+    def _shared_group(names, groups):
+        """Return the one group covering every layer in a cache role."""
+        matches = [(i, overlap) for i, group in enumerate(groups) if (overlap := names & group)]
+        return matches[0][0] if len(matches) == 1 and matches[0][1] == names else None
+
+    def _validate_shared_qsa_cache_groups(self, kv_cache_config) -> None:
+        if len(self._graph_qsa_layers) < 2 or getattr(self, "_validated_qsa_cache_config", None) is kv_cache_config:
+            return
+        groups = [set(group.layer_names) for group in kv_cache_config.kv_cache_groups]
+        for role, names in zip(("main", "raw", "compressed"), self._qsa_cache_names(), strict=True):
+            if self._shared_group(names, groups) is None:
+                raise ValueError(f"310P Qwen4 Decode ACLGraph requires one shared {role} QSA cache group")
+        self._validated_qsa_cache_config = kv_cache_config
+
+    def _native_replay_layout(self, groups):
+        """Cache group indices only. Block tables can change on every replay."""
+        cached = getattr(self, "_native_qsa_layout", None)
+        if cached is not None and cached[0] is groups:
+            return cached[1]
+
+        roles = self._qsa_cache_names()
+        main, raw, compressed = roles
+        indexers = raw | compressed
+        tracked = main | indexers
+        filtered, owners = [], []
+        for items in groups:
+            owned, kept = set(), []
+            for group in items:
+                names = set(group.layer_names)
+                # Never drop a mixed group, or accept multiple metadata owners.
+                if owned & names & tracked:
+                    return None
+                owned.update(names)
+                if not names & indexers:
+                    kept.append(group)
+                elif not names <= indexers:
+                    return None
+            filtered.append(kept)
+            owners.append(owned)
+        indices = tuple(self._shared_group(names, owners) for names in roles)
+        if None in indices:
+            return None
+        layout = (filtered, *indices)
+        self._native_qsa_layout = (groups, layout)
+        return layout
+
+    def _decode_tables(self, batch, groups, replay, capture):
+        """Only replay can skip indexer metadata. Eager decode still runs Python."""
+        if self._graph_query_len > 1:
+            # Verification boundaries and accepted lengths may change on device.
+            return groups, None
+        tables = getattr(batch, "block_tables_np", None)
+        if capture or not self._graph_qsa_layers or tables is None:
+            return groups, None
+        if getattr(batch, "is_dummy", False):
+            # Dummy batches bypass the runner's single-token classification.
+            eligible = replay and not batch.is_prefilling_np.any()
+        else:
+            eligible = getattr(batch, "is_single_token_decode", False)
+        if not eligible or not (
+            0 < batch.num_reqs == batch.num_tokens <= batch.num_tokens_after_padding == batch.num_reqs_after_padding
+        ):
+            return groups, None
+        if not replay:
+            if batch.num_tokens != batch.num_tokens_after_padding or batch.num_tokens > self._graph_qsa_capacity:
+                return groups, None
+        layout = self._native_replay_layout(groups)
+        if layout is None or any(tables[i] is None for i in layout[1:]):
+            return groups, None
+        return (layout[0] if replay else groups), layout[1:]
+
+    def _prepare_qsa_inputs(self, batch, metadata, capture, tables):
+        tokens = batch.num_tokens_after_padding
+        if tokens > self._graph_qsa_capacity:
+            raise ValueError("310P Qwen4 prepared decode exceeds its configured capacity")
+        live = 0 if capture else batch.num_tokens
+
+        if self._qsa_rows is None:
+            self._init_qsa_graph_inputs()
+        if (
+            live
+            and live != tokens
+            and not (
+                live == batch.num_reqs
+                and tokens == batch.num_reqs_after_padding
+                and 0 < tokens - live <= self.graph_padding_capacity
+            )
+        ):
+            raise ValueError("Invalid padded QSA Decode layout")
+        query_len = self._graph_query_len
+        if query_len > 1:
+            if tokens == batch.num_reqs_after_padding:
+                query_len = 1
+            elif tokens != batch.num_reqs_after_padding * query_len:
+                raise ValueError("QSA verification graphs require a uniform number of queries per request")
+        if capture and query_len > 1:
+            # Dummy verification must expose at least Q valid positions per request.
+            storage = self._graph_qsa_storage[:tokens]
+            storage.zero_()
+            storage[:, 0].copy_(torch.arange(tokens, device=storage.device) % query_len)
+            storage[:, 2].copy_(storage[:, 0])
+        if live and self._graph_qsa_layers:
+            layer = self._graph_qsa_layers[0]
+            if tables is not None:
+                self._stage_native_rows(batch, tables, layer)
+            else:
+                if live < tokens:
+                    storage = self._graph_qsa_storage[live:tokens]
+                    tail = torch.empty_like(storage, device="cpu")
+                    self._fill_padding_rows(tail.numpy(), decode_page_sizes(layer)[0])
+                    storage.copy_(tail)
+
+                stage_device_rows(
+                    self._graph_qsa_storage[:live],
+                    layer,
+                    metadata,
+                    self._graph_main_columns,
+                    self._graph_group_columns,
+                    self._qsa_compress_ratio,
+                    multi_query=query_len > 1 or live > batch.num_reqs,
+                )
+        # Schedules contain per-forward tensors. Share only the stable row views.
+        return self._qsa_rows.select(slice(tokens), query_len)

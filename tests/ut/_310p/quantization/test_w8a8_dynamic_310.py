@@ -89,6 +89,40 @@ class TestAscendW8A8DynamicLinearMethod310(TestBase):
 
     @patch("torch_npu.npu_dynamic_quant", create=True)
     @patch("torch_npu.npu_quant_matmul")
+    def test_reuse_qsa_activation(self, matmul, quant):
+        from vllm_ascend._310p.models.qwen4_exp.qsa_sparse import _input_rows
+        from vllm_ascend.models.qwen4_exp.qsa_projection_quant import (
+            can_share_qsa_quant_input,
+            prepare_qsa_dynamic_quant,
+        )
+        from vllm_ascend.ops.linear import AscendQKVParallelLinear
+
+        x = torch.randn(5, 128, dtype=torch.float16)
+        values = torch.randint(-127, 128, x.shape, dtype=torch.int8)
+        scales = torch.arange(1, 6, dtype=torch.float32)
+        quant.return_value = values, scales
+        main, side = object.__new__(AscendQKVParallelLinear), MagicMock()
+        torch.nn.Module.__init__(main)
+        main.weight, main.weight_scale = side.weight, side.weight_scale
+        main.quant_method = MagicMock(quant_method=self.method)
+        self.assertIsNone(self.method.prepare_input_for_overlap(side, x))
+        self.assertIsNone(self.method.prepare_input_for_overlap(main, x[0]))
+        self.assertTrue(can_share_qsa_quant_input(x, torch.float16))
+        self.assertFalse(can_share_qsa_quant_input(x.t(), torch.float16))
+        self.assertFalse(can_share_qsa_quant_input(x[:0], torch.float16))
+        self.assertFalse(can_share_qsa_quant_input(x, torch.bfloat16))
+        prepared = prepare_qsa_dynamic_quant(main, x)
+        self.method.apply(main, prepared)
+        self.method.apply(side, _input_rows(prepared, slice(2, 4)))
+        quant.assert_called_once_with(x)
+        self.assertEqual(matmul.call_count, 2)
+        args, kwargs = matmul.call_args
+        self.assertTrue(torch.equal(args[0], values[2:4]))
+        self.assertTrue(torch.equal(kwargs["pertoken_scale"], scales[2:4]))
+        self.assertEqual(kwargs["output_dtype"], x.dtype)
+
+    @patch("torch_npu.npu_dynamic_quant", create=True)
+    @patch("torch_npu.npu_quant_matmul")
     def test_apply_310(self, mock_npu_quant_matmul, mock_npu_dynamic_quantize):
         layer = MagicMock()
         layer.weight = torch.randint(-127, 128, (256, 128), dtype=torch.int8)

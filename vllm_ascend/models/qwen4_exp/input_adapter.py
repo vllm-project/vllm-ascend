@@ -17,12 +17,13 @@ from typing import Any
 
 import torch
 
+from vllm_ascend.models.qwen4_exp.capabilities import use_qwen4_compatibility_backend
 from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
-from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import qli_padded_query_heads
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
-from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
-from .lightning_indexer import can_pair_mxfp4_indexer_pages, request_batched_decode_width
+from .gbsa import gbsa_kwargs
+from .lightning_indexer import can_pair_mxfp4_indexer_pages, lightning_indexer_kwargs, request_batched_decode_width
 from .qsa_quantization import INDEXER_HEAD_DIM, INDEXER_METADATA_FIELDS, indexer_quant_mode
 
 _QLI_READ64_MANAGER_TOKENS = 1792
@@ -76,14 +77,15 @@ class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
     ) -> bool:
         from vllm.triton_utils import HAS_TRITON
 
+        if not HAS_TRITON and not use_qwen4_compatibility_backend():
+            return False
         prepared = self._prepared_cos_sin
-        if not HAS_TRITON or prepared is None or key is None or offsets is not None:
+        if prepared is None or key is None or offsets is not None:
             return False
         if positions.ndim not in (1, 2):
             return False
         if positions.ndim == 2 and (
-            not getattr(self.delegate, "mrope_interleaved", False)
-            or getattr(self.delegate, "mrope_section", None) is None
+            not getattr(self.delegate, "mrope_interleaved", False) or not getattr(self.delegate, "mrope_section", None)
         ):
             return False
         expected_shape = (*positions.shape, self.delegate.cos_sin_cache.shape[-1])
@@ -145,7 +147,13 @@ class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
         key: torch.Tensor | None = None,
         offsets: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if self._can_use_prepared(positions, query, key, offsets):
+        can_use_prepared = self._can_use_prepared(positions, query, key, offsets)
+        if use_qwen4_compatibility_backend():
+            from vllm_ascend._310p.models.qwen4_exp.rope import apply_310p_rope
+
+            rows = self._prepared_cos_sin if can_use_prepared else None
+            return apply_310p_rope(self.delegate, positions, query, key, offsets, rows)
+        if can_use_prepared:
             if key is None:
                 raise RuntimeError("Qwen4Exp prepared RoPE requires a key tensor")
             return self._forward_prepared(positions, query, key)
@@ -161,6 +169,9 @@ class Qwen4ExpPreparedInputAdapter:
         self._max_num_tokens = max_num_tokens
         self._layers: tuple[Any, ...] = ()
         self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
+        self._rope_bindings: list[tuple[Any, Any, torch.Tensor, torch.Tensor]] = []
+        self._rope_gathers: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self._rope_shape: torch.Size | None = None
         self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
         self.register_layers(layers)
@@ -172,6 +183,7 @@ class Qwen4ExpPreparedInputAdapter:
         if not added:
             return
         self._layers = (*self._layers, *added)
+        self._rope_shape = None
         for layer in added:
             layer.is_mtp_qsa = is_draft or getattr(layer, "is_mtp_qsa", False) or layer.layer_name.startswith("mtp.")
             rotary = layer.rotary_emb
@@ -198,41 +210,62 @@ class Qwen4ExpPreparedInputAdapter:
         if not 0 <= num_tokens <= positions.shape[-1]:
             raise ValueError(f"Invalid QSA token count {num_tokens} for position length {positions.shape[-1]}")
         positions = positions[..., :num_tokens]
+        # Only the bindings are reusable. Positions change even on consecutive
+        # replays of the same graph, so always refresh each distinct table.
+        if self._rope_shape != positions.shape or any(
+            layer.rotary_emb is not rotary
+            or rotary.cos_sin_cache is not cache
+            or layer.q_norm.weight.dtype != buffer.dtype
+            or layer.q_norm.weight.device != buffer.device
+            for layer, rotary, cache, buffer in self._rope_bindings
+        ):
+            self._bind_rope_rows(positions)
+
+        for cache, rows in self._rope_gathers:
+            indices = positions.clamp(0, cache.shape[0] - 1).reshape(-1)
+            if cache.dtype == rows.dtype and cache.device == rows.device:
+                torch.index_select(cache, 0, indices, out=rows)
+            else:
+                rows.copy_(cache[indices])
+
+    def _bind_rope_rows(self, positions: torch.Tensor) -> None:
         prepared_by_cache: dict[tuple[object, ...], torch.Tensor] = {}
+        bindings = []
+        gathers = []
         layout = tuple(positions.shape[:-1])
         for layer in self._layers:
-            if getattr(layer, "is_mtp_qsa", False) or layer.layer_name.startswith("mtp."):
+            if layer.is_mtp_qsa:
                 continue
-            cache = layer.rotary_emb.cos_sin_cache
+            rotary = layer.rotary_emb
+            cache = rotary.cos_sin_cache
             weight = layer.q_norm.weight
             cache_key = (cache.data_ptr(), (*layout, cache.shape[-1]), weight.dtype, weight.device)
             buffer = prepared_by_cache.get(cache_key)
             if buffer is None:
                 storage = self._rope_buffers.get(cache_key)
                 if storage is None:
-                    # MRV2 prepares dummy inputs before entering ACL graph capture
-                    # and live inputs before replay, so storage lives outside the graph pool.
+                    # Keep addresses stable across capture, replay and batch size changes.
                     storage = weight.new_empty((math.prod(layout) * self._max_num_tokens, cache.shape[-1]))
                     self._rope_buffers[cache_key] = storage
-                # Pack the axes into consecutive rows so short batches keep the
-                # captured address and contiguous strides without padding gaps.
                 rows = storage[: positions.numel()]
-                indices = positions.clamp(0, cache.shape[0] - 1).reshape(-1)
                 # index_select can resize a mismatched out tensor and invalidate the captured address.
-                expected_shape = (indices.numel(), *cache.shape[1:])
+                expected_shape = (positions.numel(), *cache.shape[1:])
                 if rows.shape != expected_shape:
                     raise RuntimeError(f"QSA RoPE gather shape mismatch: expected {expected_shape}, got {rows.shape}")
-                if cache.dtype == rows.dtype and cache.device == rows.device:
-                    torch.index_select(cache, 0, indices, out=rows)
-                else:
-                    rows.copy_(cache[indices])
+                gathers.append((cache, rows))
                 buffer = rows.view(*positions.shape, cache.shape[-1])
                 torch._dynamo.maybe_mark_dynamic(buffer, positions.ndim - 1)
                 prepared_by_cache[cache_key] = buffer
-            if isinstance(layer.rotary_emb, _Qwen4ExpPreparedRotaryEmbedding):
-                layer.rotary_emb.set_prepared_cos_sin(buffer)
+            bindings.append((layer, rotary, cache, buffer))
+
+        for layer, rotary, _, buffer in bindings:
+            if isinstance(rotary, _Qwen4ExpPreparedRotaryEmbedding):
+                rotary.set_prepared_cos_sin(buffer)
             else:
                 layer._qsa_prepared_cos_sin = buffer
+        self._rope_bindings = bindings
+        self._rope_gathers = gathers
+        self._rope_shape = positions.shape
 
     def prepare_attention_metadata(
         self,
@@ -370,6 +403,8 @@ class Qwen4ExpPreparedInputAdapter:
             else int(getattr(metadata, "storage_block_size", GBSA_PAGE_SIZE // GBSA_COMPRESS_RATIO))
         )
         max_seqlen_k = int(block_table.shape[1] * states)
+        from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import qli_padded_query_heads
+
         num_heads_q = qli_padded_query_heads(int(layer.indexer.index_n_heads))
         block_topk = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
         requests = int(metadata.seq_lens.shape[0])
@@ -490,15 +525,7 @@ class Qwen4ExpPreparedInputAdapter:
             compressed_lengths = compressed_lengths[:requests]
             residual_lengths = residual_lengths[:requests]
             cu_seqlens_q = cu_seqlens_q[: requests + 1]
-        common: dict[str, Any] = dict(
-            cu_seqlens_q=cu_seqlens_q,
-            seqused_k=compressed_lengths,
-            cmp_residual_k=residual_lengths,
-            layout_q="TND",
-            layout_k="PA_BBND",
-            mask_mode=3,
-            cmp_ratio=GBSA_COMPRESS_RATIO,
-        )
+        common = lightning_indexer_kwargs(cu_seqlens_q, compressed_lengths, residual_lengths, GBSA_COMPRESS_RATIO)
         import cann_ops_transformer  # noqa: F401
 
         ops = torch.ops.cann_ops_transformer
@@ -635,19 +662,7 @@ class Qwen4ExpPreparedInputAdapter:
         # FULL graph slots can reserve more queries than a padded request has KV.
         # Keep storage offsets for indexing and pass the usable causal span separately.
         used_q = torch.minimum(cu_q.diff().to(torch.int32), kv_lengths) if is_quantized and request_layout else None
-        common = dict(
-            seqused_q=used_q,
-            cu_seqlens_q=cu_q,
-            seqused_kv=kv_lengths,
-            layout_q="TND",
-            layout_kv=layout_kv,
-            layout_sparse_pattern=4,
-            mask_mode=1,
-            quant_mode=mode,
-            softmax_precision=0,
-            residual_block_mode=1,
-            is_consistent_topk=False,
-        )
+        common = gbsa_kwargs(cu_q, kv_lengths, layout_kv, used_q=used_q, quant_mode=mode)
         generated = generic_block_sparse_attention_metadata(
             sparse_idx,
             sparse_count,

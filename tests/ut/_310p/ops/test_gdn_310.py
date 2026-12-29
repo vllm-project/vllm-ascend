@@ -21,6 +21,7 @@ import pytest
 import torch
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+import vllm_ascend._310p.attention.gdn_310 as gdn
 from vllm_ascend._310p.attention.gdn_310 import (
     AscendGatedDeltaNetAttention310,
     _zero_padded_tokens,
@@ -29,13 +30,25 @@ from vllm_ascend._310p.attention.gdn_attn_builder_310 import (
     AscendGDNAttentionBackend310,
     AscendGDNAttentionMetadataBuilder310,
 )
-from vllm_ascend._310p.ops.fla.gdn_310 import _mask_padded_recurrent_accepted_tokens
+from vllm_ascend._310p.ops.fla.gdn_310 import _flatten_state_indices, _mask_padded_recurrent_accepted_tokens
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
 
 
 def test_ascend_gdn_attention_310_uses_310p_backend():
     assert AscendGatedDeltaNetAttention310.get_attn_backend(object()) is AscendGDNAttentionBackend310
     assert AscendGDNAttentionBackend310.get_builder_cls() is AscendGDNAttentionMetadataBuilder310
+
+
+@pytest.mark.parametrize("dim_first", [False, True])
+def test_310p_gdn_requires_sequence_first_conv_state(monkeypatch, dim_first):
+    monkeypatch.setattr(gdn, "is_conv_state_dim_first", lambda: dim_first)
+    monkeypatch.setattr(gdn, "_original_get_state_dtype", lambda _: (torch.float16, torch.float32))
+
+    if dim_first:
+        with pytest.raises(NotImplementedError, match="VLLM_SSM_CONV_STATE_LAYOUT=SD"):
+            AscendGatedDeltaNetAttention310.get_state_dtype(object())
+    else:
+        assert AscendGatedDeltaNetAttention310.get_state_dtype(object()) == (torch.float16, torch.float16)
 
 
 def test_zero_padded_tokens_masks_only_padded_token_positions():
@@ -70,6 +83,13 @@ def test_builder310_spec_padding_checks_request_and_token_capacities(requests, t
     builder.decode_cudagraph_max_bs = 4
     builder.spec_token_indx = torch.empty(16, dtype=torch.int32)
     assert builder._can_pad_spec_decode(requests, tokens) is expected
+
+
+def test_flatten_state_indices_skips_padding_for_mixed_queries(monkeypatch):
+    monkeypatch.setattr("vllm_ascend._310p.ops.fla.gdn_310._EXTRA_CTX", SimpleNamespace(capturing=False))
+    indices = torch.arange(12).reshape(3, 4)
+    flat = _flatten_state_indices(indices, torch.tensor([0, 2, 3, 6]), 6)
+    torch.testing.assert_close(flat, torch.tensor([0, 1, 4, 8, 9, 10], dtype=torch.int32))
 
 
 def test_mask_padded_recurrent_accepted_tokens_zeros_dummy_requests():

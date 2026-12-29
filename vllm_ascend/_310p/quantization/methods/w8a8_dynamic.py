@@ -27,6 +27,7 @@ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.quantization.methods.base import AscendMoEScheme, QuantType
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import maybe_trans_nz
 
 from .registry import register_scheme
@@ -203,17 +204,32 @@ class AscendW8A8DynamicLinearMethod310(AscendW8A8Linear310pScheme):
         params["weight_offset"] = torch.empty(output_size, 1, dtype=torch.float32)
         return params
 
+    def prepare_input_for_overlap(self, layer: torch.nn.Module, x: torch.Tensor) -> PreparedLinearInput | None:
+        from vllm_ascend.ops.linear import AscendQKVParallelLinear
+
+        # Keep unrelated projections (including shared experts) on their own path.
+        if type(layer) is not AscendQKVParallelLinear or x.ndim != 2:
+            return None
+        values, scale = torch_npu.npu_dynamic_quant(x)
+        return PreparedLinearInput(values, scale, x.dtype)
+
     def apply(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | PreparedLinearInput,
         bias: torch.Tensor | None = None,
         tp_rank: int | None = 0,
     ) -> torch.Tensor:
         del tp_rank
         # NOTE(310P):
         # - There is an accuracy issue currently, which is expected to be fixed in the next version.
-        quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x)
+        if isinstance(x, PreparedLinearInput):
+            quantized_x, pertoken_scale = x.quantized, x.scale
+            assert pertoken_scale is not None
+            output_dtype = x.output_dtype
+        else:
+            quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x)
+            output_dtype = x.dtype
         need_unsqz = False
         if pertoken_scale.dim() == 2:
             need_unsqz = True
@@ -228,7 +244,7 @@ class AscendW8A8DynamicLinearMethod310(AscendW8A8Linear310pScheme):
             layer.weight_scale,
             pertoken_scale=pertoken_scale,
             bias=bias,
-            output_dtype=x.dtype,
+            output_dtype=output_dtype,
         )
         if need_unsqz:
             output = output.unsqueeze(dim=1)

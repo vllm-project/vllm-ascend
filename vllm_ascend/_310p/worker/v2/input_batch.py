@@ -16,3 +16,5 @@ class Ascend310PInputBatch(AscendInputBatch):
     block_tables_np: tuple[np.ndarray, ...] | None = None
     input_ids_cpu: torch.Tensor | None = None
     logits_indices_np: np.ndarray | None = None
+    # Layout is independent of execution mode. Padded rows are never live requests.
+    is_single_token_decode: bool = False

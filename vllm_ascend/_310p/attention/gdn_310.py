@@ -20,6 +20,7 @@
 import torch
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
+from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.attention.backend import AttentionMetadata  # type: ignore
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -55,6 +56,8 @@ def _zero_padded_tokens(
 
 
 def _310p_get_state_dtype(self) -> tuple[torch.dtype, torch.dtype]:
+    if is_conv_state_dim_first():
+        raise NotImplementedError("310P GDN causal convolution requires VLLM_SSM_CONV_STATE_LAYOUT=SD.")
     conv_state_dtype, _ = _original_get_state_dtype(self)
     return conv_state_dtype, torch.float16
 

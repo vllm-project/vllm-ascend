@@ -21,15 +21,18 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.qwen4_exp.capabilities import use_qsa_hotpath
-from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
-from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_mxfp4_indexer_keys
-from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs
-from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query
-from vllm_ascend.ops.triton.qwen4_exp.qsa import (
-    pack_qsa_group_indices_npu,
-    qsa_store_kv_rows,
-    quantize_qsa_indexer_rows,
-)
+
+if not get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_COMPATIBILITY):
+    from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
+    from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_mxfp4_indexer_keys
+    from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs
+    from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query
+    from vllm_ascend.ops.triton.qwen4_exp.qsa import (
+        pack_qsa_group_indices_npu,
+        qsa_store_kv_rows,
+        quantize_qsa_indexer_rows,
+    )
+
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import INDEXER_MXFP4_KEY_BYTES, INDEXER_MXFP4_SCALE_BYTES
 
 from .c8_formats import QSAIndexerFormat, qsa_int8_c8_indexer_cache_views
@@ -297,6 +300,34 @@ def _select_paged_tokens_int8_per_row(
     return out
 
 
+def lightning_indexer_kwargs(cu_q, groups, residual, ratio) -> dict[str, Any]:
+    """Arguments shared by LI metadata generation and paged selection."""
+    return dict(
+        cu_seqlens_q=cu_q,
+        seqused_k=groups,
+        cmp_residual_k=residual,
+        layout_q="TND",
+        layout_k="PA_BBND",
+        mask_mode=3,
+        cmp_ratio=ratio,
+    )
+
+
+def lightning_metadata(heads, dim, topk, requests, common, **quant):
+    ops = torch.ops.cann_ops_transformer
+    op = ops.quant_lightning_indexer_metadata if quant.get("quant_mode") else ops.lightning_indexer_metadata
+    return op(heads, 1, dim, topk, batch_size=requests, **quant, **common)
+
+
+def run_li(query, keys, weights, topk, table, common, metadata, *scales, **quant):
+    ops = torch.ops.cann_ops_transformer
+    op = ops.quant_lightning_indexer if quant.get("quant_mode") else ops.lightning_indexer
+    indices, _ = op(
+        query, keys, weights, *scales, topk, block_table=table, metadata=metadata, return_value=0, **quant, **common
+    )
+    return indices
+
+
 def _prepare_request_batched_lightning_v2(
     query: torch.Tensor,
     compressed_key_cache: QSAIndexerCache,
@@ -382,15 +413,7 @@ def _prepare_request_batched_lightning_v2(
             quant_kwargs = {}
             meta_kwargs = {}
     field = INDEXER_METADATA_FIELDS[quant_mode]
-    common: dict[str, Any] = dict(
-        cu_seqlens_q=cu_query,
-        seqused_k=compressed_lengths,
-        cmp_residual_k=residual_lengths,
-        layout_q="TND",
-        layout_k="PA_BBND",
-        mask_mode=3,
-        cmp_ratio=compress_ratio,
-    )
+    common = lightning_indexer_kwargs(cu_query, compressed_lengths, residual_lengths, compress_ratio)
     return query, compressed_key_cache, weights, quant_args, quant_kwargs, meta_kwargs, common, field
 
 
@@ -492,10 +515,6 @@ def qsa_select_paged_tokens_lightning_v2(
         decode_width=decode_width,
     )
     block_topk = token_topk // compress_ratio
-    ops = torch.ops.cann_ops_transformer
-    metadata_op = ops.quant_lightning_indexer_metadata if quant_mode else ops.lightning_indexer_metadata
-    indexer_op = ops.quant_lightning_indexer if quant_mode else ops.lightning_indexer
-
     metadata = getattr(attn_metadata, field, None)
     prepared_rows = (
         attn_metadata.num_actual_tokens
@@ -503,7 +522,7 @@ def qsa_select_paged_tokens_lightning_v2(
         else int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
     )
     if metadata is None or rows != prepared_rows:
-        metadata = metadata_op(q_in.shape[1], 1, _HEAD_DIM, block_topk, batch_size=requests, **meta_kwargs, **common)
+        metadata = lightning_metadata(q_in.shape[1], _HEAD_DIM, block_topk, requests, common, **meta_kwargs)
     if (
         not quant_mode
         and hisparse_page_tables is not None
@@ -517,17 +536,8 @@ def qsa_select_paged_tokens_lightning_v2(
         )
     ):
         k_in, block_table = _remap_bf16_indexer_pages(k_in, block_table[:requests], hisparse_page_tables)
-    groups, _ = indexer_op(
-        q_in,
-        k_in,
-        weights,
-        *quant_args,
-        block_topk,
-        **quant_kwargs,
-        block_table=block_table[:requests],
-        metadata=metadata,
-        return_value=0,
-        **common,
+    groups = run_li(
+        q_in, k_in, weights, block_topk, block_table[:requests], common, metadata, *quant_args, **quant_kwargs
     )
     groups = groups.squeeze(1)
     if union_only:

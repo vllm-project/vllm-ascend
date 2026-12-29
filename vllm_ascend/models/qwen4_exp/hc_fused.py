@@ -20,19 +20,24 @@ from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.qwen4_exp.hc import (
-    _grouped_gemma_rmsnorm,
-    _hc_combine_final_norm,
-    _hc_combine_final_norm_segmented,
-    _hc_down_silu_inject,
-    _hc_gate_mix,
-    _hc_silu,
-    combine_final,
-    grouped_gemma_rmsnorm,
-    hc_gate_mix,
-    hc_silu,
-)
+from vllm_ascend.models.qwen4_exp.capabilities import use_qwen4_compatibility_backend
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
+
+if use_qwen4_compatibility_backend():
+    from .ops import combine_final
+else:
+    from vllm_ascend.ops.triton.qwen4_exp.hc import (
+        _grouped_gemma_rmsnorm,
+        _hc_combine_final_norm,
+        _hc_combine_final_norm_segmented,
+        _hc_down_silu_inject,
+        _hc_gate_mix,
+        _hc_silu,
+        combine_final,
+        grouped_gemma_rmsnorm,
+        hc_gate_mix,
+        hc_silu,
+    )
 
 
 def _in_aclgraph_capture_or_warmup() -> bool:

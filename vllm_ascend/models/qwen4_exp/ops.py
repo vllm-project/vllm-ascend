@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Portable reference functions for Qwen3.8 HyperConnection tests."""
+"""Torch HyperConnection operations for the Qwen4 compatibility backend."""
 
 import torch
 import torch.nn.functional as F
@@ -60,20 +60,32 @@ def hc_gate_mix(
 def hc_combine(
     residual: torch.Tensor,
     block_output: torch.Tensor,
-    injection_logits: torch.Tensor,
+    injection_logits: torch.Tensor | None,
     hc_count: int,
 ) -> torch.Tensor:
-    group_dim = residual.shape[-1] // hc_count
-    residual_grouped = residual.unflatten(-1, (hc_count, group_dim))
-    injection = 2.0 * torch.sigmoid(injection_logits.float() / hc_count)
-    output = residual_grouped.float() + block_output.float().unsqueeze(-2) * injection.unsqueeze(-1)
-    return output.flatten(-2).to(residual.dtype)
+    injection = None if injection_logits is None else 2.0 * torch.sigmoid(injection_logits.float() / hc_count)
+    return combine_final(residual, block_output, injection, hc_count)
+
+
+def combine_final(residual, block_output, injection, hc_count):
+    """Combine using final weights, with no second sigmoid."""
+    rows = block_output.shape[0]
+    if rows > residual.shape[0] or (injection is not None and injection.shape[0] not in (rows, residual.shape[0])):
+        raise ValueError("HC block output and injection must match the active residual rows")
+    grouped = residual[:rows].unflatten(-1, (hc_count, -1)).float()
+    block = block_output.float().unsqueeze(-2)
+    if injection is not None:
+        block = block * injection[:rows].float().unsqueeze(-1)
+    result = (grouped + block).flatten(-2).to(residual.dtype)
+    if rows < residual.shape[0]:
+        return torch.cat((result, residual[rows:]))
+    return result
 
 
 def hc_combine_norm(
     residual: torch.Tensor,
     block_output: torch.Tensor,
-    injection_logits: torch.Tensor,
+    injection_logits: torch.Tensor | None,
     norm_weight: torch.Tensor,
     eps: float,
     hc_count: int,

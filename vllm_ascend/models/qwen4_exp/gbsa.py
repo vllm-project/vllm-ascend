@@ -8,7 +8,6 @@ from vllm_ascend.ops.gbsa import (
     generic_block_sparse_attention,
     generic_block_sparse_attention_metadata,
 )
-from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_COMPRESS_RATIO,
     GBSA_PAGE_SIZE,
@@ -17,13 +16,67 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     MXFP8_HEAD_DIM,
     resolve_qsa_kv_layout,
 )
-from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_query
+
+from .capabilities import use_qwen4_compatibility_backend
+
+if not use_qwen4_compatibility_backend():
+    from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
+    from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_query
 
 C8_PROBABILITY_QUANT_SCALE = 127.0
 
 # The reused native library may expose the out variant before the Python
 # wrapper gains its keyword. Both ABIs must support it; decide outside capture.
 _GBSA_ACCEPTS_OUT = "out" in (getattr(generic_block_sparse_attention, "__kwdefaults__", None) or {})
+
+
+def gbsa_kwargs(cu_q, kv_lengths, layout_kv, *, used_q=None, quant_mode=GBSAQuantMode.NO_QUANT):
+    """Shared request layout and causal mask for standard GBSA and its metadata."""
+    return dict(
+        seqused_q=used_q,
+        cu_seqlens_q=cu_q,
+        seqused_kv=kv_lengths,
+        layout_q="TND",
+        layout_kv=layout_kv,
+        layout_sparse_pattern=4,
+        mask_mode=1,
+        quant_mode=quant_mode,
+        softmax_precision=0,
+        residual_block_mode=1,
+        is_consistent_topk=False,
+    )
+
+
+def gbsa_metadata(sparse, counts, heads, dim, max_q, max_kv, common):
+    return generic_block_sparse_attention_metadata(
+        sparse,
+        counts,
+        heads,
+        sparse.shape[0],
+        dim,
+        [1, GBSA_COMPRESS_RATIO],
+        max_seqlen_q=max_q,
+        max_seqlen_kv=int(max_kv),
+        **common,
+    )
+
+
+def run_gbsa(q, k, v, sparse, counts, table, scale, common, metadata, **kwargs):
+    """Invoke standard GBSA with the same block shape as its metadata."""
+    result, _ = generic_block_sparse_attention(
+        q,
+        k,
+        v,
+        sparse,
+        counts,
+        [1, GBSA_COMPRESS_RATIO],
+        metadata=metadata,
+        block_table=table,
+        softmax_scale=scale,
+        **kwargs,
+        **common,
+    )
+    return result
 
 
 def qsa_gbsa_attention(
@@ -200,35 +253,15 @@ def qsa_gbsa_attention(
         used_q = None
     elif used_q is None and quant_mode != GBSAQuantMode.NO_QUANT:
         used_q = torch.minimum(cu_q.diff().to(torch.int32), kv_lengths)
-    common = dict(
-        seqused_q=used_q,
-        cu_seqlens_q=cu_q,
-        seqused_kv=kv_lengths,
-        layout_q="TND",
-        layout_kv=layout_kv,
-        layout_sparse_pattern=4,
-        mask_mode=1,
-        quant_mode=quant_mode,
-        softmax_precision=0,
-        residual_block_mode=1,
-        is_consistent_topk=False,
-    )
+    common = gbsa_kwargs(cu_q, kv_lengths, layout_kv, used_q=used_q, quant_mode=quant_mode)
     if is_int8:
         q_input, q_scale = quantize_qsa_query(query)
     else:
         q_input = query.contiguous()
     metadata = prepared_metadata
     if metadata is None:
-        metadata = generic_block_sparse_attention_metadata(
-            sparse_idx,
-            sparse_count,
-            q_input.shape[1],
-            num_kv_heads,
-            head_dim,
-            [1, GBSA_COMPRESS_RATIO],
-            max_seqlen_q=effective_max_query_len,
-            max_seqlen_kv=int(logical_max_seqlen_kv),
-            **common,
+        metadata = gbsa_metadata(
+            sparse_idx, sparse_count, q_input.shape[1], head_dim, effective_max_query_len, logical_max_seqlen_kv, common
         )
     use_direct_output = (
         not is_int8
@@ -237,23 +270,22 @@ def qsa_gbsa_attention(
         and hasattr(torch.ops._C_ascend, "npu_generic_block_sparse_attention_out")
     )
     output_args = {"out": output} if use_direct_output else {}
-    result, _ = generic_block_sparse_attention(
+    result = run_gbsa(
         q_input,
         key_cache,
         value_cache,
         sparse_idx,
         sparse_count,
-        [1, GBSA_COMPRESS_RATIO],
-        metadata=metadata,
+        page_table,
+        head_dim**-0.5,
+        common,
+        metadata,
         q_dequant_scale=q_scale,
         k_dequant_scale=k_scale,
         v_dequant_scale=v_scale,
         p_quant_scale=p_scale,
         attention_out_dtype=output.dtype if q_scale is not None else None,
-        block_table=page_table,
-        softmax_scale=head_dim**-0.5,
         **output_args,
-        **common,
     )
     if is_int8:
         if has_visible is not None:
