@@ -454,6 +454,7 @@ def test_mtp_mla_spec_decode_with_pcp(balance_policy: str) -> None:
     }
     _run_accuracy_case(replace(MTP_PCP_CASE, runner_kwargs=kwargs))
 
+
 @pytest.mark.e2e_model(EAGLE3_PCP_TARGET_MODEL, EAGLE3_PCP_DRAFT_MODEL)
 @pytest.mark.e2e_coverage(
     arch="dense",
