@@ -614,7 +614,7 @@ add the following options to the target server command. Replace the draft path
 with the DFlash2 checkpoint that includes the transition codebooks.
 
 ```bash
---speculative-config '{"method":"dflash","model":"/path/to/dflash2","num_speculative_tokens":15}' \
+--speculative-config '{"method":"dflash","model":"z-lab/Qwen3.8-27B-DFlash2","num_speculative_tokens":15}' \
 --additional-config '{"tree_spec_config":{"budget":32}}' \
 --no-enable-prefix-caching
 ```
@@ -627,7 +627,3 @@ Set `tree_spec_config.budget` to an integer from 1 to 128. A larger tree
 requires more target KV and recurrent state storage. Use
 `"tree_spec_config": {}` to match the node count to the draft depth (15).
 Omit the entire `tree_spec_config` key to disable MegaTree.
-
-Use FA3 with custom mask support and a single pipeline stage without context
-parallelism. Use greedy decoding or temperature sampling with top_p=1, min_p=0
-and top_k disabled. Logit processors and output logprobs are unsupported.
