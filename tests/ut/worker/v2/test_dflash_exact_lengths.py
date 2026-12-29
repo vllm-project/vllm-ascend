@@ -10,7 +10,8 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
 
-def test_rejection_snapshot_reorders_and_preserves_inactive_rows():
+@pytest.mark.parametrize("cached_ids", [["b", "a"], ["a", "b"]])
+def test_rejection_snapshot_reorders_and_preserves_inactive_rows(cached_ids):
     counts = np.array([7, 8, 9], dtype=np.int32)
     runner = NS(
         speculator=object(),
@@ -19,14 +20,20 @@ def test_rejection_snapshot_reorders_and_preserves_inactive_rows():
         _can_skip_spec_cpu_length_sync=lambda: False,
         _sync_num_computed_tokens=Mock(),
         num_computed_tokens_cpu=torch.tensor([13, 25, 37], dtype=torch.int32),
-        req_states=NS(req_id_to_index={"a": 0, "b": 2}, num_computed_tokens_np=counts),
+        req_states=NS(req_id_to_index={"a": 0, "b": 2, "c": 1}, num_computed_tokens_np=counts),
         input_buffers=NS(seq_lens_np=np.zeros(2, dtype=np.int32)),
     )
-    scheduler = NS(scheduled_cached_reqs=NS(req_ids=["a", "b"]), num_scheduled_tokens={"a": 6, "b": 3})
+    scheduler = NS(scheduled_cached_reqs=NS(req_ids=cached_ids), num_scheduled_tokens={"a": 6, "b": 3})
     batch = NS(req_ids=["b", "a"], idx_mapping_np=np.array([2, 0]), num_scheduled_tokens=np.array([3, 6]))
     assert NPUModelRunner._update_seq_lens_cpu(runner, scheduler, batch)
     runner._sync_num_computed_tokens.assert_called_once()
     assert counts.tolist() == [13, 8, 37]
+    assert runner.input_buffers.seq_lens_np.tolist() == [40, 19]
+    # The same number of cached requests need not cover the current batch.
+    scheduler.scheduled_cached_reqs.req_ids = ["b", "c"]
+    runner.num_computed_tokens_cpu[0] = 99
+    assert not NPUModelRunner._update_seq_lens_cpu(runner, scheduler, batch)
+    assert counts.tolist() == [13, 25, 37]
     assert runner.input_buffers.seq_lens_np.tolist() == [40, 19]
     scheduler.scheduled_cached_reqs.req_ids = ["b"]
     assert not NPUModelRunner._update_seq_lens_cpu(runner, scheduler, batch)
@@ -40,20 +47,24 @@ def test_verifier_snapshot_is_local_to_current_batch():
     builder = NS()
     common = NS(
         encoder_seq_lens=None,
-        has_exact_decode_lengths=True,
         seq_lens=torch.tensor([10]),
-        seq_lens_cpu=torch.tensor([10]),
+        exact_decode_lengths=[10],
     )
     assert read(builder, common, common.seq_lens) == [10]
     assert builder._verified_snapshot
-    common.seq_lens_cpu[0] = 14
+    common.exact_decode_lengths = [14]
     common.seq_lens[0] = 14
     assert read(builder, common, common.seq_lens) == [14]
     assert read(builder, common, torch.tensor([18])) == [18]
-    common.has_exact_decode_lengths = False
+    common.exact_decode_lengths = None
     common.seq_lens[0] = 19
     assert read(builder, common, common.seq_lens) == [19]
-    common.has_exact_decode_lengths = True
+    common.exact_decode_lengths = [14, 0]
+    assert read(builder, common, common.seq_lens) == [19]
+    common.exact_decode_lengths = [14]
+    common.encoder_seq_lens = torch.tensor([5])
+    assert read(builder, common, common.seq_lens) == [19]
+    common.encoder_seq_lens = None
     mismatch = NS()
     assert read(mismatch, common, common.seq_lens) == [19]
     assert mismatch._verified_snapshot is False
@@ -68,7 +79,7 @@ def test_verified_snapshot_avoids_device_readback(rows, graph_rows):
     device = Mock()
     device.__len__ = Mock(return_value=graph_rows)
     device.tolist.side_effect = AssertionError("unexpected sequence length readback")
-    common = NS(encoder_seq_lens=None, has_exact_decode_lengths=True, seq_lens=device, seq_lens_cpu=values)
+    common = NS(encoder_seq_lens=None, seq_lens=device, exact_decode_lengths=values.tolist())
     result = AscendAttentionMetadataBuilder._host_lengths(NS(_verified_snapshot=True), common, device)
-    assert result == values.tolist()
+    assert result is common.exact_decode_lengths
     device.tolist.assert_not_called()

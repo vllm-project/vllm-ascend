@@ -511,23 +511,22 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
 
     def _host_lengths(self, common: AscendCommonAttentionMetadata, lengths: torch.Tensor) -> list[int]:
         """Validate once per builder. Only the current batch can supply exact lengths."""
+        values = getattr(common, "exact_decode_lengths", None)
         if (
-            getattr(common, "has_exact_decode_lengths", False) is not True
+            values is None
             or common.encoder_seq_lens is not None
             or lengths is not common.seq_lens
-            or common.seq_lens_cpu is None
-            or len(common.seq_lens_cpu) != len(lengths)
-            or getattr(self, "_verified_snapshot", None) is False
+            or len(values) != len(lengths)
         ):
             return lengths.tolist()
 
-        values = common.seq_lens_cpu.tolist()
-        if not hasattr(self, "_verified_snapshot"):
+        verified = getattr(self, "_verified_snapshot", None)
+        if verified is None:
             reference = lengths.tolist()
             self._verified_snapshot = values == reference
             logger.info("Verifier length snapshot verified=%s", self._verified_snapshot)
             return reference
-        return values
+        return values if verified else lengths.tolist()
 
     def build_for_graph_capture(
         self,

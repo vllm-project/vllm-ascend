@@ -289,6 +289,10 @@ def build_attn_metadata(
     # Keep cache-group indices aligned with block_tables and slot_mappings.
     attn_groups = [groups_with_metadata_builders(groups) for groups in attn_groups]
 
+    # Snapshot once per batch, before any fallback can substitute an upper bound.
+    exact_decode_lengths = (
+        seq_lens_np[:num_reqs].tolist() if has_exact_decode_lengths and seq_lens_np is not None else None
+    )
     if seq_lens_np is None:
         if seq_lens_cpu_upper_bound is not None:
             # FIA needs a CPU-side seq_lens upper bound for each request when
@@ -418,7 +422,7 @@ def build_attn_metadata(
             seq_lens_cpu=seq_lens_cpu,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             seq_lens=active_seq_lens,
-            has_exact_decode_lengths=has_exact_decode_lengths,
+            exact_decode_lengths=exact_decode_lengths,
             num_reqs=num_reqs,
             num_computed_tokens_cpu=num_computed_tokens_cpu,
             num_actual_tokens=num_actual_tokens,
