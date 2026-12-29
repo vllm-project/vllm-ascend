@@ -9,13 +9,14 @@ Window IDs are local to a smaller pool with independent admission.
 from collections import defaultdict
 from dataclasses import dataclass, fields, replace
 from math import gcd, lcm
+from typing import NamedTuple
 
 import torch
 from vllm.config import VllmConfig
-from vllm.utils.math_utils import round_up
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager
+from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheSpec, MambaSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -50,6 +51,12 @@ class SplitWindowManager(DFlashSlidingWindowManager):
         return [self.zero_offset + bid for bid in super().take_new_block_ids()]
 
 
+class SharedFullGroup(KVCacheGroup):
+    """One logical block table with separate QFA and dense kernel views."""
+
+    selects_kernel_blocks_per_attention_group = True
+
+
 @dataclass
 class SplitWindowGroup(KVCacheGroup):
     split_window = True
@@ -61,6 +68,13 @@ class SplitWindowGroup(KVCacheGroup):
 class SplitCacheConfig(KVCacheConfig):
     window_blocks: int = 0
     window_layers: frozenset[str] = frozenset()
+
+    def kernel_block_scale(self, layer_name: str, tensor_blocks: int) -> int:
+        """Translate the local pool's logical block IDs to Mooncake kernel IDs."""
+        blocks = self.window_blocks if layer_name in self.window_layers else self.num_blocks
+        if blocks <= 0 or tensor_blocks <= 0 or tensor_blocks % blocks:
+            raise ValueError(f"Invalid DFlash block count for {layer_name}: {tensor_blocks} over {blocks}")
+        return tensor_blocks // blocks
 
     def num_blocks_of(self, tensor):
         if not self.window_layers.isdisjoint(tensor.layers):
@@ -98,6 +112,9 @@ def _supports_dflash_pools(config: VllmConfig) -> bool:
     if speculative is None or speculative.method != "dflash" or config.cache_config.cache_dtype != "mxfp8":
         return False
     if config.cache_config.get_resolved_kv_cache_layout() is not KVCacheLayout.LBHNC:
+        return False
+    # Extensible cache resizing scales only one backing and leaves the window offset stale.
+    if getattr(config.cache_config, "enable_extensible_kv_cache", False):
         return False
     if config.scheduler_config.disable_hybrid_kv_cache_manager:
         return False
@@ -157,7 +174,7 @@ def _combine(groups: list[KVCacheGroup]) -> KVCacheGroup | None:
     first = groups[0]
     specs = {}
     for group in groups:
-        if replace(group, kv_cache_specs=first.kv_cache_specs) != first or specs.keys() & group.kv_cache_specs.keys():
+        if replace(group, kv_cache_specs=first.kv_cache_specs) != first:
             return None
         specs.update(group.kv_cache_specs)
     return replace(first, kv_cache_specs=specs)
@@ -175,7 +192,8 @@ def _compact_full(full: KVCacheGroup, states: KVCacheGroup, layers) -> tuple[KVC
     specs = full.kv_cache_specs
     target = {s for n, s in specs.items() if not layers[n].is_draft}
     unit = _kernel_unit(specs.values())
-    if len(target) != 1 or not unit or not any(layers[n].is_draft for n in specs):
+    drafts = {s for n, s in specs.items() if layers[n].is_draft}
+    if len(target) != 1 or len(drafts) != 1 or not unit:
         return None
     sample = next(iter(target))
     state_specs = set(states.kv_cache_specs.values())
@@ -199,29 +217,74 @@ def _compact_full(full: KVCacheGroup, states: KVCacheGroup, layers) -> tuple[KVC
         if not draft and stride % _target_alignment(raw):
             return None
         resized[name] = replace(raw, page_size_padded=None if draft else page)
-    return replace(full, block_size=span, kv_cache_specs=resized), page
+    return _as_group(SharedFullGroup, full, span, resized), page
 
 
-def _resize_window(window: KVCacheGroup, full_span: int, page: int, window_span: int | None) -> SplitWindowGroup | None:
-    """Choose the largest aligned divisor that fits one target page per layer."""
+def _as_group(cls, group, span, specs):
+    fields_by_name = {f.name: getattr(group, f.name) for f in fields(KVCacheGroup) if f.init}
+    fields_by_name.update(block_size=span, kv_cache_specs=specs)
+    return cls(**fields_by_name)
+
+
+class SplitCost(NamedTuple):
+    """Per-block bytes and pool reservations including both null blocks."""
+
+    main_bytes: int
+    window_bytes: int
+    main_blocks: int
+    window_blocks: int
+
+    @property
+    def bytes_per_main_block(self) -> int:
+        return self.main_bytes + cdiv(self.window_bytes * self.window_blocks, self.main_blocks)
+
+    def window_count(self, main_blocks: int) -> int:
+        return main_blocks * self.window_blocks // self.main_blocks
+
+    def capacity(self, main_blocks: int, rows: int) -> int:
+        """Compute complete rows after reserving block zero in each pool."""
+        window_blocks = self.window_count(main_blocks)
+        per_main = (self.main_blocks - 1) // rows
+        per_window = (self.window_blocks - 1) // rows
+        return max(0, min((main_blocks - 1) // per_main, (window_blocks - 1) // per_window))
+
+
+def split_cost(config, groups) -> SplitCost:
+    rows = config.scheduler_config.max_num_seqs
+    main = 1 + rows * sum(g.max_allocated_blocks_per_request(config) for g in groups[:-1])
+    window = 1 + rows * groups[-1].max_allocated_blocks_per_request(config)
+    return SplitCost(_bytes_per_block(groups[:-1]), groups[-1].page_size_bytes, main, window)
+
+
+def _resize_window(config, window, main, page, window_span):
+    """Maximize usable requests, then minimize block IDs and reserved bytes."""
+    full_span = main[-1].block_size
+    budget = getattr(config.cache_config, "kv_cache_memory_bytes", None)
     specs = window.kv_cache_specs
     unit = _kernel_unit(specs.values())
-    if not unit or full_span % unit or any(not s.real_page_size_bytes for s in specs.values()):
+    if not unit or full_span % unit:
         return None
-    if window_span is None:
-        limit = min(page * s.block_size // s.real_page_size_bytes for s in specs.values())
-        limit = min(limit, window.block_size, full_span)
-        window_span = next((n for n in range(limit // unit * unit, 0, -unit) if full_span % n == 0), 0)
-    if window_span <= 0 or full_span % window_span or window_span % unit:
-        return None
-    resized = {n: replace(s, block_size=window_span, page_size_padded=None) for n, s in specs.items()}
-    if any(
-        s.real_page_size_bytes > page or s.real_page_size_bytes % s.get_block_stride_alignment()
-        for s in resized.values()
-    ):
-        return None
-    window = replace(window, block_size=window_span, kv_cache_specs=resized)
-    return SplitWindowGroup(**{f.name: getattr(window, f.name) for f in fields(KVCacheGroup) if f.init})
+    limit = min(window.block_size, full_span)
+    spans = range(unit, limit + 1, unit) if window_span is None else (window_span,)
+    best = best_cost = None
+    for span in spans:
+        if not 0 < span <= limit or span % unit or full_span % span:
+            continue
+        resized = {n: replace(s, block_size=span, page_size_padded=None) for n, s in specs.items()}
+        if any(
+            not 0 < s.real_page_size_bytes <= page or s.real_page_size_bytes % s.get_block_stride_alignment()
+            for s in resized.values()
+        ):
+            continue
+        candidate = _as_group(SplitWindowGroup, window, span, resized)
+        plan = split_cost(config, [*main, candidate])
+        # Without an explicit budget the planner runs before memory profiling.
+        rows = config.scheduler_config.max_num_seqs
+        capacity = min(rows, plan.capacity(budget // plan.bytes_per_main_block, rows)) if budget else 0
+        cost = (-capacity, plan.window_blocks, plan.bytes_per_main_block)
+        if best_cost is None or cost < best_cost:
+            best, best_cost = candidate, cost
+    return best
 
 
 def share_full_block_table(config, groups, layers, *, window_span=None):
@@ -229,18 +292,22 @@ def share_full_block_table(config, groups, layers, *, window_span=None):
     if not _supports_dflash_pools(config) or config.cache_config.enable_prefix_caching:
         return groups
     states, full, windows = [], [], []
+    seen = set()
     for group in groups:
         specs = group.kv_cache_specs
-        if not specs or group.host_resident:
+        if not specs or group.host_resident or not specs.keys() <= layers.keys() or not seen.isdisjoint(specs):
             return groups
-        if all(isinstance(s, MambaSpec) and not layers[n].is_draft for n, s in specs.items()):
+        seen.update(specs)
+        if group.manager_cls is MambaManager and all(
+            isinstance(s, MambaSpec) and not layers[n].is_draft for n, s in specs.items()
+        ):
             states.append(group)
         elif group.manager_cls is DFlashSlidingWindowManager and all(
             isinstance(s, SlidingWindowSpec) and layers[n].is_draft and s.dtype == torch.bfloat16
             for n, s in specs.items()
         ):
             windows.append(group)
-        elif issubclass(group.manager_cls, FullAttentionManager) and all(
+        elif group.manager_cls is FullAttentionManager and all(
             isinstance(s, FullAttentionSpec)
             and s.dtype == (torch.bfloat16 if layers[n].is_draft else torch.float8_e4m3fn)
             for n, s in specs.items()
@@ -255,24 +322,12 @@ def share_full_block_table(config, groups, layers, *, window_span=None):
     if plan is None:
         return groups
     merged, page = plan
-    split = _resize_window(window, merged.block_size, page, window_span)
-    if split is None:
-        return groups
 
     # Each state group can reuse the full width of the target pool. More
     # groups beyond this point consume extra block IDs without saving bytes.
     width = sum(not layers[n].is_draft for n in dense.layer_names)
     items = [(n, replace(s, page_size_padded=page)) for n, s in state.kv_cache_specs.items()]
     result = [replace(state, kv_cache_specs=dict(items[i : i + width])) for i in range(0, len(items), width)]
-    result.extend([merged, split])
-    return result
-
-
-def split_cost(config, groups):
-    """Return bytes and block counts for each region, including its null page."""
-    if not groups or not getattr(groups[-1], "split_window", False):
-        return None
-    rows = config.scheduler_config.max_num_seqs
-    main = 1 + rows * sum(g.max_allocated_blocks_per_request(config) for g in groups[:-1])
-    window = 1 + rows * groups[-1].max_allocated_blocks_per_request(config)
-    return _bytes_per_block(groups[:-1]), _bytes_per_block(groups[-1:]), main, window
+    result.append(merged)
+    split = _resize_window(config, window, result, page, window_span)
+    return [*result, split] if split is not None else groups

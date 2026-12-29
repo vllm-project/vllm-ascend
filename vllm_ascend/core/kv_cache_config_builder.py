@@ -358,10 +358,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 split_cost,
             )
 
-            _, _, main_count, window_count = split_cost(vllm_config, kv_cache_groups)
-            win = num_blocks * window_count // main_count
-            if win < 2:
-                raise ValueError("Insufficient KV memory for the DFlash window pool")
+            cost = split_cost(vllm_config, kv_cache_groups)
+            win = cost.window_count(num_blocks)
+            if cost.capacity(num_blocks, vllm_config.scheduler_config.max_num_seqs) < 1:
+                raise ValueError("Insufficient DFlash blocks for one full request and both null pages")
 
             def place(gs, count):
                 return self._place_native_replicated_draft_pools(vllm_config, gs, _pools_by_page_size(gs), count)
@@ -472,8 +472,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if kv_cache_groups and getattr(kv_cache_groups[-1], "split_window", False):
             from .dflash_kv_cache import split_cost
 
-            main, window, m, w = split_cost(vllm_config, kv_cache_groups)
-            return main + (window * w + m - 1) // m
+            return split_cost(vllm_config, kv_cache_groups).bytes_per_main_block
         if is_hisparse_enabled(vllm_config):
             return super()._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
         if get_shared_backing_layers(kv_cache_groups):

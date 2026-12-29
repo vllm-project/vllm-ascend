@@ -296,18 +296,11 @@ def prepare_ascend_kernel_block_sizes(
         for group_id, groups in enumerate(attn_groups)
         if any(getattr(group.backend, "selects_kernel_blocks_per_attention_group", False) for group in groups)
     }
-    # Keep one manager table. Each backend selects its kernel view (512 or 128).
-    for gid, cg in enumerate(kv_cache_config.kv_cache_groups):
-        if not getattr(kv_cache_config, "window_blocks", 0):
-            break
-        specs = list(cg.kv_cache_specs.values())
-        if (
-            specs
-            and all(isinstance(x, AttentionSpec) for x in specs)
-            and {x.dtype for x in specs} == {torch.float8_e4m3fn, torch.bfloat16}
-            and len({x.page_size_bytes for x in specs}) == 2
-        ):
-            per_attention_groups.add(gid)
+    per_attention_groups.update(
+        gid
+        for gid, group in enumerate(kv_cache_config.kv_cache_groups)
+        if getattr(group, "selects_kernel_blocks_per_attention_group", False)
+    )
     shared_block_sizes = iter(
         prepare_kernel_block_sizes(
             replace(

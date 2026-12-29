@@ -140,6 +140,8 @@ class SplitKVBlockZeroer(KVBlockZeroer):
             return
         main, window = [], []
         for bid in block_ids:
+            if not 0 <= bid < self.offset + self.window_blocks:
+                raise ValueError(f"Invalid split KV block ID: {bid}")
             if bid < self.offset:
                 main.append(bid)
                 if bid == 0:  # Both pools own a null page.

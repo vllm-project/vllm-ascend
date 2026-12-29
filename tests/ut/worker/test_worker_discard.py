@@ -478,3 +478,13 @@ def test_split_zeroer_limits_window_warmup():
     zeroer.warmup(8)
     main.warmup.assert_called_once_with(8)
     window.warmup.assert_called_once_with(4)
+
+
+@pytest.mark.parametrize("invalid", [-1, 14])
+def test_split_zeroer_rejects_invalid_batch_before_writing(invalid):
+    main, window = Mock(), Mock()
+    zeroer = SplitKVBlockZeroer(main, window, offset=10, window_blocks=4)
+    with pytest.raises(ValueError, match="Invalid split KV block ID"):
+        zeroer.zero_block_ids([1, 11, invalid])
+    main.zero_block_ids.assert_not_called()
+    window.zero_block_ids.assert_not_called()
