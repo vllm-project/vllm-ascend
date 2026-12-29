@@ -1,0 +1,6 @@
+pr: 29152
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a pipeline-parallel inference failure when a stage sends
+      non-contiguous activations to the next stage on Ascend.
