@@ -22,7 +22,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_scheduler import (
     MooncakePushConnectorScheduler,  # noqa: E402
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker  # noqa: E402
-from vllm_ascend.utils import vllm_version_is  # noqa: E402
 
 
 @pytest.mark.parametrize(
@@ -294,37 +293,18 @@ def test_hisparse_store_rejects_extra_connectors_even_with_both_role(name):
     initialize_children.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("role", "configured_nodes", "actual_nodes"),
-    [(KVConnectorRole.SCHEDULER, 2, 1), (KVConnectorRole.WORKER, 1, 2)],
-    ids=["configured-multi-node", "runtime-multi-node"],
-)
-def test_hisparse_store_requires_single_node(role, configured_nodes, actual_nodes):
-    config = _hisparse_store_multi_config(nnodes=configured_nodes)
-    with (
-        patch.object(MultiConnector, "__init__") as initialize_children,
-        patch("vllm.distributed.parallel_state.get_node_count", return_value=actual_nodes) as count_nodes,
-        pytest.raises(ValueError, match="requires single-node colocated Prefill and Decode, got 2 nodes"),
-    ):
-        AscendMultiConnector(config, role, None)
-    initialize_children.assert_not_called()
-    assert count_nodes.call_count == int(role == KVConnectorRole.WORKER)
-
-
-@pytest.mark.parametrize("with_hisparse", [True, False], ids=["single-node-colocated", "ordinary-pd-store"])
-def test_hisparse_store_validation_preserves_supported_topologies(with_hisparse):
-    config = _hisparse_store_multi_config(with_hisparse=with_hisparse, nnodes=1 if with_hisparse else 2)
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+@pytest.mark.parametrize("with_hisparse", [True, False], ids=["colocated", "ordinary-pd-store"])
+def test_multi_node_store_topologies(role, with_hisparse):
+    config = _hisparse_store_multi_config(with_hisparse=with_hisparse, nnodes=2)
     if not with_hisparse:
         transfer = config.kv_transfer_config
         transfer.kv_role = "kv_producer"
         transfer.kv_connector_extra_config["connectors"][0]["kv_role"] = "kv_producer"
     children = [object(), object()] if with_hisparse else []
-    with (
-        patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)),
-        patch("vllm.distributed.parallel_state.get_node_count", return_value=1) as count_nodes,
-    ):
-        AscendMultiConnector(config, KVConnectorRole.WORKER, None)
-    assert count_nodes.call_count == int(with_hisparse)
+    with patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)):
+        connector = AscendMultiConnector(config, role, None)
+    assert connector._hisparse_store_shutdown_order == ((1, 0) if with_hisparse else None)
 
 
 @pytest.mark.parametrize("order", ["hisparse-first", "store-first", "store-subclass"])
@@ -579,7 +559,6 @@ def _make_connector(*, requires_full_blocks: bool = False):
     )
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Range loading was introduced by vLLM #54240")
 def test_range_load_retains_exclusive_provider_and_async_completion():
     chosen, sibling = _make_connector(), _make_connector()
     chosen.get_num_new_matched_tokens = MagicMock(return_value=(32, True))
@@ -600,7 +579,6 @@ def test_range_load_retains_exclusive_provider_and_async_completion():
     assert connector._async_load_connectors_to_send == {"range": (1,)}
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Range loading was introduced by vLLM #54240")
 def test_range_load_observer_sees_adopted_prefix_without_joining_async_loads():
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVLoadRange
     from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import ConnectorLoad, RequestLoadPlan
@@ -740,10 +718,7 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     offloading_scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
     recorded_block_ids: set[int] = set()
     # vLLM #68860 renamed the write set on the verified vLLM main pin.
-    if vllm_version_is("0.35.0"):
-        offloading_scheduler._current_batch_allocated_block_ids = recorded_block_ids
-    else:
-        offloading_scheduler._current_batch_write_candidate_block_ids = recorded_block_ids
+    offloading_scheduler._current_batch_write_candidate_block_ids = recorded_block_ids
     sibling = SimpleNamespace(update_state_after_alloc=offloading_scheduler.update_state_after_alloc)
 
     chosen = _make_connector()
@@ -752,16 +727,13 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     connector._range_load = False
     connector._requests_to_connector = {"req-0": 0}
     request = SimpleNamespace(request_id="req-0")
-    if vllm_version_is("0.35.0"):
-        status = SimpleNamespace(num_locally_computed_tokens=0, req_context=object())
-    else:
-        from vllm.v1.kv_offload.base import ReqContext
+    from vllm.v1.kv_offload.base import ReqContext
 
-        status = SimpleNamespace(
-            num_locally_computed_tokens=0,
-            load_sources={},
-            make_req_context=lambda: ReqContext(req_id=request.request_id),
-        )
+    status = SimpleNamespace(
+        num_locally_computed_tokens=0,
+        load_sources={},
+        make_req_context=lambda: ReqContext(req_id=request.request_id),
+    )
     offloading_scheduler._req_status = {request.request_id: status}
     offloading_scheduler._groups_sharing_offload_pool = frozenset({0, 1})
     offloading_scheduler._group_configs_by_id = {

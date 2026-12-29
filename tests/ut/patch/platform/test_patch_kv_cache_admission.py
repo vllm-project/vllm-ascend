@@ -101,7 +101,7 @@ def test_local_hit_counts_only_evictable_blocks_inside_window(kind, ref_cnt):
     assert _required(manager, new_blocks=blocks, local=102400) == expected
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Upstream recycling-aware first admission is main-only")
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="Upstream recycling-aware first admission is main-only")
 def test_first_admission_does_not_discount_shared_local_hits():
     manager = _manager("sliding", cap=10)
     hits = [KVCacheBlock(block_id=i + 1, ref_cnt=2) for i in range(2)]

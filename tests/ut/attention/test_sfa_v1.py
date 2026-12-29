@@ -1795,6 +1795,18 @@ class TestAscendSFAImpl(TestBase):
                 torch.testing.assert_close(result[2], tail)
                 self.assertEqual(result[3][0].data_ptr(), query_norm.data_ptr())
                 self.assertEqual(result[3][1].data_ptr(), query_scale.data_ptr())
+                self.assertTrue(call["query_norm_flag"])
+
+        # A later pass reuses the anchor's indices and needs only the attention query.
+        impl._prolog_v3_op.return_value = (query, tail, None, None, None)
+        with patch("torch_npu.npu_dynamic_mx_quant", create=True, return_value=(token_x, mx_scale)):
+            result = impl._sfa_preprocess_prolog_v3(
+                hidden, cache, cos, sin, slots, attn_metadata=metadata, use_indexer=False
+            )
+        self.assertFalse(impl._prolog_v3_op.call_args.kwargs["query_norm_flag"])
+        torch.testing.assert_close(result[1], query)
+        torch.testing.assert_close(result[2], tail)
+        self.assertIsNone(result[3])
 
 
 class TestAscendSFATurboQuantLatentCache(TestBase):
