@@ -39,6 +39,36 @@ def index_prefill_requests(
     return groups
 
 
+def _index_causal_rows(query, keys, weights, topk, metadata, common, ops):
+    """Run the decode selection schedule with one causal prefix per query."""
+    rows = query.shape[0]
+    groups = torch.empty((rows, 1, topk), dtype=torch.int32, device=query.device)
+    ratio = common["cmp_ratio"]
+    visible = metadata.logical_positions[:rows].to(torch.int32) + 1
+    lengths = visible.floor_divide(ratio)
+    residuals = visible.remainder(ratio)
+    # Padding has position -1 and no owning request. Use a valid table with zero visible keys.
+    requests = metadata.token_to_req[:rows].long().masked_fill(visible == 0, 0)
+    # Bound the expanded page table and indexer workspace independently of prompt length.
+    width = 64
+    cu = torch.arange(width + 1, dtype=torch.int32, device=query.device)
+    for start in range(0, rows, width):
+        end = min(rows, start + width)
+        span = slice(start, end)
+        local = dict(
+            common, cu_seqlens_q=cu[: end - start + 1], seqused_k=lengths[span], cmp_residual_k=residuals[span]
+        )
+        table = metadata.block_table.index_select(0, requests[span])
+        schedule = ops.lightning_indexer_metadata(
+            query.shape[1], 1, query.shape[-1], topk, batch_size=end - start, **local
+        )
+        selected, _ = ops.lightning_indexer(
+            query[span], keys, weights[span], topk, block_table=table, metadata=schedule, return_value=0, **local
+        )
+        groups[span].copy_(selected)
+    return groups
+
+
 def select_prefill(
     offsets, native, query, compressed_key_cache, attn_metadata, token_topk, compress_ratio, out=None, **kwargs
 ):
@@ -64,17 +94,22 @@ def select_prefill(
         query, compressed_key_cache, attn_metadata, lengths, compress_ratio, quant_mode=0, decode_width=0
     )
     ops = torch.ops.cann_ops_transformer
-    groups = index_prefill_requests(
-        offsets,
-        q_in,
-        k_in,
-        weights,
-        token_topk // compress_ratio,
-        attn_metadata.block_table,
-        common,
-        ops.lightning_indexer_metadata,
-        ops.lightning_indexer,
-    )
+    # Once selection can discard keys, the final request length can change the
+    # BF16 ordering of ties even for queries before the end of that request.
+    if getattr(attn_metadata, "qsa_bi_prefill_max_len", 0) > token_topk:
+        groups = _index_causal_rows(q_in, k_in, weights, token_topk // compress_ratio, attn_metadata, common, ops)
+    else:
+        groups = index_prefill_requests(
+            offsets,
+            q_in,
+            k_in,
+            weights,
+            token_topk // compress_ratio,
+            attn_metadata.block_table,
+            common,
+            ops.lightning_indexer_metadata,
+            ops.lightning_indexer,
+        )
     # Only the hot path can write main KV during group packing.
     store = {}
     if hotpath and kwargs.get("main_key") is not None:
@@ -137,7 +172,7 @@ def make_indexer(original):
             main_source_row_map=main_source_row_map,
         )
         args = query, compressed_key_cache, attn_metadata, token_topk, compress_ratio, out
-        if offsets is None:
+        if offsets is None and getattr(attn_metadata, "qsa_bi_prefill_max_len", 0) <= token_topk:
             return original(*args, **kwargs)
         return select_prefill(offsets, native, *args, **kwargs)
 

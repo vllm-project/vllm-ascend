@@ -50,7 +50,10 @@ class PackedMetadataBuilder(qsa.AscendQSAMetadataBuilder):
 class IndexMetadataBuilder(qsa.QSAIndexerMetadataBuilder):
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        if common_attn_metadata.max_query_len > 1 and common_attn_metadata.num_reqs > 1 and not _is_full_graph():
+        if common_attn_metadata.max_query_len > 1 and not _is_full_graph():
+            metadata.qsa_bi_prefill_max_len = common_attn_metadata.max_seq_len
+            if common_attn_metadata.num_reqs == 1:
+                return metadata
             offsets = common_attn_metadata.query_start_loc_cpu[: common_attn_metadata.num_reqs + 1]
             metadata.qsa_bi_prefill_offsets = offsets.tolist()
         return metadata

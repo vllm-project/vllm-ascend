@@ -182,6 +182,7 @@ def test_indexer_selection_uses_live_request_offsets(monkeypatch, lengths, repla
     common = SimpleNamespace(
         num_reqs=len(lengths),
         max_query_len=max(lengths),
+        max_seq_len=8192,
         query_start_loc_cpu=torch.tensor([0, *lengths, 9]).cumsum(0),
     )
     monkeypatch.setattr(adapter.qsa.QSAIndexerMetadataBuilder, "build", lambda *args: SimpleNamespace())
@@ -190,6 +191,7 @@ def test_indexer_selection_uses_live_request_offsets(monkeypatch, lengths, repla
         with adapter.qsa.qsa_metadata_build_scope(full_graph=replay, use_triton_indexer=False):
             metadata = builder.build(0, common)
         assert adapter.qsa._qsa_metadata_options.get() == (not replay, True)
+    assert getattr(metadata, "qsa_bi_prefill_max_len", None) == (8192 if max(lengths) > 1 and not replay else None)
     if isolate:
         assert metadata.qsa_bi_prefill_offsets == [0, 2, 5]
     else:
@@ -364,3 +366,20 @@ def test_skip_only_packed_gbsa_preparation():
     native = object()
     wrapper(None, native, main, None, full_graph=True, prepared_this_step={})
     prepare.assert_called_once_with(None, native, main, None, full_graph=True, kv_format=None, prepared_this_step={})
+
+
+@pytest.mark.parametrize("length", [2048, 2049, 8192])
+def test_single_prefill_routes_on_total_history(length):
+    metadata = SimpleNamespace(qsa_bi_prefill_max_len=length)
+    keys = torch.empty(1, 4, 1, 128, dtype=torch.bfloat16)
+    original = Mock()
+    select = bi_indexer.make_indexer(original)
+    with patch.object(bi_indexer, "select_prefill") as isolated:
+        result = select(None, keys, metadata, 2048, 4)
+        if length > 2048:
+            assert result is isolated.return_value
+            assert isolated.call_args.args[0] is None
+            original.assert_not_called()
+        else:
+            assert result is original.return_value
+            isolated.assert_not_called()
