@@ -16,6 +16,13 @@ from . import KVTransform, Plane
 
 
 class _SFA(KVTransform):
+    """Shared SFA layout resolution for the SFA main-cache converters.
+
+    Every SFA converter reuses this ``layouts`` (which SFA layers convert and
+    their source/target planes). A concrete converter only declares the format
+    pair (``source``/``target``) and how to ``convert`` one row.
+    """
+
     source: ClassVar[str]
     target: ClassVar[str]
 
@@ -36,10 +43,8 @@ class _SFA(KVTransform):
         return layouts[self.source], layouts[self.target]
 
 
-class BF16ToTQ4(_SFA):
-    source = "bf16"
-    target = "tq4"
-    mode = "bf16_to_tq4"
+class _ToTQ4(_SFA):
+    """Packs a BF16 ``(latent, rope)`` row into the fused TQ4 page."""
 
     def __init__(self):
         self.quantizer = TurboQuantLatent()
@@ -55,7 +60,17 @@ class BF16ToTQ4(_SFA):
         return torch.cat((codes, normalized.view(torch.int8), scale_bytes), dim=-1)
 
 
-class C8ToTQ4(BF16ToTQ4):
+class BF16ToTQ4(_ToTQ4):
+    """BF16 SFA cache -> TQ4 (uses the shared TQ4 packing)."""
+
+    source = "bf16"
+    target = "tq4"
+    mode = "bf16_to_tq4"
+
+
+class C8ToTQ4(_ToTQ4):
+    """C8 SFA cache -> TQ4: dequantise to BF16, then reuse the TQ4 packing."""
+
     source = "c8"
     mode = "c8_to_tq4"
 
@@ -71,6 +86,8 @@ class C8ToTQ4(BF16ToTQ4):
 
 
 class BF16ToC8(_SFA):
+    """BF16 SFA cache -> C8 (int8 block-quantised values + BF16 rope + FP32 scales)."""
+
     source = "bf16"
     target = "c8"
     mode = "bf16_to_c8"
