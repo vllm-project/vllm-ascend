@@ -7,3 +7,20 @@ entries:
       arrive, or consume a stale result after recovery. Worker failures and
       interrupted rearrangements are now reported consistently across ranks,
       so EPLB can recover and continue.
+  - category: bugfix
+    text: >-
+      Fixed Elastic EP scale-up and scale-down expert resharding failing on
+      Ascend during EPLB rearrangement; resharding now uses the last recorded
+      expert load as requested. No configuration change is required.
+  - category: bugfix
+    text: >-
+      Fixed STAIR EPLB planner subprocesses surviving shutdown or blocking
+      close indefinitely when planning stalled; shutdown now terminates the
+      planner and planning waits fail cleanly after a bounded deadline. No
+      configuration change is required.
+  - category: breaking
+    text: >-
+      Setting `eplb_config.enable_migration_batching=true` on Ascend now fails
+      at startup instead of being silently ignored. Migration batching is not
+      supported by the Ascend EPLB worker; keep `enable_migration_batching`
+      disabled.
