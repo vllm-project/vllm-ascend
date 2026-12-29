@@ -100,8 +100,7 @@ class DeepseekV41DSparkSWACache(AscendDeepseekV41SWACache):
     # TODO: Extract DeepseekV41DraftSWASpec construction from this cache subclass.
     def get_kv_cache_spec(self, vllm_config):
         spec = super().get_kv_cache_spec(vllm_config)
-        # Draft SWA stays bf16: drop the INT8 packed-cache marker instead of
-        # rebuilding the spec field by field, so new fields are never lost.
+        # Draft SWA stays bf16.
         return replace(spec, packed_int8_compress_ratio=0)
 
     def get_attn_backend(self):
@@ -133,11 +132,7 @@ class DeepseekV41DSparkAttention(DeepseekV41SWAAttention):
             impl_cls = get_v41_cp_classes()[1]
         super().__init__(*args, **kwargs)
         self.is_native_flashmla_draft = use_flashmla
-        cache_dtype = vllm_config.cache_config.cache_dtype
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
-        # Draft SWA stays bf16 (see DeepseekV41DSparkSWACache.get_kv_cache_spec),
-        # so the draft layer never selects the INT8 packed-cache path even when
-        # the target runs with --kv-cache-dtype int8.
         self.uses_int8_packed_cache = False
         self.softmax_scale = self.scale
         self.shared_state = None
@@ -303,9 +298,6 @@ class DeepseekV41DSparkModel(torch.nn.Module):
             and cache_tensor.dtype == torch.int8
             and cache_tensor.shape[-1] == INT8_KV_RECORD_BYTES
         ):
-            # The draft proposer supplies 1-D linear physical slots; the INT8
-            # packed writer requires 1-D int32/int64 slots (unlike the bf16
-            # scatter below, which converts 1-D slots to [block, offset] pairs).
             write_attention_cache_int8(cache_tensor, slot_mapping, values, kind="win")
             return
         if attn.packed_cache_ops is not None:

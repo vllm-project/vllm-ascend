@@ -11,8 +11,8 @@ Three paths share the MixedQuantSparseFlashMla (cann_ops_transformer) operator:
   ``mixed_quant_sparse_flash_mla_metadata_fp8``, adapted from
   the former ``npu_kv_quant_sparse_attn_sharedkv`` path.
 * A3 INT8 CSA (quant_mode=1): ``mixed_quant_sparse_flash_mla_int8`` /
-  ``mixed_quant_sparse_flash_mla_metadata_int8`` with the INT8 packed cache
-  writer.
+  ``mixed_quant_sparse_flash_mla_metadata_int8`` with the fused
+  ``kv_compress_epilog`` INT8 cache writer.
 """
 
 from collections.abc import Callable
@@ -21,15 +21,12 @@ from importlib import import_module
 
 import torch
 import torch_npu  # noqa: F401
-from vllm.triton_utils import tl, triton
 
 from vllm_ascend.attention.sparse_flash_mla import (
     _add_compressed_kv_lengths,
     _drop_paged_kv_cu_seqlens,
     _ensure_sinks,
 )
-from vllm_ascend.models.deepseek_v41.cache_config import INT8_KV_RECORD_BYTES
-from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 from vllm_ascend.quantization.methods.kv_cache.turboquant import COMPRESS_RATIO
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 
@@ -247,16 +244,8 @@ def mixed_quant_sparse_flash_mla_fp8(q, **kw):
     return out, lse
 
 
-INT8_NOPE_HEAD_DIM = 448
 INT8_ROPE_HEAD_DIM = 64
 INT8_QUANT_GROUP_SIZE = 64
-INT8_NOPE_GROUPS = INT8_NOPE_HEAD_DIM // INT8_QUANT_GROUP_SIZE
-# Byte layout inside one record: rope bf16 | nope int8 | group bf16 scales | padding.
-INT8_ROPE_BYTES = INT8_ROPE_HEAD_DIM * 2
-INT8_NOPE_START = INT8_ROPE_BYTES
-INT8_NOPE_END = INT8_NOPE_START + INT8_NOPE_HEAD_DIM
-INT8_SCALE_BF16_START = INT8_NOPE_END // 2
-INT8_SCALE_BF16_END = INT8_SCALE_BF16_START + INT8_NOPE_GROUPS
 INT8_METADATA_SIZE_LEGACY = 2048
 
 
@@ -274,57 +263,15 @@ def metadata_size_int8(device: torch.device | None = None) -> int:
     return probed if probed > 0 else INT8_METADATA_SIZE_LEGACY
 
 
-def pack_kv_int8(values: torch.Tensor) -> torch.Tensor:
-    """Quantize one RoPE-applied latent row set into 608-byte INT8 records."""
-    if values.ndim != 2 or values.shape[-1] != INT8_NOPE_HEAD_DIM + INT8_ROPE_HEAD_DIM:
-        raise ValueError(f"INT8 CSA expects [tokens, 512], got {tuple(values.shape)}")
-    tokens = values.shape[0]
-    nope = values[:, :INT8_NOPE_HEAD_DIM].float().contiguous()
-    rope = values[:, INT8_NOPE_HEAD_DIM:].to(torch.bfloat16).contiguous()
-    groups = nope.view(tokens, INT8_NOPE_GROUPS, INT8_QUANT_GROUP_SIZE)
-    amax = groups.abs().amax(dim=-1).clamp_min(1e-8)
-    scale = (amax / 127.0).to(torch.bfloat16)
-    quantized = (
-        torch.round(groups / scale.float().unsqueeze(-1))
-        .clamp(-127, 127)
-        .to(torch.int8)
-    )
-
-    packed = torch.zeros((tokens, INT8_KV_RECORD_BYTES), dtype=torch.int8, device=values.device)
-    packed_u8 = packed.view(torch.uint8)
-    packed_bf16 = packed.view(torch.bfloat16)
-    packed_bf16[:, :INT8_ROPE_HEAD_DIM] = rope
-    packed_u8[:, INT8_NOPE_START:INT8_NOPE_END] = quantized.reshape(tokens, INT8_NOPE_HEAD_DIM).view(
-        torch.uint8
-    )
-    packed_bf16[:, INT8_SCALE_BF16_START:INT8_SCALE_BF16_END] = scale
-    return packed
-
-
-@triton.jit(do_not_specialize=["tokens", "width"])
-def _write_packed_cache_int8(
-    cache,
-    updates,
-    slots,
-    tokens,
-    width,
-    pages: tl.constexpr,
-    page_size: tl.constexpr,
-    page_stride: tl.constexpr,
-    row_stride: tl.constexpr,
-    update_stride: tl.constexpr,
-    slot_stride: tl.constexpr,
-    columns: tl.constexpr,
-):
-    columns_idx = tl.arange(0, columns)
-    for token in range(tl.program_id(0), tokens, tl.num_programs(0)):
-        first = tl.load(slots + token * slot_stride).to(tl.int64)
-        block = first // page_size
-        offset = first % page_size
-        if (first >= 0) & (block < pages) & (offset >= 0) & (offset < page_size):
-            value = tl.load(updates + token * update_stride + columns_idx, columns_idx < width, other=0)
-            address = block * page_stride + offset * row_stride + columns_idx
-            tl.store(cache + address, value, columns_idx < width)
+def _get_int8_kv_compress_epilog() -> Callable:
+    try:
+        import_module("cann_ops_transformer")
+        return torch.ops.cann_ops_transformer.kv_compress_epilog
+    except (ImportError, AttributeError) as exc:
+        raise RuntimeError(
+            "The A3 INT8 CSA cache requires cann_ops_transformer.kv_compress_epilog "
+            "from a matching ops-transformer package."
+        ) from exc
 
 
 def _smla_window(ori_mask_mode: int, win_left: int, win_right: int) -> tuple[int, int]:
@@ -334,49 +281,6 @@ def _smla_window(ori_mask_mode: int, win_left: int, win_right: int) -> tuple[int
     return win_left, win_right
 
 
-def _write_packed_cache_tensor_int8(cache: torch.Tensor, updates: torch.Tensor, slots: torch.Tensor) -> None:
-    """Write packed rows while preserving the allocator's physical-page stride.
-
-    Target SWA caches arrive as ``[pages, page_size, 1, width]``. A DSpark draft
-    cache is a single-batch view whose trailing head axis has already been
-    dropped, so it shows up as ``[pages, page_size, width]``. Normalize both to
-    the same kernel contract instead of rejecting the draft shape.
-    """
-    if cache.ndim not in (3, 4):
-        raise ValueError("Cache must be [pages, page_size, (1,) width] with contiguous rows")
-    if cache.ndim == 4 and cache.shape[2] != 1:
-        raise ValueError("Cache must be [pages, page_size, 1, width] with contiguous rows")
-    if cache.stride(-1) != 1:
-        raise ValueError("Cache rows must be contiguous in the last dimension")
-    pages, page_size = cache.shape[:2]
-    if updates.ndim != 2 or updates.shape[-1] != cache.shape[-1]:
-        raise ValueError("Packed updates must be [tokens, cache_width]")
-    if updates.dtype != cache.dtype or updates.stride(-1) != 1:
-        raise ValueError("Packed updates must match the cache dtype and be row-contiguous")
-    if slots.ndim != 1 or slots.shape[0] != updates.shape[0]:
-        raise ValueError("Slots must be one-dimensional with one entry per update row")
-    if slots.dtype not in (torch.int32, torch.int64):
-        raise ValueError("Slots must be int32 or int64")
-    tokens = updates.shape[0]
-    if tokens == 0:
-        return
-    _write_packed_cache_int8[(min(get_vectorcore_num(), tokens),)](
-        cache,
-        updates,
-        slots,
-        tokens,
-        cache.shape[-1],
-        pages,
-        page_size,
-        cache.stride(0),
-        cache.stride(1),
-        updates.stride(0),
-        slots.stride(0),
-        triton.next_power_of_2(cache.shape[-1]),
-        multibuffer=False,
-    )
-
-
 def write_attention_cache_int8(
     cache: torch.Tensor,
     flat_slots: torch.Tensor,
@@ -384,12 +288,28 @@ def write_attention_cache_int8(
     *,
     kind: str,
 ) -> None:
-    """Pack one SWA/compressed latent batch and scatter it into the INT8 cache."""
+    """Fuse INT8 nope quantization and the 608-byte record scatter into one CANN op."""
     if kind not in ("win", "cmp"):
         raise ValueError(f"unsupported INT8 cache kind: {kind}")
-    packed = pack_kv_int8(values)
-    slots = flat_slots[: packed.shape[0]].contiguous()
-    _write_packed_cache_tensor_int8(cache, packed, slots)
+    if values.ndim != 2 or values.shape[-1] != 512:
+        raise ValueError(f"INT8 CSA expects [tokens, 512], got {tuple(values.shape)}")
+    if cache.ndim == 3:
+        cache = cache.unsqueeze(2)
+    if cache.ndim != 4 or cache.shape[2] != 1 or cache.shape[-1] < 608:
+        raise ValueError(f"INT8 CSA cache must be [pages, page_size, (1,) >=608], got {tuple(cache.shape)}")
+    tokens = values.shape[0]
+    if tokens == 0:
+        return
+    slots = flat_slots[:tokens].contiguous()
+    _get_int8_kv_compress_epilog()(
+        cache.view(torch.uint8),
+        values.contiguous(),
+        slots,
+        quant_group_size=INT8_QUANT_GROUP_SIZE,
+        quant_mode="int8_bf16",
+        round_scale=True,
+        x_scale=1.0,
+    )
 
 
 def pad_sparse_indices(indices: torch.Tensor, topk: int) -> torch.Tensor:
