@@ -5,7 +5,7 @@
 import sys
 import unittest
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, mock_open, patch
 
 from vllm.config.compilation import CUDAGraphMode
 
@@ -56,6 +56,28 @@ def _config(dump_config_path=None):
 
 
 class TestMsProbeDumperBind(unittest.TestCase):
+    def setUp(self):
+        reader = patch("vllm_ascend.observability.msprobe_dumper.open", mock_open(read_data="{}"))
+        self.open = reader.start()
+        self.addCleanup(reader.stop)
+
+    def test_startup_from_dump_config(self):
+        modules, precision, _ = _fake_msprobe()
+        self.open.return_value.read.return_value = '{"dump_startup": true}'
+        with patch.dict(sys.modules, modules):
+            dumper = MsProbeDumper.bind(_config(DUMP_CONFIG), cudagraph_mode=CUDAGraphMode.NONE)
+        dumper.start("model", is_profile=True)
+        precision.return_value.start.assert_called_once_with("model")
+        precision.assert_called_once_with(DUMP_CONFIG)
+        for mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "enforce-eager"):
+                MsProbeDumper.bind(_config(DUMP_CONFIG), cudagraph_mode=mode)
+
+    def test_startup_rejects_non_boolean(self):
+        self.open.return_value.read.return_value = '{"dump_startup": "false"}'
+        with self.assertRaisesRegex(ValueError, "boolean"):
+            MsProbeDumper.bind(_config(DUMP_CONFIG), cudagraph_mode=CUDAGraphMode.NONE)
+
     def test_returns_none_without_dump_config(self):
         # Disabled dumping must not touch msprobe at all.
         with patch.dict(sys.modules, {"msprobe": None}):
@@ -70,7 +92,9 @@ class TestMsProbeDumperBind(unittest.TestCase):
             with self.subTest(mode=mode):
                 modules, precision, aclgraph = _fake_msprobe()
                 with patch.dict(sys.modules, modules):
-                    MsProbeDumper.bind(_config(DUMP_CONFIG), cudagraph_mode=mode)
+                    dumper = MsProbeDumper.bind(_config(DUMP_CONFIG), cudagraph_mode=mode)
+                dumper.start("model", is_profile=True)
+                self.assertFalse(dumper.started)
                 chosen, skipped = (aclgraph, precision) if expect_aclgraph else (precision, aclgraph)
                 chosen.assert_called_once_with(DUMP_CONFIG)
                 skipped.assert_not_called()
@@ -138,6 +162,8 @@ class TestMsProbeDumperWindow(unittest.TestCase):
         dumper = MsProbeDumper(debugger)
 
         dumper.start("model")
+        dumper.start("model", is_profile=True)
+        dumper.finalize(is_profile=True)
         dumper.start("model")
         dumper.finalize()
 

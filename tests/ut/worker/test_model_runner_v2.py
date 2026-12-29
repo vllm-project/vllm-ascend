@@ -2040,6 +2040,35 @@ def test_profile_run_disables_nested_backbone_compilation(fail_warmup, moe_type)
     assert calls == expected
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("fail", [False, True])
+def test_profile_dump(enabled, fail, stub_dp_skip_gate):
+    debugger = Mock(spec=["start", "stop", "step"])
+    runner = _make_dump_runner(debugger)
+    runner._msprobe._profile_enabled = enabled
+    output = SimpleNamespace(total_num_scheduled_tokens=4, num_scheduled_tokens={"req": 4})
+
+    def profile(**kwargs):
+        runner.execute_model(output, dummy_run=True, is_profile=True)
+        assert runner._msprobe.started is enabled
+        if fail:
+            raise RuntimeError("profile failed")
+
+    with (
+        patch("vllm_ascend.worker.v2.model_runner.get_mc2_tokens_capacity", return_value=None),
+        patch.object(GPUModelRunner, "profile_run", side_effect=profile),
+        patch.object(GPUModelRunner, "execute_model", return_value=None),
+        patch.object(GPUModelRunner, "sample_tokens", return_value=None),
+    ):
+        with pytest.raises(RuntimeError, match="profile failed") if fail else nullcontext():
+            runner.profile_run()
+        assert not runner._msprobe.started
+        assert debugger.step.call_args_list == ([call()] if enabled else [])
+        runner.execute_model(output)
+        runner.sample_tokens(None)
+        assert debugger.step.call_args_list == [call()] * (1 + enabled)
+
+
 def test_profile_run_skips_mc2_dummy_without_capacity():
     runner = _make_runner()
     runner.max_num_tokens = 16
