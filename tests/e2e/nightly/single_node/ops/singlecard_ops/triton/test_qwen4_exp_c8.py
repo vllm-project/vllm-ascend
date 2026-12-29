@@ -25,7 +25,7 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (  # noqa: E402
 )
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_int8_c8_attention  # noqa: E402
 from vllm_ascend.models.qwen4_exp.lightning_indexer import qsa_select_paged_tokens_lightning_v2  # noqa: E402
-from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend  # noqa: E402
+from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexer  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (  # noqa: E402
@@ -375,3 +375,36 @@ def test_qsa_c8_indexer_prepare_matches_unfused_chain(niq: int, tiled: bool, sli
     assert int((comp_k_act.int() - comp_k_ref.int()).abs().max().item()) <= 1
     assert torch.equal(comp_k_act.flatten(0, 1)[next_c:], comp_k_ref.flatten(0, 1)[next_c:])
     assert torch.equal(comp_s_act.flatten(0, 1)[next_c:], comp_s_ref.flatten(0, 1)[next_c:])
+
+
+def test_qsa_indexer_prepare_topk_preserves_project_qk_fallback() -> None:
+    """Verify prepare_topk delegates to self.project_qk when raw_index_qk is absent and fusion is ineligible."""
+    calls: list[str] = []
+    hidden = torch.zeros((4, 64), dtype=torch.bfloat16)
+    pos = torch.arange(4, dtype=torch.int64)
+    out = torch.zeros((3, 8), dtype=torch.int32)
+    meta = SimpleNamespace(num_actual_tokens=3, pcp_context=None, qsa_dcp_batches=None)
+
+    idx = AscendQSAIndexer.__new__(AscendQSAIndexer)
+    torch.nn.Module.__init__(idx)
+    idx.skip_topk = True
+    idx.hisparse_enabled = False
+    idx.rotary_emb = SimpleNamespace(
+        rotary_dim=64, is_neox_style=True, mrope_section=[11, 11, 10], mrope_interleaved=True
+    )
+    idx.compressed_key_cache = SimpleNamespace(kv_cache=torch.zeros((1, 32, 1, 132), dtype=torch.int8))
+    idx._metadata = lambda: (meta, meta)  # type: ignore[method-assign]
+
+    def _fail_proj(_x: torch.Tensor) -> tuple[torch.Tensor, None]:
+        raise AssertionError("index_qk_proj must not bypass project_qk")
+
+    def _project_qk(x: torch.Tensor, _p: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        calls.append(f"project_qk:{x.shape[0]}")
+        return x[:, :16], x[:, 16:32]
+
+    idx.index_qk_proj = _fail_proj  # type: ignore[assignment]
+    idx.project_qk = _project_qk  # type: ignore[method-assign]
+    idx._update_and_compress = lambda *a, **kw: calls.append("update")  # type: ignore[method-assign]
+
+    ret, dcp = idx.prepare_topk(hidden, pos, out)
+    assert ret is out and dcp is None and calls == ["project_qk:3", "update"]
