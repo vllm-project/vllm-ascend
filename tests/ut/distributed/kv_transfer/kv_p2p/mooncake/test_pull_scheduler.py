@@ -405,6 +405,7 @@ def test_sending_thread_force_frees_expired_request(monkeypatch: pytest.MonkeyPa
     assert thread.get_and_clear_finished_requests() == {"expired"}
     assert not thread.delayed_free_requests
 
+    assert thread.lease_expired
     thread._handle_finished_request("expired")
     assert thread.get_and_clear_finished_requests() == set()
 

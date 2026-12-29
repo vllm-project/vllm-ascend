@@ -299,6 +299,27 @@ class MooncakePullConnector(MooncakeBaseConnector):
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
 
+    def reset_cache(self) -> bool | None:
+        """Publish a fresh scheduler barrier when local pull receipts are enabled."""
+        scheduler = self.connector_scheduler
+        if not isinstance(scheduler, MooncakePullConnectorScheduler) or scheduler.receipts is None:
+            return super().reset_cache()
+        return scheduler.receipts.publish(scheduler, getattr(self, "_kv_cache_manager", None))
+
+    def get_kv_transfer_quiescence(self, action: str = "status", prefix: str | None = None) -> dict[str, Any]:
+        """Inspect scheduler state, or arm/finish a worker probe for a single request prefix."""
+        scheduler = self.connector_scheduler
+        if isinstance(scheduler, MooncakePullConnectorScheduler) and scheduler.receipts is not None:
+            if action != "status":
+                raise ValueError("Scheduler diagnostics are read-only")
+            return scheduler.receipts.snapshot(scheduler, getattr(self, "_kv_cache_manager", None))
+        worker = self.connector_worker
+        if isinstance(worker, MooncakePullConnectorWorker):
+            receiver = worker._recving_thread
+            if receiver is not None and receiver.tracker is not None:
+                return receiver.tracker.snapshot(receiver, action, prefix)
+        raise RuntimeError("Mooncake pull diagnostics are unavailable on this role")
+
     def _create_scheduler(
         self, vllm_config: VllmConfig, kv_cache_config: "KVCacheConfig"
     ) -> MooncakePullConnectorScheduler:
