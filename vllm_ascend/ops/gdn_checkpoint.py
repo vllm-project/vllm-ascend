@@ -52,7 +52,6 @@ def initialize_gdn_checkpoints(layer) -> None:
         # Chunk32 consumes raw beta. Never advertise this path without its fused kernel.
         if (
             layer.vllm_config.kv_transfer_config is None
-            or layer.tp_size != 1
             or not profile.supports(HardwareCapability.FLA_GDN_PREFILL)
             or not profile.supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
             or _get_fla_gdn_prefill_op() is None

@@ -174,8 +174,9 @@ def test_initialize_gdn_checkpoints(monkeypatch, producer):
     assert layer._checkpoint_exporter.state_len == 3
 
 
-@pytest.mark.parametrize("available,tp_size,enabled", [(True, 1, True), (False, 1, False), (True, 2, False)])
-def test_chunk32_checkpoint_requires_fla_on_tp1_producer(monkeypatch, available, tp_size, enabled):
+@pytest.mark.parametrize("tp_size", [1, 2])
+@pytest.mark.parametrize("available", [True, False])
+def test_chunk32_checkpoint_requires_fla_on_producer(monkeypatch, available, tp_size):
     config = SimpleNamespace(gdn_internal_prefill_checkpoints=True)
     monkeypatch.setattr(gdn_checkpoint, "get_ascend_config", lambda: config)
     monkeypatch.setattr(
@@ -188,8 +189,8 @@ def test_chunk32_checkpoint_requires_fla_on_tp1_producer(monkeypatch, available,
     layer.head_k_dim = layer.head_v_dim = 128
     layer.conv_kernel_size = 4
     gdn_checkpoint.initialize_gdn_checkpoints(layer)
-    assert getattr(layer, "_ascend_checkpoint_chunk32", False) is enabled
-    assert getattr(layer, "_ascend_internal_checkpoint_enabled", False) is enabled
+    assert getattr(layer, "_ascend_checkpoint_chunk32", False) is available
+    assert getattr(layer, "_ascend_internal_checkpoint_enabled", False) is available
 
 
 @pytest.mark.parametrize(
