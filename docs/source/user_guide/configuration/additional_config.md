@@ -38,6 +38,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
+| `ascend_fusion_config`              | dict | `{}`    | Optional fused operators for Ascend |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
@@ -330,6 +331,12 @@ Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/ru
 | `fuse_norm_quant`  | bool | `True` | Whether to enable fuse_norm_quant pass. |
 | `fuse_qknorm_rope` | bool | `True` | Whether to enable fuse_qknorm_rope pass. If Triton is not in the environment, set it to False. |
 | `fuse_muls_add` | bool | `True` | Whether to enable fuse_muls_add pass.|
+
+**ascend_fusion_config**
+
+| Name | Type | Default | Description |
+|---|---|---|---|
+| `qwen_gdn_mega_v4` | bool | `False` | Enable packed Triton Conv4 and gated normalization with the existing TileLang GDN Verify and Commit on Ascend 950. Requires Qwen3.6-35B TP1 BF16, MTP3, BF16 SSM, ReplaySSM and JIT warmup. Unsupported batches use the regular packed path. |
 
 **ascend_warmup_config**
 

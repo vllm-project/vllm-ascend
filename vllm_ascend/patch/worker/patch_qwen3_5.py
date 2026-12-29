@@ -37,6 +37,7 @@ except ImportError:
     IntermediateTensors = None
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
@@ -464,6 +465,14 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
             self.use_replayssm = False
         initialize_packed_conv_weight(self)
         initialize_gdn_checkpoints(self)
+        if self.use_gdn_recoverssm and get_ascend_config().ascend_fusion_config.qwen_gdn_mega_v4:
+            from vllm_ascend.ops.triton.gdn.mega_gdn_v4_entry import eligible_layer
+
+            if eligible_layer(self):
+                # The existing builder will also register packed Prepare for
+                # prefill, mixed batches and unsupported runtime layouts.
+                self.use_packed_gdn = True
+                self.use_mega_gdn_v4 = True
 
     _GDN_PATCH_TARGET.__init__ = _gdn_init_with_packed_weight
     _GDN_PATCH_TARGET.forward = AscendGatedDeltaNetAttention.forward
