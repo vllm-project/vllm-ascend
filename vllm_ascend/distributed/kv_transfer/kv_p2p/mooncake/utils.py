@@ -115,6 +115,15 @@ def get_global_kv_cache_groups(kv_cache_config: "KVCacheConfig") -> Sequence["KV
     return kv_cache_config.kv_cache_groups
 
 
+def is_kv_transfer_group(group: "KVCacheGroup") -> bool:
+    """Honor the allocator's group policy, including private native drafts.
+
+    Older group definitions omit this bit and retain their previous behavior.
+    Group IDs are never compacted: PP stage projections preserve empty slots.
+    """
+    return bool(getattr(group, "enable_kv_transfer", True))
+
+
 def get_group_distinct_specs(group: "KVCacheGroup") -> tuple["KVCacheSpec", ...]:
     """Return the deduplicated physical specs of a KV cache group."""
     return tuple(dict.fromkeys(group.kv_cache_specs.values()))
@@ -323,8 +332,16 @@ def collect_configured_register_regions(
                 max(previous_range[1], register_end),
             )
 
+    groups = getattr(kv_cache_config, "kv_cache_groups", None)
+    transferable_layers = (
+        {name for group in groups if is_kv_transfer_group(group) for name in group.kv_cache_specs}
+        if isinstance(groups, (list, tuple))
+        else None
+    )
     for tensor_config in kv_cache_config.kv_cache_tensors:
         layer_names = get_kv_cache_tensor_layers(tensor_config)
+        if transferable_layers is not None:
+            layer_names = [name for name in layer_names if name in transferable_layers]
         if not layer_names:
             continue
 
@@ -572,6 +589,7 @@ __all__ = [
     "ensure_zmq_send",
     "get_global_kv_cache_groups",
     "get_group_distinct_specs",
+    "is_kv_transfer_group",
     "group_concurrent_contiguous",
     "split_if_not_byte_contiguous",
     "string_to_int64_hash",

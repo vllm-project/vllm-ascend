@@ -37,6 +37,8 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     # Effective sequence sharding for each layer, independent of global DCP.
     layer_dcp_sizes: list[int]
     layer_block_sizes: list[int]
+    # Original allocator slots on this peer, not compact transfer ordinals.
+    # Disabled/private groups keep empty positions in request block tuples.
     group_indices: list[int]
     kv_caches_base_addr: list[list[int]]
     block_strides: list[list[int]]
@@ -127,6 +129,8 @@ class MooncakePPTransferMetadata:
     layer_names: list[str]
     layer_dcp_sizes: list[int]
     layer_block_sizes: list[int]
+    # Original allocator slots on this peer, not compact transfer ordinals.
+    # Disabled/private groups keep empty positions in request block tuples.
     group_indices: list[int]
     block_strides: list[list[int]]
     block_lens: list[list[int]]

@@ -38,6 +38,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     get_global_kv_cache_groups,
     get_group_distinct_specs,
     get_spec_dcp_size,
+    is_kv_transfer_group,
     truncate_request_for_prefill,
     zmq_ctx,
 )
@@ -445,6 +446,7 @@ class MooncakeBaseConnectorScheduler:
         if self.ascend_config.kvpp_config.size > 1 and any(
             get_spec_dcp_size(spec, self.dcp_size, is_circular=issubclass(group.manager_cls, CircularBufferManager)) > 1
             for group in self.kv_cache_groups
+            if is_kv_transfer_group(group)
             for spec in get_group_distinct_specs(group)
         ):
             raise ValueError("Mooncake KVPP cannot be combined with per-layer sequence sharding")
@@ -486,8 +488,9 @@ class MooncakeBaseConnectorScheduler:
         hf_config = getattr(self.vllm_config.model_config, "hf_config", None)
         compress_ratios = getattr(hf_config, "compress_ratios", None)
         uses_compressed_cache = isinstance(compress_ratios, (list, tuple, dict))
-        has_state_group = any(issubclass(group.manager_cls, MambaManager) for group in self.kv_cache_groups)
-        has_sliding_window_group = any(group.sliding_window_reach > 0 for group in self.kv_cache_groups)
+        transfer_groups = [group for group in self.kv_cache_groups if is_kv_transfer_group(group)]
+        has_state_group = any(issubclass(group.manager_cls, MambaManager) for group in transfer_groups)
+        has_sliding_window_group = any(group.sliding_window_reach > 0 for group in transfer_groups)
         # D replays the final prompt token. P must retain SWA pages for that
         # same position rather than retire them for the next token's window.
         return uses_compressed_cache or has_state_group or has_sliding_window_group
@@ -498,7 +501,8 @@ class MooncakeBaseConnectorScheduler:
         SWA groups retain only their window suffix, including null slots and an
         unaligned boundary page. Circular groups keep their single state page.
         Checkpoint-enabled Mamba groups publish only the terminal state.
-        Other Mamba groups remove speculative tail blocks.
+        Other Mamba groups remove speculative tail blocks. Disabled groups
+        retain an empty tuple position so published group IDs never shift.
         """
         if not block_ids:
             return block_ids
@@ -507,6 +511,11 @@ class MooncakeBaseConnectorScheduler:
 
         transfer_block_ids: list[list[int]] = []
         for blocks, group in zip(block_ids, self.kv_cache_groups):
+            if not is_kv_transfer_group(group):
+                # Wire metadata carries each peer's original group IDs. Keep
+                # empty slots instead of shifting later target group ordinals.
+                transfer_block_ids.append([])
+                continue
             params = group.manager_config.params
             if issubclass(group.manager_cls, CircularBufferManager):
                 # Circular caches own one request-lifetime ring block. It is

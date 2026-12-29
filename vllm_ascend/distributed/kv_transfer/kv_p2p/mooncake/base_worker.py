@@ -49,6 +49,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     collect_configured_register_regions,
     get_spec_dcp_size,
+    is_kv_transfer_group,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     global_te,
@@ -676,11 +677,17 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 if layer_name not in self.layer_name_to_group_index:
                     raise ValueError(f"Configured KV cache layer {layer_name!r} does not belong to a KV cache group.")
 
+                configured_layer_names.add(layer_name)
+                group_index = self.layer_name_to_group_index[layer_name]
+                group = self.kv_cache_config.kv_cache_groups[group_index]
+                if not is_kv_transfer_group(group):
+                    # Keep its allocator slot/mapping for local execution, but
+                    # never advertise a private draft cache to the peer.
+                    continue
                 cache_or_caches = kv_caches.get(layer_name)
                 if cache_or_caches is None:
                     raise ValueError(f"No KV cache was registered for configured layer {layer_name!r}.")
 
-                configured_layer_names.add(layer_name)
                 # Foreign target layers alias scratch. Publish persistent owners
                 # only; MTP caches are absent from owners and remain replicated.
                 owner = self.kvpp_layer_owners.get(layer_name)
@@ -693,8 +700,6 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 block_shapes: list[tuple[int, ...]] = []
                 block_size_scales: list[int] = []
 
-                group_index = self.layer_name_to_group_index[layer_name]
-                group = self.kv_cache_config.kv_cache_groups[group_index]
                 is_circular = issubclass(group.manager_cls, CircularBufferManager)
                 spec_index = self.layer_name_to_spec_index[layer_name]
                 spec = self.kv_cache_specs[spec_index]
