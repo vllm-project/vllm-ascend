@@ -93,7 +93,7 @@ def test_embedding_close_after_graph_releases_host_owner():
     torch.npu.set_device(0)
     embedding = object.__new__(AscendPLEHostEmbedding)
     torch.nn.Module.__init__(embedding)
-    table = HostUvaBuffer((32, 160), torch.bfloat16, "npu:0", "_host_table", torch.nn.Module())
+    table = HostUvaBuffer((32, 160), torch.bfloat16, "npu:0", "_host_table", embedding)
     embedding._host_table = table
     embedding._host_scale = None
     embedding._quantized = False
@@ -120,7 +120,59 @@ def test_embedding_close_after_graph_releases_host_owner():
         embedding.close_host_offload()
         embedding.close_host_offload()
     assert embedding.weight is None and embedding._host_table is None
+    assert "_host_table_ptrs" not in embedding._buffers
     assert table.tensor is None and table.ptrs is None and not table.pointer.value
+
+
+def test_worker_shutdown_releases_ple_host_table_before_kv_shutdown(monkeypatch):
+    from vllm.v1.worker import gpu_worker
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+    from vllm_ascend.worker.worker import NPUWorker
+
+    torch.npu.set_device(0)
+    embedding = object.__new__(AscendPLEHostEmbedding)
+    torch.nn.Module.__init__(embedding)
+    table = HostUvaBuffer((32, 160), torch.bfloat16, torch.device("npu:0"), "_host_table", embedding)
+    embedding._host_table = table
+    embedding._host_scale = None
+    embedding._quantized = False
+    embedding.weight = torch.nn.Parameter(table.tensor, requires_grad=False)
+    model = torch.nn.Module()
+    model.ple = embedding
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.ascend_config = SimpleNamespace(
+        ascend_compilation_config=SimpleNamespace(enable_static_kernel=False, enable_npugraph_ex=False)
+    )
+    runner.model = model
+    events = []
+
+    def check_kv_shutdown():
+        assert embedding._host_table is None
+        assert embedding.weight is None
+        assert "_host_table_ptrs" not in embedding._buffers
+        assert table.tensor is None and table.ptrs is None and not table.pointer.value
+        events.append("kv")
+
+    monkeypatch.setattr(gpu_worker, "ensure_kv_transfer_shutdown", check_kv_shutdown)
+    monkeypatch.setattr(gpu_worker, "ensure_ec_transfer_shutdown", lambda: events.append("ec"))
+    monkeypatch.setattr(GPUModelRunner, "shutdown", lambda self: events.append("parent"))
+    worker = NPUWorker.__new__(NPUWorker)
+    worker._static_kernel_runtime_initialized = False
+    worker.profiler = None
+    worker.weight_transfer_engine = None
+    worker.elastic_ep_executor = SimpleNamespace(shutdown=lambda: None)
+    worker.model_runner = runner
+    try:
+        assert embedding._buffers["_host_table_ptrs"] is table.ptrs
+        worker.shutdown()
+        assert events == ["kv", "ec", "parent"]
+        runner.release_host_offload()
+        runner.release_host_offload()
+    finally:
+        table.close()
+        embedding.close_host_offload()
 
 
 def test_empty_and_noncontiguous_ids():
