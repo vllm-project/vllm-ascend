@@ -177,7 +177,7 @@ benchmarks:
     dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
     num_prompts: 60
     max_out_len: 1024
-    batch_size: 15
+    batch_size: 45
     request_rate: 0
     baseline: 1440.55
     threshold: 0.97
