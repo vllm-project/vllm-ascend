@@ -7,6 +7,8 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
+from vllm_ascend.ops.triton.bf16_rounding import round_bf16_rne_fp32
+
 PLE_BLOCK_C = 512
 PLE_NUM_WARPS = 8
 
@@ -34,7 +36,12 @@ def _store_ple_conv_output(
             mask=c_mask,
             other=0.0,
         )
-        ple_output = (residual + conv_output).to(residual_ptr.dtype.element_ty)
+        if residual_ptr.dtype.element_ty == tl.bfloat16:
+            # Preserve the upstream BF16 first-add materialization even when
+            # the backend contracts a BF16 cast followed by an FP32 add.
+            ple_output = round_bf16_rne_fp32(residual.to(tl.float32) + conv_output.to(tl.float32))
+        else:
+            ple_output = (residual + conv_output).to(residual_ptr.dtype.element_ty)
         outer_residual = tl.load(
             outer_residual_ptr + output_t * C + c_offs,
             mask=c_mask,

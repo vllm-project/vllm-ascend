@@ -8,6 +8,8 @@ owns history gathering and accepted-path transactions; this op mutates none.
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.bf16_rounding import round_bf16_rne_fp32
+
 
 @triton.jit
 def _ple_tree_kernel(
@@ -71,7 +73,10 @@ def _ple_tree_kernel(
     output = activated
     if FUSE_RESIDUAL:
         residual = tl.load(residual_ptr + batch * RB + node * RN + channels * RC, mask=channel_ok, other=0.0)
-        output = (residual + activated).to(out_ptr.dtype.element_ty)
+        if out_ptr.dtype.element_ty == tl.bfloat16:
+            output = round_bf16_rne_fp32(residual.to(tl.float32) + activated.to(tl.float32))
+        else:
+            output = (residual + activated).to(out_ptr.dtype.element_ty)
         outer = tl.load(outer_ptr + batch * OB + node * ON + channels * OC, mask=channel_ok, other=0.0)
         output = outer.to(tl.float32) + output.to(tl.float32)
     tl.store(out_ptr + (batch * N + node) * C + channels, output, mask=channel_ok)
