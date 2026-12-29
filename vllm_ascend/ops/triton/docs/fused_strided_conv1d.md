@@ -38,6 +38,10 @@ rows 1 through 3 as the next convolution history.
 
 ## Test cases
 
+The [single-card Nightly test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_fused_strided_conv1d.py)
+checks the NPU kernel against an FP32 convolution reference for uniform and
+ragged requests, including slot-zero and graph-tail padding.
+
 `tests/ut/ops/test_fused_strided_conv1d.py` runs the uniform, mixed, padded and
 commit cases with Triton's CPU interpreter and host equivalents of the two CANN
 slice intrinsics.
