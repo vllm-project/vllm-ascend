@@ -187,20 +187,8 @@ def _apply_dynamic_int8_moe_lora(
     w2: list[Any] = []
     w2_scale: list[Any] = []
     if is_w4a8:
-        if quant_method is None:
-            raise NotImplementedError("INT4 MoE LoRA requires the quantization method that owns the expert weights.")
-        if not mlp_compute_input.quant.is_per_channel_weight:
-            raise ValueError(
-                "INT4 MoE LoRA only supports per-channel W4A8 weights; per-group scale layouts are not supported."
-            )
-        if mlp_compute_input.layer is None:
-            raise AssertionError("INT4 MoE LoRA requires the routed-expert layer to resolve its weights.")
-        if getattr(quant_method, "use_expert_weight_list", False):
-            raise NotImplementedError("Quantized MoE LoRA does not support per-expert tensor lists.")
-        if not (
-            callable(getattr(quant_method, "apply_gmm1", None)) and callable(getattr(quant_method, "apply_gmm2", None))
-        ):
-            raise NotImplementedError("INT4 MoE LoRA requires apply_gmm1/apply_gmm2 on quant_method.")
+        if quant_method is None or mlp_compute_input.layer is None:
+            raise AssertionError("W4A8 MoE LoRA requires both quant_method and the routed-expert layer.")
         gate_up_out = quant_method.apply_gmm1(mlp_compute_input)
     else:
         weights = (
@@ -263,7 +251,7 @@ def _apply_dynamic_int8_moe_lora(
     if mlp_compute_input.topk_scales is not None:
         activated *= mlp_compute_input.topk_scales
 
-    if is_w4a8 and callable(getattr(quant_method, "apply_act_quant", None)):
+    if is_w4a8:
         quantized_activated, activated_scale = quant_method.apply_act_quant(mlp_compute_input, activated)
     else:
         quantized_activated, activated_scale = DeviceOperator.npu_dynamic_quant(

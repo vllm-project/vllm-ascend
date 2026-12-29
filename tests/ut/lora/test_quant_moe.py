@@ -410,9 +410,9 @@ def test_mc2_comm_type_is_unsupported() -> None:
 def test_w4a8_lora_boundaries_bf16_overflow_situ_and_apply() -> None:
     from vllm_ascend.quantization.methods.w4a8.w4a8 import AscendW4A8DynamicFusedMoEMethod
 
-    def _mk_qm(use_list: bool = False) -> AscendW4A8DynamicFusedMoEMethod:
+    def _mk_qm() -> AscendW4A8DynamicFusedMoEMethod:
         qm = AscendW4A8DynamicFusedMoEMethod.__new__(AscendW4A8DynamicFusedMoEMethod)
-        qm.use_expert_weight_list, qm.is_per_channel_weight = use_list, True
+        qm.use_expert_weight_list, qm.is_per_channel_weight = False, True
         return qm
 
     w_layer = SimpleNamespace(
@@ -424,7 +424,7 @@ def test_w4a8_lora_boundaries_bf16_overflow_situ_and_apply() -> None:
         w2_scale_bias=torch.ones(1, 4, dtype=torch.float32),
     )
     _w4_in = lambda **kw: _make_input(
-        quant=MoEQuantParams(quant_type=QuantType.W4A8, is_per_channel_weight=kw.pop("pc", True)),
+        quant=MoEQuantParams(quant_type=QuantType.W4A8, is_per_channel_weight=True),
         layer=kw.pop("layer", w_layer),
         **kw,
     )
@@ -495,12 +495,6 @@ def test_w4a8_lora_boundaries_bf16_overflow_situ_and_apply() -> None:
         assert m.apply(cast(Any, lyr), x_bf, torch.ones(2, 1), torch.zeros(2, 1), None, None) is exp_out
     assert seen == [ctx]
     with patch(f"{QUANT_MOE}._EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.ALLGATHER)):
-        for bad_in, bad_qm, exc, msg in (
-            (_w4_in(pc=False), qm, ValueError, "per-channel"),
-            (_w4_in(), None, NotImplementedError, "quantization method"),
-            (_w4_in(layer=None), qm, AssertionError, "routed-expert layer"),
-            (_w4_in(), _mk_qm(use_list=True), NotImplementedError, "per-expert"),
-            (_w4_in(), SimpleNamespace(), NotImplementedError, "apply_gmm1/apply_gmm2"),
-        ):
-            with pytest.raises(exc, match=msg):
+        for bad_in, bad_qm in ((_w4_in(), None), (_w4_in(layer=None), qm)):
+            with pytest.raises(AssertionError, match="quant_method and the routed-expert layer"):
                 quant_apply_mlp_with_moe_lora(mlp_compute_input=bad_in, quant_method=bad_qm)
