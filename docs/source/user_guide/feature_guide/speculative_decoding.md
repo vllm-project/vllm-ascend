@@ -1020,11 +1020,13 @@ of `0.5`, a request temperature of `0.8` gives a draft temperature of `0.4`.
 from vllm import LLM, SamplingParams
 
 llm = LLM(
-    model="Qwen/Qwen3-8B",
+    model="Qwen/Qwen3.5-4B",
+    dtype="float16",
+    mamba_ssm_cache_dtype="float16",
+    max_model_len=4096,
     speculative_config={
-        "method": "eagle3",
-        "model": "RedHatAI/Qwen3-8B-speculator.eagle3",
-        "num_speculative_tokens": 3,
+        "method": "mtp",
+        "num_speculative_tokens": 1,
         "draft_sample_method": "probabilistic",
         "draft_temperature_scale": 0.5,
     },
@@ -1037,11 +1039,13 @@ print(outputs[0].outputs[0].text)
 **Online serving**
 
 ```shell
-vllm serve Qwen/Qwen3-8B \
+vllm serve Qwen/Qwen3.5-4B \
+  --dtype float16 \
+  --mamba-ssm-cache-dtype float16 \
+  --max-model-len 4096 \
   --speculative-config '{
-    "method": "eagle3",
-    "model": "RedHatAI/Qwen3-8B-speculator.eagle3",
-    "num_speculative_tokens": 3,
+    "method": "mtp",
+    "num_speculative_tokens": 1,
     "draft_sample_method": "probabilistic",
     "draft_temperature_scale": 0.5
   }'
