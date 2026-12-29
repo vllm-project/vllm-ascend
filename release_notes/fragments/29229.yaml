@@ -1,0 +1,8 @@
+pr: 29229
+entries:
+  - category: bugfix
+    text: >-
+      Qwen4 W4A8 deployments on Atlas A3 with TP2 and expert parallelism can
+      temporarily avoid the startup AI Core failure by using the non-fused SiLU
+      path. This workaround may reduce performance and should be removed after
+      the fused-kernel fix is available.
