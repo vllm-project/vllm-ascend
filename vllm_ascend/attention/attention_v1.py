@@ -537,6 +537,7 @@ class FIAParamProvider:
     is_draft_model: bool = False
     is_non_pa: bool = False
     diffusion_causal: bool | None = None
+    packed_draft: int = 1
 
     def resolve(self, attn_metadata) -> dict[str, Any]:
         metadata = attn_metadata[self.layer_name]
@@ -547,6 +548,8 @@ class FIAParamProvider:
             "actual_seq_lengths_kv": metadata.seq_lens_list,
             "block_table": None if self.is_non_pa else metadata.block_tables,
         }
+        if self.packed_draft != 1 and not self.is_non_pa:
+            params["block_table"] = metadata.block_tables * self.packed_draft
         # Replay-time mask choice (cf. PR #17682 review, issue #16889):
         # FULL graphs are captured with the right-aligned causal mask +
         # sparse_mode=3, which must stay valid for every replay shape.
@@ -707,6 +710,25 @@ class AscendAttentionBackendImpl(AttentionImpl):
             0 if self.sliding_window else SWA_INT_MAX,
         )
 
+    def _draft_fia_views(self, key, value, block_table, causal):
+        # The direct FIA path requires dense inputs. For pages [K0,V0,K1,V1,...]
+        # expose each component as a dense view and address only even slots.
+        if block_table is None or (causal and self.sliding_window is None) or key.is_contiguous():
+            return key, value, block_table, 1
+        width = key[0].numel()
+        if (
+            key.dtype not in (torch.float16, torch.bfloat16)
+            or key.shape != value.shape
+            or key.stride() != value.stride()
+            or key.stride(0) != 2 * width
+            or not key[0].is_contiguous()
+            or value.data_ptr() - key.data_ptr() != width * key.element_size()
+        ):
+            return key, value, block_table, 1
+        shape = (2 * key.size(0) - 1, *key.shape[1:])
+        stride = (width, *key.stride()[1:])
+        return key.as_strided(shape, stride), value.as_strided(shape, stride), block_table * 2, 2
+
     def full_graph_fia(
         self,
         query: torch.Tensor,
@@ -717,6 +739,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         layer=None,
     ) -> torch.Tensor:
         key, value, block_size, block_table, actual_seq_lengths_kv = self._get_fia_params(key, value, attn_metadata)
+        key, value, block_table, pitch = self._draft_fia_views(key, value, block_table, attn_metadata.causal)
 
         num_tokens = attn_metadata.actual_seq_lengths_q[-1]
         actual_seq_lengths_q = attn_metadata.actual_seq_lengths_q
@@ -813,6 +836,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 self.sliding_window,
                 _EXTRA_CTX.is_draft_model,
                 is_non_pa=block_table is None,
+                packed_draft=pitch,
                 diffusion_causal=attn_metadata.causal if is_diffusion else None,
             ),
         )
@@ -1050,6 +1074,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 learnable_sink=self.sinks,
             )
         else:
+            key, value, block_table, _ = self._draft_fia_views(key, value, block_table, attn_metadata.causal)
             if not attn_metadata.causal and self.sliding_window is not None:
                 attn_mask, sparse_mode, pre_tokens, next_tokens = self._get_fia_mask_params(attn_metadata, query.device)
                 attn_output, _ = torch_npu.npu_fused_infer_attention_score(

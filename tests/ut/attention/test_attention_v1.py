@@ -741,6 +741,35 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.assertIs(call_kwargs["value_cache"], value_cache)
         self.assertTrue(call_kwargs["use_bnsd"])
 
+    def test_interleaved_fia_rebinds_current_table(self):
+        cache = torch.arange(96, dtype=torch.float16).reshape(4, 2, 3, 4)
+        key, value = cache.unbind(1)
+        table = torch.tensor([[3, 0]], dtype=torch.int32)
+        k, v, ids, pitch = self.impl._draft_fia_views(key, value, table, False)
+        assert k.is_contiguous() and v.is_contiguous()
+        assert k.data_ptr() == key.data_ptr() and v.data_ptr() == value.data_ptr()
+        assert torch.equal(k[ids], key[table]) and torch.equal(v[ids], value[table])
+        provider = attn_module.FIAParamProvider("draft", None, packed_draft=pitch)
+        current = torch.tensor([[1, 2], [3, 1]], dtype=torch.int32)
+        meta = SimpleNamespace(block_tables=current, actual_seq_lengths_q=[8, 16], seq_lens_list=[9, 12])
+        replay = provider.resolve({"draft": meta})["block_table"]
+        assert torch.equal(k[replay], key[current]) and torch.equal(v[replay], value[current])
+        assert current.tolist() == [[1, 2], [3, 1]]
+
+    def test_fia_leaves_other_layouts_unchanged(self):
+        cache = torch.zeros(4, 2, 3, 4, dtype=torch.float16)
+        key, value = cache.unbind(1)
+        self.impl.sliding_window = None
+        table = torch.tensor([[1, 2]], dtype=torch.int32)
+        for k, v, t, causal in (
+            (key, value, table, True),
+            (key.contiguous(), value.contiguous(), table, False),
+            (key, value, None, False),
+            (value, key, table, False),
+        ):
+            x, y, ids, pitch = self.impl._draft_fia_views(k, v, t, causal)
+            assert x is k and y is v and ids is t and pitch == 1
+
     def test_get_fia_params_uses_layout_specific_cache_view(self):
         metadata = MagicMock()
         metadata.attn_state = AscendAttentionState.DecodeOnly
