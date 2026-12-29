@@ -152,7 +152,7 @@ class TestCaMem(PytestBase):
 
     @patch("vllm_ascend.device_allocator.camem.torch.accelerator.empty_cache")
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
-    @patch("vllm_ascend.device_allocator.camem.memcpy")
+    @patch("vllm_ascend.device_allocator.camem.memcpy", return_value=0)
     def test_sleep_offload_and_discard(self, mock_memcpy, mock_unmap, mock_empty_cache):
         allocator = CaMemAllocator.get_instance()
 
@@ -178,6 +178,28 @@ class TestCaMem(PytestBase):
         assert mock_memcpy.called
         # The fixture wakes asleep allocations; these handles are fake.
         allocator.pointer_to_data.clear()
+
+    @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
+    @patch("vllm_ascend.device_allocator.camem.memcpy", side_effect=[507000, 0])
+    def test_failed_offload_preserves_device_mapping_for_retry(self, mock_memcpy, mock_unmap):
+        allocator = object.__new__(CaMemAllocator)
+        data = AllocationData((1, 10, 1000, 0), "weights")
+        allocator.pointer_to_data = {1000: data}
+
+        with pytest.raises(RuntimeError, match="device-to-host.*507000"):
+            allocator._put_to_sleep(1000, data, offload=True)
+
+        mock_unmap.assert_not_called()
+        assert not data.is_asleep
+        backup = data.cpu_backup_tensor
+        assert backup is not None
+        mock_memcpy.assert_called_once_with(backup.data_ptr(), 10, 1000, 10, camem_module.ACL_MEMCPY_DEVICE_TO_HOST)
+
+        allocator._put_to_sleep(1000, data, offload=True)
+        assert data.cpu_backup_tensor is backup
+        assert data.is_asleep
+        assert mock_memcpy.call_count == 2
+        mock_unmap.assert_called_once_with(data.handle)
 
     def test_cpu_backup_is_exact_size_mmap(self, monkeypatch):
         registered = []
@@ -220,7 +242,7 @@ class TestCaMem(PytestBase):
         assert unregistered == []
 
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
-    @patch("vllm_ascend.device_allocator.camem.memcpy")
+    @patch("vllm_ascend.device_allocator.camem.memcpy", return_value=0)
     def test_cpu_backup_reused_on_second_offload_and_released_on_discard(self, mock_memcpy, mock_unmap, monkeypatch):
         unregistered = []
         ops = SimpleNamespace(
@@ -265,7 +287,7 @@ class TestCaMem(PytestBase):
 
     @patch("vllm_ascend.device_allocator.camem.torch.accelerator.empty_cache")
     @patch("vllm_ascend.device_allocator.camem.create_and_map")
-    @patch("vllm_ascend.device_allocator.camem.memcpy")
+    @patch("vllm_ascend.device_allocator.camem.memcpy", return_value=0)
     def test_wake_up_loads_cpu_backup(self, mock_memcpy, mock_create_and_map, mock_empty_cache):
         allocator = CaMemAllocator.get_instance()
 
@@ -279,6 +301,40 @@ class TestCaMem(PytestBase):
         mock_create_and_map.assert_called_once_with(handle)
         assert data.cpu_backup_tensor is tensor
         assert mock_memcpy.called
+
+    @patch("vllm_ascend.device_allocator.camem.torch.accelerator.synchronize")
+    @patch("vllm_ascend.device_allocator.camem.torch.accelerator.empty_cache")
+    @patch("vllm_ascend.device_allocator.camem.create_and_map")
+    @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
+    @patch("vllm_ascend.device_allocator.camem.memcpy")
+    @pytest.mark.parametrize("failure", [507000, RuntimeError("host-to-device exception 507000")])
+    def test_failed_restore_preserves_host_backup_for_retry(
+        self, mock_memcpy, mock_unmap, mock_map, mock_empty_cache, mock_sync, failure
+    ):
+        mock_memcpy.side_effect = [failure, 0]
+        allocator = object.__new__(CaMemAllocator)
+        backup = torch.zeros(10, dtype=torch.uint8)
+        data = AllocationData((1, 10, 1000, 0), "weights", cpu_backup_tensor=backup, is_asleep=True)
+        allocator.pointer_to_data = {1000: data}
+
+        with pytest.raises(RuntimeError, match="host-to-device.*507000"):
+            allocator.wake_up()
+
+        mock_memcpy.assert_called_once_with(1000, 10, backup.data_ptr(), 10, camem_module.ACL_MEMCPY_HOST_TO_DEVICE)
+        assert data.cpu_backup_tensor is backup
+        if hasattr(data, "needs_restore"):
+            assert data.needs_restore and not data.is_asleep
+            mock_unmap.assert_not_called()
+        else:
+            assert data.is_asleep
+            mock_unmap.assert_called_once_with(data.handle)
+
+        allocator.wake_up()
+        assert not data.is_asleep
+        assert not getattr(data, "needs_restore", False)
+        assert data.cpu_backup_tensor is backup
+        assert mock_memcpy.call_count == 2
+        assert mock_map.call_count == (1 if hasattr(data, "needs_restore") else 2)
 
     def test_use_memory_pool_context_manager(self):
         allocator = CaMemAllocator.get_instance()
