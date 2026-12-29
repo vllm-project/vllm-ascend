@@ -765,11 +765,11 @@ def test_manager_pages_exclude_padding_and_recheck_remaps(width):
     state._validate_qsa_pages(batch, config)
 
     # The long-table reduction has the same upper bound and ignores the inactive tail.
-    batch.seq_lens_np[0] = width * 129
-    batch.block_tables_np = [np.ones((2, 130), dtype=np.int32) for _ in tables]
-    batch.block_tables_np[0][0, 129] = 7
+    batch.seq_lens_np[0] = width * 513
+    batch.block_tables_np = [np.ones((2, 514), dtype=np.int32) for _ in tables]
+    batch.block_tables_np[0][0, 513] = 7
     state._validate_qsa_pages(batch, config)
-    batch.block_tables_np[0][0, 128] = 7
+    batch.block_tables_np[0][0, 512] = 7
     with pytest.raises(ValueError, match="manager page"):
         state._validate_qsa_pages(batch, config)
     batch.seq_lens_np[0], batch.block_tables_np = width + 4, tables

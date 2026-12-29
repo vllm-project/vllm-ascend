@@ -48,26 +48,12 @@ def test_native_batches_skip_empty_requests_and_padding():
 
 
 def test_native_batch_limits_preserve_page_rows_and_causal_lengths():
-    raw = SimpleNamespace(num_actual_tokens=257, logical_positions=torch.arange(257), query_start_loc=torch.arange(258))
+    raw = SimpleNamespace(
+        num_actual_tokens=257, logical_positions=torch.arange(257) + 131072, query_start_loc=torch.arange(258)
+    )
     batches = list(qsa_metadata.native_batches(qsa_metadata.build_request_plan(raw), "cpu"))
     assert [b.reqs for b in batches] == [slice(0, 256), slice(256, 257)]
-    assert batches[-1].cu_q.tolist() == [0, 1] and batches[-1].seq_kv.tolist() == [257]
-
-
-def test_native_length_and_index_page_limits():
-    raw = SimpleNamespace(
-        num_actual_tokens=1, logical_positions=torch.tensor([131087]), query_start_loc=torch.tensor([0, 1])
-    )
-    qsa_metadata.build_request_plan(raw)
-    raw.logical_positions.add_(1)
-    with pytest.raises(ValueError, match="131088"):
-        qsa_metadata.build_request_plan(raw)
-    for width in (96, 128, 160):
-        qsa_metadata.validate_index_pages(width, 512)
-        with pytest.raises(ValueError, match="logical pages"):
-            qsa_metadata.validate_index_pages(width, 513)
-    with pytest.raises(ValueError, match="groups per page"):
-        qsa_metadata.validate_index_pages(32, 1)
+    assert batches[-1].cu_q.tolist() == [0, 1] and batches[-1].seq_kv.tolist() == [131072 + 257]
 
 
 def test_prepared_verification_splits_only_between_requests(monkeypatch):
@@ -327,11 +313,11 @@ def test_ring_history_only_used_on_completed_groups(monkeypatch, pos):
     assert torch.isnan(raw[:, 4]).all() and (groups[:, 2] == 11).all()
 
 
-@pytest.mark.parametrize("page,group", [(127, 96), (128, 32)])
-def test_prefill_validates_pages_before_writing(page, group):
+@pytest.mark.parametrize("page,columns", [(127, 1), (128, 0)])
+def test_prefill_validates_pages_before_writing(page, columns):
     q = torch.ones(1, 1, 256, dtype=torch.float16)
     cache = (q.new_zeros(1, page, 1, 256), q.new_zeros(1, page, 1, 256))
-    ring, groups = q.new_zeros(1, 4, 1, 128), q.new_zeros(1, group, 1, 128)
+    ring, groups = q.new_zeros(1, 4, 1, 128), q.new_zeros(1, 96, 1, 128)
     idx = SimpleNamespace(
         compress_ratio=4,
         token_topk=2048,
@@ -343,7 +329,7 @@ def test_prefill_validates_pages_before_writing(page, group):
         num_actual_tokens=1,
         logical_positions=torch.tensor([0]),
         query_start_loc=torch.arange(2),
-        block_table=torch.tensor([[0]]),
+        block_table=torch.zeros(1, columns, dtype=torch.int32),
         slot_mapping=torch.tensor([0]),
     )
     out = torch.empty_like(q)

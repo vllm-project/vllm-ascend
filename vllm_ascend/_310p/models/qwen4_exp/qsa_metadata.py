@@ -34,17 +34,6 @@ def build_qsa_metadata(common_attn_metadata, token_to_req_buffer, *args, **kwarg
 # Split packed calls at request boundaries and cap the total number of queries.
 LI_MAX_TOKENS = 4096
 LI_MAX_REQUESTS = 256
-LI_MAX_CONTEXT = 131088
-
-
-def validate_context_length(length):
-    if length > LI_MAX_CONTEXT:
-        raise ValueError(f"310P LightningIndexer supports at most {LI_MAX_CONTEXT} tokens per request")
-
-
-def validate_index_pages(width, table_width):
-    if width not in (96, 128, 160) or not 1 <= table_width <= 512:
-        raise ValueError("310P LightningIndexer requires 96/128/160 groups per page and 1-512 logical pages")
 
 
 def _bounded_batches(requests):
@@ -134,5 +123,4 @@ def build_request_plan(raw, phases=None, *, request_plan=None, computed=None):
         if start < 0 or (not scheduled and logical[first:stop] != list(range(start, start + stop - first))):
             raise ValueError(f"310P QSA requires contiguous logical positions for request {req}")
         bases[req] = start - first
-        validate_context_length(start + stop - first)
     return bases, requests

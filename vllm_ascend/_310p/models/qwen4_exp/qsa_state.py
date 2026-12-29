@@ -5,7 +5,6 @@ import torch
 
 from .qsa_cache import _page_major_index_cache, main_pages
 from .qsa_inputs import allocate_decode_rows, decode_page_sizes, stage_device_rows
-from .qsa_metadata import validate_context_length
 
 
 class QSAPageState:
@@ -66,8 +65,6 @@ class QSAPageState:
                 if not batch.num_scheduled_tokens[row]:
                     continue
                 length = int(batch.seq_lens_np[row])
-                if ratio > 1:
-                    validate_context_length(length)
                 pages = 1 if not width else max(1, (length // ratio + width - 1) // width)
                 live = table[row, :pages]
                 if length <= 0 or live.size != pages:

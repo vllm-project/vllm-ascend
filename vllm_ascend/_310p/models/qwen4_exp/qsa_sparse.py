@@ -16,7 +16,7 @@ from .qsa_cache import (
     write_main_kv,
 )
 from .qsa_inputs import QSADecodeBatch
-from .qsa_metadata import LI_MAX_REQUESTS, build_request_plan, native_batches, validate_index_pages
+from .qsa_metadata import LI_MAX_REQUESTS, build_request_plan, native_batches
 
 
 def _input_rows(hidden, span):
@@ -140,7 +140,8 @@ def variable_paged_qsa(
     index_query, token_key = projection
     group_cache = _page_major_index_cache(indexer.compressed_key_cache.kv_cache)
     qkv = query[:tokens], key[:tokens], value[:tokens]
-    validate_index_pages(group_cache.shape[1], compressed.block_table.shape[1])
+    if not group_cache.shape[1] or not compressed.block_table.shape[1]:
+        raise ValueError("QSA requires nonempty index pages and a block table")
     pages = qsa_native.validate_pages(qkv, cache, output[:tokens], scale, projection, group_cache)
     _update_indexer(indexer, token_key, positions[..., :tokens], raw, compressed, requests, bases, group_cache)
     write_main_kv(cache, main.slot_mapping[:tokens].long(), key[:tokens], value[:tokens], filter_padding=True)
@@ -212,8 +213,8 @@ def _prepared_sparse_chunk(indexer, hidden, positions, query, key, value, cache,
     ratio = indexer.compress_ratio
     raw_pages = _page_major_index_cache(indexer.raw_key_cache.key_cache)
     group_pages = _page_major_index_cache(indexer.compressed_key_cache.kv_cache)
-    if group_pages.shape[1] != inputs.group_page_size:
-        raise ValueError("QSA decode slots and compressed cache must use the same page size")
+    if not inputs.group_rows.shape[1] or not inputs.group_page_size or group_pages.shape[1] != inputs.group_page_size:
+        raise ValueError("QSA decode requires a nonempty block table and matching compressed page sizes")
     group_start, history_slots, completed, group_slot, raw_slot = inputs.native_slots(raw_pages.shape[1])
     index_query, token_key = indexer.project_qk(hidden, positions)
     history = read_slots(raw_pages, history_slots)

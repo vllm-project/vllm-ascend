@@ -28,7 +28,6 @@ from .qsa_cache import (
     _write_graph_slots,
     write_main_kv,
 )
-from .qsa_metadata import validate_index_pages
 
 
 def select_groups(query, cache, table, cu_q, lengths, topk):
@@ -143,8 +142,6 @@ def native_decode(indexer, inputs, projection, axes, slot, qkv, cache, output, s
     # Only layers with matching projections can reuse LI weights and metadata.
     schema = (query.shape[1:], index_query.shape[1:], kv_heads, layout, page_ratio, topk, saved is not None)
     if schema not in native_schedules:
-        validate_index_pages(physical_groups.shape[1], group_rows.shape[1])
-
         # Only the last query sees every page needed by its request.
         def request_pages(rows):
             return rows[query_len - 1 :: query_len].to(torch.int32).contiguous()
