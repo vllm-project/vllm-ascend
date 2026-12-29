@@ -1251,16 +1251,6 @@
 #       Remove the override when upstream Kimi respects platform support
 #       for quantization, attention and cache defaults.
 #
-# ** File: platform/patch_glm_moe_dsa_config.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   Target: `GlmMoeDsaForCausalLM.verify_and_update_config` in the vLLM model config registry.
-#   Why: GLM DSA defaults to a smaller Q projection group under DCP, but Ascend
-#        SFA and LoRA cannot consume it and model loading rejects unused groups.
-#   How: Remove only the group added by the upstream verifier on unsupported
-#        paths. Preserve explicit overrides and the upstream communication backend.
-#   Related PR: https://github.com/vllm-project/vllm/pull/71466
-#   Future plan: Remove when upstream consults platform support for Q replication.
-#
 # ** File: platform/patch_glm54_config.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `transformers.AutoConfig`, `vllm.transformers_utils.config`,

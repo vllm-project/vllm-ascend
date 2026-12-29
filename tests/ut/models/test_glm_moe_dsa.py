@@ -7,7 +7,6 @@ import pytest
 import torch
 import torch.nn as nn
 from vllm.config import ParallelConfig
-from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 from vllm.model_executor.models.deepseek_v2 import GlmMoeDsaForCausalLM
 
 from vllm_ascend.models.deepseek_mtp import AscendDeepSeekMTP, AscendGlmMoeDsaForCausalLM
@@ -19,6 +18,8 @@ from vllm_ascend.utils import adapt_patch, vllm_version_is
 def test_sfa_dcp_preserves_only_explicit_q_proj_sizes(q_tp):
     from vllm.config import ParallelGroup
 
+    from vllm_ascend.models.glm_moe_dsa_config import AscendGlmMoeDsaConfig
+
     parallel = ParallelConfig(tensor_parallel_size=2, decode_context_parallel_size=2)
     if q_tp is not None:
         parallel.tensor_parallel_group_sizes[ParallelGroup.Q_PROJ] = q_tp
@@ -28,7 +29,7 @@ def test_sfa_dcp_preserves_only_explicit_q_proj_sizes(q_tp):
         cache_config=SimpleNamespace(cache_dtype="auto"),
         lora_config=None,
     )
-    MODELS_CONFIG_MAP["GlmMoeDsaForCausalLM"].verify_and_update_config(config)
+    AscendGlmMoeDsaConfig.verify_and_update_config(config)
     assert parallel.dcp_comm_backend == "a2a"
     assert parallel.tensor_parallel_group_sizes.get(ParallelGroup.Q_PROJ) == q_tp
 

@@ -1587,7 +1587,17 @@ class TestNPUPlatform(TestBase):
     @patch("vllm_ascend.utils.adapt_patch")
     @patch("vllm_ascend.quantization.configs.modelslim_config.AscendModelSlimConfig")
     def test_pre_register_and_update_without_parser(self, mock_quant_config, mock_adapt_patch):
-        self.platform.pre_register_and_update(None)
+        from vllm.model_executor.models.config import MODELS_CONFIG_MAP, GlmMoeDsaForCausalLM
+
+        arch = "GlmMoeDsaForCausalLM"
+        with patch.dict(MODELS_CONFIG_MAP, {arch: GlmMoeDsaForCausalLM}):
+            self.platform.pre_register_and_update(None)
+            if vllm_version_is("0.36.0"):
+                self.assertIs(MODELS_CONFIG_MAP[arch], GlmMoeDsaForCausalLM)
+            else:
+                from vllm_ascend.models.glm_moe_dsa_config import AscendGlmMoeDsaConfig
+
+                self.assertIs(MODELS_CONFIG_MAP[arch], AscendGlmMoeDsaConfig)
 
         mock_adapt_patch.assert_called_once_with(is_global_patch=True)
 
