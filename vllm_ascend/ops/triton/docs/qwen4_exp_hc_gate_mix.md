@@ -1,7 +1,7 @@
 # qwen4_exp_hc_gate_mix
 
-Source: `vllm_ascend/ops/triton/qwen4_exp/hc.py` (public wrapper:
-`hc_gate_mix`).
+Source: `vllm_ascend/ops/triton/qwen4_exp/hc.py` (public wrappers:
+`hc_gate_mix` and `hc_gate_mix_moe_triple`).
 
 ## Description
 
@@ -116,6 +116,31 @@ A real TP2 A3 serving probe used a fresh Triton cache and recorded every
 The two startup compilations are the row-block variant for each TP worker.
 Changing only the row count reuses that variant. A 1024-row request remains on
 the legacy kernel and therefore does not compile the row-block kernel.
+
+- **MoE triple-output fusion (`hc_gate_mix_moe_triple`)**:
+    - For Qwen4Exp MoE layers with W8A8 dynamic shared experts (`A8_INT_FUSED`,
+      `TENSOR_PARALLEL`, bias-free `[1, group_dim]` `shared_expert_gate`, and
+      `group_dim <= 2048`), `_hc_gate_mix_moe_triple_kernel` computes all three
+      downstream MoE entry products while the mixed row is hot in UB:
+        1. `mixed` (`[rows, group_dim]`, FP16/BF16) for the unquantized MoE
+           router and routed experts;
+        2. `quant` (`[rows, group_dim]`, INT8) and `scale` (`[rows]`, FP32)
+           matching `torch_npu.npu_dynamic_quant` (`scale = tl.div_rn(amax, 127.0)`,
+           `safe_scale = tl.where(scale > 0.0, scale, 1.0)`, `nearbyint`) for
+           shared-expert `gate_up_proj`;
+        3. `expert_gate_out` (`[rows, 1]`, FP16/BF16) via in-UB dot product
+           `sum(mixed * expert_gate_weight)` replacing the separate `[T, H] x [H, 1]`
+           `MatMulV2`.
+    - Inside `qwen4_exp_ascend_hc_gate_mix_moe_triple`, the fused Triton kernel
+      runs for `rows <= 512` (measured 910B2C NPUGraph speedup: `1.72x–2.29x`
+      for `rows = 1..32`, `1.03x–1.46x` for `rows = 64..512`, `0.000000` max
+      error on `mixed` and `expert_gate_out`); larger prefill batches
+      (`rows > 512`) fall back internally to `_hc_gate_mix` +
+      `torch_npu.npu_dynamic_quant` + `F.linear` without adding Dynamo shape
+      guards.
+    - Verified by CPU unit test `tests/ut/ops/test_hc_gate_mix_moe_triple.py`
+      and single-NPU nightly test
+      `tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_hc_gate_mix_moe_triple.py`.
 
 ## Origin and Differences
 

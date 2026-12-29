@@ -250,6 +250,8 @@ def _hc_gate_mix_kernel(
 
 _HC_GATE_MIX_BLOCK_SIZE = 512
 _HC_GATE_MIX_ROWS_PER_BLOCK = 8
+_HC_GATE_MIX_MOE_TRIPLE_MAX_GROUP_DIM = 2048
+_HC_GATE_MIX_MOE_TRIPLE_MAX_ROWS = 512
 _INT32_MAX = torch.iinfo(torch.int32).max
 
 
@@ -1271,6 +1273,185 @@ def hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
     return torch.ops.vllm.qwen4_exp_ascend_hc_silu(x, hc_count)
 
 
+@triton.jit
+def _hc_gate_mix_moe_triple_kernel(
+    x_ptr,
+    gate_ptr,
+    expert_gate_w_ptr,
+    bf16_ptr,
+    quant_ptr,
+    scale_ptr,
+    expert_gate_out_ptr,
+    stride_x_row,
+    stride_gate_row,
+    stride_out_row,
+    GROUP_DIM: tl.constexpr,
+    HC_COUNT: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+) -> None:
+    row = tl.program_id(0).to(tl.int64)
+    inner_offsets = tl.arange(0, BLOCK_SIZE)
+    mask = inner_offsets < GROUP_DIM
+    accumulator = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    for stream in tl.static_range(HC_COUNT):
+        offsets = stream * GROUP_DIM + inner_offsets
+        gates = tl.load(
+            gate_ptr + row * stride_gate_row + offsets,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        values = tl.load(
+            x_ptr + row * stride_x_row + offsets,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        accumulator += tl.sigmoid(gates) * values
+    accumulator /= HC_COUNT
+    out_act = accumulator.to(x_ptr.dtype.element_ty)
+    tl.store(bf16_ptr + row * stride_out_row + inner_offsets, out_act, mask=mask)
+    rounded_acc = out_act.to(tl.float32)
+    masked_acc = tl.where(mask, rounded_acc, 0.0)
+    ew = tl.load(expert_gate_w_ptr + inner_offsets, mask=mask, other=0.0).to(tl.float32)
+    dot = tl.sum(masked_acc * ew, axis=0)
+    tl.store(expert_gate_out_ptr + row, dot.to(x_ptr.dtype.element_ty))
+    amax = tl.max(tl.abs(masked_acc), axis=0)
+    scale = tl.div_rn(amax, 127.0)
+    safe_scale = tl.where(scale > 0.0, scale, 1.0)
+    q_float = tl.div_rn(masked_acc, safe_scale)
+    q_rounded = tl.extra.cann.libdevice.nearbyint(q_float)
+    q_int8 = tl.minimum(tl.maximum(q_rounded, -127.0), 127.0).to(tl.int8)
+    tl.store(quant_ptr + row * stride_out_row + inner_offsets, q_int8, mask=mask)
+    tl.store(scale_ptr + row, scale)
+
+
+def _hc_gate_mix_moe_triple_fake(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    expert_gate_weight: torch.Tensor,
+    hc_count: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    del gate, expert_gate_weight
+    rows = x.shape[0]
+    group_dim = x.shape[1] // int(hc_count)
+    return (
+        x.new_empty((rows, group_dim)),
+        torch.empty((rows, group_dim), dtype=torch.int8, device=x.device),
+        torch.empty((rows,), dtype=torch.float32, device=x.device),
+        x.new_empty((rows, 1)),
+    )
+
+
+def _validate_hc_gate_mix_moe_triple(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    expert_gate_weight: torch.Tensor,
+    hc_count: int,
+) -> tuple[int, int, int, torch.Tensor]:
+    hc_count = int(hc_count)
+    if x.ndim != 2 or x.shape != gate.shape:
+        raise ValueError("HyperConnection input and gate must be matching 2D tensors")
+    if x.dtype != gate.dtype or x.dtype not in (torch.float16, torch.bfloat16):
+        raise ValueError("hc_gate_mix_moe_triple requires matching FP16 or BF16 inputs")
+    if x.device != gate.device or x.device != expert_gate_weight.device:
+        raise ValueError("hc_gate_mix_moe_triple inputs must reside on the same device")
+    if hc_count <= 0 or x.shape[1] % hc_count:
+        raise ValueError("hidden dimension must be divisible by the HC stream count")
+    if x.stride(1) != 1 or gate.stride(1) != 1:
+        raise ValueError("hc_gate_mix_moe_triple requires unit inner strides")
+    rows, dim = int(x.shape[0]), int(x.shape[1])
+    group_dim = dim // hc_count
+    if group_dim <= 0 or group_dim > _HC_GATE_MIX_MOE_TRIPLE_MAX_GROUP_DIM:
+        raise ValueError(f"hc_gate_mix_moe_triple group_dim must be in [1, {_HC_GATE_MIX_MOE_TRIPLE_MAX_GROUP_DIM}]")
+    if expert_gate_weight.dtype != x.dtype:
+        raise ValueError("expert_gate_weight dtype must match x dtype")
+    if expert_gate_weight.shape == (1, group_dim):
+        weight_1d = expert_gate_weight.view(group_dim)
+    elif expert_gate_weight.shape == (group_dim,):
+        weight_1d = expert_gate_weight
+    else:
+        raise ValueError(f"expert_gate_weight must have shape (1, {group_dim}) or ({group_dim},)")
+    if weight_1d.stride(0) != 1:
+        raise ValueError("expert_gate_weight must be contiguous in its last dimension")
+    return rows, group_dim, hc_count, weight_1d
+
+
+def _fallback_hc_gate_mix_moe_triple(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    expert_gate_weight: torch.Tensor,
+    hc_count: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    rows, group_dim, hc_count, weight_1d = _validate_hc_gate_mix_moe_triple(x, gate, expert_gate_weight, hc_count)
+    if rows == 0:
+        return _hc_gate_mix_moe_triple_fake(x, gate, expert_gate_weight, hc_count)
+    mixed = _fallback_hc_gate_mix(x, gate, hc_count)
+    mixed_f32 = mixed.float()
+    amax = mixed_f32.abs().amax(dim=-1)
+    scale = amax / 127.0
+    safe_scale = torch.where(scale > 0.0, scale, torch.ones_like(scale))
+    quant = torch.round(mixed_f32 / safe_scale.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
+    gate_out = F.linear(mixed_f32, weight_1d.float().unsqueeze(0)).to(x.dtype)
+    return mixed, quant, scale, gate_out
+
+
+def _hc_gate_mix_moe_triple(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    expert_gate_weight: torch.Tensor,
+    hc_count: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    rows, group_dim, hc_count, weight_1d = _validate_hc_gate_mix_moe_triple(x, gate, expert_gate_weight, hc_count)
+    if rows == 0:
+        return _hc_gate_mix_moe_triple_fake(x, gate, expert_gate_weight, hc_count)
+    if x.device.type != "npu":
+        return _fallback_hc_gate_mix_moe_triple(x, gate, expert_gate_weight, hc_count)
+    if rows > _HC_GATE_MIX_MOE_TRIPLE_MAX_ROWS:
+        import torch_npu
+
+        mixed = _hc_gate_mix(x, gate, hc_count)
+        quant, scale = torch_npu.npu_dynamic_quant(mixed)
+        gate_out = F.linear(mixed, weight_1d.unsqueeze(0))
+        return mixed, quant, scale, gate_out
+
+    mixed, quant, scale, gate_out = _hc_gate_mix_moe_triple_fake(x, gate, expert_gate_weight, hc_count)
+    _hc_gate_mix_moe_triple_kernel[(rows,)](
+        x,
+        gate,
+        weight_1d,
+        mixed,
+        quant,
+        scale,
+        gate_out,
+        x.stride(0),
+        gate.stride(0),
+        group_dim,
+        GROUP_DIM=group_dim,
+        HC_COUNT=hc_count,
+        BLOCK_SIZE=triton.next_power_of_2(group_dim),
+    )
+    return mixed, quant, scale, gate_out
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_ascend_hc_gate_mix_moe_triple",
+    op_func=_hc_gate_mix_moe_triple,
+    fake_impl=_hc_gate_mix_moe_triple_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
+
+
+def hc_gate_mix_moe_triple(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    expert_gate_weight: torch.Tensor,
+    hc_count: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if x.device.type != "npu":
+        return _fallback_hc_gate_mix_moe_triple(x, gate, expert_gate_weight, hc_count)
+    return torch.ops.vllm.qwen4_exp_ascend_hc_gate_mix_moe_triple(x, gate, expert_gate_weight, hc_count)
+
+
 def hc_gate_mix(
     x: torch.Tensor,
     gate: torch.Tensor,
@@ -1320,5 +1501,6 @@ __all__ = [
     "combine_final",
     "hc_combine_norm",
     "hc_gate_mix",
+    "hc_gate_mix_moe_triple",
     "hc_silu",
 ]

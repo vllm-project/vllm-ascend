@@ -53,7 +53,7 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
 from vllm_ascend.utils import vllm_version_is
 
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
-from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
+from .hc_fused import AscendTextGatedResidual, bind_moe_triple_forward, prepare_model_textgr_weights
 from .modelslim_moe import with_qwen_moe_quantization
 from .ple import AscendPCPPLELayer, AscendPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
@@ -285,6 +285,55 @@ def filter_skipped_qsa_scales(
     return ((name, weight) for name, weight in weights if name not in skipped)
 
 
+def _can_enable_moe_triple_hc(layer: torch.nn.Module) -> bool:
+    from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
+    from vllm_ascend.ops.fused_moe.shared_experts import SharedExpertMLPPath, SharedExpertParallelMode
+    from vllm_ascend.ops.triton.qwen4_exp.hc import _HC_GATE_MIX_MOE_TRIPLE_MAX_GROUP_DIM
+
+    mlp = getattr(layer, "mlp", None)
+    hc = getattr(layer, "mlp_hyper_connection", None)
+    if (
+        not isinstance(mlp, upstream_model.Qwen4ExpSparseMoeBlock)
+        or not isinstance(hc, AscendTextGatedResidual)
+        or getattr(mlp, "is_sequence_parallel", False)
+        or getattr(mlp, "replicate_shared_expert", True)
+        or getattr(mlp, "shared_expert", None) is None
+    ):
+        return False
+    group_dim = hc.hyper_hidden_size // hc.hc_count
+    if group_dim <= 0 or group_dim > _HC_GATE_MIX_MOE_TRIPLE_MAX_GROUP_DIM:
+        return False
+    gate = getattr(mlp, "shared_expert_gate", None)
+    weight = getattr(gate, "weight", None)
+    if (
+        gate is None
+        or getattr(gate, "bias", None) is not None
+        or weight is None
+        or weight.shape != (1, group_dim)
+        or weight.dtype not in (torch.float16, torch.bfloat16)
+    ):
+        return False
+    experts = getattr(mlp, "experts", None)
+    if not isinstance(experts, AscendMoERunner) or getattr(experts, "_megamoe_shared_expert_fused", False):
+        return False
+    shared_experts = getattr(experts, "ascend_shared_experts", None)
+    if shared_experts is None:
+        return False
+    return (
+        shared_experts._select_mlp_path() is SharedExpertMLPPath.A8_INT_FUSED
+        and shared_experts.parallel_mode() is SharedExpertParallelMode.TENSOR_PARALLEL
+    )
+
+
+def _enable_moe_triple_hc(root: torch.nn.Module) -> None:
+    for module in root.modules():
+        if isinstance(module, AscendQwen4ExpModel) and getattr(module, "_allow_moe_triple_hc", False):
+            for layer in module.layers[module.start_layer : module.end_layer]:
+                if _can_enable_moe_triple_hc(layer):
+                    bind_moe_triple_forward(layer.mlp)
+                    layer.mlp_hyper_connection._moe_triple_gate_module = layer.mlp.shared_expert_gate
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
@@ -314,6 +363,11 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         with share_target_topk_buffers(self._share_qsa_topk_buffers):
             super().__init__(vllm_config=with_qwen_moe_quantization(vllm_config), prefix=prefix)
         self._head_parallel_group = head_parallel_group
+        self._allow_moe_triple_hc = (
+            not use_pcp
+            and not upstream_model.is_hc_sequence_parallel_enabled(vllm_config)
+            and not bool(getattr(parallel, "use_sequence_parallel_moe", False))
+        )
         if vllm_version_is("0.36.0"):
             # v0.36.0 has no aux tap API; resolve the DFlash2/DSpark source so
             # the local forward can capture the requested HC state.
@@ -351,6 +405,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        _enable_moe_triple_hc(self)
 
     def _apply(self, fn: "Callable[[Tensor], Tensor]", recurse: bool = True) -> Self:
         if not recurse or not self._share_qsa_topk_buffers:
@@ -577,6 +632,7 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        _enable_moe_triple_hc(self)
 
     @classmethod
     def get_gdn_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
@@ -647,6 +703,7 @@ class AscendQwen4ExpForConditionalGeneration(
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        _enable_moe_triple_hc(self)
 
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
