@@ -25,6 +25,7 @@ from vllm_ascend.quantization.methods.w4a8.w4a8_hif4_mxfp8 import (
     ACT_SCALE_DTYPE,
     AscendW4A8HIF4MXFP8DynamicLinearMethod,
 )
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import get_hif4_scale_dtype, get_hif4_x2_dtype
 from vllm_ascend.weight_switch import WeightSwitchConfig
 
@@ -77,6 +78,12 @@ class TestAscendW4A8HIF4MXFP8LinearMethod(TestBase):
             result = self.scheme.get_weight(input_size, 128, torch.bfloat16)
             self.assertEqual(result["weight"].shape, (128, input_size // 2))
             self.assertEqual(result["weight"].dtype, torch.uint8)
+
+    def test_declares_quant_type_for_shared_expert_dispatch(self):
+        # Shared experts resolve their MLP recipe from this declaration; if it
+        # is missing they inherit the routed type and may select a fused path
+        # whose prepared inputs this scheme does not consume.
+        self.assertEqual(self.scheme.quant_type, QuantType.W4A8HIF4MXFP8)
 
     def test_get_pergroup_param_uses_float32_scale(self):
         result = self.scheme.get_pergroup_param(256, 128, torch.bfloat16)

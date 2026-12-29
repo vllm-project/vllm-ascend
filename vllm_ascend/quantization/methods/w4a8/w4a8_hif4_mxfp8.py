@@ -19,7 +19,7 @@ from vllm_ascend.quantization.utils import (
     get_hif4_x2_dtype,
 )
 
-from ..base import AscendLinearScheme, WeightSwitchGatherSpec
+from ..base import AscendLinearScheme, QuantType, WeightSwitchGatherSpec
 from ..registry import register_scheme
 
 # Marks a layer whose HiF4 parameters are already in the inference layout.
@@ -62,6 +62,11 @@ class AscendW4A8HIF4MXFP8DynamicLinearMethod(AscendLinearScheme):
     weight: HiFloat4, 2 codes/byte, float32 scale per 64 weights
     act   : MXFP8, e8m0 scale per 32 activations
     """
+
+    # Shared-expert dispatch resolves the MLP recipe from the linear scheme's
+    # declared type. Without this declaration it falls back to the routed type
+    # and can select a fused path that passes prepared inputs to this scheme.
+    quant_type: QuantType = QuantType.W4A8HIF4MXFP8
 
     model_dtype = None
     # After process_weights_after_loading, weight is stored as (K/2, N) and
