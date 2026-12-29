@@ -111,13 +111,16 @@ def _make_common_metadata() -> AscendCommonAttentionMetadata:
     )
 
 
-@pytest.mark.parametrize("mode", ["missing", "unavailable", "ready"])
-def test_load_glm_prefill_qli(monkeypatch, mode):
+@pytest.mark.parametrize(
+    ("mode", "soc"),
+    [("missing", "Ascend910C"), ("unavailable", "Ascend910C"), ("ready", "Ascend910B"), ("ready", "Ascend910C")],
+)
+def test_load_glm_prefill_qli(monkeypatch, mode, soc):
     op = Mock()
     prepare = Mock(side_effect=RuntimeError("missing AOT kernel") if mode == "unavailable" else None)
     package = None if mode == "missing" else SimpleNamespace(quant_lightning_indexer=op)
     monkeypatch.setitem(sys.modules, "flashinfer", package)
-    hardware = SimpleNamespace(soc_model="Ascend910C")
+    hardware = SimpleNamespace(soc_model=soc)
     monkeypatch.setitem(sys.modules, "flashinfer.runtime", SimpleNamespace(current_hardware=lambda: hardware))
     monkeypatch.setitem(sys.modules, "flashinfer.runtime.runner", SimpleNamespace(selected_runner=prepare))
 
@@ -130,7 +133,7 @@ def test_load_glm_prefill_qli(monkeypatch, mode):
             prepare.assert_not_called()
             assert kernel is None
             return
-        kernel_id = "ascendc/attention/quant_lightning_indexer/native/Ascend910C"
+        kernel_id = f"ascendc/attention/quant_lightning_indexer/native/{soc}"
         prepare.assert_called_once_with(kernel_id, prepare=True)
         if mode == "unavailable":
             assert kernel is None

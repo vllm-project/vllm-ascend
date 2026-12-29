@@ -58,7 +58,7 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.rotary_embedding import apply_indexer_rope, get_cos_and_sin_mla
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
@@ -457,12 +457,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         if (
             model_type == "glm_moe_dsa"
-            and self.pcp_size > 1
             and vllm_config.parallel_config.decode_context_parallel_size == 1
             and self.enable_sparse_li_c8
             and self.c8_k_cache_dtype == torch.int8
             and (self.n_head, self.head_dim, self.topk_tokens) == (32, 128, 2048)
-            and get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+            and get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.STANDARD
         ):
             self._flashinfer_qli = _load_glm_prefill_qli()
 
@@ -1054,7 +1053,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             self._flashinfer_qli is None
             or not metadata.pcp_partitioned
             or metadata.num_decode_tokens
-            or not metadata.num_actual_tokens
             or metadata.query_start_loc is None
             or kv_cache[INDEXER_K_CACHE_SLOT].shape[1:] != (128, 1, 128)
             or torch.npu.is_current_stream_capturing()
