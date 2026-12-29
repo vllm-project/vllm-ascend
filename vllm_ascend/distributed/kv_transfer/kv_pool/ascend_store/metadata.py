@@ -197,6 +197,7 @@ class ReqMeta:
 
     # Tokens computed before this step of an uninterrupted running request.
     computed_prefix_tokens: int = 0
+    prefix_cache_checkpoint_tokens: int = 0
 
     can_save: bool | None = None
     # load_spec
@@ -253,6 +254,7 @@ class ReqMeta:
         session_id: str | None = None,
         transfer: RequestTransferState | None = None,
         *,
+        prefix_cache_checkpoint_tokens: int = 0,
         draft_key_suffixes: list[int | str] | None = None,
         published_prompt_end: int = 0,
         store_tp: int | None = None,
@@ -275,6 +277,7 @@ class ReqMeta:
         self.draft_key_suffixes = draft_key_suffixes or []
         self.shared_pool_prefix_end = shared_pool_prefix_end
         self.computed_prefix_tokens = computed_prefix_tokens
+        self.prefix_cache_checkpoint_tokens = prefix_cache_checkpoint_tokens
         if block_ids_by_group is None:
             block_ids_by_group = normalize_block_ids_by_group(block_ids or [])
         self.block_ids_by_group = block_ids_by_group

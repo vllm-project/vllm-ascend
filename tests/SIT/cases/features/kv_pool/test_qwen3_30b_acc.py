@@ -31,8 +31,6 @@ MODELS = [
 
 eagle_model = maybe_download_from_modelscope("vllm-ascend/Qwen3-a3B_eagle3")
 
-TENSOR_PARALLELS = [1, 4]
-
 prompts = [
     "Janet\u2019s ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her "
     "friends every day with four. She sells the remainder at the farmers' market daily for $2 per fresh duck egg. "
@@ -66,10 +64,20 @@ aisbench_cases = [
 ]
 
 
+# Separate entry points let Nightly assign the smallest A3 runner for each TP size.
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", MODELS)
-@pytest.mark.parametrize("tp_size", TENSOR_PARALLELS)
-async def test_models(model: str, tp_size: int) -> None:
+async def test_models_tp1(model: str) -> None:
+    await _run_model(model, tp_size=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", MODELS)
+async def test_models_tp4(model: str) -> None:
+    await _run_model(model, tp_size=4)
+
+
+async def _run_model(model: str, tp_size: int) -> None:
     port = get_open_port()
     # mooncake_port = get_open_port()
     # mooncake_metrics_port = get_open_port()

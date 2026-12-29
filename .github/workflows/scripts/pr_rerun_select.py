@@ -22,9 +22,8 @@ Combines two run sources for a PR head SHA:
    each dispatched run's ID from its ``target_url`` so every suite deduplicates
    independently (a passing main2main run never shadows a failing precise run).
 2. Direct ``actions/runs?head_sha=<sha>`` runs for legacy release branches
-   (``E2E``) and other PR workflows, filtering out ``E2E (ignored label): ``
-   runs and deduplicating by ``run_id`` so runs present in both sources are
-   only rerun once.
+   (``E2E``) and other PR workflows, excluding cancellation-only pushes
+   and ignored labels. Runs present in both sources are only rerun once.
 """
 
 from __future__ import annotations
@@ -39,6 +38,7 @@ from typing import Any
 API_ROOT = "https://api.github.com"
 SUITE_CONTEXTS = ("ci-basic", "ci-e2e", "ci-e2e-main2main")
 PR_TEST_PATH = ".github/workflows/pr_test.yaml"
+PR_CANCEL_PATH = ".github/workflows/pr_cancel_command.yml"
 IGNORED_E2E_PREFIX = "E2E (ignored label): "
 
 
@@ -89,6 +89,9 @@ def select_candidate_runs(
         if run_id in seen_ids:
             continue
         path = run.get("path", "")
+        # Replaying a push cancellation would cancel the current PR CI run.
+        if path == PR_CANCEL_PATH and run.get("event") == "pull_request":
+            continue
         title = run.get("display_title") or ""
         if path == PR_TEST_PATH and title.startswith(IGNORED_E2E_PREFIX):
             continue

@@ -17,12 +17,9 @@
 
 name: Handle /run Command
 
-# /run re-runs the PR gate (pr_test.yaml) on the *latest* commit of a PR.
-# pr_test.yaml deliberately no longer triggers on `synchronize`, so a commit is
-# only tested when someone asks for it. Rather than duplicating the whole job
-# graph here, this handler re-emits a `pull_request: labeled` event for the PR,
-# which lets pr_test run with its normal event payload: ci-gate therefore lands
-# on the PR head SHA exactly as it did for an automatically triggered run.
+# On branches using the legacy E2E gate, /ci run emits a pull_request labeled
+# event so the gate runs on the PR head SHA. Branches using the status gate
+# receive pr-ci-run directly in pr_test.yaml.
 #
 # A commit is only ever started once through /run. Once E2E has settled the
 # head SHA, further /run comments are refused: a pass has nothing left to
@@ -111,10 +108,7 @@ jobs:
           PR_MERGED: ${{ github.event.client_payload.pull_request.merged }}
           PR_BASE: ${{ github.event.client_payload.pull_request.base.ref }}
         run: |
-          # pr_test only listens on open pull requests whose base is main, *-dev
-          # or releases/v*. Re-adding the label anywhere else emits a labeled
-          # event that matches nothing, which is indistinguishable from a silent
-          # failure, so refuse up front and say why.
+          # Reject unsupported bases before emitting a label event that cannot start CI.
           if [ "$PR_MERGED" = "true" ]; then
             echo "::error::Pull request has already been merged."
             echo "eligible=false" >> "$GITHUB_OUTPUT"
@@ -128,13 +122,13 @@ jobs:
             exit 0
           fi
           case "$PR_BASE" in
-            main|*-dev|releases/v*)
+            main|releases/v*)
               echo "eligible=true" >> "$GITHUB_OUTPUT"
               ;;
             *)
               echo "::error::Base branch '$PR_BASE' is not covered by pr_test.yaml."
               echo "eligible=false" >> "$GITHUB_OUTPUT"
-              echo "reason=its base branch ($PR_BASE) is not covered by the E2E workflow, which only runs for main, *-dev and releases/v*" >> "$GITHUB_OUTPUT"
+              echo "reason=its base branch ($PR_BASE) is not covered by the E2E workflow, which only runs for main and releases/v*" >> "$GITHUB_OUTPUT"
               ;;
           esac
 

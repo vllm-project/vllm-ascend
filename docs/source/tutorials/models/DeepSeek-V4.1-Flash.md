@@ -63,6 +63,21 @@ Prefill node, and DP8/TP1 on the Decode node, with SWA bounded replay on
 Prefill, DSpark speculative decoding, and `FULL_DECODE_ONLY` ACL
 Graph on Decode. The two-node colocated configuration uses DP2/TP8/EP16.
 
+### 2.1 INT8 Long KV on Atlas A2 and A3
+
+For colocated deployments with Model Runner V2, set `--kv-cache-dtype int8_swa_bf16`
+to store long KV in INT8 with one FP32 scale per 64 channels. Sliding-window KV
+stays in BF16 for both the target model and the DSpark draft. The attention
+backend selects the kernel automatically based on the cache layout.
+
+This format supports worker-local TP and replicated PCP, including PCP4/TP2.
+It requires PP=1 and DCP=1 with KV transfer disabled.
+
+The default block size is 128 tokens. If either prefix caching or chunked
+prefill is enabled, vLLM Ascend overrides `--block-size` with 128 before
+validation. To use 32, 64 or 96 tokens per block, disable both features with
+`--no-enable-prefix-caching --no-enable-chunked-prefill`.
+
 ## 3 Prerequisites
 
 ### 3.1 Model Weight
@@ -125,12 +140,25 @@ separate images.
       --name deepseek-v41 \
       --net=host \
       --ipc=host \
-      --device /dev/loop0 \
       -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
       -v /etc/hccn.conf:/etc/hccn.conf \
       -v "$MODEL_ROOT:$MODEL_ROOT" \
       "$IMAGE" bash
     ```
+
+    A DRAM-only pool does not need any block device. For a MemCache SSD
+    backend, pass the dedicated device you want to use instead of relying on a
+    fixed name:
+
+    ```shell
+    --device "${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}"
+    ```
+
+    `SSD_DEVICE_PATH` names the blank block device for that deployment, for
+    example a dedicated NVMe partition or a loop device created on the host.
+    Set it only when the pool actually uses SSD caching: a freshly installed host
+    has no loop devices until the `loop` module is loaded, so passing one
+    unconditionally fails container creation.
 
 === "A2 series"
 
@@ -183,6 +211,14 @@ separate images.
       -v "$MODEL_ROOT:$MODEL_ROOT" \
       "$IMAGE" bash
     ```
+
+    !!! note
+
+        On systems with **28 Cube cores per NPU** (`cube_core_num`), use the
+        openEuler preview image instead of the standard A5 image above:
+
+        - **ARM64**: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/vllm-ascend:dsv4.1-650e-p2-w4a4-aot-a5-openeuler-arm64`
+        - **x86_64**: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/vllm-ascend:dsv4.1-650e-p2-w4a4-aot-a5-openeuler-amd64`
 
     Inside the container, run `npu-smi info` and confirm that all eight NPUs
     are visible. Run `vllm --version` to check the installed vLLM version.
@@ -250,7 +286,11 @@ products in [Section 5.3](#53-1p1d-pd-disaggregated-deployment) and
 [Section 5.4.1](#541-memcache-kv-cache-pool). The core count refers to the
 number of Cube cores per NPU (`cube_core_num`).
 
-**NPUs with 28 Cube cores do not support these configurations.**
+!!! note
+
+    On systems with **28 Cube cores per NPU**, use the openEuler preview image
+    listed in [Section 4.1](#41-docker-image-installation) instead of the
+    standard `v0.35.0rc1-a5` image.
 
 On systems with **36 Cube cores per NPU**, open a shell in the running `v0.35.0rc1-a5`
 container on each of the Prefill and Decode nodes. Run the following command
@@ -3649,6 +3689,13 @@ For common environment, installation, and parameter issues, refer to the
 ### 10.3 Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
+
+### 10.4 Why does `vllm serve` reject `--swa-bounded-replay` or `--no-swa-bounded-replay`?
+
+An `unrecognized arguments` error can occur when the installed vLLM version
+predates these flags. Run `vllm serve --help=all` in the same environment.
+If neither flag is listed, use the launch commands from the documentation
+for your vLLM Ascend release. For example, the v0.30.0 commands omit both flags.
 
 ## 11 Limitations
 

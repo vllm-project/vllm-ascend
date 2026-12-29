@@ -29,7 +29,7 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
     tensor_storage_key,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
+from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheSpec
@@ -108,18 +108,15 @@ def truncate_request_for_prefill(request, *, hash_block_size: int | None = None,
 
 
 def get_global_kv_cache_groups(kv_cache_config: "KVCacheConfig") -> Sequence["KVCacheGroup"]:
-    """Return unprojected KV cache groups across vLLM v0.35.0 and main."""
-    if not vllm_version_is("0.35.0"):
-        global_groups = getattr(kv_cache_config, "global_kv_cache_groups", ())
-        if isinstance(global_groups, (tuple, list)) and global_groups:
-            return global_groups
+    """Return unprojected KV cache groups across the supported vLLM lanes."""
+    global_groups = getattr(kv_cache_config, "global_kv_cache_groups", ())
+    if isinstance(global_groups, (tuple, list)) and global_groups:
+        return global_groups
     return kv_cache_config.kv_cache_groups
 
 
 def get_group_distinct_specs(group: "KVCacheGroup") -> tuple["KVCacheSpec", ...]:
     """Return the deduplicated physical specs of a KV cache group."""
-    if vllm_version_is("0.35.0"):
-        return group.distinct_specs
     return tuple(dict.fromkeys(group.kv_cache_specs.values()))
 
 
@@ -215,6 +212,10 @@ class MooncakeMetaserverClient:
         if not task.cancelled() and (error := task.exception()) is not None:
             not_dispatched = isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout))
             self._results.put((request_id, error, not_dispatched))
+
+    def record_dispatch_failure(self, request_id: str, error: BaseException, *, not_dispatched: bool) -> None:
+        """Only mark a request undispatched if P cannot have received its block addresses."""
+        self._results.put((request_id, error, not_dispatched))
 
     def get_failed_requests(self) -> dict[str, bool]:
         """Return failed D requests and whether P dispatch can be ruled out."""

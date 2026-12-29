@@ -161,8 +161,7 @@ def required_suites(labels: set[str], context_facts: dict | None) -> list[str]:
 
     Conservative on missing facts: without a context artifact the verdict
     cannot prove the PR avoids NPU paths, so ci-e2e is treated as
-    required. main2main supersedes the precise suite (the dual-vLLM
-    workflow runs the full suite).
+    required. main2main runs the full suite and supersedes the precise suite.
     """
     required = ["ci-basic"]
     facts = context_facts or {}
@@ -217,7 +216,7 @@ def suite_reason(context: str, suite: SuiteInput) -> str:
             " merge: a maintainer adds the 'ready-precise' label, then someone"
             " comments `/ci run`."
         )
-    return "'main2main' is set but the dual-vLLM suite has not run on this commit yet. Comment `/ci run` to request it."
+    return "'main2main' is set but the full suite has not run on this commit yet. Comment `/ci run` to request it."
 
 
 def build_verdict(gate: GateInput) -> GateVerdict:
@@ -372,7 +371,7 @@ def find_suite_runs(
 ) -> list[int]:
     """The PR CI workflow runs for this SHA, newest (highest ID) first.
 
-    Dispatched runs (e2e / main2main) carry the default branch's head_sha
+    Dispatched runs (basic / e2e / main2main) carry the default branch's head_sha
     in GitHub Actions, NOT the PR's head_sha, so ``actions/runs?head_sha=``
     never returns them. Their exact run IDs live in each suite status's
     ``target_url``. We combine those with ``pull_request`` runs matching
@@ -1010,6 +1009,24 @@ def refresh_vllm_main_line(repo: str, pull: dict, token: str) -> None:
         gh_request(url, token, {"body": updated}, method="PATCH")
 
 
+def write_triage_outputs(gate: GateInput, verdict: GateVerdict) -> None:
+    """Pass only results for the current test scope to the optional label step."""
+    # Review priority uses the suites requested so far. The merge gate can
+    # still require an additional suite for source changes or an owner approval.
+    scope = pr_ci_prepare.test_scope(
+        has_ready_precise="ready-precise" in gate.labels,
+        has_main2main="main2main" in gate.labels,
+    )
+    result = pr_ci_prepare.scoped_test_result(scope, verdict.suite_states)
+    if not result or (result == "failed" and "fast-track" not in gate.labels):
+        return
+    try:
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.write(f"test_scope={scope}\ntest_result={result}\n")
+    except OSError as error:
+        print(f"::warning::could not export the test result for PR triage ({error}).")
+
+
 def gather_and_evaluate(
     repo: str,
     pr_number: int,
@@ -1073,10 +1090,12 @@ def gather_and_evaluate(
         print(f"::warning::could not post the gate report comment ({error}); the check run still carries the report.")
     write_status(repo, sha, verdict, target_url, effective_check_token, summary=report, comment_url=comment_url)
     try:
-        if suites and not waiver_ok and pull["base"]["ref"] == "main" and published_suite_result(suites):
-            refresh_vllm_main_line(repo, pull, effective_check_token)
-    except Exception as error:  # noqa: BLE001 - description maintenance must not change the verdict
-        print(f"::warning::could not refresh the vLLM main line on PR #{pr_number} ({error}).")
+        if suites and not waiver_ok and published_suite_result(suites):
+            write_triage_outputs(gate, verdict)
+            if pull["base"]["ref"] == "main":
+                refresh_vllm_main_line(repo, pull, effective_check_token)
+    except Exception as error:  # noqa: BLE001 - PR maintenance must not change the verdict
+        print(f"::warning::could not complete PR #{pr_number} maintenance after CI ({error}).")
     print(f"ci-gate {verdict.state}: {verdict.description}")
     for reason in verdict.reasons:
         print(f"::error::{reason}")
