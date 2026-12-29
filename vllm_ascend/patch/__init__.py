@@ -359,10 +359,11 @@
 #       preservation in vllm#64111). The remaining Ascend deltas are legacy
 #       checkpoint normalizations upstream does not cover (Kimi K2.5 DFlash
 #       YaRN amplitude, un-converted Qwen3 DSpark drafts, and the VL
-#       glm5_next_text wrapper).
+#       glm5_next_text wrapper). GLM Loop also needs a text-only draft
+#       with checkpoint layer numbers instead of expanded loop slots.
 #    How：
-#       Call upstream `hf_config_override` first, then apply the remaining
-#       legacy checkpoint normalizations.
+#       Build the GLM Loop draft from the text config before architecture
+#       resolution. Other checkpoints keep the upstream rewrite and legacy fixes.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/64111 handles native MiniMax
 #       DSpark recognition and default checkpoint selection. The remaining
@@ -370,6 +371,9 @@
 #    Future Plan:
 #       Remove these normalizations once the checkpoints ship converted
 #       configs and upstream handles glm5_next_text MTP remapping.
+#       Remove the GLM Loop branch and get_glm54_mtp_config once all supported
+#       vLLM versions convert both glm_loop and glm_loop_text to text-only MTP
+#       drafts with physical layer offsets and matching quantization exclusions.
 #
 #   2. `vllm.config.speculative.SpeculativeConfig.__post_init__`
 #    Why:
@@ -1013,15 +1017,31 @@
 #
 # ** 29. File: worker/patch_uva.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.worker.gpu.buffer_utils.NonUvaBuffer`
+#   1. `vllm.v1.worker.gpu.buffer_utils.UvaBuffer`
 #    Why:
-#       NPU zero/copy kernels reject `uint64`, while upstream `NonUvaBuffer`
-#       uses it for the prompt-embeds pointer tables.
+#       ASCEND NPUs do not support UVA in general. The default UVA buffer must be
+#       replaced with a wrapper that keeps CPU and NPU views of the same buffer.
 #    How：
-#       Bind `NonUvaBuffer` to `AscendNonUvaBuffer`, which allocates and
-#       copies uint64 storage through an int64 view.
+#       Bind `UvaBuffer` to `UvaBufferWrapper`, which allocates a pinned CPU
+#       tensor and either maps it for real NPU UVA (when
+#       `pinned_mem_register:True` and a compatible triton-ascend is installed)
+#       or falls back to an independent NPU tensor with explicit dirty-row
+#       copying. It exposes `.cpu` / `.np` / `.uva()` to mimic the upstream
+#       `UvaBuffer` interface.
 #    Future Plan:
-#       Remove this patch when torch_npu supports uint64 zero/copy.
+#       Remove this patch when NPU supports UVA natively.
+#
+#   2. `vllm.v1.worker.gpu.model_states.prompt_embeds.PromptEmbedsState._device_readable`
+#    Why:
+#       The prompt kernel dereferences raw embedding and mask pointers. A pinned
+#       host address can differ from its NPU address.
+#    How:
+#       Return a mapped NPU view when available, falling back to async H2D
+#       for each tensor that cannot be mapped.
+#    Related PR: https://github.com/vllm-project/vllm/pull/72685
+#    Future Plan:
+#       Remove this override when upstream uses platform-specific device views
+#       and supports an explicit copy if mapping fails.
 #
 # ** 30. File: worker/patch_dspark.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1240,11 +1260,16 @@
 #       The pinned vLLM revision does not register GLM Loop checkpoint configs.
 #    How:
 #       Register config types, MLA architecture metadata and model validation.
+#       For glm_loop_mtp, report the predictor count as the draft depth while
+#       keeping the physical layer count for checkpoint loading.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/77220
 #    Future Plan:
 #       Reuse native GLM Loop config registration once supported vLLM versions
 #       provide it and the Ascend attention, cache and quantization hooks are preserved.
+#       Remove the glm_loop_mtp registration and Glm54MTPArchitecture when
+#       vLLM recognizes the draft's MLA layout and reports num_nextn_predict_layers
+#       as its depth on all supported versions.
 #
 # ** File: worker/patch_dummy_weight.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

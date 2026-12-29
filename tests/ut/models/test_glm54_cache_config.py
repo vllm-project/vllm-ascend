@@ -392,6 +392,29 @@ def allocate_plan(monkeypatch, config, plan, layout):
 
 
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LBHNC])
+def test_mtp_cache_is_distinct_from_the_same_numbered_target_window(monkeypatch, layout):
+    specs = make_specs(layers=4, loop_layers=(2,))
+    draft = "mtp.model.layers.4"
+    for role in ("attn", "indexer"):
+        specs[f"{draft}.{role}"] = replace(specs[f"model.layers.0.{role}"], is_draft=True)
+    layers = make_layer_configs(specs)
+    layers["model.layers.4.attn"] = layers.pop("model.layers.2.loop_kv")
+    config = make_config(layout)
+    config.kv_transfer_config = None
+    builder = make_builder(config)
+    groups = builder.get_kv_cache_groups(config, layers)
+    full, window = groups
+    assert {f"{draft}.attn", f"{draft}.indexer"} <= set(full.layer_names)
+    assert set(window.layer_names) == {"model.layers.4.attn"}
+    cost = sum(spec.page_size_bytes for name, spec in specs.items() if not name.endswith(".loop_kv"))
+    assert _pool_bytes_per_block_from_builder(builder, config, groups) == cost
+    plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=3)
+    caches = allocate_plan(monkeypatch, config, plan, layout)
+    assert caches[f"{draft}.attn"][0].data_ptr() != caches["model.layers.4.attn"][0].data_ptr()
+    assert caches[f"{draft}.indexer"][0].data_ptr() != caches["model.layers.0.indexer"][0].data_ptr()
+
+
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LBHNC])
 def test_shared_backings_preserve_live_first_pass_pages(monkeypatch, layout):
     sizes = []
 
