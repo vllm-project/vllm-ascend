@@ -107,7 +107,7 @@ def test_cpu_scheduler_respects_explicit_p2p_disable(monkeypatch):
         ec_transfer_config=ec_config,
         ec_events_config=None,
         model_config=SimpleNamespace(dtype=torch.float32),
-        parallel_config=SimpleNamespace(distributed_executor_backend="uni"),
+        parallel_config=SimpleNamespace(distributed_executor_backend="uni", use_ray=False),
     )
     monkeypatch.setattr(scheduler, "create_ec_shared_region", lambda cfg: SimpleNamespace(num_blocks=1))
     setup_nixl = Mock()
