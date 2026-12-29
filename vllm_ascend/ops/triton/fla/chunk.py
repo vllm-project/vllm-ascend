@@ -223,13 +223,23 @@ def chunk_gated_delta_rule_fwd(
             h = h.transpose(1, 2).contiguous()
             v_new = v_new.transpose(1, 2).contiguous()
 
+    # Temporary GDP workaround for Nano TP8 on 910B3 with three local GDP heads. The old arch22 output scheduler
+    # pairs heads within a chunk, so the last pair would access head 3.
+    # Duplicate an independent head only for O, preserving recurrence and metadata.
+    padded_output_heads = q_ascendc.size(1) == v_new.size(1) == 3
+    o_v, o_h, o_g = v_new, h, g_transpose
+    if padded_output_heads:
+        q_ascendc, k_ascendc, o_v, o_h, o_g = (
+            torch.cat((x, x[:, :1]), dim=1) for x in (q_ascendc, k_ascendc, v_new, h, g_transpose)
+        )
+
     o_ascendc = torch.ops._C_ascend.chunk_fwd_o_vllm(
         q_ascendc,
         k_ascendc,
-        v_new,
-        h,
+        o_v,
+        o_h,
         scale,
-        g=g_transpose,
+        g=o_g,
         g_gamma=None,
         cu_seqlens=cu_seqlens_host,
         chunk_indices=chunk_indices_chunk64_host,
@@ -237,6 +247,8 @@ def chunk_gated_delta_rule_fwd(
         transpose_state_layout=False,
     )
 
+    if padded_output_heads:
+        o_ascendc = o_ascendc[:, : v_new.size(1)]
     o = o_ascendc.to(torch.bfloat16).transpose(1, 2).contiguous()
     if SUPPRESS_LEVEL < 3:
         return g, o, A, final_state, None, None, None

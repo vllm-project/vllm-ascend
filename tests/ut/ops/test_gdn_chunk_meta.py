@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -41,8 +43,11 @@ class _FakeKernel:
 class _DummyTensor:
     def __init__(self, name: str):
         self.name = name
-        self.shape = (1,)
+        self.shape = (1, 1, 1, 1)
         self.dtype = torch.float32
+
+    def size(self, dim: int):
+        return self.shape[dim]
 
     def unsqueeze(self, dim: int):
         return self
@@ -119,6 +124,40 @@ def test_chunk_leaf_wrapper_use_prebuilt_chunk_offsets(
 
     assert fake_kernel.launch_kwargs is not None
     assert fake_kernel.launch_kwargs["chunk_offsets"] is sentinel
+
+
+@pytest.mark.parametrize("heads,kernel_heads", [(3, 4), (6, 6)])
+def test_chunk_output_pads_only_three_head_shards(monkeypatch, heads, kernel_heads):
+    """Nano TP8 needs an extra head only for the paired AscendC output kernel."""
+    q = torch.arange(4 * heads * 8, dtype=torch.bfloat16).view(1, 4, heads, 8)
+    k, v = q + 1, q + 2
+    decay = q[..., 0].float()
+    state = torch.arange(heads * 8 * 8, dtype=torch.float32).view(1, heads, 8, 8)
+    h = state.unsqueeze(2).bfloat16()
+    monkeypatch.setattr(chunk, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(chunk, "chunk_local_cumsum", lambda x, **kwargs: x)
+    monkeypatch.setattr(chunk, "chunk_scaled_dot_kkt_fwd", lambda **kwargs: None)
+    monkeypatch.setattr(chunk, "solve_tril", lambda **kwargs: None)
+    monkeypatch.setattr(chunk, "recompute_w_u_fwd", lambda **kwargs: (k, v))
+
+    def recurrence(key, w, u, *, initial_state, **kwargs):
+        assert key.size(1) == u.size(1) == heads
+        return h, u, initial_state
+
+    def output(query, key, value, history, scale, *, g, **kwargs):
+        expected = (q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), h, decay.transpose(1, 2))
+        for actual, original in zip((query, key, value, history, g), expected):
+            assert actual.size(1) == kernel_heads
+            torch.testing.assert_close(actual[:, :heads], original)
+            if heads == 3:
+                torch.testing.assert_close(actual[:, 3], original[:, 0])
+        return value + 1
+
+    monkeypatch.setattr(torch.ops._C_ascend, "chunk_gated_delta_rule_fwd_h_vllm", recurrence, raising=False)
+    monkeypatch.setattr(torch.ops._C_ascend, "chunk_fwd_o_vllm", output, raising=False)
+    result = chunk.chunk_gated_delta_rule_fwd(q, k, v, decay, decay, 1.0, state, True)
+    torch.testing.assert_close(result[1], v + 1)
+    assert result[3] is state
 
 
 def test_chunk_gated_delta_rule_fwd_threads_prebuilt_chunk_offsets(
