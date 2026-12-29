@@ -21,6 +21,7 @@
 #include <ATen/Tensor.h>
 #include <acl/acl_base.h>
 #include <c10/util/Exception.h>
+#include <c10/util/ScopeExit.h>
 #include <dlfcn.h>
 #include <functional>
 #include <type_traits>
@@ -702,89 +703,76 @@ typedef int (*InitHugeMemThreadLocal)(void *, bool);
 typedef void (*UnInitHugeMemThreadLocal)(void *, bool);
 typedef void (*ReleaseHugeMem)(void *, bool);
 
-#define EXEC_NPU_CMD(aclnn_api, ...)                                          \
-  EXEC_NPU_CMD_WITH_WORKSPACE(aclnn_api, nullptr, __VA_ARGS__)
+// Keep dynamically allocated storage alive in the caller until OpCommand::Run returns.
+inline void* GetAclnnWorkspace(uint64_t size, const at::Tensor* external,
+                               at::Tensor& owned, const char* api) {
+  if (size == 0) return nullptr;
+  if (external != nullptr) {
+    TORCH_CHECK(external->nbytes() >= size, "Insufficient workspace for ", api,
+                ": need ", size, " bytes, got ", external->nbytes());
+    return external->data_ptr();
+  }
+  auto options = at::TensorOptions(torch_npu::utils::get_npu_device_type());
+  owned = at::empty({static_cast<int64_t>(size)}, options.dtype(kByte));
+  return const_cast<void*>(owned.storage().data());
+}
 
-// Pass a device tensor pointer to reuse caller-owned storage through graph
-// replay, or nullptr to allocate the workspace dynamically.
-#define EXEC_NPU_CMD_WITH_WORKSPACE(aclnn_api, workspace_ptr, ...)            \
-  do {                                                                        \
-    static const auto getWorkspaceSizeFuncAddr =                              \
-        GetOpApiFuncAddr(#aclnn_api "GetWorkspaceSize");                      \
-    static const auto opApiFuncAddr = GetOpApiFuncAddr(#aclnn_api);           \
-    static const auto initMemAddr =                                           \
-        GetOpApiFuncAddr("InitHugeMemThreadLocal");                           \
-    static const auto unInitMemAddr =                                         \
-        GetOpApiFuncAddr("UnInitHugeMemThreadLocal");                         \
-    static const auto releaseMemAddr = GetOpApiFuncAddr("ReleaseHugeMem");    \
-    TORCH_CHECK(                                                              \
-        getWorkspaceSizeFuncAddr != nullptr && opApiFuncAddr != nullptr,      \
-        #aclnn_api, " or ", #aclnn_api "GetWorkspaceSize", " not in ",        \
-        GetOpApiLibName(), ", or ", GetOpApiLibName(), "not found.");         \
-    auto acl_stream = c10_npu::getCurrentNPUStream().stream(false);           \
-    uint64_t workspace_size = 0;                                              \
-    uint64_t *workspace_size_addr = &workspace_size;                          \
-    aclOpExecutor *executor = nullptr;                                        \
-    aclOpExecutor **executor_addr = &executor;                                \
-    InitHugeMemThreadLocal initMemFunc =                                      \
-        reinterpret_cast<InitHugeMemThreadLocal>(initMemAddr);                \
-    UnInitHugeMemThreadLocal unInitMemFunc =                                  \
-        reinterpret_cast<UnInitHugeMemThreadLocal>(unInitMemAddr);            \
-    if (initMemFunc) {                                                        \
-      initMemFunc(nullptr, false);                                            \
-    }                                                                         \
-    auto converted_params =                                                   \
-        ConvertTypes(__VA_ARGS__, workspace_size_addr, executor_addr);        \
-    static auto getWorkspaceSizeFunc =                                        \
-        ConvertToOpApiFunc(converted_params, getWorkspaceSizeFuncAddr);       \
-    auto workspace_status = call(getWorkspaceSizeFunc, converted_params);     \
-    TORCH_CHECK(workspace_status == 0,                                        \
-                "call " #aclnn_api " failed, detail:", aclGetRecentErrMsg()); \
-    void *workspace_addr = nullptr;                                           \
-    /* Keep workspace alive until OpCommand::Run() completes. */              \
-    at::Tensor workspace_tensor;                                              \
-    const at::Tensor* external_workspace = (workspace_ptr);                   \
-    if (workspace_size != 0 && external_workspace != nullptr) {               \
-      if (external_workspace->nbytes() < workspace_size) {                    \
-        ReleaseConvertTypes(converted_params);                                \
-        auto release = reinterpret_cast<ReleaseHugeMem>(releaseMemAddr);      \
-        if (release) release(nullptr, false);                                 \
-        if (unInitMemFunc) unInitMemFunc(nullptr, false);                     \
-        TORCH_CHECK(false, "Insufficient workspace for " #aclnn_api,          \
-                    ": need ", workspace_size, " bytes, got ",                \
-                    external_workspace->nbytes());                            \
-      }                                                                       \
-      workspace_addr = external_workspace->data_ptr();                        \
-    } else if (workspace_size != 0) {                                         \
-      at::TensorOptions options =                                             \
-          at::TensorOptions(torch_npu::utils::get_npu_device_type());         \
-      workspace_tensor = at::empty({workspace_size}, options.dtype(kByte));   \
-      workspace_addr = const_cast<void *>(workspace_tensor.storage().data()); \
-    }                                                                         \
-    auto acl_call = [converted_params, workspace_addr, workspace_size,        \
-                     acl_stream, executor]() -> int {                         \
-      typedef int (*OpApiFunc)(void *, uint64_t, aclOpExecutor *,             \
-                               const aclrtStream);                            \
-      OpApiFunc opApiFunc = reinterpret_cast<OpApiFunc>(opApiFuncAddr);       \
-      auto api_ret =                                                          \
-          opApiFunc(workspace_addr, workspace_size, executor, acl_stream);    \
-      TORCH_CHECK(api_ret == 0, "call " #aclnn_api " failed, detail:",        \
-                  aclGetRecentErrMsg());                                      \
-      ReleaseConvertTypes(converted_params);                                  \
-      ReleaseHugeMem releaseMemFunc =                                         \
-          reinterpret_cast<ReleaseHugeMem>(releaseMemAddr);                   \
-      if (releaseMemFunc) {                                                   \
-        releaseMemFunc(nullptr, false);                                       \
-      }                                                                       \
-      return api_ret;                                                         \
-    };                                                                        \
-    at_npu::native::OpCommand cmd;                                            \
-    cmd.Name(#aclnn_api);                                                     \
-    cmd.SetCustomHandler(acl_call);                                           \
-    cmd.Run();                                                                \
-    if (unInitMemFunc) {                                                      \
-      unInitMemFunc(nullptr, false);                                          \
-    }                                                                         \
-  } while (false)
+// Each macro expansion supplies a unique lambda type, so operators with the
+// same argument types never share cached ACLNN entry points.
+template <typename OpName, typename... Args>
+inline void ExecNpuCmd(OpName op_name, const at::Tensor* workspace, Args&... args) {
+  static const char* const api = op_name();
+  static const auto get_size = GetOpApiFuncAddr((std::string(api) + "GetWorkspaceSize").c_str());
+  static const auto op = GetOpApiFuncAddr(api);
+  static const auto init = reinterpret_cast<InitHugeMemThreadLocal>(
+      GetOpApiFuncAddr("InitHugeMemThreadLocal"));
+  static const auto uninit = reinterpret_cast<UnInitHugeMemThreadLocal>(
+      GetOpApiFuncAddr("UnInitHugeMemThreadLocal"));
+  static const auto release = reinterpret_cast<ReleaseHugeMem>(GetOpApiFuncAddr("ReleaseHugeMem"));
+  TORCH_CHECK(get_size && op, api, " or ", api, "GetWorkspaceSize not in ",
+              GetOpApiLibName(), ", or ", GetOpApiLibName(), " not found.");
+
+  auto stream = c10_npu::getCurrentNPUStream().stream(false);
+  uint64_t size = 0;
+  auto* size_addr = &size;
+  aclOpExecutor* executor = nullptr;
+  auto** executor_addr = &executor;
+  if (init) init(nullptr, false);
+  auto thread_guard = c10::make_scope_exit([] {
+    if (uninit) uninit(nullptr, false);
+  });
+  auto params = ConvertTypes(args..., size_addr, executor_addr);
+  auto params_guard = c10::make_scope_exit([&] {
+    ReleaseConvertTypes(params);
+    if (release) release(nullptr, false);
+  });
+  auto status = call(ConvertToOpApiFunc(params, get_size), params);
+  TORCH_CHECK(status == 0, "call ", api, " failed, detail:", aclGetRecentErrMsg());
+
+  at::Tensor owned;
+  void* addr = GetAclnnWorkspace(size, workspace, owned, api);
+  auto acl_call = [params, addr, size, stream, executor]() -> int {
+    using OpApiFunc = int (*)(void*, uint64_t, aclOpExecutor*, aclrtStream);
+    auto cleanup = c10::make_scope_exit([&] {
+      ReleaseConvertTypes(params);
+      if (release) release(nullptr, false);
+    });
+    auto result = reinterpret_cast<OpApiFunc>(op)(addr, size, executor, stream);
+    TORCH_CHECK(result == 0, "call ", api, " failed, detail:", aclGetRecentErrMsg());
+    return result;
+  };
+  at_npu::native::OpCommand cmd;
+  cmd.Name(api);
+  cmd.SetCustomHandler(acl_call);
+  // After handoff, the stream callback owns the converted ACL objects.
+  params_guard.release();
+  cmd.Run();
+}
+
+#define EXEC_NPU_CMD(aclnn_api, ...)                                          \
+  ExecNpuCmd([] { return #aclnn_api; }, nullptr, __VA_ARGS__)
+
+#define EXEC_NPU_CMD_WITH_WORKSPACE(aclnn_api, workspace_ptr, ...)             \
+  ExecNpuCmd([] { return #aclnn_api; }, workspace_ptr, __VA_ARGS__)
 
 #endif
