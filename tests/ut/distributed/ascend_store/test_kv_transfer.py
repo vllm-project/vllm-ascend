@@ -173,16 +173,9 @@ class TestLayerBatchBuilderOffsets(unittest.TestCase):
             num_layers=2,
         )
 
-        layer_0 = builder._build_transfer_arrays(
-            np.asarray([2]),
-            np.asarray([500]),
-            layer_id=0,
-        )
-        layer_1 = builder._build_transfer_arrays(
-            np.asarray([2]),
-            np.asarray([500]),
-            layer_id=1,
-        )
+        shared = SharedBlockData(np.asarray([2]), np.asarray([500]), [], [])
+        layer_0 = builder._build_transfer_arrays(shared, layer_id=0)
+        layer_1 = builder._build_transfer_arrays(shared, layer_id=1)
 
         np.testing.assert_array_equal(layer_0[0], [1200, 2400])
         np.testing.assert_array_equal(layer_0[1], [10, 20])

@@ -191,11 +191,10 @@ class LayerBatchBuilder:
         )
 
     def _build_transfer_arrays(
-        self,
-        block_ids_arr: np.ndarray,
-        base_gvas_arr: np.ndarray,
-        layer_id: int,
+        self, shared: SharedBlockData, layer_id: int
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        base_gvas_arr = shared.block_gvas_arr
+        assert base_gvas_arr is not None
         base_offset = int(self._layer_cache_entry_offsets_np[layer_id])
         end_offset = int(self._layer_cache_entry_offsets_np[layer_id + 1])
         layer_base_addrs = self._kv_caches_base_addr_np[base_offset:end_offset]
@@ -231,7 +230,7 @@ class LayerBatchBuilder:
             base_gvas_arr.tolist(),
         )
 
-        addr_arr = layer_base_addrs[None, :] + block_ids_arr[:, None] * layer_block_stride[None, :]
+        addr_arr = layer_base_addrs[None, :] + shared.block_ids_arr[:, None] * layer_block_stride[None, :]
         size_arr = np.broadcast_to(layer_block_len, addr_arr.shape)
         gvas_arr = base_gvas_arr[:, None] + rank_layer_offset + layer_inner_offsets[None, :]
 
@@ -483,10 +482,7 @@ class LayerBatchBuilder:
                 load_keys=shared.load_keys,
             )
 
-        assert shared.block_gvas_arr is not None
-        addr_array, size_array, gvas_array = self._build_transfer_arrays(
-            shared.block_ids_arr, shared.block_gvas_arr, layer_id
-        )
+        addr_array, size_array, gvas_array = self._build_transfer_arrays(shared, layer_id)
 
         return LayerBatchReqMeta(
             req_ids=shared.req_ids,
