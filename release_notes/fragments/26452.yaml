@@ -1,0 +1,4 @@
+pr: 26452
+entries:
+  - category: feature
+    text: EPLB expert rebalancing now works under XliteGraphMode — enable with `--enable-eplb` in both full and decode-only modes; off by default as before.

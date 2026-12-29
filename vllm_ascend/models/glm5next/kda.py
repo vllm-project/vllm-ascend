@@ -1,0 +1,879 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""GLM-5.3-Flash KDA layer with a fused convolution and a bounded safe gate."""
+
+from dataclasses import replace
+from functools import cache
+from typing import TYPE_CHECKING
+
+import torch
+from torch import nn
+from transformers import Glm5NextTextConfig
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.distributed import divide, get_pcp_group
+from vllm.distributed.parallel_state import GroupCoordinator
+from vllm.forward_context import get_forward_context
+from vllm.logger import logger
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    RowParallelLinear,
+    UnquantizedLinearMethod,
+)
+from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
+from vllm.model_executor.layers.mamba.mamba_utils import (
+    MambaStateDtypeCalculator,
+    MambaStateShapeCalculator,
+    is_conv_state_dim_first,
+)
+from vllm.model_executor.utils import set_weight_attrs
+
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.utils import (
+    maybe_save_kv_layer_to_connector,
+    wait_for_kv_layer_from_connector,
+)
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
+from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
+from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
+from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
+from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
+from vllm_ascend.ops.head_parallel import (
+    HeadParallelColumnLinear,
+    HeadParallelMergedColumnLinear,
+    HeadParallelRowLinear,
+    get_head_parallel_rank,
+    get_head_parallel_size,
+    get_projection_parallel_size,
+    load_head_shard,
+)
+from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
+from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
+from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
+
+if TYPE_CHECKING:
+    from vllm.models.glm5next.common.kda import _Glm5NextMergedColumnParallelLinear
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata as GDNAttentionMetadata
+
+    from vllm_ascend.attention.gdn_attn_builder import (
+        AscendGDNHostMetadataBackend as AscendGDNHostMetadataBackend,
+    )
+    from vllm_ascend.attention.gdn_attn_builder import (
+        AscendGDNHostMetadataBuilder as AscendGDNHostMetadataBuilder,
+    )
+    from vllm_ascend.models.glm5next.gdn_metadata import (
+        Glm5NextGDNHostMetadataBackend as Glm5NextGDNHostMetadataBackend,
+    )
+    from vllm_ascend.models.glm5next.gdn_metadata import (
+        Glm5NextGDNHostMetadataBuilder as Glm5NextGDNHostMetadataBuilder,
+    )
+    from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
+
+
+def prepare_glm_pcp_config(vllm_config):
+    if (
+        vllm_config.parallel_config.pcp_shard_decode_requests
+        and vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+    ):
+        return prepare_recurrent_pcp_config(vllm_config)
+    return vllm_config
+
+
+class Glm5NextPCPMetadataMixin:
+    def _init_pcp_permutation(self, vllm_config, device, decode_cudagraph_max_bs: int) -> None:
+        self._pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+        self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
+        self._pcp_gather_indices: torch.Tensor | None = None
+        if self._pcp_size > 1:
+            capacity = max(vllm_config.scheduler_config.max_num_batched_tokens, decode_cudagraph_max_bs)
+            self._pcp_gather_indices = torch.empty(capacity * self._pcp_size, dtype=torch.int64, device=device)
+
+    def _attach_pcp_permutation(self, metadata):
+        context = getattr(metadata, "pcp_context", None)
+        if context is None or self._pcp_size == 1:
+            return metadata
+        if not self._is_pcp_decode_sharded and not context.global_batch.has_prefill:
+            # Replicated decode never gathers KDA tokens or consumes this permutation.
+            return metadata
+        local_tokens = context.local_num_tokens
+        if local_tokens is None or local_tokens <= 0:
+            raise ValueError("GLM KDA PCP metadata requires a positive padded local token count")
+        count = self._pcp_size * local_tokens
+        if self._pcp_gather_indices is None or count > self._pcp_gather_indices.numel():
+            raise ValueError("GLM KDA PCP permutation exceeds the metadata buffer capacity")
+        indices = self._pcp_gather_indices[:count]
+        source = context.padded_gather_idx
+        if source is not None:
+            if source.numel() != count:
+                raise ValueError("GLM KDA PCP permutation does not match the padded local token count")
+            indices.copy_(source)
+        elif context.global_batch.is_dummy:
+            global_tokens = context.global_batch.num_tokens_after_padding
+            if global_tokens <= 0:
+                raise ValueError("GLM KDA PCP dummy metadata requires positive global tokens")
+            torch.arange(count, device=indices.device, out=indices)
+            if global_tokens == local_tokens:
+                # Nonuniform profiling and replicated decode share one global view.
+                indices.remainder_(global_tokens)
+            else:
+                # Sharded capture has disjoint rank segments, with capped global padding.
+                indices.masked_fill_(indices >= global_tokens, 0)
+        else:
+            raise ValueError("GLM KDA PCP runtime metadata requires a partitioned token layout")
+        # Only GLM KDA retains this address in a graph. Keep the common PCP
+        # context and upstream partition indices unchanged for other consumers.
+        metadata.pcp_context = replace(context, padded_gather_idx=indices)
+        return metadata
+
+
+@cache
+def _get_kda_projection_cls(use_head_parallel: bool) -> type["_Glm5NextMergedColumnParallelLinear"]:
+    # Upstream GLM imports FLA. Wait until the worker has selected its device.
+    from vllm.models.glm5next.common.kda import _Glm5NextMergedColumnParallelLinear
+
+    if not use_head_parallel:
+        return _Glm5NextMergedColumnParallelLinear
+
+    class _GlmHeadParallelLinear(_Glm5NextMergedColumnParallelLinear, HeadParallelMergedColumnLinear):
+        # Pickle resolves this name through the module's __getattr__ in a fresh worker.
+        __qualname__ = "_GlmHeadParallelLinear"
+
+    return _GlmHeadParallelLinear
+
+
+def __getattr__(name: str):
+    if name == "_GlmHeadParallelLinear":
+        return _get_kda_projection_cls(True)
+    # vLLM's GDN backend imports FLA through the FlashInfer KDA checkpoint
+    # module. Defer the existing metadata exports until the caller needs them.
+    if name == "GDNAttentionMetadata":
+        from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+        return GDNAttentionMetadata
+    if name in ("AscendGDNHostMetadataBackend", "AscendGDNHostMetadataBuilder"):
+        from vllm_ascend.attention import gdn_attn_builder
+
+        return getattr(gdn_attn_builder, name)
+    if name in ("Glm5NextGDNHostMetadataBackend", "Glm5NextGDNHostMetadataBuilder"):
+        from vllm_ascend.models.glm5next import gdn_metadata
+
+        return getattr(gdn_metadata, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _make_kda_input_projection(
+    input_size: int,
+    output_sizes: list[int],
+    *,
+    use_pcp_head_sharding: bool,
+    tp_group: GroupCoordinator | None = None,
+    **kwargs,
+) -> "_Glm5NextMergedColumnParallelLinear":
+    use_head_parallel = use_pcp_head_sharding or tp_group is not None
+    projection = _get_kda_projection_cls(use_head_parallel)
+    if use_head_parallel:
+        kwargs["tp_group"] = tp_group
+    return projection(
+        input_size,
+        output_sizes,
+        replicated_shard_ids=(4, 5),
+        tp_size=get_projection_parallel_size(tp_group),
+        **kwargs,
+    )
+
+
+def _fused_qkv_conv1d(
+    conv_size: int,
+    projection_size: int,
+    tp_size: int,
+    tp_rank: int,
+    prefix: str,
+    column_linear: type[ColumnParallelLinear] = ColumnParallelLinear,
+) -> ColumnParallelLinear:
+    """Load checkpoint Q/K/V shards into one TP- or PCP-sharded parameter."""
+    # The upstream module imports FLA, so defer it until worker device selection.
+    from vllm.model_executor.layers.mamba.gdn.kimi_gdn_linear_attn import _make_fused_conv1d_weight_loader
+
+    conv1d = column_linear(
+        input_size=conv_size,
+        output_size=3 * projection_size,
+        bias=False,
+        params_dtype=torch.float32,
+        prefix=prefix,
+    )
+    conv1d.weight.data = conv1d.weight.data.unsqueeze(1)
+    delattr(conv1d.weight, "weight_loader")
+    set_weight_attrs(
+        conv1d.weight,
+        {"weight_loader": _make_fused_conv1d_weight_loader([projection_size] * 3, tp_size, tp_rank)},
+    )
+    return conv1d
+
+
+class Glm5NextLinearAttention(GatedDeltaNetAttention):
+    # The cache planner sizes the physical pages shared by KDA and MLA.
+    use_contiguous_conv_indices = True
+    use_shared_conv_output = True
+
+    tp_size: int
+    head_dim: int
+    num_heads: int
+    conv_size: int
+    _merged_conv_weight: torch.Tensor | None
+
+    def get_state_dtype(
+        self,
+    ) -> tuple[torch.dtype, torch.dtype]:
+        if self.model_config is None or self.cache_config is None:
+            raise ValueError("model_config and cache_config must be set")
+        return MambaStateDtypeCalculator.kda_state_dtype(
+            self.model_config.dtype,
+            self.cache_config.mamba_cache_dtype,
+            self.cache_config.mamba_ssm_cache_dtype,
+        )
+
+    def get_state_shape(
+        self,
+    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        # conv_state width must include num_spec so the spec-decode conv update
+        # (AscendC causal-conv with num_accepted_tokens) can
+        # slide the window across the draft-verify tokens without reading past
+        # the allocated width. Matches qwen_gdn_linear_attn.get_state_shape.
+        return MambaStateShapeCalculator.kda_state_shape(
+            self.tp_size,
+            self.num_heads,
+            self.head_dim,
+            conv_kernel_size=self.conv_size,
+            num_spec=self.num_spec,
+        )
+
+    def _init_chunked_verify_workspace(self, max_num_seqs: int) -> KDAChunkedVerifyWorkspace | None:
+        if self.pcp_size != 1:
+            return None
+        if not get_current_hardware_profile().supports(HardwareCapability.KDA_CHUNKED_VERIFY):
+            return None
+        if self.get_state_dtype()[1] != torch.bfloat16:
+            return None
+
+        workspace = KDAChunkedVerifyWorkspace.for_worker(
+            max_num_seqs, self.local_num_heads, self.A_log.device, window=self.num_spec + 1
+        )
+        if workspace is not None:
+            logger.info_once("Enabled KDA RecoverSSM chunked verification for MTP%d.", self.num_spec)
+        return workspace
+
+    def __init__(
+        self,
+        config: Glm5NextTextConfig,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+    ) -> None:
+        # KDA projections remain BF16 because fp8 checkpoints omit their scales.
+        self.use_recoverssm = use_glm_recoverssm(vllm_config)
+        saved_quant_config = vllm_config.quant_config
+        try:
+            vllm_config.quant_config = None
+            super().__init__(config, vllm_config, prefix)
+        finally:
+            vllm_config.quant_config = saved_quant_config
+
+        if config.linear_head_dim != 128 or vllm_config.model_config.dtype != torch.bfloat16:
+            raise ValueError("GLM AscendC KDA requires BF16 activations and head_dim=128.")
+        num_spec = vllm_config.speculative_config.num_speculative_tokens if vllm_config.speculative_config else 0
+        if num_spec + 1 > KDA_MAX_RECURRENT_TOKENS:
+            raise ValueError("GLM AscendC KDA supports at most seven speculative tokens.")
+        if not 2 <= config.linear_conv_kernel_dim <= 4:
+            raise ValueError("GLM AscendC causal-conv requires a kernel width in [2, 4].")
+        if num_spec and config.linear_conv_kernel_dim != 4:
+            raise ValueError("GLM AscendC causal-conv requires kernel width=4 for MTP.")
+        if not -5 <= config.linear_lower_bound < 0:
+            raise ValueError("GLM AscendC KDA requires linear_lower_bound in [-5, 0).")
+        self.pcp_group = get_pcp_group()
+        self.pcp_size = self.pcp_group.world_size
+        self.pcp_rank = self.pcp_group.rank_in_group
+        self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
+        self.use_pcp_head_sharding = self.pcp_size > 1
+        column_linear = ColumnParallelLinear
+        row_linear = RowParallelLinear
+        if self.use_pcp_head_sharding:
+            self.tp_size = get_head_parallel_size(vllm_config.parallel_config)
+            self.tp_rank = get_head_parallel_rank()
+            column_linear = HeadParallelColumnLinear
+            row_linear = HeadParallelRowLinear
+
+        self.head_dim = config.linear_head_dim
+        self.num_heads = config.linear_num_heads
+        self.conv_size = config.linear_conv_kernel_dim
+        if self.num_heads % self.tp_size:
+            raise ValueError(
+                f"GLM KDA head count ({self.num_heads}) must be divisible by the TP x PCP shard count ({self.tp_size})."
+            )
+        self.local_num_heads = divide(self.num_heads, self.tp_size)
+
+        projection_size = self.head_dim * self.num_heads
+        self.local_projection_size = divide(projection_size, self.tp_size)
+        iproj_group = None
+        self.projection_tp: KDAInputProjectionTP | None = None
+        qkv_iproj_tp_size = get_ascend_config().finegrained_tp_config.qkv_iproj_tensor_parallel_size
+        if qkv_iproj_tp_size > 1:
+            iproj_group = get_qkv_iproj_tp_group()
+            self.projection_tp = KDAInputProjectionTP(iproj_group, self.num_heads, self.head_dim)
+
+        self.in_proj_qkvbfg_a = _make_kda_input_projection(
+            self.hidden_size,
+            [
+                projection_size,  # q (shard 0)
+                projection_size,  # k (shard 1)
+                projection_size,  # v (shard 2)
+                self.num_heads,  # b (shard 3)
+                self.head_dim,  # f_a (shard 4, replicated)
+                self.head_dim,  # g_a (shard 5, replicated)
+            ],
+            use_pcp_head_sharding=self.use_pcp_head_sharding,
+            tp_group=iproj_group,
+            bias=False,
+            quant_config=self.quant_config,
+            prefix=f"{prefix}.in_proj_qkvbfg_a",
+        )
+
+        self.f_b_proj = column_linear(
+            self.head_dim,
+            projection_size,
+            bias=False,
+            quant_config=self.quant_config,
+            prefix=f"{prefix}.f_b_proj",
+        )
+        self.dt_bias = nn.Parameter(torch.empty(divide(projection_size, self.tp_size), dtype=torch.float32))
+
+        set_weight_attrs(self.dt_bias, {"weight_loader": self._dt_bias_weight_loader})
+
+        self.conv1d = _fused_qkv_conv1d(
+            self.conv_size,
+            projection_size,
+            self.tp_size,
+            self.tp_rank,
+            prefix=f"{prefix}.conv1d",
+            column_linear=column_linear,
+        )
+        # Rebuilt by the deferred post-load hook while retaining the address
+        # captured by ACL graphs across weight updates.
+        self._merged_conv_weight = None
+
+        self.A_log = nn.Parameter(torch.empty(1, 1, self.local_num_heads, 1, dtype=torch.float32))
+        set_weight_attrs(self.A_log, {"weight_loader": self._a_log_weight_loader})
+        self.recoverssm_records: AscendKDARecords | None = None
+        if self.use_recoverssm:
+            # Importing Kimi's package can load FLA and initialize an NPU.
+            # Defer it until the worker has selected its device.
+            from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords as KDARecords
+
+            max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+            chunked_workspace = self._init_chunked_verify_workspace(max_num_seqs)
+            # Preserve decay and normalized-key precision across both verify paths.
+            self.recoverssm_records = KDARecords.allocate(
+                max_num_seqs,
+                self.local_num_heads,
+                self.num_spec + 1,
+                self.head_dim,
+                vllm_config.model_config.dtype,
+                self.A_log.device,
+                verify_dtype=torch.float32,
+                chunked_workspace=chunked_workspace,
+            )
+
+        self.g_b_proj = column_linear(
+            self.head_dim,
+            projection_size,
+            bias=False,
+            quant_config=self.quant_config,
+            prefix=f"{prefix}.g_b_proj",
+        )
+        # FLA imports can initialize an NPU context through capability queries.
+        # Resolve and register the Ascend subclass after worker device selection.
+        # TODO: Restore eager import/registration once supported vLLM FLA or
+        # Triton Ascend versions make these queries safe before device selection.
+        from vllm_ascend.utils import register_ascend_fla_customop
+
+        register_ascend_fla_customop()
+        from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
+
+        self.o_norm = FusedRMSNormGated(self.head_dim, activation="sigmoid")
+        self.o_proj = row_linear(
+            projection_size,
+            self.hidden_size,
+            bias=False,
+            quant_config=saved_quant_config,
+            prefix=f"{prefix}.o_proj",
+        )
+
+        compilation_config = get_current_vllm_config().compilation_config
+        if prefix in compilation_config.static_forward_context:
+            raise ValueError(f"Duplicate layer name: {prefix}")
+        compilation_config.static_forward_context[prefix] = self
+
+        # GLM-5.3-Flash uses a bounded sigmoid gate instead of the default
+        # unbounded softplus gate.
+        self.kda_lower_bound = config.linear_lower_bound
+        self.gate_lower_bound = self.kda_lower_bound
+        # Process-global conv-state layout, resolved once here instead of on
+        # every _forward_core call (it reads an env-derived flag each time).
+        self._conv_state_dim_first = is_conv_state_dim_first()
+        # Only piecewise capture needs a stable output address across the eager break.
+        self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+
+    @torch.inference_mode()
+    def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
+        """Refresh the q|k|v convolution after initial loading and weight refits.
+
+        vLLM finalizes the projection children before calling this hook.
+        Updating the derived tensor in place preserves decode graph arguments across
+        every reload.
+        """
+        # Some upstream pins invoke this hook without the dtype argument.
+        if act_dtype is None:
+            act_dtype = self.model_config.dtype
+        # AscendC consumes [kernel width, Q|K|V] in the activation dtype,
+        # unlike the checkpoint-shaped FP32 fused parameter.
+        merged = self.conv1d.weight.squeeze(1).transpose(0, 1).to(dtype=act_dtype, copy=True).contiguous()
+        # TODO: Use upstream refill_derived once all vLLM versions supported
+        # by vllm-ascend main provide it.
+        if self._merged_conv_weight is None:
+            self._merged_conv_weight = merged
+        else:
+            self._merged_conv_weight.copy_(merged)
+
+    def _dt_bias_weight_loader(self, param, loaded_weight):
+        load_head_shard(param, loaded_weight, self.tp_rank)
+
+    def _a_log_weight_loader(self, param, loaded_weight):
+        # Checkpoints store A_log as 1-D; the model parameter is 4-D.
+        if loaded_weight.dim() == 1:
+            loaded_weight = loaded_weight.view(1, 1, -1, 1)
+        load_head_shard(param, loaded_weight, self.tp_rank, dim=2)
+
+    def get_attn_backend(self):
+        from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextGDNHostMetadataBackend
+
+        return Glm5NextGDNHostMetadataBackend
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.pcp_size == 1 and self.projection_tp is None:
+            return self._forward_regular_tp(hidden_states)
+
+        if self._needs_output_buffer:
+            # Allocate before the break so replay writes to the address captured downstream.
+            output = torch.empty_like(hidden_states)
+            self._forward(hidden_states, output)
+            return output
+
+        output = self._forward(hidden_states, None)
+        assert output is not None
+        return output
+
+    def _forward_regular_tp(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # Only the core needs live metadata. Capture both projections and the norm.
+        qkv, g1, beta, g2 = self._input_projection(hidden_states)
+
+        core_attn_out = torch.empty(
+            (1, hidden_states.size(0), self.local_num_heads, self.head_dim),
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
+
+        self._forward_core(qkv, g1, beta, core_attn_out)
+
+        output = self.o_norm(core_attn_out, g2)
+        output = output.reshape(output.size(1), -1)
+        return self.o_proj(output)[0]
+
+    def _input_projection(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
+        projected = self.in_proj_qkvbfg_a(hidden_states)[0]
+        return self._finish_input_projection(projected)
+
+    def _pcp_input_projection(
+        self, hidden_states: torch.Tensor, restore_idx: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        projection = self.in_proj_qkvbfg_a
+        projected = None
+        if get_current_hardware_profile().supports(HardwareCapability.KDA_PCP_AGMM):
+            from vllm_ascend.ops.agmm import try_pcp_all_gather_matmul
+
+            projected = try_pcp_all_gather_matmul(projection, hidden_states, self.pcp_group)
+        # Restore request order on every rank before recurrent state updates.
+        if projected is None:
+            gathered = self.pcp_group.all_gather(hidden_states, dim=0)[restore_idx]
+            result = projection(gathered)
+            del gathered
+            projected = result[0] if isinstance(result, tuple) else result
+        else:
+            projected = projected[restore_idx]
+        return self._finish_input_projection(projected)
+
+    def _finish_input_projection(
+        self, projected: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        qkv, beta_raw, f_a, g_a = projected.split(
+            [
+                3 * self.local_projection_size,
+                self.local_num_heads,
+                self.head_dim,
+                self.head_dim,
+            ],
+            dim=-1,
+        )
+
+        # Beta stays raw (bf16) here: the recurrent kernel sigmoids it in fp32
+        # at load (SIGMOID_BETA), and only the chunked prefill path needs the
+        # pre-computed fp32 sigmoid — computed lazily in _forward_core. Pure decode
+        # / spec-verify steps then skip the separate sigmoid and its fp32
+        # intermediate entirely.
+        beta = beta_raw.unsqueeze(0)
+        g1 = self.f_b_proj(f_a)[0]
+        g1 = g1.reshape(1, -1, self.local_num_heads, self.head_dim)
+
+        g_proj_states = self.g_b_proj(g_a)[0]
+        # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
+        g2 = g_proj_states.reshape(-1, self.local_num_heads, self.head_dim)
+
+        return qkv, g1, beta, g2
+
+    # PCP and fine-grained TP also need live metadata for projections and token routing.
+    @eager_break_during_capture
+    def _forward(self, hidden_states: torch.Tensor, output_buffer: torch.Tensor | None) -> torch.Tensor | None:
+        attn_metadata_raw = get_forward_context().attn_metadata
+        attn_metadata = attn_metadata_raw.get(self.prefix) if isinstance(attn_metadata_raw, dict) else None
+        pcp_context = getattr(attn_metadata, "pcp_context", None)
+        if pcp_context is not None and not (self.is_pcp_decode_sharded or pcp_context.global_batch.has_prefill):
+            pcp_context = None
+        if self.projection_tp is not None:
+            projections = self.projection_tp.project(self, hidden_states)
+            if projections is None:
+                # Only a zero common capacity skips the core and output collectives.
+                if output_buffer is None:
+                    return torch.empty_like(hidden_states)
+                return None
+            qkv, g1, beta, g2 = projections
+            core_attn_out = hidden_states.new_zeros((1, qkv.shape[0], self.local_num_heads, self.head_dim))
+        else:
+            if pcp_context is not None:
+                assert pcp_context.padded_gather_idx is not None
+                qkv, g1, beta, g2 = self._pcp_input_projection(hidden_states, pcp_context.hidden_restore_idx)
+            else:
+                qkv, g1, beta, g2 = self._input_projection(hidden_states)
+            core_attn_out = torch.empty(
+                (1, qkv.shape[0], self.local_num_heads, self.head_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+
+        # The inner break executes inline while the outer break has paused capture.
+        self._forward_core(
+            qkv_proj_states=qkv,
+            g1=g1,
+            beta=beta,
+            core_attn_out=core_attn_out,
+        )
+        return self._output_projection(
+            core_attn_out,
+            g2,
+            local_num_tokens=hidden_states.size(0),
+            output_buffer=output_buffer,
+            pcp_context=pcp_context,
+        )
+
+    def _output_projection(
+        self,
+        core_attn_out: torch.Tensor,
+        g2: torch.Tensor,
+        local_num_tokens: int,
+        output_buffer: torch.Tensor | None,
+        pcp_context=None,
+    ) -> torch.Tensor | None:
+        """Normalize and project in request order or directly into rank-local output rows."""
+        indices: torch.Tensor | slice | None = None
+        if pcp_context is not None:
+            if pcp_context.padded_gather_idx.numel() != self.pcp_size * local_num_tokens:
+                raise RuntimeError("KDA PCP token mapping does not match the rank-local model input.")
+            # Sharded decodes have one owner, just like prefill chunks. Only
+            # replicated mixed batches need the full AllReduce output.
+            if isinstance(self.o_proj, HeadParallelRowLinear) and (
+                self.is_pcp_decode_sharded or bool(pcp_context.global_batch.is_prefilling_np.all())
+            ):
+                indices = pcp_context.padded_gather_idx
+        if (
+            indices is not None
+            and get_current_hardware_profile().supports(HardwareCapability.KDA_PCP_PACKED_OUTPUT)
+            and isinstance(self.o_proj.quant_method, UnquantizedLinearMethod)
+            and getattr(self.o_norm, "supports_token_indices", False)
+        ):
+            core_attn_out = self.o_norm(core_attn_out, g2, token_indices=pcp_context.padded_gather_idx)
+            # Indexed RMSNorm already produced the rows in scatter order.
+            indices = slice(None)
+        else:
+            core_attn_out = self.o_norm(core_attn_out, g2)
+        core_attn_out = core_attn_out.squeeze(0).flatten(1)
+        if indices is not None:
+            logger.info_once("KDA PCP sharded output uses ReduceScatter.")
+            output = self.o_proj(core_attn_out, pcp_output_indices=indices)[0]
+        else:
+            output = self.o_proj(core_attn_out)[0]
+            if pcp_context is not None:
+                local_start = self.pcp_rank * local_num_tokens
+                local_indices = pcp_context.padded_gather_idx[local_start : local_start + local_num_tokens]
+                if output_buffer is None:
+                    return torch.index_select(output, 0, local_indices)
+                # Preserve the graph-owned output address on the fallback path.
+                torch.index_select(output, 0, local_indices, out=output_buffer)
+                return None
+            if self.projection_tp is not None:
+                output = output[:local_num_tokens]
+        if output_buffer is None:
+            return output
+        output_buffer.copy_(output)
+        return None
+
+    @eager_break_during_capture
+    def _forward_core(
+        self,
+        qkv_proj_states: torch.Tensor,
+        g1: torch.Tensor,
+        beta: torch.Tensor,
+        core_attn_out: torch.Tensor,
+    ) -> None:
+        forward_context = get_forward_context()
+        attn_metadata_raw = forward_context.attn_metadata
+
+        if attn_metadata_raw is None:
+            core_attn_out.zero_()
+            return
+
+        assert isinstance(attn_metadata_raw, dict)
+        attn_metadata_narrowed = attn_metadata_raw.get(self.prefix)
+        if attn_metadata_narrowed is None:
+            # Profile/warmup dummy runs may omit mamba-family metadata.
+            core_attn_out.zero_()
+            return
+        from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+        assert isinstance(attn_metadata_narrowed, GDNAttentionMetadata)
+        wait_for_kv_layer_from_connector(self.prefix)
+        non_spec_query_start_loc = attn_metadata_narrowed.non_spec_query_start_loc
+        non_spec_state_indices_tensor = attn_metadata_narrowed.non_spec_state_indices_tensor  # noqa: E501
+        num_actual_tokens = attn_metadata_narrowed.num_actual_tokens
+        # Spec-decode metadata (all None when speculative decoding is disabled).
+        spec_query_start_loc = attn_metadata_narrowed.spec_query_start_loc
+        spec_state_indices_tensor = attn_metadata_narrowed.spec_state_indices_tensor
+        spec_token_indx = attn_metadata_narrowed.spec_token_indx
+        non_spec_token_indx = attn_metadata_narrowed.non_spec_token_indx
+        num_accepted_tokens = attn_metadata_narrowed.num_accepted_tokens
+        num_spec_decodes = attn_metadata_narrowed.num_spec_decodes
+        use_spec = num_spec_decodes > 0 and spec_state_indices_tensor is not None
+        # Safe-gate checkpoints use the bounded sigmoid variant.
+        lower_bound = self.kda_lower_bound
+
+        qkv_proj_states = qkv_proj_states[:num_actual_tokens]
+        g1 = g1[:, :num_actual_tokens]
+        beta = beta[:, :num_actual_tokens]
+
+        conv_state, recurrent_state = self.kv_cache
+        # AscendC consumes [cache, state_len, dim]. Preserve the original storage.
+        # Layout is process-global and resolved once at init (see __init__).
+        if self._conv_state_dim_first:
+            conv_state = conv_state.transpose(-1, -2)
+
+        # One merged short-conv over q|k|v instead of three separate calls. The
+        # 1D conv is independent per channel, so concatenating q/k/v along the
+        # channel dim preserves the independent q/k/v convolutions.
+        conv_weights = self._merged_conv_weight
+        assert conv_weights is not None, "KDA convolution weights must be processed before forward"
+
+        # Split projections / gating into spec (draft-verify) and non-spec token
+        # groups when speculative decoding is active. Spec tokens carry
+        # num_spec+1 recurrent-state columns each and are advanced with
+        # num_accepted_tokens for rejection-sampling rollback; non-spec tokens
+        # are one-per-request. Mirrors olmo_gdn_linear_attn.py. Projections are
+        # [n, *] (token dim 0); g1/beta are [1, n, h, d] (token dim 1).
+        if use_spec:
+            # In a pure spec-verify step (no non-spec tokens) the metadata
+            # builder sets spec_token_indx = arange(num_actual_tokens), making
+            # the index_select calls below identity copies. Skip them on this
+            # steady-state decode hot path. The outputs alias the inputs here;
+            # the downstream conv/recurrent kernels read them without mutating
+            # in place, so the aliasing is safe.
+            if non_spec_token_indx is None or non_spec_token_indx.numel() == 0:
+                qkv_spec = qkv_proj_states
+                g1_spec = g1
+                beta_spec = beta
+            else:
+                qkv_spec = qkv_proj_states.index_select(0, spec_token_indx)
+                g1_spec = g1.index_select(1, spec_token_indx)
+                beta_spec = beta.index_select(1, spec_token_indx)
+            if non_spec_token_indx is not None and non_spec_token_indx.numel() > 0:
+                qkv_ns = qkv_proj_states.index_select(0, non_spec_token_indx)
+                g1_ns = g1.index_select(1, non_spec_token_indx)
+                beta_ns = beta.index_select(1, non_spec_token_indx)
+            else:
+                qkv_ns = g1_ns = beta_ns = None
+        else:
+            qkv_spec = g1_spec = beta_spec = None
+            qkv_ns, g1_ns, beta_ns = qkv_proj_states, g1, beta
+
+        # --- causal conv1d: spec (draft-verify) path ---
+        if use_spec:
+            assert spec_state_indices_tensor is not None
+            assert num_accepted_tokens is not None
+            spec_meta = attn_metadata_narrowed.spec_decode_metadata
+            conv_meta = spec_meta.spec_causal_conv1d
+            qkv_spec = causal_conv1d(
+                qkv_spec,
+                conv_weights,
+                conv_state,
+                conv_meta.query_start_loc,
+                conv_meta.cache_indices,
+                run_mode=1,
+                num_accepted_tokens=conv_meta.num_accepted_tokens,
+                output_buffer=conv_meta.output_buffer,
+                use_upstream_conv=spec_meta.use_upstream_conv,
+                max_query_len=self.num_spec + 1,
+            )
+            q_spec, k_spec, v_spec = qkv_spec.split(self.local_projection_size, dim=-1)
+
+        # --- causal conv1d: non-spec path (prefill or plain decode) ---
+        q_ns = k_ns = v_ns = None
+        if attn_metadata_narrowed.num_prefills > 0:
+            assert qkv_ns is not None
+            conv_meta = attn_metadata_narrowed.non_spec_prefill_metadata.causal_conv1d
+            qkv_ns = causal_conv1d(
+                qkv_ns,
+                conv_weights,
+                conv_state,
+                conv_meta.query_start_loc,
+                conv_meta.cache_indices,
+                run_mode=0,
+                initial_state_mode=conv_meta.initial_state_mode,
+            )
+            q_ns, k_ns, v_ns = qkv_ns.split(self.local_projection_size, dim=-1)
+        elif attn_metadata_narrowed.num_decodes > 0:
+            assert non_spec_state_indices_tensor is not None
+            conv_meta = attn_metadata_narrowed.non_spec_decode_metadata.causal_conv1d
+            qkv_ns = causal_conv1d(
+                qkv_ns,
+                conv_weights,
+                conv_state,
+                conv_meta.query_start_loc,
+                conv_meta.cache_indices,
+                run_mode=1,
+                output_buffer=conv_meta.output_buffer,
+            )
+            q_ns, k_ns, v_ns = qkv_ns.split(self.local_projection_size, dim=-1)
+
+        def rearrange(x):
+            return x.reshape(1, -1, self.local_num_heads, self.head_dim)
+
+        # Pure decode writes the whole captured buffer, including padding.
+        direct_output = (
+            not use_spec and attn_metadata_narrowed.num_prefills == 0 and attn_metadata_narrowed.num_decodes > 0
+        )
+        # Prefill copies its output and speculative dispatch scatters both token
+        # groups. Recurrent writeback handles decode padding without a pre-clear.
+        if use_spec:
+            if self.use_recoverssm:
+                records = self.recoverssm_records
+                assert records is not None
+                # One paged checkpoint per request; verification only records
+                # compact updates. MRV2 commits after rejection sampling.
+                spec_output = kda_recoverssm_verify(
+                    rearrange(q_spec),
+                    rearrange(k_spec),
+                    rearrange(v_spec),
+                    g1_spec,
+                    beta_spec,
+                    self.A_log.reshape(-1),
+                    self.dt_bias,
+                    lower_bound,
+                    recurrent_state,
+                    records.correction,
+                    records.key_gate,
+                    spec_query_start_loc,
+                    spec_state_indices_tensor[:, 0],
+                    self.num_spec + 1,
+                    decay_cache=records.decay_cache,
+                    normalized_key_cache=records.normalized_key_cache,
+                    chunked_workspace=records.chunked_workspace,
+                )
+            else:
+                spec_output = recurrent_kda(
+                    rearrange(q_spec),
+                    rearrange(k_spec),
+                    rearrange(v_spec),
+                    g1_spec,
+                    beta_spec,
+                    recurrent_state,
+                    spec_query_start_loc[: num_spec_decodes + 1],
+                    spec_state_indices_tensor,
+                    self.A_log,
+                    self.dt_bias,
+                    lower_bound,
+                    num_accepted_tokens,
+                    use_upstream_recurrent=spec_meta.use_upstream_recurrent,
+                )
+            if spec_token_indx is None:
+                core_attn_out[:, : spec_output.shape[1]].copy_(spec_output)
+            else:
+                core_attn_out[0].index_copy_(0, spec_token_indx, spec_output[0])
+
+        if q_ns is None:
+            maybe_save_kv_layer_to_connector(self.prefix, [])
+            return
+        q_ns, k_ns, v_ns = rearrange(q_ns), rearrange(k_ns), rearrange(v_ns)
+        metadata = attn_metadata_narrowed
+        decode_tokens = metadata.num_decode_tokens if metadata.num_prefills > 0 else q_ns.shape[1]
+        output = None
+        if metadata.num_decodes > 0:
+            output = recurrent_kda(
+                q_ns[:, :decode_tokens],
+                k_ns[:, :decode_tokens],
+                v_ns[:, :decode_tokens],
+                g1_ns[:, :decode_tokens],
+                beta_ns[:, :decode_tokens],
+                recurrent_state,
+                non_spec_query_start_loc[: metadata.num_decodes + 1],
+                non_spec_state_indices_tensor,
+                self.A_log,
+                self.dt_bias,
+                lower_bound,
+                output_buffer=core_attn_out if direct_output else None,
+            )
+        if metadata.num_prefills > 0:
+            prefill_output = chunk_kda(
+                q_ns[:, decode_tokens:],
+                k_ns[:, decode_tokens:],
+                v_ns[:, decode_tokens:],
+                g1_ns[:, decode_tokens:],
+                beta_ns[:, decode_tokens:],
+                recurrent_state,
+                metadata.prefill_state_indices,
+                metadata.prefill_has_initial_state,
+                metadata.non_spec_prefill_metadata.chunk,
+                self.A_log,
+                self.dt_bias,
+                lower_bound,
+            )
+            output = prefill_output if output is None else torch.cat((output, prefill_output), dim=1)
+        assert output is not None
+        if direct_output:
+            maybe_save_kv_layer_to_connector(self.prefix, [])
+            return
+        if use_spec:
+            core_attn_out[0].index_copy_(0, non_spec_token_indx, output[0])
+        else:
+            core_attn_out[0, : output.shape[1]].copy_(output[0])
+        maybe_save_kv_layer_to_connector(self.prefix, [])

@@ -1,0 +1,7 @@
+pr: 23630
+entries:
+  - category: feature
+    text: >-
+      Added automatic DCP KV cache interleave configuration for P/D disaggregation and KV pooling.
+      Omit `--cp-kv-cache-interleave-size` and leave the legacy `--dcp-kv-cache-interleave-size`
+      at its default to use the final KV cache block size.

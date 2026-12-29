@@ -33,6 +33,18 @@ from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import (
 )
 from vllm_ascend.utils import current_stream
 
+_FP8_BYTE_BROADCAST_DTYPES = frozenset(
+    getattr(torch, name)
+    for name in (
+        "float8_e4m3fn",
+        "float8_e5m2",
+        "float8_e4m3fnuz",
+        "float8_e5m2fnuz",
+        "float8_e8m0fnu",
+    )
+    if hasattr(torch, name)
+)
+
 
 class PyHcclCommunicator:
     def __init__(
@@ -127,9 +139,21 @@ class PyHcclCommunicator:
             stream.synchronize()
             del data
 
+    def close(self) -> None:
+        """Destroy the native communicator at most once."""
+        if not self.available:
+            return
+        self.available = False
+        with torch.npu.device(self.device):
+            # Collectives may have been submitted on an explicit stream.
+            torch.npu.synchronize(self.device)
+            self.hccl.hcclCommDestroy(self.comm)
+
     def all_reduce(self, in_tensor: torch.Tensor, op: ReduceOp = ReduceOp.SUM, stream=None) -> torch.Tensor:
         if self.disabled:
             return None
+        if not self.available:
+            raise RuntimeError("HCCL communicator is closed")
         # hccl communicator created on a specific device
         # will only work on tensors on the same device
         # otherwise it will cause "illegal memory access"
@@ -155,16 +179,31 @@ class PyHcclCommunicator:
     def broadcast(self, tensor: torch.Tensor, src: int, stream=None):
         if self.disabled:
             return
+        if not self.available:
+            raise RuntimeError("HCCL communicator is closed")
         assert tensor.device == self.device, (
             f"this hccl communicator is created to work on {self.device}, but the input tensor is on {tensor.device}"
         )
         if stream is None:
             stream = current_stream()
+        elif type(stream) is torch.Stream:
+            # torch.accelerator returns a generic stream. Unpack the same
+            # stream on its original device to obtain the ACL handle.
+            stream = torch.npu.Stream(
+                stream_id=stream.stream_id, device_index=stream.device_index, device_type=stream.device_type
+            )
         buffer = buffer_type(tensor.data_ptr())
+        # Broadcast copies bytes without arithmetic. Keep the FP8 tensor and
+        # element count unchanged and use uint8 only for the HCCL call.
+        hccl_dtype = (
+            hcclDataTypeEnum.hcclUint8
+            if tensor.dtype in _FP8_BYTE_BROADCAST_DTYPES
+            else hcclDataTypeEnum.from_torch(tensor.dtype)
+        )
         self.hccl.hcclBroadcast(
             buffer,
             tensor.numel(),
-            hcclDataTypeEnum.from_torch(tensor.dtype),
+            hccl_dtype,
             src,
             self.comm,
             aclrtStream_t(stream.npu_stream),

@@ -146,7 +146,7 @@ constexpr aclDataType kATenScalarTypeToAclDataTypeTable
   memcpy(g_hashBuf + g_hashOffset, data_expression, size_expression); \
   g_hashOffset += size_expression;
 
-bool IsOpInputBaseFormat(const at::Tensor &tensor)
+inline bool IsOpInputBaseFormat(const at::Tensor &tensor)
 {
     if (!tensor.is_privateuseone()) {
         return true;
@@ -258,6 +258,10 @@ const std::vector<std::string> g_default_custom_lib_path = get_default_custom_li
 
 inline const char *GetOpApiLibName(void) { return "libopapi.so"; }
 
+inline const char *GetTransformerOpApiLibName(void) {
+  return "libopapi_transformer.so";
+}
+
 inline const char *GetCustOpApiLibName(void) { return "libcust_opapi.so"; }
 
 inline void *GetOpApiFuncAddrInLib(void *handler, const char *libName,
@@ -304,6 +308,20 @@ inline void *GetOpApiFuncAddr(const char *apiName)
                     return funcAddr;
                 }
             }
+        }
+    }
+
+    // CANN 9.2 splits transformer ACLNN entry points out of libopapi.so.
+    // Keep the generic/custom lookup order above, then query the transformer
+    // component before falling back to the common opapi library. This also
+    // allows the 9.2 ops-transformer package to run on a CANN 9.1 base image.
+    static auto transformerOpApiHandler =
+        GetOpApiLibHandler(GetTransformerOpApiLibName());
+    if (transformerOpApiHandler != nullptr) {
+        auto funcAddr = GetOpApiFuncAddrInLib(
+            transformerOpApiHandler, GetTransformerOpApiLibName(), apiName);
+        if (funcAddr != nullptr) {
+            return funcAddr;
         }
     }
 
@@ -718,11 +736,12 @@ typedef void (*ReleaseHugeMem)(void *, bool);
     TORCH_CHECK(workspace_status == 0,                                        \
                 "call " #aclnn_api " failed, detail:", aclGetRecentErrMsg()); \
     void *workspace_addr = nullptr;                                           \
+    /* Keep workspace alive until OpCommand::Run() completes. */              \
+    at::Tensor workspace_tensor;                                              \
     if (workspace_size != 0) {                                                \
       at::TensorOptions options =                                             \
           at::TensorOptions(torch_npu::utils::get_npu_device_type());         \
-      auto workspace_tensor =                                                 \
-          at::empty({workspace_size}, options.dtype(kByte));                  \
+      workspace_tensor = at::empty({workspace_size}, options.dtype(kByte));   \
       workspace_addr = const_cast<void *>(workspace_tensor.storage().data()); \
     }                                                                         \
     auto acl_call = [converted_params, workspace_addr, workspace_size,        \

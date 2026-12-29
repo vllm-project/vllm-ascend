@@ -34,7 +34,7 @@ RUN [ -n "$VLLM_COMMIT" ] || { echo "VLLM_COMMIT is empty"; exit 1; } && \
     git -C /vllm-workspace/vllm checkout FETCH_HEAD
 
 # # Install vLLM common dependencies
-RUN python3 -m pip install -r /vllm-workspace/vllm/requirements/common.txt --extra-index https://download.pytorch.org/whl/cpu/ && \
+RUN python3 -m pip install -r /vllm-workspace/vllm/requirements/common.txt --extra-index-url https://download.pytorch.org/whl/cpu/ && \
     python3 -m pip uninstall -y triton && \
     python3 -m pip cache purge
 
@@ -42,8 +42,21 @@ COPY . /vllm-workspace/vllm-ascend/
 
 RUN pip install -r /vllm-workspace/vllm-ascend/requirements-dev.txt \
     --extra-index-url https://download.pytorch.org/whl/cpu \
-    --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi && \
-    pip cache purge && \
-    rm -fr /vllm-workspace/
+    --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi \
+    --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly && \
+    pip cache purge
+
+# Check the freshly resolved dependencies before removing the source trees.
+ARG RUN_LINT_CHECK=false
+RUN if [ "$RUN_LINT_CHECK" = "true" ]; then \
+        cd /vllm-workspace/vllm-ascend && \
+        SHELLCHECK_OPTS="--exclude=SC2046,SC2006,SC2086" \
+        pre-commit run --all-files --hook-stage manual --show-diff-on-failure && \
+        python3 -m pip install --no-deps 'msgspec==0.22.0' && \
+        PYTHONPATH="$(pwd):/vllm-workspace/vllm" \
+        python3 .github/workflows/scripts/run_mypy_parallel.py; \
+    fi
+
+RUN rm -fr /vllm-workspace/
 
 CMD ["/bin/bash"]

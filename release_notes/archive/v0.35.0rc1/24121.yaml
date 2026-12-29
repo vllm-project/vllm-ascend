@@ -1,0 +1,4 @@
+pr: 24121
+entries:
+  - category: bugfix
+    text: Ascend logs appear on the console when file logging is enabled. If a new log file cannot be opened during rotation, logging continues in the current file.

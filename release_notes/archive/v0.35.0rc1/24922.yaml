@@ -1,0 +1,6 @@
+pr: 24922
+entries:
+  - category: feature
+    text: Added support for serving released Qwen4-35B-A3B MoE checkpoints on Ascend A3 with native chat rendering, reasoning and tool parsing, and Mooncake prefill/decode disaggregation.
+    model: Qwen4
+    hardware: [A3]

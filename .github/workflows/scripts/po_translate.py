@@ -25,18 +25,41 @@ import time
 from pathlib import Path
 
 import regex as re
+import zhconv
 from openai import AsyncOpenAI
 from polib import POEntry, pofile
 
+# Agent jobs share one DeepSeek-compatible channel: the same
+# AI_REVIEW_KEY / AI_REVIEW_API pair that drives the AI review job (#22319).
+DEFAULT_BASE_URL = "https://api.deepseek.com"
+DEFAULT_MODEL = "deepseek-v4.1-flash"
+
 SYSTEM_PROMPT = (
     "You are a professional technical documentation translator specializing in "
-    "translating MkDocs markdown documentation from English to Chinese. "
+    "translating MkDocs markdown documentation from English to Simplified Chinese (简体中文). "
     "You produce accurate, consistent translations of all gettext PO file entries "
     "without skipping any. You never add explanations, markdown fences, or extra text "
     "outside the PO file content."
+    "TERMINOLOGY RULE (MUST FOLLOW):"
+    "- The standalone word 'Ascend' (Huawei's NPU brand) MUST be translated to '昇腾' (Simplified Chinese brand name)."
+    "NEVER translate it to '升腾'."
+    "- The compound name 'vLLM Ascend' (the project name) MUST be kept in English verbatim as 'vLLM Ascend'."
+    "Do NOT translate it to 'vLLM 昇腾' or 'vLLM 升腾'."
+    "- Same for 'vllm-ascend' (the package/repo name): keep it verbatim in English."
+    "- Other brand/product names (vLLM, CANN, Huawei, Atlas) MUST be kept in English verbatim."
+    "PRODUCT-LINE NAMING RULE (MUST FOLLOW EXACTLY, including spaces):"
+    "- '950PR&950DT Products'  -> 'Ascend 950PR&950DT系列产品'"
+    "- '950DT Products'        -> 'Ascend 950DT系列产品'"
+    "- '950PR Products'        -> 'Ascend 950PR系列产品'"
+    "- 'Atlas A2 Products'     -> 'Atlas A2系列产品'"
+    "- 'Atlas A3 Products'     -> 'Atlas A3系列产品'"
+    "- 'Atlas 850E SuperPoD (Air-Cooled)'     -> 'Atlas 850E 风冷超节点'"
+    "IMPORTANT: In all five cases there MUST be NO space between the model"
+    "number (e.g. '950DT', 'A2', 'A3') and '系列产品'. The '&' in '950PR&950DT'"
+    "has NO surrounding spaces. Do NOT output '950DT 系列产品' (with a space) or '950DT系列 产品' (split)."
 )
 
-TRANSLATION_PROMPT = """Translate these PO file entries (gettext format) from English to Chinese.
+TRANSLATION_PROMPT = """Translate these PO file entries (gettext format) from English to Simplified Chinese (简体中文).
 
 You are given a list of msgid/msgstr pairs where every msgstr is empty ("").
 For each msgid, fill in the Chinese translation in the corresponding msgstr.
@@ -54,6 +77,8 @@ CRITICAL RULES — violations will cause the translation to be rejected:
    Count them: if you received N entries, you must return exactly N entries.
    Do NOT drop, merge, split, reorder, or add entries under any circumstance.
 3. Keep msgid lines COMPLETELY UNCHANGED — copy them exactly as-is from input.
+   NEVER change `msgid ""` to anything else (not `msgstr ""`, not `msgid "..."`).
+   Multi-line entries start with `msgid ""` — that is NOT a typo, keep it.
 
 --- WHAT TO PRESERVE (keep EXACTLY as in msgid) ---
 4. All format specifiers: %s, %d, %f, {{}}, {{{{}}}}, {{name}}, etc.
@@ -70,61 +95,144 @@ CRITICAL RULES — violations will cause the translation to be rejected:
 6. HTML tags and attributes: <div>, <a href>, <img>, etc.
 7. Environment variables, file paths, command names, code identifiers.
 8. Proper nouns: person names, contributor names, author names, company names,
-   product names (vLLM, Ascend, CANN, Huawei, etc.).
+   product/project/package names:
+   - 'vLLM Ascend' → 'vLLM Ascend'
+   - 'vllm-ascend' → 'vllm-ascend'
+   - vLLM, CANN, Huawei, Atlas, etc..
+9. Preserve the EXACT leading spaces of every line after a "\n" in msgid.
+   These spaces encode Markdown nesting (tabs, ordered/unordered list items,
+   nested code fences). Never trim, never re-wrap, never normalize them.
+   Example: msgid "...\n       Keep the remaining flags ..." must produce
+   msgstr "....\n       保留其余标志 ..." with the same 7-space indent.
 
 --- CONTENT THAT SHOULD NOT BE TRANSLATED ---
-9. DO NOT translate contributor names, GitHub usernames, or dates.
+10. DO NOT translate contributor names, GitHub usernames, or dates.
    These should be copied verbatim from msgid to msgstr.
    Example: "Xiyuan Wang [@wangxiyuan] 2025-01-15" → keep as-is.
 
-10. DO NOT translate table headers or table separator rows that are purely
-    structural. Copy them verbatim.
-    Example: "| Name | GitHub ID | Date |" → keep as-is.
+11. Translate text in all table header rows. Preserve row order, indentation,
+    separators, URLs, code, and identifiers.
+    Keep || (merged columns), ^^ (merged rows), and | | (a blank cell) unchanged.
+    Example: "| Model | Graph Mode ||" → "| 模型 | 图模式 ||".
     Example: "|:-----------:|:-----:|:-----:|" → keep as-is.
 
-11. DO NOT translate code identifiers, variable names, CLI flags, or shell
+12. DO NOT translate code identifiers, variable names, CLI flags, or shell
     commands. Copy them verbatim.
     Example: "--data-parallel-size" → keep as-is.
     Example: "vllm serve /path/to/model" → keep as-is.
 
-12. DO NOT translate URLs, email addresses, or paths.
+13. DO NOT translate URLs, email addresses, or paths.
     Copy them verbatim from msgid to msgstr.
 
+--- TERMINOLOGY (MUST TRANSLATE) ---
+
+14. standalone 'Ascend' → '昇腾'
+15. '950PR&950DT Products' → 'Ascend 950PR&950DT系列产品'
+16. '950DT Products'       → 'Ascend 950DT系列产品'
+17. '950PR Products'       → 'Ascend 950PR系列产品'
+18. 'Atlas A2 Products'    → 'Atlas A2系列产品'
+19. 'Atlas A3 Products'    → 'Atlas A3系列产品'
+20. 'Atlas 850E SuperPoD (Air-Cooled)'    → 'Atlas 850E 风冷超节点'
+
 --- MkDocs MATERIAL EXTENSIONS ---
-13. ADMONITIONS (!!! type): Keep "!!!" and type keyword (note, warning, tip)
+21. ADMONITIONS (!!! type): Keep "!!!" and type keyword (note, warning, tip)
     in English. Only translate the title text after type.
     Example: msgid "!!! note" → msgstr "!!! note"
     Example: msgid "!!! note \"Important\"" → msgstr "!!! note \"重要\""
 
-14. COLLAPSIBLE BLOCKS (???): Keep "???" and quote syntax. Translate only
+22. COLLAPSIBLE BLOCKS (??? type / ???+ type): Keep the exact "???" or
+    "???+" marker, the type keyword, and quote syntax unchanged. The "+"
+    means expanded by default and MUST NOT be added or removed. Translate only
     the title text inside quotes.
-    Example: msgid "??? \"Click here...\"" → msgstr "??? \"点击这里...\""
+    Example: msgid "??? note \\"Click here...\\"" → msgstr "??? note \\"点击这里...\\""
+    Example: msgid "???+ warning \\"Important\\"" → msgstr "???+ warning \\"重要\\""
 
-15. CONTENT TABS (===): Keep "===" and quote syntax. Translate only the label.
+23. CONTENT TABS (===): Keep "===" and quote syntax. Translate only the label.
     Example: msgid "=== \"Before using pip\"" → msgstr "=== \"使用pip之前\""
 
+
+
 --- TRANSLATION QUALITY ---
-16. Use natural, fluent Chinese technical documentation style. Avoid word-by-word
+24. Use natural, fluent Chinese technical documentation style. Avoid word-by-word
     literal translation.
-17. Use standard Chinese technical terminology consistently.
-18. For markdown links [text](url): translate the display text in [] but keep
+25. Use standard Chinese technical terminology consistently.
+26. For markdown links [text](url): translate the display text in [] but keep
     the URL in () exactly as-is.
     Example: [Quick Start](quick_start.md) → [快速开始](quick_start.md)
-19. For headings: translate the heading text but KEEP the "#" / "##" / "###"
+27. For headings: translate the heading text but KEEP the "#" / "##" / "###"
     prefix exactly as in the msgid.
     Example: msgid "# Quick Start" → msgstr "# 快速开始"
     Example: msgid "## Overview" → msgstr "## 概述"
-20. DO NOT add "#, fuzzy" markers.
-21. If a msgid is purely structural (symbols, code, file paths only), copy it
+28. DO NOT add "#, fuzzy" markers.
+29. If a msgid is purely structural (symbols, code, file paths only), copy it
     verbatim to msgstr.
-22. Never invent or guess content. If unsure about a term, leave it in English.
+30. Never invent or guess content. If unsure about a term, leave it in English.
 
 {content}"""
 
+_SIMPLIFIED_CONVERSION_PROTECTED_TERMS = ("昇腾",)
+
+
+def normalize_model(model: str) -> str:
+    """Return the model ID used by the OpenAI-compatible endpoint.
+
+    Workflows may pass either the CLI form used by ``opencode run``
+    (``deepseek/<model>``) or the raw HTTP model ID (``<model>``).
+    """
+    model = model.strip()
+    for prefix in ("deepseek/", "opencode/"):
+        if model.startswith(prefix):
+            return model.removeprefix(prefix)
+    return model
+
+
+def _normalize_msgid(text: str) -> str:
+    """Normalize a msgid for fuzzy comparison.
+
+    Strips trailing whitespace from each line, removes trailing blank lines,
+    and collapses trailing spaces within each line.  This handles common
+    API-induced differences like trailing spaces or extra blank lines, while
+    preserving the line structure needed for correct matching.
+    """
+    lines = [line.rstrip() for line in text.split("\n")]
+    # Remove trailing empty lines.
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines)
+
+
+def _convert_po_to_simplified(po):
+    """Convert all msgstr values in a PO file from Traditional to Simplified Chinese.
+
+    This is a safety net to catch any Traditional Chinese characters that the
+    translation model may have produced despite the prompt requesting Simplified
+    Chinese only. Preserve configured terms during conversion, including
+    spellings such as ``昇腾`` that zhconv would otherwise normalize to ``升腾``.
+    """
+    for entry in po:
+        if entry.msgstr:
+            protected = entry.msgstr
+            placeholders = []
+            for index, term in enumerate(_SIMPLIFIED_CONVERSION_PROTECTED_TERMS):
+                placeholder = f"__VLLM_DOC_PROTECTED_TERM_{index}__"
+                protected = protected.replace(term, placeholder)
+                placeholders.append((placeholder, term))
+            converted = zhconv.convert(protected, "zh-cn")
+            for placeholder, term in placeholders:
+                converted = converted.replace(placeholder, term)
+            entry.msgstr = converted
+
 
 class POTranslator:
-    def __init__(self, api_key: str, max_concurrent: int = 5):
-        self.client = AsyncOpenAI(api_key=api_key, base_url="https://api.deepseek.com")
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str = DEFAULT_BASE_URL,
+        model: str = DEFAULT_MODEL,
+        max_concurrent: int = 5,
+    ):
+        self.client = AsyncOpenAI(api_key=api_key, base_url=base_url)
+        self.model = normalize_model(model)
         self.max_concurrent = max_concurrent
 
     async def _call_api(self, content: str, chunk_info: str = "") -> str | None:
@@ -133,7 +241,7 @@ class POTranslator:
         if chunk_info:
             system = f"{SYSTEM_PROMPT} ({chunk_info})"
         response = await self.client.chat.completions.create(
-            model="deepseek-chat",
+            model=self.model,
             messages=[
                 {"role": "system", "content": system},
                 {"role": "user", "content": prompt},
@@ -141,8 +249,13 @@ class POTranslator:
             max_tokens=8000,
             temperature=0.3,
         )
+        if response.choices[0].finish_reason == "length":
+            return None
         text = response.choices[0].message.content
-        return self._clean_response(text) if text else None
+        if not text:
+            return None
+        cleaned = self._clean_response(text)
+        return cleaned if cleaned else None  # empty means retry needed
 
     async def translate_file(self, po_path: str) -> bool:
         path = Path(po_path)
@@ -174,23 +287,56 @@ class POTranslator:
                 translated_chunks = await self._translate_chunks(chunks)
                 if translated_chunks is None:
                     shutil.copy2(backup, po_path)
-                    print("FAILED")
+                    print("FAILED (all chunks)")
                     return False
-                translated_snippet = "\n\n".join(translated_chunks)
+                # Filter out failed chunks (None values).
+                successful = [c for c in translated_chunks if c is not None]
+                if not successful:
+                    shutil.copy2(backup, po_path)
+                    print("FAILED (no successful chunks)")
+                    return False
+                if len(successful) < len(chunks):
+                    print(
+                        f"({len(successful)}/{len(chunks)} chunks succeeded)",
+                        end=" ",
+                        flush=True,
+                    )
+                # Merge each chunk individually — one malformed chunk
+                # won't block the rest.
+                total_merged = 0
+                for chunk_result in successful:
+                    try:
+                        chunk_po = pofile(chunk_result)
+                    except Exception:
+                        continue
+                    chunk_map: dict[str, str] = {}
+                    for entry in chunk_po:
+                        if entry.msgid and entry.msgstr:
+                            chunk_map[entry.msgid] = entry.msgstr
+                    for entry in untranslated:
+                        if entry.msgid in chunk_map:
+                            entry.msgstr = chunk_map[entry.msgid]
+                            total_merged += 1
+                        else:
+                            matched = POTranslator._fuzzy_match(entry.msgid, chunk_map)
+                            if matched is not None:
+                                entry.msgstr = chunk_map[matched]
+                                total_merged += 1
+                merged = total_merged
             else:
                 translated_snippet = await self._call_api(snippet)
                 if translated_snippet is None:
                     shutil.copy2(backup, po_path)
                     print("FAILED")
                     return False
+                merged = self._merge_translations(po, untranslated, translated_snippet)
 
-            # Parse the translated snippet and merge back.
-            merged = self._merge_translations(po, untranslated, translated_snippet)
             if merged == 0:
                 shutil.copy2(backup, po_path)
                 print("FAILED (merge)")
                 return False
 
+            _convert_po_to_simplified(po)
             po.save(str(path))
             if merged < len(untranslated):
                 print(f"OK ({merged}/{len(untranslated)} merged)")
@@ -206,7 +352,13 @@ class POTranslator:
 
     @staticmethod
     def _build_snippet(entries: list[POEntry]) -> str:
-        """Build a minimal PO content string containing only *entries*."""
+        """Build a minimal PO content string containing only *entries*.
+
+        Multi-line msgid values are collapsed into single-line format with
+        literal ``\\n`` escapes so that the API does not try to "translate"
+        the msgid continuation-line structure itself (which would corrupt the
+        PO format and make round-trip parsing impossible).
+        """
         parts = []
         for entry in entries:
             lines = entry.msgid.split("\n")
@@ -214,15 +366,12 @@ class POTranslator:
                 escaped = entry.msgid.replace("\\", "\\\\").replace('"', '\\"')
                 parts.append(f'msgid "{escaped}"\nmsgstr ""')
             else:
-                block = ['msgid ""']
-                for i, line in enumerate(lines):
-                    escaped = line.replace("\\", "\\\\").replace('"', '\\"')
-                    if i < len(lines) - 1:
-                        block.append(f'"{escaped}\\n"')
-                    else:
-                        block.append(f'"{escaped}"')
-                block.append('msgstr ""')
-                parts.append("\n".join(block))
+                # Collapse multi-line msgid into a single line with
+                # literal \n escapes so the API treats it as one unit.
+                collapsed = entry.msgid.replace("\\", "\\\\").replace('"', '\\"')
+                # Replace actual newlines with literal \n in the string.
+                collapsed = collapsed.replace("\n", "\\n")
+                parts.append(f'msgid "{collapsed}"\nmsgstr ""')
         return "\n\n".join(parts) + "\n"
 
     @staticmethod
@@ -248,30 +397,45 @@ class POTranslator:
         return chunks if len(chunks) > 1 else [snippet]
 
     async def _translate_chunks(self, chunks: list[str]) -> list[str] | None:
+        """Translate *chunks* concurrently with per-chunk retries.
+
+        Returns a list of translated strings (same length as *chunks*), with
+        ``None`` for chunks that failed after all retries.  Returns ``None``
+        only if *every* chunk failed.
+        """
         total = len(chunks)
         sem = asyncio.Semaphore(self.max_concurrent)
 
-        async def do_chunk(idx: int) -> tuple[int, str | None, str | None]:
+        async def do_chunk(idx: int) -> tuple[int, str | None]:
             async with sem:
                 info = f"chunk {idx + 1}/{total}"
-                try:
-                    result = await self._call_api(chunks[idx], chunk_info=info)
-                    if result is None:
-                        return (idx, None, "empty response")
-                    return (idx, result, None)
-                except Exception as e:
-                    return (idx, None, str(e)[:50])
+                for attempt in range(3):
+                    try:
+                        result = await self._call_api(chunks[idx], chunk_info=info)
+                        if result is not None:
+                            return (idx, result)
+                    except Exception:
+                        if attempt < 2:
+                            await asyncio.sleep(2)
+                            continue
+                    if attempt < 2:
+                        await asyncio.sleep(2)
+                print(f"\n    Chunk {idx + 1} failed after 3 attempts", flush=True)
+                return (idx, None)
 
         print(f"({total} chunks, {self.max_concurrent} parallel)", end=" ", flush=True)
         results = await asyncio.gather(*[do_chunk(i) for i in range(total)])
 
         translated: list[str | None] = [None] * total
-        for idx, chunk_text, error in results:
-            if error:
-                print(f"\n    Chunk {idx + 1} failed: {error}")
-                return None
-            translated[idx] = chunk_text.strip("\n")
+        failed = 0
+        for idx, chunk_text in results:
+            if chunk_text is not None:
+                translated[idx] = chunk_text.strip("\n")
+            else:
+                failed += 1
 
+        if failed == total:
+            return None  # every chunk failed
         return translated
 
     @staticmethod
@@ -283,7 +447,11 @@ class POTranslator:
         """
         try:
             translated_po = pofile(translated_snippet)
-        except Exception:
+        except Exception as e:
+            print(f"\n    Parse error in translated snippet: {e}")
+            # Print the first and last 200 chars to help debug.
+            preview = translated_snippet[:200] + " ... " + translated_snippet[-200:]
+            print(f"    Snippet preview: {preview}")
             return 0
 
         translated_map: dict[str, str] = {}
@@ -297,9 +465,58 @@ class POTranslator:
                 entry.msgstr = translated_map[entry.msgid]
                 merged += 1
             else:
-                print(f"\n    Missing translation for: {entry.msgid[:60]}...")
+                # Exact match failed — try fuzzy matching.
+                matched = POTranslator._fuzzy_match(entry.msgid, translated_map)
+                if matched is not None:
+                    entry.msgstr = translated_map[matched]
+                    merged += 1
+                    print(f"\n    Fuzzy-matched: {entry.msgid[:60]}...")
+                else:
+                    # If there's only one untranslated entry and all
+                    # exact/fuzzy matches failed, try best-effort: check
+                    # if the API returned a single entry whose msgid looks
+                    # like a translation (different from the original
+                    # msgid but with a non-empty msgid).  The API likely
+                    # "translated" the msgid itself.
+                    if len(untranslated) == 1:
+                        if translated_map:
+                            first_key = next(iter(translated_map))
+                            entry.msgstr = translated_map[first_key]
+                            merged += 1
+                            print(f"\n    Best-effort match (only entry): {entry.msgid[:60]}...")
+                        else:
+                            # translated_map is empty because all entries
+                            # have empty msgstr.  Check if parsed entries
+                            # have a non-empty msgid (API put translation
+                            # into msgid) and take that as msgstr.
+                            for pe in translated_po:
+                                if pe.msgid and not pe.msgstr:
+                                    entry.msgstr = pe.msgid
+                                    merged += 1
+                                    print(
+                                        f"\n    Best-effort (API returned translation as msgid): {entry.msgid[:60]}..."
+                                    )
+                                    break
+                            if not merged:
+                                print(f"\n    Missing translation for: {entry.msgid[:60]}...")
+                    else:
+                        print(f"\n    Missing translation for: {entry.msgid[:60]}...")
 
         return merged
+
+    @staticmethod
+    def _fuzzy_match(msgid: str, translated_map: dict[str, str]) -> str | None:
+        """Try to find *msgid* in *translated_map* using normalized comparison.
+
+        Normalizes both sides by collapsing whitespace and stripping trailing
+        newlines, then returns the key from *translated_map* that matches, or
+        None.
+        """
+        norm_orig = _normalize_msgid(msgid)
+        for key in translated_map:
+            if _normalize_msgid(key) == norm_orig:
+                return key
+        return None
 
     @staticmethod
     def _clean_response(response: str) -> str:
@@ -310,6 +527,18 @@ class POTranslator:
             while lines and lines[-1].strip() == "```":
                 lines.pop()
             response = "\n".join(lines).strip()
+
+        # Fix API returning ``msgstr "..."`` instead of ``msgid "..."``
+        # for single-line entries.
+        if 'msgid "' not in response and 'msgstr "' in response:
+            response = response.replace('msgstr "', 'msgid "', 1)
+
+        # Detect when API returns plain translated text instead of PO
+        # format (e.g. a bare list of "- ..." lines).  Return an empty
+        # string so the caller retries with smaller chunks.
+        if 'msgid "' not in response and 'msgstr "' not in response:
+            return ""
+
         return response
 
 
@@ -367,10 +596,18 @@ def validate_coverage(files_arg: str, ignore_error: bool = False) -> int:
 
 
 async def async_main():
-    parser = argparse.ArgumentParser(description="PO File Translator (DeepSeek)")
+    parser = argparse.ArgumentParser(description="PO File Translator (DeepSeek-compatible)")
     parser.add_argument("--files", required=True, help="Comma-separated PO file paths")
     parser.add_argument("--output-json", default=os.getenv("OUTPUT_JSON", "/tmp/translation_results.json"))
-    parser.add_argument("--api-key", default=os.getenv("DEEPSEEK_API_KEY"))
+    parser.add_argument(
+        "--api-key",
+        default=os.getenv("TRANSLATE_API_KEY") or os.getenv("AI_REVIEW_KEY"),
+    )
+    parser.add_argument(
+        "--base-url",
+        default=os.getenv("TRANSLATE_BASE_URL") or os.getenv("AI_REVIEW_API") or DEFAULT_BASE_URL,
+    )
+    parser.add_argument("--model", default=os.getenv("TRANSLATE_MODEL", DEFAULT_MODEL))
     parser.add_argument("--max-concurrent", type=int, default=5)
     parser.add_argument(
         "--validate-only",
@@ -388,15 +625,26 @@ async def async_main():
     if args.validate_only:
         return validate_coverage(args.files, ignore_error=args.ignore_validation_error)
 
-    api_key = args.api_key or os.getenv("DEEPSEEK_API_KEY")
+    api_key = (
+        args.api_key or os.getenv("TRANSLATE_API_KEY") or os.getenv("AI_REVIEW_KEY") or os.getenv("DEEPSEEK_API_KEY")
+    )
     if not api_key:
-        print("Error: DEEPSEEK_API_KEY not set")
+        print("Error: TRANSLATE_API_KEY (or AI_REVIEW_KEY) not set")
         return 1
 
+    model = normalize_model(args.model)
     file_list = [f.strip() for f in args.files.split(",") if f.strip()]
-    print(f"Translating {len(file_list)} file(s), max_concurrent={args.max_concurrent}")
+    print(
+        f"Translating {len(file_list)} file(s) with model '{model}' @ {args.base_url}, "
+        f"max_concurrent={args.max_concurrent}"
+    )
 
-    translator = POTranslator(api_key=api_key, max_concurrent=args.max_concurrent)
+    translator = POTranslator(
+        api_key=api_key,
+        base_url=args.base_url,
+        model=model,
+        max_concurrent=args.max_concurrent,
+    )
     success_files = []
 
     for fp in file_list:

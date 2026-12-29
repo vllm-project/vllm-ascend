@@ -14,30 +14,33 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-import gc
-
 import psutil
 import torch
 import torch_npu
 from vllm.logger import logger
+from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, memory_profiling
 from vllm.utils.torch_utils import set_random_seed  # noqa: E402
 
-from vllm_ascend._310p.model_runner_310p import NPUModelRunner310
-from vllm_ascend.utils import is_rc_device, vllm_version_is
+from vllm_ascend.utils import is_rc_device
 from vllm_ascend.worker.worker import NPUWorker, init_workspace_manager
 
 
 class NPUWorker310(NPUWorker):
+    def _create_model_runner(self):
+        from vllm_ascend._310p.worker.v2.model_runner import NPUModelRunner310V2
+
+        model_runner = NPUModelRunner310V2(self.vllm_config, self.device)
+        logger.info_once("Using NPUWorker310 and NPUModelRunner310V2.")
+        return model_runner
+
     def init_device(self):
         self.device = self._init_device()
         torch_npu.npu.set_compile_mode(jit_compile=False)
 
         init_workspace_manager(self.device, num_ubatches=1)
-
-        self.model_runner = NPUModelRunner310(self.vllm_config, self.device)
-        logger.info_once("Using NPUWorker310 and NPUModelRunner310.")
+        self.model_runner = self._create_model_runner()
 
     def save_sharded_state(
         self,
@@ -77,17 +80,9 @@ class NPUWorker310(NPUWorker):
             weights_memory=int(self.model_runner.model_memory_usage),
         ) as profile_result:
             self.model_runner.profile_run()
-            free_memory, total_memory = torch.npu.mem_get_info()
-            # The host memory or device memory for RC devices refers to the available portion of memory
-            # which cannot be obtained via torch.npu.mem_get_info()
-            if is_rc_device():
-                free_memory = psutil.virtual_memory().available
-            torch_memory = torch.npu.memory_reserved()
-            non_torch_memory_before_empty_cache = total_memory - free_memory - torch_memory
 
         self.non_torch_memory = profile_result.non_torch_increase
         self.peak_activation_memory = profile_result.torch_peak_increase
-        non_torch_memory_cleared_by_empty_cache = non_torch_memory_before_empty_cache - self.non_torch_memory
 
         free_gpu_memory = profile_result.after_profile.free_memory
         assert self.init_snapshot.free_memory > free_gpu_memory, (
@@ -107,11 +102,10 @@ class NPUWorker310(NPUWorker):
         # based on the already occupied space of the system memory.
 
         if is_rc_device():
-            self.available_kv_cache_memory_bytes = (self.requested_memory - psutil.virtual_memory().used) // 2
+            vm = psutil.virtual_memory()
+            self.available_kv_cache_memory_bytes = (self.requested_memory - (vm.total - vm.available)) // 2
         else:
-            self.available_kv_cache_memory_bytes = (
-                self.requested_memory - profile_result.non_kv_cache_memory - non_torch_memory_cleared_by_empty_cache
-            ) // 2
+            self.available_kv_cache_memory_bytes = (self.requested_memory - profile_result.non_kv_cache_memory) // 2
 
         logger.debug(profile_result)
         logger.info_once(
@@ -129,19 +123,13 @@ class NPUWorker310(NPUWorker):
         device = torch.device(f"npu:{self.local_rank}")
         torch.npu.set_device(device)
 
-        # This lazy import avoids torch_npu re-initialization in patch
-        # Note that this should be imported after torch.npu.set_device
-        # to avoid repeated set_device in extra processes
-
-        gc.collect()
+        # Skip startup objects in GC scans during weight loading and memory profiling.
+        freeze_gc_heap()
         torch.npu.empty_cache()
 
         # take current memory snapshot
-        if vllm_version_is("0.23.0"):
-            self.init_snapshot = MemorySnapshot()
-        else:
-            self.init_snapshot = MemorySnapshot(device=device)
-        self.requested_memory = self.init_snapshot.total_memory * self.cache_config.gpu_memory_utilization
+        self.init_snapshot = MemorySnapshot(device=device)
+        self.requested_memory = self.init_snapshot.total_memory * self._get_gpu_memory_utilization()
         if is_rc_device():
             self.init_snapshot.free_memory = psutil.virtual_memory().available
             logger.info_once("Root Complex (RC) mode: host and device memory are shared.")
@@ -152,7 +140,7 @@ class NPUWorker310(NPUWorker):
                 f"({GiB(self.init_snapshot.free_memory)}/"
                 f"{GiB(self.init_snapshot.total_memory)} GiB) on startup "
                 f"is less than desired GPU memory utilization "
-                f"({self.cache_config.gpu_memory_utilization}, "
+                f"({self._get_gpu_memory_utilization()}, "
                 f"{GiB(self.requested_memory)} GiB). Decrease GPU memory "
                 f"utilization or reduce GPU memory used by other processes."
             )

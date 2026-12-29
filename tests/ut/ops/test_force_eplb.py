@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: Apache-2.0
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from vllm_ascend.ops.fused_moe import force_eplb
+
+
+def _make_moe_comm_method(*, ep_rank: int = 1):
+    return SimpleNamespace(
+        moe_config=SimpleNamespace(
+            ep_size=2,
+            ep_rank=ep_rank,
+            experts_per_token=2,
+            num_logical_experts=8,
+        )
+    )
+
+
+def test_build_round_robin_topk_returns_expected_ids():
+    result = force_eplb._build_round_robin_topk(
+        num_tokens=2,
+        top_k=2,
+        num_logical_experts=8,
+        ep_size=2,
+        ep_rank=1,
+        device=torch.device("cpu"),
+        dtype=torch.int32,
+    )
+
+    torch.testing.assert_close(result, torch.tensor([[6, 3], [7, 0]], dtype=torch.int32))
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"num_tokens": 0}, "num_tokens must be positive"),
+        ({"top_k": 0}, "top_k must be positive"),
+        ({"ep_size": 0}, "ep_size must be positive"),
+        ({"num_logical_experts": 7}, "num_logical_experts must be divisible"),
+    ],
+)
+def test_build_round_robin_topk_rejects_invalid_shape(kwargs, message):
+    params = {
+        "num_tokens": 2,
+        "top_k": 2,
+        "num_logical_experts": 8,
+        "ep_size": 2,
+        "ep_rank": 0,
+        "device": torch.device("cpu"),
+        "dtype": torch.int32,
+    }
+    params.update(kwargs)
+
+    with pytest.raises(ValueError, match=message):
+        force_eplb._build_round_robin_topk(**params)
+
+
+def test_get_force_eplb_topk_reuses_cached_table():
+    moe_comm_method = _make_moe_comm_method()
+    topk_ids = torch.empty((2, 2), dtype=torch.int32)
+
+    extras = SimpleNamespace(moe_comm_method=moe_comm_method)
+    with patch.object(force_eplb, "_EXTRA_CTX", extras):
+        first = force_eplb.get_force_eplb_topk(topk_ids, num_logical_experts=8)
+        second = force_eplb.get_force_eplb_topk(topk_ids, num_logical_experts=8)
+
+    assert first is second
+    assert len(moe_comm_method._force_eplb_topk_cache) == 1
+
+
+@pytest.mark.parametrize(
+    ("source_tokens", "top_k", "peak_to_mean", "expected_load"),
+    [
+        ([18, 30, 24, 24], 4, 1.25, [120, 88, 89, 87]),
+        ([18, 30, 24, 24], 4, 1.5, [144, 80, 80, 80]),
+        ([18, 30, 24, 24], 4, 2.0, [192, 64, 64, 64]),
+        ([16] * 4, 6, 8 / 3, [256, 43, 43, 42]),
+        ([3], 2, 1.5, [2, 2, 1, 1]),
+    ],
+)
+def test_synthetic_routes_control_aggregate_rank_load(source_tokens, top_k, peak_to_mean, expected_load):
+    load = torch.zeros(4, dtype=torch.int64)
+    for ep_rank, num_tokens in enumerate(source_tokens):
+        ids = force_eplb._build_round_robin_topk(
+            num_tokens=num_tokens,
+            top_k=top_k,
+            num_logical_experts=16,
+            ep_size=4,
+            ep_rank=ep_rank,
+            device=torch.device("cpu"),
+            dtype=torch.int32,
+            peak_to_mean=peak_to_mean,
+        )
+        sorted_ids = ids.sort(dim=1).values
+        assert (sorted_ids.diff(dim=1) > 0).all()
+        assert ((ids >= 0) & (ids < 16)).all()
+        load += torch.bincount((ids // 4).flatten(), minlength=4)
+
+    assert load.tolist() == expected_load
+
+
+@pytest.mark.parametrize(("ep_size", "peak_to_mean"), [(1, 1.25), (4, 3.0)])
+def test_synthetic_routes_reject_unreachable_ratio(ep_size, peak_to_mean):
+    with pytest.raises(ValueError, match="exceeds the maximum"):
+        force_eplb._build_round_robin_topk(
+            num_tokens=16,
+            top_k=6,
+            num_logical_experts=16,
+            ep_size=ep_size,
+            ep_rank=0,
+            device=torch.device("cpu"),
+            dtype=torch.int32,
+            peak_to_mean=peak_to_mean,
+        )
+
+
+def test_synthetic_routes_use_ratio_cache_key_and_share_gathered_routes():
+    topk_ids = torch.empty((8, 2), dtype=torch.int32)
+    comms = [_make_moe_comm_method(ep_rank=rank) for rank in range(2)]
+    tables = []
+    for comm in comms:
+        extras = SimpleNamespace(moe_comm_method=comm)
+        with patch.object(force_eplb, "_EXTRA_CTX", extras):
+            balanced = force_eplb.get_force_eplb_topk(topk_ids, 8)
+            skewed = force_eplb.get_force_eplb_topk(topk_ids, 8, peak_to_mean=1.5, replicated_tokens=True)
+            repeated = force_eplb.get_force_eplb_topk(topk_ids, 8, peak_to_mean=1.5, replicated_tokens=True)
+        assert (balanced < 4).sum() == 8
+        assert (skewed < 4).sum() == 12
+        assert repeated is skewed
+        tables.append(skewed)
+    torch.testing.assert_close(*tables)
+
+
+def test_get_force_eplb_topk_returns_none_without_comm_method():
+    topk_ids = torch.empty((2, 2))
+
+    extras = SimpleNamespace(moe_comm_method=None)
+    with patch.object(force_eplb, "_EXTRA_CTX", extras):
+        result = force_eplb.get_force_eplb_topk(topk_ids, num_logical_experts=8)
+
+    assert result is None
+
+
+def test_get_force_eplb_topk_requires_forward_context():
+    topk_ids = torch.empty((2, 2))
+
+    with pytest.raises(AssertionError, match="Forward context is not set"):
+        force_eplb.get_force_eplb_topk(topk_ids, num_logical_experts=8)

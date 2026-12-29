@@ -20,21 +20,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from dataclasses import dataclass
+from weakref import ref
 
 import torch
 from torch import nn
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, get_current_vllm_config
 from vllm.forward_context import ForwardContext, get_forward_context
+from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.mla import MultiHeadLatentAttentionWrapper
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import AttentionMetadata
 
 from vllm_ascend.models.layer.attention.layer import DSAAttention
-from vllm_ascend.utils import (
-    AscendDeviceType,
-    get_ascend_device_type,
-)
+from vllm_ascend.ops.rope_dsv4 import DSPARK_ROPE_DRAFT_INDEX, get_cos_and_sin_dsa
 
 
 @dataclass
@@ -53,9 +52,7 @@ class DSAModules:
     indexer: torch.nn.Module | None
     compressor: torch.nn.Module | None
     swa_cache_layer: torch.nn.Module
-    topk_indices_buffer: torch.Tensor | None
     indexer_rotary_emb: torch.nn.Module | None = None
-    skip_topk: bool = False
 
 
 class AscendDeepseekSparseAttention(MultiHeadLatentAttentionWrapper):
@@ -79,8 +76,16 @@ class AscendDeepseekSparseAttention(MultiHeadLatentAttentionWrapper):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        *,
+        register_inner_attention: bool = True,
+        output_projection_owner: nn.Module | None = None,
     ) -> None:
         nn.Module.__init__(self)
+        # Keep the canonical owner outside the module tree: registering a
+        # parent here would create a cycle and duplicate projection names.
+        self._output_projection_owner_ref = (
+            ref(output_projection_owner) if output_projection_owner is not None else None
+        )
         self.dim = dim
         self.n_heads = n_heads
         self.scale = scale
@@ -107,10 +112,9 @@ class AscendDeepseekSparseAttention(MultiHeadLatentAttentionWrapper):
         self.attn_sink = dsa_modules.attn_sink
         self.indexer = dsa_modules.indexer
         self.compressor = dsa_modules.compressor
-        self.topk_indices_buffer = dsa_modules.topk_indices_buffer
         self.indexer_rotary_emb = dsa_modules.indexer_rotary_emb
-        self.skip_topk = dsa_modules.skip_topk
         self.prefix = prefix
+        self.rope_update_layer_names: list[str] | None = None
 
         self.swa_cache_layer = dsa_modules.swa_cache_layer
 
@@ -131,6 +135,7 @@ class AscendDeepseekSparseAttention(MultiHeadLatentAttentionWrapper):
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
+            register_attention=register_inner_attention,
             # extra
             wq_a=self.wq_a,
             wq_b=self.wq_b,
@@ -145,8 +150,6 @@ class AscendDeepseekSparseAttention(MultiHeadLatentAttentionWrapper):
             attn_sink=self.attn_sink,
             eps=self.eps,
             swa_cache_layer=self.swa_cache_layer,
-            skip_topk=self.skip_topk,
-            topk_indices_buffer=self.topk_indices_buffer,
         )
 
         compilation_config = get_current_vllm_config().compilation_config
@@ -161,68 +164,59 @@ class AscendDeepseekSparseAttention(MultiHeadLatentAttentionWrapper):
         kv_cache: torch.Tensor | None = None,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
-        need_gather_q_kv = get_forward_context().flash_comm_v1_enabled
         output_shape = hidden_states.shape
 
         output = torch.empty(output_shape, dtype=hidden_states.dtype, device=hidden_states.device)
 
-        # All DSA forward paths (attention + o_proj, including OTP HCCL
-        # collectives) run inside the dsa_forward custom op, which is required
-        # for ACL graph capture (registered with dispatch_key="PrivateUse1").
-        torch.ops.vllm.dsa_forward(hidden_states, need_gather_q_kv, output, self.prefix)
+        if self.rope_update_layer_names is not None:
+            get_cos_and_sin_dsa(
+                positions.long(),
+                use_cache=True,
+                draft_index=DSPARK_ROPE_DRAFT_INDEX,
+                layer_names=self.rope_update_layer_names,
+            )
+        dsa_forward(hidden_states, output, self.prefix)
 
         output = output.view(-1, output_shape[-1])
         return output
 
 
+@eager_break_during_capture
 def dsa_forward(
     hidden_states: torch.Tensor,
-    need_gather_q_kv: bool,
     output: torch.Tensor,
     layer_name: str,
 ) -> None:
     forward_context: ForwardContext = get_forward_context()
     self = forward_context.no_compile_layers[layer_name]
-    if forward_context.attn_metadata:
-        attn_metadata = filter_metadata(forward_context.attn_metadata, self.prefix)
-    else:
-        attn_metadata = forward_context.attn_metadata
+    attn_metadata = forward_context.attn_metadata
+
+    # A fully qualified LoRA target can replace only the model's canonical
+    # projection, leaving this wrapper's aliases unchanged. Resolve from that
+    # owner before both profiling and inference; legacy callers use this layer.
+    owner_ref = getattr(self, "_output_projection_owner_ref", None)
+    projection_owner = self if owner_ref is None else owner_ref()
+    if projection_owner is None:
+        raise RuntimeError("The DSA output projection owner has been released.")
+    for name in ("wo_a", "wo_b"):
+        projection = getattr(projection_owner, name)
+        local_projection = getattr(self, name)
+        # Explicit alias targets remain valid when only the local alias was
+        # wrapped. A wrapped canonical projection takes precedence otherwise.
+        if not isinstance(projection, BaseLayerWithLoRA) and isinstance(local_projection, BaseLayerWithLoRA):
+            projection = local_projection
+        setattr(self.dsa_attn.impl, name, projection)
 
     if attn_metadata is None:
         # Profiling run: forward() handles OTP by running _forward_o_proj on a
         # zero input so HCCL collectives are captured by the ACL graph.
-        self.dsa_attn.impl.forward(self.dsa_attn.layer_name, hidden_states, None, None, need_gather_q_kv, output)
+        self.dsa_attn.impl.forward(self.dsa_attn.layer_name, hidden_states, None, None, output)
         return
 
     kv_cache = _build_kv_cache(self, forward_context)
 
-    self.dsa_attn.impl.forward(
-        self.dsa_attn.layer_name, hidden_states, kv_cache, attn_metadata, need_gather_q_kv, output
-    )
+    self.dsa_attn.impl.forward(self.dsa_attn.layer_name, hidden_states, kv_cache, attn_metadata, output)
     return
-
-
-def dsa_forward_fake(
-    hidden_states: torch.Tensor,
-    need_gather_q_kv: bool,
-    output: torch.Tensor,
-    layer_name: str,
-) -> None:
-    return
-
-
-direct_register_custom_op(
-    op_name="dsa_forward",
-    op_func=dsa_forward,
-    mutates_args=["output"],
-    fake_impl=dsa_forward_fake,
-    dispatch_key="PrivateUse1",
-)
-
-
-def filter_metadata(metadata, prefix):
-    # filter using prefix, sort by key for deterministic order
-    return [v for k, v in sorted(metadata.items()) if k.startswith(prefix)]
 
 
 def _build_kv_cache(self, forward_context):
@@ -233,61 +227,31 @@ def _build_kv_cache(self, forward_context):
     indexer_state_cache = None
     indexer_k_cache = None
     indexer_scale_cache = None
-    indexer_full_cache = None
 
     if self.compress_ratio > 1:
         state_cache = self.compressor.state_cache.kv_cache
         compress_kv_cache = self.dsa_attn.kv_cache
         virtual_engine = getattr(forward_context, "virtual_engine", None)
-        if virtual_engine is not None and isinstance(compress_kv_cache, (list, tuple)):
+        if virtual_engine is not None and isinstance(compress_kv_cache, tuple):
             compress_kv_cache = compress_kv_cache[virtual_engine]
     if self.compress_ratio == 4:
         indexer_state_cache = self.indexer.compressor.state_cache.kv_cache
-        if get_ascend_device_type() in {AscendDeviceType.A5}:
-            indexer_k_cache, indexer_scale_cache, indexer_full_cache = (
-                self.indexer.k_cache.kv_cache[0][0],
-                self.indexer.k_cache.kv_cache[0][1],
-                self.indexer.k_cache.kv_cache[0][2],
-            )
-        else:
-            indexer_k_cache, indexer_scale_cache = (
-                self.indexer.k_cache.kv_cache[0][0],
-                self.indexer.k_cache.kv_cache[0][1],
-            )
+        indexer_k_cache, indexer_scale_cache = unfold_kvcache(self.indexer.k_cache.kv_cache)
 
-    if get_ascend_device_type() in {AscendDeviceType.A5}:
-        kv_cache = tuple(
-            [
-                unfold_kvcache(cache)
-                for cache in (
-                    compress_kv_cache,
-                    swa_kv_cache,
-                    state_cache,
-                    indexer_state_cache,
-                    indexer_k_cache,
-                    indexer_scale_cache,
-                    indexer_full_cache,
-                )
-            ]
+    return tuple(
+        unfold_kvcache(cache)
+        for cache in (
+            compress_kv_cache,
+            swa_kv_cache,
+            state_cache,
+            indexer_state_cache,
+            indexer_k_cache,
+            indexer_scale_cache,
         )
-    else:
-        kv_cache = tuple(
-            [
-                unfold_kvcache(cache)
-                for cache in (
-                    compress_kv_cache,
-                    swa_kv_cache,
-                    state_cache,
-                    indexer_state_cache,
-                    indexer_k_cache,
-                    indexer_scale_cache,
-                )
-            ]
-        )
-    return kv_cache
+    )
 
 
 def unfold_kvcache(kvcache):
-    while isinstance(kvcache, list) and len(kvcache) == 1:
+    while isinstance(kvcache, tuple) and len(kvcache) == 1:
         kvcache = kvcache[0]
     return kvcache

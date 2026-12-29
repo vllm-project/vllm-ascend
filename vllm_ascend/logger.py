@@ -14,15 +14,158 @@ import logging
 import os
 import sys
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
+from types import MethodType
+from typing import TYPE_CHECKING, cast
 
 from vllm import envs
+from vllm.logger import _METHODS_TO_PATCH, _VllmLogger
 from vllm.logging_utils import ColoredFormatter, NewLineFormatter
+
+if TYPE_CHECKING:
+    from vllm_ascend.ascend_config import AscendLogConfig, LogFileConfig
 
 _FORMAT = "%(levelname)s %(asctime)s [%(fileinfo)s:%(lineno)d] %(message)s"
 _DATE_FORMAT = "%m-%d %H:%M:%S"
 
 _LOG_DIR = os.path.join(os.path.expanduser("~"), "ascend", "log", "vllm_ascend")
 _LOG_MAX_BYTES = 20 * 1024 * 1024
+_LOG_MAX_COUNT = 10
+
+
+def init_logger_ascend(name: str) -> _VllmLogger:
+    """Return a stdlib logger for Ascend / runtime_guard modules.
+
+    Uses ``logging.getLogger`` directly (plus vLLM's once-method patching)
+    instead of delegating to ``vllm.logger.init_logger``. The Ascend logging
+    framework (UCM) monkey-patches ``vllm.logger.init_logger`` to return a UCM
+    logger whose level/format live in a C extension and bypass Python
+    ``setLevel``/``Formatter``. Bypassing that patch keeps Ascend loggers on
+    the stdlib tree, so they stay controllable via ``setLevel`` and
+    ``VLLM_LOGGING_LEVEL``.
+    """
+    logger = logging.getLogger(name)
+    for method_name, method in _METHODS_TO_PATCH.items():
+        setattr(logger, method_name, MethodType(method, logger))
+    return cast(_VllmLogger, logger)
+
+
+def _resolve_log_level(level: str) -> int:
+    return getattr(logging, str(level).upper(), logging.INFO)
+
+
+def _normalize_module_logger(entry: str) -> str:
+    name = str(entry).strip().strip(".")
+    if not name:
+        return ""
+    if name == "vllm_ascend" or name.startswith("vllm_ascend.") or name.startswith("vllm."):
+        return name
+    return f"vllm_ascend.{name}"
+
+
+def _iter_logger_names(prefix: str | None = None) -> list[str]:
+    names: list[str] = []
+    for name in list(logging.Logger.manager.loggerDict):
+        if not isinstance(name, str):
+            continue
+        if prefix is None:
+            names.append(name)
+            continue
+        if name == prefix or name.startswith(prefix + "."):
+            names.append(name)
+    return names
+
+
+def _set_logger_tree_level(prefix: str, level: int) -> None:
+    logging.getLogger(prefix).setLevel(level)
+    dotted = prefix + "."
+    for name in _iter_logger_names():
+        if name == prefix or name.startswith(dotted):
+            logging.getLogger(name).setLevel(level)
+
+
+def _merge_module_level_overrides(
+    debug_modules: list[str] | None,
+    module_levels: dict[str, str] | None,
+) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    for entry in debug_modules or ():
+        prefix = _normalize_module_logger(entry)
+        if prefix:
+            merged[prefix] = "DEBUG"
+    for raw_name, raw_level in (module_levels or {}).items():
+        prefix = _normalize_module_logger(str(raw_name))
+        if prefix:
+            merged[prefix] = str(raw_level).strip().upper()
+    return merged
+
+
+_last_applied_ascend_log: tuple[str, tuple[str, ...], tuple[tuple[str, str], ...]] | None = None
+
+
+def apply_ascend_log_level(
+    level: str = "INFO",
+    debug_modules: list[str] | None = None,
+    module_levels: dict[str, str] | None = None,
+) -> None:
+    """Apply default level and optional per-module overrides for hot-reload / actions."""
+    global _last_applied_ascend_log
+
+    if logging.root.manager.disable:
+        stuck_at = logging.getLevelName(logging.root.manager.disable)
+        logging.disable(logging.NOTSET)
+        logging.getLogger("vllm_ascend.logger").warning(
+            "[ascend_log] cleared a stuck global logging.disable(%s)",
+            stuck_at,
+        )
+
+    configure_ascend_logging()
+    default_level = _resolve_log_level(level)
+    debug_list = list(debug_modules or ())
+    overrides = _merge_module_level_overrides(debug_list, module_levels)
+    level_key = str(level).upper()
+    debug_key = tuple(debug_list)
+    modules_key = tuple(sorted(overrides.items()))
+    needs_debug = default_level <= logging.DEBUG or any(
+        _resolve_log_level(lvl) <= logging.DEBUG for lvl in overrides.values()
+    )
+    announce = _last_applied_ascend_log != (level_key, debug_key, modules_key)
+
+    logging.root.setLevel(default_level)
+    ascend = logging.getLogger("vllm_ascend")
+    ascend.setLevel(default_level)
+    ascend.propagate = False
+    for h in ascend.handlers:
+        if h.level > logging.DEBUG:
+            h.setLevel(logging.DEBUG)
+
+    vllm_logger = logging.getLogger("vllm")
+    vllm_logger.setLevel(default_level)
+    for name in _iter_logger_names("vllm_ascend"):
+        logging.getLogger(name).setLevel(default_level)
+    for name in _iter_logger_names("vllm"):
+        if name != "vllm":
+            logging.getLogger(name).setLevel(default_level)
+
+    for prefix, level_name in overrides.items():
+        _set_logger_tree_level(prefix, _resolve_log_level(level_name))
+
+    if needs_debug:
+        for h in logging.root.handlers:
+            if h.level > logging.DEBUG:
+                h.setLevel(logging.DEBUG)
+        for h in vllm_logger.handlers:
+            if h.level > logging.DEBUG:
+                h.setLevel(logging.DEBUG)
+
+    _last_applied_ascend_log = (level_key, debug_key, modules_key)
+    if announce:
+        logging.getLogger("vllm_ascend.logger").info(
+            "[ascend_log] applied level=%s debug=%s modules=%s",
+            level_key,
+            debug_list,
+            dict(overrides),
+        )
 
 
 def _use_color() -> bool:
@@ -94,6 +237,12 @@ class AscendColoredFormatter(ColoredFormatter):
         return _format_with_ascend_prefix(self, record, super().format)
 
 
+def generate_log_filename(base_name: str) -> str:
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    file_name = f"{base_name}_{timestamp}_{os.getpid()}"
+    return file_name
+
+
 class RotatingAscendFileHandler(logging.FileHandler):
     """FileHandler that rotates log files when they exceed a size limit.
 
@@ -107,8 +256,7 @@ class RotatingAscendFileHandler(logging.FileHandler):
         self._log_dir = log_dir
         self._max_bytes = max_bytes
         self._sequence = 1
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self._base_name = f"vllm_ascend_{timestamp}_{os.getpid()}"
+        self._base_name = generate_log_filename("vllm_ascend")
         log_file = os.path.join(log_dir, f"{self._base_name}.log")
         super().__init__(log_file, encoding="utf-8")
 
@@ -122,58 +270,99 @@ class RotatingAscendFileHandler(logging.FileHandler):
         super().emit(record)
 
     def _rotate(self) -> None:
-        self.stream.close()
-        self.stream = None  # type: ignore[assignment]
-        self._sequence += 1
-        new_file = os.path.join(self._log_dir, f"{self._base_name}_{self._sequence:03d}.log")
+        next_sequence = self._sequence + 1
+        new_file = os.path.join(self._log_dir, f"{self._base_name}_{next_sequence:03d}.log")
+        previous_stream = self.stream
+        previous_base_filename = self.baseFilename
         self.baseFilename = new_file
-        self.stream = self._open()
+        try:
+            self.stream = self._open()
+        except Exception:
+            self.baseFilename = previous_base_filename
+            raise
+        self._sequence = next_sequence
+        previous_stream.close()
 
 
-_file_logging_configured = False
+class AscendRotatingFileHandler(RotatingFileHandler):
+    def __init__(self, basename, mode="a", max_bytes=0, backup_count=0, encoding=None, delay=False, errors=None):
+        log_dir, file_name = os.path.split(basename)
+        file_base, suffix = os.path.splitext(file_name)
+        if not suffix:
+            suffix = ".log"
+        file_name = generate_log_filename(file_base)
+        full_name = os.path.join(log_dir, f"{file_name}{suffix}")
+        super().__init__(
+            full_name,
+            mode=mode,
+            maxBytes=max_bytes,
+            backupCount=backup_count,
+            encoding=encoding,
+            delay=delay,
+            errors=errors,
+        )
+
+
+_file_logging_dir = ""
 _file_handler: logging.Handler | None = None
 
 
-def _setup_file_logging(log_dir: str | None = None) -> None:
-    global _file_logging_configured, _file_handler
-    if _file_logging_configured:
-        return
-    target_dir = log_dir or _LOG_DIR
-    os.makedirs(target_dir, exist_ok=True)
-    file_handler = RotatingAscendFileHandler(target_dir)
-    vllm_logger = logging.getLogger("vllm")
-    ascend_logger = logging.getLogger("vllm_ascend")
+def _setup_file_logging(log_dir: str) -> logging.Handler:
+    file_handler = RotatingAscendFileHandler(log_dir)
     log_level = logging.INFO
+    vllm_logger = logging.getLogger("vllm")
     if vllm_logger.handlers:
         log_level = vllm_logger.handlers[0].level
     file_handler.setLevel(log_level)
+    return file_handler
+
+
+def _setup_file_logging_by_cfg(log_cfg: "LogFileConfig") -> logging.Handler:
+    log_path = os.path.join(log_cfg.path, "vllm_ascend")
+    file_handler = AscendRotatingFileHandler(
+        log_path,
+        max_bytes=log_cfg.max_bytes,
+        backup_count=log_cfg.backup_count,
+        encoding="utf-8",
+        delay=True,
+    )
+    file_handler.setLevel(_resolve_log_level(log_cfg.level))
+    return file_handler
+
+
+def configure_ascend_file_logging(log_cfg: "AscendLogConfig", log_dir: str) -> None:
+    """Configure file logging in the supplied directory, or the default for None."""
+    global _file_logging_dir, _file_handler
+    log_enable = True
+    if log_cfg.config_enabled:
+        log_dir = log_cfg.file.path
+        log_enable = log_cfg.file.enable
+    if not log_enable or not log_dir:
+        return
+
+    os.makedirs(log_dir, exist_ok=True)
+
+    vllm_logger = logging.getLogger("vllm")
+    ascend_logger = logging.getLogger("vllm_ascend")
+    if _file_logging_dir == log_dir and _file_handler is not None:
+        return
+    if _file_logging_dir and _file_handler is not None:
+        vllm_logger.removeHandler(_file_handler)
+        ascend_logger.removeHandler(_file_handler)
+        _file_handler.close()
+        _file_handler = None
+        _file_logging_dir = ""
+
+    if log_cfg.config_enabled:
+        file_handler = _setup_file_logging_by_cfg(log_cfg.file)
+    else:
+        file_handler = _setup_file_logging(log_dir)
+
     file_handler.setFormatter(AscendFormatter(fmt=_FORMAT, datefmt=_DATE_FORMAT))
     vllm_logger.addHandler(file_handler)
     ascend_logger.addHandler(file_handler)
     _file_handler = file_handler
-    _file_logging_configured = True
-
-
-def configure_ascend_file_logging() -> None:
-    global _file_logging_configured, _file_handler
-    log_dir = _LOG_DIR
-    try:
-        from vllm_ascend.ascend_config import get_ascend_config
-
-        ascend_config = get_ascend_config()
-        log_dir = ascend_config.ascend_log_path
-    except Exception:
-        pass
-    if log_dir != _LOG_DIR:
-        vllm_logger = logging.getLogger("vllm")
-        ascend_logger = logging.getLogger("vllm_ascend")
-        if _file_handler is not None:
-            vllm_logger.removeHandler(_file_handler)
-            ascend_logger.removeHandler(_file_handler)
-            _file_handler.close()
-            _file_handler = None
-        _file_logging_configured = False
-    _setup_file_logging(log_dir)
+    _file_logging_dir = log_dir
 
 
 def configure_ascend_logging() -> None:
@@ -184,7 +373,7 @@ def configure_ascend_logging() -> None:
     This approach is safe for upstream tests and multiprocessing.
     """
     ascend_logger = logging.getLogger("vllm_ascend")
-    if ascend_logger.handlers:
+    if any(handler is not _file_handler for handler in ascend_logger.handlers):
         return
 
     # Parse stream parameter

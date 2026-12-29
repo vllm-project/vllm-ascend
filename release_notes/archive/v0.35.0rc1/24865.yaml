@@ -1,0 +1,7 @@
+pr: 24865
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 can encode multiple images together in ordinary eager calls
+      on Ascend, reducing per-image vision dispatches while retaining independent
+      image cache outputs. Existing encoder graph execution remains available.

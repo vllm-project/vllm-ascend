@@ -24,6 +24,9 @@ from vllm_ascend._310p.attention.attention_v1 import (
     AscendAttentionMetadataBuilder310,
     AscendAttentionState,
 )
+from vllm_ascend._310p.attention.metadata_builder import (
+    AscendAttentionMetadataBuilder310 as AscendMetadataBuilder310Direct,
+)
 
 
 class TestAscendAttentionBackend310(TestBase):
@@ -31,6 +34,7 @@ class TestAscendAttentionBackend310(TestBase):
         self.mock_config = MagicMock()
         self.utils_patcher = patch("vllm_ascend.attention.utils.get_current_vllm_config", return_value=self.mock_config)
         self.utils_patcher.start()
+        self.addCleanup(self.utils_patcher.stop)
 
     def test_get_impl_cls(self):
         self.assertEqual(AscendAttentionBackend310.get_impl_cls(), AscendAttentionBackendImpl310)
@@ -42,6 +46,14 @@ class TestAscendAttentionBackend310(TestBase):
         result = AscendAttentionBackend310.get_kv_cache_shape(10, 20, 30, 40)
         self.assertEqual(result, (2, 10, 75, 20, 16))
 
+    def test_get_preferred_block_size(self):
+        self.assertEqual(AscendAttentionBackend310.get_supported_kernel_block_sizes(), [128, 64])
+        self.assertTrue(AscendAttentionBackend310.supports_block_size(64))
+        self.assertTrue(AscendAttentionBackend310.supports_block_size(128))
+        self.assertEqual(AscendAttentionBackend310.get_preferred_block_size(16), 128)
+        self.assertEqual(AscendAttentionBackend310.get_preferred_block_size(64), 128)
+        self.assertEqual(AscendAttentionBackend310.get_preferred_block_size(128), 128)
+
 
 class TestAscendAttentionBackendImpl310(TestBase):
     def setUp(self):
@@ -51,6 +63,14 @@ class TestAscendAttentionBackendImpl310(TestBase):
         self.attn_metadata = MagicMock()
         self.attn_metadata.return_value = "1"
         self.mock_vllm_config = MagicMock()
+        self.mock_vllm_config.parallel_config.prefill_context_parallel_size = 1
+        self.mock_vllm_config.parallel_config.decode_context_parallel_size = 1
+        self.mock_vllm_config.cache_config.cache_dtype = "float16"
+        self.utils_patcher = patch(
+            "vllm_ascend.attention.utils.get_current_vllm_config", return_value=self.mock_vllm_config
+        )
+        self.utils_patcher.start()
+        self.addCleanup(self.utils_patcher.stop)
         self.layer_no_quant = MagicMock(spec=["layer_name", "_k_scale_float", "_v_scale_float"])
         self.layer_no_quant.layer_name = "test_layer"
         self.layer_no_quant._k_scale_float = 1.0
@@ -59,6 +79,7 @@ class TestAscendAttentionBackendImpl310(TestBase):
             "vllm_ascend.attention.attention_v1.get_current_vllm_config", return_value=self.mock_vllm_config
         )
         self.config_patcher.start()
+        self.addCleanup(self.config_patcher.stop)
         self.impl = AscendAttentionBackendImpl310(
             num_heads=8,
             head_size=128,
@@ -95,7 +116,7 @@ class TestAscendAttentionBackendImpl310(TestBase):
         metadata.slot_mapping = torch.zeros(10, dtype=torch.long)
 
         self.impl.support_compressed_mask = False
-        mock_get_forward_context.return_value = MagicMock(capturing=False)
+        mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
         mock_npu_flash_attention.return_value = torch.ones(10, 8, 64)
         result = self.impl.forward_impl(query, key, value, None, metadata, output)
 
@@ -116,19 +137,24 @@ class TestAscendAttentionBackendImpl310(TestBase):
     @patch("torch_npu._npu_reshape_and_cache")
     @patch("torch_npu._npu_paged_attention_splitfuse")
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    def test_forward_chunked_prefill_310(
+    def test_forward_prefill_paths_310(
         self,
         mock_get_forward_context,
         mock_npu_paged_attention_splitfuse,
         mock_npu_reshape_and_cache,
         mock_format_cast,
     ):
-        """Test forward pass in ChunkedPrefill state"""
+        """ChunkedPrefill and PrefillCacheHit share the splitfuse prefill path."""
+        for attn_state in (AscendAttentionState.ChunkedPrefill, AscendAttentionState.PrefillCacheHit):
+            with self.subTest(attn_state=attn_state.name):
+                self._run_forward_prefill_path(mock_get_forward_context, mock_npu_paged_attention_splitfuse, attn_state)
+
+    def _run_forward_prefill_path(self, mock_get_forward_context, mock_npu_paged_attention_splitfuse, attn_state):
         query = torch.randn(5, 8, 64)
         key, value = None, None
         output = torch.empty_like(query)
         metadata = self.attn_metadata
-        metadata.attn_state = AscendAttentionState.ChunkedPrefill
+        metadata.attn_state = attn_state
         metadata.attn_mask = torch.randn(1, 128, 16, 16)
         metadata.query_lens = torch.tensor([5])
         metadata.seq_lens = torch.tensor([1, 4])
@@ -142,43 +168,8 @@ class TestAscendAttentionBackendImpl310(TestBase):
         metadata.slot_mapping = torch.zeros(10, dtype=torch.long)
 
         self.impl.support_compressed_mask = False
-        mock_get_forward_context.return_value = MagicMock(capturing=False)
-        mock_npu_paged_attention_splitfuse.return_value = torch.ones(5, 8, 64)
-        output = self.impl.forward_impl(query, key, value, None, metadata, output)
-
-        mock_npu_paged_attention_splitfuse.assert_called_once()
-
-    @patch("torch_npu.npu_format_cast", return_value=torch.randn((1, 128, 16, 16), dtype=torch.float16))
-    @patch("torch_npu._npu_reshape_and_cache")
-    @patch("torch_npu._npu_paged_attention_splitfuse")
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    def test_forward_prefill_cache_hit_310(
-        self,
-        mock_get_forward_context,
-        mock_npu_paged_attention_splitfuse,
-        mock_npu_reshape_and_cache,
-        mock_format_cast,
-    ):
-        """Test forward pass in PrefillCacheHit state"""
-        query = torch.randn(5, 8, 64)
-        key, value = None, None
-        output = torch.empty_like(query)
-        metadata = self.attn_metadata
-        metadata.attn_state = AscendAttentionState.PrefillCacheHit
-        metadata.attn_mask = torch.randn(1, 128, 16, 16)
-        metadata.query_lens = torch.tensor([5])
-        metadata.seq_lens = torch.tensor([1, 4])
-        metadata.query_start_loc = torch.tensor([0, 1, 5])
-        metadata.actual_seq_lengths_q = [5]
-        metadata.block_tables = torch.zeros(1, 5, dtype=torch.long)
-        metadata.num_actual_tokens = 10
-        metadata.num_decode_tokens = 0
-        metadata.num_decodes = 0
-        metadata.num_prefills = 10
-        metadata.slot_mapping = torch.zeros(10, dtype=torch.long)
-
-        self.impl.support_compressed_mask = False
-        mock_get_forward_context.return_value = MagicMock(capturing=False)
+        mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
+        mock_npu_paged_attention_splitfuse.reset_mock()
         mock_npu_paged_attention_splitfuse.return_value = torch.ones(5, 8, 64)
         output = self.impl.forward_impl(query, key, value, None, metadata, output)
 
@@ -206,7 +197,7 @@ class TestAscendAttentionBackendImpl310(TestBase):
         metadata.num_prefills = 0
         mock_using_paged_attention.return_value = True
 
-        mock_get_forward_context.return_value = MagicMock(capturing=False)
+        mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
 
         output = self.impl.forward_impl(query, key, value, None, metadata, output)
 
@@ -225,3 +216,65 @@ class TestAscendAttentionBackendImpl310(TestBase):
 
         mock_chunked_prefill.assert_called_once_with(query, metadata, output)
         self.assertIs(result, output)
+
+
+class TestAscendAttentionMetadataBuilder310(TestBase):
+    def test_fill_query_lens_cpu_without_buffer(self):
+        builder = AscendMetadataBuilder310Direct.__new__(AscendMetadataBuilder310Direct)
+        builder._query_lens_cpu_buffer = None
+        query_start_loc_cpu = torch.tensor([0, 1, 5, 11, 20], dtype=torch.int32)
+        result = builder._fill_query_lens_cpu(num_reqs=3, query_start_loc_cpu=query_start_loc_cpu, is_drafting=False)
+        expected = torch.tensor([1, 4, 6], dtype=torch.int32)
+        torch.testing.assert_close(result, expected)
+
+    def test_fill_query_lens_cpu_with_buffer_not_drafting(self):
+        builder = AscendMetadataBuilder310Direct.__new__(AscendMetadataBuilder310Direct)
+        builder._query_lens_cpu_buffer = torch.zeros(10, dtype=torch.int32, device="cpu")
+        query_start_loc_cpu = torch.tensor([0, 1, 5, 11, 20], dtype=torch.int32)
+        result = builder._fill_query_lens_cpu(num_reqs=3, query_start_loc_cpu=query_start_loc_cpu, is_drafting=False)
+        expected = torch.tensor([1, 4, 6], dtype=torch.int32)
+        torch.testing.assert_close(result, expected)
+        assert result.data_ptr() == builder._query_lens_cpu_buffer[:3].data_ptr()
+
+    def test_fill_query_lens_cpu_with_buffer_is_drafting(self):
+        builder = AscendMetadataBuilder310Direct.__new__(AscendMetadataBuilder310Direct)
+        builder._query_lens_cpu_buffer = torch.zeros(10, dtype=torch.int32, device="cpu")
+        query_start_loc_cpu = torch.tensor([0, 1, 5, 11, 20], dtype=torch.int32)
+        result1 = builder._fill_query_lens_cpu(num_reqs=3, query_start_loc_cpu=query_start_loc_cpu, is_drafting=True)
+        result2 = builder._fill_query_lens_cpu(num_reqs=3, query_start_loc_cpu=query_start_loc_cpu, is_drafting=True)
+        expected = torch.tensor([1, 4, 6], dtype=torch.int32)
+        torch.testing.assert_close(result1, expected)
+        torch.testing.assert_close(result2, expected)
+        assert result1.data_ptr() != builder._query_lens_cpu_buffer[:3].data_ptr()
+        assert result2.data_ptr() != builder._query_lens_cpu_buffer[:3].data_ptr()
+
+    def test_build_for_drafting_calls_build_with_is_drafting_true(self):
+        builder = object.__new__(AscendMetadataBuilder310Direct)
+        builder._query_lens_cpu_buffer = torch.zeros(10, dtype=torch.int32, device="cpu")
+        builder.device = torch.device("cpu")
+        from vllm.v1.kv_cache_interface import AttentionSpec
+
+        from vllm_ascend._310p.attention.attention_mask import AttentionMaskBuilder310
+
+        builder.attn_mask_builder = AttentionMaskBuilder310(torch.device("cpu"), 4096)
+        builder.kv_cache_spec = AttentionSpec(
+            block_size=128,
+            num_kv_heads=2,
+            head_size=64,
+            dtype=torch.float16,
+        )
+        builder.layer_names = []
+        builder.vllm_config = MagicMock()
+        builder.vllm_config.model_config.max_model_len = 4096
+        builder.vllm_config.scheduler_config.max_num_seqs = 8
+
+        common_attn_metadata = MagicMock()
+        common_attn_metadata.num_reqs = 2
+        common_attn_metadata.query_start_loc = torch.tensor([0, 1, 3])
+        common_attn_metadata.query_start_loc_cpu = torch.tensor([0, 1, 3])
+        common_attn_metadata.seq_lens = torch.tensor([1, 2])
+
+        with patch.object(AscendMetadataBuilder310Direct.__bases__[0], "build", return_value=MagicMock()) as mock_build:
+            result = builder.build_for_drafting(common_attn_metadata=common_attn_metadata, draft_index=0)
+            mock_build.assert_called_once_with(0, common_attn_metadata, True)
+            assert result is not None

@@ -2,15 +2,32 @@ import gc
 
 import pytest
 import torch
+from vllm.triton_utils import HAS_TRITON
 
-NUM_TOKENS = [1, 4096]
-NUM_QKV_HEADS = [(2, 1), (16, 2)]
-HEAD_SIZES = [128, 256]
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope import (
+    triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out,
+    triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out_fake,
+    triton_split_qkv_rmsnorm_mrope,
+    triton_split_qkv_rmsnorm_mrope_with_gate_out,
+)
+from vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope import triton_qsa_rmsnorm_mrope
+
+MROPE_CASES = [
+    # Keep both rotary model shapes and pairwise shape/dtype/gate/layout coverage.
+    (4096, 16, 2, 128, [24, 20, 20], torch.bfloat16, False, False),
+    (4096, 16, 2, 128, [24, 20, 20], torch.bfloat16, True, True),
+    (4096, 16, 2, 128, [24, 20, 20], torch.float16, True, False),
+    (4096, 16, 2, 256, [11, 11, 10], torch.bfloat16, False, True),
+    (4096, 16, 2, 256, [11, 11, 10], torch.float16, False, False),
+    (4096, 16, 2, 256, [11, 11, 10], torch.float16, True, True),
+    # Use the original small-head decode shape for the single-token boundary.
+    (1, 2, 1, 128, [24, 20, 20], torch.bfloat16, False, False),
+    (1, 2, 1, 128, [24, 20, 20], torch.bfloat16, True, True),
+    (1, 16, 2, 128, [11, 11, 10], torch.float16, True, False),
+]
 EPS = [1e-6]
-MROPE_SECTION = [[11, 11, 10], [24, 20, 20]]
-IS_INTERLEAVED = [True, False]
-HAS_GATE = [True, False]
-DTYPES = [torch.bfloat16, torch.float16]
 DEVICES = [f"npu:{0}"]
 DEFAULT_ATOL = 1e-2
 DEFAULT_RTOL = 1e-2
@@ -209,14 +226,15 @@ def naive_split_qkv_rmsnorm_mrope_interleaved(
     return q, k, v
 
 
-@pytest.mark.parametrize("num_tokens", NUM_TOKENS)
-@pytest.mark.parametrize("num_q_heads, num_kv_heads", NUM_QKV_HEADS)
-@pytest.mark.parametrize("head_size", HEAD_SIZES)
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize(
+    "num_tokens,num_q_heads,num_kv_heads,head_size,mrope_section,dtype,has_gate,is_interleaved",
+    MROPE_CASES,
+)
 @pytest.mark.parametrize("eps", EPS)
-@pytest.mark.parametrize("mrope_section", MROPE_SECTION)
-@pytest.mark.parametrize("is_interleaved", IS_INTERLEAVED)
-@pytest.mark.parametrize("has_gate", HAS_GATE)
-@pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("device", DEVICES)
 @torch.inference_mode()
 def test_split_qkv_rmsnorm_mrope(
@@ -322,3 +340,201 @@ def test_split_qkv_rmsnorm_mrope(
     gc.collect()
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()
+
+
+@pytest.mark.parametrize("rows", [0, 1, 32, 129])
+@pytest.mark.parametrize("axes", [1, 3])
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("num_q_heads", [2, 12])
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
+@torch.inference_mode()
+def test_split_qkv_rmsnorm_mrope_with_positions(
+    rows: int, axes: int, weight_dtype: torch.dtype, num_q_heads: int
+) -> None:
+    torch.manual_seed(17)
+    cache = torch.randn(129, 64, dtype=torch.bfloat16, device="npu")
+    # Model-runner buffers can have much larger axis strides than active rows.
+    storage = torch.randint(-4, 140, (3, 2 * rows + 17), device="npu", dtype=torch.int64)
+    positions = storage[:, : 2 * rows : 2] if axes == 3 else storage[0, : 2 * rows : 2]
+    gathered = cache[positions.clamp(0, 128)]
+    qkv = torch.randn(rows, (2 * num_q_heads + 2) * 256, dtype=torch.bfloat16, device="npu")
+    qw, kw = [torch.randn(256, dtype=weight_dtype, device="npu") for _ in range(2)]
+    expected = triton_split_qkv_rmsnorm_mrope(
+        qkv,
+        1 + qw,
+        1 + kw,
+        gathered if axes == 3 else gathered.repeat(3, 1, 1),
+        num_q_heads=num_q_heads,
+        num_kv_heads=1,
+        head_size=256,
+        eps=1e-6,
+        mrope_section=[11, 11, 10],
+        is_interleaved=True,
+        rope_dim=64,
+        has_gate=True,
+    )
+    actual = triton_split_qkv_rmsnorm_mrope(
+        qkv,
+        qw,
+        kw,
+        cache,
+        positions=positions,
+        num_q_heads=num_q_heads,
+        num_kv_heads=1,
+        head_size=256,
+        eps=1e-6,
+        mrope_section=[11, 11, 10],
+        is_interleaved=True,
+        rope_dim=64,
+        has_gate=True,
+    )
+    for result, reference in zip(actual, expected):
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
+@torch.inference_mode()
+def test_split_qkv_rmsnorm_mrope_positions_replay() -> None:
+    rows = 32
+    qkv = torch.randn(rows, 1536, dtype=torch.bfloat16, device="npu")
+    main_weight = torch.randn(256, dtype=torch.bfloat16, device="npu")
+    cache = torch.randn(129, 64, dtype=torch.bfloat16, device="npu")
+    positions = torch.zeros(3, rows + 7, dtype=torch.int64, device="npu")[:, :rows]
+
+    def run():
+        main = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
+            qkv, main_weight, main_weight, cache, 2, 1, 256, 1e-6, [11, 11, 10], True, 64, None, None, True, positions
+        )
+        return main
+
+    for _ in range(3):
+        run()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        captured = run()
+    for offset in [-3, 37, 135]:
+        positions.copy_(torch.arange(3 * rows, device="npu").reshape(3, rows) + offset)
+        qkv.mul_(0.875)
+        graph.replay()
+        expected = run()
+        for actual, reference in zip(captured, expected):
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+
+def _gate_case(rows):
+    torch.manual_seed(23)
+    heads, kv_heads, width = 12, 1, 256
+    qkv = torch.randn(rows, (2 * heads + 2 * kv_heads) * width, dtype=torch.bfloat16, device="npu")
+    weights = [torch.randn(width, dtype=torch.bfloat16, device="npu") for _ in range(2)]
+    cache = torch.randn(129, 64, dtype=torch.bfloat16, device="npu")
+    storage = torch.arange(3 * (rows + 7), dtype=torch.int64, device="npu").reshape(3, rows + 7)
+    storage.sub_(3)
+    positions = storage[:, :rows]
+    gathered = cache[positions.clamp(0, cache.shape[0] - 1)]
+    geometry = dict(
+        num_q_heads=heads,
+        num_kv_heads=kv_heads,
+        head_size=width,
+        eps=1e-6,
+        mrope_section=[11, 11, 10],
+        is_interleaved=True,
+        rope_dim=64,
+    )
+    expected = triton_split_qkv_rmsnorm_mrope(qkv, weights[0] + 1, weights[1] + 1, gathered, has_gate=True, **geometry)
+    gate = torch.empty(rows, heads * width, dtype=qkv.dtype, device=qkv.device)
+    return qkv, weights, cache, positions, gathered, geometry, expected, gate
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
+@pytest.mark.parametrize("rows, direct_positions", [(0, False), (1, True), (32, False), (129, True), (3584, True)])
+@torch.inference_mode()
+def test_split_qkv_gate_out_and_unit_weight_offset(rows, direct_positions):
+    qkv, weights, cache, positions, gathered, geometry, expected, gate = _gate_case(rows)
+    actual = triton_split_qkv_rmsnorm_mrope_with_gate_out(
+        qkv,
+        weights[0],
+        weights[1],
+        cache if direct_positions else gathered,
+        gate,
+        positions=positions if direct_positions else None,
+        weight_offset=1.0,
+        **geometry,
+    )
+    for result, reference in zip((*actual, gate), expected):
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
+@pytest.mark.parametrize(
+    "rows, separate, planar_kv",
+    [
+        (1, False, False),
+        (32, True, False),
+        (129, False, False),
+        (1, True, False),
+        # Multiple rows distinguish planar KV from the default interleaved layout.
+        (129, False, True),
+    ],
+)
+@torch.inference_mode()
+def test_joint_indexer_qk_and_payload(rows, separate, planar_kv):
+    qkv, weights, cache, positions, gathered, geometry, expected, gate = _gate_case(rows)
+    index_heads, dim = 4, 128
+    index = torch.randn(rows, index_heads + 1, dim, dtype=qkv.dtype, device=qkv.device)
+    weight = torch.randn(dim, dtype=qkv.dtype, device=qkv.device) * 0.05
+    index_q = triton_qsa_rmsnorm_mrope(
+        index[:, :-1].contiguous(), weight, gathered, geometry["eps"], geometry["mrope_section"], geometry["rope_dim"]
+    )
+    index_k = index[:, -1:].contiguous()
+    payload = torch.cat((index_k.flatten(1).view(torch.int32), positions.T.int()), dim=1)
+    geometry.pop("is_interleaved")
+    projection = index.flatten(1)
+    kwargs = dict(
+        projection=qkv if separate else torch.cat((qkv, projection), dim=1),
+        index_projection=projection if separate else None,
+        planar_kv=planar_kv,
+        write_index_payload=not planar_kv,
+        q_weight=weights[0],
+        k_weight=weights[1],
+        index_q_weight=weight,
+        cos_sin=cache,
+        positions=positions,
+        gate_output=gate,
+        index_num_q_heads=index_heads,
+        index_head_size=dim,
+        index_eps=geometry["eps"],
+        **geometry,
+    )
+    q, kv, actual_q, actual_k, actual_payload = triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(**kwargs)
+    _, fake_kv, _, _, fake_payload = triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out_fake(**kwargs)
+    assert fake_payload.shape == actual_payload.shape
+    assert fake_kv.shape == kv.shape and fake_kv.stride() == kv.stride()
+    if planar_kv:
+        assert kv[:, 0].is_contiguous() and kv[:, 1].is_contiguous()
+    else:
+        assert kv.is_contiguous()
+    for result, reference in zip((q, kv[:, 0], kv[:, 1], gate), expected):
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+    torch.testing.assert_close(actual_q, index_q, rtol=2**-6, atol=2**-6)
+    torch.testing.assert_close(actual_k, index_k, rtol=0, atol=0)
+    if planar_kv:
+        assert actual_payload.shape == (rows, 0)
+    else:
+        torch.testing.assert_close(actual_payload, payload, rtol=0, atol=0)

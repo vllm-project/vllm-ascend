@@ -8,25 +8,20 @@ from vllm.model_executor.models.qwen3_vl import (
     pos_embed_interpolate_native,
 )
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.ops.rotary_embedding import AscendMRotaryEmbedding
+from vllm_ascend.utils import enable_sp
 
 
 def tensor_parallel_wrap(func):
     def wrap(*args, **kwargs):
         deepstack_input_embeds = func(*args, **kwargs)
-        if deepstack_input_embeds is None:
+        if deepstack_input_embeds is None or not enable_sp():
             return deepstack_input_embeds
-        try:
-            flash_comm_v1_enabled = _EXTRA_CTX.flash_comm_v1_enabled
-        except (AssertionError, AttributeError, KeyError):
-            flash_comm_v1_enabled = False
-        if flash_comm_v1_enabled:
-            tp_size = get_tensor_model_parallel_world_size()
-            tp_rank = get_tensor_model_parallel_rank()
-            deepstack_input_embeds.tensors = {
-                k: v.chunk(tp_size)[tp_rank] for k, v in deepstack_input_embeds.tensors.items()
-            }
+        tp_size = get_tensor_model_parallel_world_size()
+        tp_rank = get_tensor_model_parallel_rank()
+        deepstack_input_embeds.tensors = {
+            k: v.chunk(tp_size)[tp_rank] for k, v in deepstack_input_embeds.tensors.items()
+        }
         return deepstack_input_embeds
 
     return wrap
@@ -34,7 +29,8 @@ def tensor_parallel_wrap(func):
 
 def forward_with_split_qkv_rmsnorm_mrope(self, positions: torch.Tensor, hidden_states: torch.Tensor):
     qkv, _ = self.qkv_proj(hidden_states)
-    if isinstance(self.rotary_emb, AscendMRotaryEmbedding):
+    use_qk_norm = getattr(self, "qk_norm", True)
+    if use_qk_norm and isinstance(self.rotary_emb, AscendMRotaryEmbedding):
         cos_sin = self.rotary_emb.cos_sin_cache[positions]
         if cos_sin.device != qkv.device:
             cos_sin = cos_sin.to(qkv.device)
@@ -55,12 +51,9 @@ def forward_with_split_qkv_rmsnorm_mrope(self, positions: torch.Tensor, hidden_s
         )
     else:
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        q_by_head = q.view(*q.shape[:-1], q.shape[-1] // self.head_dim, self.head_dim)
-        q_by_head = self.q_norm(q_by_head)
-        q = q_by_head.view(q.shape)
-        k_by_head = k.view(*k.shape[:-1], k.shape[-1] // self.head_dim, self.head_dim)
-        k_by_head = self.k_norm(k_by_head)
-        k = k_by_head.view(k.shape)
+        if use_qk_norm:
+            q = self.q_norm(q.view(*q.shape[:-1], -1, self.head_dim)).view(q.shape)
+            k = self.k_norm(k.view(*k.shape[:-1], -1, self.head_dim)).view(k.shape)
         q, k = self.rotary_emb(positions, q, k)
     attn_output = self.attn(q, k, v)
     output, _ = self.o_proj(attn_output)

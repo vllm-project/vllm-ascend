@@ -17,7 +17,7 @@ ignore-hex = true
 identifier-leading-digits = false
 locale = "en"
 extend-ignore-identifiers-re = [".*Unc.*", ".*_thw",
-    ".*UE8M0.*", ".*(UE4M3|ue4m3).*", ".*eles.*", ".*fo.*", ".*ba.*",
+    ".*(UE8M0|ue8m0).*", ".*(UE4M3|ue4m3).*", ".*eles.*", ".*fo.*", ".*ba.*",
     ".*ot.*", ".*[Tt]h[rR].*",
     # tools/ai_qos.py: align with driver qos_mata_config / original_sdma_mata (not "meta")
     ".*(?i)mata.*"]
@@ -36,12 +36,15 @@ nin_shortcut = "nin_shortcut"
 UperNetDecoder = "UperNetDecoder"
 subtile = "subtile"
 SFOuput = "SFOuput"
+# CANN operator build cache environment variable used by the DeepSeek A3 recipe.
+CANN_OP_BUIDER_NO_FREINT_CACHE = "CANN_OP_BUIDER_NO_FREINT_CACHE"
 # huggingface transformers repo uses these words
 depthwise_seperable_out_channel = "depthwise_seperable_out_channel"
 DepthWiseSeperableConv1d = "DepthWiseSeperableConv1d"
 depthwise_seperable_CNN = "depthwise_seperable_CNN"
 
 [default.extend-words]
+clos = "clos"
 mata = "mata"
 iy = "iy"
 tendencias = "tendencias"
@@ -51,6 +54,9 @@ tme = "tme"
 dout = "dout"
 Pn = "Pn"
 arange = "arange"
+ptd = "ptd"
+# AscendC operator build tree of the fla_npu OPP (op_impl/ai_core/tbe)
+tbe = "tbe"
 
 [type.py]
 extend-glob = []
