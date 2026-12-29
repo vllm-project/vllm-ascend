@@ -113,12 +113,12 @@ To run a nightly multi-node model test locally, follow [Multi-node CI tests](./m
 
 ### Add a test to the PR suite
 
-Place the file in the directory for its hardware and name it `test_*.py`. CI picks it up from the test tree, and no routing metadata needs to change.
+Place the file in the directory for its hardware and name it `test_*.py`. Update the applicable CI metadata in the same pull request.
 
-Then register it in the CI metadata, in the same pull request:
-
-- **Every new file under `tests/e2e/pull_request/`** needs one line under `estimated_times:` in `.github/workflows/configs/estimated_times.yaml`. The value is the run time in seconds. A rough estimate is enough: CI divides the tests of each runner into balanced groups by this value, and a daily workflow replaces it with the measured time. A PR E2E test file without an entry fails the configuration check in the `select-tests` job.
-- **A test that runs only on A5 (Ascend 950)** needs one entry in `.github/workflows/configs/test_config.yaml`. The directory defaults route `one_card` to A2 and `two_card` and `four_card` to A3, so without this entry the test is scheduled on the wrong hardware:
+- **Time estimates.** For each new test file under `tests/e2e/pull_request/` outside the two directories below, add its run time in seconds under `estimated_times:` in `.github/workflows/configs/estimated_times.yaml`. The `select-tests` job fails if a required estimate is missing. A rough estimate is enough. CI uses it to balance groups on each runner, and a daily workflow replaces it with the measured time.
+    - `tests/e2e/pull_request/ops/` requires no per-file estimates. PR CI does not schedule these tests. Run them manually on the required hardware.
+    - `tests/e2e/pull_request/two_card/ops/` requires no per-file estimates. PR CI runs the selected tests on both A3 and A5, keeping them together in each runner partition.
+- **A test that PR CI runs only on A5 (Ascend 950)** needs one entry in `.github/workflows/configs/test_config.yaml`. The directory defaults route `one_card` to A2 and `two_card` and `four_card` to A3, so without this entry the test is scheduled on the wrong hardware:
     - Set `default` in `runner_mapping` to the [A5 partition](./ci.md#which-runner-a-test-runs-on) matching the test’s card count. Include a comment explaining why the test needs A5.
 - Do not add entries for files under `tests/ut/`. They run on CPU and are not divided by time.
 - Leave the entries of other test files alone. The daily workflow owns their measured values.
