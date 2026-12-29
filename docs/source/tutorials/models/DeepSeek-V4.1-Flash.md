@@ -131,10 +131,19 @@ separate images.
       "$IMAGE" bash
     ```
 
-    Add `--device /dev/loop0` only for a MemCache SSD backend. A DRAM-only
-    pool does not use loop devices, and a freshly installed host has no
-    `/dev/loopN` until the `loop` module is loaded, so passing the device
-    unconditionally fails container creation there.
+    A DRAM-only pool does not need any block device. For a MemCache SSD
+    backend, pass the dedicated device you want to use instead of relying on a
+    fixed name:
+
+    ```shell
+    --device "${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}"
+    ```
+
+    `SSD_DEVICE_PATH` names the blank block device for that deployment, for
+    example a dedicated NVMe partition or a loop device created on the host.
+    Set it only when the pool actually uses SSD caching: a freshly installed host
+    has no loop devices until the `loop` module is loaded, so passing one
+    unconditionally fails container creation.
 
 === "A2 series"
 

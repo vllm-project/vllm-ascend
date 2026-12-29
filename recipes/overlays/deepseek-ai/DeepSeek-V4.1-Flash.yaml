@@ -1878,7 +1878,9 @@ guide_sections:
     ### Colocated and disaggregated serving
 
     Use [the v0.34 RC container setup](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html)
-    and mount the same checkpoint path on every host. Choose
+    and mount the same checkpoint path on every host. Only a MemCache SSD backend
+    needs a block device, and its name comes from `SSD_DEVICE_PATH`; a DRAM-only
+    pool passes no device at all. Choose
     [W4A8](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8)
     or [W4A8 (1214)](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8)
     on A2/A3 and [1017 MXFP](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
