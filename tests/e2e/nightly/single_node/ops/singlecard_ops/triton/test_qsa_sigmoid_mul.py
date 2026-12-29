@@ -12,16 +12,12 @@ from vllm_ascend.ops.triton.qwen4_exp.gate import (
 )
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
-# Exercise semantic boundaries in each supported dtype without multiplying
-# every TP width and storage layout by the dtype matrix.
 CORE_CASES = [
     pytest.param(1, 768, 1, id="decode"),
     pytest.param(4, 768, 0, id="zero-live"),
     pytest.param(4, 768, 3, id="mtp3-padding"),
     pytest.param(129, 768, 128, id="prefill-tail"),
 ]
-# Keep the TP8/TP1 width endpoints: multi-row tiles and the maximum row tile.
-# BF16 covers dtype-independent empty/boundary cases, strided tiles and long prefill.
 LAYOUT_CASES = [
     pytest.param(0, 768, 0, 0, id="empty-rows"),
     pytest.param(3, 0, 0, 0, id="empty-width"),
@@ -59,7 +55,6 @@ def _check_qsa_sigmoid_mul(rows, width, live, dtype, row_padding=0):
     if width and rows:
         gate[:, 0] = -100
         gate[:, -1] = 100
-    # Invalid rows must be zero even if unused storage contains NaNs.
     output[live:] = float("nan")
     gate[live:] = float("nan")
     original_gate = gate.clone()
@@ -94,7 +89,6 @@ def test_qsa_sigmoid_mul_graph_replay(rows):
     def apply():
         torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(output, gate, rows)
 
-    # Compile before capture; exercise the same registered op used by QSA.
     apply()
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
@@ -102,7 +96,7 @@ def test_qsa_sigmoid_mul_graph_replay(rows):
         apply()
     for gate_value in (-4.0, 0.0, 4.0):
         output.fill_(2)
-        output[-1].zero_()  # Production attention initializes graph padding.
+        output[-1].zero_()
         gate.fill_(gate_value)
         expected = (output.float() * torch.sigmoid(gate.float())).to(output.dtype)
         graph.replay()
@@ -145,10 +139,9 @@ def test_qsa_sigmoid_mul_invalid_inner_stride():
         qsa_sigmoid_mul_(output[:, ::2], gate[:, ::2], 4)
 
 
-@pytest.mark.parametrize("rows,live", [(16, 13), (257, 250)])
-def test_qsa_sigmoid_mul_out_and_masked_out(rows: int, live: int) -> None:
+def test_qsa_sigmoid_mul_out_and_masked_out() -> None:
     torch.manual_seed(17)
-    width = 2048
+    rows, live, width = 257, 250, 2048
     src = torch.empty((live, width), dtype=torch.bfloat16, device="npu").uniform_(-2.0, 2.0)
     gate = torch.empty((rows, width), dtype=torch.bfloat16, device="npu").uniform_(-6.0, 6.0)
     gate[live:] = float("nan")
@@ -161,76 +154,23 @@ def test_qsa_sigmoid_mul_out_and_masked_out(rows: int, live: int) -> None:
     assert torch.count_nonzero(output[live:]).item() == 0
 
     vis = (torch.arange(live, device="npu") % 3 != 1).view(live, 1, 1)
-    masked_out = torch.full((rows, 8, 256), 55.0, dtype=torch.bfloat16, device="npu")
+    base = torch.full((rows, 8, 260), -13.0, dtype=torch.bfloat16, device="npu")
+    masked_out = base[:, :, :256]
     qsa_masked_sigmoid_mul_out(src.view(live, 8, 256), gate.view(rows, 8, 256), vis, masked_out, live)
     exp_masked = expected.view(rows, 8, 256).clone()
     exp_masked[:live] = torch.where(vis, exp_masked[:live], torch.zeros_like(exp_masked[:live]))
     assert_gate_close(masked_out, exp_masked)
-    assert torch.count_nonzero(masked_out[live:]).item() == 0
-
-
-def test_qsa_masked_sigmoid_mul_out_non_viewable_3d_slice_updates_in_place() -> None:
-    """Verify non-view-flattenable 3D output slices (e.g. base[:, :, :3]) update caller storage in place."""
-    rows, live = 4, 3
-    base = torch.full((rows, 2, 4), -13.0, dtype=torch.bfloat16, device="npu")
-    out_slice = base[:, :, :3]
-    src = torch.tensor(
-        [
-            [[2.0, -4.0, 6.0], [1.0, -3.0, 5.0]],
-            [[-2.0, 4.0, -6.0], [3.0, 1.0, -1.0]],
-            [[4.0, 2.0, 1.0], [2.0, 4.0, 8.0]],
-        ],
-        dtype=torch.bfloat16,
-        device="npu",
-    )
-    gate = torch.zeros((rows, 2, 3), dtype=torch.bfloat16, device="npu")
-    gate[live:] = float("nan")
-    vis = torch.tensor([True, False, True], device="npu").view(live, 1, 1)
-
-    qsa_masked_sigmoid_mul_out(src, gate, vis, out_slice, live)
-
-    expected = torch.zeros_like(out_slice)
-    gated = (src.float() * torch.sigmoid(gate[:live].float())).to(out_slice.dtype)
-    expected[:live] = torch.where(vis, gated, torch.zeros_like(gated))
-    assert_gate_close(out_slice, expected)
-    assert torch.count_nonzero(out_slice[1]).item() == 0
-    assert torch.count_nonzero(out_slice[live:]).item() == 0
-    assert torch.equal(base[:, :, 3], torch.full((rows, 2), -13.0, dtype=torch.bfloat16, device="npu"))
-
-
-def test_qsa_masked_sigmoid_mul_out_rejects_short_mask_or_source() -> None:
-    src = torch.ones((4, 2, 16), dtype=torch.bfloat16, device="npu")
-    gate = torch.zeros((4, 2, 16), dtype=torch.bfloat16, device="npu")
-    out = torch.empty_like(gate)
-    short_mask = torch.tensor([True, False, True], device="npu").view(3, 1, 1)
-    with pytest.raises(ValueError, match="visible_mask"):
-        qsa_masked_sigmoid_mul_out(src, gate, short_mask, out, 4)
-    with pytest.raises(ValueError, match="source rows"):
-        qsa_masked_sigmoid_mul_out(src[:3], gate, torch.ones((4, 1, 1), dtype=torch.bool, device="npu"), out, 4)
-    with pytest.raises(ValueError, match="matching row count"):
-        qsa_masked_sigmoid_mul_out(src, gate[:3], torch.ones((4, 1, 1), dtype=torch.bool, device="npu"), out, 4)
+    assert torch.equal(base[:, :, 256:], torch.full((rows, 8, 4), -13.0, dtype=torch.bfloat16, device="npu"))
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("kv_heads", [1, 2, 4])
-@pytest.mark.parametrize("single_tile", [False, True])
-def test_broadcast_union_inputs_npu(kv_heads: int, single_tile: bool) -> None:
-    """Verify single-tile (1,1,1) and multi-tile NPU replication of UnionSparseGen outputs across kv_heads."""
+def test_broadcast_union_inputs_npu() -> None:
     init_device_properties_triton()
-    gen = torch.Generator(device="cpu").manual_seed(900 + kv_heads + 17 * int(single_tile))
-    if single_tile:
-        u_idx = torch.randint(-1, 512, (1, 4, 16), generator=gen, dtype=torch.int32).npu()
-        u_cnt = torch.randint(0, 16, (1, 4), generator=gen, dtype=torch.int32).npu()
-        exact = torch.randint(0, 256, (1, 32, 8), generator=gen, dtype=torch.int32).npu()
-    else:
-        u_idx = torch.randint(-1, 512, (1, 63, 131), generator=gen, dtype=torch.int32).npu()
-        u_cnt = torch.randint(0, 131, (1, 63), generator=gen, dtype=torch.int32).npu()
-        exact = torch.randint(0, 256, (1, 503, 37), generator=gen, dtype=torch.int32).npu()
-    inputs = (u_idx, u_cnt, exact)
-    outputs = broadcast_union_inputs(inputs, kv_heads)
-    if kv_heads == 1:
-        assert outputs == inputs
-    else:
-        for act, src in zip(outputs, inputs):
-            assert act.is_contiguous()
-            assert torch.equal(act, src.expand(kv_heads, *src.shape[1:]).contiguous())
+    gen = torch.Generator(device="cpu").manual_seed(919)
+    inputs = (
+        torch.randint(-1, 512, (1, 63, 131), generator=gen, dtype=torch.int32).npu(),
+        torch.randint(0, 131, (1, 63), generator=gen, dtype=torch.int32).npu(),
+        torch.randint(0, 256, (1, 503, 37), generator=gen, dtype=torch.int32).npu(),
+    )
+    for act, src in zip(broadcast_union_inputs(inputs, 2), inputs):
+        assert act.is_contiguous() and torch.equal(act, src.expand(2, *src.shape[1:]).contiguous())

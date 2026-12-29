@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import torch
-from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
@@ -67,20 +67,21 @@ def broadcast_union_inputs(
     kv_heads: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Replicate ``(union_idx, union_count, exact)`` across ``kv_heads`` in one AIV launch."""
+    if len(union_inputs) != 3:
+        raise ValueError("broadcast_union_inputs expects a 3-tuple of tensors")
+    for t in union_inputs:
+        if t.device.type != "npu":
+            raise ValueError("broadcast_union_inputs requires NPU tensors")
+        if t.ndim < 2 or t.shape[0] != 1:
+            raise ValueError("broadcast_union_inputs expects leading singleton head dim [1, ...]")
     if kv_heads <= 1:
         return union_inputs
-    if (
-        not HAS_TRITON
-        or len(union_inputs) != 3
-        or any(
-            t.device.type != "npu" or t.dtype != torch.int32 or t.ndim < 2 or t.shape[0] != 1 or not t.is_contiguous()
-            for t in union_inputs
-        )
-    ):
-        return tuple(t.expand(kv_heads, *t.shape[1:]).contiguous() for t in union_inputs)  # type: ignore[return-value]
-    u_idx, u_cnt, exact = union_inputs
-    outs = tuple(torch.empty((kv_heads, *t.shape[1:]), dtype=torch.int32, device=t.device) for t in union_inputs)
-    ns = (u_idx.numel(), u_cnt.numel(), exact.numel())
+    srcs = tuple(t if t.is_contiguous() else t.contiguous() for t in union_inputs)
+    outs = tuple(torch.empty((kv_heads, *t.shape[1:]), dtype=t.dtype, device=t.device) for t in srcs)
+    word_dtype = torch.int32 if all((t.numel() * t.element_size()) % 4 == 0 for t in srcs) else torch.uint8
+    src_words = tuple(t.view(word_dtype) for t in srcs)
+    out_words = tuple(o.view(word_dtype) for o in outs)
+    ns = tuple(w.numel() for w in src_words)
     tiles = tuple(triton.cdiv(n, _BROADCAST_UNION_BLOCK) for n in ns)
     if max(tiles) == 0:
         return outs  # type: ignore[return-value]
@@ -90,7 +91,7 @@ def broadcast_union_inputs(
         init_device_properties_triton()
         vcores = get_vectorcore_num()
     _broadcast_union_inputs_kernel[(min(sum(tiles), vcores),)](
-        *union_inputs, *outs, *ns, *tiles, KV_HEADS=kv_heads, BLOCK_SIZE=_BROADCAST_UNION_BLOCK, num_warps=1
+        *src_words, *out_words, *ns, *tiles, KV_HEADS=kv_heads, BLOCK_SIZE=_BROADCAST_UNION_BLOCK, num_warps=1
     )
     return outs  # type: ignore[return-value]
 

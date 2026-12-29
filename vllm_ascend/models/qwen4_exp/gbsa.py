@@ -268,15 +268,11 @@ def qsa_gbsa_attention(
         else:
             mask = (kv_lengths > 0).view(-1, 1, 1)
         if gate_out is not None and output.device.type == "npu":
-            target_out = full_output if full_output is not None else output
-            qsa_masked_sigmoid_mul_out(result, gate_out, mask, target_out, result.shape[0])
+            qsa_masked_sigmoid_mul_out(
+                result, gate_out, mask, full_output if full_output is not None else output, result.shape[0]
+            )
         else:
             torch.where(mask, result, result.new_zeros(()), out=output)
-            if gate_out is not None:
-                target_out = full_output if full_output is not None else output
-                if target_out.shape[0] > result.shape[0]:
-                    target_out[result.shape[0] :].zero_()
-                target_out[: result.shape[0]].mul_(torch.sigmoid(gate_out[: result.shape[0]].view_as(output)))
     elif not use_direct_output:
         output.copy_(result)
     return output

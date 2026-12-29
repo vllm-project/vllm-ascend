@@ -84,7 +84,11 @@ def _run_union_gbsa(
         raise ValueError("Union GBSA requires 1 to 16 Q heads per KV head and evenly sized head groups")
     if kv_heads > 1:
         # The QSA indexer selects the same blocks for all KV heads.
-        union_inputs = broadcast_union_inputs(union_inputs, kv_heads)
+        union_inputs = (
+            broadcast_union_inputs(union_inputs, kv_heads)
+            if union_inputs[0].device.type == "npu"
+            else tuple(t.expand(kv_heads, *t.shape[1:]).contiguous() for t in union_inputs)  # type: ignore[assignment]
+        )
     union_idx, union_count, exact = union_inputs
     common = _build_union_gbsa_kwargs(cu_q, seq_lens, layout_kv)
     shape = [UNION_SIZE, BLOCK_Y]
