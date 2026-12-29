@@ -124,6 +124,7 @@ def test_noncausal_explicit_indices_keep_their_existing_lengths():
         ("same", True),
         ("same_floor_view", True),
         ("no_batch_owner", False),
+        ("null_batch", False),
         ("full_graph", False),
         ("non_pcp", False),
         ("other_batch", False),
@@ -141,7 +142,9 @@ def test_pcp_window_reuse_is_scoped_to_logical_coordinates(variant, reuse):
     follower, _, second_req, second = _inputs(scope)
     common.pcp_context = None if variant == "non_pcp" else object()
     common.replay_start = torch.tensor([33792, 0, 639], dtype=torch.int32)
-    if variant != "no_batch_owner":
+    if variant == "null_batch":
+        owner.common_v41_batch_metadata["batch"] = None
+    elif variant != "no_batch_owner":
         owner.common_v41_batch_metadata["batch"] = {"positions": req.positions}
     follower.common_v41_batch_metadata = owner.common_v41_batch_metadata
     second_req.positions = req.positions

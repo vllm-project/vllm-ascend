@@ -1590,11 +1590,12 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             elif (
                 getattr(common, "pcp_context", None) is not None
                 and not kwargs.get("full_graph_mode", False)
-                and self.common_v41_batch_metadata.get("batch", {}).get("positions") is req.positions
+                and (self.common_v41_batch_metadata.get("batch") or {}).get("positions") is req.positions
             ):
-                # PCP replay groups can share logical windows despite different physical slots.
-                # Only the batch-owned positions are common to all groups in this build.
-                # Keep full graph buffers private and distinguish padded output shapes.
+                # These views borrow the producing builder's persistent buffers.
+                # Each local SWA builder writes at most once per metadata build.
+                # Reusing the same builder for a different key would overwrite them.
+                # Cut-layer replay has its own builder and batch cache.
                 cache_key = ("a5-pcp-replay-window", replay_key, req.num_input_tokens)
             cached_window = self.common_v41_batch_metadata.get(cache_key) if cache_key is not None else None
             if cached_window is None:
