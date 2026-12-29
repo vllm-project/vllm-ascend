@@ -1,0 +1,7 @@
+pr: 29151
+entries:
+  - category: performance
+    text: >-
+      Qwen speculative decode with RecoverSSM now reads packed Gated DeltaNet
+      projections directly for eligible four-tap convolutions, removing projection
+      and head copies when the installed Triton-Ascend supports register slices.
