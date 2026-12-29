@@ -1,7 +1,6 @@
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
-from functools import cache, partial
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 import torch
@@ -76,6 +75,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendRowParallelLinear
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
+from vllm_ascend.ops.mla_prolog_v3 import MlaPrologV3Prefill
 from vllm_ascend.ops.rotary_embedding import apply_mla_rope, get_cos_and_sin_mla
 from vllm_ascend.ops.tilelang import is_ascend_tilelang_available
 from vllm_ascend.ops.tilelang.mla_preprocess.nope_decode_eligibility import supports_decode_norm_layer
@@ -118,21 +118,6 @@ SMLA_DEFAULT_SINK_VALUE = 1.0
 TQ_QUANT_MODE = 3
 TQ_TILE_SIZE = 128
 SFA_NOPE_PROLOG_SUPPORTED_DIMS = ((256, 512, 1536), (256, 512, 2048))
-
-
-@cache
-def _load_glm_prefill_prolog() -> Callable | None:
-    try:
-        from flashinfer.glm import mla_prolog_v3
-        from flashinfer.runtime import current_hardware
-        from flashinfer.runtime.runner import selected_runner
-
-        kernel_id = f"ascendc/glm/mla_prolog_v3/native/{current_hardware().soc_model}"
-        selected_runner(kernel_id, prepare=True)
-        return partial(mla_prolog_v3, kernel_id=kernel_id)
-    except (ImportError, OSError, RuntimeError, ValueError, AttributeError, TypeError, KeyError) as exc:
-        logger.info_once("FlashInfer GLM MLA Prolog V3 unavailable, using torch_npu: %s", exc)
-        return None
 
 
 def generate_smla_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_length, *, hif8=False):
@@ -981,7 +966,7 @@ class AscendSFAImpl(MLAAttentionImpl):
     supports_mtp_with_cp_non_trivial_interleave_size: bool = True
 
     _decode_o_proj_out: bool = False
-    _glm_prefill_prolog: Callable | None = None
+    _prefill_prolog: MlaPrologV3Prefill | None = None
 
     # HIF8 C8 is per-layer (ModelSlim QK_HIF8_PER_TENSOR recipe): the flag is
     # flipped on in process_weights_after_loading once the weights are loaded.
@@ -1382,22 +1367,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             indexer_wq_b=self.indexer.wq_b if self.has_indexer and not self._nope_native_indexer_query else None,
         )
         self._process_weights_for_fused_prolog_v3()
-        self._glm_prefill_prolog = None
-        if (
-            self._quant_type is AscendW8A8DynamicLinearMethod
-            and self.enable_sparse_sfa_c8
-            and (self.qk_rope_head_dim, self.kv_lora_rank, self.q_lora_rank) in ((64, 512, 1536), (64, 512, 2048))
-            and self.c8_cache_dtype == torch.int8
-            and get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.STANDARD
-            and self.vllm_config.model_config.hf_text_config.model_type in ("glm_moe_dsa", "glm5_next_text")
-            and self.qk_nope_head_dim in (128, 192)
-            and 1 <= self.local_num_heads <= 128
-            and self.weight_dq.shape[0] in (1024, 2048, 3072, 4096, 5120, 6144, 7168, 7680, 8192)
-        ):
-            assert self.q_a_layernorm is not None and self.kv_a_layernorm is not None
-            weights = (self.W_UK_T, self.q_a_layernorm.weight, self.kv_a_layernorm.weight)
-            if all(w.dtype == torch.bfloat16 for w in weights):
-                self._glm_prefill_prolog = _load_glm_prefill_prolog()
+        self._prefill_prolog = MlaPrologV3Prefill.for_layer(self)
         return True
 
     def _get_prolog_v3_unsupported_reasons(self) -> list[str]:
@@ -1840,21 +1810,8 @@ class AscendSFAImpl(MLAAttentionImpl):
                     dequant_scale_w_dkv_kr=self.dequant_scale_w_dkv_kr,
                     weight_quant_mode=2,
                 )
-                if (
-                    self._glm_prefill_prolog is not None
-                    and token_x.shape[0] > (64 if self.qk_nope_head_dim == 192 else 128)
-                    and attn_metadata is not None
-                    and (attn_metadata.num_prefills > 0 or attn_metadata.pcp_has_global_prefill)
-                    and kv_cache_nope.dtype == torch.int8
-                    and kv_cache_nope.shape[2:] == (1, 656)
-                    and kv_cache_nope.shape[1] in range(16, 1025, 16)
-                    and kv_cache_nope.stride()[1:] == (656, 656, 1)
-                    and kv_cache_nope.stride(0) >= kv_cache_nope.shape[1] * 656
-                    and cache_index.is_contiguous()
-                    and all(t is not None and t.dtype == torch.bfloat16 and t.is_contiguous() for t in (cos, sin))
-                    and not torch_npu.npu.is_current_stream_capturing()
-                ):
-                    prolog = self._glm_prefill_prolog
+                if self._prefill_prolog is not None:
+                    prolog = self._prefill_prolog.select(token_x, attn_metadata, kv_cache_nope, cache_index, cos, sin)
         else:
             token_x = hidden_states
             branch = dict(

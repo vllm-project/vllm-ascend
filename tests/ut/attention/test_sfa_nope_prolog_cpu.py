@@ -3,8 +3,8 @@
 """CPU checks of SFA routing and composition; CANN execution is emulated."""
 
 import ast
+import runpy
 import sys
-from functools import cache, partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -57,6 +57,22 @@ def state(monkeypatch):
         "logger": Mock(),
         "get_current_hardware_profile": lambda: profile,
     }
+    # Load the wrapper with CPU stand-ins without importing the NPU plugin.
+    with monkeypatch.context() as modules:
+        modules.setitem(sys.modules, "torch_npu", scope["torch_npu"])
+        modules.setitem(sys.modules, "vllm.logger", SimpleNamespace(logger=scope["logger"]))
+        modules.setitem(
+            sys.modules,
+            "vllm_ascend.device.hardware_profile",
+            SimpleNamespace(
+                DeviceAdaptorFamily=SimpleNamespace(STANDARD="standard"), get_current_hardware_profile=lambda: profile
+            ),
+        )
+        modules.setitem(
+            sys.modules, "vllm_ascend.quantization.methods", SimpleNamespace(AscendW8A8DynamicLinearMethod=dynamic)
+        )
+        wrapper = runpy.run_path(str(ROOT / "vllm_ascend/ops/mla_prolog_v3.py"))
+    scope["MlaPrologV3Prefill"] = wrapper["MlaPrologV3Prefill"]
     page_view = _load("vllm_ascend/attention/sfa_v1.py", "_view_cache_as_operator_pages", {"torch": torch})
     scope["_view_cache_as_operator_pages"] = page_view
     _load("vllm_ascend/attention/utils.py", "mark_fused_preprocess_lora_unsupported", scope)
@@ -90,7 +106,7 @@ def state(monkeypatch):
         sfa_qsfa_kr_cache_dummy=torch.empty(0, dtype=torch.bfloat16),
         _parallel_o_proj=None,
         _prolog_v3_op=op,
-        _glm_prefill_prolog=None,
+        _prefill_prolog=None,
         _process_weights_for_fused_prolog_v3=Mock(),
         _fused_preprocess_type=Mock(return_value=None),
     )
@@ -119,7 +135,7 @@ def state(monkeypatch):
         "dequant_scale_w_dkv_kr",
     ):
         setattr(impl, name, torch.empty(1))
-    return SimpleNamespace(impl=impl, scope=scope, profile=profile, op=op, types=types, mx=mx)
+    return SimpleNamespace(impl=impl, scope=scope, wrapper=wrapper, profile=profile, op=op, types=types, mx=mx)
 
 
 def test_nope_automatically_resolves_and_prepares_weights(state):
@@ -310,6 +326,8 @@ def test_prolog_preserves_cache_storage_slots_and_indexer_scales(state, storage_
         (128, 128, "prefill", False),
         (128, 129, "pcp", True),
         (192, 128, "decode", False),
+        (192, 128, "no_metadata", False),
+        (192, 128, "reuse_kernel", False),
         (192, 128, "capture", False),
         (192, 128, "a5", False),
         (192, 128, "other_model", False),
@@ -333,8 +351,7 @@ def test_glm_prefill_prolog_dispatch(state, monkeypatch, dim, tokens, mode, use_
     for norm in (impl.q_a_layernorm, impl.kv_a_layernorm):
         norm.weight = norm.weight.bfloat16()
     state.profile.device_adaptor_family = "fp8_optimized" if mode == "a5" else "standard"
-    state.scope.update(cache=cache, partial=partial, DeviceAdaptorFamily=SimpleNamespace(STANDARD="standard"))
-    load = _load("vllm_ascend/attention/sfa_v1.py", "_load_glm_prefill_prolog", state.scope)
+    load = state.wrapper["_load_glm_prefill_prolog"]
     flash = Mock()
     glm = SimpleNamespace(flash_kda=Mock()) if mode == "missing_op" else SimpleNamespace(mla_prolog_v3=flash)
     monkeypatch.setitem(sys.modules, "flashinfer.glm", None if mode == "missing_package" else glm)
@@ -343,6 +360,12 @@ def test_glm_prefill_prolog_dispatch(state, monkeypatch, dim, tokens, mode, use_
     prepare = Mock(side_effect=RuntimeError("missing AOT") if mode == "missing_binary" else None)
     monkeypatch.setitem(sys.modules, "flashinfer.runtime.runner", SimpleNamespace(selected_runner=prepare))
     assert impl._resolve_preprocess_type(torch.bfloat16) == state.types.PROLOG_V3
+    if mode == "reuse_kernel":
+        # The next layer reuses the prepared kernel but needs its own token threshold.
+        impl.qk_nope_head_dim = 128
+        impl.W_UK_T = torch.empty(2, 128, 512, device="meta", dtype=torch.bfloat16)
+        assert impl._resolve_preprocess_type(torch.bfloat16) == state.types.PROLOG_V3
+        prepare.assert_called_once()
     if mode in ("a5", "other_model"):
         assert load.cache_info().misses == 0
     if mode in ("missing_package", "missing_op"):
@@ -354,6 +377,8 @@ def test_glm_prefill_prolog_dispatch(state, monkeypatch, dim, tokens, mode, use_
     block_size = 2048 if mode == "oversized" else 128
     pages = torch.empty(4, block_size, 1, 640 if mode == "bad_width" else 656, dtype=torch.int8)[::2]
     metadata = SimpleNamespace(num_prefills=int(mode not in ("decode", "pcp")), pcp_has_global_prefill=mode == "pcp")
+    if mode == "no_metadata":
+        metadata = None
     rope = torch.ones(tokens, 64, dtype=torch.float16 if mode == "fp16_rope" else torch.bfloat16)
     if mode == "strided_rope":
         rope = rope.t().contiguous().t()
