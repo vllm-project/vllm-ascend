@@ -23,20 +23,16 @@ from vllm_ascend.ops.triton.triton_utils import extract_slice, insert_slice
 QLI_V2_HEAD_TILES = (4, 8, 16, 32, 64)
 QLI_V2_MAX_QUERY_HEADS = 64
 QSA_QLI_HEAD_WEIGHT = 1.0 / math.sqrt(QSA_INDEX_HEAD_DIM)
-# BM_IQ=4 tokens x <=4 heads x 128 dims keeps single-buffered UB <= 48 KB (< 64 KB 2x threshold).
 _QLI_QUERY_TILE_TOKENS = 4
 
 
 def qli_padded_query_heads(heads: int) -> int:
     """Return the smallest QLI v2 head tile (4/8/16/32/64) covering ``heads``."""
-    for tile in QLI_V2_HEAD_TILES:
-        if heads <= tile:
-            return tile
-    return QLI_V2_MAX_QUERY_HEADS
+    return next((tile for tile in QLI_V2_HEAD_TILES if heads <= tile), QLI_V2_MAX_QUERY_HEADS)
 
 
 @triton.jit
-def _rmsnorm_mrope_quantize_qli_query(
+def _apply_qli_norm_mrope(
     iq_f32,
     idx_q_w,
     cos_rows,
@@ -45,11 +41,8 @@ def _rmsnorm_mrope_quantize_qli_query(
     INDEX_HEAD_SIZE: tl.constexpr,
     HALF_ROPE: tl.constexpr,
     INDEX_EPS: tl.constexpr,
-    QUANT_MAX: tl.constexpr,
-    SCALE_MIN: tl.constexpr,
-    FP8_INDEX: tl.constexpr = False,
 ):
-    """Apply Indexer Q RMSNorm, BF16 partial NeoX MRoPE, and symmetric INT8 C8 or FP8 E4M3 quantization."""
+    """Apply zero-centered Indexer Q RMSNorm and BF16 partial NeoX MRoPE."""
     iq_rstd = tl.rsqrt(tl.sum(iq_f32 * iq_f32, axis=1) / INDEX_HEAD_SIZE + INDEX_EPS).reshape(N_ROWS, 1)
     iq_n = (iq_f32 * iq_rstd * idx_q_w).to(tl.bfloat16)
     iq_a = extract_slice(iq_n, offsets=(0, 0), sizes=(N_ROWS, HALF_ROPE), strides=(1, 1))
@@ -57,7 +50,11 @@ def _rmsnorm_mrope_quantize_qli_query(
     r_lo = ((iq_a * cos_rows).to(tl.bfloat16) - (iq_b * sin_rows).to(tl.bfloat16)).to(tl.bfloat16)
     r_hi = ((iq_b * cos_rows).to(tl.bfloat16) + (iq_a * sin_rows).to(tl.bfloat16)).to(tl.bfloat16)
     iq_n = insert_slice(iq_n, r_lo, offsets=(0, 0), sizes=(N_ROWS, HALF_ROPE), strides=(1, 1))
-    iq_vals = insert_slice(iq_n, r_hi, offsets=(0, HALF_ROPE), sizes=(N_ROWS, HALF_ROPE), strides=(1, 1)).to(tl.float32)
+    return insert_slice(iq_n, r_hi, offsets=(0, HALF_ROPE), sizes=(N_ROWS, HALF_ROPE), strides=(1, 1)).to(tl.float32)
+
+
+@triton.jit
+def _quantize_qli_rows(iq_vals, QUANT_MAX: tl.constexpr, SCALE_MIN: tl.constexpr, FP8_INDEX: tl.constexpr):
     if FP8_INDEX:
         iq_sc = _qsa_indexer_div(tl.max(tl.abs(iq_vals), 1), 448.0)
         iq_sc = tl.where(iq_sc == 0.0, 1.0, iq_sc)
@@ -100,6 +97,7 @@ def _qsa_qli_query_kernel(
     IQ_SIZE: tl.constexpr = NUM_INDEX_Q_HEADS * INDEX_HEAD_SIZE
     PAD_SIZE: tl.constexpr = PADDED_HEADS * INDEX_HEAD_SIZE
     BM_ROWS: tl.constexpr = BM_IQ * NUM_INDEX_Q_HEADS
+    NEED_PAD: tl.constexpr = NUM_INDEX_Q_HEADS < PADDED_HEADS
 
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
@@ -119,7 +117,7 @@ def _qsa_qli_query_kernel(
         t_ids = (tile + zero64) * BM_IQ + m_offs
         t_mask = t_ids < num_live
         iq_2d = tl.load(in_q_ptr + t_ids[:, None] * stride_iq_row + iq_cols[None, :], mask=t_mask[:, None], other=0.0)
-        iq_f32 = iq_2d.to(tl.float32).reshape(BM_ROWS, INDEX_HEAD_SIZE)
+        iq_vals = iq_2d.to(tl.float32).reshape(BM_ROWS, INDEX_HEAD_SIZE)
         if APPLY_NORM_ROPE:
             c_m, s_m = _load_mrope_cos_sin_bm(
                 t_ids, t_mask, positions_ptr, cos_sin_ptr, pos_stride_axis,
@@ -127,15 +125,10 @@ def _qsa_qli_query_kernel(
             )
             cos_iq = tl.broadcast_to(c_m[:, None, :], (BM_IQ, NUM_INDEX_Q_HEADS, HALF_ROPE)).reshape(BM_ROWS, HALF_ROPE)
             sin_iq = tl.broadcast_to(s_m[:, None, :], (BM_IQ, NUM_INDEX_Q_HEADS, HALF_ROPE)).reshape(BM_ROWS, HALF_ROPE)
-            iq_q_r, iq_sc = _rmsnorm_mrope_quantize_qli_query(
-                iq_f32, idx_q_w, cos_iq, sin_iq, BM_ROWS, INDEX_HEAD_SIZE,
-                HALF_ROPE, INDEX_EPS, QUANT_MAX, SCALE_MIN, FP8_INDEX,
+            iq_vals = _apply_qli_norm_mrope(
+                iq_vals, idx_q_w, cos_iq, sin_iq, BM_ROWS, INDEX_HEAD_SIZE, HALF_ROPE, INDEX_EPS
             )
-        else:
-            iq_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(iq_f32), axis=1), QUANT_MAX), SCALE_MIN)
-            iq_q_r = tl.minimum(tl.maximum(round_c8_symmetric(iq_f32, iq_sc[:, None]), -QUANT_MAX), QUANT_MAX).to(
-                tl.int8
-            )
+        iq_q_r, iq_sc = _quantize_qli_rows(iq_vals, QUANT_MAX, SCALE_MIN, FP8_INDEX)
         if FP8_INDEX:
             tl.store(
                 qli_codes_ptr + t_ids[:, None] * IQ_SIZE + iq_cols[None, :],
@@ -150,7 +143,8 @@ def _qsa_qli_query_kernel(
         else:
             iq_i8 = iq_q_r.reshape(BM_IQ, IQ_SIZE)
             iq_sc_m = iq_sc.to(tl.float16).reshape(BM_IQ, NUM_INDEX_Q_HEADS)
-            if NUM_INDEX_Q_HEADS < PADDED_HEADS:
+            out_i8, out_sc = iq_i8, iq_sc_m
+            if NEED_PAD:
                 out_i8 = insert_slice(
                     tl.zeros((BM_IQ, PAD_SIZE), dtype=tl.int8), iq_i8, (0, 0), (BM_IQ, IQ_SIZE), (1, 1)
                 )
@@ -161,9 +155,6 @@ def _qsa_qli_query_kernel(
                     (BM_IQ, NUM_INDEX_Q_HEADS),
                     (1, 1),
                 )
-            else:
-                out_i8 = iq_i8
-                out_sc = iq_sc_m
             tl.store(
                 qli_codes_ptr + t_ids[:, None] * PAD_SIZE + tl.arange(0, PAD_SIZE)[None, :],
                 out_i8,

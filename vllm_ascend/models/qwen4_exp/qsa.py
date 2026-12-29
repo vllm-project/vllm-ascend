@@ -796,23 +796,17 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             or getattr(compressed_metadata, "qsa_dcp_batches", None) is not None
         ):
             return False
-        comp_obj = getattr(self, "compressed_key_cache", None)
-        comp_kv = getattr(comp_obj, "kv_cache", None)
+        comp_kv = getattr(getattr(self, "compressed_key_cache", None), "kv_cache", None)
         rotary = getattr(self, "rotary_emb", None)
         if rotary is None:
             return False
-        if int8:
-            if not isinstance(comp_kv, torch.Tensor):
-                return False
-            if comp_kv.shape[1] > 1 and comp_kv.stride(1) != self.index_head_dim + INT8_C8_SCALE_BYTES:
-                return False
-        elif fp8:
-            try:
-                comp_k, _ = indexer_cache_views(comp_kv)
-            except ValueError:
-                return False
-            if not isinstance(comp_k, torch.Tensor):
-                return False
+        if int8 and (
+            not isinstance(comp_kv, torch.Tensor)
+            or (comp_kv.shape[1] > 1 and comp_kv.stride(1) != self.index_head_dim + INT8_C8_SCALE_BYTES)
+        ):
+            return False
+        if fp8 and not isinstance(comp_kv, (torch.Tensor, tuple)):
+            return False
         section = getattr(rotary, "mrope_section", None)
         return bool(
             getattr(rotary, "rotary_dim", None) == 64

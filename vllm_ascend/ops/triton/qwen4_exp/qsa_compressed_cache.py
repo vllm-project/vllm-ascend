@@ -249,36 +249,33 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
         tl.store(destination + (tl.arange(0, TAIL_DIM) + ROPE_DIM) * compressed_stride_dim, tail)
 
     if COMMIT_STATE:
-        # Only the first complete group can read prior-chunk state. Give
-        # its program sole ownership of the ring, including short tails.
         req = tl.load(token_to_req_ptr + row)
-        if (req >= 0) & (req < num_requests):
-            start = tl.load(query_start_loc_ptr + req)
-            end = tl.load(query_start_loc_ptr + req + 1)
-            if (row >= start) & (row < end) & (end <= num_rows):
-                chunk_pos = tl.load(logical_positions_ptr + row) - (row - start)
-                owner = tl.minimum(start + COMPRESS_RATIO - 1 - chunk_pos % COMPRESS_RATIO, end - 1)
-                if (chunk_pos >= 0) & (row == owner):
-                    tl.debug_barrier()
-                    dims = tl.arange(0, HEAD_DIM)
-                    for off in range(tl.minimum(end - start, COMPRESSOR_STATE_SIZE)):
-                        tok = end - 1 - off
-                        dest = tl.load(raw_slots_ptr + tok).to(tl.int64)
-                        if (dest >= 0) & (dest < num_compressor_state_blocks * COMPRESSOR_STATE_SIZE):
-                            blk = dest // COMPRESSOR_STATE_SIZE
-                            idx = dest % COMPRESSOR_STATE_SIZE
-                            key_dst = compressor_state_cache_ptr + blk * stride_compressor_state_block
-                            key_src = raw_keys_ptr + tok * stride_raw_row
-                            tl.store(
-                                key_dst + idx * stride_compressor_state_token + dims * stride_compressor_state_dim,
-                                tl.load(key_src + dims * stride_raw_dim),
-                            )
-                            pos_dst = rope_cache_ptr + blk * stride_rope_block + idx * stride_rope_token
-                            pos_src = raw_positions_ptr + tok * stride_raw_positions_row
-                            for axis in tl.static_range(3):
-                                tl.store(
-                                    pos_dst + axis * stride_rope_dim, tl.load(pos_src + axis * stride_raw_positions_dim)
-                                )
+        req_ok = (req >= 0) & (req < num_requests)
+        start = tl.load(query_start_loc_ptr + req, mask=req_ok, other=0)
+        end = tl.load(query_start_loc_ptr + req + 1, mask=req_ok, other=0)
+        span_ok = req_ok & (row >= start) & (row < end) & (end <= num_rows)
+        chunk_pos = tl.load(logical_positions_ptr + row, mask=span_ok, other=-1) - (row - start)
+        owner = tl.minimum(start + COMPRESS_RATIO - 1 - chunk_pos % COMPRESS_RATIO, end - 1)
+        if span_ok & (chunk_pos >= 0) & (row == owner):
+            tl.debug_barrier()
+            dims = tl.arange(0, HEAD_DIM)
+            state_cap = num_compressor_state_blocks * COMPRESSOR_STATE_SIZE
+            for off in range(tl.minimum(end - start, COMPRESSOR_STATE_SIZE)):
+                tok = end - 1 - off
+                dest = tl.load(raw_slots_ptr + tok).to(tl.int64)
+                if (dest >= 0) & (dest < state_cap):
+                    blk = dest // COMPRESSOR_STATE_SIZE
+                    idx = dest % COMPRESSOR_STATE_SIZE
+                    key_dst = compressor_state_cache_ptr + blk * stride_compressor_state_block
+                    key_src = raw_keys_ptr + tok * stride_raw_row
+                    tl.store(
+                        key_dst + idx * stride_compressor_state_token + dims * stride_compressor_state_dim,
+                        tl.load(key_src + dims * stride_raw_dim),
+                    )
+                    pos_dst = rope_cache_ptr + blk * stride_rope_block + idx * stride_rope_token
+                    pos_src = raw_positions_ptr + tok * stride_raw_positions_row
+                    for axis in tl.static_range(3):
+                        tl.store(pos_dst + axis * stride_rope_dim, tl.load(pos_src + axis * stride_raw_positions_dim))
 
 
 def try_qsa_compress_groups_norm_rope_store(
