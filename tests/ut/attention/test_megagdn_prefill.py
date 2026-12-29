@@ -94,6 +94,12 @@ class TestMegaGDNPrefill(unittest.TestCase):
         resolved = mg._resolve_prefill_tensors(m, meta, torch.device("cpu"), NS())
         assert resolved is not None
         self.assertTrue(torch.equal(resolved[0], torch.tensor([1, 2], dtype=torch.int32)))
+        with self.subTest("hybrid_decode_conv1d_fallback"), patch.object(mg, "is_megagdn_available", return_value=True):
+            dec_meta = mg.MegaGDNPrefillMeta(1, 4, 1, 5, 0, 1, True, False, torch.tensor([0, 4], dtype=torch.int32))
+            hm = NS(num_prefill_tokens=4, megagdn_meta=dec_meta, non_spec_decode_metadata=NS(causal_conv1d=NS()))
+            dec_fn = Mock()
+            self.assertIsNone(mg.prefill(layer3, x[:5], None, hm, NS(attn_metadata={}), dec_fn))
+            dec_fn.assert_not_called()
 
     def test_qwen4_tp2_square_out_proj_reduce_and_binding_fallback(self) -> None:
         for reduce in (True, False):

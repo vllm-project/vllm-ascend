@@ -355,6 +355,9 @@ def prefill(
     is_hybrid = meta.is_hybrid_decode or meta.is_hybrid_spec
     if meta.p_end > x.shape[0] or meta.d_end > x.shape[0] or (is_hybrid and run_native_decode_fn is None):
         return None
+    if meta.is_hybrid_decode and (dec_m := getattr(m, "non_spec_decode_metadata", None)) is not None:
+        if getattr(dec_m, "causal_conv1d", None) is not None:
+            return None
     prep = _prepare_layer_state(layer, x, is_hybrid_spec=meta.is_hybrid_spec)
     if prep is None:
         return None
