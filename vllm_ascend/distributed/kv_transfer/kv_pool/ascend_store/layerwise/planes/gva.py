@@ -8,7 +8,7 @@ from __future__ import annotations
 import time
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import chain
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -51,6 +51,16 @@ if TYPE_CHECKING:
 
 MEMCACHE_UNMATCHED_STATE = -3101
 MEMCACHE_UNMATCHED_KEY = -3102
+
+
+@dataclass
+class _CrossLayerReuse:
+    """Pages skipped by public save deduplication, valid for one group and step."""
+
+    committed: dict[str, list[int]] = field(default_factory=dict)
+    aliases: dict[int, int] = field(default_factory=dict)
+    leased: dict[int, int] = field(default_factory=dict)
+    written: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -221,6 +231,7 @@ class GvaDataPlane(LayerwiseDataPlane):
     def __init__(self, worker: LayerwiseKVPoolWorker):
         self._worker = worker
         self._temporary_save_keys: list[str] = []
+        self._cross_layer_reuse: dict[int, _CrossLayerReuse] = {}
 
     def group_object_layout(self, group_id: int) -> tuple[int, int]:
         worker = self._worker
@@ -248,6 +259,7 @@ class GvaDataPlane(LayerwiseDataPlane):
         step's snapshot, so it must complete before save allocation
         repoints the partial key at a fresh one.
         """
+        self._cross_layer_reuse.clear()
         self._prepare_load_gvas(requests)
         self._alloc_gvas_for_save(requests)
         return {}
@@ -259,6 +271,7 @@ class GvaDataPlane(LayerwiseDataPlane):
     def finish_sessions(self, *, writes_complete: bool = False) -> None:
         """Release temporary writes after the step's transfers end."""
         worker = self._worker
+        self._cross_layer_reuse.clear()
         keys, self._temporary_save_keys = self._temporary_save_keys, []
         if not keys:
             return
@@ -278,6 +291,30 @@ class GvaDataPlane(LayerwiseDataPlane):
                 logger.exception("Memcache temporary KV cleanup failed")
 
     # --- save path -----------------------------------------------------------
+
+    def _reuse_cross_layer_pages(
+        self, reuse: _CrossLayerReuse, block_ids: np.ndarray, local_saves: SharedBlockData | None
+    ) -> np.ndarray:
+        """Require a real local write or a current public read lease before skipping a private copy."""
+        candidates = set(block_ids.tolist())
+        if reuse.aliases and local_saves is not None and local_saves.block_gvas_arr is not None:
+            local = set(local_saves.block_gvas_arr.tolist())
+            reuse.written = {b: gva for b, gva in reuse.aliases.items() if b in candidates and gva in local}
+            candidates.difference_update(reuse.written)
+
+        keys = [key for key, ids in reuse.committed.items() if not candidates.isdisjoint(ids)]
+        for batch in self._worker._layerwise_key_batches(keys):
+            addresses = self._lease_load_gvas(batch)
+            if addresses is None:
+                continue
+            for key, address in zip(batch, addresses, strict=True):
+                # A key can disappear between probing the pool and taking its lease.
+                if 0 < address < MEMCACHE_SSD_HIT_GVA:
+                    for block_id in reuse.committed[key]:
+                        if block_id in candidates:
+                            reuse.leased[block_id] = address
+        candidates.difference_update(reuse.leased)
+        return np.asarray(sorted(candidates), dtype=np.int64)
 
     def allocate_temporary_saves(
         self, requests: list[ReqMeta], group_id: int, local_saves: SharedBlockData | None = None
@@ -308,6 +345,9 @@ class GvaDataPlane(LayerwiseDataPlane):
         if local_saves is not None:
             # PCP may have assigned only a subset of the public writes to this rank.
             block_ids = np.setdiff1d(block_ids, local_saves.block_ids_arr)
+        reuse = self._cross_layer_reuse.get(group_id)
+        if reuse is not None and block_ids.size:
+            block_ids = self._reuse_cross_layer_pages(reuse, block_ids, local_saves)
         if not block_ids.size:
             return None
 
@@ -337,7 +377,7 @@ class GvaDataPlane(LayerwiseDataPlane):
             return
         hash_strings: dict[BlockHash | str, str] = {}
         # A request can allocate a public key before the key is published.
-        public_allocated: set[str] = set()
+        public_allocated: dict[str, int] = {}
         for request in requests:
             if worker._save_disabled.is_set():
                 break
@@ -361,7 +401,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                 request.transfer.save_keys = []
 
     def _alloc_gvas_for_save_for_request(
-        self, requests: list[ReqMeta], hash_strings: dict[BlockHash | str, str], public_allocated: set[str]
+        self, requests: list[ReqMeta], hash_strings: dict[BlockHash | str, str], public_allocated: dict[str, int]
     ) -> bool | None:
         """Allocate per-group GVA on the worker side right before batch_copy.
 
@@ -483,6 +523,22 @@ class GvaDataPlane(LayerwiseDataPlane):
                 # SSD blocks on read.
                 missing_keys = worker._pool_keys_missing(candidate_keys)
                 missing_keys.difference_update(public_allocated)
+                if (
+                    len(missing_keys) < len(candidate_keys)
+                    and group_id in getattr(worker, "_restore_sources_by_group", ())
+                    and worker._uses_pcp_save_mask(group_id)
+                ):
+                    # Only full, hashed pages selected for this rank may alias a public key.
+                    full_end = min(num_hashes, request.target_token_len // effective_block_size)
+                    reuse = self._cross_layer_reuse.setdefault(group_id, _CrossLayerReuse())
+                    for index, key in zip(candidate_blocks, candidate_keys, strict=True):
+                        if index >= full_end or key in missing_keys:
+                            continue
+                        block_id = int(block_ids_by_group[index])
+                        if key in public_allocated:
+                            reuse.aliases[block_id] = public_allocated[key]
+                        else:
+                            reuse.committed.setdefault(key, []).append(block_id)
                 transfer_blocks = [
                     block_idx for block_idx, key in zip(candidate_blocks, candidate_keys) if key in missing_keys
                 ]
@@ -521,7 +577,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                         if gva > 0:
                             all_group_save_keys.append(key)
                             if block_idx < len(group_block_hashes):
-                                public_allocated.add(key)
+                                public_allocated[key] = gva
                     if worker.layerwise_offload and any(gva <= 0 for gva in transfer_gvas):
                         return False
 
@@ -634,6 +690,13 @@ class GvaDataPlane(LayerwiseDataPlane):
                     partial_blocks.append(ids[idx])
             if partial_blocks:
                 leased_gvas[np.isin(pages, partial_blocks)] = 0
+
+        # A current full-page lease supersedes the previous partial snapshot invalidated above.
+        reuse = self._cross_layer_reuse.get(group_id)
+        if reuse is not None:
+            for resolved, addresses in ((reuse.leased, leased_gvas), (reuse.written, written_gvas)):
+                if resolved:
+                    addresses[np.searchsorted(pages, list(resolved))] = list(resolved.values())
 
         missing = (leased_gvas == 0) & (written_gvas == 0)
         if missing.any():
