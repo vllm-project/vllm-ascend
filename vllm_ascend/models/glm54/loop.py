@@ -16,7 +16,7 @@ from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadata
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, map_window_slots, scaled_window_table
 from vllm_ascend.models.glm54.attention import Glm54HiSparseImpl, Glm54SFAMetadataBuilder, LoopAttentionImpl
-from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig
+from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig, window_cache_spec
 
 
 class DampGate(nn.Module):
@@ -109,7 +109,7 @@ def use_model_rope(positions, frequency, axes, dtype, layer_names: tuple[str, ..
 class Glm54WindowBackend(AscendSFABackend):
     @staticmethod
     def get_builder_cls():
-        # The window is device-resident and has no HiSparse swap state.
+        # The window stays local and has neither DCP shards nor HiSparse swap state.
         return Glm54SFAMetadataBuilder
 
 
@@ -170,11 +170,9 @@ class LoopKVCache(nn.Module, AttentionLayerBase):
         context[prefix] = self
 
     def get_attn_backend(self):
-        if isinstance(self.impl.source.impl, Glm54HiSparseImpl):
-            return Glm54WindowBackend
-        return self.impl.source.get_attn_backend()
+        return Glm54WindowBackend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig):
+    def _window_spec(self, vllm_config: VllmConfig):
         source = self.impl.source
         spec = source.get_kv_cache_spec(vllm_config)
         if isinstance(source.impl, Glm54HiSparseImpl):
@@ -192,8 +190,12 @@ class LoopKVCache(nn.Module, AttentionLayerBase):
             )
         return spec
 
+    def get_kv_cache_spec(self, vllm_config: VllmConfig):
+        return window_cache_spec(vllm_config, self._window_spec(vllm_config))
+
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> Glm54WindowLayerConfig:
-        config = SlidingWindowManager.layer_config(self.get_kv_cache_spec(vllm_config), sliding_window=self.impl.window)
+        spec = Glm54WindowLayerConfig.layout_spec(vllm_config, self._window_spec(vllm_config))
+        config = SlidingWindowManager.layer_config(spec, sliding_window=self.impl.window)
         return Glm54WindowLayerConfig(
             spec=config.spec,
             manager_config=config.manager_config,

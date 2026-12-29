@@ -499,9 +499,14 @@ class NPUModelRunner(GPUModelRunner):
         all_groups = (*self.attn_groups, *(getattr(self.speculator, "attn_groups", None) or ()))
         layers = self.compilation_config.static_forward_context
         num_blocks = self.kv_cache_config.num_blocks
+        groups = [g for batch in all_groups for g in batch]
+        if getattr(self.kv_cache_config, "hisparse_host_num_blocks", None) is not None:
+            from vllm_ascend.hisparse.binding import prepare_hisparse_zero_views
+
+            groups, layers = prepare_hisparse_zero_views(groups, layers)
         zeroer = AscendV2KVBlockZeroer(
             self.device,
-            attn_groups_iter=(g for groups in all_groups for g in groups),
+            attn_groups_iter=groups,
             kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=layers,
             num_blocks=num_blocks,
@@ -1697,9 +1702,10 @@ class NPUModelRunner(GPUModelRunner):
         ``async_scheduling_d2h_sync_handler`` on this method by qualified
         name, so renaming or inlining it silently drops the
         ``async_scheduling:d2h_sync_ms`` metric. Keep the yaml entry in
-        sync when refactoring (``test_provider_yaml_symbols_exist_in_current_vllm_ascend_source``
-        fails first). Retire the method together with its yaml entry once
-        the v2 model runner pipeline is stable.
+        sync when refactoring (``test_symbols_resolve`` in
+        ``tests/ut/observability/test_ms_metrics_hook_specs.py`` fails
+        first). Retire the method together with its yaml entry once the v2
+        model runner pipeline is stable.
         """
         self.num_computed_tokens_event.synchronize()
 

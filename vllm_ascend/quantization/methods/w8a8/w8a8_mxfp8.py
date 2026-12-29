@@ -35,7 +35,7 @@ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
-from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
+from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts, EplbExpertTensorList
 from vllm_ascend.quantization.nz import mxfp8_nz
 from vllm_ascend.quantization.utils import (
     DynamicMXQuantScaleAlg,
@@ -570,25 +570,22 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         if getattr(layer, "_deepgemm_mega_moe", None) is not None:
             return [layer.w13_weight, layer.w2_weight, layer.w13_weight_scale, layer.w2_weight_scale]
         if hasattr(layer, "cann_mega_moe_w13_weight_list"):
-            return [
-                layer.cann_mega_moe_w13_weight_list,
-                layer.cann_mega_moe_w2_weight_list,
-                layer.cann_mega_moe_w13_weight_scale_list,
-                layer.cann_mega_moe_w2_weight_scale_list,
-            ]
-        if not hasattr(layer, "w13_weight_list"):
+            w13, w2 = layer.cann_mega_moe_w13_weight_list, layer.cann_mega_moe_w2_weight_list
+            w13_scale, w2_scale = layer.cann_mega_moe_w13_weight_scale_list, layer.cann_mega_moe_w2_weight_scale_list
+        elif hasattr(layer, "w13_weight_list"):
+            w13, w2 = layer.w13_weight_list, layer.w2_weight_list
+            w13_scale, w2_scale = layer.w13_weight_scale_list, layer.w2_weight_scale_list
+        else:
             return [
                 layer.w13_weight.transpose(1, 2),
                 layer.w2_weight.transpose(1, 2),
                 layer.w13_weight_scale.transpose(1, 2),
                 layer.w2_weight_scale.transpose(1, 2),
             ]
-        return [
-            layer.w13_weight_list,
-            layer.w2_weight_list,
-            layer.w13_weight_scale_list,
-            layer.w2_weight_scale_list,
-        ]
+
+        # Gloo must reproduce the NZ cast used by _per_expert_nz_weights for both MegaMoE and GMM. Scales stay ND.
+        spec = mxfp8_nz()
+        return [EplbExpertTensorList(w13, spec), EplbExpertTensorList(w2, spec), w13_scale, w2_scale]
 
     def process_weights_after_loading(self, layer):
         """Process weights after loading for MXFP8 inference.

@@ -19,7 +19,7 @@ Startup keys (`runtime_config_path`, `runtime_config_hot_reload`, overlay dict) 
 | `report` | object | see below | Report content and truncation |
 | `detector` | object | see below | Detector sections + shared flags |
 
-Hot-reload is **startup-only** (`additional_config.runtime_config_hot_reload`); it is not a JSON field. Sync transport is fixed: **last-PP × all TP** use the merged due bus; other processes poll this JSON file. Finally, restoring a valid configuration with different contents takes effect on the next reload, even if the replacement preserves an older modification time.
+Hot-reload is **startup-only** (`additional_config.runtime_config_hot_reload`); it is not a JSON field. Sync transport is fixed: **last-PP × all TP** use the merged due bus; other processes poll this JSON file. In addition, restoring a valid configuration with different contents takes effect on the next reload, even if the replacement preserves an older modification time.
 
 ## actions
 
@@ -67,7 +67,7 @@ NPU `block_ids` are always included in report detail. Decoding token ids to text
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `level` | str \| int | `"basic"` | Active level for Ascend-owned MS Service Metric handlers: `basic` or `detail` (also `0`–`1`). `basic` keeps only low-overhead metrics on; `detail` additionally enables per-step and other more expensive metrics. Applied in this process on startup and on each accepted hot-reload, same moments as `ascend_log`. See [ms_service_metric.md](../ms_service_metric.md) for the level-picking rule and the file/endpoint channel warning. |
+| `level` | str \| int | `"basic"` | Active level for Ascend-owned MS Service Metric handlers: `basic` or `detail` (also `0`–`1`). `basic` keeps only low-overhead metrics on; `detail` additionally enables per-step and other more expensive metrics. Applied in this process on startup and on each accepted hot-reload, same moments as `ascend_log`. See [ms_service_metric.md](./ms_service_metric.md) for the level-picking rule and the file/endpoint channel warning. |
 
 Handlers record a metric when its declared level is less than or equal to this value. Metrics emitted by `ms_service_metric.provider_handlers` are not gated here.
 
@@ -98,11 +98,6 @@ Each nested detector section supports:
 | `len_low_threshold` | float | `1.4` | Length ratio at low rate |
 | `high_threshold` | float | `0.96` | High acceptance rate threshold |
 | `len_high_threshold` | float | `2.8` | Length ratio at high rate |
-
-Hard constraints: `low_threshold < high_threshold` and
-`len_low_threshold < len_high_threshold`. A config update that violates
-either is **rejected as a whole** at load / reload (previous values are
-kept, an error is logged, and the update is not half-applied).
 
 Per-req INFO short-log throttle is a fixed internal interval (2s), not a JSON field.
 
