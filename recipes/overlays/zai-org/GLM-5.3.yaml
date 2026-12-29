@@ -3,8 +3,9 @@ meta:
   date_updated: 2026-12-18
   supported_variants:
     ascend_950pr_8x: [default]
-    ascend_910b: [ascend_w8a8c8, bf16]
-    ascend_910c: [ascend_w8a8c8, bf16]
+    ascend_910b: [ascend_w8a8c8]
+    ascend_910c: [ascend_w8a8c8]
+    ascend_950dt: [ascend_w8a8c8_mxfp8, ascend_w4a4c8_mxfp4]
   hardware:
     ascend_950pr_8x: supported
     ascend_910b: supported
