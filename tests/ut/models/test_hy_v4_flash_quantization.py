@@ -227,14 +227,15 @@ class TestModelOwnedQuantization(TestCase):
                             -7, 7
                         ), torch.ones(1)
 
+                    def clipped(x, *, interleaved, alpha, limit, bias):
+                        self.assertEqual((interleaved, alpha, bias), (False, 1.0, 0.0))
+                        g, u = x.chunk(2, -1)
+                        return torch.nn.functional.silu(g.clamp(max=limit)) * u.clamp(-limit, limit)
+
                     with (
                         patch.object(method, "apply_gmm1", return_value=hidden.clone()),
                         patch.object(method, "apply_act_quant", side_effect=lambda _, x: (x, torch.ones(1))) as quant,
-                        patch.object(
-                            moe.torch_npu,
-                            "npu_swiglu",
-                            side_effect=lambda x: torch.nn.functional.silu(x.chunk(2, -1)[0]) * x.chunk(2, -1)[1],
-                        ),
+                        patch.object(moe.torch_npu, "npu_clipped_swiglu", side_effect=clipped, create=True),
                         patch.object(moe.torch_npu, "npu_swiglu_mx_quant", side_effect=fused, create=True) as fusion,
                     ):
                         actual, _ = method.apply_gmm1_act_quant(inputs)

@@ -380,10 +380,15 @@ class TestHYV4Flash(unittest.TestCase):
                         gate, up = value.chunk(2, -1)
                         return torch.nn.functional.silu(gate) * up
 
+                    def clipped_silu(value, *, interleaved, alpha, limit, bias):
+                        self.assertEqual((interleaved, alpha, bias), (False, 1.0, 0.0))
+                        gate, up = value.chunk(2, -1)
+                        return torch.nn.functional.silu(gate.clamp(max=limit)) * up.clamp(-limit, limit)
+
                     expected = silu(torch.tensor([[10.0, -20.0, 10.0, -10.0]], dtype=torch.bfloat16))
                     with (
                         patch.object(scheme, "apply_gmm1", return_value=values),
-                        patch("torch_npu.npu_swiglu", side_effect=silu, create=True),
+                        patch("torch_npu.npu_clipped_swiglu", side_effect=clipped_silu, create=True),
                         patch.object(scheme, "apply_act_quant", side_effect=lambda _, x: (x, None)),
                         patch.object(scheme, "apply_gmm2", side_effect=lambda _, x, scale: x),
                     ):
