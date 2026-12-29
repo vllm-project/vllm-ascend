@@ -1133,7 +1133,7 @@ def test_shutdown_keeps_direct_send_dependencies_alive_until_async_get_settles(f
     else:
         worker.close()
     if vllm_version_is("0.36.0"):
-        assert order == ["get", "send"]
+        assert order == ["get", "send", "control_close"]
     else:
         worker._producer_pushes.abort_retries.assert_called_once()
         assert worker._release_preserved_reservations.call_args_list == [call(record) for record in aborted]
