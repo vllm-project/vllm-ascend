@@ -245,7 +245,7 @@ def test_paired_metadata_npugraph_replays_updated_inputs():
             for builder, table in zip(builders, device_tables)
         )
         finalizers.finalize()
-        return tuple(owner.slot_mapping for owner in metadata)
+        return metadata
 
     def torch_reference():
         requests = torch.searchsorted(offsets[1:], torch.arange(rows, dtype=torch.int32), right=True).int()
@@ -267,7 +267,7 @@ def test_paired_metadata_npugraph_replays_updated_inputs():
                 storage_block_size=builder.storage_block_size,
                 compress_ratio=builder.compress_ratio,
                 circular_buffer_size=builder.kv_cache_spec.block_size,
-            )[3]
+            )
             for builder, table in zip(builders, tables)
         )
 
@@ -275,14 +275,17 @@ def test_paired_metadata_npugraph_replays_updated_inputs():
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph, capture_error_mode="thread_local", auto_dispatch_capture=True):
-        captured_slots = build_pair()
-    for output, builder in zip(captured_slots, builders):
-        assert output.data_ptr() == builder.slot_mapping_buffer.data_ptr()
+        captured = build_pair()
+    for owner, builder in zip(captured, builders):
+        for field in ("token_to_req", "logical_positions", "slot_mapping"):
+            assert getattr(owner, field).data_ptr() == getattr(builder, f"{field}_buffer").data_ptr()
 
     def check_replay(expected):
         graph.replay()
-        for output, reference in zip(captured_slots, expected):
-            torch.testing.assert_close(output.cpu(), reference, atol=0, rtol=0)
+        for owner, reference in zip(captured, expected):
+            fields = ("token_to_req", "logical_positions", "slot_mapping")
+            for field, expected_tensor in zip(fields, (reference[0], reference[1], reference[3])):
+                torch.testing.assert_close(getattr(owner, field).cpu(), expected_tensor, atol=0, rtol=0)
 
     initial = torch_reference()
     check_replay(initial)
@@ -291,15 +294,22 @@ def test_paired_metadata_npugraph_replays_updated_inputs():
     offsets[1:3] += 2
     device_offsets.copy_(offsets)
     moved = torch_reference()
-    assert all(not torch.equal(after, before) for after, before in zip(moved, initial))
+    assert all(not torch.equal(after[0], before[0]) for after, before in zip(moved, initial))
     check_replay(moved)
+
+    # Update sequence lengths in place to exercise coordinate recomputation.
+    lengths.add_(4)
+    device_lengths.copy_(lengths)
+    extended = torch_reference()
+    assert all(not torch.equal(after[1], before[1]) for after, before in zip(extended, moved))
+    check_replay(extended)
 
     # Remap both owners on the same graph. Keep each captured input address.
     for table, device_table, shift in zip(tables, device_tables, (10, 20)):
         table.add_(shift)
         device_table.copy_(table)
     remapped = torch_reference()
-    assert all(not torch.equal(after, before) for after, before in zip(remapped, moved))
+    assert all(not torch.equal(after[3], before[3]) for after, before in zip(remapped, extended))
     check_replay(remapped)
 
 
