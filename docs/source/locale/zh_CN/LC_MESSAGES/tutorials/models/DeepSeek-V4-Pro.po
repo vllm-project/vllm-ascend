@@ -1402,6 +1402,31 @@ msgstr ""
 " Fused MC2 | EP 开关 | FC | DSA-CP (MRv1) / PCP (MRv2) |"
 
 msgid ""
+"| Short Sequence / High Throughput | Prefill Pool | 32 (2 A3 nodes) | 2 | 1 | 16 | 4096 | 150000 | 5 | On | On | On | PCP=8 |"
+msgstr "| 短序列 / 高吞吐 | Prefill 池 | 32 (2 个 A3 节点) | 2 | 1 | 16 | 4096 | 150000 | 5 | On | On | On | PCP=8 |"
+
+msgid ""
+"| Short Sequence / High Throughput | Decode Pool | 32 (2 A3 nodes) | 2 | 16 | 30 | 180 | 150000 | 5 | Off | On | Off | PCP=1 |"
+msgstr "| 短序列 / 高吞吐 | Decode 池 | 32 (2 个 A3 节点) | 2 | 16 | 30 | 180 | 150000 | 5 | Off | On | Off | PCP=1 |"
+
+msgid ""
+"| Long Context (~1M Input, Reference) | Prefill Pool | 32 (2 A3 nodes) | 16 | 2 | 2 | 4096 | 1048576 | 5 | Off | On | On | PCP=1 |"
+msgstr "| 长上下文（约 1M 输入，参考） | Prefill 池 | 32 (2 个 A3 节点) | 16 | 2 | 2 | 4096 | 1048576 | 5 | Off | On | On | PCP=1 |"
+
+msgid ""
+"| Long Context (~1M Input, Reference) | Decode Pool | 32 (2 A3 nodes) | 16 | 2 | 2 | 16 | 1048576 | 5 | Off | On | Off | PCP=1 |"
+msgstr "| 长上下文（约 1M 输入，参考） | Decode 池 | 32 (2 个 A3 节点) | 16 | 2 | 2 | 16 | 1048576 | 5 | Off | On | Off | PCP=1 |"
+
+msgid ""
+"| Long Context (~1M Input) | Prefill Pool | 32 (4 950DT nodes, 2 instances) | 1 | 1 | 16 | 8192 | 1048576 | 5 | Off | On | Off | PCP=8 |"
+msgstr "| 长上下文（约 1M 输入） | Prefill 池 | 32 (4 个 950DT 节点, 2 个实例) | 1 | 1 | 16 | 8192 | 1048576 | 5 | Off | On | Off | PCP=8 |"
+
+msgid ""
+"| Long Context (~1M Input) | Decode Pool | 32 (4 950DT nodes) | 1 | 32 | 32 | 512 | 1048576 | 5 | Off | On | Off | PCP=1 |"
+msgstr "| 长上下文（约 1M 输入） | Decode 池 | 32 (4 个 950DT 节点) | 1 | 32 | 32 | 512 | 1048576 | 5 | Off | On | Off | PCP=1 |"
+
+
+msgid ""
 "- **Quantization algorithm**: The weights and activations use the MXFP4/MXFP8 microscaling formats. Each tensor is divided into blocks of 32 elements, and each block shares a single scaling factor obtained with symmetric min-max calibration on a mixed calibration dataset. Block-wise scaling adapts to the local dynamic range of each tensor, so the quantization error is far lower than that of uniform INT4 quantization.\n"
 "- **C8 (FP8 KV cache)**: C8 is a dynamic quantization applied to the KV cache during inference. On 950PR&950DT products, the KV cache is quantized to FP8 (not INT8). It is unrelated to the parameters stored in the weight checkpoint and is controlled only by the serving configuration. DeepSeek-V4-Flash and DeepSeek-V4-Pro share exactly the same C8 scheme:\n"
 "    - **Attention KV cache** (FP8 by default on 950PR&950DT products; switch back to BF16 with `--kv-cache-dtype bfloat16`): the compressed KV latent, which serves as both K and V, is dynamically quantized per 64-element tile to FP8 (E4M3) with a shared E8M0 scale per tile; the RoPE part of the KV cache stays in BF16, and Q is not quantized.\n"
