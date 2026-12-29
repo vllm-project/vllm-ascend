@@ -1,0 +1,8 @@
+pr: 27738
+entries:
+  - category: performance
+    text: >-
+      HiSparse decode reduces padding-related resolver and cache refill overhead
+      by reusing aligned workspaces while preserving attention's logical TopK.
+      Eligible workspace geometry is selected automatically, with the existing
+      fallback retained for unsupported layouts.
