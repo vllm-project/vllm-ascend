@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""DSV4.1-Flash A3 KV pool case: single-node DP4 x TP4 memcache colocation."""
+"""DSV4.1-Flash A3 KV pool case: single-node DP4 x TP4 memcache colocation on the HBM -> DRAM -> SSD pool."""
 
 from __future__ import annotations
 
 import os
+import shutil
 from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -17,6 +19,7 @@ from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager
 from tests.e2e.conftest import DPVllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
+    assert_memcache_ssd_tier3,
     build_pool_accuracy_prompt,
     expected_pool_hit_tokens,
     extract_pool_answer,
@@ -51,18 +54,41 @@ MEMCACHE_ENV = {
     },
 }
 
+# Host DRAM reserved for the UBSIO write cache in front of the local-disk SSD tier.
+MEMCACHE_UBSIO_MEM_GB = 5
 
-def _build_memcache_config() -> MemcacheKVPoolConfig:
+
+def _build_memcache_config(underfs_root: str, metrics_url: str) -> MemcacheKVPoolConfig:
+    config = {
+        "meta": {
+            **MEMCACHE_ENV["meta"],
+            "ock.mmc.meta_service.metrics_url": metrics_url,
+            # Promote SSD-only keys back to DRAM before the load returns.
+            "ock.mmc.storage.prefetch.enabled": True,
+            "ock.mmc.storage.pending_wait.timeout": 30000,
+        },
+        "local": {
+            **MEMCACHE_ENV["local"],
+            "ock.mmc.local_service.storage.enabled": True,
+            "ubsio.mem.size_in_gb": MEMCACHE_UBSIO_MEM_GB,
+            "ubsio.wcache.evict_water_level": 0,
+            "ubsio.underfs.file_system_type": "local",
+            "ubsio.underfs.root_path": underfs_root,
+        },
+    }
     return MemcacheKVPoolConfig(
         meta_service_port=get_open_port(),
         config_store_port=get_open_port(),
-        config=MEMCACHE_ENV,
-        standalone_dram_size="96GB",  # 16 workers x 6GB
+        config=config,
+        # DSV4.1's measured 64K pool payload is a few hundred MiB, so this tier
+        # leaves the perf working set resident while the pressure loop can still
+        # overflow it to SSD.
+        standalone_dram_size="16GB",
     )
 
 
 @contextmanager
-def _colocation_leg(use_pool: bool, case_name: str):
+def _colocation_leg(use_pool: bool, case_name: str, underfs_root: str, metrics_url: str):
     with ExitStack() as stack:
         kwargs: dict[str, Any] = dict(
             data_parallel_size=4,
@@ -84,12 +110,15 @@ def _colocation_leg(use_pool: bool, case_name: str):
             engram_config={"cpu_offload": True, "dp_shared_memory": True},
         )
         if use_pool:
-            manager = stack.enter_context(SingleNodeMemcacheManager(_build_memcache_config(), case_name))
+            manager = stack.enter_context(
+                SingleNodeMemcacheManager(_build_memcache_config(underfs_root, metrics_url), case_name)
+            )
             stack.enter_context(patch.dict(os.environ, manager.server_envs))
             kwargs["kv_transfer_config"] = {
-                "kv_connector": "AscendStoreConnector",
-                "kv_role": "kv_both",
-                "kv_connector_extra_config": {
+            "kv_connector": "AscendStoreConnector",
+            "kv_role": "kv_both",
+            "kv_load_failure_policy": "fail",
+            "kv_connector_extra_config": {
                     "backend": "memcache",
                     "lookup_rpc_port": "1",
                     "use_layerwise": False,
@@ -124,7 +153,10 @@ def _colocation_leg(use_pool: bool, case_name: str):
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_dsv41_flash_memcache_colocation() -> None:
+def test_dsv41_flash_memcache_colocation(tmp_path: Path) -> None:
+    underfs_root = str(tmp_path / "underfs")
+    os.makedirs(underfs_root, exist_ok=True)
+    metrics_url = f"http://127.0.0.1:{get_open_port()}"
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(DSV41_MODEL), trust_remote_code=True)
     prefix = build_pool_accuracy_prompt(tokenizer, COLOCATION_PROMPT_TOKENS, COLOCATION_MAX_MODEL_LEN, secret="7391")
 
@@ -146,27 +178,48 @@ def test_dsv41_flash_memcache_colocation() -> None:
             # Pool-side reusable tokens: whole pages minus the trailing page the
             # engine never exposes.
             min_hit_tokens=expected_pool_hit_tokens(len(prefix), COLOCATION_LCM_BLOCK_SIZE),
+            max_tokens=SECRET_ACC_MAX_TOKENS,
             answer_secret="7391",
             tag="nightly-dsv41-flash-colocation",
         )
         summary["hit_outputs"] = summary["hit_outputs"][:1]
         return summary
 
-    run_pool_ab(
-        case_name="nightly_dsv41_flash_memcache_colocation",
-        pool_first=True,
-        build_leg=_colocation_leg,
-        accuracy=accuracy,
-        hit=hit,
-        prompt_ids=prefix,
-        token_identity=False,
-        acceptance_ratio=None,
-        # Perf: 64K tokens per request, both legs reuse the same 59,008-token
-        # prefix (90.04%) and recompute the same unique tail. The seed ends one
-        # page after the prefix so the pool's last reusable page sits at the
-        # shared boundary.
-        perf_prompt_tokens=COLOCATION_PERF_PROMPT_TOKENS,
-        perf_shared_tokens=COLOCATION_PERF_SHARED_TOKENS,
-        perf_seed_block_tokens=COLOCATION_SEED_BLOCK_TOKENS,
-        perf_assert_equal_hits=True,
-    )
+    def verify_tier3(runner: Any) -> None:
+        assert_memcache_ssd_tier3(
+            runner,
+            metrics_url=metrics_url,
+            underfs_root=underfs_root,
+            prompt_tokens=COLOCATION_PROMPT_TOKENS,
+            readback_prompt_ids=prefix,
+            expected_hit_tokens=expected_pool_hit_tokens(len(prefix), COLOCATION_LCM_BLOCK_SIZE),
+            replicas=COLOCATION_REPLICAS,
+            answer_secret="7391",
+            max_tokens=SECRET_ACC_MAX_TOKENS,
+            max_pressure_prompts=64,
+            tag="nightly-dsv41-flash-colocation",
+        )
+
+    try:
+        run_pool_ab(
+            case_name="nightly_dsv41_flash_memcache_colocation",
+            pool_first=True,
+            build_leg=lambda use_pool, name: _colocation_leg(use_pool, name, underfs_root, metrics_url),
+            accuracy=accuracy,
+            hit=hit,
+            prompt_ids=prefix,
+            token_identity=False,
+            acceptance_ratio=None,
+            # Perf: 64K tokens per request, both legs reuse the same 59,008-token
+            # prefix (90.04%) and recompute the same unique tail. The seed ends one
+            # page after the prefix so the pool's last reusable page sits at the
+            # shared boundary.
+            perf_prompt_tokens=COLOCATION_PERF_PROMPT_TOKENS,
+            perf_shared_tokens=COLOCATION_PERF_SHARED_TOKENS,
+            perf_seed_block_tokens=COLOCATION_SEED_BLOCK_TOKENS,
+            wave_hits=True,
+            perf_assert_equal_hits=True,
+            after_perf=verify_tier3,
+        )
+    finally:
+        shutil.rmtree(underfs_root, ignore_errors=True)
