@@ -1,0 +1,31 @@
+--- a/vllm_ascend/attention/attention_c8_mxfp.py
++++ b/vllm_ascend/attention/attention_c8_mxfp.py
+@@ -720,6 +720,13 @@
+         # cann_ops_transformer delivery signature (verified on-device): the
+         # allocating wrapper is capture-safe under npugraph_ex (ops-transformer
+         # golden tests capture exactly this call, GRAPH_PATH=7).
++        if (torch.npu.is_current_stream_capturing() and max_seqlen_q == 6 and layout_q_descale == "N2TGD" and mask_mode == 3
++                and self.scale == 0.0625 and self.num_kv_heads == 1 and self.num_heads == 16):
++            from decode_mx_attention import run
++            dense = run(quant_query, key, value, query_scale, key_scale, value_scale,
++                        attn_metadata.block_tables, cu_seqlens_q, seqused_kv, self._qfa_int8_mask(attn_metadata), qfa_metadata)
++            if dense is not None:
++                return dense
+         result = quant_flash_attn(
+             quant_query,
+             key,
+@@ -826,6 +833,14 @@
+         # Both operators have to agree on the q scale layout: it is what
+         # picks the kernel, and the metadata plan is computed for that kernel.
+         query_scale, layout_q_descale = self._qfa_query_scale_for_layout(query_scale, max_seqlen_q)
++
++        if (max_seqlen_q == 6 and num_tokens == 6 * seqused_kv.numel()
++                and cu_seqlens_q.numel() == seqused_kv.numel() + 1
++                and torch.npu.is_current_stream_capturing()):
++            from decode_mx_attention import pad_verify
++            cu_seqlens_q, seqused_kv = pad_verify(
++                self._qfa_step_cache(attn_metadata), cu_seqlens_q, seqused_kv, num_tokens
++            )
+
+         qfa_metadata = self._get_qfa_metadata(
+             attn_metadata,
