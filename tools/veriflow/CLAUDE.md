@@ -27,7 +27,7 @@ python3 run_veriflow.py -c evalscope_benchmarks --download-dataset all [--force]
 
 ## Architecture
 
-```
+```text
 run_veriflow.py → veriflow.cli → VeriflowOrchestrator (orchestrator.py)
                         │
    per case:  serve model (VLLMServerManager → NodeManager: local | SSH)
@@ -40,6 +40,7 @@ run_veriflow.py → veriflow.cli → VeriflowOrchestrator (orchestrator.py)
 ```
 
 **Module layout** (`veriflow/`):
+
 - `config.py` — dataclasses (`NodeConfig`, `ModelConfig`, `DatasetConfig`, `SpecMethod`, `Criterion`, `TestCase`, `Project`, `VeriflowConfig`, `MooncakeMaster`), `TestTool`/`Operator` enums, `SPEC_METHOD_MAP`, YAML loader (`load_config`). One config file = one project.
 - `env_utils.py` — `source_ascend_env()`, `build_node_env()` (ensure vllm on PATH).
 - `nodes.py` — `NodeManager`: local subprocess lifecycle AND cross-node SSH lifecycle (start/stop/health). The single transport interface. Also the startup-hygiene helpers: `kill_stale_serve_processes()` (stale `vllm serve` / `VLLM::*` / sglang) and `clear_torch_aot_compile_cache()` (torch AOT compile cache contents), local or over SSH, plus `detect_stale_serve_processes()` — the pgrep-only DETECTION counterpart (no kill, returns the stale process lines) used by the startup guard when `--cleanup` is not passed. Also `redact_env()` (secret-looking values → `<redacted>`) — used by the serve-startup env log lines and the report's env-config section/JSON.
@@ -102,7 +103,6 @@ When configured, the per-case DRAM/SSD 命中率 are collected PREFERENTIALLY fr
 ### Server reuse across test cases
 
 When consecutive **single-node** cases share the same *serve signature* — same node + identical `vllm serve` command (model, merged vllm flags, spec method) — the orchestrator keeps the running server warm and reuses it for the next case instead of stopping and re-starting (which reloads the model). The server is stopped only when the signature changes, a multinode/PD case runs, or the run ends. This avoids the slow model-load warmup on every case; e.g. a 3-case sweep over input/output lengths on one model starts the server once. (Multinode/PD cases manage their own servers and don't participate in reuse.)
-
 
 ### Accuracy tool: evalscope
 
@@ -233,7 +233,8 @@ mbpp_plus executes generated code during scoring — sandbox via the case's
 `evalscope_args.sandbox` flag, needs Docker + `ms_enclave`, otherwise runs locally). `--dry-run` prints the actual
 `evalscope eval` command (side-effect free — a missing raw store is only
 reported, never fetched):
-```
+
+```text
 python3 run_veriflow.py -c evalscope_benchmarks --dry-run
 python3 run_veriflow.py -c evalscope_benchmarks --dry-run --test-case acc-gsm8k
 ```
@@ -267,7 +268,8 @@ veriflow normalizes into flat canonical metrics — `output_throughput`,
 `avg_input/output_tokens`, `duration_s` — also addressable as
 `<dataset>.<metric>`. Streaming (default) yields ttft/tpot/itl. See the
 `perf-gsm8k` case in `config/evalscope_benchmarks.yaml`:
-```
+
+```text
 python3 run_veriflow.py -c evalscope_benchmarks --test-case perf-gsm8k
 ```
 
@@ -385,7 +387,8 @@ must run with prefix caching enabled (`vllm.enable_prefix_caching`, default
 on in 0.19.x). `--dry-run` prints BOTH phase commands. See
 `config/prefix_repeat_example.yaml` (two cases on the CPU smoke model:
 single-prefix dp=1, and prefix_num=4/dp=4 with a warmup-hit criterion):
-```
+
+```text
 python3 run_veriflow.py -c prefix_repeat_example --dry-run
 python3 run_veriflow.py -c prefix_repeat_example --test-case prefix-rr90-dp1
 ```
@@ -395,4 +398,3 @@ python3 run_veriflow.py -c prefix_repeat_example --test-case prefix-rr90-dp1
 - Smoke-test model: `Qwen/Qwen3-0.6B` (online pull; local CPU smoke alternative `/mnt/d/models/Qwen3-0.6B`)
 - spec_bench dataset: `datasets/spec_bench/question.jsonl` (480 prompts, JSONL with `question_id/category/turns`).
 - Raw dataset store: `datasets/<task>/` (original repo files, auto-downloaded on first use; gitignored).
-

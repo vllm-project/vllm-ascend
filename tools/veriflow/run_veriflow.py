@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Veriflow entry point. Usage: python run_veriflow.py -c project1"""
+
 import os
 import sys
 

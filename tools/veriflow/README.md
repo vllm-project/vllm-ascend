@@ -15,7 +15,7 @@ VeriFlow 支持预先定义测试用例列表，然后运行精度 / 性能 / �
 
 ## 整体流程
 
-```
+```text
 run_veriflow.py → veriflow.cli → VeriflowOrchestrator (orchestrator.py)
                         │
    每个测试用例：  启动模型服务（VLLMServerManager → NodeManager：本地 | SSH）
@@ -227,17 +227,17 @@ test_cases:
 **DRAM / SSD——数据源按优先级选择**：配置了顶层 `mooncake_master:` 时**优先**取 Mooncake master 自身 `/metrics` 的计数器差值（许多 vLLM 构建不在自身 `/metrics` 暴露 Mooncake 层计数器——不配 master 这些就采不到，DRAM/SSD 显示 `-`）；否则按本用例哪个 tier 暴露了非零差值判定活跃 connector（仅实际在用的 connector 才会发射这些计数器）。tier 命中占比统一乘以**外部命中率**（即"下降到 connector 缓存的查询份额"）：
 
 - **配置了 `mooncake_master:`（优先）**——数据源为 master 自身 `/metrics`（master 是全局服务，差值覆盖用例窗口内连接它的全部引擎）：
-  - **DRAM 命中率** = `mem_cache_hit_nums_ / total_get_nums_ × 外部命中率`（master 未暴露 `total_get_nums_` 时分母取 `mem_cache_hit_nums_ + file_cache_hit_nums_`，此时 DRAM+SSD 恰好完全切分外部命中率）
-  - **SSD 命中率** = `file_cache_hit_nums_ / total_get_nums_ × 外部命中率`（分母同上）
+    - **DRAM 命中率** = `mem_cache_hit_nums_ / total_get_nums_ × 外部命中率`（master 未暴露 `total_get_nums_` 时分母取 `mem_cache_hit_nums_ + file_cache_hit_nums_`，此时 DRAM+SSD 恰好完全切分外部命中率）
+    - **SSD 命中率** = `file_cache_hit_nums_ / total_get_nums_ × 外部命中率`（分母同上）
 - **接 Mooncake**：
-  - **DRAM 命中率** = `mem_cache_hit_nums_ / total_get_nums_ × 外部命中率`
-  - **SSD 命中率** = `file_cache_hit_nums_ / total_get_nums_ × 外部命中率`
+    - **DRAM 命中率** = `mem_cache_hit_nums_ / total_get_nums_ × 外部命中率`
+    - **SSD 命中率** = `file_cache_hit_nums_ / total_get_nums_ × 外部命中率`
 - **接 Memcache**：
-  - **DRAM 命中率** = `memcache_get_hits_dram_total / (memcache_get_hits_dram_total + memcache_get_hits_ssd_total) × 外部命中率`
-  - **SSD 命中率** = `memcache_get_hits_ssd_total / (memcache_get_hits_dram_total + memcache_get_hits_ssd_total) × 外部命中率`
+    - **DRAM 命中率** = `memcache_get_hits_dram_total / (memcache_get_hits_dram_total + memcache_get_hits_ssd_total) × 外部命中率`
+    - **SSD 命中率** = `memcache_get_hits_ssd_total / (memcache_get_hits_dram_total + memcache_get_hits_ssd_total) × 外部命中率`
 - **接 UCM**（`cache_lookup_hit_blocks_total` 与 `posix_lookup_hit_blocks_total` 均为多个 engine 相加）：
-  - **DRAM 命中率** = `cache_lookup_hit_blocks_total / (cache_lookup_hit_blocks_total + posix_lookup_hit_blocks_total) × 外部命中率`
-  - **SSD 命中率** = `posix_lookup_hit_blocks_total / (cache_lookup_hit_blocks_total + posix_lookup_hit_blocks_total) × 外部命中率`
+    - **DRAM 命中率** = `cache_lookup_hit_blocks_total / (cache_lookup_hit_blocks_total + posix_lookup_hit_blocks_total) × 外部命中率`
+    - **SSD 命中率** = `posix_lookup_hit_blocks_total / (cache_lookup_hit_blocks_total + posix_lookup_hit_blocks_total) × 外部命中率`
 
 某项分母差值为 0（该 connector 计数器在当前服务器不存在，或本用例无此类活动）时，对应比率记为 `-`（不可测量），绝不会显示误导性的 0%——真正的 0 命中/N 查询会算出 `0.0%`，与此不同。在线模型服务不暴露 `/metrics`，HBM/外部/DRAM/SSD 均为 `-`。
 
@@ -619,7 +619,7 @@ python3 run_veriflow.py -c external_server_example --limit 8
 
 ## 项目结构
 
-```
+```text
 run_veriflow.py / run_veriflow.sh   # CLI 入口
 veriflow/
   config.py        # 数据类 + YAML 加载器（NodeConfig、TestCase、Project、deploy 类型等）

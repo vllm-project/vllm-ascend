@@ -25,6 +25,7 @@ the configured ``dataset_path`` points at raw parquet instead, we derive
 a JSONL (all columns preserved) into the out-of-repo cache and hand that
 to the tool.
 """
+
 from __future__ import annotations
 
 import glob
@@ -46,7 +47,8 @@ _DATA_EXTS = (".parquet", ".json", ".jsonl", ".csv", ".tsv")
 def veriflow_cache_dir() -> str:
     """Out-of-repo cache root: ``$VERIFLOW_CACHE_DIR`` or ``~/.cache/veriflow``."""
     cache = os.environ.get("VERIFLOW_CACHE_DIR") or os.path.expanduser(
-        os.path.join("~", ".cache", "veriflow"))
+        os.path.join("~", ".cache", "veriflow")
+    )
     os.makedirs(cache, exist_ok=True)
     return cache
 
@@ -154,36 +156,50 @@ def download_raw_snapshot(repo_id: str, task: str) -> Optional[str]:
         with _LoggingGuard():
             from modelscope import dataset_snapshot_download
     except ImportError:
-        logger.warning("[dataset_store] modelscope not installed; cannot "
-                       "download raw dataset %s", repo_id)
+        logger.warning(
+            "[dataset_store] modelscope not installed; cannot download raw dataset %s",
+            repo_id,
+        )
         return None
     tmp_cache = os.path.join(veriflow_cache_dir(), "downloads", task)
     os.makedirs(tmp_cache, exist_ok=True)
     try:
-        logger.info("[dataset_store] downloading raw dataset '%s' -> datasets/%s "
-                    "(first use only; cached afterwards)", repo_id, task)
+        logger.info(
+            "[dataset_store] downloading raw dataset '%s' -> datasets/%s "
+            "(first use only; cached afterwards)",
+            repo_id,
+            task,
+        )
         snapshot_root = dataset_snapshot_download(repo_id, cache_dir=tmp_cache)
     except Exception as e:
-        logger.warning("[dataset_store] raw snapshot download failed for %s: %s",
-                       repo_id, e)
+        logger.warning(
+            "[dataset_store] raw snapshot download failed for %s: %s", repo_id, e
+        )
         return None
     dest = raw_store_dir(task)
     try:
         _install_snapshot(repo_id, snapshot_root, dest)
     except Exception as e:
-        logger.warning("[dataset_store] failed installing snapshot of %s into %s: %s",
-                       repo_id, dest, e)
+        logger.warning(
+            "[dataset_store] failed installing snapshot of %s into %s: %s",
+            repo_id,
+            dest,
+            e,
+        )
         return None
     if _has_data_files(dest):
         return dest
-    logger.warning("[dataset_store] snapshot of %s installed at %s but contains no "
-                   "data files", repo_id, dest)
+    logger.warning(
+        "[dataset_store] snapshot of %s installed at %s but contains no data files",
+        repo_id,
+        dest,
+    )
     return None
 
 
-def ensure_raw_dataset(task: str, repo_id: Optional[str] = None,
-                       download: bool = True,
-                       force: bool = False) -> tuple[Optional[str], str]:
+def ensure_raw_dataset(
+    task: str, repo_id: Optional[str] = None, download: bool = True, force: bool = False
+) -> tuple[Optional[str], str]:
     """Resolve the *local raw* source for one evalscope task.
 
     Resolution order:
@@ -208,22 +224,29 @@ def ensure_raw_dataset(task: str, repo_id: Optional[str] = None,
         shutil.rmtree(store)
     if _has_data_files(store):
         if repo_id:
-            return store, (f"raw store (existing): {store} — shadows repo id "
-                           f"'{repo_id}'; delete the store to re-download")
+            return store, (
+                f"raw store (existing): {store} — shadows repo id "
+                f"'{repo_id}'; delete the store to re-download"
+            )
         return store, f"raw store (existing): {store}"
 
     repo = repo_id or default_repo_id(task)
     if repo:
         if not download:
-            return None, (f"raw store missing; would download '{repo}' into "
-                          f"{store} on first run")
+            return None, (
+                f"raw store missing; would download '{repo}' into {store} on first run"
+            )
         path = download_raw_snapshot(repo, task)
         if path:
             return path, f"raw store (downloaded from '{repo}'): {path}"
-        return None, (f"raw snapshot download from '{repo}' failed; falling "
-                      "back to evalscope built-in remote dataset id")
-    return None, (f"no local raw store at {store} and no repo id known for "
-                  "task; using evalscope built-in remote dataset id")
+        return None, (
+            f"raw snapshot download from '{repo}' failed; falling "
+            "back to evalscope built-in remote dataset id"
+        )
+    return None, (
+        f"no local raw store at {store} and no repo id known for "
+        "task; using evalscope built-in remote dataset id"
+    )
 
 
 # ---------------------------------------------------------------------- #
@@ -249,15 +272,17 @@ def parquet_to_jsonl(parquet_paths: list[str], out_path: str) -> int:
 
 def _list_parquet(dir_path: str, indent: str = "  ") -> str:
     """Human-readable listing of parquet files under a raw store dir."""
-    files = sorted(glob.glob(os.path.join(dir_path, "**", "*.parquet"),
-                             recursive=True))
+    files = sorted(glob.glob(os.path.join(dir_path, "**", "*.parquet"), recursive=True))
     return "\n".join(f"{indent}{os.path.relpath(f, dir_path)}" for f in files[:20])
 
 
-def resolve_perf_corpus(dataset_path: str, subset: Optional[str],
-                        split: Optional[str],
-                        derive: bool = True,
-                        download: bool = True) -> tuple[Optional[str], str]:
+def resolve_perf_corpus(
+    dataset_path: str,
+    subset: Optional[str],
+    split: Optional[str],
+    derive: bool = True,
+    download: bool = True,
+) -> tuple[Optional[str], str]:
     """Resolve a perf ``dataset_path`` into a file the perf tool can read.
 
     - ``.jsonl/.json/.txt/.csv`` file -> used as-is (user-prepared corpus);
@@ -297,9 +322,10 @@ def resolve_perf_corpus(dataset_path: str, subset: Optional[str],
             stem = os.path.splitext(os.path.basename(dataset_path))[0]
             out = os.path.join(veriflow_cache_dir(), "perf", f"{stem}.jsonl")
             note = f"derived JSONL from parquet (cached at {out})"
-            if not derive and not (os.path.exists(out)
-                                   and os.path.getmtime(out)
-                                   >= os.path.getmtime(dataset_path)):
+            if not derive and not (
+                os.path.exists(out)
+                and os.path.getmtime(out) >= os.path.getmtime(dataset_path)
+            ):
                 return out, note + " [would derive on first run]"
             n = _maybe_regenerate([dataset_path], out)
             return out, f"derived JSONL from parquet ({n} records, {out})"
@@ -307,10 +333,12 @@ def resolve_perf_corpus(dataset_path: str, subset: Optional[str],
 
     # Directory: a raw store — derive from <subset>/<split>-*.parquet.
     if not subset or not split:
-        return None, (f"dataset_path '{dataset_path}' is a directory (raw "
-                      f"store); set dataset_subset + dataset_split to pick the "
-                      f"parquet(s) to derive the corpus from. Available "
-                      f"parquet files:\n{_list_parquet(dataset_path)}")
+        return None, (
+            f"dataset_path '{dataset_path}' is a directory (raw "
+            f"store); set dataset_subset + dataset_split to pick the "
+            f"parquet(s) to derive the corpus from. Available "
+            f"parquet files:\n{_list_parquet(dataset_path)}"
+        )
     patterns = [
         os.path.join(dataset_path, subset, f"{split}-*.parquet"),
         os.path.join(dataset_path, subset, f"{split}.parquet"),
@@ -323,14 +351,14 @@ def resolve_perf_corpus(dataset_path: str, subset: Optional[str],
         if files:
             break
     if not files:
-        return None, (f"no parquet matches subset='{subset}' split='{split}' "
-                      f"under {dataset_path}. Available parquet files:\n"
-                      f"{_list_parquet(dataset_path)}")
+        return None, (
+            f"no parquet matches subset='{subset}' split='{split}' "
+            f"under {dataset_path}. Available parquet files:\n"
+            f"{_list_parquet(dataset_path)}"
+        )
     stem = os.path.basename(os.path.normpath(dataset_path))
-    out = os.path.join(veriflow_cache_dir(), "perf",
-                       f"{stem}__{subset}__{split}.jsonl")
-    note = (f"derived JSONL from {len(files)} parquet file(s) (cached at "
-            f"{out})")
+    out = os.path.join(veriflow_cache_dir(), "perf", f"{stem}__{subset}__{split}.jsonl")
+    note = f"derived JSONL from {len(files)} parquet file(s) (cached at {out})"
     if not derive:
         src_newest = max(os.path.getmtime(p) for p in files)
         if not (os.path.exists(out) and os.path.getmtime(out) >= src_newest):
@@ -345,6 +373,9 @@ def _maybe_regenerate(parquet_paths: list[str], out_path: str) -> int:
     if os.path.exists(out_path) and os.path.getmtime(out_path) >= src_newest:
         with open(out_path, encoding="utf-8") as f:
             return sum(1 for _ in f)
-    logger.info("[dataset_store] deriving perf corpus %s from %s", out_path,
-                ", ".join(parquet_paths))
+    logger.info(
+        "[dataset_store] deriving perf corpus %s from %s",
+        out_path,
+        ", ".join(parquet_paths),
+    )
     return parquet_to_jsonl(parquet_paths, out_path)

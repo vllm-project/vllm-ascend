@@ -4,6 +4,7 @@ Source CANN/NPU env scripts into a subprocess environment dict. Also
 ensures the directory holding the `vllm` binary is on PATH so that
 `vllm serve` / `vllm bench` resolve regardless of the caller's PATH.
 """
+
 from __future__ import annotations
 
 import logging
@@ -31,8 +32,13 @@ os.environ.setdefault("HF_ENDPOINT", HF_ENDPOINT)
 # framework talks to a locally or locally-routed vLLM server. The private
 # ranges are CIDRs — requests (and aiohttp) honor them; a bare
 # "192.168.0.0" would only ever match that exact host.
-NO_PROXY_HOSTS = ["127.0.0.1", "localhost", "0.0.0.0",
-                  "192.168.0.0/16", "100.100.0.0/16"]
+NO_PROXY_HOSTS = [
+    "127.0.0.1",
+    "localhost",
+    "0.0.0.0",
+    "192.168.0.0/16",
+    "100.100.0.0/16",
+]
 
 
 def _build_no_proxy_value(*existing: Optional[str]) -> str:
@@ -57,8 +63,9 @@ def _update_process_no_proxy():
     after the config's ``env:`` vars are applied so a config no_proxy /
     NO_PROXY takes effect too.
     """
-    value = _build_no_proxy_value(os.environ.get("no_proxy"),
-                                  os.environ.get("NO_PROXY"))
+    value = _build_no_proxy_value(
+        os.environ.get("no_proxy"), os.environ.get("NO_PROXY")
+    )
     os.environ["no_proxy"] = value
     os.environ["NO_PROXY"] = value
 
@@ -123,20 +130,25 @@ def source_ascend_env() -> dict:
         logger.warning(
             "Ascend env script(s) not found — NOT sourced (fix or remove "
             "env.ascend_scripts; the CANN/NPU environment is absent): %s",
-            ", ".join(missing))
+            ", ".join(missing),
+        )
     env = os.environ.copy()
     source_cmds = [f"source {s}" for s in scripts if os.path.exists(s)]
     if source_cmds:
         try:
             result = subprocess.run(
                 ["bash", "-c", " && ".join(source_cmds) + f" && {ENV_BIN}"],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True,
+                text=True,
+                timeout=30,
             )
             if result.returncode != 0:
                 logger.warning(
                     "Sourcing Ascend env failed (rc=%d) — continuing "
                     "WITHOUT the CANN/NPU environment: %s",
-                    result.returncode, result.stderr.strip()[:500])
+                    result.returncode,
+                    result.stderr.strip()[:500],
+                )
             else:
                 for line in result.stdout.splitlines():
                     if "=" in line:

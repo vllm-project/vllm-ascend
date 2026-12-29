@@ -1,4 +1,5 @@
 """Base test runner and result container."""
+
 from __future__ import annotations
 
 import logging
@@ -80,9 +81,13 @@ def bench_arg(args: Optional[dict], name: str):
     return value
 
 
-def append_flags(cmd: list, args: Optional[dict], *,
-                 underscore_to_dash: bool = True,
-                 skip: Optional[set] = None) -> None:
+def append_flags(
+    cmd: list,
+    args: Optional[dict],
+    *,
+    underscore_to_dash: bool = True,
+    skip: Optional[set] = None,
+) -> None:
     """Append a ``{flag: value}`` dict's CLI tokens onto ``cmd`` in place.
 
     ``True`` → bare flag; ``False``/``None`` → skipped; everything else →
@@ -122,9 +127,14 @@ class TestRunner:
     # it with spaces.
     tool_label: str = "base"
 
-    def __init__(self, node: NodeConfig, base_url: str, port: int = 0,
-                 api_base_url: Optional[str] = None,
-                 api_key: Optional[str] = None):
+    def __init__(
+        self,
+        node: NodeConfig,
+        base_url: str,
+        port: int = 0,
+        api_base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+    ):
         self.node = node
         self.base_url = base_url
         self.port = port
@@ -146,8 +156,10 @@ class TestRunner:
         # already exported the project's shared `env:` vars) plus Ascend
         # sourcing and the vllm-on-PATH fixup — never the remote node's
         # serve env.
-        self.env = build_node_env(node) if node.is_local else build_node_env(
-            NodeConfig(name="local", vllm_bin="vllm")
+        self.env = (
+            build_node_env(node)
+            if node.is_local
+            else build_node_env(NodeConfig(name="local", vllm_bin="vllm"))
         )
         if api_key:
             self.env = dict(self.env)
@@ -166,12 +178,18 @@ class TestRunner:
         real command stays on the execution path only."""
         if not self.api_key:
             return list(cmd)
-        return [c.replace(self.api_key, "***") if isinstance(c, str)
-                else c for c in cmd]
+        return [
+            c.replace(self.api_key, "***") if isinstance(c, str) else c for c in cmd
+        ]
 
-    def run(self, case: TestCase, model_config: ModelConfig,
-            dataset_config: DatasetConfig, spec_method: SpecMethod,
-            output_dir: str) -> CaseResult:
+    def run(
+        self,
+        case: TestCase,
+        model_config: ModelConfig,
+        dataset_config: DatasetConfig,
+        spec_method: SpecMethod,
+        output_dir: str,
+    ) -> CaseResult:
         raise NotImplementedError
 
     # -- helpers --------------------------------------------------------
@@ -179,21 +197,28 @@ class TestRunner:
         os.makedirs(path, exist_ok=True)
         return path
 
-    def _tool_failed_result(self, result: CaseResult, tool: ToolRun,
-                            timeout: Optional[int]) -> Optional[CaseResult]:
+    def _tool_failed_result(
+        self, result: CaseResult, tool: ToolRun, timeout: Optional[int]
+    ) -> Optional[CaseResult]:
         """Populate ``result.error`` for a timed-out / failed tool run.
 
         Returns ``result`` (ready to return to the caller) when the run
         failed, ``None`` when the tool completed cleanly.
         """
         if tool.returncode is None:
-            result.error = (f"{self.tool_label} timed out after {timeout}s "
-                            f"(process killed). Full log: {tool.log_path}")
+            result.error = (
+                f"{self.tool_label} timed out after {timeout}s "
+                f"(process killed). Full log: {tool.log_path}"
+            )
             logger.error("[%s] %s", self.name, result.error)
             return result
         if tool.returncode != 0:
-            logger.error("%s failed (rc=%d):\n%s", self.tool_label,
-                         tool.returncode, tool.output[-3000:])
+            logger.error(
+                "%s failed (rc=%d):\n%s",
+                self.tool_label,
+                tool.returncode,
+                tool.output[-3000:],
+            )
             result.error = (
                 f"{self.tool_label} failed with return code "
                 f"{tool.returncode}.\n"
@@ -203,9 +228,14 @@ class TestRunner:
             return result
         return None
 
-    def _run_tool(self, cmd: list[str], log_dir: str, *,
-                  timeout: Optional[int] = None,
-                  tail_bytes: int = 8192) -> ToolRun:
+    def _run_tool(
+        self,
+        cmd: list[str],
+        log_dir: str,
+        *,
+        timeout: Optional[int] = None,
+        tail_bytes: int = 8192,
+    ) -> ToolRun:
         """Run one test tool, saving its COMPLETE stdout+stderr to a log file.
 
         The tool's output is redirected straight into
@@ -234,15 +264,21 @@ class TestRunner:
             log.flush()
             try:
                 proc = subprocess.run(
-                    cmd, stdout=log, stderr=subprocess.STDOUT,
-                    env=self.env, timeout=timeout,
+                    cmd,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    env=self.env,
+                    timeout=timeout,
                 )
                 rc = proc.returncode
             except subprocess.TimeoutExpired:
                 # subprocess.run already killed + waited for the tool; the
                 # log file holds everything it managed to print.
-                log.write(f"\n!!! veriflow: {self.name} timed out after "
-                          f"{timeout_s} — process killed; the output above "
-                          f"is everything it printed.\n")
-        return ToolRun(returncode=rc, log_path=log_path,
-                       output=_read_tail(log_path, tail_bytes))
+                log.write(
+                    f"\n!!! veriflow: {self.name} timed out after "
+                    f"{timeout_s} — process killed; the output above "
+                    f"is everything it printed.\n"
+                )
+        return ToolRun(
+            returncode=rc, log_path=log_path, output=_read_tail(log_path, tail_bytes)
+        )

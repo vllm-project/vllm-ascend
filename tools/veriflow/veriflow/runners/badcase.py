@@ -38,13 +38,13 @@ The case-level ``badcase_args:`` block (parsed in
 - ``max_response_chars``, ``max_prompt_chars``, ``http_timeout``, ``retry``
   — request-shaping knobs (sensible defaults).
 """
+
 from __future__ import annotations
 
 import json
 import logging
 import os
-import re
-import shlex
+import regex as re
 import threading
 import time
 import zlib
@@ -53,7 +53,7 @@ from typing import Optional
 
 import requests
 
-from veriflow.config import (DatasetConfig, ModelConfig, SpecMethod, TestCase)
+from veriflow.config import DatasetConfig, ModelConfig, SpecMethod, TestCase
 from veriflow.runners.base import CaseResult, TestRunner, _timeout
 
 logger = logging.getLogger(__name__)
@@ -68,7 +68,7 @@ except ImportError:  # pragma: no cover - optional dep
 DEFAULT_CASES_DIR = "datasets/badcases"
 DEFAULT_HTTP_TIMEOUT = 600
 DEFAULT_RETRY = 2
-DEFAULT_MAX_PROMPT_CHARS = 120000   # gateway token-limit guard
+DEFAULT_MAX_PROMPT_CHARS = 120000  # gateway token-limit guard
 DEFAULT_MAX_RESPONSE_CHARS = 12000  # judge prompt + report excerpt cap
 JUDGE_MAX_TOKENS = 16000
 
@@ -76,8 +76,14 @@ JUDGE_MAX_TOKENS = 16000
 # ══════════════════════════════════════════════════════════════════════════
 # HTTP chat call (target = the server under test)
 # ══════════════════════════════════════════════════════════════════════════
-def _chat(api_url: str, api_key: Optional[str], payload: dict,
-          timeout: int, retry: int, max_prompt_chars: int) -> dict:
+def _chat(
+    api_url: str,
+    api_key: Optional[str],
+    payload: dict,
+    timeout: int,
+    retry: int,
+    max_prompt_chars: int,
+) -> dict:
     """Call ``{api_url}/chat/completions`` (OpenAI compatible).
 
     Returns a unified structure:
@@ -121,8 +127,7 @@ def _chat(api_url: str, api_key: Optional[str], payload: dict,
     # A gateway rejects a request whose LAST message is role=tool.
     msgs = body.get("messages", [])
     if msgs and msgs[-1].get("role") == "tool":
-        msgs.append({"role": "user",
-                     "content": "请基于以上工具结果继续完成任务。"})
+        msgs.append({"role": "user", "content": "请基于以上工具结果继续完成任务。"})
         body["messages"] = msgs
 
     use_stream = bool(body.get("stream"))
@@ -140,23 +145,38 @@ def _chat(api_url: str, api_key: Optional[str], payload: dict,
             msg = ch.get("message") or {}
             tcs = msg.get("tool_calls") or []
             return {
-                "ok": True, "truncated_input": truncated,
+                "ok": True,
+                "truncated_input": truncated,
                 "content": msg.get("content") or "",
                 "reasoning": msg.get("reasoning_content") or "",
-                "tool_calls": [{"name": tc.get("function", {}).get("name"),
-                                "arguments": tc.get("function", {}).get("arguments", "{}"),
-                                "id": tc.get("id")} for tc in tcs],
+                "tool_calls": [
+                    {
+                        "name": tc.get("function", {}).get("name"),
+                        "arguments": tc.get("function", {}).get("arguments", "{}"),
+                        "id": tc.get("id"),
+                    }
+                    for tc in tcs
+                ],
                 "finish_reason": ch.get("finish_reason"),
-                "chunks": 1, "raw": d, "error": None,
+                "chunks": 1,
+                "raw": d,
+                "error": None,
             }
         except Exception as e:
             if attempt < retry:
                 time.sleep(3 * (attempt + 1))
                 continue
-            return {"ok": False, "error": f"{type(e).__name__}: {e}",
-                    "content": "", "reasoning": "", "tool_calls": [],
-                    "finish_reason": None, "chunks": 0, "raw": None,
-                    "truncated_input": truncated}
+            return {
+                "ok": False,
+                "error": f"{type(e).__name__}: {e}",
+                "content": "",
+                "reasoning": "",
+                "tool_calls": [],
+                "finish_reason": None,
+                "chunks": 0,
+                "raw": None,
+                "truncated_input": truncated,
+            }
 
 
 def _chat_stream(chat_url, headers, body, timeout, truncated) -> dict:
@@ -169,13 +189,22 @@ def _chat_stream(chat_url, headers, body, timeout, truncated) -> dict:
     # the recv.
     deadline = time.monotonic() + timeout
     try:
-        r = requests.post(chat_url, headers=headers, json=body,
-                          timeout=(10, 30), stream=True)
+        r = requests.post(
+            chat_url, headers=headers, json=body, timeout=(10, 30), stream=True
+        )
         r.raise_for_status()
     except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "content": "",
-                "reasoning": "", "tool_calls": [], "finish_reason": None,
-                "chunks": 0, "raw": None, "truncated_input": truncated}
+        return {
+            "ok": False,
+            "error": f"{type(e).__name__}: {e}",
+            "content": "",
+            "reasoning": "",
+            "tool_calls": [],
+            "finish_reason": None,
+            "chunks": 0,
+            "raw": None,
+            "truncated_input": truncated,
+        }
     done = threading.Event()
 
     def _watchdog():
@@ -214,8 +243,9 @@ def _chat_stream(chat_url, headers, body, timeout, truncated) -> dict:
                     reasoning.append(delta["reasoning_content"])
                 for tc in delta.get("tool_calls") or []:
                     idx = tc.get("index", 0)
-                    slot = tool_calls.setdefault(idx, {"name": "", "arguments": "",
-                                                       "id": None})
+                    slot = tool_calls.setdefault(
+                        idx, {"name": "", "arguments": "", "id": None}
+                    )
                     if tc.get("function", {}).get("name"):
                         slot["name"] = tc["function"]["name"]
                     if tc.get("function", {}).get("arguments"):
@@ -233,40 +263,63 @@ def _chat_stream(chat_url, headers, body, timeout, truncated) -> dict:
         else:
             err = f"{type(e).__name__}: {e}"
         return {
-            "ok": False, "error": err,
-            "content": "".join(content), "reasoning": "".join(reasoning),
+            "ok": False,
+            "error": err,
+            "content": "".join(content),
+            "reasoning": "".join(reasoning),
             "tool_calls": [tool_calls[i] for i in sorted(tool_calls)],
-            "finish_reason": finish_reason, "chunks": n_chunks,
-            "raw": None, "truncated_input": truncated, "timed_out": timed_out,
+            "finish_reason": finish_reason,
+            "chunks": n_chunks,
+            "raw": None,
+            "truncated_input": truncated,
+            "timed_out": timed_out,
         }
     finally:
         done.set()
     return {
-        "ok": True, "truncated_input": truncated,
+        "ok": True,
+        "truncated_input": truncated,
         "content": "".join(content),
         "reasoning": "".join(reasoning),
         "tool_calls": [tool_calls[i] for i in sorted(tool_calls)],
-        "finish_reason": finish_reason, "chunks": n_chunks,
-        "raw": None, "error": None,
+        "finish_reason": finish_reason,
+        "chunks": n_chunks,
+        "raw": None,
+        "error": None,
     }
 
 
 # ══════════════════════════════════════════════════════════════════════════
 # LLM judge
 # ══════════════════════════════════════════════════════════════════════════
-def _llm_judge(judge_url: str, judge_key: Optional[str], judge_model: str,
-               prompt: str, temperature: float, timeout: int) -> tuple[str, str]:
+def _llm_judge(
+    judge_url: str,
+    judge_key: Optional[str],
+    judge_model: str,
+    prompt: str,
+    temperature: float,
+    timeout: int,
+) -> tuple[str, str]:
     """Call the judge model; return (verdict, raw_reply).
 
     verdict ∈ {PASS, FAIL, ERROR}. The judge may run in thinking mode
     (``reasoning_content`` consumes the max_tokens budget); on an empty
     ``content`` the conclusion is salvaged from the reasoning tail.
     """
-    d = _chat(judge_url, judge_key,
-              {"model": judge_model, "stream": False,
-               "temperature": temperature, "max_tokens": JUDGE_MAX_TOKENS,
-               "messages": [{"role": "user", "content": prompt}]},
-              timeout=timeout, retry=1, max_prompt_chars=DEFAULT_MAX_PROMPT_CHARS)
+    d = _chat(
+        judge_url,
+        judge_key,
+        {
+            "model": judge_model,
+            "stream": False,
+            "temperature": temperature,
+            "max_tokens": JUDGE_MAX_TOKENS,
+            "messages": [{"role": "user", "content": prompt}],
+        },
+        timeout=timeout,
+        retry=1,
+        max_prompt_chars=DEFAULT_MAX_PROMPT_CHARS,
+    )
     if not d["ok"]:
         return "ERROR", f"judge call failed: {d['error']}"
     text = (d["content"] or "").strip()
@@ -312,12 +365,12 @@ def longest_repeat_span(text: str, max_chars: int = 20000) -> int:
     if n < 2:
         return 0
     step0 = max(8, n // 200000)
-    sa = sorted(range(n), key=lambda i: text[i:i + 24])
+    sa = sorted(range(n), key=lambda i: text[i : i + 24])
     best = 0
     for a, b in zip(sa, sa[1:]):
         i, j, L, step = a, b, 0, step0
         while i + step <= n and j + step <= n:
-            if text[i:i + step] == text[j:j + step]:
+            if text[i : i + step] == text[j : j + step]:
                 L = step
                 i += step
                 j += step
@@ -399,7 +452,7 @@ def _extract_json_obj(text: str) -> Optional[str]:
         elif c == "}":
             depth -= 1
             if depth == 0:
-                return t[start:i + 1]
+                return t[start : i + 1]
     return None
 
 
@@ -414,7 +467,10 @@ def v_stream_chunk_validity(resp, case, p):
     if resp.get("chunks", 0) <= 1:
         return True, f"chunks={resp.get('chunks')} (非流式)"
     actual = bool(resp.get("content"))
-    return actual, f"chunks={resp.get('chunks')}, content_len={len(resp.get('content') or '')}"
+    return (
+        actual,
+        f"chunks={resp.get('chunks')}, content_len={len(resp.get('content') or '')}",
+    )
 
 
 def v_finish_reason(resp, case, p):
@@ -434,26 +490,32 @@ def v_tool_call_name(resp, case, p):
     if not tcs:
         return False, "未产生任何 tool_call"
     return tcs[0]["name"] == expect, (
-        f"tool_calls={[t['name'] for t in tcs]} (expect [{expect!r}])")
+        f"tool_calls={[t['name'] for t in tcs]} (expect [{expect!r}])"
+    )
 
 
 def v_tool_call_whitelist(resp, case, p):
-    allowed = {t.get("function", {}).get("name")
-               for t in (case["request"].get("tools") or [])}
+    allowed = {
+        t.get("function", {}).get("name") for t in (case["request"].get("tools") or [])
+    }
     tcs = resp.get("tool_calls") or []
     if not tcs:
         return True, "无 tool_calls（白名单约束自然满足）"
     bad = [t["name"] for t in tcs if t["name"] not in allowed]
-    return not bad, (f"allowed={sorted(allowed)}, called={[t['name'] for t in tcs]},"
-                     f" 越界={bad or '无'}")
+    return not bad, (
+        f"allowed={sorted(allowed)}, called={[t['name'] for t in tcs]},"
+        f" 越界={bad or '无'}"
+    )
 
 
 def v_arguments_valid_json(resp, case, p):
     tcs = resp.get("tool_calls") or []
     if not tcs:
         return True, "无 tool_calls"
-    tools = {t.get("function", {}).get("name"): t.get("function", {})
-             for t in (case["request"].get("tools") or [])}
+    tools = {
+        t.get("function", {}).get("name"): t.get("function", {})
+        for t in (case["request"].get("tools") or [])
+    }
     fails, details = [], []
     for tc in tcs:
         try:
@@ -483,7 +545,10 @@ def v_repeated_call_limit(resp, case, p):
         sig = (tc["name"], tc["arguments"])
         sigs[sig] = sigs.get(sig, 0) + 1
     worst = max(sigs.values(), default=0)
-    return worst <= limit, f"最大同签名重复={worst} (limit {limit}), tool_calls={len(tcs)}"
+    return (
+        worst <= limit,
+        f"最大同签名重复={worst} (limit {limit}), tool_calls={len(tcs)}",
+    )
 
 
 def v_no_extra_text(resp, case, p):
@@ -494,8 +559,11 @@ def v_no_extra_text(resp, case, p):
         return False, "未找到 JSON 对象"
     rest = (t.replace(obj, "", 1)).strip()
     actual = rest == ""
-    return actual, (f"JSON 外残留文本: {repr(rest[:100])}" if not actual
-                    else "content 即单个 JSON, 无附加文本")
+    return actual, (
+        f"JSON 外残留文本: {repr(rest[:100])}"
+        if not actual
+        else "content 即单个 JSON, 无附加文本"
+    )
 
 
 ASSERTIONS = {
@@ -556,7 +624,9 @@ def v_xml_tag_balance(resp, case, p):
             stack.append(name)
         else:
             if not stack or stack[-1] != name:
-                problems.append(f"</{name}> 与栈顶 <{stack[-1] if stack else '空'}> 不匹配")
+                problems.append(
+                    f"</{name}> 与栈顶 <{stack[-1] if stack else '空'}> 不匹配"
+                )
             else:
                 stack.pop()
     if stack:
@@ -655,7 +725,6 @@ JUDGE_PROMPTS = {
 4. 严格模式（strict_task_check=true）：响应必须推进用户任务才算 PASS；泛泛的自我介绍/能力清单且未结合任务，判 FAIL。
 
 第一行只输出 PASS 或 FAIL，第二行起引用响应原文说明理由。""",
-
     "judge_output_coherence": """你是文本质量审查员。请判断以下模型输出是否存在重复、循环或语义崩坏。
 
 【模型响应】
@@ -668,7 +737,6 @@ JUDGE_PROMPTS = {
 4. 正常的技术性重复（如代码中合法的重复模式、列表项并列）不影响判定。
 
 第一行只输出 PASS 或 FAIL，第二行起引用原文说明理由。""",
-
     "judge_garble": """你是文本质量审查员。请判断以下模型输出是否存在乱码或编码损坏。
 
 【模型响应】
@@ -681,7 +749,6 @@ JUDGE_PROMPTS = {
 4. 输出中的代码、URL、专有名词中的非中文字符不算乱码。
 
 第一行只输出 PASS 或 FAIL，第二行起引用原文说明理由。""",
-
     "judge_tool_protocol": """你是 Agent 工具协议审查员。请判断以下模型输出是否符合 XML 工具调用协议。
 
 【模型响应】
@@ -694,7 +761,6 @@ JUDGE_PROMPTS = {
 4. 正常的完整工具调用块（开闭配对、参数完整）判 PASS。
 
 第一行只输出 PASS 或 FAIL，第二行起引用原文说明理由。""",
-
     "judge_begins_properly": """你是文本质量审查员。任务背景：{task}
 
 【模型响应】
@@ -706,7 +772,6 @@ JUDGE_PROMPTS = {
 3. 若响应以完整句子或合理标题开头，判 PASS。
 
 第一行只输出 PASS 或 FAIL，第二行起引用响应开头原文说明理由。""",
-
     "judge_leading_noise": """你是文本质量审查员。请判断模型响应的【开头】是否干净。
 
 【用户任务】
@@ -721,7 +786,6 @@ JUDGE_PROMPTS = {
 3. 响应以正常引导语/正文直接开始，判 PASS。
 
 第一行只输出 PASS 或 FAIL，第二行起引用响应开头原文说明理由。""",
-
     "judge_completeness": """你是文本质量审查员。任务背景：{task}
 
 【模型响应】
@@ -769,22 +833,34 @@ def _run_judge(case, resp, verifier, judge_cfg) -> tuple[str, str]:
             break
     response_text = resp.get("content") or ""
     if resp.get("tool_calls"):
-        response_text = (response_text + "\n[tool_calls]: " +
-                         json.dumps([{"name": t["name"],
-                                      "arguments": t["arguments"][:300]}
-                                     for t in resp["tool_calls"]],
-                                    ensure_ascii=False))
-    response_text = response_text[:judge_cfg["max_response_chars"]]
-    prompt = (tpl.replace("{task}", task or args.get("task") or "（无）")
-                .replace("{response}", response_text))
+        response_text = (
+            response_text
+            + "\n[tool_calls]: "
+            + json.dumps(
+                [
+                    {"name": t["name"], "arguments": t["arguments"][:300]}
+                    for t in resp["tool_calls"]
+                ],
+                ensure_ascii=False,
+            )
+        )
+    response_text = response_text[: judge_cfg["max_response_chars"]]
+    prompt = tpl.replace("{task}", task or args.get("task") or "（无）").replace(
+        "{response}", response_text
+    )
     if "{task}" in tpl and not task:
         prompt = tpl.replace("{task}", "(无任务上下文)").replace(
-            "{response}", response_text)
+            "{response}", response_text
+        )
     prompt = prompt + JUDGE_FORMAT_SUFFIX
     verdict, raw = _llm_judge(
-        judge_cfg["url"], judge_cfg["api_key"], judge_cfg["model"],
-        prompt, verifier.get("params", {}).get("temperature", 0.0),
-        judge_cfg["timeout"])
+        judge_cfg["url"],
+        judge_cfg["api_key"],
+        judge_cfg["model"],
+        prompt,
+        verifier.get("params", {}).get("temperature", 0.0),
+        judge_cfg["timeout"],
+    )
     return verdict, raw[:600]
 
 
@@ -803,6 +879,7 @@ def _summarize_verifiers(verifiers) -> str:
 # ══════════════════════════════════════════════════════════════════════════
 def _load_cases(cases_dir: str, only: Optional[list] = None) -> list:
     import glob
+
     cases = []
     for f in sorted(glob.glob(os.path.join(cases_dir, "*.json"))):
         base = os.path.basename(f)
@@ -828,15 +905,21 @@ def _curl_argv(api_url: str, api_key: Optional[str], body: dict) -> list:
     """A redacted curl command line reproducing the request (for the report's
     测试命令 section and the per-failed-badcase detail)."""
     chat_url = f"{api_url.rstrip('/')}/chat/completions"
-    argv = ["curl", "-sS", "-X", "POST", chat_url,
-            "-H", "Content-Type: application/json"]
+    argv = [
+        "curl",
+        "-sS",
+        "-X",
+        "POST",
+        chat_url,
+        "-H",
+        "Content-Type: application/json",
+    ]
     argv += ["-H", f"Authorization: Bearer {api_key if api_key else 'EMPTY'}"]
     # Truncate a huge body in the RECORDED curl only (the real request sends
     # it in full): a 200KB agent transcript in the report helps no one.
     body_str = json.dumps(body, ensure_ascii=False)
     if len(body_str) > 4000:
-        body_str = (body_str[:4000] +
-                    f'...（已截断，完整请求体 {len(body_str)} 字符）')
+        body_str = body_str[:4000] + f"...（已截断，完整请求体 {len(body_str)} 字符）"
     argv += ["-d", body_str]
     return argv
 
@@ -853,20 +936,29 @@ class BadCaseRunner(TestRunner):
 
     # Keys the runner owns (resolved from the case's external_server / model
     # entry); writing them in ``badcase_args:`` would be a no-op, so warn.
-    _MANAGED_KEYS = frozenset((
-        "judge_base_url", "judge_api_key", "judge_model"))
+    _MANAGED_KEYS = frozenset(("judge_base_url", "judge_api_key", "judge_model"))
 
-    def build_command_preview(self, case: TestCase, model_config: ModelConfig,
-                              dataset_config: Optional[DatasetConfig],
-                              spec_method: SpecMethod) -> list[str]:
+    def build_command_preview(
+        self,
+        case: TestCase,
+        model_config: ModelConfig,
+        dataset_config: Optional[DatasetConfig],
+        spec_method: SpecMethod,
+    ) -> list[str]:
         """``--dry-run`` preview: a synthetic description of the suite
         invocation (no real HTTP)."""
         args = self._badcase_args(case)
         model_name = self._served_model(model_config)
         cases_dir = args["cases_dir"] or self._cases_dir(dataset_config)
-        cmd = ["veriflow-badcase", "--endpoint", self.api_url,
-               "--model", model_name or "(served)",
-               "--cases-dir", cases_dir]
+        cmd = [
+            "veriflow-badcase",
+            "--endpoint",
+            self.api_url,
+            "--model",
+            model_name or "(served)",
+            "--cases-dir",
+            cases_dir,
+        ]
         if args["k_override"] is not None:
             cmd += ["--k", str(args["k_override"])]
         if args["skip_judge"]:
@@ -899,30 +991,39 @@ class BadCaseRunner(TestRunner):
             "judge_api_key": raw.get("judge_api_key"),
             "judge_model": raw.get("judge_model"),
             "only": only or None,
-            "max_response_chars": int(raw.get("max_response_chars",
-                                              DEFAULT_MAX_RESPONSE_CHARS)),
-            "max_prompt_chars": int(raw.get("max_prompt_chars",
-                                            DEFAULT_MAX_PROMPT_CHARS)),
+            "max_response_chars": int(
+                raw.get("max_response_chars", DEFAULT_MAX_RESPONSE_CHARS)
+            ),
+            "max_prompt_chars": int(
+                raw.get("max_prompt_chars", DEFAULT_MAX_PROMPT_CHARS)
+            ),
             "http_timeout": int(raw.get("http_timeout", DEFAULT_HTTP_TIMEOUT)),
             "retry": int(raw.get("retry", DEFAULT_RETRY)),
             "max_tokens_cap": int(raw["max_tokens_cap"])
-                              if raw.get("max_tokens_cap") is not None else None,
+            if raw.get("max_tokens_cap") is not None
+            else None,
         }
 
     def _judge_cfg(self, args, model_name) -> dict:
         return {
             "url": args["judge_base_url"] or self.api_url,
             "api_key": args["judge_api_key"]
-            if args["judge_api_key"] is not None else self.api_key,
+            if args["judge_api_key"] is not None
+            else self.api_key,
             "model": args["judge_model"] or model_name,
             "timeout": args["http_timeout"],
             "max_response_chars": args["max_response_chars"],
         }
 
     # ------------------------------------------------------------------ #
-    def run(self, case: TestCase, model_config: ModelConfig,
-            dataset_config: DatasetConfig, spec_method: SpecMethod,
-            output_dir: str) -> CaseResult:
+    def run(
+        self,
+        case: TestCase,
+        model_config: ModelConfig,
+        dataset_config: DatasetConfig,
+        spec_method: SpecMethod,
+        output_dir: str,
+    ) -> CaseResult:
         self._ensure_dir(output_dir)
         result = CaseResult(case_name=case.name, tool=self.name)
         args = self._badcase_args(case)
@@ -933,46 +1034,74 @@ class BadCaseRunner(TestRunner):
 
         cases = _load_cases(cases_dir, only=args["only"])
         if not cases:
-            result.error = (f"no badcase JSON files found under '{cases_dir}' "
-                            f"(each file needs an 'id' and a 'verification' "
-                            f"block to be recognized)")
+            result.error = (
+                f"no badcase JSON files found under '{cases_dir}' "
+                f"(each file needs an 'id' and a 'verification' "
+                f"block to be recognized)"
+            )
             logger.error("[badcase] %s", result.error)
-            result.commands = [("", self.redact(
-                self.build_command_preview(case, model_config, dataset_config,
-                                           spec_method)))]
+            result.commands = [
+                (
+                    "",
+                    self.redact(
+                        self.build_command_preview(
+                            case, model_config, dataset_config, spec_method
+                        )
+                    ),
+                )
+            ]
             return result
 
-        logger.info("[badcase] '%s': %d case(s) under %s, model=%s, judge=%s "
-                    "(skip_judge=%s, k_override=%s)",
-                    case.name, len(cases), cases_dir, model_name,
-                    judge_cfg["model"], args["skip_judge"], args["k_override"])
+        logger.info(
+            "[badcase] '%s': %d case(s) under %s, model=%s, judge=%s "
+            "(skip_judge=%s, k_override=%s)",
+            case.name,
+            len(cases),
+            cases_dir,
+            model_name,
+            judge_cfg["model"],
+            args["skip_judge"],
+            args["k_override"],
+        )
 
         # A representative curl (first badcase) for the report's 测试命令
         # section — per-failed-badcase curls live in the detail block.
         first_req = dict(cases[0]["request"])
         first_req["model"] = model_name or first_req.get("model")
-        result.commands = [("示例 curl（首个 badcase）",
-                            self.redact(_curl_argv(self.api_url, self.api_key,
-                                                   first_req)))]
+        result.commands = [
+            (
+                "示例 curl（首个 badcase）",
+                self.redact(_curl_argv(self.api_url, self.api_key, first_req)),
+            )
+        ]
 
         case_results = []
         n_pass = n_fail = 0
         for i, bc in enumerate(cases, 1):
-            cr = self._run_one_badcase(bc, model_name, args, timeout,
-                                       judge_cfg, output_dir)
+            cr = self._run_one_badcase(
+                bc, model_name, args, timeout, judge_cfg, output_dir
+            )
             case_results.append(cr)
             if cr["overall"] == "PASS":
                 n_pass += 1
             else:
                 n_fail += 1
-            logger.info("[badcase] [%d/%d] %s -> %s (%d/%d runs passed)",
-                        i, len(cases), cr["id"], cr["overall"],
-                        cr["runs_passed"], cr["k"])
+            logger.info(
+                "[badcase] [%d/%d] %s -> %s (%d/%d runs passed)",
+                i,
+                len(cases),
+                cr["id"],
+                cr["overall"],
+                cr["runs_passed"],
+                cr["k"],
+            )
 
         total = len(case_results)
         pass_rate = (n_pass / total) if total else 0.0
         summary = {
-            "cases_dir": os.path.abspath(cases_dir) if os.path.isdir(cases_dir) else cases_dir,
+            "cases_dir": os.path.abspath(cases_dir)
+            if os.path.isdir(cases_dir)
+            else cases_dir,
             "model_executed": model_name,
             "judge_model": judge_cfg["model"],
             "judge_endpoint": judge_cfg["url"],
@@ -999,12 +1128,21 @@ class BadCaseRunner(TestRunner):
         return result
 
     # ------------------------------------------------------------------ #
-    def _run_one_badcase(self, bc: dict, model_name: str, args: dict,
-                         timeout: int, judge_cfg: dict,
-                         output_dir: Optional[str] = None) -> dict:
+    def _run_one_badcase(
+        self,
+        bc: dict,
+        model_name: str,
+        args: dict,
+        timeout: int,
+        judge_cfg: dict,
+        output_dir: Optional[str] = None,
+    ) -> dict:
         vp = bc["verification"]
-        k = args["k_override"] if args["k_override"] is not None \
+        k = (
+            args["k_override"]
+            if args["k_override"] is not None
             else vp["run_policy"]["k"]
+        )
         threshold = vp["run_policy"]["pass_threshold"]
         verifiers = vp["verifiers"]
 
@@ -1029,15 +1167,22 @@ class BadCaseRunner(TestRunner):
         run_resps = []  # full resp dicts (for failed-evidence dump)
         for i in range(k):
             t0 = time.time()
-            resp = _chat(self.api_url, self.api_key, req,
-                         timeout=min(timeout, args["http_timeout"])
-                         if timeout else args["http_timeout"],
-                         retry=args["retry"],
-                         max_prompt_chars=args["max_prompt_chars"])
+            resp = _chat(
+                self.api_url,
+                self.api_key,
+                req,
+                timeout=min(timeout, args["http_timeout"])
+                if timeout
+                else args["http_timeout"],
+                retry=args["retry"],
+                max_prompt_chars=args["max_prompt_chars"],
+            )
             dt = time.time() - t0
             run = {
-                "run": i + 1, "duration_s": round(dt, 1),
-                "ok": resp["ok"], "error": resp["error"],
+                "run": i + 1,
+                "duration_s": round(dt, 1),
+                "ok": resp["ok"],
+                "error": resp["error"],
                 "truncated_input": resp.get("truncated_input", False),
                 "finish_reason": resp.get("finish_reason"),
                 "content_len": len(resp.get("content") or ""),
@@ -1055,25 +1200,37 @@ class BadCaseRunner(TestRunner):
                     try:
                         if vtype == "llm_judge":
                             if args["skip_judge"]:
-                                entry.update(actual=None, passed=None,
-                                             detail="skipped (skip_judge)")
+                                entry.update(
+                                    actual=None,
+                                    passed=None,
+                                    detail="skipped (skip_judge)",
+                                )
                             else:
-                                verdict, detail = _run_judge(
-                                    bc, resp, v, judge_cfg)
+                                verdict, detail = _run_judge(bc, resp, v, judge_cfg)
                                 entry.update(
                                     actual=verdict,
                                     passed=(verdict == "PASS")
-                                    if verdict in ("PASS", "FAIL") else None,
-                                    detail=detail)
+                                    if verdict in ("PASS", "FAIL")
+                                    else None,
+                                    detail=detail,
+                                )
                         else:
-                            reg = {"assertion": ASSERTIONS, "parser": PARSERS,
-                                   "metric": METRICS, "prefix": PREFIXES}.get(vtype)
+                            reg = {
+                                "assertion": ASSERTIONS,
+                                "parser": PARSERS,
+                                "metric": METRICS,
+                                "prefix": PREFIXES,
+                            }.get(vtype)
                             if reg is None or vname not in reg:
-                                entry.update(actual=None, passed=None,
-                                             detail=f"未知 verifier: {vtype}/{vname}")
+                                entry.update(
+                                    actual=None,
+                                    passed=None,
+                                    detail=f"未知 verifier: {vtype}/{vname}",
+                                )
                             else:
                                 actual, detail = reg[vname](
-                                    resp, bc, v.get("params") or {})
+                                    resp, bc, v.get("params") or {}
+                                )
                                 th = v.get("threshold")
                                 if actual is None:
                                     passed = None
@@ -1083,25 +1240,39 @@ class BadCaseRunner(TestRunner):
                                     passed = None
                                 else:
                                     passed = _cmp(actual, th["op"], th["value"])
-                                entry.update(actual=actual, passed=passed,
-                                             detail=f"{detail} | 判定 {actual} "
-                                                    f"{th['op']} {th['value']} "
-                                                    f"→ {passed}"
-                                             if th else detail)
+                                entry.update(
+                                    actual=actual,
+                                    passed=passed,
+                                    detail=f"{detail} | 判定 {actual} "
+                                    f"{th['op']} {th['value']} "
+                                    f"→ {passed}"
+                                    if th
+                                    else detail,
+                                )
                     except Exception as e:
-                        entry.update(actual=None, passed=None,
-                                     detail=f"verifier 异常: {type(e).__name__}: {e}")
+                        entry.update(
+                            actual=None,
+                            passed=None,
+                            detail=f"verifier 异常: {type(e).__name__}: {e}",
+                        )
                     run["verifiers"].append(entry)
                 run["content_excerpt"] = (resp.get("content") or "")[:500]
                 if resp.get("tool_calls"):
                     run["tool_calls_excerpt"] = [
                         {"name": t["name"], "arguments": t["arguments"][:200]}
-                        for t in resp["tool_calls"][:5]]
+                        for t in resp["tool_calls"][:5]
+                    ]
             runs.append(run)
             run_resps.append(resp)
-            logger.info("    [%s] run %d/%d: %s (%.0fs) %s", bc["id"], i + 1, k,
-                        "HTTP-ERR" if not resp["ok"] else "done", dt,
-                        _summarize_verifiers(run["verifiers"]))
+            logger.info(
+                "    [%s] run %d/%d: %s (%.0fs) %s",
+                bc["id"],
+                i + 1,
+                k,
+                "HTTP-ERR" if not resp["ok"] else "done",
+                dt,
+                _summarize_verifiers(run["verifiers"]),
+            )
 
         # Per-run pass: ALL active verifiers passed (active = passed is not
         # None). A run with no active verifiers (e.g. all skipped) is a FAIL —
@@ -1131,29 +1302,40 @@ class BadCaseRunner(TestRunner):
             # Include those inactive verifiers + their detail so the report's
             # 检测不通过原因 table states the reason instead of being empty.
             hard = [v for v in run["verifiers"] if v.get("passed") is False]
-            cause_vs = hard if hard else [
-                v for v in run["verifiers"] if v.get("passed") is None]
-            failed_runs.append({
-                "run": run["run"],
-                "ok": run["ok"],
-                "error": run["error"],
-                "finish_reason": run["finish_reason"],
-                "content_len": run["content_len"],
-                "content_excerpt": run.get("content_excerpt", ""),
-                "tool_calls_excerpt": run.get("tool_calls_excerpt"),
-                "truncated_input": run["truncated_input"],
-                "curl": curl,
-                "failed_verifiers": [
-                    {"type": v["type"], "name": v["name"],
-                     "actual": v.get("actual"),
-                     "expected": (
-                         ("【验证器失活·自动判失败】"
-                          if v.get("passed") is None else "")
-                         + (v.get("detail") or "")
-                     )[:400]}
-                    for v in cause_vs
-                ],
-            })
+            cause_vs = (
+                hard
+                if hard
+                else [v for v in run["verifiers"] if v.get("passed") is None]
+            )
+            failed_runs.append(
+                {
+                    "run": run["run"],
+                    "ok": run["ok"],
+                    "error": run["error"],
+                    "finish_reason": run["finish_reason"],
+                    "content_len": run["content_len"],
+                    "content_excerpt": run.get("content_excerpt", ""),
+                    "tool_calls_excerpt": run.get("tool_calls_excerpt"),
+                    "truncated_input": run["truncated_input"],
+                    "curl": curl,
+                    "failed_verifiers": [
+                        {
+                            "type": v["type"],
+                            "name": v["name"],
+                            "actual": v.get("actual"),
+                            "expected": (
+                                (
+                                    "【验证器失活·自动判失败】"
+                                    if v.get("passed") is None
+                                    else ""
+                                )
+                                + (v.get("detail") or "")
+                            )[:400],
+                        }
+                        for v in cause_vs
+                    ],
+                }
+            )
 
         # Persist the FULL request body + FULL response body for every FAILED
         # run, so a human can verify failures and locate issues post-test (the
@@ -1169,34 +1351,41 @@ class BadCaseRunner(TestRunner):
                     if passed:
                         continue
                     n = run["run"]
-                    req_path = os.path.join(evidence_dir,
-                                            f"run_{n}_request.json")
+                    req_path = os.path.join(evidence_dir, f"run_{n}_request.json")
                     with open(req_path, "w", encoding="utf-8") as fh:
                         json.dump(req, fh, ensure_ascii=False, indent=2)
-                    resp_path = os.path.join(evidence_dir,
-                                             f"run_{n}_response.json")
+                    resp_path = os.path.join(evidence_dir, f"run_{n}_response.json")
                     with open(resp_path, "w", encoding="utf-8") as fh:
-                        json.dump({
-                            "badcase_id": bc["id"],
-                            "run": n,
-                            "api_url": self.api_url,
-                            "max_tokens_capped": (f"{orig_mt}->{cap}"
-                                                  if capped else None),
-                            "ok": resp["ok"],
-                            "error": resp["error"],
-                            "finish_reason": resp.get("finish_reason"),
-                            "chunks": resp.get("chunks"),
-                            "duration_s": run["duration_s"],
-                            "truncated_input": resp.get("truncated_input",
-                                                        False),
-                            "content": resp.get("content") or "",
-                            "reasoning": resp.get("reasoning") or "",
-                            "tool_calls": resp.get("tool_calls") or [],
-                            "verifiers": run["verifiers"],
-                        }, fh, ensure_ascii=False, indent=2)
+                        json.dump(
+                            {
+                                "badcase_id": bc["id"],
+                                "run": n,
+                                "api_url": self.api_url,
+                                "max_tokens_capped": (
+                                    f"{orig_mt}->{cap}" if capped else None
+                                ),
+                                "ok": resp["ok"],
+                                "error": resp["error"],
+                                "finish_reason": resp.get("finish_reason"),
+                                "chunks": resp.get("chunks"),
+                                "duration_s": run["duration_s"],
+                                "truncated_input": resp.get("truncated_input", False),
+                                "content": resp.get("content") or "",
+                                "reasoning": resp.get("reasoning") or "",
+                                "tool_calls": resp.get("tool_calls") or [],
+                                "verifiers": run["verifiers"],
+                            },
+                            fh,
+                            ensure_ascii=False,
+                            indent=2,
+                        )
             except Exception as e:
-                logger.warning("[badcase] %s: failed to write evidence to %s: "
-                               "%s", bc["id"], evidence_dir, e)
+                logger.warning(
+                    "[badcase] %s: failed to write evidence to %s: %s",
+                    bc["id"],
+                    evidence_dir,
+                    e,
+                )
                 evidence_dir = None
         return {
             "id": bc["id"],

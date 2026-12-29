@@ -28,6 +28,7 @@ run planned, the artifacts mark themselves as an in-progress snapshot:
 a ⚠️ progress line in the markdown, ``planned_total`` + ``complete``
 in the JSONs.
 """
+
 from __future__ import annotations
 
 import json
@@ -41,8 +42,7 @@ from typing import Optional
 from veriflow.criteria import Verdict
 from veriflow.nodes import redact_env
 from veriflow.runners.base import CaseResult
-from veriflow.text_quality import (CATEGORY_LABELS, SOURCE_LABELS,
-                                   format_summary_zh)
+from veriflow.text_quality import CATEGORY_LABELS, SOURCE_LABELS, format_summary_zh
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +91,8 @@ def _fmt_tq_cell(source_summary: Optional[dict]) -> str:
     if cats:
         return "、".join(
             f"{CATEGORY_LABELS.get(c, c)}{n}"
-            for c, n in sorted(cats.items(), key=lambda kv: -kv[1]))
+            for c, n in sorted(cats.items(), key=lambda kv: -kv[1])
+        )
     return "✅ 正常" if (s.get("checked") or 0) else "-"
 
 
@@ -137,13 +138,15 @@ class TestCaseRecord:
     # Set by the orchestrator's _data_counts from the tool's raw output.
     data_count: Optional[int] = None
     data_count_planned: Optional[int] = None
-    data_count_note: str = ""      # e.g. "6 轮 × 64 条/轮" (long_stability)
+    data_count_note: str = ""  # e.g. "6 轮 × 64 条/轮" (long_stability)
     # Request rate the case ran at, when it was set: a tuned rate
     # (request_rate: tune_max — see request_rate_tuner.py) or a fixed
     # number from the case's vllm_bench_args.request_rate. None = closed
     # loop (concurrency-driven).
     request_rate: Optional[float] = None
-    request_rate_note: str = ""    # e.g. "auto-tuned (9 probes)" / "reused from an earlier identical case"
+    request_rate_note: str = (
+        ""  # e.g. "auto-tuned (9 probes)" / "reused from an earlier identical case"
+    )
     # prefix-repeat outcome (test_tool: prefix_repeat): repeat_rate /
     # prefix_num / dp + the measured prefix-cache hit rates per phase.
     prefix_summary: Optional[dict] = None
@@ -218,16 +221,22 @@ class TestCaseRecord:
         if self.tool_commands:
             d["tool_commands"] = [
                 {"label": label, "command": _fmt_cmd(cmd)}
-                for label, cmd in self.tool_commands]
+                for label, cmd in self.tool_commands
+            ]
         if self.result.error:
             d["error"] = self.result.error
         return d
 
 
 class ReportGenerator:
-    def __init__(self, records: list[TestCaseRecord], output_dir: str,
-                 run_id: str, planned_total: Optional[int] = None,
-                 env_config: Optional[dict] = None):
+    def __init__(
+        self,
+        records: list[TestCaseRecord],
+        output_dir: str,
+        run_id: str,
+        planned_total: Optional[int] = None,
+        env_config: Optional[dict] = None,
+    ):
         self.records = records
         self.output_dir = output_dir
         self.run_id = run_id
@@ -248,8 +257,7 @@ class ReportGenerator:
     @property
     def _complete(self) -> bool:
         """Every planned case recorded (or the plan is unknown)."""
-        return (self.planned_total is None
-                or len(self.records) >= self.planned_total)
+        return self.planned_total is None or len(self.records) >= self.planned_total
 
     def generate(self) -> str:
         md = self._markdown()
@@ -282,14 +290,27 @@ class ReportGenerator:
             if not s:
                 continue
             if s.get("kind") == "external":
-                g = next((x for x in groups if x["kind"] == "external"
-                          and x["base_url"] == s.get("base_url")), None)
+                g = next(
+                    (
+                        x
+                        for x in groups
+                        if x["kind"] == "external"
+                        and x["base_url"] == s.get("base_url")
+                    ),
+                    None,
+                )
                 if g is None:
-                    g = {"kind": "external", "base_url": s.get("base_url"),
-                         "host": s.get("host"), "port": s.get("port"),
-                         "probe": s.get("probe"),
-                         "metrics_prefillers": [],
-                         "models": [], "auth": False, "cases": []}
+                    g = {
+                        "kind": "external",
+                        "base_url": s.get("base_url"),
+                        "host": s.get("host"),
+                        "port": s.get("port"),
+                        "probe": s.get("probe"),
+                        "metrics_prefillers": [],
+                        "models": [],
+                        "auth": False,
+                        "cases": [],
+                    }
                     groups.append(g)
                 if s.get("model") and s["model"] not in g["models"]:
                     g["models"].append(s["model"])
@@ -300,33 +321,39 @@ class ReportGenerator:
                         g["metrics_prefillers"].append(ep)
                 g["cases"].append(r.case_name)
                 continue
-            cmds = [(lab, tuple(cmd))
-                    for lab, cmd in (s.get("commands") or [])]
+            cmds = [(lab, tuple(cmd)) for lab, cmd in (s.get("commands") or [])]
             if s.get("reused"):
                 # served by an already-warm server: merge into that launch's
                 # entry (searched from the end — see docstring)
                 for g in reversed(groups):
-                    if g["kind"] == "vllm" and [
-                            (lab, tuple(c)) for lab, c in g["commands"]] \
-                            == cmds:
+                    if (
+                        g["kind"] == "vllm"
+                        and [(lab, tuple(c)) for lab, c in g["commands"]] == cmds
+                    ):
                         g["cases"].append(r.case_name)
                         break
                 else:
                     # no matching launch on record (cannot happen for a
                     # real run) — keep the case visible in its own entry
-                    groups.append({
-                        "kind": "vllm",
-                        "commands": [(lab, list(c)) for lab, c in cmds],
-                        "started": 0, "cases": [r.case_name],
-                    })
+                    groups.append(
+                        {
+                            "kind": "vllm",
+                            "commands": [(lab, list(c)) for lab, c in cmds],
+                            "started": 0,
+                            "cases": [r.case_name],
+                        }
+                    )
                 continue
             # a launch: always its own entry, even when an earlier group
             # carries the same commands (the server was started again)
-            groups.append({
-                "kind": "vllm",
-                "commands": [(lab, list(c)) for lab, c in cmds],
-                "started": 1, "cases": [r.case_name],
-            })
+            groups.append(
+                {
+                    "kind": "vllm",
+                    "commands": [(lab, list(c)) for lab, c in cmds],
+                    "started": 1,
+                    "cases": [r.case_name],
+                }
+            )
         return groups
 
     # ------------------------------------------------------------------ #
@@ -342,8 +369,9 @@ class ReportGenerator:
         scripts = [s for s in (cfg.get("ascend_scripts") or []) if s]
         # secret-looking values never reach either artifact
         vars_ = redact_env(cfg.get("vars") or {})
-        node_env = {name: redact_env(v)
-                    for name, v in (cfg.get("node_env") or {}).items() if v}
+        node_env = {
+            name: redact_env(v) for name, v in (cfg.get("node_env") or {}).items() if v
+        }
         return scripts, vars_, node_env
 
     # ------------------------------------------------------------------ #
@@ -356,27 +384,41 @@ class ReportGenerator:
         L.append(f"- 运行ID: `{self.run_id}`")
         L.append(f"- 生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         if not self._complete:
-            L.append(f"- ⚠️ 运行未结束: 已完成 {len(self.records)}/"
-                     f"{self.planned_total} 个用例 — 本报告为进度快照"
-                     f"（运行仍在进行或已被中断），未运行的用例不在本报告内")
-        L.append(f"- 用例总数: {len(self.records)}  ✅ 通过: {passed}  ❌ 失败: {failed}")
+            L.append(
+                f"- ⚠️ 运行未结束: 已完成 {len(self.records)}/"
+                f"{self.planned_total} 个用例 — 本报告为进度快照"
+                f"（运行仍在进行或已被中断），未运行的用例不在本报告内"
+            )
+        L.append(
+            f"- 用例总数: {len(self.records)}  ✅ 通过: {passed}  ❌ 失败: {failed}"
+        )
         L.append("")
 
         # --- Summary table ---
         L.append("## 1. 用例验收总览")
         L.append("")
-        L.append("| 测试用例 | 模型 | 测试工具 | 数据集 | 测试数据量 | 并发 | "
-                  "请求速率 | 结果 | 失败原因 |")
-        L.append("|----------|------|----------|--------|------------|------|"
-                  "----------|------|----------|")
+        L.append(
+            "| 测试用例 | 模型 | 测试工具 | 数据集 | 测试数据量 | 并发 | "
+            "请求速率 | 结果 | 失败原因 |"
+        )
+        L.append(
+            "|----------|------|----------|--------|------------|------|"
+            "----------|------|----------|"
+        )
         for r in self.records:
             icon = "✅ PASS" if r.verdict.passed else "❌ FAIL"
             reason = ""
             if not r.verdict.passed:
-                reason = r.result.error.splitlines()[0][:200] if r.result.error else (
-                    r.verdict.summary.split("FAIL: ")[-1][:200]
-                    if "FAIL:" in r.verdict.summary else r.verdict.summary[:200])
-            reason_escaped = reason.replace('|', '\\|')
+                reason = (
+                    r.result.error.splitlines()[0][:200]
+                    if r.result.error
+                    else (
+                        r.verdict.summary.split("FAIL: ")[-1][:200]
+                        if "FAIL:" in r.verdict.summary
+                        else r.verdict.summary[:200]
+                    )
+                )
+            reason_escaped = reason.replace("|", "\\|")
             rate = f"{r.request_rate:g}/s" if r.request_rate is not None else "-"
             conc = r.concurrency if r.concurrency is not None else "-"
             L.append(
@@ -396,15 +438,15 @@ class ReportGenerator:
         for r in self.records:
             if not r.verdict.criteria_results:
                 icon = "✅" if r.verdict.passed else "❌"
-                L.append(f"| {r.case_name} | — | 无（未配置验收准则） "
-                         f"| — | {icon} |")
+                L.append(f"| {r.case_name} | — | 无（未配置验收准则） | — | {icon} |")
                 continue
             for c in r.verdict.criteria_results:
                 cicon = "✅" if c.passed else "❌"
                 L.append(
                     f"| {r.case_name} | {c.metric} "
                     f"| {c.op} {_fmt_num(c.threshold)} "
-                    f"| {_fmt_num(c.actual)} | {cicon} |")
+                    f"| {_fmt_num(c.actual)} | {cicon} |"
+                )
         L.append("")
 
         # --- Text-quality rollup (乱码/重复/火星文) — evalscope accuracy
@@ -421,16 +463,21 @@ class ReportGenerator:
                 if tq.get("clean", True):
                     conclusion = "✅ 正常"
                 else:
-                    conclusion = (f"⚠️ 异常 {tq.get('flagged_samples', 0)} 条"
-                                  f"（{tq.get('flagged_texts', 0)} 处）")
+                    conclusion = (
+                        f"⚠️ 异常 {tq.get('flagged_samples', 0)} 条"
+                        f"（{tq.get('flagged_texts', 0)} 处）"
+                    )
                 L.append(
                     f"| {r.case_name} | {tq.get('samples_checked', '-')} "
                     f"| {_fmt_tq_cell(src.get('output'))} "
-                    f"| {conclusion} |")
+                    f"| {conclusion} |"
+                )
             L.append("")
-            L.append("> 说明：文本质量检测为**观察项**，只影响报告呈现，"
-                     "不改变上方验收结论（PASS/FAIL）。异常判定为启发式，"
-                     "详见第 3 章各用例的样例片段。")
+            L.append(
+                "> 说明：文本质量检测为**观察项**，只影响报告呈现，"
+                "不改变上方验收结论（PASS/FAIL）。异常判定为启发式，"
+                "详见第 3 章各用例的样例片段。"
+            )
             L.append("")
 
         # --- Badcase regression rollup — badcase cases only. Report-only:
@@ -441,8 +488,7 @@ class ReportGenerator:
         if bc_records:
             L.append("### Badcase 回归汇总")
             L.append("")
-            L.append("| 测试用例 | badcase 总数 | 通过 | 失败 | 通过率 | "
-                     "判定 |")
+            L.append("| 测试用例 | badcase 总数 | 通过 | 失败 | 通过率 | 判定 |")
             L.append("|----------|-------------|------|------|--------|------|")
             for r in bc_records:
                 bc = r.badcase or {}
@@ -454,13 +500,17 @@ class ReportGenerator:
                 # The case's overall PASS/FAIL already reflects the pass_rate
                 # criterion — echo it here so the rollup reads at a glance.
                 icon = "✅ 通过" if r.verdict.passed else "❌ 未达标"
-                L.append(f"| {r.case_name} | {total} | {passed} | {failed} "
-                         f"| {rate_str} | {icon} |")
+                L.append(
+                    f"| {r.case_name} | {total} | {passed} | {failed} "
+                    f"| {rate_str} | {icon} |"
+                )
             L.append("")
-            L.append("> 说明：每个 badcase = 一份历史坏输出回归用例（完整请求"
-                     "体 + 验证器）。通过率 = 全部验证器在所有重复运行中均通过"
-                     "的 badcase 占比；失败 badcase 的 curl 命令、响应原文与"
-                     "不通过原因见第 3 章用例详情。")
+            L.append(
+                "> 说明：每个 badcase = 一份历史坏输出回归用例（完整请求"
+                "体 + 验证器）。通过率 = 全部验证器在所有重复运行中均通过"
+                "的 badcase 占比；失败 badcase 的 curl 命令、响应原文与"
+                "不通过原因见第 3 章用例详情。"
+            )
             L.append("")
 
         # --- Test environment: how each case's model server was provided --
@@ -475,9 +525,11 @@ class ReportGenerator:
             L.append("### 环境变量配置（来自配置文件）")
             L.append("")
             if shared_vars:
-                L.append("共用变量以 `export K=V` 等效语义作用于 veriflow 自身进程、"
-                         "每个节点的 vllm serve 进程与本地运行的测试工具"
-                         "（敏感值已脱敏）：")
+                L.append(
+                    "共用变量以 `export K=V` 等效语义作用于 veriflow 自身进程、"
+                    "每个节点的 vllm serve 进程与本地运行的测试工具"
+                    "（敏感值已脱敏）："
+                )
                 L.append("")
                 L.append("```bash")
                 for k, v in shared_vars.items():
@@ -485,8 +537,9 @@ class ReportGenerator:
                 L.append("```")
                 L.append("")
             if scripts:
-                L.append("CANN/NPU 环境脚本（`source` 而非 `export`；"
-                         "未配置则不 source）：")
+                L.append(
+                    "CANN/NPU 环境脚本（`source` 而非 `export`；未配置则不 source）："
+                )
                 L.append("")
                 L.append("```bash")
                 for s in scripts:
@@ -511,31 +564,40 @@ class ReportGenerator:
                     L.append(f"### 外部服务 {i}: `{g['base_url']}`")
                     L.append("")
                     probe = g.get("probe") or f"{g['base_url']}/health"
-                    L.append(f"- 服务地址: `{g['base_url']}`（在 veriflow 之外"
-                             f"提供 — 手工预启动的服务或在线模型服务，本框架"
-                             f"不启动也不停止它；就绪探测 "
-                             f"`GET {probe}`）")
+                    L.append(
+                        f"- 服务地址: `{g['base_url']}`（在 veriflow 之外"
+                        f"提供 — 手工预启动的服务或在线模型服务，本框架"
+                        f"不启动也不停止它；就绪探测 "
+                        f"`GET {probe}`）"
+                    )
                     if g.get("models"):
-                        L.append(f"- 请求模型: `{'`, `'.join(g['models'])}`"
-                                 f"（external_server.model 覆盖）")
+                        L.append(
+                            f"- 请求模型: `{'`, `'.join(g['models'])}`"
+                            f"（external_server.model 覆盖）"
+                        )
                     if g.get("auth"):
-                        L.append("- 认证: API_KEY 已配置（Bearer；报告中"
-                                 "已脱敏，不会出现明文）")
+                        L.append(
+                            "- 认证: API_KEY 已配置（Bearer；报告中"
+                            "已脱敏，不会出现明文）"
+                        )
                     mps = g.get("metrics_prefillers") or []
                     if mps:
                         eps = ", ".join(f"`{h}:{p}`" for h, p in mps)
-                        L.append(f"- 命中率采集源: {eps}（PD 分离部署的 "
-                                 f"prefiller engine /metrics 端点；veriflow "
-                                 f"跨端口求和后取 before/after delta 得 "
-                                 f"HBM/外部/DRAM/SSD 命中率；decode 侧不"
-                                 f"采集）")
+                        L.append(
+                            f"- 命中率采集源: {eps}（PD 分离部署的 "
+                            f"prefiller engine /metrics 端点；veriflow "
+                            f"跨端口求和后取 before/after delta 得 "
+                            f"HBM/外部/DRAM/SSD 命中率；decode 侧不"
+                            f"采集）"
+                        )
                     L.append(f"- 服务用例: {cases}")
                 else:
                     started = g["started"]
-                    launches = ("启动 1 次" if started == 1
-                                else f"启动 {started} 次")
-                    L.append(f"### vLLM 服务 {i}（{launches}，"
-                             f"服务 {len(g['cases'])} 个用例: {cases}）")
+                    launches = "启动 1 次" if started == 1 else f"启动 {started} 次"
+                    L.append(
+                        f"### vLLM 服务 {i}（{launches}，"
+                        f"服务 {len(g['cases'])} 个用例: {cases}）"
+                    )
                     L.append("")
                     L.append("```bash")
                     for label, cmd in g["commands"]:
@@ -551,19 +613,25 @@ class ReportGenerator:
         # applying to every case whose server is Mooncake-wired. Derived
         # from the per-case serve stamps (orchestrator _record_case), so it
         # appears exactly when at least one case ran with it configured.
-        mm = next((r.serve.get("metrics_mooncake_master")
-                   for r in self.records
-                   if r.serve and r.serve.get("metrics_mooncake_master")),
-                  None)
+        mm = next(
+            (
+                r.serve.get("metrics_mooncake_master")
+                for r in self.records
+                if r.serve and r.serve.get("metrics_mooncake_master")
+            ),
+            None,
+        )
         if mm:
-            L.append(f"### Mooncake master（DRAM/SSD 命中率采集源）")
+            L.append("### Mooncake master（DRAM/SSD 命中率采集源）")
             L.append("")
-            L.append(f"- 地址: `{mm[0]}:{mm[1]}`（`mooncake_master:` 配置的 "
-                     f"master `/metrics`；各用例的 DRAM/SSD 前缀命中率优先"
-                     f"取自其 `mem_cache_hit_nums_` / `file_cache_hit_nums_` "
-                     f"的 before/after delta —— vLLM 自身 `/metrics` 未暴露 "
-                     f"Mooncake 层计数器时也能采集；master 为全局服务，delta "
-                     f"覆盖用例窗口内连接它的全部引擎）")
+            L.append(
+                f"- 地址: `{mm[0]}:{mm[1]}`（`mooncake_master:` 配置的 "
+                f"master `/metrics`；各用例的 DRAM/SSD 前缀命中率优先"
+                f"取自其 `mem_cache_hit_nums_` / `file_cache_hit_nums_` "
+                f"的 before/after delta —— vLLM 自身 `/metrics` 未暴露 "
+                f"Mooncake 层计数器时也能采集；master 为全局服务，delta "
+                f"覆盖用例窗口内连接它的全部引擎）"
+            )
             L.append("")
 
         # --- Per-case detail ---
@@ -576,23 +644,30 @@ class ReportGenerator:
             # 测试数据量 cell + its legend/rounds note, e.g.
             # "测试数据量: 384 条（6 轮 × 64 条/轮）" / "60/64 条（实际/配置）"
             count_bits = _fmt_count(r)
-            dual = (r.data_count is not None
-                    and r.data_count_planned is not None
-                    and r.data_count != r.data_count_planned)
+            dual = (
+                r.data_count is not None
+                and r.data_count_planned is not None
+                and r.data_count != r.data_count_planned
+            )
             if count_bits != "-":
                 count_bits += " 条（实际/配置）" if dual else " 条"
             if r.data_count_note:
                 count_bits += f"（{r.data_count_note}）"
-            L.append(f"- 模型: `{r.model}`  节点: `{r.node}`  工具: `{r.test_tool}`  "
-                     f"数据集: `{r.dataset}`  测试数据量: {count_bits}  并发: "
-                     f"{r.concurrency if r.concurrency is not None else '-'}")
+            L.append(
+                f"- 模型: `{r.model}`  节点: `{r.node}`  工具: `{r.test_tool}`  "
+                f"数据集: `{r.dataset}`  测试数据量: {count_bits}  并发: "
+                f"{r.concurrency if r.concurrency is not None else '-'}"
+            )
             if r.request_rate is not None:
-                L.append(f"- 请求速率: **{r.request_rate:g}/s**（{r.request_rate_note}）")
+                L.append(
+                    f"- 请求速率: **{r.request_rate:g}/s**（{r.request_rate_note}）"
+                )
             if r.prefix_summary:
                 ps = r.prefix_summary
 
                 def _pct(x):
                     return "-" if x is None else f"{x * 100:.1f}%"
+
                 # random_range_ratio mode: input_len is the BASE — append the
                 # uniform band the lengths were actually sampled from
                 len_bit = f"input_len={ps.get('input_len')}"
@@ -605,7 +680,8 @@ class ReportGenerator:
                     f"output_len={ps.get('output_len')} "
                     f"prefix_num={ps.get('prefix_num')} dp={ps.get('dp')} → "
                     f"实测命中率 预热 **{_pct(ps.get('warmup_hit_rate'))}** / "
-                    f"正式 **{_pct(ps.get('main_hit_rate'))}**（应≈repeat_rate）")
+                    f"正式 **{_pct(ps.get('main_hit_rate'))}**（应≈repeat_rate）"
+                )
             L.append(f"- 结果: **{r.verdict.summary}**")
             L.append(f"- 耗时: {r.result.duration_s:.1f}s")
             if r.server_log:
@@ -620,16 +696,23 @@ class ReportGenerator:
                     L.append("| 来源 | 样本# | 类型 | 说明 | 样例片段 |")
                     L.append("|------|-------|------|------|----------|")
                     for e in examples:
-                        src_label = SOURCE_LABELS.get(e.get("source"),
-                                                      e.get("source", "-"))
-                        cat = CATEGORY_LABELS.get(e.get("category"),
-                                                  e.get("category", "-"))
+                        src_label = SOURCE_LABELS.get(
+                            e.get("source"), e.get("source", "-")
+                        )
+                        cat = CATEGORY_LABELS.get(
+                            e.get("category"), e.get("category", "-")
+                        )
                         detail = str(e.get("detail", "")).replace("|", "\\|")
-                        evidence = (str(e.get("evidence", ""))
-                                    .replace("|", "\\|")
-                                    .replace("\n", " ").replace("\r", " "))
-                        L.append(f"| {src_label} | {e.get('index')} | {cat} "
-                                 f"| {detail} | `{evidence}` |")
+                        evidence = (
+                            str(e.get("evidence", ""))
+                            .replace("|", "\\|")
+                            .replace("\n", " ")
+                            .replace("\r", " ")
+                        )
+                        L.append(
+                            f"| {src_label} | {e.get('index')} | {cat} "
+                            f"| {detail} | `{evidence}` |"
+                        )
                     L.append("")
                     L.append("</details>")
                     L.append("")
@@ -641,8 +724,10 @@ class ReportGenerator:
                 L.append("|------|------------------|--------|------|")
                 for c in r.verdict.criteria_results:
                     cicon = "✅" if c.passed else "❌"
-                    L.append(f"| {c.metric} | {c.op} {_fmt_num(c.threshold)} "
-                             f"| {_fmt_num(c.actual)} | {cicon} |")
+                    L.append(
+                        f"| {c.metric} | {c.op} {_fmt_num(c.threshold)} "
+                        f"| {_fmt_num(c.actual)} | {cicon} |"
+                    )
             else:
                 L.append("- 验收准则: 未配置（工具运行成功即通过）")
             if r.tool_commands:
@@ -669,14 +754,10 @@ class ReportGenerator:
                 # tool ran (so every case carries them); '-' when the server
                 # exposes no /metrics or no connector tier was active.
                 hier = r.cache_hierarchy or {}
-                L.append(f"| HBM命中率 | "
-                         f"{_fmt_pct(hier.get('hbm_hit_rate'))} |")
-                L.append(f"| 外部命中率 | "
-                         f"{_fmt_pct(hier.get('external_hit_rate'))} |")
-                L.append(f"| DRAM命中率 | "
-                         f"{_fmt_pct(hier.get('dram_hit_rate'))} |")
-                L.append(f"| SSD命中率 | "
-                         f"{_fmt_pct(hier.get('ssd_hit_rate'))} |")
+                L.append(f"| HBM命中率 | {_fmt_pct(hier.get('hbm_hit_rate'))} |")
+                L.append(f"| 外部命中率 | {_fmt_pct(hier.get('external_hit_rate'))} |")
+                L.append(f"| DRAM命中率 | {_fmt_pct(hier.get('dram_hit_rate'))} |")
+                L.append(f"| SSD命中率 | {_fmt_pct(hier.get('ssd_hit_rate'))} |")
                 for k, v in r.metrics.items():
                     L.append(f"| {k} | {v} |")
                 L.append("")
@@ -708,16 +789,18 @@ class ReportGenerator:
         cases = bc.get("cases") or []
         total = bc.get("total", len(cases))
         passed = bc.get("passed", 0)
-        failed = bc.get("failed", 0)
         rate = bc.get("pass_rate")
         rate_str = f"{float(rate) * 100:.1f}%" if rate is not None else "-"
-        judge_bit = ("（judge: 已跳过，仅确定性验证器）"
-                     if bc.get("skip_judge")
-                     else f"（judge: `{bc.get('judge_model', '-')}` @ "
-                          f"`{bc.get('judge_endpoint', '-')}`）")
+        judge_bit = (
+            "（judge: 已跳过，仅确定性验证器）"
+            if bc.get("skip_judge")
+            else f"（judge: `{bc.get('judge_model', '-')}` @ "
+            f"`{bc.get('judge_endpoint', '-')}`）"
+        )
         L: list = []
-        L.append(f"- Badcase 回归: **{passed}/{total} 通过**（通过率 {rate_str}）"
-                 f"{judge_bit}")
+        L.append(
+            f"- Badcase 回归: **{passed}/{total} 通过**（通过率 {rate_str}）{judge_bit}"
+        )
         if not cases:
             return L
         L.append("")
@@ -730,33 +813,45 @@ class ReportGenerator:
                 for v in run.get("failed_verifiers") or []:
                     fails.append(v.get("name"))
             fail_desc = ", ".join(sorted(set(fails))) or "—"
-            L.append(f"| `{c.get('id')}` | {c.get('category', '-')} "
-                     f"| {c.get('runs_passed', 0)}/{c.get('k', 0)} "
-                     f"| {cicon} | {fail_desc} |")
+            L.append(
+                f"| `{c.get('id')}` | {c.get('category', '-')} "
+                f"| {c.get('runs_passed', 0)}/{c.get('k', 0)} "
+                f"| {cicon} | {fail_desc} |"
+            )
         L.append("")
         # Per-failed-badcase detail: curl + response + failure reasons.
         failed_cases = [c for c in cases if c.get("overall") != "PASS"]
         for c in failed_cases:
-            L.append(f"<details><summary>❌ `{c.get('id')}` — "
-                     f"{c.get('category', '')} 失败详情</summary>")
+            L.append(
+                f"<details><summary>❌ `{c.get('id')}` — "
+                f"{c.get('category', '')} 失败详情</summary>"
+            )
             L.append("")
             L.append(f"- 缺陷特征: {c.get('feature', '-')}")
-            L.append(f"- 通过率: {c.get('runs_passed', 0)}/{c.get('k', 0)} "
-                     f"（阈值 {c.get('pass_threshold', '-')}）")
+            L.append(
+                f"- 通过率: {c.get('runs_passed', 0)}/{c.get('k', 0)} "
+                f"（阈值 {c.get('pass_threshold', '-')}）"
+            )
             if c.get("max_tokens_capped"):
-                L.append(f"- ⚠️ max_tokens 已限流: {c['max_tokens_capped']}"
-                         f"（`badcase_args.max_tokens_cap` 截断，可能影响"
-                         f"长输出类断言；移除该旋钮可恢复原始请求）")
+                L.append(
+                    f"- ⚠️ max_tokens 已限流: {c['max_tokens_capped']}"
+                    f"（`badcase_args.max_tokens_cap` 截断，可能影响"
+                    f"长输出类断言；移除该旋钮可恢复原始请求）"
+                )
             if c.get("evidence_dir"):
-                L.append(f"- 📁 完整请求体/响应体已保存: "
-                         f"`{c['evidence_dir']}/`（每个失败 run 一对 "
-                         f"`run_N_request.json` + `run_N_response.json`，"
-                         f"含完整 content/reasoning/tool_calls/验证器判定）")
+                L.append(
+                    f"- 📁 完整请求体/响应体已保存: "
+                    f"`{c['evidence_dir']}/`（每个失败 run 一对 "
+                    f"`run_N_request.json` + `run_N_response.json`，"
+                    f"含完整 content/reasoning/tool_calls/验证器判定）"
+                )
             for run in c.get("failed_runs") or []:
                 L.append("")
-                L.append(f"**run {run.get('run')}** "
-                         f"（finish={run.get('finish_reason')}, "
-                         f"len={run.get('content_len')}）")
+                L.append(
+                    f"**run {run.get('run')}** "
+                    f"（finish={run.get('finish_reason')}, "
+                    f"len={run.get('content_len')}）"
+                )
                 if run.get("error"):
                     L.append(f"- 请求失败: `{run['error']}`")
                 if run.get("truncated_input"):
@@ -780,8 +875,9 @@ class ReportGenerator:
                 if run.get("tool_calls_excerpt"):
                     L.append("- tool_calls:")
                     for tc in run["tool_calls_excerpt"]:
-                        L.append(f"  - `{tc.get('name')}`: "
-                                 f"{str(tc.get('arguments'))[:200]}")
+                        L.append(
+                            f"  - `{tc.get('name')}`: {str(tc.get('arguments'))[:200]}"
+                        )
                     L.append("")
                 # Per-verifier failure reasons — the "why".
                 L.append("- 检测不通过原因:")
@@ -791,10 +887,15 @@ class ReportGenerator:
                 for v in run.get("failed_verifiers") or []:
                     actual = v.get("actual")
                     actual_str = "—（失活）" if actual is None else str(actual)
-                    detail = str(v.get("expected", "")).replace("|", "\\|") \
+                    detail = (
+                        str(v.get("expected", ""))
+                        .replace("|", "\\|")
                         .replace("\n", " ")
-                    L.append(f"| `{v.get('name')}` | {v.get('type')} "
-                             f"| {actual_str} | {detail} |")
+                    )
+                    L.append(
+                        f"| `{v.get('name')}` | {v.get('type')} "
+                        f"| {actual_str} | {detail} |"
+                    )
                 L.append("")
             L.append("</details>")
             L.append("")
@@ -819,10 +920,14 @@ class ReportGenerator:
         # case recorded one — the preferred /metrics source for the per-case
         # DRAM/SSD prefix-cache hit rates (mirrors the markdown's chapter 2
         # section; per-case stamps also live on each serve dict).
-        mm = next((r.serve.get("metrics_mooncake_master")
-                   for r in self.records
-                   if r.serve and r.serve.get("metrics_mooncake_master")),
-                  None)
+        mm = next(
+            (
+                r.serve.get("metrics_mooncake_master")
+                for r in self.records
+                if r.serve and r.serve.get("metrics_mooncake_master")
+            ),
+            None,
+        )
         if mm:
             report["mooncake_master"] = {"host": mm[0], "port": mm[1]}
         # the configured env: block, also chapter 2 — secrets redacted
@@ -861,21 +966,29 @@ class ReportGenerator:
                 continue
             reason = r.result.error if r.result.error else r.verdict.summary
             failed_criteria = [
-                {"metric": c.metric, "op": c.op, "threshold": c.threshold,
-                 "actual": c.actual, "message": c.message}
-                for c in r.verdict.criteria_results if not c.passed
+                {
+                    "metric": c.metric,
+                    "op": c.op,
+                    "threshold": c.threshold,
+                    "actual": c.actual,
+                    "message": c.message,
+                }
+                for c in r.verdict.criteria_results
+                if not c.passed
             ]
-            summary["failures"].append({
-                "project": r.project,
-                "test_case": r.case_name,
-                "model": r.model,
-                "node": r.node,
-                "test_tool": r.test_tool,
-                "dataset": r.dataset,
-                "reason": reason,
-                "failed_criteria": failed_criteria,
-                "server_log": r.server_log,
-            })
+            summary["failures"].append(
+                {
+                    "project": r.project,
+                    "test_case": r.case_name,
+                    "model": r.model,
+                    "node": r.node,
+                    "test_tool": r.test_tool,
+                    "dataset": r.dataset,
+                    "reason": reason,
+                    "failed_criteria": failed_criteria,
+                    "server_log": r.server_log,
+                }
+            )
 
         # report-only text-quality flags (乱码/重复/火星文) — deliberately
         # NOT under `failures`: they never affect a case's PASS/FAIL, they
@@ -884,15 +997,17 @@ class ReportGenerator:
         for r in self.records:
             tq = r.text_quality
             if tq and not tq.get("clean", True):
-                tq_cases.append({
-                    "project": r.project,
-                    "test_case": r.case_name,
-                    "model": r.model,
-                    "flagged_samples": tq.get("flagged_samples"),
-                    "flagged_texts": tq.get("flagged_texts"),
-                    "sources": tq.get("sources"),
-                    "examples": tq.get("examples"),
-                })
+                tq_cases.append(
+                    {
+                        "project": r.project,
+                        "test_case": r.case_name,
+                        "model": r.model,
+                        "flagged_samples": tq.get("flagged_samples"),
+                        "flagged_texts": tq.get("flagged_texts"),
+                        "sources": tq.get("sources"),
+                        "examples": tq.get("examples"),
+                    }
+                )
         if tq_cases:
             summary["text_quality"] = tq_cases
 
@@ -905,40 +1020,41 @@ class ReportGenerator:
             bc = r.badcase
             if not bc:
                 continue
-            failed = [c for c in (bc.get("cases") or [])
-                      if c.get("overall") != "PASS"]
+            failed = [c for c in (bc.get("cases") or []) if c.get("overall") != "PASS"]
             if not failed:
                 continue
-            bc_cases.append({
-                "project": r.project,
-                "test_case": r.case_name,
-                "model": r.model,
-                "total": bc.get("total"),
-                "passed": bc.get("passed"),
-                "failed": bc.get("failed"),
-                "pass_rate": bc.get("pass_rate"),
-                "failed_badcases": [
-                    {
-                        "id": c.get("id"),
-                        "category": c.get("category"),
-                        "feature": c.get("feature"),
-                        "runs_passed": c.get("runs_passed"),
-                        "k": c.get("k"),
-                        "curl": _fmt_cmd(c.get("curl") or []),
-                        "evidence_dir": c.get("evidence_dir"),
-                        "failed_runs": [
-                            {
-                                "run": fr.get("run"),
-                                "finish_reason": fr.get("finish_reason"),
-                                "content_excerpt": fr.get("content_excerpt"),
-                                "failed_verifiers": fr.get("failed_verifiers"),
-                            }
-                            for fr in (c.get("failed_runs") or [])
-                        ],
-                    }
-                    for c in failed
-                ],
-            })
+            bc_cases.append(
+                {
+                    "project": r.project,
+                    "test_case": r.case_name,
+                    "model": r.model,
+                    "total": bc.get("total"),
+                    "passed": bc.get("passed"),
+                    "failed": bc.get("failed"),
+                    "pass_rate": bc.get("pass_rate"),
+                    "failed_badcases": [
+                        {
+                            "id": c.get("id"),
+                            "category": c.get("category"),
+                            "feature": c.get("feature"),
+                            "runs_passed": c.get("runs_passed"),
+                            "k": c.get("k"),
+                            "curl": _fmt_cmd(c.get("curl") or []),
+                            "evidence_dir": c.get("evidence_dir"),
+                            "failed_runs": [
+                                {
+                                    "run": fr.get("run"),
+                                    "finish_reason": fr.get("finish_reason"),
+                                    "content_excerpt": fr.get("content_excerpt"),
+                                    "failed_verifiers": fr.get("failed_verifiers"),
+                                }
+                                for fr in (c.get("failed_runs") or [])
+                            ],
+                        }
+                        for c in failed
+                    ],
+                }
+            )
         if bc_cases:
             summary["badcase"] = bc_cases
         path = os.path.join(self.output_dir, "veriflow_summary.json")

@@ -14,6 +14,7 @@ snapshot (``planned_total``) covers the ⚠️ progress marker and the
 ``run_project`` (resolution-failure cases — no server) to check the
 artifacts are rewritten after every case and survive an interruption.
 """
+
 from __future__ import annotations
 
 import json
@@ -24,8 +25,12 @@ import pytest
 from veriflow.config import Criterion
 from veriflow.criteria import evaluate_criteria
 from veriflow.metrics import MetricSet
-from veriflow.report import (ReportGenerator, _fmt_num, _fmt_pct,
-                             TestCaseRecord as VFTestCaseRecord)
+from veriflow.report import (
+    ReportGenerator,
+    _fmt_num,
+    _fmt_pct,
+    TestCaseRecord as VFTestCaseRecord,
+)
 from veriflow.runners.base import CaseResult
 from veriflow.runners.prefix_repeat import VLLM_BENCH_DEFAULT_NUM_PROMPTS
 
@@ -55,13 +60,22 @@ def _verdict(criteria, **kv):
 def _record(**kw) -> VFTestCaseRecord:
     """A passing vllm_bench record by default; override via kwargs."""
     defaults = dict(
-        project="proj", case_name="c1", model="m", node="local",
-        test_tool="vllm_bench", dataset="ds",
+        project="proj",
+        case_name="c1",
+        model="m",
+        node="local",
+        test_tool="vllm_bench",
+        dataset="ds",
         concurrency=1,
-        result=CaseResult(case_name="c1", tool="vllm_bench",
-                          raw={"output_throughput": 120.0}, duration_s=1.234),
-        verdict=_verdict([Criterion("output_throughput", ">=", 100)],
-                         output_throughput=120.0),
+        result=CaseResult(
+            case_name="c1",
+            tool="vllm_bench",
+            raw={"output_throughput": 120.0},
+            duration_s=1.234,
+        ),
+        verdict=_verdict(
+            [Criterion("output_throughput", ">=", 100)], output_throughput=120.0
+        ),
         metrics={"output_throughput": 120.0},
     )
     defaults.update(kw)
@@ -70,12 +84,16 @@ def _record(**kw) -> VFTestCaseRecord:
 
 @pytest.fixture
 def report(tmp_path):
-    def _generate(records, run_id="run-x", planned_total=None,
-                  env_config=None):
-        rg = ReportGenerator(records, str(tmp_path), run_id,
-                             planned_total=planned_total,
-                             env_config=env_config)
+    def _generate(records, run_id="run-x", planned_total=None, env_config=None):
+        rg = ReportGenerator(
+            records,
+            str(tmp_path),
+            run_id,
+            planned_total=planned_total,
+            env_config=env_config,
+        )
         return rg.generate(), tmp_path
+
     return _generate
 
 
@@ -102,18 +120,19 @@ def test_record_as_dict_required_fields():
 
 
 def test_record_as_dict_optional_sections():
-    d = _record(request_rate=8.0, request_rate_note="auto-tuned (3 probes)",
-                prefix_summary={"repeat_rate": 0.9,
-                                "input_len_range": (17200, 25800)},
-                data_count=60, data_count_planned=64,
-                data_count_note="6 轮 × 64 条/轮",
-                result=CaseResult(case_name="c1", tool="vllm_bench",
-                                  error="boom"),
-                server_log="/logs/serve.log").as_dict()
+    d = _record(
+        request_rate=8.0,
+        request_rate_note="auto-tuned (3 probes)",
+        prefix_summary={"repeat_rate": 0.9, "input_len_range": (17200, 25800)},
+        data_count=60,
+        data_count_planned=64,
+        data_count_note="6 轮 × 64 条/轮",
+        result=CaseResult(case_name="c1", tool="vllm_bench", error="boom"),
+        server_log="/logs/serve.log",
+    ).as_dict()
     assert d["request_rate"] == 8.0
     assert d["request_rate_note"] == "auto-tuned (3 probes)"
-    assert d["prefix_repeat"] == {"repeat_rate": 0.9,
-                                  "input_len_range": (17200, 25800)}
+    assert d["prefix_repeat"] == {"repeat_rate": 0.9, "input_len_range": (17200, 25800)}
     assert d["data_count"] == 60
     assert d["data_count_planned"] == 64
     assert d["data_count_note"] == "6 轮 × 64 条/轮"
@@ -133,8 +152,10 @@ def test_markdown_summary_table(report):
     # summary table: no 项目/节点 columns (kept: case/model/tool/
     # dataset/count/concurrency/rate/result/reason); 投机方法 is not
     # reported anywhere in the report anymore
-    header = ("| 测试用例 | 模型 | 测试工具 | 数据集 | 测试数据量 | 并发 | "
-              "请求速率 | 结果 | 失败原因 |")
+    header = (
+        "| 测试用例 | 模型 | 测试工具 | 数据集 | 测试数据量 | 并发 | "
+        "请求速率 | 结果 | 失败原因 |"
+    )
     assert header in md
     assert "| 项目 |" not in md
     assert "投机方法" not in md
@@ -156,47 +177,53 @@ def test_markdown_data_count_column_and_line(report):
     single number when actual == planned (or only planned is known),
     ``实际/配置`` dual display on partial completion, the long_stability
     rounds note, and '-' when nothing is known."""
-    _, out = report([
-        _record(case_name="partial", data_count=60, data_count_planned=64),
-        _record(case_name="normal", data_count=64, data_count_planned=64),
-        # never ran (config error / crash): the configured count only
-        _record(case_name="never-ran", data_count_planned=64),
-        _record(case_name="stability", data_count=384,
-                data_count_planned=384, data_count_note="6 轮 × 64 条/轮"),
-        _record(case_name="unknown"),
-    ])
+    _, out = report(
+        [
+            _record(case_name="partial", data_count=60, data_count_planned=64),
+            _record(case_name="normal", data_count=64, data_count_planned=64),
+            # never ran (config error / crash): the configured count only
+            _record(case_name="never-ran", data_count_planned=64),
+            _record(
+                case_name="stability",
+                data_count=384,
+                data_count_planned=384,
+                data_count_note="6 轮 × 64 条/轮",
+            ),
+            _record(case_name="unknown"),
+        ]
+    )
     md = open(out / "veriflow_report.md", encoding="utf-8").read()
     # chapter 1 column (between 数据集 and 并发)
-    assert ("| partial | m | vllm_bench | ds | 60/64 | 1 | - | "
-            "✅ PASS |  |") in md
-    assert ("| normal | m | vllm_bench | ds | 64 | 1 | - | "
-            "✅ PASS |  |") in md
-    assert ("| never-ran | m | vllm_bench | ds | 64 | 1 | - | "
-            "✅ PASS |  |") in md
-    assert ("| stability | m | vllm_bench | ds | 384 | 1 | - | "
-            "✅ PASS |  |") in md
-    assert ("| unknown | m | vllm_bench | ds | - | 1 | - | "
-            "✅ PASS |  |") in md
+    assert ("| partial | m | vllm_bench | ds | 60/64 | 1 | - | ✅ PASS |  |") in md
+    assert ("| normal | m | vllm_bench | ds | 64 | 1 | - | ✅ PASS |  |") in md
+    assert ("| never-ran | m | vllm_bench | ds | 64 | 1 | - | ✅ PASS |  |") in md
+    assert ("| stability | m | vllm_bench | ds | 384 | 1 | - | ✅ PASS |  |") in md
+    assert ("| unknown | m | vllm_bench | ds | - | 1 | - | ✅ PASS |  |") in md
     # chapter 3 info line
     assert "测试数据量: 60/64 条（实际/配置）" in md
     assert "测试数据量: 64 条" in md
     assert "测试数据量: 384 条（6 轮 × 64 条/轮）" in md
-    assert "测试数据量: -" in md          # unknown -> no 条 suffix
+    assert "测试数据量: -" in md  # unknown -> no 条 suffix
 
 
 def test_markdown_overview_criteria_rollup(report):
     """Chapter 1 carries a per-criterion rollup: the CONFIGURED criterion
     expression next to the measured value, one row per (case, criterion)."""
-    crits = [Criterion("output_throughput", ">=", 100),
-             Criterion("mean_ttft_ms", "<=", 60000.0)]
-    verdict = evaluate_criteria(crits,
-                                _metrics(output_throughput=120.0,
-                                         mean_ttft_ms=679.4064278749943))
+    crits = [
+        Criterion("output_throughput", ">=", 100),
+        Criterion("mean_ttft_ms", "<=", 60000.0),
+    ]
+    verdict = evaluate_criteria(
+        crits, _metrics(output_throughput=120.0, mean_ttft_ms=679.4064278749943)
+    )
     fail_verdict = _verdict([Criterion("ghost", ">=", 1)])
-    _, out = report([_record(verdict=verdict),
-                     _record(case_name="bad", verdict=fail_verdict),
-                     _record(case_name="nocrit",
-                             verdict=evaluate_criteria([], MetricSet()))])
+    _, out = report(
+        [
+            _record(verdict=verdict),
+            _record(case_name="bad", verdict=fail_verdict),
+            _record(case_name="nocrit", verdict=evaluate_criteria([], MetricSet())),
+        ]
+    )
     md = open(out / "veriflow_report.md", encoding="utf-8").read()
     rollup = md.split("### 指标与验收准则汇总")[1].split("## 2.")[0]
     assert ("| c1 | output_throughput | >= 100 | 120 | ✅ |") in rollup
@@ -208,10 +235,17 @@ def test_markdown_overview_criteria_rollup(report):
 
 
 def test_markdown_request_rate_and_prefix_line(report):
-    rec = _record(request_rate=8.5, request_rate_note="auto-tuned (2 probes)",
-                  prefix_summary={"repeat_rate": 0.9, "prefix_num": 4,
-                                  "dp": 4, "warmup_hit_rate": 0.75,
-                                  "main_hit_rate": 0.88})
+    rec = _record(
+        request_rate=8.5,
+        request_rate_note="auto-tuned (2 probes)",
+        prefix_summary={
+            "repeat_rate": 0.9,
+            "prefix_num": 4,
+            "dp": 4,
+            "warmup_hit_rate": 0.75,
+            "main_hit_rate": 0.88,
+        },
+    )
     _, out = report([rec])
     md = open(out / "veriflow_report.md", encoding="utf-8").read()
     assert "| 8.5/s |" in md
@@ -225,18 +259,31 @@ def test_markdown_prefix_line_length_range(report):
     """random_range_ratio mode: the 前缀缓存 line shows the base length
     plus the uniform band the lengths were actually sampled from; without
     a range the plain input_len=… rendering is unchanged."""
-    ranged = _record(prefix_summary={
-        "repeat_rate": 0.2, "input_len": 21500,
-        "input_len_range": (17200, 25800), "output_len": 380,
-        "prefix_num": 1, "dp": 1, "warmup_hit_rate": 0.2,
-        "main_hit_rate": 0.19})
-    fixed = _record(prefix_summary={
-        "repeat_rate": 0.9, "input_len": 512, "output_len": 16,
-        "prefix_num": 1, "dp": 1})
+    ranged = _record(
+        prefix_summary={
+            "repeat_rate": 0.2,
+            "input_len": 21500,
+            "input_len_range": (17200, 25800),
+            "output_len": 380,
+            "prefix_num": 1,
+            "dp": 1,
+            "warmup_hit_rate": 0.2,
+            "main_hit_rate": 0.19,
+        }
+    )
+    fixed = _record(
+        prefix_summary={
+            "repeat_rate": 0.9,
+            "input_len": 512,
+            "output_len": 16,
+            "prefix_num": 1,
+            "dp": 1,
+        }
+    )
     _, out = report([ranged, fixed])
     md = open(out / "veriflow_report.md", encoding="utf-8").read()
     assert "input_len=21500（17200~25800）" in md
-    assert "input_len=512 " in md           # plain form keeps its spacing
+    assert "input_len=512 " in md  # plain form keeps its spacing
 
 
 def test_markdown_criteria_table_and_metrics(report):
@@ -246,7 +293,7 @@ def test_markdown_criteria_table_and_metrics(report):
     assert "| 指标 | 验收准则（配置） | 实测值 | 结果 |" in md
     assert "| output_throughput | >= 100 | 120 | ✅ |" in md
     assert "<details><summary>实测指标</summary>" in md
-    assert "| output_throughput | 120.0 |" in md   # details keep raw values
+    assert "| output_throughput | 120.0 |" in md  # details keep raw values
 
 
 # --------------------------------------------------------------------------- #
@@ -263,11 +310,16 @@ def test_fmt_pct():
 def test_markdown_cache_hit_rates_shown(report):
     """When the case carried cache-hierarchy rates, the 实测指标 table shows the
     four 命中率 rows as percentages above the tool metrics."""
-    rec = _record(cache_hierarchy={
-        "hbm_hit_rate": 0.0372, "external_hit_rate": 0.8145,
-        "dram_hit_rate": 0.1460, "ssd_hit_rate": 0.6685,
-        "cache_tier": "ucm", "prefix_cache_queries": 42012019.0,
-    })
+    rec = _record(
+        cache_hierarchy={
+            "hbm_hit_rate": 0.0372,
+            "external_hit_rate": 0.8145,
+            "dram_hit_rate": 0.1460,
+            "ssd_hit_rate": 0.6685,
+            "cache_tier": "ucm",
+            "prefix_cache_queries": 42012019.0,
+        }
+    )
     _, out = report([rec])
     md = open(out / "veriflow_report.md", encoding="utf-8").read()
     assert "| HBM命中率 | 3.7% |" in md
@@ -287,11 +339,16 @@ def test_markdown_cache_hit_rates_dash_when_unavailable(report):
     """No connector tier / online service -> all rates None -> the four rows
     render '-' (never a misleading 0%). The section still shows when the
     case has other metrics."""
-    rec = _record(cache_hierarchy={
-        "hbm_hit_rate": None, "external_hit_rate": None,
-        "dram_hit_rate": None, "ssd_hit_rate": None,
-        "cache_tier": None, "prefix_cache_queries": 0.0,
-    })
+    rec = _record(
+        cache_hierarchy={
+            "hbm_hit_rate": None,
+            "external_hit_rate": None,
+            "dram_hit_rate": None,
+            "ssd_hit_rate": None,
+            "cache_tier": None,
+            "prefix_cache_queries": 0.0,
+        }
+    )
     _, out = report([rec])
     md = open(out / "veriflow_report.md", encoding="utf-8").read()
     assert "| HBM命中率 | - |" in md
@@ -313,11 +370,16 @@ def test_markdown_cache_hit_rates_dash_when_none(report):
 
 
 def test_json_report_carries_cache_hierarchy(report):
-    rec = _record(cache_hierarchy={
-        "hbm_hit_rate": 0.0372, "external_hit_rate": 0.8145,
-        "dram_hit_rate": 0.1460, "ssd_hit_rate": 0.6685,
-        "cache_tier": "ucm", "prefix_cache_queries": 42012019.0,
-    })
+    rec = _record(
+        cache_hierarchy={
+            "hbm_hit_rate": 0.0372,
+            "external_hit_rate": 0.8145,
+            "dram_hit_rate": 0.1460,
+            "ssd_hit_rate": 0.6685,
+            "cache_tier": "ucm",
+            "prefix_cache_queries": 42012019.0,
+        }
+    )
     _, out = report([rec])
     data = json.loads(open(out / "veriflow_report.json", encoding="utf-8").read())
     hier = data["test_cases"][0]["cache_hierarchy"]
@@ -326,10 +388,10 @@ def test_json_report_carries_cache_hierarchy(report):
     assert hier["cache_tier"] == "ucm"
 
 
-
 def test_markdown_no_criteria_line(report):
-    _, out = report([_record(case_name="free",
-                             verdict=evaluate_criteria([], MetricSet()))])
+    _, out = report(
+        [_record(case_name="free", verdict=evaluate_criteria([], MetricSet()))]
+    )
     md = open(out / "veriflow_report.md", encoding="utf-8").read()
     assert "- 验收准则: 未配置（工具运行成功即通过）" in md
 
@@ -339,10 +401,16 @@ def test_markdown_failure_reason_and_escaping(report):
     is escaped so it cannot break the markdown table."""
     crit = Criterion("output_throughput", ">=", 999)
     verdict = _verdict([crit], output_throughput=120.0)
-    rec = _record(case_name="bad", verdict=verdict,
-                  result=CaseResult(case_name="bad", tool="vllm_bench",
-                                    error="line one | pipe\nline two",
-                                    duration_s=2.0))
+    rec = _record(
+        case_name="bad",
+        verdict=verdict,
+        result=CaseResult(
+            case_name="bad",
+            tool="vllm_bench",
+            error="line one | pipe\nline two",
+            duration_s=2.0,
+        ),
+    )
     _, out = report([rec])
     md = open(out / "veriflow_report.md", encoding="utf-8").read()
     assert "❌ FAIL" in md
@@ -354,7 +422,7 @@ def test_markdown_failure_reason_and_escaping(report):
 
 def test_markdown_missing_metric_shows_dash(report):
     crit = Criterion("ghost_metric", ">=", 1)
-    verdict = _verdict([crit])            # no metric produced
+    verdict = _verdict([crit])  # no metric produced
     _, out = report([_record(verdict=verdict)])
     md = open(out / "veriflow_report.md", encoding="utf-8").read()
     assert "| ghost_metric | >= 1 | - | ❌ |" in md
@@ -374,10 +442,14 @@ def test_json_report_counts_and_cases(report):
 def test_summary_json_only_failures(report):
     fail_crit = Criterion("output_throughput", ">=", 999)
     fail_verdict = _verdict([fail_crit], output_throughput=120.0)
-    bad = _record(case_name="bad", verdict=fail_verdict,
-                  server_log="/logs/serve.log",
-                  result=CaseResult(case_name="bad", tool="vllm_bench",
-                                    error="tool exploded", duration_s=5.0))
+    bad = _record(
+        case_name="bad",
+        verdict=fail_verdict,
+        server_log="/logs/serve.log",
+        result=CaseResult(
+            case_name="bad", tool="vllm_bench", error="tool exploded", duration_s=5.0
+        ),
+    )
     _, out = report([_record(), bad])
     s = json.loads(open(out / "veriflow_summary.json", encoding="utf-8").read())
     assert (s["total"], s["passed"], s["failed"]) == (2, 1, 1)
@@ -400,8 +472,7 @@ def test_summary_json_reason_falls_back_to_verdict(report):
 def test_generate_creates_all_three_files(report):
     md_path, out = report([])
     assert os.path.basename(md_path) == "veriflow_report.md"
-    for name in ("veriflow_report.md", "veriflow_report.json",
-                 "veriflow_summary.json"):
+    for name in ("veriflow_report.md", "veriflow_report.json", "veriflow_summary.json"):
         assert (out / name).exists()
     s = json.loads(open(out / "veriflow_summary.json", encoding="utf-8").read())
     assert s["failures"] == []
@@ -423,8 +494,7 @@ def test_markdown_no_marker_when_complete_or_unknown(report):
     """planned_total reached (or unknown) → no progress marker: the report
     reads exactly like before the feature."""
     for planned in (2, None):
-        _, out = report([_record(), _record(case_name="c2")],
-                        planned_total=planned)
+        _, out = report([_record(), _record(case_name="c2")], planned_total=planned)
         md = open(out / "veriflow_report.md", encoding="utf-8").read()
         assert "运行未结束" not in md
         assert "用例总数: 2" in md
@@ -461,19 +531,26 @@ def _no_startup_stale_detect(monkeypatch):
     would abort the run spuriously — so neuter detection to return [] for
     these unit tests (they exercise report generation, not startup hygiene).
     """
-    monkeypatch.setattr("veriflow.orchestrator.detect_stale_serve_processes",
-                        lambda node: [])
+    monkeypatch.setattr(
+        "veriflow.orchestrator.detect_stale_serve_processes", lambda node: []
+    )
 
 
 def _orch_project():
     """A project whose 2 cases fail config resolution (undefined model) —
     exercises the full run_project loop without starting any server."""
     from veriflow.config import Project, TestCase
-    return Project(name="p", models={}, datasets={}, nodes={},
-                   test_cases=[TestCase(name="c1", model="ghost",
-                                        test_tool="vllm_bench"),
-                               TestCase(name="c2", model="ghost",
-                                        test_tool="vllm_bench")])
+
+    return Project(
+        name="p",
+        models={},
+        datasets={},
+        nodes={},
+        test_cases=[
+            TestCase(name="c1", model="ghost", test_tool="vllm_bench"),
+            TestCase(name="c2", model="ghost", test_tool="vllm_bench"),
+        ],
+    )
 
 
 def _read_report(run_dir: str, name: str = "veriflow_report.md") -> str:
@@ -484,12 +561,13 @@ def test_orchestrator_writes_interim_report_per_case(tmp_path):
     """run_project leaves the report artifacts on disk after EVERY completed
     case — here both (failed) cases end up in the report the loop wrote."""
     from veriflow.orchestrator import VeriflowOrchestrator
+
     orch = VeriflowOrchestrator(None, str(tmp_path), planned_total=2)
     records = orch.run_project(_orch_project())
     assert len(records) == 2
     md = _read_report(orch.run_dir)
     assert "| c1 |" in md and "| c2 |" in md
-    assert "运行未结束" not in md        # all planned cases recorded
+    assert "运行未结束" not in md  # all planned cases recorded
     s = json.loads(_read_report(orch.run_dir, "veriflow_summary.json"))
     assert s["planned_total"] == 2 and s["complete"] is True
 
@@ -499,6 +577,7 @@ def test_interim_report_survives_interruption(tmp_path, monkeypatch):
     the interim report written after the 1st case is already on disk — with
     the in-progress marker (1/2) and only the finished case in it."""
     from veriflow.orchestrator import VeriflowOrchestrator
+
     orch = VeriflowOrchestrator(None, str(tmp_path), planned_total=2)
     real_run = orch._run_case
 
@@ -526,15 +605,17 @@ def test_interim_report_failure_never_fails_run(tmp_path, monkeypatch, caplog):
     from veriflow.orchestrator import VeriflowOrchestrator
 
     calls = {"n": 0}
-    monkeypatch.setattr(orch_mod, "ReportGenerator",
-                        lambda *a, **kw: _FlakyGenerator(calls, *a, **kw))
+    monkeypatch.setattr(
+        orch_mod, "ReportGenerator", lambda *a, **kw: _FlakyGenerator(calls, *a, **kw)
+    )
     orch = VeriflowOrchestrator(None, str(tmp_path), planned_total=2)
     with caplog.at_level(logging.WARNING, logger="veriflow.orchestrator"):
         records = orch.run_project(_orch_project())
-    assert len(records) == 2                     # both cases still ran
-    assert any("Interim report generation failed" in r.getMessage()
-               for r in caplog.records)
-    assert "| c2 |" in _read_report(orch.run_dir)   # 2nd write succeeded
+    assert len(records) == 2  # both cases still ran
+    assert any(
+        "Interim report generation failed" in r.getMessage() for r in caplog.records
+    )
+    assert "| c2 |" in _read_report(orch.run_dir)  # 2nd write succeeded
 
 
 class _FlakyGenerator:
@@ -543,6 +624,7 @@ class _FlakyGenerator:
 
     def __init__(self, calls, *args, **kwargs):
         from veriflow.report import ReportGenerator
+
         self._inner = ReportGenerator(*args, **kwargs)
         self._calls = calls
 
@@ -560,8 +642,10 @@ def test_interim_report_carries_env_config(tmp_path):
     stays a no-op."""
     from veriflow.config import VeriflowConfig
     from veriflow.orchestrator import VeriflowOrchestrator
-    cfg = VeriflowConfig(projects=[_orch_project()], env={
-        "vars": {"HCCL_OP_EXPANSION_MODE": "AIV"}})
+
+    cfg = VeriflowConfig(
+        projects=[_orch_project()], env={"vars": {"HCCL_OP_EXPANSION_MODE": "AIV"}}
+    )
     orch = VeriflowOrchestrator(cfg, str(tmp_path))
     orch.run_project(_orch_project())
     md = _read_report(orch.run_dir)
@@ -576,8 +660,9 @@ def _serve(kind="vllm", commands=None, reused=False, **kw):
     """A record's ``serve`` dict (see TestCaseRecord)."""
     d: dict = {"kind": kind}
     if kind == "vllm":
-        d["commands"] = commands or [("local", ["vllm", "serve", "/m",
-                                                 "--port", "8000"])]
+        d["commands"] = commands or [
+            ("local", ["vllm", "serve", "/m", "--port", "8000"])
+        ]
         d["reused"] = reused
     d.update(kw)
     return d
@@ -587,13 +672,22 @@ def test_markdown_environment_chapter(report):
     """Chapter 2 lists the vllm serve command veriflow launched — one
     entry for a launch plus the cases that reused the warm server — and
     the external pre-started servers; 用例详情 moves to chapter 3."""
-    _, out = report([
-        _record(serve=_serve()),
-        _record(case_name="c2", serve=_serve(reused=True)),
-        _record(case_name="ext", test_tool="evalscope",
-                serve=_serve(kind="external", host="10.0.0.1", port=8000,
-                             base_url="http://10.0.0.1:8000")),
-    ])
+    _, out = report(
+        [
+            _record(serve=_serve()),
+            _record(case_name="c2", serve=_serve(reused=True)),
+            _record(
+                case_name="ext",
+                test_tool="evalscope",
+                serve=_serve(
+                    kind="external",
+                    host="10.0.0.1",
+                    port=8000,
+                    base_url="http://10.0.0.1:8000",
+                ),
+            ),
+        ]
+    )
     md = open(out / "veriflow_report.md", encoding="utf-8").read()
     assert "## 2. 测试环境配置" in md
     assert "## 3. 用例详情" in md
@@ -613,12 +707,14 @@ def test_environment_relaunch_after_different_deploy(report):
     """A deploy repeated after a different one is its own entry — veriflow
     stopped the warm server in between, so it really launched again."""
     other = _serve(commands=[("local", ["vllm", "serve", "/m2"])])
-    _, out = report([
-        _record(serve=_serve()),
-        _record(case_name="c2", serve=_serve(reused=True)),
-        _record(case_name="c3", serve=other),
-        _record(case_name="c4", serve=_serve()),
-    ])
+    _, out = report(
+        [
+            _record(serve=_serve()),
+            _record(case_name="c2", serve=_serve(reused=True)),
+            _record(case_name="c3", serve=other),
+            _record(case_name="c4", serve=_serve()),
+        ]
+    )
     md = open(out / "veriflow_report.md", encoding="utf-8").read()
     assert "### vLLM 服务 1（启动 1 次，服务 2 个用例: c1、c2）" in md
     assert "### vLLM 服务 2（启动 1 次，服务 1 个用例: c3）" in md
@@ -629,15 +725,23 @@ def test_environment_relaunch_after_different_deploy(report):
 def test_environment_external_deduped_across_run(report):
     """External servers are keyed by base_url for the whole run (veriflow
     never restarts them), even with a managed deploy in between."""
-    _, out = report([
-        _record(case_name="e1", serve=_serve(kind="external", host="h",
-                                             port=8000,
-                                             base_url="http://h:8000")),
-        _record(case_name="v1", serve=_serve()),
-        _record(case_name="e2", serve=_serve(kind="external", host="h",
-                                             port=8000,
-                                             base_url="http://h:8000")),
-    ])
+    _, out = report(
+        [
+            _record(
+                case_name="e1",
+                serve=_serve(
+                    kind="external", host="h", port=8000, base_url="http://h:8000"
+                ),
+            ),
+            _record(case_name="v1", serve=_serve()),
+            _record(
+                case_name="e2",
+                serve=_serve(
+                    kind="external", host="h", port=8000, base_url="http://h:8000"
+                ),
+            ),
+        ]
+    )
     md = open(out / "veriflow_report.md", encoding="utf-8").read()
     assert "### 外部服务 1: `http://h:8000`" in md
     assert "服务用例: e1、e2" in md
@@ -648,13 +752,18 @@ def test_environment_reuse_across_external_case(report):
     """An external-server case does NOT restart the warm vllm server — a
     managed case after it reusing the same command set belongs to the
     earlier launch's entry, not a phantom second one."""
-    _, out = report([
-        _record(serve=_serve()),
-        _record(case_name="ext", serve=_serve(kind="external", host="h",
-                                              port=8000,
-                                              base_url="http://h:8000")),
-        _record(case_name="c3", serve=_serve(reused=True)),
-    ])
+    _, out = report(
+        [
+            _record(serve=_serve()),
+            _record(
+                case_name="ext",
+                serve=_serve(
+                    kind="external", host="h", port=8000, base_url="http://h:8000"
+                ),
+            ),
+            _record(case_name="c3", serve=_serve(reused=True)),
+        ]
+    )
     md = open(out / "veriflow_report.md", encoding="utf-8").read()
     assert "### vLLM 服务 1（启动 1 次，服务 2 个用例: c1、c3）" in md
     assert "vLLM 服务 2" not in md
@@ -664,38 +773,58 @@ def _serve_online(model=None, auth=False, **kw):
     """An online-service case's serve dict (base_url flavor): host/port are
     parsed from the URL, the probe is GET {base_url}/models, ``model`` /
     ``auth`` flag the override and token (the value is never recorded)."""
-    return _serve(kind="external", host="api.example.com", port=443,
-                  base_url="https://api.example.com/v1",
-                  probe="https://api.example.com/v1/models",
-                  model=model, auth=auth, **kw)
+    return _serve(
+        kind="external",
+        host="api.example.com",
+        port=443,
+        base_url="https://api.example.com/v1",
+        probe="https://api.example.com/v1/models",
+        model=model,
+        auth=auth,
+        **kw,
+    )
 
 
 def test_environment_online_service_group(report):
     """Online services (base_url flavor) roll up their model override(s)
     and API_KEY state; the token value itself never appears."""
-    _, out = report([
-        _record(case_name="acc", test_tool="evalscope",
-                serve=_serve_online(model="Qwen/Qwen3-8B", auth=True)),
-        _record(case_name="bench", test_tool="vllm_bench",
-                serve=_serve_online(model="deepseek-chat", auth=True)),
-    ])
+    _, out = report(
+        [
+            _record(
+                case_name="acc",
+                test_tool="evalscope",
+                serve=_serve_online(model="Qwen/Qwen3-8B", auth=True),
+            ),
+            _record(
+                case_name="bench",
+                test_tool="vllm_bench",
+                serve=_serve_online(model="deepseek-chat", auth=True),
+            ),
+        ]
+    )
     md = open(out / "veriflow_report.md", encoding="utf-8").read()
     # one group for the whole service, probe = /models not /health
     assert "### 外部服务 1: `https://api.example.com/v1`" in md
     assert "外部服务 2" not in md
     assert "GET https://api.example.com/v1/models" in md
     # both model overrides listed, token flagged but never shown
-    assert "- 请求模型: `Qwen/Qwen3-8B`, `deepseek-chat`" \
-           "（external_server.model 覆盖）" in md
+    assert (
+        "- 请求模型: `Qwen/Qwen3-8B`, `deepseek-chat`"
+        "（external_server.model 覆盖）" in md
+    )
     assert "API_KEY 已配置" in md
     assert "sk-" not in md
 
 
 def test_environment_online_group_json(report):
-    _, out = report([_record(case_name="acc", serve=_serve_online(
-        model="Qwen/Qwen3-8B", auth=True))])
-    data = json.loads(open(out / "veriflow_report.json",
-                           encoding="utf-8").read())
+    _, out = report(
+        [
+            _record(
+                case_name="acc", serve=_serve_online(model="Qwen/Qwen3-8B", auth=True)
+            )
+        ]
+    )
+    data = json.loads(open(out / "veriflow_report.json", encoding="utf-8").read())
     (env,) = data["environment"]
     assert env["kind"] == "external"
     assert env["base_url"] == "https://api.example.com/v1"
@@ -718,23 +847,20 @@ def test_json_environment_and_commands(report):
     """The report JSON mirrors the chapter: a top-level ``environment``
     list (only when there is something to show) and per-case ``serve`` +
     ``tool_commands`` (only when set)."""
-    rec = _record(serve=_serve(),
-                  tool_commands=[("", ["vllm", "bench", "serve"])])
+    rec = _record(serve=_serve(), tool_commands=[("", ["vllm", "bench", "serve"])])
     _, out = report([rec])
-    data = json.loads(open(out / "veriflow_report.json",
-                           encoding="utf-8").read())
+    data = json.loads(open(out / "veriflow_report.json", encoding="utf-8").read())
     assert data["test_cases"][0]["serve"]["kind"] == "vllm"
     assert data["test_cases"][0]["tool_commands"] == [
-        {"label": "", "command": "vllm bench serve"}]
+        {"label": "", "command": "vllm bench serve"}
+    ]
     (env,) = data["environment"]
     assert env["kind"] == "vllm"
     assert env["started"] == 1 and env["cases"] == ["c1"]
-    assert env["commands"] == [
-        ["local", ["vllm", "serve", "/m", "--port", "8000"]]]
+    assert env["commands"] == [["local", ["vllm", "serve", "/m", "--port", "8000"]]]
     # nothing recorded → the keys stay absent (old schema untouched)
     _, out = report([_record()])
-    data = json.loads(open(out / "veriflow_report.json",
-                           encoding="utf-8").read())
+    data = json.loads(open(out / "veriflow_report.json", encoding="utf-8").read())
     assert "environment" not in data
     assert "serve" not in data["test_cases"][0]
     assert "tool_commands" not in data["test_cases"][0]
@@ -748,14 +874,21 @@ def test_markdown_mooncake_master_section(report):
     `mooncake_master:` block — stamped on serve info by the orchestrator)
     renders it ONCE in chapter 2 as the DRAM/SSD 命中率采集源, for managed
     AND external serve entries alike."""
-    _, out = report([
-        _record(serve=_serve(metrics_mooncake_master=["10.246.63.49", 9003])),
-        _record(case_name="ext", serve=_serve(kind="external", host="h",
-                                              port=8000,
-                                              base_url="http://h:8000",
-                                              metrics_mooncake_master=[
-                                                  "10.246.63.49", 9003])),
-    ])
+    _, out = report(
+        [
+            _record(serve=_serve(metrics_mooncake_master=["10.246.63.49", 9003])),
+            _record(
+                case_name="ext",
+                serve=_serve(
+                    kind="external",
+                    host="h",
+                    port=8000,
+                    base_url="http://h:8000",
+                    metrics_mooncake_master=["10.246.63.49", 9003],
+                ),
+            ),
+        ]
+    )
     md = open(out / "veriflow_report.md", encoding="utf-8").read()
     assert "### Mooncake master（DRAM/SSD 命中率采集源）" in md
     assert "`10.246.63.49:9003`" in md
@@ -768,14 +901,15 @@ def test_markdown_mooncake_master_section(report):
 def test_json_mooncake_master_rollup(report):
     """The JSON carries a top-level mooncake_master rollup, and the per-case
     serve stamps stay on each case's serve dict."""
-    _, out = report([_record(serve=_serve(
-        metrics_mooncake_master=["10.246.63.49", 9003]))])
-    data = json.loads(open(out / "veriflow_report.json",
-                           encoding="utf-8").read())
-    assert data["mooncake_master"] == {"host": "10.246.63.49",
-                                       "port": 9003}
-    assert data["test_cases"][0]["serve"]["metrics_mooncake_master"] == \
-        ["10.246.63.49", 9003]
+    _, out = report(
+        [_record(serve=_serve(metrics_mooncake_master=["10.246.63.49", 9003]))]
+    )
+    data = json.loads(open(out / "veriflow_report.json", encoding="utf-8").read())
+    assert data["mooncake_master"] == {"host": "10.246.63.49", "port": 9003}
+    assert data["test_cases"][0]["serve"]["metrics_mooncake_master"] == [
+        "10.246.63.49",
+        9003,
+    ]
 
 
 def test_mooncake_master_section_absent_when_unset(report):
@@ -783,8 +917,7 @@ def test_mooncake_master_section_absent_when_unset(report):
     schema untouched)."""
     _, out = report([_record(serve=_serve()), _record()])
     md = open(out / "veriflow_report.md", encoding="utf-8").read()
-    data = json.loads(open(out / "veriflow_report.json",
-                           encoding="utf-8").read())
+    data = json.loads(open(out / "veriflow_report.json", encoding="utf-8").read())
     assert "Mooncake master" not in md
     assert "mooncake_master" not in data
 
@@ -796,11 +929,14 @@ def _env_config():
     """A config's env block as ``load_config`` records it (multi-node
     flavor: scripts + shared vars incl. a secret + per-node overrides)."""
     return {
-        "ascend_scripts":
-            ["/usr/local/Ascend/cann-8.5.1/aarch64-linux/bin/setenv.bash"],
-        "vars": {"HCCL_OP_EXPANSION_MODE": "AIV",
-                 "VLLM_RPC_TIMEOUT": "360000",
-                 "HF_TOKEN": "sk-secret-value"},
+        "ascend_scripts": [
+            "/usr/local/Ascend/cann-8.5.1/aarch64-linux/bin/setenv.bash"
+        ],
+        "vars": {
+            "HCCL_OP_EXPANSION_MODE": "AIV",
+            "VLLM_RPC_TIMEOUT": "360000",
+            "HF_TOKEN": "sk-secret-value",
+        },
         "node_env": {"node0": {"nic_name": "eth0", "local_ip": "10.0.0.1"}},
     }
 
@@ -816,8 +952,7 @@ def test_markdown_env_config_section(report):
     assert md.index("### 环境变量配置") < md.index("### vLLM 服务 1")
     assert "export HCCL_OP_EXPANSION_MODE=AIV" in md
     assert "export VLLM_RPC_TIMEOUT=360000" in md
-    assert ("source /usr/local/Ascend/cann-8.5.1/aarch64-linux/bin/setenv.bash"
-            in md)
+    assert "source /usr/local/Ascend/cann-8.5.1/aarch64-linux/bin/setenv.bash" in md
     assert "节点独有覆盖（`nodes.<name>.env`，优先于上面的共用变量）" in md
     assert "- `node0`: `nic_name=eth0` `local_ip=10.0.0.1`" in md
     # secret values are masked, never echoed (shlex.quote keeps the mask
@@ -829,13 +964,11 @@ def test_markdown_env_config_section(report):
 def test_env_config_absent_or_empty_renders_nothing(report):
     """No env: block (or one configured entirely empty) → no section and no
     JSON key: chapter 2 looks exactly like before the feature existed."""
-    for cfg in (None, {},
-                {"ascend_scripts": [], "vars": {}, "node_env": {}}):
+    for cfg in (None, {}, {"ascend_scripts": [], "vars": {}, "node_env": {}}):
         _, out = report([_record(serve=_serve())], env_config=cfg)
         md = open(out / "veriflow_report.md", encoding="utf-8").read()
         assert "### 环境变量配置" not in md
-        data = json.loads(open(out / "veriflow_report.json",
-                               encoding="utf-8").read())
+        data = json.loads(open(out / "veriflow_report.json", encoding="utf-8").read())
         assert "env_config" not in data
 
 
@@ -843,14 +976,15 @@ def test_json_env_config_redacted(report):
     """The JSON mirrors the section as a top-level env_config — same
     redaction: the token value never appears anywhere in the artifact."""
     _, out = report([_record()], env_config=_env_config())
-    data = json.loads(open(out / "veriflow_report.json",
-                           encoding="utf-8").read())
-    assert data["env_config"]["ascend_scripts"] == \
-        ["/usr/local/Ascend/cann-8.5.1/aarch64-linux/bin/setenv.bash"]
+    data = json.loads(open(out / "veriflow_report.json", encoding="utf-8").read())
+    assert data["env_config"]["ascend_scripts"] == [
+        "/usr/local/Ascend/cann-8.5.1/aarch64-linux/bin/setenv.bash"
+    ]
     assert data["env_config"]["vars"]["HCCL_OP_EXPANSION_MODE"] == "AIV"
     assert data["env_config"]["vars"]["HF_TOKEN"] == "<redacted>"
-    assert data["env_config"]["node_env"] == \
-        {"node0": {"nic_name": "eth0", "local_ip": "10.0.0.1"}}
+    assert data["env_config"]["node_env"] == {
+        "node0": {"nic_name": "eth0", "local_ip": "10.0.0.1"}
+    }
     assert "sk-secret-value" not in json.dumps(data)
 
 
@@ -860,10 +994,12 @@ def test_json_env_config_redacted(report):
 def test_markdown_tool_commands_section(report):
     """Each case detail lists the tool's execution command(s) right before
     the measured metrics; multi-phase tools carry one labeled block each."""
-    rec = _record(tool_commands=[
-        ("warmup", ["vllm", "bench", "serve", "--output-len", "1"]),
-        ("main", ["vllm", "bench", "serve", "--output-len", "16"]),
-    ])
+    rec = _record(
+        tool_commands=[
+            ("warmup", ["vllm", "bench", "serve", "--output-len", "1"]),
+            ("main", ["vllm", "bench", "serve", "--output-len", "16"]),
+        ]
+    )
     _, out = report([rec])
     md = open(out / "veriflow_report.md", encoding="utf-8").read()
     assert "<details><summary>测试命令</summary>" in md
@@ -871,37 +1007,47 @@ def test_markdown_tool_commands_section(report):
     assert "vllm bench serve --output-len 1" in md
     assert "vllm bench serve --output-len 16" in md
     # placed before the metrics of the same case
-    assert md.index("<details><summary>测试命令") < \
-        md.index("<details><summary>实测指标")
+    assert md.index("<details><summary>测试命令") < md.index(
+        "<details><summary>实测指标"
+    )
 
 
 def test_record_case_flows_serve_and_commands(tmp_path):
     """_record_case passes the serve info through and copies the tool
     commands from the CaseResult into the report record."""
-    from veriflow.config import (ModelConfig, NodeConfig, Project,
-                                 SpecMethod, TestCase)
+    from veriflow.config import ModelConfig, NodeConfig, Project, SpecMethod, TestCase
     from veriflow.metrics import MetricSet
     from veriflow.orchestrator import VeriflowOrchestrator
 
     orch = VeriflowOrchestrator(None, str(tmp_path))
-    project = Project(name="p", models={}, datasets={}, nodes={},
-                      test_cases=[])
+    project = Project(name="p", models={}, datasets={}, nodes={}, test_cases=[])
     case = TestCase(name="c1", model="m", test_tool="vllm_bench", limit=64)
     case_dir = tmp_path / "c"
-    case_dir.mkdir()                     # _record_case writes here
-    sr = CaseResult(case_name="c1", tool="vllm_bench",
-                    raw={"completed": 60, "num_prompts": 64},
-                    commands=[("", ["vllm", "bench", "serve"])])
-    serve_info = {"kind": "vllm",
-                  "commands": [("local", ["vllm", "serve", "/m"])],
-                  "reused": False}
+    case_dir.mkdir()  # _record_case writes here
+    sr = CaseResult(
+        case_name="c1",
+        tool="vllm_bench",
+        raw={"completed": 60, "num_prompts": 64},
+        commands=[("", ["vllm", "bench", "serve"])],
+    )
+    serve_info = {
+        "kind": "vllm",
+        "commands": [("local", ["vllm", "serve", "/m"])],
+        "reused": False,
+    }
     rec = orch._record_case(
-        project, case, node=NodeConfig(name="local"),
+        project,
+        case,
+        node=NodeConfig(name="local"),
         model_config=ModelConfig(name="m", path="/m"),
         spec_method=SpecMethod(name="baseline"),
-        case_result=sr, metrics=MetricSet(), serve_error=None,
+        case_result=sr,
+        metrics=MetricSet(),
+        serve_error=None,
         server_log="/logs/serve.log",
-        case_dir=str(case_dir), serve_info=serve_info)
+        case_dir=str(case_dir),
+        serve_info=serve_info,
+    )
     assert rec.serve == serve_info
     assert rec.tool_commands == [("", ["vllm", "bench", "serve"])]
     # 测试数据量 flows from the tool's raw output (actual vs configured)
@@ -928,12 +1074,16 @@ def test_data_counts_per_tool():
     # --- vllm_bench: completed vs num_prompts; explicit bench arg over
     # the case limit; nothing configured -> unknown
     c = TestCase(name="b", model="m", test_tool="vllm_bench", limit=64)
-    assert _data_counts(c, None,
-                        {"completed": 60, "num_prompts": 64}) == (60, 64, "")
-    assert _data_counts(c, None, {}) == (None, 64, "")    # limit fallback
+    assert _data_counts(c, None, {"completed": 60, "num_prompts": 64}) == (60, 64, "")
+    assert _data_counts(c, None, {}) == (None, 64, "")  # limit fallback
     assert _data_counts(c, None, {"completed": "?"}) == (None, 64, "")
-    c2 = TestCase(name="b", model="m", test_tool="vllm_bench", limit=64,
-                  vllm_bench_args={"num_prompts": 100})
+    c2 = TestCase(
+        name="b",
+        model="m",
+        test_tool="vllm_bench",
+        limit=64,
+        vllm_bench_args={"num_prompts": 100},
+    )
     assert _data_counts(c2, None, {}) == (None, 100, "")  # explicit wins
     c3 = TestCase(name="b", model="m", test_tool="vllm_bench")
     assert _data_counts(c3, None, {}) == (None, None, "")  # tool default
@@ -942,72 +1092,100 @@ def test_data_counts_per_tool():
     # every attempt (a failed round counts toward planned, contributes no
     # completed); the note carries the rounds breakdown
     ls = TestCase(name="ls", model="m", test_tool="long_stability", limit=64)
-    assert _data_counts(ls, None, {
-        "num_iterations": 6,
-        "iterations": [{"completed": 64, "num_prompts": 64}] * 6,
-    }) == (384, 384, "6 轮 × 64 条/轮")
-    assert _data_counts(ls, None, {
-        "num_iterations": 7,   # the 7th attempt timed out mid-round
-        "iterations": [{"completed": 64, "num_prompts": 64}] * 6
-                      + [{"num_prompts": 64, "error": "timeout"}],
-    }) == (384, 448, "7 轮 × 64 条/轮")
-    assert _data_counts(ls, None, {}) == (None, 64, "")   # per-round from limit
+    assert _data_counts(
+        ls,
+        None,
+        {
+            "num_iterations": 6,
+            "iterations": [{"completed": 64, "num_prompts": 64}] * 6,
+        },
+    ) == (384, 384, "6 轮 × 64 条/轮")
+    assert _data_counts(
+        ls,
+        None,
+        {
+            "num_iterations": 7,  # the 7th attempt timed out mid-round
+            "iterations": [{"completed": 64, "num_prompts": 64}] * 6
+            + [{"num_prompts": 64, "error": "timeout"}],
+        },
+    ) == (384, 448, "7 轮 × 64 条/轮")
+    assert _data_counts(ls, None, {}) == (None, 64, "")  # per-round from limit
 
     # --- prefix_repeat: the MAIN phase only; _prefix.number when the
     # bench result lacks num_prompts; veriflow's own default when unset
     pr = TestCase(name="pr", model="m", test_tool="prefix_repeat", limit=32)
-    assert _data_counts(pr, None,
-                        {"completed": 30, "num_prompts": 32}) == (30, 32, "")
-    assert _data_counts(pr, None,
-                        {"completed": 30,
-                         "_prefix": {"number": 32}}) == (30, 32, "")
+    assert _data_counts(pr, None, {"completed": 30, "num_prompts": 32}) == (30, 32, "")
+    assert _data_counts(pr, None, {"completed": 30, "_prefix": {"number": 32}}) == (
+        30,
+        32,
+        "",
+    )
     assert _data_counts(pr, None, {}) == (None, 32, "")
     pr2 = TestCase(name="pr", model="m", test_tool="prefix_repeat")
     # nothing pinned → the mirrored vllm bench default (flag omitted, the
     # tool sends its own default count)
-    assert _data_counts(pr2, None, {}) == \
-        (None, VLLM_BENCH_DEFAULT_NUM_PROMPTS, "")
+    assert _data_counts(pr2, None, {}) == (None, VLLM_BENCH_DEFAULT_NUM_PROMPTS, "")
 
     # --- evalscope: sum of per-task evaluated samples; planned from the
     # merged evalscope_args limit > case limit > dataset limit; None =
     # full dataset
     ec = TestCase(name="e", model="m", test_tool="evalscope", limit=50)
     ds = DatasetConfig(name="d", evalscope_args={"limit": 100})
-    assert _data_counts(ec, ds, {"task_results": {
-        "gsm8k": {"num": 98}, "math_500": {"num": 50}}}) == (148, 100, "")
-    ec2 = TestCase(name="e", model="m", test_tool="evalscope",
-                   evalscope_args={"limit": 2})
-    assert _data_counts(ec2, ds, {}) == (None, 2, "")     # case block wins
+    assert _data_counts(
+        ec, ds, {"task_results": {"gsm8k": {"num": 98}, "math_500": {"num": 50}}}
+    ) == (148, 100, "")
+    ec2 = TestCase(
+        name="e", model="m", test_tool="evalscope", evalscope_args={"limit": 2}
+    )
+    assert _data_counts(ec2, ds, {}) == (None, 2, "")  # case block wins
     ds2 = DatasetConfig(name="d", limit=30)
-    assert _data_counts(ec, ds2, {}) == (None, 50, "")    # case limit
+    assert _data_counts(ec, ds2, {}) == (None, 50, "")  # case limit
     ec3 = TestCase(name="e", model="m", test_tool="evalscope")
-    assert _data_counts(ec3, ds2, {}) == (None, 30, "")   # dataset limit
-    assert _data_counts(ec3, None,
-                        {"task_results": {"gsm8k": {"num": 500}}}) \
-        == (500, None, "")                                # full dataset
+    assert _data_counts(ec3, ds2, {}) == (None, 30, "")  # dataset limit
+    assert _data_counts(ec3, None, {"task_results": {"gsm8k": {"num": 500}}}) == (
+        500,
+        None,
+        "",
+    )  # full dataset
 
     # --- evalscope_perf: completed vs total_requests; merged number arg
     # over the case limit
     pc = TestCase(name="p", model="m", test_tool="evalscope_perf", limit=32)
     ds3 = DatasetConfig(name="d", evalscope_perf_args={"number": 100})
-    assert _data_counts(pc, ds3, {"completed": 90,
-                                  "total_requests": 100}) == (90, 100, "")
-    assert _data_counts(pc, ds3, {}) == (None, 100, "")   # from dataset args
-    pc2 = TestCase(name="p", model="m", test_tool="evalscope_perf",
-                   evalscope_perf_args={"number": 50})
-    assert _data_counts(pc2, ds3, {}) == (None, 50, "")   # case wins
-    assert _data_counts(pc, None, {}) == (None, 32, "")   # limit fallback
+    assert _data_counts(pc, ds3, {"completed": 90, "total_requests": 100}) == (
+        90,
+        100,
+        "",
+    )
+    assert _data_counts(pc, ds3, {}) == (None, 100, "")  # from dataset args
+    pc2 = TestCase(
+        name="p",
+        model="m",
+        test_tool="evalscope_perf",
+        evalscope_perf_args={"number": 50},
+    )
+    assert _data_counts(pc2, ds3, {}) == (None, 50, "")  # case wins
+    assert _data_counts(pc, None, {}) == (None, 32, "")  # limit fallback
 
     # --- lm_eval: sum of per-task effective samples from the lm-eval
     # results file; planned from case limit > dataset limit
     lc = TestCase(name="l", model="m", test_tool="lm_eval", limit=100)
-    assert _data_counts(lc, None, {"results_json": {"n-samples": {
-        "gsm8k": {"effective": 100, "total": 100},
-        "mmlu": {"effective": 50, "total": 50}}}}) == (150, 100, "")
+    assert _data_counts(
+        lc,
+        None,
+        {
+            "results_json": {
+                "n-samples": {
+                    "gsm8k": {"effective": 100, "total": 100},
+                    "mmlu": {"effective": 50, "total": 50},
+                }
+            }
+        },
+    ) == (150, 100, "")
     assert _data_counts(lc, None, {}) == (None, 100, "")  # case limit
     lc2 = TestCase(name="l", model="m", test_tool="lm_eval")
     ds4 = DatasetConfig(name="d", limit=30)
-    assert _data_counts(lc2, ds4, {}) == (None, 30, "")   # dataset limit
+    assert _data_counts(lc2, ds4, {}) == (None, 30, "")  # dataset limit
     assert _data_counts(lc2, None, {}) == (None, None, "")  # full dataset
 
 
@@ -1015,24 +1193,32 @@ def test_vllm_bench_runner_records_command(tmp_path, monkeypatch):
     """The runner captures its command on the CaseResult BEFORE the tool
     runs — a failed run still reports what was executed (here the tool
     'succeeds' but produces no result JSON)."""
-    from veriflow.config import (DatasetConfig, ModelConfig, NodeConfig,
-                                 SpecMethod, TestCase)
+    from veriflow.config import (
+        DatasetConfig,
+        ModelConfig,
+        NodeConfig,
+        SpecMethod,
+        TestCase,
+    )
     from veriflow.runners.base import ToolRun
     from veriflow.runners.vllm_bench import VLLMBenchRunner
 
-    runner = VLLMBenchRunner(NodeConfig(name="local"),
-                             "http://127.0.0.1:8000", 8000)
+    runner = VLLMBenchRunner(NodeConfig(name="local"), "http://127.0.0.1:8000", 8000)
     monkeypatch.setattr(
-        runner, "_run_tool",
+        runner,
+        "_run_tool",
         lambda cmd, log_dir, timeout=None, tail_bytes=8192: ToolRun(
-            returncode=0, log_path=str(tmp_path / "bench.log"), output=""))
+            returncode=0, log_path=str(tmp_path / "bench.log"), output=""
+        ),
+    )
     res = runner.run(
         TestCase(name="c", model="m", test_tool="vllm_bench"),
         ModelConfig(name="m", path="/models/m"),
         DatasetConfig(name="d"),
         SpecMethod(name="baseline"),
-        str(tmp_path / "out"))
-    assert res.error                       # no result JSON was produced
-    (label, cmd), = res.commands
+        str(tmp_path / "out"),
+    )
+    assert res.error  # no result JSON was produced
+    ((label, cmd),) = res.commands
     assert label == ""
     assert cmd[:3] == ["vllm", "bench", "serve"]

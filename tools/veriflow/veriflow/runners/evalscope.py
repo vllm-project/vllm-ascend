@@ -66,31 +66,41 @@ After parsing, the runner also scans the per-sample ``reviews`` (or
 ``raw["text_quality"]`` — a report-only check for 乱码 / 重复 / 火星文
 over each sample's MODEL OUTPUT text. It never affects the verdict.
 """
+
 from __future__ import annotations
 
 import glob
 import json
 import logging
 import os
-import re
+import regex as re
 import shlex
 import shutil
 import time
 from typing import Optional
 
-from veriflow.config import (EVALSCOPE_MANAGED_FLAGS, DatasetConfig,
-                             ModelConfig, SpecMethod, TestCase,
-                             merge_evalscope_config)
+from veriflow.config import (
+    EVALSCOPE_MANAGED_FLAGS,
+    DatasetConfig,
+    ModelConfig,
+    SpecMethod,
+    TestCase,
+    merge_evalscope_config,
+)
 from veriflow.dataset_store import ensure_raw_dataset, veriflow_cache_dir
-from veriflow.runners.base import (CaseResult, TestRunner, _timeout,
-                                   append_flags)
+from veriflow.runners.base import CaseResult, TestRunner, _timeout, append_flags
 from veriflow.text_quality import TextQualityCollector
 
 logger = logging.getLogger(__name__)
 
 # perf_metrics percentile keys -> compact suffixes ('25%' -> 'p25').
-_PERCENTILE_KEY_MAP = {"25%": "p25", "50%": "p50", "75%": "p75",
-                       "90%": "p90", "99%": "p99"}
+_PERCENTILE_KEY_MAP = {
+    "25%": "p25",
+    "50%": "p50",
+    "75%": "p75",
+    "90%": "p90",
+    "99%": "p99",
+}
 
 # Cap on the input text fed to the quality scan (dataset passages can be
 # huge; the detectors only need a bounded slice and this keeps the scan
@@ -140,7 +150,7 @@ def parse_evalscope_table(stdout: str) -> dict:
     if d_idx is None or m_idx is None or s_idx is None:
         return task_results
 
-    for ln in lines[header_idx + 1:]:
+    for ln in lines[header_idx + 1 :]:
         s = ln.strip()
         if not s:
             continue
@@ -158,7 +168,9 @@ def parse_evalscope_table(stdout: str) -> dict:
         dataset = cells[d_idx]
         metric = cells[m_idx]
         score_s = cells[s_idx]
-        subset = cells[sub_idx] if sub_idx is not None and sub_idx < len(cells) else "main"
+        subset = (
+            cells[sub_idx] if sub_idx is not None and sub_idx < len(cells) else "main"
+        )
         try:
             score = float(score_s)
         except ValueError:
@@ -197,9 +209,11 @@ def _identity_matches(metric: dict, identity: Optional[dict]) -> bool:
     if not identity:
         return False
     ident = metric.get("identity") or {}
-    return (ident.get("name") == identity.get("name")
-            and ident.get("aggregation") == identity.get("aggregation")
-            and ident.get("dimensions") == (identity.get("dimensions") or {}))
+    return (
+        ident.get("name") == identity.get("name")
+        and ident.get("aggregation") == identity.get("aggregation")
+        and ident.get("dimensions") == (identity.get("dimensions") or {})
+    )
 
 
 def parse_evalscope_report(report: dict) -> dict:
@@ -289,8 +303,7 @@ def _collect_strings(obj, _depth: int = 0) -> str:
     if isinstance(obj, str):
         return obj
     if isinstance(obj, dict):
-        return "\n".join(_collect_strings(v, _depth + 1)
-                         for v in obj.values())
+        return "\n".join(_collect_strings(v, _depth + 1) for v in obj.values())
     if isinstance(obj, (list, tuple)):
         return "\n".join(_collect_strings(v, _depth + 1) for v in obj)
     return ""
@@ -424,17 +437,18 @@ class EvalScopeRunner(TestRunner):
         """
         return merge_evalscope_config(
             getattr(ds, "evalscope_args", None) or {},
-            getattr(case, "evalscope_args", None) or {})
+            getattr(case, "evalscope_args", None) or {},
+        )
 
     @staticmethod
     def _dataset_dir(cfg: dict) -> str:
         """evalscope --dataset-dir (processed-file cache) — OUTSIDE the repo."""
-        return (cfg.get("dataset_dir")
-                or os.path.join(veriflow_cache_dir(), "evalscope"))
+        return cfg.get("dataset_dir") or os.path.join(veriflow_cache_dir(), "evalscope")
 
     @staticmethod
-    def _resolve_dataset_id(task: str, ds: DatasetConfig,
-                            download: bool = True) -> tuple[Optional[str], str]:
+    def _resolve_dataset_id(
+        task: str, ds: DatasetConfig, download: bool = True
+    ) -> tuple[Optional[str], str]:
         """Raw-first, local-first dataset_id resolution (see module docstring).
 
         The data source is the dataset-level ``modelscope_dataset_id`` FIELD
@@ -447,9 +461,13 @@ class EvalScopeRunner(TestRunner):
             return raw, f"local path (explicit modelscope_dataset_id): {raw}"
         return ensure_raw_dataset(task, repo_id=raw or None, download=download)
 
-    def _build_dataset_args(self, task: str, ds: DatasetConfig,
-                            payload: Optional[dict],
-                            download: bool = True) -> tuple[dict, str]:
+    def _build_dataset_args(
+        self,
+        task: str,
+        ds: DatasetConfig,
+        payload: Optional[dict],
+        download: bool = True,
+    ) -> tuple[dict, str]:
         """Wrap the dict-form ``dataset_args`` payload for ``--dataset-args``.
 
         The block's ``dataset_args`` dict is the INNER payload (e.g.
@@ -462,19 +480,27 @@ class EvalScopeRunner(TestRunner):
         dataset_id, note = self._resolve_dataset_id(task, ds, download=download)
         if dataset_id:
             if "dataset_id" in args:
-                logger.warning("[evalscope] dataset_args payload carries its "
-                               "own dataset_id %r — overwritten with the "
-                               "resolved %r (the data source is managed by "
-                               "veriflow's dataset store)",
-                               args["dataset_id"], dataset_id)
+                logger.warning(
+                    "[evalscope] dataset_args payload carries its "
+                    "own dataset_id %r — overwritten with the "
+                    "resolved %r (the data source is managed by "
+                    "veriflow's dataset store)",
+                    args["dataset_id"],
+                    dataset_id,
+                )
             args["dataset_id"] = dataset_id
         return {task: args}, note
 
     # ------------------------------------------------------------------ #
-    def build_command(self, case: TestCase, model_config: ModelConfig,
-                      dataset_config: Optional[DatasetConfig],
-                      spec_method: SpecMethod, output_dir: str,
-                      download: bool = True) -> list[str]:
+    def build_command(
+        self,
+        case: TestCase,
+        model_config: ModelConfig,
+        dataset_config: Optional[DatasetConfig],
+        spec_method: SpecMethod,
+        output_dir: str,
+        download: bool = True,
+    ) -> list[str]:
         """Build the ``evalscope eval ...`` command list.
 
         ``download=False`` keeps the command build side-effect free
@@ -495,18 +521,25 @@ class EvalScopeRunner(TestRunner):
         cfg = self._effective(ds, case)
         # plain flag with a runner default — setdefault so the generic tail
         # loop below emits it (same value the fixed head flag used to carry)
-        cfg.setdefault("dataset_dir",
-                       os.path.join(veriflow_cache_dir(), "evalscope"))
+        cfg.setdefault("dataset_dir", os.path.join(veriflow_cache_dir(), "evalscope"))
 
         cmd = [
-            "evalscope", "eval",
-            "--model", model_name,
-            "--model-id", model_id,
-            "--api-url", api_url,
-            "--api-key", self.api_key or "EMPTY",
-            "--eval-type", "openai_api",
-            "--datasets", task,
-            "--work-dir", output_dir,
+            "evalscope",
+            "eval",
+            "--model",
+            model_name,
+            "--model-id",
+            model_id,
+            "--api-url",
+            api_url,
+            "--api-key",
+            self.api_key or "EMPTY",
+            "--eval-type",
+            "openai_api",
+            "--datasets",
+            task,
+            "--work-dir",
+            output_dir,
             "--no-timestamp",
         ]
         # --dataset-args / --generation-config carry JSON. dict form =
@@ -520,12 +553,15 @@ class EvalScopeRunner(TestRunner):
             dataset_note = "dataset-args passed verbatim (string form)"
         else:
             dataset_args, dataset_note = self._build_dataset_args(
-                task, ds, dataset_args_cfg, download=download)
+                task, ds, dataset_args_cfg, download=download
+            )
             cmd += ["--dataset-args", json.dumps(dataset_args)]
         if "generation_config" in cfg:
             gen = cfg["generation_config"]
-            cmd += ["--generation-config",
-                    gen if isinstance(gen, str) else json.dumps(gen)]
+            cmd += [
+                "--generation-config",
+                gen if isinstance(gen, str) else json.dumps(gen),
+            ]
         # `limit`: when any block level carries one, the generic tail below
         # emits it — suppress the case/dataset `limit` FIELDS so the flag is
         # never emitted twice (a double `--limit` silently evaluates only
@@ -533,10 +569,13 @@ class EvalScopeRunner(TestRunner):
         use_limit = case.limit if case.limit is not None else ds.limit
         if "limit" in cfg:
             if use_limit is not None:
-                logger.warning("[evalscope] case/dataset limit field (%s) "
-                               "ignored: the merged evalscope_args already "
-                               "carry 'limit: %s'",
-                               use_limit, cfg["limit"])
+                logger.warning(
+                    "[evalscope] case/dataset limit field (%s) "
+                    "ignored: the merged evalscope_args already "
+                    "carry 'limit: %s'",
+                    use_limit,
+                    cfg["limit"],
+                )
         elif use_limit is not None:
             cmd += ["--limit", str(use_limit)]
         # every other key is a plain evalscope CLI flag — the evalscope CLI
@@ -548,26 +587,40 @@ class EvalScopeRunner(TestRunner):
         skip = {"dataset_args", "generation_config"}  # JSON flags, above
         for key in cfg:
             if key in EVALSCOPE_MANAGED_FLAGS:
-                logger.warning("[evalscope] key '%s' is managed by veriflow "
-                               "(the runner builds it) — dropped from the "
-                               "merged evalscope params", key)
+                logger.warning(
+                    "[evalscope] key '%s' is managed by veriflow "
+                    "(the runner builds it) — dropped from the "
+                    "merged evalscope params",
+                    key,
+                )
                 skip.add(key)
         append_flags(cmd, cfg, skip=skip)
         logger.info("[evalscope] dataset resolution: %s", dataset_note)
         return cmd
 
-    def build_command_preview(self, case: TestCase, model_config: ModelConfig,
-                              dataset_config: Optional[DatasetConfig],
-                              spec_method: SpecMethod) -> list[str]:
+    def build_command_preview(
+        self,
+        case: TestCase,
+        model_config: ModelConfig,
+        dataset_config: Optional[DatasetConfig],
+        spec_method: SpecMethod,
+    ) -> list[str]:
         """Preview for ``--dry-run`` (no downloads, no side effects)."""
-        return self.build_command(case, model_config, dataset_config,
-                                  spec_method, output_dir=".", download=False)
+        return self.build_command(
+            case,
+            model_config,
+            dataset_config,
+            spec_method,
+            output_dir=".",
+            download=False,
+        )
 
     # ------------------------------------------------------------------ #
     # text-quality scan (乱码 / 重复 / 火星文) — report-only
     # ------------------------------------------------------------------ #
-    def analyze_text_quality(self, output_dir: str,
-                             max_examples: int = 5) -> Optional[dict]:
+    def analyze_text_quality(
+        self, output_dir: str, max_examples: int = 5
+    ) -> Optional[dict]:
         """Scan every evaluated sample's MODEL OUTPUT text.
 
         Reads the per-sample ``reviews`` (preferred) or ``predictions``
@@ -581,8 +634,11 @@ class EvalScopeRunner(TestRunner):
         """
         files, kind = find_review_files(output_dir)
         if not files:
-            logger.info("[evalscope] no reviews/predictions jsonl under %s — "
-                        "skipping text-quality scan", output_dir)
+            logger.info(
+                "[evalscope] no reviews/predictions jsonl under %s — "
+                "skipping text-quality scan",
+                output_dir,
+            )
             return None
 
         collector = TextQualityCollector(max_examples=max_examples)
@@ -603,28 +659,43 @@ class EvalScopeRunner(TestRunner):
         summary = collector.summary()
         summary["source_dir"] = kind
         summary["files"] = [os.path.basename(f) for f in files]
-        logger.info("[evalscope] text-quality scan: %d sample(s) in %d file(s), "
-                    "%d flagged sample(s) [%s]",
-                    summary["samples_checked"], len(files),
-                    summary["flagged_samples"], summary["source_dir"])
+        logger.info(
+            "[evalscope] text-quality scan: %d sample(s) in %d file(s), "
+            "%d flagged sample(s) [%s]",
+            summary["samples_checked"],
+            len(files),
+            summary["flagged_samples"],
+            summary["source_dir"],
+        )
         return summary
 
     # ------------------------------------------------------------------ #
-    def run(self, case: TestCase, model_config: ModelConfig,
-            dataset_config: DatasetConfig, spec_method: SpecMethod,
-            output_dir: str) -> CaseResult:
+    def run(
+        self,
+        case: TestCase,
+        model_config: ModelConfig,
+        dataset_config: DatasetConfig,
+        spec_method: SpecMethod,
+        output_dir: str,
+    ) -> CaseResult:
         self._ensure_dir(output_dir)
         result = CaseResult(case_name=case.name, tool=self.name)
 
         ds = dataset_config or DatasetConfig(name="default")
         task = self._task(ds)
-        logger.info("[evalscope] task=%s model=%s output_dir=%s timeout=%s",
-                    task, model_config.name, output_dir,
-                    case.tool_timeout if case.tool_timeout else "unbounded (default)")
+        logger.info(
+            "[evalscope] task=%s model=%s output_dir=%s timeout=%s",
+            task,
+            model_config.name,
+            output_dir,
+            case.tool_timeout if case.tool_timeout else "unbounded (default)",
+        )
 
         if shutil.which("evalscope") is None:
-            result.error = ("evalscope binary not found on PATH. Install "
-                            "evalscope (pip install evalscope) or extend PATH.")
+            result.error = (
+                "evalscope binary not found on PATH. Install "
+                "evalscope (pip install evalscope) or extend PATH."
+            )
             logger.error("[evalscope] %s", result.error)
             return result
 
@@ -633,14 +704,17 @@ class EvalScopeRunner(TestRunner):
         cfg = self._effective(ds, case)
         os.makedirs(self._dataset_dir(cfg), exist_ok=True)
 
-        cmd = self.build_command(case, model_config, dataset_config,
-                                 spec_method, output_dir)
+        cmd = self.build_command(
+            case, model_config, dataset_config, spec_method, output_dir
+        )
         # recorded copy masks the --api-key value (online services): the
         # real command runs, the report/log never shows the token.
         result.commands = [("", self.redact(cmd))]
 
-        logger.info("Running evalscope: %s",
-                    " ".join(shlex.quote(c) for c in result.commands[0][1]))
+        logger.info(
+            "Running evalscope: %s",
+            " ".join(shlex.quote(c) for c in result.commands[0][1]),
+        )
         start = time.time()
         # per-invocation timeout; 0/null (default) => unbounded. All
         # stdout+stderr is teed to <output_dir>/evalscope.log — kept even
@@ -652,8 +726,10 @@ class EvalScopeRunner(TestRunner):
         if fail:
             return fail
 
-        result.raw = {"raw_stdout_tail": tool.output[-4000:],
-                      "_tool_log": tool.log_path}
+        result.raw = {
+            "raw_stdout_tail": tool.output[-4000:],
+            "_tool_log": tool.log_path,
+        }
         if tool.output:
             logger.info("evalscope stdout (tail):\n%s", tool.output[-2000:])
 
@@ -667,13 +743,18 @@ class EvalScopeRunner(TestRunner):
             except Exception as e:
                 logger.warning("Failed to read evalscope report %s: %s", fpath, e)
                 continue
-            name = report.get("dataset_name") or os.path.splitext(
-                os.path.basename(fpath))[0]
+            name = (
+                report.get("dataset_name")
+                or os.path.splitext(os.path.basename(fpath))[0]
+            )
             task_results[name] = parse_evalscope_report(report)
             # keep the full report in the result for the veriflow report page
             result.raw.setdefault("reports", []).append(report)
-            logger.info("evalscope report file: %s (score=%s)", fpath,
-                        task_results[name].get("score"))
+            logger.info(
+                "evalscope report file: %s (score=%s)",
+                fpath,
+                task_results[name].get("score"),
+            )
 
         # Fallback: parse the printed stdout table (older evalscope).
         if not task_results and tool.output:
@@ -685,9 +766,11 @@ class EvalScopeRunner(TestRunner):
             result.raw["task_results"] = task_results
             logger.info("evalscope parsed results: %s", task_results)
         else:
-            result.error = ("evalscope produced no parsable results "
-                            "(no report JSON under reports/, no stdout table). "
-                            f"Full log: {tool.log_path}")
+            result.error = (
+                "evalscope produced no parsable results "
+                "(no report JSON under reports/, no stdout table). "
+                f"Full log: {tool.log_path}"
+            )
             logger.error("[evalscope] %s", result.error)
 
         # Per-sample text-quality scan (乱码/重复/火星文/协议标记).
@@ -700,6 +783,8 @@ class EvalScopeRunner(TestRunner):
             if tq:
                 result.raw["text_quality"] = tq
         else:
-            logger.info("[evalscope] text-quality scan disabled — set "
-                        "`text_quality: true` in the config to enable")
+            logger.info(
+                "[evalscope] text-quality scan disabled — set "
+                "`text_quality: true` in the config to enable"
+            )
         return result

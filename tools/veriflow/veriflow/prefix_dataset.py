@@ -37,6 +37,7 @@ project is deliberately NOT ported: veriflow generates datasets in a
 single process, so a seeded ``random.Random`` gives the same determinism
 without leaving state files behind.
 """
+
 from __future__ import annotations
 
 import json
@@ -50,11 +51,11 @@ from veriflow.dataset_store import veriflow_cache_dir
 logger = logging.getLogger(__name__)
 
 # ── knobs (module-level variables, easy to hand-edit) ──────────────────────
-DEFAULT_REPEAT_RATE = 0.9   # token share of the shared prefix in each input
-DEFAULT_PREFIX_NUM = 1      # number of distinct shared prefixes
-DEFAULT_PREFIX_DP = 1       # DP-domain count: each prefix repeated dp times
+DEFAULT_REPEAT_RATE = 0.9  # token share of the shared prefix in each input
+DEFAULT_PREFIX_NUM = 1  # number of distinct shared prefixes
+DEFAULT_PREFIX_DP = 1  # DP-domain count: each prefix repeated dp times
 DEFAULT_PREFIX_SEED = 1024  # seed for unique tokens + length sampling
-UNIQUE_TOKENS_PER_ROW = 3   # fork guard right after the shared prefix
+UNIQUE_TOKENS_PER_ROW = 3  # fork guard right after the shared prefix
 
 
 def parse_prefix_ratio(r) -> float:
@@ -63,7 +64,8 @@ def parse_prefix_ratio(r) -> float:
     v = float(s[:-1]) / 100.0 if s.endswith("%") else float(s)
     if not (0.0 <= v <= 1.0):
         raise ValueError(
-            f"repeat_rate must be in [0,1] (or a '0%'..'100%' percent), got {r!r}")
+            f"repeat_rate must be in [0,1] (or a '0%'..'100%' percent), got {r!r}"
+        )
     return v
 
 
@@ -110,6 +112,7 @@ def load_corpus(corpus_path: str, question_key: str = "question") -> list[str]:
 # --------------------------------------------------------------------------- #
 def _get_tokenizer(tokenizer_path: str):
     from transformers import AutoTokenizer  # lazy: heavy import
+
     return AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
 
 
@@ -128,7 +131,9 @@ def adjust_text_len(tokenizer, text: str, target_len: int) -> str:
     if len(tokens) >= target_len:
         adjusted = tokens[:target_len]
     else:
-        adjusted = (tokens * ((target_len + len(tokens) - 1) // len(tokens)))[:target_len]
+        adjusted = (tokens * ((target_len + len(tokens) - 1) // len(tokens)))[
+            :target_len
+        ]
     adjusted_text = tokenizer.decode(adjusted, skip_special_tokens=True)
 
     # correction pass: decode/encode is not always length-preserving
@@ -167,8 +172,12 @@ def generate_unique_tokens(tokenizer, seed: int, n: int, number: int) -> list[st
             seen.add(token_id)
             parts.append(tokenizer.decode([token_id]))
         if len(parts) < n:
-            logger.warning("unique-token row %d produced only %d/%d tokens",
-                           line_idx, len(parts), n)
+            logger.warning(
+                "unique-token row %d produced only %d/%d tokens",
+                line_idx,
+                len(parts),
+                n,
+            )
         rows.append("".join(parts))
     return rows
 
@@ -176,9 +185,14 @@ def generate_unique_tokens(tokenizer, seed: int, n: int, number: int) -> list[st
 # --------------------------------------------------------------------------- #
 # length sampling (variable-length mode)
 # --------------------------------------------------------------------------- #
-def sample_target_length(rng: random.Random, fixed_length: int,
-                          length_mean=None, length_std=None,
-                          length_min=None, length_max=None) -> int:
+def sample_target_length(
+    rng: random.Random,
+    fixed_length: int,
+    length_mean=None,
+    length_std=None,
+    length_min=None,
+    length_max=None,
+) -> int:
     """Sample one row's actual token length: gaussian, uniform or fixed."""
     fixed_length = max(1, int(fixed_length))
     has_gauss = (length_mean is not None) and (length_std is not None)
@@ -201,8 +215,9 @@ def sample_target_length(rng: random.Random, fixed_length: int,
     return fixed_length
 
 
-def build_length_tag(input_len: int, length_mean=None, length_std=None,
-                     length_min=None, length_max=None) -> str:
+def build_length_tag(
+    input_len: int, length_mean=None, length_std=None, length_min=None, length_max=None
+) -> str:
     """Filename tag for the length mode (Gaussian G / uniform U / fixed L)."""
     if (length_mean is not None) and (length_std is not None):
         tag = f"G{int(length_mean)}_{str(length_std).replace('.', 'd')}"
@@ -222,7 +237,8 @@ def _pick_unique_texts(corpus: list[str], n: int, rng: random.Random) -> list[st
     if n > len(corpus):
         raise ValueError(
             f"corpus has only {len(corpus)} texts — cannot pick {n} "
-            f"distinct prefixes; use a bigger corpus or a smaller prefix_num")
+            f"distinct prefixes; use a bigger corpus or a smaller prefix_num"
+        )
     available = list(range(len(corpus)))
     picked: list[int] = []
     for _ in range(n):
@@ -250,38 +266,58 @@ def _write_jsonl_atomic(path: str, rows: list[str], num: Optional[int] = None) -
     os.replace(tmp, path)
 
 
-def prefix_dataset_filenames(corpus_path: str, tokenizer_path: str,
-                             input_len: int, number: int, repeat_rate: float,
-                             seed: int, prefix_num: int, dp: int,
-                             length_mean=None, length_std=None,
-                             length_min=None, length_max=None,
-                             prefix_len: Optional[int] = None) -> tuple[str, str]:
+def prefix_dataset_filenames(
+    corpus_path: str,
+    tokenizer_path: str,
+    input_len: int,
+    number: int,
+    repeat_rate: float,
+    seed: int,
+    prefix_num: int,
+    dp: int,
+    length_mean=None,
+    length_std=None,
+    length_min=None,
+    length_max=None,
+    prefix_len: Optional[int] = None,
+) -> tuple[str, str]:
     """The (main, warmup) filenames — every generation knob is encoded, so
     different knobs never collide and identical knobs reuse the cache."""
     src = os.path.splitext(os.path.basename(os.path.normpath(corpus_path)))[0]
     tok = os.path.basename(os.path.normpath(tokenizer_path))
-    use_variable = ((length_mean is not None and length_std is not None)
-                    or (length_min is not None and length_max is not None))
+    use_variable = (length_mean is not None and length_std is not None) or (
+        length_min is not None and length_max is not None
+    )
     if prefix_len is None:
         prefix_len = int(input_len * repeat_rate)
     if use_variable or repeat_rate < 1:
-        len_part = (build_length_tag(input_len, length_mean, length_std,
-                                     length_min, length_max) if use_variable
-                    else f"in{int(input_len)}")
+        len_part = (
+            build_length_tag(input_len, length_mean, length_std, length_min, length_max)
+            if use_variable
+            else f"in{int(input_len)}"
+        )
     else:  # repeat_rate >= 1 fixed-length: main dataset IS the prefix
         len_part = f"in{int(prefix_len)}"
-    suffix = (f"-repeatRate{repeat_rate}-seed{seed}-pn{prefix_num}-dp{dp}")
+    suffix = f"-repeatRate{repeat_rate}-seed{seed}-pn{prefix_num}-dp{dp}"
     main = f"{src}-{len_part}-num{number}-{tok}{suffix}.jsonl"
-    warmup = (f"prefix-{src}-in{int(prefix_len)}-num{number}-{tok}{suffix}.jsonl")
+    warmup = f"prefix-{src}-in{int(prefix_len)}-num{number}-{tok}{suffix}.jsonl"
     return main, warmup
 
 
-def create_prefix_rows(tokenizer, corpus: list[str], input_len: int,
-                       number: int, repeat_rate: float, prefix_num: int,
-                       dp: int, seed: int,
-                       length_mean=None, length_std=None,
-                       length_min=None, length_max=None
-                       ) -> tuple[list[str], list[str], dict]:
+def create_prefix_rows(
+    tokenizer,
+    corpus: list[str],
+    input_len: int,
+    number: int,
+    repeat_rate: float,
+    prefix_num: int,
+    dp: int,
+    seed: int,
+    length_mean=None,
+    length_std=None,
+    length_min=None,
+    length_max=None,
+) -> tuple[list[str], list[str], dict]:
     """Generate (warmup_rows, main_rows, meta) — pure, no file I/O.
 
     Fixed-length mode: ``prefix_len = int(input_len * repeat_rate)``; every
@@ -290,18 +326,26 @@ def create_prefix_rows(tokenizer, corpus: list[str], input_len: int,
     each prefix truncated to ``round(real_len * repeat_rate)``.
     """
     rng = random.Random(seed)
-    use_variable = ((length_mean is not None and length_std is not None)
-                    or (length_min is not None and length_max is not None))
+    use_variable = (length_mean is not None and length_std is not None) or (
+        length_min is not None and length_max is not None
+    )
 
     if not use_variable:
         real_lens = [input_len] * number
         common_lens = [int(input_len * repeat_rate)] * number
     else:
-        real_lens = [max(1, sample_target_length(
-            rng, input_len, length_mean, length_std, length_min, length_max))
-            for _ in range(number)]
-        common_lens = [max(0, min(rl, int(round(rl * repeat_rate))))
-                       for rl in real_lens]
+        real_lens = [
+            max(
+                1,
+                sample_target_length(
+                    rng, input_len, length_mean, length_std, length_min, length_max
+                ),
+            )
+            for _ in range(number)
+        ]
+        common_lens = [
+            max(0, min(rl, int(round(rl * repeat_rate)))) for rl in real_lens
+        ]
     max_common = max(common_lens) if common_lens else 0
 
     # ① prefix pool: prefix_num distinct corpus texts at the max common len
@@ -319,10 +363,16 @@ def create_prefix_rows(tokenizer, corpus: list[str], input_len: int,
         # themselves (padded to `number` at write time), like the source
         # project's rr>=1 branch
         meta = {
-            "repeat_rate": repeat_rate, "prefix_num": prefix_num, "dp": dp,
-            "seed": seed, "input_len": input_len, "number": number,
-            "warmup_rows": len(warmup_rows), "main_rows": number,
-            "max_prefix_len": max_common, "avg_expected_hit_ratio": 1.0,
+            "repeat_rate": repeat_rate,
+            "prefix_num": prefix_num,
+            "dp": dp,
+            "seed": seed,
+            "input_len": input_len,
+            "number": number,
+            "warmup_rows": len(warmup_rows),
+            "main_rows": number,
+            "max_prefix_len": max_common,
+            "avg_expected_hit_ratio": 1.0,
         }
         return warmup_rows, list(warmup_rows), meta
 
@@ -339,8 +389,8 @@ def create_prefix_rows(tokenizer, corpus: list[str], input_len: int,
         suffix_len_needed = max(0, real_lens[i] - cl - UNIQUE_TOKENS_PER_ROW)
         if suffix_len_needed > 0:
             suffix_text = adjust_text_len(
-                tokenizer, corpus[rng.randint(0, len(corpus) - 1)],
-                suffix_len_needed)
+                tokenizer, corpus[rng.randint(0, len(corpus) - 1)], suffix_len_needed
+            )
         else:
             suffix_text = ""
         main_rows.append(prefix_text + uniq_rows[i] + suffix_text)
@@ -357,14 +407,22 @@ def create_prefix_rows(tokenizer, corpus: list[str], input_len: int,
         "max_prefix_len": max_common,
         "avg_expected_hit_ratio": (
             sum(c / r for c, r in zip(common_lens, real_lens) if r > 0)
-            / max(1, sum(1 for r in real_lens if r > 0))),
+            / max(1, sum(1 for r in real_lens if r > 0))
+        ),
     }
     return warmup_rows, main_rows, meta
 
 
-def derived_prefix_len(input_len: int, number: int, repeat_rate: float,
-                       seed: int, length_mean=None, length_std=None,
-                       length_min=None, length_max=None) -> Optional[int]:
+def derived_prefix_len(
+    input_len: int,
+    number: int,
+    repeat_rate: float,
+    seed: int,
+    length_mean=None,
+    length_std=None,
+    length_min=None,
+    length_max=None,
+) -> Optional[int]:
     """Variable-length mode: the largest common prefix the seeded per-row
     sampling will produce (it sizes the warmup pool and is encoded in the
     warmup filename). ``None`` in fixed mode — the caller then uses
@@ -375,26 +433,42 @@ def derived_prefix_len(input_len: int, number: int, repeat_rate: float,
     generator and the ``--dry-run`` preview compute the same filename
     without ever touching a tokenizer.
     """
-    if not ((length_mean is not None and length_std is not None)
-            or (length_min is not None and length_max is not None)):
+    if not (
+        (length_mean is not None and length_std is not None)
+        or (length_min is not None and length_max is not None)
+    ):
         return None
     rng = random.Random(seed)
-    lens = [max(1, sample_target_length(rng, input_len, length_mean,
-                                        length_std, length_min, length_max))
-            for _ in range(number)]
-    return max((max(0, min(rl, int(round(rl * repeat_rate))))
-                for rl in lens), default=0)
+    lens = [
+        max(
+            1,
+            sample_target_length(
+                rng, input_len, length_mean, length_std, length_min, length_max
+            ),
+        )
+        for _ in range(number)
+    ]
+    return max(
+        (max(0, min(rl, int(round(rl * repeat_rate)))) for rl in lens), default=0
+    )
 
 
-def ensure_prefix_datasets(corpus_path: str, tokenizer_path: str,
-                           input_len: int, number: int, repeat_rate: float,
-                           prefix_num: int = DEFAULT_PREFIX_NUM,
-                           dp: int = DEFAULT_PREFIX_DP,
-                           seed: int = DEFAULT_PREFIX_SEED,
-                           length_mean=None, length_std=None,
-                           length_min=None, length_max=None,
-                           cache_dir: Optional[str] = None,
-                           force: bool = False) -> tuple[str, str, dict]:
+def ensure_prefix_datasets(
+    corpus_path: str,
+    tokenizer_path: str,
+    input_len: int,
+    number: int,
+    repeat_rate: float,
+    prefix_num: int = DEFAULT_PREFIX_NUM,
+    dp: int = DEFAULT_PREFIX_DP,
+    seed: int = DEFAULT_PREFIX_SEED,
+    length_mean=None,
+    length_std=None,
+    length_min=None,
+    length_max=None,
+    cache_dir: Optional[str] = None,
+    force: bool = False,
+) -> tuple[str, str, dict]:
     """Generate (or reuse) the cached (warmup, main) jsonl pair.
 
     Returns ``(warmup_path, main_path, meta)``. Files live under
@@ -404,32 +478,76 @@ def ensure_prefix_datasets(corpus_path: str, tokenizer_path: str,
     cache_root = cache_dir or os.path.join(veriflow_cache_dir(), "prefix_repeat")
     os.makedirs(cache_root, exist_ok=True)
     # variable-length mode: prefix_len depends on the seeded samples
-    prefix_len = derived_prefix_len(input_len, number, repeat_rate, seed,
-                                    length_mean, length_std, length_min,
-                                    length_max)
+    prefix_len = derived_prefix_len(
+        input_len,
+        number,
+        repeat_rate,
+        seed,
+        length_mean,
+        length_std,
+        length_min,
+        length_max,
+    )
     main_name, warmup_name = prefix_dataset_filenames(
-        corpus_path, tokenizer_path, input_len, number, repeat_rate,
-        seed, prefix_num, dp, length_mean, length_std, length_min,
-        length_max, prefix_len=prefix_len)
+        corpus_path,
+        tokenizer_path,
+        input_len,
+        number,
+        repeat_rate,
+        seed,
+        prefix_num,
+        dp,
+        length_mean,
+        length_std,
+        length_min,
+        length_max,
+        prefix_len=prefix_len,
+    )
     main_path = os.path.join(cache_root, main_name)
     warmup_path = os.path.join(cache_root, warmup_name)
 
-    if (not force and os.path.exists(main_path) and os.path.exists(warmup_path)):
-        meta = {"reused": True, "main": main_path, "warmup": warmup_path,
-                "repeat_rate": repeat_rate, "prefix_num": prefix_num,
-                "dp": dp, "seed": seed, "number": number}
+    if not force and os.path.exists(main_path) and os.path.exists(warmup_path):
+        meta = {
+            "reused": True,
+            "main": main_path,
+            "warmup": warmup_path,
+            "repeat_rate": repeat_rate,
+            "prefix_num": prefix_num,
+            "dp": dp,
+            "seed": seed,
+            "number": number,
+        }
         logger.info("[prefix_dataset] reusing cached pair: %s", main_name)
         return warmup_path, main_path, meta
 
-    logger.info("[prefix_dataset] generating prefix-repeat datasets: "
-                "corpus=%s input_len=%s number=%d repeat_rate=%s pn=%d dp=%d "
-                "seed=%d", corpus_path, input_len, number, repeat_rate,
-                prefix_num, dp, seed)
+    logger.info(
+        "[prefix_dataset] generating prefix-repeat datasets: "
+        "corpus=%s input_len=%s number=%d repeat_rate=%s pn=%d dp=%d "
+        "seed=%d",
+        corpus_path,
+        input_len,
+        number,
+        repeat_rate,
+        prefix_num,
+        dp,
+        seed,
+    )
     corpus = load_corpus(corpus_path)
     tokenizer = _get_tokenizer(tokenizer_path)
     warmup_rows, main_rows, meta = create_prefix_rows(
-        tokenizer, corpus, input_len, number, repeat_rate, prefix_num, dp,
-        seed, length_mean, length_std, length_min, length_max)
+        tokenizer,
+        corpus,
+        input_len,
+        number,
+        repeat_rate,
+        prefix_num,
+        dp,
+        seed,
+        length_mean,
+        length_std,
+        length_min,
+        length_max,
+    )
 
     if repeat_rate >= 1:
         # main dataset = the prefixes themselves, padded to `number` rows
@@ -438,8 +556,13 @@ def ensure_prefix_datasets(corpus_path: str, tokenizer_path: str,
         _write_jsonl_atomic(main_path, main_rows, number)
     _write_jsonl_atomic(warmup_path, warmup_rows, dp * prefix_num)
     meta.update({"reused": False, "main": main_path, "warmup": warmup_path})
-    logger.info("[prefix_dataset] wrote %s (%d rows) + %s (%d rows); "
-                "expected avg hit ratio %.1f%%",
-                main_path, number, warmup_path, dp * prefix_num,
-                meta["avg_expected_hit_ratio"] * 100)
+    logger.info(
+        "[prefix_dataset] wrote %s (%d rows) + %s (%d rows); "
+        "expected avg hit ratio %.1f%%",
+        main_path,
+        number,
+        warmup_path,
+        dp * prefix_num,
+        meta["avg_expected_hit_ratio"] * 100,
+    )
     return warmup_path, main_path, meta

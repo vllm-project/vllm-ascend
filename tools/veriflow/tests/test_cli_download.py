@@ -9,6 +9,7 @@ the enumeration, ``--download-dataset all`` would leave the prefix
 corpus unfetched, and a subsequent run would hit the network (or fail
 cleanly on an air-gapped machine).
 """
+
 from __future__ import annotations
 
 from veriflow.cli import _collect_download_tasks
@@ -52,8 +53,8 @@ def test_prefix_repeat_corpus_is_enumerated(load_yaml):
         """)
     tasks, by_name = _collect_download_tasks(cfg.projects)
     assert "ceval" in tasks
-    assert "gsm8k" in tasks             # the shared raw-store corpus source
-    assert tasks["gsm8k"] is None       # no modelscope_dataset_id -> registry default
+    assert "gsm8k" in tasks  # the shared raw-store corpus source
+    assert tasks["gsm8k"] is None  # no modelscope_dataset_id -> registry default
     assert by_name["ceval"] == "ceval"
     assert by_name["gsm8k_perf"] == "gsm8k"
     assert by_name["gsm8k_prefix"] == "gsm8k"
@@ -96,7 +97,8 @@ def test_plain_corpus_files_are_not_enumerated(load_yaml):
 def test_shared_task_keeps_accuracy_repo_id(load_yaml):
     # accuracy case first: its explicit repo id must survive the prefix
     # case's setdefault
-    tasks, by_name = _collect_download_tasks(load_yaml("""
+    tasks, by_name = _collect_download_tasks(
+        load_yaml("""
         name: dl
         models:
           m: {path: /models/m}
@@ -116,13 +118,15 @@ def test_shared_task_keeps_accuracy_repo_id(load_yaml):
             test_tool: prefix_repeat
             dataset: gsm8k_prefix
             criteria: [{metric: prefix_cache_hit_rate, op: ">=", value: 0.5}]
-        """).projects)
+        """).projects
+    )
     assert tasks["gsm8k"] == "AI-ModelScope/gsm8k-custom"
     assert by_name["gsm8k_prefix"] == "gsm8k"
 
     # prefix case first: holds None until the accuracy case's explicit id
     # overwrites it — either order, the explicit id wins
-    tasks, by_name = _collect_download_tasks(load_yaml("""
+    tasks, by_name = _collect_download_tasks(
+        load_yaml("""
         name: dl
         models:
           m: {path: /models/m}
@@ -142,5 +146,6 @@ def test_shared_task_keeps_accuracy_repo_id(load_yaml):
             test_tool: evalscope
             dataset: gsm8k
             criteria: [{metric: gsm8k.score, op: ">=", value: 0.0}]
-        """).projects)
+        """).projects
+    )
     assert tasks["gsm8k"] == "AI-ModelScope/gsm8k-custom"

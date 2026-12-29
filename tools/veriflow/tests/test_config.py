@@ -13,17 +13,23 @@ and the external-server / deploy test-case forms (incl. the project-level
 case wins). The ``env:`` block itself is
 covered by ``tests/test_env_config.py``.
 """
+
 from __future__ import annotations
 
 import logging
 
 import pytest
 
-from veriflow.config import (Criterion, DatasetConfig,
-                             ExternalServer, MultiNodeDeploy, PDDeploy,
-                             TestCase as VFTestCase,
-                             apply_prefix_overrides,
-                             merge_evalscope_config)
+from veriflow.config import (
+    Criterion,
+    DatasetConfig,
+    ExternalServer,
+    MultiNodeDeploy,
+    PDDeploy,
+    TestCase as VFTestCase,
+    apply_prefix_overrides,
+    merge_evalscope_config,
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -40,8 +46,7 @@ def test_merge_scalars_override():
 
 def test_merge_nested_dicts_deep():
     base = {"generation_config": {"max_tokens": 100, "retries": 2}}
-    out = merge_evalscope_config(
-        base, {"generation_config": {"max_tokens": 512}})
+    out = merge_evalscope_config(base, {"generation_config": {"max_tokens": 512}})
     assert out["generation_config"] == {"max_tokens": 512, "retries": 2}
 
 
@@ -55,11 +60,13 @@ def test_merge_non_dict_replaces_dict():
     out = merge_evalscope_config({"cfg": {"a": 1}}, {"cfg": None})
     assert out["cfg"] is None
     # a dict over a string replaces it WHOLE (string = verbatim form: no merge)
-    out2 = merge_evalscope_config({"dataset_args": '{"t": {}}'},
-                                  {"dataset_args": {"subset_list": ["x"]}})
+    out2 = merge_evalscope_config(
+        {"dataset_args": '{"t": {}}'}, {"dataset_args": {"subset_list": ["x"]}}
+    )
     assert out2["dataset_args"] == {"subset_list": ["x"]}
-    out3 = merge_evalscope_config({"dataset_args": {"subset_list": ["x"]}},
-                                  {"dataset_args": '{"t": {}}'})
+    out3 = merge_evalscope_config(
+        {"dataset_args": {"subset_list": ["x"]}}, {"dataset_args": '{"t": {}}'}
+    )
     assert out3["dataset_args"] == '{"t": {}}'
 
 
@@ -93,7 +100,7 @@ def test_project_name_defaults_to_file_stem(load_yaml):
         test_cases: []
     """)
     (project,) = cfg.projects
-    assert project.name                    # the random temp-file stem
+    assert project.name  # the random temp-file stem
     assert project.name.endswith(".yaml") is False
 
 
@@ -150,12 +157,14 @@ def test_display_concurrency_reads_tool_args_blocks(load_yaml):
             test_tool: evalscope
     """)
     cases = {tc.name: tc for tc in cfg.projects[0].test_cases}
-    assert cases["b1"].display_concurrency() == 3        # from common block
-    assert cases["b2"].display_concurrency() == 7        # dash spelling works
-    assert cases["p1"].display_concurrency(
-        cfg.projects[0].datasets["ds"]) == 2             # dataset level
-    assert cases["p2"].display_concurrency(
-        cfg.projects[0].datasets["ds"]) == 9             # case wins
+    assert cases["b1"].display_concurrency() == 3  # from common block
+    assert cases["b2"].display_concurrency() == 7  # dash spelling works
+    assert (
+        cases["p1"].display_concurrency(cfg.projects[0].datasets["ds"]) == 2
+    )  # dataset level
+    assert (
+        cases["p2"].display_concurrency(cfg.projects[0].datasets["ds"]) == 9
+    )  # case wins
     assert cases["a1"].display_concurrency() is None
     # a bench case with no concurrency anywhere → None
     cfg2 = load_yaml("""
@@ -181,7 +190,7 @@ def test_tool_timeout_explicit_values(load_yaml):
     """)
     t1, t2 = cfg.projects[0].test_cases
     assert t1.tool_timeout == 7200
-    assert t2.tool_timeout is None       # null also means unbounded
+    assert t2.tool_timeout is None  # null also means unbounded
 
 
 def test_criterion_defaults_and_coercion(load_yaml):
@@ -198,7 +207,7 @@ def test_criterion_defaults_and_coercion(load_yaml):
                 value: 200
     """)
     c1, c2 = cfg.projects[0].test_cases[0].criteria
-    assert c1.op == ">="               # the default operator
+    assert c1.op == ">="  # the default operator
     assert c1.value == 0.5
     assert c2.op == "<="
     assert c2.value == 200.0
@@ -252,7 +261,7 @@ def test_request_rate_on_prefix_repeat(load_yaml, caplog):
     assert not any("only applies" in r.getMessage() for r in caplog.records)
     t1, t2 = cfg.projects[0].test_cases
     assert t1.request_rate == "tune_max"
-    assert t2.request_rate is None           # numeric → ignored, no tuning
+    assert t2.request_rate is None  # numeric → ignored, no tuning
     assert "request_rate" not in t2.vllm_bench_args
 
 
@@ -290,9 +299,16 @@ def test_request_rate_on_evalscope_tool_warns_and_ignores(load_yaml, caplog):
 # --------------------------------------------------------------------------- #
 # repeat_rate parsing (prefix_repeat datasets)
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("raw,expected", [
-    (0.9, 0.9), ("90%", 0.9), (1, 1.0), ("0%", 0.0), ("12.5%", 0.125),
-])
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        (0.9, 0.9),
+        ("90%", 0.9),
+        (1, 1.0),
+        ("0%", 0.0),
+        ("12.5%", 0.125),
+    ],
+)
 def test_repeat_rate_forms(load_yaml, raw, expected):
     cfg = load_yaml(f"""
         datasets:
@@ -332,8 +348,11 @@ def test_prefix_case_block_parses_and_coerces(load_yaml):
               prefix_apply_chat_template: true
     """)
     assert cfg.projects[0].test_cases[0].prefix == {
-        "prefix_input_len": 21500, "repeat_rate": 0.8,
-        "prefix_num": 4, "prefix_apply_chat_template": True}
+        "prefix_input_len": 21500,
+        "repeat_rate": 0.8,
+        "prefix_num": 4,
+        "prefix_apply_chat_template": True,
+    }
 
 
 def test_prefix_case_block_default_none(load_yaml):
@@ -375,8 +394,10 @@ def test_prefix_case_block_wrong_tool_warns_and_dropped(load_yaml, caplog):
                 prefix:
                   prefix_input_len: 512
         """)
-    assert any("only applies to the prefix_repeat tool" in r.getMessage()
-               for r in caplog.records)
+    assert any(
+        "only applies to the prefix_repeat tool" in r.getMessage()
+        for r in caplog.records
+    )
     assert cfg.projects[0].test_cases[0].prefix is None
 
 
@@ -397,9 +418,15 @@ def test_prefix_case_block_repeat_rate_invalid_raises(load_yaml):
 # --------------------------------------------------------------------------- #
 # random_range_ratio parsing (vllm-bench-parity length band)
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("raw,expected", [
-    (0.2, 0.2), ("0.2", 0.2), (0, 0.0), (1, 1.0),
-])
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        (0.2, 0.2),
+        ("0.2", 0.2),
+        (0, 0.0),
+        (1, 1.0),
+    ],
+)
 def test_random_range_ratio_forms(load_yaml, raw, expected):
     cfg = load_yaml(f"""
         datasets:
@@ -437,7 +464,9 @@ def test_prefix_case_block_random_range_ratio(load_yaml, caplog):
                   random_range_ratio: 0.2
         """)
     assert cfg.projects[0].test_cases[0].prefix == {
-        "prefix_input_len": 21500, "random_range_ratio": 0.2}
+        "prefix_input_len": 21500,
+        "random_range_ratio": 0.2,
+    }
     assert not [r for r in caplog.records if "prefix block" in r.getMessage()]
 
 
@@ -474,8 +503,10 @@ def test_prefix_case_block_ratio_length_conflict_warns(load_yaml, caplog):
                   prefix_length_min: 100
                   prefix_length_max: 200
         """)
-    assert any("random_range_ratio and a prefix_length_* knob"
-               in r.getMessage() for r in caplog.records)
+    assert any(
+        "random_range_ratio and a prefix_length_* knob" in r.getMessage()
+        for r in caplog.records
+    )
     # both keys kept — the precedence is resolved at run time
     assert cfg.projects[0].test_cases[0].prefix["random_range_ratio"] == 0.2
 
@@ -497,13 +528,19 @@ def test_apply_prefix_overrides_semantics():
     shared dataset object is never mutated, nothing-to-override returns the
     SAME object, and a present key always overrides (null/0 = clear to the
     tool default / switch length mode)."""
-    ds = DatasetConfig(name="ds", repeat_rate=0.8, prefix_input_len=160,
-                       prefix_output_len=16, prefix_num=1, prefix_dp=1)
+    ds = DatasetConfig(
+        name="ds",
+        repeat_rate=0.8,
+        prefix_input_len=160,
+        prefix_output_len=16,
+        prefix_num=1,
+        prefix_dp=1,
+    )
     eff = apply_prefix_overrides(ds, {"prefix_input_len": 21500}, "c1")
     assert eff is not ds
     assert eff.prefix_input_len == 21500
     assert (eff.repeat_rate, eff.prefix_output_len, eff.name) == (0.8, 16, "ds")
-    assert ds.prefix_input_len == 160           # shared entry untouched
+    assert ds.prefix_input_len == 160  # shared entry untouched
 
     assert apply_prefix_overrides(ds, None) is ds
     assert apply_prefix_overrides(ds, {}) is ds
@@ -511,8 +548,10 @@ def test_apply_prefix_overrides_semantics():
 
     # present-null/0 semantics: clear the fixed length, switch to variable
     eff2 = apply_prefix_overrides(
-        ds, {"prefix_input_len": 0, "prefix_length_mean": 200,
-             "prefix_length_std": 10}, "c2")
+        ds,
+        {"prefix_input_len": 0, "prefix_length_mean": 200, "prefix_length_std": 10},
+        "c2",
+    )
     assert eff2.prefix_input_len == 0
     assert (eff2.prefix_length_mean, eff2.prefix_length_std) == (200, 10)
     assert ds.prefix_length_mean is None and ds.prefix_input_len == 160
@@ -545,14 +584,19 @@ def test_vllm_bench_common_block_merges_into_cases(load_yaml):
               num_prompts: 16
     """)
     c1, c2 = cfg.projects[0].test_cases
-    assert c1.vllm_bench_args == {"max_concurrency": 1, "num_prompts": 8,
-                                  "ignore_eos": True}
-    assert c2.vllm_bench_args == {"max_concurrency": 1, "num_prompts": 16,
-                                  "ignore_eos": True}   # case-level wins
+    assert c1.vllm_bench_args == {
+        "max_concurrency": 1,
+        "num_prompts": 8,
+        "ignore_eos": True,
+    }
+    assert c2.vllm_bench_args == {
+        "max_concurrency": 1,
+        "num_prompts": 16,
+        "ignore_eos": True,
+    }  # case-level wins
 
 
-def test_vllm_bench_common_block_not_merging_into_non_bench_tools(
-        load_yaml, caplog):
+def test_vllm_bench_common_block_not_merging_into_non_bench_tools(load_yaml, caplog):
     """The common block only feeds the bench-family tools; an evalscope /
     evalscope_perf / lm_eval case gets an empty vllm_bench_args (with a
     warning when it carries its own block)."""
@@ -572,9 +616,11 @@ def test_vllm_bench_common_block_not_merging_into_non_bench_tools(
         """)
     acc, acc2 = cfg.projects[0].test_cases
     assert acc.vllm_bench_args == {}
-    assert acc2.vllm_bench_args == {}          # wrong tool → dropped entirely
-    assert any("`vllm_bench_args` set but test_tool is 'evalscope'"
-               in r.getMessage() for r in caplog.records)
+    assert acc2.vllm_bench_args == {}  # wrong tool → dropped entirely
+    assert any(
+        "`vllm_bench_args` set but test_tool is 'evalscope'" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 def test_case_vllm_bench_args_wrong_tool_warns_and_drops(load_yaml, caplog):
@@ -588,8 +634,10 @@ def test_case_vllm_bench_args_wrong_tool_warns_and_drops(load_yaml, caplog):
                   num_prompts: 4
         """)
     assert cfg.projects[0].test_cases[0].vllm_bench_args == {}
-    assert any("`vllm_bench_args` set but test_tool is 'lm_eval'"
-               in r.getMessage() for r in caplog.records)
+    assert any(
+        "`vllm_bench_args` set but test_tool is 'lm_eval'" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 def test_evalscope_perf_args_blocks_parse(load_yaml):
@@ -611,10 +659,8 @@ def test_evalscope_perf_args_blocks_parse(load_yaml):
               parallel: 4
     """)
     p = cfg.projects[0]
-    assert p.datasets["ds"].evalscope_perf_args == {"max_tokens": 256,
-                                                    "stream": False}
-    assert p.test_cases[0].evalscope_perf_args == {"max_tokens": 512,
-                                                   "parallel": 4}
+    assert p.datasets["ds"].evalscope_perf_args == {"max_tokens": 256, "stream": False}
+    assert p.test_cases[0].evalscope_perf_args == {"max_tokens": 512, "parallel": 4}
 
 
 def test_evalscope_perf_args_managed_flags_dropped(load_yaml, caplog):
@@ -656,8 +702,11 @@ def test_evalscope_perf_args_wrong_tool_and_type(load_yaml, caplog):
                   parallel: 2
         """)
     assert cfg.projects[0].test_cases[0].evalscope_perf_args is None
-    assert any("`evalscope_perf_args:` block set but test_tool is 'evalscope'"
-               in r.getMessage() for r in caplog.records)
+    assert any(
+        "`evalscope_perf_args:` block set but test_tool is 'evalscope'"
+        in r.getMessage()
+        for r in caplog.records
+    )
     with pytest.raises(ValueError, match="must be a mapping"):
         load_yaml("""
             datasets:
@@ -705,11 +754,15 @@ def test_evalscope_common_block_merges_into_every_dataset(load_yaml, caplog):
     p = cfg.projects[0]
     # common block deep-merged into EVERY dataset, dataset wins per key
     assert p.datasets["ds1"].evalscope_args == {
-        "eval_batch_size": 5, "limit": 10,
-        "generation_config": {"max_tokens": 512, "retries": 2}}
+        "eval_batch_size": 5,
+        "limit": 10,
+        "generation_config": {"max_tokens": 512, "retries": 2},
+    }
     assert p.datasets["ds2"].evalscope_args == {
-        "eval_batch_size": 5, "limit": 10,
-        "generation_config": {"max_tokens": 100, "retries": 2}}
+        "eval_batch_size": 5,
+        "limit": 10,
+        "generation_config": {"max_tokens": 100, "retries": 2},
+    }
     # nothing flows into the perf case's channel (or the bench case's)
     assert p.test_cases[1].evalscope_perf_args == {"parallel": 3}
     assert p.test_cases[0].evalscope_perf_args is None
@@ -732,9 +785,11 @@ def test_evalscope_case_block_passthrough_keys(load_yaml):
                 subset_list: [high]
     """)
     tc = cfg.projects[0].test_cases[0]
-    assert tc.evalscope_args == {"eval_batch_size": 9,
-                                 "some_unknown_flag": 1,
-                                 "dataset_args": {"subset_list": ["high"]}}
+    assert tc.evalscope_args == {
+        "eval_batch_size": 9,
+        "some_unknown_flag": 1,
+        "dataset_args": {"subset_list": ["high"]},
+    }
 
 
 def test_evalscope_case_block_wrong_tools_warn_and_drop(load_yaml, caplog):
@@ -759,12 +814,15 @@ def test_evalscope_case_block_wrong_tools_warn_and_drop(load_yaml, caplog):
     assert cfg.projects[0].test_cases[1].evalscope_args is None
     msgs = [r.getMessage() for r in caplog.records]
     assert any("only applies to the evalscope accuracy tool" in m for m in msgs)
-    assert any("evalscope perf takes its case-level flags in "
-               "`evalscope_perf_args:`" in m for m in msgs)
+    assert any(
+        "evalscope perf takes its case-level flags in `evalscope_perf_args:`" in m
+        for m in msgs
+    )
 
 
 def test_evalscope_case_block_wrong_tool_absent_defaults_to_vllm_bench(
-        load_yaml, caplog):
+    load_yaml, caplog
+):
     """A case without `test_tool` defaults to vllm_bench — its
     `evalscope_args:` block must warn too (the absent-tool hole)."""
     with caplog.at_level("WARNING", logger="veriflow.config"):
@@ -776,8 +834,10 @@ def test_evalscope_case_block_wrong_tool_absent_defaults_to_vllm_bench(
                   limit: 2
         """)
     assert cfg.projects[0].test_cases[0].evalscope_args is None
-    assert any("`evalscope_args:` block set but test_tool is 'vllm_bench'"
-               in r.getMessage() for r in caplog.records)
+    assert any(
+        "`evalscope_args:` block set but test_tool is 'vllm_bench'" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -786,8 +846,7 @@ def test_evalscope_case_block_wrong_tool_absent_defaults_to_vllm_bench(
 def test_evalscope_block_dataset_id_in_block_raises(load_yaml):
     """`modelscope_dataset_id` is a dataset-level FIELD (raw-store source),
     not a block key — even when the same key is legitimate outside it."""
-    with pytest.raises(ValueError,
-                       match="dataset-level field.*not an evalscope_args"):
+    with pytest.raises(ValueError, match="dataset-level field.*not an evalscope_args"):
         load_yaml("""
             datasets:
               ds1:
@@ -800,8 +859,9 @@ def test_evalscope_block_dataset_id_in_block_raises(load_yaml):
           ds1:
             modelscope_dataset_id: AI-ModelScope/gsm8k
     """)
-    assert cfg.projects[0].datasets["ds1"].modelscope_dataset_id == \
-        "AI-ModelScope/gsm8k"
+    assert (
+        cfg.projects[0].datasets["ds1"].modelscope_dataset_id == "AI-ModelScope/gsm8k"
+    )
 
 
 def test_evalscope_block_managed_flags_warn_and_drop(load_yaml, caplog):
@@ -817,12 +877,10 @@ def test_evalscope_block_managed_flags_warn_and_drop(load_yaml, caplog):
                   limit: 3
         """)
     assert cfg.projects[0].datasets["ds1"].evalscope_args == {"limit": 3}
-    assert sum("managed by veriflow" in r.getMessage()
-               for r in caplog.records) == 2
+    assert sum("managed by veriflow" in r.getMessage() for r in caplog.records) == 2
 
 
-def test_evalscope_block_evalscope_prefixed_keys_warn_and_drop(load_yaml,
-                                                               caplog):
+def test_evalscope_block_evalscope_prefixed_keys_warn_and_drop(load_yaml, caplog):
     """Other evalscope_-prefixed keys look like old spellings/typos —
     dropped with a warning."""
     with caplog.at_level("WARNING", logger="veriflow.config"):
@@ -834,8 +892,10 @@ def test_evalscope_block_evalscope_prefixed_keys_warn_and_drop(load_yaml,
                   limit: 3
         """)
     assert cfg.projects[0].datasets["ds1"].evalscope_args == {"limit": 3}
-    assert any("looks like an old evalscope_* spelling" in r.getMessage()
-               for r in caplog.records)
+    assert any(
+        "looks like an old evalscope_* spelling" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 def test_evalscope_block_payload_hint_keys_warn_but_kept(load_yaml, caplog):
@@ -852,9 +912,14 @@ def test_evalscope_block_payload_hint_keys_warn_but_kept(load_yaml, caplog):
                   limit: 3
         """)
     assert cfg.projects[0].datasets["ds1"].evalscope_args == {
-        "subset_list": ["high"], "eval_split": "validation", "limit": 3}
-    assert sum("INSIDE the dataset_args payload" in r.getMessage()
-               for r in caplog.records) == 2
+        "subset_list": ["high"],
+        "eval_split": "validation",
+        "limit": 3,
+    }
+    assert (
+        sum("INSIDE the dataset_args payload" in r.getMessage() for r in caplog.records)
+        == 2
+    )
     # `few_shot_num` is dual-use (a real CLI flag AND a payload key): no warn
     with caplog.at_level("WARNING", logger="veriflow.config"):
         load_yaml("""
@@ -878,7 +943,9 @@ def test_evalscope_block_key_normalization(load_yaml, caplog):
               judge-strategy: normal
     """)
     assert cfg.projects[0].datasets["ds1"].evalscope_args == {
-        "eval_batch_size": 7, "judge_strategy": "normal"}
+        "eval_batch_size": 7,
+        "judge_strategy": "normal",
+    }
 
     with caplog.at_level("WARNING", logger="veriflow.config"):
         cfg2 = load_yaml("""
@@ -888,10 +955,8 @@ def test_evalscope_block_key_normalization(load_yaml, caplog):
                   eval_batch_size: 7
                   eval-batch-size: 9
         """)
-    assert cfg2.projects[0].datasets["ds1"].evalscope_args == {
-        "eval_batch_size": 9}
-    assert any("normalize to the same key" in r.getMessage()
-               for r in caplog.records)
+    assert cfg2.projects[0].datasets["ds1"].evalscope_args == {"eval_batch_size": 9}
+    assert any("normalize to the same key" in r.getMessage() for r in caplog.records)
 
 
 def test_evalscope_block_non_mapping_raises(load_yaml):
@@ -919,7 +984,8 @@ def test_evalscope_block_json_flags_take_dict_or_string(load_yaml):
     """)
     assert cfg.projects[0].datasets["ds1"].evalscope_args == {
         "generation_config": '{"max_tokens": 100}',
-        "dataset_args": '{"ds1": {"subset_list": ["high"]}}'}
+        "dataset_args": '{"ds1": {"subset_list": ["high"]}}',
+    }
     with pytest.raises(ValueError, match="'generation_config' takes"):
         load_yaml("""
             datasets:
@@ -965,11 +1031,13 @@ def test_evalscope_three_level_merge_plain_flags_too(load_yaml):
     # load-time bake: common < dataset
     assert p.datasets["ds1"].evalscope_args == {
         "limit": 50,
-        "dataset_args": {"trust_remote_code": True,
-                         "subset_list": ["high"]}}
+        "dataset_args": {"trust_remote_code": True, "subset_list": ["high"]},
+    }
     # case block parsed separately (runner merges: dataset < extra < block)
     assert p.test_cases[0].evalscope_args == {
-        "limit": 2, "generation_config": {"temperature": 0.0}}
+        "limit": 2,
+        "generation_config": {"temperature": 0.0},
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -1009,7 +1077,7 @@ def test_model_parsing_defaults(load_yaml):
     """)
     m = cfg.projects[0].models["m"]
     assert m.path == "/models/m"
-    assert m.trust_remote_code is True   # default
+    assert m.trust_remote_code is True  # default
     assert m.tensor_parallel_size == 0
     assert m.served_model_name == ""
 
@@ -1021,8 +1089,7 @@ def test_vllm_block_becomes_flags(load_yaml):
           enable_prefix_caching: true
         test_cases: []
     """)
-    assert cfg.projects[0].vllm.flags == {"port": 8123,
-                                          "enable_prefix_caching": True}
+    assert cfg.projects[0].vllm.flags == {"port": 8123, "enable_prefix_caching": True}
 
 
 # --------------------------------------------------------------------------- #
@@ -1111,15 +1178,14 @@ def test_external_server_base_url_flavor(load_yaml):
     ext = cfg.projects[0].test_cases[0].external_server
     assert ext.api_base_url == "https://api.example.com/compatible-mode/v1"
     assert ext.host == "api.example.com"
-    assert ext.port == 443                       # https default
+    assert ext.port == 443  # https default
     assert ext.api_key == "sk-secret"
     assert ext.model == "deepseek-chat"
     assert ext.wait_timeout == 30
     # display root / API root / readiness probe
     assert ext.base_url == "https://api.example.com/compatible-mode/v1"
     assert ext.api_url == "https://api.example.com/compatible-mode/v1"
-    assert ext.probe_url == \
-        "https://api.example.com/compatible-mode/v1/models"
+    assert ext.probe_url == "https://api.example.com/compatible-mode/v1/models"
     assert str(ext) == "https://api.example.com/compatible-mode/v1"
 
 
@@ -1168,7 +1234,7 @@ def test_external_server_base_url_wins_over_port(load_yaml, caplog):
         """)
     ext = cfg.projects[0].test_cases[0].external_server
     assert ext.api_base_url == "https://api.example.com/v1"
-    assert ext.port == 443                       # parsed from the URL
+    assert ext.port == 443  # parsed from the URL
     assert "base_url wins" in caplog.text
 
 
@@ -1207,11 +1273,10 @@ def test_external_server_base_url_project_defaults(load_yaml):
     assert a.external_server.api_base_url == "https://api.siliconflow.cn/v1"
     assert a.external_server.api_key == "sk-top"
     assert a.external_server.model == "Qwen/Qwen3-8B"
-    assert b.external_server.model is None       # not inherited from a
+    assert b.external_server.model is None  # not inherited from a
 
 
-def test_external_server_case_without_any_model_name_warns(
-        load_yaml, caplog):
+def test_external_server_case_without_any_model_name_warns(load_yaml, caplog):
     """External case with no ext.model and a model entry carrying neither
     served_model_name nor path: nothing to put in the requests' model
     field — a loud warning at load (bench would auto-pick; other tools
@@ -1248,8 +1313,7 @@ class _Resp:
 
 def _probe_ext(**kw):
     """An online-service ExternalServer (base_url flavor)."""
-    return ExternalServer(api_base_url="https://api.example.com/v1",
-                          **kw)
+    return ExternalServer(api_base_url="https://api.example.com/v1", **kw)
 
 
 def test_wait_external_ready_online_ok(monkeypatch):
@@ -1267,8 +1331,9 @@ def test_wait_external_ready_online_ok(monkeypatch):
     ext = _probe_ext(api_key="sk-x")
     ready, err = VeriflowOrchestrator._wait_external_ready(ext, 10)
     assert ready and err == ""
-    assert calls == [("https://api.example.com/v1/models",
-                      {"Authorization": "Bearer sk-x"})]
+    assert calls == [
+        ("https://api.example.com/v1/models", {"Authorization": "Bearer sk-x"})
+    ]
 
 
 def test_wait_external_ready_online_token_rejected(monkeypatch):
@@ -1285,10 +1350,11 @@ def test_wait_external_ready_online_token_rejected(monkeypatch):
 
     monkeypatch.setattr("veriflow.orchestrator.requests.get", fake_get)
     ready, err = VeriflowOrchestrator._wait_external_ready(
-        _probe_ext(api_key="sk-bad"), 10)
+        _probe_ext(api_key="sk-bad"), 10
+    )
     assert not ready
     assert "API_KEY rejected" in err and "401" in err
-    assert len(calls) == 1            # fast-fail: no second probe
+    assert len(calls) == 1  # fast-fail: no second probe
 
 
 def test_wait_external_ready_online_unreachable_then_ok(monkeypatch):
@@ -1300,9 +1366,11 @@ def test_wait_external_ready_online_unreachable_then_ok(monkeypatch):
 
     from veriflow.orchestrator import VeriflowOrchestrator
 
-    replies = [_requests.RequestException("conn refused"),
-               _requests.RequestException("conn refused"),
-               _Resp(404)]
+    replies = [
+        _requests.RequestException("conn refused"),
+        _requests.RequestException("conn refused"),
+        _Resp(404),
+    ]
 
     def fake_get(url, headers=None, timeout=None):
         r = replies.pop(0)
@@ -1314,7 +1382,7 @@ def test_wait_external_ready_online_unreachable_then_ok(monkeypatch):
     monkeypatch.setattr("veriflow.orchestrator.requests.get", fake_get)
     monkeypatch.setattr(_time, "sleep", lambda s: sleeps.append(s))
     ready, _ = VeriflowOrchestrator._wait_external_ready(_probe_ext(), 10)
-    assert ready and len(sleeps) == 2        # one sleep per failed probe
+    assert ready and len(sleeps) == 2  # one sleep per failed probe
 
 
 def test_wait_external_ready_hostport_401_is_ready(monkeypatch):
@@ -1323,9 +1391,10 @@ def test_wait_external_ready_hostport_401_is_ready(monkeypatch):
     /health never authenticates)."""
     from veriflow.orchestrator import VeriflowOrchestrator
 
-    monkeypatch.setattr("veriflow.orchestrator.requests.get",
-                        lambda url, headers=None, timeout=None:
-                        _Resp(401))
+    monkeypatch.setattr(
+        "veriflow.orchestrator.requests.get",
+        lambda url, headers=None, timeout=None: _Resp(401),
+    )
     ext = ExternalServer(host="10.0.0.1", port=8000)
     ready, err = VeriflowOrchestrator._wait_external_ready(ext, 10)
     assert ready and err == ""
@@ -1384,8 +1453,9 @@ def test_deploy_and_external_server_both_set_now_rejected(load_yaml):
     carrying a case-level `external_server` key is now a hard config error
     — engines cannot be mixed in one project (the old 'deploy wins'
     fallback is gone)."""
-    with pytest.raises(ValueError, match="vllm-managed project.*case-level "
-                                         "'external_server' key"):
+    with pytest.raises(
+        ValueError, match="vllm-managed project.*case-level 'external_server' key"
+    ):
         load_yaml("""
             test_cases:
               - name: c
@@ -1424,8 +1494,7 @@ def test_external_project_rejects_vllm_serving_fields(load_yaml):
                 deploy:
                   nodes: [{node: n0}]
         """)
-    with pytest.raises(ValueError,
-                       match=r"external_server project.*spec_method"):
+    with pytest.raises(ValueError, match=r"external_server project.*spec_method"):
         load_yaml("""
             external_server: {host: 127.0.0.1, port: 8000}
             test_cases:
@@ -1468,7 +1537,7 @@ def test_project_engine_field(load_yaml):
     """)
     assert cfg_vllm.projects[0].engine == "vllm"
     cfg_default = load_yaml("test_cases: []")
-    assert cfg_default.projects[0].engine == "vllm"   # no block -> default vllm
+    assert cfg_default.projects[0].engine == "vllm"  # no block -> default vllm
     cfg_ext = load_yaml("""
         external_server: {host: 127.0.0.1, port: 8000}
         test_cases: []
@@ -1497,8 +1566,7 @@ def test_engine_mutual_exclusivity(load_yaml):
             sglang: {port: 8001}
             test_cases: []
         """)
-    with pytest.raises(ValueError, match="sglang serving is not yet "
-                                         "implemented"):
+    with pytest.raises(ValueError, match="sglang serving is not yet implemented"):
         load_yaml("""
             sglang: {port: 8001}
             test_cases: []
@@ -1544,9 +1612,9 @@ def test_external_server_project_defaults_per_key_override(load_yaml):
             external_server: {port: 9001, wait_timeout: 30}
     """)
     ext = cfg.projects[0].test_cases[0].external_server
-    assert ext.host == "10.0.0.5"        # inherited
-    assert ext.port == 9001              # case wins
-    assert ext.wait_timeout == 30        # case wins
+    assert ext.host == "10.0.0.5"  # inherited
+    assert ext.port == 9001  # case wins
+    assert ext.wait_timeout == 30  # case wins
 
 
 def test_external_server_project_block_flips_all_cases(load_yaml):
@@ -1569,8 +1637,8 @@ def test_external_server_project_block_flips_all_cases(load_yaml):
     tcs = cfg.projects[0].test_cases
     assert tcs[0].external_server is not None
     assert tcs[0].external_server.port == 8123
-    assert tcs[1].external_server is not None          # flipped, not None
-    assert tcs[1].external_server.port == 8123         # inherited defaults
+    assert tcs[1].external_server is not None  # flipped, not None
+    assert tcs[1].external_server.port == 8123  # inherited defaults
 
 
 def test_external_server_project_partial_block_case_supplies_port(load_yaml):
@@ -1701,6 +1769,7 @@ def test_mooncake_master_block_parses(load_yaml):
     vllm-managed one (the block is engine-agnostic — a metrics source
     only, never a routing target)."""
     from veriflow.config import MooncakeMaster
+
     cfg = load_yaml("""
         external_server: {}
         mooncake_master:
@@ -1791,12 +1860,14 @@ def test_mooncake_master_bad_port_raises(load_yaml, port):
 # --------------------------------------------------------------------------- #
 def test_missing_config_file_raises():
     from veriflow.config import load_config
+
     with pytest.raises(FileNotFoundError):
         load_config("/nonexistent/vf/config.yaml")
 
 
 def test_non_mapping_config_raises(tmp_path):
     from veriflow.config import load_config
+
     p = tmp_path / "bad.yaml"
     p.write_text("- just\n- a\n- list\n")
     with pytest.raises(ValueError):

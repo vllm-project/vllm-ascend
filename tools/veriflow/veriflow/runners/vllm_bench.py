@@ -1,4 +1,5 @@
 """vLLM bench serve runner (performance / throughput)."""
+
 from __future__ import annotations
 
 import glob
@@ -10,8 +11,7 @@ import time
 from typing import Optional
 
 from veriflow.config import ModelConfig, SpecMethod, TestCase, DatasetConfig
-from veriflow.runners.base import (CaseResult, TestRunner, _timeout,
-                                   append_flags)
+from veriflow.runners.base import CaseResult, TestRunner, _timeout, append_flags
 
 logger = logging.getLogger(__name__)
 
@@ -22,27 +22,43 @@ class VLLMBenchRunner(TestRunner):
     name = "vllm_bench"
     tool_label = "vllm bench serve"
 
-    def __init__(self, node, base_url: str, port: int,
-                 api_base_url: Optional[str] = None,
-                 api_key: Optional[str] = None):
+    def __init__(
+        self,
+        node,
+        base_url: str,
+        port: int,
+        api_base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+    ):
         super().__init__(node, base_url, port, api_base_url, api_key)
         self.vllm_bin = node.vllm_bin or "vllm"
 
-    def run(self, case: TestCase, model_config: ModelConfig,
-            dataset_config: DatasetConfig, spec_method: SpecMethod,
-            output_dir: str) -> CaseResult:
+    def run(
+        self,
+        case: TestCase,
+        model_config: ModelConfig,
+        dataset_config: DatasetConfig,
+        spec_method: SpecMethod,
+        output_dir: str,
+    ) -> CaseResult:
         self._ensure_dir(output_dir)
         result = CaseResult(case_name=case.name, tool=self.name)
 
-        logger.info("[vllm_bench] model=%s dataset=%s output_dir=%s timeout=%s",
-                    model_config.name, dataset_config.name if dataset_config else "(none)",
-                    output_dir,
-                    case.tool_timeout if case.tool_timeout else "unbounded (default)")
-        cmd = self.build_command(case, model_config, dataset_config, spec_method,
-                                  output_dir, save=True)
+        logger.info(
+            "[vllm_bench] model=%s dataset=%s output_dir=%s timeout=%s",
+            model_config.name,
+            dataset_config.name if dataset_config else "(none)",
+            output_dir,
+            case.tool_timeout if case.tool_timeout else "unbounded (default)",
+        )
+        cmd = self.build_command(
+            case, model_config, dataset_config, spec_method, output_dir, save=True
+        )
         result.commands = [("", self.redact(cmd))]
-        logger.info("Running vllm bench serve: %s",
-                    " ".join(shlex.quote(c) for c in result.commands[0][1]))
+        logger.info(
+            "Running vllm bench serve: %s",
+            " ".join(shlex.quote(c) for c in result.commands[0][1]),
+        )
         start = time.time()
         # per-invocation timeout; 0/null (default) => unbounded (long
         # runs / huge evals). long_stability caps each iteration, not its
@@ -77,22 +93,31 @@ class VLLMBenchRunner(TestRunner):
             result.raw["_result_file"] = result_file
             result.raw["_tool_log"] = tool.log_path
             logger.info("vllm bench result file: %s", result_file)
-            logger.info("vllm bench result: completed=%s, mean_ttft_ms=%s, "
-                        "mean_tpot_ms=%s, output_throughput=%s, "
-                        "total_token_throughput=%s",
-                        result.raw.get("completed"),
-                        result.raw.get("mean_ttft_ms"),
-                        result.raw.get("mean_tpot_ms"),
-                        result.raw.get("output_throughput"),
-                        result.raw.get("total_token_throughput"))
+            logger.info(
+                "vllm bench result: completed=%s, mean_ttft_ms=%s, "
+                "mean_tpot_ms=%s, output_throughput=%s, "
+                "total_token_throughput=%s",
+                result.raw.get("completed"),
+                result.raw.get("mean_ttft_ms"),
+                result.raw.get("mean_tpot_ms"),
+                result.raw.get("output_throughput"),
+                result.raw.get("total_token_throughput"),
+            )
         except Exception as exc:
             result.error = f"Failed to parse vllm bench result JSON: {exc}"
         return result
 
     # ------------------------------------------------------------------ #
-    def build_command(self, case: TestCase, model_config: ModelConfig,
-                      dataset_config: DatasetConfig, spec_method: SpecMethod,
-                      output_dir: str, *, save: bool = True) -> list[str]:
+    def build_command(
+        self,
+        case: TestCase,
+        model_config: ModelConfig,
+        dataset_config: DatasetConfig,
+        spec_method: SpecMethod,
+        output_dir: str,
+        *,
+        save: bool = True,
+    ) -> list[str]:
         """Build the ``vllm bench serve`` command for this case.
 
         ``save=False`` omits the ``--save-result`` / result-dir flags so
@@ -102,8 +127,11 @@ class VLLMBenchRunner(TestRunner):
         # set (the server registers the model under this name), else the path.
         model_for_bench = model_config.served_model_name or model_config.path
 
-        dataset_name = dataset_config.dataset_name or "spec_bench" \
-            if dataset_config else "spec_bench"
+        dataset_name = (
+            dataset_config.dataset_name or "spec_bench"
+            if dataset_config
+            else "spec_bench"
+        )
         dataset_path = dataset_config.dataset_path if dataset_config else None
         if dataset_path and not os.path.isabs(dataset_path) and dataset_name != "hf":
             dataset_path = os.path.abspath(dataset_path)
@@ -113,8 +141,9 @@ class VLLMBenchRunner(TestRunner):
         # argument channel; the only mapped field left is `limit` (the CLI
         # --limit fallback): when the args already carry `num_prompts`, the
         # fallback is not also emitted (it would duplicate the flag).
-        arg_keys = {str(k).lstrip("-").replace("-", "_")
-                    for k in (case.vllm_bench_args or {})}
+        arg_keys = {
+            str(k).lstrip("-").replace("-", "_") for k in (case.vllm_bench_args or {})
+        }
         cmd = [self.vllm_bin, "bench", "serve"]
         # --model omitted when unknown (an external server with no
         # served_model_name/path): vllm bench then picks the first model
@@ -125,9 +154,13 @@ class VLLMBenchRunner(TestRunner):
         if not self.api_base_url:
             cmd += ["--port", str(self.port)]
         if save:
-            cmd += ["--save-result",
-                    "--result-dir", output_dir,
-                    "--result-filename", "vllm_bench_result.json"]
+            cmd += [
+                "--save-result",
+                "--result-dir",
+                output_dir,
+                "--result-filename",
+                "vllm_bench_result.json",
+            ]
         # bench serve talks to localhost:<port> for a local server; for a
         # remote server point it at the remote host. An explicit API root
         # (online service) replaces both: bench appends its --endpoint
@@ -136,7 +169,7 @@ class VLLMBenchRunner(TestRunner):
         if self.api_base_url:
             root = self.api_base_url.rstrip("/")
             if root.lower().endswith("/v1"):
-                root = root[:-len("/v1")]
+                root = root[: -len("/v1")]
             cmd += ["--base-url", root]
         elif not self.node.is_local:
             cmd += ["--host", self.node.host]
@@ -153,8 +186,10 @@ class VLLMBenchRunner(TestRunner):
             if dataset_config and dataset_config.dataset_category:
                 cmd += ["--spec-bench-category", dataset_config.dataset_category]
             if dataset_config and dataset_config.spec_bench_output_len:
-                cmd += ["--spec-bench-output-len",
-                        str(dataset_config.spec_bench_output_len)]
+                cmd += [
+                    "--spec-bench-output-len",
+                    str(dataset_config.spec_bench_output_len),
+                ]
 
         # per-case bench args (keys -> CLI flags), passed through verbatim
         # (vllm bench's FlexibleArgumentParser accepts underscore and dash
@@ -162,10 +197,19 @@ class VLLMBenchRunner(TestRunner):
         append_flags(cmd, case.vllm_bench_args, underscore_to_dash=False)
         return cmd
 
-    def build_command_preview(self, case: TestCase, model_config: ModelConfig,
-                              dataset_config: DatasetConfig,
-                              spec_method: SpecMethod) -> list[str]:
+    def build_command_preview(
+        self,
+        case: TestCase,
+        model_config: ModelConfig,
+        dataset_config: DatasetConfig,
+        spec_method: SpecMethod,
+    ) -> list[str]:
         """Command for --dry-run (no output dir / no save flags)."""
-        return self.build_command(case, model_config, dataset_config,
-                                   spec_method, output_dir="(dry-run)",
-                                   save=False)
+        return self.build_command(
+            case,
+            model_config,
+            dataset_config,
+            spec_method,
+            output_dir="(dry-run)",
+            save=False,
+        )

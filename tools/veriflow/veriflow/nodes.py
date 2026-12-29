@@ -13,6 +13,7 @@ running after the ssh call returns; we then poll the OpenAI health
 endpoint on ``host:port``. Stop sends SIGTERM (then SIGKILL) to the
 remote process group via ssh.
 """
+
 from __future__ import annotations
 
 import logging
@@ -33,8 +34,15 @@ logger = logging.getLogger(__name__)
 
 # Key fragments that mark an env var as secret-ish: its value is redacted
 # from logs (never written verbatim into veriflow.log / the console).
-_SECRET_KEY_MARKERS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD",
-                       "KEY", "CREDENTIAL", "AUTH")
+_SECRET_KEY_MARKERS = (
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "KEY",
+    "CREDENTIAL",
+    "AUTH",
+)
 
 
 def redact_env(env: dict) -> dict:
@@ -46,8 +54,9 @@ def redact_env(env: dict) -> dict:
     their value written out.
     """
     return {
-        k: ("<redacted>"
-            if any(m in str(k).upper() for m in _SECRET_KEY_MARKERS) else v)
+        k: (
+            "<redacted>" if any(m in str(k).upper() for m in _SECRET_KEY_MARKERS) else v
+        )
         for k, v in (env or {}).items()
     }
 
@@ -61,12 +70,12 @@ def _fmt_env(env: dict) -> str:
     """
     return " ".join(f"{k}={v}" for k, v in redact_env(env).items())
 
+
 # Serve-process patterns a previous (crashed / SIGKILLed) run may have left
 # behind. "vllm serve" is the main serve process; "VLLM::" catches the
 # retitled worker / EngineCore / APIServer processes (setproctitle), which
 # are what actually hold device memory after a hard kill.
-STALE_SERVE_PATTERNS = ("vllm serve", "VLLM::",
-                        "sglang.launch_server", "sglang serve")
+STALE_SERVE_PATTERNS = ("vllm serve", "VLLM::", "sglang.launch_server", "sglang serve")
 
 # The same patterns as EREs that cannot match themselves when embedded in a
 # remote cleanup snippet's own command line ("vllm serve" -> "vllm[ ]serve"):
@@ -74,13 +83,13 @@ STALE_SERVE_PATTERNS = ("vllm serve", "VLLM::",
 # snippet (its argv contains the pattern text itself).
 STALE_SERVE_PATTERNS_SSH = tuple(
     pat.replace(" ", "[ ]").replace(".", "[.]").replace(":", "[:]")
-    for pat in STALE_SERVE_PATTERNS)
+    for pat in STALE_SERVE_PATTERNS
+)
 
 
 def ssh_base_cmd(node: NodeConfig) -> list[str]:
     """Base ssh command line for a remote node (no remote command yet)."""
-    cmd = ["ssh", "-o", "StrictHostKeyChecking=no",
-           "-o", "ConnectTimeout=10"]
+    cmd = ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10"]
     if node.port != 22:
         cmd += ["-p", str(node.port)]
     if node.key_path:
@@ -103,14 +112,21 @@ class NodeManager:
     # ------------------------------------------------------------------ #
     # API
     # ------------------------------------------------------------------ #
-    def start(self, cmd: list[str], host: str, port: int,
-              log_dir: str, log_name: str, *,
-              wait_ready: bool = True,
-              ready_timeout: int = 900,
-              ready_kind: str = "http",
-              ready_path: str = "/health",
-              env_extra: Optional[dict] = None,
-              stream_log: Optional[bool] = None) -> str:
+    def start(
+        self,
+        cmd: list[str],
+        host: str,
+        port: int,
+        log_dir: str,
+        log_name: str,
+        *,
+        wait_ready: bool = True,
+        ready_timeout: int = 900,
+        ready_kind: str = "http",
+        ready_path: str = "/health",
+        env_extra: Optional[dict] = None,
+        stream_log: Optional[bool] = None,
+    ) -> str:
         """Start ``cmd`` on the node. Returns the server log path.
 
         ``host``/``port`` describe where the server will be reachable
@@ -143,27 +159,32 @@ class NodeManager:
         # to every process launched on this node — logged (secrets redacted)
         # so the export is as visible as it would be in a hand-run shell.
         if self.node.env:
-            logger.info("Node '%s' env (from config): %s", self.node.name,
-                        _fmt_env(self.node.env))
+            logger.info(
+                "Node '%s' env (from config): %s",
+                self.node.name,
+                _fmt_env(self.node.env),
+            )
         if env_extra:
-            logger.info("Node '%s' extra env: %s", self.node.name,
-                        _fmt_env(env_extra))
+            logger.info("Node '%s' extra env: %s", self.node.name, _fmt_env(env_extra))
 
         if self.node.is_local:
             self._start_local(cmd, local_log, env_extra)
         else:
-            self._start_remote(cmd, local_log, host, port, env_extra,
-                               stream_log)
+            self._start_remote(cmd, local_log, host, port, env_extra, stream_log)
 
         if not wait_ready or ready_kind == "none":
             logger.info("Node '%s' launched (skip readiness probe)", self.node.name)
             return local_log
 
-        if not self.wait_for_ready(host, port, timeout=ready_timeout,
-                                   kind=ready_kind, path=ready_path):
+        if not self.wait_for_ready(
+            host, port, timeout=ready_timeout, kind=ready_kind, path=ready_path
+        ):
             tail = self._log_tail(80)
-            logger.error("Server on node '%s' failed to become ready; log tail:\n%s",
-                          self.node.name, tail)
+            logger.error(
+                "Server on node '%s' failed to become ready; log tail:\n%s",
+                self.node.name,
+                tail,
+            )
             self.stop()
             raise RuntimeError(
                 f"Server on node '{self.node.name}' failed to become "
@@ -172,19 +193,28 @@ class NodeManager:
         logger.info("Server ready on node '%s' at %s:%d", self.node.name, host, port)
         return local_log
 
-    def wait_for_ready(self, host: str, port: int, timeout: int = 900,
-                       kind: str = "http", path: str = "/health") -> bool:
+    def wait_for_ready(
+        self,
+        host: str,
+        port: int,
+        timeout: int = 900,
+        kind: str = "http",
+        path: str = "/health",
+    ) -> bool:
         """Poll until ready or timeout. ``kind``: http | tcp."""
         deadline = time.time() + timeout
         while time.time() < deadline:
             # bail early if a local process died
             if self.node.is_local and self.process and self.process.poll() is not None:
-                logger.error("Local server process exited early (code %d)",
-                             self.process.returncode)
+                logger.error(
+                    "Local server process exited early (code %d)",
+                    self.process.returncode,
+                )
                 return False
             if kind == "tcp":
                 try:
                     import socket
+
                     with socket.create_connection((host, port), timeout=5):
                         return True
                 except Exception:
@@ -215,8 +245,9 @@ class NodeManager:
     # ------------------------------------------------------------------ #
     # Local
     # ------------------------------------------------------------------ #
-    def _start_local(self, cmd: list[str], log_path: str,
-                     env_extra: Optional[dict] = None):
+    def _start_local(
+        self, cmd: list[str], log_path: str, env_extra: Optional[dict] = None
+    ):
         env = build_node_env(self.node)
         if env_extra:
             for k, v in env_extra.items():
@@ -224,8 +255,11 @@ class NodeManager:
         logger.info("Starting local server: %s", " ".join(shlex.quote(c) for c in cmd))
         log_fh = open(log_path, "w")
         self.process = subprocess.Popen(
-            cmd, stdout=log_fh, stderr=subprocess.STDOUT,
-            env=env, preexec_fn=os.setsid,
+            cmd,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            env=env,
+            preexec_fn=os.setsid,
         )
 
     def _stop_local(self):
@@ -247,10 +281,15 @@ class NodeManager:
     def _ssh_base(self) -> list[str]:
         return ssh_base_cmd(self.node)
 
-    def _start_remote(self, cmd: list[str], local_log: str,
-                      host: str, port: int,
-                      env_extra: Optional[dict] = None,
-                      stream_log: bool = True):
+    def _start_remote(
+        self,
+        cmd: list[str],
+        local_log: str,
+        host: str,
+        port: int,
+        env_extra: Optional[dict] = None,
+        stream_log: bool = True,
+    ):
         """Launch the server on a remote node over SSH.
 
         We nohup the command in the background on the remote, capture its
@@ -261,8 +300,11 @@ class NodeManager:
         alive) — used for non-ready workers so a node running many
         processes doesn't hold many SSH streams.
         """
-        logger.info("Remote vLLM serve command on %s: %s",
-                    self.node.name, " ".join(shlex.quote(c) for c in cmd))
+        logger.info(
+            "Remote vLLM serve command on %s: %s",
+            self.node.name,
+            " ".join(shlex.quote(c) for c in cmd),
+        )
         work_dir = self.node.work_dir or f"/tmp/veriflow_{self.node.name}"
         remote_log = f"{work_dir}/server_{port}.log"
         env_exports = build_remote_env_exports(self.node)
@@ -287,11 +329,17 @@ class NodeManager:
         )
 
         ssh = self._ssh_base() + [remote_snippet]
-        logger.info("Starting remote server on %s@%s (log=%s)",
-                    self.node.user, self.node.host, remote_log)
+        logger.info(
+            "Starting remote server on %s@%s (log=%s)",
+            self.node.user,
+            self.node.host,
+            remote_log,
+        )
         log_fh = open(local_log, "w")
         self.process = subprocess.Popen(
-            ssh, stdout=log_fh, stderr=subprocess.STDOUT,
+            ssh,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
             start_new_session=True,
         )
         # Give the remote a moment to write the pid file, then read it.
@@ -304,7 +352,9 @@ class NodeManager:
         try:
             r = subprocess.run(
                 self._ssh_base() + [f"cat {pid_file} 2>/dev/null || true"],
-                capture_output=True, text=True, timeout=20,
+                capture_output=True,
+                text=True,
+                timeout=20,
             )
             pid = r.stdout.strip()
             # accept only the last numeric token
@@ -331,13 +381,19 @@ class NodeManager:
         if self._remote_pid:
             try:
                 subprocess.run(
-                    self._ssh_base() + [f"kill -TERM -{self._remote_pid} 2>/dev/null || true"],
-                    capture_output=True, text=True, timeout=30,
+                    self._ssh_base()
+                    + [f"kill -TERM -{self._remote_pid} 2>/dev/null || true"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
                 )
                 time.sleep(3)
                 subprocess.run(
-                    self._ssh_base() + [f"kill -KILL -{self._remote_pid} 2>/dev/null || true"],
-                    capture_output=True, text=True, timeout=30,
+                    self._ssh_base()
+                    + [f"kill -KILL -{self._remote_pid} 2>/dev/null || true"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
                 )
             except Exception as exc:
                 logger.warning("Remote stop failed: %s", exc)
@@ -345,7 +401,9 @@ class NodeManager:
             # Fallback: pkill by command pattern.
             subprocess.run(
                 self._ssh_base() + ["pkill -TERM -f 'vllm serve' 2>/dev/null || true"],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True,
+                text=True,
+                timeout=30,
             )
 
     # ------------------------------------------------------------------ #
@@ -388,15 +446,24 @@ def _ssh_run(node: NodeConfig, snippet: str, timeout: int = 90) -> str:
     run; the run itself surfaces the real error when it tries to serve.
     """
     try:
-        r = subprocess.run(ssh_base_cmd(node) + [snippet],
-                           capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(
+            ssh_base_cmd(node) + [snippet],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
         if r.returncode != 0:
-            logger.warning("Remote cleanup on node '%s' exited %d: %s",
-                           node.name, r.returncode, (r.stderr or "").strip())
+            logger.warning(
+                "Remote cleanup on node '%s' exited %d: %s",
+                node.name,
+                r.returncode,
+                (r.stderr or "").strip(),
+            )
         return (r.stdout or "").strip()
     except Exception as exc:
-        logger.warning("SSH to node '%s' failed during startup cleanup: %s",
-                       node.name, exc)
+        logger.warning(
+            "SSH to node '%s' failed during startup cleanup: %s", node.name, exc
+        )
         return ""
 
 
@@ -425,8 +492,7 @@ def kill_stale_serve_processes(node: NodeConfig) -> None:
         else:
             _kill_stale_remote(node)
     except Exception as exc:
-        logger.warning("Stale-serve cleanup on node '%s' failed: %s",
-                       node.name, exc)
+        logger.warning("Stale-serve cleanup on node '%s' failed: %s", node.name, exc)
 
 
 def detect_stale_serve_processes(node: NodeConfig) -> list[str]:
@@ -444,18 +510,16 @@ def detect_stale_serve_processes(node: NodeConfig) -> list[str]:
             return _pgrep_stale_local()
         return _pgrep_stale_remote(node)
     except Exception as exc:
-        logger.warning("Stale-serve detection on node '%s' failed: %s",
-                       node.name, exc)
+        logger.warning("Stale-serve detection on node '%s' failed: %s", node.name, exc)
         return []
 
 
 def _pgrep_stale_local() -> list[str]:
     found: list[str] = []
     for pat in STALE_SERVE_PATTERNS:
-        r = subprocess.run(["pgrep", "-af", pat],
-                           capture_output=True, text=True)
+        r = subprocess.run(["pgrep", "-af", pat], capture_output=True, text=True)
         if r.returncode == 0:
-            found.extend(l.strip() for l in r.stdout.splitlines() if l.strip())
+            found.extend(ln.strip() for ln in r.stdout.splitlines() if ln.strip())
     return found
 
 
@@ -464,8 +528,12 @@ def _kill_stale_local(node: NodeConfig) -> None:
     if not stale:
         logger.info("Node '%s': no stale serve processes", node.name)
         return
-    logger.info("Node '%s': killing %d stale serve process(es): %s",
-                node.name, len(stale), "; ".join(stale))
+    logger.info(
+        "Node '%s': killing %d stale serve process(es): %s",
+        node.name,
+        len(stale),
+        "; ".join(stale),
+    )
     for pat in STALE_SERVE_PATTERNS:
         subprocess.run(["pkill", "-TERM", "-f", pat], capture_output=True)
     time.sleep(2)
@@ -477,21 +545,25 @@ def _kill_stale_local(node: NodeConfig) -> None:
         logger.warning(
             "Node '%s': %d stale serve process(es) survived SIGKILL (likely "
             "stuck in uninterruptible sleep — device memory may still be "
-            "held): %s", node.name, len(left), "; ".join(left))
+            "held): %s",
+            node.name,
+            len(left),
+            "; ".join(left),
+        )
 
 
 def _kill_stale_remote(node: NodeConfig) -> None:
     pats = " ".join(shlex.quote(p) for p in STALE_SERVE_PATTERNS_SSH)
     snippet = (
-        f"stale=$(for p in {pats}; do pgrep -f \"$p\"; done | sort -u); "
+        f'stale=$(for p in {pats}; do pgrep -f "$p"; done | sort -u); '
         "if [ -z \"$stale\" ]; then echo 'no stale serve processes'; exit 0; fi; "
-        "echo \"killing stale pids: $stale\"; "
-        f"for p in {pats}; do pkill -TERM -f \"$p\" 2>/dev/null; done; "
+        'echo "killing stale pids: $stale"; '
+        f'for p in {pats}; do pkill -TERM -f "$p" 2>/dev/null; done; '
         "sleep 2; "
-        f"for p in {pats}; do pkill -KILL -f \"$p\" 2>/dev/null; done; "
+        f'for p in {pats}; do pkill -KILL -f "$p" 2>/dev/null; done; '
         "sleep 1; "
-        f"left=$(for p in {pats}; do pgrep -f \"$p\"; done | sort -u); "
-        "if [ -n \"$left\" ]; then echo \"WARNING: survived SIGKILL: $left\"; "
+        f'left=$(for p in {pats}; do pgrep -f "$p"; done | sort -u); '
+        'if [ -n "$left" ]; then echo "WARNING: survived SIGKILL: $left"; '
         "else echo 'stale serve processes cleared'; fi"
     )
     _log_remote_cleanup(node, _ssh_run(node, snippet))
@@ -532,8 +604,7 @@ def clear_torch_aot_compile_cache(node: NodeConfig) -> None:
         else:
             _clear_aot_cache_remote(node)
     except Exception as exc:
-        logger.warning("Compile-cache cleanup on node '%s' failed: %s",
-                       node.name, exc)
+        logger.warning("Compile-cache cleanup on node '%s' failed: %s", node.name, exc)
 
 
 def _local_cache_root(node: NodeConfig) -> str:
@@ -544,8 +615,9 @@ def _local_cache_root(node: NodeConfig) -> str:
     if node_root:
         cache_root = str(node_root)
     else:
-        cache_root = (os.environ.get("VLLM_CACHE_ROOT")
-                      or os.path.expanduser("~/.cache/vllm"))
+        cache_root = os.environ.get("VLLM_CACHE_ROOT") or os.path.expanduser(
+            "~/.cache/vllm"
+        )
     return os.path.join(cache_root, "torch_compile_cache", "torch_aot_compile")
 
 
@@ -563,8 +635,11 @@ def _dir_size(path: str) -> int:
 def _clear_aot_cache_local(node: NodeConfig) -> None:
     aot_dir = _local_cache_root(node)
     if not os.path.isdir(aot_dir):
-        logger.info("Node '%s': no torch AOT compile cache at %s — "
-                    "nothing to clear", node.name, aot_dir)
+        logger.info(
+            "Node '%s': no torch AOT compile cache at %s — nothing to clear",
+            node.name,
+            aot_dir,
+        )
         return
     removed, failed = 0, []
     freed = 0
@@ -581,13 +656,23 @@ def _clear_aot_cache_local(node: NodeConfig) -> None:
         except OSError as exc:
             failed.append(f"{name}: {exc}")
     if failed:
-        logger.warning("Node '%s': cleared %d/%d entries (%s) from %s; "
-                       "failed: %s", node.name, removed, removed + len(failed),
-                       _fmt_size(freed), aot_dir, "; ".join(failed))
+        logger.warning(
+            "Node '%s': cleared %d/%d entries (%s) from %s; failed: %s",
+            node.name,
+            removed,
+            removed + len(failed),
+            _fmt_size(freed),
+            aot_dir,
+            "; ".join(failed),
+        )
     else:
-        logger.info("Node '%s': cleared torch AOT compile cache %s "
-                    "(%d entries, %s)", node.name, aot_dir, removed,
-                    _fmt_size(freed))
+        logger.info(
+            "Node '%s': cleared torch AOT compile cache %s (%d entries, %s)",
+            node.name,
+            aot_dir,
+            removed,
+            _fmt_size(freed),
+        )
 
 
 def _clear_aot_cache_remote(node: NodeConfig) -> None:
@@ -597,14 +682,14 @@ def _clear_aot_cache_remote(node: NodeConfig) -> None:
     exports = build_remote_env_exports(node)
     snippet = (
         f"{exports}"
-        "d=\"${VLLM_CACHE_ROOT:-$HOME/.cache/vllm}/torch_compile_cache/torch_aot_compile\"; "
-        "if [ -d \"$d\" ]; then "
-        "kb=$(du -sk \"$d\" 2>/dev/null | cut -f1); "
-        "find \"$d\" -mindepth 1 -delete 2>/dev/null; "
-        "left=$(find \"$d\" -mindepth 1 2>/dev/null | wc -l); "
-        "if [ \"$left\" -gt 0 ]; then "
-        "echo \"WARNING: $left entries could not be deleted from $d\"; "
-        "else echo \"cleared $d (${kb:-0} KB)\"; fi; "
-        "else echo \"no torch AOT compile cache at $d\"; fi"
+        'd="${VLLM_CACHE_ROOT:-$HOME/.cache/vllm}/torch_compile_cache/torch_aot_compile"; '
+        'if [ -d "$d" ]; then '
+        'kb=$(du -sk "$d" 2>/dev/null | cut -f1); '
+        'find "$d" -mindepth 1 -delete 2>/dev/null; '
+        'left=$(find "$d" -mindepth 1 2>/dev/null | wc -l); '
+        'if [ "$left" -gt 0 ]; then '
+        'echo "WARNING: $left entries could not be deleted from $d"; '
+        'else echo "cleared $d (${kb:-0} KB)"; fi; '
+        'else echo "no torch AOT compile cache at $d"; fi'
     )
     _log_remote_cleanup(node, _ssh_run(node, snippet))

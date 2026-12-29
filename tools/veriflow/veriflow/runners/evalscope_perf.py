@@ -36,13 +36,14 @@ as ``task_results[<dataset>][...]`` plus a flat ``metrics``-style dict
 (see ``veriflow/metrics.py`` METRIC_ALIASES), so criteria can use e.g.
 ``request_throughput >= 1`` or ``mean_ttft_ms < 5000``.
 """
+
 from __future__ import annotations
 
 import glob
 import json
 import logging
 import os
-import re
+import regex as re
 import shlex
 import shutil
 import time
@@ -50,8 +51,13 @@ from typing import Optional
 
 from veriflow.config import ModelConfig, SpecMethod, TestCase, DatasetConfig
 from veriflow.dataset_store import resolve_perf_corpus
-from veriflow.runners.base import (CaseResult, TestRunner, _timeout,
-                                   append_flags, bench_arg)
+from veriflow.runners.base import (
+    CaseResult,
+    TestRunner,
+    _timeout,
+    append_flags,
+    bench_arg,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -112,8 +118,9 @@ class EvalScopePerfRunner(TestRunner):
 
     # ------------------------------------------------------------------ #
     @staticmethod
-    def _resolve_corpus(ds: DatasetConfig,
-                        download: bool = True) -> tuple[Optional[str], str]:
+    def _resolve_corpus(
+        ds: DatasetConfig, download: bool = True
+    ) -> tuple[Optional[str], str]:
         """Resolve the perf prompt corpus (see ``dataset_store``).
 
         ``download=False`` only reports the plan — keeps ``--dry-run``
@@ -122,14 +129,23 @@ class EvalScopePerfRunner(TestRunner):
         raw_path = ds.dataset_path or ds.local_path
         if not raw_path:
             return None, "no dataset_path (perf plugin default source)"
-        return resolve_perf_corpus(raw_path, ds.dataset_subset,
-                                    ds.dataset_split, derive=download,
-                                    download=download)
+        return resolve_perf_corpus(
+            raw_path,
+            ds.dataset_subset,
+            ds.dataset_split,
+            derive=download,
+            download=download,
+        )
 
-    def build_command(self, case: TestCase, model_config: ModelConfig,
-                      dataset_config: Optional[DatasetConfig],
-                      spec_method: SpecMethod, output_dir: str,
-                      derive: bool = True) -> list[str]:
+    def build_command(
+        self,
+        case: TestCase,
+        model_config: ModelConfig,
+        dataset_config: Optional[DatasetConfig],
+        spec_method: SpecMethod,
+        output_dir: str,
+        derive: bool = True,
+    ) -> list[str]:
         """Build the ``evalscope perf ...`` command list."""
         ds = dataset_config or DatasetConfig(name="default")
         # evalscope sends `--model` as the `model` field in API requests, so
@@ -149,21 +165,29 @@ class EvalScopePerfRunner(TestRunner):
         # skipped by the generic tail, so they appear exactly once even when
         # both levels set them; the case's `limit` (the CLI --limit
         # fallback) feeds `number` when the blocks don't.
-        merged = {**(ds.evalscope_perf_args or {}),
-                  **(case.evalscope_perf_args or {})}
+        merged = {**(ds.evalscope_perf_args or {}), **(case.evalscope_perf_args or {})}
         number = bench_arg(merged, "number") or case.limit or 8
         parallel = bench_arg(merged, "parallel") or 1
 
         cmd = [
-            "evalscope", "perf",
-            "--model", model_name,
-            "--api", "openai",
-            "--url", url,
-            "--api-key", self.api_key or "EMPTY",
-            "--dataset", plugin,
-            "--number", str(number),
-            "--parallel", str(parallel),
-            "--outputs-dir", output_dir,
+            "evalscope",
+            "perf",
+            "--model",
+            model_name,
+            "--api",
+            "openai",
+            "--url",
+            url,
+            "--api-key",
+            self.api_key or "EMPTY",
+            "--dataset",
+            plugin,
+            "--number",
+            str(number),
+            "--parallel",
+            str(parallel),
+            "--outputs-dir",
+            output_dir,
             "--no-timestamp",
         ]
         # tokenizer for local token counting; omitted when the model entry
@@ -179,30 +203,51 @@ class EvalScopePerfRunner(TestRunner):
         append_flags(cmd, merged, skip={"number", "parallel"})
         return cmd
 
-    def build_command_preview(self, case: TestCase, model_config: ModelConfig,
-                              dataset_config: Optional[DatasetConfig],
-                              spec_method: SpecMethod) -> list[str]:
+    def build_command_preview(
+        self,
+        case: TestCase,
+        model_config: ModelConfig,
+        dataset_config: Optional[DatasetConfig],
+        spec_method: SpecMethod,
+    ) -> list[str]:
         """Preview for ``--dry-run`` (no derivation, no side effects)."""
-        return self.build_command(case, model_config, dataset_config,
-                                  spec_method, output_dir=".", derive=False)
+        return self.build_command(
+            case,
+            model_config,
+            dataset_config,
+            spec_method,
+            output_dir=".",
+            derive=False,
+        )
 
     # ------------------------------------------------------------------ #
-    def run(self, case: TestCase, model_config: ModelConfig,
-            dataset_config: DatasetConfig, spec_method: SpecMethod,
-            output_dir: str) -> CaseResult:
+    def run(
+        self,
+        case: TestCase,
+        model_config: ModelConfig,
+        dataset_config: DatasetConfig,
+        spec_method: SpecMethod,
+        output_dir: str,
+    ) -> CaseResult:
         self._ensure_dir(output_dir)
         result = CaseResult(case_name=case.name, tool=self.name)
 
         ds = dataset_config or DatasetConfig(name="default")
         plugin = ds.evalscope_perf_dataset or "openqa"
-        logger.info("[evalscope_perf] model=%s dataset=%s(%s) output_dir=%s timeout=%s",
-                    model_config.name, plugin,
-                    ds.dataset_path or ds.local_path or "<default>", output_dir,
-                    case.tool_timeout if case.tool_timeout else "unbounded (default)")
+        logger.info(
+            "[evalscope_perf] model=%s dataset=%s(%s) output_dir=%s timeout=%s",
+            model_config.name,
+            plugin,
+            ds.dataset_path or ds.local_path or "<default>",
+            output_dir,
+            case.tool_timeout if case.tool_timeout else "unbounded (default)",
+        )
 
         if shutil.which("evalscope") is None:
-            result.error = ("evalscope binary not found on PATH. Install "
-                            "evalscope (pip install evalscope) or extend PATH.")
+            result.error = (
+                "evalscope binary not found on PATH. Install "
+                "evalscope (pip install evalscope) or extend PATH."
+            )
             logger.error("[evalscope_perf] %s", result.error)
             return result
 
@@ -215,14 +260,17 @@ class EvalScopePerfRunner(TestRunner):
             logger.error("[evalscope_perf] %s", result.error)
             return result
 
-        cmd = self.build_command(case, model_config, dataset_config,
-                                 spec_method, output_dir)
+        cmd = self.build_command(
+            case, model_config, dataset_config, spec_method, output_dir
+        )
         # recorded copy masks the --api-key value (online services): the
         # real command runs, the report/log never shows the token.
         result.commands = [("", self.redact(cmd))]
 
-        logger.info("Running evalscope perf: %s",
-                    " ".join(shlex.quote(c) for c in result.commands[0][1]))
+        logger.info(
+            "Running evalscope perf: %s",
+            " ".join(shlex.quote(c) for c in result.commands[0][1]),
+        )
         start = time.time()
         # per-invocation timeout; 0/null (default) => unbounded. All
         # stdout+stderr is teed to <output_dir>/evalscope_perf.log.
@@ -233,8 +281,10 @@ class EvalScopePerfRunner(TestRunner):
         if fail:
             return fail
 
-        result.raw = {"raw_stdout_tail": tool.output[-4000:],
-                      "_tool_log": tool.log_path}
+        result.raw = {
+            "raw_stdout_tail": tool.output[-4000:],
+            "_tool_log": tool.log_path,
+        }
         if tool.output:
             logger.info("evalscope perf stdout (tail):\n%s", tool.output[-2000:])
 
@@ -251,7 +301,8 @@ class EvalScopePerfRunner(TestRunner):
                 continue
             parsed = parse_perf_summary(summary)
             result.raw.setdefault("perf_summaries", []).append(
-                {"file": fpath, "metrics": parsed})
+                {"file": fpath, "metrics": parsed}
+            )
             # single-combination runs are the norm: expose metrics flat;
             # with several combinations the last (highest parallel) wins for
             # flat access, and each is addressable by its run name.
@@ -271,7 +322,9 @@ class EvalScopePerfRunner(TestRunner):
                 result.raw["perf_runs"] = runs
             logger.info("evalscope perf parsed metrics: %s", perf_metrics)
         else:
-            result.error = ("evalscope perf produced no benchmark_summary.json "
-                            f"under {output_dir}. Full log: {tool.log_path}")
+            result.error = (
+                "evalscope perf produced no benchmark_summary.json "
+                f"under {output_dir}. Full log: {tool.log_path}"
+            )
             logger.error("[evalscope_perf] %s", result.error)
         return result

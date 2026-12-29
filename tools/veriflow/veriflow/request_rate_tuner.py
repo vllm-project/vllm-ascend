@@ -61,6 +61,7 @@ with the same setup reuse the tuned rate instead of re-probing.
 All knobs are plain module-level variables below — edit them here to
 change the search behaviour.
 """
+
 from __future__ import annotations
 
 import dataclasses
@@ -71,7 +72,11 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from veriflow.criteria import evaluate_criteria
-from veriflow.metrics import extract_metrics, wait_for_quiescence, wait_for_quiescence_many
+from veriflow.metrics import (
+    extract_metrics,
+    wait_for_quiescence,
+    wait_for_quiescence_many,
+)
 from veriflow.runners.base import bench_arg
 
 logger = logging.getLogger(__name__)
@@ -127,25 +132,30 @@ MAX_PROBES = 16
 # num_prompts is excluded as a PROBE knob, but the final test's count still
 # enters the key — via the confirmation scale in tune_cache_key (a rate
 # confirmed only at probe scale must not be reused for a bigger-scale case).
-_TUNED_ARG_KEYS = ("request_rate", "request-rate",
-                   "num_prompts", "num-prompts",
-                   "max_concurrency", "max-concurrency")
+_TUNED_ARG_KEYS = (
+    "request_rate",
+    "request-rate",
+    "num_prompts",
+    "num-prompts",
+    "max_concurrency",
+    "max-concurrency",
+)
 
 
 @dataclass
 class TuneResult:
     """Outcome of one tuning run (or a cache hit)."""
 
-    best_rate: Optional[float] = None    # highest rate that PASSED (None = none did)
+    best_rate: Optional[float] = None  # highest rate that PASSED (None = none did)
     history: list = field(default_factory=list)  # [{rate, num_prompts, passed, ...}]
     num_probes: int = 0
-    reused: bool = False                 # served from the tuning cache
+    reused: bool = False  # served from the tuning cache
     # best_rate was confirmed by a probe run at the case's REAL prompt
     # count (phases 2-3 ran); False when the real count is probe-scale
     # (nothing to confirm — the probe IS the final test's scale) or the
     # probe budget ran out before confirmation.
     confirmed_full_scale: bool = False
-    error: Optional[str] = None          # set when no rate satisfies the criteria
+    error: Optional[str] = None  # set when no rate satisfies the criteria
 
     @property
     def ok(self) -> bool:
@@ -172,6 +182,7 @@ def final_num_prompts(case) -> int:
         # Deferred import: runners/prefix_repeat imports PROBE_NUM_PROMPTS
         # from this module, so a top-level import would be circular.
         from veriflow.runners.prefix_repeat import effective_main_count
+
         return effective_main_count(case, case.vllm_bench_args)
     explicit = bench_arg(case.vllm_bench_args, "num_prompts")
     if explicit:
@@ -257,17 +268,20 @@ def tune_cache_key(case, serve_key: tuple) -> tuple:
     — a longer open-loop run accumulates a deeper queue and the rate may
     not hold.
     """
-    workload = tuple(sorted(
-        (str(k).lstrip("-").replace("-", "_"), str(v))
-        for k, v in (case.vllm_bench_args or {}).items()
-        if str(k).lstrip("-").replace("-", "_") not in
-        {kk.lstrip("-").replace("-", "_") for kk in _TUNED_ARG_KEYS}
-    ))
-    prefix_overrides = tuple(sorted(
-        (str(k), str(v))
-        for k, v in (getattr(case, "prefix", None) or {}).items()))
-    criteria = tuple(
-        (c.metric, c.op, float(c.value)) for c in case.criteria)
+    workload = tuple(
+        sorted(
+            (str(k).lstrip("-").replace("-", "_"), str(v))
+            for k, v in (case.vllm_bench_args or {}).items()
+            if str(k).lstrip("-").replace("-", "_")
+            not in {kk.lstrip("-").replace("-", "_") for kk in _TUNED_ARG_KEYS}
+        )
+    )
+    prefix_overrides = tuple(
+        sorted(
+            (str(k), str(v)) for k, v in (getattr(case, "prefix", None) or {}).items()
+        )
+    )
+    criteria = tuple((c.metric, c.op, float(c.value)) for c in case.criteria)
     # The scale the tuning result is confirmed at: counts at or below probe
     # scale all bucket to probe scale (reuse between them is safe in both
     # directions — a probe-scale run has already seen the load); anything
@@ -277,8 +291,16 @@ def tune_cache_key(case, serve_key: tuple) -> tuple:
     # acceptable (an under-confirmed rate is at least workload-identical),
     # and loudly reported as such by tune().
     confirm_scale = max(final_num_prompts(case), PROBE_NUM_PROMPTS)
-    return ("rate-tune", serve_key, case.test_tool, case.dataset,
-            prefix_overrides, workload, criteria, confirm_scale)
+    return (
+        "rate-tune",
+        serve_key,
+        case.test_tool,
+        case.dataset,
+        prefix_overrides,
+        workload,
+        criteria,
+        confirm_scale,
+    )
 
 
 class RequestRateTuner:
@@ -301,8 +323,9 @@ class RequestRateTuner:
         self.metrics_endpoints = metrics_endpoints or []
 
     # ------------------------------------------------------------------ #
-    def tune(self, case, model_config, dataset_config, spec_method,
-             output_dir: str) -> TuneResult:
+    def tune(
+        self, case, model_config, dataset_config, spec_method, output_dir: str
+    ) -> TuneResult:
         result = TuneResult()
         probe_idx = 0
         final_count = final_num_prompts(case)
@@ -329,10 +352,18 @@ class RequestRateTuner:
             nonlocal probe_idx, min_e2el_ms
             probe_idx += 1
             passed, summary = self._probe_once(
-                rate, num_prompts, probe_idx, case, model_config,
-                dataset_config, spec_method, output_dir)
-            result.history.append({"rate": round(rate, 6),
-                                   "num_prompts": num_prompts, **summary})
+                rate,
+                num_prompts,
+                probe_idx,
+                case,
+                model_config,
+                dataset_config,
+                spec_method,
+                output_dir,
+            )
+            result.history.append(
+                {"rate": round(rate, 6), "num_prompts": num_prompts, **summary}
+            )
             result.num_probes = probe_idx
             # Track the minimum E2EL across probes — the next small probe
             # is sized off this steady-state service time, not off this
@@ -355,22 +386,29 @@ class RequestRateTuner:
             n = _adaptive_probe_count(rate, min_e2el_ms)
             return probe(rate, n)
 
-        logger.info("[rate-tune] '%s': start=%s/s, probe prompts=%s (floor; "
-                    "adaptive ×%s E2EL, cap=%s), full-scale prompts=%s "
-                    "(switch at interval <%s), stop interval <%s, floor=%s/s, "
-                    "max probes=%d",
-                    case.name, DEFAULT_REQUEST_RATE, PROBE_NUM_PROMPTS,
-                    PROBE_DURATION_FACTOR, PROBE_MAX_NUM_PROMPTS,
-                    final_count if full_scale else "n/a",
-                    FULL_SCALE_INTERVAL_THRESHOLD, RATE_INTERVAL_THRESHOLD,
-                    MIN_REQUEST_RATE, MAX_PROBES)
+        logger.info(
+            "[rate-tune] '%s': start=%s/s, probe prompts=%s (floor; "
+            "adaptive ×%s E2EL, cap=%s), full-scale prompts=%s "
+            "(switch at interval <%s), stop interval <%s, floor=%s/s, "
+            "max probes=%d",
+            case.name,
+            DEFAULT_REQUEST_RATE,
+            PROBE_NUM_PROMPTS,
+            PROBE_DURATION_FACTOR,
+            PROBE_MAX_NUM_PROMPTS,
+            final_count if full_scale else "n/a",
+            FULL_SCALE_INTERVAL_THRESHOLD,
+            RATE_INTERVAL_THRESHOLD,
+            MIN_REQUEST_RATE,
+            MAX_PROBES,
+        )
 
         # ---- Phase 1: bracket — find a passing rate and a failing rate ----
         # (small probes: cheap, and the coarse bracket region is not
         # sensitive to the probe-vs-final scale difference)
         rate = DEFAULT_REQUEST_RATE
-        lo: Optional[float] = None   # highest rate CONFIRMED to pass
-        hi: Optional[float] = None   # lowest rate CONFIRMED to fail
+        lo: Optional[float] = None  # highest rate CONFIRMED to pass
+        hi: Optional[float] = None  # lowest rate CONFIRMED to fail
         if small_probe(rate):
             lo = rate
         else:
@@ -396,7 +434,8 @@ class RequestRateTuner:
             result.error = (
                 f"request-rate tuning found NO rate >= {MIN_REQUEST_RATE}/s "
                 f"that satisfies all criteria ({probe_idx} probes, lowest "
-                f"tested {rate:g}/s) — see rate_tune/probe_* logs")
+                f"tested {rate:g}/s) — see rate_tune/probe_* logs"
+            )
             logger.warning("[rate-tune] '%s': %s", case.name, result.error)
             return result
 
@@ -404,8 +443,11 @@ class RequestRateTuner:
         # is still wide — the remaining uncertainty shrinks to the
         # FULL_SCALE_INTERVAL_THRESHOLD gap before real-scale probes (which
         # cost as much as the final test itself) take over.
-        while hi is not None and hi - lo >= FULL_SCALE_INTERVAL_THRESHOLD \
-                and probe_idx < MAX_PROBES:
+        while (
+            hi is not None
+            and hi - lo >= FULL_SCALE_INTERVAL_THRESHOLD
+            and probe_idx < MAX_PROBES
+        ):
             mid = (lo + hi) / 2
             if small_probe(mid):
                 lo = mid
@@ -421,19 +463,24 @@ class RequestRateTuner:
         # probe just did.
         full_confirmed = False
         if full_scale and probe_idx < MAX_PROBES:
-            logger.info("[rate-tune] '%s': bracket [%s, %s] narrowed below "
-                        "%s — switching probes to the real prompt count %d",
-                        case.name, f"{lo:g}",
-                        f"{hi:g}" if hi is not None else "∞",
-                        FULL_SCALE_INTERVAL_THRESHOLD, final_count)
+            logger.info(
+                "[rate-tune] '%s': bracket [%s, %s] narrowed below "
+                "%s — switching probes to the real prompt count %d",
+                case.name,
+                f"{lo:g}",
+                f"{hi:g}" if hi is not None else "∞",
+                FULL_SCALE_INTERVAL_THRESHOLD,
+                final_count,
+            )
             if probe(lo, final_count):
                 full_confirmed = True
             else:
-                hi = lo                    # backfill: the failure bounds us
+                hi = lo  # backfill: the failure bounds us
                 lo = None
                 r = hi
-                while lo is None and probe_idx < MAX_PROBES \
-                        and r / 2 >= MIN_REQUEST_RATE:
+                while (
+                    lo is None and probe_idx < MAX_PROBES and r / 2 >= MIN_REQUEST_RATE
+                ):
                     r /= 2
                     if probe(r, final_count):
                         lo = r
@@ -445,17 +492,20 @@ class RequestRateTuner:
                         f"request-rate tuning found NO rate >= "
                         f"{MIN_REQUEST_RATE}/s that satisfies all criteria "
                         f"at the real prompt count ({final_count}) — "
-                        f"({probe_idx} probes) — see rate_tune/probe_* logs")
-                    logger.warning("[rate-tune] '%s': %s", case.name,
-                                   result.error)
+                        f"({probe_idx} probes) — see rate_tune/probe_* logs"
+                    )
+                    logger.warning("[rate-tune] '%s': %s", case.name, result.error)
                     return result
 
         # ---- Phase 3: fine bisect to the final threshold ------------------
         # (at the real prompt count when full-scale confirmation is active —
         # best_rate must be a rate that PASSED at the final test's scale;
         # else probe-scale, adaptively sized so the probe sustains the load)
-        while hi is not None and hi - lo >= RATE_INTERVAL_THRESHOLD \
-                and probe_idx < MAX_PROBES:
+        while (
+            hi is not None
+            and hi - lo >= RATE_INTERVAL_THRESHOLD
+            and probe_idx < MAX_PROBES
+        ):
             mid = (lo + hi) / 2
             if full_confirmed:
                 ok = probe(mid, final_count)
@@ -469,22 +519,38 @@ class RequestRateTuner:
         result.best_rate = lo
         result.confirmed_full_scale = full_confirmed
         if full_scale and not full_confirmed:
-            logger.warning("[rate-tune] '%s': probe budget (%d) ran out "
-                           "before full-scale confirmation — best rate "
-                           "%s/s passed only at probe scale (%d prompts)",
-                           case.name, MAX_PROBES, f"{lo:g}",
-                           PROBE_NUM_PROMPTS)
+            logger.warning(
+                "[rate-tune] '%s': probe budget (%d) ran out "
+                "before full-scale confirmation — best rate "
+                "%s/s passed only at probe scale (%d prompts)",
+                case.name,
+                MAX_PROBES,
+                f"{lo:g}",
+                PROBE_NUM_PROMPTS,
+            )
         bracket = f"[{lo:g}, {hi:g}]" if hi is not None else f">= {lo:g}"
-        logger.info("[rate-tune] '%s': best rate = %s/s "
-                    "(%d probes, final bracket %s%s)",
-                    case.name, lo, probe_idx, bracket,
-                    ", confirmed at full scale" if full_confirmed else "")
+        logger.info(
+            "[rate-tune] '%s': best rate = %s/s (%d probes, final bracket %s%s)",
+            case.name,
+            lo,
+            probe_idx,
+            bracket,
+            ", confirmed at full scale" if full_confirmed else "",
+        )
         return result
 
     # ------------------------------------------------------------------ #
-    def _probe_once(self, rate: float, num_prompts: int, idx: int, case,
-                    model_config, dataset_config, spec_method,
-                    output_dir: str):
+    def _probe_once(
+        self,
+        rate: float,
+        num_prompts: int,
+        idx: int,
+        case,
+        model_config,
+        dataset_config,
+        spec_method,
+        output_dir: str,
+    ):
         """One probe: run vllm bench at ``rate`` sending ``num_prompts``
         prompts, then evaluate the case's criteria against its metrics.
 
@@ -494,17 +560,20 @@ class RequestRateTuner:
         probe_args = dict(case.vllm_bench_args or {})
         probe_args["request_rate"] = rate
         probe_args["num_prompts"] = num_prompts
-        for k in list(probe_args):        # open loop: drop any concurrency cap
+        for k in list(probe_args):  # open loop: drop any concurrency cap
             if k.lstrip("-").replace("-", "_") == "max_concurrency":
                 probe_args.pop(k)
-        probe_case = dataclasses.replace(
-            case, limit=None, vllm_bench_args=probe_args)
+        probe_case = dataclasses.replace(case, limit=None, vllm_bench_args=probe_args)
 
         probe_dir = os.path.join(output_dir, f"probe_{idx:03d}")
-        logger.info("[rate-tune] '%s' probe %d: rate=%s/s, prompts=%s%s",
-                    case.name, idx, rate, num_prompts,
-                    "" if num_prompts == PROBE_NUM_PROMPTS
-                    else " (real-count confirmation)")
+        logger.info(
+            "[rate-tune] '%s' probe %d: rate=%s/s, prompts=%s%s",
+            case.name,
+            idx,
+            rate,
+            num_prompts,
+            "" if num_prompts == PROBE_NUM_PROMPTS else " (real-count confirmation)",
+        )
         # Drain the previous run's residue first: a timed-out or failed
         # probe can leave its requests queued server-side, and a probe that
         # starts while they churn measures the residue, not the server.
@@ -517,15 +586,21 @@ class RequestRateTuner:
         elif self.base_url and not getattr(self.runner, "api_base_url", None):
             wait_for_quiescence(self.base_url)
         started = time.time()
-        res = self.runner.run(probe_case, model_config, dataset_config,
-                              spec_method, probe_dir)
+        res = self.runner.run(
+            probe_case, model_config, dataset_config, spec_method, probe_dir
+        )
         duration = round(time.time() - started, 1)
 
         ms = extract_metrics(res.raw)
         verdict = evaluate_criteria(case.criteria, ms, res.error)
         summary: dict = {"passed": verdict.passed, "duration_s": duration}
-        for k in ("completed", "output_throughput", "mean_ttft_ms",
-                  "mean_tpot_ms", "mean_e2e_latency_ms"):
+        for k in (
+            "completed",
+            "output_throughput",
+            "mean_ttft_ms",
+            "mean_tpot_ms",
+            "mean_e2e_latency_ms",
+        ):
             v = ms.get(k)
             if v is not None:
                 summary[k] = round(v, 2)
@@ -533,21 +608,32 @@ class RequestRateTuner:
         # mean_e2e_latency_ms the next probe falls back to PROBE_NUM_PROMPTS,
         # reintroducing the "passes at any rate" failure the adaptive sizing
         # exists to fix. Adding `e2el` to percentile_metrics produces it.
-        if (PROBE_DURATION_FACTOR
-                and ms.get("mean_e2e_latency_ms") is None
-                and not getattr(self, "_warned_no_e2el", False)):
+        if (
+            PROBE_DURATION_FACTOR
+            and ms.get("mean_e2e_latency_ms") is None
+            and not getattr(self, "_warned_no_e2el", False)
+        ):
             self._warned_no_e2el = True
             logger.info(
                 "[rate-tune] '%s': probe produced no mean_e2e_latency_ms — "
                 "adaptive probe sizing falls back to PROBE_NUM_PROMPTS=%d. "
                 "Add `e2el` to vllm_bench_args.percentile_metrics to enable "
-                "rate-aware probe sizing.", case.name, PROBE_NUM_PROMPTS)
+                "rate-aware probe sizing.",
+                case.name,
+                PROBE_NUM_PROMPTS,
+            )
         if res.error:
             summary["error"] = res.error.splitlines()[0][:200]
         level = logging.INFO if verdict.passed else logging.WARNING
-        logger.log(level, "[rate-tune] '%s' probe %d @ %s/s (%d prompts) "
-                   "-> %s (%.1fs%s)",
-                   case.name, idx, rate, num_prompts,
-                   "PASS" if verdict.passed else "FAIL", duration,
-                   f", error: {summary.get('error', '')}" if res.error else "")
+        logger.log(
+            level,
+            "[rate-tune] '%s' probe %d @ %s/s (%d prompts) -> %s (%.1fs%s)",
+            case.name,
+            idx,
+            rate,
+            num_prompts,
+            "PASS" if verdict.passed else "FAIL",
+            duration,
+            f", error: {summary.get('error', '')}" if res.error else "",
+        )
         return verdict.passed, summary

@@ -10,6 +10,7 @@ that process-global state.
 Run from the repo root:
     python3 -m pytest tests/ -v
 """
+
 from __future__ import annotations
 
 import os
@@ -20,11 +21,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import pytest                                                  # noqa: E402
+import pytest  # noqa: E402
 
-from veriflow import config as config_mod                     # noqa: E402
-import veriflow.env_utils as env_utils                        # noqa: E402
-from veriflow.config import load_config                       # noqa: E402
+from veriflow import config as config_mod  # noqa: E402
+import veriflow.env_utils as env_utils  # noqa: E402
+from veriflow.config import load_config  # noqa: E402
 
 
 @pytest.fixture
@@ -46,7 +47,8 @@ def load_yaml():
 
     def _load(text: str):
         with tempfile.NamedTemporaryFile(
-                "w", suffix=".yaml", delete=False, encoding="utf-8") as f:
+            "w", suffix=".yaml", delete=False, encoding="utf-8"
+        ) as f:
             f.write(textwrap.dedent(text))
             path = f.name
         try:

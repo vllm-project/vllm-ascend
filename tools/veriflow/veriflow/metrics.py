@@ -4,10 +4,11 @@ Consolidates everything that turns a tool's raw output (vllm bench JSON,
 lm_eval results JSON, logs, Prometheus) into a flat ``MetricSet`` that
 the criteria evaluator and report generator consume.
 """
+
 from __future__ import annotations
 
 import logging
-import re
+import regex as re
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -184,16 +185,22 @@ class PrometheusCollector:
         if not text:
             return ms
         num_drafts = self._parse_counter(text, "vllm:spec_decode_num_drafts")
-        num_draft_tokens = self._parse_counter(text, "vllm:spec_decode_num_draft_tokens")
+        num_draft_tokens = self._parse_counter(
+            text, "vllm:spec_decode_num_draft_tokens"
+        )
         num_accepted = self._parse_counter(text, "vllm:spec_decode_num_accepted_tokens")
         if num_drafts > 0:
             ms.set("num_drafts", num_drafts)
             ms.set("num_draft_tokens", num_draft_tokens)
             ms.set("num_accepted_tokens", num_accepted)
-            ms.set("acceptance_rate",
-                   num_accepted / num_draft_tokens if num_draft_tokens else 0)
-            ms.set("mean_accepted_length",
-                   1 + (num_accepted / num_drafts) if num_drafts else 0)
+            ms.set(
+                "acceptance_rate",
+                num_accepted / num_draft_tokens if num_draft_tokens else 0,
+            )
+            ms.set(
+                "mean_accepted_length",
+                1 + (num_accepted / num_drafts) if num_drafts else 0,
+            )
         return ms
 
     # prefix-cache counters exposed by vLLM (values summed over all
@@ -217,8 +224,9 @@ class PrometheusCollector:
         text = self.fetch()
         if not text:
             return {}
-        return {name: self._parse_counter(text, name)
-                for name in self.PREFIX_CACHE_COUNTERS}
+        return {
+            name: self._parse_counter(text, name) for name in self.PREFIX_CACHE_COUNTERS
+        }
 
     # Cache-hierarchy counters — cumulative server totals, summed over all
     # engine/worker labels (in-process data parallelism contributes one
@@ -284,8 +292,10 @@ class PrometheusCollector:
         text = self.fetch()
         if not text:
             return {}
-        return {name: self._parse_counter(text, name)
-                for name in self.CACHE_HIERARCHY_COUNTERS}
+        return {
+            name: self._parse_counter(text, name)
+            for name in self.CACHE_HIERARCHY_COUNTERS
+        }
 
 
 def collect_cache_hierarchy_many(endpoints) -> dict:
@@ -353,8 +363,9 @@ def collect_mooncake_master_cache(host, port) -> dict:
     text = collector.fetch()
     if not text:
         return {}
-    return {name: collector._parse_counter(text, name)
-            for name in MOONCAKE_MASTER_COUNTERS}
+    return {
+        name: collector._parse_counter(text, name) for name in MOONCAKE_MASTER_COUNTERS
+    }
 
 
 def prefix_cache_hit_info(before: dict, after: dict) -> dict:
@@ -365,6 +376,7 @@ def prefix_cache_hit_info(before: dict, after: dict) -> dict:
     ...}`` — rate is None when no queries were counted (e.g. the server
     doesn't expose the counters or the phase ran no requests).
     """
+
     def delta(name):
         return max(0.0, float(after.get(name, 0.0)) - float(before.get(name, 0.0)))
 
@@ -436,9 +448,9 @@ def cache_hit_info(before: dict, after: dict) -> dict:
     that kind) — a genuinely unmeasurable case, never a misleading 0% (a real
     0 hits / N queries is a computed ``0.0%``, not '-').
     """
+
     def delta(name):
-        return max(0.0, float(after.get(name, 0.0))
-                   - float(before.get(name, 0.0)))
+        return max(0.0, float(after.get(name, 0.0)) - float(before.get(name, 0.0)))
 
     # Mooncake-master tier: the orchestrator nests the master's own snapshot
     # under the "mooncake_master" key when the project configures one (see
@@ -512,8 +524,11 @@ def cache_hit_info(before: dict, after: dict) -> dict:
     mc_active = mc_dram_ratio is not None or mc_ssd_ratio is not None
     mm_active = mm_dram_ratio is not None or mm_ssd_ratio is not None
     if mst_active:
-        dram_ratio, ssd_ratio, cache_tier = mst_dram_ratio, mst_ssd_ratio, \
-            "mooncake_master"
+        dram_ratio, ssd_ratio, cache_tier = (
+            mst_dram_ratio,
+            mst_ssd_ratio,
+            "mooncake_master",
+        )
     elif ucm_active:
         dram_ratio, ssd_ratio, cache_tier = ucm_dram_ratio, ucm_ssd_ratio, "ucm"
     elif mm_active:
@@ -569,8 +584,9 @@ _QUIESCE_GAUGES = ("vllm:num_requests_running", "vllm:num_requests_waiting")
 QUIESCE_TIMEOUT_S = 900.0
 
 
-def wait_for_quiescence(base_url: str, timeout: float = QUIESCE_TIMEOUT_S,
-                        poll_s: float = 5.0) -> bool:
+def wait_for_quiescence(
+    base_url: str, timeout: float = QUIESCE_TIMEOUT_S, poll_s: float = 5.0
+) -> bool:
     """Wait until the server has no running/waiting requests left.
 
     Between back-to-back bench runs (rate-tune probes, the final test after
@@ -598,15 +614,16 @@ def wait_for_quiescence(base_url: str, timeout: float = QUIESCE_TIMEOUT_S,
     while True:
         text = collector.fetch()
         if text:
-            busy = {g: collector._parse_counter(text, g)
-                    for g in _QUIESCE_GAUGES}
+            busy = {g: collector._parse_counter(text, g) for g in _QUIESCE_GAUGES}
             if any(v > 0 for v in busy.values()):
-                logger.info("Server still draining (waited %.0fs): %s — "
-                            "residue from a previous run", waited,
-                            ", ".join(f"{g}={v:g}" for g, v in busy.items()))
+                logger.info(
+                    "Server still draining (waited %.0fs): %s — "
+                    "residue from a previous run",
+                    waited,
+                    ", ".join(f"{g}={v:g}" for g, v in busy.items()),
+                )
             elif waited > 0:
-                logger.info("Server quiet after %.0fs (running=0, waiting=0)",
-                            waited)
+                logger.info("Server quiet after %.0fs (running=0, waiting=0)", waited)
                 return True
             else:
                 logger.debug("Server quiet (running=0, waiting=0)")
@@ -616,14 +633,16 @@ def wait_for_quiescence(base_url: str, timeout: float = QUIESCE_TIMEOUT_S,
                 "Server did not drain within %.0fs (running/waiting requests "
                 "still pending, or /metrics unreachable) — proceeding anyway; "
                 "this run's metrics may be polluted by the residue",
-                timeout)
+                timeout,
+            )
             return False
         time.sleep(poll_s)
         waited += poll_s
 
 
-def wait_for_quiescence_many(endpoints, timeout: float = QUIESCE_TIMEOUT_S,
-                             poll_s: float = 5.0) -> bool:
+def wait_for_quiescence_many(
+    endpoints, timeout: float = QUIESCE_TIMEOUT_S, poll_s: float = 5.0
+) -> bool:
     """Wait until NO prefiller engine has running/waiting requests left.
 
     Multi-endpoint variant of :func:`wait_for_quiescence` for a PD
@@ -637,8 +656,9 @@ def wait_for_quiescence_many(endpoints, timeout: float = QUIESCE_TIMEOUT_S,
     single-URL variant. Returns whether every endpoint was confirmed
     quiet.
     """
-    collectors = [PrometheusCollector(f"http://{host}:{port}")
-                 for host, port in endpoints]
+    collectors = [
+        PrometheusCollector(f"http://{host}:{port}") for host, port in endpoints
+    ]
     deadline = time.monotonic() + timeout
     waited = 0.0
     while True:
@@ -653,23 +673,30 @@ def wait_for_quiescence_many(endpoints, timeout: float = QUIESCE_TIMEOUT_S,
                 busy[g] += c._parse_counter(text, g)
         if got_any:
             if any(v > 0 for v in busy.values()):
-                logger.info("Prefillers still draining (waited %.0fs): %s "
-                            "— residue from a previous run", waited,
-                            ", ".join(f"{g}={v:g}" for g, v in busy.items()))
+                logger.info(
+                    "Prefillers still draining (waited %.0fs): %s "
+                    "— residue from a previous run",
+                    waited,
+                    ", ".join(f"{g}={v:g}" for g, v in busy.items()),
+                )
             elif waited > 0:
-                logger.info("Prefillers quiet after %.0fs (running=0, "
-                            "waiting=0 across all engines)", waited)
+                logger.info(
+                    "Prefillers quiet after %.0fs (running=0, "
+                    "waiting=0 across all engines)",
+                    waited,
+                )
                 return True
             else:
-                logger.debug("Prefillers quiet (all engines running=0, "
-                             "waiting=0)")
+                logger.debug("Prefillers quiet (all engines running=0, waiting=0)")
                 return True
         if time.monotonic() >= deadline:
             logger.warning(
                 "Prefillers did not drain within %.0fs (running/waiting "
                 "requests still pending, or /metrics unreachable on some "
                 "engine) — proceeding anyway; this run's metrics may be "
-                "polluted by the residue", timeout)
+                "polluted by the residue",
+                timeout,
+            )
             return False
         time.sleep(poll_s)
         waited += poll_s

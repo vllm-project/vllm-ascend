@@ -15,6 +15,7 @@ Failures (server won't start, tool errors, criteria violated) are
 captured, not raised, so a run always produces a full report — which
 is what an auto-fixing agent needs to reason about what to repair.
 """
+
 from __future__ import annotations
 
 import logging
@@ -28,7 +29,13 @@ from datetime import datetime
 from typing import Optional
 
 from veriflow.config import (
-    Project, SpecMethod, TestCase, TestTool, PDDeploy, NodeConfig, ModelConfig,
+    Project,
+    SpecMethod,
+    TestCase,
+    TestTool,
+    PDDeploy,
+    NodeConfig,
+    ModelConfig,
     apply_prefix_overrides,
 )
 from veriflow.criteria import evaluate_criteria
@@ -65,8 +72,7 @@ from veriflow.runners import (
     VLLMBenchRunner,
 )
 from veriflow.runners.base import bench_arg
-from veriflow.runners.prefix_repeat import (PrefixRepeatRunner,
-                                            prepare_rate_tune_setup)
+from veriflow.runners.prefix_repeat import PrefixRepeatRunner, prepare_rate_tune_setup
 from veriflow.runners.base import CaseResult
 from veriflow.vllm_server import (
     VLLMServerManager,
@@ -108,8 +114,9 @@ def effective_dataset(project: Project, case: TestCase):
     entry, so the dataset the runners/tuner see is this effective copy.
     Any other tool (or no overrides) gets the shared dataset object as-is.
     """
-    return apply_prefix_overrides(project.datasets.get(case.dataset),
-                                  case.prefix, case.name)
+    return apply_prefix_overrides(
+        project.datasets.get(case.dataset), case.prefix, case.name
+    )
 
 
 def _to_int(v) -> Optional[int]:
@@ -168,11 +175,11 @@ def _data_counts(case: TestCase, ds, raw) -> tuple:
     elif tool == "long_stability":
         # raw has no top-level counts — one bench JSON per successful
         # iteration; num_iterations counts every attempt incl. failures
-        iterations = [it for it in (raw.get("iterations") or [])
-                      if isinstance(it, dict)]
+        iterations = [
+            it for it in (raw.get("iterations") or []) if isinstance(it, dict)
+        ]
         actual = _sum_ints(iterations, "completed")
-        per_round = (_to_int(iterations[0].get("num_prompts"))
-                     if iterations else None)
+        per_round = _to_int(iterations[0].get("num_prompts")) if iterations else None
         if per_round is None:
             per_round = final_num_prompts(case) or None
         rounds = _to_int(raw.get("num_iterations"))
@@ -187,8 +194,7 @@ def _data_counts(case: TestCase, ds, raw) -> tuple:
         if ds is not None:
             # merged evalscope_args limit > case limit > dataset limit;
             # None = full dataset (only the actual count is shown)
-            planned = _to_int(EvalScopeRunner._effective(ds, case)
-                              .get("limit"))
+            planned = _to_int(EvalScopeRunner._effective(ds, case).get("limit"))
         if planned is None:
             planned = case.limit
         if planned is None and ds is not None:
@@ -197,8 +203,10 @@ def _data_counts(case: TestCase, ds, raw) -> tuple:
         actual = _to_int(raw.get("completed"))
         planned = _to_int(raw.get("total_requests"))
         if planned is None:
-            merged = {**((ds and ds.evalscope_perf_args) or {}),
-                      **(case.evalscope_perf_args or {})}
+            merged = {
+                **((ds and ds.evalscope_perf_args) or {}),
+                **(case.evalscope_perf_args or {}),
+            }
             planned = _to_int(bench_arg(merged, "number"))
         if planned is None:
             planned = case.limit
@@ -206,8 +214,9 @@ def _data_counts(case: TestCase, ds, raw) -> tuple:
         # n-samples: {task: {"effective": N, ...}} — the per-task evaluated
         # counts; a comma task list or a group sums across subtasks
         results_json = raw.get("results_json")
-        n_samples = (results_json.get("n-samples")
-                     if isinstance(results_json, dict) else None)
+        n_samples = (
+            results_json.get("n-samples") if isinstance(results_json, dict) else None
+        )
         if isinstance(n_samples, dict):
             actual = _sum_ints(n_samples.values(), "effective")
         planned = case.limit
@@ -237,7 +246,7 @@ class _ServerContext:
     """
 
     server: VLLMServerManager
-    signature: tuple          # (node_name, serve_command_tuple)
+    signature: tuple  # (node_name, serve_command_tuple)
     node: "NodeConfig"
     model_config: ModelConfig
     spec_method: SpecMethod
@@ -247,9 +256,13 @@ class _ServerContext:
 class VeriflowOrchestrator:
     """Drive the verification flow for a project."""
 
-    def __init__(self, config, results_root: str,
-                 planned_total: Optional[int] = None,
-                 cleanup: bool = False):
+    def __init__(
+        self,
+        config,
+        results_root: str,
+        planned_total: Optional[int] = None,
+        cleanup: bool = False,
+    ):
         self.config = config
         self.results_root = results_root
         os.makedirs(results_root, exist_ok=True)
@@ -285,8 +298,9 @@ class VeriflowOrchestrator:
     # ------------------------------------------------------------------ #
     def run_project(self, project: Project) -> list[TestCaseRecord]:
         logger.info("=" * 70)
-        logger.info("Project '%s': %d test case(s)", project.name,
-                    len(project.test_cases))
+        logger.info(
+            "Project '%s': %d test case(s)", project.name, len(project.test_cases)
+        )
         logger.info("=" * 70)
         # Pre-launch protective checks (see _startup_cleanup): for a
         # vllm-managed project, detect stale serve processes (kill + clear
@@ -301,29 +315,39 @@ class VeriflowOrchestrator:
         # info per case for the report's chapter 2.
         self._mooncake_master = project.mooncake_master
         if self._mooncake_master is not None:
-            logger.info("Mooncake master %s: DRAM/SSD prefix-cache hit "
-                        "rates will be collected preferentially from its "
-                        "/metrics", self._mooncake_master)
+            logger.info(
+                "Mooncake master %s: DRAM/SSD prefix-cache hit "
+                "rates will be collected preferentially from its "
+                "/metrics",
+                self._mooncake_master,
+            )
         # Persistent single-node server context, reused across consecutive
         # cases that share the same serve signature (model + vllm flags +
         # spec method + node). Multinode/PD cases manage their own servers
         # and don't participate in reuse.
         ctx: Optional[_ServerContext] = None
         for idx, case in enumerate(project.test_cases, 1):
-            logger.info("\n===== [%s] test case %d/%d: %s =====",
-                        project.name, idx, len(project.test_cases), case.name)
+            logger.info(
+                "\n===== [%s] test case %d/%d: %s =====",
+                project.name,
+                idx,
+                len(project.test_cases),
+                case.name,
+            )
             try:
                 rec, ctx = self._run_case(project, case, ctx)
             except Exception as exc:
-                logger.error("Test case '%s' crashed: %s", case.name, exc,
-                             exc_info=True)
+                logger.error(
+                    "Test case '%s' crashed: %s", case.name, exc, exc_info=True
+                )
                 rec = self._record_crash(project, case, str(exc))
                 # A crash makes the running server suspect — drop it.
                 ctx = self._stop_ctx(ctx)
             self.records.append(rec)
             tag = "PASS" if rec.verdict.passed else "FAIL"
-            logger.info(">>> test case '%s' -> %s: %s", case.name, tag,
-                        rec.verdict.summary)
+            logger.info(
+                ">>> test case '%s' -> %s: %s", case.name, tag, rec.verdict.summary
+            )
             # Interim report: rewrite the artifacts after every completed
             # case so an interrupted run (kill / power loss / Ctrl-C) still
             # leaves a report of the progress on disk.
@@ -341,17 +365,20 @@ class VeriflowOrchestrator:
         Best-effort: a failure here warns and never fails the run.
         """
         try:
-            ReportGenerator(self.records, output_dir=self.run_dir,
-                            run_id=self.run_id,
-                            planned_total=self.planned_total,
-                            # getattr: tests construct the orchestrator with
-                            # config=None; no env block -> no section
-                            env_config=getattr(self.config, "env", None)
-                            ).generate()
-            logger.info("Interim report: %d/%s case(s) recorded — reports "
-                        "updated", len(self.records),
-                        self.planned_total
-                        if self.planned_total is not None else "?")
+            ReportGenerator(
+                self.records,
+                output_dir=self.run_dir,
+                run_id=self.run_id,
+                planned_total=self.planned_total,
+                # getattr: tests construct the orchestrator with
+                # config=None; no env block -> no section
+                env_config=getattr(self.config, "env", None),
+            ).generate()
+            logger.info(
+                "Interim report: %d/%s case(s) recorded — reports updated",
+                len(self.records),
+                self.planned_total if self.planned_total is not None else "?",
+            )
         except Exception as exc:
             logger.warning("Interim report generation failed: %s", exc)
 
@@ -394,8 +421,10 @@ class VeriflowOrchestrator:
         for name in names:
             nc = project.nodes.get(name)
             if nc is None:
-                logger.warning("Startup cleanup: node '%s' referenced but "
-                               "not defined — skipping", name)
+                logger.warning(
+                    "Startup cleanup: node '%s' referenced but not defined — skipping",
+                    name,
+                )
                 continue
             out.append(nc)
         return out
@@ -422,15 +451,19 @@ class VeriflowOrchestrator:
             if self.cleanup:
                 logger.warning(
                     "--cleanup has no effect on an external_server project "
-                    "(veriflow manages no serve processes here) — ignoring.")
+                    "(veriflow manages no serve processes here) — ignoring."
+                )
             self._probe_external_servers(project)
             return
 
         # vllm-managed path.
         nodes = self._startup_cleanup_nodes(project)
         if not nodes:
-            logger.info("Startup check: no veriflow-managed serve nodes for "
-                        "project '%s' — nothing to clean.", project.name)
+            logger.info(
+                "Startup check: no veriflow-managed serve nodes for "
+                "project '%s' — nothing to clean.",
+                project.name,
+            )
             return
         node_names = ", ".join(n.name for n in nodes)
 
@@ -443,18 +476,21 @@ class VeriflowOrchestrator:
             if stale:
                 affected = {n for n, _ in stale}
                 summary = "; ".join(f"[{n}] {p}" for n, p in stale[:10])
-                more = ("" if len(stale) <= 10
-                        else f" (and {len(stale) - 10} more)")
+                more = "" if len(stale) <= 10 else f" (and {len(stale) - 10} more)"
                 raise VeriflowStartupError(
                     f"stale vllm/sglang serve process(es) detected on startup "
                     f"— aborting to avoid a startup failure (they hold device "
                     f"memory / ports the next `vllm serve` needs). Rerun with "
                     f"--cleanup to kill them and clear the torch AOT compile "
                     f"cache. Found {len(stale)} on {len(affected)} node(s): "
-                    f"{summary}{more}")
-            logger.info("Startup check: no stale vllm/sglang serve processes "
-                        "on node(s): %s (pass --cleanup to also clear the torch "
-                        "AOT compile cache).", node_names)
+                    f"{summary}{more}"
+                )
+            logger.info(
+                "Startup check: no stale vllm/sglang serve processes "
+                "on node(s): %s (pass --cleanup to also clear the torch "
+                "AOT compile cache).",
+                node_names,
+            )
             return
 
         # --cleanup path: legacy behavior — kill on ALL nodes first, then
@@ -486,13 +522,15 @@ class VeriflowOrchestrator:
                 continue
             seen.setdefault(ext.probe_url, ext)
         if not seen:
-            logger.info("Startup probe: project '%s' has no external server "
-                        "endpoints to probe.", project.name)
+            logger.info(
+                "Startup probe: project '%s' has no external server "
+                "endpoints to probe.",
+                project.name,
+            )
             return
         failures: list[str] = []
         for url, ext in seen.items():
-            ready, err = self._wait_external_ready(
-                ext, _STARTUP_EXTERNAL_PROBE_TIMEOUT)
+            ready, err = self._wait_external_ready(ext, _STARTUP_EXTERNAL_PROBE_TIMEOUT)
             if not ready:
                 failures.append(f"{ext.base_url} (GET {url}: {err})")
         if failures:
@@ -500,9 +538,13 @@ class VeriflowOrchestrator:
                 "external server unreachable at startup — aborting run (no "
                 "test cases executed). Start the server(s) before running "
                 "veriflow, or check host/port/base_url/api_key in the "
-                "external_server: block. Failures: " + "; ".join(failures))
-        logger.info("Startup probe: %d external server endpoint(s) "
-                    "reachable: %s", len(seen), ", ".join(seen.keys()))
+                "external_server: block. Failures: " + "; ".join(failures)
+            )
+        logger.info(
+            "Startup probe: %d external server endpoint(s) reachable: %s",
+            len(seen),
+            ", ".join(seen.keys()),
+        )
 
     # ------------------------------------------------------------------ #
     @staticmethod
@@ -518,9 +560,12 @@ class VeriflowOrchestrator:
         return None
 
     @staticmethod
-    def _serve_signature(node: NodeConfig, model_config: ModelConfig,
-                         base_flags: dict,
-                         spec_method: SpecMethod) -> tuple:
+    def _serve_signature(
+        node: NodeConfig,
+        model_config: ModelConfig,
+        base_flags: dict,
+        spec_method: SpecMethod,
+    ) -> tuple:
         """Signature for server reuse: (node_name, vllm serve command).
 
         Two single-node cases with the same signature produce the exact same
@@ -529,14 +574,13 @@ class VeriflowOrchestrator:
         """
         spec_for_cmd = spec_method if spec_method.method != "none" else None
         vllm_bin = node.vllm_bin or "vllm"
-        cmd = build_serve_command(vllm_bin, model_config, base_flags,
-                                  spec_for_cmd)
+        cmd = build_serve_command(vllm_bin, model_config, base_flags, spec_for_cmd)
         return (node.name, tuple(cmd))
 
     # ------------------------------------------------------------------ #
-    def _run_case(self, project: Project, case: TestCase,
-                  ctx: Optional[_ServerContext]
-                  ) -> tuple[TestCaseRecord, Optional[_ServerContext]]:
+    def _run_case(
+        self, project: Project, case: TestCase, ctx: Optional[_ServerContext]
+    ) -> tuple[TestCaseRecord, Optional[_ServerContext]]:
         """Run one test case, reusing a warm server when possible.
 
         Returns (record, new_ctx). ``new_ctx`` carries the running server
@@ -557,10 +601,18 @@ class VeriflowOrchestrator:
         return self._run_case_single(project, case, ctx)
 
     # ------------------------------------------------------------------ #
-    def _maybe_tune_request_rate(self, case: TestCase, model_config,
-                                 dataset_config, spec_method, node,
-                                 base_url: str, port: int, case_dir: str,
-                                 serve_key: tuple) -> TuneResult:
+    def _maybe_tune_request_rate(
+        self,
+        case: TestCase,
+        model_config,
+        dataset_config,
+        spec_method,
+        node,
+        base_url: str,
+        port: int,
+        case_dir: str,
+        serve_key: tuple,
+    ) -> TuneResult:
         """Auto-tune the max request rate (``request_rate: tune_max``).
 
         Results are cached per (serve config, workload, criteria): a later
@@ -576,10 +628,13 @@ class VeriflowOrchestrator:
         key = tune_cache_key(case, serve_key)
         cached = self._rate_tune_cache.get(key)
         if cached is not None:
-            logger.info("[rate-tune] '%s': reusing tuned rate %s/s from an "
-                        "earlier case with identical serve config + "
-                        "workload + criteria — skipping the probe loop",
-                        case.name, cached.best_rate)
+            logger.info(
+                "[rate-tune] '%s': reusing tuned rate %s/s from an "
+                "earlier case with identical serve config + "
+                "workload + criteria — skipping the probe loop",
+                case.name,
+                cached.best_rate,
+            )
             return dataclasses.replace(cached, reused=True)
         # prefix_repeat: a probe over the raw corpus would tune on the wrong
         # workload (short prompts vs prefix_input_len-token inputs) — swap
@@ -589,25 +644,36 @@ class VeriflowOrchestrator:
         if case.test_tool == "prefix_repeat":
             try:
                 tune_case, tune_dataset = prepare_rate_tune_setup(
-                    case, model_config, dataset_config, spec_method,
-                    node, base_url, port, os.path.join(case_dir, "rate_tune"),
-                    **api_kw)
+                    case,
+                    model_config,
+                    dataset_config,
+                    spec_method,
+                    node,
+                    base_url,
+                    port,
+                    os.path.join(case_dir, "rate_tune"),
+                    **api_kw,
+                )
             except Exception as exc:
-                logger.error("[rate-tune] '%s': probe setup failed: %s",
-                             case.name, exc, exc_info=True)
-                return TuneResult(
-                    error=f"request-rate tuning setup failed: {exc}")
+                logger.error(
+                    "[rate-tune] '%s': probe setup failed: %s",
+                    case.name,
+                    exc,
+                    exc_info=True,
+                )
+                return TuneResult(error=f"request-rate tuning setup failed: {exc}")
         runner = VLLMBenchRunner(node, base_url, port, **api_kw)
         # PD external server: thread the prefiller /metrics endpoints so
         # between-probe quiesce drains every engine (the bench target is a
         # proxy with no vLLM gauges).
         ext = case.external_server
         tuner = RequestRateTuner(
-            runner,
-            metrics_endpoints=(ext.metrics_endpoints if ext else None))
+            runner, metrics_endpoints=(ext.metrics_endpoints if ext else None)
+        )
         tune_dir = os.path.join(case_dir, "rate_tune")
-        result = tuner.tune(tune_case, model_config, tune_dataset,
-                            spec_method, tune_dir)
+        result = tuner.tune(
+            tune_case, model_config, tune_dataset, spec_method, tune_dir
+        )
         if result.ok:
             self._rate_tune_cache[key] = result
         return result
@@ -622,14 +688,19 @@ class VeriflowOrchestrator:
         args = dict(case.vllm_bench_args or {})
         for k in list(args):
             if k.lstrip("-").replace("-", "_") == "max_concurrency":
-                logger.warning("[rate-tune] '%s': dropping bench arg '%s' — "
-                               "a concurrency cap would clamp the tuned "
-                               "request rate", case.name, k)
+                logger.warning(
+                    "[rate-tune] '%s': dropping bench arg '%s' — "
+                    "a concurrency cap would clamp the tuned "
+                    "request rate",
+                    case.name,
+                    k,
+                )
                 args.pop(k)
         args["request_rate"] = tune.best_rate
         case.vllm_bench_args = args
-        logger.info("[rate-tune] '%s': final test will run at %s/s",
-                    case.name, tune.best_rate)
+        logger.info(
+            "[rate-tune] '%s': final test will run at %s/s", case.name, tune.best_rate
+        )
 
     @staticmethod
     def _attach_rate_tune(case_result, tune: TuneResult) -> None:
@@ -657,8 +728,7 @@ class VeriflowOrchestrator:
         if not isinstance(case_result.raw, dict):
             case_result.raw = {}
         case_result.raw["_request_rate"] = rate
-        case_result.raw["_request_rate_note"] = \
-            "fixed (vllm_bench_args.request_rate)"
+        case_result.raw["_request_rate_note"] = "fixed (vllm_bench_args.request_rate)"
 
     def _snapshot_cache_hierarchy(self, case: TestCase, base_url: str) -> dict:
         """Snapshot the cache-hierarchy counters (the per-case
@@ -677,8 +747,10 @@ class VeriflowOrchestrator:
         exists to close)."""
         ext = case.external_server
         if ext is not None and ext.api_base_url:
-            logger.debug("Skipping cache-hierarchy snapshot: online "
-                         "service %s has no /metrics", ext.api_base_url)
+            logger.debug(
+                "Skipping cache-hierarchy snapshot: online service %s has no /metrics",
+                ext.api_base_url,
+            )
             return {}
         # PD-disaggregation external server: the prefill role is fanned
         # across several engine processes on separate ports, and the bench
@@ -690,15 +762,17 @@ class VeriflowOrchestrator:
             try:
                 snap = collect_cache_hierarchy_many(ext.metrics_endpoints)
             except Exception as exc:
-                logger.warning("Cache hierarchy snapshot failed for '%s': %s",
-                               case.name, exc)
+                logger.warning(
+                    "Cache hierarchy snapshot failed for '%s': %s", case.name, exc
+                )
                 snap = {}
         else:
             try:
                 snap = PrometheusCollector(base_url).collect_cache_hierarchy()
             except Exception as exc:
-                logger.warning("Cache hierarchy snapshot failed for '%s': %s",
-                               case.name, exc)
+                logger.warning(
+                    "Cache hierarchy snapshot failed for '%s': %s", case.name, exc
+                )
                 snap = {}
         # Mooncake master (project-level block): fetch its own /metrics
         # under its own key, alongside the per-server counters — a failed
@@ -708,10 +782,15 @@ class VeriflowOrchestrator:
         if mm is not None:
             try:
                 snap["mooncake_master"] = collect_mooncake_master_cache(
-                    mm.host, mm.port)
+                    mm.host, mm.port
+                )
             except Exception as exc:
-                logger.warning("Mooncake master %s snapshot failed for "
-                               "'%s': %s", mm, case.name, exc)
+                logger.warning(
+                    "Mooncake master %s snapshot failed for '%s': %s",
+                    mm,
+                    case.name,
+                    exc,
+                )
                 snap["mooncake_master"] = {}
         return snap
 
@@ -727,10 +806,18 @@ class VeriflowOrchestrator:
             case_result.raw = {}
         case_result.raw["_cache_hierarchy"] = cache_hit_info(before, after)
 
-    def _run_case_tool_with_tuning(self, case: TestCase, model_config,
-                                   dataset_config, spec_method, node,
-                                   base_url: str, port: int, case_dir: str,
-                                   serve_key: tuple):
+    def _run_case_tool_with_tuning(
+        self,
+        case: TestCase,
+        model_config,
+        dataset_config,
+        spec_method,
+        node,
+        base_url: str,
+        port: int,
+        case_dir: str,
+        serve_key: tuple,
+    ):
         """Run the case's test tool, auto-tuning the request rate first
         when the case asks for it (``request_rate: tune_max``).
 
@@ -745,12 +832,20 @@ class VeriflowOrchestrator:
         fixed_rate = bench_arg(case.vllm_bench_args, "request_rate")
         if case.request_rate == "tune_max":
             tune = self._maybe_tune_request_rate(
-                case, model_config, dataset_config, spec_method,
-                node, base_url, port, case_dir, serve_key)
+                case,
+                model_config,
+                dataset_config,
+                spec_method,
+                node,
+                base_url,
+                port,
+                case_dir,
+                serve_key,
+            )
             if tune is not None and not tune.ok:
-                case_result = CaseResult(case_name=case.name,
-                                         tool=case.test_tool,
-                                         error=tune.error)
+                case_result = CaseResult(
+                    case_name=case.name, tool=case.test_tool, error=tune.error
+                )
                 self._attach_rate_tune(case_result, tune)
                 return case_result, tune
             self._apply_tuned_rate(case, tune)
@@ -764,8 +859,10 @@ class VeriflowOrchestrator:
         if case.request_rate == "tune_max" or fixed_rate is not None:
             ext = case.external_server
             if ext is not None and ext.api_base_url:
-                logger.debug("Skipping quiescence: online service %s has "
-                             "no /metrics", ext.api_base_url)
+                logger.debug(
+                    "Skipping quiescence: online service %s has no /metrics",
+                    ext.api_base_url,
+                )
             elif ext is not None and ext.metrics_endpoints:
                 # PD external server: drain across ALL prefiller engines
                 # (the bench target is a proxy with no vLLM gauges).
@@ -781,16 +878,18 @@ class VeriflowOrchestrator:
         hier_before = self._snapshot_cache_hierarchy(case, base_url)
         try:
             runner = self._make_runner_with_url(case, node, base_url, port)
-            logger.info("Selected runner '%s' for test case '%s'",
-                        runner.name, case.name)
+            logger.info(
+                "Selected runner '%s' for test case '%s'", runner.name, case.name
+            )
             tool_output_dir = os.path.join(case_dir, case.test_tool)
-            case_result = runner.run(case, model_config, dataset_config,
-                                      spec_method, tool_output_dir)
+            case_result = runner.run(
+                case, model_config, dataset_config, spec_method, tool_output_dir
+            )
         except Exception as exc:
-            logger.error("Runner '%s' crashed: %s", case.test_tool, exc,
-                         exc_info=True)
-            case_result = CaseResult(case_name=case.name, tool=case.test_tool,
-                                     error=f"Runner crashed: {exc}")
+            logger.error("Runner '%s' crashed: %s", case.test_tool, exc, exc_info=True)
+            case_result = CaseResult(
+                case_name=case.name, tool=case.test_tool, error=f"Runner crashed: {exc}"
+            )
         hier_after = self._snapshot_cache_hierarchy(case, base_url)
         self._attach_cache_hierarchy(case_result, hier_before, hier_after)
         if tune is not None:
@@ -799,15 +898,18 @@ class VeriflowOrchestrator:
             try:
                 self._attach_fixed_rate(case_result, float(fixed_rate))
             except (TypeError, ValueError):
-                logger.warning("test case '%s': bench arg request_rate=%r is "
-                               "not a number — not reported", case.name,
-                               fixed_rate)
+                logger.warning(
+                    "test case '%s': bench arg request_rate=%r is "
+                    "not a number — not reported",
+                    case.name,
+                    fixed_rate,
+                )
         return case_result, tune
 
     # ------------------------------------------------------------------ #
-    def _run_case_single(self, project: Project, case: TestCase,
-                        ctx: Optional[_ServerContext]
-                        ) -> tuple[TestCaseRecord, Optional[_ServerContext]]:
+    def _run_case_single(
+        self, project: Project, case: TestCase, ctx: Optional[_ServerContext]
+    ) -> tuple[TestCaseRecord, Optional[_ServerContext]]:
         """Run a single-node case, reusing a warm server when the serve
         signature matches the previous case's.
 
@@ -817,19 +919,30 @@ class VeriflowOrchestrator:
         """
         # resolve configs
         if case.model not in project.models:
-            return (self._fail_resolve(project, case,
-                    f"model '{case.model}' not defined in project"), ctx)
+            return (
+                self._fail_resolve(
+                    project, case, f"model '{case.model}' not defined in project"
+                ),
+                ctx,
+            )
         model_config = project.models[case.model]
         if case.dataset and case.dataset not in project.datasets:
-            return (self._fail_resolve(project, case,
-                    f"dataset '{case.dataset}' not defined in project"), ctx)
+            return (
+                self._fail_resolve(
+                    project, case, f"dataset '{case.dataset}' not defined in project"
+                ),
+                ctx,
+            )
         dataset_config = effective_dataset(project, case)
         node = project.nodes.get(case.node) or project.nodes.get("local")
         if node is None:
-            return (self._fail_resolve(project, case,
-                    f"node '{case.node}' not defined"), ctx)
+            return (
+                self._fail_resolve(project, case, f"node '{case.node}' not defined"),
+                ctx,
+            )
         spec_method = project.spec_methods.get(
-            case.spec_method, SpecMethod(name=case.spec_method, method="none"))
+            case.spec_method, SpecMethod(name=case.spec_method, method="none")
+        )
 
         # per-case output dir
         case_dir = os.path.join(self.run_dir, project.name, case.name)
@@ -838,8 +951,11 @@ class VeriflowOrchestrator:
 
         logger.info(
             "Running single-node case: model=%s dataset=%s node=%s tool=%s spec=%s",
-            model_config.name, dataset_config.name if dataset_config else "(none)",
-            node.name, case.test_tool, spec_method.name,
+            model_config.name,
+            dataset_config.name if dataset_config else "(none)",
+            node.name,
+            case.test_tool,
+            spec_method.name,
         )
 
         base_flags = self._merged_vllm_flags(project, case)
@@ -850,16 +966,21 @@ class VeriflowOrchestrator:
         # (same builder the server manager runs; the reuse decision below
         # already relies on that equivalence). reused=True marks a case
         # served by an already-warm server (no new launch).
-        serve_info = {"kind": "vllm",
-                      "commands": [(node.name, list(sig[1]))],
-                      "reused": False}
+        serve_info = {
+            "kind": "vllm",
+            "commands": [(node.name, list(sig[1]))],
+            "reused": False,
+        }
 
         server_log = ""
         # ----- 1. start server, or reuse a warm one with the same signature --
         if ctx is not None and ctx.signature == sig:
-            logger.info("Reusing warm server (node '%s') for test case '%s' "
-                        "(identical serve config — skipping reload)",
-                        node.name, case.name)
+            logger.info(
+                "Reusing warm server (node '%s') for test case '%s' "
+                "(identical serve config — skipping reload)",
+                node.name,
+                case.name,
+            )
             server = ctx.server
             server_log = ctx.server_log
             serve_info["reused"] = True
@@ -881,8 +1002,13 @@ class VeriflowOrchestrator:
                 if hasattr(server, "dump_log_tail"):
                     server.dump_log_tail(80)
                 rec = self._record_case(
-                    project, case, node, model_config, spec_method,
-                    case_result=None, metrics=MetricSet(),
+                    project,
+                    case,
+                    node,
+                    model_config,
+                    spec_method,
+                    case_result=None,
+                    metrics=MetricSet(),
                     serve_error=serve_error,
                     server_log=server_log or server.log_path or "",
                     case_dir=case_dir,
@@ -890,16 +1016,27 @@ class VeriflowOrchestrator:
                 )
                 return rec, None  # server not running
             ctx = _ServerContext(
-                server=server, signature=sig, node=node,
-                model_config=model_config, spec_method=spec_method,
+                server=server,
+                signature=sig,
+                node=node,
+                model_config=model_config,
+                spec_method=spec_method,
                 server_log=server_log,
             )
 
         # ----- 2. run test tool (request-rate auto-tuning first when the
         # case asks for it — request_rate: tune_max) -----
         case_result, tune = self._run_case_tool_with_tuning(
-            case, model_config, dataset_config, spec_method,
-            node, server.base_url, server.port, case_dir, sig)
+            case,
+            model_config,
+            dataset_config,
+            spec_method,
+            node,
+            server.base_url,
+            server.port,
+            case_dir,
+            sig,
+        )
         # NOTE: deliberately do NOT stop the server here — leave it warm for
         # the next case to reuse if the signature matches. run_project stops
         # it at the end (or when the signature changes).
@@ -913,16 +1050,22 @@ class VeriflowOrchestrator:
         logger.info("Collected metrics for '%s': %s", case.name, metrics.as_dict())
 
         rec = self._record_case(
-            project, case, node, model_config, spec_method,
-            case_result=case_result, metrics=metrics,
-            serve_error=None, server_log=server_log, case_dir=case_dir,
+            project,
+            case,
+            node,
+            model_config,
+            spec_method,
+            case_result=case_result,
+            metrics=metrics,
+            serve_error=None,
+            server_log=server_log,
+            case_dir=case_dir,
             serve_info=serve_info,
         )
         return rec, ctx
 
     # ------------------------------------------------------------------ #
-    def _run_case_external(self, project: Project,
-                           case: TestCase) -> TestCaseRecord:
+    def _run_case_external(self, project: Project, case: TestCase) -> TestCaseRecord:
         """Run a case against a server started OUTSIDE veriflow.
 
         No ``vllm serve`` is launched and nothing is stopped afterwards —
@@ -931,30 +1074,41 @@ class VeriflowOrchestrator:
         context (a managed case before/after it keeps its warm server).
         """
         if case.model not in project.models:
-            return self._fail_resolve(project, case,
-                    f"model '{case.model}' not defined in project")
+            return self._fail_resolve(
+                project, case, f"model '{case.model}' not defined in project"
+            )
         model_config = project.models[case.model]
         if case.dataset and case.dataset not in project.datasets:
-            return self._fail_resolve(project, case,
-                    f"dataset '{case.dataset}' not defined in project")
+            return self._fail_resolve(
+                project, case, f"dataset '{case.dataset}' not defined in project"
+            )
         dataset_config = effective_dataset(project, case)
         spec_method = project.spec_methods.get(
-            case.spec_method, SpecMethod(name=case.spec_method, method="none"))
+            case.spec_method, SpecMethod(name=case.spec_method, method="none")
+        )
 
         ext = case.external_server
         # Online-service model override: requests ask for ext.model (the
         # service's own model id) instead of the model entry's name.
         if ext.model:
             model_config = dataclasses.replace(
-                model_config, served_model_name=ext.model)
-            logger.info("external server model override: requests will ask "
-                        "for model '%s'", ext.model)
+                model_config, served_model_name=ext.model
+            )
+            logger.info(
+                "external server model override: requests will ask for model '%s'",
+                ext.model,
+            )
         # Report's 测试环境配置: the case targets a server started OUTSIDE
         # veriflow — record where it lives (there is no launch command;
         # veriflow neither starts nor stops it). The API_KEY is never
         # recorded — only that one is configured.
-        serve_info = {"kind": "external", "host": ext.host, "port": ext.port,
-                      "base_url": ext.base_url, "probe": ext.probe_url}
+        serve_info = {
+            "kind": "external",
+            "host": ext.host,
+            "port": ext.port,
+            "base_url": ext.base_url,
+            "probe": ext.probe_url,
+        }
         if ext.model:
             serve_info["model"] = ext.model
         if ext.api_key:
@@ -964,7 +1118,8 @@ class VeriflowOrchestrator:
             # target is a proxy with no vLLM counters; veriflow sums each
             # engine's counters across these for the per-case 命中率).
             serve_info["metrics_prefillers"] = [
-                [h, p] for h, p in ext.metrics_endpoints]
+                [h, p] for h, p in ext.metrics_endpoints
+            ]
         # Synthetic node describing WHERE the tool should talk to: a local
         # host keeps the runners' 127.0.0.1 convention, a remote host makes
         # them target it (--host / --url). No process is ever managed.
@@ -977,22 +1132,31 @@ class VeriflowOrchestrator:
             "Running external-server case: model=%s dataset=%s server=%s "
             "tool=%s (pre-started manually — veriflow will NOT start or "
             "stop it)",
-            model_config.name, dataset_config.name if dataset_config else "(none)",
-            base_url, case.test_tool,
+            model_config.name,
+            dataset_config.name if dataset_config else "(none)",
+            base_url,
+            case.test_tool,
         )
 
         # ----- 1. wait for the pre-started server to answer -----
         ready, last_error = self._wait_external_ready(ext, ext.wait_timeout)
         if not ready:
             return self._record_case(
-                project, case, node, model_config, spec_method,
-                case_result=None, metrics=MetricSet(),
-                serve_error=(f"external server at {ext.base_url} not ready "
-                             f"({last_error or 'no answer'}) — start it "
-                             f"before running veriflow, or check "
-                             f"host/port/base_url"),
+                project,
+                case,
+                node,
+                model_config,
+                spec_method,
+                case_result=None,
+                metrics=MetricSet(),
+                serve_error=(
+                    f"external server at {ext.base_url} not ready "
+                    f"({last_error or 'no answer'}) — start it "
+                    f"before running veriflow, or check "
+                    f"host/port/base_url"
+                ),
                 server_log=f"(external server {ext.base_url} — started outside "
-                           f"veriflow, no server log)",
+                f"veriflow, no server log)",
                 case_dir=case_dir,
                 serve_info=serve_info,
             )
@@ -1000,9 +1164,16 @@ class VeriflowOrchestrator:
         # ----- 2. run test tool (request-rate auto-tuning first when the
         # case asks for it — request_rate: tune_max) -----
         case_result, tune = self._run_case_tool_with_tuning(
-            case, model_config, dataset_config, spec_method,
-            node, base_url, ext.port, case_dir,
-            ("external", base_url, ext.model or ""))
+            case,
+            model_config,
+            dataset_config,
+            spec_method,
+            node,
+            base_url,
+            ext.port,
+            case_dir,
+            ("external", base_url, ext.model or ""),
+        )
 
         # ----- 3/4. metrics + criteria (no Prometheus: the spec config
         # belongs to whoever started the server, not to this case) -----
@@ -1012,11 +1183,16 @@ class VeriflowOrchestrator:
         logger.info("Collected metrics for '%s': %s", case.name, metrics.as_dict())
 
         return self._record_case(
-            project, case, node, model_config, spec_method,
-            case_result=case_result, metrics=metrics,
+            project,
+            case,
+            node,
+            model_config,
+            spec_method,
+            case_result=case_result,
+            metrics=metrics,
             serve_error=None,
             server_log=f"(external server {base_url} — started outside "
-                       f"veriflow, no server log)",
+            f"veriflow, no server log)",
             case_dir=case_dir,
             serve_info=serve_info,
         )
@@ -1039,8 +1215,7 @@ class VeriflowOrchestrator:
         Returns (ready, last_probe_error).
         """
         url = ext.probe_url
-        headers = ({"Authorization": f"Bearer {ext.api_key}"}
-                   if ext.api_key else None)
+        headers = {"Authorization": f"Bearer {ext.api_key}"} if ext.api_key else None
         deadline = time.time() + max(timeout, 1)
         last_error = ""
         while time.time() < deadline:
@@ -1049,7 +1224,8 @@ class VeriflowOrchestrator:
                 if ext.api_base_url and resp.status_code in (401, 403):
                     return False, (
                         f"GET {url} -> HTTP {resp.status_code}: API_KEY "
-                        f"rejected — check external_server.api_key")
+                        f"rejected — check external_server.api_key"
+                    )
                 # any HTTP response counts as ready: 200 is vLLM's healthy
                 # /health (or the service's model listing), while a 404 just
                 # means the server doesn't implement the endpoint — it IS
@@ -1059,7 +1235,8 @@ class VeriflowOrchestrator:
                 last_error = str(exc)
             time.sleep(5)
         return False, (
-            f"no answer within {timeout}s (last probe: {last_error or 'n/a'})")
+            f"no answer within {timeout}s (last probe: {last_error or 'n/a'})"
+        )
 
     # ------------------------------------------------------------------ #
     def _merged_vllm_flags(self, project: Project, case: TestCase) -> dict:
@@ -1073,19 +1250,21 @@ class VeriflowOrchestrator:
         return flags
 
     # ------------------------------------------------------------------ #
-    def _run_case_multinode(self, project: Project,
-                            case: TestCase) -> TestCaseRecord:
+    def _run_case_multinode(self, project: Project, case: TestCase) -> TestCaseRecord:
         """Multi-node deploy: start workers + master, bench the master."""
         if case.model not in project.models:
-            return self._fail_resolve(project, case,
-                                      f"model '{case.model}' not defined in project")
+            return self._fail_resolve(
+                project, case, f"model '{case.model}' not defined in project"
+            )
         model_config = project.models[case.model]
         if case.dataset and case.dataset not in project.datasets:
-            return self._fail_resolve(project, case,
-                                      f"dataset '{case.dataset}' not defined")
+            return self._fail_resolve(
+                project, case, f"dataset '{case.dataset}' not defined"
+            )
         dataset_config = effective_dataset(project, case)
         spec_method = project.spec_methods.get(
-            case.spec_method, SpecMethod(name=case.spec_method, method="none"))
+            case.spec_method, SpecMethod(name=case.spec_method, method="none")
+        )
 
         # Resolve each role's NodeConfig; merge per-role env overrides.
         node_configs: list = []
@@ -1093,12 +1272,12 @@ class VeriflowOrchestrator:
         for role in case.deploy.nodes:
             nc = project.nodes.get(role.node)
             if nc is None:
-                return self._fail_resolve(project, case,
-                                          f"node '{role.node}' (deploy) not defined")
+                return self._fail_resolve(
+                    project, case, f"node '{role.node}' (deploy) not defined"
+                )
             # per-role env override (node-level wins over shared)
             if role.env:
-                nc = type(nc)(**{**nc.__dict__,
-                                 "env": {**(nc.env or {}), **role.env}})
+                nc = type(nc)(**{**nc.__dict__, "env": {**(nc.env or {}), **role.env}})
             node_configs.append(nc)
             node_names.append(role.node)
         node_label = "+".join(node_names)
@@ -1109,16 +1288,17 @@ class VeriflowOrchestrator:
 
         base_flags = self._merged_vllm_flags(project, case)
         server = MultiNodeVLLMServerManager(
-            node_configs, case.deploy.nodes, base_flags,
-            model_config, spec_method)
+            node_configs, case.deploy.nodes, base_flags, model_config, spec_method
+        )
         # Report's 测试环境配置: one serve command per node-role (the
         # first role is the API-serving master, the rest headless workers).
         serve_info = {
-            "kind": "vllm", "reused": False,
+            "kind": "vllm",
+            "reused": False,
             "commands": [
-                (f"{nc.name} ({role.role or ('master' if i == 0 else 'worker')})",
-                 cmd)
-                for i, (role, nc, cmd) in enumerate(server.build_commands())],
+                (f"{nc.name} ({role.role or ('master' if i == 0 else 'worker')})", cmd)
+                for i, (role, nc, cmd) in enumerate(server.build_commands())
+            ],
         }
         server_log = ""
         serve_error: Optional[str] = None
@@ -1128,12 +1308,16 @@ class VeriflowOrchestrator:
             serve_error = str(exc)
             server.dump_log_tail(80)
             return self._record_case(
-                project, case,
+                project,
+                case,
                 node=self._fake_node(node_label),
-                model_config=model_config, spec_method=spec_method,
-                case_result=None, metrics=MetricSet(),
+                model_config=model_config,
+                spec_method=spec_method,
+                case_result=None,
+                metrics=MetricSet(),
                 serve_error=serve_error,
-                server_log=server_log or "", case_dir=case_dir,
+                server_log=server_log or "",
+                case_dir=case_dir,
                 serve_info=serve_info,
             )
 
@@ -1141,16 +1325,30 @@ class VeriflowOrchestrator:
         master_node = server.master_node_config
         logger.info(
             "Running multi-node case: model=%s dataset=%s nodes=%s tool=%s spec=%s",
-            model_config.name, dataset_config.name if dataset_config else "(none)",
-            node_label, case.test_tool, spec_method.name,
+            model_config.name,
+            dataset_config.name if dataset_config else "(none)",
+            node_label,
+            case.test_tool,
+            spec_method.name,
         )
         try:
             case_result, tune = self._run_case_tool_with_tuning(
-                case, model_config, dataset_config, spec_method,
-                master_node, server.base_url, server.port, case_dir,
-                ("multinode", node_label,
-                 model_config.path or model_config.name,
-                 tuple(sorted(base_flags.items())), spec_method.name))
+                case,
+                model_config,
+                dataset_config,
+                spec_method,
+                master_node,
+                server.base_url,
+                server.port,
+                case_dir,
+                (
+                    "multinode",
+                    node_label,
+                    model_config.path or model_config.name,
+                    tuple(sorted(base_flags.items())),
+                    spec_method.name,
+                ),
+            )
         finally:
             try:
                 server.stop()
@@ -1165,11 +1363,16 @@ class VeriflowOrchestrator:
         logger.info("Collected metrics for '%s': %s", case.name, metrics.as_dict())
 
         return self._record_case(
-            project, case,
+            project,
+            case,
             node=self._fake_node(node_label),
-            model_config=model_config, spec_method=spec_method,
-            case_result=case_result, metrics=metrics,
-            serve_error=None, server_log=server_log, case_dir=case_dir,
+            model_config=model_config,
+            spec_method=spec_method,
+            case_result=case_result,
+            metrics=metrics,
+            serve_error=None,
+            server_log=server_log,
+            case_dir=case_dir,
             serve_info=serve_info,
         )
 
@@ -1177,6 +1380,7 @@ class VeriflowOrchestrator:
     def _fake_node(label: str):
         """A minimal stand-in NodeConfig so _record_case's node.name works."""
         from veriflow.config import NodeConfig
+
         return NodeConfig(name=label)
 
     # ------------------------------------------------------------------ #
@@ -1195,17 +1399,26 @@ class VeriflowOrchestrator:
             # and drop any max_concurrency bench arg exactly like the real
             # run will (_apply_tuned_rate).
             case = dataclasses.replace(
-                case, vllm_bench_args=dict(case.vllm_bench_args or {}))
+                case, vllm_bench_args=dict(case.vllm_bench_args or {})
+            )
             self._apply_tuned_rate(
-                case, TuneResult(best_rate=DEFAULT_REQUEST_RATE, history=[],
-                                 num_probes=0, reused=False, error=None))
+                case,
+                TuneResult(
+                    best_rate=DEFAULT_REQUEST_RATE,
+                    history=[],
+                    num_probes=0,
+                    reused=False,
+                    error=None,
+                ),
+            )
         if case.model not in project.models:
             result["error"] = f"model '{case.model}' not defined"
             return result
         model_config = project.models[case.model]
         dataset_config = effective_dataset(project, case)
         spec_method = project.spec_methods.get(
-            case.spec_method, SpecMethod(name=case.spec_method, method="none"))
+            case.spec_method, SpecMethod(name=case.spec_method, method="none")
+        )
         base_flags = self._merged_vllm_flags(project, case)
 
         spec_for_cmd = spec_method if spec_method.method != "none" else None
@@ -1216,59 +1429,70 @@ class VeriflowOrchestrator:
             ext = case.external_server
             if ext.model:
                 model_config = dataclasses.replace(
-                    model_config, served_model_name=ext.model)
+                    model_config, served_model_name=ext.model
+                )
             node = NodeConfig(name=f"external({ext})", host=ext.host)
             result["external"] = {
-                "host": ext.host, "port": ext.port,
-                "base_url": ext.base_url, "probe": ext.probe_url,
-                "model": ext.model, "auth": bool(ext.api_key),
+                "host": ext.host,
+                "port": ext.port,
+                "base_url": ext.base_url,
+                "probe": ext.probe_url,
+                "model": ext.model,
+                "auth": bool(ext.api_key),
                 "online": bool(ext.api_base_url),
             }
-            runner = self._make_preview_runner(
-                case, node, ext.base_url, ext.port)
+            runner = self._make_preview_runner(case, node, ext.base_url, ext.port)
             try:
-                result["bench"] = runner.redact(runner.build_command_preview(
-                    case, model_config, dataset_config, spec_for_cmd))
+                result["bench"] = runner.redact(
+                    runner.build_command_preview(
+                        case, model_config, dataset_config, spec_for_cmd
+                    )
+                )
             except Exception as exc:
                 result["bench"] = [f"(bench preview unavailable: {exc})"]
-            self._attach_prefix_warmup_preview(result, runner, case,
-                                               model_config, dataset_config,
-                                               spec_for_cmd)
+            self._attach_prefix_warmup_preview(
+                result, runner, case, model_config, dataset_config, spec_for_cmd
+            )
             return result
 
         if isinstance(case.deploy, PDDeploy):
             # PD: many vLLM instances + a proxy; bench targets the proxy.
-            mgr = PDDeploymentManager(project.nodes, case.deploy, base_flags,
-                                       model_config, spec_for_cmd)
+            mgr = PDDeploymentManager(
+                project.nodes, case.deploy, base_flags, model_config, spec_for_cmd
+            )
             for inst in mgr.build_instances():
                 result["serve"].append(
-                    (inst["node"],
-                     f"{inst['role']}/rank{inst['rank']}/port{inst['port']}",
-                     inst["cmd"]))
+                    (
+                        inst["node"],
+                        f"{inst['role']}/rank{inst['rank']}/port{inst['port']}",
+                        inst["cmd"],
+                    )
+                )
                 result.setdefault("env", {})[
-                    f"{inst['node']}/{inst['role']}/rank{inst['rank']}"] = \
-                        inst["env_extra"]
+                    f"{inst['node']}/{inst['role']}/rank{inst['rank']}"
+                ] = inst["env_extra"]
             proxy_nc, proxy_cmd = mgr.build_proxy_command()
             if proxy_cmd:
                 result["proxy"] = (proxy_nc.name if proxy_nc else "", proxy_cmd)
-            bench_host = (case.deploy.proxy.host if case.deploy.proxy
-                          else "127.0.0.1")
-            bench_port = (case.deploy.proxy.port if case.deploy.proxy
-                          else 1999)
-            bench_node = (project.nodes.get(case.deploy.proxy.node)
-                          if case.deploy.proxy and case.deploy.proxy.node
-                          else project.nodes.get("local"))
+            bench_host = case.deploy.proxy.host if case.deploy.proxy else "127.0.0.1"
+            bench_port = case.deploy.proxy.port if case.deploy.proxy else 1999
+            bench_node = (
+                project.nodes.get(case.deploy.proxy.node)
+                if case.deploy.proxy and case.deploy.proxy.node
+                else project.nodes.get("local")
+            )
             runner = self._make_preview_runner(
-                case, bench_node,
-                f"http://{bench_host}:{bench_port}", bench_port)
+                case, bench_node, f"http://{bench_host}:{bench_port}", bench_port
+            )
             try:
                 result["bench"] = runner.build_command_preview(
-                    case, model_config, dataset_config, spec_for_cmd)
+                    case, model_config, dataset_config, spec_for_cmd
+                )
             except Exception as exc:
                 result["bench"] = [f"(bench preview unavailable: {exc})"]
-            self._attach_prefix_warmup_preview(result, runner, case,
-                                               model_config, dataset_config,
-                                               spec_for_cmd)
+            self._attach_prefix_warmup_preview(
+                result, runner, case, model_config, dataset_config, spec_for_cmd
+            )
             return result
 
         if case.deploy and case.deploy.nodes:
@@ -1276,11 +1500,16 @@ class VeriflowOrchestrator:
                 nc = project.nodes.get(role.node) or project.nodes.get("local")
                 vllm_bin = (nc.vllm_bin if nc else "vllm") or "vllm"
                 cmd = build_serve_command(
-                    vllm_bin, model_config, base_flags,
-                    spec_for_cmd, extra_flags=role.vllm_flags)
+                    vllm_bin,
+                    model_config,
+                    base_flags,
+                    spec_for_cmd,
+                    extra_flags=role.vllm_flags,
+                )
                 result["serve"].append((role.node, role.role or "", cmd))
-            bench_node = (project.nodes.get(case.deploy.nodes[0].node)
-                          or project.nodes.get("local"))
+            bench_node = project.nodes.get(
+                case.deploy.nodes[0].node
+            ) or project.nodes.get("local")
         else:
             nc = project.nodes.get(case.node) or project.nodes.get("local")
             vllm_bin = (nc.vllm_bin if nc else "vllm") or "vllm"
@@ -1294,20 +1523,28 @@ class VeriflowOrchestrator:
         host = base_flags.get("host", "0.0.0.0")
         port = int(base_flags.get("port", 8000))
         runner = self._make_preview_runner(
-            case, bench_node, f"http://{host}:{port}", port)
+            case, bench_node, f"http://{host}:{port}", port
+        )
         try:
             result["bench"] = runner.build_command_preview(
-                case, model_config, dataset_config, spec_for_cmd)
+                case, model_config, dataset_config, spec_for_cmd
+            )
         except Exception as exc:
             result["bench"] = [f"(bench preview unavailable: {exc})"]
-        self._attach_prefix_warmup_preview(result, runner, case,
-                                           model_config, dataset_config,
-                                           spec_for_cmd)
+        self._attach_prefix_warmup_preview(
+            result, runner, case, model_config, dataset_config, spec_for_cmd
+        )
         return result
 
-    def _attach_prefix_warmup_preview(self, result: dict, runner,
-                                      case: TestCase, model_config,
-                                      dataset_config, spec_for_cmd) -> None:
+    def _attach_prefix_warmup_preview(
+        self,
+        result: dict,
+        runner,
+        case: TestCase,
+        model_config,
+        dataset_config,
+        spec_for_cmd,
+    ) -> None:
         """For prefix_repeat cases, add the warmup-phase bench preview.
 
         The runner's main ``build_command_preview`` shows the main phase;
@@ -1319,7 +1556,8 @@ class VeriflowOrchestrator:
         result["prefix_repeat"] = True
         try:
             result["bench_warmup"] = runner.build_warmup_command_preview(
-                case, model_config, dataset_config, spec_for_cmd)
+                case, model_config, dataset_config, spec_for_cmd
+            )
         except Exception as exc:
             result["bench_warmup"] = [f"(warmup preview unavailable: {exc})"]
 
@@ -1327,15 +1565,18 @@ class VeriflowOrchestrator:
     def _run_case_pd(self, project: Project, case: TestCase) -> TestCaseRecord:
         """PD disaggregation: spawn P/D vLLM instances + a proxy, bench it."""
         if case.model not in project.models:
-            return self._fail_resolve(project, case,
-                                      f"model '{case.model}' not defined in project")
+            return self._fail_resolve(
+                project, case, f"model '{case.model}' not defined in project"
+            )
         model_config = project.models[case.model]
         if case.dataset and case.dataset not in project.datasets:
-            return self._fail_resolve(project, case,
-                                      f"dataset '{case.dataset}' not defined")
+            return self._fail_resolve(
+                project, case, f"dataset '{case.dataset}' not defined"
+            )
         dataset_config = effective_dataset(project, case)
         spec_method = project.spec_methods.get(
-            case.spec_method, SpecMethod(name=case.spec_method, method="none"))
+            case.spec_method, SpecMethod(name=case.spec_method, method="none")
+        )
 
         case_dir = os.path.join(self.run_dir, project.name, case.name)
         log_dir = os.path.join(case_dir, "logs")
@@ -1343,24 +1584,30 @@ class VeriflowOrchestrator:
 
         base_flags = self._merged_vllm_flags(project, case)
         server = PDDeploymentManager(
-            project.nodes, case.deploy, base_flags,
-            model_config, spec_method)
+            project.nodes, case.deploy, base_flags, model_config, spec_method
+        )
         # Report's 测试环境配置: one command per vLLM instance + the proxy
         # (the bench target) — labels mirror the --dry-run preview.
         serve_info = {"kind": "vllm", "reused": False, "commands": []}
         for inst in server.build_instances():
             serve_info["commands"].append(
-                (f"{inst['node']}/{inst['role']}/rank{inst['rank']}/"
-                 f"port{inst['port']}", inst["cmd"]))
+                (
+                    f"{inst['node']}/{inst['role']}/rank{inst['rank']}/"
+                    f"port{inst['port']}",
+                    inst["cmd"],
+                )
+            )
         proxy_nc, proxy_cmd = server.build_proxy_command()
         if proxy_cmd:
             serve_info["commands"].append(
-                (f"proxy ({proxy_nc.name if proxy_nc else 'PD proxy'})",
-                 proxy_cmd))
+                (f"proxy ({proxy_nc.name if proxy_nc else 'PD proxy'})", proxy_cmd)
+            )
         # node label for the report
         labels = []
         for g in case.deploy.groups:
-            labels.append(f"{g.role[0].upper()}:{'+'.join(p.node for p in g.placements)}")
+            labels.append(
+                f"{g.role[0].upper()}:{'+'.join(p.node for p in g.placements)}"
+            )
         node_label = " ".join(labels)
 
         server_log = ""
@@ -1371,11 +1618,16 @@ class VeriflowOrchestrator:
             serve_error = str(exc)
             server.dump_log_tail(80)
             return self._record_case(
-                project, case, node=self._fake_node(node_label),
-                model_config=model_config, spec_method=spec_method,
-                case_result=None, metrics=MetricSet(),
+                project,
+                case,
+                node=self._fake_node(node_label),
+                model_config=model_config,
+                spec_method=spec_method,
+                case_result=None,
+                metrics=MetricSet(),
                 serve_error=serve_error,
-                server_log=server_log or "", case_dir=case_dir,
+                server_log=server_log or "",
+                case_dir=case_dir,
                 serve_info=serve_info,
             )
 
@@ -1383,16 +1635,30 @@ class VeriflowOrchestrator:
         proxy_node = server.proxy_node_config
         logger.info(
             "Running PD case: model=%s dataset=%s nodes=%s tool=%s spec=%s",
-            model_config.name, dataset_config.name if dataset_config else "(none)",
-            node_label, case.test_tool, spec_method.name,
+            model_config.name,
+            dataset_config.name if dataset_config else "(none)",
+            node_label,
+            case.test_tool,
+            spec_method.name,
         )
         try:
             case_result, tune = self._run_case_tool_with_tuning(
-                case, model_config, dataset_config, spec_method,
-                proxy_node, server.base_url, server.port, case_dir,
-                ("pd", node_label,
-                 model_config.path or model_config.name,
-                 tuple(sorted(base_flags.items())), spec_method.name))
+                case,
+                model_config,
+                dataset_config,
+                spec_method,
+                proxy_node,
+                server.base_url,
+                server.port,
+                case_dir,
+                (
+                    "pd",
+                    node_label,
+                    model_config.path or model_config.name,
+                    tuple(sorted(base_flags.items())),
+                    spec_method.name,
+                ),
+            )
         finally:
             try:
                 server.stop()
@@ -1407,13 +1673,18 @@ class VeriflowOrchestrator:
         logger.info("Collected metrics for '%s': %s", case.name, metrics.as_dict())
 
         return self._record_case(
-            project, case, node=self._fake_node(node_label),
-            model_config=model_config, spec_method=spec_method,
-            case_result=case_result, metrics=metrics,
-            serve_error=None, server_log=server_log, case_dir=case_dir,
+            project,
+            case,
+            node=self._fake_node(node_label),
+            model_config=model_config,
+            spec_method=spec_method,
+            case_result=case_result,
+            metrics=metrics,
+            serve_error=None,
+            server_log=server_log,
+            case_dir=case_dir,
             serve_info=serve_info,
         )
-
 
     @staticmethod
     def _runner_api_kwargs(case: TestCase) -> dict:
@@ -1423,11 +1694,9 @@ class VeriflowOrchestrator:
         ext = case.external_server
         if ext is None:
             return {}
-        return {"api_base_url": ext.api_base_url,
-                "api_key": ext.api_key}
+        return {"api_base_url": ext.api_base_url, "api_key": ext.api_key}
 
-    def _make_runner_with_url(self, case: TestCase, node,
-                              base_url: str, port: int):
+    def _make_runner_with_url(self, case: TestCase, node, base_url: str, port: int):
         """Pick the runner class for a case's test tool (URL variant).
 
         Used for veriflow-managed servers, external pre-started servers,
@@ -1451,8 +1720,7 @@ class VeriflowOrchestrator:
             return BadCaseRunner(node, base_url, port, **kw)
         raise ValueError(f"unknown test_tool '{case.test_tool}'")
 
-    def _make_preview_runner(self, case: TestCase, node,
-                             base_url: str, port: int):
+    def _make_preview_runner(self, case: TestCase, node, base_url: str, port: int):
         """Pick the runner used for ``--dry-run`` bench previews.
 
         Dispatches on the case's test tool so a dry run prints the *actual*
@@ -1473,8 +1741,9 @@ class VeriflowOrchestrator:
         # vllm_bench (and long_stability, which wraps it)
         return VLLMBenchRunner(node, base_url, port, **kw)
 
-    def _collect_prometheus(self, server: VLLMServerManager,
-                            spec_method: SpecMethod) -> MetricSet:
+    def _collect_prometheus(
+        self, server: VLLMServerManager, spec_method: SpecMethod
+    ) -> MetricSet:
         if spec_method.method == "none":
             return MetricSet()
         try:
@@ -1487,14 +1756,28 @@ class VeriflowOrchestrator:
             return MetricSet()
 
     # ------------------------------------------------------------------ #
-    def _record_case(self, project, case, node, model_config, spec_method,
-                     case_result, metrics, serve_error, server_log, case_dir,
-                     serve_info: Optional[dict] = None):
+    def _record_case(
+        self,
+        project,
+        case,
+        node,
+        model_config,
+        spec_method,
+        case_result,
+        metrics,
+        serve_error,
+        server_log,
+        case_dir,
+        serve_info: Optional[dict] = None,
+    ):
         import json
+
         if case_result is None:
             case_result = CaseResult(
-                case_name=case.name, tool=case.test_tool,
-                error=f"Server failed to start: {serve_error}")
+                case_name=case.name,
+                tool=case.test_tool,
+                error=f"Server failed to start: {serve_error}",
+            )
         elif serve_error:
             if not case_result.error:
                 case_result.error = serve_error
@@ -1504,17 +1787,21 @@ class VeriflowOrchestrator:
         # persist case result json
         case_result_path = os.path.join(case_dir, "case_result.json")
         logger.info("Writing case result: %s", case_result_path)
-        with open(case_result_path, "w",
-                  encoding="utf-8") as f:
-            json.dump({
-                "test_case": case.name,
-                "tool": case.test_tool,
-                "dataset": case.dataset,
-                "raw": case_result.raw,
-                "error": case_result.error,
-                "metrics": metrics.as_dict(),
-                "verdict": verdict.as_dict(),
-            }, f, indent=2, ensure_ascii=False)
+        with open(case_result_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "test_case": case.name,
+                    "tool": case.test_tool,
+                    "dataset": case.dataset,
+                    "raw": case_result.raw,
+                    "error": case_result.error,
+                    "metrics": metrics.as_dict(),
+                    "verdict": verdict.as_dict(),
+                },
+                f,
+                indent=2,
+                ensure_ascii=False,
+            )
 
         # request-rate tuning outcome (set by _attach_rate_tune), if any
         raw = case_result.raw if isinstance(case_result.raw, dict) else {}
@@ -1526,8 +1813,7 @@ class VeriflowOrchestrator:
         # curl commands / response excerpts / failure reasons, lifted onto
         # the TestCaseRecord for the report's badcase 章节. Report-only: it
         # never feeds the PASS/FAIL verdict (the aggregate pass_rate does).
-        badcase = raw.get("badcase") if isinstance(raw.get("badcase"),
-                                                   dict) else None
+        badcase = raw.get("badcase") if isinstance(raw.get("badcase"), dict) else None
 
         # prefix-repeat outcome (set by PrefixRepeatRunner), if any
         prefix_summary = None
@@ -1549,14 +1835,16 @@ class VeriflowOrchestrator:
         # server exposes no /metrics or no connector tier was active (the
         # report then renders '-'). Absent when the tool never ran (server
         # failed to start / tuning failed before the test) -> None likewise.
-        cache_hierarchy = raw.get("_cache_hierarchy") \
-            if isinstance(raw.get("_cache_hierarchy"), dict) else None
+        cache_hierarchy = (
+            raw.get("_cache_hierarchy")
+            if isinstance(raw.get("_cache_hierarchy"), dict)
+            else None
+        )
 
         # 测试数据量: completed vs configured counts from the tool's raw
         # output (planned-only when the run never produced raw)
         ds = effective_dataset(project, case)
-        data_count, data_count_planned, data_count_note = \
-            _data_counts(case, ds, raw)
+        data_count, data_count_planned, data_count_note = _data_counts(case, ds, raw)
 
         # Mooncake master (project-level `mooncake_master:` block): stamp it
         # on the serve info so the report's chapter 2 renders the DRAM/SSD
@@ -1566,8 +1854,8 @@ class VeriflowOrchestrator:
         if serve_info is not None and project.mooncake_master is not None:
             serve_info.setdefault(
                 "metrics_mooncake_master",
-                [project.mooncake_master.host,
-                 project.mooncake_master.port])
+                [project.mooncake_master.host, project.mooncake_master.port],
+            )
 
         return TestCaseRecord(
             project=project.name,
@@ -1597,19 +1885,28 @@ class VeriflowOrchestrator:
     def _fail_resolve(self, project, case, reason) -> TestCaseRecord:
         """Config-resolution failure: no server started, automatic FAIL."""
         logger.error("Test case '%s' config resolution failed: %s", case.name, reason)
-        sr = CaseResult(case_name=case.name, tool=case.test_tool,
-                        error=f"Config resolution error: {reason}")
+        sr = CaseResult(
+            case_name=case.name,
+            tool=case.test_tool,
+            error=f"Config resolution error: {reason}",
+        )
         verdict = evaluate_criteria(case.criteria, MetricSet(), sr.error)
         # config never resolved / run crashed: no raw output, so only the
         # configured count is known (actual=None)
         ds = effective_dataset(project, case)
-        data_count, data_count_planned, data_count_note = \
-            _data_counts(case, ds, {})
+        data_count, data_count_planned, data_count_note = _data_counts(case, ds, {})
         return TestCaseRecord(
-            project=project.name, case_name=case.name, model=case.model,
-            node=case.node, test_tool=case.test_tool, dataset=case.dataset,
+            project=project.name,
+            case_name=case.name,
+            model=case.model,
+            node=case.node,
+            test_tool=case.test_tool,
+            dataset=case.dataset,
             concurrency=case.display_concurrency(ds),
-            result=sr, verdict=verdict, metrics={}, server_log="",
+            result=sr,
+            verdict=verdict,
+            metrics={},
+            server_log="",
             data_count=data_count,
             data_count_planned=data_count_planned,
             data_count_note=data_count_note,
@@ -1617,19 +1914,26 @@ class VeriflowOrchestrator:
 
     def _record_crash(self, project, case, msg) -> TestCaseRecord:
         logger.error("Test case '%s' orchestrator crash: %s", case.name, msg)
-        sr = CaseResult(case_name=case.name, tool=case.test_tool,
-                        error=f"Orchestrator crash: {msg}")
+        sr = CaseResult(
+            case_name=case.name, tool=case.test_tool, error=f"Orchestrator crash: {msg}"
+        )
         verdict = evaluate_criteria(case.criteria, MetricSet(), sr.error)
         # config never resolved / run crashed: no raw output, so only the
         # configured count is known (actual=None)
         ds = effective_dataset(project, case)
-        data_count, data_count_planned, data_count_note = \
-            _data_counts(case, ds, {})
+        data_count, data_count_planned, data_count_note = _data_counts(case, ds, {})
         return TestCaseRecord(
-            project=project.name, case_name=case.name, model=case.model,
-            node=case.node, test_tool=case.test_tool, dataset=case.dataset,
+            project=project.name,
+            case_name=case.name,
+            model=case.model,
+            node=case.node,
+            test_tool=case.test_tool,
+            dataset=case.dataset,
             concurrency=case.display_concurrency(ds),
-            result=sr, verdict=verdict, metrics={}, server_log="",
+            result=sr,
+            verdict=verdict,
+            metrics={},
+            server_log="",
             data_count=data_count,
             data_count_planned=data_count_planned,
             data_count_note=data_count_note,

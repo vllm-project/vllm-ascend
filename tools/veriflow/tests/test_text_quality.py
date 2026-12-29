@@ -5,17 +5,27 @@ inputs, the collector aggregation + the Chinese summary formatter, the
 input-text extractor, and the end-to-end ``EvalScopeRunner.analyze_text_quality``
 over a synthetic ``reviews/`` jsonl tree.
 """
+
 from __future__ import annotations
 
 import json
 
-from veriflow.config import ModelConfig, NodeConfig, SpecMethod
-from veriflow.runners.evalscope import (EvalScopeRunner, extract_input_text,
-                                        extract_sample_texts,
-                                        find_review_files)
-from veriflow.text_quality import (GARBLED, REPETITION, SPECIAL, WEIRD,
-                                   TextQualityCollector, detect_text,
-                                   format_summary_zh)
+from veriflow.config import NodeConfig, SpecMethod
+from veriflow.runners.evalscope import (
+    EvalScopeRunner,
+    extract_input_text,
+    extract_sample_texts,
+    find_review_files,
+)
+from veriflow.text_quality import (
+    GARBLED,
+    REPETITION,
+    SPECIAL,
+    WEIRD,
+    TextQualityCollector,
+    detect_text,
+    format_summary_zh,
+)
 
 LOCAL = NodeConfig(name="local")
 BASE_SPEC = SpecMethod(name="baseline", method="none")
@@ -106,9 +116,11 @@ def test_repetition_periodic_loop():
 def test_repetition_long_block_echo():
     # a >PERIOD_MAX-char unit replayed: outside the short-period check,
     # caught by the tail-block detector (what a forced-echo loop looks like)
-    unit = ("甲公司实行全面预算管理，子公司预算需经母公司批准后执行；"
-            "此外还需关注编制流程与审批权限。"
-            "预算编制应遵循自上而下与自下而上相结合的原则，明确各部门职责分工。")
+    unit = (
+        "甲公司实行全面预算管理，子公司预算需经母公司批准后执行；"
+        "此外还需关注编制流程与审批权限。"
+        "预算编制应遵循自上而下与自下而上相结合的原则，明确各部门职责分工。"
+    )
     assert len(unit) > 64
     f = [x for x in detect_text(unit * 3) if x.category == REPETITION]
     assert f and "块复读" in f[0].detail
@@ -120,8 +132,10 @@ def test_repetition_identical_lines():
 
 
 def test_repetition_not_flagged_on_normal_paragraph():
-    text = ("这是一段普通的、内容足够长的中文字符串，用来确认重复检测"
-            "不会在正常文本上误报。它含有多种不同的汉字与标点。")
+    text = (
+        "这是一段普通的、内容足够长的中文字符串，用来确认重复检测"
+        "不会在正常文本上误报。它含有多种不同的汉字与标点。"
+    )
     assert REPETITION not in cats(text)
 
 
@@ -160,8 +174,10 @@ def test_format_summary_zh():
 # input extraction + file discovery
 # --------------------------------------------------------------------------- #
 def test_extract_input_text_prefers_origin_prompt():
-    entry = {"origin_prompt": {"data": ["真正的提示"]},
-             "raw_input": {"question": "旧字段"}}
+    entry = {
+        "origin_prompt": {"data": ["真正的提示"]},
+        "raw_input": {"question": "旧字段"},
+    }
     assert extract_input_text(entry) == "真正的提示"
     entry2 = {"raw_input": {"question": "题目", "answer": "3"}}
     assert "题目" in extract_input_text(entry2)
@@ -178,13 +194,17 @@ def test_extract_sample_texts_messages_schema():
         "messages": [
             {"role": "system", "content": "你是助手"},
             {"role": "user", "content": "问题：1+1=?"},
-            {"role": "assistant", "content": [
-                {"type": "reasoning", "reasoning": "让我想想"},
-                {"type": "text", "text": "答案：2"},
-            ]},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "reasoning", "reasoning": "让我想想"},
+                    {"type": "text", "text": "答案：2"},
+                ],
+            },
         ],
-        "sample_score": {"score": {"prediction": "答案：2",
-                                   "extracted_prediction": "2"}},
+        "sample_score": {
+            "score": {"prediction": "答案：2", "extracted_prediction": "2"}
+        },
     }
     inputs, outputs, reasonings = extract_sample_texts(entry)
     assert inputs == ["你是助手", "问题：1+1=?"]
@@ -194,10 +214,14 @@ def test_extract_sample_texts_messages_schema():
 
 
 def test_extract_sample_texts_prediction_fallback():
-    entry = {"index": 1,
-             "messages": [{"role": "user", "content": "hi"},
-                          {"role": "assistant", "content": ""}],
-             "sample_score": {"score": {"prediction": "hello"}}}
+    entry = {
+        "index": 1,
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": ""},
+        ],
+        "sample_score": {"score": {"prediction": "hello"}},
+    }
     _ins, outputs, _rs = extract_sample_texts(entry)
     assert outputs == ["hello"]
 
@@ -232,15 +256,32 @@ def _runner():
 
 def test_analyze_text_quality_end_to_end(tmp_path):
     rows = [
-        {"index": 0, "raw_input": {"question": "1+1=?"},
-         "choices": [{"index": 0,
-                      "message": {"role": "assistant", "content": "答案是 2"},
-                      "finish_reason": "stop"}]},
-        {"index": 1, "raw_input": {"question": "讲个笑话"},
-         "choices": [{"index": 1,
-                      "message": {"role": "assistant", "content": "是的是的" * 40,
-                                  "reasoning_content": "正常思考" + "\ufffd"},
-                      "finish_reason": "stop"}]},
+        {
+            "index": 0,
+            "raw_input": {"question": "1+1=?"},
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "答案是 2"},
+                    "finish_reason": "stop",
+                }
+            ],
+        },
+        {
+            "index": 1,
+            "raw_input": {"question": "讲个笑话"},
+            "choices": [
+                {
+                    "index": 1,
+                    "message": {
+                        "role": "assistant",
+                        "content": "是的是的" * 40,
+                        "reasoning_content": "正常思考" + "\ufffd",
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+        },
     ]
     _write_jsonl(tmp_path / "reviews" / "smn" / "gsm8k_main.jsonl", rows)
 

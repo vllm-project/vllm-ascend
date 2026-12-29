@@ -1,4 +1,5 @@
 """lm-evaluation-harness runner (accuracy)."""
+
 from __future__ import annotations
 
 import json
@@ -9,7 +10,7 @@ import time
 from typing import Optional
 
 from veriflow.config import ModelConfig, SpecMethod, TestCase, DatasetConfig
-from veriflow.runners.base import (CaseResult, TestRunner, _timeout)
+from veriflow.runners.base import CaseResult, TestRunner, _timeout
 
 logger = logging.getLogger(__name__)
 
@@ -28,10 +29,16 @@ class LMEvalRunner(TestRunner):
     def _completions_url(self) -> str:
         return f"{self.api_url}/completions"
 
-    def build_command(self, case: TestCase, model_config: ModelConfig,
-                      dataset_config: Optional[DatasetConfig],
-                      spec_method: SpecMethod, output_dir: str,
-                      *, log_samples: bool = True) -> list[str]:
+    def build_command(
+        self,
+        case: TestCase,
+        model_config: ModelConfig,
+        dataset_config: Optional[DatasetConfig],
+        spec_method: SpecMethod,
+        output_dir: str,
+        *,
+        log_samples: bool = True,
+    ) -> list[str]:
         """Build the ``lm_eval run ...`` command list.
 
         ``log_samples`` controls ``--log_samples`` (keep it on for real runs;
@@ -48,18 +55,21 @@ class LMEvalRunner(TestRunner):
             # else the local path; tokenizer only when a local copy exists.
             model_name = model_config.served_model_name or model_config.path
             model_args = (
-                f"model={model_name},"
-                f"base_url={base_url},"
-                f"tokenizer_backend=huggingface"
+                f"model={model_name},base_url={base_url},tokenizer_backend=huggingface"
             )
             if model_config.path:
                 model_args += f",tokenizer={model_config.path}"
         cmd = [
-            "lm_eval", "run",
-            "--model", "local-completions",
-            "--model_args", model_args,
-            "--tasks", ds.lm_eval_task,
-            "--output_path", output_dir,
+            "lm_eval",
+            "run",
+            "--model",
+            "local-completions",
+            "--model_args",
+            model_args,
+            "--tasks",
+            ds.lm_eval_task,
+            "--output_path",
+            output_dir,
         ]
         if log_samples:
             cmd.append("--log_samples")
@@ -72,32 +82,56 @@ class LMEvalRunner(TestRunner):
             cmd += ["--gen_kwargs", ds.gen_kwargs]
         return cmd
 
-    def build_command_preview(self, case: TestCase, model_config: ModelConfig,
-                              dataset_config: Optional[DatasetConfig],
-                              spec_method: SpecMethod) -> list[str]:
+    def build_command_preview(
+        self,
+        case: TestCase,
+        model_config: ModelConfig,
+        dataset_config: Optional[DatasetConfig],
+        spec_method: SpecMethod,
+    ) -> list[str]:
         """Preview (no ``--log_samples``) for ``--dry-run``."""
-        return self.build_command(case, model_config, dataset_config,
-                                  spec_method, output_dir=".",
-                                  log_samples=False)
+        return self.build_command(
+            case,
+            model_config,
+            dataset_config,
+            spec_method,
+            output_dir=".",
+            log_samples=False,
+        )
 
     # ------------------------------------------------------------------ #
-    def run(self, case: TestCase, model_config: ModelConfig,
-            dataset_config: DatasetConfig, spec_method: SpecMethod,
-            output_dir: str) -> CaseResult:
+    def run(
+        self,
+        case: TestCase,
+        model_config: ModelConfig,
+        dataset_config: DatasetConfig,
+        spec_method: SpecMethod,
+        output_dir: str,
+    ) -> CaseResult:
         self._ensure_dir(output_dir)
         result = CaseResult(case_name=case.name, tool=self.name)
 
-        logger.info("[lm_eval] task=%s model=%s output_dir=%s timeout=%s",
-                    dataset_config.lm_eval_task if dataset_config else "(none)",
-                    model_config.name,
-                    output_dir,
-                    case.tool_timeout if case.tool_timeout else "unbounded (default)")
-        cmd = self.build_command(case, model_config, dataset_config,
-                                 spec_method, output_dir, log_samples=True)
+        logger.info(
+            "[lm_eval] task=%s model=%s output_dir=%s timeout=%s",
+            dataset_config.lm_eval_task if dataset_config else "(none)",
+            model_config.name,
+            output_dir,
+            case.tool_timeout if case.tool_timeout else "unbounded (default)",
+        )
+        cmd = self.build_command(
+            case,
+            model_config,
+            dataset_config,
+            spec_method,
+            output_dir,
+            log_samples=True,
+        )
         result.commands = [("", self.redact(cmd))]
 
-        logger.info("Running lm_eval: %s",
-                    " ".join(shlex.quote(c) for c in result.commands[0][1]))
+        logger.info(
+            "Running lm_eval: %s",
+            " ".join(shlex.quote(c) for c in result.commands[0][1]),
+        )
         start = time.time()
         # per-invocation timeout; 0/null (default) => unbounded. All
         # stdout+stderr is teed to <output_dir>/lm_eval.log.
@@ -108,8 +142,10 @@ class LMEvalRunner(TestRunner):
         if fail:
             return fail
 
-        result.raw = {"raw_stdout_tail": tool.output[-4000:],
-                      "_tool_log": tool.log_path}
+        result.raw = {
+            "raw_stdout_tail": tool.output[-4000:],
+            "_tool_log": tool.log_path,
+        }
         if tool.output:
             logger.info("lm_eval stdout (tail):\n%s", tool.output[-2000:])
         # Find the results json
@@ -121,10 +157,14 @@ class LMEvalRunner(TestRunner):
                             data = json.load(f)
                         result.raw["results_json"] = data
                         result.raw["task_results"] = data.get("results", {})
-                        logger.info("lm_eval result file: %s", os.path.join(root, fname))
+                        logger.info(
+                            "lm_eval result file: %s", os.path.join(root, fname)
+                        )
                         # print a concise task summary
                         for task_name, task_metrics in data.get("results", {}).items():
-                            logger.info("lm_eval result task=%s: %s", task_name, task_metrics)
+                            logger.info(
+                                "lm_eval result task=%s: %s", task_name, task_metrics
+                            )
                     except Exception as exc:
                         logger.warning("Failed to parse %s: %s", fname, exc)
         return result

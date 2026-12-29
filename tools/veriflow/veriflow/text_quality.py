@@ -44,10 +44,11 @@ Design notes
   :class:`TextQualityCollector` aggregates it across the samples of one
   evaluation case (one instance per source: input / output / reasoning).
 """
+
 from __future__ import annotations
 
 import logging
-import re
+import regex as re
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -56,8 +57,15 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    "GARBLED", "REPETITION", "WEIRD", "SPECIAL", "CATEGORY_LABELS",
-    "SOURCE_LABELS", "Finding", "detect_text", "TextQualityCollector",
+    "GARBLED",
+    "REPETITION",
+    "WEIRD",
+    "SPECIAL",
+    "CATEGORY_LABELS",
+    "SOURCE_LABELS",
+    "Finding",
+    "detect_text",
+    "TextQualityCollector",
     "format_summary_zh",
 ]
 
@@ -85,23 +93,40 @@ _CTRL_ALLOWED = frozenset("\t\n\r")
 # mishaps Chinese users call 乱码; the rest are Latin-1-as-UTF-8 leaks of
 # accented letters / smart quotes (each occurrence is a strong signal).
 _MOJIBAKE_MARKERS = (
-    "锟斤拷", "烫烫烫", "屯屯屯",
-    "ï¿½", "Ã©", "Ã¨", "Ã¤", "Ã¶", "Ã¼", "Ã±", "Ã¡", "Ã­",
-    "â€™", "â€œ", "â€", "â€“", "â€”", "â€¦",
-    "ã€", "ã\x81", "ã\x82",
+    "锟斤拷",
+    "烫烫烫",
+    "屯屯屯",
+    "ï¿½",
+    "Ã©",
+    "Ã¨",
+    "Ã¤",
+    "Ã¶",
+    "Ã¼",
+    "Ã±",
+    "Ã¡",
+    "Ã­",
+    "â€™",
+    "â€œ",
+    "â€",
+    "â€“",
+    "â€”",
+    "â€¦",
+    "ã€",
+    "ã\x81",
+    "ã\x82",
 )
 
 # -- repetition -- (calibrated "medium sensitivity": tuned down from the
 # first, deliberately conservative pass so short/early loops are caught too)
-CHAR_RUN_MIN = 10          # identical chars in a row (also the min text len)
-PERIOD_MIN = 4             # loop repeats before it counts
-PERIOD_MAX = 64            # longest unit length searched for a loop
-PERIOD_RATIO = 0.85        # share of positions that must stay in period
-PERIOD_SCAN_CHARS = 2500   # only scan this many trailing chars for loops
-                           # (an un-stopped decode keeps looping to the end,
-                           # so the tail suffices; keeps large evals cheap)
-LINE_MIN = 5               # lines needed before line-repetition counts
-LINE_UNIQUE_RATIO = 0.40   # distinct-lines / total-lines below this = looped
+CHAR_RUN_MIN = 10  # identical chars in a row (also the min text len)
+PERIOD_MIN = 4  # loop repeats before it counts
+PERIOD_MAX = 64  # longest unit length searched for a loop
+PERIOD_RATIO = 0.85  # share of positions that must stay in period
+PERIOD_SCAN_CHARS = 2500  # only scan this many trailing chars for loops
+# (an un-stopped decode keeps looping to the end,
+# so the tail suffices; keeps large evals cheap)
+LINE_MIN = 5  # lines needed before line-repetition counts
+LINE_UNIQUE_RATIO = 0.40  # distinct-lines / total-lines below this = looped
 # Long-block echo: a tail block of this many chars appearing >= MIN_REPS
 # times catches a repeated long sentence / whole question (the short-period
 # loop check above cannot see a >PERIOD_MAX-char unit). Cheap: str.count is
@@ -119,10 +144,10 @@ REPEAT_BLOCK_MIN_REPS = 3
 # Combining marks / variation selectors stay conservative on purpose —
 # emoji sequences legitimately carry VS16 and some scripts legitimately
 # stack combining marks, so lowering those would false-positive.
-COMBINING_MIN = 8          # combining marks before it looks like Zalgo
+COMBINING_MIN = 8  # combining marks before it looks like Zalgo
 COMBINING_RATIO = 0.25
-VS_MIN = 8                 # variation selectors before it looks abnormal
-WEIRD_MIN = 2              # rare-block chars before flagging
+VS_MIN = 8  # variation selectors before it looks abnormal
+WEIRD_MIN = 2  # rare-block chars before flagging
 WEIRD_RATIO = 0.01
 WEIRD_RATIO_MIN_LEN = 20
 
@@ -151,29 +176,61 @@ _RARE_BLOCKS = (
 #   语义占位标记 / 协议控制标记 / 内容边界标记
 _PLACEHOLDER_MARKERS = (
     # 词表 / 语义占位标记
-    "<unk>", "<pad>", "<mask>", "<s>", "</s>",
-    "[UNK]", "[PAD]", "[MASK]", "[CLS]", "[SEP]", "[BOS]", "[EOS]",
+    "<unk>",
+    "<pad>",
+    "<mask>",
+    "<s>",
+    "</s>",
+    "[UNK]",
+    "[PAD]",
+    "[MASK]",
+    "[CLS]",
+    "[SEP]",
+    "[BOS]",
+    "[EOS]",
 )
 _PROTOCOL_MARKERS = (
     # 对话 / 推理 / 工具 协议控制标记
-    "<think>", "<｜end▁of▁thinking｜>", "<thinking>", "</thinking>",
-    "[INST]", "[/INST]", "<<SYS>>", "<</SYS>>",
-    "<start_of_turn>", "<end_of_turn>",
-    "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
-    "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|eot_id|>",
-    "<|start_header_id|>", "<|end_header_id|>",
-    "<|user|>", "<|assistant|>", "<|system|>", "<|end|>", "<|start|>",
-    "<|channel|>", "<|message|>", "<|constrain|>", "<|python_tag|>",
+    "<think>",
+    "<｜end▁of▁thinking｜>",
+    "<thinking>",
+    "</thinking>",
+    "[INST]",
+    "[/INST]",
+    "<<SYS>>",
+    "<</SYS>>",
+    "<start_of_turn>",
+    "<end_of_turn>",
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_response>",
+    "</tool_response>",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|endoftext|>",
+    "<|eot_id|>",
+    "<|start_header_id|>",
+    "<|end_header_id|>",
+    "<|user|>",
+    "<|assistant|>",
+    "<|system|>",
+    "<|end|>",
+    "<|start|>",
+    "<|channel|>",
+    "<|message|>",
+    "<|constrain|>",
+    "<|python_tag|>",
     "<|file_separator|>",
 )
 _BOUNDARY_MARKERS = (
     # 内容边界标记
-    "<|endofprompt|>", "<sep>", "<cls>",
-    "<|begin_of_text|>", "<|end_of_text|>",
+    "<|endofprompt|>",
+    "<sep>",
+    "<cls>",
+    "<|begin_of_text|>",
+    "<|end_of_text|>",
 )
-_SPECIAL_MARKERS = (
-    _PLACEHOLDER_MARKERS + _PROTOCOL_MARKERS + _BOUNDARY_MARKERS
-)
+_SPECIAL_MARKERS = _PLACEHOLDER_MARKERS + _PROTOCOL_MARKERS + _BOUNDARY_MARKERS
 # Generic pipe-delimited special tokens — ASCII <|...|> and the full-width
 # <｜...｜> spelling used by DeepSeek-style templates.
 _SPECIAL_PATTERNS = (
@@ -186,13 +243,16 @@ _SPECIAL_PATTERNS = (
 class Finding:
     """One detected defect in one text."""
 
-    category: str                 # garbled | repetition | weird
-    detail: str                   # human-readable Chinese description
-    evidence: str = ""            # short snippet illustrating the defect
+    category: str  # garbled | repetition | weird
+    detail: str  # human-readable Chinese description
+    evidence: str = ""  # short snippet illustrating the defect
 
     def as_dict(self) -> dict:
-        return {"category": self.category, "detail": self.detail,
-                "evidence": self.evidence}
+        return {
+            "category": self.category,
+            "detail": self.detail,
+            "evidence": self.evidence,
+        }
 
 
 # --------------------------------------------------------------------------- #
@@ -204,9 +264,11 @@ def _is_noncharacter(cp: int) -> bool:
 
 
 def _is_private_use(cp: int) -> bool:
-    return ((0xE000 <= cp <= 0xF8FF)
-            or (0xF0000 <= cp <= 0xFFFFD)
-            or (0x100000 <= cp <= 0x10FFFD))
+    return (
+        (0xE000 <= cp <= 0xF8FF)
+        or (0xF0000 <= cp <= 0xFFFFD)
+        or (0x100000 <= cp <= 0x10FFFD)
+    )
 
 
 def _is_variation_selector(cp: int) -> bool:
@@ -281,8 +343,7 @@ def _periodic(text: str) -> Optional[tuple[int, int, float]]:
         for i in range(denom):
             if text[i] != text[i + p]:
                 mismatches += 1
-                if mismatches > budget or (i < probe
-                                           and mismatches > probe_budget):
+                if mismatches > budget or (i < probe and mismatches > probe_budget):
                     break
         else:
             return p, n // p, 1.0 - mismatches / denom
@@ -323,9 +384,11 @@ def _detect_garbled(text: str) -> Optional[Finding]:
         reasons.append(f"含 {repl} 个替换字符(U+FFFD ‘�’)")
         evidence.append(_snippet_around(text, REPLACEMENT_CHAR))
 
-    ctrl = [ch for ch in text
-            if (ord(ch) < 0x20 and ch not in _CTRL_ALLOWED)
-            or 0x7F <= ord(ch) <= 0x9F]
+    ctrl = [
+        ch
+        for ch in text
+        if (ord(ch) < 0x20 and ch not in _CTRL_ALLOWED) or 0x7F <= ord(ch) <= 0x9F
+    ]
     if ctrl:
         reasons.append(f"含 {len(ctrl)} 个不可打印控制字符")
         evidence.append(" ".join(repr(c) for c in ctrl[:8]))
@@ -342,8 +405,9 @@ def _detect_garbled(text: str) -> Optional[Finding]:
 
     if not reasons:
         return None
-    return Finding(GARBLED, "；".join(reasons),
-                   " | ".join(e for e in evidence if e)[:300])
+    return Finding(
+        GARBLED, "；".join(reasons), " | ".join(e for e in evidence if e)[:300]
+    )
 
 
 def _detect_weird(text: str) -> Optional[Finding]:
@@ -362,16 +426,18 @@ def _detect_weird(text: str) -> Optional[Finding]:
         if _is_variation_selector(cp):
             vs += 1
             continue
-        if unicodedata.category(ch).startswith("M"):   # Mn / Mc / Me
+        if unicodedata.category(ch).startswith("M"):  # Mn / Mc / Me
             combining += 1
 
     n = len(text)
     reasons: list[str] = []
     rare_total = sum(rare_hits.values())
-    if rare_total >= WEIRD_MIN or (n >= WEIRD_RATIO_MIN_LEN
-                                   and rare_total / n > WEIRD_RATIO):
-        top = "、".join(f"{k}×{v}" for k, v in
-                        sorted(rare_hits.items(), key=lambda kv: -kv[1])[:4])
+    if rare_total >= WEIRD_MIN or (
+        n >= WEIRD_RATIO_MIN_LEN and rare_total / n > WEIRD_RATIO
+    ):
+        top = "、".join(
+            f"{k}×{v}" for k, v in sorted(rare_hits.items(), key=lambda kv: -kv[1])[:4]
+        )
         reasons.append(f"含 {rare_total} 个生僻/异常字符（{top}）")
     if combining >= COMBINING_MIN and (n == 0 or combining / n > COMBINING_RATIO):
         reasons.append(f"含 {combining} 个叠加组合字符(Zalgo)")
@@ -381,10 +447,13 @@ def _detect_weird(text: str) -> Optional[Finding]:
     if not reasons:
         return None
     # evidence: the first handful of offending characters
-    offenders = "".join(ch for ch in text
-                        if _is_private_use(ord(ch))
-                        or _rare_block_label(ord(ch))
-                        or _is_variation_selector(ord(ch)))[:12]
+    offenders = "".join(
+        ch
+        for ch in text
+        if _is_private_use(ord(ch))
+        or _rare_block_label(ord(ch))
+        or _is_variation_selector(ord(ch))
+    )[:12]
     return Finding(WEIRD, "；".join(reasons), _escape_odd(offenders)[:300])
 
 
@@ -398,7 +467,7 @@ def _detect_special(text: str) -> Optional[Finding]:
     for pat in _SPECIAL_PATTERNS:
         for m in pat.finditer(text):
             token = m.group(0)
-            if token in _SPECIAL_MARKERS:      # already counted
+            if token in _SPECIAL_MARKERS:  # already counted
                 continue
             hits[token] = hits.get(token, 0) + 1
     if not hits:
@@ -407,8 +476,7 @@ def _detect_special(text: str) -> Optional[Finding]:
     total = sum(hits.values())
     top = "、".join(f"“{tok}” ×{n}" for tok, n in ranked[:5])
     evidence = " | ".join(tok for tok, _ in ranked[:8])
-    return Finding(SPECIAL, f"含协议/特殊标记 {total} 处（{top}）",
-                   evidence[:300])
+    return Finding(SPECIAL, f"含协议/特殊标记 {total} 处（{top}）", evidence[:300])
 
 
 def _detect_repetition(text: str) -> Optional[Finding]:
@@ -459,13 +527,21 @@ def detect_text(text: str) -> list[Finding]:
     if not isinstance(text, str) or not text.strip():
         return []
     findings = []
-    for detector in (_detect_garbled, _detect_weird, _detect_repetition,
-                     _detect_special):
+    for detector in (
+        _detect_garbled,
+        _detect_weird,
+        _detect_repetition,
+        _detect_special,
+    ):
         try:
             f = detector(text)
-        except Exception:                       # never let a check break a run
-            logger.warning("text_quality: detector %s failed on a %d-char text",
-                           detector.__name__, len(text), exc_info=True)
+        except Exception:  # never let a check break a run
+            logger.warning(
+                "text_quality: detector %s failed on a %d-char text",
+                detector.__name__,
+                len(text),
+                exc_info=True,
+            )
             continue
         if f:
             findings.append(f)
@@ -489,7 +565,8 @@ class TextQualityCollector:
     _checked: dict = field(default_factory=lambda: defaultdict(int))
     _flagged: dict = field(default_factory=lambda: defaultdict(int))
     _categories: dict = field(
-        default_factory=lambda: defaultdict(lambda: defaultdict(int)))
+        default_factory=lambda: defaultdict(lambda: defaultdict(int))
+    )
     _flagged_samples: set = field(default_factory=set)
     _examples: list = field(default_factory=list)
 
@@ -520,13 +597,15 @@ class TextQualityCollector:
         for f in findings:
             self._categories[source][f.category] += 1
             if len(self._examples) < self.max_examples:
-                self._examples.append({
-                    "source": source,
-                    "index": index,
-                    "category": f.category,
-                    "detail": f.detail,
-                    "evidence": f.evidence,
-                })
+                self._examples.append(
+                    {
+                        "source": source,
+                        "index": index,
+                        "category": f.category,
+                        "detail": f.detail,
+                        "evidence": f.evidence,
+                    }
+                )
 
     def summary(self) -> dict:
         sources = sorted(set(self._checked) | set(self._flagged))
@@ -568,7 +647,8 @@ def format_summary_zh(summary: Optional[dict]) -> str:
             continue
         bits = "、".join(
             f"{CATEGORY_LABELS.get(c, c)} {n} 条"
-            for c, n in sorted(cats.items(), key=lambda kv: -kv[1]))
+            for c, n in sorted(cats.items(), key=lambda kv: -kv[1])
+        )
         parts.append(f"{label}: {bits}")
     flagged = summary.get("flagged_samples")
     head = f"发现异常样本 {flagged} 条；" if flagged else "发现异常；"

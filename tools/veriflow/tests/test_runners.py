@@ -8,15 +8,25 @@ extras), ``LMEvalRunner.build_command`` (default vs verbatim model_args,
 once, tokenizer, passthrough), and ``TestRunner._run_tool`` (log teeing,
 return codes, timeouts).
 """
+
 from __future__ import annotations
 
 import os
 
-from veriflow.config import (DatasetConfig, ModelConfig, NodeConfig,
-                             SpecMethod, TestCase as VFTestCase)
-from veriflow.runners.base import (CaseResult, ToolRun, _read_tail,
-                                   append_flags,
-                                   TestRunner as VFTestRunner)
+from veriflow.config import (
+    DatasetConfig,
+    ModelConfig,
+    NodeConfig,
+    SpecMethod,
+    TestCase as VFTestCase,
+)
+from veriflow.runners.base import (
+    CaseResult,
+    ToolRun,
+    _read_tail,
+    append_flags,
+    TestRunner as VFTestRunner,
+)
 from veriflow.runners.lm_eval import LMEvalRunner
 from veriflow.runners.vllm_bench import VLLMBenchRunner
 from veriflow.runners.evalscope import EvalScopeRunner
@@ -48,39 +58,44 @@ def flag_value(cmd: list[str], flag: str):
 # VLLMBenchRunner.build_command
 # --------------------------------------------------------------------------- #
 def test_bench_basic_local():
-    cmd = _bench().build_command(_case(), MODEL,
-                                 DatasetConfig(name="ds"), BASE_SPEC, OUT)
-    assert cmd[:7] == ["vllm", "bench", "serve", "--model", "/models/m",
-                       "--dataset-name", "spec_bench"]
+    cmd = _bench().build_command(
+        _case(), MODEL, DatasetConfig(name="ds"), BASE_SPEC, OUT
+    )
+    assert cmd[:7] == [
+        "vllm",
+        "bench",
+        "serve",
+        "--model",
+        "/models/m",
+        "--dataset-name",
+        "spec_bench",
+    ]
     # no mapped concurrency anymore: without an explicit max_concurrency
     # arg the flag is absent (vllm bench's own default applies)
     assert "--max-concurrency" not in cmd
     assert "--max_concurrency" not in cmd
     assert flag_value(cmd, "--port") == "8000"
-    assert "--host" not in cmd                       # local server
+    assert "--host" not in cmd  # local server
     assert flag_value(cmd, "--result-filename") == "vllm_bench_result.json"
     assert flag_value(cmd, "--result-dir") == OUT
-    assert "--trust-remote-code" in cmd              # model default True
+    assert "--trust-remote-code" in cmd  # model default True
 
 
 def test_bench_served_model_name_preferred():
     m = ModelConfig(name="m", path="/models/m", served_model_name="smn")
-    cmd = _bench().build_command(_case(), m, DatasetConfig(name="ds"),
-                                 BASE_SPEC, OUT)
+    cmd = _bench().build_command(_case(), m, DatasetConfig(name="ds"), BASE_SPEC, OUT)
     assert flag_value(cmd, "--model") == "smn"
 
 
 def test_bench_no_model_when_unknown():
-    m = ModelConfig(name="m", path="", served_model_name="",
-                    trust_remote_code=False)
-    cmd = _bench().build_command(_case(), m, DatasetConfig(name="ds"),
-                                 BASE_SPEC, OUT)
+    m = ModelConfig(name="m", path="", served_model_name="", trust_remote_code=False)
+    cmd = _bench().build_command(_case(), m, DatasetConfig(name="ds"), BASE_SPEC, OUT)
     assert "--model" not in cmd
     assert "--trust-remote-code" not in cmd
 
 
 def test_bench_dataset_name_default_and_override():
-    ds = DatasetConfig(name="myds")             # no dataset_name
+    ds = DatasetConfig(name="myds")  # no dataset_name
     cmd = _bench().build_command(_case(), MODEL, ds, BASE_SPEC, OUT)
     assert flag_value(cmd, "--dataset-name") == "spec_bench"
     ds2 = DatasetConfig(name="myds", dataset_name="random")
@@ -92,10 +107,8 @@ def test_bench_explicit_args_and_limit_dedup():
     """An explicit num_prompts in vllm_bench_args suppresses the `limit`
     fallback (the CLI --limit landing spot) — no duplicate flag;
     max_concurrency is pure block content, dash spelling included."""
-    case = _case(vllm_bench_args={"max_concurrency": 2, "num-prompts": 8},
-                 limit=99)
-    cmd = _bench().build_command(case, MODEL, DatasetConfig(name="ds"),
-                                 BASE_SPEC, OUT)
+    case = _case(vllm_bench_args={"max_concurrency": 2, "num-prompts": 8}, limit=99)
+    cmd = _bench().build_command(case, MODEL, DatasetConfig(name="ds"), BASE_SPEC, OUT)
     assert cmd.count("--num-prompts") + cmd.count("--num_prompts") == 1
     assert cmd.count("--max-concurrency") + cmd.count("--max_concurrency") == 1
     assert flag_value(cmd, "--max_concurrency") == "2"
@@ -107,15 +120,15 @@ def test_bench_request_rate_arg_passthrough():
     verbatim, and nothing else adds a concurrency cap; an explicit
     max_concurrency still passes (the user asked for it)."""
     case = _case(vllm_bench_args={"request_rate": 5})
-    cmd = _bench().build_command(case, MODEL, DatasetConfig(name="ds"),
-                                 BASE_SPEC, OUT)
+    cmd = _bench().build_command(case, MODEL, DatasetConfig(name="ds"), BASE_SPEC, OUT)
     assert flag_value(cmd, "--request_rate") == "5"
     assert "--max-concurrency" not in cmd
     assert "--max_concurrency" not in cmd
 
     case2 = _case(vllm_bench_args={"request_rate": 5, "max_concurrency": 3})
-    cmd2 = _bench().build_command(case2, MODEL, DatasetConfig(name="ds"),
-                                  BASE_SPEC, OUT)
+    cmd2 = _bench().build_command(
+        case2, MODEL, DatasetConfig(name="ds"), BASE_SPEC, OUT
+    )
     assert flag_value(cmd2, "--max_concurrency") == "3"
 
 
@@ -126,43 +139,52 @@ def test_bench_num_prompts_sources():
 
     def np(**kw):
         case = _case(**kw)
-        cmd = _bench().build_command(case, MODEL, DatasetConfig(name="ds"),
-                                     BASE_SPEC, OUT)
+        cmd = _bench().build_command(
+            case, MODEL, DatasetConfig(name="ds"), BASE_SPEC, OUT
+        )
         # last occurrence wins across both spellings (argparse semantics)
-        vals = [cmd[i + 1] for i, t in enumerate(cmd)
-                if t in ("--num-prompts", "--num_prompts")]
+        vals = [
+            cmd[i + 1]
+            for i, t in enumerate(cmd)
+            if t in ("--num-prompts", "--num_prompts")
+        ]
         return vals[-1] if vals else None
 
     assert np(vllm_bench_args={"num_prompts": 16}) == "16"  # explicit arg
     assert np(vllm_bench_args={"num-prompts": 16}) == "16"  # either spelling
-    assert np(limit=8) == "8"              # CLI --limit fallback
-    assert np() is None                    # nothing set -> flag omitted
+    assert np(limit=8) == "8"  # CLI --limit fallback
+    assert np() is None  # nothing set -> flag omitted
 
 
 def test_bench_remote_node_gets_host_flag():
-    cmd = _bench(REMOTE).build_command(_case(), MODEL, DatasetConfig(name="ds"),
-                                       BASE_SPEC, OUT)
+    cmd = _bench(REMOTE).build_command(
+        _case(), MODEL, DatasetConfig(name="ds"), BASE_SPEC, OUT
+    )
     assert flag_value(cmd, "--host") == "192.168.1.5"
 
 
 def test_bench_save_false_omits_result_flags():
-    cmd = _bench().build_command(_case(), MODEL, DatasetConfig(name="ds"),
-                                 BASE_SPEC, OUT, save=False)
+    cmd = _bench().build_command(
+        _case(), MODEL, DatasetConfig(name="ds"), BASE_SPEC, OUT, save=False
+    )
     assert "--save-result" not in cmd
     assert "--result-dir" not in cmd
 
 
 def test_bench_spec_bench_extras():
-    ds = DatasetConfig(name="sb", dataset_name="spec_bench",
-                       dataset_category="math", spec_bench_output_len=256)
+    ds = DatasetConfig(
+        name="sb",
+        dataset_name="spec_bench",
+        dataset_category="math",
+        spec_bench_output_len=256,
+    )
     cmd = _bench().build_command(_case(), MODEL, ds, BASE_SPEC, OUT)
     assert flag_value(cmd, "--spec-bench-category") == "math"
     assert flag_value(cmd, "--spec-bench-output-len") == "256"
     # non-spec_bench datasets never get them
-    cmd2 = _bench().build_command(_case(), MODEL,
-                                  DatasetConfig(name="ds",
-                                                dataset_name="random"),
-                                  BASE_SPEC, OUT)
+    cmd2 = _bench().build_command(
+        _case(), MODEL, DatasetConfig(name="ds", dataset_name="random"), BASE_SPEC, OUT
+    )
     assert "--spec-bench-category" not in cmd2
 
 
@@ -174,20 +196,33 @@ def test_bench_relative_dataset_path_absolutized():
 
 
 def test_bench_arg_value_forms():
-    case = _case(vllm_bench_args={"ignore_eos": True, "seed": None,
-                                  "percentile_metrics": "ttft,tpot"})
-    cmd = _bench().build_command(case, MODEL, DatasetConfig(name="ds"),
-                                 BASE_SPEC, OUT)
-    assert "--ignore_eos" in cmd                # True -> bare flag
-    assert "--seed" not in cmd                  # None -> skipped
+    case = _case(
+        vllm_bench_args={
+            "ignore_eos": True,
+            "seed": None,
+            "percentile_metrics": "ttft,tpot",
+        }
+    )
+    cmd = _bench().build_command(case, MODEL, DatasetConfig(name="ds"), BASE_SPEC, OUT)
+    assert "--ignore_eos" in cmd  # True -> bare flag
+    assert "--seed" not in cmd  # None -> skipped
     assert flag_value(cmd, "--percentile_metrics") == "ttft,tpot"
 
 
 def test_append_flags_value_forms():
     cmd = []
-    append_flags(cmd, {"on": True, "off": False, "nul": None, "num": 5,
-                       "--raw": "x", "max_tokens": 3},
-                 skip={"num"})
+    append_flags(
+        cmd,
+        {
+            "on": True,
+            "off": False,
+            "nul": None,
+            "num": 5,
+            "--raw": "x",
+            "max_tokens": 3,
+        },
+        skip={"num"},
+    )
     # True -> bare flag; False/None -> skipped; skipped keys left out;
     # underscores -> dashes by default; --prefixed keys pass through.
     assert cmd == ["--on", "--raw", "x", "--max-tokens", "3"]
@@ -199,8 +234,9 @@ def test_append_flags_value_forms():
 def test_lm_eval_default_model_args():
     runner = LMEvalRunner(LOCAL, "http://127.0.0.1:8000", 8000)
     ds = DatasetConfig(name="gsm8k", lm_eval_task="gsm8k", num_fewshot=5)
-    cmd = runner.build_command(_case(test_tool="lm_eval"), MODEL, ds,
-                               BASE_SPEC, "/tmp/lmout")
+    cmd = runner.build_command(
+        _case(test_tool="lm_eval"), MODEL, ds, BASE_SPEC, "/tmp/lmout"
+    )
     assert cmd[:4] == ["lm_eval", "run", "--model", "local-completions"]
     margs = flag_value(cmd, "--model_args")
     assert "model=/models/m" in margs
@@ -217,44 +253,59 @@ def test_lm_eval_default_model_args():
 def test_lm_eval_verbatim_model_args_with_base_url_placeholder():
     runner = LMEvalRunner(LOCAL, "http://127.0.0.1:8000", 8000)
     ds = DatasetConfig(
-        name="gsm8k", lm_eval_task="gsm8k",
-        lm_eval_model_args=("model=Qwen/Qwen3-0.6B,base_url={base_url},"
-                            "tokenized_requests=False"))
-    cmd = runner.build_command(_case(test_tool="lm_eval"), MODEL, ds,
-                               BASE_SPEC, "/tmp/lmout")
+        name="gsm8k",
+        lm_eval_task="gsm8k",
+        lm_eval_model_args=(
+            "model=Qwen/Qwen3-0.6B,base_url={base_url},tokenized_requests=False"
+        ),
+    )
+    cmd = runner.build_command(
+        _case(test_tool="lm_eval"), MODEL, ds, BASE_SPEC, "/tmp/lmout"
+    )
     margs = flag_value(cmd, "--model_args")
-    assert margs == ("model=Qwen/Qwen3-0.6B,"
-                     "base_url=http://127.0.0.1:8000/v1/completions,"
-                     "tokenized_requests=False")
+    assert margs == (
+        "model=Qwen/Qwen3-0.6B,"
+        "base_url=http://127.0.0.1:8000/v1/completions,"
+        "tokenized_requests=False"
+    )
 
 
 def test_lm_eval_limit_and_gen_kwargs():
     runner = LMEvalRunner(LOCAL, "http://127.0.0.1:8000", 8000)
-    ds = DatasetConfig(name="t", lm_eval_task="t", limit=20,
-                       gen_kwargs="temperature=0")
+    ds = DatasetConfig(name="t", lm_eval_task="t", limit=20, gen_kwargs="temperature=0")
     # case limit wins over the dataset limit
-    cmd = runner.build_command(_case(test_tool="lm_eval", limit=8), MODEL,
-                               ds, BASE_SPEC, "/tmp/lmout")
+    cmd = runner.build_command(
+        _case(test_tool="lm_eval", limit=8), MODEL, ds, BASE_SPEC, "/tmp/lmout"
+    )
     assert flag_value(cmd, "--limit") == "8"
     assert flag_value(cmd, "--gen_kwargs") == "temperature=0"
     # no case limit -> dataset limit
-    cmd2 = runner.build_command(_case(test_tool="lm_eval"), MODEL, ds,
-                                BASE_SPEC, "/tmp/lmout")
+    cmd2 = runner.build_command(
+        _case(test_tool="lm_eval"), MODEL, ds, BASE_SPEC, "/tmp/lmout"
+    )
     assert flag_value(cmd2, "--limit") == "20"
     # neither -> no flag
     ds2 = DatasetConfig(name="t", lm_eval_task="t")
-    cmd3 = runner.build_command(_case(test_tool="lm_eval"), MODEL, ds2,
-                                BASE_SPEC, "/tmp/lmout")
+    cmd3 = runner.build_command(
+        _case(test_tool="lm_eval"), MODEL, ds2, BASE_SPEC, "/tmp/lmout"
+    )
     assert "--limit" not in cmd3
 
 
 def test_lm_eval_remote_url_and_no_log_samples():
     runner = LMEvalRunner(REMOTE, "http://192.168.1.5:8000", 8000)
     ds = DatasetConfig(name="t", lm_eval_task="t")
-    cmd = runner.build_command(_case(test_tool="lm_eval"), MODEL, ds,
-                               BASE_SPEC, "/tmp/lmout", log_samples=False)
-    assert "base_url=http://192.168.1.5:8000/v1/completions" in \
-        flag_value(cmd, "--model_args")
+    cmd = runner.build_command(
+        _case(test_tool="lm_eval"),
+        MODEL,
+        ds,
+        BASE_SPEC,
+        "/tmp/lmout",
+        log_samples=False,
+    )
+    assert "base_url=http://192.168.1.5:8000/v1/completions" in flag_value(
+        cmd, "--model_args"
+    )
     assert "--log_samples" not in cmd
 
 
@@ -263,16 +314,30 @@ def test_lm_eval_remote_url_and_no_log_samples():
 # --------------------------------------------------------------------------- #
 def test_perf_basic_defaults():
     runner = EvalScopePerfRunner(LOCAL, "http://127.0.0.1:8000", 8000)
-    cmd = runner.build_command(_case(test_tool="evalscope_perf"), MODEL,
-                               DatasetConfig(name="d"), BASE_SPEC,
-                               "/tmp/pout", derive=False)
-    assert cmd[:12] == ["evalscope", "perf", "--model", "/models/m",
-                        "--api", "openai",
-                        "--url", "http://127.0.0.1:8000/v1",
-                        "--api-key", "EMPTY",
-                        "--dataset", "openqa"]
-    assert flag_value(cmd, "--number") == "8"      # default num_prompts
-    assert flag_value(cmd, "--parallel") == "1"    # default concurrency
+    cmd = runner.build_command(
+        _case(test_tool="evalscope_perf"),
+        MODEL,
+        DatasetConfig(name="d"),
+        BASE_SPEC,
+        "/tmp/pout",
+        derive=False,
+    )
+    assert cmd[:12] == [
+        "evalscope",
+        "perf",
+        "--model",
+        "/models/m",
+        "--api",
+        "openai",
+        "--url",
+        "http://127.0.0.1:8000/v1",
+        "--api-key",
+        "EMPTY",
+        "--dataset",
+        "openqa",
+    ]
+    assert flag_value(cmd, "--number") == "8"  # default num_prompts
+    assert flag_value(cmd, "--parallel") == "1"  # default concurrency
     assert flag_value(cmd, "--tokenizer-path") == "/models/m"
     assert "--no-timestamp" in cmd
 
@@ -284,39 +349,57 @@ def test_perf_load_knob_blocks_and_single_emission():
     two-tail path emitted a duplicate flag when both levels set a key)."""
     runner = EvalScopePerfRunner(LOCAL, "http://127.0.0.1:8000", 8000)
     ds = DatasetConfig(name="d", evalscope_perf_args={"number": 5})
-    case = _case(test_tool="evalscope_perf",
-                 evalscope_perf_args={"number": 4, "parallel": 2})
-    cmd = runner.build_command(case, MODEL, ds, BASE_SPEC, "/tmp/pout",
-                               derive=False)
-    assert cmd.count("--number") == 1         # both levels set it — one flag
+    case = _case(
+        test_tool="evalscope_perf", evalscope_perf_args={"number": 4, "parallel": 2}
+    )
+    cmd = runner.build_command(case, MODEL, ds, BASE_SPEC, "/tmp/pout", derive=False)
+    assert cmd.count("--number") == 1  # both levels set it — one flag
     assert flag_value(cmd, "--number") == "4"  # case wins
     assert cmd.count("--parallel") == 1
     assert flag_value(cmd, "--parallel") == "2"
 
     # dataset level alone
-    cmd2 = runner.build_command(_case(test_tool="evalscope_perf"), MODEL, ds,
-                                BASE_SPEC, "/tmp/pout", derive=False)
+    cmd2 = runner.build_command(
+        _case(test_tool="evalscope_perf"),
+        MODEL,
+        ds,
+        BASE_SPEC,
+        "/tmp/pout",
+        derive=False,
+    )
     assert flag_value(cmd2, "--number") == "5"
-    assert flag_value(cmd2, "--parallel") == "1"    # default
+    assert flag_value(cmd2, "--parallel") == "1"  # default
 
     # `limit` (the CLI --limit landing spot) feeds number when no block
     # sets one
-    cmd3 = runner.build_command(_case(test_tool="evalscope_perf", limit=16),
-                                MODEL, DatasetConfig(name="d"), BASE_SPEC,
-                                "/tmp/pout", derive=False)
+    cmd3 = runner.build_command(
+        _case(test_tool="evalscope_perf", limit=16),
+        MODEL,
+        DatasetConfig(name="d"),
+        BASE_SPEC,
+        "/tmp/pout",
+        derive=False,
+    )
     assert flag_value(cmd3, "--number") == "16"
 
 
 def test_perf_plugin_and_tokenizer():
     runner = EvalScopePerfRunner(LOCAL, "http://127.0.0.1:8000", 8000)
     ds = DatasetConfig(name="d", evalscope_perf_dataset="custom")
-    cmd = runner.build_command(_case(test_tool="evalscope_perf"), MODEL, ds,
-                               BASE_SPEC, "/tmp/pout", derive=False)
+    cmd = runner.build_command(
+        _case(test_tool="evalscope_perf"),
+        MODEL,
+        ds,
+        BASE_SPEC,
+        "/tmp/pout",
+        derive=False,
+    )
     assert flag_value(cmd, "--dataset") == "custom"
     # no model path (external server, no local copy) -> no tokenizer flag
     m = ModelConfig(name="m", path="", served_model_name="smn")
-    cmd2 = runner.build_command(_case(test_tool="evalscope_perf"), m, ds,
-                                BASE_SPEC, "/tmp/pout", derive=False)
+    cmd2 = runner.build_command(
+        _case(test_tool="evalscope_perf"), m, ds, BASE_SPEC, "/tmp/pout", derive=False
+    )
     assert "--tokenizer-path" not in cmd2
     assert flag_value(cmd2, "--model") == "smn"
 
@@ -325,17 +408,18 @@ def test_perf_passthrough_underscores_to_dashes(tmp_path):
     corpus = tmp_path / "q.jsonl"
     corpus.write_text('{"question": "hi"}\n')
     runner = EvalScopePerfRunner(LOCAL, "http://127.0.0.1:8000", 8000)
-    ds = DatasetConfig(name="d", dataset_path=str(corpus),
-                       evalscope_perf_args={"max_tokens": 100})
-    case = _case(test_tool="evalscope_perf",
-                 evalscope_perf_args={"few_shot_num": 2, "stream": True,
-                                      "skip": False})
-    cmd = runner.build_command(case, MODEL, ds, BASE_SPEC, "/tmp/pout",
-                               derive=False)
+    ds = DatasetConfig(
+        name="d", dataset_path=str(corpus), evalscope_perf_args={"max_tokens": 100}
+    )
+    case = _case(
+        test_tool="evalscope_perf",
+        evalscope_perf_args={"few_shot_num": 2, "stream": True, "skip": False},
+    )
+    cmd = runner.build_command(case, MODEL, ds, BASE_SPEC, "/tmp/pout", derive=False)
     assert flag_value(cmd, "--max-tokens") == "100"
     assert flag_value(cmd, "--few-shot-num") == "2"
-    assert "--stream" in cmd                     # True -> bare flag
-    assert "--skip" not in cmd                   # False -> skipped
+    assert "--stream" in cmd  # True -> bare flag
+    assert "--skip" not in cmd  # False -> skipped
     assert flag_value(cmd, "--dataset-path") == str(corpus)
 
 
@@ -348,33 +432,34 @@ ONLINE = "https://api.example.com/compatible-mode/v1"
 def test_bench_online_base_url_flag():
     """bench targets --base-url (one trailing /v1 stripped — bench appends
     its --endpoint itself) instead of --host/--port."""
-    runner = VLLMBenchRunner(LOCAL, ONLINE, 443,
-                             api_base_url=ONLINE, api_key="sk-x")
+    runner = VLLMBenchRunner(LOCAL, ONLINE, 443, api_base_url=ONLINE, api_key="sk-x")
     model = ModelConfig(name="m", path="", served_model_name="deepseek-chat")
-    cmd = runner.build_command(_case(), model, DatasetConfig(name="ds"),
-                               BASE_SPEC, OUT)
-    assert flag_value(cmd, "--base-url") == \
-        "https://api.example.com/compatible-mode"
+    cmd = runner.build_command(_case(), model, DatasetConfig(name="ds"), BASE_SPEC, OUT)
+    assert flag_value(cmd, "--base-url") == "https://api.example.com/compatible-mode"
     assert "--port" not in cmd and "--host" not in cmd
     assert flag_value(cmd, "--model") == "deepseek-chat"
 
 
 def test_bench_online_base_url_without_v1_kept_verbatim():
-    runner = VLLMBenchRunner(LOCAL, "https://api.deepseek.com", 443,
-                             api_base_url="https://api.deepseek.com")
-    cmd = runner.build_command(_case(), MODEL, DatasetConfig(name="ds"),
-                               BASE_SPEC, OUT)
+    runner = VLLMBenchRunner(
+        LOCAL, "https://api.deepseek.com", 443, api_base_url="https://api.deepseek.com"
+    )
+    cmd = runner.build_command(_case(), MODEL, DatasetConfig(name="ds"), BASE_SPEC, OUT)
     assert flag_value(cmd, "--base-url") == "https://api.deepseek.com"
     assert "--port" not in cmd
 
 
 def test_evalscope_online_api_url_and_key():
-    runner = EvalScopeRunner(LOCAL, ONLINE, 443,
-                             api_base_url=ONLINE, api_key="sk-x")
+    runner = EvalScopeRunner(LOCAL, ONLINE, 443, api_base_url=ONLINE, api_key="sk-x")
     model = ModelConfig(name="m", path="", served_model_name="deepseek-chat")
-    cmd = runner.build_command(_case(test_tool="evalscope"), model,
-                               DatasetConfig(name="gsm8k"), BASE_SPEC, OUT,
-                               download=False)
+    cmd = runner.build_command(
+        _case(test_tool="evalscope"),
+        model,
+        DatasetConfig(name="gsm8k"),
+        BASE_SPEC,
+        OUT,
+        download=False,
+    )
     assert flag_value(cmd, "--api-url") == ONLINE
     assert flag_value(cmd, "--api-key") == "sk-x"
     assert flag_value(cmd, "--model") == "deepseek-chat"
@@ -385,34 +470,42 @@ def test_evalscope_online_api_url_and_key():
 
 
 def test_evalscope_perf_online_url_and_key():
-    runner = EvalScopePerfRunner(LOCAL, ONLINE, 443,
-                                 api_base_url=ONLINE, api_key="sk-x")
+    runner = EvalScopePerfRunner(
+        LOCAL, ONLINE, 443, api_base_url=ONLINE, api_key="sk-x"
+    )
     model = ModelConfig(name="m", path="", served_model_name="deepseek-chat")
-    cmd = runner.build_command(_case(test_tool="evalscope_perf"), model,
-                               DatasetConfig(name="d"), BASE_SPEC, OUT,
-                               derive=False)
+    cmd = runner.build_command(
+        _case(test_tool="evalscope_perf"),
+        model,
+        DatasetConfig(name="d"),
+        BASE_SPEC,
+        OUT,
+        derive=False,
+    )
     assert flag_value(cmd, "--url") == ONLINE
     assert flag_value(cmd, "--api-key") == "sk-x"
 
 
 def test_lm_eval_online_completions_url_and_served_model():
-    runner = LMEvalRunner(LOCAL, ONLINE, 443,
-                          api_base_url=ONLINE, api_key="sk-x")
-    model = ModelConfig(name="m", path="/models/local",
-                        served_model_name="deepseek-chat")
+    runner = LMEvalRunner(LOCAL, ONLINE, 443, api_base_url=ONLINE, api_key="sk-x")
+    model = ModelConfig(
+        name="m", path="/models/local", served_model_name="deepseek-chat"
+    )
     ds = DatasetConfig(name="t", lm_eval_task="t")
-    cmd = runner.build_command(_case(test_tool="lm_eval"), model, ds,
-                               BASE_SPEC, "/tmp/lmout")
+    cmd = runner.build_command(
+        _case(test_tool="lm_eval"), model, ds, BASE_SPEC, "/tmp/lmout"
+    )
     margs = flag_value(cmd, "--model_args")
-    assert "model=deepseek-chat" in margs          # served name preferred
+    assert "model=deepseek-chat" in margs  # served name preferred
     assert f"base_url={ONLINE}/completions" in margs
 
 
 def test_runner_api_key_env_and_redact():
     runner = VFTestRunner(LOCAL, ONLINE, api_key="sk-secret")
     assert runner.env.get("OPENAI_API_KEY") == "sk-secret"
-    masked = runner.redact(["--api-key", "sk-secret", "--model",
-                            "prefix-sk-secret-suffix"])
+    masked = runner.redact(
+        ["--api-key", "sk-secret", "--model", "prefix-sk-secret-suffix"]
+    )
     assert masked == ["--api-key", "***", "--model", "prefix-***-suffix"]
     # no token configured -> plain (copied) command
     plain = VFTestRunner(LOCAL, ONLINE)
@@ -437,8 +530,8 @@ def test_run_tool_success_and_log_header(tmp_path):
     assert isinstance(run, ToolRun)
     assert run.returncode == 0
     log = open(run.log_path, encoding="utf-8").read()
-    assert log.startswith("\n=====")               # header with timestamp
-    assert "$ true" in log                         # + the command line
+    assert log.startswith("\n=====")  # header with timestamp
+    assert "$ true" in log  # + the command line
     assert os.path.basename(run.log_path) == "base.log"
 
 
@@ -454,8 +547,8 @@ def test_run_tool_timeout_returns_none_and_keeps_log(tmp_path):
     log; everything printed before the kill is preserved."""
     runner = VFTestRunner(LOCAL, "http://127.0.0.1:8000")
     run = runner._run_tool(
-        ["bash", "-c", "echo before-timeout; sleep 30"], str(tmp_path),
-        timeout=1)
+        ["bash", "-c", "echo before-timeout; sleep 30"], str(tmp_path), timeout=1
+    )
     assert run.returncode is None
     assert "before-timeout" in run.output
     assert "timed out after 1s" in run.output
@@ -465,9 +558,8 @@ def test_run_tool_appends_across_invocations(tmp_path):
     runner = VFTestRunner(LOCAL, "http://127.0.0.1:8000")
     runner._run_tool(["true"], str(tmp_path))
     runner._run_tool(["true"], str(tmp_path))
-    log = open(os.path.join(str(tmp_path), "base.log"),
-               encoding="utf-8").read()
-    assert log.count("veriflow base run") == 2     # two headers
+    log = open(os.path.join(str(tmp_path), "base.log"), encoding="utf-8").read()
+    assert log.count("veriflow base run") == 2  # two headers
 
 
 def test_case_result_defaults():
@@ -500,11 +592,13 @@ class _FakeTime:
     @staticmethod
     def localtime(ts):
         import time as _t
+
         return _t.localtime(ts)
 
     @staticmethod
     def strftime(fmt, lt):
         import time as _t
+
         return _t.strftime(fmt, lt)
 
 
@@ -517,23 +611,26 @@ def _run_long_stability(monkeypatch, tmp_path, **case_kw):
     cases = []
 
     class FakeInner:
-        def __init__(self, node, base_url, port, api_base_url=None,
-                     api_key=None):
+        def __init__(self, node, base_url, port, api_base_url=None, api_key=None):
             pass
 
-        def run(self, case, model_config, dataset_config, spec_method,
-                output_dir):
+        def run(self, case, model_config, dataset_config, spec_method, output_dir):
             cases.append(case)
-            clock.now += 60.0            # each iteration "takes" a minute
-            return CaseResult(case_name=case.name, tool="vllm_bench",
-                              raw={"completed": 8}, duration_s=60.0)
+            clock.now += 60.0  # each iteration "takes" a minute
+            return CaseResult(
+                case_name=case.name,
+                tool="vllm_bench",
+                raw={"completed": 8},
+                duration_s=60.0,
+            )
 
     monkeypatch.setattr(ls, "VLLMBenchRunner", FakeInner)
     monkeypatch.setattr(ls, "time", clock)
     case = _case(test_tool="long_stability", duration_hours=0.1, **case_kw)
     runner = ls.LongStabilityRunner(LOCAL, "http://127.0.0.1:8000", 8000)
-    res = runner.run(case, MODEL, DatasetConfig(name="random"), BASE_SPEC,
-                     str(tmp_path))
+    res = runner.run(
+        case, MODEL, DatasetConfig(name="random"), BASE_SPEC, str(tmp_path)
+    )
     return cases, res
 
 
@@ -554,21 +651,22 @@ def test_long_stability_explicit_seed_is_the_base(monkeypatch, tmp_path):
     args pass through untouched, and the injected seed is the only
     seed-spelled key (no duplicate --seed flags on the command line)."""
     cases, _ = _run_long_stability(
-        monkeypatch, tmp_path,
-        vllm_bench_args={"seed": 42, "random_input_len": 256})
-    assert [s.vllm_bench_args["seed"] for s in cases] == \
-        [42, 43, 44, 45, 46, 47]
+        monkeypatch, tmp_path, vllm_bench_args={"seed": 42, "random_input_len": 256}
+    )
+    assert [s.vllm_bench_args["seed"] for s in cases] == [42, 43, 44, 45, 46, 47]
     for s in cases:
         assert s.vllm_bench_args["random_input_len"] == 256
-        seed_keys = [k for k in s.vllm_bench_args
-                     if str(k).lstrip("-").replace("-", "_") == "seed"]
+        seed_keys = [
+            k
+            for k in s.vllm_bench_args
+            if str(k).lstrip("-").replace("-", "_") == "seed"
+        ]
         assert seed_keys == ["seed"]
 
 
 def test_long_stability_dashed_seed_spelling_replaced(monkeypatch, tmp_path):
     """A dashed spelling (``--seed``) is still recognized as the base and is
     replaced by the canonical injected key, never left alongside it."""
-    cases, _ = _run_long_stability(
-        monkeypatch, tmp_path, vllm_bench_args={"--seed": 7})
+    cases, _ = _run_long_stability(monkeypatch, tmp_path, vllm_bench_args={"--seed": 7})
     assert [s.vllm_bench_args["seed"] for s in cases][:2] == [7, 8]
     assert all("--seed" not in s.vllm_bench_args for s in cases)

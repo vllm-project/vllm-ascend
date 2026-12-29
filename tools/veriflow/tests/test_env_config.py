@@ -18,6 +18,7 @@ Run from the repo root with pytest (the whole suite, this file included):
 This file stays stdlib-unittest-compatible, so it also runs alone:
     python3 tests/test_env_config.py
 """
+
 from __future__ import annotations
 
 import os
@@ -31,10 +32,10 @@ from unittest import mock
 # Make `veriflow` importable no matter where the test is launched from.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from veriflow import config as config_mod                     # noqa: E402
-import veriflow.env_utils as env_utils                        # noqa: E402
-from veriflow.config import NodeConfig, load_config           # noqa: E402
-from veriflow.env_utils import (                              # noqa: E402
+from veriflow import config as config_mod  # noqa: E402
+import veriflow.env_utils as env_utils  # noqa: E402
+from veriflow.config import NodeConfig, load_config  # noqa: E402
+from veriflow.env_utils import (  # noqa: E402
     _merge_no_proxy,
     build_remote_env_exports,
     resolve_node_env,
@@ -45,7 +46,8 @@ from veriflow.env_utils import (                              # noqa: E402
 def _load_yaml(text: str):
     """Load a config from an in-memory YAML string (temp file)."""
     with tempfile.NamedTemporaryFile(
-            "w", suffix=".yaml", delete=False, encoding="utf-8") as f:
+        "w", suffix=".yaml", delete=False, encoding="utf-8"
+    ) as f:
         f.write(textwrap.dedent(text))
         path = f.name
     try:
@@ -88,8 +90,7 @@ class EnvVarConfigTests(_EnvIsolatedTestCase):
         """)
         node = cfg.projects[0].nodes["local"]
         self.assertEqual(node.env["HCCL_OP_EXPANSION_MODE"], "AIV")
-        self.assertEqual(node.env["PYTORCH_NPU_ALLOC_CONF"],
-                         "expandable_segments:True")
+        self.assertEqual(node.env["PYTORCH_NPU_ALLOC_CONF"], "expandable_segments:True")
 
     def test_flat_env_vars_on_every_node(self):
         """Shared env vars reach every defined node, local or remote."""
@@ -104,8 +105,9 @@ class EnvVarConfigTests(_EnvIsolatedTestCase):
                 host: 192.168.1.2
         """)
         for name in ("local", "box2"):
-            self.assertEqual(cfg.projects[0].nodes[name].env
-                             ["HCCL_OP_EXPANSION_MODE"], "AIV")
+            self.assertEqual(
+                cfg.projects[0].nodes[name].env["HCCL_OP_EXPANSION_MODE"], "AIV"
+            )
 
     def test_nested_vars_form_still_works(self):
         """The pre-existing env.vars nesting keeps working unchanged."""
@@ -133,8 +135,7 @@ class EnvVarConfigTests(_EnvIsolatedTestCase):
         """)
         node = cfg.projects[0].nodes["local"]
         self.assertEqual(node.env["ONLY_FLAT"], "1")
-        self.assertEqual(node.env["PYTORCH_NPU_ALLOC_CONF"],
-                         "expandable_segments:True")
+        self.assertEqual(node.env["PYTORCH_NPU_ALLOC_CONF"], "expandable_segments:True")
         # env.vars entry wins over the flat key
         self.assertEqual(node.env["HCCL_OP_EXPANSION_MODE"], "NOVALUE")
 
@@ -235,20 +236,19 @@ class EnvVarConfigTests(_EnvIsolatedTestCase):
               box2:
                 host: 192.168.1.2      # no env of its own
         """)
-        self.assertEqual(cfg.env["ascend_scripts"],
-                         ["/opt/cann/setenv.bash"])
+        self.assertEqual(cfg.env["ascend_scripts"], ["/opt/cann/setenv.bash"])
         self.assertEqual(cfg.env["vars"], {"FOO": "shared", "BAR": "shared"})
         # only the effective overrides — shared-equal values are dropped,
         # and a node with nothing of its own has no entry at all
-        self.assertEqual(cfg.env["node_env"],
-                         {"local": {"FOO": "node", "BAZ": "only-here"}})
+        self.assertEqual(
+            cfg.env["node_env"], {"local": {"FOO": "node", "BAZ": "only-here"}}
+        )
 
     def test_no_env_block_leaves_config_env_empty(self):
         cfg = _load_yaml("""
             name: envtest
         """)
-        self.assertEqual(cfg.env, {"ascend_scripts": [], "vars": {},
-                                   "node_env": {}})
+        self.assertEqual(cfg.env, {"ascend_scripts": [], "vars": {}, "node_env": {}})
 
     def test_shared_env_applied_to_process_environ(self):
         """Export equivalence: load_config exports the vars into os.environ
@@ -302,8 +302,9 @@ class AscendScriptsTests(_EnvIsolatedTestCase):
             env:
               ascend_scripts: /usr/local/Ascend/cann-8.5.0/set_env.sh
         """)
-        self.assertEqual(config_mod.ASCEND_ENV_SCRIPTS,
-                         ["/usr/local/Ascend/cann-8.5.0/set_env.sh"])
+        self.assertEqual(
+            config_mod.ASCEND_ENV_SCRIPTS, ["/usr/local/Ascend/cann-8.5.0/set_env.sh"]
+        )
 
     def test_bad_type_raises(self):
         """A non-string/non-list ascend_scripts fails loudly."""
@@ -323,8 +324,7 @@ class AscendScriptsTests(_EnvIsolatedTestCase):
             env:
               ascend_scripts: [/some/other/set_env.sh]
         """)
-        self.assertEqual(config_mod.ASCEND_ENV_SCRIPTS,
-                         ["/some/other/set_env.sh"])
+        self.assertEqual(config_mod.ASCEND_ENV_SCRIPTS, ["/some/other/set_env.sh"])
         _load_yaml("""
             name: envtest2
         """)
@@ -420,6 +420,7 @@ class EnvApplyTests(_EnvIsolatedTestCase):
         serve node is remote (the runner's env is the local machine's —
         os.environ, into which load_config exported the shared vars)."""
         from veriflow.runners.vllm_bench import VLLMBenchRunner
+
         cfg = _load_yaml("""
             name: envtest
             env:
@@ -429,11 +430,13 @@ class EnvApplyTests(_EnvIsolatedTestCase):
               box2:
                 host: 192.168.1.2
         """)
-        runner = VLLMBenchRunner(cfg.projects[0].nodes["box2"],
-                                 "http://192.168.1.2:8000", 8000)
+        runner = VLLMBenchRunner(
+            cfg.projects[0].nodes["box2"], "http://192.168.1.2:8000", 8000
+        )
         self.assertEqual(runner.env["HCCL_OP_EXPANSION_MODE"], "AIV")
-        self.assertEqual(runner.env["PYTORCH_NPU_ALLOC_CONF"],
-                         "expandable_segments:True")
+        self.assertEqual(
+            runner.env["PYTORCH_NPU_ALLOC_CONF"], "expandable_segments:True"
+        )
 
     def test_remote_env_exports_string(self):
         """Remote nodes get `export K='V'; ...` over SSH (shlex-quoted)."""
@@ -448,14 +451,12 @@ class EnvApplyTests(_EnvIsolatedTestCase):
         """)
         exports = build_remote_env_exports(cfg.projects[0].nodes["box2"])
         self.assertIn("export HCCL_OP_EXPANSION_MODE=AIV", exports)
-        self.assertIn("export PYTORCH_NPU_ALLOC_CONF="
-                      "expandable_segments:True", exports)
+        self.assertIn("export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True", exports)
         self.assertTrue(exports.rstrip().endswith(";"))
         # A value with spaces is shell-quoted
         node = cfg.projects[0].nodes["box2"]
         node.env["SPACY"] = "a b c"
-        self.assertIn("export SPACY='a b c'",
-                      build_remote_env_exports(node))
+        self.assertIn("export SPACY='a b c'", build_remote_env_exports(node))
 
     def test_no_proxy_union_and_cidr(self):
         """_merge_no_proxy unions BOTH no_proxy spellings; the fixed private
@@ -465,8 +466,12 @@ class EnvApplyTests(_EnvIsolatedTestCase):
         self.assertIn("b.com", merged["no_proxy"])
         self.assertIn("127.0.0.1", merged["no_proxy"])
         import requests.utils
-        self.assertTrue(requests.utils.should_bypass_proxies(
-            "http://192.168.5.5:8000/health", no_proxy=merged["no_proxy"]))
+
+        self.assertTrue(
+            requests.utils.should_bypass_proxies(
+                "http://192.168.5.5:8000/health", no_proxy=merged["no_proxy"]
+            )
+        )
 
 
 class NodesEnvTests(_EnvIsolatedTestCase):
@@ -475,11 +480,16 @@ class NodesEnvTests(_EnvIsolatedTestCase):
     def test_fmt_env_redacts_secrets(self):
         """Env log lines never echo token/secret-looking values."""
         from veriflow.nodes import _fmt_env
-        s = _fmt_env({"HCCL_OP_EXPANSION_MODE": "AIV",
-                      "HF_TOKEN": "hf_secret_value",
-                      "MY_API_KEY": "k1",
-                      "DB_PASSWORD": "p1",
-                      "AUTH_HEADER": "authval"})
+
+        s = _fmt_env(
+            {
+                "HCCL_OP_EXPANSION_MODE": "AIV",
+                "HF_TOKEN": "hf_secret_value",
+                "MY_API_KEY": "k1",
+                "DB_PASSWORD": "p1",
+                "AUTH_HEADER": "authval",
+            }
+        )
         self.assertIn("HCCL_OP_EXPANSION_MODE=AIV", s)
         self.assertIn("HF_TOKEN=<redacted>", s)
         self.assertIn("MY_API_KEY=<redacted>", s)
@@ -492,8 +502,8 @@ class NodesEnvTests(_EnvIsolatedTestCase):
         """A raw YAML-typed VLLM_CACHE_ROOT (int/bool) doesn't TypeError
         its way into skipping the AOT-cache cleanup."""
         from veriflow.nodes import _local_cache_root
-        p = _local_cache_root(NodeConfig(name="x",
-                                         env={"VLLM_CACHE_ROOT": 8}))
+
+        p = _local_cache_root(NodeConfig(name="x", env={"VLLM_CACHE_ROOT": 8}))
         self.assertIsInstance(p, str)
         self.assertIn("torch_compile_cache", p)
         # no value → os.environ/home fallback, still a str

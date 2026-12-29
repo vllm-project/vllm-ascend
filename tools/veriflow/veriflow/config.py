@@ -7,11 +7,12 @@ list of *test cases*. A test case ties together: which model to
 serve, on which node, which test tool to run against it, on which
 dataset, and the acceptance criteria that decide pass/fail.
 """
+
 from __future__ import annotations
 
 import logging
 import os
-import re
+import regex as re
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Optional
@@ -53,10 +54,14 @@ def _normalize_env_block(env: dict, where: str) -> dict:
             logger.warning(
                 "%s: env var name %r is not a valid shell identifier — "
                 "remote nodes' export will drop it (local subprocesses "
-                "still receive it)", where, k)
+                "still receive it)",
+                where,
+                k,
+            )
         if v is None:
-            logger.warning("%s: env var %r has no value — exporting the "
-                           "empty string", where, k)
+            logger.warning(
+                "%s: env var %r has no value — exporting the empty string", where, k
+            )
             v = ""
         elif isinstance(v, bool):
             v = "true" if v else "false"
@@ -69,13 +74,13 @@ def _normalize_env_block(env: dict, where: str) -> dict:
 class TestTool(str, Enum):
     """Available test tools."""
 
-    VLLM_BENCH = "vllm_bench"        # performance (vllm bench serve)
-    LM_EVAL = "lm_eval"              # accuracy (lm-evaluation-harness)
-    EVALSCOPE = "evalscope"          # accuracy (evalscope eval)
+    VLLM_BENCH = "vllm_bench"  # performance (vllm bench serve)
+    LM_EVAL = "lm_eval"  # accuracy (lm-evaluation-harness)
+    EVALSCOPE = "evalscope"  # accuracy (evalscope eval)
     EVALSCOPE_PERF = "evalscope_perf"  # performance (evalscope perf)
     LONG_STABILITY = "long_stability"  # long-run stability (loops a perf tool)
     PREFIX_REPEAT = "prefix_repeat"  # prefix-cache perf (two-phase vllm bench)
-    BADCASE = "badcase"            # badcase regression (replay badcase JSON files)
+    BADCASE = "badcase"  # badcase regression (replay badcase JSON files)
 
 
 # Maps the spec-method names accepted in YAML to vLLM speculative method
@@ -116,8 +121,10 @@ class Criterion:
     def evaluate(self, actual: Optional[float]) -> tuple[bool, str]:
         """Return (passed, message). Unknown/None actual => fail."""
         if actual is None:
-            return False, (f"{self.metric} {self.op} {self.value}: "
-                           f"no metric value (test produced no result)")
+            return False, (
+                f"{self.metric} {self.op} {self.value}: "
+                f"no metric value (test produced no result)"
+            )
         op = self.op
         try:
             if op == Operator.GE:
@@ -165,7 +172,7 @@ class NodeConfig:
     port: int = 22
     key_path: str = ""
     work_dir: str = ""
-    vllm_bin: str = "vllm"   # vllm executable on the node
+    vllm_bin: str = "vllm"  # vllm executable on the node
     env: dict = field(default_factory=dict)
 
     @property
@@ -186,7 +193,7 @@ class NodeRole:
     """
 
     node: str
-    role: str = ""                              # "master" | "worker" (info)
+    role: str = ""  # "master" | "worker" (info)
     vllm_flags: dict = field(default_factory=dict)
     env: dict = field(default_factory=dict)
 
@@ -227,12 +234,12 @@ class PDGroup:
     HCCL_EXEC_TIMEOUT).
     """
 
-    role: str                              # "prefill" | "decode"
-    dp_size: int                           # --data-parallel-size
-    tp_size: int                           # --tensor-parallel-size
-    dp_address: str = ""                   # --data-parallel-address
-    dp_rpc_port: int = 12321               # --data-parallel-rpc-port
-    vllm_start_port: int = 7100            # per-instance base port
+    role: str  # "prefill" | "decode"
+    dp_size: int  # --data-parallel-size
+    tp_size: int  # --tensor-parallel-size
+    dp_address: str = ""  # --data-parallel-address
+    dp_rpc_port: int = 12321  # --data-parallel-rpc-port
+    vllm_start_port: int = 7100  # per-instance base port
     placements: list[PDPlacement] = field(default_factory=list)
     vllm_flags: dict = field(default_factory=dict)
     env: dict = field(default_factory=dict)
@@ -249,10 +256,10 @@ class PDProxy:
     ``http`` (GET ``ready_path`` expect 200, for vLLM-style), ``none``.
     """
 
-    script: str = ""                       # path to load_balance_proxy_*.py
-    node: str = ""                         # where the proxy runs
-    host: str = "0.0.0.0"                  # --host
-    port: int = 1999                       # --port
+    script: str = ""  # path to load_balance_proxy_*.py
+    node: str = ""  # where the proxy runs
+    host: str = "0.0.0.0"  # --host
+    port: int = 1999  # --port
     ready: str = "tcp"
     prefiller_hosts: list = field(default_factory=list)
     prefiller_ports: list = field(default_factory=list)
@@ -286,17 +293,36 @@ class ModelConfig:
 # Keys veriflow itself puts on the `evalscope eval` command line — the
 # runner owns them, so writing them inside an `evalscope_args:` block would
 # silently fight the runner. The loader warns and drops them.
-EVALSCOPE_MANAGED_FLAGS = frozenset((
-    "model", "model_id", "api_url", "api_key", "eval_type", "datasets",
-    "work_dir", "no_timestamp"))
+EVALSCOPE_MANAGED_FLAGS = frozenset(
+    (
+        "model",
+        "model_id",
+        "api_url",
+        "api_key",
+        "eval_type",
+        "datasets",
+        "work_dir",
+        "no_timestamp",
+    )
+)
 
 # Keys veriflow itself puts on the `evalscope perf` command line — same
 # rule for the `evalscope_perf_args:` blocks (dataset + case level).
 # `number`/`parallel` are deliberately NOT managed: they are the tool's
 # load knobs and belong in the block.
-EVALSCOPE_PERF_MANAGED_FLAGS = frozenset((
-    "model", "api", "url", "api_key", "dataset", "dataset_path",
-    "tokenizer_path", "outputs_dir", "no_timestamp"))
+EVALSCOPE_PERF_MANAGED_FLAGS = frozenset(
+    (
+        "model",
+        "api",
+        "url",
+        "api_key",
+        "dataset",
+        "dataset_path",
+        "tokenizer_path",
+        "outputs_dir",
+        "no_timestamp",
+    )
+)
 
 # Keys that only ever live INSIDE the `--dataset-args` payload, never as a
 # top-level `evalscope eval` flag. Seeing one at block top level almost
@@ -304,21 +330,29 @@ EVALSCOPE_PERF_MANAGED_FLAGS = frozenset((
 # the key (dropping it would silently eval the wrong subset; a late
 # argparse error is better than a wrong result). `few_shot_num` is
 # deliberately absent: it is both a real CLI flag and a payload key.
-EVALSCOPE_PAYLOAD_HINT_KEYS = frozenset((
-    "subset_list", "eval_split", "prompt_template", "extra_params"))
+EVALSCOPE_PAYLOAD_HINT_KEYS = frozenset(
+    ("subset_list", "eval_split", "prompt_template", "extra_params")
+)
 
 # prefix-repeat knobs a test case's `prefix:` block may override on top of
 # the referenced dataset's fields (resolution-time merge via
 # apply_prefix_overrides; the case wins per key, absent keys inherit the
 # dataset value). Corpus-source fields (dataset_path/subset/split) are
 # deliberately NOT overridable — use a second dataset entry instead.
-PREFIX_FIELDS = ("repeat_rate",
-                 "prefix_input_len", "prefix_output_len",
-                 "prefix_num", "prefix_dp", "prefix_seed",
-                 "prefix_length_mean", "prefix_length_std",
-                 "prefix_length_min", "prefix_length_max",
-                 "random_range_ratio",
-                 "prefix_apply_chat_template")
+PREFIX_FIELDS = (
+    "repeat_rate",
+    "prefix_input_len",
+    "prefix_output_len",
+    "prefix_num",
+    "prefix_dp",
+    "prefix_seed",
+    "prefix_length_mean",
+    "prefix_length_std",
+    "prefix_length_min",
+    "prefix_length_max",
+    "random_range_ratio",
+    "prefix_apply_chat_template",
+)
 
 
 def merge_evalscope_config(base: dict, override: dict) -> dict:
@@ -366,18 +400,23 @@ def _parse_evalscope_args_block(where: str, raw) -> Optional[dict]:
     if raw is None:
         return None
     if not isinstance(raw, dict):
-        raise ValueError(f"{where}: must be a mapping of evalscope eval "
-                         f"parameters (got: {raw!r})")
-    values: dict = {}    # normalized key -> value
+        raise ValueError(
+            f"{where}: must be a mapping of evalscope eval parameters (got: {raw!r})"
+        )
+    values: dict = {}  # normalized key -> value
     raw_keys: dict = {}  # normalized key -> first raw spelling (messages)
     for key, value in raw.items():
         norm = str(key).lstrip("-").replace("-", "_")
         if not norm:
             continue
         if norm in values and values[norm] != value:
-            logger.warning("%s: '%s' and '%s' normalize to the same key "
-                           "'%s' — the latter wins", where, raw_keys[norm],
-                           key, norm)
+            logger.warning(
+                "%s: '%s' and '%s' normalize to the same key '%s' — the latter wins",
+                where,
+                raw_keys[norm],
+                key,
+                norm,
+            )
         if norm not in values:
             raw_keys[norm] = key
         values[norm] = value
@@ -385,32 +424,44 @@ def _parse_evalscope_args_block(where: str, raw) -> Optional[dict]:
         raise ValueError(
             f"{where}: 'modelscope_dataset_id' is a dataset-level field (it "
             f"feeds the raw dataset store), not an evalscope_args block "
-            f"key — write it next to the block, not inside")
+            f"key — write it next to the block, not inside"
+        )
     out: dict = {}
     for norm, value in values.items():
         if norm in EVALSCOPE_MANAGED_FLAGS:
-            logger.warning("%s: key '%s' is managed by veriflow (the runner "
-                           "builds it) — dropped", where, raw_keys[norm])
+            logger.warning(
+                "%s: key '%s' is managed by veriflow (the runner builds it) — dropped",
+                where,
+                raw_keys[norm],
+            )
             continue
         if norm.startswith("evalscope_"):
-            logger.warning("%s: unknown key '%s' (looks like an old "
-                           "evalscope_* spelling) — dropped", where,
-                           raw_keys[norm])
+            logger.warning(
+                "%s: unknown key '%s' (looks like an old "
+                "evalscope_* spelling) — dropped",
+                where,
+                raw_keys[norm],
+            )
             continue
         if norm in EVALSCOPE_PAYLOAD_HINT_KEYS:
-            logger.warning("%s: key '%s' only makes sense INSIDE the "
-                           "dataset_args payload, not as a top-level "
-                           "evalscope flag — kept as a plain flag, so the "
-                           "tool (not veriflow) rejects it if that is wrong",
-                           where, raw_keys[norm])
+            logger.warning(
+                "%s: key '%s' only makes sense INSIDE the "
+                "dataset_args payload, not as a top-level "
+                "evalscope flag — kept as a plain flag, so the "
+                "tool (not veriflow) rejects it if that is wrong",
+                where,
+                raw_keys[norm],
+            )
             out[norm] = value
             continue
-        if norm in ("generation_config", "dataset_args") and \
-                not isinstance(value, (dict, str)):
+        if norm in ("generation_config", "dataset_args") and not isinstance(
+            value, (dict, str)
+        ):
             raise ValueError(
                 f"{where}: '{norm}' takes a mapping (structured, "
                 f"deep-merged across levels) or a string (verbatim CLI "
-                f"value) — got: {value!r}")
+                f"value) — got: {value!r}"
+            )
         out[norm] = value
     return out or None
 
@@ -427,14 +478,18 @@ def _parse_evalscope_perf_args_block(where: str, raw) -> Optional[dict]:
     if raw is None:
         return None
     if not isinstance(raw, dict):
-        raise ValueError(f"{where}: must be a mapping of evalscope perf "
-                         f"parameters (got: {raw!r})")
+        raise ValueError(
+            f"{where}: must be a mapping of evalscope perf parameters (got: {raw!r})"
+        )
     out: dict = {}
     for key, value in raw.items():
         norm = str(key).lstrip("-").replace("-", "_")
         if norm in EVALSCOPE_PERF_MANAGED_FLAGS:
-            logger.warning("%s: key '%s' is managed by veriflow (the runner "
-                           "builds it) — dropped", where, key)
+            logger.warning(
+                "%s: key '%s' is managed by veriflow (the runner builds it) — dropped",
+                where,
+                key,
+            )
             continue
         out[key] = value
     return out or None
@@ -446,11 +501,22 @@ def _parse_evalscope_perf_args_block(where: str, raw) -> Optional[dict]:
 # a managed-flag drop — an explicit `judge_base_url` / `judge_model` /
 # `judge_api_key` is the supported way to point the judge at a DIFFERENT
 # endpoint than the server under test (self-judge is the default).
-BADCASE_KNOWN_KEYS = frozenset((
-    "cases_dir", "k_override", "skip_judge",
-    "judge_base_url", "judge_api_key", "judge_model",
-    "only", "max_response_chars", "max_prompt_chars",
-    "http_timeout", "retry", "max_tokens_cap"))
+BADCASE_KNOWN_KEYS = frozenset(
+    (
+        "cases_dir",
+        "k_override",
+        "skip_judge",
+        "judge_base_url",
+        "judge_api_key",
+        "judge_model",
+        "only",
+        "max_response_chars",
+        "max_prompt_chars",
+        "http_timeout",
+        "retry",
+        "max_tokens_cap",
+    )
+)
 
 
 def _parse_badcase_args_block(where: str, raw) -> Optional[dict]:
@@ -465,32 +531,46 @@ def _parse_badcase_args_block(where: str, raw) -> Optional[dict]:
     if raw is None:
         return None
     if not isinstance(raw, dict):
-        raise ValueError(f"{where}: must be a mapping of badcase runner "
-                         f"parameters (got: {raw!r})")
+        raise ValueError(
+            f"{where}: must be a mapping of badcase runner parameters (got: {raw!r})"
+        )
     out: dict = {}
     for key, value in raw.items():
         norm = str(key).lstrip("-").replace("-", "_")
         if not norm:
             continue
         if norm not in BADCASE_KNOWN_KEYS:
-            logger.warning("%s: unknown key '%s' — kept (the runner ignores "
-                           "keys it does not read)", where, key)
-        if norm in ("k_override", "retry", "http_timeout",
-                    "max_response_chars", "max_prompt_chars",
-                    "max_tokens_cap") \
-                and value is not None:
+            logger.warning(
+                "%s: unknown key '%s' — kept (the runner ignores "
+                "keys it does not read)",
+                where,
+                key,
+            )
+        if (
+            norm
+            in (
+                "k_override",
+                "retry",
+                "http_timeout",
+                "max_response_chars",
+                "max_prompt_chars",
+                "max_tokens_cap",
+            )
+            and value is not None
+        ):
             try:
                 value = int(value)
             except (TypeError, ValueError):
                 raise ValueError(
-                    f"{where}: '{norm}' must be an integer, got: {value!r}")
+                    f"{where}: '{norm}' must be an integer, got: {value!r}"
+                )
         out[norm] = value
     return out or None
 
 
-def apply_prefix_overrides(dataset_config: DatasetConfig,
-                           overrides: Optional[dict],
-                           case_name: str = "") -> DatasetConfig:
+def apply_prefix_overrides(
+    dataset_config: DatasetConfig, overrides: Optional[dict], case_name: str = ""
+) -> DatasetConfig:
     """Apply a test case's ``prefix:`` block onto its dataset (case wins).
 
     Returns the dataset unchanged (the SAME object, no copy) when there is
@@ -509,8 +589,12 @@ def apply_prefix_overrides(dataset_config: DatasetConfig,
     clean = {k: v for k, v in overrides.items() if k in PREFIX_FIELDS}
     if not clean:
         return dataset_config
-    logger.info("test case '%s': prefix knobs %s override dataset '%s'",
-                case_name, sorted(clean), dataset_config.name)
+    logger.info(
+        "test case '%s': prefix knobs %s override dataset '%s'",
+        case_name,
+        sorted(clean),
+        dataset_config.name,
+    )
     return replace(dataset_config, **clean)
 
 
@@ -562,7 +646,9 @@ class DatasetConfig:
     # resolved dataset_id.
     evalscope_args: Optional[dict] = None
     # evalscope perf fields (test_tool: evalscope_perf) — see runners/evalscope_perf.py
-    evalscope_perf_dataset: Optional[str] = None  # perf dataset plugin (openqa | custom | random | ...); dataset_name/ dataset_path carry the plugin + local jsonl
+    evalscope_perf_dataset: Optional[str] = (
+        None  # perf dataset plugin (openqa | custom | random | ...); dataset_name/ dataset_path carry the plugin + local jsonl
+    )
     # perf passthrough args (max_tokens, stream, seed, ...) — the case-level
     # `evalscope_perf_args:` block shallow-merges on top (case wins per key)
     evalscope_perf_args: Optional[dict] = None
@@ -579,10 +665,10 @@ class DatasetConfig:
     # input = shared prefix + 3 unique tokens + private suffix, so the
     # cache-hit token share is exactly `repeat_rate`.
     repeat_rate: Optional[float] = None  # 0.9 or "90%"; None -> 0.9
-    prefix_num: int = 0     # distinct shared prefixes (0 -> 1)
-    prefix_dp: int = 0      # DP-domain count: warmup repeats each prefix dp times (0 -> 1)
-    prefix_seed: int = 0    # generation seed (0 -> 1024)
-    prefix_input_len: int = 0   # fixed input token length
+    prefix_num: int = 0  # distinct shared prefixes (0 -> 1)
+    prefix_dp: int = 0  # DP-domain count: warmup repeats each prefix dp times (0 -> 1)
+    prefix_seed: int = 0  # generation seed (0 -> 1024)
+    prefix_input_len: int = 0  # fixed input token length
     prefix_output_len: int = 0  # main-phase output tokens (0 -> 16)
     # variable-length mode: gaussian (mean/std) or uniform (min/max)
     prefix_length_mean: Optional[float] = None
@@ -639,6 +725,7 @@ class PrefillerEndpoint:
     before/after delta — the same sum the in-process-DP collector already
     does across engine labels, here spread across ports instead.
     """
+
     host: str
     ports: list = field(default_factory=list)
 
@@ -854,8 +941,10 @@ class TestCase:
         if self.test_tool in _RATE_TOOLS:
             args, key = self.vllm_bench_args or {}, "max_concurrency"
         elif self.test_tool == "evalscope_perf":
-            args = {**((dataset_config and dataset_config.evalscope_perf_args)
-                       or {}), **(self.evalscope_perf_args or {})}
+            args = {
+                **((dataset_config and dataset_config.evalscope_perf_args) or {}),
+                **(self.evalscope_perf_args or {}),
+            }
             key = "parallel"
         else:
             return None
@@ -951,6 +1040,7 @@ def _parse_repeat_rate(where: str, raw) -> Optional[float]:
     if raw is None:
         return None
     from veriflow.prefix_dataset import parse_prefix_ratio
+
     try:
         return parse_prefix_ratio(raw)
     except ValueError as exc:
@@ -968,16 +1058,17 @@ def _parse_random_range_ratio(where: str, raw) -> Optional[float]:
     if raw is None:
         return None
     if isinstance(raw, bool):
-        raise ValueError(f"{where}: random_range_ratio must be a number in "
-                         f"[0,1] (got: {raw!r})")
+        raise ValueError(
+            f"{where}: random_range_ratio must be a number in [0,1] (got: {raw!r})"
+        )
     try:
         v = float(raw)
     except (TypeError, ValueError):
-        raise ValueError(f"{where}: random_range_ratio must be a number in "
-                         f"[0,1] (got: {raw!r})") from None
+        raise ValueError(
+            f"{where}: random_range_ratio must be a number in [0,1] (got: {raw!r})"
+        ) from None
     if not (0.0 <= v <= 1.0):
-        raise ValueError(f"{where}: random_range_ratio must be in [0,1] "
-                         f"(got: {raw!r})")
+        raise ValueError(f"{where}: random_range_ratio must be in [0,1] (got: {raw!r})")
     return v
 
 
@@ -995,20 +1086,31 @@ def _parse_prefix_fields(where: str, raw: dict) -> dict:
     out: dict = {}
     if "repeat_rate" in raw:
         out["repeat_rate"] = _parse_repeat_rate(where, raw.get("repeat_rate"))
-    for key in ("prefix_num", "prefix_dp", "prefix_seed",
-                "prefix_input_len", "prefix_output_len"):
+    for key in (
+        "prefix_num",
+        "prefix_dp",
+        "prefix_seed",
+        "prefix_input_len",
+        "prefix_output_len",
+    ):
         if key in raw:
             out[key] = int(raw.get(key, 0) or 0)
-    for key in ("prefix_length_mean", "prefix_length_std",
-                "prefix_length_min", "prefix_length_max"):
+    for key in (
+        "prefix_length_mean",
+        "prefix_length_std",
+        "prefix_length_min",
+        "prefix_length_max",
+    ):
         if key in raw:
             out[key] = raw.get(key)
     if "random_range_ratio" in raw:
         out["random_range_ratio"] = _parse_random_range_ratio(
-            where, raw.get("random_range_ratio"))
+            where, raw.get("random_range_ratio")
+        )
     if "prefix_apply_chat_template" in raw:
-        out["prefix_apply_chat_template"] = bool(raw.get(
-            "prefix_apply_chat_template", False))
+        out["prefix_apply_chat_template"] = bool(
+            raw.get("prefix_apply_chat_template", False)
+        )
     return out
 
 
@@ -1029,10 +1131,12 @@ def _build_dataset(name: str, t: dict) -> DatasetConfig:
         spec_bench_output_len=t.get("spec_bench_output_len", 0),
         modelscope_dataset_id=t.get("modelscope_dataset_id"),
         evalscope_args=_parse_evalscope_args_block(
-            f"{where}: evalscope_args", t.get("evalscope_args")),
+            f"{where}: evalscope_args", t.get("evalscope_args")
+        ),
         evalscope_perf_dataset=t.get("evalscope_perf_dataset"),
         evalscope_perf_args=_parse_evalscope_perf_args_block(
-            f"{where}: evalscope_perf_args", t.get("evalscope_perf_args")),
+            f"{where}: evalscope_perf_args", t.get("evalscope_perf_args")
+        ),
         dataset_subset=t.get("dataset_subset"),
         dataset_split=t.get("dataset_split"),
         local_path=t.get("local_path"),
@@ -1046,8 +1150,7 @@ def _build_node(name: str, n: dict, shared_env: Optional[dict] = None) -> NodeCo
     env = dict(shared_env or {})
     # node-level env overrides project-level shared env (normalized: YAML
     # nulls/bools become ""/"true"/"false", not "None"/"False")
-    env.update(_normalize_env_block(n.get("env", {}) or {},
-                                    f"nodes.{name}.env"))
+    env.update(_normalize_env_block(n.get("env", {}) or {}, f"nodes.{name}.env"))
     return NodeConfig(
         name=name,
         host=n.get("host", "localhost"),
@@ -1145,13 +1248,20 @@ def _build_spec_method(name: str, s: dict) -> SpecMethod:
 # prefillers (host:port list, host:port flavor only) is the metrics source
 # for a PD-disaggregation external server — veriflow sums each engine's
 # /metrics counters across the listed (host, port) pairs.
-_EXTERNAL_SERVER_KEYS = ("host", "port", "wait_timeout",
-                         "base_url", "api_key", "model", "prefillers")
+_EXTERNAL_SERVER_KEYS = (
+    "host",
+    "port",
+    "wait_timeout",
+    "base_url",
+    "api_key",
+    "model",
+    "prefillers",
+)
 
 
-def _build_external_server(name: str, raw,
-                           defaults: Optional[dict] = None
-                           ) -> Optional[ExternalServer]:
+def _build_external_server(
+    name: str, raw, defaults: Optional[dict] = None
+) -> Optional[ExternalServer]:
     """Parse a test case's ``external_server`` block.
 
     Two flavors: ``{host, port, wait_timeout}`` for a pre-started vLLM
@@ -1175,45 +1285,49 @@ def _build_external_server(name: str, raw,
     if not isinstance(raw, dict):
         raise ValueError(
             f"test case '{name}': external_server must be a mapping with at "
-            f"least 'port' (got: {raw!r})")
+            f"least 'port' (got: {raw!r})"
+        )
     merged = {**(defaults or {}), **raw}
     unknown = [k for k in merged if k not in _EXTERNAL_SERVER_KEYS]
     if unknown:
         raise ValueError(
             f"test case '{name}': unknown external_server key(s) "
             f"{', '.join(sorted(map(str, unknown)))} — understood keys: "
-            f"{', '.join(_EXTERNAL_SERVER_KEYS)}")
+            f"{', '.join(_EXTERNAL_SERVER_KEYS)}"
+        )
 
-    api_base_url = str(merged.get("base_url") or "").strip().rstrip("/") \
-        or None
-    api_key = (str(merged["api_key"]).strip()
-               if merged.get("api_key") else None)
-    model = (str(merged["model"]).strip()
-             if merged.get("model") else None)
+    api_base_url = str(merged.get("base_url") or "").strip().rstrip("/") or None
+    api_key = str(merged["api_key"]).strip() if merged.get("api_key") else None
+    model = str(merged["model"]).strip() if merged.get("model") else None
 
     if api_base_url:
         # Online-service flavor: base_url wins over host/port (the block
         # may still carry them from the project defaults — for THIS case
         # they don't apply). host/port are parsed out of the URL purely
         # for display / the synthetic node.
-        if not (api_base_url.startswith("http://")
-                or api_base_url.startswith("https://")):
+        if not (
+            api_base_url.startswith("http://") or api_base_url.startswith("https://")
+        ):
             raise ValueError(
                 f"test case '{name}': external_server.base_url must be a "
                 f"full http(s) URL (OpenAI-SDK convention, version path "
                 f"included — e.g. https://api.example.com/v1; got: "
-                f"{api_base_url!r})")
+                f"{api_base_url!r})"
+            )
         if int(merged.get("port", 0) or 0) > 0:
             logger.warning(
                 "test case '%s': external_server carries both base_url and "
                 "port — base_url wins, host/port are ignored for this case",
-                name)
+                name,
+            )
         if merged.get("prefillers"):
             logger.warning(
                 "test case '%s': external_server carries both base_url and "
                 "prefillers — base_url wins, prefillers are ignored for "
                 "this case (an online service exposes no /metrics to "
-                "collect from)", name)
+                "collect from)",
+                name,
+            )
         parts = urlsplit(api_base_url)
         host = parts.hostname or "127.0.0.1"
         port = parts.port or (443 if parts.scheme == "https" else 80)
@@ -1226,7 +1340,8 @@ def _build_external_server(name: str, raw,
                 f"test case '{name}': external_server.port is required — set "
                 f"it in the case's external_server block or the project-level "
                 f"external_server block (the port the pre-started server "
-                f"listens on)")
+                f"listens on)"
+            )
         host = str(merged.get("host") or "127.0.0.1")
         prefillers = _parse_prefillers(name, merged.get("prefillers"))
     return ExternalServer(
@@ -1253,23 +1368,26 @@ def _parse_prefillers(name: str, raw) -> list:
     if not isinstance(raw, list):
         raise ValueError(
             f"test case '{name}': external_server.prefillers must be a list "
-            f"of '{{host, ports}}' mappings (got: {raw!r})")
+            f"of '{{host, ports}}' mappings (got: {raw!r})"
+        )
     out = []
     for i, item in enumerate(raw):
         if not isinstance(item, dict):
             raise ValueError(
                 f"test case '{name}': external_server.prefillers[{i}] must "
-                f"be a mapping with 'host' and 'ports' (got: {item!r})")
+                f"be a mapping with 'host' and 'ports' (got: {item!r})"
+            )
         host = str(item.get("host") or "").strip()
         if not host:
             raise ValueError(
-                f"test case '{name}': external_server.prefillers[{i}] is "
-                f"missing 'host'")
+                f"test case '{name}': external_server.prefillers[{i}] is missing 'host'"
+            )
         ports_raw = item.get("ports")
         if ports_raw is None:
             raise ValueError(
                 f"test case '{name}': external_server.prefillers[{i}] is "
-                f"missing 'ports'")
+                f"missing 'ports'"
+            )
         if isinstance(ports_raw, str):
             ports_seq = ports_raw.split()
         elif isinstance(ports_raw, (list, tuple)):
@@ -1278,7 +1396,8 @@ def _parse_prefillers(name: str, raw) -> list:
             raise ValueError(
                 f"test case '{name}': external_server.prefillers[{i}].ports "
                 f"must be a list or space-separated string (got: "
-                f"{ports_raw!r})")
+                f"{ports_raw!r})"
+            )
         ports = []
         for p in ports_seq:
             try:
@@ -1286,16 +1405,18 @@ def _parse_prefillers(name: str, raw) -> list:
             except (TypeError, ValueError):
                 raise ValueError(
                     f"test case '{name}': external_server.prefillers[{i}] "
-                    f"has a non-integer port {p!r}")
+                    f"has a non-integer port {p!r}"
+                )
             if pi <= 0:
                 raise ValueError(
                     f"test case '{name}': external_server.prefillers[{i}] "
-                    f"port must be a positive int (got: {pi})")
+                    f"port must be a positive int (got: {pi})"
+                )
             ports.append(pi)
         if not ports:
             raise ValueError(
-                f"test case '{name}': external_server.prefillers[{i}] has "
-                f"no ports")
+                f"test case '{name}': external_server.prefillers[{i}] has no ports"
+            )
         out.append(PrefillerEndpoint(host=host, ports=ports))
     return out
 
@@ -1318,23 +1439,27 @@ def _build_mooncake_master(project_name: str, raw) -> Optional[MooncakeMaster]:
         return None
     where = f"project '{project_name}': mooncake_master"
     if not isinstance(raw, dict):
-        raise ValueError(f"{where} must be a mapping of host/port "
-                         f"(got: {raw!r})")
+        raise ValueError(f"{where} must be a mapping of host/port (got: {raw!r})")
     unknown = [k for k in raw if k not in _MOONCAKE_MASTER_KEYS]
     if unknown:
-        raise ValueError(f"{where} has unknown key(s): "
-                         f"{', '.join(sorted(unknown))} "
-                         f"(understood: host, port)")
+        raise ValueError(
+            f"{where} has unknown key(s): "
+            f"{', '.join(sorted(unknown))} "
+            f"(understood: host, port)"
+        )
     host = str(raw.get("host") or "127.0.0.1").strip()
     port_raw = raw.get("port")
     if port_raw is None:
-        raise ValueError(f"{where}.port is required — set it to the Mooncake "
-                         f"master service port (e.g. 9003)")
+        raise ValueError(
+            f"{where}.port is required — set it to the Mooncake "
+            f"master service port (e.g. 9003)"
+        )
     try:
         port = int(port_raw)
     except (TypeError, ValueError):
-        raise ValueError(f"{where}.port must be an integer "
-                         f"(got: {port_raw!r})") from None
+        raise ValueError(
+            f"{where}.port must be an integer (got: {port_raw!r})"
+        ) from None
     if port <= 0:
         raise ValueError(f"{where}.port must be a positive int (got: {port})")
     return MooncakeMaster(host=host, port=port)
@@ -1360,9 +1485,13 @@ def _parse_request_rate(name: str, raw_rr, test_tool: str):
     if not (isinstance(raw_rr, str) and raw_rr.strip() == "tune_max"):
         return None
     if test_tool not in _RATE_TOOLS:
-        logger.warning("test case '%s': request_rate is set but test_tool "
-                       "is '%s' — it only applies to %s; ignoring it",
-                       name, test_tool, "/".join(_RATE_TOOLS))
+        logger.warning(
+            "test case '%s': request_rate is set but test_tool "
+            "is '%s' — it only applies to %s; ignoring it",
+            name,
+            test_tool,
+            "/".join(_RATE_TOOLS),
+        )
         return None
     return "tune_max"
 
@@ -1381,49 +1510,78 @@ def _parse_prefix_block(name: str, raw, test_tool: str) -> Optional[dict]:
     if raw is None:
         return None
     if not isinstance(raw, dict):
-        logger.warning("test case '%s': `prefix:` block must be a mapping "
-                       "of prefix knobs, got %s — ignoring it",
-                       name, type(raw).__name__)
+        logger.warning(
+            "test case '%s': `prefix:` block must be a mapping "
+            "of prefix knobs, got %s — ignoring it",
+            name,
+            type(raw).__name__,
+        )
         return None
     if test_tool != "prefix_repeat":
-        logger.warning("test case '%s': `prefix:` block set but test_tool "
-                       "is '%s' — it only applies to the prefix_repeat "
-                       "tool; ignoring it", name, test_tool)
+        logger.warning(
+            "test case '%s': `prefix:` block set but test_tool "
+            "is '%s' — it only applies to the prefix_repeat "
+            "tool; ignoring it",
+            name,
+            test_tool,
+        )
         return None
     unknown = set(raw) - set(PREFIX_FIELDS)
     if unknown:
-        logger.warning("test case '%s': unknown prefix key(s) %s (expected "
-                       "one of %s); dropping them. Corpus-source fields "
-                       "(dataset_path/subset/split) belong on the dataset "
-                       "— define a second dataset entry instead",
-                       name, sorted(unknown), ", ".join(PREFIX_FIELDS))
+        logger.warning(
+            "test case '%s': unknown prefix key(s) %s (expected "
+            "one of %s); dropping them. Corpus-source fields "
+            "(dataset_path/subset/split) belong on the dataset "
+            "— define a second dataset entry instead",
+            name,
+            sorted(unknown),
+            ", ".join(PREFIX_FIELDS),
+        )
         raw = {k: v for k, v in raw.items() if k in PREFIX_FIELDS}
     clean = _parse_prefix_fields(f"test case '{name}': prefix", raw)
-    if (int(clean.get("prefix_input_len", 0) or 0) > 0
-            and any(clean.get(k) is not None for k in
-                    ("prefix_length_mean", "prefix_length_std",
-                     "prefix_length_min", "prefix_length_max"))):
-        logger.warning("test case '%s': prefix block sets both "
-                       "prefix_input_len and a prefix_length_* knob — "
-                       "variable-length mode wins and prefix_input_len is "
-                       "ignored", name)
-    if ((clean.get("random_range_ratio") or 0) > 0
-            and any(clean.get(k) is not None for k in
-                    ("prefix_length_mean", "prefix_length_std",
-                     "prefix_length_min", "prefix_length_max"))):
-        logger.warning("test case '%s': prefix block sets both "
-                       "random_range_ratio and a prefix_length_* knob — "
-                       "the explicit length knobs win and the ratio is "
-                       "ignored (null-clear the prefix_length_* keys to "
-                       "use the ratio)", name)
+    if int(clean.get("prefix_input_len", 0) or 0) > 0 and any(
+        clean.get(k) is not None
+        for k in (
+            "prefix_length_mean",
+            "prefix_length_std",
+            "prefix_length_min",
+            "prefix_length_max",
+        )
+    ):
+        logger.warning(
+            "test case '%s': prefix block sets both "
+            "prefix_input_len and a prefix_length_* knob — "
+            "variable-length mode wins and prefix_input_len is "
+            "ignored",
+            name,
+        )
+    if (clean.get("random_range_ratio") or 0) > 0 and any(
+        clean.get(k) is not None
+        for k in (
+            "prefix_length_mean",
+            "prefix_length_std",
+            "prefix_length_min",
+            "prefix_length_max",
+        )
+    ):
+        logger.warning(
+            "test case '%s': prefix block sets both "
+            "random_range_ratio and a prefix_length_* knob — "
+            "the explicit length knobs win and the ratio is "
+            "ignored (null-clear the prefix_length_* keys to "
+            "use the ratio)",
+            name,
+        )
     return clean or None
 
 
-def _build_test_case(raw: dict,
-                     external_defaults: Optional[dict] = None,
-                     *,
-                     engine: str = "vllm",
-                     project_name: str = "") -> TestCase:
+def _build_test_case(
+    raw: dict,
+    external_defaults: Optional[dict] = None,
+    *,
+    engine: str = "vllm",
+    project_name: str = "",
+) -> TestCase:
     criteria = [_build_criterion(c) for c in raw.get("criteria", [])]
     deploy_raw = raw.get("deploy")
     # Engine consistency: a project declares ONE engine (vllm or
@@ -1442,7 +1600,8 @@ def _build_test_case(raw: dict,
                 f"vllm-managed project (project-level 'vllm:' or default) but "
                 f"the case carries a case-level 'external_server' key — vllm "
                 f"and external_server engines cannot be mixed in one project. "
-                f"Move this case to a separate external_server project file.")
+                f"Move this case to a separate external_server project file."
+            )
     else:  # engine == "external_server"
         # The flip: in an external_server project, a case with NO case-level
         # key defaults to external (inherits the project block — i.e. the
@@ -1466,69 +1625,94 @@ def _build_test_case(raw: dict,
                 f"external_server project but the case configures vllm-managed "
                 f"serving ({', '.join(reasons)}) — vllm and external_server "
                 f"engines cannot be mixed. Move this case to a separate vllm "
-                f"project file.")
-    external_server = _build_external_server(case_name, raw_ext,
-                                             defaults=external_defaults)
+                f"project file."
+            )
+    external_server = _build_external_server(
+        case_name, raw_ext, defaults=external_defaults
+    )
     if external_server and deploy_raw:
         # Unreachable after the checks above (external project rejects
         # deploy_raw; vllm project rejects case-level external_server), but
         # kept as a defensive guard in case the routing ever changes.
-        logger.warning("test case '%s': both deploy and external_server are "
-                       "set — deploy wins, external_server is ignored",
-                       case_name)
+        logger.warning(
+            "test case '%s': both deploy and external_server are "
+            "set — deploy wins, external_server is ignored",
+            case_name,
+        )
         external_server = None
     tool = raw.get("test_tool", "vllm_bench")
     evalscope_block = None
     if raw.get("evalscope_args") is not None:
         if tool != "evalscope":
-            hint = ("evalscope perf takes its case-level flags in "
-                    "`evalscope_perf_args:`"
-                    if tool == "evalscope_perf" else
-                    "it only applies to the evalscope accuracy tool")
-            logger.warning("test case '%s': `evalscope_args:` block set but "
-                           "test_tool is '%s' — dropped (%s)",
-                           raw.get("name"), tool, hint)
+            hint = (
+                "evalscope perf takes its case-level flags in `evalscope_perf_args:`"
+                if tool == "evalscope_perf"
+                else "it only applies to the evalscope accuracy tool"
+            )
+            logger.warning(
+                "test case '%s': `evalscope_args:` block set but "
+                "test_tool is '%s' — dropped (%s)",
+                raw.get("name"),
+                tool,
+                hint,
+            )
         else:
             evalscope_block = _parse_evalscope_args_block(
                 f"test case '{raw.get('name')}': evalscope_args",
-                raw.get("evalscope_args"))
+                raw.get("evalscope_args"),
+            )
     evalscope_perf_block = None
     if raw.get("evalscope_perf_args") is not None:
         if tool != "evalscope_perf":
-            logger.warning("test case '%s': `evalscope_perf_args:` block set "
-                           "but test_tool is '%s' — it only applies to the "
-                           "evalscope_perf tool; dropped",
-                           raw.get("name"), tool)
+            logger.warning(
+                "test case '%s': `evalscope_perf_args:` block set "
+                "but test_tool is '%s' — it only applies to the "
+                "evalscope_perf tool; dropped",
+                raw.get("name"),
+                tool,
+            )
         else:
             evalscope_perf_block = _parse_evalscope_perf_args_block(
                 f"test case '{raw.get('name')}': evalscope_perf_args",
-                raw.get("evalscope_perf_args"))
+                raw.get("evalscope_perf_args"),
+            )
     # vllm_bench_args only applies to the bench command family — on other
     # tools it would silently do nothing.
     if raw.get("vllm_bench_args") and tool not in _RATE_TOOLS:
-        logger.warning("test case '%s': `vllm_bench_args` set but test_tool "
-                       "is '%s' — it only applies to %s; dropped",
-                       raw.get("name"), tool, "/".join(_RATE_TOOLS))
+        logger.warning(
+            "test case '%s': `vllm_bench_args` set but test_tool "
+            "is '%s' — it only applies to %s; dropped",
+            raw.get("name"),
+            tool,
+            "/".join(_RATE_TOOLS),
+        )
     # Old per-tool field spellings, warned and ignored — every tool now
     # takes its load knobs in its args block (see the TestCase docstring).
-    prefix_cfg = _parse_prefix_block(raw.get("name"), raw.get("prefix"),
-                                     raw.get("test_tool", "vllm_bench"))
+    prefix_cfg = _parse_prefix_block(
+        raw.get("name"), raw.get("prefix"), raw.get("test_tool", "vllm_bench")
+    )
     # badcase_args only applies to the badcase tool — a passthrough dict of
     # runner knobs (cases_dir / k_override / skip_judge / judge_* / ...).
     badcase_block = None
     if raw.get("badcase_args") is not None:
         if tool != "badcase":
-            logger.warning("test case '%s': `badcase_args:` block set but "
-                           "test_tool is '%s' — it only applies to the "
-                           "badcase tool; dropped", raw.get("name"), tool)
+            logger.warning(
+                "test case '%s': `badcase_args:` block set but "
+                "test_tool is '%s' — it only applies to the "
+                "badcase tool; dropped",
+                raw.get("name"),
+                tool,
+            )
         else:
             badcase_block = _parse_badcase_args_block(
-                f"test case '{raw.get('name')}': badcase_args",
-                raw.get("badcase_args"))
+                f"test case '{raw.get('name')}': badcase_args", raw.get("badcase_args")
+            )
     request_rate = _parse_request_rate(
-        raw["name"], raw.get("request_rate"), raw.get("test_tool", "vllm_bench"))
-    vllm_bench_args = dict(raw.get("vllm_bench_args", {}) or {}) \
-        if tool in _RATE_TOOLS else {}
+        raw["name"], raw.get("request_rate"), raw.get("test_tool", "vllm_bench")
+    )
+    vllm_bench_args = (
+        dict(raw.get("vllm_bench_args", {}) or {}) if tool in _RATE_TOOLS else {}
+    )
     # Report-only text-quality scan toggle, configured PER TEST CASE
     # (default OFF). Single supported style: the boolean `text_quality: true`.
     tq_raw = raw.get("text_quality")
@@ -1539,7 +1723,8 @@ def _build_test_case(raw: dict,
     else:
         raise ValueError(
             f"test case '{raw.get('name')}': text_quality must be a boolean "
-            f"(e.g. `text_quality: true`), got: {tq_raw!r}")
+            f"(e.g. `text_quality: true`), got: {tq_raw!r}"
+        )
     if tq_enabled:
         logger.info("test case '%s': text-quality scan enabled", raw.get("name"))
     return TestCase(
@@ -1566,8 +1751,7 @@ def _build_test_case(raw: dict,
     )
 
 
-def _build_project(name: str, p: dict,
-                   shared_env: Optional[dict] = None) -> Project:
+def _build_project(name: str, p: dict, shared_env: Optional[dict] = None) -> Project:
     models = {n: _build_model(n, m) for n, m in p.get("models", {}).items()}
     datasets = {n: _build_dataset(n, d) for n, d in p.get("datasets", {}).items()}
     nodes_raw = p.get("nodes", {}) or {}
@@ -1575,8 +1759,9 @@ def _build_project(name: str, p: dict,
     nodes = {"local": NodeConfig(name="local", env=dict(shared_env or {}))}
     for n, nd in nodes_raw.items():
         nodes[n] = _build_node(n, nd, shared_env=shared_env)
-    spec_methods = {n: _build_spec_method(n, s)
-                    for n, s in p.get("spec_methods", {}).items()}
+    spec_methods = {
+        n: _build_spec_method(n, s) for n, s in p.get("spec_methods", {}).items()
+    }
     if "baseline" not in spec_methods:
         spec_methods["baseline"] = SpecMethod(name="baseline", method="none")
     vllm = VLLMServerConfig(flags=p.get("vllm", {}) or {})
@@ -1592,12 +1777,16 @@ def _build_project(name: str, p: dict,
     # case-level block merges on top at build time. Plain flags here do
     # NOT flow into evalscope_perf cases (different command — perf reads
     # `evalscope_perf_args`).
-    evalscope_common = _parse_evalscope_args_block(
-        f"project '{name}': evalscope", p.get("evalscope")) or {}
+    evalscope_common = (
+        _parse_evalscope_args_block(f"project '{name}': evalscope", p.get("evalscope"))
+        or {}
+    )
     if evalscope_common:
         for ds in datasets.values():
-            ds.evalscope_args = merge_evalscope_config(
-                evalscope_common, ds.evalscope_args or {}) or None
+            ds.evalscope_args = (
+                merge_evalscope_config(evalscope_common, ds.evalscope_args or {})
+                or None
+            )
     # Common external-server defaults (top-level `external_server:` block):
     # merged per key under each case's own `external_server` block (case
     # wins). In an external_server project, cases with no case-level key
@@ -1612,7 +1801,8 @@ def _build_project(name: str, p: dict,
         raise ValueError(
             f"project '{name}': external_server must be a mapping of "
             f"host/port/wait_timeout/base_url/api_key/model defaults "
-            f"(got: {external_common_raw!r})")
+            f"(got: {external_common_raw!r})"
+        )
     else:
         external_common = external_common_raw
     # Engine mutual exclusivity: a project declares AT MOST ONE of
@@ -1636,7 +1826,8 @@ def _build_project(name: str, p: dict,
             f"project '{name}': engines are mutually exclusive — configure "
             f"AT MOST ONE of 'vllm:', 'external_server:', 'sglang:' per "
             f"project. Found: {', '.join(present)}. Put each engine in its "
-            f"own project file.")
+            f"own project file."
+        )
     if has_sglang:
         # sglang is recognized as a peer for the mutual-exclusivity check
         # above, but sglang serving is NOT implemented in veriflow (it
@@ -1647,7 +1838,8 @@ def _build_project(name: str, p: dict,
             f"project '{name}': sglang serving is not yet implemented in "
             f"veriflow (it appears only in stale-process cleanup patterns). "
             f"To target a pre-started sglang server, use an "
-            f"'external_server:' block (host/port or base_url) instead.")
+            f"'external_server:' block (host/port or base_url) instead."
+        )
     engine = "external_server" if has_external else "vllm"
     # Top-level `mooncake_master:` block — the Mooncake master service behind
     # Mooncake-wired vLLM servers. When configured, the per-case DRAM/SSD
@@ -1658,17 +1850,21 @@ def _build_project(name: str, p: dict,
     # target.
     mooncake_master = _build_mooncake_master(name, p.get("mooncake_master"))
     if mooncake_master is not None:
-        logger.info("Mooncake master configured: %s — DRAM/SSD prefix-cache "
-                    "hit rates will be collected from its /metrics",
-                    mooncake_master)
-    test_cases = [_build_test_case(tc, external_defaults=external_common,
-                                   engine=engine, project_name=name)
-                  for tc in (p.get("test_cases", []) or [])]
+        logger.info(
+            "Mooncake master configured: %s — DRAM/SSD prefix-cache "
+            "hit rates will be collected from its /metrics",
+            mooncake_master,
+        )
+    test_cases = [
+        _build_test_case(
+            tc, external_defaults=external_common, engine=engine, project_name=name
+        )
+        for tc in (p.get("test_cases", []) or [])
+    ]
     if vllm_bench_common:
         for tc in test_cases:
             if tc.test_tool in _RATE_TOOLS:
-                tc.vllm_bench_args = {**vllm_bench_common,
-                                      **(tc.vllm_bench_args or {})}
+                tc.vllm_bench_args = {**vllm_bench_common, **(tc.vllm_bench_args or {})}
     # A veriflow-managed case serves the model itself, so it needs a model
     # path; external-server cases don't (someone else started the server).
     for tc in test_cases:
@@ -1678,9 +1874,15 @@ def _build_project(name: str, p: dict,
                 logger.warning(
                     "test case '%s': model '%s' has no path — veriflow-managed "
                     "serving needs one (only external_server cases may omit it)",
-                    tc.name, tc.model)
-        elif (mc is not None and not tc.external_server.model
-              and not mc.served_model_name and not mc.path):
+                    tc.name,
+                    tc.model,
+                )
+        elif (
+            mc is not None
+            and not tc.external_server.model
+            and not mc.served_model_name
+            and not mc.path
+        ):
             # nothing to put in the requests' model field: vllm bench falls
             # back to the server's first model; evalscope/lm_eval would send
             # an empty name.
@@ -1688,7 +1890,8 @@ def _build_project(name: str, p: dict,
                 "test case '%s': external-server case has no model name to "
                 "request — set external_server.model (the online service's "
                 "model id) or the model entry's served_model_name/path",
-                tc.name)
+                tc.name,
+            )
     return Project(
         name=name,
         description=p.get("description", ""),
@@ -1731,8 +1934,9 @@ def load_config(config_path: str) -> VeriflowConfig:
     # non-mapping garbage instead of crashing with an opaque TypeError.
     env_block = raw.get("env")
     if env_block is not None and not isinstance(env_block, dict):
-        logger.warning("env: block is a %s, not a mapping — ignored",
-                       type(env_block).__name__)
+        logger.warning(
+            "env: block is a %s, not a mapping — ignored", type(env_block).__name__
+        )
         env_block = None
 
     # ascend_scripts: a path string or a list of paths. Every load fully
@@ -1748,7 +1952,8 @@ def load_config(config_path: str) -> VeriflowConfig:
     else:
         raise ValueError(
             "env.ascend_scripts must be a path string or a list of paths, "
-            f"got {type(raw_scripts).__name__}")
+            f"got {type(raw_scripts).__name__}"
+        )
 
     # Shared env vars applied to every node's vllm serve process
     # (HCCL/GLOO/OMP ...) — the equivalent of `export K=V` in the shell
@@ -1759,18 +1964,24 @@ def load_config(config_path: str) -> VeriflowConfig:
     # overrides both.
     shared_env: dict = {}
     if env_block:
-        flat = {k: v for k, v in env_block.items()
-                if k not in ("ascend_scripts", "vars")}
+        flat = {
+            k: v for k, v in env_block.items() if k not in ("ascend_scripts", "vars")
+        }
         nested = env_block.get("vars")
         if nested is None:
             nested = {}
         elif not isinstance(nested, dict):
-            raise ValueError("env.vars must be a mapping of environment "
-                             f"variables, got {type(nested).__name__}")
+            raise ValueError(
+                "env.vars must be a mapping of environment "
+                f"variables, got {type(nested).__name__}"
+            )
         for k in sorted(set(flat) & set(nested)):
             logger.warning(
                 "env: key %r set both flat and under env.vars — "
-                "using the env.vars value %r", k, nested[k])
+                "using the env.vars value %r",
+                k,
+                nested[k],
+            )
         shared_env = _normalize_env_block({**flat, **nested}, "env:")
 
     # Export equivalence: the shared vars also apply to the veriflow
@@ -1789,23 +2000,28 @@ def load_config(config_path: str) -> VeriflowConfig:
         # process's own `requests` calls (deferred import: env_utils
         # imports this module).
         from veriflow.env_utils import _update_process_no_proxy
+
         _update_process_no_proxy()
 
     # --- the project: everything except the global keys ---
     pdef = {k: v for k, v in raw.items() if k not in {"results_dir", "env"}}
     # seed is also a vllm flag in this schema, so don't strip it from the
     # project (it lives under `vllm:`). Top-level seed is separate.
-    pname = pdef.get("name") or os.path.splitext(
-        os.path.basename(config_path))[0]
+    pname = pdef.get("name") or os.path.splitext(os.path.basename(config_path))[0]
     project = _build_project(pname, pdef, shared_env=shared_env)
 
     logger.info(
         "Loaded veriflow config from %s: project '%s', results_dir=%s",
-        config_path, project.name, results_dir,
+        config_path,
+        project.name,
+        results_dir,
     )
-    logger.info("  %d model(s), %d dataset(s), %d test case(s)",
-                len(project.models), len(project.datasets),
-                len(project.test_cases))
+    logger.info(
+        "  %d model(s), %d dataset(s), %d test case(s)",
+        len(project.models),
+        len(project.datasets),
+        len(project.test_cases),
+    )
     if project.models:
         logger.info("  models: %s", ", ".join(project.models))
     if project.datasets:
@@ -1817,8 +2033,15 @@ def load_config(config_path: str) -> VeriflowConfig:
     for i, tc in enumerate(project.test_cases, 1):
         logger.info(
             "  test_case %d/%d: %s (tool=%s, model=%s, dataset=%s, node=%s, spec=%s, criteria=%d)",
-            i, len(project.test_cases), tc.name, tc.test_tool, tc.model,
-            tc.dataset, tc.node, tc.spec_method, len(tc.criteria),
+            i,
+            len(project.test_cases),
+            tc.name,
+            tc.test_tool,
+            tc.model,
+            tc.dataset,
+            tc.node,
+            tc.spec_method,
+            len(tc.criteria),
         )
 
     # Each node's values that differ from the shared ones (its own
@@ -1827,17 +2050,19 @@ def load_config(config_path: str) -> VeriflowConfig:
     # own contribute no entry.
     node_env: dict = {}
     for name, node in project.nodes.items():
-        overrides = {k: v for k, v in node.env.items()
-                     if shared_env.get(k) != v}
+        overrides = {k: v for k, v in node.env.items() if shared_env.get(k) != v}
         if overrides:
             node_env[name] = overrides
 
     return VeriflowConfig(
-        projects=[project], results_dir=results_dir, seed=seed,
+        projects=[project],
+        results_dir=results_dir,
+        seed=seed,
         env={
             # the env: block as configured, for the report's chapter 2 —
             # effective values (flat + env.vars merged), not YAML spelling
             "ascend_scripts": list(ASCEND_ENV_SCRIPTS),
             "vars": dict(shared_env),
             "node_env": node_env,
-        })
+        },
+    )

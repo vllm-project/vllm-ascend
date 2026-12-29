@@ -11,6 +11,7 @@ For a *multi-node* distributed deployment (e.g. 2-node data-parallel),
 same shared base flags + per-role overrides, starts the headless workers
 first, then the master (which serves the API and is health-checked).
 """
+
 from __future__ import annotations
 
 import json
@@ -46,8 +47,9 @@ def _normalize_keys(d: dict) -> dict:
     return out
 
 
-def _build_spec_config(model_config: ModelConfig,
-                      spec_method: Optional[SpecMethod]) -> Optional[str]:
+def _build_spec_config(
+    model_config: ModelConfig, spec_method: Optional[SpecMethod]
+) -> Optional[str]:
     """Build the ``--speculative-config`` JSON string, or None."""
     if not spec_method or spec_method.method == "none":
         return None
@@ -58,8 +60,7 @@ def _build_spec_config(model_config: ModelConfig,
     # draft model resolution per method
     for key in ("eagle3", "dflash", "dspark"):
         if spec_method.method == key:
-            draft = (model_config.draft_models.get(key)
-                     or spec_method.draft_model)
+            draft = model_config.draft_models.get(key) or spec_method.draft_model
             if draft:
                 spec_args["model"] = draft
     spec_args.update(_normalize_keys(spec_method.extra_args))
@@ -68,8 +69,9 @@ def _build_spec_config(model_config: ModelConfig,
     return json.dumps(spec_args)
 
 
-def _merge_flags(base_flags: dict, model_config: ModelConfig,
-                 extra_flags: Optional[dict] = None) -> dict:
+def _merge_flags(
+    base_flags: dict, model_config: ModelConfig, extra_flags: Optional[dict] = None
+) -> dict:
     """Merge flag layers (later overrides earlier):
 
     base flags ← extra (case/role) flags ← model overrides.
@@ -88,10 +90,13 @@ def _merge_flags(base_flags: dict, model_config: ModelConfig,
     return flags
 
 
-def build_serve_command(vllm_bin: str, model_config: ModelConfig,
-                        base_flags: dict,
-                        spec_method: Optional[SpecMethod] = None,
-                        extra_flags: Optional[dict] = None) -> list[str]:
+def build_serve_command(
+    vllm_bin: str,
+    model_config: ModelConfig,
+    base_flags: dict,
+    spec_method: Optional[SpecMethod] = None,
+    extra_flags: Optional[dict] = None,
+) -> list[str]:
     """Build a full ``vllm serve`` command from shared + per-node flags.
 
     Used by both the single-node ``VLLMServerManager`` and the multi-node
@@ -137,20 +142,23 @@ class VLLMServerManager:
         return f"http://{self.health_host}:{self.port}"
 
     # ------------------------------------------------------------------ #
-    def build_command(self, model_config: ModelConfig,
-                      spec_method: Optional[SpecMethod] = None) -> list[str]:
+    def build_command(
+        self, model_config: ModelConfig, spec_method: Optional[SpecMethod] = None
+    ) -> list[str]:
         """Build the full `vllm serve` command for the given model."""
         # Case-level overrides already merged into self.base_flags by start().
         vllm_bin = self.node_cfg.vllm_bin or "vllm"
-        return build_serve_command(
-            vllm_bin, model_config, self.base_flags, spec_method)
+        return build_serve_command(vllm_bin, model_config, self.base_flags, spec_method)
 
-    def start(self, model_config: ModelConfig,
-              spec_method: Optional[SpecMethod] = None,
-              case_flags: Optional[dict] = None,
-              log_dir: str = ".",
-              wait_ready: bool = True,
-              ready_timeout: int = 900) -> str:
+    def start(
+        self,
+        model_config: ModelConfig,
+        spec_method: Optional[SpecMethod] = None,
+        case_flags: Optional[dict] = None,
+        log_dir: str = ".",
+        wait_ready: bool = True,
+        ready_timeout: int = 900,
+    ) -> str:
         """Start the server. Returns the log file path."""
         self.stop()
 
@@ -161,8 +169,9 @@ class VLLMServerManager:
             self.base_flags = merged
             self.port = int(self.base_flags.get("port", 8000))
             self.host = self.base_flags.get("host", "0.0.0.0")
-            self.health_host = ("127.0.0.1" if self.node_cfg.is_local
-                                else self.node_cfg.host)
+            self.health_host = (
+                "127.0.0.1" if self.node_cfg.is_local else self.node_cfg.host
+            )
 
         os.makedirs(log_dir, exist_ok=True)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -173,9 +182,13 @@ class VLLMServerManager:
         logger.info("vLLM serve command: %s", " ".join(cmd))
 
         self.log_path = self.node.start(
-            cmd, host=self.host, port=self.port,
-            log_dir=log_dir, log_name=log_name,
-            wait_ready=wait_ready, ready_timeout=ready_timeout,
+            cmd,
+            host=self.host,
+            port=self.port,
+            log_dir=log_dir,
+            log_name=log_name,
+            wait_ready=wait_ready,
+            ready_timeout=ready_timeout,
         )
         logger.info("vLLM server base_url: %s", self.base_url)
         return self.log_path
@@ -199,19 +212,23 @@ class MultiNodeVLLMServerManager:
     targets the master's ``host:port``.
     """
 
-    def __init__(self, node_configs: list[NodeConfig],
-                 roles: list[NodeRole],
-                 base_flags: dict,
-                 model_config: ModelConfig,
-                 spec_method: Optional[SpecMethod] = None):
+    def __init__(
+        self,
+        node_configs: list[NodeConfig],
+        roles: list[NodeRole],
+        base_flags: dict,
+        model_config: ModelConfig,
+        spec_method: Optional[SpecMethod] = None,
+    ):
         assert node_configs, "MultiNodeVLLMServerManager needs >=1 node"
-        assert len(node_configs) == len(roles), \
-            "node_configs and roles must align 1:1"
+        assert len(node_configs) == len(roles), "node_configs and roles must align 1:1"
         self.node_configs = node_configs
         self.roles = roles
         self.base_flags = dict(base_flags)
         self.model_config = model_config
-        self.spec_method = spec_method if spec_method and spec_method.method != "none" else None
+        self.spec_method = (
+            spec_method if spec_method and spec_method.method != "none" else None
+        )
 
         # Per-role NodeManagers (lifecycle owners).
         self.managers: list[NodeManager] = [NodeManager(nc) for nc in node_configs]
@@ -222,8 +239,7 @@ class MultiNodeVLLMServerManager:
         master_flags.update(_normalize_keys(self.roles[0].vllm_flags))
         self.host = master_flags.get("host", "0.0.0.0")
         master_cfg = node_configs[0]
-        self.health_host = ("127.0.0.1" if master_cfg.is_local
-                            else master_cfg.host)
+        self.health_host = "127.0.0.1" if master_cfg.is_local else master_cfg.host
         self.port = int(master_flags.get("port", 8000))
 
     @property
@@ -245,48 +261,63 @@ class MultiNodeVLLMServerManager:
                 nc.env = {**(nc.env or {}), **role.env}
             vllm_bin = nc.vllm_bin or "vllm"
             cmd = build_serve_command(
-                vllm_bin, self.model_config, self.base_flags,
-                self.spec_method, extra_flags=role.vllm_flags)
+                vllm_bin,
+                self.model_config,
+                self.base_flags,
+                self.spec_method,
+                extra_flags=role.vllm_flags,
+            )
             out.append((role, nc, cmd))
         return out
 
-    def start(self, log_dir: str,
-              worker_settle_s: int = 5,
-              master_ready_timeout: int = 1500) -> str:
+    def start(
+        self, log_dir: str, worker_settle_s: int = 5, master_ready_timeout: int = 1500
+    ) -> str:
         """Start workers (headless) then master (health-checked).
 
         Returns the master log path.
         """
         os.makedirs(log_dir, exist_ok=True)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        spec_tag = (self.spec_method.name if self.spec_method else "baseline")
+        spec_tag = self.spec_method.name if self.spec_method else "baseline"
         commands = self.build_commands()
 
         # Workers first (roles[1:]); they're headless, no health check.
         for idx in range(1, len(commands)):
             role, nc, cmd = commands[idx]
-            log_name = (f"vllm_{self.model_config.name}_{spec_tag}_"
-                        f"{nc.name}_{timestamp}.log")
-            logger.info("vLLM serve command [%s/worker]: %s",
-                        nc.name, " ".join(cmd))
+            log_name = (
+                f"vllm_{self.model_config.name}_{spec_tag}_{nc.name}_{timestamp}.log"
+            )
+            logger.info("vLLM serve command [%s/worker]: %s", nc.name, " ".join(cmd))
             self.log_paths[idx] = self.managers[idx].start(
-                cmd, host=self.host, port=self.port,
-                log_dir=log_dir, log_name=log_name,
-                wait_ready=False)
+                cmd,
+                host=self.host,
+                port=self.port,
+                log_dir=log_dir,
+                log_name=log_name,
+                wait_ready=False,
+            )
         if len(commands) > 1:
             # Give workers a moment to begin and reach for the master RPC.
             import time as _t
+
             _t.sleep(worker_settle_s)
 
         # Master (roles[0]); health-checked with a generous DP timeout.
         role, nc, cmd = commands[0]
-        log_name = (f"vllm_{self.model_config.name}_{spec_tag}_"
-                    f"{nc.name}_master_{timestamp}.log")
+        log_name = (
+            f"vllm_{self.model_config.name}_{spec_tag}_{nc.name}_master_{timestamp}.log"
+        )
         logger.info("vLLM serve command [%s/master]: %s", nc.name, " ".join(cmd))
         self.log_paths[0] = self.managers[0].start(
-            cmd, host=self.host, port=self.port,
-            log_dir=log_dir, log_name=log_name,
-            wait_ready=True, ready_timeout=master_ready_timeout)
+            cmd,
+            host=self.host,
+            port=self.port,
+            log_dir=log_dir,
+            log_name=log_name,
+            wait_ready=True,
+            ready_timeout=master_ready_timeout,
+        )
         logger.info("Multi-node master ready, base_url: %s", self.base_url)
         return self.log_paths[0]
 
@@ -297,8 +328,7 @@ class MultiNodeVLLMServerManager:
             try:
                 self.managers[idx].stop()
             except Exception as exc:
-                logger.warning("stop [%s] failed: %s",
-                               self.node_configs[idx].name, exc)
+                logger.warning("stop [%s] failed: %s", self.node_configs[idx].name, exc)
 
     def dump_log_tail(self, n: int = 50):
         for nc, mgr in zip(self.node_configs, self.managers):
@@ -321,17 +351,21 @@ class PDDeploymentManager:
     (``ready_kind`` from ``proxy.ready``, default ``tcp``).
     """
 
-    def __init__(self, node_configs_by_name: dict,
-                 deploy: PDDeploy,
-                 base_flags: dict,
-                 model_config: ModelConfig,
-                 spec_method: Optional[SpecMethod] = None):
+    def __init__(
+        self,
+        node_configs_by_name: dict,
+        deploy: PDDeploy,
+        base_flags: dict,
+        model_config: ModelConfig,
+        spec_method: Optional[SpecMethod] = None,
+    ):
         self.nodes_by_name = node_configs_by_name
         self.deploy = deploy
         self.base_flags = dict(base_flags)
         self.model_config = model_config
-        self.spec_method = (spec_method if spec_method
-                            and spec_method.method != "none" else None)
+        self.spec_method = (
+            spec_method if spec_method and spec_method.method != "none" else None
+        )
         # Per-instance NodeManagers (one per vLLM process) + proxy manager.
         self.instance_managers: list[NodeManager] = []
         self.proxy_manager: Optional[NodeManager] = None
@@ -342,8 +376,9 @@ class PDDeploymentManager:
     def _group_instances(self, group: PDGroup):
         """Yield (NodeConfig, role, rank, port, env_extra, cmd) per
         vLLM process in a group."""
-        merged_flags = _merge_flags(self.base_flags, self.model_config,
-                                     group.vllm_flags)
+        merged_flags = _merge_flags(
+            self.base_flags, self.model_config, group.vllm_flags
+        )
         # Group-level dp/tp/address are plain vllm flags already in
         # group.vllm_flags; fall back to group fields if not set there.
         merged_flags.setdefault("data_parallel_size", group.dp_size)
@@ -354,19 +389,23 @@ class PDDeploymentManager:
             nc = self.nodes_by_name.get(placement.node)
             if nc is None:
                 raise RuntimeError(
-                    f"PD placement references unknown node '{placement.node}'")
+                    f"PD placement references unknown node '{placement.node}'"
+                )
             for i in range(placement.dp_size_local):
                 rank = placement.dp_rank_start + i
                 port = group.vllm_start_port + i
                 visible = ",".join(
-                    str(x) for x in range(i * group.tp_size,
-                                          (i + 1) * group.tp_size))
+                    str(x) for x in range(i * group.tp_size, (i + 1) * group.tp_size)
+                )
                 env_extra = {"ASCEND_RT_VISIBLE_DEVICES": visible}
                 env_extra.update(group.env)
                 cmd = build_serve_command(
-                    nc.vllm_bin or "vllm", self.model_config, merged_flags,
+                    nc.vllm_bin or "vllm",
+                    self.model_config,
+                    merged_flags,
                     self.spec_method,
-                    extra_flags={"data_parallel_rank": rank, "port": port})
+                    extra_flags={"data_parallel_rank": rank, "port": port},
+                )
                 yield nc, group.role, rank, port, env_extra, cmd
 
     def build_instances(self) -> list[dict]:
@@ -374,9 +413,16 @@ class PDDeploymentManager:
         out = []
         for group in self.deploy.groups:
             for nc, role, rank, port, env_extra, cmd in self._group_instances(group):
-                out.append({"node": nc.name, "role": role, "rank": rank,
-                            "port": port, "env_extra": env_extra,
-                            "cmd": cmd})
+                out.append(
+                    {
+                        "node": nc.name,
+                        "role": role,
+                        "rank": rank,
+                        "port": port,
+                        "env_extra": env_extra,
+                        "cmd": cmd,
+                    }
+                )
         return out
 
     def _routing_lists(self):
@@ -385,10 +431,12 @@ class PDDeploymentManager:
         proxy = self.deploy.proxy
         if not proxy:
             return [], [], [], []
-        ph, pp, dh, dp_ = ([] if not proxy.prefiller_hosts else list(proxy.prefiller_hosts),
-                            [] if not proxy.prefiller_ports else list(proxy.prefiller_ports),
-                            [] if not proxy.decoder_hosts else list(proxy.decoder_hosts),
-                            [] if not proxy.decoder_ports else list(proxy.decoder_ports))
+        ph, pp, dh, dp_ = (
+            [] if not proxy.prefiller_hosts else list(proxy.prefiller_hosts),
+            [] if not proxy.prefiller_ports else list(proxy.prefiller_ports),
+            [] if not proxy.decoder_hosts else list(proxy.decoder_hosts),
+            [] if not proxy.decoder_ports else list(proxy.decoder_ports),
+        )
         if not ph and not pp:
             for g in self.deploy.groups:
                 if g.role != "prefill":
@@ -414,11 +462,12 @@ class PDDeploymentManager:
         proxy = self.deploy.proxy
         if not proxy or not proxy.script:
             return None, []
-        nc = (self.nodes_by_name.get(proxy.node)
-              if proxy.node else next(iter(self.nodes_by_name.values())))
-        cmd = ["python", proxy.script,
-               "--port", str(proxy.port),
-               "--host", proxy.host]
+        nc = (
+            self.nodes_by_name.get(proxy.node)
+            if proxy.node
+            else next(iter(self.nodes_by_name.values()))
+        )
+        cmd = ["python", proxy.script, "--port", str(proxy.port), "--host", proxy.host]
         ph, pp, dh, dp_ = self._routing_lists()
         if ph:
             cmd += ["--prefiller-hosts", *ph]
@@ -437,7 +486,7 @@ class PDDeploymentManager:
         (probed via ``proxy.ready``). Returns the proxy log path."""
         os.makedirs(log_dir, exist_ok=True)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        spec_tag = (self.spec_method.name if self.spec_method else "baseline")
+        spec_tag = self.spec_method.name if self.spec_method else "baseline"
 
         # All vLLM instances: wait_ready=False, no log streaming (they're
         # not the API target; the proxy routes).
@@ -445,16 +494,30 @@ class PDDeploymentManager:
             nc = self.nodes_by_name[inst["node"]]
             mgr = NodeManager(nc)
             self.instance_managers.append(mgr)
-            log_name = (f"vllm_{self.model_config.name}_{spec_tag}_"
-                        f"{nc.name}_{inst['role']}_rank{inst['rank']}_"
-                        f"port{inst['port']}_{timestamp}.log")
-            logger.info("vLLM serve [%s/%s rank=%d port=%d]: %s",
-                        nc.name, inst["role"], inst["rank"], inst["port"],
-                        " ".join(inst["cmd"]))
-            lp = mgr.start(inst["cmd"], host="0.0.0.0", port=inst["port"],
-                           log_dir=log_dir, log_name=log_name,
-                           wait_ready=False, ready_kind="none",
-                           env_extra=inst["env_extra"], stream_log=False)
+            log_name = (
+                f"vllm_{self.model_config.name}_{spec_tag}_"
+                f"{nc.name}_{inst['role']}_rank{inst['rank']}_"
+                f"port{inst['port']}_{timestamp}.log"
+            )
+            logger.info(
+                "vLLM serve [%s/%s rank=%d port=%d]: %s",
+                nc.name,
+                inst["role"],
+                inst["rank"],
+                inst["port"],
+                " ".join(inst["cmd"]),
+            )
+            lp = mgr.start(
+                inst["cmd"],
+                host="0.0.0.0",
+                port=inst["port"],
+                log_dir=log_dir,
+                log_name=log_name,
+                wait_ready=False,
+                ready_kind="none",
+                env_extra=inst["env_extra"],
+                stream_log=False,
+            )
             self.log_paths.append(lp)
 
         # Proxy (the bench target): probe per proxy.ready.
@@ -467,10 +530,16 @@ class PDDeploymentManager:
         logger.info("PD proxy command [%s]: %s", proxy_nc.name, " ".join(proxy_cmd))
         ready_kind = proxy.ready or "tcp"
         self.proxy_log = self.proxy_manager.start(
-            proxy_cmd, host=proxy.host, port=proxy.port,
-            log_dir=log_dir, log_name=log_name,
-            wait_ready=(ready_kind != "none"), ready_kind=ready_kind,
-            ready_timeout=proxy_ready_timeout, stream_log=True)
+            proxy_cmd,
+            host=proxy.host,
+            port=proxy.port,
+            log_dir=log_dir,
+            log_name=log_name,
+            wait_ready=(ready_kind != "none"),
+            ready_kind=ready_kind,
+            ready_timeout=proxy_ready_timeout,
+            stream_log=True,
+        )
         self._proxy_host = proxy.host
         self._proxy_port = proxy.port
         logger.info("PD proxy ready, base_url: %s", self.base_url)

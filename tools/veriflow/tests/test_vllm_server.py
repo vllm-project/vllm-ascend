@@ -8,33 +8,51 @@ master+worker command split, and the PD-disaggregation instance math
 (ranks, ports, ASCEND_RT_VISIBLE_DEVICES slices, auto routing lists,
 proxy command).
 """
+
 from __future__ import annotations
 
 import json
 
 import pytest
 
-from veriflow.config import (ModelConfig, NodeConfig,
-                             NodeRole, PDDeploy, PDGroup, PDPlacement,
-                             PDProxy, SpecMethod)
-from veriflow.vllm_server import (PDDeploymentManager, VLLMServerManager,
-                                  MultiNodeVLLMServerManager,
-                                  _build_spec_config,
-                                  _merge_flags, _normalize_keys,
-                                  build_serve_command)
+from veriflow.config import (
+    ModelConfig,
+    NodeConfig,
+    NodeRole,
+    PDDeploy,
+    PDGroup,
+    PDPlacement,
+    PDProxy,
+    SpecMethod,
+)
+from veriflow.vllm_server import (
+    PDDeploymentManager,
+    VLLMServerManager,
+    MultiNodeVLLMServerManager,
+    _build_spec_config,
+    _merge_flags,
+    _normalize_keys,
+    build_serve_command,
+)
 
 MODEL = ModelConfig(name="m", path="/models/m")
-REMOTE_MODEL = ModelConfig(name="m", path="/models/m",
-                           tensor_parallel_size=2, max_model_len=8192,
-                           dtype="bfloat16")
+REMOTE_MODEL = ModelConfig(
+    name="m",
+    path="/models/m",
+    tensor_parallel_size=2,
+    max_model_len=8192,
+    dtype="bfloat16",
+)
 
 
 # --------------------------------------------------------------------------- #
 # flag helpers
 # --------------------------------------------------------------------------- #
 def test_normalize_keys_dash_to_underscore():
-    assert _normalize_keys({"max-model-len": 1, "port": 2}) == \
-        {"max_model_len": 1, "port": 2}
+    assert _normalize_keys({"max-model-len": 1, "port": 2}) == {
+        "max_model_len": 1,
+        "port": 2,
+    }
     # underscore keys pass through untouched
     assert _normalize_keys({"max_model_len": 1}) == {"max_model_len": 1}
     # a key that already has an underscore keeps its dash (no double fixup)
@@ -42,13 +60,15 @@ def test_normalize_keys_dash_to_underscore():
 
 
 def test_merge_flags_layering():
-    flags = _merge_flags({"dtype": "float16", "port": 8000},
-                         REMOTE_MODEL,
-                         extra_flags={"dtype": "bfloat16", "seed": 7})
-    assert flags["dtype"] == "bfloat16"      # extra wins over base
-    assert flags["tensor_parallel_size"] == 2   # model overrides
+    flags = _merge_flags(
+        {"dtype": "float16", "port": 8000},
+        REMOTE_MODEL,
+        extra_flags={"dtype": "bfloat16", "seed": 7},
+    )
+    assert flags["dtype"] == "bfloat16"  # extra wins over base
+    assert flags["tensor_parallel_size"] == 2  # model overrides
     assert flags["max_model_len"] == 8192
-    assert flags["port"] == 8000             # base survives
+    assert flags["port"] == 8000  # base survives
     assert flags["seed"] == 7
 
 
@@ -73,8 +93,9 @@ def test_spec_config_none_cases():
 
 
 def test_spec_config_eagle3_draft_from_model():
-    m = ModelConfig(name="m", path="/models/m",
-                    draft_models={"eagle3": "/models/m-eagle3-draft"})
+    m = ModelConfig(
+        name="m", path="/models/m", draft_models={"eagle3": "/models/m-eagle3-draft"}
+    )
     spec = SpecMethod(name="e3", method="eagle3", num_speculative_tokens=3)
     cfg = json.loads(_build_spec_config(m, spec))
     assert cfg["method"] == "eagle3"
@@ -83,20 +104,24 @@ def test_spec_config_eagle3_draft_from_model():
 
 
 def test_spec_config_draft_model_fallback():
-    spec = SpecMethod(name="e3", method="eagle3", draft_model="/draft",
-                      num_speculative_tokens=2)
+    spec = SpecMethod(
+        name="e3", method="eagle3", draft_model="/draft", num_speculative_tokens=2
+    )
     cfg = json.loads(_build_spec_config(MODEL, spec))
     assert cfg["model"] == "/draft"
 
 
 def test_spec_config_extra_args_normalized_and_sglang_args_stripped():
-    spec = SpecMethod(name="ng", method="ngram", num_speculative_tokens=4,
-                      extra_args={"prompt-lookup-max": 4,
-                                  "eagle_topk": 8})
+    spec = SpecMethod(
+        name="ng",
+        method="ngram",
+        num_speculative_tokens=4,
+        extra_args={"prompt-lookup-max": 4, "eagle_topk": 8},
+    )
     cfg = json.loads(_build_spec_config(MODEL, spec))
-    assert cfg["prompt_lookup_max"] == 4     # dash -> underscore
-    assert "eagle_topk" not in cfg           # SGLang-only, vLLM rejects it
-    assert "model" not in cfg                # ngram needs no draft
+    assert cfg["prompt_lookup_max"] == 4  # dash -> underscore
+    assert "eagle_topk" not in cfg  # SGLang-only, vLLM rejects it
+    assert "model" not in cfg  # ngram needs no draft
 
 
 # --------------------------------------------------------------------------- #
@@ -129,21 +154,20 @@ def test_build_serve_command_explicit_served_name_wins():
 # VLLMServerManager (single node)
 # --------------------------------------------------------------------------- #
 def test_manager_local_base_url():
-    mgr = VLLMServerManager(NodeConfig(name="local"),
-                            base_flags={"port": 8123})
+    mgr = VLLMServerManager(NodeConfig(name="local"), base_flags={"port": 8123})
     assert mgr.base_url == "http://127.0.0.1:8123"
     assert mgr.port == 8123
 
 
 def test_manager_remote_base_url():
-    mgr = VLLMServerManager(NodeConfig(name="n1", host="192.168.1.5"),
-                            base_flags={})
-    assert mgr.base_url == "http://192.168.1.5:8000"   # default port 8000
+    mgr = VLLMServerManager(NodeConfig(name="n1", host="192.168.1.5"), base_flags={})
+    assert mgr.base_url == "http://192.168.1.5:8000"  # default port 8000
 
 
 def test_manager_build_command_uses_node_vllm_bin():
-    mgr = VLLMServerManager(NodeConfig(name="local", vllm_bin="/opt/vllm"),
-                            base_flags={"port": 8000})
+    mgr = VLLMServerManager(
+        NodeConfig(name="local", vllm_bin="/opt/vllm"), base_flags={"port": 8000}
+    )
     cmd = mgr.build_command(MODEL)
     assert cmd[0] == "/opt/vllm"
     assert cmd[:3] == ["/opt/vllm", "serve", "/models/m"]
@@ -154,14 +178,20 @@ def test_manager_build_command_uses_node_vllm_bin():
 # --------------------------------------------------------------------------- #
 def _multinode_mgr():
     nodes = [NodeConfig(name="n0"), NodeConfig(name="n1", host="192.168.1.2")]
-    roles = [NodeRole(node="n0", role="master"),
-             NodeRole(node="n1", role="worker",
-                      vllm_flags={"headless": True,
-                                  "data_parallel_start_rank": 1})]
-    return MultiNodeVLLMServerManager(nodes, roles,
-                                      base_flags={"port": 8000,
-                                                  "data_parallel_size": 2},
-                                      model_config=MODEL)
+    roles = [
+        NodeRole(node="n0", role="master"),
+        NodeRole(
+            node="n1",
+            role="worker",
+            vllm_flags={"headless": True, "data_parallel_start_rank": 1},
+        ),
+    ]
+    return MultiNodeVLLMServerManager(
+        nodes,
+        roles,
+        base_flags={"port": 8000, "data_parallel_size": 2},
+        model_config=MODEL,
+    )
 
 
 def test_multinode_master_worker_commands():
@@ -196,10 +226,12 @@ def test_multinode_master_is_first_node():
 
 def test_multinode_mismatched_lengths_assert():
     with pytest.raises(AssertionError):
-        MultiNodeVLLMServerManager([NodeConfig(name="n0")],
-                                   [NodeRole(node="n0"),
-                                    NodeRole(node="n1")],
-                                   base_flags={}, model_config=MODEL)
+        MultiNodeVLLMServerManager(
+            [NodeConfig(name="n0")],
+            [NodeRole(node="n0"), NodeRole(node="n1")],
+            base_flags={},
+            model_config=MODEL,
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -210,29 +242,40 @@ def _pd_mgr(nodes=None):
         "p0": NodeConfig(name="p0", host="10.0.0.1"),
         "d0": NodeConfig(name="d0", host="10.0.0.2", vllm_bin="/opt/vllm"),
     }
-    deploy = PDDeploy(groups=[
-        PDGroup(role="prefill", dp_size=1, tp_size=4, dp_address="10.0.0.1",
-                dp_rpc_port=12321, vllm_start_port=7100,
-                placements=[PDPlacement(node="p0", dp_rank_start=0,
-                                        dp_size_local=1)],
-                vllm_flags={"kv_transfer_config": '{"kv_role":"kv_producer"}'}),
-        PDGroup(role="decode", dp_size=2, tp_size=2, dp_address="10.0.0.1",
-                dp_rpc_port=12321, vllm_start_port=7200,
-                placements=[PDPlacement(node="d0", dp_rank_start=0,
-                                        dp_size_local=2)]),
-    ], proxy=PDProxy(script="/opt/proxy.py", node="p0", host="0.0.0.0",
-                     port=1999))
-    return PDDeploymentManager(nodes, deploy,
-                               base_flags={"dtype": "bfloat16"},
-                               model_config=MODEL)
+    deploy = PDDeploy(
+        groups=[
+            PDGroup(
+                role="prefill",
+                dp_size=1,
+                tp_size=4,
+                dp_address="10.0.0.1",
+                dp_rpc_port=12321,
+                vllm_start_port=7100,
+                placements=[PDPlacement(node="p0", dp_rank_start=0, dp_size_local=1)],
+                vllm_flags={"kv_transfer_config": '{"kv_role":"kv_producer"}'},
+            ),
+            PDGroup(
+                role="decode",
+                dp_size=2,
+                tp_size=2,
+                dp_address="10.0.0.1",
+                dp_rpc_port=12321,
+                vllm_start_port=7200,
+                placements=[PDPlacement(node="d0", dp_rank_start=0, dp_size_local=2)],
+            ),
+        ],
+        proxy=PDProxy(script="/opt/proxy.py", node="p0", host="0.0.0.0", port=1999),
+    )
+    return PDDeploymentManager(
+        nodes, deploy, base_flags={"dtype": "bfloat16"}, model_config=MODEL
+    )
 
 
 def test_pd_instance_math():
     """One prefill rank (tp4, devices 0-3, port 7100) + two decode ranks
     (tp2 each, devices 0-1 / 2-3, ports 7200/7201)."""
     instances = _pd_mgr().build_instances()
-    assert [(i["role"], i["node"], i["rank"], i["port"])
-            for i in instances] == [
+    assert [(i["role"], i["node"], i["rank"], i["port"]) for i in instances] == [
         ("prefill", "p0", 0, 7100),
         ("decode", "d0", 0, 7200),
         ("decode", "d0", 1, 7201),
@@ -255,8 +298,10 @@ def test_pd_instance_commands():
         assert "--tensor_parallel_size" in cmd
         assert cmd[cmd.index("--dtype") + 1] == "bfloat16"  # base flags
     # group-level vllm_flags ride along (prefill carries the kv role)
-    assert prefill["cmd"][prefill["cmd"].index("--kv_transfer_config") + 1] \
+    assert (
+        prefill["cmd"][prefill["cmd"].index("--kv_transfer_config") + 1]
         == '{"kv_role":"kv_producer"}'
+    )
     # per-node vllm binary honored
     assert prefill["cmd"][0] == "vllm"
     assert dec0["cmd"][0] == "/opt/vllm"
@@ -291,12 +336,26 @@ def test_pd_routing_lists_explicit_win():
 def test_pd_proxy_command():
     nc, cmd = _pd_mgr().build_proxy_command()
     assert nc.name == "p0"
-    assert cmd[:7] == ["python", "/opt/proxy.py", "--port", "1999",
-                       "--host", "0.0.0.0", "--prefiller-hosts"]
-    assert cmd[cmd.index("--prefiller-hosts") + 1:] == \
-        ["10.0.0.1", "--prefiller-ports", "7100",
-         "--decoder-hosts", "10.0.0.2", "10.0.0.2",
-         "--decoder-ports", "7200", "7201"]
+    assert cmd[:7] == [
+        "python",
+        "/opt/proxy.py",
+        "--port",
+        "1999",
+        "--host",
+        "0.0.0.0",
+        "--prefiller-hosts",
+    ]
+    assert cmd[cmd.index("--prefiller-hosts") + 1 :] == [
+        "10.0.0.1",
+        "--prefiller-ports",
+        "7100",
+        "--decoder-hosts",
+        "10.0.0.2",
+        "10.0.0.2",
+        "--decoder-ports",
+        "7200",
+        "7201",
+    ]
 
 
 def test_pd_proxy_command_extra_args_and_absent():
@@ -307,12 +366,12 @@ def test_pd_proxy_command_extra_args_and_absent():
     # no proxy / no script -> nothing to launch
     mgr.deploy.proxy = None
     assert mgr.build_proxy_command() == (None, [])
-    mgr.deploy.proxy = PDProxy()          # empty script
+    mgr.deploy.proxy = PDProxy()  # empty script
     assert mgr.build_proxy_command() == (None, [])
 
 
 def test_pd_proxy_defaults_to_first_node():
     mgr = _pd_mgr()
-    mgr.deploy.proxy.node = ""            # unset -> first node in the map
+    mgr.deploy.proxy.node = ""  # unset -> first node in the map
     nc, _ = mgr.build_proxy_command()
     assert nc.name == "p0"
