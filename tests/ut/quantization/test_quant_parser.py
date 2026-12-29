@@ -35,7 +35,7 @@ class TestParseQuantMoeDownProjParams(TestBase):
             patch.object(torch_npu, "hifloat4_x2", torch.uint8, create=True),
             patch.object(torch_npu, "hifloat4_scale", torch.float32, create=True),
         ):
-            for quant_type in ("W4A4_MXFP4", "W4A4_HIF4", "W4A4_HIFP4"):
+            for quant_type in ("W4A4_MXFP4", "W4A4_HIFP4"):
                 with self.subTest(quant_type=quant_type):
                     act, weight, scale, per_token, round_mode = parse_quant_moe_down_proj_params(quant_type, "round")
                     self.assertEqual(round_mode, "round")
@@ -44,3 +44,5 @@ class TestParseQuantMoeDownProjParams(TestBase):
                         self.assertIs(weight, torch.uint8)
                         self.assertIs(scale, torch.float32)
                         self.assertIs(per_token, torch.float32)
+            with self.assertRaises(KeyError):
+                parse_quant_moe_down_proj_params("W4A4_HIF4", "round")
