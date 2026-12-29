@@ -1,0 +1,6 @@
+pr: 29340
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect image answers from DeepSeek-V4.1 on Ascend when a separate
+      image processor sends raw RGB bytes to a worker expecting normalized images.
