@@ -1100,50 +1100,62 @@ def test_the_compiled_graph_hands_the_impl_the_current_step_positions():
     torch.testing.assert_close(observed[2], second)
 
 
-@pytest.mark.parametrize("rank", [0, 7])
-def test_mistral_qli_prefill_partition_preserves_absolute_causal_position(monkeypatch, rank):
+@pytest.mark.parametrize("tp,pcp,rank", [(8, 1, 0), (8, 1, 7), (2, 1, 1), (4, 2, 1), (4, 2, 2)])
+def test_mistral_qli_prefill_partition_preserves_absolute_causal_position(monkeypatch, tp, pcp, rank):
     from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata, QLIMetadata
     from vllm_ascend.models.mistral_large4 import qli
 
     config = qli.QLIMetadataConfig(num_heads_q=32, head_dim=128, quant_mode=1, topk=2048)
-    full_lengths = torch.tensor([16384], dtype=torch.int32)
-    full_qli = QLIMetadata(config, torch.tensor([0, 8192], dtype=torch.int32), full_lengths, torch.empty(0))
+    rows = 8192 // tp
+    segment, offset = divmod(rank, tp // pcp)
+    ends = [0, 8192] if pcp == 1 else [0, 4096, 8192]
+    full_lengths = torch.tensor([16384] if pcp == 1 else [16384, 32768], dtype=torch.int32)
+    full_qli = QLIMetadata(config, torch.tensor(ends, dtype=torch.int32), full_lengths, torch.empty(0))
     metadata = AscendSFAIndexerMetadata(
         8192,
         torch.empty(0),
         full_lengths,
         full_qli.query_start_loc[1:],
-        torch.zeros(1, 1),
+        torch.arange(pcp).view(pcp, 1),
         torch.empty(0),
         torch.empty(0),
     )
     metadata.qli_inputs = full_qli
+    metadata.pcp_partitioned = pcp > 1
     monkeypatch.setattr(qli.AscendSFAIndexerMetadataBuilder, "_build", lambda *_: metadata)
-    group = SimpleNamespace(world_size=8, rank_in_group=rank, device_group=object())
+    group = SimpleNamespace(world_size=tp, rank_in_group=rank, device_group=object())
     monkeypatch.setattr(qli, "get_tp_group", lambda: group)
     monkeypatch.setattr(qli.DeviceOperator, "get_indexer_metadata_op", lambda: (lambda **_: torch.empty(0)))
     builder = object.__new__(qli.MistralQLIMetadataBuilder)
     builder._track_fp8_decode_tokens = True
     builder.vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(tensor_parallel_size=8),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp, decode_context_parallel_size=1, prefill_context_parallel_size=pcp
+        ),
         compilation_config=SimpleNamespace(cudagraph_mode=qli.CUDAGraphMode.FULL_DECODE_ONLY),
     )
-    common = SimpleNamespace(num_reqs=1, num_actual_tokens=8192, num_input_tokens=8192, max_query_len=8192)
+    common = SimpleNamespace(
+        num_reqs=pcp,
+        num_actual_tokens=8192,
+        num_input_tokens=8192,
+        query_start_loc_cpu=torch.tensor(ends),
+        pcp_context=SimpleNamespace(global_batch=SimpleNamespace(num_reqs=1)) if pcp > 1 else None,
+    )
     assert builder._build(common, None, False, False) is metadata
     assert metadata.topk_selector is not None
 
     def native(query, scales, shape, weights, cache, k_slot, scale_slot, local, q_len, k_len, *flags, topk):
-        assert query.shape == shape == (1024, 32, 128)
-        assert scales.shape == (1024, 32)
-        assert q_len.tolist() == [1024]
-        assert k_len.tolist() == [8192 + (rank + 1) * 1024]
+        assert query.shape == shape == (rows, 32, 128)
+        assert scales.shape == (rows, 32)
+        assert q_len.tolist() == [rows]
+        assert k_len.tolist() == [full_lengths[segment].item() - (tp // pcp - offset - 1) * rows]
         assert local.qli_inputs.seq_lens is k_len
-        assert local.block_table is metadata.block_table
+        torch.testing.assert_close(local.block_table, metadata.block_table[segment : segment + 1])
         assert topk == 2048
         return weights[:, 0].to(torch.int32).reshape(-1, 1, 1)
 
     def gather(output, part, group):
-        assert part.flatten().tolist() == list(range(rank * 1024, (rank + 1) * 1024))
+        assert part.flatten().tolist() == list(range(rank * rows, (rank + 1) * rows))
         output.copy_(torch.arange(8192, dtype=torch.int32).view(-1, 1, 1))
 
     monkeypatch.setattr(qli.DeviceOperator, "indexer_select_post_process", native)
@@ -1163,5 +1175,5 @@ def test_mistral_qli_prefill_partition_preserves_absolute_causal_position(monkey
     torch.testing.assert_close(result.flatten(), torch.arange(8192, dtype=torch.int32))
 
     metadata.topk_selector = None
-    common.num_reqs = 2
+    common.num_reqs = pcp + 1
     assert builder._build(common, None, False, False).topk_selector is None
