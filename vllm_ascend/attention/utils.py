@@ -443,23 +443,25 @@ class BatchLengthSnapshot:
     """Read one immutable batch tensor once while its attention groups are built."""
 
     source: torch.Tensor
-    prefill_flags: torch.Tensor | None
+    mirror: torch.Tensor | None = None
     values: list[int] | None = None
-    has_prefill: bool | None = None
+    prefill_flags: torch.Tensor | None = None
+    has_prefill: bool = False
 
     def any_prefill(self, flags: torch.Tensor) -> bool:
         if flags is not self.prefill_flags:
-            return bool(flags.any())
-        if self.has_prefill is None:
             self.has_prefill = bool(flags.any())
+            self.prefill_flags = flags
         return self.has_prefill
 
-    def read(self, lengths: torch.Tensor) -> list[int]:
+    def read(self, lengths: torch.Tensor, mirror: torch.Tensor | None) -> list[int]:
         if lengths is not self.source:
             return lengths.tolist()
         if self.values is None:
+            # Only a rejection-corrected mirror for this exact batch is eligible.
+            if mirror is not None and mirror is self.mirror and len(mirror) == len(lengths):
+                lengths = mirror
             self.values = lengths.tolist()
-        # Each consumer can pad or modify its own list independently.
         return self.values.copy()
 
 
@@ -542,7 +544,6 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
 
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0
-    has_exact_decode_lengths: bool = False
 
     # Ascend attaches a context to target batches. Main also marks dummy
     # batches that use partitioned slot mappings without a global context.

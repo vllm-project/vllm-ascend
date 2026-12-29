@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -13,7 +13,9 @@ from vllm_ascend.worker.v2.spec_decode.dflash import target_metadata as tm
 def runner():
     draft = SimpleNamespace(backend=tm.AscendFlashAttentionBackend, layer_names=["draft"], metadata_builders=[object()])
     qfa = SimpleNamespace(
-        backend=tm.AscendC8MXFPAttentionBackend, layer_names=["qfa"], metadata_builders=[SimpleNamespace()]
+        backend=tm.AscendC8MXFPAttentionBackend,
+        layer_names=["qfa"],
+        metadata_builders=[object.__new__(tm.AscendC8MXFPMetadataBuilder)],
     )
     gdn = SimpleNamespace(
         backend=tm.AscendGDNAttentionBackend,
@@ -48,6 +50,27 @@ def test_preserve_group_indices_and_reset_device_lengths(runner):
     assert not builder.device_only_qfa_lengths
 
 
+def test_unknown_qfa_builder_keeps_host_counts(runner):
+    runner.attn_groups[0][0].metadata_builders.append(object())
+    assert not tm.configure_target_groups(runner, {"draft"})[1]
+
+
+def test_length_snapshot_is_local_to_one_build():
+    from vllm_ascend.attention.utils import BatchLengthSnapshot
+
+    device, cpu = MagicMock(), MagicMock()
+    device.__len__.return_value = cpu.__len__.return_value = 2
+    device.tolist.side_effect = [[8, 9], [10, 11]]
+    cpu.tolist.return_value = [8, 9]
+    snapshot = BatchLengthSnapshot(device)
+    snapshot.read(device, cpu).append(1)
+    assert snapshot.read(device, cpu) == [8, 9]
+    device.tolist.assert_called_once()
+    assert BatchLengthSnapshot(device, cpu).read(device, cpu) == [8, 9]
+    device.tolist.assert_called_once()
+    assert BatchLengthSnapshot(device).read(device, None) == [10, 11]
+
+
 def test_mixed_and_partially_owned_groups(runner):
     runner.attn_groups[1][0].layer_names.append("target")
     groups, enabled = tm.configure_target_groups(runner, {"draft", "other"})
@@ -68,7 +91,7 @@ def test_native_recover_device_lengths(runner):
     group.metadata_builders = [builder]
     qfa = runner.attn_groups[0][0].metadata_builders[0]
 
-    assert not group.backend.supports_device_commit_lengths(builder, config)
+    assert not tm._supports_recurrent_group(group, config)
     config.use_replayssm = True
     assert tm.configure_target_groups(runner, {"draft"})[1]
     assert qfa.device_only_qfa_lengths
@@ -79,18 +102,12 @@ def test_native_recover_device_lengths(runner):
 
     group.metadata_builders.pop()
     config.enable_prefix_caching = True
-    assert not group.backend.supports_device_commit_lengths(builder, config)
+    assert not tm._supports_recurrent_group(group, config)
     assert not tm.configure_target_groups(runner, {"draft"})[1]
 
 
-def test_recover_requires_every_builder(runner):
+def test_recover_rejects_unknown_backend(runner):
     runner.cache_config.use_replayssm = True
-    group = runner.attn_groups[2][0]
-    group.backend = SimpleNamespace()
-    assert not tm.configure_target_groups(runner, {"draft"})[1]
-    group.backend.supports_device_commit_lengths = lambda builder, config: builder is not None
-    assert tm.configure_target_groups(runner, {"draft"})[1]
-    group.metadata_builders.append(None)
     assert not tm.configure_target_groups(runner, {"draft"})[1]
 
 

@@ -8,7 +8,7 @@ from vllm.logger import logger
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackend
+from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackend, AscendC8MXFPMetadataBuilder
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNAttentionBackend,
@@ -49,18 +49,22 @@ def _supports_recurrent_group(group: AttentionGroup, cache_config) -> bool:
     if not group.metadata_builders:
         return False
     if getattr(cache_config, "use_replayssm", False):
-        # Older RecoverSSM implementations still need host counts for commit.
-        check = getattr(group.backend, "supports_device_commit_lengths", None)
-        return callable(check) and all(check(builder, cache_config) for builder in group.metadata_builders)
+        from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
+        from vllm_ascend.utils import get_mamba_cache_mode
 
-    return group.backend in (
-        AscendGDNAttentionBackend,
-        AscendGDNHostMetadataBackend,
-        AscendGDNFusedAttentionBackend,
-    ) and all(
-        type(builder) in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
-        for builder in group.metadata_builders
-    )
+        # Native unaligned commit uses device page IDs, offsets and accepted counts.
+        if group.backend is not AscendGDNRecoverSSMAttentionBackend or get_mamba_cache_mode(cache_config) != "none":
+            return False
+        supported = (group.backend.get_builder_cls(),)
+    else:
+        if group.backend not in (
+            AscendGDNAttentionBackend,
+            AscendGDNHostMetadataBackend,
+            AscendGDNFusedAttentionBackend,
+        ):
+            return False
+        supported = (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
+    return all(type(builder) in supported for builder in group.metadata_builders)
 
 
 def configure_target_groups(
@@ -86,19 +90,21 @@ def configure_target_groups(
     groups = [[g for g in row if not draft_only(g)] for row in runner.attn_groups] if owned else runner.attn_groups
     targets = [g for row in groups for g in row if g.layer_names]
     qfa = [g for g in targets if g.backend is AscendC8MXFPAttentionBackend]
+    builders = [b for g in qfa for b in g.metadata_builders or ()]
     recurrent = [g for g in targets if g.backend is not AscendC8MXFPAttentionBackend]
     use_device = (
         bool(owned)
         and owned == draft_layer_names
-        and bool(qfa)
+        and bool(builders)
         and all(g.metadata_builders for g in qfa)
+        and all(type(b) is AscendC8MXFPMetadataBuilder for b in builders)
         and _supports_device_lengths(runner)
         and (bool(recurrent) or not getattr(runner.cache_config, "use_replayssm", False))
         and all(_supports_recurrent_group(g, runner.cache_config) for g in recurrent)
     )
     # Reset the flag if reused builders must fall back to host counts.
-    for group in qfa:
-        for builder in group.metadata_builders or ():
+    for builder in builders:
+        if type(builder) is AscendC8MXFPMetadataBuilder:
             builder.device_only_qfa_lengths = use_device
     logger.info_once("DFlash draft-owned layers: %d, device lengths: %s", len(owned), use_device)
     return groups, use_device

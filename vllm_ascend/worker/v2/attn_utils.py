@@ -391,10 +391,10 @@ def build_attn_metadata(
     if (
         not for_cudagraph_capture
         and common_metadata_callback is None
-        and len(kv_cache_groups) > 1
+        and (has_exact_decode_lengths or len(kv_cache_groups) > 1)
         and active_seq_lens.device.type == "npu"
     ):
-        batch_lengths = BatchLengthSnapshot(active_seq_lens, is_prefilling)
+        batch_lengths = BatchLengthSnapshot(active_seq_lens, seq_lens_cpu if has_exact_decode_lengths else None)
     for i, kv_cache_spec in enumerate(kv_cache_groups):
         # Resident/hot storage groups have no Attention metadata consumer.
         if not attn_groups[i]:
@@ -422,7 +422,6 @@ def build_attn_metadata(
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             seq_lens=active_seq_lens,
             batch_lengths=batch_lengths,
-            has_exact_decode_lengths=has_exact_decode_lengths,
             num_reqs=num_reqs,
             num_computed_tokens_cpu=num_computed_tokens_cpu,
             num_actual_tokens=num_actual_tokens,
