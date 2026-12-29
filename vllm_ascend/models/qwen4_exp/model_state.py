@@ -279,6 +279,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         return getattr(self, "_skip_spec_cpu_length_sync", False) is True
 
     def _initialize_qwen4_tree(self, config, model, device, tree_config):
+        from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
         from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
 
         from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
@@ -306,7 +307,17 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         for layer in model.modules():
             if isinstance(layer, Qwen4ExpPLELayer) and not isinstance(layer, AscendPLELayer):
                 raise ValueError("Qwen4 tree verification requires the Ascend PLE transaction backend")
-            if isinstance(layer, AscendGatedDeltaNetAttention):
+            if isinstance(layer, (AscendGatedDeltaNetAttention, QwenGatedDeltaNetAttention)):
+                # The standard worker patches methods onto the upstream Qwen
+                # class; its instances do not become Ascend subclass instances.
+                # Require both known ancestry and the actual Ascend methods.
+                if (
+                    type(layer)._forward_core is not AscendGatedDeltaNetAttention._forward_core
+                    or type(layer).get_attn_backend is not AscendGatedDeltaNetAttention.get_attn_backend
+                ):
+                    raise ValueError("Qwen4 tree GDN requires the Ascend patched core and attention backend")
+                if any(existing.prefix == layer.prefix for existing in self.tree.gdn_layers):
+                    raise ValueError("Qwen4 tree GDN layer prefixes must be unique")
                 layer.tree_state = self.tree
                 self.tree.gdn_layers.append(layer)
             elif isinstance(layer, AscendPLELayer):
@@ -314,6 +325,8 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
                 transaction.layer_prefix = layer.prefix
                 layer.tree_transaction = transaction
                 self.tree.ple_transactions.append(transaction)
+        if not self.tree.gdn_layers:
+            raise ValueError("Qwen4 tree verification requires registered Ascend GDN target layers")
         if self.uses_ngram_embedding:
             self._tree_ngram_context = self.ngram_context.new_empty((self.max_num_tokens, self.ngram_context_len))
             self._tree_ple_query_start_loc = torch.arange(
