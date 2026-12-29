@@ -105,6 +105,8 @@ def test_history_preparation_defers_lookup_and_excludes_padding(state, monkeypat
 
 
 def test_idle_rank_defers_collective_without_reading_request_history(state, monkeypatch):
+    from vllm_ascend.worker.v2 import aclgraph_utils as graph_mod
+
     kernel = Mock()
     monkeypatch.setattr(engram_lookback, "_gather_lookback_kernel", kernel)
     state.kvpp_is_dummy_run = True
@@ -112,9 +114,27 @@ def test_idle_rank_defers_collective_without_reading_request_history(state, monk
     inputs = state.prepare_inputs(batch(), None)
     state.model.prepare_engram_inputs.assert_not_called()
     assert torch.all(state.lookback_token_ids == -1)
-    state.prepare_engram()
+    assert state.has_pending_engram
+    assert state._engram_inputs["force_dummy"] is True
+
+    parent_replay = Mock()
+
+    def replay(_self, model, model_inputs):
+        assert model_inputs["engram_mask"] is state.model.buffers_for_graph["engram_mask"]
+        parent_replay()
+
+    manager = graph_mod.ModelAclGraphManager.__new__(graph_mod.ModelAclGraphManager)
+    manager.use_breakable_cg = True
+    manager.model_runner = SimpleNamespace(model_state=state, device_metadata=Mock())
+    monkeypatch.setattr(graph_mod.ModelCudaGraphManager, "run_pw_graph", replay)
+
+    manager.run_pw_graph(state.model, inputs)
+
     state.model.prepare_engram_inputs.assert_called_once()
     assert state.model.prepare_engram_inputs.call_args.kwargs["query_start_loc"] is None
+    assert state.model.prepare_engram_inputs.call_args.kwargs["force_dummy"] is True
+    assert not state.has_pending_engram
+    parent_replay.assert_called_once_with()
     assert inputs["engram_mask"] is state.model.buffers_for_graph["engram_mask"]
 
 
