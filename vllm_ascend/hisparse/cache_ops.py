@@ -81,8 +81,7 @@ class ResolverWorkspace:
         self.plan_topk = self.max_topk
         self.aligned_buffers: dict[str, torch.Tensor] = {}
         if (
-            not is_950()
-            and not overlap
+            not overlap
             and max_rows <= _RESOLVER_ALIGNMENT
             and self.max_topk >= _RESOLVER_ALIGNMENT
             and self.max_topk != aligned_topk

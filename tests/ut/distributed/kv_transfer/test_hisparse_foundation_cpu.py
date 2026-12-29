@@ -557,14 +557,15 @@ def test_mapped_addresses_retain_offsets_and_reject_expired_or_external_views():
         (4, 10255, 8204, 2051, 2051),
     ],
 )
+@pytest.mark.parametrize("is_a5", [False, True])
 def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups(
-    monkeypatch, max_rows, hot_rows, union_rows, topk, plan_topk, prepare_workspaces
+    monkeypatch, max_rows, hot_rows, union_rows, topk, plan_topk, prepare_workspaces, is_a5
 ):
     # Loading a device extension is the only mocked boundary; the group-owned
     # tensors below are real CPU storage, not a replacement resolver algorithm.
     native = NS(hisparse_resolver_validate_scratch=lambda hot, union: None)
     monkeypatch.setattr(hisparse_ops, "_load_resolver", lambda: native)
-    monkeypatch.setattr(hisparse_ops, "is_950", lambda: False)
+    monkeypatch.setattr(hisparse_ops, "is_950", lambda: is_a5)
     backend = AscendHiSparseBackend()
 
     def group(*, overlap=False):
