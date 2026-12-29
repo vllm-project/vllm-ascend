@@ -624,6 +624,21 @@ def test_mapped_host_tensor_rejects_missing_uva_view(monkeypatch):
         host_pool.MappedHostTensor(torch.arange(128, dtype=torch.uint8))
 
 
+def test_mapped_host_tensor_rejects_null_uva_pointer(monkeypatch):
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        host_pool,
+        "current_platform",
+        NS(
+            is_uva_available=lambda: True,
+            get_accelerator_view_from_cpu_tensor=lambda tensor: NS(data_ptr=lambda: 0),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="null device pointer"):
+        host_pool.MappedHostTensor(torch.arange(128, dtype=torch.uint8))
+
+
 @pytest.mark.parametrize("max_rows,hot_rows,union_rows", [(1, 16, 8), (9, 48, 24), (37, 128, 72)])
 def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups(
     monkeypatch, max_rows, hot_rows, union_rows, prepare_workspaces
