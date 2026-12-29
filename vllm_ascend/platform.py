@@ -273,6 +273,10 @@ class NPUPlatform(Platform):
         return True
 
     @classmethod
+    def is_current_stream_capturing(cls) -> bool:
+        return torch.npu.is_current_stream_capturing()
+
+    @classmethod
     def use_custom_op_collectives(cls) -> bool:
         return True
 

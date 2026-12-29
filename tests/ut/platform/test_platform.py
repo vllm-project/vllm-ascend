@@ -3507,6 +3507,11 @@ class TestNPUPlatform(TestBase):
 
         self.assertEqual(result, "vllm_ascend.attention.attention_v1.AscendAttentionBackend")
 
+    def test_is_current_stream_capturing(self):
+        with patch("vllm_ascend.platform.torch.npu.is_current_stream_capturing", side_effect=[True, False]):
+            self.assertTrue(self.platform.is_current_stream_capturing())
+            self.assertFalse(self.platform.is_current_stream_capturing())
+
     def test_get_punica_wrapper(self):
         result = self.platform.get_punica_wrapper()
 
