@@ -226,40 +226,28 @@ class AscendProducerMemoryPool(ProducerMemoryPool):
             return AscendStagedSources([], [], [])
         if len(headers) != len(tensors):
             raise ValueError("one optional header is required per source")
+        sizes = [t.nbytes + (h.nbytes if h is not None else 0) for t, h in zip(tensors, headers, strict=True)]
+        result = self.reserve_bytes(sizes, tensors[0].device, wait=wait)
+        if result is None:
+            return None
+        buffers, result.tensors = result.tensors, []
         copies: list[torch.Tensor] = []
         destinations: list[torch.Tensor] = []
-        with self._space_available:
-            if self._poisoned:
-                raise RuntimeError("Ascend producer staging pool is poisoned")
-            sizes = [t.nbytes + (h.nbytes if h is not None else 0) for t, h in zip(tensors, headers, strict=True)]
-            regions = self._allocate_bytes_locked(sizes, tensors[0].device, wait=wait)
-            if regions is None:
-                return None
-            new_regions = iter(regions)
-            result = AscendStagedSources([], list(regions), [])
-            try:
-                for tensor, header in zip(tensors, headers, strict=True):
-                    offset, _ = next(new_regions)
-                    header_bytes = header.nbytes if header is not None else 0
-                    header_view = (
-                        self._allocator.view(offset, header_bytes, (header_bytes,), torch.uint8)
-                        if header is not None
-                        else None
-                    )
-                    payload = self._allocator.view(
-                        offset + header_bytes, tensor.nbytes, tuple(tensor.shape), tensor.dtype
-                    )
-                    result.tensors.append(payload)
-                    result.headers.append(header_view)
-                    if header is not None:
-                        copies.append(header)
-                        destinations.append(header_view)
-                    copies.append(tensor)
-                    destinations.append(payload)
-            except BaseException:
-                self._free_regions(regions)
-                self._space_available.notify_all()
-                raise
+        try:
+            for tensor, header, buffer in zip(tensors, headers, buffers, strict=True):
+                header_bytes = header.nbytes if header is not None else 0
+                header_view = buffer.narrow(0, 0, header_bytes) if header is not None else None
+                payload = buffer.narrow(0, header_bytes, tensor.nbytes).view(tensor.dtype).view(tensor.shape)
+                result.tensors.append(payload)
+                result.headers.append(header_view)
+                if header is not None:
+                    copies.append(header)
+                    destinations.append(header_view)
+                copies.append(tensor)
+                destinations.append(payload)
+        except BaseException:
+            self.release(result)
+            raise
         try:
             self._copy_staged(copies, destinations)
         except BaseException:
