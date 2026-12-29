@@ -126,9 +126,11 @@ NPU for follower layers. You can use cross-node KV transfer without enabling it.
   leader and three followers. Enable HiSparse and capture FULL decode graphs
   with `FULL_DECODE_ONLY` or `FULL_AND_PIECEWISE`. Leave `--enforce-eager` off.
   Omit `decode_cudagraph_capture_request_sizes` or provide a nonempty list
-  in `--compilation-config`. An empty list disables decode capture. Prefill, mixed
-  batches, ineligible groups and batches with more than 1,024 decode tokens
-  stay on the standard path.
+  in `--compilation-config`. An empty list disables decode capture. After the
+  decode token budget is applied, at least one FULL decode graph for the
+  target model must contain 1 to 1,024 tokens, including speculative tokens.
+  Prefill, mixed batches, ineligible groups and batches with more than
+  1,024 decode tokens stay on the standard path.
 - **Parallelism.** Each worker needs a private pool. For P/D, use
   `TP=PP=PCP=DCP=1` on Decode and `transfer_backend=memfabric` on
   `MooncakeConnectorV2`. DP can exceed 1. Leave prefetch off for TP-shared
@@ -168,11 +170,16 @@ For main-to-main testing, use the vLLM Core revision in
 mismatched Core installation, as observed with vLLM 0.35.0.
 
 **Enable local prefetch.** Add the JSON boolean alongside `host_pool_gib`
-in the existing `HiSparseConnector` in `--kv-transfer-config`. For colocated
-serving, use the standalone connector or its entry in `MultiConnector`.
+in the existing `HiSparseConnector` in `--kv-transfer-config`. Use only
+built-in connectors and leave `kv_connector_module_path` unset. For colocated
+serving, keep `kv_role=kv_both` on `HiSparseConnector`. You can use it alone
+or in a `MultiConnector` with `AscendStoreConnector` or `OffloadingConnector`.
+
 For P/D, keep `"transfer_backend": "memfabric"` on both `MooncakeConnectorV2`
-endpoints. Enable prefetch only on the Decode-side `HiSparseConnector` child
-as shown below.
+endpoints. For either Push or Pull, configure exactly one `MooncakeConnectorV2`
+with `kv_role=kv_consumer` on Decode.
+Place `HiSparseConnector` before it and enable prefetch only on the Decode-side
+`HiSparseConnector` child shown below.
 
 ```json
 {
@@ -285,8 +292,9 @@ MemCache protocol and other requirements.
 }
 ```
 
-Omit `transfer_backend` from the HiSparse child to use native ACL registration
-for a private pool.
+With local URMA prefetch off, omit `transfer_backend` from the HiSparse child
+to use native ACL registration for a private pool. With prefetch on, each
+worker uses its own MemFabric `SHARED+AICPU` pool even if you omit this field.
 See [Monitoring AscendStore prefix reuse](#monitoring-ascendstore-prefix-reuse)
 for the metrics to check after startup.
 
@@ -313,7 +321,8 @@ checks its local CPU offload cache before requesting a remote prefill transfer.
 
 On Ascend 950, enable prefix caching and use the colocated configuration
 above with `backend=mooncake` and `load_async=true` on the AscendStore child.
-Omit `transfer_backend` on the HiSparse child for native ACL registration.
+For native ACL registration, leave local URMA prefetch off and omit
+`transfer_backend` on the HiSparse child.
 Follow the [Mooncake setup](kv_cache_pool_ascend_store.md#scenario-1-mooncake-backend)
 to set `MOONCAKE_CONFIG_PATH` and `protocol=ascend`. Disable SSD offload,
 SSD prefetch and sleep mode. Leave `ASCEND_ENABLE_USE_FABRIC_MEM` unset.
@@ -624,6 +633,9 @@ export MC_TENT_CONF='{"transports":{"memfabric":{"enable":true}},"policy":[{"nam
 | `use_layerwise` (`MooncakeConnectorV2`) | Set in `kv_connector_extra_config` on both Prefill and Decode. With `false` (default), Decode pulls KV from Prefill. With `true`, Prefill pushes each layer's KV to Decode as it becomes ready. |
 
 ### AscendStore settings
+
+The table covers colocated serving. For P/D roles and Store settings, see
+[Contributing Decode DRAM to the KV pool](#contributing-decode-dram-to-the-kv-pool).
 
 | Parameter | Description |
 | --- | --- |
