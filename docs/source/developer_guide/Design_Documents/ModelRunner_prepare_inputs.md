@@ -152,7 +152,7 @@ As mentioned before, we refer to these `Token IDs` as `Input IDs`.
 
 #### Build inputs attention metadata
 
-In the current **Block Table**, we use the first block (i.e. block_0) to mark the unused block. The shape of the block is `(max num request, max model len / block size)`, where `max model len / block size = 12 / 2 = 6`.
+In the current **Block Table**, we use the first block (i.e. block_0) to mark the unused block. The shape of the block table is `(max num request, max model len / block size)`, where `max model len / block size = 12 / 2 = 6`.
 
 ```text
 | 1  | 2  | 0  | 0  | 0  | 0  |

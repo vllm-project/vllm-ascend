@@ -5,6 +5,7 @@ import threading
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any
 
 import numpy as np
@@ -14,6 +15,7 @@ from vllm.logger import logger
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     Backend,
+    BatchResultShapeError,
     require_aligned_batch_results,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tracker import (
@@ -45,6 +47,23 @@ def submit_layer_load_window(current, depth, layer_count, next_layer, submit):
     while next_layer < stop and submit(next_layer):
         next_layer += 1
     return next_layer
+
+
+def _log_range_failure(
+    op: str, tp_rank: int, meta: LayerRangeReqMeta, keys: list[str], results: list[int], failed_count: int
+) -> None:
+    # Positive byte counts mean success for range copies. Commit requires zero.
+    errors = ((key, code) for key, code in zip(keys, results, strict=True) if code < 0 or (op == "COMMIT" and code > 0))
+    logger.error(
+        "Mooncake %s failed tp_rank=%d layer_id=%d failed=%d/%d batch_req_ids=%s key_errors=%s",
+        op,
+        tp_rank,
+        meta.layer_id,
+        failed_count,
+        len(keys),
+        meta.req_ids[:3],
+        list(islice(errors, 3)),
+    )
 
 
 def _build_range_debug_payload(
@@ -457,8 +476,10 @@ class LayerBatchBuilder:
                 block_ids=shared.block_ids_arr.tolist(),
                 keys=shared.block_keys,
                 all_buffers=all_buffers,
-                all_sizes=[sizes.copy() for _ in shared.block_ids_arr],
-                all_offsets=[offsets.copy() for _ in shared.block_ids_arr],
+                # A layer has one read-only range layout. Only buffer addresses
+                # vary across blocks. Keep the row order aligned with the keys.
+                all_sizes=[sizes] * len(all_buffers),
+                all_offsets=[offsets] * len(all_buffers),
                 load_keys=shared.load_keys,
             )
 
@@ -631,40 +652,49 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
             buffers, sizes, offsets = self._normalize_transfer_ranges(
                 active_keys, active_buffers, active_sizes, active_offsets
             )
-            results = require_aligned_batch_results(
-                "batch_copy_put",
-                active_keys,
-                self.m_store.batch_copy_put(active_keys, buffers, sizes, offsets),
-            )
+            malformed = False
+            try:
+                results = require_aligned_batch_results(
+                    "batch_copy_put", active_keys, self.m_store.batch_copy_put(active_keys, buffers, sizes, offsets)
+                )
+            except BatchResultShapeError as exc:
+                logger.error("Invalid batch_copy_put results at layer %d: %s", layer_id, exc)
+                malformed = True
+                results = [-1] * len(active_keys)
             _emit_range_debug_event("save", layer_id, active_sizes, active_offsets, results)
             failed_keys = [key for key, result in zip(active_keys, results, strict=True) if result < 0]
             if failed_keys:
+                if not malformed:
+                    _log_range_failure("PUT", self.tp_rank, req_meta, active_keys, results, len(failed_keys))
                 self._revoke_range_keys(failed_keys)
                 self._active_put_keys.difference_update(failed_keys)
-                if self.raise_on_transfer_failure:
-                    raise RuntimeError("Mooncake offload failed while saving shared KV/state")
 
         if not (layer_id == self.final_layer_id if final_group_layer is None else final_group_layer):
             return
         active_keys = [key for key in req_meta.keys if key in self._active_put_keys]
         if active_keys:
+            malformed = False
             try:
                 commit_results = require_aligned_batch_results(
                     "batch_commit", active_keys, self.m_store.batch_commit(active_keys)
                 )
                 _emit_commit_debug_event(layer_id, len(active_keys), commit_results)
+            except BatchResultShapeError as exc:
+                logger.error("Invalid batch_commit results at layer %d: %s", layer_id, exc)
+                malformed = True
+                commit_results = [-1] * len(active_keys)
             except Exception:
                 self._revoke_range_keys(active_keys)
                 raise
             failed_keys = [key for key, result in zip(active_keys, commit_results, strict=True) if result != 0]
             if failed_keys:
+                if not malformed:
+                    _log_range_failure("COMMIT", self.tp_rank, req_meta, active_keys, commit_results, len(failed_keys))
                 self._revoke_range_keys(failed_keys)
             committed_keys = [key for key, result in zip(active_keys, commit_results, strict=True) if result == 0]
             if self._session_tracker is not None:
                 self._session_tracker.commit_put_keys(committed_keys)
             self._remove_started_keys(active_keys)
-            if failed_keys and self.raise_on_transfer_failure:
-                raise RuntimeError("Mooncake offload failed to publish shared KV/state")
         self._active_put_keys = None
 
     def _handle_range_layer_tasks(self, transfer_tasks: list[LayerTransferTask]) -> None:
@@ -933,14 +963,22 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             # Session cleanup on the worker thread must wait for an
             # in-flight range read. Recheck abort under the same lock so
             # a queued batch cannot start after cleanup closed the session.
-            with self._load_session_lock:
-                if self._load_abort_event.is_set():
-                    return
-                batch_results = self.m_store.batch_copy_get(active_keys, buffers, sizes, offsets)
-            results = require_aligned_batch_results("batch_copy_get", active_keys, batch_results)
+            malformed = False
+            try:
+                with self._load_session_lock:
+                    if self._load_abort_event.is_set():
+                        return
+                    batch_results = self.m_store.batch_copy_get(active_keys, buffers, sizes, offsets)
+                results = require_aligned_batch_results("batch_copy_get", active_keys, batch_results)
+            except BatchResultShapeError as exc:
+                logger.error("Invalid batch_copy_get results at layer %d: %s", layer_id, exc)
+                malformed = True
+                results = [-1] * len(active_keys)
             _emit_range_debug_event("load", layer_id, active_sizes, active_offsets, results)
             failed_indices = [index for index, result in zip(active_indices, results, strict=True) if result < 0]
             if failed_indices:
+                if not malformed:
+                    _log_range_failure("GET", self.tp_rank, req_meta, active_keys, results, len(failed_indices))
                 self._mark_invalid_range_indices(req_meta, failed_indices)
                 self._active_load_indices.difference_update(failed_indices)
 
@@ -985,6 +1023,22 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
                 if not isinstance(req_meta, LayerRangeReqMeta):
                     raise TypeError(f"Expected layerwise range metadata, got {type(req_meta).__name__}")
+                if data.merged_layer_tasks:
+                    # The shared metadata fixes the key order. Extend each
+                    # key's destination ranges with the following layers.
+                    sizes = req_meta.all_sizes[0].copy()
+                    offsets = req_meta.all_offsets[0].copy()
+                    for next_task in data.merged_layer_tasks:
+                        assert next_task.shared_block_data is shared
+                        next_meta = builder.build_addrs(shared, next_task.layer_idx_in_group)
+                        if not isinstance(next_meta, LayerRangeReqMeta):
+                            raise TypeError(f"Expected layerwise range metadata, got {type(next_meta).__name__}")
+                        for buffers, next_buffers in zip(req_meta.all_buffers, next_meta.all_buffers, strict=True):
+                            buffers.extend(next_buffers)
+                        sizes.extend(next_meta.all_sizes[0])
+                        offsets.extend(next_meta.all_offsets[0])
+                    req_meta.all_sizes = [sizes] * len(req_meta.keys)
+                    req_meta.all_offsets = [offsets] * len(req_meta.keys)
                 req_meta.layer_id = layer_id
                 # Resident and shared layers can select different requests within one group.
                 previous = self._group_load_indices.get(task.group_id)
@@ -1002,6 +1056,8 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             self._load_abort_event.set()
             raise
         finally:
+            for task in data.merged_layer_tasks:
+                self.layer_load_finished_events[task.layer_id].set()
             if not self.layer_load_finished_events[layer_id].is_set():
                 self.layer_load_finished_events[layer_id].set()
             self.request_queue.task_done()

@@ -1,0 +1,6 @@
+pr: 27801
+entries:
+  - category: bugfix
+    text: Fixed steadily increasing NPU memory use that could cause long-running Qwen4Exp prefill instances to run out of memory when batch lengths varied.
+    model: qwen4-35b-a3b
+    hardware: [A2]

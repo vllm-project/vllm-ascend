@@ -621,7 +621,7 @@ def test_mutable_weights_bypass_reason(vllm_config, model_config, expected):
     assert mutable_weights_bypass_reason(vllm_config, model_config) == expected
 
 
-@pytest.mark.parametrize("bypass", ["sleep_mode", "weight_transfer", "eplb"])
+@pytest.mark.parametrize("bypass", ["sleep_mode", "weight_transfer", "eplb", "quarot_dflash"])
 def test_rfork_bypasses_mutable_weights(monkeypatch, bypass):
     import vllm.model_executor.model_loader as model_loader
 
@@ -638,6 +638,16 @@ def test_rfork_bypasses_mutable_weights(monkeypatch, bypass):
     )
     if bypass == "weight_transfer":
         vllm_config.weight_transfer_config = object()
+    elif bypass == "quarot_dflash":
+        # RFork gets the draft model_config and the target's rotation config.
+        vllm_config.model_config = SimpleNamespace(model="/models/target")
+        model_config.hf_config = SimpleNamespace(architectures=["DFlashDraftModel"])
+        vllm_config.speculative_config = SimpleNamespace(draft_model_config=model_config)
+        vllm_config.quant_config = None
+        assert mutable_weights_bypass_reason(vllm_config, model_config) is None
+        quarot = {"rotation_map": {"global_rotation": "rotation.safetensors"}}
+        vllm_config.quant_config = SimpleNamespace(quant_description={"optional": {"quarot": quarot}})
+        assert mutable_weights_bypass_reason(vllm_config, vllm_config.model_config) is None
     expected_model = SimpleNamespace()
     captured = {}
 
@@ -651,7 +661,11 @@ def test_rfork_bypasses_mutable_weights(monkeypatch, bypass):
     monkeypatch.setattr(loader, "_ensure_rfork_session", fail_session)
     monkeypatch.setattr(model_loader, "get_model", fake_get_model)
 
-    assert loader.load_model(vllm_config=vllm_config, model_config=model_config) is expected_model
+    assert loader.load_model(vllm_config=vllm_config, model_config=model_config, prefix="draft") is expected_model
+    assert captured["vllm_config"] is vllm_config
+    assert captured["model_config"] is model_config
+    assert captured["prefix"] == "draft"
+    assert load_config.load_format == "rfork"
     assert captured["load_config"] is not load_config
     assert captured["load_config"].load_format == "auto"
     assert captured["load_config"].model_loader_extra_config == {}

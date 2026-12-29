@@ -150,7 +150,7 @@ class TestStandardConnectorHooks(unittest.TestCase):
         load(ATTENTION, "dsa_v41_write_kv", scope)
         load(ATTENTION, "dsa_v41_forward", scope)
         hidden = torch.ones(1)
-        scope["dsa_v41_write_kv"](hidden, hidden, "cut")
+        scope["dsa_v41_write_kv"](hidden, "cut")
         scope["dsa_v41_forward"](hidden, hidden, "cut")
         self.assertEqual(events, ["wait", "cache-only-write", "wait", "final-write", "project", "save"])
         scope["maybe_save_kv_layer_to_connector"].assert_called_once_with("cut", attn.dsa_attn.swa_cache_layer.kv_cache)

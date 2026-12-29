@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """EDP-row-sharded Engram storage and lookup."""
 
+import ctypes
 import inspect
+import json
 from collections.abc import Sequence
 
 import torch
@@ -11,6 +13,58 @@ from vllm.distributed.parallel_state import get_engram_dp_group, in_the_same_nod
 from vllm.logger import logger
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+
+
+def _read_engram_topology() -> tuple[int, dict]:
+    """Read the same physical device and topology JSON as DeepEP, before entering its native probe."""
+    from vllm_ascend.platform import NPUPlatform
+
+    physical = NPUPlatform.visible_device_id_to_physical_device_id(torch.npu.current_device())
+    topo = ctypes.CDLL("libtopoaddrinfo.so")
+    size = ctypes.c_size_t()
+    topo.TopoAddrInfoGetSize.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_size_t)]
+    topo.TopoAddrInfoGet.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_char), ctypes.POINTER(ctypes.c_size_t)]
+    rc = topo.TopoAddrInfoGetSize(physical, ctypes.byref(size))
+    if rc != 0 or not size.value:
+        raise RuntimeError(f"TopoAddrInfoGetSize failed for device {physical} (rc={rc}, size={size.value})")
+    data = ctypes.create_string_buffer(size.value)
+    rc = topo.TopoAddrInfoGet(physical, data, ctypes.byref(size))
+    if rc != 0:
+        raise RuntimeError(f"TopoAddrInfoGet failed for device {physical} (rc={rc})")
+    return physical, json.loads(data.value)
+
+
+def _local_engram_has_clos() -> bool:
+    physical, topology = _read_engram_topology()
+    ranks = topology["rank_list"]
+    if len(ranks) == 1:
+        local = ranks[0]
+    else:
+        local = next((rank for rank in ranks if int(rank["device_id"]) == physical), None)
+        if local is None:
+            raise RuntimeError(f"Cannot identify physical device {physical}")
+    for level in local["level_list"]:
+        if int(level["net_layer"]) == 1:
+            return level["net_type"] == "CLOS"
+    return False
+
+
+def _engram_group_has_clos(group) -> bool:
+    # Some wheels abort inside get_physical_domain_size when layer 1 is absent.
+    # Agree on the CPU group first so no rank enters a native collective alone.
+    # TODO: Remove this pre-check once supported DeepEP wheels can probe mesh without aborting.
+    try:
+        status = "clos" if _local_engram_has_clos() else "missing"
+    except (OSError, ImportError, AttributeError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        status = f"probe failed: {exc}"
+    reports = [""] * group.world_size
+    dist.all_gather_object(reports, status, group=group.cpu_group)
+    for rank, report in enumerate(reports):
+        if report not in ("clos", "missing"):
+            raise RuntimeError(f"Engram topology on rank {rank} {report}")
+    if len(set(reports)) != 1:
+        raise RuntimeError("Engram ranks disagree on layer 1 CLOS availability")
+    return reports[0] == "clos"
 
 
 def deep_ep_host_storage_supported() -> bool:
@@ -85,6 +139,17 @@ def should_use_deep_ep_host_offload(
         logger.info(
             "DeepEP Engram host storage is unavailable in the installed deep_ep wheel; "
             "using native HostRegister UVA offload."
+        )
+        return False
+    if not _engram_group_has_clos(group):
+        logger.warning_once("No layer 1 CLOS on the Engram group. Using native HostRegister UVA offload.")
+        return False
+    from deep_ep import get_physical_domain_size
+
+    scaleout, scaleup = get_physical_domain_size(group.device_group)
+    if scaleout != 1 or scaleup != group.world_size:
+        logger.warning_once(
+            "DeepEP host storage needs a single Engram scale-up domain. Using HostRegister UVA offload."
         )
         return False
     return True

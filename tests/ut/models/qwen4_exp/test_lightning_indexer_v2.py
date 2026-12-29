@@ -37,7 +37,11 @@ def selector(monkeypatch):
         out[positions < 0] = -1
 
     packing = ModuleType("vllm_ascend.ops.triton.qwen4_exp.qsa")
-    packing.__dict__.update(pack_qsa_group_indices_npu=Mock(side_effect=fake_pack), quantize_qsa_indexer_rows=Mock())
+    packing.__dict__.update(
+        pack_qsa_group_indices_npu=Mock(side_effect=fake_pack),
+        qsa_store_kv_rows=Mock(),
+        quantize_qsa_indexer_rows=Mock(),
+    )
     utilities = ModuleType("vllm.utils.torch_utils")
     utilities.__dict__.update(canonicalize_singleton_dim_strides=Mock(side_effect=lambda tensor: tensor))
     preparation = ModuleType("vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare")
@@ -81,6 +85,50 @@ def _inputs():
         compress_ratio=4,
         out=torch.full((6, 515), 99, dtype=torch.int32),
     )
+
+
+@pytest.mark.parametrize("rows", [6, 10])
+@pytest.mark.parametrize("joint", [False, True])
+def test_union_only_reuses_groups(selector, rows, joint):
+    module, bindings, packing, _ = selector
+    inputs = _inputs()
+    inputs["query"] = torch.empty(rows, 4, 128, dtype=torch.bfloat16)
+    inputs["out"] = torch.full((rows, 515), 99, dtype=torch.int32)
+    md = inputs["attn_metadata"]
+    md.num_actual_tokens = rows
+    md.query_start_loc = torch.tensor([0, 2, 4, rows], dtype=torch.int32)
+    md.seq_lens = md.query_start_loc.diff()
+    md.logical_positions = torch.cat([torch.arange(n) for n in md.seq_lens.tolist()])
+    md.token_to_req = torch.repeat_interleave(torch.arange(3), md.seq_lens)
+    groups = torch.full((rows, 1, 512), -1, dtype=torch.int32)
+    groups[md.logical_positions >= 3, 0, 0] = 0
+    expected = groups.squeeze(1).clone()
+    bindings.lightning_indexer_v2.side_effect = None
+    bindings.lightning_indexer_v2.return_value = (groups, None)
+
+    if joint:
+        key, value = (torch.empty(rows, 256, dtype=torch.bfloat16) for _ in range(2))
+        key_cache, value_cache = (torch.empty(1, 128, 1, 256, dtype=torch.bfloat16) for _ in range(2))
+        slots = torch.arange(rows)
+        inputs.update(
+            main_key=key,
+            main_value=value,
+            main_key_cache=key_cache,
+            main_value_cache=value_cache,
+            main_slot_mapping=slots,
+        )
+
+    result = module.qsa_select_paged_tokens_lightning_v2(**inputs, union_only=True)
+
+    if joint:
+        packing.qsa_store_kv_rows.assert_called_once_with(key_cache, value_cache, slots, key, value)
+    else:
+        packing.qsa_store_kv_rows.assert_not_called()
+
+    packing.pack_qsa_group_indices_npu.assert_not_called()
+    assert result.data_ptr() == groups.data_ptr()
+    torch.testing.assert_close(result, expected)
+    assert (inputs["out"] == 99).all()
 
 
 def test_non_a3_preserves_wide_output_fallback(selector, monkeypatch):
@@ -186,6 +234,69 @@ def test_empty_query_preserves_output_without_launch(selector):
     bindings.lightning_indexer_v2_metadata.assert_not_called()
     packing.pack_qsa_group_indices_npu.assert_not_called()
     module.prepare_qsa_lightning_v2_inputs.assert_not_called()
+
+
+@pytest.mark.parametrize("hisparse_enabled", [False, True])
+@pytest.mark.parametrize("device, rows, contiguous", [("A3", 160, False), ("A5", 1088, True)])
+def test_bf16_pages_are_remapped_only_with_hisparse(selector, monkeypatch, hisparse_enabled, device, rows, contiguous):
+    module, bindings, _, _ = selector
+    inputs = _inputs()
+    table = inputs["attn_metadata"].block_table
+    cache = Mock(spec=torch.Tensor, dtype=torch.bfloat16, shape=(2, rows, 1, 128))
+    cache.device.type = "npu"
+    cache.is_contiguous.return_value = contiguous
+    remapped = inputs["compressed_key_cache"], table + 1
+    monkeypatch.setattr(module, "get_ascend_device_type", lambda: module.AscendDeviceType[device])
+    monkeypatch.setattr(module, "_remap_bf16_indexer_pages", lambda *_: remapped)
+
+    inputs["compressed_key_cache"] = cache
+    module.qsa_select_paged_tokens_lightning_v2(**inputs, hisparse_page_tables={} if hisparse_enabled else None)
+
+    args, kwargs = bindings.lightning_indexer_v2.call_args
+    expected_cache, expected_table = remapped if hisparse_enabled else (cache, table)
+    assert args[1] is expected_cache
+    assert kwargs["block_table"].data_ptr() == expected_table.data_ptr()
+
+
+def test_oversized_indexer_pages_split_without_copying(selector):
+    module, _, _, _ = selector
+    cache = torch.empty(2, 1088, 1, 128, dtype=torch.bfloat16)
+    table = torch.tensor([[1, -1]], dtype=torch.int32)
+    dense, remapped = module._remap_bf16_indexer_pages(cache, table, {})
+    assert dense.data_ptr() == cache.data_ptr()
+    assert dense.shape[1] == 64
+    assert remapped.tolist() == [list(range(17, 34)) + [-1] * 17]
+
+
+def test_bf16_unaligned_pages_require_a_remap_only_above_the_operator_limit(selector):
+    module, _, _, _ = selector
+    cache = torch.empty(2, 1089, 1, 128, dtype=torch.bfloat16)
+    table = torch.tensor([[0, 1]], dtype=torch.int32)
+    small = cache[:, :128]
+    assert module._remap_bf16_indexer_pages(small, table, {})[0] is small
+    with pytest.raises(ValueError, match="oversized BF16 LightningIndexerV2"):
+        module._remap_bf16_indexer_pages(cache, table, {})
+
+
+def test_bf16_page_remap_reuses_only_matching_layouts_within_a_step(selector):
+    remap = selector[0]._remap_bf16_indexer_pages
+    cache, other_layer = torch.empty(2, 8, 128, 1, 128, dtype=torch.bfloat16)[:, ::2]
+    table = torch.tensor([[0, -1, 2]], dtype=torch.int32)
+    step_tables: dict[tuple[object, ...], torch.Tensor] = {}
+
+    dense, remapped = remap(cache, table, step_tables)
+    other_dense, reused = remap(other_layer, table, step_tables)
+    assert reused is remapped
+    assert dense.is_contiguous() and dense.data_ptr() == cache.data_ptr()
+    assert other_dense.data_ptr() == other_layer.data_ptr()
+
+    _, different_layout = remap(cache[:, :96], table, step_tables)
+    assert different_layout.shape != remapped.shape
+
+    # The cache uses every other page. Padding stays at -1.
+    for view in (table[:, :2], table[:, ::2], table.clone().fill_(-1)):
+        _, actual = remap(cache, view, step_tables)
+        torch.testing.assert_close(actual, torch.where(view < 0, -1, view * 2))
 
 
 def test_further_trimmed_query_regenerates_prepared_schedule(selector):

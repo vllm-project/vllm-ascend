@@ -39,6 +39,7 @@ resolve_op_dir() {
         "${ROOT_DIR}/csrc/moe/${op_name}" \
         "${ROOT_DIR}/csrc/gmm/${op_name}" \
         "${ROOT_DIR}/csrc/attention/${op_name}" \
+        "${ROOT_DIR}/csrc/attention/fused_sparse_attention_overlap/arch35/${op_name}" \
         "${ROOT_DIR}/csrc/mc2/${op_name}" \
         "${ROOT_DIR}/csrc/ffn/${op_name}" \
         "${ROOT_DIR}/csrc/posembedding/${op_name}"; do
@@ -112,11 +113,13 @@ elif [[ "$SOC_VERSION" =~ ^ascend910b ]]; then
         "quant_lightning_indexer_v2_metadata"
         "quant_sparse_lightning_indexer_metadata"
         "sparse_flash_mla_vllm"
+        "sparse_flash_mla_int8_kv"
         "sparse_flash_mla_metadata_vllm"
         "sparse_attn_sharedkv"
         "sparse_attn_sharedkv_metadata"
         "hc_pre"
         "hc_post"
+        "hc_post_pre_norm"
         "inplace_partial_rotary_mul"
         "rms_norm_dynamic_quant"
         "dequant_situ_quant"
@@ -162,11 +165,13 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "quant_lightning_indexer_v2_metadata"
         "quant_sparse_lightning_indexer_metadata"
         "sparse_flash_mla_vllm"
+        "sparse_flash_mla_int8_kv"
         "sparse_flash_mla_metadata_vllm"
         "sparse_attn_sharedkv"
         "sparse_attn_sharedkv_metadata"
         "hc_pre"
         "hc_post"
+        "hc_post_pre_norm"
         "inplace_partial_rotary_mul"
         "rms_norm_dynamic_quant"
         "dequant_situ_quant"
@@ -211,6 +216,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "quant_lightning_indexer_v2_metadata"
         "kv_quant_sparse_attn_sharedkv"
         "kv_quant_sparse_flash_attention_vllm"
+        "fused_sparse_attention_overlap_c8"
+        "hy4_kv_quant_sparse_flash_attention"
         "kv_quant_sparse_attn_sharedkv_metadata"
         "hc_post"
         "hc_pre"

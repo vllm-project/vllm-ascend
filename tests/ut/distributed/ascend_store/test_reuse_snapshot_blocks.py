@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+from vllm.v1.kv_cache_interface import PrefixLookupGroup
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker as module
@@ -63,7 +64,6 @@ def worker():
     w._reused_layers_by_group = {0: {1}}
     w._snapshot_keys = {}
     w._is_layerwise_save_owner = lambda group: True
-    w._global_group_alloc_size = lambda group: 4096
     w._compute_reachable_load_masks = lambda request, cached: None
     w._make_layerwise_full_key = lambda group, key: "full:" + key
     w.layerwise_keys = SimpleNamespace(make_full_key=lambda group, key, *ranks: "full:" + key)
@@ -74,12 +74,17 @@ def worker():
     w._save_disabled = threading.Event()
     w.m_store = Store()
     w._data_plane = GvaDataPlane(w)
+    w._data_plane.group_object_layout = lambda group: (4096, 0)
     reset(w)
     return w
 
 
-def set_rotating_window(w, spec):
-    w.cache_coordinator = SimpleNamespace(attention_groups=[(spec, [0], module.SlidingWindowManager)])
+def set_rotating_window(w, block_size: int, sliding_window: int):
+    w.cache_coordinator = SimpleNamespace(
+        attention_groups=[
+            PrefixLookupGroup(module.SlidingWindowManager.config(sliding_window=sliding_window), block_size, [0])
+        ]
+    )
     w._reused_layers_by_group.setdefault(0, {1})
 
 
@@ -137,7 +142,7 @@ def test_window_private_snapshot_only_falls_back_on_continuation(previous_step, 
     t = RequestTracker("r", 0, allocated_block_ids_by_group=[[11, 12]], num_prompt_tokens=130)
     save(w, step(t, 128, []))
     private_key = w._snapshot_keys[t.req_id][0][0]
-    set_rotating_window(w, SimpleNamespace(block_size=128, num_retained_tokens=1))
+    set_rotating_window(w, block_size=128, sliding_window=2)
     del w._compute_reachable_load_masks
     reset(w)
     w.m_store.missing_info = SimpleNamespace(size=lambda: 0)
@@ -181,22 +186,41 @@ def test_mixed_public_and_private_pages_preserve_logical_positions():
     assert w._step_load_keys == {"full:h0", private_key}
 
 
+def test_verified_gva_hit_loads_to_32_and_checks_candidate_save_keys():
+    w = worker()
+    w.grouped_block_size, w.hash_block_size, w.cache_transfer_granularity = [16], 16, 16
+    hashes = [f"h{i}" for i in range(5)]
+    keys = [f"full:{h}" for h in hashes]
+    w.m_store.batch_alloc(keys[:4], [4096] * 4, 0)
+    w.m_store.committed.update(keys[:4])
+    req = ReqMeta(
+        "resume",
+        target_token_len=80,
+        save_end_token=80,
+        can_save=True,
+        block_hashes=hashes,
+        block_ids_by_group_np=[np.array([11, 12, 13, 14, 15])],
+        load_spec=LoadSpec(0, 32, True, kvpool_store_skip_tokens=0),
+    )
+    with patch.object(w.m_store, "batch_is_exist", wraps=w.m_store.batch_is_exist) as save_probe:
+        w._data_plane.prepare_sessions([req])
+    w._process_load_for_layer_batch([req], 1)
+    assert set(w.m_store.queries) == set(keys[:2])
+    assert transferred(w, False) == {11: w.m_store.data[keys[0]], 12: w.m_store.data[keys[1]]}
+    save_probe.assert_called_once_with(keys)
+    assert req.transfer.save_keys == keys[4:]
+
+
 @pytest.mark.parametrize("owner", [True, False], ids=["writer", "replica"])
 def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(owner):
-    import torch
-
-    from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
-
     w = worker()
     num_hashes = 32
     window_pages = [30, 31, 32, 33]
     w._is_layerwise_save_owner = lambda group: owner
     w.grouped_block_size, w.hash_block_size = [2], 2
-    set_rotating_window(
-        w, SlidingWindowSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.bfloat16, sliding_window=9)
-    )
+    set_rotating_window(w, block_size=2, sliding_window=9)
     del w._compute_reachable_load_masks  # Exercise the worker's actual continuation path.
-    public = np.zeros(34, dtype=bool)
+    public: np.ndarray = np.zeros(34, dtype=bool)
     public[[3, 8]] = True
     ids = np.arange(1, 35)
     ids[[8, 28]] = 0
@@ -213,8 +237,8 @@ def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(ow
     w.cache_transfer_granularity = 2
     w.token_database = SimpleNamespace(store_mask=lambda *_: (public,), load_mask=lambda *_: (public,))
     req.transfer.store_masks = w._compute_reachable_store_masks(req)
-    assert np.flatnonzero(req.transfer.store_masks[0]).tolist() == [3, *window_pages]
     w._data_plane.prepare_sessions([req])
+    assert np.flatnonzero(req.transfer.store_masks[0]).tolist() == [3, 8, *window_pages]
     public_pages = {3, *(page for page in window_pages if page < num_hashes)}
     assert {key for key in req.transfer.save_keys if key.startswith("full:")} == (
         {f"full:h{page}" for page in public_pages} if owner else set()
@@ -230,7 +254,7 @@ def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(ow
 def test_rotating_window_rejects_missing_endpoint():
     end = 3
     w = worker()
-    set_rotating_window(w, SimpleNamespace(block_size=2, num_retained_tokens=2))
+    set_rotating_window(w, block_size=2, sliding_window=3)
     del w._compute_reachable_load_masks
     req = ReqMeta(
         "r",
@@ -254,8 +278,8 @@ def test_coordinator_window_group_can_include_resident_and_rotating_members():
     w.num_kv_cache_groups = 2
     w.grouped_block_size = [2, 2]
     w.hash_block_size = w.cache_transfer_granularity = 2
-    set_rotating_window(w, SimpleNamespace(block_size=2, num_retained_tokens=2))
-    w.cache_coordinator.attention_groups[0][1].append(1)
+    set_rotating_window(w, block_size=2, sliding_window=3)
+    w.cache_coordinator.attention_groups[0].group_ids.append(1)
     public = ([True, False, False], [True, False, False])
     w.token_database = SimpleNamespace(store_mask=lambda *_: public, load_mask=lambda *_: public)
     del w._compute_reachable_load_masks
@@ -286,13 +310,13 @@ def test_coordinator_window_group_can_include_resident_and_rotating_members():
 class SnapshotTests(unittest.TestCase):
     def test_crossing_then_hash_promotion(self):
         w = worker()
-        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[0, 1, 2, 3]])
+        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[1, 2, 3, 4]])
         save(w, step(t, 127, []))
         reset(w)
         m = step(t, 129, [], 127)
         w._data_plane._prepare_load_gvas([m])
         saved = save(w, m)
-        self.assertEqual(set(saved), {0, 1})
+        self.assertEqual(set(saved), {1, 2})
         self.assertEqual(t.num_saved_tokens, 0)
         self.assertEqual(set(w._snapshot_keys[t.req_id][0]), {0, 1})
         reset(w)
@@ -317,9 +341,9 @@ class SnapshotTests(unittest.TestCase):
         for end in (128, 129, 256, 385):
             with self.subTest(end=end):
                 w = worker()
-                t = RequestTracker("r", 0, allocated_block_ids_by_group=[[0, 1, 2, 3]])
+                t = RequestTracker("r", 0, allocated_block_ids_by_group=[[1, 2, 3, 4]])
                 saved = save(w, step(t, end, []))
-                self.assertEqual(set(saved), set(range((end + 127) // 128)))
+                self.assertEqual(set(saved), set(range(1, (end + 127) // 128 + 1)))
                 reset(w)
                 m = step(t, end + 2, ["h" + str(i) for i in range(end // 128)], end)
                 w._data_plane._prepare_load_gvas([m])
@@ -331,7 +355,7 @@ class SnapshotTests(unittest.TestCase):
         for end in (128, 129, 8192):
             with self.subTest(end=end):
                 w = worker()
-                t = RequestTracker("r", 0, allocated_block_ids_by_group=[list(range(80))])
+                t = RequestTracker("r", 0, allocated_block_ids_by_group=[list(range(1, 81))])
                 m = step(t, end, ["h" + str(i) for i in range(end // 128)])
                 saved = save(w, m)
                 self.assertEqual(len(saved), (end + 127) // 128)
@@ -340,7 +364,7 @@ class SnapshotTests(unittest.TestCase):
 
     def test_external_hit_is_not_previous_snapshot(self):
         w = worker()
-        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[0, 1]])
+        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[1, 2]])
         m = step(t, 129, ["h0"])
         m.load_spec = LoadSpec(128, 128, True)
         save(w, m)
@@ -348,7 +372,7 @@ class SnapshotTests(unittest.TestCase):
 
     def test_independent_layer_does_not_reload_local_prefix(self):
         w = worker()
-        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[0, 1]])
+        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[1, 2]])
         save(w, step(t, 129, []))
         reset(w)
         m = step(t, 131, ["h0"], 129)
@@ -358,7 +382,7 @@ class SnapshotTests(unittest.TestCase):
 
     def test_missing_previous_snapshot_does_not_poll(self):
         w = worker()
-        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[0, 1]])
+        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[1, 2]])
         save(w, step(t, 127, []))
         reset(w)
         m = step(t, 129, [], 127)
@@ -369,13 +393,13 @@ class SnapshotTests(unittest.TestCase):
             w._data_plane._prepare_load_gvas([m])
         query.assert_called_once()
         sleep.assert_not_called()
-        self.assertEqual(w._invalid_block_ids, {1})
+        self.assertEqual(w._invalid_block_ids, {1, 2})
         self.assertFalse(m.can_save)
         self.assertFalse(m.transfer.load_keys)
 
     def test_unpublished_partial_lease_fails_without_retry(self):
         w = worker()
-        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[0, 1]])
+        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[1, 2]])
         save(w, step(t, 127, []))
         reset(w)
         m = step(t, 129, [], 127)
@@ -386,7 +410,7 @@ class SnapshotTests(unittest.TestCase):
         ):
             w._data_plane._prepare_load_gvas([m])
         lease.assert_called_once()
-        self.assertEqual(w._invalid_block_ids, {1})
+        self.assertEqual(w._invalid_block_ids, {1, 2})
         self.assertFalse(m.transfer.load_keys)
 
     def test_other_data_planes_keep_their_save_range(self):
