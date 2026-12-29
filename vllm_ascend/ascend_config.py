@@ -20,7 +20,7 @@ import importlib.util
 import json
 import math
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from statistics import NormalDist
@@ -1629,9 +1629,7 @@ class AscendConfig:
         return dump_config_file_path
 
     @classmethod
-    def _resolve_dump_config_path(
-        cls, additional_config: dict[str, Any], *, is_mm_encoder_only: Callable[[], bool]
-    ) -> str | None:
+    def _resolve_dump_config_path(cls, additional_config: dict[str, Any], *, is_mm_encoder_only: bool) -> str | None:
         dump_config_path = additional_config.get("dump_config_path")
         dump_config = additional_config.get("dump_config")
         if dump_config_path is not None and dump_config is not None:
@@ -1648,7 +1646,7 @@ class AscendConfig:
         if source is None:
             return None
         # Encoder-only workers bypass the NPU runner and never bind a dumper.
-        if is_mm_encoder_only():
+        if is_mm_encoder_only:
             from vllm_ascend.observability.msprobe_dumper import MsProbeDumper
 
             if MsProbeDumper.dump_startup_enabled(source):
@@ -2398,7 +2396,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     )
     kvpp_config = KVPPConfig.from_vllm_config(vllm_config)
     dump_config_path = AscendConfig._resolve_dump_config_path(
-        additional_config, is_mm_encoder_only=lambda: vllm_config.is_mm_encoder_only
+        additional_config, is_mm_encoder_only=vllm_config.is_mm_encoder_only
     )
     # Unsupported eplb_config keys are dropped from the typed config instead of
     # being filtered in additional_config; extra="forbid" would reject them.
