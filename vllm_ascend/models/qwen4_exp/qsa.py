@@ -94,7 +94,7 @@ except ModuleNotFoundError as exc:
 
 from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_qsa_mxfp4_kv
 from vllm_ascend.ops.triton.qwen4_exp.qsa import can_fuse_qsa_compress_norm_store, store_qsa_mxfp8_kv
-from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_idx_k_compress import try_qsa_indexer_prepare
+from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_idx_k_compress import qsa_indexer_prepare
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     INDEXER_HEAD_DIM,
     INDEXER_MXFP4_KEY_BYTES,
@@ -579,7 +579,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             self.compressed_key_cache.head_size = self.index_head_dim + INT8_C8_SCALE_BYTES
             self.indexer_dtype = torch.bfloat16
             # Upstream's fused pre-indexer writes BF16 compressed keys directly;
-            # AscendQSAIndexer.prepare_topk dispatches try_qsa_indexer_prepare for INT8 C8 pages.
+            # AscendQSAIndexer.prepare_topk dispatches qsa_indexer_prepare for INT8 C8 pages.
             self.use_fused_pre_indexer = False
 
     def configure_pcp_cache_backends(self, vllm_config: VllmConfig) -> None:
@@ -763,18 +763,26 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         *,
         allow_fp8: bool = False,
     ) -> bool:
-        """Check whether this Indexer layer can dispatch try_qsa_indexer_prepare."""
+        """Check whether this Indexer layer can dispatch qsa_indexer_prepare."""
         inst_d = getattr(self, "__dict__", {})
         idx_fmt = getattr(self, "qsa_indexer_format", None)
         int8 = idx_fmt is QSAIndexerFormat.INT8_DYNAMIC
         fp8 = allow_fp8 and idx_fmt is QSAIndexerFormat.FP8_E4M3
+        k_work = getattr(compressed_metadata, "k_work_metadata", None)
         if (
-            type(self) is not AscendQSAIndexer
+            not (int8 or fp8)
+            or positions.device.type != "npu"
+            or not use_qsa_hotpath()
+            or getattr(raw_metadata, "num_actual_tokens", 0) <= 0
+            or getattr(self, "index_head_dim", 0) != 128
+            or getattr(self, "compress_ratio", 0) != 4
+            or k_work is None
+            or k_work.shape[0] <= 0
+            or type(self) is not AscendQSAIndexer
             or any(
                 k in inst_d
                 for k in ("forward", "_update_and_compress", "_select", "project_qk", "prepare_projected_qk")
             )
-            or not (int8 or fp8)
             or (
                 fp8
                 and (
@@ -784,7 +792,6 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 )
             )
             or getattr(self, "hisparse_enabled", False)
-            or not use_qsa_hotpath()
             or getattr(raw_metadata, "pcp_context", None) is not None
             or getattr(compressed_metadata, "qsa_dcp_batches", None) is not None
         ):
@@ -794,10 +801,18 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         rotary = getattr(self, "rotary_emb", None)
         if rotary is None:
             return False
-        if int8 and not isinstance(comp_kv, torch.Tensor):
-            return False
-        if fp8 and not isinstance(comp_kv, (torch.Tensor, tuple)):
-            return False
+        if int8:
+            if not isinstance(comp_kv, torch.Tensor):
+                return False
+            if comp_kv.shape[1] > 1 and comp_kv.stride(1) != self.index_head_dim + INT8_C8_SCALE_BYTES:
+                return False
+        elif fp8:
+            try:
+                comp_k, _ = indexer_cache_views(comp_kv)
+            except ValueError:
+                return False
+            if not isinstance(comp_k, torch.Tensor):
+                return False
         section = getattr(rotary, "mrope_section", None)
         return bool(
             getattr(rotary, "rotary_dim", None) == 64
@@ -814,29 +829,21 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             )
         )
 
-    def _try_fused_indexer_prepare(
+    def _run_fused_indexer_prepare(
         self,
         qk: torch.Tensor,
         positions: torch.Tensor,
         raw_metadata: QSAIndexerMetadataProtocol,
         compressed_metadata: QSAIndexerMetadataProtocol,
         num_tokens: int,
-        *,
-        allow_fp8: bool = False,
-    ) -> tuple[bool, tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None] | None:
-        """Fuse INT8 C8 / FP8 Indexer QLI query quantization and 4:1 key group compression when eligible."""
-        if not self._can_fuse_indexer_prepare(positions, raw_metadata, compressed_metadata, allow_fp8=allow_fp8):
-            return None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Execute fused INT8 C8 / FP8 Indexer QLI query quantization and 4:1 key group compression."""
         comp_cache = self.compressed_key_cache.kv_cache
         fp8_scales = None
         if getattr(self, "qsa_indexer_format", None) is QSAIndexerFormat.FP8_E4M3:
-            try:
-                comp_cache, fp8_scales = indexer_cache_views(comp_cache)
-            except ValueError:
-                return None
-        if not isinstance(comp_cache, torch.Tensor):
-            return None
-        return try_qsa_indexer_prepare(
+            comp_cache, fp8_scales = indexer_cache_views(comp_cache)
+        assert isinstance(comp_cache, torch.Tensor)
+        return qsa_indexer_prepare(
             qk,
             positions=positions,
             cos_sin=self.rotary_emb._match_cos_sin_cache_dtype(qk),  # noqa: SLF001
@@ -906,49 +913,42 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 prepared_input = qsa_dynamic_quant_prefix(prepared_input, num_tokens)
         if projected_index_query is None or projected_index_key is None:
             allow_fp8 = raw_index_qk is not None
-            can_fuse = self._can_fuse_indexer_prepare(
-                positions, raw_metadata, compressed_metadata, allow_fp8=allow_fp8
-            )
-            if raw_index_qk is None and not can_fuse:
+            if self._can_fuse_indexer_prepare(positions, raw_metadata, compressed_metadata, allow_fp8=allow_fp8):
+                qk = (
+                    (raw_index_qk if pcp_active else raw_index_qk[:num_tokens])
+                    if raw_index_qk is not None
+                    else self.index_qk_proj(hidden_states if prepared_input is None else prepared_input)[0]
+                )
+                prequantized_qli_query = self._run_fused_indexer_prepare(
+                    qk, positions, raw_metadata, compressed_metadata, num_tokens
+                )
+                if self.skip_topk:
+                    if out is None:
+                        raise RuntimeError("QSA top-k reuse requires an output buffer")
+                    return out, None
+                assert prequantized_qli_query is not None
+                return (
+                    self._select(
+                        prequantized_qli_query[0],
+                        compressed_metadata,
+                        out,
+                        main_key=main_key,
+                        main_value=main_value,
+                        main_key_cache=main_key_cache,
+                        main_value_cache=main_value_cache,
+                        main_slot_mapping=main_slot_mapping,
+                        main_source_row_map=main_source_row_map,
+                        union_only=union_only,
+                        prequantized_qli_query=prequantized_qli_query,
+                    ),
+                    None,
+                )
+            if raw_index_qk is not None:
+                qk = raw_index_qk if pcp_active else raw_index_qk[:num_tokens]
+                query, token_k = self.prepare_projected_qk(qk, positions)
+            else:
                 projection_input = hidden_states if prepared_input is None else prepared_input
                 query, token_k = self.project_qk(projection_input, positions)
-            else:
-                if raw_index_qk is not None:
-                    qk = raw_index_qk if pcp_active else raw_index_qk[:num_tokens]
-                else:
-                    projection_input = hidden_states if prepared_input is None else prepared_input
-                    qk, _ = self.index_qk_proj(projection_input)
-                fused_idx = (
-                    self._try_fused_indexer_prepare(
-                        qk, positions, raw_metadata, compressed_metadata, num_tokens, allow_fp8=allow_fp8
-                    )
-                    if can_fuse
-                    else None
-                )
-                if fused_idx is not None:
-                    _, prequantized_qli_query = fused_idx
-                    if self.skip_topk:
-                        if out is None:
-                            raise RuntimeError("QSA top-k reuse requires an output buffer")
-                        return out, None
-                    assert prequantized_qli_query is not None
-                    return (
-                        self._select(
-                            prequantized_qli_query[0],
-                            compressed_metadata,
-                            out,
-                            main_key=main_key,
-                            main_value=main_value,
-                            main_key_cache=main_key_cache,
-                            main_value_cache=main_value_cache,
-                            main_slot_mapping=main_slot_mapping,
-                            main_source_row_map=main_source_row_map,
-                            union_only=union_only,
-                            prequantized_qli_query=prequantized_qli_query,
-                        ),
-                        None,
-                    )
-                query, token_k = self.prepare_projected_qk(qk, positions)
         else:
             query, token_k = projected_index_query, projected_index_key
             if not pcp_active:
