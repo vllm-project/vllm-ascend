@@ -287,14 +287,24 @@ def _gather_lm_head_candidates(
     # Packed scores and IDs complete this TP column's candidates in one exchange.
     output_gather_group = getattr(lm_head, "output_gather_group", None)
     if packed:
-        score_dtype = values.dtype
         pairs = torch.stack((values.float(), ids.float()), dim=-1)
         pairs = gather_lm_head_outputs(pairs, parallel_mode, output_gather_group)
-        values = pairs[..., 0].to(score_dtype)
-        ids = pairs[..., 1].to(torch.int64)
-    else:
-        values = gather_lm_head_outputs(values, parallel_mode, output_gather_group)
-        ids = gather_lm_head_outputs(ids, parallel_mode, output_gather_group)
+        if parallel_mode is VocabParallelMode.FINE_GRAINED:
+            pairs = pairs[:num_rows]
+        # Widening FP16/BF16 scores to FP32 is exact and order-preserving.
+        # Keep scores in FP32 for compute_candidates and cast only the winning
+        # TopK IDs back to int64 instead of all TP * top_k gathered candidates.
+        values = pairs[..., 0]
+        ids_f32 = pairs[..., 1]
+        if values.shape[-1] > top_k:
+            values, selected = torch.topk(values, top_k, dim=-1)
+            ids = ids_f32.gather(-1, selected).to(torch.int64)
+        else:
+            ids = ids_f32.to(torch.int64)
+        return values, ids
+
+    values = gather_lm_head_outputs(values, parallel_mode, output_gather_group)
+    ids = gather_lm_head_outputs(ids, parallel_mode, output_gather_group)
     if parallel_mode is VocabParallelMode.FINE_GRAINED:
         values, ids = values[:num_rows], ids[:num_rows]
     # Global TopK over the union of each resident vocabulary shard's TopK.
@@ -464,11 +474,18 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         if num_pad > 0:
             logits[..., -num_pad:] = -float("inf")
         values, ids = torch.topk(logits, selector.top_k, dim=-1)
-        ids = ids.to(torch.int64) + self.lm_head.shard_indices.org_vocab_start_index
+        if ids.dtype != torch.int64:
+            ids = ids.to(torch.int64)
+        vocab_start = self.lm_head.shard_indices.org_vocab_start_index
+        if vocab_start != 0:
+            ids = ids + vocab_start
 
         values, ids = _gather_lm_head_candidates(values, ids, self.lm_head, num_rows)
 
-        values = values.float() * self.output_multiplier
+        if values.dtype != torch.float32:
+            values = values.float()
+        if self.output_multiplier != 1.0:
+            values = values * self.output_multiplier
         if self.final_logit_softcapping is not None:
             cap = self.final_logit_softcapping
             values = torch.tanh(values / cap) * cap
