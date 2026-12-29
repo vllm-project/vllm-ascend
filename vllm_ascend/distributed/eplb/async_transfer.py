@@ -186,6 +186,7 @@ def _plan(state, model, stream, epoch, group):
     if preparation_error is not None:
         return _PlanOutcome(old, policy_error=preparation_error)
     try:
+        assert old is not None
         if prepared_stair is not None:
             result = state.policy.execute_worker_plan(prepared_stair)
             target, sources = result.mapping, result.plan

@@ -479,6 +479,7 @@ class AscendEplbState(_eplb_state.EplbState):
     cuda_device_index: int | None
     device_index: int | None
     async_worker: threading.Thread | None
+    rearrange_event: Any
 
     def __init__(
         self,
