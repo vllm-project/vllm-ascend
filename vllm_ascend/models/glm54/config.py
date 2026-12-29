@@ -223,13 +223,34 @@ class Glm54ModelConfig(VerifyAndUpdateConfig):
         validate_glm54_config(vllm_config)
 
 
-def validate_glm54_config(vllm_config):
+def _validate_hetero_pp(vllm_config, config, layout):
+    parallel = vllm_config.parallel_config
+    if layout.cycles != 2 or not layout.start or not config.loop_coda_layers:
+        raise ValueError("GLM-5.4 heterogeneous PP requires a prelude, two loop cycles and a coda")
+    if any(config.indexer_types[i] != "full" for i in (layout.start, layout.first_loop_end)):
+        raise ValueError("GLM-5.4 heterogeneous PP requires a full indexer at each stage boundary")
+    if parallel.data_parallel_size != 1 or not parallel.enable_expert_parallel:
+        raise ValueError("GLM-5.4 heterogeneous PP requires DP=1 and --enable-expert-parallel")
+    if config.n_routed_experts % (2 * parallel.tensor_parallel_size):
+        raise ValueError("GLM-5.4 loop experts must be divisible by 2 * TP")
+    if not vllm_config.model_config.enforce_eager:
+        raise ValueError("GLM-5.4 heterogeneous PP requires --enforce-eager")
+    if vllm_config.kv_transfer_config is not None or is_hisparse_enabled(vllm_config):
+        raise ValueError("GLM-5.4 heterogeneous PP requires local KV without HiSparse")
+    if getattr(vllm_config, "lora_config", None) is not None:
+        raise ValueError("GLM-5.4 heterogeneous PP does not support LoRA")
+
+
+def validate_glm54_config(vllm_config, *, worker=False):
     model = vllm_config.model_config
     config = getattr(model, "hf_text_config", model.hf_config)
     layout = _validate_loop_config(config)
     parallel = vllm_config.parallel_config
-    if parallel.pipeline_parallel_size != 1:
-        raise ValueError("GLM-5.4 currently requires PP=1")
+    hetero = parallel.pipeline_parallel_size == 4
+    if hetero:
+        _validate_hetero_pp(vllm_config, config, layout)
+    elif parallel.pipeline_parallel_size != 1:
+        raise ValueError("GLM-5.4 supports PP=1 or heterogeneous PP=4")
     if config.num_attention_heads % parallel.tensor_parallel_size:
         raise ValueError("GLM-5.4 attention heads must be divisible by TP size")
     if not model.enforce_eager and vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
@@ -273,7 +294,10 @@ def validate_glm54_config(vllm_config):
             raise ValueError("GLM-5.4 HiSparse requires packed C8 KV")
     elif transfer is not None:
         raise ValueError("GLM-5.4 text generation requires colocated KV cache")
-    if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
+    # The engine always launches with PCP=1. Only the two loop workers
+    # acquire a local PCP group after the physical world has been created.
+    allowed_pcp = (1, 2) if worker and hetero else (1,)
+    if parallel.prefill_context_parallel_size not in allowed_pcp or parallel.decode_context_parallel_size != 1:
         raise ValueError("GLM-5.4 text generation requires PCP=1 and DCP=1")
     if getattr(parallel, "enable_eplb", False):
         raise ValueError("GLM-5.4 text generation does not support dynamic EPLB")

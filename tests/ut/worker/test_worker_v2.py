@@ -207,6 +207,40 @@ class TestNPUWorkerV2(TestBase):
 
     @patch("vllm_ascend.worker.worker.has_ec_transfer", return_value=False)
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
+    def test_hetero_transport_is_installed_only_on_loop_workers(self, _shared_tp, _has_ec):
+        from vllm_ascend.distributed.pp_transport.hetero import LoopStageTransport
+        from vllm_ascend.worker import worker as module
+
+        for model_type, rank in (("glm_loop_text", 0), ("glm_loop_text", 1), ("glm_loop_text", 2), ("other", 1)):
+            worker = self._make_worker_for_lifecycle_test()
+            worker.rank = worker.local_rank = rank
+            worker.distributed_init_method = "env://"
+            worker.vllm_config.model_config.hf_text_config.model_type = model_type
+            worker.vllm_config.engram_config = None
+            worker.parallel_config = worker.vllm_config.parallel_config
+            worker.parallel_config.pipeline_parallel_size = 4
+            with (
+                patch.object(module, "init_batch_invariance"),
+                patch.object(module, "init_distributed_environment"),
+                patch.object(module, "ensure_model_parallel_initialized"),
+                patch.object(module, "init_ascend_model_parallel") as init,
+                patch.object(module, "ensure_ec_transfer_initialized"),
+                patch.object(module, "set_current_vllm_config"),
+                patch.object(module, "get_pp_group", return_value=SimpleNamespace(rank_in_group=rank)),
+                patch.object(module, "create_pp_transport") as factory,
+                patch("vllm_ascend.distributed.pp_transport.hetero.get_pcp_group"),
+            ):
+                worker._init_worker_distributed_environment()
+                worker.load_model()
+            self.assertEqual(init.call_args.kwargs.get("merge_middle_stages", False), model_type == "glm_loop_text")
+            if model_type == "glm_loop_text" and rank in (1, 2):
+                self.assertIsInstance(worker._pp_transport, LoopStageTransport)
+                self.assertIs(worker._pp_transport.transport, factory.return_value)
+            else:
+                self.assertIs(worker._pp_transport, factory.return_value)
+
+    @patch("vllm_ascend.worker.worker.has_ec_transfer", return_value=False)
+    @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
     def test_load_model_reuses_pp_transport(self, _mock_shared_tp, _mock_has_ec_transfer):
         worker = self._make_worker_for_lifecycle_test()
         worker.vllm_config.parallel_config.pipeline_parallel_size = 2

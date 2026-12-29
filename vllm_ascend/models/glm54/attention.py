@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import copy
 
@@ -166,7 +166,7 @@ class Glm54SFABackend(AscendSFABackend):
     @classmethod
     def get_impl_cls(cls):
         if super().get_impl_cls() is not AscendSFAImpl:
-            raise ValueError("GLM-5.4 requires local SFA without KV offload or context parallelism")
+            raise ValueError("GLM-5.4 requires local SFA without KV offload or DCP")
         return Glm54SFAImpl
 
 
@@ -205,13 +205,20 @@ class Glm54SFAImpl(_Glm54SFAMixin):
         count = hidden_states.shape[0]
         assert metadata.cos is not None and metadata.sin is not None
         cos, sin = metadata.cos[:count], metadata.sin[:count]
-        slots = metadata.slot_mapping[:count]
         if self.preprocess_type == PreprocessType.PROLOG_V3:
+            # Prolog writes this rank's KV before exchanging the updated window pages.
+            slots = metadata.pcp_prolog_local_slots
+            if slots is None:
+                slots = metadata.slot_mapping[:count]
             _, q_latent, q_rope, _ = self._sfa_preprocess_prolog_v3(
                 hidden_states, cache, cos, sin, slots, attn_metadata=metadata, use_indexer=False
             )
+            if metadata.pcp_prolog_local_slots is not None:
+                self._sync_pcp_kv_cache(cache, metadata)
             return q_latent, q_rope
 
+        # Native preprocessing gathers KV before the write and needs all ranks' slots.
+        slots = self._get_sfa_kv_slot_mapping(metadata) if metadata.pcp_partitioned else metadata.slot_mapping[:count]
         q_c, kv = self._project_native_qkv(hidden_states)
         kv_outputs = self.exec_kv(kv, cos, sin, cache, slots, metadata)
         q_latent, q_rope = self._q_proj_and_k_up_proj(q_c)
@@ -236,8 +243,16 @@ class Glm54SFAImpl(_Glm54SFAMixin):
         window_size: int,
     ) -> torch.Tensor:
         count = window_metadata.num_actual_tokens
-        q_latent, q_rope = self._preprocess_window(hidden_states[:count], window_cache, window_metadata)
+        # PCP exchanges equal row counts even when this rank owns no query.
+        rows = window_metadata.num_input_tokens if window_metadata.pcp_partitioned else count
+        q_latent, q_rope = self._preprocess_window(hidden_states[:rows], window_cache, window_metadata)
         self._prefetch_o_proj_in_preprocess()
+        if count == 0:
+            empty = hidden_states.new_zeros((rows, self.local_num_heads * self.v_head_dim))
+            self._finalize_o_proj(empty, output[:rows])
+            return output.zero_()
+        if rows != count:
+            q_latent, q_rope = q_latent[:count], q_rope[:count]
         indices = _loop_indices.get() or _LoopIndices()
         selected, local = indices.get(self, window_metadata, window_size)
         packed_query = torch.cat((q_latent, q_rope), dim=-1) if self.uses_packed_sfa_main_cache else None
@@ -260,7 +275,10 @@ class Glm54SFAImpl(_Glm54SFAMixin):
         first = attend_bank(main_cache, selected, main_metadata)
         window = attend_bank(window_cache, local, window_metadata)
         latent = _merge_banks(first, window, window_metadata.cum_query_lens)
-        self._finalize_o_proj(self._v_up_proj(latent), output[:count])
+        attended = self._v_up_proj(latent)
+        if rows != count:
+            attended = F.pad(attended, (0, 0, 0, rows - count))
+        self._finalize_o_proj(attended, output[:rows])
         output[count:].zero_()
         return output
 
@@ -470,16 +488,21 @@ class LoopAttentionImpl:
         attn_metadata: AscendSFAMetadata | None,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        if attn_metadata is None or attn_metadata.num_actual_tokens == 0 or attn_metadata.cum_query_lens.numel() == 0:
+        if attn_metadata is None or (
+            not attn_metadata.pcp_partitioned
+            and (attn_metadata.num_actual_tokens == 0 or attn_metadata.cum_query_lens.numel() == 0)
+        ):
             return output.zero_()
         metadata = get_forward_context().attn_metadata
         assert isinstance(metadata, dict)
-        return self.source.impl.forward_window(
-            hidden_states,
-            kv_cache,
-            attn_metadata,
-            output,
-            main_cache=self.source.kv_cache,
-            main_metadata=metadata[self.source.layer_name],
-            window_size=self.window,
-        )
+        impl = self.source.impl
+        with impl._pcp_o_proj_batch(attn_metadata) if impl._parallel_o_proj is not None else nullcontext():
+            return impl.forward_window(
+                hidden_states,
+                kv_cache,
+                attn_metadata,
+                output,
+                main_cache=self.source.kv_cache,
+                main_metadata=metadata[self.source.layer_name],
+                window_size=self.window,
+            )

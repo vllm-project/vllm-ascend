@@ -582,10 +582,29 @@ def test_select_moe_comm_method_a5(monkeypatch, num_tokens, world_size, top_k_ex
         monkeypatch,
         device_type=AscendDeviceType.A5,
         capacity=128,
+        ep_world_size=world_size,
     )
     vllm_config = _make_vllm_config(world_size=world_size, top_k_experts=top_k_experts)
 
     assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
+
+
+@pytest.mark.parametrize(
+    ("device", "tp", "num_tokens", "expected"),
+    [(AscendDeviceType.A2, 8, 128, MoECommType.MC2), (AscendDeviceType.A5, 4, 129, MoECommType.ALLTOALL)],
+)
+def test_moe_comm_uses_stage_expert_group(monkeypatch, device, tp, num_tokens, expected):
+    # A wider middle stage has twice the EP ranks of either end. The two
+    # policies cross the expert-density and top-k thresholds, respectively.
+    config = _make_vllm_config(
+        world_size=4 * tp, pipeline_parallel_size=4, tensor_parallel_size=tp, num_experts=384, top_k_experts=4
+    )
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=device, ep_world_size=tp)
+    assert afc.select_moe_comm_method(num_tokens, config) == MoECommType.ALLGATHER
+
+    config.parallel_config.prefill_context_parallel_size = 2
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=device, ep_world_size=2 * tp)
+    assert afc.select_moe_comm_method(num_tokens, config) == expected
 
 
 @pytest.mark.parametrize(

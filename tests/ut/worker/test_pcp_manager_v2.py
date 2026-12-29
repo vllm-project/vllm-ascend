@@ -28,6 +28,7 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode, ParallelConfig
 from vllm.config.utils import replace
+from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.gpu import cudagraph_utils, dp_utils
@@ -43,6 +44,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.distributed.pp_transport.hetero import LoopStageTransport
 from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
 from vllm_ascend.worker.v2 import states as states_module
@@ -179,6 +181,52 @@ def _cpu_block_tables(slot_dtype=torch.int64, capacity=64):
     )
     block_tables.gather_block_tables = lambda idx, n: tuple(table[:n] for table in block_tables.input_block_tables)
     return block_tables
+
+
+def test_loop_stage_transports_only_one_global_batch_across_each_pp_boundary():
+    config = _make_pcp_config(CUDAGraphMode.NONE, pipeline_parallel_size=4)
+    managers = [_make_factory_pcp_manager(config, rank, block_tables=_cpu_block_tables()) for rank in range(2)]
+    transports, groups = [], []
+    for rank, manager in enumerate(managers):
+        group = MagicMock(is_first_rank=rank == 0, is_last_rank=rank == 1)
+        groups.append(group)
+        persistent = IntermediateTensors({"hidden_states": torch.empty(64, 2)})
+        with patch("vllm_ascend.distributed.pp_transport.hetero.get_pcp_group", return_value=group):
+            transports.append(LoopStageTransport(MagicMock(), manager, persistent))
+
+    # The partition changes between steps. A single decode leaves one peer idle.
+    for counts, prefill in (([23], [True]), ([1], [False]), ([1, 19, 3], [False, True, True])):
+        batch = _make_policy_batch(counts, prefill)
+        hidden = torch.stack((batch.input_ids, batch.positions), dim=1).float()
+        transports[0].transport.recv.return_value = IntermediateTensors({"hidden_states": hidden})
+        groups[1].broadcast.side_effect = lambda dst, src, hidden=hidden: dst.copy_(hidden)
+        received = [transport.recv(None) for transport in transports]
+        for group in groups:
+            group.broadcast.assert_not_called()
+        with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
+            locals_ = [_partition_batch(manager, batch) for manager in managers]
+        pieces = []
+        for local, incoming, group in zip(locals_, received, groups):
+            rows = incoming["hidden_states"]
+            expected = torch.stack((local.input_ids, local.positions), dim=1).float()[: local.num_tokens]
+            torch.testing.assert_close(rows, expected)
+            group.broadcast.assert_called_once()
+            group.broadcast.reset_mock()
+            pieces.append(rows + 1)
+
+        padded = max(len(piece) for piece in pieces)
+        gathered = torch.cat([torch.nn.functional.pad(piece, (0, 0, 0, padded - len(piece))) for piece in pieces])
+        for rank, (transport, group, piece) in enumerate(zip(transports, groups, pieces)):
+            group.all_gather.return_value = gathered
+            with patch("vllm.v1.worker.gpu.pcp_manager.get_pcp_group", return_value=group):
+                transport.send({"hidden_states": piece}, None)
+            sent = group.all_gather.call_args.args[0]
+            torch.testing.assert_close(sent, gathered[rank * padded : (rank + 1) * padded])
+            transport.wait_sends()
+        transports[0].transport.send.assert_not_called()
+        transports[1].transport.recv.assert_not_called()
+        outgoing = transports[1].transport.send.call_args.args[0]
+        torch.testing.assert_close(outgoing["hidden_states"], hidden + 1)
 
 
 @pytest.mark.parametrize("dcp_size", [1, 2])

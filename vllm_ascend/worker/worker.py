@@ -112,6 +112,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.distributed.pp_transport import create_pp_transport
+from vllm_ascend.distributed.pp_transport.hetero import LoopStageTransport
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -209,6 +210,7 @@ def _warmup_token_budget(free_bytes: int, headroom: int, max_num_tokens: int) ->
 
 
 class NPUWorker(GPUWorker):
+    _merge_middle_stages = False
     # A weights-only wake can leave bound KV views pointing at unmapped memory.
     _kv_cache_suspended = False
 
@@ -951,6 +953,11 @@ class NPUWorker(GPUWorker):
                 self.model_runner.intermediate_tensors,
                 self.model_runner.pp_handler,
             )
+            if self._merge_middle_stages and get_pp_group().rank_in_group in (1, 2):
+                assert self._pp_transport is not None
+                self._pp_transport = LoopStageTransport(
+                    self._pp_transport, self.model_runner.pcp_manager, self.model_runner.intermediate_tensors
+                )
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
@@ -1506,7 +1513,16 @@ class NPUWorker(GPUWorker):
                 self.parallel_config.prefill_context_parallel_size,
                 self.parallel_config.decode_context_parallel_size,
             )
-        init_ascend_model_parallel(self.parallel_config, self.vllm_config.engram_config)
+        # TODO: Use upstream stage-local parallel plans once PCP and EP sizes
+        # can vary by PP stage. GLM-5.4 maps two physical ranks to one loop.
+        self._merge_middle_stages = (
+            self.parallel_config.pipeline_parallel_size == 4
+            and self.vllm_config.model_config.hf_text_config.model_type == "glm_loop_text"
+        )
+        if self._merge_middle_stages:
+            init_ascend_model_parallel(self.parallel_config, self.vllm_config.engram_config, merge_middle_stages=True)
+        else:
+            init_ascend_model_parallel(self.parallel_config, self.vllm_config.engram_config)
         ensure_ec_transfer_initialized(self.vllm_config)
 
     def _refresh_recurrent_gate_biases(self) -> None:

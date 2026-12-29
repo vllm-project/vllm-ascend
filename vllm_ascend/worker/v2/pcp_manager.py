@@ -560,6 +560,19 @@ class AscendPCPManager(PCPManager):
             input_batch = self._global_batch
         super().prepare_draft_prefill(input_batch, input_ids)
 
+    def partition_pp_input(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Select exactly the rows assigned to this rank's input IDs and positions."""
+        assert self._local_gather_idx is not None and self._local_batch is not None
+        return hidden_states.index_select(0, self._local_gather_idx[: self._local_batch.num_tokens])
+
+    def restore_pp_output(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Undo MRv2's non-last PP output trim before the equal-size PCP gather."""
+        assert self._local_gather_idx is not None
+        padding = self._local_gather_idx.shape[0] - hidden_states.shape[0]
+        if padding:
+            hidden_states = torch.nn.functional.pad(hidden_states, (0, 0, 0, padding))
+        return self.restore_hidden_states(hidden_states)[: self.global_batch.num_tokens]
+
     def restore_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Restore tokens to the global PCP layout, following the batch length.
 
