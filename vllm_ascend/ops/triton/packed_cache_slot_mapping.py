@@ -43,19 +43,20 @@ def _build_packed_cache_slot_mapping_kernel(
 ):
     tokens = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = tokens < num_tokens
-    slots = tl.load(slots_ptr + tokens * slot_stride, mask=mask, other=-1).to(tl.int64)
     request_end = tl.load(query_start_loc_ptr + num_actual_reqs * query_start_stride).to(tl.int64)
     valid_end = tl.minimum(request_end, num_actual_tokens)
-    # Full graphs keep a fixed token carrier whose padded tail may still hold
-    # slot IDs from an earlier replay.  Never let those rows write any packed cache
-    # plane, including the uncompressed SWA/C1 planes.
-    valid = mask & (tokens < valid_end) & (slots >= 0)
+    # Full graphs and PIECEWISE idle-DP dummy runs may pad num_tokens past the
+    # live slot_mapping slice. Guard slot/position loads with in_bounds so
+    # padded tail rows never read past the input tensors and always emit -1.
+    in_bounds = mask & (tokens < valid_end)
+    slots = tl.load(slots_ptr + tokens * slot_stride, mask=in_bounds, other=-1).to(tl.int64)
+    valid = in_bounds & (slots >= 0)
 
     if COMPRESS_RATIO == 2:
         valid &= ((slots + 1) % 2) == 0
         positions = tl.load(
             positions_ptr + tokens * position_stride,
-            mask=mask,
+            mask=in_bounds,
             other=0,
         ).to(tl.int64)
         valid &= ((positions % 2) == 1) & (skip_update == 0)
@@ -70,6 +71,18 @@ def _build_packed_cache_slot_mapping_kernel(
     tl.store(flat_slots_ptr + tokens, flat_slots, mask=mask)
     tl.store(coordinates_ptr + tokens * 2, pages, mask=mask)
     tl.store(coordinates_ptr + tokens * 2 + 1, rows, mask=mask)
+
+
+def _bounded_actual_tokens(
+    num_actual_tokens: int,
+    slots: torch.Tensor,
+    positions: torch.Tensor,
+    compress_ratio: int,
+) -> int:
+    bound = min(num_actual_tokens, slots.shape[0])
+    if compress_ratio == 2:
+        bound = min(bound, positions.shape[0])
+    return max(bound, 0)
 
 
 def build_packed_cache_slot_mapping(
@@ -95,6 +108,7 @@ def build_packed_cache_slot_mapping(
     if compress_ratio not in (1, 2):
         raise ValueError("compress_ratio must be 1 or 2")
     if num_tokens:
+        bounded_actual_tokens = _bounded_actual_tokens(num_actual_tokens, slots, positions, compress_ratio)
         block_size = _SLOT_BLOCK_SIZE
         _build_packed_cache_slot_mapping_kernel[(triton.cdiv(num_tokens, block_size),)](
             slots,
@@ -104,7 +118,7 @@ def build_packed_cache_slot_mapping(
             flat_output,
             num_tokens,
             num_actual_reqs,
-            num_actual_tokens,
+            bounded_actual_tokens,
             int(skip_update),
             slots.stride(0),
             positions.stride(0),
@@ -190,6 +204,15 @@ class PackedCacheSlotMapping:
             flat_output=self.flat_slots,
         )
 
+    @property
+    def effective_actual_tokens(self) -> int:
+        return _bounded_actual_tokens(
+            self.num_actual_tokens,
+            self.slots,
+            self.positions,
+            self.compress_ratio,
+        )
+
     def batch_key(self) -> tuple | None:
         if not (
             self.num_tokens
@@ -207,7 +230,7 @@ class PackedCacheSlotMapping:
             self.query_start_loc.data_ptr(),
             self.num_tokens,
             self.num_actual_reqs,
-            self.num_actual_tokens,
+            self.effective_actual_tokens,
             self.page_size,
             self.compress_ratio,
             self.skip_update,
@@ -278,7 +301,7 @@ def flush_packed_cache_slot_mappings(entries: list[PackedSlotGroup]) -> None:
             first.query_start_loc,
             first.num_tokens,
             first.num_actual_reqs,
-            first.num_actual_tokens,
+            first.effective_actual_tokens,
             int(first.skip_update),
             first.slots.stride(0),
             first.positions.stride(0),

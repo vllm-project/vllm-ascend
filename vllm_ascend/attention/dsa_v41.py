@@ -1395,10 +1395,19 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         AscendDSAV41StateMetadataBuilder._build_compressor_cache(self, common, req, **kwargs)
         return req
 
-    def _batch_swa_slots(self, slots: torch.Tensor, block_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def _batch_swa_slots(
+        self,
+        slots: torch.Tensor,
+        block_size: int,
+        num_tokens: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         # The first SWA builder owns one buffer pair per block size. Fixed row
         # strides keep addresses stable across padded lengths for graph replay.
-        num_groups, tokens = slots.shape
+        num_groups, active_tokens = slots.shape
+        tokens = active_tokens if num_tokens is None else num_tokens
+        if active_tokens > tokens:
+            slots = slots[:, :tokens]
+            active_tokens = tokens
         max_tokens = self._flat_slot_mapping.shape[0]
         assert tokens <= max_tokens
         if block_size not in self._swa_group_buffers:
@@ -1410,14 +1419,20 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         coordinates, flat = self._swa_group_buffers[block_size]
         assert num_groups == coordinates.shape[0]
         coordinates, flat = coordinates[:, :tokens], flat[:, :tokens]
-        # slot_mappings is a strided slice of the runner's [groups, max_tokens].
-        slots = slots.contiguous()
-        valid = slots >= 0
-        physical = slots.clamp_min(0)
-        blocks = torch.div(physical, block_size, rounding_mode="floor")
-        offsets = physical.remainder(block_size)
-        coordinates.copy_(torch.stack((torch.where(valid, blocks, -1), torch.where(valid, offsets, -1)), dim=-1))
-        flat.copy_(torch.where(valid, slots, -1))
+        if active_tokens:
+            # slot_mappings is a strided slice of the runner's [groups, max_tokens].
+            slots = slots.contiguous()
+            valid = slots >= 0
+            physical = slots.clamp_min(0)
+            blocks = torch.div(physical, block_size, rounding_mode="floor")
+            offsets = physical.remainder(block_size)
+            coordinates[:, :active_tokens].copy_(
+                torch.stack((torch.where(valid, blocks, -1), torch.where(valid, offsets, -1)), dim=-1)
+            )
+            flat[:, :active_tokens].copy_(torch.where(valid, slots, -1))
+        if active_tokens < tokens:
+            coordinates[:, active_tokens:].fill_(-1)
+            flat[:, active_tokens:].fill_(-1)
         return coordinates, flat
 
     def _build_cache_slots(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
@@ -1430,7 +1445,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             if key not in self.common_v41_batch_metadata:
                 owner = kwargs.get("v41_swa_slot_owner", self)
                 self.common_v41_batch_metadata[key] = owner._batch_swa_slots(
-                    slots[:, : req.num_input_tokens], req.storage_block_size
+                    slots[:, : req.num_input_tokens], req.storage_block_size, req.num_input_tokens
                 )
             coordinates, flat = self.common_v41_batch_metadata[key]
             req.slot_mapping = coordinates[group_id]
@@ -1498,23 +1513,37 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 else:
                     if compressed and req.compress_ratio != 1:
                         active_slots = compressed_slot_mapping(active_slots, req.compress_ratio)
-                    # The common slot-mapping producer already marks padding as PAD.
-                    valid = active_slots >= 0
-                    if compressed and req.compress_ratio == 2:
-                        valid_end = common.query_start_loc[req.num_actual_reqs].clamp_max(req.num_actual_tokens)
-                        valid &= torch.arange(req.num_input_tokens, device=active_slots.device) < valid_end
-                        if req.positions is not None:
-                            valid &= req.positions.remainder(2) == 1
-                    physical = active_slots.clamp_min(0)
-                    prepared_slots[:, 0].copy_(
-                        torch.where(
-                            valid,
-                            torch.div(physical, req.storage_block_size, rounding_mode="floor"),
-                            -1,
+                    # PIECEWISE idle-DP dummy runs may pad num_input_tokens past
+                    # the live slot_mapping slice; mask active rows and pad the tail.
+                    active_tokens = active_slots.shape[0]
+                    if active_tokens:
+                        valid = active_slots >= 0
+                        if compressed and req.compress_ratio == 2:
+                            valid_end = common.query_start_loc[req.num_actual_reqs].clamp_max(req.num_actual_tokens)
+                            valid &= torch.arange(active_tokens, device=active_slots.device) < valid_end
+                            if req.positions is not None:
+                                pos_tokens = req.positions.shape[0]
+                                if pos_tokens >= active_tokens:
+                                    valid &= req.positions[:active_tokens].remainder(2) == 1
+                                else:
+                                    if pos_tokens:
+                                        valid[:pos_tokens] &= req.positions.remainder(2) == 1
+                                    valid[pos_tokens:] = False
+                        physical = active_slots.clamp_min(0)
+                        prepared_slots[:active_tokens, 0].copy_(
+                            torch.where(
+                                valid,
+                                torch.div(physical, req.storage_block_size, rounding_mode="floor"),
+                                -1,
+                            )
                         )
-                    )
-                    prepared_slots[:, 1].copy_(torch.where(valid, physical.remainder(req.storage_block_size), -1))
-                    prepared_flat_slots.copy_(torch.where(valid, active_slots, -1))
+                        prepared_slots[:active_tokens, 1].copy_(
+                            torch.where(valid, physical.remainder(req.storage_block_size), -1)
+                        )
+                        prepared_flat_slots[:active_tokens].copy_(torch.where(valid, active_slots, -1))
+                    if active_tokens < req.num_input_tokens:
+                        prepared_slots[active_tokens:].fill_(-1)
+                        prepared_flat_slots[active_tokens:].fill_(-1)
                 self.common_v41_metadata[slot_key] = prepared_slots
                 self.common_v41_metadata[flat_slot_key] = prepared_flat_slots
             req.slot_mapping = prepared_slots

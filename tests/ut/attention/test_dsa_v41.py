@@ -642,3 +642,119 @@ def test_indexer_select_projected_forwards_max_model_len(monkeypatch):
     args, kwargs = prepare.call_args
     assert res is out and args[0].shape == (2, 4) and args[1] is pos and args[2] == 2
     assert kwargs == {"indices_output": out, "lengths_output": lens, "max_model_len": 131072}
+
+
+def _make_slot_builder(max_tokens: int = 512) -> dsa_v41.AscendDSAV41MetadataBuilder:
+    builder = dsa_v41.AscendDSAV41MetadataBuilder.__new__(dsa_v41.AscendDSAV41MetadataBuilder)
+    builder._uses_a5_packed_cache = False
+    builder._device_backend = None
+    # Pre-fill with non-PAD sentinels to verify padded tail rows are overwritten with -1.
+    builder._slot_mapping_2d = torch.full((max_tokens, 2), 99, dtype=torch.int32)
+    builder._flat_slot_mapping = torch.full((max_tokens,), 99, dtype=torch.int64)
+    builder._swa_group_buffers = {}
+    builder._packed_slot_replay_views = dsa_v41.DecodeReplayPrefixViews()
+    builder.common_v41_metadata = {}
+    builder.common_v41_batch_metadata = {}
+    return builder
+
+
+@pytest.mark.parametrize(
+    (
+        "cache_kind",
+        "compress_ratio",
+        "block_size",
+        "raw_slots",
+        "positions",
+        "expected_head_coords",
+        "expected_head_flat",
+    ),
+    [
+        ("long_kv", 2, 64, [-1], [0] * 512, [[-1, -1]], [-1]),
+        ("long_kv", 2, 64, [131], [1] + [0] * 511, [[1, 1]], [65]),
+        ("long_kv", 2, 64, [131, 133, 135], [1, 0, 3] + [0] * 509, [[1, 1], [-1, -1], [1, 3]], [65, -1, 67]),
+        ("long_kv", 2, 64, [], [0] * 512, [], []),
+        ("long_kv", 2, 64, [131, 133], [1], [[1, 1], [-1, -1]], [65, -1]),
+        ("swa", 1, 128, [130], [0] * 512, [[1, 2]], [130]),
+        ("swa", 1, 128, [130, -1, 259], [0] * 512, [[1, 2], [-1, -1], [2, 3]], [130, -1, 259]),
+    ],
+)
+def test_build_cache_slots_pads_short_piecewise_dummy_slots(
+    cache_kind, compress_ratio, block_size, raw_slots, positions, expected_head_coords, expected_head_flat
+):
+    builder = _make_slot_builder(max_tokens=512)
+    num_input_tokens = 512
+    num_actual = len(raw_slots)
+    common = SimpleNamespace(
+        slot_mapping=torch.tensor(raw_slots, dtype=torch.int64),
+        query_start_loc=torch.tensor([0, num_actual], dtype=torch.int32),
+    )
+    req = SimpleNamespace(
+        cache_kind=cache_kind,
+        is_compressor_state=False,
+        compress_ratio=compress_ratio,
+        storage_block_size=block_size,
+        num_input_tokens=num_input_tokens,
+        num_actual_tokens=num_actual,
+        num_actual_reqs=1,
+        positions=torch.tensor(positions, dtype=torch.int64),
+        slot_mapping=None,
+        flat_slot_mapping=None,
+    )
+
+    builder._build_cache_slots(common, req)
+
+    assert req.slot_mapping.shape == (num_input_tokens, 2)
+    assert req.flat_slot_mapping.shape == (num_input_tokens,)
+    assert req.slot_mapping[:num_actual].tolist() == expected_head_coords
+    assert req.flat_slot_mapping[:num_actual].tolist() == expected_head_flat
+    assert torch.all(req.slot_mapping[num_actual:] == -1)
+    assert torch.all(req.flat_slot_mapping[num_actual:] == -1)
+
+
+def test_batch_swa_slots_pads_short_piecewise_dummy_slots():
+    builder = _make_slot_builder(max_tokens=512)
+    group_slots = torch.tensor([[130], [-1]], dtype=torch.int64)
+    common = SimpleNamespace()
+    req = SimpleNamespace(
+        cache_kind="swa",
+        is_compressor_state=False,
+        compress_ratio=1,
+        storage_block_size=128,
+        num_input_tokens=512,
+        num_actual_tokens=1,
+        num_actual_reqs=1,
+        positions=torch.zeros(512, dtype=torch.int64),
+        slot_mapping=None,
+        flat_slot_mapping=None,
+    )
+
+    builder._build_cache_slots(common, req, v41_group_slots=(group_slots, 0))
+
+    assert req.slot_mapping.shape == (512, 2)
+    assert req.flat_slot_mapping.shape == (512,)
+    assert req.slot_mapping[0].tolist() == [1, 2]
+    assert req.flat_slot_mapping[0].item() == 130
+    assert torch.all(req.slot_mapping[1:] == -1)
+    assert torch.all(req.flat_slot_mapping[1:] == -1)
+
+
+def test_packed_cache_slot_mapping_bounds_actual_tokens_to_input_slices():
+    from vllm_ascend.ops.triton.packed_cache_slot_mapping import PackedCacheSlotMapping
+
+    short_slots = torch.tensor([131], dtype=torch.int64)
+    full_slots = torch.full((512,), -1, dtype=torch.int64)
+    positions = torch.ones(512, dtype=torch.int64)
+    qsl = torch.tensor([0, 512], dtype=torch.int32)
+    coords = torch.empty((512, 2), dtype=torch.int32)
+    flat = torch.empty((512,), dtype=torch.int64)
+
+    short_job = PackedCacheSlotMapping(short_slots, positions, qsl, 512, 1, 512, 64, 2, False, coords, flat)
+    short_pos_job = PackedCacheSlotMapping(full_slots, positions[:2], qsl, 512, 1, 512, 64, 2, False, coords, flat)
+    empty_job = PackedCacheSlotMapping(short_slots[:0], positions, qsl, 512, 1, 512, 64, 2, False, coords, flat)
+    full_job = PackedCacheSlotMapping(full_slots, positions, qsl, 512, 1, 512, 64, 2, False, coords, flat)
+
+    assert short_job.effective_actual_tokens == 1
+    assert short_pos_job.effective_actual_tokens == 2
+    assert empty_job.effective_actual_tokens == 0
+    assert full_job.effective_actual_tokens == 512
+    assert short_job.batch_key() != full_job.batch_key()
