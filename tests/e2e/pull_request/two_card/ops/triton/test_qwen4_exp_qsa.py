@@ -83,7 +83,7 @@ def _check_sharded_qsa(rank: int, port: int) -> None:
         group = SimpleNamespace(world_size=2, rank_in_group=rank, device_group=dist.group.WORLD)
         # The one-row request belongs to only one rank. The odd total
         # exercises output-only padding before the collective.
-        sizes = [3585, 1, 63, 3838]
+        sizes = [4097, 1, 63, 3326]
         prefixes = [16385, 4096, 101, 9837]
         rows = sum(sizes)
         starts = torch.tensor([0, *sizes], dtype=torch.int32).cumsum(0, dtype=torch.int32)

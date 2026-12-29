@@ -179,7 +179,7 @@ class HardwareCapability(Enum):
     KDA_PCP_AGMM = auto()
     # Native sparse indexer ABI with INT8 Q/K, FP16 scales and FP32 scores.
     NATIVE_INT8_SPARSE = auto()
-    # Split replicated BF16 LightningIndexerV2 prefill queries across TP ranks.
+    # Split replicated BF16 LI-v2 and INT8 QLI-v2 prefill queries across TP ranks.
     QSA_TP_PREFILL_INDEXER = auto()
     # Reserve host CPUs for interrupt handling when constructing worker CPU pools.
     IRQ_CPU_RESERVATION = auto()

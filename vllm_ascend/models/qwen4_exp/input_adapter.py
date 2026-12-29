@@ -25,7 +25,7 @@ from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import qli_padded_query_
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
-from .indexer_tp import prepare_tp_indexer
+from .indexer_tp import TPIndexerPlan, prepare_tp_indexer
 from .lightning_indexer import can_pair_mxfp4_indexer_pages, request_batched_decode_width
 from .qsa_quantization import INDEXER_HEAD_DIM, INDEXER_METADATA_FIELDS, indexer_quant_mode
 
@@ -54,6 +54,37 @@ def _layer_indexer_quant_mode(layer: Any) -> int:
     compressed_cache = getattr(layer.indexer, "compressed_key_cache", None)
     dtype = getattr(compressed_cache, "dtype", None)
     return indexer_quant_mode(dtype, getattr(compressed_cache, "head_size", INDEXER_HEAD_DIM + 4))
+
+
+def _prepare_tp_lightning(
+    request_plan: QSARequestPlan | None,
+    layer: Any,
+    metadata: Any,
+    rows: int,
+    signature: tuple[object, ...],
+    prepared_this_step: dict[tuple[object, ...], Any],
+) -> TPIndexerPlan | None:
+    if (
+        request_plan is None
+        or envs.VLLM_BATCH_INVARIANT
+        or not get_current_hardware_profile().supports(HardwareCapability.QSA_TP_PREFILL_INDEXER)
+        or not model_parallel_is_initialized()
+    ):
+        return None
+    indexer = layer.indexer
+    key = ("tp", id(request_plan), indexer.index_n_heads, _tensor_storage_signature(metadata.block_table), *signature)
+    if key not in prepared_this_step:
+        prepared_this_step[key] = prepare_tp_indexer(
+            request_plan,
+            metadata.block_table,
+            rows,
+            get_tp_group(),
+            indexer.index_n_heads,
+            indexer.index_head_dim,
+            indexer.token_topk // indexer.compress_ratio,
+            GBSA_COMPRESS_RATIO,
+        )
+    return prepared_this_step[key]
 
 
 class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
@@ -353,7 +384,9 @@ class Qwen4ExpPreparedInputAdapter:
         *,
         full_graph: bool,
         prepared_this_step: dict[tuple[object, ...], Any],
+        request_plan: QSARequestPlan | None,
     ) -> None:
+        """Prepare QLI inputs and its matching schedule once per step and layout."""
         live_rows = int(getattr(metadata, "num_actual_tokens", 0) or 0)
         token_to_req = getattr(metadata, "token_to_req", None)
         graph_rows = (
@@ -401,17 +434,27 @@ class Qwen4ExpPreparedInputAdapter:
             _tensor_storage_signature(lengths),
             _tensor_storage_signature(query_start_loc),
         )
-        prepared = prepared_this_step.get(signature)
-        if prepared is not None:
-            setattr(metadata, field, prepared)
-            metadata.qsa_c8_qli_inputs = prepared_this_step.get(("qli_inputs", *signature))
-            return
+        tp_plan = _prepare_tp_lightning(request_plan, layer, metadata, live_rows, signature, prepared_this_step)
+        metadata.qsa_tp_indexer = tp_plan
+        if tp_plan is not None:
+            if tp_plan.qli_metadata is not None:
+                return
+            # Each nonempty local span is one causal suffix for QLI tiling.
+            cu_q_clamped, compressed_lengths, residual_lengths = tp_plan.qli_inputs
+            requests = compressed_lengths.numel()
+            width = tp_plan.max_seqlen_q
+        else:
+            prepared = prepared_this_step.get(signature)
+            if prepared is not None:
+                setattr(metadata, field, prepared)
+                metadata.qsa_c8_qli_inputs = prepared_this_step.get(("qli_inputs", *signature))
+                return
+            cu_q_clamped = query_start_loc.clamp_max(live_rows)
+            compressed_lengths = lengths.floor_divide(GBSA_COMPRESS_RATIO)
+            residual_lengths = lengths.remainder(GBSA_COMPRESS_RATIO)
 
         import cann_ops_transformer  # noqa: F401
 
-        cu_q_clamped = query_start_loc.clamp_max(live_rows)
-        compressed_lengths = lengths.floor_divide(GBSA_COMPRESS_RATIO)
-        residual_lengths = lengths.remainder(GBSA_COMPRESS_RATIO)
         generated = torch.ops.cann_ops_transformer.quant_lightning_indexer_metadata(
             num_heads_q,
             1,
@@ -429,6 +472,10 @@ class Qwen4ExpPreparedInputAdapter:
             mask_mode=3,
             cmp_ratio=GBSA_COMPRESS_RATIO,
         )
+        if tp_plan is not None:
+            # Keep local schedules out of the full-batch graph buffers.
+            tp_plan.qli_metadata = generated
+            return
         if full_graph:
             prepared = self._persistent_metadata(buf_key, generated)
             qli_inputs = (
@@ -455,12 +502,16 @@ class Qwen4ExpPreparedInputAdapter:
     ) -> None:
         mode = _layer_indexer_quant_mode(layer)
         metadata.qsa_tp_indexer = None
+        # DCP views bypass this method. HiSparse has no Union request plan.
+        if full_graph or getattr(metadata, "pcp_context", None) is not None:
+            request_plan = None
         if mode == QSAIndexerFormat.INT8_DYNAMIC.quant_mode:
             self._prepare_int8_lightning(
                 layer,
                 metadata,
                 full_graph=full_graph,
                 prepared_this_step=prepared_this_step,
+                request_plan=request_plan,
             )
             return
         field = INDEXER_METADATA_FIELDS[mode]
@@ -485,9 +536,7 @@ class Qwen4ExpPreparedInputAdapter:
             _tensor_storage_signature(lengths),
             _tensor_storage_signature(query_start_loc),
         )
-        # Scope the routing decision to this step's eager BF16 request plan.
-        # DCP views bypass this method. HiSparse has no Union request plan.
-        if mode or full_graph or getattr(metadata, "pcp_context", None) is not None:
+        if mode:
             request_plan = None
         step_key = signature if request_plan is None else (id(request_plan), *signature)
         # Unsharded layers can reuse the schedule without inspecting the page table.
@@ -495,27 +544,12 @@ class Qwen4ExpPreparedInputAdapter:
         if prepared is not None:
             setattr(metadata, field, prepared)
             return
-        if (
-            request_plan is not None
-            and not envs.VLLM_BATCH_INVARIANT
-            and get_current_hardware_profile().supports(HardwareCapability.QSA_TP_PREFILL_INDEXER)
-            and model_parallel_is_initialized()
-        ):
-            tp_key = ("tp", _tensor_storage_signature(metadata.block_table), *step_key)
-            if tp_key not in prepared_this_step:
-                prepared_this_step[tp_key] = prepare_tp_indexer(
-                    request_plan,
-                    metadata.block_table,
-                    rows,
-                    get_tp_group(),
-                    layer.indexer.index_n_heads,
-                    head_dim,
-                    block_topk,
-                    GBSA_COMPRESS_RATIO,
-                )
-            metadata.qsa_tp_indexer = prepared_this_step[tp_key]
-            if metadata.qsa_tp_indexer is not None:
-                return
+        metadata.qsa_tp_indexer = _prepare_tp_lightning(
+            request_plan, layer, metadata, rows, signature, prepared_this_step
+        )
+        if metadata.qsa_tp_indexer is not None:
+            # The A3 four-head BF16 kernel partitions work on device.
+            return
         compressed_lengths = getattr(metadata, "qsa_compressed_lengths", None)
         residual_lengths = getattr(metadata, "qsa_residual_lengths", None)
         cu_seqlens_q = getattr(metadata, "qsa_cu_seqlens_q", None)

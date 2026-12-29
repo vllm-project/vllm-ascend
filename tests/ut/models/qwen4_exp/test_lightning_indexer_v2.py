@@ -378,6 +378,95 @@ def _prefill_plan(sizes, history, phases=None):
     return prepare_qsa_union_batches(plan, lens, table, candidate_slots=512), table
 
 
+@pytest.mark.parametrize("tp,rank", [(2, 0), (4, 3)])
+def test_int8_tp_prefill_quantizes_local_rows_and_reuses_their_schedule(selector, monkeypatch, tp, rank):
+    from tests.ut.models.qwen4_exp.test_input_adapter import AscendQwen4ExpQSAAttention
+    from vllm_ascend.models.qwen4_exp import indexer_tp, input_adapter
+
+    module, _, packing, _ = selector
+    group = SimpleNamespace(world_size=tp, rank_in_group=rank)
+    profile = SimpleNamespace(supports=lambda _: True)
+    monkeypatch.setattr(input_adapter, "get_tp_group", lambda: group)
+    monkeypatch.setattr(input_adapter, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(input_adapter.envs, "VLLM_BATCH_INVARIANT", False)
+    for target in (module, input_adapter):
+        monkeypatch.setattr(target, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(input_adapter, "request_batched_decode_width", module.request_batched_decode_width)
+    schedule = Mock(return_value=torch.tensor([123], dtype=torch.int32))
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "quant_lightning_indexer_metadata", schedule, raising=False)
+
+    # Rank 3 gets no rows from the short request. At TP2 only rank 0 gets a 1025-row span.
+    sizes = [4097, 2]
+    rows = sum(sizes)
+    plan, _ = _prefill_plan(sizes, [3, 65])
+    table = torch.arange(66, dtype=torch.int32).view(2, 33)
+    cache = torch.zeros(66, 32, 1, 132, dtype=torch.int8)
+    layer = AscendQwen4ExpQSAAttention()
+    layer.indexer.qsa_indexer_format = module.QSAIndexerFormat.INT8_DYNAMIC
+    layer.indexer.compressed_key_cache.kv_cache = cache
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer])
+    metadata = SimpleNamespace(
+        num_actual_tokens=rows,
+        max_query_len=max(sizes),
+        block_table=table,
+        query_start_loc=torch.tensor([0, 4097, rows], dtype=torch.int32),
+        seq_lens=torch.tensor([4100, 67], dtype=torch.int32),
+        logical_positions=torch.cat((torch.arange(3, 4100), torch.arange(65, 67))),
+        token_to_req=torch.repeat_interleave(torch.arange(2), torch.tensor(sizes)),
+    )
+    other = SimpleNamespace(**vars(metadata))
+    step: dict[tuple[object, ...], object] = {}
+    for item in (metadata, other):
+        adapter._prepare_lightning(layer, item, full_graph=False, request_plan=plan, prepared_this_step=step)
+    shard = other.qsa_tp_indexer
+    assert shard is metadata.qsa_tp_indexer
+    schedule.assert_called_once()
+    args, meta = schedule.call_args
+    assert args == (4, 1, 128, 512)
+    assert meta["max_seqlen_k"] == 33 * 32
+    assert meta["quant_mode"] == 2 and meta["mask_mode"] == 3
+    assert meta["batch_size"] == (3 if tp == 2 else 2)
+    assert meta["max_seqlen_q"] == (1025 if tp == 2 else 512)
+    assert meta["cu_seqlens_q"][-1] == shard.rows.numel()
+
+    query = (torch.arange(rows) % 127).bfloat16()[:, None, None].expand(-1, 4, 128)
+    quantize = Mock(side_effect=lambda q: (q.to(torch.int8), q[:, :, 0].half(), torch.ones_like(q[:, :, 0]).half()))
+    monkeypatch.setattr(module, "prepare_qli_query", quantize)
+    local = query[shard.rows]
+    ids = local[:, :1, :1].int()
+    qli = Mock(return_value=(ids, None))
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "quant_lightning_indexer", qli, raising=False)
+    gathered = torch.full((shard.gather_rows * tp, 1, 1), -1, dtype=torch.int32)
+    gathered[shard.restore] = query[:, :1, :1].int()
+    gather = Mock(return_value=(gathered, None))
+    monkeypatch.setattr(indexer_tp, "all_gather_async", gather)
+    module.qsa_select_paged_tokens_lightning_v2(query, cache, other, 2048, 4)
+
+    quantize.assert_called_once()
+    torch.testing.assert_close(quantize.call_args.args[0], local)
+    (codes, key, weights, scales, key_scales, topk), kw = qli.call_args
+    torch.testing.assert_close(codes, local.to(torch.int8))
+    torch.testing.assert_close(scales, local[:, :, 0].half())
+    assert weights.shape == scales.shape and topk == 512
+    assert key.data_ptr() == cache.data_ptr() and key_scales.shape == (66, 32, 1)
+    assert kw["metadata"] is schedule.return_value
+    for name in ("cu_seqlens_q", "seqused_k", "cmp_residual_k", "max_seqlen_q", "quant_mode", "mask_mode"):
+        torch.testing.assert_close(kw[name], meta[name])
+    last = shard.rows[kw["cu_seqlens_q"][1:] - 1]
+    torch.testing.assert_close(kw["block_table"], table[metadata.token_to_req[last]])
+    torch.testing.assert_close(4 * kw["seqused_k"] + kw["cmp_residual_k"], metadata.logical_positions[last].int() + 1)
+    torch.testing.assert_close(gather.call_args.args[0], gathered.chunk(tp)[rank])
+    torch.testing.assert_close(packing.pack_qsa_group_indices_npu.call_args.args[0], query[:, 0, :1].int())
+
+    # Reusing the same metadata for mixed prefill/decode must restore full-batch tiling.
+    mixed, _ = _prefill_plan(sizes, [3, 65], [True, False])
+    adapter._prepare_lightning(layer, other, full_graph=False, request_plan=mixed, prepared_this_step=step)
+    assert other.qsa_tp_indexer is None
+    assert schedule.call_count == 2
+    torch.testing.assert_close(schedule.call_args.kwargs["cu_seqlens_q"], metadata.query_start_loc)
+    assert schedule.call_args.kwargs["max_seqlen_q"] == max(sizes)
+
+
 @pytest.mark.parametrize(
     "sizes,history,phases",
     [

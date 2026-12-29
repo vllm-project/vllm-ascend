@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tensor-parallel BF16 LightningIndexerV2 for QSA prefill."""
+"""Tensor-parallel BF16 and INT8 LightningIndexerV2 for QSA prefill."""
 
 from __future__ import annotations
 
@@ -17,9 +17,8 @@ if TYPE_CHECKING:
     from .attention_dispatch import QSARequestPlan
 
 
-# A3 microbenchmarks include input preparation and gathering 512 INT32 group IDs
-# per row. Gate on the longest request so a batch of short requests does not
-# trigger the fixed-cost gather without enough per-request QK work.
+# Both formats gather 512 INT32 group IDs per row. Use the longest request
+# so a batch of short requests does not trigger the gather on row count alone.
 _MIN_QUERY_LEN = 4096
 
 
@@ -49,7 +48,7 @@ def _partition(
     gather_rows: int,
     ratio: int,
     device: torch.device,
-) -> tuple[torch.Tensor, ...]:
+) -> tuple[tuple[torch.Tensor, ...], int]:
     tp, rank = group.world_size, group.rank_in_group
     rows = plan.covered_rows
     # Distribute the remainder of each request starting at query_start % tp.
@@ -67,6 +66,7 @@ def _partition(
     indices: np.ndarray = np.arange(gather_rows * tp, dtype=np.int32)
     cursors = [0] * tp
     offsets = [0]
+    max_seqlen_q = 0
     compressed: list[int] = []
     residuals: list[int] = []
     requests: list[int] = []
@@ -87,6 +87,7 @@ def _partition(
             source = owner * gather_rows + position
             restore[start:stop] = indices[source : source + width]
             if owner == rank:
+                max_seqlen_q = max(max_seqlen_q, width)
                 query_rows[position : position + width] = indices[start:stop]
                 # Expose only the causal KV prefix ending at this span.
                 kv_end = length - (end - stop)
@@ -101,7 +102,7 @@ def _partition(
     data[fields_start:used] = offsets + compressed + residuals + requests
     # Copy the populated prefix once. All layers in this step share its views.
     sizes = [rows, local_rows, count + 1, count, count, count]
-    return host[:used].to(device, non_blocking=True).split(sizes)
+    return host[:used].to(device, non_blocking=True).split(sizes), max_seqlen_q
 
 
 @dataclass
@@ -111,6 +112,13 @@ class TPIndexerPlan:
     kwargs: dict[str, Any]
     gather_rows: int
     restore: torch.Tensor
+    max_seqlen_q: int
+    qli_metadata: torch.Tensor | None = None
+
+    @property
+    def qli_inputs(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Use the same causal boundaries for the QLI schedule and kernel."""
+        return self.kwargs["cu_seqlens_q"], self.kwargs["seqused_k"], self.kwargs["cmp_residual_k"]
 
     def select_local(self, query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, topk: int) -> torch.Tensor:
         # QSA score weights are constant over all rows and heads.
@@ -119,8 +127,8 @@ class TPIndexerPlan:
         )
         return groups
 
-    def select(self, query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, topk: int) -> torch.Tensor:
-        groups = self.select_local(query, key, weights, topk)
+    def gather(self, groups: torch.Tensor) -> torch.Tensor:
+        """Restore the original batch order from one rank's INT32 group IDs per row."""
         if groups.shape[0] < self.gather_rows:
             groups = torch.nn.functional.pad(groups, (0, 0, 0, 0, 0, self.gather_rows - groups.shape[0]), value=-1)
         gathered, _ = all_gather_async(groups, self.group, async_op=False)
@@ -153,11 +161,8 @@ def prepare_tp_indexer(
         return None
 
     gather_rows = (rows + tp - 1) // tp
-    restore, row_ids, cu_q, lengths, residuals, requests = _partition(
-        plan, seq_lens, group, gather_rows, ratio, table.device
-    )
-    # The A3 four-head BF16 kernel partitions work on device. Its optional
-    # precomputed schedule only applies to the fast path with at least 8 heads.
+    fields, max_seqlen_q = _partition(plan, seq_lens, group, gather_rows, ratio, table.device)
+    restore, row_ids, cu_q, lengths, residuals, requests = fields
     kwargs = dict(
         cu_seqlens_q=cu_q,
         seqused_k=lengths,
@@ -169,4 +174,4 @@ def prepare_tp_indexer(
         cmp_ratio=ratio,
         return_value=0,
     )
-    return TPIndexerPlan(group, row_ids, kwargs, gather_rows, restore)
+    return TPIndexerPlan(group, row_ids, kwargs, gather_rows, restore, max_seqlen_q)
