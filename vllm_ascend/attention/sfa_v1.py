@@ -122,7 +122,7 @@ SFA_NOPE_PROLOG_SUPPORTED_DIMS = ((256, 512, 1536), (256, 512, 2048))
 
 @cache
 def _load_glm_prefill_prolog() -> Callable | None:
-    """Resolve the optional FlashInfer-Ascend package once per model worker."""
+    """Prepare the optional AOT kernel once, before any in-place KV writes."""
     try:
         from flashinfer.glm import mla_prolog_v3
         from flashinfer.runtime import current_hardware
@@ -132,16 +132,26 @@ def _load_glm_prefill_prolog() -> Callable | None:
         if soc not in ("Ascend910B", "Ascend910C"):
             return None
         kernel_id = f"ascendc/glm/mla_prolog_v3/native/{soc}"
-        # The Python export can exist without a matching installed AOT binary.
-        # Resolve it before any invocation can mutate the paged cache.
         selected_runner(kernel_id, prepare=True)
     except ImportError:
         return None
     except (KeyError, OSError, RuntimeError, ValueError) as exc:
         logger.warning_once("FlashInfer GLM MLA Prolog V3 unavailable, using torch_npu: %s", exc)
         return None
-    logger.info_once("GLM SFA can use FlashInfer MLA Prolog V3 for prefill (%s).", kernel_id)
     return partial(mla_prolog_v3, kernel_id=kernel_id)
+
+
+def _supports_glm_prolog_inputs(
+    kv: torch.Tensor, slots: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None
+) -> bool:
+    # Allow a padded page stride but require dense packed C8 rows.
+    if kv.ndim != 4 or kv.dtype != torch.int8 or kv.shape[2:] != (1, 656):
+        return False
+    if not 16 <= kv.shape[1] <= 1024 or kv.shape[1] % 16 or kv.stride(1) != 656 or kv.stride(-1) != 1:
+        return False
+    if cos is None or sin is None or cos.dtype != torch.bfloat16 or sin.dtype != torch.bfloat16:
+        return False
+    return cos.is_contiguous() and sin.is_contiguous() and slots.is_contiguous()
 
 
 def generate_smla_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_length, *, hif8=False):
@@ -1436,12 +1446,13 @@ class AscendSFAImpl(MLAAttentionImpl):
         return reasons
 
     def _resolve_glm_prefill_prolog(self) -> Callable | None:
-        """Check static FlashInfer W8A8C8 constraints after preparing the NZ weights."""
-        model = self.vllm_config.model_config
-        text = getattr(model, "hf_text_config", None)
-        if getattr(text, "model_type", None) not in ("glm_moe_dsa", "glm5_next_text") or model.dtype != torch.bfloat16:
-            return None
+        # Only arch22 has this kernel. Keep A5 on its native path even with FlashInfer installed.
         if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.STANDARD:
+            return None
+        model = self.vllm_config.model_config
+        # TODO: Remove the model allowlist once Ascend/flashinfer-ascend!238 validates other SFA models.
+        text = getattr(model, "hf_text_config", None)
+        if getattr(text, "model_type", None) not in ("glm_moe_dsa", "glm5_next_text"):
             return None
         if self.qk_nope_head_dim not in (128, 192) or self.kv_lora_rank != 512 or self.q_lora_rank not in (1536, 2048):
             return None
@@ -1450,10 +1461,9 @@ class AscendSFAImpl(MLAAttentionImpl):
         if self.weight_dq.shape[0] not in (1024, 2048, 3072, 4096, 5120, 6144, 7168, 7680, 8192):
             return None
         assert self.q_a_layernorm is not None and self.kv_a_layernorm is not None
-        if any(t.dtype != torch.bfloat16 for t in (self.W_UK_T, self.q_a_layernorm.weight, self.kv_a_layernorm.weight)):
+        weights = (self.W_UK_T, self.q_a_layernorm.weight, self.kv_a_layernorm.weight)
+        if model.dtype != torch.bfloat16 or any(w.dtype != torch.bfloat16 for w in weights):
             return None
-        # FlashInfer-Ascend #238 selects Prefill2D beyond one Split-N wave.
-        self._glm_prefill_min_tokens = 65 if self.qk_nope_head_dim == 192 else 129
         return _load_glm_prefill_prolog()
 
     def _process_weights_for_fused_prolog_v3(self) -> None:
@@ -1763,39 +1773,6 @@ class AscendSFAImpl(MLAAttentionImpl):
             x = x.transpose(0, 1).reshape(-1, self.local_num_heads * self.v_head_dim)
         return x
 
-    def _can_use_glm_prefill_prolog(
-        self,
-        tokens: int,
-        metadata: M | None,
-        cache: torch.Tensor,
-        slots: torch.Tensor,
-        cos: torch.Tensor | None,
-        sin: torch.Tensor | None,
-    ) -> bool:
-        # Compare rank-local work after PCP partitioning. A large decode batch
-        # can also exceed the threshold but should retain its existing kernel.
-        if tokens < self._glm_prefill_min_tokens or metadata is None:
-            return False
-        if not (metadata.num_prefills > 0 or metadata.pcp_has_global_prefill):
-            return False
-        # The AOT contract allows a larger page stride, but not a different
-        # packed row layout or non-contiguous RoPE and index inputs.
-        if cache.ndim != 4 or cache.dtype != torch.int8 or cache.shape[2:] != (1, self.sfa_qsfa_packed_kv_head_dim):
-            return False
-        if (
-            not 16 <= cache.shape[1] <= 1024
-            or cache.shape[1] % 16
-            or cache.stride(1) != cache.shape[-1]
-            or cache.stride(-1) != 1
-        ):
-            return False
-        if cos is None or sin is None or cos.dtype != torch.bfloat16 or sin.dtype != torch.bfloat16:
-            return False
-        if not (cos.is_contiguous() and sin.is_contiguous() and slots.is_contiguous()):
-            return False
-        # FlashInfer-Ascend #238 has no A3 graph replay contract.
-        return not torch_npu.npu.is_current_stream_capturing()
-
     def _sfa_preprocess_prolog_v3(
         self,
         hidden_states: torch.Tensor,
@@ -1866,6 +1843,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             _int64_kv_slots(slot_mapping, attn_metadata) if attn_metadata is not None else slot_mapping.to(torch.int64)
         ).view(-1)
 
+        prolog = self._prolog_v3_op
         if qt is not None:
             if qt is AscendW8A8MXFP8DynamicLinearMethod:
                 token_x, ds = torch_npu.npu_dynamic_mx_quant(hidden_states, dst_type=torch.float8_e4m3fn)
@@ -1889,6 +1867,17 @@ class AscendSFAImpl(MLAAttentionImpl):
                     dequant_scale_w_dkv_kr=self.dequant_scale_w_dkv_kr,
                     weight_quant_mode=2,
                 )
+                # Prefill2D starts beyond one Split-N wave of rank-local tokens.
+                # TODO: Keep capture on CANN until Ascend/flashinfer-ascend!238 supports graph replay.
+                if (
+                    self._glm_prefill_prolog is not None
+                    and token_x.shape[0] > (64 if self.qk_nope_head_dim == 192 else 128)
+                    and attn_metadata is not None
+                    and (attn_metadata.num_prefills > 0 or attn_metadata.pcp_has_global_prefill)
+                    and _supports_glm_prolog_inputs(kv_cache_nope, cache_index, cos, sin)
+                    and not torch_npu.npu.is_current_stream_capturing()
+                ):
+                    prolog = self._glm_prefill_prolog
         else:
             token_x = hidden_states
             branch = dict(
@@ -1898,12 +1887,6 @@ class AscendSFAImpl(MLAAttentionImpl):
                 dequant_scale_w_dkv_kr=None,
                 weight_quant_mode=0,
             )
-
-        prolog = self._prolog_v3_op
-        if self._glm_prefill_prolog is not None and self._can_use_glm_prefill_prolog(
-            token_x.shape[0], attn_metadata, kv_cache_nope, cache_index, cos, sin
-        ):
-            prolog = self._glm_prefill_prolog
 
         ql_nope, q_pe, _, q_c, q_c_scale = prolog(
             token_x=token_x,
