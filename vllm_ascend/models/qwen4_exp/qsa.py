@@ -1181,7 +1181,8 @@ def _can_fuse_c8_output_gate(layer: Any) -> bool:
     width = int(getattr(layer, "num_heads", 0)) * int(getattr(layer, "head_dim", 0))
     return (
         use_qsa_hotpath()
-        and layer_kv_format(layer, getattr(impl, "kv_cache_dtype", "auto")) is QSAKVCacheFormat.INT8_C8
+        and layer_kv_format(layer, getattr(impl, "kv_cache_dtype", "auto"))
+        in (QSAKVCacheFormat.INT8_C8, QSAKVCacheFormat.MXFP8_C8)
         and getattr(layer, "hisparse_cache", None) is None
         and getattr(layer, "o_rot", None) is None
         and 0 < width <= _MAX_FUSED_GATE_WIDTH
