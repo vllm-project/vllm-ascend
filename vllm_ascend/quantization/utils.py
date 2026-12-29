@@ -39,6 +39,8 @@ if TYPE_CHECKING:
 # a plain float32 tagged `hifloat4_scale` (vs MXFP4's uint8 e8m0). Resolve them
 # on use: A5 builds do not expose these attributes, and importing this module
 # must not fail there.
+# TODO: Remove these lazy accessors and the lazy HiF4 parser mapping once the
+# torch_npu versions are unified and A5 builds also expose these dtypes.
 def get_hif4_x2_dtype() -> torch.dtype:
     """Return the packed HiFloat4 dtype; resolved only on a HiF4 path."""
     return torch_npu.hifloat4_x2

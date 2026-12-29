@@ -59,6 +59,8 @@ class QuantTypeMapping:
     def get_quant_settings():
         # HiF4 dtypes are resolved only when a HiF4 entry is indexed, so
         # importing or using the non-HiF4 mappings does not read them on A5.
+        # TODO: Remove the lazy HiF4 mapping once the torch_npu versions are
+        # unified and A5 builds also expose the HiF4 dtypes.
         return _LazyQuantTypeMapping()
 
 
