@@ -26,14 +26,14 @@ def _run_rank(rank, path, scenario):
         state._hixl_session = state._close_error = state.async_worker = None
         state.ft_reset_epoch = 1
         state.async_worker_fatal_error = state.async_worker_recoverable_error = None
-        state.async_worker_error = None  # vLLM 0.35
+        state.async_worker_error = None  # vLLM 0.36.0 release
         model = SimpleNamespace(pending_result=object(), rebalanced=True)
         with (
             patch.object(eplb_state, "get_ep_group", return_value=group),
             patch.object(eplb_state._eplb_state, "get_ep_group", return_value=group),
         ):
-            if scenario == "v035_recoverable_error":
-                with patch.object(eplb_state, "vllm_version_is", lambda version: version == "0.35.0"):
+            if scenario == "release_recoverable_error":
+                with patch.object(eplb_state, "vllm_version_is", lambda version: version == "0.36.0"):
                     if rank == 0:
                         model.pending_result = None
                         state.async_worker_recoverable_error = (RuntimeError("transfer failed"), state.ft_reset_epoch)
@@ -70,7 +70,9 @@ def _run_rank(rank, path, scenario):
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires CPU Gloo")
-@pytest.mark.parametrize("scenario", ["one_rank_error", "fatal_exit", "reset_between_votes", "v035_recoverable_error"])
+@pytest.mark.parametrize(
+    "scenario", ["one_rank_error", "fatal_exit", "reset_between_votes", "release_recoverable_error"]
+)
 def test_ft_readiness(tmp_path, scenario):
     torch.multiprocessing.start_processes(
         _run_rank, args=(str(tmp_path / "store"), scenario), nprocs=2, start_method="fork"

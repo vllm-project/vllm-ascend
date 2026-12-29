@@ -294,6 +294,19 @@ def _raise_if_async_worker_stopped(state: Any) -> None:
         raise error
 
 
+def _current_async_worker_error(state: Any) -> Exception | None:
+    error = getattr(state, "async_worker_fatal_error", None)
+    if error is None:
+        error = getattr(state, "async_worker_error", None)
+    if error is None:
+        recoverable = getattr(state, "async_worker_recoverable_error", None)
+        if recoverable is not None:
+            recoverable_error, reset_epoch = recoverable
+            if reset_epoch == state.ft_reset_epoch:
+                error = recoverable_error
+    return error
+
+
 @dataclass
 class _AscendAsyncLayerResult:
     layer_idx: int | None
@@ -403,7 +416,7 @@ class AscendEplbModelState(_eplb_state.EplbModelState):
                 ep_rank=ep_rank,
             )
             self._commit_eplb_maps_for_layer(mapping, layer)
-            self.num_committed_layers += 1
+            self.num_committed_layers = layer + 1
         if result.is_last_result:
             _finish_cycle(self, ep_rank)
             self.rebalanced = False
@@ -444,7 +457,13 @@ class AscendEplbState(_eplb_state.EplbState):
         self._exporter: PlacementExporter | None = None
         self._placement_model_roles: dict[str, str] = {}
         self._load_stats_epoch = self.ft_reset_epoch
-        # vLLM 0.35 does not keep a recoverable async-worker error; the cycle
+        # vLLM 0.36.0 release does not keep the publication epoch/group or a
+        # recoverable async-worker error on the base state; keep them here.
+        if not hasattr(self, "rearrange_epoch"):
+            self.rearrange_epoch = self.ft_reset_epoch
+        if not hasattr(self, "rearrange_cpu_group"):
+            self.rearrange_cpu_group = None
+        # vLLM 0.36.0 does not keep a recoverable async-worker error; the cycle
         # hook records one here so its FT readiness vote can report it.
         self.async_worker_recoverable_error: tuple[Exception, int] | None = None
         # vLLM main renamed ``EplbState.cuda_device_index`` to ``device_index``
@@ -708,6 +727,10 @@ class AscendEplbState(_eplb_state.EplbState):
             for model in self.model_states.values():
                 model.rebalanced = False
 
+    def _async_worker_stopping(self) -> bool:
+        stop = getattr(self, "async_worker_stop", None)
+        return stop is not None and stop.is_set()
+
     def owner_stats_ready(self, epoch: int, cpu_group) -> PublicationOutcome:
         """Vote once for readiness, active consumers and cancellation on the publication group.
 
@@ -716,8 +739,9 @@ class AscendEplbState(_eplb_state.EplbState):
         """
         if epoch != self.ft_reset_epoch and cpu_group is not get_eplb_group().cpu_group:
             return PublicationOutcome.CANCEL
+        stopping = self._async_worker_stopping()
         active = [int(model.rebalanced) for model in self.model_states.values()]
-        ready = all(active)
+        ready = all(active) and not stopping
         for model in self.model_states.values():
             stats = model.eplb_stats
             if stats is None or (
@@ -726,7 +750,11 @@ class AscendEplbState(_eplb_state.EplbState):
                 ready = False
                 break
         size = cpu_group.size()
-        votes = torch.tensor([int(epoch == self.ft_reset_epoch), int(ready), *active], dtype=torch.int32, device="cpu")
+        votes = torch.tensor(
+            [int(epoch == self.ft_reset_epoch and not stopping), int(ready), *active],
+            dtype=torch.int32,
+            device="cpu",
+        )
         if size > 1:
             torch.distributed.all_reduce(votes, group=cpu_group)
         current, ready_count, *active_counts = votes.tolist()
@@ -813,6 +841,12 @@ class AscendEplbState(_eplb_state.EplbState):
         self._load_stats_window_start_index = 0
         self._load_stats_window_write_index = 0
 
+    def _invalidate_committed_mean_ratios(self) -> None:
+        for model_state in getattr(self, "model_states", {}).values():
+            ratios = getattr(model_state, "_last_committed_mean_ratios", None)
+            if ratios is not None:
+                ratios.fill(np.nan)
+
     def get_rank_node_ids(self) -> np.ndarray:
         """Return cached node ordinals in stage-local EPLB rank order."""
         rank_node_ids = getattr(self, "_rank_node_ids", None)
@@ -849,6 +883,7 @@ class AscendEplbState(_eplb_state.EplbState):
         if hasattr(self, "_local_load_collection_mask"):
             self._clear_load_sample_slots()
         self._load_stats_epoch = self.ft_reset_epoch
+        self._invalidate_committed_mean_ratios()
 
     def _discard_samples_from_old_mapping(self) -> None:
         # Core clears the device window on retry. Invalidate the corresponding
@@ -1045,7 +1080,7 @@ class AscendEplbState(_eplb_state.EplbState):
         # Preserve the outstanding signal, including its statistics and epoch.
         if hasattr(self.rearrange_event, "ensure_unrecorded"):
             self.rearrange_event.ensure_unrecorded()
-        elif self.rearrange_event._recorded.is_set():  # vLLM 0.35
+        elif self.rearrange_event._recorded.is_set():  # vLLM 0.36.0 release
             raise RuntimeError("Previous EPLB statistics have not been consumed")
         self.rearrange_epoch = epoch
         self.rearrange_cpu_group = getattr(eplb_group, "cpu_group", None)
@@ -1070,7 +1105,11 @@ class AscendEplbState(_eplb_state.EplbState):
             model_state.num_committed_layers = 0
             model_state.worker_progress = -1
             model_state.rebalanced = True
-        self.rearrange_event.record()
+        fatal_error = getattr(self, "async_worker_fatal_error", None)
+        if fatal_error is None:
+            fatal_error = getattr(self, "async_worker_error", None)
+        if fatal_error is None:
+            self.rearrange_event.record()
 
     def _has_global_fresh_recorded_load(self) -> bool:
         """Synchronize whether any EP rank recorded load since rearranging."""
@@ -1128,6 +1167,12 @@ class AscendEplbState(_eplb_state.EplbState):
         else:
             if getattr(self, "_exporter", None) is not None and not is_profile and rank_mapping is None:
                 self._maybe_evaluate_and_export_placement(included_steps=self._resolve_included_load_steps())
+            if vllm_version_is("0.36.0"):
+                # The v0.36.0 release rearrange() does not snapshot the
+                # publication epoch/group itself. Record them before it
+                # signals the worker, as upstream main does.
+                self.rearrange_epoch = self.ft_reset_epoch
+                self.rearrange_cpu_group = getattr(get_eplb_group(), "cpu_group", None)
             result = super().rearrange(
                 is_profile=is_profile,
                 rank_mapping=rank_mapping,
@@ -1151,6 +1196,9 @@ class AscendEplbState(_eplb_state.EplbState):
                 del model_state._eplb_ready_work
                 del model_state._eplb_ready_flag
             while model_state.rebalanced:
+                error = _current_async_worker_error(self)
+                if error is not None:
+                    raise RuntimeError("EPLB background worker failed; cannot drain pending rearrangement") from error
                 _raise_if_async_worker_stopped(self)
                 if time.monotonic() >= deadline:
                     raise TimeoutError("EPLB migration could not be drained; worker must terminate")
@@ -1177,8 +1225,8 @@ class AscendEplbState(_eplb_state.EplbState):
             _raise_if_async_worker_stopped(self)
         model_state._eplb_migration_span_steps = getattr(model_state, "_eplb_migration_span_steps", 0) + 1
         if ft:
-            if vllm_version_is("0.35.0"):
-                ready = self._ft_result_ready_v035(model_state)
+            if vllm_version_is("0.36.0"):
+                ready = self._ft_result_ready_release(model_state)
             else:
                 ready = super()._all_ranks_result_ready(model_state)
         else:
@@ -1191,20 +1239,14 @@ class AscendEplbState(_eplb_state.EplbState):
             model_state._eplb_migration_deferred_steps = getattr(model_state, "_eplb_migration_deferred_steps", 0) + 1
         return ready
 
-    def _ft_result_ready_v035(self, model_state: Any) -> bool:
+    def _ft_result_ready_release(self, model_state: Any) -> bool:
         """Upstream FT vote plus Ascend's epoch-tagged recoverable cycle error.
 
-        v0.35's worker loop logs and continues after a recoverable transfer
+        v0.36.0's worker loop logs and continues after a recoverable transfer
         error without setting ``async_worker_error``, so without this flag the
         foreground vote would wait forever for a result that is never coming.
         """
-        error = getattr(self, "async_worker_error", None)
-        if error is None:
-            recoverable = getattr(self, "async_worker_recoverable_error", None)
-            if recoverable is not None:
-                recoverable_error, reset_epoch = recoverable
-                if reset_epoch == self.ft_reset_epoch:
-                    error = recoverable_error
+        error = _current_async_worker_error(self)
         flags = torch.tensor(
             (
                 int(error is not None),
@@ -1251,6 +1293,7 @@ class AscendEplbState(_eplb_state.EplbState):
         # Ascend replica table in place so captured graphs use the new mapping.
         key = hash_config_cached(model_config)
         refresh_model_routing_tables(self.model_states[key])
+        self._invalidate_committed_mean_ratios()
 
     @classmethod
     def from_mapping(

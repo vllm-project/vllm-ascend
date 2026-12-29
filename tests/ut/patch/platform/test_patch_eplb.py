@@ -285,7 +285,7 @@ def _run_cycles(state, stream):
         if not hasattr(model, "eplb_stats"):
             model.eplb_stats = object()
     while (epoch := state.wait_for_rearrangement(stream)) is not None:
-        if vllm_version_is("0.35.0"):
+        if vllm_version_is("0.36.0"):
             state.rearrange_epoch, state.rearrange_cpu_group = epoch, group
             patch_eplb._async_worker._transfer_cycle(state, stream, False)
         else:
@@ -338,12 +338,13 @@ def test_async_worker_only_publishes_changed_layers(monkeypatch, changed_layer, 
         state.ft_reset_epoch += 1
         state.model_states["model"].rebalanced = False
 
-    def consume_result(*, stream):
+    def consume_result(*, stream, timeout=None):
         if changed_layer is not None:
             assert model_state.worker_progress == 2 * changed_layer + 1
         published.append(model_state.pending_result)
         model_state.rebalanced = False
         model_state.pending_result = None
+        return True
 
     monkeypatch.setattr(
         patch_eplb._async_worker,
@@ -413,11 +414,12 @@ def test_async_worker_stages_each_layer_into_the_buffer_of_its_layout(monkeypatc
         pending_result=None,
     )
 
-    def consume_result(*, stream):
+    def consume_result(*, stream, timeout=None):
         result = model_state.pending_result
         if result.is_last_result:
             model_state.rebalanced = False
         model_state.pending_result = None
+        return True
 
     monkeypatch.setattr(
         patch_eplb._async_worker,
@@ -510,7 +512,7 @@ def test_async_worker_logs_cycle_statistics_after_consumption(monkeypatch, rank,
 
     monkeypatch.setattr(policy, "plan_for_worker", plan_for_worker)
 
-    def consume_result(*, stream):
+    def consume_result(*, stream, timeout=None):
         result = model_state.pending_result
         call_order.append(result.layer_idx)
         if result.layer_idx is not None:
@@ -520,6 +522,7 @@ def test_async_worker_logs_cycle_statistics_after_consumption(monkeypatch, rank,
             # Emulate the foreground cleanup before the worker resumes.
             model_state.rebalanced = True
         model_state.pending_result = None
+        return True
 
     def transfer_layer(**kwargs):
         if scenario == "failed" and kwargs["layer_idx"] == 1:
@@ -600,7 +603,7 @@ def test_hixl_worker_consumption_events_are_scoped_to_model_cycle_and_layer(monk
     monkeypatch.setattr(torch, "Event", MagicMock(side_effect=lambda: MagicMock()))
 
     class ConsumedEvent(CpuGpuEvent):
-        def wait(self, stream=None):
+        def wait(self, stream=None, timeout=None):
             # Emulate the foreground acknowledgement after publication, including
             # the real CpuGpuEvent.record() replacement of the device event.
             model_state = model_states[active_model]
@@ -609,6 +612,7 @@ def test_hixl_worker_consumption_events_are_scoped_to_model_cycle_and_layer(monk
             super().wait(stream=stream)
             previous_events[active_model] = self._event
             model_state.pending_result = None
+            return True
 
     def wait_for_rearrangement(_stream):
         if next(cycles, None) is None:
@@ -790,7 +794,7 @@ def test_async_workspace_moves_a_layer_out_of_the_buffer_of_its_layout(monkeypat
     monkeypatch.setattr(state_module, "refresh_model_routing_tables", MagicMock())
     model_state._move_to_workspace(0)
 
-    assert model_state.num_committed_layers == 1  # Layer 0 did not change.
+    assert model_state.num_committed_layers == 2  # Layer 1 implies layers 0-1 are current.
     assert move_from_buffer.call_args.kwargs["expert_weights"] is layers[1]
     assert move_from_buffer.call_args.kwargs["expert_weights_buffers"] is communicator.expert_buffer_for_layer(1)
 
@@ -1115,10 +1119,11 @@ def test_vote_only_acknowledges_active_models(monkeypatch, scenario):
             state.ft_reset_epoch += 1
             model.rebalanced = False
 
-    def consume(*, stream):
+    def consume(*, stream, timeout=None):
         assert model.pending_result.layer_idx is None and model.pending_result.is_last_result
         model.pending_result = None
         model.rebalanced = False
+        return True
 
     monkeypatch.setattr(torch.distributed, "all_reduce", vote)
     monkeypatch.setattr(patch_eplb._async_worker, "CpuGpuEvent", lambda: SimpleNamespace(wait=consume))
@@ -1188,7 +1193,7 @@ def test_owner_stats_ready_returns_named_outcomes(monkeypatch, epoch, rebalanced
     ("ft", "reset_epoch", "records_error"),
     [(True, 3, True), (True, 4, False), (False, 3, False)],
 )
-def test_v035_ft_records_recoverable_cycle_error(monkeypatch, ft, reset_epoch, records_error):
+def test_release_ft_records_recoverable_cycle_error(monkeypatch, ft, reset_epoch, records_error):
     state = AscendEplbState.__new__(AscendEplbState)
     state.parallel_config = SimpleNamespace(enable_fault_tolerance=ft)
     state._hixl_session = None
@@ -1196,7 +1201,7 @@ def test_v035_ft_records_recoverable_cycle_error(monkeypatch, ft, reset_epoch, r
     state.rearrange_epoch = 3
     state.rearrange_cpu_group = object()
     error = RuntimeError("transfer failed")
-    monkeypatch.setattr(patch_eplb, "vllm_version_is", lambda target: target == "0.35.0")
+    monkeypatch.setattr(patch_eplb, "vllm_version_is", lambda target: target == "0.36.0")
     monkeypatch.setattr(patch_eplb, "transfer_cycle", MagicMock(side_effect=error))
 
     with pytest.raises(RuntimeError, match="transfer failed"):
@@ -1206,3 +1211,60 @@ def test_v035_ft_records_recoverable_cycle_error(monkeypatch, ft, reset_epoch, r
         assert state.async_worker_recoverable_error == (error, 3)
     else:
         assert getattr(state, "async_worker_recoverable_error", None) is None
+
+
+def test_release_three_arg_transfer_cycle_forwards_publication_epoch(monkeypatch):
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.parallel_config = SimpleNamespace(enable_fault_tolerance=False)
+    state._hixl_session = None
+    state.ft_reset_epoch = 2
+    state.rearrange_epoch = 1
+    group = object()
+    state.rearrange_cpu_group = group
+    stream = MagicMock()
+    transfer_cycle = MagicMock()
+    monkeypatch.setattr(patch_eplb, "vllm_version_is", lambda target: target == "0.36.0")
+    monkeypatch.setattr(patch_eplb, "transfer_cycle", transfer_cycle)
+
+    patch_eplb._async_worker._transfer_cycle(state, stream, False)
+
+    transfer_cycle.assert_called_once_with(state, stream, 1, group)
+
+
+def test_vote_cancels_stopping_and_stale_planning_error(monkeypatch):
+    group = SimpleNamespace(size=lambda: 2)
+    state = SimpleNamespace(ft_reset_epoch=2)
+    monkeypatch.setattr(
+        async_transfer._async_worker,
+        "get_eplb_group",
+        lambda: SimpleNamespace(cpu_group=group),
+    )
+    seen: list[list[int]] = []
+
+    def all_reduce(flag, *, group):
+        seen.append(flag.tolist())
+        # Simulate one peer still in the current epoch while this rank is
+        # stopping or stale: current-count is one short of the group size.
+        flag.copy_(torch.tensor([0, 0, 0, 1], dtype=torch.int32))
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+
+    state.async_worker_stop = SimpleNamespace(is_set=lambda: True)
+    assert async_transfer._vote(state, 2, group, True) is False
+    assert seen[-1][3] == 0
+
+    state.async_worker_stop = SimpleNamespace(is_set=lambda: False)
+    assert async_transfer._vote(state, 2, group, True, RuntimeError("planner failed")) is False
+    assert seen[-1][1] == 1
+
+
+def test_drain_async_fails_fast_on_recoverable_error():
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.is_async = True
+    state.async_worker = SimpleNamespace(is_alive=lambda: True)
+    state.ft_reset_epoch = 0
+    state.async_worker_recoverable_error = (RuntimeError("boom"), 0)
+    state.model_states = {"model": SimpleNamespace(rebalanced=True, pending_result=None)}
+
+    with pytest.raises(RuntimeError, match="cannot drain pending rearrangement"):
+        state.drain_async()

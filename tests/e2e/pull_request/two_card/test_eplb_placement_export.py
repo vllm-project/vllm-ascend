@@ -65,22 +65,24 @@ def _verify_export(rank: int, device: torch.device, local_path: Path, rank0_path
         layers.append(SimpleNamespace(eplb_state=routing))
     communicator = eplb_communicator.TorchDistNcclEplbCommunicator(dist.group.WORLD)
     window = torch.zeros((4, len(old), _EXPERTS), dtype=torch.int64, device=device)
-    model_state = SimpleNamespace(
-        model=SimpleNamespace(
-            num_moe_layers=len(old),
-            num_logical_experts=_EXPERTS,
-            num_physical_experts=_EXPERTS,
-            expert_weights=weights,
-            moe_layers=layers,
-        ),
-        physical_to_logical_map=old.to(device),
-        logical_to_physical_map=logical_map,
-        logical_replica_count=replica_count,
-        expert_load_window=window,
-        expert_buffer=[torch.empty_like(weights[0][0])],
-        communicator=communicator,
-        rebalanced=True,
+    model_state = ascend.AscendEplbModelState.__new__(ascend.AscendEplbModelState)
+    model_state.model = SimpleNamespace(
+        num_moe_layers=len(old),
+        num_logical_experts=_EXPERTS,
+        num_physical_experts=_EXPERTS,
+        expert_weights=weights,
+        moe_layers=layers,
     )
+    model_state.model_name = "target"
+    model_state.physical_to_logical_map = old.to(device)
+    model_state.logical_to_physical_map = logical_map
+    model_state.logical_replica_count = replica_count
+    model_state.expert_load_window = window
+    model_state.expert_buffer = [torch.empty_like(weights[0][0])]
+    model_state.communicator = communicator
+    model_state.num_committed_layers = 0
+    model_state.pending_result = None
+    model_state.rebalanced = True
     state = ascend.AscendEplbState.__new__(ascend.AscendEplbState)
     state.model_states = {}
     state.enable_placement_export(str(local_path))
@@ -121,7 +123,7 @@ def _verify_export(rank: int, device: torch.device, local_path: Path, rank0_path
             consumed_event=upstream.CpuGpuEvent(),
             is_last_result=layer == len(old) - 1,
         )
-        upstream.EplbState.model_state_cls._move_to_workspace(model_state, ep_rank=rank)
+        model_state._move_to_workspace(ep_rank=rank)
         torch.testing.assert_close(weights[layer][0].cpu(), weight_for(target, layer), rtol=0, atol=0)
 
     # 2. Improved ratio (1.04) before second rearrangement: rank 0 writes target, worse ratio (1.6) keeps it.

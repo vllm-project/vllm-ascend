@@ -37,9 +37,14 @@ class _MigrationPlan:
 
 @dataclass(frozen=True)
 class _PlanOutcome:
-    old: torch.Tensor
+    old: torch.Tensor | None = None
     plan: _MigrationPlan | None = None
     policy_error: Exception | None = None
+
+
+def _worker_stopping(state) -> bool:
+    stop = getattr(state, "async_worker_stop", None)
+    return stop is not None and stop.is_set()
 
 
 def _pin_host_map(src: torch.Tensor) -> torch.Tensor:
@@ -71,15 +76,17 @@ def _prepare_commit_maps(
 def _publish_layer_result(state, model_state, result: _AscendAsyncLayerResult, epoch: int, stream) -> bool:
     # Core discards pending results on reset. Check both sides of the store
     # so a reset between the checks cannot leave us waiting for a stale ACK.
-    if state.ft_reset_epoch != epoch:
+    if state.ft_reset_epoch != epoch or _worker_stopping(state):
         return False
     model_state.pending_result = result
     if result.layer_idx is not None:
         model_state.worker_progress = 2 * result.layer_idx + 1
-    if state.ft_reset_epoch != epoch:
+    if state.ft_reset_epoch != epoch or _worker_stopping(state):
         model_state.pending_result = None
         return False
-    result.consumed_event.wait(stream=stream)
+    while not result.consumed_event.wait(stream=stream, timeout=0.1):
+        if _worker_stopping(state):
+            return False
     assert model_state.pending_result is None
     return state.ft_reset_epoch == epoch
 
@@ -104,18 +111,24 @@ def _vote(state, epoch, group, active: bool, planning_error: Exception | None = 
     """A stale rank still joins its peers until the publication group is replaced."""
     if epoch != state.ft_reset_epoch and group is not _async_worker.get_eplb_group().cpu_group:
         return False
+    current = epoch == state.ft_reset_epoch and not _worker_stopping(state)
     # Every rank casts its first post-planning vote here, including ranks whose
     # planner failed, so peers never start a transfer on a mismatched vote.
     flag = torch.tensor(
         [
-            int(active and epoch == state.ft_reset_epoch),
-            int(planning_error is not None),
-            int(isinstance(planning_error, EplbPolicyProcessError)),
+            int(active and current),
+            int(planning_error is not None and current),
+            int(isinstance(planning_error, EplbPolicyProcessError) and current),
+            int(current),
         ],
         dtype=torch.int32,
         device="cpu",
     )
     torch.distributed.all_reduce(flag, group=group)
+    # Cancellation wins over a stale planning error, so a reset cannot turn
+    # an abandoned cycle into a fatal policy-process failure.
+    if flag[3].item() != group.size():
+        return False
     if flag[1].item():
         if flag[2].item():
             raise EplbPolicyProcessError("EPLB policy process failed on at least one rank") from planning_error
@@ -138,11 +151,19 @@ def _plan(state, model, stream, epoch, group):
     # TODO: use upstream staging when it can copy counts and mapping together.
     snapshot = getattr(model, "eplb_stats", None)
     prepared = snapshot if isinstance(snapshot, AscendEplbStats) else None
-    old, cpu_stats = _stage_inputs(model, prepared, stream)
+    old = None
+    cpu_stats = None
+    staging_error = None
+    try:
+        old, cpu_stats = _stage_inputs(model, prepared, stream)
+    except Exception as error:
+        staging_error = error
     # Enter the distributed planner together even if reset overlapped D2H.
     if getattr(getattr(state, "parallel_config", None), "enable_fault_tolerance", False):
-        if not _vote(state, epoch, group, model.rebalanced):
+        if not _vote(state, epoch, group, model.rebalanced and staging_error is None, staging_error):
             return None
+    if staging_error is not None:
+        return _PlanOutcome(old, policy_error=staging_error)
     try:
         if cpu_stats is not None:
             # STAIR coordinates rank-local subprocesses on the worker's CPU group.
@@ -258,6 +279,14 @@ def transfer_cycle(state, stream, epoch: int, cpu_group) -> None:
         if planned is None:
             state.cancel_publication(epoch)
             return
+        prepared_maps = None
+        if planned.policy_error is None:
+            assert planned.plan is not None
+            if planned.plan.layers:
+                try:
+                    prepared_maps = _prepare_commit_maps(model, planned.plan.mapping)
+                except Exception as error:
+                    planned = _PlanOutcome(planned.old, policy_error=error)
         # One shared first vote after planning: successful, empty-plan and
         # failed ranks all meet here before the caller branches on the plan.
         if not _vote(
@@ -271,13 +300,14 @@ def transfer_cycle(state, stream, epoch: int, cpu_group) -> None:
             return
         if planned.policy_error is not None:
             raise AssertionError("policy error vote must raise on every rank")
-        assert planned.plan is not None
+        assert planned.plan is not None and planned.old is not None
         old, plan = planned.old, planned.plan
         if not plan.layers:
             _publish_noop(state, model, epoch, stream)
             continue
 
-        new, logical, replicas = _prepare_commit_maps(model, plan.mapping)
+        assert prepared_maps is not None
+        new, logical, replicas = prepared_maps
         previous = None
         # TODO: delegate sparse scheduling when upstream accepts changed
         # layer IDs and an explicit last-result marker for each model.
@@ -304,5 +334,7 @@ def transfer_cycle(state, stream, epoch: int, cpu_group) -> None:
                 previous = getattr(event, "_event", None)
                 if result.is_last_result and device_group.rank() == 0:
                     _log_cycle(model, plan)
+            elif _worker_stopping(state):
+                return
             # After reset, still participate in the next cancellation vote
             # if another layer or model is pending on the same group.

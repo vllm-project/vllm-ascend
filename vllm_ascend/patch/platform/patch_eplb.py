@@ -391,8 +391,8 @@ def _patch_changed_layer_transfer() -> None:
     def _transfer_cycle(state, stream, is_profile, *args, **kwargs):
         if not isinstance(state, AscendEplbState) or is_profile:
             return original(state, stream, is_profile, *args, **kwargs)
-        if vllm_version_is("0.35.0"):
-            # v0.35 only passes the first three arguments; core records the
+        if vllm_version_is("0.36.0"):
+            # v0.36.0 release only passes the first three arguments; core records the
             # publication epoch and group on the state before consuming it.
             epoch = getattr(state, "rearrange_epoch", state.ft_reset_epoch)
             group = getattr(state, "rearrange_cpu_group", None)
@@ -407,18 +407,18 @@ def _patch_changed_layer_transfer() -> None:
             return transfer_cycle(state, stream, epoch, group)
         except Exception as error:
             if (
-                vllm_version_is("0.35.0")
+                vllm_version_is("0.36.0")
                 and getattr(getattr(state, "parallel_config", None), "enable_fault_tolerance", False)
                 and not isinstance(error, EplbPolicyProcessError)
             ):
-                # v0.35's worker loop logs and continues after a recoverable
+                # v0.36.0's worker loop logs and continues after a recoverable
                 # transfer error under FT without recording it. Keep an
                 # epoch-tagged copy so the foreground readiness vote reports it.
                 state.async_worker_recoverable_error = (error, epoch)
                 if state.ft_reset_epoch != epoch:
                     state.async_worker_recoverable_error = None
-            if state._hixl_session is not None:
-                session = state._hixl_session
+            session = getattr(state, "_hixl_session", None)
+            if session is not None:
                 session._error = session._error or error
                 session._usable = False
             raise
