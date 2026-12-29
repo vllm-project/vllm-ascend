@@ -1,12 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
 import importlib.util as iu
 import os
 import subprocess
 import sys
-from types import SimpleNamespace as NS
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock, patch
 
 import pytest
+
+_TRITON_ROOT = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton"
 
 
 def test_fused_strided_decode():
@@ -16,28 +22,34 @@ def test_fused_strided_decode():
     subprocess.run(cmd, check=True, env={**os.environ, "TRITON_INTERPRET": "1", "TORCH_DEVICE_BACKEND_AUTOLOAD": "0"})
 
 
+def _load_module(rel_path: str) -> Any:
+    spec = iu.spec_from_file_location(Path(rel_path).stem, _TRITON_ROOT / rel_path)
+    assert spec is not None and spec.loader is not None
+    module = iu.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _run():
     import torch
+    import triton  # type: ignore[import-untyped]
     import triton.language as tl  # type: ignore[import-untyped]
     from triton.runtime.interpreter import TensorHandle  # type: ignore[import-untyped]
 
-    def _slice(x, o, s, _, v=None):
-        sl = (slice(o[0], o[0] + s[0]), slice(o[1], o[1] + s[1]))
-        if v is None:
-            return tl.tensor(TensorHandle(x.handle.data[sl].copy(), x.dtype), tl.block_type(x.dtype, list(s)))
-        r = x.handle.clone()
-        r.data[sl] = v.handle.data
-        return tl.tensor(r, x.type)
+    def _extract(x, off, sz, _):
+        data = x.handle.data[off[0] : off[0] + sz[0], off[1] : off[1] + sz[1]].copy()
+        return tl.tensor(TensorHandle(data, x.dtype), tl.block_type(x.dtype, list(sz)))
 
-    sys.modules["vllm.triton_utils"] = NS(tl=tl, triton=sys.modules["triton"])
-    sys.modules["vllm_ascend.device.device_config"] = NS(is_950=bool)
-    p0 = os.path.dirname(os.path.abspath(__file__)) + "/../../../vllm_ascend/ops/triton/"
-    sp = [iu.spec_from_file_location(p, p0 + p) for p in ("gdn/fused_strided_conv1d.py", "mamba/compact_conv_state.py")]
-    o, compact = [iu.module_from_spec(s) for s in sp]
-    [s.loader.exec_module(m) for s, m in zip(sp, (o, compact))]
-    o.cann = NS(extract_slice=_slice, insert_slice=lambda x, v, o, s, st: _slice(x, o, s, st, v))
-    d, fn = {}, o._decode_conv_kernel
-    o._decode_conv_kernel = type("K", (), {"__getitem__": lambda _, g: lambda *a, **k: (d.update(k), fn[g](*a, **k))})()
+    def _insert(x, val, off, sz, _):
+        res = x.handle.clone()
+        res.data[off[0] : off[0] + sz[0], off[1] : off[1] + sz[1]] = val.handle.data
+        return tl.tensor(res, x.type)
+
+    stubs = {"vllm.triton_utils": SimpleNamespace(tl=tl, triton=triton)}
+    stubs["vllm_ascend.device.device_config"] = SimpleNamespace(is_950=lambda: False)
+    with patch.dict(sys.modules, stubs):
+        op, compact = _load_module("gdn/fused_strided_conv1d.py"), _load_module("mamba/compact_conv_state.py")
+    cann = SimpleNamespace(extract_slice=_extract, insert_slice=_insert)
     c, w = 256, torch.tensor([2, -1, 1, 2]).bfloat16().expand(256, 4).T.contiguous()
     cases = [("spec4", [4, 4], [1, 2], 8), ("mixed", [1, 2, 3, 4], [1, 2, 3, 4], 10)]
     cases += [("padding", [1, 2, 1, 0], [1, 0, -1, 2], 16), ("compact", [4] * 4, [1, 2, 3, 4], 16)]
@@ -52,10 +64,13 @@ def _run():
                 seq = torch.cat((state[slot, :3], qkv[s : s + n]))
                 exp_o[s : s + n] = torch.nn.functional.silu((seq.unfold(0, 4, 1).float() * w.T).sum(-1))
                 exp_s[slot, : 2 + n] = seq[1:]
-        out = o.fused_strided_conv1d(qkv, state, w, slots, starts, v, 4, True)
-        assert d["UNIFORM_FOUR"] == (name != "mixed") and torch.equal(state, exp_s) and (v[:, :live] == 37).all()
+        run = Mock(wraps=op._decode_conv_kernel[(len(ids), 1)])
+        with patch.object(op, "cann", cann), patch.object(op, "_decode_conv_kernel", {(len(ids), 1): run}):
+            out = op.fused_strided_conv1d(qkv, state, w, slots, starts, v, 4, True)
+        assert run.call_args.kwargs["UNIFORM_FOUR"] == (name != "mixed") and torch.equal(state, exp_s)
         assert (out[:live].view(torch.int16).int() - exp_o[:live].view(torch.int16).int()).abs().max() <= 1
-        assert (out[:live][exp_o[:live] == 0] == 0).all() and (out[live:] == 0).all() and (v[:, live:] == 0).all()
+        assert (out[:live][exp_o[:live] == 0] == 0).all() and (out[live:] == 0).all()
+        assert (v[:, :live] == 37).all() and (v[:, live:] == 0).all()
     idx, meta = torch.tensor(ids), [torch.tensor([x]) for x in (state.data_ptr(), state.stride(0), 1, c)]
     kw = dict(conv_history_len=3, align_mode=False, dim_stride=1, null_block_id=0)
     compact.compact_conv_state(state.transpose(1, 2), *meta, idx, idx, idx + 4, idx * 0, idx * 0, **kw)

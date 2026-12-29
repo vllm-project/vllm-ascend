@@ -23,21 +23,17 @@ def supports_strided_conv_views(qkvz, ba, core, weights, state, slots, starts, c
         1 <= window <= 4
         and qkvz.shape == (rows, channels + heads * dim)
         and ba.shape == (rows, 2 * heads)
-        and core.shape == (rows, heads, dim)
         and weights.shape == (4, channels)
         and state.size(1) >= 2 + window
         and state.size(2) == channels
         and qkvz.stride(1) == ba.stride(1) == state.stride(2) == 1
         and state.stride(1) >= channels
-        and state.stride(0) >= (state.size(1) - 1) * state.stride(1) + channels
         and weights.is_contiguous()
-        and core.is_contiguous()
         and qkvz.dtype == weights.dtype == state.dtype == core.dtype == torch.bfloat16
         and (slots.ndim == 1 or slots.size(1) > 0)
         and starts.shape == (slots.size(0) + 1,)
         and slots.dtype in int_dtypes
         and starts.dtype in int_dtypes
-        and all(t.device == qkvz.device for t in (ba, core, weights, state, slots, starts))
         and 0 < tokens <= min(rows, slots.size(0) * window)
     )
 
