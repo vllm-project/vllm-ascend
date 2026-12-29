@@ -37,6 +37,7 @@ from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
+from vllm_ascend.models.qwen4_exp.pd_cache_config import QSARawCacheConfig
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -980,6 +981,7 @@ class AscendConfig:
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
     tree_spec_config: TreeSpecConfig | None = None
+    qsa_raw_cache_config: QSARawCacheConfig = dataclasses.field(default_factory=QSARawCacheConfig)
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.

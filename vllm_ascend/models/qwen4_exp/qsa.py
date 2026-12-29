@@ -2138,10 +2138,23 @@ class _QSAIndexerCacheBinding:
 
 
 class AscendQSARawKeyCache(_QSAIndexerCacheBinding, QSARawKeyCache):
+    if hasattr(QSARawKeyCache, "get_block_size_alignment"):
+
+        def get_block_size_alignment(self, vllm_config) -> int:
+            from .pd_cache_config import get_qsa_raw_cache_config
+
+            native = super().get_block_size_alignment(vllm_config)
+            return get_qsa_raw_cache_config(vllm_config).resolve(self.compress_ratio, native)
+
     def get_kv_cache_config(self, vllm_config):
         # Newer planners already include the ring in block-size alignment.
         if hasattr(self, "get_block_size_alignment"):
             return super().get_kv_cache_config(vllm_config)
+        from .pd_cache_config import get_qsa_raw_cache_config
+
+        configured = get_qsa_raw_cache_config(vllm_config)
+        if configured.minimum_capacity is not None or configured.capacities_by_ratio:
+            raise ValueError("QSA PD raw capacity overrides require the native QSA block-alignment API")
         span = self.compress_ratio + vllm_config.num_speculative_tokens
         capacity = round_up(span, self.compress_ratio)
         block_size = self.cache_config.block_size

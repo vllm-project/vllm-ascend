@@ -631,3 +631,49 @@ Omit the entire `tree_spec_config` key to disable MegaTree.
 Use FA3 with custom mask support and a single pipeline stage without context
 parallelism. Use greedy decoding or temperature sampling with top_p=1, min_p=0
 and top_k disabled. Logit processors and output logprobs are unsupported.
+
+## Qwen4 raw indexer rings in asymmetric PD
+
+Qwen4's raw QSA indexer is a request-local circular cache. Its native capacity
+is a power of two large enough for the compression group plus all target
+verification rows. A target-only prefill producer and a speculative decode
+consumer can therefore require different capacities even with the same
+`--block-size`. Whole-page PD transfer requires both peers to use the same
+physical capacity and layout; removing the connector's size guard is unsafe.
+
+On verified native QSA versions, set an explicit typed capacity contract on
+**both** peers without enabling speculation on the producer:
+
+```json
+{
+  "qsa_raw_cache_config": {
+    "capacities_by_ratio": {"4": 16, "128": 256}
+  }
+}
+```
+
+The mapping keys are compression ratios. Values are strict positive integer
+powers of two and must be at least the native capacity required by the current
+verification budget. Boolean, floating-point, and string capacity values are
+rejected. The example covers compression ratios 4 and 128 with verification
+budgets up to 7; a larger tree budget may require larger values.
+
+For a conservative common floor, use
+`"qsa_raw_cache_config": {"minimum_capacity": 256}`. The actual capacity is
+`max(native_required, minimum_capacity)` for ratios without an explicit entry.
+A floor does not shrink larger native requirements; operators must still choose
+a sufficient common contract on both peers. Explicit entries below the floor
+or below the native requirement fail validation. Missing configuration preserves
+the native behavior.
+
+The setting changes real ring allocation, block alignment, metadata and modulo
+slot mapping together. It does not change draft depth, enable a proposer on P,
+or reinterpret a smaller remote page as a larger local page. The existing PD
+size guard remains active for all transfers. Native QSA block-alignment support
+is required; older QSA implementations reject an explicit override.
+
+Changing capacity changes cache layout. Restart both peers with the matching
+contract and rebuild caches; do not reuse cached pages or persisted APC objects
+created with a different ring capacity. The reservation increases raw-ring memory
+and can affect attention block-size alignment; measure these effects separately
+from speculative decoding benefits.
