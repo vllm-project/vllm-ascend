@@ -7,10 +7,10 @@ meta:
     ascend_910c: [ascend_w8a8c8]
     ascend_950dt: [ascend_w8a8c8_mxfp8, ascend_w4a4c8_mxfp4]
   hardware:
-    ascend_950pr_8x: supported
-    ascend_910b: supported
-    ascend_910c: supported
-    ascend_950dt: supported
+    ascend_950pr_8x: verified
+    ascend_910b: verified
+    ascend_910c: verified
+    ascend_950dt: verified
   default_variant:
     ascend_910b: ascend_w8a8c8
     ascend_910c: ascend_w8a8c8
