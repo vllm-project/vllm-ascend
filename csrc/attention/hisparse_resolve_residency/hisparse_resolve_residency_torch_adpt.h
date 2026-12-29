@@ -128,8 +128,8 @@ inline void resolve_residency(
                     (is_overlap_bitmap_width(topk, resolved.size(1)) || is_gather_plan_width(topk, resolved.size(1))),
                     "HiSparse overlap requires A5 compact attention and a contiguous K + 8 bitmap plan or a gather plan");
     }
-    const auto scratch = workspace.value_or(at::Tensor());
-    if (arch22 && !scratch.defined() &&
+    const auto* scratch = workspace && workspace->defined() ? &*workspace : nullptr;
+    if (arch22 && !scratch &&
         hot_block_size == 128 && source_block_size == 128 && resident_block_size == 128 &&
         resolver_coop_topk(topk) && resolver_coop_hot(dgi.size(1)) &&
         source.has_value() && resident.has_value() &&
@@ -138,8 +138,8 @@ inline void resolve_residency(
         // Submit queued side-stream waits before EXEC_NPU_CMD allocates graph temporaries.
         c10_npu::getCurrentNPUStream().stream();
     }
-    TORCH_CHECK(!scratch.defined() || (scratch.device() == logical.device() &&
-                scratch.scalar_type() == at::kByte && scratch.is_contiguous()),
+    TORCH_CHECK(!scratch || (scratch->device() == logical.device() &&
+                scratch->scalar_type() == at::kByte && scratch->is_contiguous()),
                 "Resolver workspace must be contiguous bytes on the input device");
     EXEC_NPU_CMD_WITH_WORKSPACE(
         aclnnHisparseResolveResidency, scratch,

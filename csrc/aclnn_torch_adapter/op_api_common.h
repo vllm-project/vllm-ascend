@@ -702,42 +702,12 @@ typedef int (*InitHugeMemThreadLocal)(void *, bool);
 typedef void (*UnInitHugeMemThreadLocal)(void *, bool);
 typedef void (*ReleaseHugeMem)(void *, bool);
 
-#define NPU_ALLOCATE_WORKSPACE()                                              \
-    if (workspace_size != 0) {                                                \
-      at::TensorOptions options =                                             \
-          at::TensorOptions(torch_npu::utils::get_npu_device_type());         \
-      workspace_tensor = at::empty({workspace_size}, options.dtype(kByte));   \
-      workspace_addr = const_cast<void *>(workspace_tensor.storage().data()); \
-    }
-
-// Keep the default expansion free of external workspace checks.
 #define EXEC_NPU_CMD(aclnn_api, ...)                                          \
-  EXEC_NPU_CMD_IMPL(aclnn_api, NPU_ALLOCATE_WORKSPACE(), __VA_ARGS__)
+  EXEC_NPU_CMD_WITH_WORKSPACE(aclnn_api, nullptr, __VA_ARGS__)
 
-// The caller owns the device buffer through execution and graph replay.
-// An undefined tensor keeps the normal allocation path.
-#define EXEC_NPU_CMD_WITH_WORKSPACE(aclnn_api, buffer, ...)                   \
-  EXEC_NPU_CMD_IMPL(aclnn_api, NPU_BIND_WORKSPACE(aclnn_api, buffer),         \
-                    __VA_ARGS__)
-
-#define NPU_BIND_WORKSPACE(aclnn_api, buffer)                                 \
-  const auto& external_workspace = (buffer);                                  \
-  if (!external_workspace.defined()) {                                        \
-    NPU_ALLOCATE_WORKSPACE()                                                  \
-  } else if (workspace_size != 0) {                                           \
-    if (external_workspace.nbytes() < workspace_size) {                       \
-      ReleaseConvertTypes(converted_params);                                  \
-      auto release = reinterpret_cast<ReleaseHugeMem>(releaseMemAddr);        \
-      if (release) release(nullptr, false);                                   \
-      if (unInitMemFunc) unInitMemFunc(nullptr, false);                       \
-      TORCH_CHECK(false, "Insufficient workspace for " #aclnn_api,            \
-                  ": need ", workspace_size, " bytes, got ",                  \
-                  external_workspace.nbytes());                               \
-    }                                                                         \
-    workspace_addr = external_workspace.data_ptr();                           \
-  }
-
-#define EXEC_NPU_CMD_IMPL(aclnn_api, workspace_setup, ...)                    \
+// Pass a device tensor pointer to reuse caller-owned storage through graph
+// replay, or nullptr to allocate the workspace dynamically.
+#define EXEC_NPU_CMD_WITH_WORKSPACE(aclnn_api, workspace_ptr, ...)            \
   do {                                                                        \
     static const auto getWorkspaceSizeFuncAddr =                              \
         GetOpApiFuncAddr(#aclnn_api "GetWorkspaceSize");                      \
@@ -773,7 +743,24 @@ typedef void (*ReleaseHugeMem)(void *, bool);
     void *workspace_addr = nullptr;                                           \
     /* Keep workspace alive until OpCommand::Run() completes. */              \
     at::Tensor workspace_tensor;                                              \
-    workspace_setup                                                           \
+    const at::Tensor* external_workspace = (workspace_ptr);                   \
+    if (workspace_size != 0 && external_workspace != nullptr) {               \
+      if (external_workspace->nbytes() < workspace_size) {                    \
+        ReleaseConvertTypes(converted_params);                                \
+        auto release = reinterpret_cast<ReleaseHugeMem>(releaseMemAddr);      \
+        if (release) release(nullptr, false);                                 \
+        if (unInitMemFunc) unInitMemFunc(nullptr, false);                     \
+        TORCH_CHECK(false, "Insufficient workspace for " #aclnn_api,          \
+                    ": need ", workspace_size, " bytes, got ",                \
+                    external_workspace->nbytes());                            \
+      }                                                                       \
+      workspace_addr = external_workspace->data_ptr();                        \
+    } else if (workspace_size != 0) {                                         \
+      at::TensorOptions options =                                             \
+          at::TensorOptions(torch_npu::utils::get_npu_device_type());         \
+      workspace_tensor = at::empty({workspace_size}, options.dtype(kByte));   \
+      workspace_addr = const_cast<void *>(workspace_tensor.storage().data()); \
+    }                                                                         \
     auto acl_call = [converted_params, workspace_addr, workspace_size,        \
                      acl_stream, executor]() -> int {                         \
       typedef int (*OpApiFunc)(void *, uint64_t, aclOpExecutor *,             \
