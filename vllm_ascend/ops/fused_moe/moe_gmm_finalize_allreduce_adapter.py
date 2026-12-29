@@ -11,13 +11,16 @@ weight loading, before KV cache profiling and outside graph capture.
 from __future__ import annotations
 
 import math
+import secrets
+from contextlib import suppress
 from functools import cache
+from multiprocessing import shared_memory
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
 from vllm.config import CUDAGraphMode, get_current_vllm_config
 from vllm.distributed import get_tp_group
-from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -51,11 +54,57 @@ def _load_flashinfer():
     return MoeAllReduceContext, MoeGmmFinalizeAllReduce
 
 
+def _is_single_node_group(group):
+    """Check shared-memory visibility without requiring a CPU process group."""
+    rank = dist.get_rank(group)
+    device = torch.device("npu", torch.npu.current_device())
+    description: list[tuple[str, bytes] | None] = [None]
+    shm = None
+    visible = False
+    try:
+        if rank == 0:
+            try:
+                token = secrets.token_bytes(32)
+                shm = shared_memory.SharedMemory(create=True, size=len(token))
+                assert shm.buf is not None
+                shm.buf[: len(token)] = token
+                description[0] = (shm.name, token)
+            except Exception:
+                # A failed root allocation must still reach every collective.
+                pass
+        dist.broadcast_object_list(
+            description, src=dist.get_global_rank(group, 0), group=group, device=device
+        )
+        if description[0] is not None:
+            name, token = description[0]
+            try:
+                if rank != 0:
+                    # Only the creator owns cleanup of this shared-memory name.
+                    with patch("multiprocessing.resource_tracker.register", lambda *args, **kwargs: None):
+                        shm = shared_memory.SharedMemory(name=name)
+                assert shm is not None and shm.buf is not None
+                visible = bytes(shm.buf[: len(token)]) == token
+            except Exception:
+                visible = False
+        # This collective also keeps the root segment alive until all peers read it.
+        result = torch.tensor([int(visible)], dtype=torch.int32, device=device)
+        dist.all_reduce(result, op=dist.ReduceOp.MIN, group=group)
+        return bool(result.item())
+    finally:
+        if shm is not None:
+            # Probe cleanup must not change the collectively agreed result.
+            with suppress(OSError):
+                shm.close()
+            if rank == 0:
+                with suppress(OSError):
+                    shm.unlink()
+
+
 class _ModelRuntime:
     """Retain FlashInfer plans across serialized eager calls and graph replays."""
 
-    def __init__(self, group, layer_count, context_type, *, graph_enabled=False):
-        self.context = context_type(group.cpu_group, plan_count=layer_count)
+    def __init__(self, group, context_type, *, graph_enabled=False):
+        self.context = context_type(group.device_group)
         self.graph_enabled = graph_enabled
         self._closing = False
 
@@ -296,10 +345,10 @@ def initialize_gmm_finalize_allreduce(model):
         "routed_scales": [r.routed_scaling_factor for r in runners],
         "shared_down": [item[2] if item is not None else None for item in shared_down],
     }
-    # All TP ranks must select the same layers before anyone initializes HCCL.
+    # All TP ranks must select the same layers before allocating fused MoE windows.
     # Auto-selection falls back collectively if any rank lacks a dependency.
     reports = [None] * group.world_size
-    dist.all_gather_object(reports, (error, signature), group=group.cpu_group)
+    dist.all_gather_object(reports, (error, signature), group=group.device_group)
     errors = {rank: item[0] for rank, item in enumerate(reports) if item[0] is not None}
     metadata_mismatch = any(item[1] != reports[0][1] for item in reports)
     if errors or metadata_mismatch:
@@ -311,8 +360,8 @@ def initialize_gmm_finalize_allreduce(model):
             )
         return
     # The kernel uses direct MTE writes to every XOR peer; it does not have a
-    # cross-node RDMA transport. Use the framework's shared-memory node check.
-    if not all(in_the_same_node_as(group.cpu_group, 0)):
+    # cross-node RDMA transport. Verify shared-memory visibility over HCCL.
+    if not _is_single_node_group(group.device_group):
         if group.rank_in_group == 0:
             logger.info("Fused MoE auto-selection: using ordinary MoE (requires single-node TP16)")
         return
@@ -322,7 +371,7 @@ def initialize_gmm_finalize_allreduce(model):
         not config.model_config.enforce_eager
         and config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
     )
-    runtime = _ModelRuntime(group, len(runners), context_type, graph_enabled=graph_enabled)
+    runtime = _ModelRuntime(group, context_type, graph_enabled=graph_enabled)
     model._fused_moe_runtime = runtime
     plans = []
     for index, runner in enumerate(runners):
