@@ -89,7 +89,9 @@ PCP rank 2:         [2]      [5]
 PCP rank 3:            [3][4]
 ```
 
-Each fragment keeps its original positions and computed-prefix length, so tail queries can attend to earlier chunks. Local buffers are padded for collectives. With PCP-only decode request sharding, a cached one-token prompt tail uses decode request ownership instead of prefill splitting across attention backends; its original prefill lifecycle state is retained. Speculative draft tokens do not count toward this one-token check. With PCP+DCP, Ascend uses the same upstream PCP partitioning for all prefills, including short requests. Ranks skip empty fragments but still participate in KV gathers, including ranks with only decode queries or padding.
+Each fragment keeps its original positions and computed-prefix length, so tail queries can attend to earlier chunks. Local buffers are padded for collectives. With PCP+DCP, ordinary prefills follow upstream PCP partitioning. Ranks skip empty fragments but still participate in KV gathers, even when they have only decode queries or padding.
+
+Model Runner V2 uses the decode layout when a request has a computed prefix and the step contains exactly one new prompt token after excluding speculative draft slots. The request keeps its prefill lifecycle. Dispatch and PCP partitioning use the same execution mask. PCP-only assigns the query to one rank, while PCP+DCP replicates the full query, including draft slots, on every rank. In a mixed batch, only requests that still run as prefill contribute to the prefill KV gather.
 
 #### Decode: request ownership and cache shards
 

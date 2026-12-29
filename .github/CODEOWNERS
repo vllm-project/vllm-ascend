@@ -338,7 +338,7 @@
 /recipes/ @SOMEONEUNSEEN
 
 # tests
-/tests/ @wenjun91 @CuixyHW
+/tests/ @wenjun91
 # RLHF e2e tests
 /tests/e2e/common/rlhf/ @Ronald1995 @Annarine @Liccol
 /tests/e2e/nightly @wenjun91 @CuixyHW

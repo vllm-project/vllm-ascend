@@ -295,3 +295,48 @@ def write_hisparse_indexer_c8(key, scale, values, scales, slots) -> None:
         key_block_stride=key.stride(0),
         scale_block_stride=scale.stride(0),
     )
+
+
+def bind_packed_window_view(layer: Any, cache: torch.Tensor, spec: KVCacheSpec) -> tuple[torch.Tensor] | None:
+    """Build the packed C8 window alias when ``layer.impl`` opts into physical window pages."""
+    impl = getattr(layer, "impl", None)
+    if impl is None or not getattr(impl, "uses_physical_c8_window_pages", False):
+        return None
+    from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+
+    page_bytes = spec.block_size * C8_ROW_BYTES
+    stride, remainder = divmod(cache.stride(0), page_bytes)
+    if (
+        cache.dtype not in (torch.int8, torch.float8_e4m3fn)
+        or cache.shape[1:] != (1, spec.block_size, C8_ROW_BYTES)
+        or cache.stride()[2:] != (C8_ROW_BYTES, 1)
+        or not stride
+        or remainder
+    ):
+        raise ValueError(
+            "HiSparse Loop Window requires packed C8 pages with a whole-page stride: "
+            f"shape={tuple(cache.shape)}, stride={cache.stride()}, dtype={cache.dtype}"
+        )
+    pages = (cache.shape[0] - 1) * stride + 1
+    views = (
+        torch.as_strided(
+            cache,
+            (pages, spec.block_size, 1, C8_ROW_BYTES),
+            (page_bytes, C8_ROW_BYTES, C8_ROW_BYTES, 1),
+        ),
+    )
+    impl.block_stride = stride
+    layer.hisparse_block_stride = stride
+    return views
+
+
+def _bind_packed_window_views(kv_cache_config, kv_caches, forward_context) -> None:
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
+    for group in kv_cache_config.kv_cache_groups:
+        if group.host_resident or not issubclass(group.manager_cls, SlidingWindowManager):
+            continue
+        for name, spec in group.kv_cache_specs.items():
+            views = bind_packed_window_view(forward_context.get(name), kv_caches[name], spec)
+            if views is not None:
+                kv_caches[name] = views

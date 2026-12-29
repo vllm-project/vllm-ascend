@@ -553,6 +553,15 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 local_common = local_common.replace(query_start_loc=offsets[0], query_start_loc_cpu=offsets[1])
 
         kwargs["common_v41_batch_metadata"] = shared
+        if "v41_group_slots" in kwargs:
+            # Replicated decode normally masks one row at a time. The first
+            # batched conversion reads every group, including later rows.
+            if not needs_global_metadata and pcp_context.global_batch.is_dummy and "swa_slots_masked" not in shared:
+                pcp_context.global_slot_mappings.fill_(-1)
+                shared["swa_slots_masked"] = True
+            owner = self._pcp_context_owner
+            kwargs["v41_group_slots"] = (pcp_context.global_slot_mappings, pcp_cache_group_idx)
+            kwargs["v41_swa_slot_owner"] = owner._global_builder if needs_global_metadata else owner
         if needs_global_metadata:
             global_kwargs = dict(kwargs)
             global_kwargs.update(

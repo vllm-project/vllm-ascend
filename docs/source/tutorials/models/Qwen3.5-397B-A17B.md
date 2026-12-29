@@ -1522,6 +1522,7 @@ vllm serve "${MODEL_PATH}" \
   --quantization ascend \
   --kv-cache-dtype int8 \
   --enable-prefix-caching \
+  --prefix-match-unit 64 \
   --async-scheduling \
   --all2all-backend allgather_reducescatter \
   --mm-processor-cache-gb 0 \
