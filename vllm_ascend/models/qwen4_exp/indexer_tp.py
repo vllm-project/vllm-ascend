@@ -17,18 +17,10 @@ if TYPE_CHECKING:
     from .attention_dispatch import QSARequestPlan
 
 
-# Measured on A3 with TP2/4/8, including input preparation and the gather of
-# 512 INT32 group IDs per row. Lengths are uncompressed cached-history tokens.
-# A hit enables one LI-v2 call for the whole pure-prefill batch.
-_MIN_QUERY_ROWS = (
-    (98304, 512),
-    (65536, 768),
-    (32768, 1024),
-    (16384, 1536),
-    (8192, 2304),
-    (4096, 2560),
-    (0, 4096),
-)
+# A3 microbenchmarks include input preparation and gathering 512 INT32 group IDs
+# per row. Gate on the longest request so a batch of short requests does not
+# trigger the fixed-cost gather without enough per-request QK work.
+_MIN_QUERY_LEN = 4096
 
 
 def _split_lengths(plan: QSARequestPlan) -> list[int] | None:
@@ -40,16 +32,14 @@ def _split_lengths(plan: QSARequestPlan) -> list[int] | None:
     if len(lengths) != len(plan.requests):
         return None
 
-    should_split = False
+    max_query_len = 0
     for request, length in zip(plan.requests, lengths, strict=True):
         rows = request.query_end - request.query_start
         prefix = length - rows
         if rows <= 0 or prefix < 0:
             return None
-        if not should_split:
-            minimum = next(minimum for history, minimum in _MIN_QUERY_ROWS if prefix >= history)
-            should_split = rows >= minimum
-    return lengths if should_split else None
+        max_query_len = max(max_query_len, rows)
+    return lengths if max_query_len >= _MIN_QUERY_LEN else None
 
 
 def _partition(
@@ -150,7 +140,7 @@ def prepare_tp_indexer(
     """Prepare one rank's query rows and causal KV views once per prefill step."""
     tp = group.world_size
     if (
-        tp not in (2, 4, 8)
+        tp not in (2, 4)
         or plan.decode_spans
         or plan.covered_rows != rows
         or rows < tp
