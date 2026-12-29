@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import torch
+
 from vllm_ascend.ops.gate_up_swiglu import can_use_gate_up_swiglu
 
 
@@ -35,3 +36,4 @@ def test_can_use_gate_up_swiglu_rejects_unsupported_inputs():
 
     assert not can_use_gate_up_swiglu(x, weight[: weight.shape[0] - 1].contiguous())
     assert not can_use_gate_up_swiglu(x, torch.empty(2 * 6144, 2048, dtype=torch.bfloat16)[::2])
+    assert not can_use_gate_up_swiglu(x, weight.to("meta"))
