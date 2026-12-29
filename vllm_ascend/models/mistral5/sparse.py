@@ -11,6 +11,7 @@ from vllm.model_executor.layers.linear import MergedColumnParallelLinear, Replic
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device.device_op import DeviceOperator
 
 _KV_WIDTH = 512
@@ -28,10 +29,25 @@ def validate_sparse_operators() -> None:
         raise RuntimeError("Sparse Mistral 5 requires the CANN LightningIndexer and SparseFlashAttention operators")
 
 
+def _power_of_two_floor(x):
+    # Keep only the IEEE FP32 exponent. exp2 on A2 can shift halfway
+    # values by one ULP, changing round-to-nearest-even decisions.
+    return (x.view(torch.int32) & 0x7F800000).view(torch.float32)
+
+
 def round_index(x, floor):
     # Match the reference's per-vector E4M3 rounding with a UE8M0 scale.
     x = x.float()
-    scale = torch.exp2(torch.ceil(torch.log2(x.abs().amax(-1, keepdim=True).clamp_min(floor) / 448.0)))
+    magnitude = x.abs()
+    peak = magnitude.amax(-1, keepdim=True).clamp_min(floor)
+    if get_current_hardware_profile().supports(HardwareCapability.NANO_SOFTWARE_INDEX_ROUNDING):
+        # 448 = 1.75 * 2**8. Select the next scale only above this boundary.
+        base = _power_of_two_floor(peak)
+        scale = torch.where(peak > base * 1.75, base / 128, base / 256)
+        # E4M3 has 3 fraction bits. Below 2**-6 the spacing is fixed at 2**-9.
+        step = torch.maximum(_power_of_two_floor(magnitude), scale / 64) / 8
+        return ((x / step).round() * step).bfloat16()
+    scale = torch.exp2(torch.ceil(torch.log2(peak / 448.0)))
     return ((x / scale).to(torch.float8_e4m3fn).float() * scale).bfloat16()
 
 

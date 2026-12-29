@@ -3,19 +3,33 @@
 
 from copy import copy
 from functools import partial
+from importlib import import_module
 
 from torch import nn
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from vllm.model_executor.models.utils import maybe_prefix
-from vllm.models.mistral.mistral5.nvidia import mtp  # type: ignore[import-not-found]
-
+from . import upstream
 from .attention import NanoMQA
+
+mtp = import_module(f"{upstream._backend}.mtp")
+if upstream._legacy:
+    _Head = mtp.MistralLarge5MTP
+    _Model = mtp.MistralLarge5MTPModel
+    _Block = mtp.MistralLarge5MTPDecoderLayer
+    _Projection = mtp.MistralLarge5MTPInputProjection
+    _map = mtp.map_ml5_mtp_weight_name
+else:
+    _Head = mtp.Mistral5MTP
+    _Model = mtp.Mistral5MTPModel
+    _Block = mtp.Mistral5MTPDecoderLayer
+    _Projection = mtp.Mistral5MTPInputProjection
+    _map = mtp.map_mistral5_mtp_weight_name
 from .model import NanoMoE, load_nano_weights
 
 
-class NanoMTPBlock(mtp.Mistral5MTPDecoderLayer):
+class NanoMTPBlock(_Block):
     def __init__(self, draft, prefix, sparse):
         nn.Module.__init__(self)
         config = draft.model_config.hf_text_config
@@ -26,7 +40,7 @@ class NanoMTPBlock(mtp.Mistral5MTPDecoderLayer):
         self.mlp = NanoMoE(config, f"{prefix}.mlp", wide_residual=False)
 
 
-class NanoMTPModel(mtp.Mistral5MTPModel):
+class NanoMTPModel(_Model):
     def __init__(self, draft, layer_offset, prefix, sparse):
         nn.Module.__init__(self)
         self.do_not_compile = True
@@ -36,14 +50,14 @@ class NanoMTPModel(mtp.Mistral5MTPModel):
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, hidden, prefix=f"{prefix}.embed_tokens")
         self.norm_e = RMSNorm(hidden, eps=config.rms_norm_eps)
         self.norm_h = RMSNorm(hidden, eps=config.rms_norm_eps)
-        self.eagle_linear = mtp.Mistral5MTPInputProjection(
+        self.eagle_linear = _Projection(
             2 * hidden, hidden, bias=False, input_is_parallel=True, prefix=f"{prefix}.eagle_linear"
         )
         self.layers = nn.ModuleDict({str(layer_offset): NanoMTPBlock(draft, f"{prefix}.layers.{layer_offset}", sparse)})
         self.norm = RMSNorm(hidden, eps=config.rms_norm_eps)
 
 
-class AscendMistral5NanoMTP(mtp.Mistral5MTP):
+class AscendMistral5NanoMTP(_Head):
     """Keep Core's MTP forward, TP input projection, weight mapping and target sharing."""
 
     def __init__(self, *, vllm_config, prefix=""):
@@ -70,6 +84,6 @@ class AscendMistral5NanoMTP(mtp.Mistral5MTP):
         self.num_routed_experts = config.n_routed_experts
 
     def load_weights(self, weights):
-        mapper = partial(mtp.map_mistral5_mtp_weight_name, layer_offset=self.layer_offset, latent_moe_shortcut=True)
+        mapper = partial(_map, layer_offset=self.layer_offset, latent_moe_shortcut=True)
         # Core replaces these placeholders with the target's modules after loading.
         return load_nano_weights(self, weights, mapper, self.sparse, ("model.embed_tokens.weight", "lm_head.weight"))

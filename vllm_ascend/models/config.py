@@ -84,21 +84,23 @@ def _validate_model_config(model_config: ModelConfig) -> None:
         raise ValueError("Mistral Large 4 is currently supported only on Ascend 950 (A5).")
 
     config = model_config.hf_text_config
-    if getattr(config, "model_type", None) != "mistral5":
+    if getattr(config, "model_type", None) not in ("mistral5", "mistral_large5"):
         return
 
-    if model_config.architecture not in NANO_ARCHITECTURES:
+    if model_config.architecture not in (*NANO_ARCHITECTURES, "MistralLarge5ForCausalLM", "MistralLarge5ForConditionalGeneration"):
         return
     # The Nano ModelConfig hook normalizes index_topk before platform validation.
     nano_topk = getattr(config, "nano_topk", None)
     if nano_topk is None:
         raise ValueError("Mistral 5 Nano requires nano_topk from its model config hook.")
 
-    # Dense MQA covers all causal keys within Nano's top-k budget.
-    # TODO(#26873): Remove the A5 gate once backend selection validates Nano's
-    # packed BF16 KV layout and required CANN operators before worker startup.
-    if model_config.max_model_len > nano_topk and not is_950():
-        raise ValueError("Sparse Mistral 5 Nano is currently supported only on Ascend 950 (A5).")
+    # Dense MQA covers all causal keys within Nano's top-k budget. A2/910B3
+    # uses the software E4M3 index-rounding path, while A5 uses native FP8.
+    profile = get_current_hardware_profile()
+    if model_config.max_model_len > nano_topk and not (
+        is_950() or profile.supports(HardwareCapability.NANO_SOFTWARE_INDEX_ROUNDING)
+    ):
+        raise ValueError("Sparse Mistral 5 Nano requires native or emulated E4M3 index rounding.")
 
 
 def _normalize_mistral_large4_kv_cache_dtype(vllm_config: VllmConfig) -> None:

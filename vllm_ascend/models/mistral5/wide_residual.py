@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 import torch
 from vllm import envs
-from vllm.models.mistral.mistral5.nvidia.wide_residual import (  # type: ignore[import-not-found]
-    WideResidualConnection,
-    WideResidualReadout,
-)
+from .upstream import model as mistral5
+
+WideResidualConnection = mistral5.WideResidualConnection
+WideResidualReadout = mistral5.WideResidualReadout
 
 from vllm_ascend.device.device_config import is_950
 

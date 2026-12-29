@@ -23,22 +23,26 @@ def configure_kv_transfer(config) -> None:
 def register_model():
     from vllm import ModelRegistry
 
-    # Keep the plugin usable with vLLM pins predating vllm-project/vllm#75716.
-    if "Mistral5ForCausalLM" in ModelRegistry.get_supported_archs():
+    # vLLM #75716 renamed MistralLarge5 to Mistral5. Keep both registry
+    # spellings usable with the verified vLLM pins.
+    supported = ModelRegistry.get_supported_archs()
+    for family in ("Mistral5", "MistralLarge5"):
+        architecture = f"{family}ForCausalLM"
+        if architecture not in supported:
+            continue
         from .mistral5.config import register_mistral5_config
 
-        register_mistral5_config()
-        if "Mistral5MTP" in ModelRegistry.get_supported_archs():
-            ModelRegistry.register_model("Mistral5MTP", "vllm_ascend.models.mistral5.mtp:AscendMistral5NanoMTP")
-        if "Mistral5ForConditionalGeneration" in ModelRegistry.get_supported_archs():
+        register_mistral5_config(family)
+        mtp_arch = f"{family}MTP"
+        if mtp_arch in supported:
+            ModelRegistry.register_model(mtp_arch, "vllm_ascend.models.mistral5.mtp:AscendMistral5NanoMTP")
+        conditional = f"{family}ForConditionalGeneration"
+        if conditional in supported:
             ModelRegistry.register_model(
-                "Mistral5ForConditionalGeneration",
-                "vllm_ascend.models.mistral5.model:AscendMistral5NanoForConditionalGeneration",
+                conditional, "vllm_ascend.models.mistral5.model:AscendMistral5NanoForConditionalGeneration"
             )
-        # The upstream Pixtral wrapper resolves its text decoder through ModelRegistry.
-        ModelRegistry.register_model(
-            "Mistral5ForCausalLM", "vllm_ascend.models.mistral5.model:AscendMistral5NanoForCausalLM"
-        )
+        ModelRegistry.register_model(architecture, "vllm_ascend.models.mistral5.model:AscendMistral5NanoForCausalLM")
+        break
 
     # Both upstream HY4 architecture names need the Ascend cache/Engram adapter.
     # String registrations keep model imports lazy in non-worker processes.

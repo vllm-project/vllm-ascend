@@ -19,7 +19,7 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
         if model_config.quantization or model_config.quantization_config:
             raise ValueError("Mistral 5 uses the original MXFP4 checkpoint. Omit --quantization.")
         quant = model_config.model_arch_config.quantization_config
-        if quant and quant.get("quant_method") != "mistral5":
+        if quant and quant.get("quant_method") not in ("mistral5", "mistral_large5"):
             raise ValueError("Mistral 5 requires the original Mistral 5 MXFP4 checkpoint")
 
         if config.index_topk != 2048 or model_config.max_model_len > 1_048_576:
@@ -54,7 +54,7 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
                 raise ValueError("Nano supports native MTP with one to three draft tokens")
             draft = getattr(spec, "draft_model_config", None)
             text_config = getattr(draft, "hf_text_config", None)
-            if getattr(text_config, "model_type", None) != "mistral5_mtp":
+            if getattr(text_config, "model_type", None) not in ("mistral5_mtp", "mistral_large5_mtp"):
                 raise ValueError("Nano requires its checkpoint's MTP head")
         if (
             cache.cache_dtype not in ("auto", "bfloat16")
@@ -98,8 +98,12 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
         # vLLM runs the shared hybrid cache hook after this model-specific hook.
 
 
-def register_mistral5_config():
+def register_mistral5_config(family="Mistral5"):
     from vllm.model_executor.models.config import register_model_config
 
-    for architecture in (*NANO_ARCHITECTURES, "Mistral5MTP"):
+    if family == "Mistral5":
+        architectures = (*NANO_ARCHITECTURES, "Mistral5MTP")
+    else:
+        architectures = tuple(f"{family}For{task}" for task in ("CausalLM", "ConditionalGeneration")) + (f"{family}MTP",)
+    for architecture in architectures:
         register_model_config(architecture, Mistral5NanoConfig)
