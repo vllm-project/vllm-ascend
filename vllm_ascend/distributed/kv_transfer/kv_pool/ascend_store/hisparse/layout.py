@@ -88,6 +88,7 @@ def build_pool_key_namespace(
     granularity: int,
     *,
     group_sharding: tuple[tuple[int, int], ...] = (),
+    pages_per_block: dict[int, int] | None = None,
 ) -> str:
     """Fingerprint the model and transferable pages, including cache group sharding under PCP."""
     model = vllm_config.model_config
@@ -108,6 +109,9 @@ def build_pool_key_namespace(
         _model_cache_identity(draft, get_draft_load_config(vllm_config)) if draft is not None else None,
         _hisparse_page_geometry(config, dcp_size, granularity),
     )
+    if pages_per_block:
+        # A packed page and its original block can end at the same hash even when the LCM is unchanged.
+        identity = (*identity, ("pages_per_block", sorted(pages_per_block.items())))
     parallel = vllm_config.parallel_config
     pcp_size = parallel.prefill_context_parallel_size
     if pcp_size > 1:
