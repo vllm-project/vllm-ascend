@@ -147,6 +147,15 @@ def test_num_states_and_dcp_memory():
     assert spec.max_memory_usage_bytes(vllm_config) > 0
 
 
+def test_uniform_group_counts_only_local_cache_owners():
+    spec = _mla_spec()
+    uniform = UniformTypeKVCacheSpecs(block_size=spec.block_size, kv_cache_specs={"owner": spec, "remote": spec})
+    group = KVCacheGroupSpec(["owner", "alias"], uniform)
+
+    assert group.kv_cache_specs == {"owner": spec}
+    assert group.page_size_bytes == spec.page_size_bytes
+
+
 def test_num_states_for_plain_mla_subclass():
     spec = HiddenStateCacheSpec(block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
     assert spec.num_states == spec.block_size

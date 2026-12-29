@@ -176,7 +176,9 @@ class KVCacheGroupSpec:
     def kv_cache_specs(self) -> dict[str, kvi.KVCacheSpec]:
         """Per-layer physical layouts exposed to cache config consumers."""
         if isinstance(self.kv_cache_spec, UniformTypeKVCacheSpecs):
-            return {name: self.kv_cache_spec.kv_cache_specs[name] for name in self.layer_names}
+            # Sharing aliases can appear in layer_names without owning a physical layout.
+            specs = self.kv_cache_spec.kv_cache_specs
+            return {name: specs[name] for name in self.layer_names if name in specs}
         return dict.fromkeys(self.layer_names, self.kv_cache_spec)
 
     @property
