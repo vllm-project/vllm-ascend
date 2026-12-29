@@ -1,0 +1,4 @@
+pr: 29352
+entries:
+  - category: performance
+    text: DeepSeek V4.1 uses less time to pad Engram hashes before data-parallel exchange in eager mode on Ascend 910B. No configuration change is required.
