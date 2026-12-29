@@ -10,6 +10,7 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend imp
     AscendDeferredStoreBackend,
     PreparedStorePut,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 def _tensor(storage_ptr: int = 1000, storage_bytes: int = 128) -> MagicMock:
@@ -22,7 +23,7 @@ def _tensor(storage_ptr: int = 1000, storage_bytes: int = 128) -> MagicMock:
     return tensor
 
 
-def _backend(*, max_items: int = 32, max_bytes: int = 2 * 1024**3):
+def _backend(*, max_items: int | None = 32, max_bytes: int = 2 * 1024**3):
     client = MagicMock()
     client.exists.return_value = False
     client.batch_exists.side_effect = lambda keys: [False] * len(keys)
@@ -154,6 +155,32 @@ def test_prepared_submission_failure_leaves_ticket_abortable(queued):
     backend.shutdown()
 
 
+def test_unbounded_pending_items_still_enforces_bytes():
+    backend, _ = _backend(max_items=None, max_bytes=33 * 128)
+    identifiers = [f"item-{index}" for index in range(34)]
+    backend._step_candidates = set(identifiers)
+    for index, identifier in enumerate(identifiers[:-1]):
+        backend.save_output(identifier, _tensor(1000 + index, 128))
+    assert len(backend._pending) == 33
+    assert backend._pending_bytes == 33 * 128
+    backend.save_output(identifiers[-1], _tensor(2000, 128))
+    assert list(backend._pending) == identifiers[:-1]
+    assert backend._pending_bytes == 33 * 128
+    backend.shutdown()
+
+
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="prepare_saves is provided by the vLLM main backend contract")
+def test_prepare_saves_selects_only_expected_outputs():
+    backend, _ = _backend()
+    backend._step_candidates = set()
+    backend.prepare_saves({"first": SimpleNamespace()})
+    backend.save_output("first", _tensor(1000))
+    backend.save_output("second", _tensor(2000))
+    assert list(backend._pending) == ["first"]
+    assert backend._pending_bytes == 128
+    backend.shutdown()
+
+
 def _make_store_config():
     return MagicMock(
         metadata_server="P2PHANDSHAKE",
@@ -240,3 +267,30 @@ def test_explicit_store_protocol_is_preserved_without_global_overrides(protocol)
     with patch.dict(module.os.environ, {"ASCEND_GLOBAL_RESOURCE_CONFIG": config}, clear=True):
         assert module.use_store_independent_te()
         assert dict(module.os.environ) == {"ASCEND_GLOBAL_RESOURCE_CONFIG": config}
+
+
+def test_factory_applies_configured_preferred_segment():
+    store, transfer, pool = MagicMock(), MagicMock(), MagicMock()
+    store.setup.return_value = 0
+    mooncake, mooncake_store = _make_mooncake_modules(store)
+    replicate_config = MagicMock()
+    mooncake_store.ReplicateConfig.return_value = replicate_config
+    with (
+        patch.dict(module.os.environ, {"ASCEND_ENABLE_USE_FABRIC_MEM": "1"}, clear=True),
+        patch.dict(sys.modules, {"mooncake": mooncake, "mooncake.store": mooncake_store}),
+        patch.object(module.MooncakeStoreConfig, "load_from_config", return_value=_make_store_config()),
+        patch.object(module, "get_ip", return_value="127.0.0.1"),
+    ):
+        module.create_ascend_mooncake_embedding_store_client(pool, transfer, preferred_segment="segment-a")
+    assert replicate_config.preferred_segment == "segment-a"
+
+
+def test_backend_rejects_store_max_put_pool_bytes():
+    with pytest.raises(ValueError, match="store_max_put_pool_bytes"):
+        AscendDeferredStoreBackend(
+            MagicMock(),
+            "namespace",
+            max_pending_items=1,
+            max_pending_bytes=128,
+            max_put_pool_bytes=64,
+        )

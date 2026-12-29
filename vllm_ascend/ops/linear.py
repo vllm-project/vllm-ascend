@@ -618,7 +618,8 @@ class AscendColumnParallelLinear(ColumnParallelLinear):
             )
         else:
             self.register_parameter("bias", None)
-        self.update_param_tp_status()
+        if hasattr(self, "update_param_tp_status"):
+            self.update_param_tp_status()
 
         if self.custom_op is not None:
             self.custom_op.update_attrs()

@@ -1,0 +1,4 @@
+pr: 29341
+entries:
+  - category: dependency
+    text: Updated the verified vLLM main compatibility baseline to revision a330e213.

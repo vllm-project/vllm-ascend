@@ -142,10 +142,6 @@ class NPUPlatform(Platform):
         return True
 
     @classmethod
-    def supports_non_gated_moe(cls) -> bool:
-        return True
-
-    @classmethod
     def check_and_update_eplb_config(cls, parallel_config: ParallelConfig) -> None:
         from vllm_ascend.patch.platform.patch_eplb import select_provisional_eplb_communicator
 

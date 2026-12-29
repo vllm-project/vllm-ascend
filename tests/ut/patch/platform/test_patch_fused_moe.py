@@ -14,6 +14,7 @@ from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.patch.platform import patch_fused_moe
+from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -41,7 +42,7 @@ def test_factory_allows_nongated_relu2_on_npu():
         is_cuda_alike=lambda: False,
         is_xpu=lambda: False,
         is_cpu=lambda: False,
-        supports_non_gated_moe=lambda: False,
+        supports_non_gated_moe=((lambda: False) if vllm_version_is("0.36.0") else NPUPlatform.supports_non_gated_moe),
     )
     config_kwargs = dict(
         num_experts=4,

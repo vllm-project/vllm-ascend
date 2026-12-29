@@ -110,6 +110,7 @@ def create_ascend_mooncake_embedding_store_client(
     staging_pool: AscendProducerMemoryPool,
     registration_transfer: AscendMooncakeTransfer,
     read_buffer_bytes: int = 128 * 1024**2,  # 128 MiB
+    preferred_segment: str | None = None,
 ) -> AscendMooncakeEmbeddingStoreClient:
     """Create an embedding Store using the selected Ascend engine topology."""
     config = MooncakeStoreConfig.load_from_config()
@@ -128,6 +129,8 @@ def create_ascend_mooncake_embedding_store_client(
         raise ImportError("Install mooncake with Store support to enable cross_encoder_cache.") from error
 
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import rdma_utils
+
+    segment = rdma_utils.get_configured_preferred_segment({"preferred_segment": preferred_segment})
 
     store = MooncakeDistributedStore()
     local_hostname = rdma_utils.get_requester_local_hostname(get_ip())
@@ -158,12 +161,16 @@ def create_ascend_mooncake_embedding_store_client(
 
     replicate_config = ReplicateConfig()
     replicate_config.data_type = ObjectDataType.TENSOR
+    if segment is not None:
+        replicate_config.preferred_segment = segment
     logger.info(
-        "Initialized embedding Mooncake store with %s mode=%s global_segment_size=%d local_buffer_size=%d",
+        "Initialized embedding Mooncake store with %s mode=%s global_segment_size=%d local_buffer_size=%d "
+        "preferred_segment=%s",
         engine_topology,
         config.mode,
         config.global_segment_size,
         effective_local_buffer_size,
+        segment,
     )
     return AscendMooncakeEmbeddingStoreClient(
         store,
@@ -228,6 +235,24 @@ class AscendDeferredStoreBackend(MooncakeEmbeddingStoreBackend):
     store_client: AscendMooncakeEmbeddingStoreClient
     _closed: bool
     _fatal_error: BaseException | None
+
+    def __init__(
+        self,
+        store_client: AscendMooncakeEmbeddingStoreClient,
+        namespace: str,
+        *,
+        max_pending_items: int | None = None,
+        max_pending_bytes: int,
+        max_put_pool_bytes: int | None = None,
+    ) -> None:
+        if max_put_pool_bytes is not None:
+            raise ValueError("Ascend cross_encoder_cache does not support store_max_put_pool_bytes")
+        super().__init__(
+            store_client,
+            namespace,
+            max_pending_items=max_pending_items,
+            max_pending_bytes=max_pending_bytes,
+        )
 
     def save_output(self, identifier: str, tensor: torch.Tensor) -> None:
         """Admit a selected encoder output for deferred Store publication."""

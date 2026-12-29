@@ -86,8 +86,10 @@ def _make_lifecycle_worker() -> AscendECMooncakeWorker:
     worker._control_server = None
     worker._producer_pushes = MagicMock()
     worker._producer_pushes.cancel_requests.return_value = []
+    worker._producer_pushes.abort_retries.return_value = []
     worker._control_executor = MagicMock()
     worker._io_executor = MagicMock()
+    worker._cleanup_executor = MagicMock()
     worker._shard_pool = None
     worker._control_client = MagicMock()
     worker._consumer_memory = MagicMock()
@@ -858,7 +860,12 @@ def test_all_store_topologies_bind_fixed_pool_before_services(topology):
                 "fabric": ["prepare", "factory", "bind", "services"],
             }
             assert calls == expected[topology]
-            factory.assert_called_once_with(worker._producer_memory, worker._transfer, read_buffer_bytes=256)
+            factory.assert_called_once_with(
+                worker._producer_memory,
+                worker._transfer,
+                read_buffer_bytes=256,
+                preferred_segment=None,
+            )
             assert worker._output_store is backend
         finally:
             del worker_module._PROCESS_LIFETIME_EC_OWNERS[retained:]

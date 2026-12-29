@@ -1297,6 +1297,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             )
             if self.dcp_q_replicate_enabled:
                 self.q_projection_heads = num_heads * (get_tensor_model_parallel_world_size() // q_tp_size)
+                self.dcp_rank = get_dcp_group().rank_in_group
             else:
                 self.q_projection_heads = num_heads
         self.kv_b_proj = kwargs["kv_b_proj"]

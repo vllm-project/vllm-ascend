@@ -344,8 +344,11 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         producer_memory = cast(AscendProducerMemoryPool, self._producer_memory)
         if vllm_version_is("0.36.0"):
             namespace, max_items, max_bytes, read_bytes = self._store_config
+            preferred_segment = None
         else:
-            namespace, max_items, max_bytes, read_bytes, _ = self._store_config
+            namespace, max_items, max_bytes, read_bytes, preferred_segment = self._store_config
+            if self._max_put_pool_bytes is not None:
+                raise ValueError("Ascend cross_encoder_cache does not support store_max_put_pool_bytes")
         ensure_mooncake_store_imported()
         use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
         use_independent_store = use_store_independent_te()
@@ -362,6 +365,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             producer_memory,
             registration_transfer,
             read_buffer_bytes=read_bytes,
+            preferred_segment=preferred_segment,
         )
         try:
             if not use_fabric_mem and not use_independent_store:
@@ -419,6 +423,10 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
                 # Still join possible native readers before propagating fatal.
                 async_error = error
         self._control_executor.shutdown(wait=True)
+        if not vllm_version_is("0.36.0"):
+            aborted = self._producer_pushes.abort_retries(RuntimeError("EC Mooncake worker is shutting down"))
+            for record in aborted:
+                self._release_preserved_reservations(record)
         get_executor = getattr(self, "_get_executor", None)
         if get_executor is not None:
             get_executor.shutdown(wait=True)
@@ -431,6 +439,8 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         if self._shard_pool is not None:
             self._shard_pool.shutdown(wait=True)
         self._control_client.close()
+        if not vllm_version_is("0.36.0"):
+            self._cleanup_executor.shutdown(wait=True)
         if self._output_store is not None:
             # No producer task can choose or submit a Store path after this
             # point. Drain Store before releasing its arena or shared engine.

@@ -57,8 +57,8 @@ class AscendNonGatedMoEConfig(FusedMoEConfig):
         try:
             super().__post_init__()
         except NotImplementedError as exc:
-            # Upstream's final platform check rejects non-gated activations
-            # before Ascend can select its supported ReLU-squared experts.
+            # Upstream rejects non-gated activations before Ascend can select
+            # its supported ReLU-squared experts.
             rejected_prefix = (
                 "is_act_and_mul=False is supported only for "
                 if vllm_version_is("0.36.0")
