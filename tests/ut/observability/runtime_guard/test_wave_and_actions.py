@@ -16,11 +16,16 @@
 # mypy: ignore-errors
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from vllm_ascend.observability.runtime_guard import processor as processor_mod
+from vllm_ascend.observability.runtime_guard import state as state_mod
 from vllm_ascend.observability.runtime_guard.action.queue import ActionQueue
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
-from vllm_ascend.observability.runtime_guard.state import DumpQuota, WaveTracker
+from vllm_ascend.observability.runtime_guard.state import DumpQuota, RequestGuardStore, WaveTracker
+
+from ._helpers import bare_processor
 
 
 class _Cfg:
@@ -126,3 +131,62 @@ def test_action_queue_full_light_runs_inline_heavy_drops():
         gate.set()
     finally:
         q.stop()
+
+
+def test_reused_req_id_keeps_its_reaped_mark(monkeypatch):
+    monkeypatch.setattr(state_mod, "REAPED_RING_MAX", 3)
+    store = RequestGuardStore()
+    store.get_or_create("a")
+    store.clear("a")
+    store.get_or_create("b")
+    store.clear("b")
+    store.append_output_ids("a", [1])  # late append revives "a"
+    store.clear("a")
+    for rid in ("c", "d"):
+        store.get_or_create(rid)
+        store.clear(rid)
+    # "a" was re-marked after "b", so only "b" is evicted.
+    assert store.kv_dump_allowed("b") is True
+    assert store.kv_dump_allowed("a") is False
+
+
+def test_drain_probe_runs_outside_store_lock():
+    store = RequestGuardStore()
+    store.get_or_create("a")
+    store.get_or_create("b")
+    store.mark_finished(["a", "b"], wave=1)
+    lock_free: list[bool] = []
+
+    def _probe(rid):
+        acquired = store._lock.acquire(blocking=False)
+        lock_free.append(acquired)
+        if acquired:
+            store._lock.release()
+            if rid == "b":
+                store.add_cpu_jobs(["b"])  # pinned while probing
+        return False
+
+    store.set_drain_probe(_probe)
+    assert store.list_reapable(current_wave=1) == ["a"]
+    assert lock_free == [True, True]
+
+
+def test_reap_failure_does_not_skip_end_of_wave(monkeypatch):
+    monkeypatch.setattr(processor_mod, "should_run_wave_sync_on_rank", lambda: True)
+    p = bare_processor()
+    p.runtime_config = SimpleNamespace(
+        hot_reload_enabled=False, manual_dump_armed=lambda: False, dump_enabled=lambda: False
+    )
+    p._reap_finished_requests.side_effect = RuntimeError("reap boom")
+    p.begin_wave(has_scheduled_tokens=False, scheduler_output=None)
+    p.end_of_wave.assert_called_once()
+
+
+def test_failed_alert_does_not_drop_later_alerts():
+    p = bare_processor()
+    del p._handle_alert
+    p._handle_alert_impl = MagicMock(side_effect=[RuntimeError("alert boom"), None])
+    alerts = [SimpleNamespace(incident_type="t", req_id=r) for r in ("a", "b")]
+    p.detectors.check_before_sample.return_value = alerts
+    p.check_before_sample(logits=None)
+    assert [c.args[0] for c in p._handle_alert_impl.call_args_list] == alerts

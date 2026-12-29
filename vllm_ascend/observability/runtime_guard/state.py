@@ -408,8 +408,14 @@ class RequestGuardStore:
         self._reaped_set.add(rid)
 
     def _discard_reaped_locked(self, rid: str) -> None:
-        """Drop reaped tracking when a new live request starts (caller holds lock)."""
-        self._reaped_set.discard(rid)
+        """Drop reaped tracking when a new live request starts (caller holds lock).
+
+        The ring entry goes too. A leftover entry would later be evicted and
+        clear the mark of a newer reap of the same id.
+        """
+        if rid in self._reaped_set:
+            self._reaped_set.discard(rid)
+            self._reaped_ring.remove(rid)
 
     @classmethod
     def get(cls) -> RequestGuardStore:
@@ -557,7 +563,8 @@ class RequestGuardStore:
         with self._lock:
             return rid not in self._reaped_set
 
-    def _ready_to_reap_locked(self, state: RequestGuardState, *, current_wave: int) -> bool:
+    def _ready_to_reap_locked(self, state: RequestGuardState, *, current_wave: int) -> bool | None:
+        """Store-local verdict; ``None`` means the drain probe decides."""
         # Defer-cap first: a finished req must not linger past it even if the
         # drain probe is stuck (dropped AsyncOutput / dead consumer).
         mark = state.finish_mark_wave
@@ -574,14 +581,7 @@ class RequestGuardStore:
                 return False
         if int(current_wave) - mark >= int(self.max_deferred_waves):
             return True
-        probe = self._drain_probe
-        if probe is not None:
-            try:
-                return not probe(state.req_id)
-            except Exception:
-                logger.debug("[runtime_guard reap] drain probe failed for %s", state.req_id, exc_info=True)
-                return True
-        return True
+        return None if self._drain_probe is not None else True
 
     def list_req_ids(self) -> list[str]:
         """All request ids currently held in the store (live + finished)."""
@@ -592,14 +592,39 @@ class RequestGuardStore:
         """Finished reqs whose drain probe is clear (or past defer cap).
 
         Scans only the finished index (O(finished)), not every live request.
+        Drain probes run outside the store lock.
         """
         w = int(current_wave)
+        out: list[str] = []
+        to_probe: list[RequestGuardState] = []
         with self._lock:
-            out: list[str] = []
+            probe = self._drain_probe
             for rid in self._finished:
-                if self._ready_to_reap_locked(self._by_req[rid], current_wave=w):
+                state = self._by_req[rid]
+                ready = self._ready_to_reap_locked(state, current_wave=w)
+                if ready is None:
+                    to_probe.append(state)
+                elif ready:
                     out.append(rid)
+        if probe is None or not to_probe:
             return out
+        drained: list[RequestGuardState] = []
+        for state in to_probe:
+            try:
+                pending = probe(state.req_id)
+            except Exception:
+                logger.debug("[runtime_guard reap] drain probe failed for %s", state.req_id, exc_info=True)
+                pending = False
+            if not pending:
+                drained.append(state)
+        with self._lock:
+            # Skip requests replaced or newly pinned while the lock was released.
+            for state in drained:
+                if self._by_req.get(state.req_id) is state and (
+                    self._ready_to_reap_locked(state, current_wave=w) is not False
+                ):
+                    out.append(state.req_id)
+        return out
 
     def clear(
         self,
@@ -671,7 +696,7 @@ class RequestGuardStore:
                     # can reap this zombie instead of leaving finished=False forever.
                     state.finished = True
                     self._finished.add(rid)
-                    self._reaped_set.discard(rid)
+                    self._discard_reaped_locked(rid)
                 self._by_req[rid] = state
             state.output_token_ids.extend(token_ids)
             return len(state.output_token_ids)

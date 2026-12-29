@@ -335,7 +335,8 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
             finished = getattr(scheduler_output, "finished_req_ids", None)
             if finished and int(getattr(scheduler_output, "total_num_scheduled_tokens", 0) or 0) == 0:
                 self.mark_finished(finished)
-            self._reap_finished_requests()
+            # A failed reap must not skip the end-of-wave collective below.
+            self._soft_fail("reap_finished_requests", self._reap_finished_requests)
             self._end_of_wave_if_no_sample(has_scheduled_tokens=has_scheduled_tokens)
         finally:
             self._scheduler_output_for_step = None
@@ -683,7 +684,7 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
                 logger.exception("[runtime_guard] after-sample CPU detect failed")
             finally:
                 RequestGuardStore.get().finish_cpu_jobs(req_ids_job)
-                self._reap_finished_requests()
+                self._soft_fail("reap_finished_requests", self._reap_finished_requests)
 
         queue = self.action_executor.action_queue
         ok = bool(queue.submit(_cpu_job, heavy=True))
