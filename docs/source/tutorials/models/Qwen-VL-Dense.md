@@ -118,7 +118,7 @@ Expected result: The version information is displayed, matching the pulled image
 
 If you prefer not to use the Docker image, you can build from source. Install vLLM from source first:
 
-    1. Clone and install vLLM:
+1. Clone and install vLLM:
 
     ```bash
     git clone https://github.com/vllm-project/vllm.git
@@ -126,7 +126,7 @@ If you prefer not to use the Docker image, you can build from source. Install vL
     pip install -e .
     ```
 
-    2. Clone and install the vLLM-Ascend repository:
+2. Clone and install the vLLM-Ascend repository:
 
     ```bash
     git clone https://github.com/vllm-project/vllm-ascend.git
