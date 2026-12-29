@@ -9,8 +9,10 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes
 
 # A5 groups two 128-wide heads. A3 unrolls at most the MTP3 window.
-_HEAD_DIM = tl.constexpr(128)
-_MAX_UNROLLED_WINDOW = tl.constexpr(4)
+RECOVERSSM_HEAD_DIM = 128
+RECOVERSSM_MAX_UNROLLED_WINDOW = 4
+_HEAD_DIM = tl.constexpr(RECOVERSSM_HEAD_DIM)
+_MAX_UNROLLED_WINDOW = tl.constexpr(RECOVERSSM_MAX_UNROLLED_WINDOW)
 RECOVERSSM_COMMIT_HEAD_TILE = 2
 # Conservative UB budgets in BV x BK FP32 matrix equivalents. The GDN
 # align path commits final and boundary states in one kernel, so it uses the
@@ -405,7 +407,7 @@ def gdn_recoverssm_commit(
     matrix_element_size = replay.element_size()
     profile = get_current_hardware_profile()
     wide_tiles = profile.supports(HardwareCapability.GDN_RECOVERSSM_WIDE_TILES)
-    standard_heads = dk == dv == _HEAD_DIM.value
+    standard_heads = dk == dv == RECOVERSSM_HEAD_DIM
     grouped = (
         wide_tiles and standard_heads and hv >= RECOVERSSM_COMMIT_HEAD_TILE and hv % RECOVERSSM_COMMIT_HEAD_TILE == 0
     )
@@ -426,7 +428,7 @@ def gdn_recoverssm_commit(
             profile.supports(HardwareCapability.GDN_RECOVERSSM_SHORT_WINDOW)
             and standard_heads
             and state.stride(2) == dk
-            and spec_query_len <= _MAX_UNROLLED_WINDOW.value
+            and spec_query_len <= RECOVERSSM_MAX_UNROLLED_WINDOW
         )
         options = {"UNROLL_COMMIT": wide_tiles or short_window, "A3_SHORT_WINDOW": short_window}
 

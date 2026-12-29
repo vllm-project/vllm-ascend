@@ -175,9 +175,7 @@ def test_verify_strided_gqa(npu, monkeypatch, record_property, hk, hv, window):
     inputs = (a_log, a, b, bias, q, k, v)
     normalize = hv != hk
     expected, _, records = cpu_reference(inputs, state, offsets, pages, normalize=normalize, sp_beta=0.5)
-    short_window = get_current_hardware_profile().supports(HardwareCapability.GDN_RECOVERSSM_SHORT_WINDOW)
-    kernel = "_verify_value_group" if short_window else "_gdn_recoverssm_verify_kernel"
-    launches = trace_launches(monkeypatch, gdn, kernel)
+    launches = trace_launches(monkeypatch, gdn, "_gdn_recoverssm_verify_kernel")
     actual = verify(
         inputs,
         layer,
@@ -194,22 +192,20 @@ def test_verify_strided_gqa(npu, monkeypatch, record_property, hk, hv, window):
 
 
 @pytest.mark.parametrize(
-    "batch,hk,hv,layout,expect_mix",
+    "batch,hk,hv,layout",
     [
-        (1, 8, 24, "ragged", False),
-        (8, 16, 48, "ragged", False),
-        (9, 16, 48, "full", True),
-        (9, 16, 48, "ragged", True),
-        (10, 16, 32, "full", True),
-        (15, 8, 16, "full", False),
-        (16, 8, 16, "ragged", True),
-        (16, 8, 24, "sparse", False),
-        (32, 8, 24, "ragged", True),
+        (1, 8, 24, "ragged"),
+        (9, 16, 48, "full"),
+        (9, 16, 48, "ragged"),
+        (10, 16, 32, "full"),
+        (16, 8, 16, "ragged"),
+        (16, 8, 24, "sparse"),
+        (32, 8, 24, "ragged"),
     ],
 )
-def test_verify_sigmoid_norm(npu, monkeypatch, record_property, batch, hk, hv, layout, expect_mix):
-    if not get_current_hardware_profile().supports(HardwareCapability.GDN_RECOVERSSM_SHORT_WINDOW):
-        pytest.skip("short-window fused sigmoid RMSNorm")
+def test_verify_sigmoid_norm(npu, monkeypatch, record_property, batch, hk, hv, layout):
+    if not get_current_hardware_profile().supports(HardwareCapability.GDN_RECOVERSSM_SHORT_WINDOW) or gdn.scope is None:
+        pytest.skip("short-window MIX fused sigmoid RMSNorm")
 
     window, head_dim = 4, 128
     # Include empty rows, a null page and all four window lengths.
@@ -226,7 +222,7 @@ def test_verify_sigmoid_norm(npu, monkeypatch, record_property, batch, hk, hv, l
     before = state.clone()
     inputs = model_inputs(npu, offsets[-1], hk, hv, head_dim, head_dim)
     if layout == "full":
-        # Cover both launch schedules with non-contiguous gate heads.
+        # Exercise contiguous packing of non-unit gate head strides before MIX.
         a_log, a, b, *rest = inputs
         gates = torch.stack((a, b[0]), dim=-1)
         inputs = (a_log, gates[..., 0], gates[..., 1].unsqueeze(0), *rest)
@@ -237,9 +233,7 @@ def test_verify_sigmoid_norm(npu, monkeypatch, record_property, batch, hk, hv, l
     z = torch.randn(offsets[-1], projection_heads, head_dim, device=npu, dtype=torch.bfloat16)[:, -hv:]
     weight = torch.linspace(0.5, 1.5, head_dim, device=npu)
     eps = 1e-6
-    launches = trace_launches(
-        monkeypatch, gdn, "_gdn_verify_mix_kernel", "_pack_qk_and_gates", "_project_and_gram", "_verify_value_group"
-    )
+    launches = trace_launches(monkeypatch, gdn, "_gdn_verify_mix_kernel", "_gdn_recoverssm_verify_kernel")
     out = torch.empty_like(inputs[-1], memory_format=torch.contiguous_format)
 
     def launch(gate=z):
@@ -259,16 +253,13 @@ def test_verify_sigmoid_norm(npu, monkeypatch, record_property, batch, hk, hv, l
         out.fill_(float("nan"))
         with pytest.raises(ValueError, match="Fused sigmoid RMSNorm"):
             launch(z[..., :-1])
-        assert replay.isnan().all() and out.isnan().all()
+        assert not launches and replay.isnan().all() and out.isnan().all()
     assert launch() is out
     eager = out.clone()
-    split = ["_pack_qk_and_gates", "_project_and_gram", "_verify_value_group"]
-    mix = expect_mix and gdn.scope is not None
-    assert [name for name, _, _ in launches] == (["_gdn_verify_mix_kernel"] if mix else split)
-    if mix:
-        jobs = batch * hk
-        waves = math.ceil(jobs / gdn.get_aicore_num())
-        assert launches[0][1] == (math.ceil(jobs / waves),)
+    assert [name for name, _, _ in launches] == ["_gdn_verify_mix_kernel"]
+    jobs = batch * hk
+    waves = math.ceil(jobs / gdn.get_aicore_num())
+    assert launches[0][1] == (math.ceil(jobs / waves),)
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         launch()
@@ -287,12 +278,12 @@ def test_verify_sigmoid_norm(npu, monkeypatch, record_property, batch, hk, hv, l
                 untouched[page, :length] = False
         assert replay.transpose(1, 2).cpu()[untouched].isnan().all()
     torch.testing.assert_close(out, eager, atol=0, rtol=0)
-    if layout == "full" and mix and hv == 2 * hk:
-        # Separate allocations cannot be read as a single packed Cube tile.
+    if layout == "full" and hv == 2 * hk:
+        # Separate Q/K/V allocations cannot be read as a single packed MIX row.
         inputs = (*inputs[:4], *(x.contiguous() for x in inputs[4:]))
         launches.clear()
         out.fill_(float("nan"))
         replay.fill_(float("nan"))
-        launch()
-        assert [name for name, _, _ in launches] == split
-        check("unpacked")
+        with pytest.raises(ValueError, match="Fused sigmoid RMSNorm"):
+            launch()
+        assert not launches and replay.isnan().all() and out.isnan().all()

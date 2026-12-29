@@ -22,26 +22,24 @@ try:
         sync_block_wait,
     )
 except ImportError:
-    # Older Triton-Ascend releases can still use the separate projection and verify kernels.
+    # Older Triton-Ascend releases fall back to the general recurrence kernel.
     scope = None
 
-# The projection kernels pad MTP1–3 to four tokens. Each packed tile holds K then Q.
-_HEAD_DIM = tl.constexpr(128)
-_MIX_SCALE = tl.constexpr(_HEAD_DIM.value**-0.5)
-_MAX_WINDOW = tl.constexpr(4)
-_QK_ROWS = 2 * _MAX_WINDOW
-_GATE_ROWS = 2 * _MAX_WINDOW  # beta then decay
+RECOVERSSM_HEAD_DIM = 128
+RECOVERSSM_MAX_WINDOW = 4
+RECOVERSSM_SOFTPLUS_THRESHOLD = 20.0
+_HEAD_DIM = tl.constexpr(RECOVERSSM_HEAD_DIM)
+_MIX_SCALE = tl.constexpr(RECOVERSSM_HEAD_DIM**-0.5)
+_MAX_WINDOW = tl.constexpr(RECOVERSSM_MAX_WINDOW)
 _REPLAY_VECTOR_WIDTH = 2 * _HEAD_DIM  # correction and key precede scalar decay
 _QK_NORM_EPS = tl.constexpr(1e-6)
-_SOFTPLUS_THRESHOLD = tl.constexpr(20.0)
+_SOFTPLUS_THRESHOLD = tl.constexpr(RECOVERSSM_SOFTPLUS_THRESHOLD)
 
 # Ping-pong projection and Gram buffers. Pair each cross-core set with its wait.
 _SLOTS = 2
 _PROJECTION_READY = tl.constexpr(6)
 _SLOT_RELEASED = tl.constexpr(5)
-# A3 graph replay needs more rows to amortize MIX synchronization with fewer local key heads.
-_MIN_MIX_ROWS = {16: 9, 8: 16}
-_MAX_GQA = 4  # Largest value-head group supported by the split projection path.
+_MIX_KEY_HEADS = (8, 16)
 
 # Keep enough A5 programs in flight when doubling the value tile to reduce repeated K loads.
 RECOVERSSM_VALUE_TILE = 64
@@ -53,115 +51,6 @@ RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
 def _softplus(x, beta, threshold):
     scaled = beta * x
     return tl.where(scaled <= threshold, tl.log(1.0 + tl.exp(scaled)) / beta, x)
-
-
-@triton.jit
-def _pack_qk_and_gates(
-    q_ptr,
-    k_ptr,
-    packed_ptr,
-    replay_ptr,
-    pages_ptr,
-    REPLAY_STRIDES: tl.constexpr,
-    SI: tl.constexpr,
-    WINDOW: tl.constexpr,
-    offsets_ptr,
-    a_ptr,
-    b_ptr,
-    a_log_ptr,
-    dt_bias_ptr,
-    gates_ptr,
-    HK: tl.constexpr,
-    HV: tl.constexpr,
-    BLOCK_HV: tl.constexpr,
-    SOFTPLUS_BETA: tl.constexpr,
-    SOFTPLUS_THRESHOLD: tl.constexpr,
-    STRIDE_A_LOG: tl.constexpr,
-    STRIDE_DT_BIAS: tl.constexpr,
-    SA: tl.constexpr,
-    SB: tl.constexpr,
-    SQ: tl.constexpr,
-    SK: tl.constexpr,
-    SL: tl.constexpr,
-):
-    row = tl.program_id(0)
-    start = tl.load(offsets_ptr + row * SL)
-    count = tl.load(offsets_ptr + (row + 1) * SL) - start
-    if count <= 0:
-        return
-    t = tl.arange(0, _MAX_WINDOW)
-    k = tl.arange(0, HK * _HEAD_DIM)
-    tok = start + tl.minimum(t, count - 1)
-    keys = tl.load(k_ptr + tok[:, None] * SK + k[None, :])
-    queries = tl.load(q_ptr + tok[:, None] * SQ + k[None, :])
-    group = row * HK + k[None, :] // _HEAD_DIM
-    dst = packed_ptr + group * (_QK_ROWS * _HEAD_DIM) + t[:, None] * _HEAD_DIM + k[None, :] % _HEAD_DIM
-    tl.store(dst, keys)
-    tl.store(dst + _MAX_WINDOW * _HEAD_DIM, queries)
-    heads = tl.arange(0, BLOCK_HV)[None, :]
-    mask = heads < HV if HV != BLOCK_HV else None
-    other = 0.0 if mask is not None else None
-    xv = tl.load(a_ptr + tok[:, None] * SA + heads, mask, other).to(tl.float32) + tl.load(
-        dt_bias_ptr + heads * STRIDE_DT_BIAS, mask, other
-    ).to(tl.float32)
-    bv = tl.sigmoid(tl.load(b_ptr + tok[:, None] * SB + heads, mask, other).to(tl.float32))
-    neg_a = -tl.exp(tl.load(a_log_ptr + heads * STRIDE_A_LOG, mask, other).to(tl.float32))
-    decay = tl.exp(neg_a * _softplus(xv, SOFTPLUS_BETA, SOFTPLUS_THRESHOLD))
-    at = gates_ptr + row * (_GATE_ROWS * BLOCK_HV) + t[:, None] * BLOCK_HV + heads
-    # Write all valid decay scalars together instead of one store per head and token.
-    page = tl.load(pages_ptr + row * SI).to(tl.int64)
-    if page > 0:
-        record = page * REPLAY_STRIDES[0] + heads * REPLAY_STRIDES[1] + t[:, None] * REPLAY_STRIDES[2]
-        valid = (heads < HV) & (t[:, None] < tl.minimum(count, WINDOW))
-        tl.store(replay_ptr + record + _REPLAY_VECTOR_WIDTH * REPLAY_STRIDES[3], decay, valid)
-    tl.store(at, bv)
-    tl.store(at + _MAX_WINDOW * BLOCK_HV, decay)
-
-
-@triton.jit
-def _project_and_gram(
-    packed_ptr,
-    state_ptr,
-    projection_ptr,
-    gram_ptr,
-    pages_ptr,
-    offsets_ptr,
-    HK: tl.constexpr,
-    GQA: tl.constexpr,
-    STATE_STRIDES: tl.constexpr,
-    SI: tl.constexpr,
-    SL: tl.constexpr,
-):
-    i = tl.program_id(0)
-    h = i % HK
-    row = i // HK
-    page = tl.load(pages_ptr + row * SI).to(tl.int64)
-    if page <= 0:
-        return
-    start = tl.load(offsets_ptr + row * SL)
-    count = tl.load(offsets_ptr + (row + 1) * SL) - start
-    if count <= 0:
-        return
-    m = tl.arange(0, _QK_ROWS)
-    # Read two value heads together only when their rows are adjacent.
-    DENSE_HEADS: tl.constexpr = STATE_STRIDES[1] == _HEAD_DIM * STATE_STRIDES[2]
-    WIDTH: tl.constexpr = GQA * _HEAD_DIM if GQA == 2 and DENSE_HEADS else _HEAD_DIM
-    n = tl.arange(0, WIDTH)
-    k = tl.arange(0, _HEAD_DIM)
-    x = tl.load(packed_ptr + i * (_QK_ROWS * _HEAD_DIM) + m[:, None] * _HEAD_DIM + k[None, :])
-    for part in tl.static_range(GQA * _HEAD_DIM // WIDTH):
-        if DENSE_HEADS:
-            rows = (h * GQA * _HEAD_DIM + part * WIDTH + n[:, None]) * STATE_STRIDES[2]
-        else:
-            rows = (h * GQA + part) * STATE_STRIDES[1] + n[:, None] * STATE_STRIDES[2]
-        state = tl.load(state_ptr + page * STATE_STRIDES[0] + rows + k[None, :] * STATE_STRIDES[3])
-        proj = tl.dot(x, tl.trans(state), out_dtype=tl.float32)
-        tl.store(
-            projection_ptr + (i * _QK_ROWS + m[:, None]) * (GQA * _HEAD_DIM) + part * WIDTH + n[None, :],
-            proj,
-        )
-    gram = tl.dot(x, tl.trans(x), out_dtype=tl.float32)
-    tl.store(gram_ptr + i * (_QK_ROWS * _QK_ROWS) + m[:, None] * _QK_ROWS + m[None, :], gram)
 
 
 @triton.jit
@@ -190,17 +79,13 @@ def _head_row(x, T: tl.constexpr):
 
 
 @triton.jit
-def _gram_entry(gram, K: tl.constexpr, T: tl.constexpr, QUERY: tl.constexpr, MIX_BANDS: tl.constexpr):
-    # MIX keeps interleaved Q/K rows in a local tensor. The split path packs K then Q in GM.
-    if MIX_BANDS:
-        return _matrix_entry(gram, MIX_BANDS * K + 1, MIX_BANDS * T + (0 if QUERY else 1))
-    else:
-        return tl.load(gram + K * _QK_ROWS + T + (_MAX_WINDOW if QUERY else 0))
+def _gram_entry(gram, K: tl.constexpr, T: tl.constexpr, QUERY: tl.constexpr, BANDS: tl.constexpr):
+    return _matrix_entry(gram, BANDS * K + 1, BANDS * T + (0 if QUERY else 1))
 
 
 @triton.jit
 def _recurrent_step(
-    k_proj, q_proj, gram, val, beta, decay, kn, qn, prefix, history, T: tl.constexpr, MIX_BANDS: tl.constexpr
+    k_proj, q_proj, gram, val, beta, decay, kn, qn, prefix, history, T: tl.constexpr, BANDS: tl.constexpr
 ):
     prefix *= decay
     pred = k_proj * (prefix * kn)
@@ -208,15 +93,12 @@ def _recurrent_step(
     for u in tl.static_range(T):
         weight = _history_decay(history, decay, u, T)
         weights += (weight,)
-        pred += history[u][0] * (weight * _gram_entry(gram, u, T, False, MIX_BANDS) * history[u][1] * kn)
+        pred += history[u][0] * (weight * _gram_entry(gram, u, T, False, BANDS) * history[u][1] * kn)
     correction = (val - pred) * beta
-    # Defer the split path Q load until the prediction has consumed K.
-    if not MIX_BANDS:
-        q_proj = tl.load(q_proj)
     result = q_proj * (prefix * qn)
     for u in tl.static_range(T):
-        result += history[u][0] * (weights[u] * _gram_entry(gram, u, T, True, MIX_BANDS) * history[u][1] * qn)
-    result += correction * (_gram_entry(gram, T, T, True, MIX_BANDS) * kn * qn)
+        result += history[u][0] * (weights[u] * _gram_entry(gram, u, T, True, BANDS) * history[u][1] * qn)
+    result += correction * (_gram_entry(gram, T, T, True, BANDS) * kn * qn)
     return result, correction, prefix, history + ((correction, kn, decay),)
 
 
@@ -524,12 +406,15 @@ def _has_mix_layout(q, k, v, state, replay, starts, a_log, bias):
     head_dim = q.shape[-1]
     record_width = 2 * head_dim + 1
     band_bytes = hk * head_dim * q.element_size()
-    return (
-        scope is not None
+    packed_qkv = not q.shape[1] or (
         # Unflatten may normalize singleton strides. Only multi-token views step between rows.
-        and (q.shape[1] == 1 or q.stride(1) == k.stride(1) == v.stride(1) == (2 * hk + hv) * head_dim)
+        (q.shape[1] == 1 or q.stride(1) == k.stride(1) == v.stride(1) == (2 * hk + hv) * head_dim)
         and k.data_ptr() == q.data_ptr() + band_bytes
         and v.data_ptr() == q.data_ptr() + 2 * band_bytes
+    )
+    return (
+        scope is not None
+        and packed_qkv
         and state.stride()[1:] == (head_dim * head_dim, head_dim, 1)
         and replay.stride()[1:] == (replay.shape[2] * record_width, record_width, 1)
         and starts.stride(0) == a_log.stride(0) == bias.stride(0) == 1
@@ -538,7 +423,13 @@ def _has_mix_layout(q, k, v, state, replay, starts, a_log, bias):
 
 def _verify_mix(qkv, gate_inputs, state, replay, starts, indices, out, sigmoid_norm):
     q, _, v = qkv
-    a, b, _, _ = gate_inputs
+    a, b, a_log, bias = gate_inputs
+    # MIX reads dense gate heads; the general recurrence accepts strided gates directly.
+    if a.stride(1) != 1:
+        a = a.clone(memory_format=torch.contiguous_format)
+    if b.stride(1) != 1:
+        b = b.clone(memory_format=torch.contiguous_format)
+    gate_inputs = (a, b, a_log, bias)
     z, weight, eps = sigmoid_norm
     hk = q.shape[2]
     gqa = v.shape[2] // hk
@@ -588,261 +479,6 @@ def _verify_mix(qkv, gate_inputs, state, replay, starts, indices, out, sigmoid_n
         enable_fp_fusion=False,
         enable_auto_bind_sub_block=False,
         disable_auto_inject_block_sync=True,
-    )
-    return out
-
-
-@triton.jit
-def _store_gated_norm(
-    results,
-    weight_ptr,
-    z_ptr,
-    out_ptr,
-    start,
-    h,
-    eps,
-    SO: tl.constexpr,
-    SZ: tl.constexpr,
-    HEADS: tl.constexpr,
-    COUNT: tl.constexpr,
-):
-    # Keep token and head axes separate for addressing, including three heads per key.
-    TOKENS: tl.constexpr = triton.next_power_of_2(COUNT)
-    ROWS: tl.constexpr = TOKENS * HEADS
-    token = tl.arange(0, TOKENS)[:, None, None]
-    if COUNT == 1:
-        x = results[0]
-    else:
-        first = tl.where(token == 0, results[0][None, :, :], results[1][None, :, :])
-        if COUNT == 2:
-            x = tl.reshape(first, (ROWS, _HEAD_DIM))
-        else:
-            if COUNT == 3:
-                last = results[2][None, :, :]
-            else:
-                last = tl.where(token == 2, results[2][None, :, :], results[3][None, :, :])
-            x = tl.reshape(tl.where(token < 2, first, last), (ROWS, _HEAD_DIM))
-    n = tl.arange(0, _HEAD_DIM)[None, :]
-    channel = h * _HEAD_DIM + n
-    z = tl.load(z_ptr + (start + token) * SZ + channel[None, :, :], token < COUNT, other=0.0).to(tl.float32)
-    weight = tl.load(weight_ptr + n).to(tl.float32)
-    y = _gated_rmsnorm(x, weight, tl.sigmoid(tl.reshape(z, (ROWS, _HEAD_DIM))), eps)
-    tl.store(
-        out_ptr + (start + token) * SO + channel[None, :, :], tl.reshape(y, (TOKENS, HEADS, _HEAD_DIM)), token < COUNT
-    )
-
-
-@triton.jit
-def _verify_value_group(
-    gates_ptr,
-    packed_ptr,
-    v_ptr,
-    projection_ptr,
-    gram_ptr,
-    out_ptr,
-    replay_ptr,
-    pages_ptr,
-    offsets_ptr,
-    HK: tl.constexpr,
-    GQA: tl.constexpr,
-    BLOCK_HV: tl.constexpr,
-    SCALE: tl.constexpr,
-    USE_QK_L2NORM: tl.constexpr,
-    WINDOW: tl.constexpr,
-    REPLAY_STRIDES: tl.constexpr,
-    SV: tl.constexpr,
-    SO: tl.constexpr,
-    SI: tl.constexpr,
-    SL: tl.constexpr,
-    norm_weight_ptr,
-    z_ptr,
-    eps,
-    SZ: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    row = pid // HK
-    if GQA == 3:
-        # Keep one program per key head without a non-power-of-two arange.
-        lane = extract_slice(tl.arange(0, triton.next_power_of_2(GQA)), (0,), (GQA,), (1,))[:, None]
-    else:
-        lane = tl.arange(0, GQA)[:, None]
-    h = (pid % HK) * GQA + lane
-    page = tl.load(pages_ptr + row * SI).to(tl.int64)
-    start = tl.load(offsets_ptr + row * SL)
-    count = tl.load(offsets_ptr + (row + 1) * SL) - start
-    if count <= 0:
-        return
-    n = tl.arange(0, _HEAD_DIM)[None, :]
-    out = out_ptr + start * SO + h * _HEAD_DIM + n
-    if page <= 0:
-        for t in range(count):
-            tl.store(out + t * SO, 0.0)
-        return
-    WIDTH: tl.constexpr = GQA * _HEAD_DIM
-    pr = projection_ptr + pid * (_QK_ROWS * WIDTH) + lane * _HEAD_DIM + n
-    gr = gram_ptr + pid * (_QK_ROWS * _QK_ROWS)
-    rp = replay_ptr + page * REPLAY_STRIDES[0] + h * REPLAY_STRIDES[1]
-    prefix = 1.0
-    # Retain correction, inverse key norm and decay for each earlier token.
-    results = ()
-    history = ()
-    for t in tl.static_range(WINDOW):
-        if t > 0 and count <= t:
-            if z_ptr is not None:
-                _store_gated_norm(results, norm_weight_ptr, z_ptr, out_ptr, start, h, eps, SO, SZ, GQA, t)
-            return
-        tok = start + t
-        gate = gates_ptr + row * (_GATE_ROWS * BLOCK_HV) + t * BLOCK_HV + h
-        beta = tl.load(gate)
-        decay = tl.load(gate + _MAX_WINDOW * BLOCK_HV)
-        if USE_QK_L2NORM:
-            kn = tl.rsqrt(tl.load(gr + t * (_QK_ROWS + 1)) + _QK_NORM_EPS)
-            qn = tl.rsqrt(tl.load(gr + (_MAX_WINDOW + t) * (_QK_ROWS + 1)) + _QK_NORM_EPS)
-        else:
-            kn = 1.0
-            qn = 1.0
-        val = tl.load(v_ptr + tok * SV + h * _HEAD_DIM + n).to(tl.float32)
-        k_proj = tl.load(pr + t * WIDTH)
-        q_proj = pr + (_MAX_WINDOW + t) * WIDTH
-        result, correction, prefix, history = _recurrent_step(
-            k_proj, q_proj, gr, val, beta, decay, kn, qn, prefix, history, t, 0
-        )
-        key = tl.load(packed_ptr + (pid * _QK_ROWS + t) * _HEAD_DIM + n).to(tl.float32)
-        if z_ptr is None:
-            tl.store(out + t * SO, result * SCALE)
-        else:
-            # Preserve the BF16 rounding of the standalone Verify output.
-            results += ((result * SCALE).to(tl.bfloat16),)
-        record = rp + t * REPLAY_STRIDES[2] + n * REPLAY_STRIDES[3]
-        tl.store(record, correction)
-        tl.store(record + _HEAD_DIM * REPLAY_STRIDES[3], key * kn)
-
-    if z_ptr is not None:
-        _store_gated_norm(results, norm_weight_ptr, z_ptr, out_ptr, start, h, eps, SO, SZ, GQA, WINDOW)
-
-
-def _verify_projected(
-    qkv,
-    gate_inputs,
-    state,
-    replay,
-    starts,
-    indices,
-    out,
-    sigmoid_norm,
-    scale,
-    softplus_beta,
-    softplus_threshold,
-    use_qk_l2norm_in_kernel,
-):
-    """Prepare gate views once and choose the A3 projection schedule at capture."""
-    q, k, v = qkv
-    a, b, a_log, bias = gate_inputs
-    rows, window = indices.numel(), replay.shape[2]
-    hk, dk = q.shape[2:]
-    hv, dv = v.shape[2:]
-    gqa = hv // hk
-    # Both projection schedules use dense gate heads. The general recurrence
-    # accepts strided gates and never needs this conversion.
-    if a.stride(1) != 1:
-        a = a.clone(memory_format=torch.contiguous_format)
-    if b.stride(1) != 1:
-        b = b.clone(memory_format=torch.contiguous_format)
-    gate_inputs = a, b, a_log, bias
-    # Only graph dimensions are available at capture. Never read live pages
-    # or lengths here: they can change between replays of the same graph.
-    tokens = q.shape[1]
-    min_rows = _MIN_MIX_ROWS[hk]
-    if (
-        sigmoid_norm is not None
-        and rows >= min_rows
-        and (tokens > min_rows or rows > 2 * min_rows)
-        and use_qk_l2norm_in_kernel
-        and scale == dk**-0.5
-        and softplus_beta == 1.0
-        and softplus_threshold == _SOFTPLUS_THRESHOLD.value
-        and _has_mix_layout(q, k, v, state, replay, starts, a_log, bias)
-    ):
-        return _verify_mix(qkv, gate_inputs, state, replay, starts, indices, out, sigmoid_norm)
-
-    z, norm_weight, eps = sigmoid_norm if sigmoid_norm is not None else (None, None, 0.0)
-    sq, sk, sv = q.stride(1), k.stride(1), v.stride(1)
-    sz = z.stride(0) if z is not None else 0
-    if z is not None and q.shape[1] == 1:
-        # Singleton views never step between tokens. Reuse the packed QKV and QKVZ specializations.
-        sq = sk = sv = 2 * hk * dk + hv * dv
-        sz = sv + hv * dv
-    block_hv = triton.next_power_of_2(hv)
-    groups = rows * hk
-    qk_rows = _QK_ROWS.value
-    projection = q.new_empty((groups, qk_rows, gqa * dv), dtype=torch.float32)
-    gram = q.new_empty((groups, qk_rows, qk_rows), dtype=torch.float32)
-    packed_qk = q.new_empty((groups, qk_rows, dk))
-    gates = q.new_empty((rows, _GATE_ROWS.value * block_hv), dtype=torch.float32)
-    _pack_qk_and_gates[(rows,)](
-        q,
-        k,
-        packed_qk,
-        replay,
-        indices,
-        replay.stride(),
-        indices.stride(0),
-        window,
-        starts,
-        *gate_inputs,
-        gates,
-        hk,
-        hv,
-        block_hv,
-        softplus_beta,
-        softplus_threshold,
-        a_log.stride(0),
-        bias.stride(0),
-        a.stride(0),
-        b.stride(0),
-        sq,
-        sk,
-        starts.stride(0),
-    )
-    _project_and_gram[(groups,)](
-        packed_qk,
-        state,
-        projection,
-        gram,
-        indices,
-        starts,
-        hk,
-        gqa,
-        state.stride(),
-        indices.stride(0),
-        starts.stride(0),
-    )
-    _verify_value_group[(groups,)](
-        gates,
-        packed_qk,
-        v,
-        projection,
-        gram,
-        out,
-        replay,
-        indices,
-        starts,
-        hk,
-        gqa,
-        block_hv,
-        scale,
-        use_qk_l2norm_in_kernel,
-        window,
-        replay.stride(),
-        sv,
-        out.stride(1),
-        indices.stride(0),
-        starts.stride(0),
-        norm_weight,
-        z,
-        eps,
-        sz,
-        enable_fp_fusion=False,
     )
     return out
 
@@ -1019,11 +655,14 @@ def validate_gdn_state_replay(checkpoint, replay, hv, dv, dk, spec_query_len):
 def supports_verify_norm_layout(qkv, state, out, z, weight, tokens, hk, window):
     hv, dv, dk = state.shape[1:]
     return (
-        hk in _MIN_MIX_ROWS
+        scope is not None
+        and hk in _MIX_KEY_HEADS
         and hv in (2 * hk, 3 * hk)
-        and dk == dv == _HEAD_DIM.value
-        and window == _MAX_WINDOW.value
+        and dk == dv == RECOVERSSM_HEAD_DIM
+        and window == RECOVERSSM_MAX_WINDOW
         and qkv.dtype == state.dtype == out.dtype == torch.bfloat16
+        and state.stride()[1:] == (dk * dk, dk, 1)
+        and out.stride()[-2:] == (dv, 1)
         and z.shape == (tokens, hv, dv)
         and z.stride()[1:] == (dv, 1)
         and weight.shape == (dv,)
@@ -1048,7 +687,7 @@ def gdn_recoverssm_verify(
     spec_query_len: int,
     scale: float | None = None,
     softplus_beta: float = 1.0,
-    softplus_threshold: float = _SOFTPLUS_THRESHOLD.value,
+    softplus_threshold: float = RECOVERSSM_SOFTPLUS_THRESHOLD,
     use_qk_l2norm_in_kernel: bool = True,
     out: torch.Tensor | None = None,
     sigmoid_norm: tuple[torch.Tensor, torch.Tensor, float] | None = None,
@@ -1105,19 +744,16 @@ def gdn_recoverssm_verify(
             not short_window
             or k.dtype != torch.bfloat16
             or v.dtype != torch.bfloat16
+            or not use_qk_l2norm_in_kernel
+            or scale != dk**-0.5
+            or softplus_beta != 1.0
+            or softplus_threshold != RECOVERSSM_SOFTPLUS_THRESHOLD
             or not supports_verify_norm_layout(q, checkpoint_state, out, z, weight, tokens, hk, spec_query_len)
+            or not _has_mix_layout(q, k, v, checkpoint_state, replay_cache, query_start_loc, A_log, dt_bias)
         ):
-            raise ValueError("Fused sigmoid RMSNorm requires the A3 MTP3 layout")
-    if rows and tokens:
-        if sigmoid_norm is not None or (
-            short_window
-            and 2 <= spec_query_len <= _MAX_WINDOW.value
-            and dk == dv == _HEAD_DIM.value
-            and hk in _MIN_MIX_ROWS
-            and 1 <= hv // hk <= _MAX_GQA
-            and q.dtype == k.dtype == checkpoint_state.dtype == torch.bfloat16
-        ):
-            return _verify_projected(
+            raise ValueError("Fused sigmoid RMSNorm requires the A3 MTP3 MIX layout")
+        if rows and tokens:
+            return _verify_mix(
                 (q, k, v),
                 (a, b, A_log, dt_bias),
                 checkpoint_state,
@@ -1126,12 +762,9 @@ def gdn_recoverssm_verify(
                 state_indices,
                 out,
                 sigmoid_norm,
-                scale,
-                softplus_beta,
-                softplus_threshold,
-                use_qk_l2norm_in_kernel,
             )
-
+        return out
+    if rows and tokens:
         block_v = min(triton.next_power_of_2(dv), RECOVERSSM_VALUE_TILE)
         # Larger A5 tiles reduce repeated K-side loads when the remaining grid
         # still has enough programs to keep the device occupied.
