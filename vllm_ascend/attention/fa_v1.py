@@ -3,8 +3,6 @@
 
 """Device-length CANN FlashAttn for A5 V2 drafts."""
 
-from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import cast
 
@@ -24,18 +22,6 @@ from vllm_ascend.attention.attention_v1 import (
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
 from vllm_ascend.attention.utils import KVCacheRuntimeShapes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
-
-_draft_plans: ContextVar[dict | None] = ContextVar("draft_plans", default=None)
-
-
-@contextmanager
-def share_draft_plans():
-    """Limit reuse to one proposal. Device length buffers change every step."""
-    token = _draft_plans.set({})
-    try:
-        yield
-    finally:
-        _draft_plans.reset(token)
 
 
 def _flash_attn_seq_len_view(buffer: torch.Tensor, length: int) -> torch.Tensor:
@@ -143,45 +129,8 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         return stored_plan
 
     def update_draft_decode_metadata(self, metadata: AscendFlashAttentionMetadata) -> None:
-        plans = _draft_plans.get()
-        key = None
-        if plans is not None and self.plan_buffer is not None:
-            q, kv = metadata.query_start_loc_gpu, metadata.seq_lens_gpu
-            key = (
-                self.num_heads,
-                self.num_kv_heads,
-                self.head_size,
-                self.layout_kv,
-                self.sliding_window,
-                metadata.causal,
-                metadata.max_query_len,
-                metadata.num_actual_tokens,
-                metadata.block_tables.shape[0],
-                q.device,
-                q.data_ptr(),
-                q.shape,
-                q.stride(),
-                q.dtype,
-                kv.device,
-                kv.data_ptr(),
-                kv.shape,
-                kv.stride(),
-                kv.dtype,
-            )
-            if key in plans:
-                # Preserve every address used at graph capture, even if group
-                # ordering changes between capture and replay.
-                plan, attrs = plans[key]
-                attrs = attrs.copy()
-                for name, buf in (("cu_seqlens_q", self.cu_seqlens_q), ("seqused_kv", self.seqused_kv)):
-                    view = _flash_attn_seq_len_view(buf, attrs[name].numel())
-                    attrs[name] = view.copy_(attrs[name])
-                metadata.flash_attn_plan = self._store_flash_attn_plan(plan), attrs
-                return
         plan, attrs = self._get_flash_attn_plan(metadata)
         metadata.flash_attn_plan = self._store_flash_attn_plan(plan), attrs
-        if key is not None:
-            plans[key] = metadata.flash_attn_plan
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         metadata = self._build_metadata(common_attn_metadata)

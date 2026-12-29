@@ -182,10 +182,6 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         valid_queries = None
         seq_lens_cpu = None
         with build_attn_metadata_wrapper(), ExitStack() as stack:
-            if batch_desc.cg_mode == CUDAGraphMode.FULL and dcp_local_seq_lens is None:
-                from vllm_ascend.attention.fa_v1 import share_draft_plans
-
-                stack.enter_context(share_draft_plans())
             if use_fia:
                 capped_fia = self._windowed_fia_layers and self.draft_max_seq_len == self.max_model_len
                 seq_lens_cpu, valid_queries = prepare_draft_fia_lengths(

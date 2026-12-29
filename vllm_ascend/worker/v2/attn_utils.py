@@ -580,6 +580,7 @@ def build_attn_metadata(
                         key = (
                             type(builder),
                             id(builder.vllm_config),
+                            getattr(builder, "device_only_qfa_lengths", False),
                             builder.decode_threshold,
                             group_causal,
                             id(common_is_prefilling),
