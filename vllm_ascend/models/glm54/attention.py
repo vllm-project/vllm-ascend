@@ -21,12 +21,16 @@ from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl, AscendHiSparseMetadata, AscendHiSparseMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl, AscendSFAMetadata, AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE, PreprocessType, merge_prefill_chunks
+from vllm_ascend.device import hardware_profile
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import compact_c8_indices
 from vllm_ascend.models.glm54 import catlass
+from vllm_ascend.models.glm54.config import GLM54_MTP_TYPE
 from vllm_ascend.models.glm54.quantization import Glm54MXFP8IndexerProjection, Glm54MXFP8KVProjection
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
+from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
 
 
 def _bank_state(
@@ -139,6 +143,27 @@ class _Glm54IndexerMixin(AscendSFAIndexerBackend):
         self.is_rope_neox_style = False
         self.use_torch_npu_lightning_indexer = True
 
+    def _resolve_cache_quantization(self, vllm_config: VllmConfig) -> tuple[bool, bool]:
+        quant = vllm_config.quant_config
+        if (
+            vllm_config.model_config.hf_config.model_type != GLM54_MTP_TYPE
+            or quant is None
+            or quant.get_name() != ASCEND_QUANTIZATION_METHOD
+        ):
+            return super()._resolve_cache_quantization(vllm_config)
+        # The target's expanded layer IDs cannot identify the physical predictor.
+        description = getattr(quant, "quant_description", None)
+        if not isinstance(description, dict):
+            return False, False
+        prefix = self.k_cache.prefix.removesuffix(".k_cache")
+        quant_type = description.get(f"{prefix}.quant_type", description.get(f"{prefix}.wq_b.weight"))
+        dtype = vllm_config.attention_config.indexer_kv_dtype
+        c8 = dtype in ("int8", "fp8") and quant_type in ("INT8_DYNAMIC", "W8A8_MXFP8")
+        if dtype == "int8" and quant_type == "W8A8_DYNAMIC":
+            c8 = hardware_profile.get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+        c4 = dtype == "mxfp4" and quant_type == "W8A8_MXFP8"
+        return c8, c4
+
 
 class Glm54IndexerBackend(_Glm54IndexerMixin):
     @classmethod
@@ -173,6 +198,9 @@ class Glm54SFABackend(AscendSFABackend):
 class _Glm54SFAMixin(AscendSFAImpl):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        hf_config = self.vllm_config.model_config.hf_config
+        if hf_config.model_type == GLM54_MTP_TYPE and getattr(hf_config, "index_share_for_mtp_iteration", False):
+            self.retain_loop_topk()
         scheme = self._get_layer_quant_method(self.kv_b_proj)
         if isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod):
             self.kv_b_proj.quant_method = Glm54MXFP8KVProjection(scheme)
@@ -300,9 +328,7 @@ class Glm54HiSparseImpl(_Glm54SFAMixin, AscendHiSparseImpl):
         super().__init__(*args, **kwargs)
         if self.c8_cache_dtype != torch.float8_e4m3fn or self.num_heads not in (8, 64):
             return
-        from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-
-        if not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
+        if not hardware_profile.get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
             return
         self._qsfa_op = catlass.load_op("quant_sparse_flash_attention")
         self._qsmla_csa_op = catlass.load_op("mixed_quant_sparse_flash_mla")
