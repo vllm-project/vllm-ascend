@@ -4,41 +4,16 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import contextmanager
 from functools import lru_cache
 
 import torch
 from vllm.distributed.kv_transfer import has_kv_transfer_group
 from vllm.logger import logger
 
+from vllm_ascend.compilation.triton_capture import allow_triton_block_batching_during_capture
+
 MAX_PRIVATE_GRAPHS = 2
 _MAX_PENDING_SIGNATURES = 64
-
-
-@contextmanager
-def allow_triton_block_batching_during_capture():
-    """Keep Triton's eager kernel selection during private attention capture.
-
-    Triton's Ascend backend refuses block-batched candidates while a stream is
-    capturing. The eager warmup run for the same signature has already selected
-    and initialized the candidate; its guard depends only on static
-    pointers/scalars, so capturing that selected kernel preserves eager
-    numerics bit-for-bit.
-    """
-    try:
-        from triton.backends.ascend import block_batching as _bb
-    except Exception:
-        yield
-        return
-    original = getattr(_bb, "_capture_state", None)
-    if original is None:
-        yield
-        return
-    _bb._capture_state = (lambda *args, **kwargs: False) if callable(original) else False
-    try:
-        yield
-    finally:
-        _bb._capture_state = original
 
 
 @lru_cache(maxsize=1)
