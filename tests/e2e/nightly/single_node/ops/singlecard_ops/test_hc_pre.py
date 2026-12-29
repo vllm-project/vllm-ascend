@@ -561,3 +561,24 @@ def test_npu_hc_pre_v3_matches_cpu_reference() -> None:
             required_pass_rate=required_pass_rate,
         )
     torch.npu.empty_cache()
+
+
+@A3_ONLY
+def test_hc_pre_deterministic_level3_rows():
+    rows = 142
+    x, hc_fn, hc_scale, hc_base = _make_hc_pre_inputs((rows, HC_MULT, HIDDEN_SIZE))
+    x[rows // 2] = x[0]
+    x[-1] = x[0]
+    op = torch.ops._C_ascend.npu_hc_pre_v2
+    previous = torch.npu._get_deterministic_level()
+    try:
+        torch.npu.set_deterministic_level(3)
+        params = (hc_fn.npu(), hc_scale.npu(), hc_base.npu(), HC_MULT, HC_SINKHORN_ITERS, NORM_EPS, HC_EPS)
+        reference = op(x[:1].npu(), *params)
+        outputs = op(x.npu(), *params)
+    finally:
+        torch.npu.set_deterministic_level(previous)
+    for actual, expected in zip(outputs, reference, strict=True):
+        expected = expected.cpu().contiguous().view(torch.uint8)
+        for row in (0, rows // 2, rows - 1):
+            assert torch.equal(actual[row : row + 1].cpu().contiguous().view(torch.uint8), expected), row
