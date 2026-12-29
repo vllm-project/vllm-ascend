@@ -24,79 +24,80 @@ show_help() {
 Usage: bash format.sh [changed|all|ci]
 
 Modes:
-  changed  Run pre-commit on files changed in the working tree. This is the
-           default and is intended for fast local iteration.
-  all      Run pre-commit on every tracked file with local hook stages.
-  ci       Run pre-commit on every tracked file, including manual CI hooks.
-
-Examples:
-  bash format.sh
-  bash format.sh changed
-  bash format.sh all
-  bash format.sh ci
+  changed  Check uncommitted changes (staged, unstaged and untracked files).
+           This is the default. Untracked files ignored by Git are skipped.
+  all      Run local hooks on all tracked files.
+  ci       Run all tracked files through the manual hook stage used by CI.
 EOF
 }
 
-case "${1:-changed}" in
+if (( $# > 1 )); then
+    echo "Expected at most one format mode." >&2
+    show_help >&2
+    exit 2
+fi
+
+mode=${1-changed}
+case "$mode" in
     -h|--help|help)
         show_help
         exit 0
         ;;
+    changed|all|ci) ;;
+    *)
+        echo "Unknown format mode: $mode" >&2
+        show_help >&2
+        exit 2
+        ;;
 esac
 
-check_command() {
-    if ! command -v "$1" &> /dev/null; then
-        echo "❓❓$1 is not installed, please run:"
-        echo "# Install lint deps"
-        echo "pip install -r requirements-lint.txt"
-        echo "# (optional) Enable git commit pre check"
-        echo "pre-commit install"
-        echo ""
-        echo "See step by step contribution guide:"
-        echo "https://docs.vllm.ai/projects/ascend/en/latest/developer_guide/contribution"
-        exit 1
-    fi
-}
-
-check_command pre-commit
+if ! command -v pre-commit &> /dev/null; then
+    echo "Error: pre-commit is not installed. Run: pip install -r requirements-lint.txt" >&2
+    exit 1
+fi
 
 # TODO: cleanup SC exclude
 export SHELLCHECK_OPTS="--exclude=SC2046,SC2006,SC2086"
-case "${1:-changed}" in
+case "$mode" in
     changed)
-        check_command git
-        if ! git rev-parse --is-inside-work-tree &> /dev/null; then
-            echo "Error: not inside a git work tree." >&2
+        if ! command -v git &> /dev/null; then
+            echo "Error: git is not installed." >&2
             exit 1
         fi
+        repo_root=$(git rev-parse --show-toplevel) || exit 1
+        cd "$repo_root" || exit 1
 
-        changed_files=()
-        while IFS= read -r line; do
-            changed_files+=("$line")
-        done < <(
-            {
-                git diff --name-only --diff-filter=ACMR --cached
-                git diff --name-only --diff-filter=ACMR
-                git ls-files --others --exclude-standard
-            } | sort -u
-        )
+        # Porcelain v1 gives one XY status per path, even for partially staged
+        # files. Disable rename detection so each NUL record holds one path.
+        set -o pipefail
+        git status --porcelain=v1 -z --no-renames --untracked-files=all | {
+            changed_files=()
+            while IFS= read -r -d '' entry; do
+                file=${entry:3}
+                case "${entry:0:2}" in
+                    DD|AU|UD|UA|DU|AA|UU)
+                        echo "Error: resolve Git conflicts before formatting $file." >&2
+                        exit 1
+                        ;;
+                    "D ") continue ;;  # A recreated file has a separate untracked entry.
+                esac
+                [[ -f $file ]] || continue
+                # Keep leading dashes from being parsed as pre-commit options.
+                [[ $file == -* ]] && file="./$file"
+                changed_files+=("$file")
+            done
 
-        if [[ ${#changed_files[@]} -eq 0 ]]; then
-            echo "No changed files to format."
-            exit 0
-        fi
-
-        pre-commit run --files "${changed_files[@]}"
+            if [[ ${#changed_files[@]} -eq 0 ]]; then
+                echo "No changed files to format."
+                exit 0
+            fi
+            pre-commit run --files "${changed_files[@]}"
+        }
         ;;
     all)
         pre-commit run --all-files
         ;;
     ci)
         pre-commit run --all-files --hook-stage manual
-        ;;
-    *)
-        echo "Unknown format mode: $1" >&2
-        show_help >&2
-        exit 2
         ;;
 esac

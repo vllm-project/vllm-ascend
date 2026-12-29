@@ -24,9 +24,11 @@ pre-commit install
 
 `pre-commit install` is optional. It runs the hooks at commit time and adds the DCO sign-off to your commit message when it is missing.
 
-Run the linters with `bash format.sh`. It runs every hook on all files and rewrites the files it can fix, so inspect the diff afterwards. The first run downloads the hook environments and may need a few minutes.
+Run `bash format.sh` or `bash format.sh changed` to check your uncommitted changes across the repository. This includes staged and unstaged changes and new, untracked files that Git does not ignore. If you have already committed all your changes, the command has nothing to check.
 
-`bash format.sh ci` runs everything the plain command runs, plus the hooks that only run in CI, such as the Markdown and workflow linters. Use this variant before opening a pull request.
+Use `bash format.sh all` to run the local hooks on all tracked files. Before opening a pull request, run `bash format.sh ci` to check all tracked files with the CI hooks, including the Markdown linter.
+
+The first run downloads the hook environments and may take a few minutes. Some hooks rewrite files, so inspect the diff afterwards. Run `bash format.sh --help` to see the available modes.
 
 To preview the documentation site locally, follow the [documentation build instructions](https://github.com/vllm-project/vllm-ascend/blob/main/docs/README.md).
 
