@@ -22,6 +22,7 @@ mHC pre/post PyTorch fallbacks.
 """
 
 import vllm.model_executor.layers.mamba.ops.causal_conv1d as _cc1d
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.ops.causal_conv1d import (
     causal_conv1d_fn as _npu_causal_conv1d_fn_impl,
@@ -30,8 +31,8 @@ from vllm_ascend.ops.causal_conv1d import causal_conv1d_update as _npu_causal_co
 
 
 def _npu_causal_conv1d_update(*args, **kwargs):
+    kwargs.setdefault("null_block_id", NULL_BLOCK_ID)
     for key in (
-        "null_block_id",
         "block_idx_first_scheduled_token",
         "block_idx_last_scheduled_token",
         "initial_state_idx",
