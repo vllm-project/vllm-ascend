@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Accuracy regression for ascend_compilation_config.enable_swiglu_limit_compile.
+"""Accuracy regression for the compiled clamped-SwiGLU path.
 
 Builds a small synthetic BF16 GLM-5Next model (no checkpoint download) with
-swiglu_limit > 0, then checks that enabling the compiled clamped-SwiGLU path
-keeps the output distribution consistent with the eager npu_swiglu baseline.
+swiglu_limit > 0, then checks that the compiled clamped-SwiGLU path keeps the
+output distribution consistent with the eager npu_swiglu baseline.
 Synthetic weights cannot validate model quality; they only compare the two
 execution paths on identical inputs.
 """
@@ -91,7 +91,6 @@ def test_swiglu_limit_compile_accuracy(tmp_path, monkeypatch):
             gpu_memory_utilization=0.85,
             enforce_eager=True,
             limit_mm_per_prompt={"image": 0, "video": 0},
-            additional_config={"ascend_compilation_config": {"enable_swiglu_limit_compile": True}},
         ),
         prompts=PROMPTS_SHORT,
     )

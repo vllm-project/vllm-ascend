@@ -49,15 +49,6 @@ def maybe_record_event() -> torch.npu.Event | None:
     return None
 
 
-def _swiglu_limit_compile_enabled() -> bool:
-    try:
-        return get_ascend_config().ascend_compilation_config.enable_swiglu_limit_compile
-    except RuntimeError:
-        # Ascend config not initialized yet (e.g. unit-test contexts): keep the
-        # default eager path.
-        return False
-
-
 def _swiglu_limit_native(hidden_states: torch.Tensor, swiglu_limit: float) -> torch.Tensor:
     """Clamped SwiGLU as a pure formula; unlike the eager path, the input is not mutated."""
     gate, up = hidden_states.chunk(2, dim=-1)
@@ -148,13 +139,9 @@ def _unified_apply_activation(
     elif activation == MoEActivation.RELU2_NO_MUL:
         hidden_states = hidden_states.relu().square_()
     else:
-        if mlp_compute_input.swiglu_limit > 0 and _swiglu_limit_compile_enabled():
+        if mlp_compute_input.swiglu_limit > 0:
             hidden_states = _get_compiled_swiglu_limit()(hidden_states, mlp_compute_input.swiglu_limit)
         else:
-            if mlp_compute_input.swiglu_limit > 0:
-                gate, up = hidden_states.chunk(2, dim=-1)
-                gate.clamp_(max=mlp_compute_input.swiglu_limit)
-                up.clamp_(min=-mlp_compute_input.swiglu_limit, max=mlp_compute_input.swiglu_limit)
             hidden_states = torch_npu.npu_swiglu(hidden_states)
 
     return hidden_states

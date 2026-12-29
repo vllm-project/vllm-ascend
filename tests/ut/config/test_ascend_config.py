@@ -1342,15 +1342,6 @@ class TestAscendConfig(TestBase):
         with self.assertRaisesRegex(ValueError, "Super kernel generation requires static kernel to be enabled"):
             AscendCompilationConfig(enable_static_kernel=False, enable_super_kernel=True)
 
-    @patch(
-        "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
-        return_value=get_hardware_profile(AscendDeviceType.A3),
-    )
-    def test_ascend_compilation_config_swiglu_limit_compile(self, _mock_profile):
-        self.assertTrue(AscendCompilationConfig().enable_swiglu_limit_compile)
-        self.assertTrue(AscendCompilationConfig(enable_swiglu_limit_compile=True).enable_swiglu_limit_compile)
-        self.assertTrue(AscendCompilationConfig(enable_swiglu_limit_compile="true").enable_swiglu_limit_compile)
-
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_init_ascend_config_mooncake_c8_kv_cache_role_matrix(self, mock_fix_incompatible_config):

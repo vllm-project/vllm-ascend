@@ -568,10 +568,6 @@ class TestUnifiedApplyActivation(unittest.TestCase):
         quant_method.get_mlp_weights.return_value = (torch.randn(2, 8, 16), torch.randn(2, 16, 8))
         return quant_method
 
-    @staticmethod
-    def _config_with_swiglu_limit_compile(enabled):
-        return SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_swiglu_limit_compile=enabled))
-
     def test_gelu_variants_match_torch_reference(self):
         for activation, expected_fn in (
             (MoEActivation.GELU, torch.nn.functional.gelu),
@@ -633,19 +629,17 @@ class TestUnifiedApplyActivation(unittest.TestCase):
         self.assertEqual(out, "out")
         mock_act.assert_called_once_with("x")
 
-    def test_silu_clamped_when_limit_set(self):
+    def test_silu_clamped_formula(self):
         x = torch.randn(4, 8)
-        with patch(f"{MOE_MLP}.torch_npu.npu_swiglu", return_value="out", create=True) as mock_act:
-            _unified_apply_activation(_mlp_compute_input(swiglu_limit=2.0), x.clone(), self._quant_method())
-        gate, up = mock_act.call_args.args[0].chunk(2, dim=-1)
-        self.assertLessEqual(gate.max().item(), 2.0)
-        self.assertLessEqual(up.abs().max().item(), 2.0)
+        out = _swiglu_limit_native(x.clone(), 2.0)
+        gate, up = x.chunk(2, dim=-1)
+        expected = torch.nn.functional.silu(gate.clamp(max=2.0)) * up.clamp(min=-2.0, max=2.0)
+        self.assertTrue(torch.equal(out, expected))
 
-    def test_silu_limit_compile_enabled_uses_compiled_path(self):
+    def test_silu_limit_compile_uses_compiled_path(self):
         x = torch.randn(4, 8)
         compiled = MagicMock(return_value="out")
         with (
-            patch(f"{MOE_MLP}.get_ascend_config", return_value=self._config_with_swiglu_limit_compile(True)),
             patch(f"{MOE_MLP}._get_compiled_swiglu_limit", return_value=compiled) as mock_get,
             patch(f"{MOE_MLP}.torch_npu.npu_swiglu", create=True) as mock_act,
         ):
@@ -655,22 +649,8 @@ class TestUnifiedApplyActivation(unittest.TestCase):
         compiled.assert_called_once_with(x, 2.0)
         mock_act.assert_not_called()
 
-    def test_silu_limit_compile_disabled_keeps_eager_path(self):
-        with (
-            patch(f"{MOE_MLP}.get_ascend_config", return_value=self._config_with_swiglu_limit_compile(False)),
-            patch(f"{MOE_MLP}._get_compiled_swiglu_limit") as mock_get,
-            patch(f"{MOE_MLP}.torch_npu.npu_swiglu", return_value="out", create=True) as mock_act,
-        ):
-            out = _unified_apply_activation(
-                _mlp_compute_input(swiglu_limit=2.0), torch.randn(4, 8), self._quant_method()
-            )
-        self.assertEqual(out, "out")
-        mock_get.assert_not_called()
-        mock_act.assert_called_once()
-
     def test_silu_limit_compile_skipped_without_limit(self):
         with (
-            patch(f"{MOE_MLP}.get_ascend_config", return_value=self._config_with_swiglu_limit_compile(True)),
             patch(f"{MOE_MLP}._get_compiled_swiglu_limit") as mock_get,
             patch(f"{MOE_MLP}.torch_npu.npu_swiglu", return_value="out", create=True) as mock_act,
         ):
@@ -681,7 +661,6 @@ class TestUnifiedApplyActivation(unittest.TestCase):
 
     def test_silu_limit_compile_skipped_for_other_activation(self):
         with (
-            patch(f"{MOE_MLP}.get_ascend_config", return_value=self._config_with_swiglu_limit_compile(True)),
             patch(f"{MOE_MLP}._get_compiled_swiglu_limit") as mock_get,
         ):
             _unified_apply_activation(
