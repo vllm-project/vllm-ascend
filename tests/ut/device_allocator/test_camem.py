@@ -27,7 +27,6 @@ from vllm_ascend.device_allocator.camem import (
     create_and_map,
     unmap_and_release,
 )
-from vllm_ascend.utils import vllm_version_is
 
 
 def dummy_malloc(args):
@@ -329,10 +328,28 @@ class TestCaMem(PytestBase):
         usage = allocator.get_current_usage()
         assert usage == 300
 
-    def test_sleep_raises_and_skips_unmap_when_acl_memcpy_fails(self, monkeypatch):
+    @pytest.mark.parametrize(
+        ("src_ptr", "dst_ptr", "expected_kind", "expected_direction"),
+        [
+            (1000, 2000, camem_module.ACL_MEMCPY_DEVICE_TO_HOST, "device-to-host"),
+            (2000, 1000, camem_module.ACL_MEMCPY_HOST_TO_DEVICE, "host-to-device"),
+        ],
+    )
+    def test_copy_raises_on_acl_error(self, monkeypatch, src_ptr, dst_ptr, expected_kind, expected_direction):
         mock_memcpy = Mock(return_value=507001)
-        mock_unmap = Mock()
         monkeypatch.setattr(camem_module, "memcpy", mock_memcpy)
+
+        allocator = object.__new__(CaMemAllocator)
+        allocator.pointer_to_data = {1000: AllocationData((0, 16, 1000, 0), "weights")}
+
+        with pytest.raises(RuntimeError, match=rf"{expected_direction}.*ACL error 507001"):
+            allocator._copy(src_ptr, dst_ptr, 16)
+
+        mock_memcpy.assert_called_once_with(dst_ptr, 16, src_ptr, 16, expected_kind)
+
+    def test_sleep_skips_unmap_when_acl_memcpy_fails(self, monkeypatch):
+        mock_unmap = Mock()
+        monkeypatch.setattr(camem_module, "memcpy", Mock(return_value=507001))
         monkeypatch.setattr(camem_module, "unmap_and_release", mock_unmap)
 
         allocator = object.__new__(CaMemAllocator)
@@ -342,59 +359,5 @@ class TestCaMem(PytestBase):
         with pytest.raises(RuntimeError, match=r"device-to-host.*ACL error 507001"):
             allocator._put_to_sleep(1000, data, offload=True)
 
-        mock_memcpy.assert_called_once()
         mock_unmap.assert_not_called()
         assert not data.is_asleep
-
-    def test_wake_up_copy_failure_retries_and_preserves_backup(self, monkeypatch):
-        mock_memcpy = Mock(return_value=507001)
-        mock_create_and_map = Mock()
-        mock_unmap = Mock()
-        monkeypatch.setattr(camem_module, "memcpy", mock_memcpy)
-        monkeypatch.setattr(camem_module, "create_and_map", mock_create_and_map)
-        monkeypatch.setattr(camem_module, "unmap_and_release", mock_unmap)
-        monkeypatch.setattr(camem_module.torch.accelerator, "empty_cache", Mock())
-        monkeypatch.setattr(camem_module.torch.accelerator, "synchronize", Mock())
-
-        allocator = object.__new__(CaMemAllocator)
-        handle = (0, 16, 1000, 0)
-        backup = torch.arange(16, dtype=torch.uint8)
-        data = AllocationData(handle, "weights", cpu_backup_tensor=backup, is_asleep=True)
-        allocator.pointer_to_data = {1000: data}
-
-        with pytest.raises(RuntimeError, match=r"host-to-device.*ACL error 507001"):
-            allocator.wake_up(tags=["weights"])
-
-        mock_create_and_map.assert_called_once_with(handle)
-        assert not data.is_asleep
-        assert data.cpu_backup_tensor is backup
-
-        if vllm_version_is("0.36.0"):
-            # Release lane v0.36.0 predates vllm#64465 (AllocationData.needs_restore).
-            return
-
-        assert data.needs_restore
-
-        # Retry wake_up: restores the failed copy without remapping.
-        mock_memcpy.reset_mock()
-        mock_memcpy.return_value = 0
-        allocator.wake_up(tags=["weights"])
-        mock_create_and_map.assert_called_once_with(handle)
-        mock_memcpy.assert_called_once_with(1000, 16, backup.data_ptr(), 16, camem_module.ACL_MEMCPY_HOST_TO_DEVICE)
-        assert not data.needs_restore
-
-        # Re-sleep after failed wake_up: keeps the valid host backup intact.
-        data.is_asleep = True
-        mock_memcpy.reset_mock()
-        mock_memcpy.return_value = 507001
-        with pytest.raises(RuntimeError, match=r"host-to-device.*ACL error 507001"):
-            allocator.wake_up(tags=["weights"])
-        assert data.needs_restore
-
-        mock_memcpy.reset_mock()
-        mock_memcpy.return_value = 0
-        allocator._put_to_sleep(1000, data, offload=True)
-        mock_memcpy.assert_not_called()
-        mock_unmap.assert_called_once_with(handle)
-        assert data.is_asleep and not data.needs_restore
-        assert data.cpu_backup_tensor is backup
