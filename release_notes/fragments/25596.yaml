@@ -2,9 +2,11 @@ pr: 25596
 entries:
   - category: performance
     text: >-
-      On A2, A3 and A5, GDN internal prefill checkpoints
-      (`gdn_internal_prefill_checkpoints`) now run two-stage native FLA
-      prefill when the host checkpoint page map is available: first-stage
-      final states are exported directly without materializing all chunk
-      states, and only requests with remaining tail tokens run a second FLA
-      stage.
+      With `gdn_internal_prefill_checkpoints` enabled, fused FLA prefill
+      reuses one checkpoint plan across GDN layers on A2 and A3 and now
+      exports checkpoints on A5 without extra model forward passes.
+      In A3 tests of Qwen3.6-35B-A3B BF16 (TP2, PMU128, FP32 SSM) at
+      matched cache hit rates, P95 time to first token fell in 10 of 12
+      cases compared with the unpatched build.
+      At 90% shared prefix, it fell 17.96% for 8K/3 and 5.87% for 64K/1K
+      and rose 0.71% for 16K/1K (input/output tokens, revision `a9632c6b`).
