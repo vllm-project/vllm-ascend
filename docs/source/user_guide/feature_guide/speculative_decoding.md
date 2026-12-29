@@ -1021,9 +1021,6 @@ from vllm import LLM, SamplingParams
 
 llm = LLM(
     model="Qwen/Qwen3.5-4B",
-    dtype="float16",
-    mamba_ssm_cache_dtype="float16",
-    max_model_len=4096,
     speculative_config={
         "method": "mtp",
         "num_speculative_tokens": 1,
@@ -1040,9 +1037,6 @@ print(outputs[0].outputs[0].text)
 
 ```shell
 vllm serve Qwen/Qwen3.5-4B \
-  --dtype float16 \
-  --mamba-ssm-cache-dtype float16 \
-  --max-model-len 4096 \
   --speculative-config '{
     "method": "mtp",
     "num_speculative_tokens": 1,
