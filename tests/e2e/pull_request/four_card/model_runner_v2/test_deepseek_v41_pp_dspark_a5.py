@@ -79,9 +79,6 @@ def test_deepseek_v41_pp_dspark_accuracy(monkeypatch: pytest.MonkeyPatch) -> Non
         engram_config={"cpu_offload": True, "dp_shared_memory": True},
         limit_mm_per_prompt={"image": 0},
         swa_bounded_replay=False,
-        # The synthetic V2 decode warmup stalls with PCP2/PP2 and DSpark on A5.
-        # Keep graph capture and exercise speculative decoding on real requests.
-        kernel_config={"enable_jit_warmup": False},
         compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY"},
         speculative_config={"method": "dspark", "num_speculative_tokens": 5},
         additional_config={"multistream_overlap_shared_expert": True, "combine_quant_mode": 4},
