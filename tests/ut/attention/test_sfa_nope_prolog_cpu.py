@@ -376,9 +376,11 @@ def test_glm_prefill_prolog_dispatch(state, monkeypatch, dim, tokens, mode, use_
     npu.npu_dynamic_quant.return_value = (torch.empty(tokens, 1024, dtype=torch.int8), torch.ones(tokens))
     block_size = 2048 if mode == "oversized" else 128
     pages = torch.empty(4, block_size, 1, 640 if mode == "bad_width" else 656, dtype=torch.int8)[::2]
-    metadata = SimpleNamespace(num_prefills=int(mode not in ("decode", "pcp")), pcp_has_global_prefill=mode == "pcp")
-    if mode == "no_metadata":
-        metadata = None
+    metadata = None
+    if mode != "no_metadata":
+        metadata = SimpleNamespace(
+            num_prefills=int(mode not in ("decode", "pcp")), pcp_has_global_prefill=mode == "pcp"
+        )
     rope = torch.ones(tokens, 64, dtype=torch.float16 if mode == "fp16_rope" else torch.bfloat16)
     if mode == "strided_rope":
         rope = rope.t().contiguous().t()
