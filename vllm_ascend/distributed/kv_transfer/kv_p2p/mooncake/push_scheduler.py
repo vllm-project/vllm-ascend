@@ -134,18 +134,6 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 self.prefill_discovery = PrefillDiscovery(address)
         self.metaserver_client = MooncakeMetaserverClient() if self.kv_transfer_config.is_kv_consumer else None
 
-    def on_new_request(self, request: "Request") -> None:
-        super().on_new_request(request)
-        params = request.kv_transfer_params
-        if (
-            self.prefill_discovery is not None
-            and params
-            and params.get("do_remote_prefill")
-            and not params.get("do_virtual")
-        ):
-            # Only warm discovery. The D-first allocation callback remains authoritative.
-            self.prefill_discovery.warm()
-
     def shutdown(self) -> None:
         if self.prefill_discovery is not None:
             self.prefill_discovery.shutdown()
@@ -164,7 +152,12 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
     def on_new_request(self, request: "Request") -> None:
         super().on_new_request(request)
         params = request.kv_transfer_params
-        if not params or not params.get("do_remote_decode"):
+        if not params:
+            return
+        if self.prefill_discovery is not None and params.get("do_remote_prefill") and not params.get("do_virtual"):
+            # Only warm discovery. The D-first allocation callback remains authoritative.
+            self.prefill_discovery.warm()
+        if not params.get("do_remote_decode"):
             return
         start = params.get("retained_window_start")
         if start is None:
