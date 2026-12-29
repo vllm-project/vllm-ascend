@@ -35,6 +35,31 @@ def test_argmax_pairs_match_ascend_nonfinite_and_signed_zero_order(tp_size: int)
 
 
 @pytest.mark.parametrize("tp_size", [2, 4])
+def test_argmax_pairs_nan_as_neg_inf_policy_matches_greedy_argmax(tp_size: int) -> None:
+    nan_shard = torch.tensor([float("nan"), float("nan"), float("nan"), float("nan")])
+    finite_shard = torch.tensor([-0.0, -1.0, float("-inf"), 0.0])
+    shards = [nan_shard, finite_shard, *[torch.full_like(nan_shard, float("-inf")) for _ in range(tp_size - 2)]]
+    local_indices = torch.zeros(nan_shard.shape[0], dtype=torch.int64)
+
+    # greedy_argmax masks NaNs to -inf: an all-NaN shard must lose to finite
+    # candidates and tie with real -inf shards, where the first rank wins.
+    draft_pairs = torch.cat(
+        [
+            pack_local_argmax_pair(scores[:, None].bfloat16(), local_indices, rank, nan_as_neg_inf=True)
+            for rank, scores in enumerate(shards)
+        ]
+    )
+    assert torch.equal(reduce_tp_argmax_pairs(draft_pairs, tp_size), torch.tensor([1, 1, 0, 1]))
+
+    # The default target policy keeps NaNs above all numbers, so rank 0 wins
+    # every row.
+    target_pairs = torch.cat(
+        [pack_local_argmax_pair(scores[:, None].bfloat16(), local_indices, rank) for rank, scores in enumerate(shards)]
+    )
+    assert torch.equal(reduce_tp_argmax_pairs(target_pairs, tp_size), torch.tensor([0, 0, 0, 0]))
+
+
+@pytest.mark.parametrize("tp_size", [2, 4])
 @pytest.mark.parametrize("org_vocab_size", [1010, 248320])
 def test_target_get_top_tokens_pair_matches_full_vocab(monkeypatch, tp_size: int, org_vocab_size: int) -> None:
     padded_vocab = pad_vocab_size(org_vocab_size, 64 * tp_size)

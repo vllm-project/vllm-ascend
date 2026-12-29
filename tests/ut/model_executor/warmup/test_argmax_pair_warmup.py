@@ -54,16 +54,18 @@ def test_argmax_pair_registers_and_skips_disabled(monkeypatch):
     registry = make_registry()
 
     with registry.activate():
-        assert mtp_sampling.register_argmax_pair_warmup(tp_size=2, logits_dtypes={torch.bfloat16, torch.float32}) == 5
+        assert mtp_sampling.register_argmax_pair_warmup(tp_size=2, logits_dtypes={torch.bfloat16, torch.float32}) == 9
     assert set(registry._registrations) == {
         mtp_sampling._PACK_LOCAL_ARGMAX_PAIR_KERNEL,
         mtp_sampling._REDUCE_TP_ARGMAX_PAIRS_KERNEL,
     }
     for dtype in (torch.bfloat16, torch.float32):
         pack_keys = mtp_sampling._PACK_LOCAL_ARGMAX_PAIR_KERNEL.get_warmup_keys(dtype)
-        assert {(key.logits_dtype, key.row_stride_rep) for key in pack_keys} == {
-            (dtype, 16),
-            (dtype, 2),
+        assert {(key.logits_dtype, key.row_stride_rep, key.nan_as_neg_inf) for key in pack_keys} == {
+            (dtype, 16, False),
+            (dtype, 2, False),
+            (dtype, 16, True),
+            (dtype, 2, True),
         }
 
     monkeypatch.setenv("VLLM_ASCEND_DISABLE_TARGET_TOP_TOKENS_PAIR", "1")
@@ -103,6 +105,14 @@ def test_argmax_pair_warmup_binds_runtime_inputs_without_launch(monkeypatch):
     assert args["indices_ptr"].dtype == torch.int64
     assert isinstance(args["out_pair_ptr"], TritonWarmupTensor)
     assert args["out_pair_ptr"].dtype == torch.int32
+    pack_kernel.__getitem__.assert_not_called()
+
+    draft_pack_key = next(
+        key for key in mtp_sampling._PACK_LOCAL_ARGMAX_PAIR_KERNEL.get_warmup_keys(torch.bfloat16) if key.nan_as_neg_inf
+    )
+    mtp_sampling._PACK_LOCAL_ARGMAX_PAIR_KERNEL.compile(draft_pack_key)
+    draft_args = pack_kernel.warmup.call_args.kwargs
+    assert draft_args["NAN_KEY"] == mtp_sampling._NEG_INF_ORDERED_KEY
     pack_kernel.__getitem__.assert_not_called()
 
     reduce_key = mtp_sampling._REDUCE_TP_ARGMAX_PAIRS_KERNEL.get_warmup_keys(2)[0]
@@ -174,3 +184,29 @@ def test_argmax_pair_runtime_reuses_warmup_wrapper(monkeypatch):
         BLOCK_M=16,
         num_warps=1,
     )
+
+
+def test_argmax_pair_runtime_selects_nan_policy(monkeypatch):
+    pack_kernel, pack_launch = _mock_kernel(
+        monkeypatch,
+        mtp_sampling._PACK_LOCAL_ARGMAX_PAIR_KERNEL,
+        _PACK_ARG_NAMES,
+    )
+    logits = torch.empty((2, 32), dtype=torch.bfloat16)
+    indices = torch.zeros(2, dtype=torch.int64)
+    out_pair = torch.empty((2, 2), dtype=torch.int32)
+    for nan_as_neg_inf, expected_key in (
+        (False, mtp_sampling._NAN_ORDERED_KEY),
+        (True, mtp_sampling._NEG_INF_ORDERED_KEY),
+    ):
+        mtp_sampling._PACK_LOCAL_ARGMAX_PAIR_KERNEL(
+            logits,
+            indices,
+            out_pair,
+            rows=2,
+            vocab_start=0,
+            nan_as_neg_inf=nan_as_neg_inf,
+            BLOCK_M=16,
+        )
+        assert pack_launch.call_args.kwargs["NAN_KEY"] == expected_key
+    assert pack_kernel.__getitem__.call_count == 2

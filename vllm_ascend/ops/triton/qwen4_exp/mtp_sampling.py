@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fused local-argmax pair packing and Tensor-Parallel reduction for MTP drafts.
+"""Fused local-argmax pair packing and Tensor-Parallel reduction for greedy argmax.
 
 Each TP rank selects a local argmax, packs ``(ordered_logit_key, global_token_id)``
 into an int32 pair, and exchanges only those pairs instead of gathering the full
 ``[rows, vocab]`` logits tensor. The reduction keeps the lowest token ID on ties
-by preferring the first (lowest-rank) shard for equal keys.
+by preferring the first (lowest-rank) shard for equal keys. Shared by target
+top-token selection and MTP draft sampling; the NaN ordering policy is selected
+per caller through ``nan_as_neg_inf``.
 """
 
 from __future__ import annotations
@@ -24,15 +26,19 @@ from vllm_ascend import envs
 from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 
 _NAN_ORDERED_KEY = 0x7FFFFFFF
+# Ordered int32 key of float32 -inf. Callers whose logits treat NaN as -inf
+# (greedy_argmax draft sampling) pass this key so an all-NaN shard loses to
+# finite candidates, matching the masked full-vocabulary argmax.
+_NEG_INF_ORDERED_KEY = -2139095041
 _ARGMAX_PAIR_BLOCK_M = 16
 
 
-def _float32_to_ordered_int32_torch(vals: torch.Tensor) -> torch.Tensor:
+def _float32_to_ordered_int32_torch(vals: torch.Tensor, nan_key: int = _NAN_ORDERED_KEY) -> torch.Tensor:
     """Encode Ascend ArgMax ordering, including NaNs and signed zero."""
     bits = vals.to(torch.float32).contiguous().view(torch.int32)
     is_nan = torch.bitwise_and(bits, 0x7FFFFFFF) > 0x7F800000
     ordered = torch.where(bits < 0, torch.bitwise_xor(bits, 0x7FFFFFFF), bits)
-    return torch.where(is_nan, torch.full_like(ordered, _NAN_ORDERED_KEY), ordered)
+    return torch.where(is_nan, torch.full_like(ordered, nan_key), ordered)
 
 
 @triton.jit(do_not_specialize=["rows", "vocab_start"])
@@ -54,8 +60,10 @@ def _pack_local_argmax_pair_kernel(
     offset = row.to(tl.int64) * logits_stride_0 + local_idx.to(tl.int64) * logits_stride_1
     val = tl.load(logits_ptr + offset, mask=mask, other=0.0).to(tl.float32)
     bits = val.to(tl.int32, bitcast=True)
-    # Match the full-vocabulary Ascend ArgMax. NaNs precede all numbers and
-    # +0.0 ranks ahead of -0.0. Equal keys keep the first shard during reduction.
+    # Match Ascend ArgMax ordering: +0.0 ranks ahead of -0.0. NaN ordering is
+    # caller-selected through NAN_KEY: target top-token selection ranks NaNs
+    # above all numbers; greedy_argmax draft sampling ranks them as -inf so an
+    # all-NaN shard loses to finite candidates. Equal keys keep the first shard.
     is_nan = (bits & 0x7FFFFFFF) > 0x7F800000
     ordered_key = tl.where(bits < 0, bits ^ 2147483647, bits)
     ordered_key = tl.where(is_nan, NAN_KEY, ordered_key)
@@ -103,12 +111,21 @@ class PackLocalArgmaxPairKernel(AscendTritonJitKernel["PackLocalArgmaxPairKernel
     class CompileKey:
         logits_dtype: torch.dtype
         row_stride_rep: int
+        nan_as_neg_inf: bool
 
-    def dispatch(self, *, logits_dtype: torch.dtype, row_stride_rep: int) -> CompileKey:
-        return self.CompileKey(logits_dtype=logits_dtype, row_stride_rep=int(row_stride_rep))
+    def dispatch(self, *, logits_dtype: torch.dtype, row_stride_rep: int, nan_as_neg_inf: bool) -> CompileKey:
+        return self.CompileKey(
+            logits_dtype=logits_dtype,
+            row_stride_rep=int(row_stride_rep),
+            nan_as_neg_inf=bool(nan_as_neg_inf),
+        )
 
     def get_warmup_keys(self, logits_dtype: torch.dtype) -> list[CompileKey]:
-        return [self.dispatch(logits_dtype=logits_dtype, row_stride_rep=rep) for rep in self._ROW_STRIDE_REPS]
+        return [
+            self.dispatch(logits_dtype=logits_dtype, row_stride_rep=rep, nan_as_neg_inf=nan_as_neg_inf)
+            for nan_as_neg_inf in (False, True)
+            for rep in self._ROW_STRIDE_REPS
+        ]
 
     def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
         stride = compile_key.row_stride_rep
@@ -118,6 +135,7 @@ class PackLocalArgmaxPairKernel(AscendTritonJitKernel["PackLocalArgmaxPairKernel
             out_pair=TritonWarmupTensor(torch.int32, shape=(1, 2)),
             rows=1,
             vocab_start=0,
+            nan_as_neg_inf=compile_key.nan_as_neg_inf,
             BLOCK_M=_ARGMAX_PAIR_BLOCK_M,
         )
 
@@ -130,6 +148,7 @@ class PackLocalArgmaxPairKernel(AscendTritonJitKernel["PackLocalArgmaxPairKernel
         *,
         rows: int,
         vocab_start: int,
+        nan_as_neg_inf: bool = False,
         BLOCK_M: int,
     ) -> LaunchSpec:
         return (cdiv(rows, BLOCK_M),), dict(
@@ -140,7 +159,7 @@ class PackLocalArgmaxPairKernel(AscendTritonJitKernel["PackLocalArgmaxPairKernel
             logits_stride_1=logits.stride(1),
             rows=rows,
             vocab_start=vocab_start,
-            NAN_KEY=_NAN_ORDERED_KEY,
+            NAN_KEY=_NEG_INF_ORDERED_KEY if nan_as_neg_inf else _NAN_ORDERED_KEY,
             BLOCK_M=BLOCK_M,
             num_warps=1,
         )
@@ -198,10 +217,11 @@ _REDUCE_TP_ARGMAX_PAIRS_KERNEL = ReduceTpArgmaxPairsKernel()
 def register_argmax_pair_warmup(*, tp_size: int, logits_dtypes: Iterable[torch.dtype]) -> int:
     """Register packed TP argmax pair kernels with the active warmup registry.
 
-    ``AscendLogitsProcessor.get_top_tokens`` uses both kernels for standard
-    vocabulary-parallel heads with TP > 1, so one pack variant per runtime
-    logits dtype and one reduce variant for the configured TP size cover the
-    hot path. No-op outside an active ``JitWarmupRegistry`` window.
+    ``AscendLogitsProcessor.get_top_tokens`` and the MTP draft sampling path
+    share both kernels for TP > 1, so pack variants cover each runtime logits
+    dtype, both NaN ordering policies (target argmax and greedy_argmax draft),
+    and one reduce variant covers the configured TP size. No-op outside an
+    active ``JitWarmupRegistry`` window.
     """
     tp_size = int(tp_size)
     if not HAS_TRITON or envs.VLLM_ASCEND_DISABLE_TARGET_TOP_TOKENS_PAIR or tp_size <= 1:
@@ -219,12 +239,20 @@ def pack_local_argmax_pair(
     logits: torch.Tensor,
     local_max_indices: torch.Tensor,
     vocab_start: int,
+    nan_as_neg_inf: bool = False,
 ) -> torch.Tensor:
-    """Pack per-row (ordered_logit_key_i32, global_token_id_i32) into [rows, 2] int32."""
+    """Pack per-row (ordered_logit_key_i32, global_token_id_i32) into [rows, 2] int32.
+
+    ``nan_as_neg_inf=False`` (default) ranks NaN local argmax values above all
+    numbers to match ``logits.max``/``argmax``. Pass ``True`` when the caller
+    selects through ``greedy_argmax`` (which masks NaN to -inf): a shard whose
+    selected value is still NaN then ranks as -inf and loses to finite shards.
+    """
     rows = logits.shape[0]
     out_pair = torch.empty((rows, 2), dtype=torch.int32, device=logits.device)
     if rows == 0:
         return out_pair
+    nan_as_neg_inf = bool(nan_as_neg_inf)
     if logits.device.type == "npu" and HAS_TRITON:
         _PACK_LOCAL_ARGMAX_PAIR_KERNEL(
             logits,
@@ -232,6 +260,7 @@ def pack_local_argmax_pair(
             out_pair,
             rows=rows,
             vocab_start=int(vocab_start),
+            nan_as_neg_inf=nan_as_neg_inf,
             BLOCK_M=_ARGMAX_PAIR_BLOCK_M,
         )
         return out_pair
@@ -239,7 +268,7 @@ def pack_local_argmax_pair(
     idx_i64 = local_max_indices.to(torch.int64)
     row_offsets = torch.arange(rows, device=logits.device, dtype=torch.int64) * logits.shape[-1]
     vals = logits.contiguous().reshape(-1).index_select(0, row_offsets + idx_i64).float()
-    keys = _float32_to_ordered_int32_torch(vals)
+    keys = _float32_to_ordered_int32_torch(vals, _NEG_INF_ORDERED_KEY if nan_as_neg_inf else _NAN_ORDERED_KEY)
     global_ids = idx_i64.to(torch.int32) + int(vocab_start)
     out_pair[:, 0] = keys
     out_pair[:, 1] = global_ids
@@ -250,8 +279,9 @@ def _pack_local_argmax_pair_fake(
     logits: torch.Tensor,
     local_max_indices: torch.Tensor,
     vocab_start: int,
+    nan_as_neg_inf: bool = False,
 ) -> torch.Tensor:
-    del local_max_indices, vocab_start
+    del local_max_indices, vocab_start, nan_as_neg_inf
     return torch.empty((logits.shape[0], 2), dtype=torch.int32, device=logits.device)
 
 
