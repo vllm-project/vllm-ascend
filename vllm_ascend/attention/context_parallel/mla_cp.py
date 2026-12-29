@@ -678,8 +678,13 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
                         "MLA DCP decode got current-token NoPE KV with width "
                         f"{width}, expected {self.kv_lora_rank} or {cache_rank}"
                     )
-                # Inferring the width could fold two semantic rows into one physical row.
-                if current_k_nope.numel() != num_tokens * self.num_kv_heads * width:
+                # Validate the leading dimension and element count before reshaping: view()
+                # alone could fold tokens or heads together (e.g. [1, 2, R] -> [2, 1, R]).
+                if (
+                    current_k_nope.ndim not in (2, 3)
+                    or current_k_nope.shape[0] != num_tokens
+                    or current_k_nope.numel() != num_tokens * self.num_kv_heads * width
+                ):
                     raise ValueError(
                         f"MLA DCP decode got current-token NoPE KV with shape {tuple(current_k_nope.shape)}, "
                         f"expected {num_tokens} tokens with {self.num_kv_heads} KV heads"

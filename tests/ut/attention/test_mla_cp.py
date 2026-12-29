@@ -1042,18 +1042,22 @@ def _split_decode_impl(cache_rank: int) -> AscendMlaDCPImpl:
 
 
 @pytest.mark.parametrize(
-    ("cache_rank", "current_rank"),
-    [(4, 4), (8, 4), (8, 8)],
-    ids=["unpadded", "padded-physical-cache", "already-padded-current-kv"],
+    ("cache_rank", "current_rank", "flat"),
+    [(4, 4, False), (8, 4, False), (8, 8, False), (8, 4, True)],
+    ids=["unpadded", "padded-physical-cache", "already-padded-current-kv", "flat-semantic-current-kv"],
 )
-def test_mla_dcp_split_decode_pads_padded_physical_kv_cache(monkeypatch, cache_rank, current_rank):
+def test_mla_dcp_split_decode_pads_padded_physical_kv_cache(monkeypatch, cache_rank, current_rank, flat):
     num_tokens, block_size = 2, 2
     impl = _split_decode_impl(cache_rank)
     q_nope = torch.randn(num_tokens, impl.num_heads, 4)
     q_pe = torch.randn(num_tokens, impl.num_heads, 2)
     cache_k_nope = torch.randn(3, 1, block_size, cache_rank)
     cache_k_pe = torch.randn(3, 1, block_size, 2)
-    current_k_nope = torch.nn.functional.pad(torch.randn(num_tokens, 1, 4), (0, current_rank - 4))
+    if flat:
+        # The unfused KV writer returns the semantic rank as [tokens, heads * rank].
+        current_k_nope = torch.nn.functional.pad(torch.randn(num_tokens, 4), (0, current_rank - 4))
+    else:
+        current_k_nope = torch.nn.functional.pad(torch.randn(num_tokens, 1, 4), (0, current_rank - 4))
     current_k_pe = torch.randn(num_tokens, 1, 2)
     decode = AscendMLADCPDecodeMetadata(
         input_positions=torch.arange(num_tokens),
@@ -1117,7 +1121,7 @@ def test_mla_dcp_split_decode_pads_padded_physical_kv_cache(monkeypatch, cache_r
     assert history_k.shape == (3, 1, block_size, cache_rank)
     torch.testing.assert_close(history_k, cache_k_nope)
     assert current_k.shape == (num_tokens, 1, cache_rank)
-    torch.testing.assert_close(current_k[..., :current_rank], current_k_nope)
+    torch.testing.assert_close(current_k[..., :current_rank], current_k_nope.view(num_tokens, 1, current_rank))
     assert torch.count_nonzero(current_k[..., 4:]) == 0
     # The LSE combine runs at the physical rank, and only its padding is dropped.
     assert combine.call_args.args == ("history", cache_rank)
@@ -1131,6 +1135,9 @@ def test_mla_dcp_split_decode_pads_padded_physical_kv_cache(monkeypatch, cache_r
     ("cache_rank", "current_shape", "message"),
     [
         (8, (4, 1, 4), "expected 2 tokens"),
+        (8, (1, 2, 4), "expected 2 tokens"),
+        (8, (2, 2, 4), "expected 2 tokens"),
+        (8, (2, 1, 1, 4), "expected 2 tokens"),
         (8, (2, 2, 2), "width 2, expected 4 or 8"),
         (2, (2, 1, 2), "cannot be smaller"),
     ],
