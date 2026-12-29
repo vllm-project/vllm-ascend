@@ -101,6 +101,19 @@ def test_same_shape_group_uses_one_interpolate_call(monkeypatch):
     assert calls == [4, 2]  # one batched kernel per (H, W, rh, rw) group
 
 
+def test_resize_uses_zero_copy_group_views(monkeypatch):
+    """Grouping must slice the contiguous flat buffer directly, never torch.cat."""
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("batched resize must not call torch.cat")
+
+    monkeypatch.setattr("vllm_ascend.models.qwen3_5_vl.torch.cat", forbidden)
+    stub = _StubVLModel()
+    image_input = _make_input([(56, 56, 4, 4)] * 4)
+    resized = stub._resize_images(image_input, image_input["image_grid_thw"])
+    assert len(resized) == 4
+
+
 def test_resize_preserves_input_order_for_interleaved_groups():
     """Grouping must restore the original item order, not group order."""
     stub = _StubVLModel()

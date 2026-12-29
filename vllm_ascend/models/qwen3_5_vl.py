@@ -38,8 +38,6 @@ preprocesses only the selected items, so resize/patchify/normalize run exactly
 once per item no matter how many sub-batches or capture paths consume it.
 """
 
-from collections import defaultdict
-
 import torch
 import torch.nn.functional as F
 from PIL import Image
@@ -241,30 +239,37 @@ class _AscendVLPreprocessMixin:
         kernel differs slightly from the HF/PIL one), and one cast kernel
         beats one per image inside the loop.
 
-        Images sharing both the source (H, W) and the target (rh, rw) are
-        grouped into one batched ``F.interpolate`` call. Each sample is
-        computed independently by the kernel, so the result is identical to
-        resizing them one by one while cutting kernel launches for
-        homogeneous batches (e.g. multiple requests with the same resolution).
+        Consecutive images sharing both the source (H, W) and the target
+        (rh, rw) are coalesced into one batched ``F.interpolate`` call. Since
+        the flat payload is already contiguous, each group is a zero-copy view
+        of it (no ``torch.cat``), so large images do not pay an extra copy.
+        Each sample is computed independently by the kernel, so the result is
+        bit-identical to resizing them one by one.
         """
         flat = image_input["pixel_values"].to(self.visual.device, non_blocking=True).float()
         hw_list = image_input["image_hw"].tolist()
+        grids = grid_thw.tolist()
         c, ps = self._c, self._ps
-        sizes = [c * h * w for h, w in hw_list]
-        chunks = flat.split(sizes) if sizes else []
-        groups: dict[tuple[int, int, int, int], list[tuple[int, torch.Tensor]]] = defaultdict(list)
-        for idx, (chunk, (h, w), (_, gh, gw)) in enumerate(zip(chunks, hw_list, grid_thw.tolist())):
-            groups[(h, w, gh * ps, gw * ps)].append((idx, chunk.reshape(1, c, h, w)))
-        resized: list[torch.Tensor | None] = [None] * len(chunks)
-        for (_, _, rh, rw), items in groups.items():
+        offsets = [0]
+        for h, w in hw_list:
+            offsets.append(offsets[-1] + c * h * w)
+        resized: list[torch.Tensor | None] = [None] * len(hw_list)
+        i = 0
+        while i < len(hw_list):
+            h, w = hw_list[i]
+            rh, rw = grids[i][1] * ps, grids[i][2] * ps
+            j = i + 1
+            while j < len(hw_list) and hw_list[j] == (h, w) and grids[j][1] * ps == rh and grids[j][2] * ps == rw:
+                j += 1
+            batch = flat[offsets[i] : offsets[j]].view(j - i, c, h, w)
             # bicubic + antialias reproduces HF/PIL resize (cosine sim
             # 0.999996); clamp+round replicate the original uint8
             # quantization.
-            batch = torch.cat([img for _, img in items], dim=0) if len(items) > 1 else items[0][1]
             out = F.interpolate(batch, size=[rh, rw], mode="bicubic", align_corners=False, antialias=True)
             out = out.clamp(0, 255).round()
-            for j, (idx, _) in enumerate(items):
-                resized[idx] = out[j] if len(items) > 1 else out[0]
+            for k in range(j - i):
+                resized[i + k] = out[k]
+            i = j
         return resized
 
     def _patchify_images(self, resized, grid_thw):
