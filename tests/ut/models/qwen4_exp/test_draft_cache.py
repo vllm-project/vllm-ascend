@@ -19,7 +19,7 @@ class Group:
     block_size: int = 16
 
 
-class PrivateDraftGroupingTest(unittest.TestCase):
+class DraftGroupingPolicyTest(unittest.TestCase):
     def config(self, method="mtp", model="qwen4_exp"):
         return NS(model_config=NS(hf_config=NS(model_type=model)), speculative_config=NS(method=method))
 
@@ -37,9 +37,9 @@ class PrivateDraftGroupingTest(unittest.TestCase):
                 calls.append(tuple(layers))
                 return [Group(tuple(layers), manager_config=policy)]
 
-            groups = MODULE.get_qwen4_private_draft_groups(self.config(method), configs, group_layers)
+            groups = MODULE.get_qwen4_target_and_draft_groups(self.config(method), configs, group_layers)
             self.assertEqual(calls, [("target.0",), ("draft.0", "draft.1")])
-            self.assertEqual([g.enable_kv_transfer for g in groups], [True, False])
+            self.assertEqual([g.enable_kv_transfer for g in groups], [True, method == "mtp"])
             self.assertTrue(all(g.manager_config is policy for g in groups))
             self.assertEqual([g.block_size for g in groups], [16, 16])
 
@@ -52,20 +52,24 @@ class PrivateDraftGroupingTest(unittest.TestCase):
             (self.config(model="qwen3"), {"draft.0": NS(is_draft=True)}),
             (self.config(method="dspark"), {"draft.0": NS(is_draft=True)}),
         ):
-            self.assertIsNone(MODULE.get_qwen4_private_draft_groups(config, layers, unused))
+            self.assertIsNone(MODULE.get_qwen4_target_and_draft_groups(config, layers, unused))
 
-    def test_draft_only_stage_preserves_manager_and_ownership(self):
+    def test_mtp_preserves_both_original_transfer_policies_while_dflash_remains_private(self):
         configs = {"draft.0": NS(is_draft=True)}
-        group = Group(("draft.0",))
-        actual = MODULE.get_qwen4_private_draft_groups(self.config(), configs, lambda *args: [group])
-        self.assertFalse(actual[0].enable_kv_transfer)
-        self.assertTrue(group.enable_kv_transfer)
+        for method in ("mtp", "dflash"):
+            for enabled in (False, True):
+                group = Group(("draft.0",), enable_kv_transfer=enabled)
+                actual = MODULE.get_qwen4_target_and_draft_groups(
+                    self.config(method), configs, lambda *args, group=group: [group]
+                )
+                self.assertEqual(actual[0].enable_kv_transfer, enabled if method == "mtp" else False)
+                self.assertEqual(group.enable_kv_transfer, enabled)
 
     def test_invalid_ownership_is_rejected(self):
         configs = {"draft.0": NS(is_draft=True)}
         for invalid in ([Group(("target.0",))], [], [Group(("draft.0",)), Group(("draft.0",))]):
             with self.assertRaises(ValueError):
-                MODULE.get_qwen4_private_draft_groups(self.config(), configs, lambda *args, result=invalid: result)
+                MODULE.get_qwen4_target_and_draft_groups(self.config(), configs, lambda *args, result=invalid: result)
 
 
 if __name__ == "__main__":
