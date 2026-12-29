@@ -62,7 +62,10 @@ class TestKVPPBlockViews(TestCase):
         }
         # Two adjacent kernel slots per manager page in the indexer.
         index = raw[32:].view(8, 2)
-        caches = {"main": (raw[:24].view(4, 6), raw[24:32].view(torch.float16)), "index": (index[:, :1], index[:, 1:])}
+        caches: dict[str, tuple[torch.Tensor, ...]] = {
+            "main": (raw[:24].view(4, 6), raw[24:32].view(torch.float16)),
+            "index": (index[:, :1], index[:, 1:]),
+        }
         views = block_views(raw, tuple(specs), specs, caches, 4)
         self.assertEqual([view[2].tolist() for view in views], [list(range(12, 18)), [28, 29], [40, 41, 42, 43]])
         views[-1][2].fill_(0)

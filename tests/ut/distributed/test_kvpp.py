@@ -28,7 +28,7 @@ class TestBroadcastKVPPTransport(TestCase):
 
         sender = transport(1, source)
         peer = transport(2, receiver)
-        wire = []
+        wire: list[torch.Tensor] = []
 
         def broadcast(payload, *, src, group, async_op):
             self.assertEqual(src, 9)
