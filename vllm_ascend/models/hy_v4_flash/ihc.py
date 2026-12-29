@@ -96,22 +96,17 @@ def _inverse_rms(
     # original batch reduction for any prefill rows.
     row_end = row_offset + x.shape[0]
     has_padding = row_end > batch.query_start_loc[-1]
-    default = None if all(batch.precise_decode_reqs) and not has_padding else squares.mean(-1, keepdim=True)
-    # Colocated eager decode has no auxiliary mean streams. On 32-Cube
-    # Ascend 950, power-of-two tiles preserve the single-row FP32 reduction
-    # order for width 12288. Arbitrary row counts can change DFly decisions.
+    precise_only = all(batch.precise_decode_reqs) and not has_padding
+    default = None if precise_only else squares.mean(-1, keepdim=True)
+
+    # Use power-of-two tiles to match single-row rounding during eager decode.
     if (
-        not mean_workers
-        and default is None
+        precise_only
+        and not mean_workers
         and getattr(batch, "eager_prompt_tokens_cpu", None) is not None
-        and is_decode_batch(batch)
         and squares.device.type == "npu"
-        and squares.dtype == torch.float32
-        and squares.ndim == 2
-        and squares.shape[1] == 12288
         and squares.is_contiguous()
         and is_950()
-        and torch.npu.get_device_properties(squares.device).cube_core_num == 32
     ):
         means = torch.empty((squares.shape[0], 1), dtype=squares.dtype, device=squares.device)
         start = 0

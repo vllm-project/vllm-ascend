@@ -68,10 +68,10 @@ def test_ihc_rms_uses_global_query_boundaries_on_sequence_shards(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "cores, eager, rows, tiles",
-    [(32, True, 24, [16, 8]), (32, True, 71, [64, 4, 2, 1]), (28, True, 6, []), (32, False, 6, [])],
+    "eager, rows, tiles",
+    [(True, 6, [4, 2]), (True, 24, [16, 8]), (True, 71, [64, 4, 2, 1]), (False, 6, [])],
 )
-def test_ihc_mean_tiles_only_for_supported_eager_decode(monkeypatch, cores, eager, rows, tiles):
+def test_ihc_mean_tiles_only_for_eager_decode(monkeypatch, eager, rows, tiles):
     batch = SimpleNamespace(
         query_start_loc=(0, rows),
         precise_decode_reqs=(True,),
@@ -80,7 +80,6 @@ def test_ihc_mean_tiles_only_for_supported_eager_decode(monkeypatch, cores, eage
     )
     monkeypatch.setattr(ihc, "get_flash_attention_metadata", lambda _: batch)
     monkeypatch.setattr(ihc, "is_950", lambda: True)
-    monkeypatch.setattr(torch.npu, "get_device_properties", lambda _: SimpleNamespace(cube_core_num=cores))
     x = torch.ones(rows, 12288).as_subclass(NpuTensor)
     with (
         patch.object(torch, "empty", return_value=torch.empty(rows, 1)),
