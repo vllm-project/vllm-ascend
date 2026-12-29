@@ -27,18 +27,26 @@ and documentation examples and links together.
 
 ## GDN RecoverSSM adapter
 
-The adapter exposes the same Verify and Commit entry points for Triton and
-TileLang. It registers warmup after KV cache initialization and loads the
-TileLang operator package only when the selected backend requires it.
-The adapter reuses the Qwen4 GDN target selector for warmup, Verify and
-Commit. Without TileLang, MTP1 through MTP3 skip TileLang warmup and use
-Triton for both Verify and Commit. Other models and draft counts retain Triton.
+The adapter selects the backend for warmup, Verify and Commit after KV cache
+initialization. Qwen4 retains its MTP1-3 dispatch. For Qwen3.6-35B on A5,
+enable `--use-replayssm --mamba-ssm-cache-dtype bfloat16` with BF16 activations
+and TileLang installed. The target supports one to seven draft tokens from
+MTP or DFlash2. To verify seven DFlash2 drafts, use a compatible
+`DFlash2DraftModel` checkpoint and the following speculative configuration.
 
-With TileLang on supported hardware, MTP1 through MTP3 use Chunked Verify
-for eligible BF16 inputs. The adapter checks the actual Q/K and checkpoint
-views and selects Triton Recurrent Verify for other supported layouts.
-Commit is selected independently. MTP1 and MTP2 use TileLang Commit for
-BF16 checkpoints and Triton for FP32. MTP3 uses TileLang Commit for both.
+```bash
+--speculative-config '{"method":"dflash","model":"<draft-checkpoint>","num_speculative_tokens":7}'
+```
+
+The current token plus seven drafts occupy eight target positions, even when
+a request supplies fewer drafts. The target uses Chunked Verify. An eight-position
+window uses SIMD state replay and separate convolution compaction for
+compatible BF16 caches with prefix caching enabled or disabled. A crossing
+request saves its page boundary within the same state kernel. Windows of
+five to seven positions retain the fused generic Commit. Windows above four require two value heads per key head.
+Other head ratios for these windows retain Triton. The worker warms the
+actual metadata groups and cache layouts before ACL Graph capture.
+The draft model keeps its own attention backend and query layout.
 
 The [attention context](../../attention/recoverssm_gdn.py) owns the layer
 caches, plan storage and shared address tables. The adapter registers warmup
