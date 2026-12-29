@@ -20,18 +20,25 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import torch.nn.functional as F
 from torch._dynamo.backends.common import aot_autograd
 from vllm.config.vllm import set_current_vllm_config
 from vllm.forward_context import ForwardContext, override_forward_context
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
 from vllm_ascend.distributed import parallel_state
+from vllm_ascend.ops import vocab_parallel_embedding as vocab_module
 from vllm_ascend.ops.vocab_parallel_embedding import (
     AscendLogitsProcessor,
     AscendParallelLMHead,
+    AscendUnquantizedEmbeddingMethod,
     AscendVocabParallelEmbedding,
     VocabParallelMode,
     _resolve_vocab_parallel_plan,
+    _should_trans_lm_head_nz,
 )
+
+HAS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
 
 
 @pytest.mark.parametrize(
@@ -544,10 +551,14 @@ def _composed_lmhead(monkeypatch, lmtp_rank, lmtp_world, tp_rank, tp_world):
     )
 
 
-def test_composed_lmhead_shards_tile_padded_vocabulary(monkeypatch):
+@pytest.mark.parametrize("dense", [True, False])
+def test_composed_lmhead_shards_tile_padded_vocabulary(monkeypatch, dense):
     """The composed (finegrained x TP) encoding shards the vocabulary over the
     TP-outer / fine-grained-inner grid: every tp_rank x lmtp_rank combination
     gets a unique shard that tiles the padded vocabulary evenly."""
+    monkeypatch.setattr(
+        "vllm_ascend.ops.vocab_parallel_embedding.supports_dense_decode_optimizations", lambda config: dense
+    )
     heads = [_composed_lmhead(monkeypatch, lmtp_rank, 2, tp_rank, 2) for tp_rank in range(2) for lmtp_rank in range(2)]
 
     # shard ranks are unique, consecutive, and drive an even vocab split.
@@ -562,6 +573,7 @@ def test_composed_lmhead_shards_tile_padded_vocabulary(monkeypatch):
     assert org_spans[0][0] == 0
     assert all(org_spans[i][1] == org_spans[i + 1][0] for i in range(len(org_spans) - 1))
     assert org_spans[-1][1] == heads[0].org_vocab_size_padded
+    assert all(isinstance(head.quant_method, AscendUnquantizedEmbeddingMethod) is dense for head in heads)
 
 
 @pytest.mark.parametrize(
@@ -960,3 +972,54 @@ def test_tied_embedding_uses_lmhead_exchange(monkeypatch):
         processor = AscendLogitsProcessor(vocab_size=8)
         logits = processor._get_logits(torch.ones(1, 2), layer)
     assert logits.shape == (1, 8)
+
+
+def _make_fake_lm_head(shape=(64, 64), dtype=torch.bfloat16, *, is_tied=False, skip_nz=False):
+    layer = object.__new__(ParallelLMHead)
+    torch.nn.Module.__init__(layer)
+    layer.weight = torch.nn.Parameter(torch.randn(*shape, dtype=dtype))
+    layer._is_tied_weight, layer.skip_weight_nz_conversion = is_tied, skip_nz
+    return layer
+
+
+def test_should_trans_lm_head_nz_guards():
+    layer = _make_fake_lm_head()
+    cases = (
+        (_make_fake_lm_head(is_tied=True), 2, False, False),
+        (layer, 2, True, False),
+        (_make_fake_lm_head(skip_nz=True), 2, False, False),
+        (_make_fake_lm_head((20, 64)), 2, False, False),
+        (layer, 1, False, False),
+        (layer, 2, False, True),
+    )
+    for candidate, nz_mode, tied, expected in cases:
+        with (
+            patch.object(vocab_module, "get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=nz_mode)),
+            patch.object(vocab_module, "_config_has_tied_word_embeddings", return_value=tied),
+        ):
+            assert _should_trans_lm_head_nz(candidate) is expected
+
+
+@pytest.mark.skipif(not HAS_NPU, reason="Requires NPU")
+def test_lm_head_nz_conversion_idempotency_and_reload():
+    import torch_npu
+
+    from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
+
+    layer = _make_fake_lm_head((256, 128))
+    layer.weight = torch.nn.Parameter(layer.weight.to(device="npu"))
+    x = torch.randn(8, 128, dtype=torch.bfloat16, device="npu")
+    expected_logits = F.linear(x, layer.weight)
+    method, nz2 = AscendUnquantizedEmbeddingMethod(), SimpleNamespace(weight_nz_mode=2)
+    with (
+        patch("vllm_ascend.utils.get_ascend_config", return_value=nz2),
+        patch.object(vocab_module, "get_ascend_config", return_value=nz2),
+        patch.object(vocab_module, "_config_has_tied_word_embeddings", return_value=False),
+    ):
+        method.process_weights_after_loading(layer)
+        nz_ptr = layer.weight.data.data_ptr()
+        assert int(torch_npu.get_npu_format(layer.weight.data)) == ACL_FORMAT_FRACTAL_NZ
+        torch.testing.assert_close(F.linear(x, layer.weight), expected_logits)
+        method.process_weights_after_loading(layer)
+        assert layer.weight.data.data_ptr() == nz_ptr
+        torch.testing.assert_close(F.linear(x, layer.weight), expected_logits)

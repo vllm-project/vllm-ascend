@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -6,13 +7,17 @@ from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 
+from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.ops import layernorm as ascend_layernorm
 from vllm_ascend.ops.layernorm import (
     AscendFusedRMSNormGated,
+    AscendGemmaRMSNorm,
     AscendRMSNorm,
     AscendRMSNormGated,
     LayerNormFn,
+    gemma_weight_plus_one,
 )
+from vllm_ascend.ops.triton import layernorm_gated as ascend_layernorm_gated
 from vllm_ascend.ops.triton.kda.kda import rms_norm_gated
 from vllm_ascend.utils import enable_custom_op, vllm_version_is
 
@@ -42,6 +47,15 @@ def default_vllm_config():
 
     with set_current_vllm_config(mock_config):
         yield mock_config
+
+
+@pytest.fixture
+def gdn_3d_norm_enabled(default_vllm_config):
+    default_vllm_config.model_config.hf_text_config.model_type = "qwen3_5_text"
+    profile = MagicMock()
+    profile.supports.side_effect = lambda capability: capability is HardwareCapability.GDN_GATED_RMSNORM_3D
+    with patch("vllm_ascend.ops.layernorm.get_current_hardware_profile", return_value=profile):
+        yield profile
 
 
 def test_RMSNorm_supports_quant_config_without_quant_description(default_vllm_config):
@@ -201,7 +215,7 @@ def test_RMSNormGated_forwards_activation(default_vllm_config, activation):
     assert apply.call_args.args[-2:] == (activation, None)
 
 
-def test_RMSNormGated_writes_directly_to_output(default_vllm_config):
+def test_RMSNormGated_writes_directly_to_output(default_vllm_config, gdn_3d_norm_enabled):
     layer = AscendRMSNormGated(
         hidden_size=8,
         eps=1e-6,
@@ -216,10 +230,10 @@ def test_RMSNormGated_writes_directly_to_output(default_vllm_config):
 
     def write_out(*args, out, **kwargs):
         out.fill_(1.0)
-        return out, None, None
+        return out
 
     with patch(
-        "vllm_ascend.ops.layernorm.layer_norm_fwd_npu",
+        "vllm_ascend.ops.layernorm.layer_norm_fwd_3d_npu",
         side_effect=write_out,
     ) as npu_kernel:
         actual = layer.forward_oot(x, z, out=out)
@@ -385,3 +399,113 @@ def test_ascend_rms_norm_residual_uses_fused_op_when_custom_ops_enabled(
     mock_native.assert_not_called()
     assert torch.allclose(out_x, 2 * x)
     assert torch.allclose(out_residual, 2 * residual)
+
+
+@pytest.fixture
+def gemma_weight_cache_enabled(default_vllm_config):
+    default_vllm_config.model_config.hf_text_config.model_type = "qwen3_5_text"
+    with patch("vllm_ascend.ops.layernorm.DeviceOperator.gemma_rms_norm_uses_weight_plus_one", True):
+        yield
+
+
+def test_gemma_weight_plus_one_cache_lifecycle(default_vllm_config, gemma_weight_cache_enabled):
+    norm = AscendGemmaRMSNorm(16)
+    weight = torch.randn(16)
+    norm.weight.weight_loader(norm.weight, weight)
+    cached = gemma_weight_plus_one(norm)
+    pointer = cached.data_ptr()
+    torch.testing.assert_close(cached, 1.0 + weight)
+    norm.weight.data.copy_(torch.full_like(norm.weight, 3.0))
+    norm._ascend_refresh_after_weight_update()
+    torch.testing.assert_close(cached, torch.full((16,), 4.0))
+    assert gemma_weight_plus_one(norm).data_ptr() == pointer
+    with torch.no_grad():
+        norm.weight.add_(1.0)
+    torch.testing.assert_close(gemma_weight_plus_one(norm), torch.full((16,), 5.0))
+    assert gemma_weight_plus_one(norm).data_ptr() == pointer
+    compiled = torch.compile(gemma_weight_plus_one, backend="eager", fullgraph=True)
+    torch.testing.assert_close(compiled(norm), torch.full((16,), 5.0))
+    x = torch.randn(2, 16)
+    fake_rms = MagicMock(return_value=(x * 2, None))
+    with patch("torch_npu.npu_rms_norm", fake_rms, create=True):
+        assert torch.equal(norm.forward_oot(x), x * 2)
+    assert fake_rms.call_args[0][1].data_ptr() == pointer
+    with patch("vllm_ascend.ops.layernorm.DeviceOperator.gemma_rms_norm_uses_weight_plus_one", False):
+        assert not hasattr(AscendGemmaRMSNorm(8), "_gemma_weight_plus_one_cache")
+
+
+def test_rms_norm_gated_3d_dispatch_and_fallback(default_vllm_config, gdn_3d_norm_enabled):
+    layer = AscendRMSNormGated(hidden_size=8, eps=1e-6, norm_before_gate=True, activation="swish")
+    x, z, expected = torch.randn(2, 3, 8), torch.randn(2, 3, 8), torch.empty(2, 3, 8)
+    with patch("torch.ops.vllm.triton_layer_norm_gated_3d", return_value=expected) as op:
+        assert layer.forward_oot(x, z) is expected
+    op.assert_called_once_with(x, layer.weight, z, layer.eps, True, "swish")
+    profile = MagicMock()
+    profile.supports.return_value = False
+    with (
+        patch("vllm_ascend.ops.layernorm.get_current_hardware_profile", return_value=profile),
+        patch("vllm_ascend.ops.layernorm.layer_norm_fwd_3d_npu") as npu_3d_kernel,
+        patch.object(LayerNormFn, "apply", return_value=expected) as apply,
+    ):
+        fallback = AscendRMSNormGated(hidden_size=8, eps=1e-6, norm_before_gate=True, activation="swish")
+        assert fallback.forward_oot(x, z, out=expected) is expected
+    profile.supports.assert_called_once_with(HardwareCapability.GDN_GATED_RMSNORM_3D)
+    npu_3d_kernel.assert_not_called()
+    apply.assert_called_once()
+
+
+def test_3d_gated_norm_ub_budget_detects_a5_usable_ub(monkeypatch):
+    ub = SimpleNamespace(ub_size_in_kbytes_for_arch=lambda _: 256)
+    target = SimpleNamespace(arch="Ascend950DT_9582")
+    triton = SimpleNamespace(
+        backends=SimpleNamespace(ascend=SimpleNamespace(utils=ub)),
+        runtime=SimpleNamespace(driver=SimpleNamespace(active=SimpleNamespace(get_current_target=lambda: target))),
+    )
+    monkeypatch.setattr(ascend_layernorm_gated, "triton", triton)
+    assert ascend_layernorm_gated._get_ub_budget_bytes() == 248 * 1024
+    assert ascend_layernorm_gated._select_flat_block_h(48, 128, ub_bytes=248 * 1024) == 48
+    assert ascend_layernorm_gated._select_flat_block_h(48, 128, ub_bytes=128 * 1024) == 24
+    triton.runtime.driver.active.get_current_target = lambda: SimpleNamespace(arch="Ascend910B1")
+    with patch.object(ascend_layernorm_gated, "get_ub_size_bytes", return_value=192 * 1024):
+        assert ascend_layernorm_gated._get_ub_budget_bytes() == 192 * 1024
+
+
+@pytest.mark.parametrize(
+    "target_type,draft_type,architectures,expected",
+    [
+        ("qwen3_5_moe_text", None, None, False),
+        ("qwen3_5_text", "qwen3_5_moe_text", None, False),
+        ("qwen3_5_text", None, None, False),
+        ("qwen3_next", "qwen3_5_text", None, True),
+        ("qwen3_5_text", "qwen3_5_mtp", ["Qwen3_5MTP"], True),
+        ("qwen3_5_text", "qwen3_5_mtp", ["Qwen3_5MoeMTP"], False),
+        ("qwen3_5_text", "qwen3_5_mtp", None, False),
+    ],
+)
+def test_draft_decode_scope(
+    default_vllm_config,
+    gemma_weight_cache_enabled,
+    gdn_3d_norm_enabled,
+    target_type,
+    draft_type,
+    architectures,
+    expected,
+):
+    from vllm_ascend.ascend_config import draft_config_context
+    from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
+    from vllm_ascend.models.qwen3_5_config import supports_dense_decode_optimizations as enabled
+
+    config = default_vllm_config
+    config.model_config.hf_text_config.model_type = target_type
+    draft = SimpleNamespace(hf_text_config=SimpleNamespace(model_type=draft_type, architectures=architectures))
+    target = target_type == "qwen3_5_text"
+    config.speculative_config = None
+    with mrv2_draft_routing_context(SimpleNamespace(model_config=draft)):
+        assert enabled(config) is expected == hasattr(AscendGemmaRMSNorm(8), "_gemma_weight_plus_one_cache")
+        assert AscendRMSNormGated(8)._use_3d_gated_norm is expected
+        assert enabled(config, draft=False) is target
+    with draft_config_context():
+        assert not enabled(config)
+        config.speculative_config = SimpleNamespace(draft_model_config=draft)
+        assert enabled(config) is expected
+    assert enabled(config, draft=True) is expected and enabled(config) is target

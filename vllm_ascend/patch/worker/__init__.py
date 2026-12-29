@@ -18,7 +18,7 @@
 from vllm.triton_utils import HAS_TRITON
 
 import vllm_ascend.patch.worker.patch_worker_profiler  # noqa
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 
 # The platform hook registers NPU Triton overrides with the vLLM dispatcher
 # through vllm_ascend/triton_kernel_overrides.py.
@@ -32,6 +32,10 @@ import vllm_ascend.patch.worker.patch_dummy_weight  # noqa
 import vllm_ascend.patch.worker.patch_encoder_budget  # noqa
 import vllm_ascend.patch.worker.patch_mamba_utils  # noqa
 import vllm_ascend.patch.worker.patch_step3p5  # noqa
+
+# SwiGLU + MXFP8 fusion requires MXFP8 weight-format support (A5).
+if get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP8):
+    import vllm_ascend.patch.worker.patch_ops_fusion  # noqa
 
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
     import vllm_ascend.patch.worker.patch_qwen3_5  # noqa

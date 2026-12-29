@@ -349,6 +349,7 @@ def test_batched_spec_group_reuses_view_with_current_table(mamba_cache_mode):
     draft_count = 3
     owner, other, reference = [
         _make_builder(
+            use_dense_decode=True,
             device=torch.device("cpu"),
             num_heads=32,
             num_speculative_tokens=3,
@@ -390,7 +391,9 @@ def test_batched_spec_group_reuses_view_with_current_table(mamba_cache_mode):
         assert updates[0][0] is (other.mamba_aligned_state_indices if mamba_cache_mode == "align" else table)
         owner.graph_state_updater.apply(updates)
         _assert_reused_gdn_metadata_matches(actual, expected)
-        assert actual.spec_decode_metadata.spec_causal_conv1d.cache_indices is actual.spec_state_indices_tensor
+        conv_indices = actual.spec_decode_metadata.spec_causal_conv1d.cache_indices
+        assert conv_indices.ndim == 1 and conv_indices.is_contiguous()
+        assert torch.equal(conv_indices, actual.spec_state_indices_tensor[:, 0])
         assert actual.spec_decode_metadata.actual_seq_lengths is source.spec_decode_metadata.actual_seq_lengths
         assert actual.spec_decode_metadata is not source.spec_decode_metadata
         assert torch.all(actual.spec_state_indices_tensor[count:] == owner._SPEC_GRAPH_PAD_SLOT_ID)
@@ -927,6 +930,7 @@ def test_kimi_recoverssm_does_not_inherit_glm_pcp_buffers():
 
 def _make_builder(
     *,
+    use_dense_decode: bool = False,
     device: torch.device,
     num_heads: int,
     num_speculative_tokens: int,
@@ -956,6 +960,8 @@ def _make_builder(
         vllm_config.compilation_config.static_forward_context["layer0"] = SimpleNamespace(
             use_contiguous_conv_indices=True, use_shared_conv_output=True, local_projection_size=8
         )
+    if use_dense_decode:
+        vllm_config.compilation_config.static_forward_context["layer0"] = SimpleNamespace(use_dense_decode=True)
     builder = builder_cls(spec, ["layer0"], vllm_config, device)
     if builder_cls is KimiKDAHostMetadataBuilder:
         builder.compilation_config.static_forward_context["layer0"] = SimpleNamespace(use_contiguous_conv_indices=True)
@@ -1945,6 +1951,10 @@ def test_gdn_verification_width_on_prefill_only_node():
 def test_adaptive_mixed_batch_rejects_cpu_fused_layout():
     builder = AscendGDNHostMetadataBuilder.__new__(AscendGDNHostMetadataBuilder)
     builder._spec_conv_indices = torch.empty(3, dtype=torch.int32)
+    builder._conv_layer_name = "layer0"
+    builder.compilation_config = SimpleNamespace(
+        static_forward_context={"layer0": SimpleNamespace(use_contiguous_conv_indices=True)}
+    )
     builder.vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(enable_prefix_caching=True, mamba_cache_mode="align")
     )
@@ -2000,6 +2010,7 @@ def test_spec_conv1d_args_use_device_cache_and_accepted_tokens():
         dtype=torch.int32,
     )
     builder = _make_builder(
+        use_dense_decode=True,
         device=torch.device("cpu"),
         num_heads=32,
         num_speculative_tokens=3,
@@ -2016,9 +2027,11 @@ def test_spec_conv1d_args_use_device_cache_and_accepted_tokens():
     spec_conv1d_meta = attn_metadata.spec_decode_metadata.spec_causal_conv1d
     query_start_loc = spec_conv1d_meta.query_start_loc
     assert torch.equal(query_start_loc, torch.tensor([0, 4, 8], dtype=torch.int32))
+    assert spec_conv1d_meta.cache_indices.ndim == 1
+    assert spec_conv1d_meta.cache_indices.is_contiguous()
     assert torch.equal(
         spec_conv1d_meta.cache_indices,
-        torch.tensor([[10, 11, 12, 13], [20, 21, 22, 23]], dtype=torch.int32),
+        torch.tensor([10, 20], dtype=torch.int32),
     )
     assert torch.equal(spec_conv1d_meta.num_accepted_tokens, num_accepted_tokens)
     assert torch.equal(
@@ -2043,6 +2056,7 @@ def test_full_graph_spec_conv1d_args_keep_request_granularity():
         dtype=torch.int32,
     )
     builder = _make_builder(
+        use_dense_decode=True,
         device=torch.device("cpu"),
         num_heads=32,
         num_speculative_tokens=3,
@@ -2061,8 +2075,8 @@ def test_full_graph_spec_conv1d_args_keep_request_granularity():
     query_start_loc = spec_conv1d_meta.query_start_loc
     assert torch.equal(query_start_loc, torch.tensor([0, 4, 8, 12], dtype=torch.int32))
     assert query_start_loc.numel() == batch_spec.batch_size + 1
-    assert spec_conv1d_meta.cache_indices.shape == (batch_spec.batch_size, 4)
-    assert torch.equal(spec_conv1d_meta.cache_indices[:, 0], torch.tensor([10, 20, 30], dtype=torch.int32))
+    assert spec_conv1d_meta.cache_indices.shape == (batch_spec.batch_size,)
+    assert torch.equal(spec_conv1d_meta.cache_indices, torch.tensor([10, 20, 30], dtype=torch.int32))
     assert torch.equal(spec_conv1d_meta.num_accepted_tokens, num_accepted_tokens)
     assert torch.equal(
         attn_metadata.spec_decode_metadata.actual_seq_lengths,
@@ -2513,6 +2527,7 @@ def test_full_graph_without_runtime_spec_resets_captured_spec_inputs(builder_cls
         dtype=torch.int32,
     )
     builder = _make_builder(
+        use_dense_decode=True,
         device=torch.device("cpu"),
         num_heads=32,
         num_speculative_tokens=3,
@@ -2564,7 +2579,7 @@ def test_full_graph_without_runtime_spec_resets_captured_spec_inputs(builder_cls
 
     assert replay_metadata.spec_sequence_masks is None
     assert replay_metadata.spec_decode_metadata is None
-    expected_shape = (4,) if builder_cls is AscendGDNHostMetadataBuilder else (4, 4)
+    expected_shape = (4,)
     assert torch.equal(
         captured_conv1d_metadata.cache_indices,
         torch.full(expected_shape, PAD_SLOT_ID, dtype=torch.int32),
@@ -2684,6 +2699,7 @@ def test_full_graph_non_spec_metadata_nulls_padded_state_indices(
 @pytest.mark.parametrize("spec", [False, True])
 def test_graph_attaches_once_after_padding_and_reuses_final_buffers(builder_cls, spec):
     builder = _make_builder(
+        use_dense_decode=True,
         device=torch.device("cpu"),
         num_heads=32,
         num_speculative_tokens=3,
@@ -2750,7 +2766,20 @@ def test_graph_attaches_once_after_padding_and_reuses_final_buffers(builder_cls,
                 continue
             conv = metadata.non_spec_decode_metadata.causal_conv1d
             actual_lengths = metadata.non_spec_decode_metadata.actual_seq_lengths
-        assert conv.cache_indices.data_ptr() == state_buffer.data_ptr()
+        if is_common:
+            assert conv.cache_indices.ndim == 1 and conv.cache_indices.is_contiguous()
+            if state_buffer.ndim == 1:
+                # Already-contiguous 1-D indices keep the zero-copy fast path.
+                assert conv.cache_indices.data_ptr() == state_buffer.data_ptr()
+                expected_indices = state_buffer[: conv.cache_indices.numel()]
+            else:
+                assert conv.cache_indices.data_ptr() != state_buffer.data_ptr()
+                expected_indices = state_buffer[: conv.cache_indices.numel(), 0]
+            assert torch.equal(conv.cache_indices, expected_indices)
+        else:
+            # The 310P builder bypasses common-kernel 1-D conv indices.
+            assert conv.cache_indices.ndim == 2
+            assert conv.cache_indices.data_ptr() == state_buffer.data_ptr()
         assert conv.query_start_loc.data_ptr() == query_buffer.data_ptr()
         assert conv.query_start_loc.tolist() == [i * width for i in range(count + 1)] + [count * width] * (4 - count)
         pointers.append((conv.cache_indices.data_ptr(), conv.query_start_loc.data_ptr()))
@@ -2822,6 +2851,7 @@ def test_prefill_builds_only_consumed_kernel_metadata(builder_cls, mixed_spec):
 @pytest.mark.parametrize("explicit_request_count", [False, True])
 def test_spec_graph_fia_padding_refreshes_captured_buffers(live_requests, explicit_request_count):
     builder = _make_builder(
+        use_dense_decode=True,
         device=torch.device("cpu"),
         num_heads=32,
         num_speculative_tokens=7,
@@ -2859,9 +2889,9 @@ def test_spec_graph_fia_padding_refreshes_captured_buffers(live_requests, explic
         actual.num_accepted_tokens.data_ptr(),
     ]
     assert stable.query_start_loc.tolist() == [0, 8, 8 * live_requests]
-    assert stable.cache_indices[0].tolist() == list(range(30, 38))
-    if live_requests == 1:
-        assert torch.all(stable.cache_indices[1] == NULL_BLOCK_ID)
+    expected_conv = [30, 38][:live_requests] + [NULL_BLOCK_ID] * (2 - live_requests)
+    assert stable.cache_indices.ndim == 1
+    assert stable.cache_indices.tolist() == expected_conv
     assert replay.query_start_loc_cpu.tolist() == [0, 8, 16]
     assert replay.num_actual_tokens == 16
 
@@ -2885,6 +2915,7 @@ def test_spec_graph_real_prefill_is_not_treated_as_padding():
 def test_host_conv_indices_are_shared_and_refreshed(monkeypatch):
     _patch_missing_runtime_cdiv(monkeypatch)
     builder = _make_builder(
+        use_dense_decode=True,
         device=torch.device("cpu"),
         num_heads=32,
         num_speculative_tokens=0,
@@ -2892,20 +2923,21 @@ def test_host_conv_indices_are_shared_and_refreshed(monkeypatch):
     )
     common = create_common_attn_metadata(BatchSpec([5, 12], [1, 8]), 16, torch.device("cpu"))
     common.block_table_tensor = torch.tensor([[10, 11], [20, 21]], dtype=torch.int32)
-    unmarked = builder.build(0, common).non_spec_prefill_metadata.causal_conv1d.cache_indices
-    assert unmarked.data_ptr() == common.block_table_tensor.data_ptr()
-    builder.compilation_config.static_forward_context = {
-        "layer0": SimpleNamespace(use_contiguous_conv_indices=True),
-    }
     metadata = builder.build(0, common)
     indices = metadata.non_spec_prefill_metadata.causal_conv1d.cache_indices
     assert indices.is_contiguous()
     assert indices.tolist() == [10, 20]
+    assert indices.data_ptr() != common.block_table_tensor.data_ptr()
+    assert indices.data_ptr() == builder._non_spec_conv_indices.data_ptr()
     assert indices.data_ptr() == metadata.non_spec_decode_metadata.causal_conv1d.cache_indices.data_ptr()
     common.block_table_tensor.add_(30)
     refreshed = builder.build(0, common).non_spec_prefill_metadata.causal_conv1d.cache_indices
     assert refreshed.data_ptr() == indices.data_ptr()
     assert indices.tolist() == [40, 50]
+    assert not builder._host_fused_metadata_enabled()
+    for attr in ("use_contiguous_conv_indices", "use_host_fused_metadata"):
+        builder.compilation_config.static_forward_context = {"layer0": SimpleNamespace(**{attr: True})}
+        assert builder._host_fused_metadata_enabled()
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])

@@ -23,7 +23,11 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation, as_quantized_activation
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    as_quantized_activation,
+    expose_input_quant_key,
+)
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.utils import replace_parameter
@@ -31,6 +35,7 @@ from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import WeightFormat
+from vllm_ascend.models.qwen3_5_config import supports_dense_decode_optimizations
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
@@ -111,6 +116,7 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
     def __init__(self):
         require_mx_weight_format(WeightFormat.MXFP8)
         vllm_config = get_current_vllm_config()
+        self.use_dense_decode = supports_dense_decode_optimizations(vllm_config)
         quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
         self.group_size = quant_description.get("group_size", 32)
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
@@ -375,6 +381,17 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
 
         layer.weight.data = layer._mxfp8_weight_buf
         layer.weight_scale.data = layer._mxfp8_scale_buf
+
+        if self.use_dense_decode:
+            if (
+                not any(layer.mxfp8_tp_padding)
+                and getattr(layer, "custom_op", None) is None
+                and getattr(layer, "input_is_parallel", True) is True
+            ):
+                expose_input_quant_key(layer, self)
+            elif getattr(layer, "_input_quant_key", None) == kMxfp8Dynamic:
+                # A reload may introduce padding or a consumer that needs dense input.
+                del layer._input_quant_key
 
         # Mark post-load processing complete
         layer._already_called_process_weights_after_loading = True

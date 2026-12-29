@@ -8,12 +8,20 @@ from types import SimpleNamespace
 import pytest
 import torch
 from einops import rearrange
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+
+from vllm_ascend.device.hardware_profile import HardwareCapability
 
 ROOT = Path(__file__).resolve().parents[3]
 SOURCE = ROOT / "vllm_ascend/ops/triton/fla/fused_gdn_prepare.py"
 # Load Python dispatch without importing NPU-only registrations. Hardware tests
 # exercise the real registered operator and Triton kernel separately.
-ns = {"torch": torch}
+ns = {
+    "torch": torch,
+    "HardwareCapability": HardwareCapability,
+    "get_current_hardware_profile": lambda: SimpleNamespace(supports=lambda _: False),
+}
 for node in ast.parse(SOURCE.read_text()).body:
     if (
         isinstance(node, ast.Assign)
@@ -23,6 +31,7 @@ for node in ast.parse(SOURCE.read_text()).body:
         in (
             "supports_gdn_prepare",
             "_prepare_fake",
+            "_wide_prepare_tile_supported",
             "_prepare_config",
             "_prepare",
         )
@@ -137,10 +146,8 @@ def launch(monkeypatch):
     node.returns = None
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE), "exec"), ns)
 
-    def launch_wrapper(qkv, b, a, core, x, ba, tokens, width, heads, core_width):
-        ns["__call__"](
-            SimpleNamespace(kernel=Kernel(), _warming=False), qkv, b, a, core, x, ba, tokens, width, heads, core_width
-        )
+    def launch_wrapper(*args):
+        ns["__call__"](SimpleNamespace(kernel=Kernel(), _warming=False), *args)
 
     monkeypatch.setitem(ns, "_GDN_PREPARE_KERNEL", launch_wrapper)
     monkeypatch.setitem(
@@ -166,8 +173,18 @@ def test_launcher_grid_strides_and_empty_batch(launch, tokens):
     assert tiles == {"BLOCK_ROWS": rows, "BLOCK_COLS": 8192, "BLOCK_CORE": 4096, "BLOCK_HEADS": 32}
 
 
-@pytest.mark.parametrize("tokens,replicated", [(1, False), (4, False), (1024, False), (1025, False), (1024, True)])
-def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
+@pytest.mark.parametrize(
+    "tokens,replicated,quantized",
+    [
+        (1, False, False),
+        (4, False, False),
+        (1024, False, False),
+        (1025, False, False),
+        (1024, True, False),
+        (4, False, True),
+    ],
+)
+def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated, quantized):
     source = (ROOT / "vllm_ascend/attention/gdn.py").read_text()
     cls = next(
         n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == "AscendGatedDeltaNetAttention"
@@ -179,8 +196,9 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
         ba = ba.repeat(1, 2)
     original_x, original_ba = x.clone(), ba.clone()
 
-    def fused(x, ba, width, heads, dim):
-        qkv, b, a, core = ns["_prepare"](x, ba, width, heads, dim)
+    def fused(x, ba, width, heads, dim, allow_wide_tile=False):
+        assert allow_wide_tile is layer.use_dense_decode
+        qkv, b, a, core = ns["_prepare"](x, ba, width, heads, dim, allow_wide_tile)
         return qkv, x[:, width:].reshape(tokens, heads, dim), b, a, core
 
     def core(qkv, b, a, z, out, prefix, flag):
@@ -198,10 +216,13 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
         "rearrange": rearrange,
         "supports_gdn_prepare": supports,
         "fla_fused_gdn_prepare": fused,
+        "QuantizedActivation": QuantizedActivation,
+        "_maybe_quantize_gdn_input": lambda _layer, hidden: hidden,
         "get_forward_context": lambda: SimpleNamespace(attn_metadata={}),
     }
     exec(compile(ast.Module(body=[node], type_ignores=[]), "gdn.py", "exec"), scope)
     layer = SimpleNamespace(
+        use_dense_decode=quantized,
         out_proj=lambda x: (x, None),
         in_proj_qkvz=lambda h: (x, None),
         in_proj_ba=lambda h: (ba, None),
@@ -214,7 +235,16 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
         prefix="test",
         _split_ba_for_tp=lambda ba: (ba[:, :32], ba[:, 32:64]),
     )
-    output = scope["forward"](layer, torch.zeros(tokens, 1, dtype=torch.bfloat16))
+    hidden_states = torch.zeros(tokens, 1, dtype=torch.bfloat16)
+    if quantized:
+        hidden_states = QuantizedActivation(
+            data=torch.zeros(tokens, 1, dtype=torch.float8_e4m3fn),
+            scale=torch.ones(tokens, 1, dtype=torch.uint8),
+            orig_dtype=torch.bfloat16,
+            orig_shape=torch.Size((tokens, 1)),
+            quant_key=kMxfp8Dynamic,
+        )
+    output = scope["forward"](layer, hidden_states)
     assert torch.equal(output, 2 * original_x[:, 8192:])
     assert len(launch) == int(not replicated and tokens > 1)
     assert torch.equal(x, original_x) and torch.equal(ba, original_ba)
@@ -238,3 +268,38 @@ def test_large_batch_dispatch_limits(launch, dtype, width, prefill):
     assert len(launch) == 1
     assert launch[0][4]["BLOCK_ROWS"] == (2 if prefill else 1)
     assert launch[0][4]["BLOCK_COLS"] == (8192 if prefill else 1024)
+
+
+def test_wide_projection_respects_hardware_capability(monkeypatch, launch):
+    def profile(supported):
+        return SimpleNamespace(supports=lambda c: supported and c is HardwareCapability.GDN_PREPARE_WIDE_TILE)
+
+    def check(tokens, width, heads, expected_grid, expected_tiles, dim=128):
+        x, ba = inputs(tokens=tokens, heads=heads, width=width)
+        count = len(launch)
+        ns["_prepare"](x, ba, width, heads, dim, allow_wide_tile=True)
+        assert len(launch) == count + 1
+        assert launch[-1][0] == expected_grid and launch[-1][4] == expected_tiles
+
+    def config(tokens, width, dtype):
+        return ns["_prepare_config"](tokens, width, 4096, dtype, allow_wide_tile=True)
+
+    monkeypatch.setitem(ns, "get_current_hardware_profile", lambda: profile(True))
+    assert ns["_prepare_config"](16, 10240, 4096, torch.bfloat16) == (1, 1024)
+    assert config(16, 10240, torch.bfloat16) == (16, 1024)
+    assert config(15, 10240, torch.bfloat16) == (1, 1024)
+    assert config(16, 10240, torch.float16) == (16, 1024)
+    assert config(16, 10240, torch.float32) == (1, 1024)
+    assert config(16, 16384, torch.bfloat16) == (16, 1024)
+    assert config(16, 16385, torch.bfloat16) == (1, 1024)
+
+    wide = {"BLOCK_ROWS": 16, "BLOCK_COLS": 1024, "BLOCK_CORE": 1024, "BLOCK_HEADS": 32}
+    narrow = {**wide, "BLOCK_ROWS": 1}
+    check(16, 10240, 32, (1, 10), wide)
+    check(15, 10240, 32, (15, 10), narrow)
+    check(16, 8193, 32, (1, 9), wide)
+    check(16, 16385, 32, (16, 17), narrow)
+    check(16, 127, 65, (1, 9), {**wide, "BLOCK_HEADS": 128})
+    monkeypatch.setitem(ns, "get_current_hardware_profile", lambda: profile(False))
+    assert config(16, 10240, torch.bfloat16) == (1, 1024)
+    check(16, 10240, 32, (16, 10), narrow)

@@ -357,7 +357,7 @@ def test_partial_kv_wake_while_weights_asleep_restores_c8_mxfp_v_scale_bytes(wor
 def test_weight_update_rejects_changed_dense_v_scales_while_kv_resident(monkeypatch, worker, operation):
     _, layer, runner = _make_c8_mxfp_runner()
     worker.model_runner = runner
-    monkeypatch.setattr(NPUWorker, "_refresh_recurrent_gate_biases", lambda self: None)
+    monkeypatch.setattr(NPUWorker, "_refresh_derived_weights", lambda self, **_kwargs: None)
     layer.v_cache_scale.fill_(127)
     MXFPVScale.bind(layer, layer.kv_cache)
 
@@ -401,7 +401,7 @@ def test_weight_update_refreshes_c8_mxfp_v_scale_snapshot_for_next_kv_wake(monke
     calls.backend.suspend.side_effect = suspend
     worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=[])
     worker.model_runner = runner
-    monkeypatch.setattr(NPUWorker, "_refresh_recurrent_gate_biases", lambda self: None)
+    monkeypatch.setattr(NPUWorker, "_refresh_derived_weights", lambda self, **_kwargs: None)
 
     worker.sleep(level=2)
     worker.wake_up(["weights"])

@@ -611,6 +611,25 @@
 #      Route NPU inputs to the Ascend gather using the context's table pointers
 #      and output. Remove when the upstream method and kernel support NPU.
 #
+# ** File: worker/patch_ops_fusion.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.model_executor.layers.fusion.fused_act_quant._FUSED_ACT_QUANT`
+#      and `_FUSED_ACT_QUANT_SUPPORT` (SiluAndMul/AscendSiluAndMul + kMxfp8Dynamic)
+#    Why:
+#      Ascend can fuse SiluAndMul with MXFP8 dynamic activation quantization
+#      through torch_npu.npu_swiglu_mx_quant, avoiding a separate activation
+#      output and input-quantization launch for MXFP8 RowParallelLinear.
+#    How:
+#      Register the Ascend producer and support predicate at worker patch import on
+#      MXFP8-capable profiles (A5 only); the runtime predicate checks operator
+#      availability, quantization scheme, and tensor-layout guards before fusing.
+#    Related PR (if no, explain why):
+#      No public upstream registration hook exists yet; see TODO in
+#      vllm_ascend/patch/worker/patch_ops_fusion.py.
+#    Future Plan:
+#      Replace direct private registry writes with the upstream public registration
+#      hook when available, then remove this patch.
+#
 # ** 12. File: worker/patch_ascend_ops.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.layers.mamba.ops.causal_conv1d.causal_conv1d_update`,

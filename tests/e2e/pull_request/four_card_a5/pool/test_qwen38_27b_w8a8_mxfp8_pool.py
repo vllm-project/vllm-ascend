@@ -168,6 +168,7 @@ def _leg(use_pool: bool, case_name: str, state: dict[str, Any]):
             "compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"},
             "additional_config": {
                 "enable_cpu_binding": True,
+                "weight_nz_mode": 2,
                 "ascend_compilation_config": {"enable_static_kernel": False},
             },
         }

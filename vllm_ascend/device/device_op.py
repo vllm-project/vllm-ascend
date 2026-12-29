@@ -1140,6 +1140,8 @@ class BaseDeviceAdaptor:
 
         return Ad
 
+    gemma_rms_norm_uses_weight_plus_one: bool = False
+
     @staticmethod
     def npu_gemma_rms_norm(x, weight, variance_epsilon):
         x, _ = torch.ops._C_ascend.npu_gemma_rms_norm(x, weight, variance_epsilon)
@@ -2394,6 +2396,8 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         )
 
         return Ad
+
+    gemma_rms_norm_uses_weight_plus_one: bool = True
 
     @staticmethod
     def npu_gemma_rms_norm(x, weight, variance_epsilon):

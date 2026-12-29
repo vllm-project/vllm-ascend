@@ -90,7 +90,7 @@ from vllm_ascend.core.kv_cache_placement import (
 )
 from vllm_ascend.cpu_binding import bind_cpus
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 from vllm_ascend.device_allocator.camem import CaMemAllocator
 from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
@@ -112,6 +112,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.distributed.pp_transport import create_pp_transport
+from vllm_ascend.models.qwen3_5_config import supports_dense_decode_optimizations
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -488,8 +489,9 @@ class NPUWorker(GPUWorker):
         super()._start_weight_update(is_draft=is_draft)
 
     def finish_weight_update(self) -> None:
+        is_draft = getattr(self, "_weight_update_is_draft", False)
         super().finish_weight_update()
-        self._refresh_after_weight_update()
+        self._refresh_after_weight_update(is_draft=is_draft)
 
     def shutdown(self) -> None:
         from vllm_ascend.hisparse.urma_prefetch import has_active_resources
@@ -1509,20 +1511,38 @@ class NPUWorker(GPUWorker):
         init_ascend_model_parallel(self.parallel_config, self.vllm_config.engram_config)
         ensure_ec_transfer_initialized(self.vllm_config)
 
-    def _refresh_recurrent_gate_biases(self) -> None:
+    def _refresh_derived_weights(self, *, is_draft: bool = False) -> None:
         # TODO: Once recurrentGDN supports BF16 self.dt_bias and GDN uses it directly,
         # remove the derived FP32 bias refresh hooks from weight updates and reloads.
-        if not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_RECURRENT_FUSION):
+        # Workers without FLA_GDN_RECURRENT_FUSION (e.g. 310P) return before
+        # accessing the model or importing optional GDN dependencies.
+        profile = get_current_hardware_profile()
+        if not profile.supports(HardwareCapability.FLA_GDN_RECURRENT_FUSION):
             return
 
-        # Workers without FLA_GDN_RECURRENT_FUSION (e.g. 310P) return before
-        # importing optional GDN dependencies. Keep this import lazy.
+        # Kernel-format updates bypass individual weight loaders. Run once per
+        # completed update, outside graph capture and the decode hot path.
+        dense = profile.supports_weight_format(WeightFormat.MXFP8) and supports_dense_decode_optimizations(
+            getattr(self, "vllm_config", None), draft=is_draft
+        )
+        model = self.get_draft_model() if is_draft and dense else self.model_runner.get_model()
+        if model is None:
+            return
+        # Derived caches (Gemma (1 + weight), shared GDN MXFP8 input) exist on
+        # profiles with MXFP8 support (A5); other profiles keep the upstream path.
+        if dense:
+            for layer in model.modules():
+                refresh = getattr(layer, "_ascend_refresh_after_weight_update", None)
+                if refresh is not None:
+                    refresh()
+
+        # Keep this import lazy for hardware profiles without the fusion path.
         from vllm_ascend.attention.gdn import refresh_recurrent_gate_biases
 
-        refresh_recurrent_gate_biases(self.model_runner.get_model())
+        refresh_recurrent_gate_biases(model)
 
-    def _refresh_after_weight_update(self) -> None:
-        self._refresh_recurrent_gate_biases()
+    def _refresh_after_weight_update(self, *, is_draft: bool = False) -> None:
+        self._refresh_derived_weights(is_draft=is_draft)
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:

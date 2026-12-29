@@ -17,7 +17,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.ops.layernorm import AscendGemmaRMSNorm
+from vllm_ascend.ops.layernorm import AscendGemmaRMSNorm, gemma_weight_plus_one
 
 
 def _add_rms_norm_quant(
@@ -153,7 +153,7 @@ def maybe_fused_add_norm_quant(
         producer = _fused_add_norm_quant_producers().get(key)
         if producer is not None:
             if isinstance(norm, AscendGemmaRMSNorm):
-                return producer(norm, hidden_states, residual, linear, 1.0 + norm.weight)
+                return producer(norm, hidden_states, residual, linear, gemma_weight_plus_one(norm))
             return producer(norm, hidden_states, residual, linear, norm.weight)
     return norm(hidden_states, residual)
 

@@ -24,6 +24,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import get_pp_group
+from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention as _GDNBaseCls
 from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
@@ -37,16 +38,23 @@ except ImportError:
     IntermediateTensors = None
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
-from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
+from vllm_ascend.attention.gdn import (
+    AscendGatedDeltaNetAttention,
+    gdn_supports_shared_mxfp8_input,
+    initialize_gdn_shared_input,
+    initialize_packed_conv_weight,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
+from vllm_ascend.models.qwen3_5_config import supports_dense_decode_optimizations
 from vllm_ascend.models.qwen_gdn_recoverssm import (
     _uses_gdn_recoverssm,
     gdn_mamba_state_dtype_from_config,
     gdn_mamba_state_shape_from_config,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
+from vllm_ascend.ops.layernorm import gemma_weight_plus_one
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__
@@ -69,10 +77,12 @@ def _flashcomm_switch_enabled(vllm_config) -> bool:
     return os.getenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", "0").strip().lower() in ("1", "true")
 
 
-# Dense (non-MoE) model families that run sequence parallelism through the
-# FlashComm switch on Ascend. The Qwen3.5 dense family covers Qwen3.5-27B,
-# Qwen3.6-27B and Qwen3.8-27B dense checkpoints (model_type "qwen3_5_text").
-DENSE_SP_MODEL_TYPES = ("qwen3_5_text",)
+def _configure_gdn_decode(layer) -> None:
+    if not supports_dense_decode_optimizations(layer.vllm_config):
+        return
+    layer.use_dense_decode = True
+    layer.use_host_fused_metadata = get_current_hardware_profile().supports(HardwareCapability.GDN_HOST_FUSED_METADATA)
+    initialize_gdn_shared_input(layer)
 
 
 def enable_dense_sp(vllm_config=None) -> bool:
@@ -117,11 +127,7 @@ def enable_dense_sp(vllm_config=None) -> bool:
     if tp_size <= 1 or pp_size != 1:
         return False
 
-    model_config = getattr(vllm_config, "model_config", None)
-    if model_config is None:
-        return False
-    hf_text_config = getattr(model_config, "hf_text_config", None)
-    if getattr(hf_text_config, "model_type", None) not in DENSE_SP_MODEL_TYPES:
+    if not supports_dense_decode_optimizations(vllm_config, draft=False):
         return False
 
     return _flashcomm_switch_enabled(vllm_config)
@@ -151,7 +157,8 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
                 if positions.ndim == 1:
                     positions = positions.unsqueeze(0).expand(3, -1)
                 cos_sin = cos_sin[positions].to(qkv)
-                q_weight, k_weight = 1.0 + q_weight, 1.0 + k_weight
+                q_weight = gemma_weight_plus_one(self.q_norm)
+                k_weight = gemma_weight_plus_one(self.k_norm)
 
             q, k, v, gate = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
                 qkv=qkv,
@@ -206,7 +213,7 @@ def _sequence_parallel_dense_mlp_forward(mlp: torch.nn.Module, hidden_states: to
     """
     hidden_states = sp_all_gather(hidden_states)
     gate_up, _ = mlp.gate_up_proj(hidden_states)
-    hidden_states = mlp.act_fn(gate_up)
+    hidden_states = maybe_fused_act_quant(mlp.act_fn, gate_up, mlp.down_proj)
     hidden_states, _ = mlp.down_proj(hidden_states)
     return sp_reduce_scatter(hidden_states)
 
@@ -236,13 +243,21 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
         full_num_tokens = positions.shape[-1]
 
         is_gdn = self.layer_type == "linear_attention"
-        in_proj = self.linear_attn.in_proj_qkvz if is_gdn else self.self_attn.qkv_proj
+        if is_gdn:
+            in_proj = (
+                self.linear_attn.in_proj_qkv
+                if hasattr(self.linear_attn, "in_proj_qkv")
+                else self.linear_attn.in_proj_qkvz
+            )
+        else:
+            in_proj = self.self_attn.qkv_proj
 
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
         else:
-            if use_sp or is_gdn:
+            can_fuse_gdn_norm_quant = not use_sp and is_gdn and gdn_supports_shared_mxfp8_input(self.linear_attn)
+            if use_sp or (is_gdn and not can_fuse_gdn_norm_quant):
                 hidden_states, residual = self.input_layernorm(hidden_states, residual)
             else:
                 hidden_states, residual = maybe_fused_add_norm_quant(
@@ -462,6 +477,7 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
         self.use_gdn_recoverssm = _uses_gdn_recoverssm(self.vllm_config)
         if self.use_gdn_recoverssm:
             self.use_replayssm = False
+        _configure_gdn_decode(self)
         initialize_packed_conv_weight(self)
         initialize_gdn_checkpoints(self)
 

@@ -321,8 +321,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             )
         model_layers = self.layers[self.start_layer : self.end_layer]
         # The host metadata builder can prepare the first block-table column
-        # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
-        # instead of slicing/copying it again in every CausalConv1d call.
+        # once per step. Opt every Qwen4Exp GDN layer into that shared vector.
         for layer in model_layers:
             if hasattr(layer, "linear_attn"):
                 layer.linear_attn.use_contiguous_conv_indices = True

@@ -58,29 +58,30 @@ def test_kernels_exact_copy_zero(tp, dtype, tokens, padding):
     x = torch.randn(tokens + 1, width + heads * 128 + padding, dtype=dtype, device="npu")[1:, : width + heads * 128]
     ba = torch.randn(tokens + 1, heads * 2 + padding, dtype=torch.float32, device="npu")[1:, : heads * 2]
     before_x, before_ba = x.clone(), ba.clone()
-    outputs = fused_gdn_prepare(x, ba, width, heads, 128)
+    outputs = fused_gdn_prepare(x, ba, width, heads, 128, allow_wide_tile=True)
     check_outputs(outputs, x, ba, width, heads)
     torch.testing.assert_close(x, before_x, rtol=0, atol=0)
     torch.testing.assert_close(ba, before_ba, rtol=0, atol=0)
 
 
-def test_aclgraph_replay_refreshes_outputs():
+@pytest.mark.parametrize("width,heads", [(8192, 32), (10240, 48)])
+def test_aclgraph_replay_refreshes_outputs(width, heads):
     tokens = 17
-    x = torch.randn(tokens, 12288, dtype=torch.bfloat16, device="npu")
-    ba = torch.randn(tokens, 64, dtype=torch.float32, device="npu")
+    x = torch.randn(tokens, width + heads * 128, dtype=torch.bfloat16, device="npu")
+    ba = torch.randn(tokens, heads * 2, dtype=torch.float32, device="npu")
     # Compile the Triton specialization before capture.
-    fused_gdn_prepare(x, ba, 8192, 32, 128)
+    fused_gdn_prepare(x, ba, width, heads, 128, allow_wide_tile=True)
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        outputs = fused_gdn_prepare(x, ba, 8192, 32, 128)
+        outputs = fused_gdn_prepare(x, ba, width, heads, 128, allow_wide_tile=True)
     for _ in range(3):
         x.add_(1)
         ba.add_(1)
         outputs[-1].fill_(7)
         graph.replay()
         torch.npu.synchronize()
-        check_outputs(outputs, x, ba, 8192, 32)
+        check_outputs(outputs, x, ba, width, heads)
 
 
 @pytest.mark.parametrize("width", [1023, 16385])
@@ -275,15 +276,16 @@ def test_aot_downstream_mutation_preserves_alias_contract():
     assert z.untyped_storage().data_ptr() == x.untyped_storage().data_ptr()
 
 
-@pytest.mark.parametrize("tp", [2, 8])
-def test_registered_warmup_variants_cover_real_npu_launches(tp):
+@pytest.mark.parametrize("width,heads", [(4096, 16), (10240, 48)])
+def test_registered_warmup_variants_cover_real_npu_launches(width, heads):
     descriptor = GdnPrepareWarmupDescriptor(
-        width=8192 // tp,
-        heads=32 // tp,
+        width=width,
+        heads=heads,
         dim=128,
         dtype=torch.bfloat16,
         ba_dtype=torch.bfloat16,
         max_tokens=32768,
+        allow_wide_tile=True,
     )
     compiled = []
     previous = triton.knobs.compilation.listener
@@ -299,11 +301,10 @@ def test_registered_warmup_variants_cover_real_npu_launches(tp):
         for key in _GDN_PREPARE_KERNEL.get_warmup_keys(descriptor):
             _GDN_PREPARE_KERNEL.compile(key)
         warmed = len(compiled)
-        width, heads = 8192 // tp, 32 // tp
         for tokens in (1, 4, 16, 17, 1024, 8192, 8193):
             x = torch.randn(tokens, width + heads * 128, dtype=torch.bfloat16, device="npu")
             ba = torch.randn(tokens, heads * 2, dtype=x.dtype, device=x.device)
-            qkv, z, b, a, core = fused_gdn_prepare(x, ba, width, heads, 128)
+            qkv, z, b, a, core = fused_gdn_prepare(x, ba, width, heads, 128, allow_wide_tile=True)
             for actual, expected in (
                 (qkv, x[:, :width]),
                 (z, x[:, width:].reshape(tokens, heads, 128)),
