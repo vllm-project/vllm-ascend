@@ -197,7 +197,6 @@ def test_310p_hc_applies_sigmoid_only_to_fallback_logits(monkeypatch):
 
     from vllm_ascend.models.qwen4_exp import hc_fused, ops
 
-    monkeypatch.setattr(hc_fused, "use_qwen4_compatibility_backend", lambda: True)
     monkeypatch.setattr(hc_fused, "combine_final", ops.combine_final)
     monkeypatch.setattr(hyperconnection, "hc_combine", ops.hc_combine)
     module = AscendTextGatedResidual.__new__(AscendTextGatedResidual)
@@ -212,7 +211,7 @@ def test_310p_hc_applies_sigmoid_only_to_fallback_logits(monkeypatch):
     module._textgr_enabled = True
     torch.testing.assert_close(module.combine(state, block, weights), expected)
 
-    monkeypatch.setitem(sys.modules, "cann_ops_transformer", None)
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual", None)
     module.prepare_textgr_weights()
     assert not module._textgr_enabled
     torch.testing.assert_close(module.combine(state, block, logits), expected)

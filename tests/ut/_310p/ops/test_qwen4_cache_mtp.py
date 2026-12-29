@@ -66,8 +66,19 @@ def test_native_decode_budget(monkeypatch, budget, ratio, expected):
     assert use_native_qsa(cfg) is expected
 
 
+def test_native_gbsa_metadata_does_not_require_cann_metadata(monkeypatch):
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace())
+    module = SimpleNamespace(generic_block_sparse_attention=Mock())
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops.attention.generic_block_sparse_attention", module)
+    monkeypatch.setattr(torch.ops, "cann_ops_transformer", Mock())
+    monkeypatch.setattr(torch.ops, "_C_ascend", SimpleNamespace(npu_generic_block_sparse_attention_metadata=Mock()))
+    assert qsa_native.is_available.__wrapped__()
+    monkeypatch.setattr(torch.ops, "_C_ascend", SimpleNamespace())
+    assert not qsa_native.is_available.__wrapped__()
+
+
 def test_missing_cann_keeps_torch_index_cache_only_for_long_context(monkeypatch):
-    monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops.attention.generic_block_sparse_attention", None)
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", None)
     monkeypatch.setattr(qsa_native, "is_available", qsa_native.is_available.__wrapped__)
     for limit in (1024, 4096):
         cfg = _qsa_config(limit=limit)

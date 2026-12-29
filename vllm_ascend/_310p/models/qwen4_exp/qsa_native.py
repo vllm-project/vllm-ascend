@@ -35,19 +35,16 @@ from .qsa_cache import (
 def is_available() -> bool:
     """Resolve the LI and GBSA bindings before choosing the cache and graph paths."""
     try:
-        from cann_ops_transformer.ops.attention.generic_block_sparse_attention import (
-            generic_block_sparse_attention,
-            generic_block_sparse_attention_metadata,
-        )
+        import cann_ops_transformer  # noqa: F401
+        from cann_ops_transformer.ops.attention.generic_block_sparse_attention import generic_block_sparse_attention
 
         ops = torch.ops.cann_ops_transformer
-        required = (
-            ops.lightning_indexer,
-            ops.lightning_indexer_metadata,
-            generic_block_sparse_attention,
-            generic_block_sparse_attention_metadata,
+        return (
+            callable(ops.lightning_indexer)
+            and callable(ops.lightning_indexer_metadata)
+            and callable(generic_block_sparse_attention)
+            and callable(gbsa._gbsa_metadata_op())
         )
-        return all(callable(op) for op in required)
     except (ImportError, AttributeError, OSError, RuntimeError) as exc:
         logger.warning_once("CANN QSA unavailable, using Torch: %s", exc)
         return False
@@ -112,7 +109,7 @@ def native_attention(query, cache, page_table, groups, visible, scale, cu_q, seq
     groups = torch.where(live, groups, -1)
     sparse = groups.unsqueeze(0)
     counts = live.sum(dim=-1, dtype=torch.int32).view(1, rows)
-    if prefill and _union_op() is not None:
+    if prefill and (union_op := _union_op()) is not None:
         from vllm_ascend.models.qwen4_exp.attention_dispatch import QSAUnionPreparedBatch
         from vllm_ascend.models.qwen4_exp.gbsa_union import _run_union_gbsa, _union_from_groups
 
@@ -132,7 +129,7 @@ def native_attention(query, cache, page_table, groups, visible, scale, cu_q, seq
             query,
             key,
             value,
-            _union_from_groups(groups, prepared),
+            _union_from_groups(groups, prepared, union_op),
             cu_q,
             seq_kv,
             table,

@@ -147,12 +147,9 @@ class AscendTextGatedResidual(GatedResidual):
         # Keep the upstream implementation available when the optional CANN
         # extension is absent.  The operator is registered by the import below.
         try:
-            if use_qwen4_compatibility_backend():
-                import cann_ops_transformer  # noqa: F401
-            else:
-                from cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual import (
-                    text_gated_residual_op_builder,  # noqa: F401
-                )
+            from cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual import (
+                text_gated_residual_op_builder,  # noqa: F401
+            )
 
             registered_op = torch.ops.cann_ops_transformer.text_gated_residual
             del registered_op
