@@ -1348,10 +1348,10 @@ class AscendHiSparseIndexerBackend(AscendSFAIndexerBackend):
         slot_mapping: torch.Tensor,
         cache_scatter_indices: torch.Tensor | None = None,
     ) -> None:
-        if not self.enable_sparse_li_c8:
+        if not self.enable_sparse_li_c8 and not getattr(self, "enable_sparse_li_mxfp8", False):
             return super().write_cache(k_li, k_li_scale, slot_mapping, cache_scatter_indices)
         if k_li_scale is None:
-            raise ValueError("HiSparse Indexer C8 requires FP32 scales")
+            raise ValueError("HiSparse quantized Indexer requires scales")
         from vllm_ascend.hisparse.binding import write_hisparse_indexer_c8
 
         write_hisparse_indexer_c8(

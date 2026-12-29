@@ -4,6 +4,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
+from dataclasses import replace
 
 import torch
 import torch.nn.functional as F
@@ -353,6 +354,11 @@ class Glm54HiSparseIndexerMetadataBuilder(Glm54IndexerMetadataBuilder, AscendHiS
 
 
 class Glm54HiSparseIndexerBackend(Glm54IndexerBackend, AscendHiSparseIndexerBackend):
+    def _build_cache_spec(self, source, vllm_config):
+        spec = super()._build_cache_spec(source, vllm_config)
+        # Four MX scale bytes occupy the same space as a single FP32 scale.
+        return replace(spec, cache_sparse_li_c8=True) if self.enable_sparse_li_mxfp8 else spec
+
     @staticmethod
     def get_builder_cls():
         return Glm54HiSparseIndexerMetadataBuilder
