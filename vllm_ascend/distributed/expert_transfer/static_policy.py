@@ -37,10 +37,10 @@ class StaticLayerBinding:
         self.weights: tuple[dict, ...] = ()
         self.plans: list = []
         moe_config = layer.moe_config
-        self.native = native
         self.quant_type = layer.quant_method.quant_method.quant_type
-        if (policy.mega_mode or policy.memfabric) and self.quant_type != QuantType.W4A8MXFP:
-            raise ValueError("CANN MegaMoE and memfabric require W4A8 MXFP weights")
+        if policy.mega_mode and self.quant_type != QuantType.W4A8MXFP:
+            raise ValueError("CANN MegaMoE requires W4A8 MXFP weights for prefill offload")
+        self.prepare_weights = self.prepare_mega_weights if policy.mega_mode else native.process_weights_after_loading
         self.host_store = HostExpertStore(layer, WEIGHT_NAMES[self.quant_type])
         weight_loader = layer.weight_loader
         self.layer_name = layer.layer_name
@@ -55,7 +55,8 @@ class StaticLayerBinding:
         def load(param, loaded_weight, weight_name, shard_id, expert_id, *args, **attrs):
             staging = policy._staging_modules[self.moe_instance_id]
             if policy.memfabric and policy._reuse is None:
-                policy._reuse = policy.memfabric.bind_staging(policy._staging_modules)
+                sizes = self._memfabric_sizes(layer, staging)
+                policy._reuse = policy.memfabric.bind_staging(policy._staging_modules, sizes)
             local = local_ids[expert_id] if 0 <= expert_id < len(local_ids) else -1
             if local >= self.num_static:
                 param = getattr(staging, names[id(param)])
@@ -83,6 +84,24 @@ class StaticLayerBinding:
         policy._staging_modules[self.moe_instance_id] = staging
         policy.bindings.append(self)
 
+    def _memfabric_sizes(self, layer, staging):
+        # VMM shares one native layout across layers. Measure a single expert before loading the checkpoint.
+        probe = torch.nn.Module()
+        probe.moe_config = layer.moe_config
+        probe.activation = layer.activation
+        for name, param in staging.named_parameters(recurse=False):
+            data = torch.empty_like(param[:1], device=getattr(layer, name).device)
+            probe.register_parameter(name, torch.nn.Parameter(data, requires_grad=False))
+        names = self._prepare_staging(probe)
+        return {name: self.num_rotating * getattr(probe, name).untyped_storage().nbytes() for name in names}
+
+    def _prepare_staging(self, staging):
+        self.prepare_weights(staging)
+        names = WEIGHT_NAMES[self.quant_type]
+        if self.quant_type == QuantType.W4A8 and getattr(staging, "w13_scale_bias", None) is not None:
+            names += ("w13_scale_bias", "w2_scale_bias")
+        return names
+
     @staticmethod
     def prepare_mega_weights(layer):
         """Keep the expert axis intact for VMM. CANN consumes one packed NZ tensor per role."""
@@ -101,16 +120,12 @@ class StaticLayerBinding:
         index = self.moe_instance_id
         staging = policy._staging_modules.pop(index)
         staging.activation = layer.activation
-        prepare = self.native.process_weights_after_loading
         if policy.mega_mode:
             layer.quant_method.quant_method.use_expert_weight_list = True
-            prepare = self.prepare_mega_weights
-        prepare(layer)
+        self.prepare_weights(layer)
         for param in staging.parameters():
             param.data = param.data.npu()
-        prepare(staging)
-        if self.quant_type == QuantType.W4A8 and getattr(staging, "w13_scale_bias", None) is not None:
-            self.host_store.names += ("w13_scale_bias", "w2_scale_bias")
+        self.host_store.names = self._prepare_staging(staging)
         torch.npu.current_stream().synchronize()  # Finish NZ conversions before D2H.
         reuse = policy._reuse.pop(index) if policy.memfabric else None
         layout = self.host_store.prepare_suffix(layer, staging, self.num_static, reuse=reuse)

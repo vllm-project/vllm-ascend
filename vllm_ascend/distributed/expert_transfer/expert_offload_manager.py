@@ -149,7 +149,7 @@ class HostExpertStore:
                 except (RuntimeError, MemoryError) as exc:
                     raise RuntimeError(
                         f"Torch pinned memory allocation failed for {name} ({rows * stride} bytes). "
-                        'For W4A8 MXFP, set prefill_host_allocator="memfabric" and reserve 2 MiB HugeTLB pages.'
+                        'Set prefill_host_allocator="memfabric" and reserve 2 MiB HugeTLB pages.'
                     ) from exc
             else:
                 data = reuse.pop(name).view(rows, stride)

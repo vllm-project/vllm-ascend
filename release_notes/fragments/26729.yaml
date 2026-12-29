@@ -4,5 +4,5 @@ entries:
     text: >-
       Model Runner V2 automatically selects fixed expert placement for dedicated
       KV producers using `--enforce-eager`. Set `num_device_experts` per rank and
-      optionally choose `prefill_host_allocator="memfabric"` for W4A8 MXFP.
+      optionally choose `prefill_host_allocator="memfabric"` for huge pages and AICPU transfers.
       Cross-batch prefetch is enabled by default.

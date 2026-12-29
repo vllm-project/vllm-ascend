@@ -150,13 +150,13 @@ The following example reserves 84 slots per layer.
 --additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":84}}'
 ```
 
-If Torch cannot allocate enough pinned memory, startup stops. On W4A8 MXFP
+If Torch cannot allocate enough pinned memory, startup stops. On dedicated
 prefill workers you can switch to `prefill_host_allocator="memfabric"`.
 Install the memfabric LOCAL/AICPU runtime and its AICPU kernels on each worker.
 Before starting the workers, reserve 2 MiB HugeTLB pages on each host for all
 local ranks and set `MF_HYBM_ENABLE_4K_PAGE=0` in the worker environment.
-Each rank sizes its pool from its offloaded weights and scales. Check the free
-page count on the host and allow for any pages already reserved by other jobs.
+Each rank reserves space for the larger of each layer's checkpoint and runtime layouts, including padding.
+Check the free page count on the host and allow for any pages already reserved by other jobs.
 
 ```bash
 grep -E 'HugePages_(Free|Rsvd)|Hugepagesize' /proc/meminfo

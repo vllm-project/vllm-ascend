@@ -145,17 +145,21 @@ def test_prefill_pinned_failure_suggests_memfabric(monkeypatch, native_runtime):
     assert error.value.__cause__ is failure
 
 
-def test_memfabric_pool_sizes_local_weights_and_scales(monkeypatch):
-    modules = {i: torch.nn.Module() for i in range(2)}
-    for layer in modules.values():
-        for name in memfabric.MXFPExpertAdapter.tensor_names:
-            size = 8 if name.endswith("_scale") else 512 << 10
-            layer.register_parameter(name, torch.nn.Parameter(torch.empty(1, size, dtype=torch.uint8), False))
+def test_memfabric_reuses_each_layer_for_its_native_layout(monkeypatch, native_runtime):
+    modules = {0: torch.nn.Module(), 1: torch.nn.Module()}
+    modules[0].weight_packed = torch.nn.Parameter(torch.empty(1, 8, dtype=torch.uint8), False)
+    modules[1].weight_packed = torch.nn.Parameter(torch.empty(1, 2 << 20, dtype=torch.bfloat16), False)
     pool = memfabric.MemfabricPool()
     allocate = Mock(side_effect=bytearray)
     monkeypatch.setattr(pool, "_allocate", allocate)
-    views = pool.bind_staging(modules)
-    allocate.assert_called_once_with(4 << 20)
-    buffers = [data for weights in views.values() for data in weights.values()]
-    assert len({data.data_ptr() for data in buffers}) == 8
-    assert modules[1].w2_weight.data_ptr() == views[1]["w2_weight"].data_ptr()
+    views = pool.bind_staging(modules, {"scale_fp32": 32, "weight": 2048})
+    allocate.assert_called_once_with(6 << 20)
+    modules[1].weight_packed.fill_(7)
+    assert views[0]["weight"].data_ptr() - modules[0].weight_packed.data_ptr() == 512
+    layer = SimpleNamespace(local_num_experts=3, weight=torch.empty(2, 512), scale_fp32=torch.empty(2, 8))
+    staging = SimpleNamespace(weight=torch.ones(1, 512), scale_fp32=torch.full((1, 8), 3.0))
+    store = HostExpertStore(layer, ("weight", "scale_fp32"))
+    store.prepare_suffix(layer, staging, 2, reuse=views[0])
+    assert not native_runtime.allocations
+    assert torch.all(store.prepared["scale_fp32"].data.view(torch.float32) == 3)
+    assert torch.all(modules[1].weight_packed == 7)

@@ -9,8 +9,6 @@ import torch
 from vllm.logger import logger
 from vllm.utils.math_utils import round_up
 
-from .expert_offload_manager import MXFPExpertAdapter
-
 MAX_COPY_BYTES = (1 << 31) - 512  # positive int32, aligned split boundary
 HUGE_PAGE = 2 << 20
 
@@ -84,22 +82,30 @@ class MemfabricPool:
         logger.info("Allocated %d bytes for prefill experts on 2 MiB HugeTLB pages", size)
         return buf
 
-    def bind_staging(self, modules):
-        """Size one worker-local allocation from the actual offloaded weights and scales."""
-        layout = []
-        offset = 0
-        for mid, module in modules.items():
-            for name in MXFPExpertAdapter.tensor_names:
-                param = getattr(module, name)
-                layout.append((mid, name, param, offset))
-                offset += round_up(param.nbytes, 512)
+    def bind_staging(self, modules, native_sizes):
+        """Reuse each layer's checkpoint region for its converted physical bytes."""
 
-        buf = self._allocate(round_up(offset, HUGE_PAGE))
-        entries: dict[int, dict[str, torch.Tensor]] = {}
-        for mid, name, param, offset in layout:
-            data = torch.frombuffer(buf, dtype=torch.uint8, count=param.nbytes, offset=offset)
-            param.data = data.view(param.dtype).view_as(param)
-            entries.setdefault(mid, {})[name] = data
+        def aligned_size(sizes):
+            return sum(round_up(size, 512) for size in sizes.values())
+
+        raw = {i: {name: p.nbytes for name, p in m.named_parameters(recurse=False)} for i, m in modules.items()}
+        native_bytes = aligned_size(native_sizes)
+        sizes = {i: max(aligned_size(params), native_bytes) for i, params in raw.items()}
+        buf = self._allocate(round_up(sum(sizes.values()), HUGE_PAGE))
+
+        def views(offset, lengths):
+            for name, size in lengths.items():
+                yield name, torch.frombuffer(buf, dtype=torch.uint8, count=size, offset=offset)
+                offset += round_up(size, 512)
+
+        entries = {}
+        offset = 0
+        for i, module in modules.items():
+            for name, data in views(offset, raw[i]):
+                param = getattr(module, name)
+                param.data = data.view(param.dtype).view_as(param)
+            entries[i] = dict(views(offset, native_sizes))
+            offset += sizes[i]
         return entries
 
     def prepare(self, records, device):
