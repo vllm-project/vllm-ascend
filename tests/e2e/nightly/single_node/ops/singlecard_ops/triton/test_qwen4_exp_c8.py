@@ -373,4 +373,5 @@ def test_qsa_c8_indexer_prepare_matches_unfused_chain(niq: int, tiled: bool, sli
     comp_k_ref, comp_s_ref = qsa_int8_c8_indexer_cache_views(comp_ref)
     torch.testing.assert_close(comp_s_act, comp_s_ref, rtol=1e-6, atol=1e-7)
     assert int((comp_k_act.int() - comp_k_ref.int()).abs().max().item()) <= 1
-    assert torch.equal(comp_act.view(-1, 132)[next_c:], comp_ref.view(-1, 132)[next_c:])
+    assert torch.equal(comp_k_act.flatten(0, 1)[next_c:], comp_k_ref.flatten(0, 1)[next_c:])
+    assert torch.equal(comp_s_act.flatten(0, 1)[next_c:], comp_s_ref.flatten(0, 1)[next_c:])
