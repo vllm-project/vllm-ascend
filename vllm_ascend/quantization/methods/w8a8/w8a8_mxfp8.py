@@ -994,6 +994,8 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
     def process_weights_after_loading(self, layer):
         is_wo_a = layer.prefix.endswith("wo_a")
         is_wo_b = layer.prefix.endswith("wo_b")
+        # Only ModelSlim output projections reuse captured buffers here.
+        # Official FP8 checkpoints keep their existing block-scale conversion.
         modelslim_wo = self.quant_method == ASCEND_QUANTIZATION_METHOD and (is_wo_a or is_wo_b)
         if modelslim_wo and getattr(layer, "_already_called_process_weights_after_loading", False):
             return
@@ -1087,16 +1089,15 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
         if shapes is None:
             raise RuntimeError(f"Cannot restore ModelSlim MXFP8 {layer.prefix}: missing original checkpoint shapes")
 
-        if layer.prefix.endswith("wo_a"):
-            weight = layer.weight.data.transpose(1, 2).reshape(shapes["weight"]).contiguous()
-            scale = layer.weight_scale.data.transpose(1, 2)
-        else:
-            weight = layer.weight.data.transpose(0, 1).contiguous()
-            scale = layer.weight_scale.data.transpose(0, 1)
+        # A singleton axis (e.g. one scale pair) can leave a transpose contiguous.
+        # Clone before loading so a rejected checkpoint cannot overwrite captured storage.
+        dims = (1, 2) if layer.prefix.endswith("wo_a") else (0, 1)
+        weight = layer.weight.data.transpose(*dims).clone(memory_format=torch.contiguous_format).view(shapes["weight"])
+        scale = layer.weight_scale.data.transpose(*dims).clone(memory_format=torch.contiguous_format)
 
         # Unpack each row before removing its optional E8M0 padding byte.
         rows, groups = shapes["weight_scale"]
-        scale = scale.reshape(rows, -1)[:, :groups].contiguous()
+        scale = scale.view(rows, -1)[:, :groups].contiguous()
 
         # Only manual reload needs to retain the old views across .data rebinding.
         layer._mxfp8_restore_buffers = (layer.weight.data, layer.weight_scale.data)
