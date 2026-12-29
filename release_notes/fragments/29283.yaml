@@ -1,0 +1,8 @@
+pr: 29283
+entries:
+  - category: bugfix
+    text: >-
+      DeepSeek-V4.1 on Model Runner V2 could generate incorrect tokens when
+      successive requests reused a breakable PIECEWISE graph with Engram
+      lookups outside the graph. Each replay now refreshes the lookup results
+      for the current batch.
