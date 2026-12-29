@@ -219,7 +219,7 @@ def _receives_pp_topk(config: VllmConfig, impl: AscendSFADCPSelectedImpl) -> boo
         return False
     # The model's PP transport installs the first layer's IndexCache as its
     # receive buffer before entering the forward. No other layer is a receiver.
-    from vllm_ascend.worker.v2.pp_transport import pp_stage_requires_topk_indices
+    from vllm_ascend.distributed.pp_transport.pp_util import pp_stage_requires_topk_indices
 
     layer_name = impl.layer_name
     if not isinstance(layer_name, str) or not layer_name:
