@@ -38,7 +38,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import compact_c8_indices
 from vllm_ascend.models.glm54 import catlass
-from vllm_ascend.models.glm54.config import GLM54_MTP_TYPE
+from vllm_ascend.models.glm54.config import GLM54_MTP_TYPE, uses_catlass_producer
 from vllm_ascend.models.glm54.indexer import Glm54IndexerBackend as Glm54IndexerBackend
 from vllm_ascend.models.glm54.indexer import Glm54IndexerMetadataBuilder, uses_model_rope
 from vllm_ascend.models.glm54.quantization import Glm54MXFP8KVProjection
@@ -211,6 +211,62 @@ class _Glm54SFAMixin(AscendSFAImpl):
 class Glm54SFAImpl(_Glm54SFAMixin):
     """The first pass owns the projections and the Top-K reused by later passes."""
 
+    _qsfa_op: Callable | None = None
+    _qsmla_csa_op: Callable | None = None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        config = self.vllm_config
+        if not uses_catlass_producer(config):
+            return
+        if (
+            self.c8_cache_dtype != torch.float8_e4m3fn
+            or config.parallel_config.decode_context_parallel_size != 1
+            or self.num_heads not in (8, 64)
+            or not config.model_config.enforce_eager
+        ):
+            raise ValueError("GLM-5.4 KV producer requires eager FP8 CATLASS with DCP=1 and 8 or 64 local heads")
+        self._qsfa_op, self._qsmla_csa_op = catlass.resident_ops()
+
+    def _execute_sparse_flash_attention_process(
+        self,
+        ql_nope,
+        q_pe,
+        kv_cache,
+        topk_indices,
+        attn_metadata,
+        actual_seq_lengths_query,
+        actual_seq_lengths_key,
+        block_table=None,
+    ):
+        if self._qsfa_op is None:
+            return super()._execute_sparse_flash_attention_process(
+                ql_nope,
+                q_pe,
+                kv_cache,
+                topk_indices,
+                attn_metadata,
+                actual_seq_lengths_query,
+                actual_seq_lengths_key,
+                block_table,
+            )
+        count = attn_metadata.num_actual_tokens
+        out = catlass.resident_attention(
+            self._qsfa_op,
+            ql_nope[:count],
+            q_pe[:count],
+            kv_cache[0],
+            attn_metadata.block_table if block_table is None else block_table,
+            topk_indices[:count],
+            actual_seq_lengths_query,
+            actual_seq_lengths_key,
+            self.scale,
+        )
+        # PCP pads local inputs for collectives. Never expose those rows to paged attention.
+        if count < ql_nope.shape[0]:
+            out = F.pad(out, (0, 0, 0, 0, 0, ql_nope.shape[0] - count))
+        return out
+
     def get_loop_topk(self, positions: torch.Tensor) -> torch.Tensor:
         """Read the retained selection without modifying the shared buffer."""
         selected = self._get_indexcache_topk_indices(positions.shape[0]).squeeze(1)
@@ -286,6 +342,21 @@ class Glm54SFAImpl(_Glm54SFAMixin):
         return output
 
     def _attend_window(self, q_latent, q_rope, main_cache, window_cache, main_metadata, window_metadata, window_size):
+        if self._qsmla_csa_op is not None:
+            if window_size != 128:
+                raise ValueError("GLM-5.4 CATLASS CSA requires a 128-token window")
+            return catlass.resident_attention(
+                self._qsmla_csa_op,
+                q_latent,
+                q_rope,
+                main_cache[0],
+                main_metadata.block_table,
+                self._get_indexcache_topk_indices(q_latent.shape[0]),
+                main_metadata.cum_query_lens,
+                main_metadata.seq_lens,
+                self.scale,
+                window=(window_cache[0], window_metadata.block_table),
+            )
         indices = _loop_indices.get() or _LoopIndices()
         selected, local = indices.get(self, window_metadata, window_size)
         packed_query = None

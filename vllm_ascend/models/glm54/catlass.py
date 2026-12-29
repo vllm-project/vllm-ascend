@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""FlashInfer Ascend paged attention for GLM-5.4 HiSparse FP8 attention."""
+"""FlashInfer Ascend paged attention for GLM-5.4 FP8 attention."""
 
 from collections.abc import Callable
 from functools import lru_cache
@@ -38,10 +38,62 @@ def load_op(name: str) -> Callable | None:
             return kernels.run_full_miss_fused
         return getattr(glm_v5, name)
     except (ImportError, AttributeError, OSError) as error:
-        logger.warning_once(
-            "FlashInfer Ascend glm_v5.%s unavailable (%s). Using native HiSparse attention.", name, error
-        )
+        logger.warning_once("FlashInfer Ascend glm_v5.%s unavailable (%s).", name, error)
         return None
+
+
+def resident_ops():
+    """Resolve both passes before a producer can accept any requests."""
+    from vllm_ascend.models.glm54.flashinfer import catlass_available
+
+    if catlass_available():
+        qsfa = load_op("quant_sparse_flash_attention")
+        csa = load_op("mixed_quant_sparse_flash_mla")
+        if qsfa is not None and csa is not None:
+            return qsfa, csa
+    raise RuntimeError("GLM-5.4 FP8 KV producer requires FlashInfer Ascend CATLASS QSFA and QSMLA CSA")
+
+
+def resident_attention(op, q, rope, kv, table, logical, query_ends, lengths, scale, *, window=None):
+    """Use the complete local request layout, including short prefills and repeated PCP boundaries."""
+    # SFA stores cumulative ends. FlashInfer requires a leading zero and uses
+    # each rank's visible KV prefix to right-align the local query chunk.
+    offsets = F.pad(query_ends.int(), (1, 0))
+    lengths = lengths.int().contiguous()
+    table = table.int().contiguous()
+    indices = logical.int().contiguous()
+    query = _pack_query(q, rope)
+    if window is None:
+        out, _ = op(
+            query,
+            kv,
+            indices,
+            table,
+            lengths,
+            cu_seqlens_q=offsets,
+            softmax_scale=scale,
+            sparse_mode=3,
+            backend="catlass_dsl",
+        )
+        logger.info_once("GLM-5.4 FlashInfer CATLASS resident QSFA (backend=catlass_dsl)")
+    else:
+        # Both caches use the same logical positions but different page tables.
+        window_kv, window_table = window
+        out, _ = op(
+            query,
+            window_kv,
+            kv,
+            window_table.int().contiguous(),
+            table,
+            indices,
+            lengths,
+            lengths,
+            cu_seqlens_q=offsets,
+            softmax_scale=scale,
+            backend="catlass_dsl",
+        )
+        logger.info_once("GLM-5.4 FlashInfer CATLASS resident QSMLA CSA (backend=catlass_dsl)")
+    return out[:, : q.shape[1]].contiguous()
 
 
 def _supported_query(q, rope):

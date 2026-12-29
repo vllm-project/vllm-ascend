@@ -8,10 +8,11 @@ from unittest.mock import Mock, patch
 from weakref import ref
 
 import torch
+from vllm.config import KVTransferConfig
 
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 from vllm_ascend.models.glm54 import catlass
-from vllm_ascend.models.glm54.attention import Glm54HiSparseImpl
+from vllm_ascend.models.glm54.attention import Glm54HiSparseImpl, Glm54SFAImpl
 from vllm_ascend.models.glm54.hisparse import make_two_bank_attention
 
 
@@ -226,6 +227,81 @@ class TestGlm54Catlass(unittest.TestCase):
             overlap_inputs=(Mock(), Mock()),
         )
         torch.testing.assert_close(out, self.query)
+
+    def test_resident_prefill_keeps_short_queries_and_separate_tables(self):
+        impl = Glm54SFAImpl.__new__(Glm54SFAImpl)
+        impl.scale = 0.125
+        impl.topk_indices_buffer = self.slots
+        impl._qsfa_op = Mock(return_value=(torch.ones(2, 64, 512), None))
+        impl._qsmla_csa_op = Mock(return_value=(torch.full((2, 64, 512), 2.0), None))
+        ends = torch.IntTensor([1, 1, 2])
+        lengths = torch.IntTensor([129, 0, 1])
+        main = torch.IntTensor([[1, 0], [0, 0], [0, 1]])
+        window = torch.IntTensor([[0, 2], [0, 0], [1, 0]])
+        meta = SimpleNamespace(num_actual_tokens=2, block_table=main, cum_query_lens=ends, seq_lens=lengths)
+        history = self.history.unsqueeze(2)
+        first = impl._execute_sparse_flash_attention_process(
+            self.query, self.rope, (history,), self.slots.unsqueeze(1), meta, ends, lengths
+        )
+        torch.testing.assert_close(first[:2], torch.ones(2, 8, 512))
+        self.assertEqual(first[2].count_nonzero(), 0)
+        second = impl._attend_window(
+            self.query[:2], self.rope[:2], (history,), (self.window,), meta, SimpleNamespace(block_table=window), 128
+        )
+        torch.testing.assert_close(second, torch.full((2, 8, 512), 2.0))
+        args, kwargs = impl._qsfa_op.call_args
+        self.assertIs(args[1], history)
+        self.assertEqual(kwargs["sparse_mode"], 3)
+        torch.testing.assert_close(args[3], main)
+        torch.testing.assert_close(args[4], lengths)
+        args, kwargs = impl._qsmla_csa_op.call_args
+        self.assertIs(args[1], self.window)
+        self.assertIs(args[2], history)
+        torch.testing.assert_close(args[3], window)
+        torch.testing.assert_close(args[4], main)
+        for op in (impl._qsfa_op, impl._qsmla_csa_op):
+            args, kwargs = op.call_args
+            self.assertEqual(args[0].shape, (2, 64, 576))
+            self.assertEqual(kwargs["backend"], "catlass_dsl")
+            self.assertEqual(kwargs["cu_seqlens_q"].tolist(), [0, 1, 1, 2])
+
+    def test_only_pure_producers_require_catlass(self):
+        impl = Glm54SFAImpl.__new__(Glm54SFAImpl)
+        impl.vllm_config = SimpleNamespace(
+            cache_config=SimpleNamespace(cache_dtype="fp8"),
+            attention_config=SimpleNamespace(indexer_kv_dtype="mxfp8"),
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+            model_config=SimpleNamespace(enforce_eager=True),
+            kv_transfer_config=KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_both"),
+        )
+        impl.c8_cache_dtype, impl.num_heads = torch.float8_e4m3fn, 64
+        with (
+            patch("vllm_ascend.models.glm54.attention._Glm54SFAMixin.__init__", return_value=None),
+            patch.object(catlass, "resident_ops", return_value=(Mock(), Mock())) as load,
+        ):
+            impl.__init__()
+            impl.vllm_config.kv_transfer_config = KVTransferConfig(
+                kv_connector="MooncakePullConnector", kv_role="kv_producer"
+            )
+            impl.__init__()
+            impl.vllm_config.kv_transfer_config.kv_connector = "MooncakeConnectorV2"
+            impl.vllm_config.attention_config.indexer_kv_dtype = "fp8"
+            impl.__init__()
+            load.assert_not_called()
+            impl.vllm_config.attention_config.indexer_kv_dtype = "mxfp8"
+            impl.__init__()
+            self.assertEqual((impl._qsfa_op, impl._qsmla_csa_op), load.return_value)
+            impl.num_heads = 16
+            with self.assertRaisesRegex(ValueError, "CATLASS"):
+                impl.__init__()
+
+    def test_producer_requires_both_catlass_operators(self):
+        with (
+            patch("vllm_ascend.models.glm54.flashinfer.catlass_available", return_value=True),
+            patch.object(catlass, "load_op", side_effect=lambda name: None if name.startswith("mixed") else Mock()),
+            self.assertRaisesRegex(RuntimeError, "CATLASS"),
+        ):
+            catlass.resident_ops()
 
     def test_missing_wheel_entry_leaves_other_pass_available(self):
         qsfa = Mock()

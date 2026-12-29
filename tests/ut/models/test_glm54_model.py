@@ -136,6 +136,77 @@ def test_text_model_rejects_unsupported_runtime_modes(mode):
         validate_glm54_config(value)
 
 
+def test_catlass_pcp_producer_requires_compatible_layout_and_roles(monkeypatch):
+    value = config()
+    value.parallel_config.prefill_context_parallel_size = 8
+    value.model_config.hf_config.num_attention_heads = 64
+    value.model_config.hf_config.index_n_heads = 32
+    value.model_config.hf_config.index_head_dim = 128
+    value.cache_config.cache_dtype = "fp8"
+    value.cache_config.block_size = 128
+    value.attention_config.indexer_kv_dtype = "mxfp8"
+    children = [
+        {"kv_connector": name, "kv_role": "kv_producer"} for name in ("MooncakeConnectorV2", "AscendStoreConnector")
+    ]
+    value.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector", kv_role="kv_both", kv_connector_extra_config={"connectors": children}
+    )
+    profile = SimpleNamespace(device_adaptor_family=glm54_config.DeviceAdaptorFamily.FP8_OPTIMIZED)
+    monkeypatch.setattr(glm54_config, "get_current_hardware_profile", lambda: profile)
+    assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
+    value.cache_config.block_size = 64
+    with pytest.raises(ValueError, match="128-token"):
+        validate_glm54_config(value)
+    value.cache_config.block_size = 128
+    value.parallel_config.decode_context_parallel_size = 2
+    with pytest.raises(ValueError, match="DCP=1"):
+        validate_glm54_config(value)
+    value.parallel_config.decode_context_parallel_size = 1
+    children = value.kv_transfer_config.kv_connector_extra_config["connectors"]
+    children[1]["kv_connector"] = "MooncakeConnectorV2"
+    with pytest.raises(ValueError, match="MooncakeConnectorV2"):
+        validate_glm54_config(value)
+    children[1]["kv_connector"] = "AscendStoreConnector"
+    children[0]["kv_role"] = "kv_consumer"
+    value.kv_transfer_config.kv_role = "kv_producer"
+    assert not glm54_config.uses_catlass_producer(value)
+
+
+def test_empty_pcp_rank_still_publishes_its_window(monkeypatch):
+    impl = Glm54SFAImpl.__new__(Glm54SFAImpl)
+    impl.is_pcp_decode_sharded = False
+    impl._parallel_o_proj = None
+    impl.preprocess_type = PreprocessType.PROLOG_V3
+    q = torch.ones(2, 1, 2)
+    impl._sfa_preprocess_prolog_v3 = Mock(return_value=(None, q, q, None))
+    impl._sync_pcp_kv_cache = Mock()
+    impl._attend_window = Mock(side_effect=AssertionError("no query on this rank"))
+    impl._v_up_proj = lambda t: t.flatten(1)
+    impl.o_proj = lambda t: (t, None)
+    cache = (torch.empty(1),)
+    slots = torch.IntTensor([-1, -1])
+    meta = SimpleNamespace(
+        pcp_partitioned=True,
+        num_prefills=0,
+        pcp_has_global_prefill=True,
+        num_actual_tokens=0,
+        num_input_tokens=2,
+        pcp_prolog_local_slots=slots,
+        cos=q,
+        sin=q,
+    )
+    layer = glm54_attention.LoopAttentionImpl(SimpleNamespace(impl=impl, layer_name="main", kv_cache=cache), 128)
+    wait, save = Mock(), Mock()
+    monkeypatch.setattr(attention_utils, "maybe_save_kv_layer_to_connector", save)
+    monkeypatch.setattr(attention_utils, "wait_for_kv_layer_from_connector", wait)
+    with override_forward_context(SimpleNamespace(attn_metadata={"main": meta})):
+        result = layer.forward("window", torch.ones(2, 2), cache, meta, torch.ones(2, 2))
+    torch.testing.assert_close(result, torch.zeros_like(result))
+    wait.assert_called_once_with("window")
+    impl._sync_pcp_kv_cache.assert_called_once_with(cache, meta)
+    save.assert_called_once_with("window", list(cache))
+
+
 def test_mtp_is_supported():
     value = config()
     value.speculative_config = SimpleNamespace(method="mtp")

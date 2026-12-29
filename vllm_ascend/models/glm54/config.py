@@ -264,6 +264,42 @@ def _validate_hisparse_role(transfer: KVTransferConfig) -> None:
         raise ValueError("GLM-5.4 local HiSparse requires kv_both")
 
 
+def uses_catlass_producer(vllm_config) -> bool:
+    """Select resident CATLASS only for a pure Mooncake V2 prefill producer."""
+    transfer = vllm_config.kv_transfer_config
+    return (
+        transfer is not None
+        and vllm_config.cache_config.cache_dtype == "fp8"
+        and getattr(vllm_config.attention_config, "indexer_kv_dtype", None) == "mxfp8"
+        and transfer.has_connector("MooncakeConnectorV2")
+        # Core derives both roles from the children of a MultiConnector.
+        and transfer.is_kv_producer
+        and not transfer.is_kv_consumer
+    )
+
+
+def _validate_catlass_producer(vllm_config, text):
+    transfer = vllm_config.kv_transfer_config
+    if transfer.kv_connector == "MultiConnector":
+        names = transfer.connector_names()
+        if names.count("MooncakeConnectorV2") != 1 or any(
+            name not in ("MooncakeConnectorV2", "AscendStoreConnector") for name in names
+        ):
+            raise ValueError("GLM-5.4 requires one MooncakeConnectorV2 producer and optional AscendStoreConnector")
+    if (
+        not vllm_config.model_config.enforce_eager
+        or vllm_config.parallel_config.decode_context_parallel_size != 1
+        or vllm_config.cache_config.block_size != 128
+        or text.loop_swa_window != 128
+        or (text.kv_lora_rank, text.qk_rope_head_dim) != (512, 64)
+        or text.num_attention_heads // vllm_config.parallel_config.tensor_parallel_size not in (8, 64)
+    ):
+        raise ValueError(
+            "GLM-5.4 CATLASS producer requires eager FP8 KV, MXFP8 indexer, DCP=1, 128-token pages and window, "
+            "latent512/RoPE64 and 8 or 64 local heads"
+        )
+
+
 def validate_glm54_config(vllm_config):
     model = vllm_config.model_config
     config = getattr(model, "hf_text_config", model.hf_config)
@@ -320,6 +356,8 @@ def validate_glm54_config(vllm_config):
             )
         if cache_dtype not in ("int8", "fp8"):
             raise ValueError("GLM-5.4 HiSparse requires packed C8 KV")
+    elif uses_catlass_producer(vllm_config):
+        _validate_catlass_producer(vllm_config, config)
     elif transfer is not None and transfer.kv_connector in ("MooncakeConnectorV2", "MooncakePullConnector"):
         if transfer.is_kv_producer == transfer.is_kv_consumer:
             raise ValueError("GLM-5.4 PD requires exactly one KV transfer role")
