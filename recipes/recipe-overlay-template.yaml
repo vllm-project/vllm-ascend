@@ -24,7 +24,7 @@
 # releases/v0.34.0. Another 30 pages only link to older guides. Other examples do not imply
 # support in that release.
 
-# Renderer baseline on 2026-12-28, vllm-project/recipes main at ea25c43.
+# Renderer baseline on 2026-12-29, vllm-project/recipes main at 632eef2.
 # https://github.com/vllm-project/recipes/blob/main/SCHEMA.md
 # https://github.com/vllm-project/recipes/blob/main/src/lib/overlay-merge.js
 
@@ -956,6 +956,9 @@ guide_sections:
 # C03  Full-node TEP, DEP and DPA+TP with a router
 # Use these layouts only with a compatible MoE runtime. DPA+TP replicates attention and
 # tensor-shards experts. Match the companion ID to companions[].feature in the rendered JSON.
+# For attention_dp, the local point runs the router on loopback and sets NO_PROXY for that
+# process only. The default point drops this export. Preserve any other required bypass
+# addresses. If you change the number of ranks or the engine port, update the custom command.
 # BEGIN C03
 # presets:
 #   full_tep:
@@ -976,6 +979,22 @@ guide_sections:
 #     companion_overrides:
 #       "strategy:single_node_dpa_tp":
 #         description: Start the router once all local ranks are ready.
+#         env: {NO_PROXY: "localhost,127.0.0.1"}
+#     points:
+#       inherited:
+#         label: Inherit proxy settings
+#         default: true
+#         companion_overrides:
+#           "strategy:single_node_dpa_tp":
+#             env: {NO_PROXY: null}
+#       local:
+#         label: Loopback router with proxy bypass
+#         companion_overrides:
+#           "strategy:single_node_dpa_tp":
+#             command: |
+#               vllm-router --host 127.0.0.1 --port 8000 --policy consistent_hash \
+#                 --intra-node-data-parallel-size 8 --worker-urls http://127.0.0.1:8100 \
+#                 --worker-startup-timeout-secs 1800
 # END C03
 
 # C04  TP and prefill context parallelism on one or two nodes
@@ -1499,11 +1518,10 @@ guide_sections:
 #         shared_node: false
 # END D02
 
-# D03  Dedicated device lists and a Prefill CPU cache
-# List unique local IDs in the required order on each dedicated host. The cache point adds
-# Simple to the Prefill connector and leaves Decode on V2. Edit the named connector to
-# preserve the surrounding MultiConnector.
-# Check F2 before enabling Simple.
+# D03  Dedicated devices and a separate router port
+# List unique local IDs in the required order on each dedicated host. Both points keep
+# MooncakeConnectorV2 for live transfer. The second changes only the router port. For a
+# Prefill-only Ascend Store pool, see D20. For other pool layouts, see D14–D18.
 # BEGIN D03
 # presets:
 #   pd_devices:
@@ -1517,16 +1535,7 @@ guide_sections:
 #       decode: {nodes: 2, parallelism: dep, devices: [6, 2, 5, 7], tp: 2}
 #     points:
 #       direct: {label: Direct transfer, default: true}
-#       cache:
-#         label: CPU cache for Prefill
-#         router_port: 9001
-#         select: {kv_offload: simple}
-#         roles:
-#           prefill:
-#             json_args:
-#               --kv-transfer-config:
-#                 SimpleCPUOffloadConnector:
-#                   kv_connector_extra_config: {cpu_bytes_to_use_per_rank: 8589934592}
+#       alternate_port: {label: Router on port 9001, router_port: 9001}
 # END D03
 
 # D04  External DEP with Prefill context parallelism
@@ -1614,52 +1623,49 @@ guide_sections:
 #       decode: {nodes: 2, parallelism: dep, tp: 4, pp: 1, data_parallel_lb: external}
 # END D07
 
-# D08  Single-node CPU KV offload
-# Budget 8 GiB of host memory per rank for Simple. For a shared Mooncake store on Ascend use
-# D14 or D16. The generic Mooncake storage strategy remains unavailable on Huawei profiles.
-# Check F2 before enabling Simple.
+# D08  Single-node CPU KV offload with OffloadingConnector
+# D08 and D09 set --kv-transfer-config directly. Leave KV Offload at Off so another option
+# cannot replace the preset's connector. To remove the preset settings, select Baseline.
+# Start with a model that fits on one 910B. Size cpu_bytes_to_use across all workers.
+# The example reserves 8 GiB in total. For a shared Ascend Store pool see D14–D18.
 # BEGIN D08
 # presets:
 #   cpu_kv:
-#     label: 8 GiB of CPU memory per rank
+#     label: CPU KV offload with 8 GiB total
 #     hardware: ascend_910b
 #     strategy: single_node_tp
 #     variants: [default]
-#     select: {kv_offload: simple, frontend: python}
-#     json_args:
-#       --kv-transfer-config:
-#         SimpleCPUOffloadConnector:
-#           kv_connector_extra_config: {cpu_bytes_to_use_per_rank: 8589934592}
+#     tp: 1
+#     select: {kv_offload: 'off', frontend: python}
+#     args:
+#       - "--kv-transfer-config"
+#       - >-
+#         {"kv_connector":"OffloadingConnector","kv_role":"kv_both",
+#         "kv_connector_extra_config":{"spec_name":"CPUOffloadingSpec",
+#         "cpu_bytes_to_use":8589934592,"blocks_per_chunk":8}}
 # END D08
 
-# D09  Single-node LMCache companion
-# Check LMCache support in the target NPU environment before using single-node TP, TEP or
-# DEP. The command replaces the active companion command, so keep the server port aligned
-# with LMCacheMPConnector.
-# The two points share one command. The second removes the companion's thread export, leaving
-# the engine unchanged. Use the active companions[].feature ID. See F2 for the proposed
-# change to Huawei KV offload options.
+# D09  Single-node CPU and filesystem KV tiers
+# Use a runtime that supports TieringOffloadingSpec and the fs backend. The CPU tier has
+# 8 GiB in total. Set root_dir to a private, writable directory with enough free space.
+# Mount it read-write inside the container before launching the engine. For a shared
+# Mooncake or MemCache pool use D14–D18. For LMCache installation see F2.
 # BEGIN D09
 # presets:
-#   lmcache_local:
-#     label: Local LMCache server
+#   tiered_kv:
+#     label: CPU KV offload with a filesystem tier
 #     hardware: ascend_910b
 #     strategy: single_node_tp
 #     variants: [default]
-#     select: {kv_offload: lmcache, frontend: python}
-#     companion_overrides:
-#       kv_offload:lmcache:
-#         env: {OMP_NUM_THREADS: "2"}
-#         description: Start this server on the engine host before serving.
-#         command: |
-#           lmcache server --port 5555 --http-port 8080 --l1-size-gb 64 --l1-init-size-gb 8 --chunk-size 1024
-#     points:
-#       fixed: {label: Two server threads, default: true}
-#       inherited:
-#         label: Inherit server thread count
-#         companion_overrides:
-#           kv_offload:lmcache:
-#             env: {OMP_NUM_THREADS: null}
+#     tp: 1
+#     select: {kv_offload: 'off', frontend: python}
+#     args:
+#       - "--kv-transfer-config"
+#       - >-
+#         {"kv_connector":"OffloadingConnector","kv_role":"kv_both",
+#         "kv_connector_extra_config":{"spec_name":"TieringOffloadingSpec",
+#         "cpu_bytes_to_use":8589934592,"blocks_per_chunk":8,
+#         "secondary_tiers":[{"type":"fs","root_dir":"/srv/example-kv"}]}}
 # END D09
 
 # D10  Legacy paired points for separate worker commands
@@ -3310,7 +3316,7 @@ guide_sections:
 # ---------------------------------------------------------------------------
 # F  Renderer limits and related open PRs
 
-# The linked proposals were open on 2026-12-28. Check them again before relying on them.
+# The linked proposals were open on 2026-12-29. Check them again before relying on them.
 
 # F1  Device profiles and container mounts
 
@@ -3328,15 +3334,21 @@ guide_sections:
 
 # Keep JSON as a string in A11. Recipes quotes it for the shell. Use remove_env as in A13 and
 # A14 to omit inherited assignments. An empty string still sets a variable. For companion
-# exports, use null as in D09.
+# exports, use null as in C03.
 
 # For ordinary multi-node deployments such as C12, get worker Docker commands from JSON
 # (worker_docker_commands). #1294 proposes including them in Markdown.
 # https://github.com/vllm-project/recipes/pull/1294
 
-# Check runtime support before using Simple or LMCache in D03, D08 or D09. #1364 proposes
-# disabling both choices on Huawei hardware. For Ascend Store see D14–D18.
+# Recipes #1364 proposes hiding Simple and LMCache on Ascend. Avoid both selectors even
+# where they still appear. For shared Ascend Store pools see D14–D18.
+# vLLM-Ascend removed SimpleCPUOffloadConnector in v0.34.0rc1. Unset
+# VLLM_USE_SIMPLE_KV_OFFLOAD if previously enabled. Use OffloadingConnector as in D08–D09.
+# Ascend supports LMCacheMPConnector with LMCache and LMCache-Ascend built from source.
+# The default lmcache==0.5.1 wheel in Recipes does not provide this setup.
 # https://github.com/vllm-project/recipes/pull/1364
+# https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/user_guide/feature_guide/kv_cache_cpu_offload.md
+# https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/user_guide/feature_guide/lmcache_deployment.md
 
 # MemCache 1.5 ships mmc.conf. Recipes accepts only mmc-meta.conf, mmc-local.conf or false
 # for memcache_template. D15 and D22 use false to write separate files without reading an
@@ -3373,6 +3385,10 @@ guide_sections:
 # ranks, and host-specific base ports within an instance require manual steps. See D21 and D24
 # for pooled examples.
 
+# Use pd_router: ascend with mooncake_ascend. Recipes #1377 proposes the MindIE Motor
+# Coordinator as an alternative. Wait for renderer support before adding its router keys.
+# https://github.com/vllm-project/recipes/pull/1377
+
 # F5  Work outside the generated commands
 
 # E05–E09 each describe one JSON client. Put additional endpoints, multipart uploads, SDK and
@@ -3401,6 +3417,10 @@ guide_sections:
 # /<org>/<repo>.md?hardware=ascend_950dt&strategy=single_node_tp&features=hisparse
 # /<org>/<repo>.json?hardware=ascend_910c&strategy=pd_cluster&preset=pd_hisparse
 # /<org>/<repo>.md?hardware=ascend_910c&variant=default&strategy=single_node_tp&preset=baseline&features=none
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=single_node_dpa_tp&preset=attention_dp&point=local
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=single_node_tp&preset=cpu_kv
+# /<org>/<repo>.md?hardware=ascend_910b&strategy=single_node_tp&preset=tiered_kv
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_devices&point=alternate_port
 # /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_dedicated&point=internal
 # /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_shared&point=dedicated
 # /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_instances&point=two_p_two_d&prefill_instance=1&prefill_rank=1

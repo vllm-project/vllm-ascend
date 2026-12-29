@@ -25,7 +25,7 @@
 # 另有 30 篇仅保留历史链接。
 # 保留的其他示例不代表该版本的支持范围。
 
-# 渲染基线为 2026-12-28 的 vllm-project/recipes main（ea25c43）。
+# 渲染基线为 2026-12-29 的 vllm-project/recipes main（632eef2）。
 # https://github.com/vllm-project/recipes/blob/main/SCHEMA.md
 # https://github.com/vllm-project/recipes/blob/main/src/lib/overlay-merge.js
 
@@ -972,6 +972,9 @@ guide_sections:
 # 这些布局需要兼容的 MoE 运行环境。
 # DPA+TP 复制注意力并将专家权重按张量切分。
 # 伴随进程的 ID 应与渲染后 JSON 中的 companions[].feature 一致。
+# attention_dp 的 local 配置点只在回环地址上提供路由服务，并仅为路由进程设置 NO_PROXY。
+# 默认的 inherited 配置点移除这条导出语句。按需保留其他免代理地址。
+# 调整 DP 数量或引擎端口后，同步修改自定义命令。
 # BEGIN C03
 # presets:
 #   full_tep:
@@ -992,6 +995,22 @@ guide_sections:
 #     companion_overrides:
 #       "strategy:single_node_dpa_tp":
 #         description: Start the router once all local ranks are ready.
+#         env: {NO_PROXY: "localhost,127.0.0.1"}
+#     points:
+#       inherited:
+#         label: Inherit proxy settings
+#         default: true
+#         companion_overrides:
+#           "strategy:single_node_dpa_tp":
+#             env: {NO_PROXY: null}
+#       local:
+#         label: Loopback router with proxy bypass
+#         companion_overrides:
+#           "strategy:single_node_dpa_tp":
+#             command: |
+#               vllm-router --host 127.0.0.1 --port 8000 --policy consistent_hash \
+#                 --intra-node-data-parallel-size 8 --worker-urls http://127.0.0.1:8100 \
+#                 --worker-startup-timeout-secs 1800
 # END C03
 
 # C04  单机和双机 TP 与预填充上下文并行
@@ -1524,11 +1543,9 @@ guide_sections:
 #         shared_node: false
 # END D02
 
-# D03  独立节点选卡与 Prefill 侧 CPU 缓存
-# 独立节点按所需顺序列出不重复的本地设备 ID。
-# 缓存配置点只在 Prefill 侧叠加 Simple，Decode 仍用 V2。
-# 按连接器名称修改配置以保留外层 MultiConnector。
-# 启用 Simple 前核对 F2 的上游变更。
+# D03  独立节点选卡与路由端口切换
+# 独立节点按所需顺序列出不重复的本地设备 ID。两个配置点均使用 MooncakeConnectorV2 实时传输。
+# 第二个配置点仅切换路由端口。仅 Prefill 接入 Ascend Store 见 D20，其他存储池布局见 D14–D18。
 # BEGIN D03
 # presets:
 #   pd_devices:
@@ -1542,16 +1559,7 @@ guide_sections:
 #       decode: {nodes: 2, parallelism: dep, devices: [6, 2, 5, 7], tp: 2}
 #     points:
 #       direct: {label: Direct transfer, default: true}
-#       cache:
-#         label: CPU cache for Prefill
-#         router_port: 9001
-#         select: {kv_offload: simple}
-#         roles:
-#           prefill:
-#             json_args:
-#               --kv-transfer-config:
-#                 SimpleCPUOffloadConnector:
-#                   kv_connector_extra_config: {cpu_bytes_to_use_per_rank: 8589934592}
+#       alternate_port: {label: Router on port 9001, router_port: 9001}
 # END D03
 
 # D04  外部 DEP 与 Prefill 上下文并行
@@ -1641,52 +1649,47 @@ guide_sections:
 #       decode: {nodes: 2, parallelism: dep, tp: 4, pp: 1, data_parallel_lb: external}
 # END D07
 
-# D08  单机 CPU KV 卸载
-# 使用 Simple 时本例每个 rank 预留 8 GiB 主机内存。
-# Ascend 共享 Mooncake 存储池见 D14 或 D16。
-# 通用 Mooncake 存储策略未对 Huawei 硬件开放。
-# 启用 Simple 前核对 F2 的上游变更。
+# D08  单机使用 OffloadingConnector 将 KV 卸载到 CPU
+# D08 和 D09 直接通过 --kv-transfer-config 配置连接器。保持 KV Offload 为 Off，避免其他选项覆盖预设。
+# 切回 Baseline 可移除预设参数。请使用单张 910B 能容纳的模型。
+# cpu_bytes_to_use 是所有工作进程的总预算，本例共 8 GiB。共享 Ascend Store 存储池见 D14–D18。
 # BEGIN D08
 # presets:
 #   cpu_kv:
-#     label: 8 GiB of CPU memory per rank
+#     label: CPU KV offload with 8 GiB total
 #     hardware: ascend_910b
 #     strategy: single_node_tp
 #     variants: [default]
-#     select: {kv_offload: simple, frontend: python}
-#     json_args:
-#       --kv-transfer-config:
-#         SimpleCPUOffloadConnector:
-#           kv_connector_extra_config: {cpu_bytes_to_use_per_rank: 8589934592}
+#     tp: 1
+#     select: {kv_offload: 'off', frontend: python}
+#     args:
+#       - "--kv-transfer-config"
+#       - >-
+#         {"kv_connector":"OffloadingConnector","kv_role":"kv_both",
+#         "kv_connector_extra_config":{"spec_name":"CPUOffloadingSpec",
+#         "cpu_bytes_to_use":8589934592,"blocks_per_chunk":8}}
 # END D08
 
-# D09  单机 LMCache 伴随进程
-# 在单机 TP、TEP 或 DEP 上使用前先确认目标 NPU 环境支持 LMCache。
-# command 会整体替换已启用的伴随进程命令，服务端口要与 LMCacheMPConnector 一致。
-# 两个配置点复用同一条命令。第二个点去掉伴随进程的线程数设置，不影响推理引擎。
-# 键名应与已启用的 companions[].feature 一致。
-# Huawei 的 KV 卸载选项可能调整，见 F2。
+# D09  单机 CPU 与文件系统分层 KV 卸载
+# 运行时需支持 TieringOffloadingSpec 和 fs 后端。CPU 层的总预算为 8 GiB。
+# 将 root_dir 替换为有足够空间、仅供本服务写入的目录。使用容器时，先将目录以读写方式挂入容器。
+# 共享 Mooncake 或 MemCache 存储池见 D14–D18，LMCache 安装要求见 F2。
 # BEGIN D09
 # presets:
-#   lmcache_local:
-#     label: Local LMCache server
+#   tiered_kv:
+#     label: CPU KV offload with a filesystem tier
 #     hardware: ascend_910b
 #     strategy: single_node_tp
 #     variants: [default]
-#     select: {kv_offload: lmcache, frontend: python}
-#     companion_overrides:
-#       kv_offload:lmcache:
-#         env: {OMP_NUM_THREADS: "2"}
-#         description: Start this server on the engine host before serving.
-#         command: |
-#           lmcache server --port 5555 --http-port 8080 --l1-size-gb 64 --l1-init-size-gb 8 --chunk-size 1024
-#     points:
-#       fixed: {label: Two server threads, default: true}
-#       inherited:
-#         label: Inherit server thread count
-#         companion_overrides:
-#           kv_offload:lmcache:
-#             env: {OMP_NUM_THREADS: null}
+#     tp: 1
+#     select: {kv_offload: 'off', frontend: python}
+#     args:
+#       - "--kv-transfer-config"
+#       - >-
+#         {"kv_connector":"OffloadingConnector","kv_role":"kv_both",
+#         "kv_connector_extra_config":{"spec_name":"TieringOffloadingSpec",
+#         "cpu_bytes_to_use":8589934592,"blocks_per_chunk":8,
+#         "secondary_tiers":[{"type":"fs","root_dir":"/srv/example-kv"}]}}
 # END D09
 
 # D10  历史配方中分别生成两侧命令的成对配置点
@@ -3362,7 +3365,7 @@ guide_sections:
 # ---------------------------------------------------------------------------
 # F  主线渲染限制与相关开放 PR
 
-# 下列链接指向 2026-12-28 仍开放的 Recipes PR。使用提议中的功能前请复查合入状态。
+# 下列链接指向 2026-12-29 仍开放的 Recipes PR。使用提议中的功能前请复查合入状态。
 
 # F1  硬件规格与容器挂载
 
@@ -3380,16 +3383,21 @@ guide_sections:
 
 # A11 中 JSON 保持字符串形式，渲染器会处理 shell 引号。
 # 用 A13、A14 的 remove_env 省略继承的赋值，空字符串仍会设置变量。
-# 删除伴随进程的导出变量用 D09 的 null 写法。
+# 删除伴随进程的导出变量用 C03 的 null 写法。
 
 # C12 等普通多机部署请从 JSON 的 worker_docker_commands 读取工作节点 Docker 命令。
 # #1294 提议将这些命令补到 Markdown。
 # https://github.com/vllm-project/recipes/pull/1294
 
-# 使用 D03、D08 和 D09 的 Simple 或 LMCache 前需核实运行时支持。
-# #1364 提议在 Huawei 硬件上关闭这两个选项。
-# Ascend Store 见 D14–D18。
+# Recipes #1364 提议在昇腾上关闭 Simple 和 LMCache 选项。即使页面仍显示这两项，也不要选用。
+# 共享 Ascend Store 存储池见 D14–D18。
+# vLLM-Ascend 自 v0.34.0rc1 起移除了 SimpleCPUOffloadConnector。
+# 如曾启用 VLLM_USE_SIMPLE_KV_OFFLOAD，请在启动环境中取消设置，改用 D08、D09 的 OffloadingConnector。
+# 昇腾支持 LMCacheMPConnector，需从源码安装 LMCache 和 LMCache-Ascend。
+# Recipes 默认的 lmcache==0.5.1 安装方式无法满足该要求。
 # https://github.com/vllm-project/recipes/pull/1364
+# https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/user_guide/feature_guide/kv_cache_cpu_offload.md
+# https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/user_guide/feature_guide/lmcache_deployment.md
 
 # MemCache 1.5 随包提供 mmc.conf。
 # Recipes 的 memcache_template 仅支持 mmc-meta.conf、mmc-local.conf 和 false。
@@ -3424,6 +3432,10 @@ guide_sections:
 # 额外的代理参数、每台主机多个本地 rank 共用一个入口，以及同一实例按主机指定不同起始端口，都需手动处理。
 # 池化写法见 D21、D24。
 
+# 使用 mooncake_ascend 时选择 pd_router: ascend。Recipes #1377 提议增加 MindIE Motor Coordinator。
+# 待渲染器支持后再填写对应的路由字段。
+# https://github.com/vllm-project/recipes/pull/1377
+
 # F5  生成命令以外的步骤
 
 # E05–E09 每例只描述一套 JSON 客户端。
@@ -3452,6 +3464,10 @@ guide_sections:
 # /<org>/<repo>.md?hardware=ascend_950dt&strategy=single_node_tp&features=hisparse
 # /<org>/<repo>.json?hardware=ascend_910c&strategy=pd_cluster&preset=pd_hisparse
 # /<org>/<repo>.md?hardware=ascend_910c&variant=default&strategy=single_node_tp&preset=baseline&features=none
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=single_node_dpa_tp&preset=attention_dp&point=local
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=single_node_tp&preset=cpu_kv
+# /<org>/<repo>.md?hardware=ascend_910b&strategy=single_node_tp&preset=tiered_kv
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_devices&point=alternate_port
 # /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_dedicated&point=internal
 # /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_shared&point=dedicated
 # /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_instances&point=two_p_two_d&prefill_instance=1&prefill_rank=1
