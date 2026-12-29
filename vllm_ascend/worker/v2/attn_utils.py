@@ -46,7 +46,6 @@ from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
-    KVCacheGroup,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
@@ -796,6 +795,7 @@ def _uses_single_raw_mla_cache(
 
 def _allocate_kv_cache(
     kv_cache_config: KVCacheConfig,
+    layer_kv_cache_spec: dict[str, KVCacheSpec],
     shared_layers: dict[str, str],
     device: torch.device,
 ) -> dict[str, torch.Tensor | tuple[torch.Tensor, ...]]:
@@ -809,6 +809,8 @@ def _allocate_kv_cache(
 
     Args:
         kv_cache_config: The KV cache config
+        layer_kv_cache_spec: Physical cache layout for each non-shared layer
+        shared_layers: Shared layer names mapped to their cache owners
         device: The device
     Returns:
         Raw cache tensors or K/V tensor pairs, indexed by layer name.
@@ -818,9 +820,6 @@ def _allocate_kv_cache(
     kv_cache_raw_tensors: dict[str, Any] = {}
     # prefill disaggregation need the addr of cache tensor be aligned with 2M
     alignment = KV_CACHE_BUFFER_ALIGNMENT
-    layer_kv_cache_spec: dict[str, KVCacheSpec] = {}
-    for group in kv_cache_config.kv_cache_groups:
-        layer_kv_cache_spec.update(get_group_layer_layouts(group, excluded_layers=shared_layers))
     reuse_layout = get_layerwise_reuse_layout(kv_cache_config)
     if reuse_layout is not None:
         if any(not getattr(spec, "supports_layerwise_reuse", True) for spec in layer_kv_cache_spec.values()):
@@ -1512,8 +1511,13 @@ def allocate_kv_cache_main(
     if get_kvpp_allocation_plan(kv_cache_config) is not None:
         raise ValueError("KVPP requires unified KV cache allocation.")
 
+    layer_kv_cache_spec: dict[str, KVCacheSpec] = {}
+    for group in kv_cache_config.kv_cache_groups:
+        layer_kv_cache_spec.update(get_group_layer_layouts(group, excluded_layers=shared_layers))
+
     raw_tensors = _allocate_kv_cache(
         kv_cache_config,
+        layer_kv_cache_spec=layer_kv_cache_spec,
         shared_layers=shared_layers,
         device=device,
     )
@@ -1523,6 +1527,7 @@ def allocate_kv_cache_main(
         kv_cache_raw_tensors=raw_tensors,
         cache_dtype=vllm_config.cache_config.cache_dtype,
         kernel_block_sizes=kernel_block_sizes,
+        layer_kv_cache_spec=layer_kv_cache_spec,
         shared_kv_cache_layers=shared_layers,
         kv_cache_config=kv_cache_config,
     )
@@ -1564,6 +1569,7 @@ def _reshape_kv_cache_v2(
     kv_cache_raw_tensors: dict[str, Any],
     cache_dtype: str,
     kernel_block_sizes: list[int],
+    layer_kv_cache_spec: Mapping[str, KVCacheSpec],
     shared_kv_cache_layers: dict[str, str],
     kv_cache_config: "KVCacheConfig | None" = None,
 ) -> dict[str, Any]:
@@ -1572,15 +1578,8 @@ def _reshape_kv_cache_v2(
 
     vllm_config = get_current_vllm_config()
     kv_caches: dict[str, Any] = {}
-    specs_by_group = [
-        group.kv_cache_specs
-        if isinstance(group, KVCacheGroup)
-        else get_group_layer_layouts(group, excluded_layers=shared_kv_cache_layers)
-        for group in kv_cache_config.kv_cache_groups
-    ]
     for group, selected_kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         group_spec = group.kv_cache_spec
-        layer_specs = specs_by_group[group.kv_cache_group_id]
         kernel_block_size = selected_kernel_block_size
         if isinstance(group_spec, AttentionSpec) and group_spec.num_states != group_spec.block_size:
             kernel_block_size = (
@@ -1593,7 +1592,7 @@ def _reshape_kv_cache_v2(
             if layer_name in shared_kv_cache_layers:
                 continue
 
-            kv_cache_spec = layer_specs[layer_name]
+            kv_cache_spec = layer_kv_cache_spec[layer_name]
 
             if (
                 type(kv_cache_spec) is FullAttentionSpec

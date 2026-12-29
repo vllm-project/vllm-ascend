@@ -80,9 +80,7 @@ def test_indexer_views_split_scheduler_blocks_into_kernel_pages(
     assert sum(t.numel() for t in raw) == 2 * expected_page_bytes
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: SimpleNamespace())
 
-    cache = attn_utils._reshape_kv_cache_v2([group], {name: tuple(raw)}, "auto", [128], {}, kv_cache_config=config)[
-        name
-    ]
+    cache = attn_utils._reshape_kv_cache_v2([group], {name: tuple(raw)}, "auto", [128], {name: spec}, {}, config)[name]
 
     assert cache[0].shape == (expected_pages, 128, 128)
     assert cache[0].data_ptr() == key.data_ptr()
@@ -414,7 +412,7 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
         assert resolve_kv_cache_block_sizes(scheduler_cache, config) == (128 * shards, 128 * shards)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {})
-    for name, tensors in attn_utils._allocate_kv_cache(built, {}, torch.device("meta")).items():
+    for name, tensors in attn_utils._allocate_kv_cache(built, layouts, {}, torch.device("meta")).items():
         tensors = (tensors,) if isinstance(tensors, torch.Tensor) else tensors
         assert sum(t.untyped_storage().nbytes() for t in tensors) == 5 * layouts[name].page_size_bytes
     assert config.parallel_config.decode_context_parallel_size == 1

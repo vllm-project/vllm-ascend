@@ -285,7 +285,7 @@ def test_paired_cache_allocates_one_backing(
     allocate = Mock(wraps=torch.zeros)
     monkeypatch.setattr(attn_utils.torch, "zeros", allocate)
 
-    caches = attn_utils._allocate_kv_cache(plan, shared_layers={}, device=torch.device("cpu"))
+    caches = attn_utils._allocate_kv_cache(plan, specs, shared_layers={}, device=torch.device("cpu"))
 
     main_layer_bytes = NUM_BLOCKS * BLOCK_SIZE * 656
     indexer_layer_bytes = NUM_BLOCKS * BLOCK_SIZE * (128 + get_dtype_size(scale_dtype))
@@ -336,7 +336,7 @@ def test_paired_cache_allocates_one_backing(
 @pytest.mark.parametrize("draft_layer", [8, 9])
 def test_draft_fia_reshape_uses_draft_cache_dtype_in_packed_target_group(monkeypatch, vllm_config, draft_layer):
     plan, specs = make_paired_cache(vllm_config, torch.float16)
-    caches = attn_utils._allocate_kv_cache(plan, shared_layers={}, device=torch.device("cpu"))
+    caches = attn_utils._allocate_kv_cache(plan, specs, shared_layers={}, device=torch.device("cpu"))
     name = f"model.layers.{draft_layer}.attn"
     spec = specs[name]
     backend = SimpleNamespace(
@@ -350,6 +350,7 @@ def test_draft_fia_reshape_uses_draft_cache_dtype_in_packed_target_group(monkeyp
         kv_cache_raw_tensors=caches,
         cache_dtype="int8",
         kernel_block_sizes=[BLOCK_SIZE],
+        layer_kv_cache_spec=specs,
         shared_kv_cache_layers={},
         kv_cache_config=plan,
     )
@@ -366,7 +367,7 @@ def test_draft_fia_reshape_uses_draft_cache_dtype_in_packed_target_group(monkeyp
 @pytest.mark.parametrize("dcp_size", [1, 8])
 def test_paired_indexer_and_mamba_writes_stay_in_their_pages(vllm_config, scale_dtype, kernel_block_size, dcp_size):
     plan, specs = make_paired_cache(vllm_config, scale_dtype, dcp_size=dcp_size)
-    caches = attn_utils._allocate_kv_cache(plan, shared_layers={}, device=torch.device("cpu"))
+    caches = attn_utils._allocate_kv_cache(plan, specs, shared_layers={}, device=torch.device("cpu"))
     indexer_name = "model.layers.7.indexer.k_cache"
     indexer_spec = specs[indexer_name]
     backend = SimpleNamespace(get_kv_cache_shape=lambda blocks, block, heads, size: (blocks, block, heads, size))
@@ -375,6 +376,7 @@ def test_paired_indexer_and_mamba_writes_stay_in_their_pages(vllm_config, scale_
         kv_cache_raw_tensors=caches,
         cache_dtype="int8",
         kernel_block_sizes=[kernel_block_size],
+        layer_kv_cache_spec=specs,
         shared_kv_cache_layers={},
         kv_cache_config=plan,
     )
@@ -466,7 +468,7 @@ def test_generic_sfa_mixed_group_keeps_private_caches(monkeypatch, vllm_config, 
     monkeypatch.setattr(attn_utils, "_uses_single_raw_mla_cache", lambda *_args: False)
     monkeypatch.setattr(attn_utils, "_get_attention_kv_cache_dims", lambda *_args: (512, 64))
 
-    raw_caches = attn_utils._allocate_kv_cache(plan, shared_layers={}, device=torch.device("cpu"))
+    raw_caches = attn_utils._allocate_kv_cache(plan, specs, shared_layers={}, device=torch.device("cpu"))
     for name, spec in specs.items():
         assert isinstance(raw_caches[name], tuple)
         assert sum(part.numel() for part in raw_caches[name]) == NUM_BLOCKS * spec.page_size_bytes
@@ -479,6 +481,7 @@ def test_generic_sfa_mixed_group_keeps_private_caches(monkeypatch, vllm_config, 
         kv_cache_raw_tensors=raw_caches,
         cache_dtype="auto",
         kernel_block_sizes=[BLOCK_SIZE],
+        layer_kv_cache_spec=specs,
         shared_kv_cache_layers={},
         kv_cache_config=plan,
     )

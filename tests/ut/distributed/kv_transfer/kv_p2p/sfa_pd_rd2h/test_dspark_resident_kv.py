@@ -535,7 +535,7 @@ def test_real_allocator_separates_host_target_and_persistent_mla_draft(monkeypat
         return host_marker
 
     monkeypatch.setattr(attn_utils, "allocate_kv_cache_tensors_for_sparse_kv_offload", allocate_host)
-    raw = attn_utils._allocate_kv_cache(config, shared_layers={}, device=torch.device("cpu"))
+    raw = attn_utils._allocate_kv_cache(config, specs, shared_layers={}, device=torch.device("cpu"))
     assert raw["target.attn"] is host_marker
     draft_k, draft_v = raw["draft.layers.0.attn"]
     assert host_calls == [(3 * 128 * 512 * 2, 3 * 128 * 64 * 2, 0, False)]

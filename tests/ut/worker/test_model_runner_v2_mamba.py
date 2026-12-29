@@ -896,8 +896,10 @@ def test_mamba_cache_reshape_uses_page_strided_state_tensors(mock_config, kv_tra
     spec = _mamba_spec()
     kv_cache_config = _kv_cache_config(spec)
 
+    specs = {"linear_attn": spec}
     raw_caches = _allocate_kv_cache(
         kv_cache_config,
+        layer_kv_cache_spec=specs,
         shared_layers={},
         device=torch.device("cpu"),
     )
@@ -915,6 +917,7 @@ def test_mamba_cache_reshape_uses_page_strided_state_tensors(mock_config, kv_tra
         kv_cache_raw_tensors=raw_caches,
         cache_dtype="auto",
         kernel_block_sizes=[spec.block_size],
+        layer_kv_cache_spec=specs,
         shared_kv_cache_layers={},
         kv_cache_config=kv_cache_config,
     )
@@ -989,8 +992,10 @@ def test_hybrid_cache_exposes_attention_views_and_mamba_states(_mock_config):
             ),
         ],
     )
+    specs = {"full_attn": attention_spec, "mtp_attn": attention_spec, "linear_attn": mamba_spec}
     raw_caches = _allocate_kv_cache(
         kv_cache_config,
+        layer_kv_cache_spec=specs,
         shared_layers={},
         device=torch.device("cpu"),
     )
@@ -1026,6 +1031,7 @@ def test_hybrid_cache_exposes_attention_views_and_mamba_states(_mock_config):
         kv_cache_raw_tensors=raw_caches,
         cache_dtype="auto",
         kernel_block_sizes=[4, 4],
+        layer_kv_cache_spec=specs,
         shared_kv_cache_layers={},
         kv_cache_config=kv_cache_config,
     )
@@ -1104,6 +1110,7 @@ def test_attention_cache_reshape_uses_virtual_kernel_block_count(
         kv_cache_raw_tensors={"mla_attn": raw_cache},
         cache_dtype="auto",
         kernel_block_sizes=[4],
+        layer_kv_cache_spec={"mla_attn": spec},
         shared_kv_cache_layers={},
         kv_cache_config=KVCacheConfig(
             num_blocks=num_blocks,
@@ -1255,8 +1262,8 @@ def test_hybrid_dflash_writes_preserve_other_request_blocks(
         )
         for i, (name, spec) in enumerate(specs.items())
     ]
-    raw_caches = _allocate_kv_cache(kv_cache_config, {}, torch.device("cpu"))
-    caches = _reshape_kv_cache_v2(groups, raw_caches, "auto", [128] * len(groups), {}, kv_cache_config)
+    raw_caches = _allocate_kv_cache(kv_cache_config, specs, {}, torch.device("cpu"))
+    caches = _reshape_kv_cache_v2(groups, raw_caches, "auto", [128] * len(groups), specs, {}, kv_cache_config)
 
     def group_by_logical_block(cache):
         assert cache.shape[0] % num_blocks == 0
@@ -1748,8 +1755,8 @@ def test_reshape_hybrid_dense(monkeypatch):
         )
         for i, (name, spec) in enumerate(specs.items())
     ]
-    raw_caches = _allocate_kv_cache(kv_cache_config, {}, torch.device("cpu"))
-    caches = _reshape_kv_cache_v2(groups, raw_caches, "auto", [128] * len(groups), {}, kv_cache_config)
+    raw_caches = _allocate_kv_cache(kv_cache_config, specs, {}, torch.device("cpu"))
+    caches = _reshape_kv_cache_v2(groups, raw_caches, "auto", [128] * len(groups), specs, {}, kv_cache_config)
     k_full, v_full = caches["target.full"]
     k_sw, v_sw = caches["draft.sliding"]
     assert k_full.shape == (4, 128, 1, 2)

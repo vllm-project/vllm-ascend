@@ -407,7 +407,8 @@ def test_hybrid_allocator_keeps_shared_backing_with_pa_configured(monkeypatch, p
     _configure_pa_allocation_check(monkeypatch, vllm_config, pa_enabled)
     assert attention_utils.requires_contiguous_pa_kv_cache(layer, vllm_config, attn_spec) == pa_enabled
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
-    raw_caches = attn_utils._allocate_kv_cache(config, shared_layers={}, device=torch.device("cpu"))
+    specs = {attn_name: attn_spec, mamba_name: mamba_spec}
+    raw_caches = attn_utils._allocate_kv_cache(config, specs, shared_layers={}, device=torch.device("cpu"))
 
     tensor_caches: dict[str, torch.Tensor] = {}
     for name, raw_cache in raw_caches.items():
@@ -450,6 +451,7 @@ def test_hybrid_attention_layout_preserves_padding(monkeypatch):
             kv_cache_raw_tensors={name: raw},
             cache_dtype="auto",
             kernel_block_sizes=[spec.block_size],
+            layer_kv_cache_spec={name: spec},
             shared_kv_cache_layers={},
             kv_cache_config=config,
         )
@@ -502,9 +504,9 @@ def test_padded_full_attention_allocation_rejects_dcp(monkeypatch, dcp_size):
     monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda *_args: False)
     if dcp_size > 1:
         with pytest.raises(ValueError, match="DCP requires unpadded FullAttention pages"):
-            attn_utils._allocate_kv_cache(config, shared_layers={}, device=torch.device("cpu"))
+            attn_utils._allocate_kv_cache(config, {name: spec}, shared_layers={}, device=torch.device("cpu"))
     else:
-        raw_caches = attn_utils._allocate_kv_cache(config, shared_layers={}, device=torch.device("cpu"))
+        raw_caches = attn_utils._allocate_kv_cache(config, {name: spec}, shared_layers={}, device=torch.device("cpu"))
         raw_cache = raw_caches[name]
         assert isinstance(raw_cache, torch.Tensor)
         assert raw_cache.numel() == 3 * spec.page_size_bytes
@@ -619,23 +621,13 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda *_args, **_kwargs: False)
 
-    raw_caches = attn_utils._allocate_kv_cache(kv_cache_config, shared_layers={}, device=torch.device("cpu"))
+    raw_caches = attn_utils._allocate_kv_cache(kv_cache_config, {layer_name: spec}, {}, torch.device("cpu"))
     assert isinstance(raw_caches[layer_name], tuple)
     assert len(raw_caches[layer_name]) == 1
     (raw_cache,) = raw_caches[layer_name]
     assert raw_cache.numel() == num_blocks * 488448
 
     def reshape():
-        # Build both consumers from the current spec each time. The reshape
-        # path reads the group directly and resolves layer specs through
-        # KVCacheConfig, so mutating either object is not a reliable test
-        # primitive.
-        current_config = replace(
-            kv_cache_config,
-            kv_cache_groups=[
-                KVCacheGroupSpec(layer_names=[layer_name], kv_cache_spec=spec),
-            ],
-        )
         return attn_utils._reshape_kv_cache_v2(
             attn_groups=[
                 AttentionGroup(
@@ -648,8 +640,9 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
             kv_cache_raw_tensors=raw_caches,
             cache_dtype="auto",
             kernel_block_sizes=[128],
+            layer_kv_cache_spec={layer_name: spec},
             shared_kv_cache_layers={},
-            kv_cache_config=current_config,
+            kv_cache_config=kv_cache_config,
         )[layer_name]
 
     for q_heads in (8, 12, 64, 96):
@@ -2669,7 +2662,8 @@ def test_mrv2_allocates_and_reshapes_hidden_state_cache(monkeypatch):
     )
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda _cfg: False)
 
-    raw = attn_utils._allocate_kv_cache(kv_cache_config, shared_layers={}, device="cpu")
+    specs = {layer_name: spec}
+    raw = attn_utils._allocate_kv_cache(kv_cache_config, specs, shared_layers={}, device="cpu")
     raw_tensor = raw[layer_name]
     assert isinstance(raw_tensor, torch.Tensor)
     assert raw_tensor.numel() == tensor_size
@@ -2687,6 +2681,7 @@ def test_mrv2_allocates_and_reshapes_hidden_state_cache(monkeypatch):
         kv_cache_raw_tensors=raw,
         cache_dtype="auto",
         kernel_block_sizes=[block_size],
+        layer_kv_cache_spec=specs,
         shared_kv_cache_layers={},
         kv_cache_config=kv_cache_config,
     )
@@ -3100,7 +3095,8 @@ def test_sfa_indexer_allocates_and_reshapes_scale_views(
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda _cfg: False)
 
-    raw = attn_utils._allocate_kv_cache(kv_cache_config, shared_layers={}, device=torch.device("cpu"))
+    specs = {layer_name: spec}
+    raw = attn_utils._allocate_kv_cache(kv_cache_config, specs, shared_layers={}, device=torch.device("cpu"))
     raw_parts = raw[layer_name]
     raw_k = raw_parts[0]
     raw_scale = raw_parts[1] if scale_dim else None
@@ -3134,6 +3130,7 @@ def test_sfa_indexer_allocates_and_reshapes_scale_views(
         kv_cache_raw_tensors=raw,
         cache_dtype="auto",
         kernel_block_sizes=[spec.block_size // kernel_parts],
+        layer_kv_cache_spec=specs,
         shared_kv_cache_layers={"alias": layer_name},
         kv_cache_config=kv_cache_config,
     )
@@ -3229,7 +3226,8 @@ def test_sfa_indexer_li_c4_allocates_and_reshapes_scale_views(monkeypatch):
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda _cfg: False)
 
-    raw = attn_utils._allocate_kv_cache(kv_cache_config, shared_layers={}, device=torch.device("cpu"))
+    specs = {layer_name: spec}
+    raw = attn_utils._allocate_kv_cache(kv_cache_config, specs, shared_layers={}, device=torch.device("cpu"))
     raw_k, raw_scale = raw[layer_name]
     assert raw_k.dtype == torch.int8
     assert raw_scale.dtype == torch.int8
@@ -3255,6 +3253,7 @@ def test_sfa_indexer_li_c4_allocates_and_reshapes_scale_views(monkeypatch):
         kv_cache_raw_tensors=raw,
         cache_dtype="auto",
         kernel_block_sizes=[spec.block_size],
+        layer_kv_cache_spec=specs,
         shared_kv_cache_layers={},
         kv_cache_config=kv_cache_config,
     )
@@ -3393,7 +3392,7 @@ def test_attn_state_mla_spec_and_metadata_wrappers(monkeypatch):
     assert attn_utils._align_up(5, 4) == 8
 
     with pytest.raises(ValueError, match="requires KVCacheConfig"):
-        attn_utils._reshape_kv_cache_v2([], {}, "auto", [], {}, None)
+        attn_utils._reshape_kv_cache_v2([], {}, "auto", [], {}, {}, None)
 
     def stub(**kwargs):
         return kwargs
@@ -3869,6 +3868,7 @@ def test_reshape_kv_cache_v2_builds_c8_mxfp_views(monkeypatch, head_size_v):
         kv_cache_raw_tensors={layer_name: raw},
         cache_dtype="mxfp8",
         kernel_block_sizes=[512],
+        layer_kv_cache_spec={layer_name: spec},
         shared_kv_cache_layers={},
         kv_cache_config=kv_cache_config,
     )
@@ -3911,6 +3911,7 @@ def test_reshape_kv_cache_v2_rejects_split_c8_raw(monkeypatch):
             kv_cache_raw_tensors={layer_name: (raw, raw.clone())},
             cache_dtype="mxfp8",
             kernel_block_sizes=[512],
+            layer_kv_cache_spec={layer_name: spec},
             shared_kv_cache_layers={},
             kv_cache_config=kv_cache_config,
         )
@@ -3981,7 +3982,8 @@ def test_hybrid_mla_manager_pages_do_not_alias_other_mamba_blocks(
 
     # Use the real allocator's shared backing and retain sentinel regions before
     # and after the original slice.
-    raw_caches = attn_utils._allocate_kv_cache(kv_cache_config, shared_layers={}, device=torch.device("cpu"))
+    specs = {mla_name: mla_spec, mamba_name: mamba_spec}
+    raw_caches = attn_utils._allocate_kv_cache(kv_cache_config, specs, shared_layers={}, device=torch.device("cpu"))
     mla_raw, mamba_raw = raw_caches[mla_name], raw_caches[mamba_name]
     assert isinstance(mla_raw, torch.Tensor) and isinstance(mamba_raw, torch.Tensor)
     assert mla_raw.data_ptr() == mamba_raw.data_ptr()
@@ -4000,6 +4002,7 @@ def test_hybrid_mla_manager_pages_do_not_alias_other_mamba_blocks(
         kv_cache_raw_tensors=raw_caches,
         cache_dtype="auto",
         kernel_block_sizes=[kernel_block_size],
+        layer_kv_cache_spec=specs,
         shared_kv_cache_layers={},
         kv_cache_config=kv_cache_config,
     )[mla_name]
@@ -4206,6 +4209,7 @@ def test_sfa_reshape_uses_each_layer_storage_format(monkeypatch, target_dtype, l
         kv_cache_raw_tensors={layer_name: raw},
         cache_dtype=target_dtype,
         kernel_block_sizes=[block_size],
+        layer_kv_cache_spec={layer_name: spec},
         shared_kv_cache_layers={},
         kv_cache_config=cache_config,
     )[layer_name]
