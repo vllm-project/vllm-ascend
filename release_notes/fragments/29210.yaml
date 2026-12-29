@@ -1,0 +1,4 @@
+pr: 29210
+entries:
+  - category: bugfix
+    text: Fixed incorrect residual RMSNorm outputs after loading ModelSlim weights into a model initialized with dummy weights when only some layers have a bias.
