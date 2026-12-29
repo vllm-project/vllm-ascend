@@ -1,0 +1,106 @@
+# Weekly accuracy guard for the full DeepSeek-V4.1-Flash BF16 checkpoint.
+# Two A5 nodes: global DP2 / TP1 / PCP8 / EP, one local DP rank per node.
+test_name: "DeepSeek-V4.1-Flash-BF16-A5-Acc"
+model: "vllm-ascend/DeepSeek-V4.1-flash-bf16"
+num_nodes: 2
+npu_per_node: 8
+dp_load_balancing: internal
+
+env_common: &env_common
+  ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7"
+  SERVER_PORT: "8000"
+  VLLM_USE_MODELSCOPE: "true"
+  VLLM_USE_V2_MODEL_RUNNER: "1"
+  VLLM_WORKER_MULTIPROC_METHOD: spawn
+  VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+  VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "3000"
+  VLLM_RPC_TIMEOUT: "1800000"
+  VLLM_SERVER_DEV_MODE: "1"
+  HCCL_BUFFSIZE: "1024"
+  HCCL_CONNECT_TIMEOUT: "7200"
+  ASCEND_CONNECT_TIMEOUT: "10000"
+  ASCEND_TRANSFER_TIMEOUT: "10000"
+  OMP_PROC_BIND: "false"
+  OMP_NUM_THREADS: "10"
+  VLLM_ASCEND_ENABLE_NZ: "0"
+
+deployment:
+  - envs:
+      <<: *env_common
+    server_cmd: >
+      vllm serve vllm-ascend/DeepSeek-V4.1-flash-bf16
+      --host 0.0.0.0
+      --port $SERVER_PORT
+      --safetensors-load-strategy lazy
+      --data-parallel-size 2
+      --tensor-parallel-size 1
+      --prefill-context-parallel-size 8
+      --enable-expert-parallel
+      --limit-mm-per-prompt '{"image": 0}'
+      --data-parallel-size-local 1
+      --api-server-count 1
+      --data-parallel-address $LOCAL_IP
+      --data-parallel-rpc-port 12346
+      --max-model-len 135168
+      --max-num-batched-tokens 4096
+      --max-num-seqs 32
+      --gpu-memory-utilization 0.96
+      --block-size 128
+      --no-enable-prefix-caching
+      --trust-remote-code
+      --tokenizer-mode deepseek_v41
+      --reasoning-parser deepseek_v41
+      --tool-call-parser deepseek_v41
+      --enable-auto-tool-choice
+      --enable-sleep-mode
+      --engram-config '{"cpu_offload": true, "dp_shared_memory": true}'
+      --additional-config '{"weight_nz_mode":0, "enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":false,"enable_static_kernel":false}}'
+      --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      --speculative-config '{"method":"dspark","num_speculative_tokens":5}'
+  - envs:
+      <<: *env_common
+    server_cmd: >
+      vllm serve vllm-ascend/DeepSeek-V4.1-flash-bf16
+      --host 0.0.0.0
+      --port $SERVER_PORT
+      --headless
+      --safetensors-load-strategy lazy
+      --data-parallel-size 2
+      --tensor-parallel-size 1
+      --prefill-context-parallel-size 8
+      --enable-expert-parallel
+      --limit-mm-per-prompt '{"image": 0}'
+      --data-parallel-size-local 1
+      --data-parallel-start-rank 1
+      --data-parallel-address $MASTER_IP
+      --data-parallel-rpc-port 12346
+      --max-model-len 135168
+      --max-num-batched-tokens 4096
+      --max-num-seqs 32
+      --gpu-memory-utilization 0.96
+      --block-size 128
+      --no-enable-prefix-caching
+      --trust-remote-code
+      --tokenizer-mode deepseek_v41
+      --reasoning-parser deepseek_v41
+      --tool-call-parser deepseek_v41
+      --enable-auto-tool-choice
+      --enable-sleep-mode
+      --engram-config '{"cpu_offload": true, "dp_shared_memory": true}'
+      --additional-config '{"weight_nz_mode":0, "enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":false,"enable_static_kernel":false}}'
+      --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      --speculative-config '{"method":"dspark","num_speculative_tokens":5}'
+
+benchmarks:
+  acc_gpqa:
+    case_type: accuracy
+    dataset_path: vllm-ascend/gpqa
+    request_conf: vllm_api_general_chat
+    dataset_conf: gpqa/gpqa_gen_0_shot_cot_chat_prompt
+    max_out_len: 128000
+    batch_size: 60
+    baseline: 92
+    threshold: 4
+    temperature: 1
+    top_p: 1.0
+    thinking: true
