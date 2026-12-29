@@ -18,12 +18,6 @@
 // Inputs: x [1, hidden], weight [2 * intermediate, hidden].
 // Output: out [1, intermediate].
 
-// PoC AscendC kernel: fused gate_up GEMV + SwiGLU for Llama-style decode (T=1).
-// Copyright (c) 2026 youlituao
-//
-// Licensed under the BSD 3-Clause License.
-
-
 #include "kernel_operator.h"
 #include "types.h"
 
@@ -33,6 +27,9 @@ constexpr uint32_t kMaxPairsPerBlock = 192;
 constexpr uint32_t kTileRows = 8;
 constexpr uint32_t kBufferNum = 1;
 constexpr uint32_t kVectorCores = 40;
+constexpr uint32_t kBlockBytes = 32;
+constexpr uint32_t kFloatPerBlock = kBlockBytes / sizeof(float);
+constexpr uint32_t kBf16PerBlock = kBlockBytes / sizeof(bfloat16_t);
 }  // namespace
 
 
@@ -52,10 +49,10 @@ public:
 
         pipe_->InitBuffer(inQueueX_, 1, kMaxHidden * sizeof(bfloat16_t));
         pipe_->InitBuffer(inQueueW_, kBufferNum, kTileRows * kMaxHidden * sizeof(bfloat16_t));
-        pipe_->InitBuffer(xDupBuffer_, kTileRows * kMaxHidden * sizeof(float));
+        pipe_->InitBuffer(tmpBufferX_, kMaxHidden * sizeof(float));
         pipe_->InitBuffer(tmpBufferW_, kTileRows * kMaxHidden * sizeof(float));
         pipe_->InitBuffer(reduceWorkBuffer_, kMaxHidden * sizeof(float));
-        pipe_->InitBuffer(reduceDstBuffer_, kTileRows * 8 * sizeof(float));
+        pipe_->InitBuffer(reduceDstBuffer_, kTileRows * kFloatPerBlock * sizeof(float));
         pipe_->InitBuffer(gateBuffer_, kMaxPairsPerBlock * sizeof(float));
         pipe_->InitBuffer(upBuffer_, kMaxPairsPerBlock * sizeof(float));
         pipe_->InitBuffer(tensorBuffer_, kMaxPairsPerBlock * sizeof(float));
@@ -69,21 +66,17 @@ public:
         int64_t blockIdx = AscendC::GetBlockIdx();
         int64_t blockNum = AscendC::GetBlockNum();
 
-        AscendC::LocalTensor<float> xDup = xDupBuffer_.Get<float>();
+        AscendC::LocalTensor<float> xFp32 = tmpBufferX_.Get<float>();
         AscendC::LocalTensor<bfloat16_t> xLocal = inQueueX_.AllocTensor<bfloat16_t>();
         AscendC::DataCopy(xLocal, xGm_, hidden_);
         inQueueX_.EnQue(xLocal);
         AscendC::LocalTensor<bfloat16_t> xDeq = inQueueX_.DeQue<bfloat16_t>();
-        AscendC::Cast(xDup[0], xDeq, AscendC::RoundMode::CAST_NONE, hidden_);
+        AscendC::Cast(xFp32, xDeq, AscendC::RoundMode::CAST_NONE, hidden_);
         AscendC::PipeBarrier<PIPE_V>();
         inQueueX_.FreeTensor(xDeq);
-        for (uint32_t r = 1; r < kTileRows; ++r) {
-            AscendC::Adds(xDup[r * hidden_], xDup[0], 0.0f, hidden_);
-        }
-        AscendC::PipeBarrier<PIPE_V>();
 
         int64_t pairsPerBlock = (static_cast<int64_t>(intermediate_) + blockNum - 1) / blockNum;
-        pairsPerBlock = (pairsPerBlock + 15) / 16 * 16;
+        pairsPerBlock = (pairsPerBlock + kBf16PerBlock - 1) / kBf16PerBlock * kBf16PerBlock;
         int64_t startPair = blockIdx * pairsPerBlock;
         int64_t endPair = startPair + pairsPerBlock;
         if (endPair > static_cast<int64_t>(intermediate_)) {
@@ -99,8 +92,8 @@ public:
         for (uint32_t j = 0; j < pairs; j += kTileRows) {
             uint32_t count = (pairs - j < kTileRows) ? (pairs - j) : kTileRows;
             int64_t gateRow = startPair + (int64_t)j;
-            ComputeRows(gateRow, count, gateLocal, j, xDup);
-            ComputeRows((int64_t)intermediate_ + gateRow, count, upLocal, j, xDup);
+            ComputeRows(gateRow, count, gateLocal, j, xFp32);
+            ComputeRows((int64_t)intermediate_ + gateRow, count, upLocal, j, xFp32);
         }
 
         AscendC::LocalTensor<float> tmp = tensorBuffer_.Get<float>();
@@ -108,7 +101,7 @@ public:
         AscendC::LocalTensor<bfloat16_t> upBf16 = upBf16Buffer_.Get<bfloat16_t>();
 
         // Match unfused path: matmul output and SwiGLU inputs are bf16.
-        uint32_t pairsAlign = (pairs + 15) / 16 * 16;
+        uint32_t pairsAlign = (pairs + kBf16PerBlock - 1) / kBf16PerBlock * kBf16PerBlock;
         vllm_ascend::SetWaitFlag<AscendC::HardEvent::S_V>();
         AscendC::Cast(gateBf16, gateLocal, AscendC::RoundMode::CAST_RINT, pairsAlign);
         AscendC::Cast(upBf16, upLocal, AscendC::RoundMode::CAST_RINT, pairsAlign);
@@ -142,7 +135,7 @@ public:
     __aicore__ inline void ComputeRows(
         int64_t rowStart, uint32_t count,
         AscendC::LocalTensor<float>& dstVec, uint32_t dstOffset,
-        AscendC::LocalTensor<float>& xDup)
+        const AscendC::LocalTensor<float>& xFp32)
     {
         AscendC::LocalTensor<float> wTmp = tmpBufferW_.Get<float>();
         AscendC::LocalTensor<bfloat16_t> wLocal = inQueueW_.AllocTensor<bfloat16_t>();
@@ -152,19 +145,22 @@ public:
         AscendC::Cast(wTmp, wDeq, AscendC::RoundMode::CAST_NONE, count * hidden_);
         AscendC::PipeBarrier<PIPE_V>();
         inQueueW_.FreeTensor(wDeq);
-        AscendC::Mul(wTmp, xDup, wTmp, count * hidden_);
+        for (uint32_t r = 0; r < count; ++r) {
+            AscendC::LocalTensor<float> row = wTmp[r * hidden_];
+            AscendC::Mul(row, xFp32, row, hidden_);
+        }
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::LocalTensor<float> reduceWork = reduceWorkBuffer_.Get<float>();
         AscendC::LocalTensor<float> reduceDst = reduceDstBuffer_.Get<float>();
         for (uint32_t r = 0; r < count; ++r) {
             AscendC::LocalTensor<float> row = wTmp[r * hidden_];
-            AscendC::LocalTensor<float> dst = reduceDst[r * 8];
+            AscendC::LocalTensor<float> dst = reduceDst[r * kFloatPerBlock];
             AscendC::ReduceSum<float>(dst, row, reduceWork, hidden_);
         }
         AscendC::PipeBarrier<PIPE_V>();
         vllm_ascend::SetWaitFlag<AscendC::HardEvent::V_S>();
         for (uint32_t r = 0; r < count; ++r) {
-            dstVec.SetValue(dstOffset + r, reduceDst.GetValue(r * 8));
+            dstVec.SetValue(dstOffset + r, reduceDst.GetValue(r * kFloatPerBlock));
         }
     }
 
@@ -175,7 +171,7 @@ private:
     AscendC::TQue<AscendC::TPosition::VECIN, 1> inQueueX_;
     AscendC::TQue<AscendC::TPosition::VECIN, kBufferNum> inQueueW_;
     AscendC::TQue<AscendC::TPosition::VECOUT, 1> outQueue_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> xDupBuffer_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> tmpBufferX_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> tmpBufferW_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> reduceWorkBuffer_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> reduceDstBuffer_;

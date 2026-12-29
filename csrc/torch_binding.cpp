@@ -2908,6 +2908,7 @@ at::Tensor npu_gate_up_swiglu(const at::Tensor& x, const at::Tensor& weight)
     constexpr int64_t kMaxHidden = 2048;
     constexpr int64_t kMaxPairsPerBlock = 192;
     constexpr int64_t kVectorCores = 40;
+    constexpr int64_t kBlockBytes = 32;
     TORCH_CHECK(x.dim() == 2 && x.size(0) == 1,
                 "npu_gate_up_swiglu currently supports single-token decode (T=1) only");
     TORCH_CHECK(x.scalar_type() == at::kBFloat16 && weight.scalar_type() == at::kBFloat16,
@@ -2915,15 +2916,16 @@ at::Tensor npu_gate_up_swiglu(const at::Tensor& x, const at::Tensor& weight)
     TORCH_CHECK(x.is_contiguous() && weight.is_contiguous(),
                 "npu_gate_up_swiglu requires contiguous tensors");
     const int64_t hidden = x.size(1);
-    TORCH_CHECK(hidden > 0 && hidden <= kMaxHidden && hidden % 16 == 0,
-                "npu_gate_up_swiglu requires hidden size a multiple of 16 and <= 2048");
+    const int64_t align_elems = kBlockBytes / x.element_size();
+    TORCH_CHECK(hidden > 0 && hidden <= kMaxHidden && hidden % align_elems == 0,
+                "npu_gate_up_swiglu requires hidden size a multiple of ", align_elems, " and <= 2048");
     TORCH_CHECK(weight.dim() == 2 && weight.size(1) == hidden && weight.size(0) > 0 &&
                 weight.size(0) % 2 == 0,
                 "npu_gate_up_swiglu expects weight shape [2 * intermediate, hidden]");
     const int64_t intermediate = weight.size(0) / 2;
     int64_t block_dim = intermediate < kVectorCores ? intermediate : kVectorCores;
     int64_t pairs_per_block = (intermediate + block_dim - 1) / block_dim;
-    pairs_per_block = (pairs_per_block + 15) / 16 * 16;
+    pairs_per_block = (pairs_per_block + align_elems - 1) / align_elems * align_elems;
     TORCH_CHECK(pairs_per_block <= kMaxPairsPerBlock,
                 "npu_gate_up_swiglu does not support intermediate=", intermediate);
     TORCH_CHECK(x.device().is_privateuseone() && weight.device() == x.device(),

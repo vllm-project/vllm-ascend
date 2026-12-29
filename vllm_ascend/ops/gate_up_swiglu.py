@@ -15,6 +15,7 @@ import torch
 _MAX_HIDDEN = 2048
 _MAX_PAIRS_PER_BLOCK = 192
 _VECTOR_CORES = 40
+_BLOCK_BYTES = 32
 
 
 def can_use_gate_up_swiglu(x: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -22,7 +23,8 @@ def can_use_gate_up_swiglu(x: torch.Tensor, weight: torch.Tensor) -> bool:
     if x.dim() != 2 or x.size(0) != 1:
         return False
     hidden = x.size(1)
-    if hidden <= 0 or hidden > _MAX_HIDDEN or hidden % 16 != 0:
+    align_elems = _BLOCK_BYTES // x.element_size()
+    if hidden <= 0 or hidden > _MAX_HIDDEN or hidden % align_elems != 0:
         return False
     if weight.dim() != 2 or weight.size(1) != hidden or weight.size(0) <= 0:
         return False
@@ -31,7 +33,7 @@ def can_use_gate_up_swiglu(x: torch.Tensor, weight: torch.Tensor) -> bool:
     intermediate = weight.size(0) // 2
     block_dim = min(intermediate, _VECTOR_CORES)
     pairs_per_block = (intermediate + block_dim - 1) // block_dim
-    pairs_per_block = (pairs_per_block + 15) // 16 * 16
+    pairs_per_block = (pairs_per_block + align_elems - 1) // align_elems * align_elems
     if pairs_per_block > _MAX_PAIRS_PER_BLOCK:
         return False
     device = x.device
