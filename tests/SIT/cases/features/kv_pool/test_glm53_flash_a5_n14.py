@@ -99,7 +99,7 @@ POOL_ENV = {
     "ASCEND_LOCAL_COMM_RES": '{"version":"1.3"}',
     "TEST_MF_TRANSPORT_FULL_MESH": "1",
     "MF_HYBM_ENABLE_4K_PAGE": "1",
-    "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+    "PYTORCH_NPU_ALLOC_CONF": "pinned_mem_register:True",
     "HCCL_BUFFSIZE": "1024",
     "HCCL_OP_EXPANSION_MODE": "CCU_SCHED",
     "HCCL_CONNECT_TIMEOUT": "1200",
