@@ -22,7 +22,9 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 import torch
+from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture, eager_break_during_capture
 from vllm.config.compilation import CUDAGraphMode
+from vllm.forward_context import get_forward_context
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -337,7 +339,21 @@ class EngramModelState(AscendModelState):
                 model_inputs.update(prime_engram(num_tokens))
         return model_inputs
 
+    @eager_break_during_capture
+    def _refresh_piecewise_engram(self) -> None:
+        # Replay updates the captured lookup and mask buffers in place.
+        if self.has_pending_engram:
+            self.prepare_engram()
+
     def _prepare_engram_before_forward(self, model, args, kwargs) -> None:
+        if (
+            self._engram_graph_inputs is None
+            and BreakableCUDAGraphCapture.is_active()
+            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+        ):
+            # Register the lookup even during dummy capture, before any step is pending.
+            self._refresh_piecewise_engram()
+            return
         if self.has_pending_engram:
             kwargs.update(self.prepare_engram())
 
@@ -346,7 +362,7 @@ class EngramModelState(AscendModelState):
         return self._engram_inputs is not None
 
     def prepare_engram(self) -> dict[str, Any]:
-        """Refresh buffers once inside eager forward or before FULL replay."""
+        """Refresh the lookup buffers once for the current step."""
         assert self._engram_inputs is not None
         model_inputs = self.model.prepare_engram_inputs(**self._engram_inputs)
         self._engram_inputs = None
