@@ -1,0 +1,9 @@
+pr: 29342
+entries:
+  - category: config
+    text: >-
+      Set `use_pageable_uva_staging` to `true` in `--additional-config` to
+      keep UVA staging buffers in pageable host memory and disable direct
+      UVA mapping for those buffers. V2 block-table updates can still use
+      temporary pinned memory for asynchronous uploads. The default
+      (`false`) keeps the existing pinned buffers.
