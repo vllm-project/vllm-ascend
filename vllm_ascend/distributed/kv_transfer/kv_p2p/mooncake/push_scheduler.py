@@ -139,8 +139,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
     def _ready_prefix_tokens(self, block_ids: BlockIds, computed: int) -> int:
         """Limit early WRITEs to the prefix already populated before this step."""
         is_unmaterialized = self.is_block_unmaterialized
-        if is_unmaterialized is None:
-            return 0
+        assert is_unmaterialized is not None, "KV cache manager must be bound before checking prefix readiness"
         ready = computed
         for group, ids in zip(self.kv_cache_groups, block_ids, strict=True):
             if not group.enable_kv_transfer or not issubclass(group.manager_cls, FullAttentionManager):

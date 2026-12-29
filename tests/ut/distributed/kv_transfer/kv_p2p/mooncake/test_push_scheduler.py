@@ -327,6 +327,12 @@ def test_prefix_hit_publishes_cached_prefix_and_new_token_range(producer_schedul
     assert chunk.local_block_ids == ((1, 2, 3), (11, 12, 13))
 
 
+def test_ready_prefix_requires_bound_cache_manager(producer_scheduler):
+    producer_scheduler.is_block_unmaterialized = None
+    with pytest.raises(AssertionError, match="KV cache manager must be bound"):
+        producer_scheduler._ready_prefix_tokens(([1], [11]), 16)
+
+
 def test_ready_prefix_uses_logical_dcp_page_span(producer_scheduler):
     producer_scheduler.dcp_size = 2
     producer_scheduler.kv_cache_groups = [replace(producer_scheduler.kv_cache_groups[0], dcp_sharded=True)]
