@@ -43,24 +43,12 @@ class UnionScales:
             raise ValueError("Quantized Union GBSA requires FP16/BF16 query")
         if self.p is not None:
             return quantize_qsa_query(query)
-        if self.is_c4 and query.dtype != torch.bfloat16:
+        if self.is_c4:
             from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4
 
             return quantize_qsa_mxfp4(query)
 
-        if self.is_c4:
-            # The E2M1 scale threshold just below 7 matches the QSA packer.
-            q, scale = torch_npu.npu_dynamic_mx_quant(
-                query.contiguous(),
-                dst_type=torch_npu.float4_e2m1fn_x2,
-                block_size=32,
-                round_mode="round",
-                scale_alg=2,
-                dst_type_max=6.999,
-            )
-            q = q.view(torch.uint8)
-        else:
-            q, scale = torch_npu.npu_dynamic_mx_quant(query.contiguous(), dst_type=torch.float8_e4m3fn)
+        q, scale = torch_npu.npu_dynamic_mx_quant(query.contiguous(), dst_type=torch.float8_e4m3fn)
         return q, scale.view(torch.float8_e8m0fnu)
 
 

@@ -579,9 +579,6 @@ def test_c4_union_reads_packed_pages(monkeypatch, dim, dtype):
     q = torch.zeros(2, 2, dim, dtype=dtype)
     packed = torch.empty(2, 2, dim // 2, dtype=torch.uint8)
     scales = torch.empty(2, 2, dim // 64, 2, dtype=torch.uint8)
-    quant = Mock(return_value=(packed, scales))
-    monkeypatch.setattr(qsa.torch_npu, "npu_dynamic_mx_quant", quant)
-    monkeypatch.setattr(qsa.torch_npu, "float4_e2m1fn_x2", object(), raising=False)
     pack = Mock(return_value=(packed, scales.view(torch.float8_e8m0fnu)))
     monkeypatch.setattr(mxfp4, "quantize_qsa_mxfp4", pack)
     dispatch = Mock()
@@ -591,14 +588,7 @@ def test_c4_union_reads_packed_pages(monkeypatch, dim, dtype):
     params = dispatch.call_args.kwargs["scales"]
     packed_q, qs = params.prepare_query(q)
     assert packed_q.data_ptr() == packed.data_ptr()
-    if dtype == torch.bfloat16:
-        pack.assert_not_called()
-        quant.assert_called_once()
-        kwargs = quant.call_args.kwargs
-        assert (kwargs["scale_alg"], kwargs["block_size"], kwargs["dst_type_max"]) == (2, 32, 6.999)
-    else:
-        quant.assert_not_called()
-        pack.assert_called_once_with(q)
+    pack.assert_called_once_with(q)
     args, kwargs = dispatch.call_args
     assert args[4] is table and args[-1] is plan
     for actual, expected in zip(args[:3], (q, k, v)):
