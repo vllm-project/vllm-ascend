@@ -12,6 +12,7 @@ from .qsa_cache import (
     _live_slots,
     _page_major_index_cache,
     _write_slots,
+    compressed_pages,
     read_slots,
     write_main_kv,
 )
@@ -114,7 +115,6 @@ def variable_paged_qsa(
     main,
     raw,
     compressed,
-    scale,
     *,
     draft=False,
     compact=None,
@@ -136,13 +136,11 @@ def variable_paged_qsa(
                     phases[request.request_index] = request.is_prefill
         plan = build_request_plan(raw, phases)
     bases, requests = plan
-    projection = indexer.project_qk(_input_rows(hidden, slice(tokens)), positions[..., :tokens])
-    index_query, token_key = projection
-    group_cache = _page_major_index_cache(indexer.compressed_key_cache.kv_cache)
-    qkv = query[:tokens], key[:tokens], value[:tokens]
+    index_query, token_key = indexer.project_qk(_input_rows(hidden, slice(tokens)), positions[..., :tokens])
+    group_cache = compressed_pages(indexer, token_key)
     if not group_cache.shape[1] or not compressed.block_table.shape[1]:
         raise ValueError("QSA requires nonempty index pages and a block table")
-    pages = qsa_native.validate_pages(qkv, cache, output[:tokens], scale, projection, group_cache)
+    pages = qsa_native._gbsa_pages(key[:tokens], value[:tokens], cache)
     _update_indexer(indexer, token_key, positions[..., :tokens], raw, compressed, requests, bases, group_cache)
     write_main_kv(cache, main.slot_mapping[:tokens].long(), key[:tokens], value[:tokens], filter_padding=True)
     output.zero_()
@@ -171,20 +169,18 @@ def variable_paged_qsa(
             )
         target = None if save is None else save[span]
         qsa_native.native_attention(
-            query[span], pages, main.block_table[reqs], groups, visible[span], scale, batch, output[span], save=target
+            query[span], pages, main.block_table[reqs], groups, visible[span], batch, output[span], save=target
         )
 
 
 def prepared_paged_qsa(
-    indexer, hidden, positions, query, key, value, cache, output, inputs: QSADecodeBatch, scale, *, saved=None
+    indexer, hidden, positions, query, key, value, cache, output, inputs: QSADecodeBatch, *, saved=None
 ):
     """Use prepared decode rows for both direct execution and graph capture."""
     # Split on request boundaries so every verification span stays intact.
     limit = LI_MAX_REQUESTS * inputs.query_len
     if inputs.positions.numel() <= limit:
-        return _prepared_sparse_chunk(
-            indexer, hidden, positions, query, key, value, cache, output, inputs, scale, saved
-        )
+        return _prepared_sparse_chunk(indexer, hidden, positions, query, key, value, cache, output, inputs, saved)
     for start in range(0, inputs.positions.numel(), limit):
         span = slice(start, start + limit)
         if start not in inputs.schedules:
@@ -200,12 +196,11 @@ def prepared_paged_qsa(
             cache,
             output[span],
             batch,
-            scale,
             None if saved is None else saved[span],
         )
 
 
-def _prepared_sparse_chunk(indexer, hidden, positions, query, key, value, cache, output, inputs, scale, saved):
+def _prepared_sparse_chunk(indexer, hidden, positions, query, key, value, cache, output, inputs, saved):
     query_len = inputs.query_len
     pos = inputs.positions
     if saved is not None:
@@ -260,5 +255,5 @@ def _prepared_sparse_chunk(indexer, hidden, positions, query, key, value, cache,
     update = group_slot, group_value
     topk = indexer.token_topk // ratio
     qsa_native.native_decode(
-        indexer, inputs, projection, position_row, raw_slot, qkv, cache, output, scale, update, topk, saved
+        indexer, inputs, projection, position_row, raw_slot, qkv, cache, output, update, topk, saved
     )

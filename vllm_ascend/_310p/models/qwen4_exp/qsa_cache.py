@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Paged cache access for 310P QSA."""
 
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
+
 
 def uses_qsa_pages(backend):
     return (
@@ -16,6 +18,13 @@ def _page_major_index_cache(cache):
     if cache.shape[2] != 1:
         raise ValueError(f"Expected a single QSA indexer K head, got {cache.shape}.")
     return cache
+
+
+def compressed_pages(indexer, token_key):
+    pages = _page_major_index_cache(indexer.compressed_key_cache.kv_cache)
+    if pages.shape[2:] != token_key.shape[1:] or pages.dtype != token_key.dtype:
+        raise ValueError("QSA index keys must match the compressed cache")
+    return pages
 
 
 def _live_slots(slots):
@@ -62,17 +71,6 @@ def write_main_kv(cache, slots, key, value, *, filter_padding=False):
 
 def main_pages(cache):
     """Use a logical NHD view for addressing slots in either physical layout."""
-    from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
-
     if cache[0].shape[1] != GBSA_PAGE_SIZE and cache[0].shape[2] == GBSA_PAGE_SIZE:
         return tuple(t.transpose(1, 2) for t in cache)
     return cache
-
-
-def _supports_direct_main_pages(cache, kernel_page):
-    key, value = cache
-    return (
-        key.shape[1] % kernel_page == 0
-        and key.shape == value.shape
-        and (key.shape[1] == kernel_page or all(t.is_contiguous() for t in cache))
-    )

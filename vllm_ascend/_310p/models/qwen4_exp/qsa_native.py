@@ -15,7 +15,6 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import resolve_qsa_kv_layout
 from .native_decode_schedule import (
     GBSA_PAGE,
     GROUP_SIZE,
-    INDEXER_HEAD_DIM,
     INDEXER_WEIGHT,
     NativeDecodeSchedule,
     prepare_gbsa,
@@ -24,8 +23,8 @@ from .native_decode_schedule import (
 )
 from .qsa_cache import (
     _page_major_index_cache,
-    _supports_direct_main_pages,
     _write_graph_slots,
+    compressed_pages,
     write_main_kv,
 )
 
@@ -47,45 +46,24 @@ def select_groups(query, cache, table, cu_q, lengths, topk):
     return groups.squeeze(1)
 
 
-def _gbsa_pages(cache):
-    """The runner owns NHD manager blocks. A3 and 310P use the same kernel pages."""
-    if not _supports_direct_main_pages(cache, GBSA_PAGE):
-        raise ValueError("QSA manager blocks must split into 128-token kernel pages")
+def _gbsa_pages(key, value, cache):
+    """Prepare GBSA views before any cache writes, preserving NHD or HND storage."""
+    width = cache[0].shape[1]
+    if width != GBSA_PAGE and (not width or width % GBSA_PAGE or not all(t.is_contiguous() for t in cache)):
+        raise ValueError("QSA manager pages must split into 128-token kernel pages")
+    if cache[0].shape != cache[1].shape or key.shape != value.shape or key.shape[1:] != cache[0].shape[2:]:
+        raise ValueError("QSA K/V rows must match the manager cache")
+    if key.dtype != cache[0].dtype or value.dtype != cache[1].dtype:
+        raise ValueError("QSA K/V dtype must match the manager cache")
     if cache[0].stride(1) < cache[0].stride(2) and cache[0].shape[2] > 1:
-        return tuple(t.transpose(1, 2) for t in cache)
-    return tuple(canonicalize_singleton_dim_strides(t.view(-1, GBSA_PAGE, *t.shape[2:])) for t in cache)
+        k, v = (t.transpose(1, 2) for t in cache)
+    else:
+        k, v = (canonicalize_singleton_dim_strides(t.view(-1, GBSA_PAGE, *t.shape[2:])) for t in cache)
+    heads, layout = resolve_qsa_kv_layout(k)
+    return k, v, heads, layout, width // GBSA_PAGE
 
 
-def validate_pages(qkv, cache, output, scale, projection, group_cache):
-    """Validate both cache layouts before the first ring, group or main KV write."""
-    query, key, value = qkv
-    index_query, token_key = projection
-    rows = query.shape[0]
-    if (
-        query.ndim != 3
-        or output.shape != query.shape
-        or index_query.ndim != 3
-        or index_query.shape[0] != rows
-        or index_query.shape[-1] != INDEXER_HEAD_DIM
-        or token_key.shape != (rows, 1, INDEXER_HEAD_DIM)
-        or key.shape != (rows, *cache[0].shape[2:])
-        or value.shape != key.shape
-        or group_cache.shape[-1] != INDEXER_HEAD_DIM
-        or query.shape[-1] != key.shape[-1]
-        or any(x.dtype != torch.float16 for x in (*qkv, *cache, *projection, group_cache, output))
-        or not query.shape[1]
-        or not key.shape[1]
-        or query.shape[1] % key.shape[1]
-        or key.shape[-1] == 0
-        or scale != key.shape[-1] ** -0.5
-    ):
-        raise ValueError("Invalid FP16 QSA projections, request boundaries or paged KV layout")
-    key_pages, value_pages = _gbsa_pages(cache)
-    heads, layout = resolve_qsa_kv_layout(key_pages)
-    return key_pages, value_pages, heads, layout, cache[0].shape[1] // GBSA_PAGE
-
-
-def native_attention(query, pages, page_table, groups, visible, scale, batch, output, *, save=None):
+def native_attention(query, pages, page_table, groups, visible, batch, output, *, save=None):
     """Route Prefill to Union and packed verification/decode to standard GBSA."""
     cu_q, seq_kv = batch.cu_q, batch.seq_kv
     rows, num_heads, head_dim = query.shape
@@ -121,23 +99,22 @@ def native_attention(query, pages, page_table, groups, visible, scale, batch, ou
     args, metadata = prepare_gbsa(
         sparse, counts, num_heads, head_dim, max_query, table.shape[1] * GBSA_PAGE, cu_q, seq_kv, layout
     )
-    result = run_gbsa(query.contiguous(), key, value, sparse, counts, table, scale, args, metadata)
+    result = run_gbsa(query.contiguous(), key, value, sparse, counts, table, head_dim**-0.5, args, metadata)
     logger.info_once("310P native QSA ran eager GBSA")
     return output.copy_(result)
 
 
-def native_decode(indexer, inputs, projection, axes, slot, qkv, cache, output, scale, group_update, topk, saved=None):
+def native_decode(indexer, inputs, projection, axes, slot, qkv, cache, output, group_update, topk, saved=None):
     query, key, value = qkv
     index_query, token_key = projection
     native_schedules, query_len = inputs.schedules, inputs.query_len
     pos = inputs.positions
     kv_rows, group_rows = inputs.kv_rows, inputs.group_rows
-    physical_groups = _page_major_index_cache(indexer.compressed_key_cache.kv_cache)
     batch = pos.numel()
     if not batch or batch % query_len or batch != query.shape[0]:
         raise ValueError("QSA requires complete, uniform query spans")
-    pages = validate_pages(qkv, cache, output, scale, projection, physical_groups)
-    cache_k, cache_v, kv_heads, layout, page_ratio = pages
+    physical_groups = compressed_pages(indexer, token_key)
+    cache_k, cache_v, kv_heads, layout, page_ratio = _gbsa_pages(key, value, cache)
     head_dim = query.shape[-1]
     # Only layers with matching projections can reuse LI weights and metadata.
     schema = (query.shape[1:], index_query.shape[1:], kv_heads, layout, page_ratio, topk, saved is not None)

@@ -29,10 +29,10 @@ from vllm_ascend._310p.worker.v2.model_state import Ascend310PMambaHybridModelSt
 from vllm_ascend.models.qwen4_exp.attention_dispatch import QSARequest
 
 
-def _qsa_config(drafts=0, *, budget=2048, ratio=4):
+def _qsa_config(drafts=0):
     return SimpleNamespace(
         model_config=SimpleNamespace(
-            hf_text_config=SimpleNamespace(indexer_budget=budget, indexer_compress_ratio=ratio),
+            hf_text_config=SimpleNamespace(indexer_budget=2048, indexer_compress_ratio=4, indexer_head_dim=128),
             dtype=torch.float16,
             enforce_eager=False,
         ),
@@ -42,10 +42,15 @@ def _qsa_config(drafts=0, *, budget=2048, ratio=4):
     )
 
 
-@pytest.mark.parametrize("budget,ratio", [(1025, 4), (2048, 2), (0, 4)])
-def test_native_decode_budget(budget, ratio):
-    with pytest.raises(ValueError, match="compression"):
-        validate_qsa_config(_qsa_config(budget=budget, ratio=ratio))
+@pytest.mark.parametrize(
+    "field,value",
+    [("indexer_budget", 1025), ("indexer_budget", 0), ("indexer_compress_ratio", 2), ("indexer_head_dim", 64)],
+)
+def test_qsa_indexer_config(field, value):
+    config = _qsa_config()
+    setattr(config.model_config.hf_text_config, field, value)
+    with pytest.raises(ValueError, match="310P QSA"):
+        validate_qsa_config(config)
 
 
 @pytest.mark.parametrize("drafts", range(5))
@@ -264,7 +269,7 @@ def test_ple_checkpoint_layout(offsets, rows):
 @pytest.mark.parametrize("width", [2, 3, 4])
 @pytest.mark.parametrize("tail", range(4))
 def test_graph_sparse_verify_causal_and_rollback(monkeypatch, width, tail):
-    def commit(indexer, inputs, projection, axes, slot, qkv, cache, output, scale, group_update, *args):
+    def commit(indexer, inputs, projection, axes, slot, qkv, cache, output, group_update, *args):
         _, token = projection
         ring.view(-1, 1, 1).index_copy_(0, slot, token)
         groups.view(-1, 1, 1).index_copy_(0, *group_update)
@@ -295,7 +300,7 @@ def test_graph_sparse_verify_causal_and_rollback(monkeypatch, width, tail):
         values = proposed.view(-1, 1, 1)
         zero = torch.zeros_like(values)
         out = torch.empty_like(values)
-        prepared_paged_qsa(idx, values, positions, zero, zero, values, cache, out, inputs, 1.0)
+        prepared_paged_qsa(idx, values, positions, zero, zero, values, cache, out, inputs)
         closed = len(sequence) // 4
         torch.testing.assert_close(groups[1, :closed, 0, 0], sequence[: 4 * closed].reshape(-1, 4).mean(1))
         torch.testing.assert_close(ring[1, positions % 8, 0, 0], proposed)
