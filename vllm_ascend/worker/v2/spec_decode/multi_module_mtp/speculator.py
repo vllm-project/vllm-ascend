@@ -158,10 +158,7 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
     def propose(self, input_batch: InputBatch, *args, **kwargs):
         self.input_batch = input_batch
         self.draft_graph_replay_metadata = None
-        with (
-            build_attn_metadata_wrapper(),
-            torch_gather_wrapper(),
-        ):
+        with torch_gather_wrapper():
             return super().propose(input_batch, *args, **kwargs)
 
     def build_param_source(
@@ -232,13 +229,16 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
             attn_state = AscendAttentionState.DecodeOnly
 
         seq_lens_cpu = seq_lens_cpu_upper_bound[:num_reqs]
-        with build_attn_metadata_factory(
-            self.input_buffers.positions,
-            batch_desc.num_tokens,
-            is_prefilling,
-            seq_lens_cpu=seq_lens_cpu,
-            attn_state=attn_state,
-            parallel_config=self.vllm_config.parallel_config,
+        with (
+            build_attn_metadata_wrapper(),
+            build_attn_metadata_factory(
+                self.input_buffers.positions,
+                batch_desc.num_tokens,
+                is_prefilling,
+                seq_lens_cpu=seq_lens_cpu,
+                attn_state=attn_state,
+                parallel_config=self.vllm_config.parallel_config,
+            ),
         ):
             attn_metadata = super()._build_attn_metadata(
                 num_reqs,

@@ -160,7 +160,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         use_band = self.attn_architecture == "MLA" and bool(self._windowed_flashmla_builders)
         valid_queries = None
         seq_lens_cpu = None
-        with build_attn_metadata_wrapper(), ExitStack() as stack:
+        with ExitStack() as stack:
             if use_fia:
                 capped_fia = self._windowed_fia_layers and self.draft_max_seq_len == self.max_model_len
                 seq_lens_cpu, valid_queries = prepare_draft_fia_lengths(
@@ -172,6 +172,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 first_positions = self.sample_pos[: num_reqs * stride : stride] - 1
                 for builder in self._windowed_flashmla_builders:
                     stack.enter_context(builder.limit_query_positions(first_positions, self.max_model_len))
+            stack.enter_context(build_attn_metadata_wrapper())
             if use_fia or use_band:
                 stack.enter_context(
                     build_attn_metadata_factory(
