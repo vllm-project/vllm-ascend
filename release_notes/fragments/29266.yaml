@@ -1,0 +1,7 @@
+pr: 29266
+entries:
+  - category: feature
+    text: >-
+      GLM-5.3 users on A3 can enable FlashInfer Ascend QLI for INT8 PCP
+      prefill with `--additional-config '{"enable_flashinfer_qli":true}'`.
+      This requires the Arch22 QLI package and is disabled by default.
