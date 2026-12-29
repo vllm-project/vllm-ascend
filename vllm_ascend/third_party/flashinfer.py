@@ -19,7 +19,9 @@ def _require(name: str, positional: int, arguments: str) -> Callable:
             raise TypeError(f"missing arguments: {sorted(missing)}")
         abi.bind(*([None] * positional), **dict.fromkeys(keywords))
     except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
-        raise RuntimeError(f"28-core Ascend requires compatible FlashInfer-Ascend {name}: {exc}") from exc
+        raise RuntimeError(
+            f"Ascend 950 FlashInfer MegaMHC requires compatible FlashInfer-Ascend {name}: {exc}"
+        ) from exc
     return op
 
 

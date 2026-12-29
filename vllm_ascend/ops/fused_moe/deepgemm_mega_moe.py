@@ -16,15 +16,31 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.logger import logger
 
-from vllm_ascend.ascend_config import get_ascend_config, is_optimized_deepgemm_mega_moe_requested
+from vllm_ascend.ascend_config import (
+    DEEPGEMM_MEGA_MOE_BACKEND,
+    DEEPGEMM_MEGA_MOE_OPT_BACKEND,
+    get_ascend_config,
+    is_activation_4bit_mega_moe_requested,
+    is_optimized_deepgemm_mega_moe_requested,
+)
 from vllm_ascend.device.device_config import get_npu_cube_core_num, is_28_cube_core_device
 from vllm_ascend.ops.fused_moe.eplb import map_to_physical_for_ascend
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
 
-DEEPGEMM_MEGA_MOE_OPT_BACKEND = "deep_gemm_mega_moe_opt"
 # The pinned kernel keeps its 32-block launch grid on both device variants.
 _SUPPORTED_DEEPGEMM_CUBE_COUNTS = (32, 36)
 _LOW_LATENCY_TOKEN_LIMIT = 4096
+
+__all__ = [
+    "DEEPGEMM_MEGA_MOE_BACKEND",
+    "DEEPGEMM_MEGA_MOE_OPT_BACKEND",
+    "DeepGemmExperts",
+    "DeepGemmPackedWeights",
+    "_BaseMegaMoEExperts",
+    "deepgemm_device_supported",
+    "ep_cube_counts",
+    "load_deepgemm",
+]
 
 
 def _is_same_view(candidate: torch.Tensor, target: torch.Tensor) -> bool:
@@ -76,7 +92,8 @@ def deepgemm_device_supported(group):
     supported = not any(n and n > 0 and n not in _SUPPORTED_DEEPGEMM_CUBE_COUNTS for n in counts)
     if not supported:
         logger.warning_once(
-            "Disabling native DeepGEMM MegaMoE: supported Cube counts are %s, EP ranks report %s.",
+            "Disabling native DeepGEMM MegaMoE: supported Cube counts are %s, EP ranks report %s. "
+            'Use --kernel-config \'{"moe_backend": "deepep_mega_moe"}\' for DeepEP MegaMoE.',
             _SUPPORTED_DEEPGEMM_CUBE_COUNTS,
             tuple(counts),
         )
@@ -118,9 +135,14 @@ class _BaseMegaMoEExperts:
         self.mma_type = packed_weights.mma_type
         if self.mma_type not in ("fp8xfp4", "fp8xfp8"):
             raise ValueError(f"Unsupported DeepGEMM MegaMoE mma_type: {self.mma_type}")
-        self.use_activation_4bit = is_optimized_deepgemm_mega_moe_requested(config)
+        self.use_activation_4bit = is_activation_4bit_mega_moe_requested(
+            config
+        ) or is_optimized_deepgemm_mega_moe_requested(config)
         if self.use_activation_4bit and self.mma_type != "fp8xfp4":
-            raise ValueError(f"{DEEPGEMM_MEGA_MOE_OPT_BACKEND} only supports W4A8 MXFP4 routed weights")
+            backend_name = (
+                getattr(getattr(config, "kernel_config", None), "moe_backend", None) or DEEPGEMM_MEGA_MOE_OPT_BACKEND
+            )
+            raise ValueError(f"{backend_name} only supports W4A8 MXFP4 routed weights")
         self.expert_tokens = (
             torch.empty(moe.num_local_experts, dtype=torch.int32, device=layer.w2_weight.device)
             if eplb_enabled
@@ -387,7 +409,10 @@ class DeepGemmExperts(_BaseMegaMoEExperts):
         config = get_current_vllm_config()
         group = self._group
         if any(n is not None and is_28_cube_core_device(n) for n in getattr(group, "_megamoe_cube_counts", ())):
-            raise RuntimeError("28-core MegaMoE requires DeepEP")
+            raise RuntimeError(
+                "28-core Ascend 950 does not support native DeepGEMM MegaMoE; "
+                'select --kernel-config \'{"moe_backend": "deepep_mega_moe"}\' instead.'
+            )
         transfer = config.kv_transfer_config
         # Select one mode for the EP group from its configured role and capacity.
         decode_only = transfer is not None and transfer.kv_role == "kv_consumer"

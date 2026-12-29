@@ -11,6 +11,7 @@ from importlib.metadata import PackageNotFoundError, distribution
 from importlib.util import find_spec
 from pathlib import Path
 from types import ModuleType
+from typing import Literal
 
 from vllm.logger import logger
 
@@ -29,7 +30,7 @@ def _deepgemm_module_name(*, allow_ascend_alias: bool = False) -> str | None:
     try:
         package = distribution("deep-gemm-ascend")
     except PackageNotFoundError:
-        # 28-core images ship the Ascend DeepGEMM wheel under the deep-gemm distribution name.
+        # Some Ascend 950 images ship the Ascend DeepGEMM wheel under the deep-gemm distribution name.
         if not allow_ascend_alias:
             return None
         try:
@@ -66,14 +67,40 @@ def _get_deepgemm() -> ModuleType | None:
     return module
 
 
-def supports_deepgemm_mega_mhc() -> bool:
-    if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MHC):
+def _has_flashinfer_mega_mhc() -> bool:
+    try:
+        load_flashinfer_mega_mhc()
+    except RuntimeError:
         return False
+    return True
+
+
+def resolve_mega_mhc_backend() -> Literal["flashinfer", "deepgemm"] | None:
+    if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MHC):
+        return None
     cube_cores = get_npu_cube_core_num()
     if cube_cores is not None and is_28_cube_core_device(cube_cores):
         load_flashinfer_mega_mhc()
-        return True
-    return cube_cores in (32, 36) and _get_deepgemm() is not None
+        return "flashinfer"
+    if cube_cores not in (32, 36):
+        return None
+    from vllm_ascend.ascend_config import is_deepep_mega_moe_requested
+
+    if is_deepep_mega_moe_requested():
+        if _has_flashinfer_mega_mhc():
+            return "flashinfer"
+        return "deepgemm" if _get_deepgemm() is not None else None
+    if _get_deepgemm() is not None:
+        return "deepgemm"
+    return "flashinfer" if _has_flashinfer_mega_mhc() else None
+
+
+def supports_deepgemm_mega_mhc() -> bool:
+    return resolve_mega_mhc_backend() is not None
+
+
+def use_flashinfer_mega_mhc() -> bool:
+    return resolve_mega_mhc_backend() == "flashinfer"
 
 
 def load_deepgemm() -> ModuleType:
@@ -128,12 +155,12 @@ def load_deepgemm_for_flashmla() -> ModuleType:
 
 @cache
 def load_deepgemm_mega_gate() -> Callable:
-    """Load Ascend DeepGEMM's bf16_mega_gate without requiring 32/36-core MegaMoE ops."""
+    """Load Ascend DeepGEMM's bf16_mega_gate without requiring native DeepGEMM MegaMoE ops."""
     is_28_core = is_28_cube_core_device()
-    module = _load_external_deepgemm(allow_ascend_alias=is_28_core, include_flashmla_cache=False)
+    module = _load_external_deepgemm(allow_ascend_alias=True, include_flashmla_cache=False)
     mega_gate = getattr(module, "bf16_mega_gate", None)
     if not callable(mega_gate) or (is_28_core and not callable(getattr(module, "get_npu_arch", None))):
-        raise RuntimeError("28-core MegaGate requires the Ascend build of deep_gemm with bf16_mega_gate")
+        raise RuntimeError("Ascend MegaGate requires the Ascend build of deep_gemm with bf16_mega_gate")
     logger.info(
         "Loaded Ascend DeepGEMM MegaGate %s from %s",
         getattr(module, "__version__", "unknown"),

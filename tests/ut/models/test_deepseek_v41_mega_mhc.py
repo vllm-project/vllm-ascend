@@ -45,7 +45,7 @@ def test_bf16_outputs_share_the_native_destination_buffers():
     args = inputs("cpu")
     dependency = MagicMock()
     with (
-        patch.object(adapter, "is_28_cube_core_device", return_value=False),
+        patch.object(adapter, "use_flashinfer_mega_mhc", return_value=False),
         patch.object(adapter, "load_deepgemm", return_value=dependency),
     ):
         residual, y, post, comb, pre = adapter.mega_mhc(*args)
@@ -76,7 +76,7 @@ def test_direct_fp8_outputs_use_caller_destinations(gemm_layout):
         destinations = {"out_scale": scale}
     dependency = MagicMock()
     with (
-        patch.object(adapter, "is_28_cube_core_device", return_value=False),
+        patch.object(adapter, "use_flashinfer_mega_mhc", return_value=False),
         patch.object(adapter, "load_deepgemm", return_value=dependency),
     ):
         _, y, _, _, _ = adapter.mega_mhc_into(*args, out_fp8=activation, **destinations)
@@ -145,11 +145,15 @@ def a5_npu():
 def test_external_megamhc_package_is_loaded_once(clear_deepgemm_cache, a5_npu, cube_core_num):
     a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=cube_core_num)
     module = SimpleNamespace(mega_mhc=MagicMock())
-    with patch.object(deepgemm, "import_module", return_value=module) as load:
+    with (
+        patch("vllm_ascend.ascend_config.is_deepep_mega_moe_requested", return_value=False),
+        patch.object(deepgemm, "import_module", return_value=module) as load,
+    ):
+        assert deepgemm.resolve_mega_mhc_backend() == "deepgemm"
         assert deepgemm.supports_deepgemm_mega_mhc()
         assert deepgemm.load_deepgemm() is module
     load.assert_called_once_with("deep_gemm")
-    a5_npu.get_device_properties.assert_called_once_with(3)
+    assert a5_npu.get_device_properties.call_args_list[0].args == (3,)
 
 
 def test_megamhc_skips_non_a5_before_query_or_import():
@@ -184,7 +188,11 @@ def test_megamhc_skips_incompatible_a5_before_import(clear_deepgemm_cache, a5_np
     ],
 )
 def test_megamhc_unavailable_when_package_import_fails(clear_deepgemm_cache, a5_npu, error):
-    with patch.object(deepgemm, "import_module", side_effect=error) as load:
+    with (
+        patch("vllm_ascend.ascend_config.is_deepep_mega_moe_requested", return_value=False),
+        patch.object(deepgemm, "_has_flashinfer_mega_mhc", return_value=False),
+        patch.object(deepgemm, "import_module", side_effect=error) as load,
+    ):
         assert not deepgemm.supports_deepgemm_mega_mhc()
         with pytest.raises(RuntimeError, match="requires an installed DeepGEMM-Ascend package"):
             deepgemm.load_deepgemm()
@@ -192,16 +200,48 @@ def test_megamhc_unavailable_when_package_import_fails(clear_deepgemm_cache, a5_
 
 
 def test_megamhc_unavailable_when_package_lacks_kernel(clear_deepgemm_cache, a5_npu):
-    with patch.object(deepgemm, "import_module", return_value=ModuleType("deep_gemm")):
+    with (
+        patch("vllm_ascend.ascend_config.is_deepep_mega_moe_requested", return_value=False),
+        patch.object(deepgemm, "_has_flashinfer_mega_mhc", return_value=False),
+        patch.object(deepgemm, "import_module", return_value=ModuleType("deep_gemm")),
+    ):
         assert not deepgemm.supports_deepgemm_mega_mhc()
 
 
+@pytest.mark.parametrize("cube_core_num", [32, 36])
 @pytest.mark.parametrize(
-    ("cores", "shadowed", "expected"),
-    [(28, False, "deep_gemm"), (28, True, None), (32, False, None), (36, False, None)],
+    ("deepep_requested", "has_flashinfer", "has_deepgemm", "expected"),
+    [
+        (True, True, True, "flashinfer"),
+        (True, True, False, "flashinfer"),
+        (True, False, True, "deepgemm"),
+        (True, False, False, None),
+        (False, True, True, "deepgemm"),
+        (False, True, False, "flashinfer"),
+        (False, False, True, "deepgemm"),
+        (False, False, False, None),
+    ],
 )
-def test_legacy_ascend_distribution_alias_is_scoped_to_28_core(a5_npu, cores, shadowed, expected):
-    a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=cores)
+def test_resolve_mega_mhc_backend_32_36_core_peer_selection(
+    clear_deepgemm_cache, a5_npu, cube_core_num, deepep_requested, has_flashinfer, has_deepgemm, expected
+):
+    a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=cube_core_num)
+    dg_mod = SimpleNamespace(mega_mhc=MagicMock()) if has_deepgemm else None
+    with (
+        patch("vllm_ascend.ascend_config.is_deepep_mega_moe_requested", return_value=deepep_requested),
+        patch.object(deepgemm, "_has_flashinfer_mega_mhc", return_value=has_flashinfer),
+        patch.object(deepgemm, "_get_deepgemm", return_value=dg_mod),
+    ):
+        assert deepgemm.resolve_mega_mhc_backend() == expected
+        assert deepgemm.use_flashinfer_mega_mhc() is (expected == "flashinfer")
+        assert deepgemm.supports_deepgemm_mega_mhc() is (expected is not None)
+
+
+@pytest.mark.parametrize(
+    ("allow_alias", "shadowed", "expected"),
+    [(True, False, "deep_gemm"), (True, True, None), (False, False, None)],
+)
+def test_legacy_ascend_distribution_alias_is_opt_in(a5_npu, allow_alias, shadowed, expected):
     wheel = MagicMock()
     wheel.locate_file.return_value = "wheel/deep_gemm/__init__.py"
     spec = SimpleNamespace(origin="other/deep_gemm/__init__.py" if shadowed else wheel.locate_file.return_value)
@@ -211,28 +251,30 @@ def test_legacy_ascend_distribution_alias_is_scoped_to_28_core(a5_npu, cores, sh
             patch.object(deepgemm, "find_spec", side_effect=[None, spec]),
             patch.object(deepgemm, "distribution", side_effect=[deepgemm.PackageNotFoundError(), wheel]) as dist,
         ):
-            assert deepgemm._deepgemm_module_name(allow_ascend_alias=cores == 28) == expected
-            assert dist.call_count == (2 if cores == 28 else 1)
-            if cores == 28:
+            assert deepgemm._deepgemm_module_name(allow_ascend_alias=allow_alias) == expected
+            assert dist.call_count == (2 if allow_alias else 1)
+            if allow_alias:
                 dist.assert_called_with("deep-gemm")
     finally:
         deepgemm._deepgemm_module_name.cache_clear()
 
 
+@pytest.mark.parametrize("cores", [28, 32, 36])
 @pytest.mark.parametrize(
-    ("attrs", "expected_ok"),
+    ("attrs", "ok_on_28", "ok_on_32_36"),
     [
-        ({"get_npu_arch": lambda: "950", "bf16_mega_gate": lambda *a, **kw: None}, True),
-        ({"get_npu_arch": lambda: "950"}, False),
-        ({"bf16_mega_gate": lambda *a, **kw: None}, False),
+        ({"get_npu_arch": lambda: "950", "bf16_mega_gate": lambda *a, **kw: None}, True, True),
+        ({"get_npu_arch": lambda: "950"}, False, False),
+        ({"bf16_mega_gate": lambda *a, **kw: None}, False, True),
     ],
     ids=["ascend-gate-only", "missing-gate", "missing-npu-arch"],
 )
-def test_28core_mega_gate_loads_ascend_deepgemm_without_flashmla_coupling(
-    clear_deepgemm_cache, a5_npu, attrs, expected_ok
+def test_mega_gate_loads_ascend_deepgemm_without_flashmla_coupling(
+    clear_deepgemm_cache, a5_npu, cores, attrs, ok_on_28, ok_on_32_36
 ):
-    a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=28)
+    a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=cores)
     module = SimpleNamespace(**attrs)
+    expected_ok = ok_on_28 if cores == 28 else ok_on_32_36
     with patch.object(deepgemm, "_load_external_deepgemm", return_value=module) as load:
         if expected_ok:
             assert deepgemm.load_deepgemm_mega_gate() is attrs["bf16_mega_gate"]
@@ -289,7 +331,7 @@ def test_28core_fails_early_without_flashinfer_mxfp4(clear_deepgemm_cache, a5_np
 def flashinfer_op():
     op = MagicMock()
     with (
-        patch.object(adapter, "is_28_cube_core_device", return_value=True),
+        patch.object(adapter, "use_flashinfer_mega_mhc", return_value=True),
         patch.object(adapter, "load_flashinfer_mega_mhc", return_value=op),
         patch.object(adapter, "load_deepgemm") as deep_gemm,
         patch.object(adapter, "_load_deepgemm_pod") as pod,
@@ -403,7 +445,7 @@ def test_other_cores_keep_deepgemm_pod_and_gemm_alignment(cores):
     packed = torch.empty((5, 1024), dtype=torch.int8)
     scales = torch.empty((5, 32), dtype=torch.int16)
     with (
-        patch.object(adapter, "is_28_cube_core_device", return_value=False),
+        patch.object(adapter, "use_flashinfer_mega_mhc", return_value=False),
         patch.object(adapter, "load_flashinfer_mega_mhc") as fi_load,
         patch.object(adapter, "_load_deepgemm_pod") as pod,
     ):

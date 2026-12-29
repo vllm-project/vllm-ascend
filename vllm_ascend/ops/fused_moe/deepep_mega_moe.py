@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""DeepEP MegaMoE for homogeneous 28-core EP groups."""
+"""DeepEP MegaMoE peer backend for homogeneous Ascend 950 (28/32/36-core) EP groups."""
 
 import inspect
 from functools import partial
@@ -12,12 +12,24 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed.parallel_state import get_node_count, in_the_same_node_as
 from vllm.logger import logger
 
-from vllm_ascend.ascend_config import get_ascend_config, is_optimized_deepgemm_mega_moe_requested
+from vllm_ascend.ascend_config import (
+    DEEPEP_MEGA_MOE_BACKEND,
+    DEEPEP_MEGA_MOE_OPT_BACKEND,
+    get_ascend_config,
+    is_activation_4bit_mega_moe_requested,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import _BaseMegaMoEExperts
 from vllm_ascend.third_party.deepgemm import load_deepgemm_mega_gate
 
 _PREWEIGHT_MAX_TOKENS = 1024
+
+__all__ = [
+    "DEEPEP_MEGA_MOE_BACKEND",
+    "DEEPEP_MEGA_MOE_OPT_BACKEND",
+    "DeepEpMegaMoEExperts",
+    "require_deepep_mega_moe",
+]
 
 
 def _deepep_runtime_capabilities() -> tuple[str, int]:
@@ -28,7 +40,7 @@ def _deepep_runtime_capabilities() -> tuple[str, int]:
 
     load_deepgemm_mega_gate()
     config = get_current_vllm_config()
-    use_a4 = is_optimized_deepgemm_mega_moe_requested(config)
+    use_a4 = is_activation_4bit_mega_moe_requested(config)
     capacity = config.scheduler_config.max_num_batched_tokens
 
     kernel = "fp4_fp4_mega_moe" if use_a4 else "fp8_fp4_mega_moe"
@@ -54,7 +66,7 @@ def require_deepep_mega_moe(group) -> None:
     torch.distributed.all_gather_object(reports, local, group=group.cpu_group)
     if any(isinstance(report, str) or report != reports[0] for report in reports):
         details = ", ".join(f"rank {rank}: {report}" for rank, report in enumerate(reports))
-        raise RuntimeError(f"28-core DeepEP MegaMoE is unavailable or inconsistent across EP ranks ({details})")
+        raise RuntimeError(f"DeepEP MegaMoE is unavailable or inconsistent across EP ranks ({details})")
 
 
 def _ensure_nd(tensor: torch.Tensor) -> torch.Tensor:

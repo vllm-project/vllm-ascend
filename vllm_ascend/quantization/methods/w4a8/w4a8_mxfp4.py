@@ -352,7 +352,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             return
         moe_config = getattr(layer, "moe_config", None)
         if moe_config is not None and getattr(moe_config, "deepgemm_mega_moe", False) is True:
-            experts_cls = getattr(getattr(moe_config, "ep_group", None), "_mega_moe_experts_cls", None)
+            experts_cls = getattr(moe_config, "mega_moe_experts_cls", None)
             if experts_cls is None:
                 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
 

@@ -8,8 +8,7 @@ from types import ModuleType
 import torch
 from vllm.utils.math_utils import round_up
 
-from vllm_ascend.device.device_config import is_28_cube_core_device
-from vllm_ascend.third_party.deepgemm import load_deepgemm
+from vllm_ascend.third_party.deepgemm import load_deepgemm, use_flashinfer_mega_mhc
 from vllm_ascend.third_party.flashinfer import load_flashinfer_mega_mhc
 
 
@@ -168,7 +167,7 @@ def mega_mhc_into(
     if (out_fp4 is None) != (out_fp4_scale is None):
         raise ValueError("MegaMHC FP4 output requires both activation and scale destinations")
     new_residual, y, new_post, new_comb, new_pre = _new_outputs(residual, x, post, comb, pre)
-    if is_28_cube_core_device():
+    if use_flashinfer_mega_mhc():
         _run_flashinfer_mega_mhc(
             x,
             residual,
@@ -282,7 +281,7 @@ def _fake_mega_mhc_qkv(x, residual, pre, post, comb, projection, scale, base, ga
 def _new_qkv_inputs(x):
     rows, hidden = x.shape
     activation = torch.empty_like(x, dtype=torch.float8_e4m3fn, memory_format=torch.contiguous_format)
-    if is_28_cube_core_device():
+    if use_flashinfer_mega_mhc():
         padded = round_up(rows, 4)
         storage = torch.empty((padded, hidden // 64), dtype=torch.int16, device=x.device)
         return activation, storage.as_strided((rows, hidden // 64), (1, padded))
