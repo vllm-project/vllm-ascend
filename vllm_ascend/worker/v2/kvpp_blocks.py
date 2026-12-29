@@ -3,6 +3,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import torch
 
 
@@ -12,7 +13,7 @@ class KVPPBlockTable:
     def __init__(
         self, shape: tuple[int, int], block_size: int, capacity: int, device: torch.device, packed_blocks: int
     ) -> None:
-        self._rows = np.zeros(shape, dtype=np.int64)
+        self._rows: npt.NDArray[np.int64] = np.zeros(shape, dtype=np.int64)
         self._block_size = block_size
         self._capacity = capacity
         self._ids = torch.empty(packed_blocks, dtype=torch.long, device=device)
