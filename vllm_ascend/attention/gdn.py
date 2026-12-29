@@ -20,7 +20,6 @@ from inspect import signature
 
 import torch
 import torch_npu
-from vllm.logger import init_logger
 from einops import rearrange
 from fla_npu.ops.ascendc import (
     causal_conv1d_fn,
@@ -32,6 +31,7 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import get_pcp_group
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.model_executor.utils import replace_parameter
@@ -54,6 +54,18 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
+from vllm_ascend.models.qwen4_exp.p2_capture import (
+    MetadataKey,
+    private_capture_allowed,
+    private_capture_enabled,
+    run_private_graph,
+)
+from vllm_ascend.models.qwen4_exp.p2_capture import (
+    seq_digest as _p2_seq_digest,
+)
+from vllm_ascend.models.qwen4_exp.p2_capture import (
+    tensor_key as _p2_tensor_key,
+)
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
 from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
@@ -66,8 +78,6 @@ from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
 from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import gdn_layer_norm_scatter_npu
 from vllm_ascend.utils import npu_stream_switch
-
-logger = init_logger(__name__)
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _GDN_BA_STREAM: torch.npu.Stream | None = None
@@ -1502,36 +1512,11 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output_fake(
     return None
 
 
-from vllm_ascend.models.qwen4_exp.p2_capture import (
-    MetaKeyInterner,
-    allow_triton_block_batching_during_capture,
-    get_p2_graph_pool,
-    seq_digest as _p2_seq_digest,
-    tensor_key as _p2_tensor_key,
-)
-
-_P2_STATS = {"gdn_capture": 0, "gdn_replay": 0, "gdn_fallback": 0}
-_P2_GDN_META_INTERNER = MetaKeyInterner(64)
-_P2_GDN_META_CACHE: dict[int, tuple[object, int]] = {}
-
-
-def _p2_gdn_pool():
-    return get_p2_graph_pool()
-
-
 def _p2_gdn_enabled(layer) -> bool:
     flag = getattr(layer, "_p2_gdn_capture_enabled", None)
     if flag is None:
         try:
-            from vllm_ascend.ascend_config import get_ascend_config
-
-            flag = bool(
-                getattr(
-                    get_ascend_config().ascend_compilation_config,
-                    "enable_prefill_piecewise_gdn_capture",
-                    False,
-                )
-            )
+            flag = private_capture_enabled("enable_prefill_piecewise_gdn_capture")
         except Exception:
             flag = False
         layer._p2_gdn_capture_enabled = flag
@@ -1563,14 +1548,15 @@ def _p2_gdn_meta_raw_key(meta, pre, chunk, conv):
 
 
 def _p2_gdn_metadata_signature(layer, meta, mixed_qkvz, mixed_ba, core_attn_out):
-    pre = getattr(meta, "non_spec_prefill_metadata", None)
-    chunk = getattr(pre, "chunk", None)
-    conv = getattr(pre, "causal_conv1d", None)
-    meta_token = _P2_GDN_META_INTERNER.cached_step_token(
-        _P2_GDN_META_CACHE,
-        meta,
-        lambda: _p2_gdn_meta_raw_key(meta, pre, chunk, conv),
-    )
+    # Finalized prefill metadata is shared by all GDN layers in this step.
+    # A shallow copy for a different cache group must rebuild its key.
+    cached = getattr(meta, "_p2_gdn_key", None)
+    if cached is None or cached[0] != id(meta):
+        pre = meta.non_spec_prefill_metadata
+        chunk = getattr(pre, "chunk", None)
+        conv = getattr(pre, "causal_conv1d", None)
+        cached = (id(meta), MetadataKey(_p2_gdn_meta_raw_key(meta, pre, chunk, conv)))
+        meta._p2_gdn_key = cached
     static_key = getattr(layer, "_p2_gdn_static_key", None)
     if static_key is None:
         kv = getattr(layer, "kv_cache", None)
@@ -1586,7 +1572,7 @@ def _p2_gdn_metadata_signature(layer, meta, mixed_qkvz, mixed_ba, core_attn_out)
         _p2_tensor_key(mixed_qkvz),
         _p2_tensor_key(mixed_ba),
         _p2_tensor_key(core_attn_out),
-        meta_token,
+        cached[1],
         static_key,
     )
 
@@ -1618,6 +1604,8 @@ def qwen_gdn_packed_attention_core_norm_with_output(
     meta = attn_metadata.get(layer_name) if isinstance(attn_metadata, dict) else None
     if (
         _p2_gdn_enabled(layer)
+        and private_capture_allowed(getattr(layer, "vllm_config", None))
+        and get_pcp_group().world_size == 1
         and isinstance(meta, GDNAttentionMetadata)
         and meta.num_prefills == 1
         and meta.num_decodes == 0
@@ -1628,48 +1616,12 @@ def qwen_gdn_packed_attention_core_norm_with_output(
     ):
         try:
             sig = _p2_gdn_metadata_signature(layer, meta, mixed_qkvz, mixed_ba, core_attn_out)
-            cache = getattr(layer, "_p2_gdn_graph_cache", None)
-            if cache is None:
-                cache = {"graphs": {}, "order": [], "pending": set(), "failed": False}
-                layer._p2_gdn_graph_cache = cache
-            graphs = cache["graphs"]
-            if sig in graphs:
-                graphs[sig].replay()
-                _P2_STATS["gdn_replay"] += 1
-                if sum(_P2_STATS.values()) % 30000 == 0:
-                    logger.info("P2 GDN stats: %s", _P2_STATS)
-                return
-            if not cache["failed"] and sig in cache["pending"] and len(graphs) < 2:
-                graph = torch.npu.NPUGraph()
-                try:
-                    with allow_triton_block_batching_during_capture(), torch.npu.graph(
-                        graph, pool=_p2_gdn_pool()
-                    ):
-                        _p2_gdn_body(layer, mixed_qkvz, mixed_ba, core_attn_out)
-                    graph.replay()
-                except Exception:
-                    cache["failed"] = True
-                    logger.exception("P2 GDN capture failed for %s; falling back to eager.", layer_name)
-                else:
-                    graphs[sig] = graph
-                    cache["order"].append(sig)
-                    if len(cache["order"]) > 2:
-                        graphs.pop(cache["order"].pop(0), None)
-                    _P2_STATS["gdn_capture"] += 1
-                    logger.info_once("P2 GDN captured layer=%s tokens=%d" % (layer_name, meta.num_actual_tokens))
-                    return
-            cache["pending"].add(sig)
-            if len(cache["pending"]) > 64:
-                cache["pending"] = {sig}
-            _P2_STATS["gdn_fallback"] += 1
-            if sum(_P2_STATS.values()) % 30000 == 0:
-                logger.info("P2 GDN stats: %s", _P2_STATS)
         except Exception:
-            logger.exception("P2 GDN capture wrapper failed for %s; falling back to eager.", layer_name)
-    else:
-        _P2_STATS["gdn_fallback"] += 1
-        if sum(_P2_STATS.values()) % 30000 == 0:
-            logger.info("P2 GDN stats: %s", _P2_STATS)
+            logger.exception("P2 GDN signature failed for %s", layer_name)
+        else:
+            return run_private_graph(
+                layer, "_p2_gdn_graph_cache", sig, partial(_p2_gdn_body, layer, mixed_qkvz, mixed_ba, core_attn_out)
+            )
     _p2_gdn_body(layer, mixed_qkvz, mixed_ba, core_attn_out)
 
 

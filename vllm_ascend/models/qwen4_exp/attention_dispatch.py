@@ -9,6 +9,7 @@ from vllm_ascend.ops import gbsa
 
 from .gbsa import qsa_gbsa_attention
 from .gbsa_union import _build_union_gbsa_kwargs, qsa_union_gbsa_attention, qsa_union_gbsa_attention_batch
+from .p2_capture import MAX_PRIVATE_GRAPHS
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,7 @@ class QSAUnionPreparedBatch:
     fixed_kv_length: int | None
     sparse_counts: torch.Tensor
     gbsa_metadata: torch.Tensor | None = None
+    private_graph_eligible: bool = True
 
 
 @dataclass(frozen=True)
@@ -177,7 +179,15 @@ def prepare_qsa_union_batches(
             words = cap_start
         cache_key = None
         entry = None
-        if persistent_cache is not None:
+        if (
+            persistent_cache is not None
+            and len(request_plan.requests) == len(request_plan.union_batches) == len(request_indices) == 1
+            and request_plan.requests[0].is_prefill
+            and not request_plan.decode_spans
+            and batch.query_start == 0
+            and request_plan.covered_rows == num_rows
+            and fixed_q_length == fixed_kv_length == num_rows
+        ):
             cache_key = (
                 batch_index,
                 seq_lens.device,
@@ -195,23 +205,7 @@ def prepare_qsa_union_batches(
                 capacity if gbsa_metadata_config is not None else 0,
             )
             entry = persistent_cache.get(cache_key)
-            if entry is None:
-                staging = torch.empty(words, dtype=torch.int32, device="cpu")
-                packed = torch.empty(words, dtype=torch.int32, device=seq_lens.device)
-                capacity_idx = (
-                    torch.empty((kh, groups, capacity), dtype=torch.int32, device=seq_lens.device)
-                    if gbsa_metadata_config is not None
-                    else None
-                )
-                entry = {
-                    "staging": staging,
-                    "packed": packed,
-                    "capacity_idx": capacity_idx,
-                    "metadata": None,
-                }
-                persistent_cache[cache_key] = entry
         if entry is not None:
-            staging = entry["staging"]
             packed = entry["packed"]
             capacity_idx = entry["capacity_idx"]
         else:
@@ -222,12 +216,15 @@ def prepare_qsa_union_batches(
                 if gbsa_metadata_config is not None
                 else None
             )
-        if gbsa_metadata_config is not None:
-            staging[cap_start:].zero_()
-        staging[:boundary_words].view(torch.int64).copy_(cu_q_cpu)
-        staging[boundary_words:count_offset].zero_()
-        staging[count_offset:cap_start].fill_(candidate_slots)
-        packed.copy_(staging)
+            if gbsa_metadata_config is not None:
+                staging[cap_start:].zero_()
+            staging[:boundary_words].view(torch.int64).copy_(cu_q_cpu)
+            staging[boundary_words:count_offset].zero_()
+            staging[count_offset:cap_start].fill_(candidate_slots)
+            packed.copy_(staging)
+            if cache_key is not None and persistent_cache is not None and len(persistent_cache) < MAX_PRIVATE_GRAPHS:
+                entry = {"packed": packed, "capacity_idx": capacity_idx, "metadata": None}
+                persistent_cache[cache_key] = entry
         cu_q = packed[:boundary_words].view(torch.int64)
         sparse_counts = packed[count_offset : count_offset + num_rows].view(1, num_rows)
         metadata = None
@@ -261,6 +258,7 @@ def prepare_qsa_union_batches(
                 metadata = generated
         prepared.append(
             QSAUnionPreparedBatch(
+                private_graph_eligible=entry is not None,
                 sparse_counts=sparse_counts,
                 gbsa_metadata=metadata,
                 fixed_q_length=fixed_q_length,

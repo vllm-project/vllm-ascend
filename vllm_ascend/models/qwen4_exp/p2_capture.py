@@ -3,11 +3,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import contextmanager
+from functools import lru_cache
 
 import torch
+from vllm.distributed.kv_transfer import has_kv_transfer_group
+from vllm.logger import logger
 
-_P2_SHARED_POOL = None
+MAX_PRIVATE_GRAPHS = 2
+_MAX_PENDING_SIGNATURES = 64
 
 
 @contextmanager
@@ -36,16 +41,14 @@ def allow_triton_block_batching_during_capture():
         _bb._capture_state = original
 
 
+@lru_cache(maxsize=1)
 def get_p2_graph_pool():
     """Dedicated pool for P2 private attention graphs.
 
     Kept separate from the outer piecewise graph pool so independently captured
     graph lifetimes cannot reuse each other's live intermediates.
     """
-    global _P2_SHARED_POOL
-    if _P2_SHARED_POOL is None:
-        _P2_SHARED_POOL = torch.npu.graph_pool_handle()
-    return _P2_SHARED_POOL
+    return torch.npu.graph_pool_handle()
 
 
 def tensor_key(t: torch.Tensor | None):
@@ -74,40 +77,77 @@ def seq_digest(value):
         return (len(value), hash(tuple(value)))
 
 
-class MetaKeyInterner:
-    """Intern once-per-step metadata keys into small integer tokens.
+class MetadataKey:
+    """Hash once per step and compare full keys across steps, including on hash collisions."""
 
-    QSA/GDN layers in the same cache group share one metadata object per model
-    step, and consecutive single-request prefills reuse the same buffers. The
-    full metadata key is therefore computed once per step (and shared across
-    the group), while each layer compares a small signature that carries only
-    a stable token for the step metadata. ``tokens`` are never reused even if
-    the cache is cleared, so a later step with matching metadata gets the same
-    token and stale entries can never alias a different key.
-    """
+    __slots__ = ("_key", "_hash")
 
-    def __init__(self, max_entries: int = 64):
-        self._max_entries = max_entries
-        self._tokens: dict[object, int] = {}
-        self._next = 1
+    def __init__(self, key: tuple):
+        self._key = key
+        self._hash = hash(key)
 
-    def token(self, key) -> int:
-        token = self._tokens.get(key)
-        if token is None:
-            if len(self._tokens) >= self._max_entries:
-                self._tokens.clear()
-            token = self._next
-            self._next += 1
-            self._tokens[key] = token
-        return token
+    def __hash__(self) -> int:
+        return self._hash
 
-    def cached_step_token(self, cache: dict, obj, build_key) -> int:
-        """Resolve a metadata object's token once per object lifetime."""
-        entry = cache.get(id(obj))
-        if entry is not None and entry[0] is obj:
-            return entry[1]
-        token = self.token(build_key())
-        if len(cache) >= 512:
-            cache.clear()
-        cache[id(obj)] = (obj, token)
-        return token
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, MetadataKey) and self._hash == other._hash and self._key == other._key
+
+
+def private_capture_allowed(config) -> bool:
+    # Connector callbacks execute on the host, including during capture.
+    return not has_kv_transfer_group() and getattr(config, "kv_transfer_config", None) is None
+
+
+def private_capture_enabled(option: str) -> bool:
+    # Defer config initialization until the worker enters the attention path.
+    from vllm_ascend.ascend_config import get_ascend_config
+
+    return bool(getattr(get_ascend_config().ascend_compilation_config, option, False))
+
+
+def run_private_graph(layer, cache_name: str, signature: tuple, body: Callable[[], None]) -> None:
+    """Warm up once, then capture and replay. A submitted graph must never be retried."""
+    cache = getattr(layer, cache_name, None)
+    if cache is None:
+        cache = {"graphs": {}, "pending": set(), "failed": False, "capture": 0, "replay": 0, "fallback": 0}
+        setattr(layer, cache_name, cache)
+    graphs = cache["graphs"]
+    pending = cache["pending"]
+    graph = graphs.get(signature)
+    if graph is None:
+        if cache["failed"] or len(graphs) >= MAX_PRIVATE_GRAPHS:
+            cache["fallback"] += 1
+            return body()
+        if signature not in pending:
+            if len(pending) >= _MAX_PENDING_SIGNATURES:
+                pending.clear()
+            pending.add(signature)
+            cache["fallback"] += 1
+            return body()
+        try:
+            new_graph = torch.npu.NPUGraph()
+            pool = get_p2_graph_pool()
+        except Exception:
+            # No attention work has been submitted yet.
+            cache["failed"] = True
+            logger.exception("Private graph allocation failed for %s", cache_name)
+            cache["fallback"] += 1
+            return body()
+
+    try:
+        if graph is None:
+            with allow_triton_block_batching_during_capture(), torch.npu.graph(new_graph, pool=pool):
+                body()
+            new_graph.replay()
+            graphs[signature] = new_graph
+            pending.discard(signature)
+            cache["capture"] += 1
+        else:
+            graph.replay()
+            cache["replay"] += 1
+    except Exception:
+        # Capture or replay may have already mutated KV or recurrent state.
+        cache["failed"] = True
+        graphs.clear()
+        pending.clear()
+        raise

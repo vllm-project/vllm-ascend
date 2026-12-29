@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeAlias, cast
 
 import torch
@@ -108,7 +109,12 @@ from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import _quant_weight_load
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import attention_calculation_stream
 
-from .attention_dispatch import QSARequestPlan, build_qsa_request_plan, dispatch_qsa_attention
+from .attention_dispatch import (
+    QSARequestPlan,
+    build_qsa_request_plan,
+    dispatch_qsa_attention,
+    prepare_qsa_union_batches,
+)
 from .c8_formats import (
     INT8_C8_SCALE_BYTES,
     QSAIndexerFormat,
@@ -144,6 +150,16 @@ from .lightning_indexer import (
     store_quantized_indexer_rows,
 )
 from .oscar import register_oscar_rotations, restore_oscar_output_, rotate_oscar_qkv, validate_oscar_rotations
+from .p2_capture import (
+    MetadataKey,
+    private_capture_allowed,
+    private_capture_enabled,
+    run_private_graph,
+    tensor_tree_key,
+)
+from .p2_capture import (
+    tensor_key as _p2_tensor_key,
+)
 
 try:
     from .qsa_projection_quant import (  # type: ignore[import-not-found,import-untyped]
@@ -1533,8 +1549,6 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         prepared_metadata_ids: set[int],
     ) -> None:
         """Prepare shared QSA inputs after all cache metadata has been built."""
-        from vllm_ascend.models.qwen4_exp.attention_dispatch import prepare_qsa_union_batches
-
         try:
             lengths_ops = importlib.import_module("vllm_ascend.ops.triton.qwen4_exp.prepare_qsa_visible_lengths_triton")
         except ModuleNotFoundError as exc:
@@ -1652,17 +1666,16 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             candidate_slots, gbsa_metadata_config = config
         else:
             gbsa_metadata_config = None
-        from vllm_ascend.ascend_config import get_ascend_config
-
-        qsa_capture = bool(
-            getattr(
-                get_ascend_config().ascend_compilation_config,
-                "enable_prefill_piecewise_qsa_capture",
-                False,
-            )
-        )
         prep_cache = None
-        if qsa_capture:
+        raw_metadata = attn_metadata.get(layer.indexer.raw_key_cache.prefix)
+        if (
+            _p2_qsa_eligible(layer)
+            and private_capture_allowed(self.vllm_config)
+            and raw_metadata is not None
+            and getattr(raw_metadata, "pcp_context", None) is None
+            and raw_metadata.num_actual_tokens == main_metadata.num_actual_tokens
+            and compressed_metadata.num_actual_tokens == main_metadata.num_actual_tokens
+        ):
             prep_cache = getattr(self, "_qsa_union_prep_cache", None)
             if prep_cache is None:
                 prep_cache = {}
@@ -2344,17 +2357,6 @@ class AscendPCPQSACompressedKeyCache(_QSAIndexerCacheBinding, qsa_indexer.QSACom
         return AscendPCPQSAIndexerBackend
 
 
-from vllm_ascend.models.qwen4_exp.p2_capture import (
-    MetaKeyInterner,
-    allow_triton_block_batching_during_capture,
-    tensor_key as _p2_tensor_key,
-)
-
-_P2_QSA_STATS = {"qsa_capture": 0, "qsa_replay": 0, "qsa_fallback": 0}
-_P2_QSA_META_INTERNER = MetaKeyInterner(64)
-_P2_QSA_META_CACHE: dict[int, tuple] = {}
-
-
 def _p2_qsa_meta_keys(meta):
     data = getattr(meta, "__dict__", None)
     if not data:
@@ -2393,49 +2395,12 @@ def _p2_qsa_plan_key(plan):
             )
         )
     return (
-        tuple(
-            (r.request_index, r.query_start, r.query_end, r.is_prefill)
-            for r in plan.requests
-        ),
-        tuple(
-            (b.query_start, b.query_end, b.query_starts, b.request_indices)
-            for b in plan.union_batches
-        ),
+        tuple((r.request_index, r.query_start, r.query_end, r.is_prefill) for r in plan.requests),
+        tuple((b.query_start, b.query_end, b.query_starts, b.request_indices) for b in plan.union_batches),
         tuple(plan.decode_spans),
         plan.covered_rows,
         tuple(prepared_keys),
     )
-
-
-def _p2_qsa_meta_token(main_metadata, raw_metadata, compressed_metadata):
-    plan = getattr(main_metadata, "qsa_request_plan", None)
-    entry = _P2_QSA_META_CACHE.get(id(main_metadata))
-    if (
-        entry is not None
-        and entry[0] is main_metadata
-        and entry[1] is raw_metadata
-        and entry[2] is compressed_metadata
-        and entry[3] is plan
-    ):
-        return entry[4]
-    token = _P2_QSA_META_INTERNER.token(
-        (
-            _p2_qsa_meta_keys(main_metadata),
-            _p2_qsa_meta_keys(raw_metadata),
-            _p2_qsa_meta_keys(compressed_metadata),
-            _p2_qsa_plan_key(plan),
-        )
-    )
-    if len(_P2_QSA_META_CACHE) >= 512:
-        _P2_QSA_META_CACHE.clear()
-    _P2_QSA_META_CACHE[id(main_metadata)] = (
-        main_metadata,
-        raw_metadata,
-        compressed_metadata,
-        plan,
-        token,
-    )
-    return token
 
 
 def _p2_qsa_signature(
@@ -2452,12 +2417,33 @@ def _p2_qsa_signature(
     raw_metadata,
     compressed_metadata,
 ):
+    # The builder finalizes these objects before the first layer runs.
+    # Keep only the key and identity checks on the step's main metadata.
+    plan = main_metadata.qsa_request_plan
+    cached = getattr(main_metadata, "_p2_qsa_key", None)
+    if (
+        cached is None
+        or cached[0] != id(main_metadata)
+        or cached[1] != id(raw_metadata)
+        or cached[2] != id(compressed_metadata)
+        or cached[3] != id(plan)
+    ):
+        meta_key = MetadataKey(
+            (
+                _p2_qsa_meta_keys(main_metadata),
+                _p2_qsa_meta_keys(raw_metadata),
+                _p2_qsa_meta_keys(compressed_metadata),
+                _p2_qsa_plan_key(plan),
+            )
+        )
+        cached = (id(main_metadata), id(raw_metadata), id(compressed_metadata), id(plan), meta_key)
+        main_metadata._p2_qsa_key = cached
     static_key = getattr(layer, "_p2_qsa_static_key", None)
     if static_key is None:
         static_key = (
-            layer._p2_tensor_tree_key(getattr(layer, "kv_cache", None)),
-            layer._p2_tensor_tree_key(getattr(layer.indexer.raw_key_cache, "kv_cache", None)),
-            layer._p2_tensor_tree_key(getattr(layer.indexer.compressed_key_cache, "kv_cache", None)),
+            tensor_tree_key(getattr(layer, "kv_cache", None)),
+            tensor_tree_key(getattr(layer.indexer.raw_key_cache, "kv_cache", None)),
+            tensor_tree_key(getattr(layer.indexer.compressed_key_cache, "kv_cache", None)),
             _p2_tensor_key(getattr(layer, "topk_indices_buffer", None)),
         )
         layer._p2_qsa_static_key = static_key
@@ -2470,8 +2456,20 @@ def _p2_qsa_signature(
         _p2_tensor_key(output),
         _p2_tensor_key(qkv),
         _p2_tensor_key(gate),
-        _p2_qsa_meta_token(main_metadata, raw_metadata, compressed_metadata),
+        cached[4],
         static_key,
+    )
+
+
+def _p2_qsa_eligible(layer) -> bool:
+    return (
+        _p2_qsa_enabled(layer)
+        and getattr(layer, "hisparse_cache", None) is None
+        and not getattr(layer, "is_mtp_qsa", False)
+        and not layer.layer_name.startswith("mtp.")
+        and not getattr(layer.indexer, "skip_topk", False)
+        and layer_kv_format(layer) is QSAKVCacheFormat.BF16
+        and getattr(layer.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16) is QSAIndexerFormat.BF16
     )
 
 
@@ -2479,15 +2477,7 @@ def _p2_qsa_enabled(layer) -> bool:
     flag = getattr(layer, "_p2_qsa_capture_enabled", None)
     if flag is None:
         try:
-            from vllm_ascend.ascend_config import get_ascend_config
-
-            flag = bool(
-                getattr(
-                    get_ascend_config().ascend_compilation_config,
-                    "enable_prefill_piecewise_qsa_capture",
-                    False,
-                )
-            )
+            flag = private_capture_enabled("enable_prefill_piecewise_qsa_capture")
         except Exception:
             flag = False
         layer._p2_qsa_capture_enabled = flag
@@ -3045,12 +3035,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         result, _ = self.o_proj(flat)
         return result
 
-    @staticmethod
-    def _p2_tensor_tree_key(value):
-        from vllm_ascend.models.qwen4_exp.p2_capture import tensor_tree_key
-
-        return tensor_tree_key(value)
-
     def _run_qsa(
         self,
         hidden_states: torch.Tensor,
@@ -3068,21 +3052,27 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         projected_index_key: torch.Tensor | None = None,
         select_rows: torch.Tensor | None = None,
     ) -> None:
-        static_eligible = getattr(self, "_p2_qsa_static_eligible", None)
-        if static_eligible is None:
-            static_eligible = bool(
-                _p2_qsa_enabled(self)
-                and getattr(self, "hisparse_cache", None) is None
-                and not getattr(self, "is_mtp_qsa", False)
-                and not self.layer_name.startswith("mtp.")
-                and not getattr(self.indexer, "skip_topk", False)
-                and layer_kv_format(self) is QSAKVCacheFormat.BF16
-                and getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16)
-                is QSAIndexerFormat.BF16
-            )
-            self._p2_qsa_static_eligible = static_eligible
+        body = partial(
+            self._run_qsa_impl,
+            hidden_states,
+            positions,
+            query,
+            key,
+            value,
+            output,
+            qkv=qkv,
+            gate=gate,
+            prepared_input=prepared_input,
+            fused_projection=fused_projection,
+            index_projection=index_projection,
+            projected_index_query=projected_index_query,
+            projected_index_key=projected_index_key,
+            select_rows=select_rows,
+        )
+
         if (
-            static_eligible
+            _p2_qsa_eligible(self)
+            and private_capture_allowed(self.vllm_config)
             and prepared_input is None
             and fused_projection is None
             and index_projection is None
@@ -3124,12 +3114,11 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                     and raw_metadata.num_actual_tokens == main_metadata.num_actual_tokens
                     and compressed_metadata.num_actual_tokens == main_metadata.num_actual_tokens
                     and prepared is not None
+                    and prepared.private_graph_eligible
                     and prepared.fixed_q_length == main_metadata.num_actual_tokens
                     and prepared.fixed_kv_length == main_metadata.num_actual_tokens
                 ):
                     try:
-                        from vllm_ascend.models.qwen4_exp.p2_capture import get_p2_graph_pool
-
                         sig = _p2_qsa_signature(
                             self,
                             hidden_states,
@@ -3144,87 +3133,11 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                             raw_metadata,
                             compressed_metadata,
                         )
-                        cache = getattr(self, "_p2_qsa_graph_cache", None)
-                        if cache is None:
-                            cache = {"graphs": {}, "order": [], "pending": set(), "failed": False}
-                            self._p2_qsa_graph_cache = cache
-                        graphs = cache["graphs"]
-                        if sig in graphs:
-                            graphs[sig].replay()
-                            _P2_QSA_STATS["qsa_replay"] += 1
-                            if sum(_P2_QSA_STATS.values()) % 10000 == 0:
-                                logger.info("P2 QSA stats: %s", _P2_QSA_STATS)
-                            return
-                        if not cache["failed"] and sig in cache["pending"] and len(graphs) < 2:
-                            graph = torch.npu.NPUGraph()
-
-                            try:
-                                with allow_triton_block_batching_during_capture(), torch.npu.graph(
-                                    graph, pool=get_p2_graph_pool()
-                                ):
-                                    self._run_qsa_impl(
-                                        hidden_states,
-                                        positions,
-                                        query,
-                                        key,
-                                        value,
-                                        output,
-                                        qkv=qkv,
-                                        gate=gate,
-                                        prepared_input=prepared_input,
-                                        fused_projection=fused_projection,
-                                        index_projection=index_projection,
-                                        projected_index_query=projected_index_query,
-                                        projected_index_key=projected_index_key,
-                                        select_rows=select_rows,
-                                    )
-                                graph.replay()
-                            except Exception:
-                                cache["failed"] = True
-                                logger.exception(
-                                    "P2 QSA capture failed for %s; falling back to eager.", self.layer_name
-                                )
-                            else:
-                                graphs[sig] = graph
-                                cache["order"].append(sig)
-                                if len(cache["order"]) > 2:
-                                    graphs.pop(cache["order"].pop(0), None)
-                                _P2_QSA_STATS["qsa_capture"] += 1
-                                logger.info_once(
-                                    "P2 QSA captured layer=%s tokens=%d"
-                                    % (self.layer_name, main_metadata.num_actual_tokens)
-                                )
-                                return
-                        cache["pending"].add(sig)
-                        if len(cache["pending"]) > 64:
-                            cache["pending"] = {sig}
-                        _P2_QSA_STATS["qsa_fallback"] += 1
-                        if sum(_P2_QSA_STATS.values()) % 10000 == 0:
-                            logger.info("P2 QSA stats: %s", _P2_QSA_STATS)
                     except Exception:
-                        logger.exception(
-                            "P2 QSA capture wrapper failed for %s; falling back to eager.", self.layer_name
-                        )
-                elif plan is not None and len(plan.requests) == 1:
-                    _P2_QSA_STATS["qsa_fallback"] += 1
-                    if sum(_P2_QSA_STATS.values()) % 10000 == 0:
-                        logger.info("P2 QSA stats: %s", _P2_QSA_STATS)
-        return self._run_qsa_impl(
-            hidden_states,
-            positions,
-            query,
-            key,
-            value,
-            output,
-            qkv=qkv,
-            gate=gate,
-            prepared_input=prepared_input,
-            fused_projection=fused_projection,
-            index_projection=index_projection,
-            projected_index_query=projected_index_query,
-            projected_index_key=projected_index_key,
-            select_rows=select_rows,
-        )
+                        logger.exception("P2 QSA signature failed for %s", self.layer_name)
+                    else:
+                        return run_private_graph(self, "_p2_qsa_graph_cache", sig, body)
+        return body()
 
     def _run_qsa_impl(
         self,
