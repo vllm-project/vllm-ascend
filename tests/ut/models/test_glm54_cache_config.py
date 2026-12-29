@@ -125,6 +125,7 @@ def test_init_cache_with_source_layout(monkeypatch, requested, expected, dcp_siz
     config.parallel_config.pipeline_parallel_size = 1
     config.parallel_config.tensor_parallel_size = dcp_size
     config.parallel_config.decode_context_parallel_size = dcp_size
+    config.parallel_config.max_dcp_size = dcp_size
     monkeypatch.setattr(
         current_platform, "get_kv_cache_config_builder_cls", NPUPlatform.get_kv_cache_config_builder_cls
     )
@@ -170,6 +171,9 @@ def test_init_cache_with_source_layout(monkeypatch, requested, expected, dcp_siz
     else:
         (plan,) = kv_cache_planning.get_kv_cache_configs(config, [layers], [budget], groups)
     full, sliding = plan.kv_cache_groups
+    assert full.max_allocated_blocks_per_request(config) == config.model_config.max_model_len // (
+        main.block_size * dcp_size
+    )
     assert full.dcp_sharded
     assert sliding.dcp_sharded == (dcp_size == 1)
     assert sliding.kv_cache_specs[window.layer_name] == replace(main, dcp_sharded=sliding.dcp_sharded)
@@ -786,7 +790,7 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
     }
     config.attention_config = SimpleNamespace(hisparse_config=HiSparseConfig())
     config.model_config.max_model_len = 1048576 if push else 33792
-    config.parallel_config = SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1)
+    config.parallel_config.prefill_context_parallel_size = 1
     config.scheduler_config.max_num_batched_tokens = 2048
     config.max_in_flight_tokens = 2048
     config.model_config.hf_text_config = SimpleNamespace(model_type=model_type, index_topk=2048)
