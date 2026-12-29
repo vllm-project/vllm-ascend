@@ -43,7 +43,10 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
-from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
+from vllm_ascend.attention.gdn_recoverssm_metadata import (
+    AscendGDNRecoverSSMAttentionBackend,
+    AscendGDNRecoverSSMMetadata,
+)
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
@@ -60,6 +63,7 @@ from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fl
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import supports_gdn_prepare
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
+from vllm_ascend.ops.triton.gdn.fused_strided_conv1d import fused_strided_conv1d, supports_strided_conv_views
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
@@ -373,6 +377,7 @@ def _rearrange_decode_qkv(
     head_v_dim: int,
     *,
     allow_strided: bool = False,
+    triton_conv_output: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Split decode QKV, preserving views for fused recurrent and RecoverSSM kernels.
 
@@ -382,7 +387,7 @@ def _rearrange_decode_qkv(
     """
     num_tokens = mixed_qkv.shape[0]
     query, key, value = mixed_qkv.split((key_dim, key_dim, value_dim), dim=-1)
-    if (
+    if triton_conv_output or (
         allow_strided
         and num_tokens > 0
         and mixed_qkv.dtype == torch.bfloat16
@@ -763,6 +768,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         norm_scatter_mask: torch.Tensor | None = None,
         *,
         skip_spec: bool = False,
+        strided_conv: bool = False,
     ) -> None:
         """
         Core attention computation (called by custom op).
@@ -856,9 +862,16 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             conv_head_num = (2 * self.num_k_heads + self.num_v_heads) // self.tp_size
 
         # 1.1: Process the multi-query part
+        verify_out: torch.Tensor | None = None
         if has_spec_decode:
             spec_causal_conv1d_meta = attn_metadata.spec_decode_metadata.spec_causal_conv1d
             spec_query_start_loc_device = spec_causal_conv1d_meta.query_start_loc
+        if has_spec_decode and strided_conv:
+            verify_out = core_attn_out[:num_actual_tokens].unsqueeze(0)
+            idx, loc = spec_causal_conv1d_meta.cache_indices, spec_query_start_loc_device
+            args = (mixed_qkv_spec, self_kv_cache[0], conv_weights_T, idx, loc, verify_out)
+            mixed_qkv_spec = fused_strided_conv1d(*args, self.num_spec + 1, bool(self.activation))
+        elif has_spec_decode:
             output_spec = torch.empty_like(mixed_qkv_spec)
             conv_update = (
                 causal_conv1d_update_varlen
@@ -1014,6 +1027,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self.head_k_dim,
                 self.head_v_dim,
                 allow_strided=fuse_recurrent or use_tilelang,
+                triton_conv_output=strided_conv,
             )
         else:
             query_spec, key_spec, value_spec = None, None, None
@@ -1093,7 +1107,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         num_decode_tokens = attn_metadata.num_decode_tokens
 
         # 2.1: Process the multi-query part
-        verify_out: torch.Tensor | None = None
         if has_spec_decode:
             if use_recoverssm:
                 assert a_spec is not None
@@ -1457,6 +1470,36 @@ def qwen_gdn_attention_core_norm_with_output_fake(
     return None
 
 
+def _prepare_packed_gdn(layer, qkvz, ba, core_out, is_prefill, scatter=False):
+    channels = (2 * layer.key_dim + layer.value_dim) // layer.tp_size
+    heads, dim = layer.num_v_heads // layer.tp_size, layer.head_v_dim
+    metadata = get_forward_context().attn_metadata
+    meta = metadata.get(layer.prefix) if not is_prefill and isinstance(metadata, dict) else None
+    if (
+        isinstance(meta, AscendGDNRecoverSSMMetadata)
+        and getattr(layer, "use_gdn_recoverssm", False)
+        and meta.num_spec_decodes > 0
+        and meta.num_prefills == meta.num_decodes == 0
+        and not (meta.checkpoint or getattr(layer, "_ascend_internal_checkpoint_enabled", False))
+        and not meta.spec_decode_metadata.use_upstream_conv
+        and not uses_tilelang_gdn_recovery(getattr(layer, "vllm_config", None))
+        and getattr(layer, "conv_kernel_size", None) == 4
+        and not getattr(layer, "gqa_interleaved_layout", True)
+        and layer.conv1d.bias is None
+    ):
+        conv = meta.spec_decode_metadata.spec_causal_conv1d
+        w, s = _get_packed_conv_weights(layer), layer.kv_cache[0]
+        dims = (channels, heads, dim, meta.num_actual_tokens, layer.num_spec + 1)
+        if supports_strided_conv_views(qkvz, ba, core_out, w, s, conv.cache_indices, conv.query_start_loc, *dims):
+            qkv, z = qkvz.split((channels, heads * dim), dim=1)
+            b, a = ba.split(heads, dim=1)
+            if not scatter and meta.num_actual_tokens < core_out.size(0):
+                core_out[meta.num_actual_tokens :].zero_()
+            return qkv, z.unflatten(1, (heads, dim)), b, a, True
+    qkv, z, b, a, _ = fused_gdn_prepare(qkvz, ba, channels, heads, dim, core_attn_out=core_out)
+    return qkv, z, b, a, False
+
+
 @eager_break_during_capture
 def qwen_gdn_packed_attention_core_norm_scatter_with_output(
     mixed_qkvz: torch.Tensor,
@@ -1469,15 +1512,7 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output(
     is_prefill: bool,
 ) -> None:
     layer = get_forward_context().no_compile_layers[layer_name]
-    qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
-    mixed_qkv, z, b, a, _ = fused_gdn_prepare(
-        mixed_qkvz,
-        mixed_ba,
-        qkv_width,
-        layer.num_v_heads // layer.tp_size,
-        layer.head_v_dim,
-        core_attn_out=core_attn_out,
-    )
+    mixed_qkv, z, b, a, strided = _prepare_packed_gdn(layer, mixed_qkvz, mixed_ba, core_attn_out, is_prefill, True)
     layer._forward_core(
         mixed_qkv,
         b,
@@ -1487,6 +1522,7 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output(
         norm_scatter_out=norm_scatter_out,
         norm_scatter_idx=scatter_idx,
         norm_scatter_mask=scatter_mask,
+        strided_conv=strided,
     )
 
 
@@ -1512,16 +1548,8 @@ def qwen_gdn_packed_attention_core_norm_with_output(
     is_prefill: bool,
 ) -> None:
     layer = get_forward_context().no_compile_layers[layer_name]
-    qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
-    mixed_qkv, z, b, a, _ = fused_gdn_prepare(
-        mixed_qkvz,
-        mixed_ba,
-        qkv_width,
-        layer.num_v_heads // layer.tp_size,
-        layer.head_v_dim,
-        core_attn_out=core_attn_out,
-    )
-    layer._forward_core(mixed_qkv, b, a, core_attn_out, z=z)
+    mixed_qkv, z, b, a, strided = _prepare_packed_gdn(layer, mixed_qkvz, mixed_ba, core_attn_out, is_prefill)
+    layer._forward_core(mixed_qkv, b, a, core_attn_out, z=z, strided_conv=strided)
 
 
 def qwen_gdn_packed_attention_core_norm_with_output_fake(

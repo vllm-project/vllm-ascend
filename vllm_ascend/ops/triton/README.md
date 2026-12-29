@@ -129,6 +129,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [fla/wy_fast.py](fla/wy_fast.py) | Linear attention |
 | [fold_indexer_cache.py](fold_indexer_cache.py) | Model/attention primitive or shared utility |
 | [fused_gdn_gating.py](fused_gdn_gating.py) | Model/attention primitive or shared utility |
+| [gdn/fused_strided_conv1d.py](gdn/fused_strided_conv1d.py) | Packed RecoverSSM decode convolution. [Operator documentation](docs/fused_strided_conv1d.md) |
 | [gdn/gdn_recoverssm_commit.py](gdn/gdn_recoverssm_commit.py) | GDN RecoverSSM commit. [Operator documentation](docs/gdn_recoverssm_commit.md) |
 | [gdn/gdn_recoverssm_verify.py](gdn/gdn_recoverssm_verify.py) | GDN RecoverSSM verify. [Operator documentation](docs/gdn_recoverssm_verify.md) |
 | [glm5_next_cann_keypool.py](glm5_next_cann_keypool.py) | GLM-5.3-Flash pooled-indexer metadata, cache updates and index packing. [Operator documentation](docs/glm5_next_cann_keypool.md). |
