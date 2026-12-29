@@ -50,6 +50,9 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     (UpdatableGraph task resolution reads model_state.attn_metadata).
     """
 
+    # Eager reference support; performance and graph support require separate validation.
+    supports_mtp_tree = True
+
     _skip_spec_cpu_length_sync: bool
     ngram_context: torch.Tensor
     ple_query_start_loc: torch.Tensor
@@ -85,6 +88,12 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
                 (capacity, self.ngram_context_len), self.ngram_eos_token_id
             )
             self.ple_query_start_loc = self.ple_query_start_loc.new_zeros(capacity + 1)
+        self.tree = None
+        from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
+
+        tree_config = get_tree_spec_config(vllm_config)
+        if tree_config is not None:
+            self._initialize_qwen4_tree(vllm_config, model, device, tree_config)
         self._remote_ple_layers = []
         from .ple_embedding import AscendPLEHostEmbedding, shared_ple_config
 
@@ -98,6 +107,8 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
 
     def prepare_inputs(self, input_batch: Any, req_states: Any) -> dict[str, Any]:
         model_inputs = super().prepare_inputs(input_batch, req_states)
+        if self.tree is not None and input_batch.spec_tree_parents is not None:
+            self._prepare_tree_ngram_inputs(input_batch, model_inputs)
         # Qwen4Exp expands text positions to three MRoPE axes. Prepare the
         # same positions passed to forward to avoid a replay-unsafe QSA gather.
         positions = model_inputs.get("positions", input_batch.positions)
@@ -245,6 +256,98 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     def can_skip_spec_cpu_length_sync(self) -> bool:
         """Keep the D2H producer and consumer on the same stable decision."""
         return getattr(self, "_skip_spec_cpu_length_sync", False) is True
+
+    def _initialize_qwen4_tree(self, config, model, device, tree_config):
+        from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
+
+        from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
+
+        from .ple import AscendPLELayer
+        from .qsa import AscendQwen4ExpQSAAttention
+        from .tree_ple_state import Qwen4PLETreeTransaction
+        from .tree_state import Qwen4TreeState
+
+        if not config.model_config.enforce_eager:
+            raise ValueError("Qwen4 MTP tree reference verification requires enforce_eager=True")
+        # The speculator binds the original MTP depth after target allocation.
+        depth = config.speculative_config.num_speculative_tokens
+        slots = config.num_speculative_tokens + 1
+        if depth < 1 or depth >= slots:
+            raise ValueError("invalid Qwen4 MTP tree draft depth or node budget")
+        qsa = [layer for layer in model.modules() if isinstance(layer, AscendQwen4ExpQSAAttention)]
+        if any(not getattr(layer, "supports_mtp_tree", False) for layer in qsa):
+            raise ValueError("Qwen4 QSA tree cache transactions are not available")
+        self.tree = Qwen4TreeState(config, device, slots, depth)
+        self._mtp_tree_topology_bound = False
+        self.tree.qsa_layers = qsa
+        for layer in qsa:
+            layer.tree_state = self.tree
+        for layer in model.modules():
+            if isinstance(layer, Qwen4ExpPLELayer) and not isinstance(layer, AscendPLELayer):
+                raise ValueError("Qwen4 tree verification requires the Ascend PLE transaction backend")
+            if isinstance(layer, AscendGatedDeltaNetAttention):
+                layer.tree_state = self.tree
+            elif isinstance(layer, AscendPLELayer):
+                transaction = Qwen4PLETreeTransaction(self.tree)
+                layer.tree_transaction = transaction
+                self.tree.ple_transactions.append(transaction)
+        if self.uses_ngram_embedding:
+            self._tree_ngram_context = self.ngram_context.new_empty((self.max_num_tokens, self.ngram_context_len))
+            self._tree_ple_query_start_loc = torch.arange(
+                self.max_num_tokens + 1, device=device, dtype=self.ple_query_start_loc.dtype
+            )
+
+    def bind_mtp_tree_topology(self, parents, depths):
+        if self.tree is None or len(parents) != self.tree.slots or len(depths) != self.tree.slots:
+            raise ValueError("MTP topology must match the allocated Qwen4 tree budget")
+        self.tree.parents_host = tuple(parents)
+        self.tree.depths_host = tuple(depths)
+        self._mtp_tree_topology_bound = True
+
+    def record_tree_step(self, batch, prefill, num_reqs, capture, slots):
+        if not getattr(self, "_mtp_tree_topology_bound", False) and not batch.is_dummy:
+            raise ValueError("Qwen4 MTP tree topology must be bound before verification")
+        if self.tree is None:
+            raise ValueError("Qwen4 tree state has not been initialized")
+        return self.tree.record(batch, prefill, num_reqs, capture, slots)
+
+    def commit_tree_step(self, input_batch, num_sampled):
+        if self.tree is not None:
+            self.tree.commit(input_batch, num_sampled)
+
+    def add_request(self, req_index, new_req_data):
+        super().add_request(req_index, new_req_data)
+        if self.tree is not None:
+            self.tree.history[req_index].copy_(self.tree.initial)
+
+    def _prepare_tree_ngram_inputs(self, batch, model_inputs):
+        if not self.uses_ngram_embedding:
+            return
+        from .tree_metadata import fill_tree_ngram_context
+
+        n = batch.num_tokens_after_padding
+        out = self._tree_ngram_context[:n]
+        out.fill_(self.ngram_eos_token_id)
+        prefix = model_inputs["ngram_context"]
+        starts = batch.query_start_loc_np
+        for row in range(batch.num_reqs):
+            start, stop = int(starts[row]), int(starts[row + 1])
+            count = stop - start
+            if not count:
+                continue
+            if self.tree.counts_host[row] >= 0:
+                parents = batch.spec_tree_parents[row : row + 1, :count]
+            else:
+                parents = torch.arange(-1, count - 1, device=out.device, dtype=torch.int32).unsqueeze(0)
+            fill_tree_ngram_context(
+                batch.input_ids[start:stop].unsqueeze(0),
+                parents,
+                prefix[row : row + 1],
+                out[start:stop].unsqueeze(0),
+            )
+        model_inputs["ngram_context"] = out
+        # Singleton n-grams consume the explicitly prepared parent history.
+        model_inputs["query_start_loc"] = self._tree_ple_query_start_loc[: n + 1]
 
 
 __all__ = ["AscendQwen4ExpModelState"]

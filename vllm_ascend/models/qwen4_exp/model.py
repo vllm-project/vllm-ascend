@@ -260,7 +260,9 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
     # the layer in the static forward context.
     if vllm_config.parallel_config.prefill_context_parallel_size > 1:
         return AscendPCPPLELayer(config, vllm_config=vllm_config, **kwargs)
-    if getattr(getattr(vllm_config, "cache_config", None), "use_replayssm", False):
+    from vllm_ascend.attention.tree_attention.common_tree import tree_spec_enabled
+
+    if tree_spec_enabled(vllm_config) or getattr(getattr(vllm_config, "cache_config", None), "use_replayssm", False):
         return AscendPLELayer(config, vllm_config=vllm_config, **kwargs)
     return Qwen4ExpPLELayer(config, vllm_config=vllm_config, **kwargs)
 
