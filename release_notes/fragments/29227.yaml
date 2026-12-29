@@ -1,0 +1,6 @@
+pr: 29227
+entries:
+  - category: bugfix
+    text: >-
+      DFlash users on Ascend A3 with interleaved KV caches no longer encounter
+      the EZ0037 attention error or read incorrect KV pages during graph replay.
