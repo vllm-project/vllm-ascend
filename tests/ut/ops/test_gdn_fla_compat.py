@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 
-from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, _get_fla_gdn_prefill_op
+from vllm_ascend.attention.gdn import (
+    AscendGatedDeltaNetAttention,
+    _get_fla_gdn_prefill_op,
+    use_fla_checkpoint_prefill,
+)
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 
@@ -59,3 +63,27 @@ def test_fla_supports_host_only_metadata(fused_available):
         patch.object(AscendGatedDeltaNetAttention, "_probe_fused_chunk", return_value=fused_available),
     ):
         assert AscendGatedDeltaNetAttention._supports_host_metadata_prefill() is True
+
+
+@pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
+@pytest.mark.parametrize(
+    ("has_op", "has_host_map", "supported"),
+    [
+        (True, True, True),
+        (False, True, False),
+        (True, False, False),
+    ],
+)
+def test_fla_checkpoint_requires_operator_and_host_map(device, has_op, has_host_map, supported):
+    class _HostMapCommon:
+        mamba_prefill_checkpoints = None
+
+    with (
+        patch("vllm_ascend.attention.gdn.get_current_hardware_profile", return_value=get_hardware_profile(device)),
+        patch(
+            "vllm_ascend.attention.gdn.CommonAttentionMetadata",
+            _HostMapCommon if has_host_map else SimpleNamespace,
+        ),
+        patch("vllm_ascend.attention.gdn._get_fla_gdn_prefill_op", return_value=Mock() if has_op else None),
+    ):
+        assert use_fla_checkpoint_prefill() is supported
