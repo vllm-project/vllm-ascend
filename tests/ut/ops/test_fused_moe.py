@@ -3731,13 +3731,15 @@ def test_runner_validates_shared_experts_after_reload(monkeypatch, overlap):
     runner = _stub_moe_runner_init(monkeypatch)
     shared = MagicMock(multistream_overlap=overlap)
     runner.ascend_shared_experts = shared
-    finalize = MagicMock()
+    calls = []
+    finalize = MagicMock(side_effect=lambda: calls.append("finalize"))
+    shared.validate_consistency.side_effect = lambda: calls.append("validate_consistency")
     monkeypatch.setattr(fused_moe_module.MoERunner, "process_weights_after_loading", finalize)
 
     runner.process_weights_after_loading()
 
     finalize.assert_called_once_with()
-    assert shared.validate_consistency.call_count == int(overlap)
+    assert calls == ["finalize"] + (["validate_consistency"] if overlap else [])
 
 
 @pytest.mark.parametrize("divide_shared", [False, True])
