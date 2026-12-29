@@ -696,7 +696,7 @@ class NPUWorker(GPUWorker):
         # for more details
         self.device = self._init_device()
         ascend_config = get_ascend_config()
-        if ascend_config.enable_cpu_binding:
+        if getattr(ascend_config, "enable_cpu_binding", False):
             self._bind_cpus(early=True)
         compilation = ascend_config.ascend_compilation_config
         static_kernel_compilation = "disabled"
