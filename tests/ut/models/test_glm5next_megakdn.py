@@ -686,6 +686,7 @@ def test_multigroup_mamba_state_capture_replay_idle_reuse_align_fallback_and_rec
     cap_md1 = b1._attach_megakdn_metadata(_make_md(num_spec=4, padded_bs=4))
     b1._capturing = False
     assert cap_md0.record_rows.tolist() == [-1, -1, -1, -1]
+    assert cap_md1.record_rows.tolist() == [-1, -1, -1, -1]
     assert cap_md0.commit_watermark.tolist() == [12]
     cap_rec0_ptr = cap_md0.record_rows.data_ptr()
     cap_acc0_ptr = cap_md0.spec_decode_metadata.spec_causal_conv1d.num_accepted_tokens.data_ptr()
@@ -1326,43 +1327,59 @@ def test_bf16_generalized_mtp8_mtp16_and_b80_limits(monkeypatch):
     assert clamp_watermark(7, 15, checkpoint_dtype=torch.float32) == 13
     assert compute_watermark_record_window(5, 15, checkpoint_dtype=torch.float32) == 20
 
-    # BF16 supports wm=15 without clamping even at MTP8 (qlen=9 -> W_buf=23) and MTP16 (qlen=17 -> W_buf=31 <= 32)
+    # BF16 supports wm=15 without clamping even at MTP8 (qlen=9 -> 4-aligned W_buf=24)
+    # and MTP16 (qlen=17 -> 4-aligned W_buf=32 <= 32)
     assert clamp_watermark(8, 15, checkpoint_dtype=torch.bfloat16) == 15
     assert clamp_watermark(16, 15, checkpoint_dtype=torch.bfloat16) == 15
     assert clamp_watermark(16, 16, checkpoint_dtype=torch.bfloat16) == 16
-    assert compute_watermark_record_window(8, 15, checkpoint_dtype=torch.bfloat16) == 23
-    assert compute_watermark_record_window(16, 15, checkpoint_dtype=torch.bfloat16) == 31
+    assert compute_watermark_record_window(8, 15, checkpoint_dtype=torch.bfloat16) == 24
+    assert compute_watermark_record_window(16, 15, checkpoint_dtype=torch.bfloat16) == 32
 
     # Binding can_run accepts B=80, MTP16 (C=1360, qlen=17, conv_hist=20, W_buf=32) for BF16 checkpoint
-    layer_bf16 = _make_fake_layer(record_window=32, commit_watermark=15)
+    fake_op = SimpleNamespace(
+        supports_commit_watermark=True,
+        supports_per_slot_watermark=True,
+        supported_checkpoint_dtypes=(torch.float32, torch.bfloat16),
+    )
+    layer_bf16 = _make_fake_layer(
+        checkpoint_dtype=torch.bfloat16,
+        record_window=32,
+        num_spec=16,
+        commit_watermark=15,
+    )
     layer_bf16.kv_cache = (
         torch.zeros((84, 20, 36864), dtype=torch.bfloat16),
         torch.zeros((84, 96, 128, 128), dtype=torch.bfloat16),
     )
     binding = MegaKdnBinding(
+        op=fake_op,
         comm_ctx=SimpleNamespace(max_capacity=1360),
         w_in_nz=torch.zeros((1,), dtype=torch.uint8),
         s_in=torch.zeros((1,), dtype=torch.uint8),
         w_fb=torch.zeros((12288, 128), dtype=torch.bfloat16),
-        w_gb=torch.zeros((128, 12288), dtype=torch.bfloat16),
+        w_gb=torch.zeros((12288, 128), dtype=torch.bfloat16),
         w_o_nz=torch.zeros((1,), dtype=torch.uint8),
         s_o=torch.zeros((1,), dtype=torch.uint8),
         a_log=torch.zeros((96,), dtype=torch.float32),
         dt_bias=torch.zeros((12288,), dtype=torch.float32),
         norm_weight=torch.ones((128,), dtype=torch.float32),
+        norm_eps=1e-6,
+        channel_first=False,
         effective_commit_watermark=15,
     )
-    monkeypatch.setattr(mega_mod._EXTRA_CTX, "max_tokens_across_dp", 1360)
+    monkeypatch.setattr(mega_mod._EXTRA_CTX, "capturing", True, raising=False)
+    monkeypatch.setattr(mega_mod._EXTRA_CTX, "max_tokens_across_dp", 1360, raising=False)
     md_b80_mtp16 = SimpleNamespace(
         num_prefills=0,
         num_decodes=0,
         num_spec_decodes=80,
+        non_spec_token_indx=None,
         spec_query_start_loc=torch.arange(0, 81 * 17, 17, dtype=torch.int32),
         spec_state_indices_tensor=torch.arange(1, 81, dtype=torch.int32).unsqueeze(1),
+        spec_decode_metadata=None,
         num_accepted_tokens=torch.full((80,), 17, dtype=torch.int32),
-        _megakdn_record_rows=torch.arange(0, 80, dtype=torch.int32),
-        _megakdn_pending=torch.zeros((80,), dtype=torch.int32),
-        _megakdn_deferred_commit=True,
+        record_rows=torch.arange(0, 80, dtype=torch.int32),
+        pending=torch.zeros((80,), dtype=torch.int32),
     )
     layer_bf16.recoverssm_records = SimpleNamespace(
         correction=torch.zeros((80, 96, 32, 128), dtype=torch.float32),
@@ -1372,3 +1389,113 @@ def test_bf16_generalized_mtp8_mtp16_and_b80_limits(monkeypatch):
     )
     hidden_1360 = torch.zeros((1360, 7168), dtype=torch.bfloat16)
     assert binding.can_run(layer_bf16, hidden_1360, md_b80_mtp16) is True
+
+
+def test_initialize_and_shutdown_standard_cann_shmem_fallback(monkeypatch):
+    """When glm_kda_shmem is absent, initialize_prepared bootstraps standard cann-shmem UDMA safely."""
+    mega_mod._SHARED_COMM_CTX.clear()
+    mega_mod._OWNED_STANDARD_SHMEM = False
+
+    events: list[tuple] = []
+    state = {"status": "NOT_INIT"}
+
+    class _FakeInitStatus:
+        NOT_INITIALIZED = "NOT_INIT"
+        INITIALIZED = "INIT"
+        SHM_CREATED = "SHM"
+
+    class _FakeAttr:
+        def __init__(self):
+            self.runtime_config = SimpleNamespace(udma_shared_jetty=None)
+            self.option_attr = SimpleNamespace(data_op_engine_type=None)
+
+    fake_std_shmem = types.ModuleType("shmem")
+    fake_std_shmem.InitStatus = _FakeInitStatus
+    fake_std_shmem.InitAttr = _FakeAttr
+    fake_std_shmem.UniqueId = SimpleNamespace(from_bytes=lambda b: ("UID", bytes(b)))
+    fake_std_shmem.OpEngineType = SimpleNamespace(UDMA="UDMA")
+    fake_std_shmem.ConfigState = SimpleNamespace(DISABLED="DISABLED")
+    fake_std_shmem.InitMode = SimpleNamespace(UNIQUEID="UNIQUEID")
+    fake_std_shmem.aclshmemx_init_status = lambda: state["status"]
+    fake_std_shmem.set_conf_store_tls = lambda en, p: events.append(("tls", en, p)) or 0
+    fake_std_shmem.aclshmem_get_unique_id = lambda: b"uid-rank0"
+
+    def _set_args(rank, world, heap, uobj, attr):
+        events.append(("args", rank, world, heap, uobj))
+        return 0
+
+    def _set_qp(eng, num):
+        events.append(("qp", eng, num))
+        return 0
+
+    def _init_attr(mode, attr):
+        events.append(("init", mode, attr.runtime_config.udma_shared_jetty, attr.option_attr.data_op_engine_type))
+        state["status"] = "INIT"
+        return 0
+
+    def _finalize():
+        events.append(("finalize",))
+        state["status"] = "NOT_INIT"
+
+    fake_std_shmem.aclshmemx_set_attr_uniqueid_args = _set_args
+    fake_std_shmem.aclshmemx_set_qp_num = _set_qp
+    fake_std_shmem.aclshmemx_init_attr = _init_attr
+    fake_std_shmem.aclshmem_finalize = _finalize
+
+    class _FakeCommCtx:
+        def __init__(self, rank, world_size, device_id):
+            assert state["status"] == "INIT"
+            self.rank = rank
+            self.world_size = world_size
+            self.device_id = device_id
+            self.max_capacity = 1360
+
+        def free(self):
+            events.append(("ctx_free",))
+
+    fake_op = SimpleNamespace(
+        comm_context_cls=_FakeCommCtx,
+        prepare_in_proj_weights=lambda w, s: (w, s),
+        prepare_o_proj_weights=lambda w, s: (w, s),
+        pack_mxfp8_weight_nz=lambda w, s: (w, s),
+        supports_commit_watermark=True,
+        supports_per_slot_watermark=True,
+        supported_checkpoint_dtypes=(torch.float32, torch.bfloat16),
+        get_runner=lambda: SimpleNamespace(warmup=lambda *a, **kw: events.append(("warmup", kw))),
+    )
+    fi_pkg = types.ModuleType("flashinfer")
+    fi_glm = types.ModuleType("flashinfer.glm")
+    fi_glm.megakdn = fake_op
+    fi_pkg.glm = fi_glm
+
+    monkeypatch.setitem(sys.modules, "glm_kda_shmem", None)
+    monkeypatch.setitem(sys.modules, "shmem", fake_std_shmem)
+    monkeypatch.setitem(sys.modules, "flashinfer", fi_pkg)
+    monkeypatch.setitem(sys.modules, "flashinfer.glm", fi_glm)
+
+    group = SimpleNamespace(rank_in_group=0, barrier=lambda: None, broadcast_object=lambda obj, src=0: obj)
+    layer = _make_fake_layer(checkpoint_dtype=torch.bfloat16, record_window=32, group=group)
+
+    class _FakeModel(torch.nn.Module):
+        def modules(self):
+            return [layer]
+
+    ctx = initialize_prepared(_FakeModel())
+    assert ctx is not None
+    assert ("qp", "UDMA", 1) in events
+    assert ("init", "UNIQUEID", "DISABLED", "UDMA") in events
+    assert mega_mod._OWNED_STANDARD_SHMEM is True
+
+    shutdown_prepared(ctx)
+    assert events[-2:] == [("ctx_free",), ("finalize",)]
+    assert mega_mod._OWNED_STANDARD_SHMEM is False
+
+    # Pre-initialized standard shmem must NOT be re-initialized or finalized by megakdn
+    events.clear()
+    state["status"] = "INIT"
+    ctx2 = initialize_prepared(_FakeModel())
+    assert ctx2 is not None
+    assert not any(e[0] == "init" for e in events)
+    assert mega_mod._OWNED_STANDARD_SHMEM is False
+    shutdown_prepared(ctx2)
+    assert not any(e[0] == "finalize" for e in events)

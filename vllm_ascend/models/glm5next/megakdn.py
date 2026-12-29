@@ -38,6 +38,7 @@ _DEFAULT_COMMIT_WATERMARK = 15
 
 _COMM_CTX_LOCK = Lock()
 _SHARED_COMM_CTX: dict[tuple[int, int, int], Any] = {}
+_OWNED_STANDARD_SHMEM = False
 
 
 def _is_bf16_ckpt_dtype(checkpoint_dtype: torch.dtype | str | None) -> bool:
@@ -890,6 +891,82 @@ def _resolve_configured_watermark(layer: Any) -> int:
         return _DEFAULT_COMMIT_WATERMARK
 
 
+def _bootstrap_megakdn_shmem(group: Any, rank: int, world_size: int) -> bool:
+    """Initialize TP8 UDMA SHMEM via N26-isolated ``glm_kda_shmem`` or standard ``cann-shmem`` (``shmem``)."""
+    global _OWNED_STANDARD_SHMEM
+    try:
+        import glm_kda_shmem as iso_shm
+
+        if callable(getattr(iso_shm, "init", None)):
+            iso_shm.init(rank, lambda uid: group.broadcast_object(uid, src=0))
+        return True
+    except ImportError:
+        pass
+
+    try:
+        import shmem as std_shm
+    except ImportError:
+        # Caller or mocked unit-test op may supply its own comm_context_cls without shmem installed.
+        return True
+
+    if callable(getattr(std_shm, "init", None)):
+        std_shm.init(rank, lambda uid: group.broadcast_object(uid, src=0))
+        return True
+
+    npu_ready = hasattr(torch, "npu") and torch.npu.is_available()
+    if not npu_ready and getattr(std_shm, "__file__", None) is not None:
+        # Pure-CPU unit test on a host where native cann-shmem is installed; skip NPU UDMA init.
+        return True
+
+    status_fn = getattr(std_shm, "aclshmemx_init_status", None)
+    status_cls = getattr(std_shm, "InitStatus", None)
+    if callable(status_fn) and status_cls is not None:
+        cur_status = status_fn()
+        if cur_status in (
+            getattr(status_cls, "INITIALIZED", None),
+            getattr(status_cls, "SHM_CREATED", None),
+        ):
+            return True
+
+    required_attrs = (
+        "aclshmem_get_unique_id",
+        "InitAttr",
+        "UniqueId",
+        "aclshmemx_set_attr_uniqueid_args",
+        "aclshmemx_set_qp_num",
+        "OpEngineType",
+        "ConfigState",
+        "aclshmemx_init_attr",
+        "InitMode",
+    )
+    if not all(hasattr(std_shm, a) for a in required_attrs):
+        return True
+
+    set_tls = getattr(std_shm, "set_conf_store_tls", None)
+    if callable(set_tls):
+        set_tls(False, "")
+    raw_uid = bytes(std_shm.aclshmem_get_unique_id()) if rank == 0 else b""
+    uid_bytes = bytes(group.broadcast_object(raw_uid, src=0))
+    attr = std_shm.InitAttr()
+    uobj = std_shm.UniqueId.from_bytes(uid_bytes)
+    rc_args = std_shm.aclshmemx_set_attr_uniqueid_args(rank, world_size, 512 << 20, uobj, attr)
+    rc_qp = std_shm.aclshmemx_set_qp_num(std_shm.OpEngineType.UDMA, 1)
+    attr.runtime_config.udma_shared_jetty = std_shm.ConfigState.DISABLED
+    attr.option_attr.data_op_engine_type = std_shm.OpEngineType.UDMA
+    rc_init = std_shm.aclshmemx_init_attr(std_shm.InitMode.UNIQUEID, attr)
+    if rc_args != 0 or rc_qp != 0 or rc_init != 0:
+        logger.warning_once(
+            "Failed to initialize standard cann-shmem UDMA context for megakdn "
+            "(rc_args=%s, rc_qp=%s, rc_init=%s); falling back to standard KDA path.",
+            rc_args,
+            rc_qp,
+            rc_init,
+        )
+        return False
+    _OWNED_STANDARD_SHMEM = True
+    return True
+
+
 def initialize_prepared(model: torch.nn.Module) -> Any | None:
     """Initialize shared TP8 SHMEM workspace, warm up kernels, and bind all eligible KDA layers.
 
@@ -918,18 +995,20 @@ def initialize_prepared(model: torch.nn.Module) -> Any | None:
     rank = int(group.rank_in_group)
     device_id = int(torch.npu.current_device()) if hasattr(torch, "npu") and torch.npu.is_available() else 0
 
-    try:
-        import glm_kda_shmem as shm
-
-        if callable(getattr(shm, "init", None)):
-            shm.init(rank, lambda uid: group.broadcast_object(uid, src=0))
-    except ImportError:
-        pass
-
     comm_ctx_cls = getattr(mega_op, "comm_context_cls", None)
     if comm_ctx_cls is None:
         return None
-    ctx = _get_or_create_comm_ctx(comm_ctx_cls, rank, proj_tp.size, device_id)
+    try:
+        if not _bootstrap_megakdn_shmem(group, rank, int(proj_tp.size)):
+            return None
+        ctx = _get_or_create_comm_ctx(comm_ctx_cls, rank, proj_tp.size, device_id)
+    except Exception as exc:
+        logger.warning_once(
+            "Failed to initialize SHMEM MegaKdnCommContext in initialize_prepared (%s); "
+            "falling back to standard KDA path.",
+            exc,
+        )
+        return None
 
     runner_fn = getattr(mega_op, "get_runner", None)
     if callable(runner_fn):
@@ -980,6 +1059,7 @@ def initialize_prepared(model: torch.nn.Module) -> Any | None:
 
 def shutdown_prepared(comm_ctx: Any | None) -> None:
     """Release shared MegaKDN SHMEM workspace cleanly before tearing down N26/process groups."""
+    global _OWNED_STANDARD_SHMEM
     if comm_ctx is None:
         return
     if hasattr(torch, "npu") and torch.npu.is_available():
@@ -995,8 +1075,18 @@ def shutdown_prepared(comm_ctx: Any | None) -> None:
 
         if callable(getattr(shm, "close", None)):
             shm.close()
+        return
     except ImportError:
         pass
+    if _OWNED_STANDARD_SHMEM:
+        _OWNED_STANDARD_SHMEM = False
+        try:
+            import shmem as std_shm
+
+            if callable(getattr(std_shm, "aclshmem_finalize", None)):
+                std_shm.aclshmem_finalize()
+        except ImportError:
+            pass
 
 
 class MegaKdnBinding:
