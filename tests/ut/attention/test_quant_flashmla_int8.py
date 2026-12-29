@@ -393,7 +393,7 @@ def test_int8_kernel_matches_the_float_reference(mask_mode):
 
 def _read_pa_nz_token(plane: torch.Tensor, token: int, block_size: int) -> torch.Tensor:
     """Read one token's row back out of a PA_NZ plane."""
-    page, pos = divmod(token, block_size)
+    page, pos = divmod(int(token), block_size)
     return plane[page, 0, :, pos, :].reshape(-1)
 
 
