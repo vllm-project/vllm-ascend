@@ -12,10 +12,10 @@
   `S[I[b]] = cast(source[b], S.dtype)`.
 - **Algorithm flow**: Flatten the inner dimensions into a row of `R`
   elements. Launch a two-dimensional grid
-  `[ceil(R / STATE_IO_BLOCK_SIZE), B]`, with `STATE_IO_BLOCK_SIZE = 1024`.
+  `[ceil(R / STATE_IO_BLOCK_SIZE), B]`, with `STATE_IO_BLOCK_SIZE = 8192`.
   Each program copies one tile of one selected row. Address calculation uses
   the physical row stride, and a mask protects the final partial tile.
-  Gather also masks cache reads for requests without initial state.
+  Gather loads the selected row (callers guarantee valid row IDs for every entry, matching scatter) and zeroes the result when `has_initial_state` is false. Keeping the vector load unmasked by the runtime bool avoids an Ascend scalarised load path (~60x slower).
 - **Supported modes**: Ascend NPU execution through the installed Triton
   backend. Hardware and graph support depend on that backend. The numerical
   test below runs directly on NPU; it does not independently certify graph

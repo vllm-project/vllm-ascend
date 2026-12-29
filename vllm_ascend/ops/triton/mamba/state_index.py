@@ -8,7 +8,7 @@ import math
 import torch
 from vllm.triton_utils import tl, triton
 
-STATE_IO_BLOCK_SIZE = 1024
+STATE_IO_BLOCK_SIZE = 8192
 
 
 @triton.jit
@@ -29,17 +29,17 @@ def _gather_ssm_states_kernel(
     mask = offsets < row_size
 
     has_initial_state = tl.load(has_initial_state_ptr + batch_idx * stride_has_initial_state).to(tl.int1)
-    state_idx = tl.load(
-        indices_ptr + batch_idx * stride_indices,
-        mask=has_initial_state,
-        other=0,
-    ).to(tl.int64)
-
+    # Indices are valid for every row (scatter writes them unconditionally).
+    # Keep the copy load unmasked by the runtime bool and zero afterwards: on
+    # Ascend a vector load whose mask depends on a loaded scalar falls back to
+    # a scalarised path (AIV scalar ratio ~98%, ~60x slower than scatter).
+    state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
     values = tl.load(
         state_ptr + state_idx * stride_state_batch + offsets,
-        mask=mask & has_initial_state,
+        mask=mask,
         other=0.0,
     )
+    values = tl.where(has_initial_state, values, 0.0)
     tl.store(output_ptr + batch_idx * row_size + offsets, values, mask=mask)
 
 
