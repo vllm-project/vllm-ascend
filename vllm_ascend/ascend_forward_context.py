@@ -41,6 +41,8 @@ class MoECommType(Enum):
 _MRV2_IN_PROFILE_RUN: ContextVar[bool] = ContextVar("_MRV2_IN_PROFILE_RUN", default=False)
 _MRV2_DRAFT_ROUTING_CONFIG: ContextVar[VllmConfig | None] = ContextVar("_MRV2_DRAFT_ROUTING_CONFIG", default=None)
 
+_MRV2_IN_DUMMY_RUN: ContextVar[bool] = ContextVar("_MRV2_IN_DUMMY_RUN", default=False)
+
 
 _MEGA_MOE_TOKENS_PER_RANK_LIMIT = 16384
 _DISPATCH_FFN_COMBINE_TOKENS_PER_RANK_LIMIT = 512
@@ -93,6 +95,24 @@ def get_mrv2_in_profile_run() -> bool:
 
 
 @contextmanager
+def override_mrv2_in_dummy_run(enabled: bool):
+    """Mark one forward path as a dummy run.
+
+    Warmup and profiling runs stay local to a rank, so no peer is listening.
+    A model whose stages exchange tensors inside ``forward`` reads this to skip
+    the exchange.
+    """
+    token = _MRV2_IN_DUMMY_RUN.set(enabled)
+    try:
+        yield
+    finally:
+        _MRV2_IN_DUMMY_RUN.reset(token)
+
+
+def get_mrv2_in_dummy_run() -> bool:
+    return _MRV2_IN_DUMMY_RUN.get()
+
+
 def mrv2_draft_routing_context(draft_vllm_config: VllmConfig):
     """Give the platform hook the draft config before upstream builds the forward context."""
     token = _MRV2_DRAFT_ROUTING_CONFIG.set(draft_vllm_config)

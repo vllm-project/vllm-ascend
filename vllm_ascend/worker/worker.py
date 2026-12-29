@@ -18,18 +18,22 @@
 #
 
 import copy
+import dataclasses
 import gc
 import logging
+import os
 import subprocess
+import sys
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from threading import RLock
-from types import NoneType
-from typing import TYPE_CHECKING, Any
+from types import FrameType, NoneType
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
 from unittest.mock import patch
 
+import numpy as np
 import torch
 import torch.distributed
 import torch_npu
@@ -112,6 +116,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.distributed.pp_transport import create_pp_transport
+from vllm_ascend.models.glm54.loop_stage import LoopStage, loop_model
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -120,6 +125,7 @@ from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
+    enable_sp,
     register_ascend_customop,
     register_ascend_fla_customop,
     register_device_print,
@@ -172,6 +178,53 @@ def allow_v2_model_runner_without_triton() -> Iterator[None]:
             yield
         finally:
             gpu_worker.HAS_TRITON = has_triton
+
+
+def _stop_loop_stage() -> NoReturn:
+    """Ends this worker after its loop stage failed.
+
+    The wrapper only answers the engine from the output rank. A loop stage that
+    is not the output rank would otherwise fail quietly, and the engine would
+    sit on a communication until it times out, half an hour later.
+    """
+    logger.exception("GLM-5.4 loop stage failed; stopping this worker so that the engine fails instead of waiting")
+    os._exit(1)
+
+
+class OutsideTheRing:
+    """The runner's pipeline handler, for a forward that takes no place in the ring of sampled tokens.
+
+    The forward is not the first of its turn, and the ring has a place per step. It still does
+    everything else through the handler, so the class answers to the handler's names.
+    """
+
+    def __init__(self, handler):
+        self._handler = handler
+
+    def get_prev_sampled_outputs(self, has_forward=True):
+        return None
+
+    def __getattr__(self, name):
+        return getattr(self._handler, name)
+
+
+def _rpc_port():
+    """The queue the engine sends this worker's calls on, and how the wrapper runs one call.
+
+    vLLM's worker wrapper owns both and holds this worker; nothing leads the
+    other way, except the frame that is dispatching the current call.
+    """
+    frame: FrameType | None = sys._getframe(1)
+    while frame is not None:
+        wrapper = frame.f_locals.get("self")
+        if wrapper is not None:
+            queue = getattr(wrapper, "rpc_broadcast_mq", None)
+            if queue is not None:
+                if not callable(getattr(queue, "readable", None)):
+                    raise RuntimeError("GLM-5.4 loop pipelining needs the worker's local queue of calls")
+                return queue, wrapper._execute_worker_rpc
+        frame = frame.f_back
+    raise RuntimeError("GLM-5.4 loop pipelining could not reach the worker's queue of calls")
 
 
 def _min_free_bytes_across_ranks(free_bytes: int) -> int:
@@ -872,6 +925,95 @@ class NPUWorker(GPUWorker):
         self,
         scheduler_output: "SchedulerOutput",
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        stage = self._loop_stage()
+        if stage is None:
+            return self.forward_step(scheduler_output, None, take=self._has_handoff(scheduler_output))
+        # A GLM-5.4 loop stage with pipelining on starts each microbatch one step ahead; see loop_stage.py.
+        try:
+            return stage.execute(scheduler_output)
+        except Exception:
+            _stop_loop_stage()
+
+    @torch.inference_mode()
+    @fault_barrier_wrapper
+    def sample_tokens(self, grammar_output: "GrammarOutput") -> ModelRunnerOutput | AsyncModelRunnerOutput:
+        stage = self._loop_stage()
+        if stage is not None:
+            # The step's forward was started ahead; its second trip comes before the step's sampling.
+            try:
+                stage.finish_ahead()
+            except Exception:
+                _stop_loop_stage()
+        output = self.model_runner.sample_tokens(grammar_output)
+        # Only the async (MRV2) path returns an AsyncOutput; re-class it so
+        # get_output is guarded by the fault barrier.
+        if self.parallel_config.enable_fault_tolerance and isinstance(output, AsyncOutput):
+            output.__class__ = AscendAsyncOutput
+        return output
+
+    def _all_gather_group(self):
+        return None if enable_sp(self.vllm_config) else get_tp_group()
+
+    def _has_handoff(self, scheduler_output):
+        """Whether the stage before sends anything for this step: only a step with tokens goes through the model."""
+        return scheduler_output.total_num_scheduled_tokens > 0 and not get_pp_group().is_first_rank
+
+    def take_handoff(self):
+        """What the stage before sent for this step, taken when the forward needs it rather than when the call arrives.
+
+        The receive is posted at once; its tensors are waited for where they are first read.
+        """
+        assert self._pp_transport is not None
+        return self._pp_transport.recv(get_pp_group())
+
+    def blank_handoff(self):
+        """A stand-in for the stage before's hand-off, for a forward that takes its input another way."""
+        return IntermediateTensors(dict(self.model_runner.intermediate_tensors.tensors))
+
+    @staticmethod
+    def _second_trip(scheduler_output):
+        """``scheduler_output`` as the second trip of its step runs it.
+
+        A loop stage with pipelining on runs one step through the model runner twice (see
+        ``loop_stage.py``). The first trip already did all that is in the scheduler output and
+        changes the runner's bookkeeping: it added the new requests and appended their blocks,
+        and it zeroed and copied the blocks the step names. Doing that a second time appends
+        every block twice. The second trip still sets every request's computed-token count,
+        which the trip of a later step run in between may have moved on (the count says whether
+        a step is a request's last chunk, and so whether it is sampled), and does what the
+        first one held back: it frees the requests the step reports as finished.
+        """
+        reqs, new = scheduler_output.scheduled_cached_reqs, scheduler_output.scheduled_new_reqs
+        return dataclasses.replace(
+            scheduler_output,
+            scheduled_new_reqs=[],
+            # The step's new requests are already on the runner, so they come as cached ones, with
+            # no blocks to append: what the second trip needs from them is their computed-token count.
+            scheduled_cached_reqs=dataclasses.replace(
+                reqs,
+                req_ids=reqs.req_ids + [request.req_id for request in new],
+                new_token_ids=reqs.new_token_ids + [[] for _ in new],
+                new_block_ids=[None] * (len(reqs.req_ids) + len(new)),
+                num_computed_tokens=reqs.num_computed_tokens + [request.num_computed_tokens for request in new],
+                num_output_tokens=reqs.num_output_tokens + [0] * len(new),
+            ),
+            new_block_ids_to_zero=None,
+            kv_cache_block_copies=None,
+        )
+
+    def forward_step(
+        self, scheduler_output, intermediate_tensors, hand_off=True, early=False, second=False, take=False, ring=True
+    ):
+        """One forward of ``scheduler_output``.
+
+        ``intermediate_tensors`` is what the stage before sent, if this step has one; ``take`` has
+        it taken here instead, once this rank's earlier sends are through. The result is handed to
+        the next stage unless ``hand_off`` is off. ``early`` marks a forward that runs one step
+        ahead of its turn; ``second`` one that is the second trip of a step. ``ring`` is off for a
+        forward that is not the first of its turn on a stage that runs several (see ``loop_stage.py``).
+        """
+        if second:
+            scheduler_output = self._second_trip(scheduler_output)
         self.log_memory_stats()
         # enable msMonitor to monitor the performance of vllm-ascend
         if get_ascend_config().msmonitor_use_daemon:
@@ -879,22 +1021,35 @@ class NPUWorker(GPUWorker):
 
         if self._pp_transport is not None:
             self._pp_transport.wait_sends()
+        if take:
+            intermediate_tensors = self.take_handoff()
 
-        intermediate_tensors = None
-        forward_pass = scheduler_output.total_num_scheduled_tokens > 0
-        if forward_pass and not get_pp_group().is_first_rank:
-            assert self._pp_transport is not None
-            intermediate_tensors = self._pp_transport.recv(get_pp_group())
-
-        if (profiler := self.profiler) is not None:  # type: ignore[has-type]
-            profiler.step()
-
-        output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
-        if self.model_runner.is_pooling_model and output is None:
-            output = self.model_runner.pool()  # type: ignore
+        runner = self.model_runner
+        if early:
+            # Requests this step reports as finished are still being run by the current step.
+            finished, scheduler_output.finished_req_ids = scheduler_output.finished_req_ids, set()
+            preempted, scheduler_output.preempted_req_ids = scheduler_output.preempted_req_ids, None
+        # Upstream's ring of sampled tokens has a place per step and is extended once per step, in
+        # the sampling call. A turn with several forwards takes one place, in its first forward; a
+        # later one would take a place that is not the step's to give.
+        handler = getattr(runner, "pp_handler", None)
+        if not ring and handler is not None:
+            runner.pp_handler = OutsideTheRing(handler)  # type: ignore[assignment]
+        try:
+            if (profiler := self.profiler) is not None:  # type: ignore[has-type]
+                profiler.step()
+            output = runner.execute_model(scheduler_output, intermediate_tensors)
+        finally:
+            if not ring and handler is not None:
+                runner.pp_handler = handler
+            if early:
+                scheduler_output.finished_req_ids, scheduler_output.preempted_req_ids = finished, preempted
+        if runner.is_pooling_model and output is None:
+            output = runner.pool()  # type: ignore
         if isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput, NoneType)):
             return output
-
+        if not hand_off:
+            return None
         assert isinstance(output, IntermediateTensors)
         parallel_config = self.vllm_config.parallel_config
         assert parallel_config.distributed_executor_backend != ("external_launcher") and not get_pp_group().is_last_rank
@@ -905,15 +1060,91 @@ class NPUWorker(GPUWorker):
         # non-last PP ranks.
         return None
 
-    @torch.inference_mode()
-    @fault_barrier_wrapper
-    def sample_tokens(self, grammar_output: "GrammarOutput") -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        output = self.model_runner.sample_tokens(grammar_output)
-        # Only the async (MRV2) path returns an AsyncOutput; re-class it so
-        # get_output is guarded by the fault barrier.
-        if self.parallel_config.enable_fault_tolerance and isinstance(output, AsyncOutput):
-            output.__class__ = AscendAsyncOutput
-        return output
+    def _loop_stage(self):
+        """The driver that runs this GLM-5.4 loop stage a step ahead, or ``None``.
+
+        Created on the first call: it needs the model, and the queue the engine
+        sends this worker's calls on, which only exists once calls arrive.
+        """
+        stage = getattr(self, "_glm54_loop_stage", None)
+        if stage is not None:
+            return None if stage is False else stage
+        model = self._glm54_loop_model()
+        if model is None or model.loop_pipeline is None:
+            self._glm54_loop_stage: LoopStage | Literal[False] = False
+            return None
+        logger.info("GLM-5.4 loop pipelining is on for pipeline rank %d", get_pp_group().rank_in_group)
+        plan = model.stage_plan
+        group = get_pp_group()
+        exchange = {"all_gather_group": self._all_gather_group()}
+        queue, run = _rpc_port()  # the wrapper's own way to run a call: it answers the engine
+        self._glm54_loop_stage = LoopStage(
+            worker=self,
+            queue=queue,
+            run=run,
+            send=lambda tensors, dst: group.send_tensor_dict(tensors, dst=dst, **exchange),
+            receive=lambda src: group.recv_tensor_dict(src=src, **exchange),
+            # Notices travel as objects, apart from the microbatches: each side of a link reads
+            # them in the order they were sent, so a notice is taken only where one was posted.
+            post=lambda obj, dst: group.isend_object(obj, dst=dst),
+            take=lambda src: group.recv_object(src=src),
+            first_rank=plan.loop_first_rank,
+            rank=group.rank_in_group,
+            loop_stages=plan.loop_stages,
+        )
+        self._counts_are_the_steps()
+        self._shorten_sample_ring()
+        return self._glm54_loop_stage
+
+    def _shorten_sample_ring(self):
+        """A loop stage's ring of sampled tokens keeps one place fewer than the other stages'.
+
+        The place a stage takes at a step holds the tokens sampled ``pp_size`` steps before, and a
+        request is not run again sooner than that. A loop stage's first forward of a step is the
+        next step's (see ``loop_stage.py``), and needs the tokens sampled ``pp_size - 1`` steps
+        before it, so its ring is one place shorter. The place given up is one of those standing
+        for steps before the first sampling call: no call has arrived when the stage starts.
+        """
+        handler = getattr(self.model_runner, "pp_handler", None)
+        if handler is not None and not handler.is_last_rank and len(handler.queue) > 1:
+            handler.queue.popleft()
+
+    def _counts_are_the_steps(self):
+        """Before a loop stage's forward, its requests' computed-token counts are what their step says.
+
+        The runner keeps two of those counts. The one the engine's scheduler output is written
+        into is the truth at the start of a step; the other, on the device, is where the forward
+        takes each token's position from, and the runner only moves it on after a step is
+        sampled, by what that step scheduled. A loop stage starts the next microbatch's first
+        trip before the current one is sampled, so the device's count is then a step behind
+        (a request's second chunk would run at its first chunk's positions). The count is set
+        from the scheduler's before each forward; a later step sets it again.
+        """
+        runner = self.model_runner
+        states = runner.req_states
+        gather = runner.gather_batch_req_state
+
+        def gather_and_set(scheduler_output, dummy_run):
+            batch_state, uniform = gather(scheduler_output, dummy_run)
+            if batch_state is not None and not dummy_run:
+                counts = states.num_computed_tokens
+                rows = torch.from_numpy(batch_state.idx_mapping_np.astype(np.int64)).to(counts.gpu.device)
+                counts.gpu[rows] = torch.from_numpy(states.num_computed_tokens_np[batch_state.idx_mapping_np]).to(
+                    counts.gpu
+                )
+            return batch_state, uniform
+
+        runner.gather_batch_req_state = gather_and_set
+
+    def _glm54_loop_model(self):
+        """The module inside the runner's model that keeps the loop pipeline, or ``None``."""
+        model = getattr(getattr(self, "model_runner", None), "model", None)
+        return None if model is None else loop_model(model)
+
+    @property
+    def pipeline(self):
+        """What the model keeps of a microbatch between its two trips (``LoopPipeline``)."""
+        return self._glm54_loop_model().loop_pipeline
 
     def load_model(self) -> None:
         if self.vllm_config.model_config.enable_sleep_mode:

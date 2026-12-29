@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import collections
+import itertools
+import queue
+import random
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
 import torch_npu
+import vllm.envs as vllm_envs
 from torch import nn
 from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 from vllm.config import CUDAGraphMode
@@ -14,8 +21,11 @@ from vllm.distributed import parallel_state
 from vllm.forward_context import override_forward_context
 from vllm.model_executor import offloader
 from vllm.model_executor.models import deepseek_v2
+from vllm.model_executor.models.utils import PPMissingLayer, extract_layer_index
+from vllm.sequence import IntermediateTensors
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
+from vllm_ascend.ascend_forward_context import override_mrv2_in_dummy_run
 from vllm_ascend.attention import indexer as indexer_module
 from vllm_ascend.attention import sfa_v1
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata
@@ -30,7 +40,13 @@ from vllm_ascend.models.glm54 import config as glm54_config
 from vllm_ascend.models.glm54 import model as glm54_model
 from vllm_ascend.models.glm54.attention import Glm54SFAImpl
 from vllm_ascend.models.glm54.config import validate_glm54_config
-from vllm_ascend.models.glm54.layout import Glm54Layout
+from vllm_ascend.models.glm54.layout import (
+    Glm54Layout,
+    Glm54StagePlan,
+    expanded_index_pattern,
+    glm54_handoff_keys,
+    glm54_stage_plans,
+)
 from vllm_ascend.models.glm54.loop import (
     DampGate,
     LoopAttention,
@@ -39,7 +55,9 @@ from vllm_ascend.models.glm54.loop import (
     mrope_axis_map,
     use_model_rope,
 )
-from vllm_ascend.models.glm54.model import Glm54Model, expand_loop_moe_calls
+from vllm_ascend.models.glm54.loop_stage import LoopStage as LoopStageDriver
+from vllm_ascend.models.glm54.loop_stage import loop_model
+from vllm_ascend.models.glm54.model import Glm54Model, LoopPipeline, expand_loop_moe_calls
 from vllm_ascend.ops import mla
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.mla import mla_forward
@@ -52,6 +70,12 @@ from vllm_ascend.utils import should_reuse_topk
 @pytest.fixture(autouse=True)
 def standard_device_profile(monkeypatch):
     monkeypatch.setattr(glm54_config, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
+
+
+@pytest.fixture(autouse=True)
+def loop_stages_not_overlapped(monkeypatch):
+    # These tests build no Ascend config, which the switch is read from: it reads as off.
+    monkeypatch.setattr(glm54_config, "overlap_loop_stages", lambda *_: False)
 
 
 def config():
@@ -92,13 +116,11 @@ def config():
     )
 
 
-@pytest.mark.parametrize("field", ["enforce_eager", "pp", "tp_heads", "quant", "mtp", "pd", "dtype", "cache", "dbo"])
+@pytest.mark.parametrize("field", ["enforce_eager", "tp_heads", "quant", "mtp", "pd", "dtype", "cache", "dbo"])
 def test_unsupported_execution_is_rejected(field):
     value = config()
     if field == "enforce_eager":
         value.model_config.enforce_eager = False
-    elif field == "pp":
-        value.parallel_config.pipeline_parallel_size = 2
     elif field == "tp_heads":
         value.parallel_config.tensor_parallel_size = 3
     elif field == "quant":
@@ -615,36 +637,7 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
     value.parallel_config.eplb_config = SimpleNamespace(num_redundant_experts=0)
     value.compilation_config.static_forward_context = {"unrelated.attn": object()}
     value.compilation_config.static_all_moe_layers = []
-    indexer_slots = []
-
-    class PhysicalLayer(nn.Module):
-        def __init__(self, *, vllm_config, prefix, topk_indices_buffer, index_group_builder, config=None):
-            super().__init__()
-            config = config if config is not None else vllm_config.model_config.hf_config
-            slot = int(prefix.rsplit(".", 1)[-1])
-            if not _should_skip_indexer_init(config, f"{prefix}.self_attn", should_reuse_topk(config, slot)):
-                indexer_slots.append(slot)
-            self.hidden_size, self.use_mha, self.use_sequence_parallel_moe = 4, False, False
-            self.routed_scaling_factor = 1.0
-            self.mlp = nn.Linear(4, 4, bias=False)
-            self.input_layernorm = nn.Identity()
-            self.post_attention_layernorm = nn.Identity()
-            self.self_attn = nn.Module()
-            wrapper = nn.Module()
-            wrapper.hidden_size, wrapper.output_token_shard_size = 4, 1
-            attention = nn.Module()
-            attention.kv_lora_rank, attention.qk_rope_head_dim = 512, 64
-            attention.layer_name = f"{prefix}.self_attn.attn"
-            attention.impl = Glm54SFAImpl.__new__(Glm54SFAImpl)
-            attention.impl.use_index_cache = False
-            attention.impl.topk_indices_buffer = topk_indices_buffer
-            attention.impl.index_group_builder = index_group_builder
-            wrapper.mla_attn = attention
-            wrapper.impl = attention.impl
-            self.self_attn.mla_attn = wrapper
-            vllm_config.compilation_config.static_forward_context[attention.layer_name] = attention
-            vllm_config.compilation_config.static_all_moe_layers.append(f"{prefix}.mlp.experts")
-
+    monkeypatch.setattr(PhysicalLayer, "indexer_slots", [])
     monkeypatch.setattr(glm54_model, "DeepseekV2DecoderLayer", PhysicalLayer)
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: SimpleNamespace(rank_in_group=0, world_size=1))
     monkeypatch.setattr(offloader, "get_offloader", lambda: SimpleNamespace(wrap_modules=list))
@@ -686,7 +679,7 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
         assert selected[0, :4].tolist() == [2, 1, -1, -1]
     torch.testing.assert_close(implementations[anchor].topk_indices_buffer[:1, :4], retained)
     coda = model.loop_layout.coda_start
-    assert indexer_slots == [0, anchor, coda]
+    assert PhysicalLayer.indexer_slots == [0, anchor, coda]
     assert len(text.indexer_types) == 6
     order = [0, 1] + [2, 3] * cycles + [coda, coda + 1]
     assert value.compilation_config.static_all_moe_layers == [f"model.layers.{index}.mlp.experts" for index in order]
@@ -697,7 +690,7 @@ def test_loop_reuses_layers_materializes_residuals_and_clears_step_state(fail_se
     model = Glm54Model.__new__(Glm54Model)
     nn.Module.__init__(model)
     model.loop_layout = Glm54Layout(2, 2, 2, 6)
-    model.end_layer = 8
+    model.start_layer, model.end_layer = 0, 8
     metadata, _ = make_metadata(3)
     original = {"layer": metadata}
     ctx = SimpleNamespace(attn_metadata=original)
@@ -752,7 +745,7 @@ def test_cycle_input_is_preserved_when_decoder_updates_its_input_in_place():
     model.rope_frequency = model.rope_axes = None
     model.rope_layer_names = ()
     model.loop_layout = Glm54Layout(0, 1, 2, 1)
-    model.end_layer = 2
+    model.start_layer, model.end_layer = 0, 2
 
     class Layer(nn.Module):
         use_sequence_parallel_moe = False
@@ -805,3 +798,1311 @@ def test_decode_graph_preserves_python_loop_execution(monkeypatch):
     positions = torch.arange(6).repeat(3, 1)
     torch.testing.assert_close(model(None, positions, inputs_embeds=inputs), inputs)
     assert value.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+
+
+class PhysicalLayer(nn.Module):
+    """Stands in for a decoder layer, keeping the attention attributes GLM-5.4 reads."""
+
+    indexer_slots: list | None = None  # where set, the slots whose stand-in would build an indexer
+
+    def __init__(self, *, vllm_config, prefix, topk_indices_buffer, index_group_builder, config=None):
+        super().__init__()
+        config = config if config is not None else vllm_config.model_config.hf_config
+        slot = int(prefix.rsplit(".", 1)[-1])
+        if self.indexer_slots is not None and not _should_skip_indexer_init(
+            config, f"{prefix}.self_attn", should_reuse_topk(config, slot)
+        ):
+            self.indexer_slots.append(slot)
+        self.hidden_size, self.use_mha, self.use_sequence_parallel_moe = 4, False, False
+        self.routed_scaling_factor = 1.0
+        self.mlp = nn.Linear(4, 4, bias=False)
+        self.input_layernorm = nn.Identity()
+        self.post_attention_layernorm = nn.Identity()
+        self.self_attn = nn.Module()
+        wrapper = nn.Module()
+        wrapper.hidden_size, wrapper.output_token_shard_size = 4, 1
+        attention = nn.Module()
+        attention.kv_lora_rank, attention.qk_rope_head_dim = 512, 64
+        attention.layer_name = f"{prefix}.self_attn.attn"
+        attention.impl = Glm54SFAImpl.__new__(Glm54SFAImpl)
+        attention.impl.use_index_cache = False
+        attention.impl.topk_indices_buffer = topk_indices_buffer
+        attention.impl.index_group_builder = index_group_builder
+        wrapper.mla_attn = attention
+        wrapper.impl = attention.impl
+        self.self_attn.mla_attn = wrapper
+        vllm_config.compilation_config.static_forward_context[attention.layer_name] = attention
+        vllm_config.compilation_config.static_all_moe_layers.append(f"{prefix}.mlp.experts")
+
+
+class ComputingLayer(PhysicalLayer):
+    """A stand-in layer whose output depends on its slot, so a cycle run in the wrong place shows."""
+
+    def __init__(self, *, prefix, **kwargs):
+        super().__init__(prefix=prefix, **kwargs)
+        self.layer_idx = extract_layer_index(prefix)
+
+    def forward(self, positions, hidden, residual, scaling):
+        inputs = hidden if residual is None else hidden + residual
+        return self.mlp(inputs) * (self.layer_idx + 1), inputs
+
+
+def sfa_impl(layer):
+    """The attention of a stand-in layer: a decoder layer's own, or the one a later cycle reuses."""
+    attention = layer.self_attn.mla_attn.impl
+    return attention.source.impl if hasattr(attention, "source") else attention
+
+
+class Norm(nn.Module):
+    """A stand-in for the final norm that folds the residual stream like upstream's."""
+
+    def forward(self, hidden, residual=None):
+        return hidden if residual is None else (hidden + residual, residual)
+
+
+def loop_model_config(prelude, loop_layers, cycles, coda, indexer_types=None):
+    """A model with ``prelude + cycles * loop_layers + coda`` execution slots."""
+    value = config()
+    physical = prelude + loop_layers + coda
+    value.model_config.hf_config = text = glm54_config.GlmLoopTextConfig(
+        first_k_dense_replace=min(2, prelude),
+        loop_prelude_layers=prelude,
+        loop_layers=loop_layers,
+        loop_cycles=cycles,
+        loop_coda_layers=coda,
+        loop_swa_window=128,
+        num_hidden_layers=physical,
+        q_lora_rank=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        num_attention_heads=16,
+        hidden_size=4,
+        vocab_size=8,
+        rms_norm_eps=1e-5,
+    )
+    if indexer_types is not None:
+        text.indexer_types = indexer_types
+    value.scheduler_config = SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=2)
+    value.parallel_config.enable_eplb = False
+    value.parallel_config.eplb_config = SimpleNamespace(num_redundant_experts=0)
+    value.compilation_config.static_forward_context = {}
+    value.compilation_config.static_all_moe_layers = []
+    return value
+
+
+def expanded_slots_config():
+    """A model with 8 execution slots and one shared indexer after each full one."""
+    return loop_model_config(2, 2, 2, 2, ["full", "shared"] * 3)
+
+
+def build_model_on_cpu(monkeypatch, pp_rank=0, pp_size=1, layer=PhysicalLayer, norm=nn.Identity):
+    monkeypatch.setattr(glm54_model, "DeepseekV2DecoderLayer", layer)
+    monkeypatch.setattr(
+        parallel_state, "get_pp_group", lambda: SimpleNamespace(rank_in_group=pp_rank, world_size=pp_size)
+    )
+    monkeypatch.setattr(offloader, "get_offloader", lambda: SimpleNamespace(wrap_modules=list))
+    monkeypatch.setattr(deepseek_v2, "current_platform", SimpleNamespace(device_type="cpu"))
+    monkeypatch.setattr(deepseek_v2, "VocabParallelEmbedding", lambda *args, **kwargs: nn.Identity())
+    monkeypatch.setattr(deepseek_v2, "get_fused_shared_expert_layers", lambda *args, **kwargs: [])
+    monkeypatch.setattr(deepseek_v2, "RMSNorm", lambda *args, **kwargs: norm())
+
+
+@pytest.mark.parametrize("partition", ["2,6", "6,2", "2,4,2", "1,1,4,2", "1,6,1", "1,1,6", "7,1", "1,7"])
+def test_pipeline_stages_hand_off_the_state_the_next_stage_consumes(partition):
+    class Layer(nn.Module):
+        use_sequence_parallel_moe = False
+
+        def __init__(self, index):
+            super().__init__()
+            self.index = index
+
+        def forward(self, positions, hidden, residual, scaling):
+            inputs = hidden if residual is None else hidden + residual
+            return torch.full_like(inputs, self.index + 1), inputs
+
+    class Norm(nn.Module):
+        def forward(self, hidden, residual=None):
+            return hidden if residual is None else (hidden + residual, residual)
+
+    def build(start, end):
+        model = Glm54Model.__new__(Glm54Model)
+        nn.Module.__init__(model)
+        model.loop_layout = Glm54Layout(2, 2, 2, 6)
+        model.rope_frequency = model.rope_axes = None
+        model.rope_layer_names = ()
+        model.start_layer, model.end_layer = start, end
+        model.layers = nn.ModuleList(Layer(index) for index in [0, 1, 2, 3, 2, 3, 4, 5])
+        model.damp_gates = nn.ModuleList(DampGate(4) for _ in range(2))
+        for gate in model.damp_gates:
+            with torch.no_grad():
+                gate.proj.weight.zero_()
+                gate.proj.bias.zero_()
+        model.norm = Norm()
+        return model
+
+    inputs, positions = torch.randn(3, 4), torch.arange(3)
+    reference = build(0, 8)
+    expected = reference.forward(None, positions, inputs_embeds=inputs)
+    torch.testing.assert_close(expected, inputs + 21)
+    sizes = [int(size) for size in partition.split(",")]
+    starts = [sum(sizes[:index]) for index in range(len(sizes))]
+    state = None
+    for start, size in zip(starts, sizes):
+        stage = build(start, start + size)
+        output = stage.forward(
+            None, positions, intermediate_tensors=state, inputs_embeds=inputs if start == 0 else None
+        )
+        if start + size < 8:
+            assert isinstance(output, IntermediateTensors)
+            assert sorted(output.tensors) == sorted(glm54_handoff_keys(reference.loop_layout, start + size))
+            state = output
+    assert isinstance(output, torch.Tensor)
+    torch.testing.assert_close(output, expected)
+
+
+@pytest.mark.parametrize(
+    ("rank", "owned", "first", "last", "keys", "moe_calls"),
+    [
+        (0, (0, 2), True, False, ["hidden_states", "residual"], (0, 1)),
+        (1, (2, 6), False, False, ["hidden_states"], (2, 3, 2, 3)),
+        (2, (6, 8), False, True, ["hidden_states"], (6, 7)),
+    ],
+)
+def test_pipeline_stage_builds_only_its_own_layers(monkeypatch, rank, owned, first, last, keys, moe_calls):
+    value = expanded_slots_config()
+    value.parallel_config.pipeline_parallel_size = 3
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", "2,4,2")
+    build_model_on_cpu(monkeypatch, pp_rank=rank, pp_size=3)
+    model = Glm54Model(vllm_config=value, prefix="model")
+    assert (model.start_layer, model.end_layer) == owned
+    assert [isinstance(layer, PPMissingLayer) for layer in model.layers] == [
+        not owned[0] <= slot < owned[1] for slot in range(8)
+    ]
+    assert isinstance(model.embed_tokens, PPMissingLayer) is not first
+    assert isinstance(model.norm, PPMissingLayer) is not last
+    # Every stage starts on its full-indexer layer, whose top-k buffer the shared layers reuse.
+    implementations = [sfa_impl(layer) for layer in model.layers if not isinstance(layer, PPMissingLayer)]
+    assert len(implementations) == owned[1] - owned[0]
+    assert len({id(impl.topk_indices_buffer) for impl in implementations}) == 1
+    context = value.compilation_config.static_forward_context
+    assert {int(name.split(".")[2]) for name in context} == set(range(*owned))
+    tensors = model.make_empty_intermediate_tensors(3, torch.float32, "cpu").tensors
+    assert list(tensors) == keys and all(tensor.shape == (3, 4) for tensor in tensors.values())
+    assert value.compilation_config.static_all_moe_layers == [f"model.layers.{slot}.mlp.experts" for slot in moe_calls]
+
+
+def test_stage_plans_give_each_stage_whole_cycles_of_the_loop():
+    layout = Glm54Layout(26, 28, 2, 78)
+    first = Glm54StagePlan((0, 0), (0, 16), (0, 0), 2, 0, 1)
+    second = Glm54StagePlan((0, 0), (16, 28), (0, 0), 2, 1, 1)
+    prelude, coda = Glm54StagePlan((0, 26), None, (0, 0), 2, 0, 1), Glm54StagePlan((0, 0), None, (82, 106), 2, 0, 1)
+    assert glm54_stage_plans(layout, [26, 32, 24, 24]) == [prelude, first, second, coda]
+    # Slots are counted in execution order, so the prelude may share the loop's first layers ...
+    assert glm54_stage_plans(layout, [34, 24, 24, 24]) == [
+        Glm54StagePlan((0, 26), (0, 4), (0, 0), 3, 0, 0),
+        Glm54StagePlan((0, 0), (4, 16), (0, 0), 3, 1, 0),
+        Glm54StagePlan((0, 0), (16, 28), (0, 0), 3, 2, 0),
+        Glm54StagePlan((0, 0), None, (82, 106), 3, 0, 0),
+    ]
+    # ... and the last stage sharing the loop may run the coda.
+    assert glm54_stage_plans(layout, [26, 32, 48]) == [
+        prelude,
+        first,
+        Glm54StagePlan((0, 0), (16, 28), (82, 106), 2, 1, 1),
+    ]
+    assert first.slots(layout) == (*range(26, 42), *range(54, 70))
+    assert second.slots(layout) == (*range(42, 54), *range(70, 82))
+    assert [glm54_handoff_keys(layout, cut) for cut in (26, 42, 82)] == [
+        ["hidden_states"],
+        ["hidden_states", "residual", "cycle_input"],
+        ["hidden_states"],
+    ]
+    with pytest.raises(ValueError, match="stage 0 runs 1 of the 56 loop executions"):
+        glm54_stage_plans(layout, [27, 79])
+    with pytest.raises(ValueError, match=r"Pipeline partition \[26, 32, 24\] does not cover the 106 execution slots"):
+        glm54_stage_plans(layout, [26, 32, 24])
+
+
+@pytest.mark.parametrize(
+    ("rank", "owned", "first", "last", "keys", "moe_calls", "regions"),
+    [
+        (0, (0, 2), True, False, ["hidden_states", "residual"], (0, 1), ((0, 2), None, (0, 0), 0)),
+        (1, (2, 8), False, False, ["hidden_states"], (2, 3, 2, 3), ((0, 0), (0, 2), (0, 0), 0)),
+        (
+            2,
+            (4, 10),
+            False,
+            False,
+            ["hidden_states", "residual", "cycle_input"],
+            (4, 5, 4, 5),
+            ((0, 0), (2, 4), (0, 0), 1),
+        ),
+        (3, (10, 12), False, True, ["hidden_states"], (10, 11), ((0, 0), None, (10, 12), 0)),
+    ],
+)
+def test_stages_that_share_the_loop_build_both_cycles_of_their_loop_layers(
+    monkeypatch, rank, owned, first, last, keys, moe_calls, regions
+):
+    value = loop_model_config(2, 4, 2, 2)
+    value.parallel_config.pipeline_parallel_size = 4
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", "2,4,4,2")
+    build_model_on_cpu(monkeypatch, pp_rank=rank, pp_size=4)
+    model = Glm54Model(vllm_config=value, prefix="model")
+    prelude, loop, coda, loop_index = regions
+    plan = Glm54StagePlan(prelude, loop, coda, 2, loop_index, 1)
+    # Only the stages that enter the loop leave the ordinary forward.
+    assert model.stage_plan == (plan if loop is not None else None)
+    assert (model.start_layer, model.end_layer) == owned
+    built = [slot for slot, layer in enumerate(model.layers) if not isinstance(layer, PPMissingLayer)]
+    assert built == list(plan.slots(model.loop_layout))
+    if loop is not None:
+        for layer in range(*loop):
+            # The second cycle reuses this stage's own first-cycle layers.
+            assert model.layers[6 + layer].mlp is model.layers[2 + layer].mlp
+    assert isinstance(model.embed_tokens, PPMissingLayer) is not first
+    assert isinstance(model.norm, PPMissingLayer) is not last
+    # The later cycles' slots are the first cycle's layers under another name, down to their attention.
+    implementations = [sfa_impl(layer) for layer in model.layers if not isinstance(layer, PPMissingLayer)]
+    assert len(implementations) == len(built)
+    context = value.compilation_config.static_forward_context
+    assert {int(name.split(".")[2]) for name in context} == set(built)
+    tensors = model.make_empty_intermediate_tensors(3, torch.float32, "cpu").tensors
+    assert list(tensors) == keys and all(tensor.shape == (3, 4) for tensor in tensors.values())
+    assert value.compilation_config.static_all_moe_layers == [f"model.layers.{slot}.mlp.experts" for slot in moe_calls]
+
+
+def indexer_group_config():
+    """Eight slots: two prelude layers, four loop layers of which the first selects for the other three."""
+    value = loop_model_config(2, 4, 2, 2, ["full", "full", "full", "shared", "shared", "shared", "full", "full"])
+    value.parallel_config.pipeline_parallel_size = 4
+    return value
+
+
+def test_a_stage_starting_inside_an_indexer_group_receives_the_groups_table(monkeypatch):
+    value = indexer_group_config()
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", "2,4,4,2")
+    tables = []
+    for rank in range(4):
+        build_model_on_cpu(monkeypatch, pp_rank=rank, pp_size=4)
+        model = Glm54Model(vllm_config=value, prefix="model")
+        # Loop layers 2 and 3 of the first cycle, which the cut separates from their indexer.
+        readers = [model.layers[slot] for slot in (4, 5) if not isinstance(model.layers[slot], PPMissingLayer)]
+        buffer = sfa_impl(readers[0]).topk_indices_buffer if readers else None
+        assert all(sfa_impl(layer).topk_indices_buffer is buffer for layer in readers)
+        tables.append((model, buffer))
+    first, second = tables[1][0], tables[2][0]
+    # The stage before the cut sends the table its full indexer selected; the stage after it
+    # owns a buffer for that table, shared by the layers of both cycles that read it.
+    assert first.inbound_topk is None
+    assert first.outbound_topk is sfa_impl(first.layers[2]).topk_indices_buffer
+    assert second.inbound_topk is tables[2][1]
+    assert second.outbound_topk is None
+    assert second.inbound_topk is not first.outbound_topk
+    assert second.inbound_topk.shape == (8, 2048) and not second.inbound_topk.any()
+    assert tables[0][0].inbound_topk is tables[3][0].inbound_topk is None
+    assert tables[0][0].outbound_topk is tables[3][0].outbound_topk is None
+
+
+class TableLayer(ComputingLayer):
+    """A stand-in whose output depends on the top-k table its slot reads; full indexers select one."""
+
+    selects: dict[int, bool] = {}
+    # Every slot with its own full indexer selects; a stage before the cut is then the only writer.
+
+    def forward(self, positions, hidden, residual, scaling):
+        inputs = hidden if residual is None else hidden + residual
+        output = self.mlp(inputs) * (self.layer_idx + 1)
+        table = sfa_impl(self).topk_indices_buffer
+        if TableLayer.selects.get(self.layer_idx, False):
+            table[: hidden.shape[0]].fill_(self.layer_idx)
+        return output + table[: hidden.shape[0], :1].to(output.dtype), inputs
+
+
+def test_a_cut_inside_an_indexer_group_sends_the_groups_table_with_the_hand_off(monkeypatch):
+    inputs, positions = torch.randn(3, 4), torch.arange(3)
+    value = indexer_group_config()
+    TableLayer.selects = {slot: slot in (0, 1, 2, 10, 11) for slot in range(12)}
+    monkeypatch.setattr(glm54_model.Glm54LaterCycleLayer, "forward", TableLayer.forward)
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", None)
+    whole = indexer_group_config()
+    whole.parallel_config.pipeline_parallel_size = 1
+    build_model_on_cpu(monkeypatch, layer=TableLayer, norm=Norm)
+    reference = Glm54Model(vllm_config=whole, prefix="model")
+    expected = reference.forward(None, positions, inputs_embeds=inputs)
+
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", "2,4,4,2")
+    stages = []
+    for rank in range(4):
+        build_model_on_cpu(monkeypatch, layer=TableLayer, norm=Norm, pp_rank=rank, pp_size=4)
+        stage = Glm54Model(vllm_config=value, prefix="model")
+        stage.load_state_dict(reference.state_dict(), strict=False)
+        stages.append(stage)
+
+    pipeline = ThreadPipeline(4)
+    monkeypatch.setattr(parallel_state, "get_pp_group", pipeline.group)
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: None)
+    monkeypatch.setattr(glm54_model, "enable_sp", lambda config: False)
+    outputs: list = []
+    errors: list = []
+
+    def run(rank):
+        try:
+            pipeline.rank.value = rank
+            state = HandOff(pipeline.wires[(rank - 1, rank)]) if rank else None
+            output = stages[rank].forward(
+                None, positions, intermediate_tensors=state, inputs_embeds=inputs if rank == 0 else None
+            )
+            if rank < 3:
+                pipeline.pass_on(output.tensors, rank + 1)
+            else:
+                outputs.append(output)
+        except BaseException as err:
+            errors.append(err)
+            pipeline.abort()
+
+    threads = [threading.Thread(target=run, args=(rank,)) for rank in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert not errors, errors[0]
+    torch.testing.assert_close(outputs[0], expected)
+    # The table travels once per microbatch, as a message right after the first cycle's hand-off.
+    # The stage before the cut sends the table its full indexer selected with the first cycle's hand-off.
+    assert sorted(pipeline.sent) == [
+        (0, 1, ["hidden_states"]),
+        (1, 2, ["cycle_input", "hidden_states", "residual"]),
+        (1, 2, ["cycle_input", "hidden_states", "residual"]),
+        (1, 2, ["topk_indices"]),
+        (2, 1, ["cycle_input"]),
+        (2, 3, ["hidden_states"]),
+    ]
+    sent = stages[1].outbound_topk
+    torch.testing.assert_close(sent[:3], torch.full((3, sent.shape[1]), 2, dtype=sent.dtype))
+
+
+class Wire:
+    """A rendezvous between two directions' calls, kept in order like a point-to-point channel.
+
+    As with HCCL, a message is taken when the peer asks for it: a send returns once its own
+    message has been taken, a posted send returns at once, and a posted receive returns at once
+    and is waited for later. What is asked for first is answered first, and what is sent first
+    is taken first, whichever threads make the calls.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.messages: collections.deque = collections.deque()  # sent and not yet asked for: (tensors, taken, notice)
+        self.places: collections.deque = collections.deque()  # asked for and not yet sent
+        self.history = []  # what went each way, in order, for the error message
+        self.label = None  # "0>1": set by the pipeline, for the error message
+
+    def send(self, tensors, wait=True, notice=False):
+        taken = threading.Event()
+        kind = "notice" if notice else "microbatch"
+        with self.lock:
+            self.history.append(("sent", kind))
+            if self.places:
+                place = self.places.popleft()
+                place["tensors"], place["notice"] = tensors, notice
+                place["filled"].set()
+                taken.set()
+            else:
+                self.messages.append((tensors, taken, notice))
+        if wait:
+            assert taken.wait(timeout=30), "the next stage never asked for this message"
+        return taken
+
+    def ask(self):
+        """Takes what was sent first, or leaves a place for it: ``(tensors, notice, None)`` or a ``place``."""
+        with self.lock:
+            if self.messages:
+                tensors, taken, notice = self.messages.popleft()
+                taken.set()
+                return tensors, notice, None
+            self.places.append(place := {"filled": threading.Event()})
+            return None, None, place
+
+    @staticmethod
+    def filled(place):
+        assert place["filled"].wait(timeout=30), "the previous stage never sent this message"
+        return place["tensors"], place["notice"]
+
+    def receive(self, notice=False):
+        # As on the hardware, a notice and a microbatch are read from one stream in order, but
+        # only by the reader meant for them: taking the other kind is a protocol error.
+        tensors, is_notice, place = self.ask()
+        if place is not None:
+            tensors, is_notice = self.filled(place)
+        self.history.append(("took", "notice" if is_notice else "microbatch"))
+        assert is_notice == notice, "the previous stage sent a {} where a {} was expected".format(
+            "notice" if is_notice else "microbatch", "notice" if notice else "microbatch"
+        )
+        return tensors
+
+
+class ThreadPipeline:
+    """Carries the send and receive calls of stages that run in parallel threads."""
+
+    def __init__(self, size):
+        self.wires = {(src, dst): Wire() for src in range(size) for dst in range(size) if src != dst}
+        for (src, dst), wire in self.wires.items():
+            wire.label = f"{src}>{dst}"
+        self.sent = []
+        self.rank = threading.local()
+
+    def group(self):
+        rank, wires = self.rank.value, self.wires
+
+        def send(tensors, dst, wait=True, notice=False, **kwargs):
+            self.sent.append((rank, dst, sorted(tensors)))
+            return wires[(rank, dst)].send(tensors, wait=wait, notice=notice)
+
+        return SimpleNamespace(
+            send_tensor_dict=lambda tensors, dst, **kwargs: send(tensors, dst, **kwargs),
+            isend_tensor_dict=lambda tensors, dst, **kwargs: send(tensors, dst, wait=False, **kwargs),
+            recv_tensor_dict=lambda src, **kwargs: wires[(src, rank)].receive(notice=False),
+            isend_object=lambda obj, dst: send(obj, dst, wait=False, notice=True),
+            recv_object=lambda src: wires[(src, rank)].receive(notice=True),
+        )
+
+    def bare(self):
+        """A stage's side of moving one tensor without metadata, as the loop's gate goes."""
+        pipeline = self
+
+        class Posted:
+            """A posted call: ``wait`` returns once the other stage has matched it."""
+
+            def __init__(self, done):
+                self.done = done
+
+            def wait(self):
+                assert self.done(), "the other stage never matched this tensor"
+
+        def receive(group, buffer, src):
+            # A posted receive: the asking stage's own thread takes its place in the wire's order at once
+            # and the buffer is filled when the tensor has come, which ``wait`` waits for.
+            tensors, _, place = pipeline.wires[(src, pipeline.rank.value)].ask()
+            if tensors is not None:
+                buffer.copy_(tensors["cycle_input"])
+                return Posted(lambda: True)
+
+            def done():
+                if not place["filled"].wait(timeout=30):
+                    return False
+                buffer.copy_(place["tensors"]["cycle_input"])
+                return True
+
+            return Posted(done)
+
+        def send(group, tensor, dst):
+            rank = pipeline.rank.value
+            pipeline.sent.append((rank, dst, ["cycle_input"]))
+            taken = pipeline.wires[(rank, dst)].send({"cycle_input": tensor}, wait=False)
+            return Posted(taken.wait)
+
+        return receive, send
+
+    def pass_on(self, tensors, dst):
+        """What the worker does with a stage's return value."""
+        rank = self.rank.value
+        self.sent.append((rank, dst, sorted(tensors)))
+        self.wires[(rank, dst)].send(tensors)
+
+    def abort(self):
+        for _ in range(3):
+            for wire in self.wires.values():
+                with wire.lock:
+                    wire.messages.append(({}, threading.Event(), False))
+                    for place in list(wire.places):
+                        place["tensors"], place["notice"] = {}, False
+                        place["filled"].set()
+
+
+class HandOff:
+    """The previous stage's output, received when the forward first reads it, as in the worker."""
+
+    def __init__(self, wire):
+        self.wire, self.state = wire, None
+
+    @property
+    def tensors(self):
+        if self.state is None:
+            self.state = self.wire.receive()
+        return self.state
+
+    def __getitem__(self, key):
+        return self.tensors[key]
+
+
+@pytest.mark.parametrize(
+    ("shape", "partition", "messages"),
+    [
+        # Prelude | loop layers 0-1 | loop layers 2-3 | coda.
+        (
+            (2, 4, 2, 2),
+            "2,4,4,2",
+            [
+                (0, 1, ["hidden_states"]),
+                # The first cycle goes on the loop's own channel with the loop's input; the second,
+                # which the stage hands on as its result, with the loop's input again, unused.
+                (1, 2, ["cycle_input", "hidden_states", "residual"]),
+                (1, 2, ["cycle_input", "hidden_states", "residual"]),
+                (2, 1, ["cycle_input"]),
+                (2, 3, ["hidden_states"]),
+            ],
+        ),
+        # Prelude | one loop layer each; the last stage sharing the loop also runs the coda.
+        (
+            (1, 3, 2, 2),
+            "1,2,2,4",
+            [
+                (0, 1, ["hidden_states"]),
+                (1, 2, ["cycle_input", "hidden_states", "residual"]),
+                (1, 2, ["cycle_input", "hidden_states", "residual"]),
+                (2, 3, ["cycle_input", "hidden_states", "residual"]),
+                (2, 3, ["cycle_input", "hidden_states", "residual"]),
+                (3, 1, ["cycle_input"]),
+                (3, 2, ["cycle_input"]),
+            ],
+        ),
+        # Three cycles, crossed twice in each.
+        (
+            (1, 3, 3, 1),
+            "1,3,7",
+            [
+                (0, 1, ["hidden_states"]),
+                (1, 2, ["cycle_input", "hidden_states", "residual"]),
+                (1, 2, ["hidden_states", "residual"]),
+                (1, 2, ["cycle_input", "hidden_states", "residual"]),
+                (2, 1, ["cycle_input"]),
+                (2, 1, ["cycle_input"]),
+            ],
+        ),
+    ],
+)
+def test_stages_that_share_the_loop_reproduce_the_unsplit_model(monkeypatch, shape, partition, messages):
+    inputs, positions = torch.randn(3, 4), torch.arange(3)
+    # Later-cycle layers are the first cycle's layers under another name.
+    monkeypatch.setattr(glm54_model.Glm54LaterCycleLayer, "forward", ComputingLayer.forward)
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", None)
+    build_model_on_cpu(monkeypatch, layer=ComputingLayer, norm=Norm)
+    reference = Glm54Model(vllm_config=loop_model_config(*shape), prefix="model")
+    expected = reference.forward(None, positions, inputs_embeds=inputs)
+
+    sizes = [int(size) for size in partition.split(",")]
+    value = loop_model_config(*shape)
+    value.parallel_config.pipeline_parallel_size = len(sizes)
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", partition)
+    stages = []
+    for rank in range(len(sizes)):
+        build_model_on_cpu(monkeypatch, layer=ComputingLayer, norm=Norm, pp_rank=rank, pp_size=len(sizes))
+        stage = Glm54Model(vllm_config=value, prefix="model")
+        stage.load_state_dict(reference.state_dict(), strict=False)
+        stages.append(stage)
+
+    pipeline = ThreadPipeline(len(sizes))
+    monkeypatch.setattr(parallel_state, "get_pp_group", pipeline.group)
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: None)
+    monkeypatch.setattr(glm54_model, "enable_sp", lambda config: False)
+    outputs, errors = [], []
+
+    def run(rank):
+        try:
+            pipeline.rank.value = rank
+            state = HandOff(pipeline.wires[(rank - 1, rank)]) if rank else None
+            output = stages[rank].forward(
+                None, positions, intermediate_tensors=state, inputs_embeds=inputs if rank == 0 else None
+            )
+            if rank < len(sizes) - 1:
+                pipeline.pass_on(output.tensors, rank + 1)
+            else:
+                outputs.append(output)
+        except BaseException as err:
+            errors.append(err)
+            pipeline.abort()
+
+    threads = [threading.Thread(target=run, args=(rank,)) for rank in range(len(sizes))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert not errors, errors[0]
+    assert all(not thread.is_alive() for thread in threads)
+    assert len(outputs) == 1
+    torch.testing.assert_close(outputs[0], expected)
+    assert sorted(pipeline.sent) == sorted(messages)
+
+
+class State(dict):
+    """A hand-off the runner built itself, for a forward that takes its input another way."""
+
+    @property
+    def tensors(self):
+        return self
+
+
+_call_ids = itertools.count()
+
+
+def next_call_id():
+    """What vLLM's engine numbers each call it sends to the workers."""
+    return next(_call_ids)
+
+
+class Calls(queue.Queue):
+    """The engine's queue of calls for one worker.
+
+    A call is queued as vLLM's worker wrapper queues it: ``(call_id, method, args, kwargs, output_rank)``.
+    """
+
+    def readable(self):
+        return not self.empty()
+
+    def dequeue(self):
+        return self.get()
+
+
+class SampleRing:
+    """Upstream's ring of sampled tokens on a stage but the last, with the waiting left out.
+
+    A forward takes the oldest place (``take``). The step's sampling call reserves the last place
+    for what the step samples and has the oldest reserved place posted (``reserve``). A forward
+    must not take a place that is only reserved: upstream stops the worker there. A loop stage's
+    ring keeps ``pp_size - 1`` places; see ``NPUWorker._shorten_sample_ring``.
+    """
+
+    def __init__(self, places, distance):
+        self.places: collections.deque = collections.deque([None] * places)
+        self.distance = distance  # pp_size: a forward may need what was sampled this many steps before
+        self.reserved, self.applied = [], []  # steps whose sampling reserved a place; whose tokens a forward got
+        self.trace = []  # what happened, in order: for the message of a failed assertion
+
+    def take(self, step, early, second):
+        self.trace.append(("take", step, early))
+        oldest = self.places.popleft()
+        assert oldest is None or oldest[0] == "posted", (
+            "a forward took a place the step before did not have posted",
+            self.trace,
+        )
+        self.places.append(None)
+        if oldest is not None:
+            # Places are taken in the order they were reserved, each once.
+            assert oldest[1] == self.reserved[len(self.applied)], (step, early, oldest[1], self.trace)
+            self.applied.append(oldest[1])
+        # A request is not run again sooner than ``distance`` steps after it sampled, and no later:
+        # by its next forward the tokens it sampled then are written back.
+        needed = step - self.distance
+        assert needed not in self.reserved or needed in self.applied, (
+            "a forward ran before the tokens it needs were written back",
+            step,
+            early,
+            needed,
+            self.trace,
+        )
+
+    def reserve(self, step):
+        self.trace.append(("reserve", step))
+        assert self.places[-1] is None, (
+            "two sampling calls reserved one place: an engine step took no place",
+            self.trace,
+        )
+        self.reserved.append(step)
+        self.places[-1] = ["reserved", step]
+        if self.places[0] is not None and self.places[0][0] == "reserved":
+            self.places[0][0] = "posted"
+
+
+class StageWorker:
+    """Stands in for the worker of a loop stage, the way ``NPUWorker`` runs it."""
+
+    def __init__(self, stage, chunks, positions, wire):
+        self.stage, self.chunks, self.positions, self.wire = stage, chunks, positions, wire
+        # As the real worker sees it: the runner's model is the registered model, the loop pipeline
+        # is kept by the model inside it.
+        self.registered = SimpleNamespace(model=stage)
+        self.loop: LoopStageDriver | None = None
+        self.stopped = False
+        self.handed, self.sampled, self.events, self.seconds = [], [], [], []
+        self.ring = SampleRing(places=3, distance=4)
+
+    def stop(self):
+        self.stopped = True
+
+    @property
+    def pipeline(self):
+        return loop_model(self.registered).loop_pipeline
+
+    def execute_model(self, scheduler_output):
+        assert self.loop is not None
+        return self.loop.execute(scheduler_output)
+
+    def sample_tokens(self, grammar_output):
+        assert self.loop is not None
+        self.loop.finish_ahead()
+        # As the model runner: sampled from the batch its last forward prepared, so that forward
+        # must be the second trip of this very step.
+        assert self.events[-1] == ("hand", grammar_output.step), (self.events[-4:], grammar_output.step)
+        self.sampled.append(grammar_output.step)
+        self.ring.reserve(grammar_output.step)
+
+    def take_handoff(self):
+        return HandOff(self.wire.wires[(self.wire.rank.value - 1, self.wire.rank.value)])
+
+    def blank_handoff(self):
+        return State(hidden_states=torch.zeros(3, 4))
+
+    def forward_step(self, scheduler_output, intermediate_tensors, hand_off=True, early=False, second=False, ring=True):
+        # As the model runner: every forward takes a place in the ring, a step without tokens too.
+        if ring:
+            self.ring.take(scheduler_output.index, early, second)
+        chunk = self.chunks[scheduler_output.index]
+        if chunk is None:
+            return  # as the model runner: a step without tokens does not reach the model
+        if second:
+            self.seconds.append(scheduler_output.index)
+        rank = self.wire.rank.value
+        self.events.append(("start" if early else "hand", scheduler_output.index))
+        output = self.stage.forward(None, self.positions, intermediate_tensors=intermediate_tensors, inputs_embeds=None)
+        if hand_off:
+            self.handed.append(scheduler_output.index)
+            self.wire.pass_on(output.tensors, rank + 1)
+
+
+@pytest.mark.parametrize("cut_inside_group", [False, True])
+@pytest.mark.parametrize("policy", ["eager", "none", "random", "gaps"])
+def test_loop_stages_start_the_next_microbatch_before_finishing_the_current_one(monkeypatch, cut_inside_group, policy):
+    """With the engine issuing steps ahead, a loop stage starts the next microbatch's first trip
+    before the current microbatch's second trip, and still hands on the step's own microbatch."""
+    random.seed(7)
+    positions = torch.arange(3)
+    # "gaps": steps that bring no tokens between ones that do.
+    chunks = [None if policy == "gaps" and step % 3 == 1 else torch.randn(3, 4) for step in range(6)]
+    value = indexer_group_config() if cut_inside_group else loop_model_config(2, 4, 2, 2)
+    whole = indexer_group_config() if cut_inside_group else loop_model_config(2, 4, 2, 2)
+    whole.parallel_config.pipeline_parallel_size = 1
+    value.parallel_config.pipeline_parallel_size = 4
+    monkeypatch.setattr(glm54_config, "overlap_loop_stages", lambda *_: True)
+    layer = ComputingLayer if not cut_inside_group else TableLayer
+    if cut_inside_group:
+        TableLayer.selects = {slot: slot in (0, 1, 2, 10, 11) for slot in range(12)}
+    monkeypatch.setattr(glm54_model.Glm54LaterCycleLayer, "forward", layer.forward)
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", None)
+    build_model_on_cpu(monkeypatch, layer=layer, norm=Norm)
+    reference = Glm54Model(vllm_config=whole, prefix="model")
+    expected = [reference.forward(None, positions, inputs_embeds=chunk) for chunk in chunks if chunk is not None]
+
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", "2,4,4,2")
+    stages = []
+    for rank in range(4):
+        build_model_on_cpu(monkeypatch, layer=layer, norm=Norm, pp_rank=rank, pp_size=4)
+        stage = Glm54Model(vllm_config=value, prefix="model")
+        stage.load_state_dict(reference.state_dict(), strict=False)
+        stages.append(stage)
+    # Only the two stages sharing the loop keep a microbatch between steps.
+    assert [stage.loop_pipeline is not None for stage in stages] == [False, True, True, False]
+
+    pipeline = ThreadPipeline(4)
+    monkeypatch.setattr(parallel_state, "get_pp_group", pipeline.group)
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: None)
+    monkeypatch.setattr(glm54_model, "enable_sp", lambda config: False)
+
+    steps = [
+        SimpleNamespace(index=step, total_num_scheduled_tokens=0 if chunk is None else 3)
+        for step, chunk in enumerate(chunks)
+    ]
+    grammars = [SimpleNamespace(step=step) for step in range(len(chunks))]
+    queues = [Calls() for _ in stages]
+    workers = [StageWorker(stages[rank], chunks, positions, pipeline) for rank in (1, 2)]
+    for rank, worker in zip((1, 2), workers):
+        worker.loop = LoopStageDriver(
+            worker,
+            queues[rank],
+            lambda tensors, dst: pipeline.group().send_tensor_dict(tensors, dst=dst),
+            lambda src: pipeline.group().recv_tensor_dict(src=src),
+            first_rank=1,
+            rank=rank,
+            loop_stages=2,
+            post=lambda obj, dst: pipeline.group().isend_object(obj, dst=dst),
+            take=lambda src: pipeline.group().recv_object(src=src),
+        )
+    receive_gate, send_gate = pipeline.bare()
+    # The loop's gate goes as a bare tensor: it is posted when the microbatch's first trip runs, on both sides.
+    monkeypatch.setattr(glm54_model, "receive_tensor", receive_gate)
+    monkeypatch.setattr(glm54_model, "send_tensor", send_gate)
+    outputs, errors = [], []
+
+    def plain(rank):
+        # The stages before and after the loop run every step in turn, as upstream's worker does.
+        try:
+            pipeline.rank.value = rank
+            for step in steps:
+                if step.total_num_scheduled_tokens == 0:
+                    continue
+                state = None if rank == 0 else HandOff(pipeline.wires[(rank - 1, rank)])
+                output = stages[rank].forward(
+                    None, positions, intermediate_tensors=state, inputs_embeds=chunks[step.index] if rank == 0 else None
+                )
+                if rank < 3:
+                    pipeline.pass_on(output.tensors, rank + 1)
+                else:
+                    outputs.append(output)
+        except BaseException as err:
+            errors.append(err)
+            pipeline.abort()
+
+    def serve(rank):
+        # The engine's calls for a loop stage, one at a time, as its worker's loop takes them.
+        try:
+            pipeline.rank.value = rank
+            worker = workers[rank - 1]
+            # As vLLM's worker wrapper runs a call: _execute_worker_rpc unpacks the five places.
+            while not worker.stopped and (request := queues[rank].dequeue())[1] != "stop":
+                _call_id, method, args, kwargs, _output_rank = request
+                getattr(worker, method)(*args, **kwargs)
+        except BaseException as err:
+            errors.append(err)
+            pipeline.abort()
+
+    def engine():
+        try:
+            due = 0
+            for step in steps:
+                for calls in queues:
+                    calls.put((next_call_id(), "execute_model", (step,), {}, None))
+                if step.total_num_scheduled_tokens:
+                    for calls in queues:
+                        calls.put((next_call_id(), "sample_tokens", (grammars[step.index],), {}, None))
+                due += step.total_num_scheduled_tokens > 0
+                if (
+                    step.total_num_scheduled_tokens
+                    and policy in ("none", "random")
+                    and (policy == "none" or random.random() < 0.5)
+                ):
+                    # This step is not issued ahead: the next one only once this one is out of the last stage.
+                    while len(outputs) < due and not errors:
+                        time.sleep(0.001)
+        finally:
+            for calls in queues:
+                calls.put((next_call_id(), "stop", (), {}, None))
+
+    threads = [threading.Thread(target=plain, args=(rank,)) for rank in (0, 3)]
+    threads += [threading.Thread(target=serve, args=(rank,)) for rank in (1, 2)]
+    threads.append(threading.Thread(target=engine))
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert not errors, errors[0]
+    assert all(not thread.is_alive() for thread in threads)
+    run = [step.index for step in steps if step.total_num_scheduled_tokens]
+    for output, want in zip(outputs, expected):
+        torch.testing.assert_close(output, want)
+    assert len(outputs) == len(expected)
+    # Each loop stage hands on the step's own microbatch, once per step and in step order, and samples each step once.
+    for worker in workers:
+        assert worker.handed == run
+        # Every step goes through the runner's second trip exactly once: that trip leaves out what the first did.
+        assert worker.seconds == run
+        assert sorted(worker.sampled) == run
+    messages = [
+        (0, 1, ["hidden_states"]),
+        (1, 2, ["cycle_input", "hidden_states", "residual"]),
+        (2, 1, ["cycle_input"]),
+        (1, 2, ["cycle_input", "hidden_states", "residual"]),
+        (2, 3, ["hidden_states"]),
+    ]
+    if cut_inside_group:
+        messages.append((1, 2, ["topk_indices"]))
+    look_aheads = [message for message in pipeline.sent if message[2] == ["look_ahead"]]
+    # A microbatch costs the same hand-offs as a relayed one; the stages only add the first stage's look-ahead notices.
+    assert sorted(message for message in pipeline.sent if message[2] != ["look_ahead"]) == sorted(messages * len(run))
+    first, last = workers
+    if policy in ("eager", "gaps"):
+        assert look_aheads
+        # The first stage started the next microbatch before handing on the current one.
+        events = first.events
+        assert any(
+            events.index(("start", ahead)) < events.index(("hand", step))
+            for step, ahead in zip(run, run[1:])
+            if ("start", ahead) in events and ("hand", step) in events
+        )
+    # Nothing is left of the microbatches the loop stages kept between their trips.
+    assert all(stage.loop_pipeline is None or not stage.loop_pipeline.states for stage in stages)
+
+
+@pytest.mark.parametrize(
+    ("overlapped", "policy"),
+    [(True, "eager"), (True, "none"), (True, "gaps"), (False, "eager")],
+)
+@pytest.mark.parametrize(
+    ("prelude", "loop_stages", "coda", "shares_tables"),
+    [
+        (2, 3, 2, False),
+        (2, 3, 2, True),
+        (2, 4, 2, False),
+        (2, 4, 2, True),
+        # Eight stages, as on eight cards: the prelude and the coda are cut too.
+        (4, 4, 4, False),
+        (4, 4, 4, True),
+    ],
+)
+def test_loop_stages_share_the_loop_three_and_four_ways(
+    monkeypatch, prelude, loop_stages, coda, shares_tables, overlapped, policy
+):
+    """With the loop on three or four stages, relayed or overlapped, the outputs match the whole model's.
+    Overlapped, every loop stage starts the next microbatch's first trip before the current one's second
+    trip, and only the first stage is sent the gate it starts the second cycle from. As in the checkpoint,
+    the stages after the first start inside a group of layers sharing one indexer, so each of them is sent
+    the table the stage before selected."""
+    random.seed(7)
+    positions = torch.arange(3)
+    chunks = [None if policy == "gaps" and step % 3 == 1 else torch.randn(3, 4) for step in range(6)]
+    # Two loop layers per stage, so the cuts fall after loop layers 2, 4, ...: with a full indexer at loop
+    # layers 0, 3, 7, ..., every cut lies inside a group of layers that read one indexer.
+    kinds = ["full"] * (prelude + 2 * loop_stages + coda)
+    if shares_tables:
+        kinds[prelude : prelude + 2 * loop_stages] = [
+            "full" if layer == 0 or layer % 4 == 3 else "shared" for layer in range(2 * loop_stages)
+        ]
+    before, after = prelude // 2, coda // 2  # stages before the loop and after it
+    size = before + loop_stages + after
+    first, last = before, before + loop_stages - 1  # the pipeline ranks sharing the loop
+    value = loop_model_config(prelude, 2 * loop_stages, 2, coda, kinds)
+    value.parallel_config.pipeline_parallel_size = size
+    whole = loop_model_config(prelude, 2 * loop_stages, 2, coda, kinds)
+    whole.parallel_config.pipeline_parallel_size = 1
+    monkeypatch.setattr(glm54_config, "overlap_loop_stages", lambda *_: overlapped)
+    layer = TableLayer if shares_tables else ComputingLayer
+    if shares_tables:
+        layout = Glm54Layout(prelude, 2 * loop_stages, 2, prelude + 2 * loop_stages + coda)
+        pattern = expanded_index_pattern(kinds, layout)
+        TableLayer.selects = {slot: role == "F" for slot, role in enumerate(pattern)}
+    monkeypatch.setattr(glm54_model.Glm54LaterCycleLayer, "forward", layer.forward)
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", None)
+    build_model_on_cpu(monkeypatch, layer=layer, norm=Norm)
+    reference = Glm54Model(vllm_config=whole, prefix="model")
+    expected = [reference.forward(None, positions, inputs_embeds=chunk) for chunk in chunks if chunk is not None]
+
+    partition = ",".join(["2"] * before + ["4"] * loop_stages + ["2"] * after)
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", partition)
+    stages = []
+    for rank in range(size):
+        build_model_on_cpu(monkeypatch, layer=layer, norm=Norm, pp_rank=rank, pp_size=size)
+        stage = Glm54Model(vllm_config=value, prefix="model")
+        stage.load_state_dict(reference.state_dict(), strict=False)
+        stages.append(stage)
+    keeps = [first <= rank <= last for rank in range(size)]
+    assert [stage.loop_pipeline is not None for stage in stages] == [kept and overlapped for kept in keeps]
+
+    pipeline = ThreadPipeline(size)
+    monkeypatch.setattr(parallel_state, "get_pp_group", pipeline.group)
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: None)
+    monkeypatch.setattr(glm54_model, "enable_sp", lambda config: False)
+
+    steps = [
+        SimpleNamespace(index=step, total_num_scheduled_tokens=0 if chunk is None else 3)
+        for step, chunk in enumerate(chunks)
+    ]
+    grammars = [SimpleNamespace(step=step) for step in range(len(chunks))]
+    queues = [Calls() for _ in stages]
+    driven = list(range(first, last + 1)) if overlapped else []  # loop stages run a step ahead
+    workers = [StageWorker(stages[rank], chunks, positions, pipeline) for rank in driven]
+    for worker, rank in zip(workers, driven):
+        worker.loop = LoopStageDriver(
+            worker,
+            queues[rank],
+            lambda tensors, dst: pipeline.group().send_tensor_dict(tensors, dst=dst),
+            lambda src: pipeline.group().recv_tensor_dict(src=src),
+            first_rank=first,
+            rank=rank,
+            loop_stages=loop_stages,
+            post=lambda obj, dst: pipeline.group().isend_object(obj, dst=dst),
+            take=lambda src: pipeline.group().recv_object(src=src),
+        )
+    receive_gate, send_gate = pipeline.bare()
+    # The loop's gate goes as a bare tensor from the last stage to the first.
+    monkeypatch.setattr(glm54_model, "receive_tensor", receive_gate)
+    monkeypatch.setattr(glm54_model, "send_tensor", send_gate)
+    outputs, errors = [], []
+
+    def plain(rank):
+        # A stage that runs every step in turn, as upstream's worker does.
+        try:
+            pipeline.rank.value = rank
+            for step in steps:
+                if step.total_num_scheduled_tokens == 0:
+                    continue
+                state = None if rank == 0 else HandOff(pipeline.wires[(rank - 1, rank)])
+                output = stages[rank].forward(
+                    None,
+                    positions,
+                    intermediate_tensors=state,
+                    inputs_embeds=chunks[step.index] if rank == 0 else None,
+                )
+                if rank < size - 1:
+                    pipeline.pass_on(output.tensors, rank + 1)
+                else:
+                    outputs.append(output)
+        except BaseException as err:
+            errors.append(err)
+            pipeline.abort()
+
+    def serve(rank):
+        # The engine's calls for a loop stage, one at a time, as its worker's loop takes them.
+        try:
+            pipeline.rank.value = rank
+            worker = workers[rank - first]
+            # As vLLM's worker wrapper runs a call: _execute_worker_rpc unpacks the five places.
+            while not worker.stopped and (request := queues[rank].dequeue())[1] != "stop":
+                _call_id, method, args, kwargs, _output_rank = request
+                getattr(worker, method)(*args, **kwargs)
+        except BaseException as err:
+            errors.append(err)
+            pipeline.abort()
+
+    def engine():
+        try:
+            due = 0
+            for step in steps:
+                for rank in driven:
+                    queues[rank].put((next_call_id(), "execute_model", (step,), {}, None))
+                if step.total_num_scheduled_tokens:
+                    for rank in driven:
+                        queues[rank].put((next_call_id(), "sample_tokens", (grammars[step.index],), {}, None))
+                due += step.total_num_scheduled_tokens > 0
+                if step.total_num_scheduled_tokens and policy == "none":
+                    # This step is not issued ahead: the next one only once this one is out of the last stage.
+                    while len(outputs) < due and not errors:
+                        time.sleep(0.001)
+        finally:
+            for rank in driven:
+                queues[rank].put((next_call_id(), "stop", (), {}, None))
+
+    threads = [threading.Thread(target=plain, args=(rank,)) for rank in range(size) if rank not in driven]
+    threads += [threading.Thread(target=serve, args=(rank,)) for rank in driven]
+    threads.append(threading.Thread(target=engine))
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert not errors, errors[0]
+    assert all(not thread.is_alive() for thread in threads)
+    run = [step.index for step in steps if step.total_num_scheduled_tokens]
+    for output, want in zip(outputs, expected):
+        torch.testing.assert_close(output, want)
+    assert len(outputs) == len(expected)
+    # Outside the loop a stage hands on what the one after it continues; the stage that ends the prelude and
+    # the one that ends the loop hand on one folded tensor, like the model output.
+    messages = []
+    for rank in (*range(first), *range(last, size - 1)):
+        unfused = rank < first - 1 or last < rank <= size - 2
+        messages.append((rank, rank + 1, ["hidden_states", "residual"] if unfused else ["hidden_states"]))
+    # The first cycle goes stage by stage with the loop's input and the last stage folds it: overlapped, it
+    # sends the gate to the first stage alone; relayed, to every stage before it. The later cycles go stage
+    # by stage the same way. What a loop stage hands on as its result carries the loop's input as well:
+    # every message to a stage continuing the loop has the keys that stage declares.
+    messages += [(rank, rank + 1, ["cycle_input", "hidden_states", "residual"]) for rank in range(first, last)] * 2
+    messages += [(last, rank, ["cycle_input"]) for rank in ((first,) if overlapped else range(first, last))]
+    if shares_tables:
+        messages += [(rank, rank + 1, ["topk_indices"]) for rank in range(first, last)]
+    look_aheads = [message for message in pipeline.sent if message[2] == ["look_ahead"]]
+    assert sorted(message for message in pipeline.sent if message[2] != ["look_ahead"]) == sorted(messages * len(run))
+    # Nothing is left of the microbatches a loop stage kept between its trips, nor of the gates it asked for.
+    assert all(
+        stage.loop_pipeline is None or not (stage.loop_pipeline.states or stage.loop_pipeline.gates) for stage in stages
+    )
+    if not overlapped or policy == "none":
+        return
+    # The first stage tells every other loop stage what it found ahead: each of them gets as many notices.
+    told = collections.Counter(dst for _src, dst, _keys in look_aheads)
+    assert all(told[rank] == told[first + 1] > 0 for rank in range(first + 1, last + 1))
+    # Each loop stage hands on the step's own microbatch, once per step and in step order, and samples each
+    # step once; every step goes through the runner's second trip exactly once.
+    for worker in workers:
+        assert worker.handed == run
+        assert worker.seconds == run
+        assert sorted(worker.sampled) == run
+    # Upstream's ring has a place per engine step. Every step with tokens reserved one place and none
+    # of the ring's rules was broken: the stand-in would have failed on a place taken twice, a step that
+    # took none, or a forward that ran before the tokens it needs were written back.
+    for worker in workers:
+        assert worker.ring.reserved == run
+        assert worker.ring.applied == run[: len(worker.ring.applied)]
+    # Every loop stage started the next microbatch before handing on the current one.
+    for worker in workers:
+        assert worker.loop is not None
+        events = worker.events
+        assert any(
+            events.index(("start", ahead)) < events.index(("hand", step))
+            for step, ahead in zip(run, run[1:])
+            if ("start", ahead) in events and ("hand", step) in events
+        ), worker.loop.rank
+
+
+def test_the_loop_pipeline_is_found_inside_the_registered_model():
+    """The worker must not take a stage for a plain one: the pipeline is not on the runner's model itself."""
+    pipeline = LoopPipeline.__new__(LoopPipeline)  # the worker only asks what it is; nothing of it is read here
+    stage = SimpleNamespace(loop_pipeline=pipeline)
+    assert loop_model(SimpleNamespace(model=stage)) is stage
+    assert loop_model(stage) is stage
+    assert loop_model(SimpleNamespace(model=SimpleNamespace())) is None
+    assert loop_model(SimpleNamespace()) is None
+    assert loop_model(SimpleNamespace(loop_pipeline="pipeline")) is None  # named like one, but not the pipeline
+
+
+def test_a_worker_whose_runner_is_a_stand_in_is_not_a_loop_stage():
+    """Other tests of this suite hand ``NPUWorker`` a mock for its runner, and a mock answers to any name.
+
+    Such a worker has no queue of calls to read ahead of; it must take the plain path.
+    """
+    from vllm_ascend.worker.worker import NPUWorker
+
+    worker = NPUWorker.__new__(NPUWorker)
+    worker.model_runner = Mock()
+    assert worker._loop_stage() is None
+    assert worker._loop_stage() is None  # asked again on every call: the answer is kept, not asked of the mock
+
+
+def test_a_forward_outside_the_ring_takes_no_sampled_tokens_and_keeps_the_rest(monkeypatch):
+    """A forward that is not the first of its turn must leave the ring of sampled tokens alone and still
+    go through the pipeline handler for everything else."""
+    from vllm_ascend.worker import worker as worker_module
+    from vllm_ascend.worker.worker import NPUWorker
+
+    monkeypatch.setattr(worker_module, "get_ascend_config", lambda: SimpleNamespace(msmonitor_use_daemon=False))
+    step = SimpleNamespace(total_num_scheduled_tokens=3, finished_req_ids=set(), preempted_req_ids=None)
+    handler = SimpleNamespace(
+        get_prev_sampled_outputs=Mock(return_value="tokens of an earlier step"),
+        receive=Mock(return_value=True),
+        on_req_idx_freed=Mock(),
+    )
+    seen: list = []
+
+    def forward(scheduler_output, intermediate_tensors):
+        current = runner.pp_handler
+        seen.append((current.get_prev_sampled_outputs(), current.receive, current is handler))
+        current.on_req_idx_freed(3)
+        return None
+
+    runner = SimpleNamespace(pp_handler=handler, execute_model=forward, is_pooling_model=False)
+    worker = NPUWorker.__new__(NPUWorker)
+    worker.model_runner, worker.profiler, worker._pp_transport = runner, None, None
+    worker.log_memory_stats = Mock()
+
+    worker.forward_step(step, None, hand_off=False)
+    worker.forward_step(step, None, hand_off=False, ring=False)
+    assert seen == [("tokens of an earlier step", handler.receive, True), (None, handler.receive, False)]
+    handler.get_prev_sampled_outputs.assert_called_once()
+    assert runner.pp_handler is handler
+
+    def failing(scheduler_output, intermediate_tensors):
+        raise ValueError("the forward failed")
+
+    runner.execute_model = failing
+    with pytest.raises(ValueError, match="the forward failed"):
+        worker.forward_step(step, None, hand_off=False, ring=False)
+    assert runner.pp_handler is handler  # put back on the way out of a failed forward too
+
+
+@pytest.mark.parametrize("is_last_rank, handler", [(False, True), (True, True), (False, False)])
+def test_a_loop_stage_ring_keeps_one_place_fewer(is_last_rank, handler):
+    """A loop stage's first forward of a step is the next step's: it needs the tokens sampled one step
+    sooner than any other stage, so its ring is one place shorter. The last stage has no ring."""
+    from vllm_ascend.worker.worker import NPUWorker
+
+    ring = collections.deque([None] * 4) if handler else None
+    worker = NPUWorker.__new__(NPUWorker)
+    worker.model_runner = SimpleNamespace(
+        pp_handler=None if ring is None else SimpleNamespace(queue=ring, is_last_rank=is_last_rank)
+    )
+    worker._shorten_sample_ring()
+    if ring is not None:
+        assert len(ring) == (4 if is_last_rank else 3)
+
+
+def test_a_loop_stage_finds_the_next_step_in_the_calls_the_engine_queues():
+    """The first loop stage finds the next step's call on its queue by the call's name, which is not
+    where the call starts: the wrapper queues ``(call_id, method, args, kwargs, output_rank)``. Read
+    from the first place, the name never is the method's, and the stage takes every call on its
+    queue for the current step's."""
+    step, following = (SimpleNamespace(index=index, total_num_scheduled_tokens=3) for index in (0, 1))
+    calls = Calls()
+    for number, method, arguments in [
+        (11, "sample_tokens", (step,)),
+        (12, "execute_model", (following,)),
+        (13, "stop", ()),
+    ]:
+        calls.put((number, method, arguments, {}, None))
+    stage = LoopStageDriver(
+        SimpleNamespace(pipeline=None),
+        calls,
+        lambda tensors, dst: None,
+        lambda src: {},
+        post=lambda obj, dst: None,
+        take=lambda src: {},
+        first_rank=1,
+        rank=1,
+        loop_stages=2,
+    )
+
+    stage._announce(sampled=True)
+
+    assert stage._following is following  # and the step after it stays on the queue
+    assert [call[0] for call in stage._held] == [11]
+    assert calls.get()[0] == 13
+
+
+def test_a_loop_stage_refuses_to_run_ahead_when_sampling_is_deferred():
+    """The engine sends a step's sampling call right after its forward call unless structured output
+    defers it; a step started ahead then could not be paired with its own sampling."""
+    step = SimpleNamespace(index=0, total_num_scheduled_tokens=3, finished_req_ids=set(), preempted_req_ids=None)
+    calls = Calls()
+    calls.put((next_call_id(), "execute_model", (step,), {}, None))
+    calls.put((next_call_id(), "execute_model", (SimpleNamespace(index=1, total_num_scheduled_tokens=3),), {}, None))
+    worker = SimpleNamespace(pipeline=None)
+    stage = LoopStageDriver(
+        worker,
+        calls,
+        lambda tensors, dst: None,
+        lambda src: {},
+        post=lambda obj, dst: None,
+        take=lambda src: {},
+        first_rank=1,
+        rank=1,
+        loop_stages=2,
+    )
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(LoopStageDriver, "_start", lambda self, scheduler_output: None)
+    with pytest.raises(RuntimeError, match="deferred sampling"):
+        stage.execute(step)
+    monkey.undo()
+
+
+def test_dummy_runs_of_stages_that_share_the_loop_do_not_talk_to_their_peers(monkeypatch):
+    inputs, positions = torch.randn(3, 4), torch.arange(3)
+    value = loop_model_config(2, 4, 2, 2)
+    value.parallel_config.pipeline_parallel_size = 4
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", "2,4,4,2")
+    monkeypatch.setattr(glm54_model.Glm54LaterCycleLayer, "forward", ComputingLayer.forward)
+    monkeypatch.setattr(glm54_model, "enable_sp", lambda config: False)
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: None)
+    for rank in range(4):
+        build_model_on_cpu(monkeypatch, layer=ComputingLayer, norm=Norm, pp_rank=rank, pp_size=4)
+        model = Glm54Model(vllm_config=value, prefix="model")
+        group = SimpleNamespace(
+            send_tensor_dict=Mock(side_effect=AssertionError("a dummy run must not send")),
+            recv_tensor_dict=Mock(side_effect=AssertionError("a dummy run must not receive")),
+        )
+        monkeypatch.setattr(parallel_state, "get_pp_group", Mock(return_value=group))
+        state = None if rank == 0 else model.make_empty_intermediate_tensors(3, torch.float32, "cpu")
+        with override_mrv2_in_dummy_run(True):
+            output = model.forward(
+                None, positions, intermediate_tensors=state, inputs_embeds=inputs if rank == 0 else None
+            )
+        group.send_tensor_dict.assert_not_called()
+        group.recv_tensor_dict.assert_not_called()
+        if rank < 3:
+            assert isinstance(output, IntermediateTensors)
+        else:
+            torch.testing.assert_close(output, torch.zeros(3, 4))

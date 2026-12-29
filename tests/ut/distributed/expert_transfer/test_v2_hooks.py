@@ -104,6 +104,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
             "requires_collective_draft_step": lambda _: False,
             "_should_skip_dp_metadata_sync": lambda *_: False,
             "nullcontext": nullcontext,
+            "override_mrv2_in_dummy_run": nullcontext,
             "lmhead_tp_enable": lambda: False,
             "is_pd_decode_recompute_scheduler_enabled": lambda _vc: False,
             "vllm_version_is": vllm_version_is,

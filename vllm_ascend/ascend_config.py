@@ -1006,6 +1006,10 @@ class AscendConfig:
     pd_tp_ratio: int = 1
     pd_head_ratio: int = 1
     num_head_replica: int = 1
+    # Let pipeline stages that share a model's loop layers (GLM-5.4 with a
+    # VLLM_PP_LAYER_PARTITION that cuts the loop) start the next microbatch's
+    # first pass before the current one's second pass.
+    overlap_loop_stages: bool = False
 
     # ---- private derived state (init=False) ----
     _megamoe_supported: bool = dataclasses.field(default=False, init=False, repr=False)

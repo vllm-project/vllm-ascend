@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Ascend pipeline-parallel communication backend."""
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
 from vllm.distributed.parallel_state import GroupCoordinator, Handle, get_tp_group
@@ -55,3 +55,39 @@ else:
     from vllm.distributed import pp_transport
 
     create_pp_transport = pp_transport.create_pp_transport
+
+
+class PostedAtOnce:
+    """A broadcast of sampled tokens whose receives are posted as soon as they are reserved.
+
+    Everything else is the broadcast's own.
+    """
+
+    def __init__(self, broadcast: Any) -> None:
+        self._broadcast = broadcast
+
+    def can_defer_recv(self) -> bool:
+        return False
+
+    def __getattr__(self, name) -> Any:
+        return getattr(self._broadcast, name)
+
+
+def post_sampled_receives_at_once(handler: "PPHandler", pp_size: int) -> None:
+    """Keeps a pipeline of more than two stages from stalling at the end of its warm-up.
+
+    On every stage but the last, vLLM reserves one receive of the last stage's sampled tokens per
+    step and posts it ``pp_size`` steps later, so that a forward never waits on it. The warm-up
+    runs a few steps and then synchronizes the device: the last stage has broadcast once per
+    step, the other stages have posted the first receive or two, and a broadcast without its
+    receiver never completes on HCCL. Two stages leave nothing unposted; deeper, the receives
+    are posted as soon as they are reserved, as they are on CPU and XPU.
+
+    TODO: Remove this once vLLM's handler posts what is left before a synchronization, or lets
+    the platform say whether to defer; it is an upstream limitation of the sampled-token ring.
+    """
+    if pp_size <= 2 or vllm_version_is("0.35.0"):  # 0.35 has no deferred receive
+        return
+    sampled = handler.broadcasts["sampled"]
+    if callable(getattr(sampled, "can_defer_recv", None)):
+        handler.broadcasts["sampled"] = PostedAtOnce(sampled)
