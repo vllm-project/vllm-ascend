@@ -57,6 +57,10 @@ def unmap_and_release(allocation_handle: HandleType) -> None:
 
 ACL_MEMCPY_HOST_TO_DEVICE = 1
 ACL_MEMCPY_DEVICE_TO_HOST = 2
+_ACL_MEMCPY_NAMES = {
+    ACL_MEMCPY_HOST_TO_DEVICE: "host-to-device",
+    ACL_MEMCPY_DEVICE_TO_HOST: "device-to-host",
+}
 
 # Marks tensors registered with aclrtHostRegisterV2; is_pinned() does not cover them.
 _PINNED_HOST_BACKUP_ATTR = "_camem_host_registered"
@@ -132,12 +136,9 @@ class CaMemAllocator(CuMemAllocator):
 
     def _copy(self, src_ptr: int, dst_ptr: int, nbytes: int) -> None:
         """Copy `nbytes` bytes from `src_ptr` to `dst_ptr`."""
-        is_d2h = src_ptr in self.pointer_to_data
-        kind = ACL_MEMCPY_DEVICE_TO_HOST if is_d2h else ACL_MEMCPY_HOST_TO_DEVICE
-        ret = memcpy(dst_ptr, nbytes, src_ptr, nbytes, kind)
-        if ret != 0:
-            direction = "device-to-host" if is_d2h else "host-to-device"
-            raise RuntimeError(f"acl.rt.memcpy ({direction}) failed with ACL error code {ret} (nbytes={nbytes})")
+        kind = ACL_MEMCPY_DEVICE_TO_HOST if src_ptr in self.pointer_to_data else ACL_MEMCPY_HOST_TO_DEVICE
+        if ret := memcpy(dst_ptr, nbytes, src_ptr, nbytes, kind):
+            raise RuntimeError(f"acl.rt.memcpy ({_ACL_MEMCPY_NAMES[kind]}) failed: ACL error {ret} ({nbytes} bytes)")
 
     def _get_pluggable_allocator(self) -> torch.npu.memory.NPUPluggableAllocator:
         init_module(self.python_malloc_callback, self.python_free_callback)
