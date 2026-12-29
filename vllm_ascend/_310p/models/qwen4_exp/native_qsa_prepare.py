@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Per-forward device expressions for the native single-query QSA graph."""
+"""Per-forward device expressions for the native QSA graph."""
 
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -44,22 +44,13 @@ def native_slots(inputs, ring_width, schedule):
         base = raw_page * ring_width
         offsets = torch.arange(GROUP_SIZE - 1, device=pos.device)
         history = (base[:, None] + (start[:, None] + offsets) % ring_width).flatten()
-        # Native LI always uses four tokens per group. Reuse the quotient for the remainder.
-        position = pos.to(torch.int32)
-        quotient = torch.bitwise_right_shift(position, 2)
-        complete = position - quotient * GROUP_SIZE == GROUP_SIZE - 1
-        index = quotient.long()
-        width = group_rows.numel() // pos.numel()
-        if page_size is not None:
-            # Partial groups must read/write the last live slot, even at a page boundary.
-            index = torch.where(complete, index, index - 1).clamp_min(0)
-            offset = index % page_size
-            index = index // page_size
-        index = index.clamp_max(width - 1)
-        if pos.numel() > 1:
-            index = index + torch.arange(pos.numel(), device=pos.device) * width
-        slot = group_rows.index_select(0, index)
-        if page_size is not None:
-            slot = slot * page_size + offset
+        # Partial rows keep the previous completed group, even across page boundaries.
+        length = pos.to(torch.int32) + 1
+        groups = length // GROUP_SIZE
+        complete = groups * GROUP_SIZE == length
+        index = (groups - 1).clamp_min(0).long()
+        pages = group_rows.view(pos.numel(), -1)
+        page = pages.gather(1, (index // page_size).unsqueeze(1)).flatten()
+        slot = page * page_size + index % page_size
         schedule[key] = start, history, complete.view(-1, 1, 1), slot, base + pos % ring_width
     return schedule[key]

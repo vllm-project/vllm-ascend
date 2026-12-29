@@ -33,9 +33,7 @@ else:
 def _textgr_available() -> bool:
     """Use one injection convention across layers, including the final mixer."""
     try:
-        from cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual import (
-            text_gated_residual_op_builder,  # noqa: F401
-        )
+        import cann_ops_transformer  # noqa: F401
 
         return callable(torch.ops.cann_ops_transformer.text_gated_residual)
     except (ImportError, AttributeError, OSError, RuntimeError) as exc:

@@ -5,14 +5,13 @@
 
 import torch
 
+from . import qsa_native
 from .native_decode_schedule import (
     INDEXER_HEAD_DIM,
     INDEXER_Q_HEADS,
-    MAIN_HEAD_DIM,
-    MAX_NATIVE_CONTEXT,
     supports_native_heads,
 )
-from .native_ops import transformer_ops
+from .qsa_cache import main_pages
 from .qsa_sparse import prepared_paged_qsa, supports_native_selection, variable_paged_qsa
 
 
@@ -21,20 +20,16 @@ def use_native_qsa(vllm_config, layers=()):
     return (
         cfg is not None
         and vllm_config.model_config.dtype == torch.float16
-        and vllm_config.speculative_config is None
-        and getattr(cfg, "head_dim", MAIN_HEAD_DIM) == MAIN_HEAD_DIM
         and getattr(cfg, "indexer_head_dim", INDEXER_HEAD_DIM) == INDEXER_HEAD_DIM
-        and getattr(cfg, "indexer_n_heads", INDEXER_Q_HEADS) == INDEXER_Q_HEADS
+        and getattr(cfg, "indexer_n_heads", INDEXER_Q_HEADS) > 0
         and getattr(cfg, "indexer_kv_heads", 1) == 1
         and supports_native_selection(cfg.indexer_budget, cfg.indexer_compress_ratio)
-        and vllm_config.model_config.max_model_len <= MAX_NATIVE_CONTEXT
         and all(
-            # Bindings may become available after a short layer was built without FP16 index caches.
             layer._needs_indexer_cache
             and supports_native_heads(layer.num_heads, layer.num_kv_heads, layer.head_dim, layer.impl.scale)
             for layer in layers
         )
-        and transformer_ops()
+        and qsa_native.is_available()
     )
 
 
@@ -62,10 +57,29 @@ def run_paged_qsa(self, hidden_states, positions, query, key, value, output, met
     # Validate both paths before updating the indexer or the main cache.
     if query.dtype == torch.float16 and any(t.dtype != query.dtype for t in (key, value, *self.kv_cache)):
         raise ValueError("310P FP16 QSA requires matching K/V projections and cache dtype")
-    args = self.indexer, hidden_states, positions, query, key, value, self.kv_cache, output
+    compact = None
+    if self.is_mtp_qsa and supports_native_selection(self._indexer_budget, self.indexer.compress_ratio):
+        from vllm_ascend.models.qwen4_exp.qsa import _compact_qsa_indices
+
+        spec = self.vllm_config.speculative_config
+        if spec is not None and getattr(spec.draft_model_config.hf_config, "index_share_for_mtp_iteration", False):
+            compact = _compact_qsa_indices(self, query.shape[0])
+
+    args = self.indexer, hidden_states, positions, query, key, value, main_pages(self.kv_cache), output
     inputs = getattr(main_metadata, "qsa_310_decode_inputs", None)
     if inputs is not None:
-        return prepared_paged_qsa(*args, inputs, self.impl.scale, self._indexer_budget)
+        saved = compact if self.is_mtp_qsa and self.indexer.skip_topk else None
+        return prepared_paged_qsa(*args, inputs, self.impl.scale, self._indexer_budget, saved=saved)
 
     compressed = metadata[self.indexer.compressed_key_cache.prefix] if self._needs_indexer_cache else None
-    variable_paged_qsa(*args, main_metadata, side_metadata, compressed, self.impl.scale, self._indexer_budget)
+    variable_paged_qsa(
+        *args,
+        main_metadata,
+        side_metadata,
+        compressed,
+        self.impl.scale,
+        self._indexer_budget,
+        compact=compact,
+        draft=self.is_mtp_qsa,
+        speculative=self.is_mtp_qsa or bool(self.vllm_config.num_speculative_tokens),
+    )

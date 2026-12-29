@@ -3,12 +3,11 @@
 
 """Token mapping and variable-length request planning for 310P QSA."""
 
+from itertools import groupby
 from typing import NamedTuple
 
 import torch
 from vllm.models.qwen4_exp.common import qsa_indexer
-
-from .native_decode_schedule import GROUP_SIZE, MAX_NATIVE_CONTEXT
 
 
 def build_qsa_metadata(common_attn_metadata, token_to_req_buffer, *args, **kwargs):
@@ -36,6 +35,24 @@ class QSARequest(NamedTuple):
     native_phase: str | None
 
 
+def native_batches(plan, device):
+    """Pack adjacent Prefill or Decode requests, preserving sparse page-table row IDs."""
+    logical, requests = plan
+    for phase, batch in groupby(requests, key=lambda r: r.native_phase):
+        if phase is None:
+            continue
+        batch = list(batch)
+        start = batch[0].first
+        span = slice(start, batch[-1].stop)
+        lengths = [logical[r.stop - 1] + 1 for r in batch]
+        offsets = [0] + [r.stop - start for r in batch]
+        cu_q = torch.tensor(offsets, dtype=torch.int64, device=device)
+        seq_kv = torch.tensor(lengths, dtype=torch.int32, device=device)
+        ids = [r.index for r in batch]
+        reqs = slice(ids[0], ids[-1] + 1) if ids[-1] - ids[0] + 1 == len(ids) else ids
+        yield phase, span, reqs, cu_q, seq_kv, offsets, lengths
+
+
 def _device_rows(raw, phases):
     """Read actual request boundaries once, retaining the original page-table row IDs."""
     tokens = raw.num_actual_tokens
@@ -54,10 +71,11 @@ def _device_rows(raw, phases):
     return logical, rows
 
 
-def build_request_plan(raw, phases=None, native_decode=False, *, request_plan=None, computed=None):
-    """Reuse the scheduler plan only for complete, non-speculative batches."""
+def build_request_plan(raw, phases=None, *, request_plan=None, computed=None, speculative=False):
+    """Use device boundaries for speculative rows and the shared plan for stable batches."""
     scheduled = (
-        request_plan is not None
+        not speculative
+        and request_plan is not None
         and request_plan.covered_rows == raw.num_actual_tokens
         and computed is not None
         and (not request_plan.requests or request_plan.requests[-1].request_index < len(computed))
@@ -73,13 +91,13 @@ def build_request_plan(raw, phases=None, native_decode=False, *, request_plan=No
         if scheduled:
             start = int(computed[req])
             logical.extend(range(start, start + stop - first))
-        # LI requires at least one complete group. It infers earlier rows from the final length.
         phase = None
-        if prefill is not None and GROUP_SIZE <= logical[stop - 1] + 1 <= MAX_NATIVE_CONTEXT:
-            if prefill:
-                if scheduled or logical[first:stop] == list(range(logical[first], logical[first] + stop - first)):
-                    phase = "prefill"
-            elif native_decode and stop == first + 1 and req < getattr(raw, "num_decodes", 0):
-                phase = "decode"
+        # LI derives the start from the final KV length. Never combine disjoint positions.
+        if logical[first] >= 0 and (
+            scheduled or logical[first:stop] == list(range(logical[first], logical[first] + stop - first))
+        ):
+            # Like A3, only scheduler-marked Prefill spans use Union.
+            if prefill is not None or speculative:
+                phase = "prefill" if prefill else "decode"
         requests.append(QSARequest(req, first, stop, phase))
     return logical, requests

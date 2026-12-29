@@ -55,7 +55,7 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
     def _resolve_qsa_backend(self):
         config = self.vllm_config
         self._qsa_initial_max_len = config.model_config.max_model_len
-        self._use_native_qsa_decode = use_native_qsa(config, self._graph_qsa_layers)
+        self._use_native_qsa_decode = bool(self._graph_qsa_layers) and use_native_qsa(config, self._graph_qsa_layers)
         self._uses_sparse_qsa_graph = (
             self._use_native_qsa_decode and not config.model_config.enforce_eager
         ) or self._qsa_initial_max_len > config.model_config.hf_text_config.indexer_budget
@@ -162,6 +162,8 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
         if not active and tables is None:
             planned = set()
             phases = getattr(batch, "is_prefilling_np", None)
+            speculative = self.vllm_config.num_speculative_tokens
+            stable = not speculative or (phases is not None and np.all(phases))
             for layer in self.qsa_prepared_input_adapter._layers:
                 if layer.layer_name not in metadata:
                     continue
@@ -172,11 +174,12 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
                 planned.add(id(raw))
                 # Speculative passes may update device boundaries after metadata construction.
                 raw.qsa_310_request_plan = None
-                if not self.vllm_config.num_speculative_tokens and not layer.is_mtp_qsa:
+                raw.qsa_310_native_batches = None
+                raw.qsa_310_phases = phases
+                if stable and not layer.is_mtp_qsa:
                     raw.qsa_310_request_plan = build_request_plan(
                         raw,
                         phases,
-                        self._use_native_qsa_decode,
                         request_plan=getattr(metadata[layer.layer_name], "qsa_request_plan", None),
                         computed=getattr(batch, "num_computed_tokens_np", None),
                     )

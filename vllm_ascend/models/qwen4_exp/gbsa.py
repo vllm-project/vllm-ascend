@@ -30,6 +30,23 @@ C8_PROBABILITY_QUANT_SCALE = 127.0
 _GBSA_ACCEPTS_OUT = "out" in (getattr(generic_block_sparse_attention, "__kwdefaults__", None) or {})
 
 
+def gbsa_kwargs(cu_q, kv_lengths, layout_kv, *, used_q=None, quant_mode=GBSAQuantMode.NO_QUANT):
+    """Shared request layout and causal mask for standard GBSA and its metadata."""
+    return dict(
+        seqused_q=used_q,
+        cu_seqlens_q=cu_q,
+        seqused_kv=kv_lengths,
+        layout_q="TND",
+        layout_kv=layout_kv,
+        layout_sparse_pattern=4,
+        mask_mode=1,
+        quant_mode=quant_mode,
+        softmax_precision=0,
+        residual_block_mode=1,
+        is_consistent_topk=False,
+    )
+
+
 def qsa_gbsa_attention(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -204,19 +221,7 @@ def qsa_gbsa_attention(
         used_q = None
     elif used_q is None and quant_mode != GBSAQuantMode.NO_QUANT:
         used_q = torch.minimum(cu_q.diff().to(torch.int32), kv_lengths)
-    common = dict(
-        seqused_q=used_q,
-        cu_seqlens_q=cu_q,
-        seqused_kv=kv_lengths,
-        layout_q="TND",
-        layout_kv=layout_kv,
-        layout_sparse_pattern=4,
-        mask_mode=1,
-        quant_mode=quant_mode,
-        softmax_precision=0,
-        residual_block_mode=1,
-        is_consistent_topk=False,
-    )
+    common = gbsa_kwargs(cu_q, kv_lengths, layout_kv, used_q=used_q, quant_mode=quant_mode)
     if is_int8:
         q_input, q_scale = quantize_qsa_query(query)
     else:

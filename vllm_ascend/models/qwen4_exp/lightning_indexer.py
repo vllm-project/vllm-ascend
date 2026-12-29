@@ -298,6 +298,19 @@ def _select_paged_tokens_int8_per_row(
     return out
 
 
+def lightning_indexer_kwargs(cu_q, groups, residual, ratio) -> dict[str, Any]:
+    """Arguments shared by LI metadata generation and paged selection."""
+    return dict(
+        cu_seqlens_q=cu_q,
+        seqused_k=groups,
+        cmp_residual_k=residual,
+        layout_q="TND",
+        layout_k="PA_BBND",
+        mask_mode=3,
+        cmp_ratio=ratio,
+    )
+
+
 def _prepare_request_batched_lightning_v2(
     query: torch.Tensor,
     compressed_key_cache: QSAIndexerCache,
@@ -383,15 +396,7 @@ def _prepare_request_batched_lightning_v2(
             quant_kwargs = {}
             meta_kwargs = {}
     field = INDEXER_METADATA_FIELDS[quant_mode]
-    common: dict[str, Any] = dict(
-        cu_seqlens_q=cu_query,
-        seqused_k=compressed_lengths,
-        cmp_residual_k=residual_lengths,
-        layout_q="TND",
-        layout_k="PA_BBND",
-        mask_mode=3,
-        cmp_ratio=compress_ratio,
-    )
+    common = lightning_indexer_kwargs(cu_query, compressed_lengths, residual_lengths, compress_ratio)
     return query, compressed_key_cache, weights, quant_args, quant_kwargs, meta_kwargs, common, field
 
 

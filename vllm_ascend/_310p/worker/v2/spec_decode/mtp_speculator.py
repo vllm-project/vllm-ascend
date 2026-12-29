@@ -66,10 +66,10 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
             cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
             and self.advance_draft_positions
             and not self.speculative_config.enforce_eager
-            and self.max_model_len > cfg.indexer_budget
             and getattr(cfg, "mtp_num_hidden_layers", 0) == 1
             and self.vllm_config.lora_config is None
         ):
+            from vllm_ascend._310p.models.qwen4_exp.qsa import use_native_qsa
             from vllm_ascend.models.qwen4_exp.qsa import AscendQwen4ExpQSAAttention
 
             from .aclgraph import DraftQsaDecode
@@ -87,6 +87,7 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
             )
             manager.speculator = self
             manager.layer = layers[0]
+            manager.use_native = use_native_qsa(self.draft_vllm_config, layers)
             manager.update_stream = self.update_stream
             self.decode_cudagraph_manager = manager
 

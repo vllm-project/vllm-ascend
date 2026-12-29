@@ -18,10 +18,6 @@ def _page_major_index_cache(cache):
     return cache
 
 
-def _supports_direct_group_pages(groups):
-    return groups.shape[1] in (128, 160) and groups.is_contiguous()
-
-
 def _live_slots(slots):
     live = (slots >= 0).nonzero().flatten()
     return live, slots.index_select(0, live)
@@ -49,6 +45,19 @@ def write_main_kv(cache, slots, key, value, *, filter_padding=False):
     _write_graph_slots(cache[1], slots, value)
 
 
+def main_pages(cache):
+    """Use a logical NHD view for addressing slots in either physical layout."""
+    from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
+
+    if cache[0].shape[1] != GBSA_PAGE_SIZE and cache[0].shape[2] == GBSA_PAGE_SIZE:
+        return tuple(t.transpose(1, 2) for t in cache)
+    return cache
+
+
 def _supports_direct_main_pages(cache, kernel_page):
     key, value = cache
-    return key.shape[1] % kernel_page == 0 and key.shape == value.shape and all(t.is_contiguous() for t in cache)
+    return (
+        key.shape[1] % kernel_page == 0
+        and key.shape == value.shape
+        and (key.shape[1] == kernel_page or all(t.is_contiguous() for t in cache))
+    )

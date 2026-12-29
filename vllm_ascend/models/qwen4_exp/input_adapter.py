@@ -22,7 +22,8 @@ from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
-from .lightning_indexer import can_pair_mxfp4_indexer_pages, request_batched_decode_width
+from .gbsa import gbsa_kwargs
+from .lightning_indexer import can_pair_mxfp4_indexer_pages, lightning_indexer_kwargs, request_batched_decode_width
 from .qsa_quantization import INDEXER_HEAD_DIM, INDEXER_METADATA_FIELDS, indexer_quant_mode
 
 _QLI_READ64_MANAGER_TOKENS = 1792
@@ -524,15 +525,7 @@ class Qwen4ExpPreparedInputAdapter:
             compressed_lengths = compressed_lengths[:requests]
             residual_lengths = residual_lengths[:requests]
             cu_seqlens_q = cu_seqlens_q[: requests + 1]
-        common: dict[str, Any] = dict(
-            cu_seqlens_q=cu_seqlens_q,
-            seqused_k=compressed_lengths,
-            cmp_residual_k=residual_lengths,
-            layout_q="TND",
-            layout_k="PA_BBND",
-            mask_mode=3,
-            cmp_ratio=GBSA_COMPRESS_RATIO,
-        )
+        common = lightning_indexer_kwargs(cu_seqlens_q, compressed_lengths, residual_lengths, GBSA_COMPRESS_RATIO)
         import cann_ops_transformer  # noqa: F401
 
         ops = torch.ops.cann_ops_transformer
@@ -669,19 +662,7 @@ class Qwen4ExpPreparedInputAdapter:
         # FULL graph slots can reserve more queries than a padded request has KV.
         # Keep storage offsets for indexing and pass the usable causal span separately.
         used_q = torch.minimum(cu_q.diff().to(torch.int32), kv_lengths) if is_quantized and request_layout else None
-        common = dict(
-            seqused_q=used_q,
-            cu_seqlens_q=cu_q,
-            seqused_kv=kv_lengths,
-            layout_q="TND",
-            layout_kv=layout_kv,
-            layout_sparse_pattern=4,
-            mask_mode=1,
-            quant_mode=mode,
-            softmax_precision=0,
-            residual_block_mode=1,
-            is_consistent_topk=False,
-        )
+        common = gbsa_kwargs(cu_q, kv_lengths, layout_kv, used_q=used_q, quant_mode=mode)
         generated = generic_block_sparse_attention_metadata(
             sparse_idx,
             sparse_count,

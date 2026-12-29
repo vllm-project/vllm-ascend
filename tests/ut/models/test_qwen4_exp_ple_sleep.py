@@ -63,12 +63,7 @@ def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch
         seen.update(w_down=w_down, w_up=w_up, w_gate=w_gate, gamma=gamma)
         return (torch.zeros((1, hidden.shape[1], 8)), torch.zeros((1, hidden.shape[1], 2)))
 
-    parts = ("cann_ops_transformer", "ops", "mhc", "text_gated_residual", "text_gated_residual")
-    for idx in range(1, len(parts) + 1):
-        mod = ModuleType(".".join(parts[:idx]))
-        if idx == len(parts):
-            mod.text_gated_residual_op_builder = object()  # type: ignore[attr-defined]
-        monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", ModuleType("cann_ops_transformer"))
     monkeypatch.setattr(torch.ops, "cann_ops_transformer", SimpleNamespace(text_gated_residual=fake_op), raising=False)
 
     down = _make_textgr_down_projection(use_combine)
@@ -118,6 +113,18 @@ def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch
         assert injection is not None
     else:
         assert seen["w_gate"] is None and injection is None
+
+
+def test_missing_textgr_uses_upstream_hc(monkeypatch):
+    from vllm_ascend.models.qwen4_exp import hc_fused
+
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", None)
+    monkeypatch.setattr(hc_fused, "_textgr_available", hc_fused._textgr_available.__wrapped__)
+    module = AscendTextGatedResidual.__new__(AscendTextGatedResidual)
+    torch.nn.Module.__init__(module)
+    module._textgr_enabled = True
+    module.prepare_textgr_weights()
+    assert not module._textgr_enabled
 
 
 def test_textgr_disabled_preserves_nz_conversion():
