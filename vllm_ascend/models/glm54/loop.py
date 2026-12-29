@@ -11,9 +11,9 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadata
-from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, map_window_slots, scaled_window_table
 from vllm_ascend.models.glm54.attention import Glm54HiSparseImpl, Glm54SFAMetadataBuilder, LoopAttentionImpl
 from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig

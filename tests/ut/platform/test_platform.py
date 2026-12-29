@@ -30,7 +30,6 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
     validate_dcp_kv_interleave,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.quantization.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.feature_validation import (
     _validate_adaptive_verification_config,
@@ -60,6 +59,7 @@ from vllm_ascend.platform import (
     _normalize_sleep_backend,
     _setup_compile_backend,
 )
+from vllm_ascend.quantization.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,

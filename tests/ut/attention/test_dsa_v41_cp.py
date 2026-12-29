@@ -34,12 +34,12 @@ from vllm_ascend.attention.kv_cache_interface import (
 )
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, apply_prefill_as_decode_mask
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
-from vllm_ascend.quantization.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 from vllm_ascend.models.deepseek_v41.indexer import DeepseekV41Indexer
 from vllm_ascend.ops import rope_dsv4
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
+from vllm_ascend.quantization.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w4a8.w4a8 import AscendW4A8DynamicLinearMethod

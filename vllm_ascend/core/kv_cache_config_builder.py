@@ -71,13 +71,13 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         return groups
 
     def _get_native_groups(self, vllm_config, configs):
-        policy = _select_layout_policy(configs)
-        if policy is not None:
-            return policy.group_layers(vllm_config, configs)
         if is_hisparse_enabled(vllm_config):
             layout = get_hisparse_layout(tuple(config.spec for config in configs.values()))
             hisparse_groups = layout.make_groups(vllm_config, configs, builder=self)
             return apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
+        policy = _select_layout_policy(configs)
+        if policy is not None:
+            return policy.group_layers(vllm_config, configs)
         # Core dispatches SupportsKVCacheGrouping on the registered target model.
         return super().get_kv_cache_groups(vllm_config, configs)
 
