@@ -642,7 +642,7 @@ presets:
     label: 'PD disaggregation (measured): prefill DP1 + TP1 + PP2, decode DP2 + TP1'
     hardware: ascend_910b
     strategy: pd_cluster
-    image: quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc
+    image: quay.io/ascend/vllm-ascend:v0.35.0rc1
     default: true
     variants:
     - ascend_w4a8_pd
@@ -924,7 +924,7 @@ variants:
           GLOO_SOCKET_IFNAME: $IFACE_NAME
           TP_SOCKET_IFNAME: $IFACE_NAME
           VLLM_USE_MODELSCOPE: 'True'
-        docker_image: quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc
+        docker_image: quay.io/ascend/vllm-ascend:v0.35.0rc1
         docker_serve_command: vllm serve
         install:
           pip: false
@@ -1080,7 +1080,7 @@ guide_sections:
 
     ### Huawei Atlas 800I A2 (Ascend 910B) W4A8 PD disaggregation (measured) (vLLM Ascend)
 
-    Verified with `quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc` on Atlas 800I A2 (Ascend 910B), as a prefill/decode PD cluster (measured pools: 1 prefill + 1 decode nodes); full per-role runbook below.
+    Verified with `quay.io/ascend/vllm-ascend:v0.35.0rc1` on Atlas 800I A2 (Ascend 910B), as a prefill/decode PD cluster (measured pools: 1 prefill + 1 decode nodes); full per-role runbook below.
 
     Served W4A8 checkpoint: [Eco-Tech/Qwen4-35B-A3B-w4a8](https://modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8).
 
