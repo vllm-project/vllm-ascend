@@ -1,3 +1,4 @@
+# mypy: disable-error-code="arg-type, assignment, call-arg, override, union-attr"
 import sys
 from dataclasses import replace
 from types import SimpleNamespace
@@ -234,7 +235,7 @@ def test_main_allocator_attention_layout(
         cache_config=SimpleNamespace(cache_dtype="auto", kv_cache_layout=None),
         kv_transfer_config=object() if kv_transfer else None,
         model_config=SimpleNamespace(hf_config=SimpleNamespace()),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         quant_config=None,
     )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
@@ -340,7 +341,7 @@ def test_sparse_offload_allocator_uses_host_main_cache_and_device_resident_buffe
         cache_config=SimpleNamespace(cache_dtype="auto"),
         kv_transfer_config=object(),
         model_config=SimpleNamespace(hf_config=SimpleNamespace()),
-        parallel_config=SimpleNamespace(),
+        parallel_config=SimpleNamespace(max_dcp_size=1),
     )
     calls = []
     raw_cache = (None, None, torch.empty(48, dtype=torch.int8), torch.empty(24, dtype=torch.int8), 72)
@@ -805,7 +806,9 @@ def test_kimi_a3_multi_connector_allocation_checks_physical_pcp(monkeypatch, pcp
     from vllm_ascend.attention import utils
 
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size, pipeline_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=pcp_size, pipeline_parallel_size=1, max_dcp_size=1
+        ),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k31")),
         speculative_config=SimpleNamespace(method="dspark"),
         kv_transfer_config=SimpleNamespace(
@@ -1341,6 +1344,7 @@ def test_gqa_pcp_cache_keeps_tp_local_kv_heads(monkeypatch):
             tensor_parallel_size=8,
             prefill_context_parallel_size=2,
             decode_context_parallel_size=1,
+            max_dcp_size=1,
         ),
         attention_config=AttentionConfig(indexer_kv_dtype="auto"),
         cache_config=SimpleNamespace(cache_dtype="auto", block_size=128),
@@ -1387,6 +1391,7 @@ def test_draft_layer_specs_keep_ownership_and_sequence_capacity(monkeypatch, is_
             tensor_parallel_size=1,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=2,
+            max_dcp_size=2,
         ),
         attention_config=AttentionConfig(indexer_kv_dtype="auto"),
         cache_config=SimpleNamespace(cache_dtype="auto", block_size=128, sliding_window_cache_dtype=None),
@@ -1555,6 +1560,7 @@ def test_mla_cache_spec_uses_physical_heads_for_kimi_k3(
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
+            max_dcp_size=1,
             prefill_context_parallel_size=1,
         ),
         attention_config=AttentionConfig(indexer_kv_dtype="auto"),
@@ -1763,6 +1769,7 @@ def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
+            max_dcp_size=1,
             prefill_context_parallel_size=1,
         ),
         attention_config=SimpleNamespace(indexer_kv_dtype="auto", hisparse_config=None),
@@ -1843,7 +1850,7 @@ def test_mrv2_initializes_dsv4_cache_only_layer(
         cache_config=cache_config,
         kv_transfer_config=None,
         quant_config=None,
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
     )
 
     cache_layer = deepseek_v4_indexer.AscendDeepseekV4IndexerCache.__new__(
@@ -2100,7 +2107,7 @@ def test_v2_fused_offload_prepares_request_ownership_and_restores_tails(monkeypa
     state = AscendModelState.__new__(AscendModelState)
     state.decoder_replay = None
     state.vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, max_dcp_size=1),
         cache_config=SimpleNamespace(block_size=128),
     )
     # Since vLLM 0.31 (#58149), max_model_len is exposed as a read-only property backed by
@@ -2496,6 +2503,7 @@ def test_mrv2_builds_shared_dsa_metadata_for_each_execution_mode(
     parallel_config = SimpleNamespace(
         prefill_context_parallel_size=pcp_size,
         decode_context_parallel_size=2,
+        max_dcp_size=2,
         cp_kv_cache_interleave_size=2,
     )
     monkeypatch.setattr(attn_utils, "get_dcp_group", lambda: SimpleNamespace(rank_in_group=0))
@@ -3019,7 +3027,7 @@ def test_kpool_sfa_c8_main_cache_spec(monkeypatch):
 def test_v2_sparse_offload_marks_main_mla_cache_host_resident(monkeypatch):
     layer_name = "model.layers.0.self_attn.attn"
     vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         cache_config=SimpleNamespace(block_size=16, cache_dtype="auto"),
         attention_config=AttentionConfig(indexer_kv_dtype="int8"),
         model_config=SimpleNamespace(
@@ -3321,7 +3329,7 @@ def test_attn_state_mla_spec_and_metadata_wrappers(monkeypatch):
     assert attn_utils.build_attn_state(no_spec, seq, 2, scheduled, scheduled) is state.PrefillCacheHit
 
     vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         cache_config=SimpleNamespace(block_size=16, cache_dtype="auto"),
         attention_config=AttentionConfig(indexer_kv_dtype="int8"),
         model_config=SimpleNamespace(
@@ -3404,7 +3412,7 @@ def test_mrv2_binds_v41_cache_views_directly():
 
     vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context={}),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
     )
     v41_layer = DeepseekV41CacheLayer(vllm_config, "model.layers.0.self_attn.attn", object())
     v41_indexer = DeepseekV41CacheLayer(vllm_config, "model.layers.2.self_attn.indexer.k_cache", object())
@@ -4681,7 +4689,7 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
             dtype=torch.bfloat16,
             hf_text_config=SimpleNamespace(model_type="deepseek_v3", kv_lora_rank=512, qk_rope_head_dim=64),
         ),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         attention_config=AttentionConfig(
             indexer_kv_dtype="fp8" if use_c8 else "auto",
             hisparse_config=HiSparseConfig(device_buffer_size=2048),

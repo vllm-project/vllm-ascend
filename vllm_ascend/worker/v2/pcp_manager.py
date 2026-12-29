@@ -29,7 +29,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.pcp_manager import PCPManager, RankSegment
+from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
@@ -40,6 +40,11 @@ from vllm_ascend.utils import (
 )
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
+
+if not vllm_version_is("0.36.0"):
+    from vllm.v1.attention.ops.pcp import QuerySegment as RankSegment  # type: ignore[import-not-found]
+else:
+    from vllm.v1.worker.gpu.pcp_manager import RankSegment
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
@@ -348,6 +353,16 @@ class AscendPCPManager(PCPManager):
         )
 
     def _build_batch_layout(self, *args, **kwargs):
+        if not vllm_version_is("0.36.0"):
+            # Main's layout builds the KV write mask through hidden_restore_idx,
+            # whose length comes from query_start_loc_np[-1]; pinned release
+            # only read per-request offsets. Use the scheduled-token cumsum so
+            # FIA-padded global query offsets stay consistent with the segments.
+            num_scheduled_tokens = args[0]
+            canonical = np.empty(len(num_scheduled_tokens) + 1, dtype=np.int32)
+            canonical[0] = 0
+            np.cumsum(num_scheduled_tokens, out=canonical[1:])
+            args = (*args[:3], canonical, *args[4:])
         segments, counts = super()._build_batch_layout(*args, **kwargs)
         self._segments_by_rank = segments
         return segments, counts

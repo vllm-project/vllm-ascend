@@ -1,3 +1,4 @@
+# mypy: disable-error-code="arg-type, union-attr"
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa: E402
@@ -126,6 +127,7 @@ def mock_npu_rms_norm(monkeypatch):
     vllm_config.quant_config = None
     vllm_config.parallel_config.prefill_context_parallel_size = 1
     vllm_config.parallel_config.decode_context_parallel_size = 1
+    vllm_config.parallel_config.max_dcp_size = 1
     with set_current_vllm_config(vllm_config):
         yield
 
@@ -179,6 +181,7 @@ def runtime(config):
             decode_context_parallel_size=1,
             prefill_context_parallel_size=1,
             tensor_parallel_size=1,
+            max_dcp_size=1,
         ),
         speculative_config=None,
         kv_transfer_config=None,
@@ -547,6 +550,7 @@ def test_producer_dcp_resolves_layer_major_layout_and_allocates_unified_pool(run
     runtime.cache_config = CacheConfig(block_size=128)
     runtime.parallel_config.prefill_context_parallel_size = 2
     runtime.parallel_config.decode_context_parallel_size = 2
+    runtime.parallel_config.max_dcp_size = 2
     runtime.attention_config.backend = None
     runtime.model_config.hf_text_config.model_type = "deepseek_v41_text"
 
@@ -1998,7 +2002,9 @@ def test_v41_adaptive_real_initialization_gate(num_drafts, method):
             max_num_new_slots_for_drafting=0,
             parallel_drafting=False,
         ),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1, decode_context_parallel_size=1, max_dcp_size=1
+        ),
     )
     groups = [
         [

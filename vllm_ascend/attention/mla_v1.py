@@ -8,7 +8,7 @@ import torch.nn.functional as F
 import torch_npu
 from vllm.compilation import backends
 from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
+from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group, get_tensor_model_parallel_world_size
 from vllm.logger import logger
 from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.attention.mla_attention import (
@@ -107,6 +107,7 @@ from vllm_ascend.utils import (
     is_pd_decode_recompute_scheduler_enabled,
     maybe_trans_nz,
     speculator_uses_target_hidden_states,
+    vllm_version_is,
 )
 
 BUILD_METADATA_STEP_PREFILL = 0
@@ -1286,8 +1287,18 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.rotary_emb = kwargs["rotary_emb"]
         self.fused_qkv_a_proj = kwargs.get("fused_qkv_a_proj")
         self.q_proj = kwargs["q_proj"] if self.q_lora_rank is None else kwargs["q_b_proj"]
-        self.dcp_q_replicate_enabled = getattr(self.q_proj, "qrep_active", False) is True
-        self.q_projection_heads = num_heads * (self.q_proj.group_size if self.dcp_q_replicate_enabled else 1)
+        if vllm_version_is("0.36.0"):
+            self.dcp_q_replicate_enabled = getattr(self.q_proj, "qrep_active", False) is True
+            self.q_projection_heads = num_heads * (self.q_proj.group_size if self.dcp_q_replicate_enabled else 1)
+        else:
+            q_tp_size = getattr(self.q_proj, "tp_size", None)
+            self.dcp_q_replicate_enabled = (
+                isinstance(q_tp_size, int) and q_tp_size < get_tensor_model_parallel_world_size()
+            )
+            if self.dcp_q_replicate_enabled:
+                self.q_projection_heads = num_heads * (get_tensor_model_parallel_world_size() // q_tp_size)
+            else:
+                self.q_projection_heads = num_heads
         self.kv_b_proj = kwargs["kv_b_proj"]
         self.o_proj = kwargs["o_proj"]
         self.g_proj = kwargs.get("g_proj")
@@ -3743,7 +3754,11 @@ class AscendMLAImpl(MLAAttentionImpl):
             else projected_q[start : start + num_actual_prefill_tokens]
         ).view(-1, self.q_projection_heads, self.qk_head_dim)
         if self.dcp_q_replicate_enabled:
-            prefill_q = self.q_proj._local_view(prefill_q)
+            if vllm_version_is("0.36.0"):
+                prefill_q = self.q_proj._local_view(prefill_q)
+            else:
+                local_start = self.dcp_rank * self.num_heads
+                prefill_q = prefill_q[:, local_start : local_start + self.num_heads].contiguous()
         prefill_q_pe = prefill_q[..., self.qk_nope_head_dim :]
         prefill_q_nope = prefill_q[..., : self.qk_nope_head_dim]
         cos = attn_metadata.prefill.cos

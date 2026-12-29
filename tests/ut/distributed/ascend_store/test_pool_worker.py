@@ -1,3 +1,4 @@
+# mypy: disable-error-code="arg-type, assignment, attr-defined, index, list-item, method-assign, union-attr"
 #
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 #
@@ -313,6 +314,7 @@ def make_worker(
     config.parallel_config.tensor_parallel_size = tp_size
     config.parallel_config.prefill_context_parallel_size = pcp_size
     config.parallel_config.decode_context_parallel_size = dcp_size
+    config.parallel_config.max_dcp_size = dcp_size
     if pp_partition is not None:
         pcp_stride = tp_size * pcp_size
         config.parallel_config.pipeline_parallel_size = len(pp_partition)
@@ -1349,7 +1351,8 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
                     patch.object(torch.npu, "Event"),
                     patch.object(torch.npu, "current_stream"),
                     patch(
-                        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker.reset_attention_load_gate",
+                        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise."
+                        "pool_worker.reset_attention_load_gate",
                         reset_attention_load_gate,
                     ),
                 ):

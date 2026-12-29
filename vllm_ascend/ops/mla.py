@@ -37,6 +37,7 @@ from vllm.v1.attention.backend import AttentionMetadata  # type: ignore
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.projection_binding import MLA_PROJECTION_NAMES
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
+from vllm_ascend.utils import vllm_version_is
 
 
 class IndexerWrapper(nn.Module):
@@ -258,7 +259,11 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         else:
             ascend_indexer = None
         q_projection = mla_modules.q_b_proj if q_lora_rank is not None else mla_modules.q_proj
-        self.dcp_q_replicate_enabled = getattr(q_projection, "qrep_active", False) is True
+        if vllm_version_is("0.36.0"):
+            self.dcp_q_replicate_enabled = getattr(q_projection, "qrep_active", False) is True
+        else:
+            q_tp_size = getattr(q_projection, "tp_size", None)
+            self.dcp_q_replicate_enabled = isinstance(q_tp_size, int) and q_tp_size < self.tp_size
         if getattr(get_current_vllm_config(), "lora_config", None) is not None:
             # MLA and SFA decode use cached W_UK_T/W_UV instead of KV-B forward.
             # The adapter loader rejects only checkpoints containing this layer.

@@ -50,7 +50,11 @@ from vllm_ascend.distributed.pp_transport.pp_util import (
     configure_pp_topk_transport,
 )
 from vllm_ascend.ops.linear import AscendDCPGroupColumnParallelLinear
-from vllm_ascend.utils import is_mtp_layer, should_reuse_topk
+from vllm_ascend.utils import is_mtp_layer, should_reuse_topk, vllm_version_is
+
+if not vllm_version_is("0.36.0"):
+    from vllm.config import ParallelGroup  # type: ignore[import-not-found]
+    from vllm.distributed import get_tp_group  # type: ignore[import-not-found]
 
 
 def _should_skip_indexer_init(
@@ -138,28 +142,60 @@ def _deepseek_v2_mla_attention_init(
             prefix=f"{prefix}.kv_a_proj_with_mqa",
         )
 
-    dcp_q_replicate_enabled = use_dcp_q_replicate(vllm_config)
-    q_proj_cls = AscendDCPGroupColumnParallelLinear if dcp_q_replicate_enabled else ColumnParallelLinear
-    if self.q_lora_rank is not None:
-        self.q_a_layernorm = RMSNorm(
-            self.q_lora_rank,
-            eps=config.rms_norm_eps,
-        )
-        self.q_b_proj = q_proj_cls(
-            self.q_lora_rank,
-            self.num_heads * self.qk_head_dim,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.q_b_proj",
-        )
+    if vllm_version_is("0.36.0"):
+        dcp_q_replicate_enabled = use_dcp_q_replicate(vllm_config)
+        q_proj_cls = AscendDCPGroupColumnParallelLinear if dcp_q_replicate_enabled else ColumnParallelLinear
+        if self.q_lora_rank is not None:
+            self.q_a_layernorm = RMSNorm(
+                self.q_lora_rank,
+                eps=config.rms_norm_eps,
+            )
+            self.q_b_proj = q_proj_cls(
+                self.q_lora_rank,
+                self.num_heads * self.qk_head_dim,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.q_b_proj",
+            )
+        else:
+            self.q_proj = q_proj_cls(
+                proj_input_size,
+                self.num_heads * self.qk_head_dim,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.q_proj",
+            )
     else:
-        self.q_proj = q_proj_cls(
-            proj_input_size,
-            self.num_heads * self.qk_head_dim,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.q_proj",
-        )
+        q_group = get_tp_group(ParallelGroup.Q_PROJ)
+        dcp_q_replicate_enabled = use_dcp_q_replicate(vllm_config)
+        if dcp_q_replicate_enabled and q_group.world_size < tp_size:
+            q_tp_rank, q_tp_size = q_group.rank_in_group, q_group.world_size
+        else:
+            q_tp_rank = q_tp_size = None
+        if self.q_lora_rank is not None:
+            self.q_a_layernorm = RMSNorm(
+                self.q_lora_rank,
+                eps=config.rms_norm_eps,
+            )
+            self.q_b_proj = ColumnParallelLinear(
+                self.q_lora_rank,
+                self.num_heads * self.qk_head_dim,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.q_b_proj",
+                tp_rank=q_tp_rank,
+                tp_size=q_tp_size,
+            )
+        else:
+            self.q_proj = ColumnParallelLinear(
+                proj_input_size,
+                self.num_heads * self.qk_head_dim,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.q_proj",
+                tp_rank=q_tp_rank,
+                tp_size=q_tp_size,
+            )
 
     self.kv_a_layernorm = RMSNorm(
         self.kv_lora_rank,

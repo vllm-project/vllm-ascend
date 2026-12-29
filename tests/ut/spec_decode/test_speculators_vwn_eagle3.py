@@ -267,6 +267,8 @@ def _create_vllm_config_for_vwn(
     vllm_config.parallel_config.data_parallel_size = 1
     vllm_config.parallel_config.prefill_context_parallel_size = 1
     vllm_config.parallel_config.decode_context_parallel_size = 1
+    vllm_config.parallel_config.max_dcp_size = 1
+    vllm_config.parallel_config.for_group.return_value.tensor_parallel_size = 1
     vllm_config.parallel_config.enable_expert_parallel = False
 
     vllm_config.additional_config = None

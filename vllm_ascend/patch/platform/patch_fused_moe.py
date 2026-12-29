@@ -44,6 +44,7 @@ from vllm.platforms import current_platform
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.router.router_factory import create_ascend_fused_moe_router
+from vllm_ascend.utils import vllm_version_is
 
 _EPLB_ROUTER_ADAPTED = "_vllm_ascend_eplb_router_adapted"
 
@@ -58,10 +59,15 @@ class AscendNonGatedMoEConfig(FusedMoEConfig):
         except NotImplementedError as exc:
             # Upstream's final platform check rejects non-gated activations
             # before Ascend can select its supported ReLU-squared experts.
+            rejected_prefix = (
+                "is_act_and_mul=False is supported only for "
+                if vllm_version_is("0.36.0")
+                else "is_act_and_mul=False is not supported on "
+            )
             if (
                 current_platform.device_type != "npu"
                 or self.activation != MoEActivation.RELU2_NO_MUL
-                or not str(exc).startswith("is_act_and_mul=False is supported only for ")
+                or not str(exc).startswith(rejected_prefix)
             ):
                 raise
 

@@ -1,3 +1,4 @@
+# mypy: disable-error-code="arg-type, assignment, attr-defined, union-attr"
 import ast
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
@@ -67,7 +68,12 @@ def _make_runner():
     runner.vllm_config = SimpleNamespace(
         speculative_config=None,
         kv_transfer_config=None,
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            max_dcp_size=1,
+            _pcp_attention_auto=False,
+        ),
     )
     runner.max_num_tokens = 16
     runner.max_num_reqs = 16
@@ -989,7 +995,12 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     runner.compilation_config.static_forward_context = {}
     runner.compilation_config.mode = CompilationMode.NONE
     runner.req_states = Mock()
-    runner.parallel_config = SimpleNamespace(enable_batch_sharded_sampling=False)
+    runner.parallel_config = SimpleNamespace(
+        enable_batch_sharded_sampling=False,
+        _pcp_attention_auto=False,
+        decode_context_parallel_size=1,
+        decode_context_parallel_group_sizes={},
+    )
     runner.eplb = Mock(
         maybe_register_model=Mock(return_value=False), maybe_register_speculator=Mock(return_value=False)
     )
@@ -1006,7 +1017,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     )
     runner.is_first_pp_rank = True
     runner._draft_workspace_lane = object()
-    model = SimpleNamespace()
+    model = torch.nn.Module()
     allocated_bytes = 0
     profiling = False
     profile_count = 0

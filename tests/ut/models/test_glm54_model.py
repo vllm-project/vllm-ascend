@@ -1,3 +1,4 @@
+# mypy: disable-error-code="method-assign"
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
@@ -83,6 +84,7 @@ def config():
             data_parallel_size=1,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=1,
+            max_dcp_size=1,
             enable_expert_parallel=False,
             use_sequence_parallel_moe=False,
         ),

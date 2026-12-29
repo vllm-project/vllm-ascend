@@ -1,3 +1,4 @@
+# mypy: disable-error-code="arg-type"
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 
@@ -78,7 +79,9 @@ def _prefill_runner(
         ),
         speculative_config=speculative,
         cache_config=SimpleNamespace(enable_prefix_caching=prefix),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=cp, decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=cp, decode_context_parallel_size=1, max_dcp_size=1
+        ),
     )
     runner.model_config = SimpleNamespace(
         hf_text_config=SimpleNamespace(num_hidden_layers=78), enforce_eager=eager, dtype=torch.bfloat16
@@ -238,7 +241,7 @@ def test_worker_registers_draft_ownership_before_sfa_or_layerwise_connector_cons
     )
     worker.vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(method=method),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         kv_transfer_config=transfer,
         model_config=SimpleNamespace(enable_sleep_mode=False, hf_config=SimpleNamespace()),
     )
@@ -458,7 +461,7 @@ def test_resident_draft_is_counted_in_hbm_not_host_budget():
     runtime = SimpleNamespace(
         max_in_flight_tokens=1024,
         model_config=SimpleNamespace(max_model_len=1024),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         scheduler_config=SimpleNamespace(max_num_seqs=4),
     )
     device_page_bytes = draft.page_size_bytes + indexer.page_size_bytes

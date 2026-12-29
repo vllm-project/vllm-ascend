@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import traceback
+from collections.abc import Mapping
 from concurrent.futures import Future
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -253,9 +254,8 @@ class AscendDeferredStoreBackend(MooncakeEmbeddingStoreBackend):
             _, ref_count = self._pending_storages.get(storage_ptr, (storage, 0))
             budget_bytes = 0 if ref_count else storage.nbytes()
             if (
-                len(self._pending) >= self.max_pending_items
-                or self._pending_bytes + budget_bytes > self.max_pending_bytes
-            ):
+                self.max_pending_items is not None and len(self._pending) >= self.max_pending_items
+            ) or self._pending_bytes + budget_bytes > self.max_pending_bytes:
                 return False
             save = _DeferredSave(
                 identifier=identifier,
@@ -269,7 +269,7 @@ class AscendDeferredStoreBackend(MooncakeEmbeddingStoreBackend):
             self._pending_bytes += budget_bytes
         return True
 
-    def prepare_saves(self, identifiers: list[str]) -> dict[str, PreparedStoreSave]:
+    def prepare_store_saves(self, identifiers: list[str]) -> dict[str, PreparedStoreSave]:
         """Claim admitted outputs for shared staging without waiting for Store I/O."""
         prepared = {}
         with self._pending_lock:
@@ -287,6 +287,13 @@ class AscendDeferredStoreBackend(MooncakeEmbeddingStoreBackend):
                     save.state = _SaveState.PREPARED
                     prepared[identifier] = PreparedStoreSave(identifier, save.pool_key, tensor, save)
         return prepared
+
+    if not vllm_version_is("0.36.0"):
+
+        def prepare_saves(self, expected_tensors: Mapping[str, object]) -> None:
+            """Reap finished PUTs and select this step's outputs for publication."""
+            self.reap()
+            self._step_candidates = set(expected_tensors)
 
     def submit_prepared_batch(
         self,

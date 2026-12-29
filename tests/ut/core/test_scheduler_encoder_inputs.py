@@ -246,6 +246,8 @@ def _mooncake_consumer() -> tuple[AscendECMooncakeConnector, AscendECMooncakeSch
         consumer._released = {}
         consumer._request_users = {}
         consumer._push_users = {}
+        consumer._store_loading = None
+        consumer._store_lookup_client = None
     consumer._failed_saves = set()
     consumer._store_candidates = []
     consumer._cross_encoder_cache = False

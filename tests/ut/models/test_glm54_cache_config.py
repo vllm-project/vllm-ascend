@@ -1,3 +1,4 @@
+# mypy: disable-error-code="arg-type, call-arg"
 # SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import replace
@@ -82,7 +83,7 @@ def make_config(layout=KVCacheLayout.LBNHC):
         model_config=SimpleNamespace(hf_config=text, hf_text_config=text, max_model_len=1024),
         attention_config=SimpleNamespace(hisparse_config=None),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         cache_config=SimpleNamespace(
             enable_prefix_caching=False,
             num_gpu_blocks_override=None,
@@ -615,7 +616,7 @@ def make_hisparse_config(specs, model_type="glm_loop_text"):
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),
         compilation_config=SimpleNamespace(
             static_forward_context={name: SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64) for name in specs}
@@ -680,6 +681,7 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_sto
             pipeline_parallel_size=1,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=1,
+            max_dcp_size=1,
             world_size=2,
             nnodes_within_dp=1,
             distributed_executor_backend="mp",
@@ -786,7 +788,9 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
     }
     config.attention_config = SimpleNamespace(hisparse_config=HiSparseConfig())
     config.model_config.max_model_len = 1048576 if push else 33792
-    config.parallel_config = SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1)
+    config.parallel_config = SimpleNamespace(
+        decode_context_parallel_size=1, prefill_context_parallel_size=1, max_dcp_size=1
+    )
     config.scheduler_config.max_num_batched_tokens = 2048
     config.max_in_flight_tokens = 2048
     config.model_config.hf_text_config = SimpleNamespace(model_type=model_type, index_topk=2048)

@@ -302,18 +302,22 @@ def test_model_get_dispatches_while_normal_transfer_waits_for_pool():
     worker._producer_memory = pool
     worker._buffer_device = "cpu"
     worker._producer_pushes = AscendProducerPushManager()
-    worker._bind_push_source = lambda tensor, key: worker._producer_pushes.bind_source(key, tensor, None)
-    worker._reserve_remote = lambda spec: [
-        {
-            "ready": True,
-            "cached": False,
-            "cancelled": False,
-            "write": True,
-            "nbytes": 32,
-            "dst_session": "peer",
-            "dst_ptr": 1234,
-        }
-    ]
+    worker._bind_push_source = (  # type: ignore[method-assign, assignment]
+        lambda tensor, key: worker._producer_pushes.bind_source(key, tensor, None)  # type: ignore[assignment]
+    )
+    remote_shard = {
+        "ready": True,
+        "cached": False,
+        "cancelled": False,
+        "write": True,
+        "nbytes": 32,
+        "dst_session": "peer",
+        "dst_ptr": 1234,
+    }
+    if vllm_version_is("0.36.0"):
+        worker._reserve_remote = lambda spec: [dict(remote_shard)]
+    else:
+        worker._reserve_remote_many = lambda specs, **kwargs: [[dict(remote_shard)] for _ in specs]
     worker._notify_completions = MagicMock()
     worker._run_fanout = lambda tasks, on_submit: [task() for task in tasks]
     source = torch.arange(8, dtype=torch.float32).view(2, 4)

@@ -25,11 +25,14 @@ AscendMergedColumnParallelLinear, AscendMergedColumnParallelLinear,
 AscendRowParallelLinear and AscendColumnParallelLinear.
 """
 
+from typing import Any
+
 import torch
 import torch.nn as nn
 from torch.nn.parameter import Parameter
 from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import divide, get_tensor_model_parallel_rank
+from vllm.distributed.parallel_state import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.linear import (  # noqa
     WEIGHT_LOADER_V2_SUPPORTED,
     ColumnParallelLinear,
@@ -58,8 +61,12 @@ from vllm_ascend.utils import (
     _should_trans_nz,
     is_internal_npu_format,
     maybe_trans_nz,
+    vllm_version_is,
 )
 from vllm_ascend.weight_switch import WeightSwitchGatherSpec, WeightSwitchMixin
+
+if not vllm_version_is("0.36.0"):
+    from vllm.distributed.parallel_state import get_tp_group_override  # type: ignore[import-not-found]
 
 
 def unquantized_gemm(
@@ -226,9 +233,20 @@ class AscendQKVParallelLinear(QKVParallelLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
         v_head_size: int | None = None,
+        parallel_group: Any = None,
     ):
         self.v_head_size = v_head_size if v_head_size is not None else head_size
-        self.custom_op, _, tp_size = get_parallel_op(disable_tp, prefix, self, "column")
+        group_tp_rank = group_tp_size = None
+        if parallel_group is not None and not disable_tp:
+            if not vllm_version_is("0.36.0"):
+                group = get_tp_group_override(parallel_group)
+                if group is not None:
+                    group_tp_rank, group_tp_size = group.rank_in_group, group.world_size
+        if group_tp_size is not None:
+            self.custom_op = None
+            self.tp_rank, tp_size = group_tp_rank, group_tp_size
+        else:
+            self.custom_op, _, tp_size = get_parallel_op(disable_tp, prefix, self, "column")
         # TODO(realliujiaxu): Replace the initialization code below with super().__init__ after
         # linear of vllm supports custom comm group
         self.hidden_size = hidden_size
@@ -252,19 +270,36 @@ class AscendQKVParallelLinear(QKVParallelLinear):
             self.num_kv_heads * self.head_size * tp_size,  # k_proj
             self.num_kv_heads * self.head_size * tp_size,  # v_proj
         ]
-        AscendColumnParallelLinear.__init__(
-            self,
-            input_size=input_size,
-            output_size=output_size,
-            bias=bias,
-            gather_output=False,
-            skip_bias_add=skip_bias_add,
-            params_dtype=params_dtype,
-            quant_config=quant_config,
-            prefix=prefix,
-            return_bias=return_bias,
-            disable_tp=disable_tp,
-        )
+        if group_tp_size is not None:
+            AscendColumnParallelLinear.__init__(
+                self,
+                input_size=input_size,
+                output_size=output_size,
+                bias=bias,
+                gather_output=False,
+                skip_bias_add=skip_bias_add,
+                params_dtype=params_dtype,
+                quant_config=quant_config,
+                prefix=prefix,
+                return_bias=return_bias,
+                disable_tp=disable_tp,
+                tp_rank=group_tp_rank,
+                tp_size=group_tp_size,
+            )
+        else:
+            AscendColumnParallelLinear.__init__(
+                self,
+                input_size=input_size,
+                output_size=output_size,
+                bias=bias,
+                gather_output=False,
+                skip_bias_add=skip_bias_add,
+                params_dtype=params_dtype,
+                quant_config=quant_config,
+                prefix=prefix,
+                return_bias=return_bias,
+                disable_tp=disable_tp,
+            )
         # vLLM #63752: custom allocation bypasses the stacked initializer.
         self.loaded_shard_ids: dict[str, set[str | int]] = {}
 
@@ -512,9 +547,19 @@ class AscendColumnParallelLinear(ColumnParallelLinear):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        tp_rank: int | None = None,
+        tp_size: int | None = None,
     ):
         #
-        self.custom_op, self.tp_rank, self.tp_size = get_parallel_op(disable_tp, prefix, self, "column")
+        if tp_rank is not None or tp_size is not None:
+            self.custom_op = None
+            if disable_tp:
+                self.tp_rank, self.tp_size = 0, 1
+            else:
+                self.tp_rank = tp_rank if tp_rank is not None else get_tensor_model_parallel_rank()
+                self.tp_size = tp_size if tp_size is not None else get_tensor_model_parallel_world_size()
+        else:
+            self.custom_op, self.tp_rank, self.tp_size = get_parallel_op(disable_tp, prefix, self, "column")
         # TODO(realliujiaxu): Replace the initialization code below with super().__init__ after
         # linear of vllm supports custom comm group
         self.input_size_per_partition = input_size
@@ -573,6 +618,7 @@ class AscendColumnParallelLinear(ColumnParallelLinear):
             )
         else:
             self.register_parameter("bias", None)
+        self.update_param_tp_status()
 
         if self.custom_op is not None:
             self.custom_op.update_attrs()

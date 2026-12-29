@@ -1,3 +1,4 @@
+# mypy: disable-error-code="arg-type, attr-defined, operator, type-var, union-attr"
 # SPDX-License-Identifier: Apache-2.0
 """MiniMax-M3 indexer pages must follow the kernel block table."""
 
@@ -118,6 +119,7 @@ def _config(tp, max_len):
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
+            max_dcp_size=1,
             prefill_context_parallel_size=1,
             tensor_parallel_size=tp,
             cp_kv_cache_interleave_size=128,

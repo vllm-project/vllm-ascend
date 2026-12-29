@@ -127,6 +127,7 @@ from vllm_ascend.utils import (
     setup_ascend_local_comm_res,
     shared_expert_tp_enable,
     speculator_uses_target_hidden_states,
+    vllm_version_is,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
 
@@ -1503,11 +1504,16 @@ class NPUWorker(GPUWorker):
             group_config = copy.copy(group_config)
             group_config.engram_config = None
         with set_current_vllm_config(group_config):
+            decode_context_parallel_size = (
+                self.parallel_config.decode_context_parallel_size
+                if vllm_version_is("0.36.0")
+                else self.parallel_config.max_dcp_size
+            )
             ensure_model_parallel_initialized(
                 self.parallel_config.tensor_parallel_size,
                 self.parallel_config.pipeline_parallel_size,
                 self.parallel_config.prefill_context_parallel_size,
-                self.parallel_config.decode_context_parallel_size,
+                decode_context_parallel_size,
             )
         init_ascend_model_parallel(self.parallel_config, self.vllm_config.engram_config)
         ensure_ec_transfer_initialized(self.vllm_config)

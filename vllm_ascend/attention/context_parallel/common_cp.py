@@ -7,7 +7,10 @@ from vllm.distributed import get_dcp_group, get_pcp_group, get_tp_group
 from vllm.logger import logger
 
 import vllm_ascend.ops.triton.dcp.dcp_a2a  # noqa: F401
-from vllm_ascend.utils import enable_sfa
+from vllm_ascend.utils import enable_sfa, vllm_version_is
+
+if not vllm_version_is("0.36.0"):
+    from vllm.config import ParallelGroup  # type: ignore[import-not-found]
 
 
 def get_cp_max_num_reqs(vllm_config: Any) -> int:
@@ -24,6 +27,9 @@ def use_dcp_q_replicate(vllm_config) -> bool:
         if envs.is_set("VLLM_DCP_Q_REPLICATE")
         else bool(getattr(parallel, "dcp_q_replicate", False))
     )
+    if not vllm_version_is("0.36.0"):
+        q_tp_size = parallel.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
+        requested = requested or q_tp_size < parallel.tensor_parallel_size
     if not requested or parallel.decode_context_parallel_size <= 1 or parallel.prefill_context_parallel_size > 1:
         return False
     if enable_sfa(vllm_config):

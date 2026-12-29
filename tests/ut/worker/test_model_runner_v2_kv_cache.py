@@ -53,7 +53,7 @@ def test_initialize_kv_cache_preserves_target_mapping(mode):
 
     runner = MagicMock(is_encoder_decoder=False, max_model_len=64, speculator=speculator, device=torch.device("cpu"))
     runner.parallel_config = SimpleNamespace(
-        cp_kv_cache_interleave_size=1, use_ubatching=False, decode_context_parallel_size=1
+        cp_kv_cache_interleave_size=1, use_ubatching=False, decode_context_parallel_size=1, max_dcp_size=1
     )
     runner.vllm_config.parallel_config = runner.parallel_config
     runner.vllm_config.speculative_config = spec
@@ -236,6 +236,7 @@ def test_dispatch_pads_only_non_pcp_eager(mode, pcp_size, expected_num_tokens):
         parallel_config=SimpleNamespace(
             pcp_shard_decode_requests=False,
             prefill_context_parallel_size=pcp_size,
+            max_dcp_size=1,
         ),
     )
     manager = SimpleNamespace(vllm_config=config)
@@ -263,6 +264,7 @@ def test_dispatch_preserves_sharded_pcp_request_count():
         parallel_config=SimpleNamespace(
             pcp_shard_decode_requests=True,
             prefill_context_parallel_size=2,
+            max_dcp_size=1,
         ),
     )
     manager = SimpleNamespace(vllm_config=config)

@@ -321,7 +321,7 @@ class AscendProducerMemoryPool(ProducerMemoryPool):
         for future in futures:
             future.add_done_callback(completed)
 
-    def poison(self) -> None:
+    def poison(self, staged: StagedSources | None = None) -> None:
         """Prevent slab reuse and wake allocation waiters after uncertain I/O."""
         with self._space_available:
             self._poisoned = True

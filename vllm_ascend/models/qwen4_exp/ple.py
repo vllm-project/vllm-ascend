@@ -43,6 +43,7 @@ from vllm_ascend.ops.triton_ple import (
     ple_conv_prefill,
     ple_conv_spec,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 class _AscendPLECheckpointExporter(MambaPrefillCheckpointExporter):
@@ -415,30 +416,46 @@ class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMet
         # Rank 0 owns all its replicated rows. If it sends every row without
         # padding, the all-gather cannot shrink on any rank.
         first_rank = segments[0]
-        if first_rank[-1].rank_local_batch_slice.stop == context.local_num_tokens and all(
-            s.num_tokens <= width for s in first_rank
-        ):
+        if vllm_version_is("0.36.0"):
+            rank_zero_full = first_rank[-1].rank_local_batch_slice.stop == context.local_num_tokens and all(
+                s.num_tokens <= width for s in first_rank
+            )
+        else:
+            rank_zero_full = sum(s.length for s in first_rank) == context.local_num_tokens and all(
+                s.length <= width for s in first_rank
+            )
+        if rank_zero_full:
             return super()._attach_pcp(metadata, context)
+
+        # Index [old request windows, rank-major gathered tails]. A window
+        # can span several short chunks, but never crosses a request boundary.
+        starts = context.global_batch.query_start_loc_np
 
         # Only a segment's last W inputs can occur in a later window. Keep
         # the first copy of replicated tokens, just like hidden_restore_idx.
         send_rows: list[list[int]] = [[] for _ in segments]
         owners: dict[int, tuple[int, int]] = {}
         for rank, chunks in enumerate(segments):
+            rank_local_row = 0
             for chunk in chunks:
-                start, end = chunk.global_batch_slice.start, chunk.global_batch_slice.stop
+                if vllm_version_is("0.36.0"):
+                    start, end = chunk.global_batch_slice.start, chunk.global_batch_slice.stop
+                    rank_local_start = chunk.rank_local_batch_slice.start
+                    segment_rows = chunk.num_tokens
+                else:
+                    start = int(starts[chunk.request_index]) + chunk.offset
+                    end = start + chunk.length
+                    rank_local_start = rank_local_row
+                    segment_rows = chunk.length
+                rank_local_row += segment_rows
                 for row in range(max(start, end - width), end):
                     if row not in owners:
                         owners[row] = (rank, len(send_rows[rank]))
-                        send_rows[rank].append(chunk.rank_local_batch_slice.start + row - start)
+                        send_rows[rank].append(rank_local_start + row - start)
 
         stride = max(map(len, send_rows))
         if not stride or stride >= context.local_num_tokens:
             return super()._attach_pcp(metadata, context)
-
-        # Index [old request windows, rank-major gathered tails]. A window
-        # can span several short chunks, but never crosses a request boundary.
-        starts = context.global_batch.query_start_loc_np
 
         def window(req, end):
             start = int(starts[req])
@@ -454,12 +471,22 @@ class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMet
         local = segments[self.pcp_rank]
         send = send_rows[self.pcp_rank]
         windows = [window(req, int(starts[req + 1])) for req in range(num_reqs)]
-        windows.extend(window(s.global_batch_req_idx, s.global_batch_slice.start) for s in local)
+        if vllm_version_is("0.36.0"):
+            windows.extend(window(s.global_batch_req_idx, s.global_batch_slice.start) for s in local)
+        else:
+            windows.extend(window(s.request_index, int(starts[s.request_index]) + s.offset) for s in local)
         metadata.pcp_send_rows = async_tensor_h2d(send + [0] * (stride - len(send)), device=self.device)
         metadata.pcp_window_rows = async_tensor_h2d(windows, device=self.device)
 
         # Segment history follows the final request windows, leaving slot 0 for nulls.
-        requests = async_tensor_h2d([s.global_batch_req_idx for s in local], device=self.device)
+        if vllm_version_is("0.36.0"):
+            requests = async_tensor_h2d([s.global_batch_req_idx for s in local], device=self.device)
+            local_stops = [0] + [s.rank_local_batch_slice.stop for s in local]
+        else:
+            requests = async_tensor_h2d([s.request_index for s in local], device=self.device)
+            local_stops = [0]
+            for s in local:
+                local_stops.append(local_stops[-1] + s.length)
         valid = metadata.state_indices_tensor.index_select(0, requests) != NULL_BLOCK_ID
         slots = torch.arange(num_reqs, len(windows), device=self.device, dtype=torch.int32)
         metadata.pcp_local = replace(
@@ -469,9 +496,7 @@ class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMet
             num_prefill_tokens=context.local_num_tokens,
             state_indices_tensor=torch.where(valid, slots, NULL_BLOCK_ID),
             has_initial_states_p=valid,
-            query_start_loc_p=async_tensor_h2d(
-                [0] + [s.rank_local_batch_slice.stop for s in local], device=self.device, dtype=torch.int32
-            ),
+            query_start_loc_p=async_tensor_h2d(local_stops, device=self.device, dtype=torch.int32),
         )
         return metadata
 

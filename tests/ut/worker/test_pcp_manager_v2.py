@@ -1,3 +1,4 @@
+# mypy: disable-error-code="assignment"
 # Adapt from https://github.com/vllm-project/vllm/blob/main/vllm/v1/worker/gpu/model_runner.py
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
@@ -45,6 +46,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import states as states_module
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
@@ -61,6 +63,9 @@ from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import AutoR
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
     AscendTargetDependentARSpeculator,
 )
+
+if not vllm_version_is("0.36.0"):
+    from vllm.v1.attention.ops.pcp import segment_token_ids  # type: ignore[import-not-found]
 
 
 def _input_batch_fields(batch):
@@ -164,7 +169,11 @@ def _make_policy_batch(counts, prefilling, *, computed=10):
     batch.positions.copy_(
         torch.from_numpy(np.concatenate([np.arange(n) + start for start, n in zip(computed, counts, strict=True)]))
     )
-    return AscendInputBatch(**_input_batch_fields(batch), seq_lens_np=counts + computed, attn_state="global-state")
+    return AscendInputBatch(
+        **_input_batch_fields(batch),
+        seq_lens_np=counts + computed,
+        attn_state="global-state",  # type: ignore[arg-type]
+    )
 
 
 def _cpu_block_tables(slot_dtype=torch.int64, capacity=64):
@@ -227,7 +236,10 @@ def test_dcp_prefill_matches_upstream_pcp_partition(length):
         assert manager.get_num_tokens_for_dispatch(*inputs) == peak
         with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
             local = _partition_batch(manager, batch)
-        rows = [i for _, start, size in pcp._iter_rank_chunks(rank, *inputs) for i in range(start, start + size)]
+        if vllm_version_is("0.36.0"):
+            rows = [i for _, start, size in pcp._iter_rank_chunks(rank, *inputs) for i in range(start, start + size)]
+        else:
+            rows = segment_token_ids(pcp._partition_queries(*inputs)[rank], batch.query_start_loc_np).tolist()
         assert local.num_tokens_after_padding == peak
         assert local.num_tokens == len(rows)
         torch.testing.assert_close(local.input_ids[: local.num_tokens], batch.input_ids[rows])
@@ -302,10 +314,10 @@ def test_kpool_decode_capture_permutations_are_refreshed_by_partition(rank, quer
     builder._pcp_gather_indices = torch.empty(64, dtype=torch.int64)
     captured = builder._attach_pcp_permutation(SimpleNamespace(pcp_context=captured)).pcp_context
     assert captured.global_batch.num_tokens == 3 * query_len
-    assert captured.padded_gather_idx.numel() == 4 * query_len
+    assert captured.padded_gather_idx.numel() == 4 * query_len  # type: ignore[union-attr]
     # The global capacity is capped at three requests, so rank padding must
     # never index a fourth request, even during capture.
-    assert int(captured.padded_gather_idx.max()) < 3 * query_len
+    assert int(captured.padded_gather_idx.max()) < 3 * query_len  # type: ignore[union-attr]
     with (
         patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu),
         patch("vllm_ascend.worker.v2.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu),
@@ -313,7 +325,7 @@ def test_kpool_decode_capture_permutations_are_refreshed_by_partition(rank, quer
         local = manager.partition_batch(
             batch, BatchExecutionDescriptor(CUDAGraphMode.FULL, 2 * query_len, 2, query_len)
         )
-    assert captured.hidden_restore_idx.data_ptr() == manager._hidden_restore_idx.data_ptr()
+    assert captured.hidden_restore_idx.data_ptr() == manager._hidden_restore_idx.data_ptr()  # type: ignore[union-attr]
     live = replace(
         captured,
         global_batch=batch,
@@ -321,8 +333,10 @@ def test_kpool_decode_capture_permutations_are_refreshed_by_partition(rank, quer
         padded_gather_idx=manager._padded_gather_idx,
     )
     metadata = builder._attach_pcp_permutation(SimpleNamespace(pcp_context=live))
-    assert captured.padded_gather_idx.data_ptr() == metadata.pcp_context.padded_gather_idx.data_ptr()
-    assert captured.padded_gather_idx.data_ptr() != manager._padded_gather_idx.data_ptr()
+    assert captured.padded_gather_idx.data_ptr() == (  # type: ignore[union-attr]
+        metadata.pcp_context.padded_gather_idx.data_ptr()
+    )
+    assert captured.padded_gather_idx.data_ptr() != manager._padded_gather_idx.data_ptr()  # type: ignore[union-attr]
     expected_mapping = torch.cat(
         [
             torch.arange(query_len),
@@ -470,7 +484,7 @@ def _make_global_pcp_batch():
     return AscendInputBatch(
         **_input_batch_fields(base_batch),
         seq_lens_np=np.array([18], dtype=np.int32),
-        attn_state="global-attn-state",
+        attn_state="global-attn-state",  # type: ignore[arg-type]
     )
 
 
@@ -1109,7 +1123,7 @@ class TestPCPSampling(TestCase):
                     # Target and draft have the same physical PCP group in every case.
                     speculator = speculator_cls.__new__(speculator_cls)
                     speculator.vllm_config = config
-                    speculator.draft_attn_layer_names = {"draft.attn"}
+                    speculator.draft_attn_layer_names = {"draft.attn"}  # type: ignore[attr-defined]
                     manager.set_speculator(speculator)
                 batch = _make_policy_batch([1] * 6, [False] * 6)
                 request_ids = batch.req_ids.copy()
@@ -1240,7 +1254,7 @@ def test_sharded_dummy_and_replay_share_the_restore_buffer():
 
     torch.testing.assert_close(capture.hidden_restore_idx, torch.arange(4))
     manager._hidden_restore_idx = torch.tensor([2, 0])
-    manager._pad_hidden_restore_idx(SimpleNamespace(num_tokens=2, num_tokens_after_padding=4))
+    manager._pad_hidden_restore_idx(SimpleNamespace(num_tokens=2, num_tokens_after_padding=4))  # type: ignore[arg-type]
 
     assert capture.hidden_restore_idx.data_ptr() == manager._hidden_restore_idx.data_ptr()
     torch.testing.assert_close(capture.hidden_restore_idx, torch.tensor([2, 0, 0, 0]))
@@ -1397,7 +1411,7 @@ def _hook_manager() -> AscendPCPManager:
 @pytest.mark.parametrize("use_sampling_batch", [True, False])
 def test_prepare_draft_prefill_accepts_unpadded_sampling_batch(use_sampling_batch: bool) -> None:
     manager = _hook_manager()
-    manager._global_batch = object()
+    manager._global_batch = object()  # type: ignore[assignment]
     manager._sampling_global_batch = object()
     batch = manager._sampling_global_batch if use_sampling_batch else object()
     input_ids = torch.arange(4)
@@ -1528,8 +1542,10 @@ def test_draft_prefill_capture_accepts_draft_slot_mappings(dcp_size: int, num_re
     manager._gathered_kv_slot_mappings = torch.full((1, 32), 5, dtype=torch.int64)
     state = AscendModelState.__new__(AscendModelState)
     state.pcp_manager = manager
-    state.prepare_attn = lambda batch, _mode, tables, slots, groups, _kv, for_capture: (
-        manager.build_attention_context(batch, tables, slots) if manager.is_target_attn_groups(groups) else None
+    state.prepare_attn = (  # type: ignore[method-assign, misc, assignment]
+        lambda batch, _mode, tables, slots, groups, _kv, for_capture: (  # type: ignore[misc]
+            manager.build_attention_context(batch, tables, slots) if manager.is_target_attn_groups(groups) else None
+        )
     )
     target_attn_groups = [[SimpleNamespace(layer_names=["target.attn"])]]
     target_input_buffers = AscendInputBuffers(max_num_reqs=4, max_num_tokens=16, device=torch.device("cpu"))
@@ -1604,8 +1620,8 @@ def test_pcp_global_table_uses_attention_group_mapping(kernel_block_size):
 
     expected = (raw.unsqueeze(-1) * factor + torch.arange(factor, dtype=torch.int32)).flatten(1)
     torch.testing.assert_close(view.global_block_tables[0], expected)
-    torch.testing.assert_close(view.global_block_table_num_blocks[0], counts[0] * factor)
-    torch.testing.assert_close(view.global_block_table_num_blocks[1], counts[1])
+    torch.testing.assert_close(view.global_block_table_num_blocks[0], counts[0] * factor)  # type: ignore[index]
+    torch.testing.assert_close(view.global_block_table_num_blocks[1], counts[1])  # type: ignore[index]
     torch.testing.assert_close(context.global_block_tables[0], raw)
     torch.testing.assert_close(context.global_block_table_num_blocks, counts)
     if factor == 1:

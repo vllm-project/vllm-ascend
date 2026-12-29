@@ -14,6 +14,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from vllm_ascend.utils import vllm_version_is
+
+if not vllm_version_is("0.36.0") and "vllm.platforms.rocm" not in sys.modules:
+    # Upstream vLLM main imports the ROCm-only `on_gfx950` predicate at module
+    # load in `vllm/models/kimi_k3/amd/ops/attn_res.py`, which the Kimi-K3
+    # adapter reaches through `vllm.models.kimi_k3.amd.linear`. Importing
+    # `vllm.platforms.rocm` probes the local GPU architecture through
+    # `torch.cuda`, which fails on Ascend. Load the real platform module once
+    # with a non-ROCm architecture result so its predicates stay False and
+    # later imports reuse the cached module.
+    # TODO: remove this preload once upstream makes the `on_gfx950` import lazy
+    # inside its ROCm launch path (upstream vllm#70999 introduced it).
+    import torch
+
+    with patch.object(torch.cuda, "get_device_properties", return_value=SimpleNamespace(gcnArchName="")):
+        import vllm.platforms.rocm  # noqa: F401
+
 # ----------------------------------------------------------------------------------
 # This module manage the patch for vllm. There are two folders in this module:
 # - platform: contains the patches applied before worker starts. It's called by

@@ -42,6 +42,12 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
     def __init__(self, vllm_config: Any) -> None:
         """Initialize asynchronous GET admission budgets and request waiters."""
         super().__init__(vllm_config)
+        if not vllm_version_is("0.36.0"):
+            # Ascend schedules its own asynchronous Store GETs; keep upstream
+            # from dispatching a second StoreLoadScheduler for the same loads.
+            # TODO: remove this override once Ascend's async Store GET uses
+            # upstream's ECAsyncLoadScheduler interface instead of its own.
+            self._store_loading = None
         ec_config = vllm_config.ec_transfer_config
         assert ec_config is not None
         extra = ec_config.ec_connector_extra_config

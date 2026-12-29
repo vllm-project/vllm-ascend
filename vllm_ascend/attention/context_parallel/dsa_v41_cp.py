@@ -34,6 +34,7 @@ from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 
 
@@ -155,17 +156,35 @@ def build_v41_pcp_c2_metadata(
     rank_send_rows = []
     for peer_segments in rank_segments:
         global_to_local_rows = {}
-        for segment in peer_segments:
-            req_idx = segment.global_batch_req_idx
-            chunk_start_row = segment.global_batch_slice.start
-            chunk_end_row = min(segment.global_batch_slice.stop, batch.num_tokens)
-            if chunk_end_row <= chunk_start_row:
-                continue
-            ring_tail_start_row = max(
-                chunk_start_row, min(int(query_start_rows[req_idx + 1]), batch.num_tokens) - STATE_RING_ROWS
-            )
-            for global_row in {*range(ring_tail_start_row, chunk_end_row), chunk_end_row - 1}:
-                global_to_local_rows[global_row] = segment.rank_local_batch_slice.start + global_row - chunk_start_row
+        if vllm_version_is("0.36.0"):
+            for segment in peer_segments:
+                req_idx = segment.global_batch_req_idx
+                chunk_start_row = segment.global_batch_slice.start
+                chunk_end_row = min(segment.global_batch_slice.stop, batch.num_tokens)
+                if chunk_end_row <= chunk_start_row:
+                    continue
+                ring_tail_start_row = max(
+                    chunk_start_row, min(int(query_start_rows[req_idx + 1]), batch.num_tokens) - STATE_RING_ROWS
+                )
+                for global_row in {*range(ring_tail_start_row, chunk_end_row), chunk_end_row - 1}:
+                    global_to_local_rows[global_row] = (
+                        segment.rank_local_batch_slice.start + global_row - chunk_start_row
+                    )
+        else:
+            rank_local_row = 0
+            for segment in peer_segments:
+                req_idx = segment.request_index
+                chunk_start_row = int(query_start_rows[req_idx]) + segment.offset
+                chunk_end_row = min(chunk_start_row + segment.length, batch.num_tokens)
+                rank_local_start = rank_local_row
+                rank_local_row += segment.length
+                if chunk_end_row <= chunk_start_row:
+                    continue
+                ring_tail_start_row = max(
+                    chunk_start_row, min(int(query_start_rows[req_idx + 1]), batch.num_tokens) - STATE_RING_ROWS
+                )
+                for global_row in {*range(ring_tail_start_row, chunk_end_row), chunk_end_row - 1}:
+                    global_to_local_rows[global_row] = rank_local_start + global_row - chunk_start_row
         rank_send_rows.append(sorted(global_to_local_rows.items()))
     num_send_rows = max(1, min_send_rows, *(len(rows) for rows in rank_send_rows))
     global_to_gathered_rows: dict[int, int] = {}
@@ -175,7 +194,11 @@ def build_v41_pcp_c2_metadata(
             global_to_gathered_rows.setdefault(global_row, peer_rank * num_send_rows + send_row_idx)
     prev_token_row_indices = []
     for segment in rank_segments[rank]:
-        req_idx, chunk_start_row = segment.global_batch_req_idx, segment.global_batch_slice.start
+        if vllm_version_is("0.36.0"):
+            req_idx, chunk_start_row = segment.global_batch_req_idx, segment.global_batch_slice.start
+        else:
+            req_idx = segment.request_index
+            chunk_start_row = int(query_start_rows[req_idx]) + segment.offset
         # CPU lengths can be optimistic after draft rejection. The pooling
         # kernel uses the exact device start to decide whether it needs this row.
         prev_token_row_indices.append(

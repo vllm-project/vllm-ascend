@@ -37,7 +37,11 @@ def test_factory_allows_nongated_relu2_on_npu():
     router = _Router()
     original_factory = MagicMock(return_value=SimpleNamespace(router=router))
     platform = SimpleNamespace(
-        device_type="npu", is_cuda_alike=lambda: False, is_xpu=lambda: False, is_cpu=lambda: False
+        device_type="npu",
+        is_cuda_alike=lambda: False,
+        is_xpu=lambda: False,
+        is_cpu=lambda: False,
+        supports_non_gated_moe=lambda: False,
     )
     config_kwargs = dict(
         num_experts=4,

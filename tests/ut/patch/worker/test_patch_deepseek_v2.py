@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config import ParallelConfig
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2ForCausalLM, DeepseekV2Model
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu.pp_utils import PPHandler
@@ -59,9 +60,18 @@ def test_mla_constructor_preserves_decode_mask_flag(monkeypatch, non_causal):
     monkeypatch.setattr(patch_deepseek_v2, "MultiHeadLatentAttentionWrapper", wrapper)
     options = {} if non_causal is None else {"non_causal_multi_token_decode": non_causal}
     attention = torch.nn.Module()
+    if vllm_version_is("0.36.0"):
+        parallel_config = SimpleNamespace(decode_context_parallel_size=1)
+    else:
+        parallel_config = ParallelConfig(decode_context_parallel_size=1)
+        monkeypatch.setattr(
+            patch_deepseek_v2,
+            "get_tp_group",
+            lambda group=None: SimpleNamespace(world_size=1, rank_in_group=0),
+        )
     patch_deepseek_v2._deepseek_v2_mla_attention_init(
         attention,
-        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(decode_context_parallel_size=1)),
+        vllm_config=SimpleNamespace(parallel_config=parallel_config),
         config=_config(rms_norm_eps=1e-5, rope_parameters={"rope_type": "default"}),
         hidden_size=32,
         num_heads=4,

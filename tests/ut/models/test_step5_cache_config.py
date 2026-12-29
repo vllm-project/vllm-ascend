@@ -152,7 +152,7 @@ def _planned_groups() -> list[KVCacheGroupSpec]:
 def _vllm_config(max_model_len: int = 8192, num_gpu_blocks_override: int | None = None):
     return SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=max_model_len),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         max_in_flight_tokens=8192,
         cache_config=SimpleNamespace(
             num_gpu_blocks_override=num_gpu_blocks_override,
@@ -374,7 +374,7 @@ def test_builder_pool_bytes_keeps_default_layout_without_step5_aux_layers() -> N
 def test_step5_builder_characterization() -> None:
     vllm_config = _planner_vllm_config()
     vllm_config.model_config.supports_kv_cache_grouping = False
-    vllm_config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
+    vllm_config.parallel_config = SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1)
     vllm_config.scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=False)
     vllm_config.cache_config.get_resolved_kv_cache_layout = lambda: SimpleNamespace(
         is_layer_compact=True, is_block_compact=True, is_block_outermost=False

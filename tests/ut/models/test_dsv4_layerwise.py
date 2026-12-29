@@ -1,3 +1,4 @@
+# mypy: disable-error-code="assignment, operator, union-attr, var-annotated"
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import replace
@@ -49,6 +50,7 @@ def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, i
             pipeline_parallel_size=1,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=1,
+            max_dcp_size=1,
             tensor_parallel_size=1,
         ),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
@@ -221,7 +223,9 @@ def test_push_from_rotating_a5_to_resident_peer_preserves_indexer_bytes(monkeypa
         worker = object.__new__(MooncakePushConnectorWorker)
         worker.kv_cache_config = plan
         worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
-        worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1))
+        worker.vllm_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1, max_dcp_size=1)
+        )
         worker.tp_rank = worker.pcp_rank = 0
         worker.tp_size = worker.pcp_size = worker.dcp_size = 1
         worker.block_size = 32

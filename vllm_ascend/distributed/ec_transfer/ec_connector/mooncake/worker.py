@@ -342,7 +342,10 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         )
 
         producer_memory = cast(AscendProducerMemoryPool, self._producer_memory)
-        namespace, max_items, max_bytes, read_bytes = self._store_config
+        if vllm_version_is("0.36.0"):
+            namespace, max_items, max_bytes, read_bytes = self._store_config
+        else:
+            namespace, max_items, max_bytes, read_bytes, _ = self._store_config
         ensure_mooncake_store_imported()
         use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
         use_independent_store = use_store_independent_te()
@@ -368,11 +371,19 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             if staging is None:
                 raise RuntimeError("Producer staging slab is unavailable")
             store_client.bind_staging_buffer(staging)
+            if vllm_version_is("0.36.0"):
+                return AscendDeferredStoreBackend(
+                    store_client,
+                    namespace,
+                    max_pending_items=max_items,
+                    max_pending_bytes=max_bytes,
+                )
             return AscendDeferredStoreBackend(
                 store_client,
                 namespace,
                 max_pending_items=max_items,
                 max_pending_bytes=max_bytes,
+                max_put_pool_bytes=self._max_put_pool_bytes,
             )
         except BaseException:
             store_client.close()
@@ -709,7 +720,8 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         deferred_store = cast(AscendDeferredStoreBackend, self._output_store)
         prepared: dict[str, PreparedStoreSave] = {}
         try:
-            prepared.update(deferred_store.prepare_saves(list(dict.fromkeys(push.spec.mm_hash for push in pushes))))
+            hashes = list(dict.fromkeys(push.spec.mm_hash for push in pushes))
+            prepared.update(deferred_store.prepare_store_saves(hashes))
             # The wave planner deduplicates by the active topology's identity.
             sources = [*ordered_pushes, *(push for push in pushes if push.spec.mm_hash in prepared)]
             self._push_source_waves(sources, ready, prepared)

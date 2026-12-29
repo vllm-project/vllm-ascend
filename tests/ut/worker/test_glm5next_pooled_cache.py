@@ -1,3 +1,4 @@
+# mypy: disable-error-code="call-arg"
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU tests for GLM-Next unified pooled cache views."""
@@ -46,6 +47,7 @@ def _make_config(model_type: str | None = "glm5_next_text"):
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
+            max_dcp_size=1,
             prefill_context_parallel_size=1,
         ),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),

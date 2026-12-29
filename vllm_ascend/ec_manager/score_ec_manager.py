@@ -249,7 +249,9 @@ class ScoreEncoderCacheManager(EncoderCacheManager):
 
         return True
 
-    def get_cached_num_encoder_embeds(self, request: Request, input_id: int) -> int | None:
+    def get_cached_num_encoder_embeds(
+        self, request: Request, input_id: int, *, include_pending: bool = False
+    ) -> int | None:
         """Return the stored count for a cache hit in either tier.
 
         CPU-only entries are also reusable, via promotion or temporary device

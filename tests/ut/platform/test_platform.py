@@ -1,3 +1,4 @@
+# mypy: disable-error-code="arg-type, method-assign"
 import argparse
 import importlib
 import logging
@@ -138,6 +139,7 @@ def _dcp_kv_transfer_config(
         attention_config=SimpleNamespace(hisparse_config=None),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=dcp_size,
+            max_dcp_size=dcp_size,
             pipeline_parallel_size=1,
             cp_kv_cache_interleave_size=1 if interleave is None else interleave,
             dcp_kv_cache_interleave_size=legacy_interleave,
@@ -263,6 +265,7 @@ def test_kimi_hybrid_pd_preserves_explicit_kernel_interleave(block_size, interle
         cache_config=CacheConfig(block_size=block_size, cache_dtype="fp8"),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=8,
+            max_dcp_size=8,
             cp_kv_cache_interleave_size=interleave,
             dcp_kv_cache_interleave_size=1,
             _allow_auto_resolve_cp_interleave_size=False,
@@ -338,6 +341,7 @@ def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
         cache_config=cache_config,
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=8,
+            max_dcp_size=8,
             cp_kv_cache_interleave_size=1,
             dcp_kv_cache_interleave_size=1,
             _allow_auto_resolve_cp_interleave_size=True,

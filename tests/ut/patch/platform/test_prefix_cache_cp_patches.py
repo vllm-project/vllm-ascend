@@ -1,3 +1,4 @@
+# mypy: disable-error-code="arg-type, call-arg"
 # SPDX-License-Identifier: Apache-2.0
 
 import math
@@ -216,7 +217,7 @@ def test_disabled_prefix_cache_preserves_private_tail_allocation(with_private_ta
                 enable_prefix_caching=False, block_size=full.block_size, prefix_match_unit=None
             ),
             kv_transfer_config=None,
-            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         ),
     )
     # The physical nine-row ring must not enlarge logical scheduling units.
@@ -578,6 +579,7 @@ def _make_vllm_config(
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=dcp,
+            max_dcp_size=dcp,
         ),
         kv_transfer_config=None,
     )
@@ -1042,7 +1044,7 @@ def test_kimi_k3_gqa_mixed_groups_use_expected_physical_layout() -> None:
         cache_config=cache_config,
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k3")),
         attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
     )
     planned = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(
         vllm_config, groups, num_blocks=expected_num_blocks
@@ -1143,7 +1145,7 @@ def test_deepseek_v4_main_restores_ascend_shared_tuple_planner(monkeypatch) -> N
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(prefix_cache_retention_interval=None),
         model_config=SimpleNamespace(max_model_len=4096, hf_config=SimpleNamespace(model_type="deepseek_v4")),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         max_in_flight_tokens=1,
         attention_config=SimpleNamespace(hisparse_config=None),
     )
@@ -1330,7 +1332,7 @@ def test_deepseek_v4_admission_matches_generic_divisor_accounting() -> None:
             max_model_len=4096,
             hf_config=SimpleNamespace(model_type="deepseek_v4"),
         ),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         max_in_flight_tokens=1,
         attention_config=SimpleNamespace(hisparse_config=None),
     )
@@ -1742,7 +1744,7 @@ def test_native_draft_physical_pool_cannot_overwrite_target_or_state(dcp, layout
         cache_config=CacheConfig(block_size=4, num_gpu_blocks_override=num_blocks_override),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k3")),
         attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp, max_dcp_size=dcp),
     )
     config.cache_config.kv_cache_layout = layout
     bytes_per_block = AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(config, groups)

@@ -1,3 +1,4 @@
+# mypy: disable-error-code="arg-type"
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MLA DSpark compatibility tests; these do not claim PD inference coverage."""
@@ -17,6 +18,7 @@ from vllm_ascend.models import register_model
 from vllm_ascend.models.glm5_dspark import Glm5DSparkForCausalLM, Glm5DSparkMLAAttention, Glm5DSparkModel
 from vllm_ascend.patch.platform import patch_speculative_config
 from vllm_ascend.patch.worker import patch_deepseek_v2
+from vllm_ascend.utils import vllm_version_is
 
 
 def test_registered_glm_draft_uses_glm_module(monkeypatch):
@@ -71,6 +73,12 @@ def test_mla_cache_spec_matches_bidirectional_query_metadata(monkeypatch):
         monkeypatch.setattr(patch_deepseek_v2, name, lambda *args, **kwargs: nn.Identity())
     monkeypatch.setattr(patch_deepseek_v2, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(patch_deepseek_v2, "get_rope", lambda *args, **kwargs: nn.Identity())
+    if not vllm_version_is("0.36.0"):
+        monkeypatch.setattr(
+            patch_deepseek_v2,
+            "get_tp_group",
+            lambda *args, **kwargs: SimpleNamespace(world_size=1, rank_in_group=0),
+        )
     # Exercise the real patched constructor. Mock only device-dependent
     # components so an unsupported keyword cannot be hidden by the test.
     with patch.object(
@@ -79,7 +87,14 @@ def test_mla_cache_spec_matches_bidirectional_query_metadata(monkeypatch):
         Glm5DSparkMLAAttention.__init__(
             model,
             vllm_config=SimpleNamespace(
-                cache_config=object(), parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+                cache_config=object(),
+                parallel_config=SimpleNamespace(
+                    decode_context_parallel_size=1,
+                    max_dcp_size=1,
+                    prefill_context_parallel_size=1,
+                    tensor_parallel_size=1,
+                    for_group=lambda *_: SimpleNamespace(tensor_parallel_size=1),
+                ),
             ),
             config=config,
             prefix="draft.layers.0.self_attn",
