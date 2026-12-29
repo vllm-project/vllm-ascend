@@ -34,10 +34,7 @@ def can_use_gate_up_swiglu(x: torch.Tensor, weight: torch.Tensor) -> bool:
     pairs_per_block = (pairs_per_block + 15) // 16 * 16
     if pairs_per_block > _MAX_PAIRS_PER_BLOCK:
         return False
-    for tensor in (x, weight):
-        if tensor.dtype != torch.bfloat16 or not tensor.is_contiguous():
-            return False
-    return True
+    return all(tensor.dtype == torch.bfloat16 and tensor.is_contiguous() for tensor in (x, weight))
 
 
 def gate_up_swiglu(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:

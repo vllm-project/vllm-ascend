@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import torch
-
 from vllm_ascend.ops.gate_up_swiglu import can_use_gate_up_swiglu
 
 
