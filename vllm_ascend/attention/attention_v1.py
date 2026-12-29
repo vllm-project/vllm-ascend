@@ -51,6 +51,7 @@ from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
     _select_seq_lens,
+    apply_prefill_as_decode_mask,
     is_pcp_enabled,
     needs_layer_aware_fia_graph_replay,
     notify_kv_cache_written,
@@ -146,9 +147,21 @@ class AscendAttentionBackend(AttentionBackend):
         # get_impl_cls can run without a config context (unit tests call it
         # bare); no config means the QFA INT8 scheme is not enabled, so fall back to
         # the default impl.
-        if is_qfa_int8_kv_quant(get_current_vllm_config_or_none()):
+        config = get_current_vllm_config_or_none()
+        if is_qfa_int8_kv_quant(config):
             from vllm_ascend.attention.attention_int8_gqa import AscendQFA3Int8Impl
 
+            if (
+                config is not None
+                and is_pcp_enabled(config)
+                and config.parallel_config.prefill_context_parallel_size == 2
+            ):
+                from vllm_ascend.ascend_config import get_ascend_config
+
+                if get_ascend_config().enable_qfa_pcp2_fusion:
+                    from vllm_ascend.attention.qfa_pcp import PCP2QFAInt8Impl
+
+                    return PCP2QFAInt8Impl
             return AscendQFA3Int8Impl
         return AscendAttentionBackendImpl
 
@@ -292,6 +305,7 @@ class AscendMetadata:
     pcp_local_num_input_tokens: int | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     pcp_partitioned: bool = False
+    pcp_prefill_only: bool = False
 
 
 class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
@@ -481,6 +495,15 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         )
         if common_attn_metadata.pcp_partitioned:
             self._finalize_pcp_metadata(attn_metadata, common_attn_metadata.slot_mapping)
+            # Classify the global requests, including last-token recomputes. Local query counts
+            # can differ across PCP ranks and cannot determine a collective branch.
+            if self.pcp_size == 2 and is_qfa_int8_kv_quant(self.vllm_config):
+                batch = getattr(common_attn_metadata.pcp_context, "global_batch", None)
+                if batch is not None and not batch.is_dummy and batch.num_reqs > 0:
+                    phases = apply_prefill_as_decode_mask(
+                        batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None)
+                    )
+                    attn_metadata.pcp_prefill_only = bool(phases[: batch.num_reqs].all())
         return attn_metadata
 
     def _finalize_pcp_metadata(
