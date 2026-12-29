@@ -1,0 +1,12 @@
+pr: 29196
+entries:
+  - category: feature
+    text: >-
+      Users can now run GLM-5.4 with `--pipeline-parallel-size` greater than 1:
+      `VLLM_PP_LAYER_PARTITION` cuts the model's loop layers across pipeline
+      stages (for example `26,28,28,24` on 4 stages or
+      `14,12,14,14,14,14,12,12` on 8), and `additional_config.overlap_loop_stages`
+      overlaps consecutive microbatches on the stages that share the loop.
+      Stages that share the loop need `--tensor-parallel-size 1` and
+      `--enforce-eager`; HiSparse and multimodal inputs still need
+      `--pipeline-parallel-size 1`.
