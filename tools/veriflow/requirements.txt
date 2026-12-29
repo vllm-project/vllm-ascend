@@ -1,0 +1,6 @@
+pyyaml
+requests
+# evalscope accuracy tool + per-benchmark extras (bfcl_v3 / ifeval adapters);
+# datasets/pyarrow/modelscope arrive transitively via evalscope
+evalscope
+evalscope[ifeval]

@@ -1,0 +1,370 @@
+# Veriflow 项目配置 —— evalscope 27 数据集精度 + 性能目录。
+#
+# === 指标寻址（criteria） ===
+# 精度（`evalscope` 工具）：`<task>.score`（总分，0-1）、`<task>.num`、
+# `<task>.<MetricName>`（如 gsm8k.AverageAccuracy —— 大驼峰与 snake_case
+# 均可）、`<task>.<MetricName>.<subset>`（分子集得分），另有评测期性能
+# 指标（`<task>.latency_mean`、`<task>.n_samples` 等；ttft/tpot 仅流式
+# 运行有）。
+# 性能（`evalscope_perf` 工具）：扁平规范名（output_throughput、
+# total_throughput、request_throughput、mean_ttft_ms、mean_tpot_ms、
+# mean_itl_ms、avg_latency_s、completed、failed_requests、duration_s
+# 等），也支持 `<dataset>.<metric>` 寻址。
+#
+# === 裁判（judge） ===
+# 打分需要 LLM 裁判的数据集（hle：`llm`、RealWorldQA：`llm_recall`、
+# tau2_bench 的用户模拟器）需要裁判端点 —— 在对应测试用例上用
+# `evalscope_args: {judge_strategy: ..., judge_model_args: '...'}` 配置
+# （evalscope CLI flag 原样透传）。其余数据集用的 `auto` 策略无需裁判。
+#
+# 运行：
+#   python3 run_veriflow.py -c evalscope_benchmarks --list
+#   python3 run_veriflow.py -c evalscope_benchmarks --dry-run
+#   # gsm8k 精度+性能冒烟对（小模型，CPU 友好）：
+#   python3 run_veriflow.py -c evalscope_benchmarks --test-case acc-gsm8k --limit 8
+#   python3 run_veriflow.py -c evalscope_benchmarks --test-case perf-gsm8k
+#   # 完整目录（一个服务、全部数据集 —— 耗时长！）：
+#   ./run_veriflow.sh evalscope_benchmarks
+
+name: evalscope_benchmarks
+description: "evalscope 27-dataset accuracy catalog + evalscope perf flow (24 ported from the benchmarks project + piqa/race-high/mbpp_plus)"
+
+# === 模型定义 ===
+models:
+  Qwen:
+    path: /mnt/d/models/Qwen3-0.6B
+    served_model_name: Qwen      # 需与 evalscope --model 传入的一致
+    trust_remote_code: true
+
+# === 数据集/任务定义（27 个 evalscope 数据集 + 1 个 perf 语料） ===
+# 任务名（evalscope --datasets 值）取自工具无关的 `dataset_name` 字段；未设置时
+# 默认等于数据集键名，因此键名=任务名的数据集无需再写（只有 hmmt_nov_2025
+# 这种键名≠任务名的需要显式指定）。每个数据集只写与公共块不同的参数 —— 三级
+# 覆盖（深层逐键优先）：顶层 `evalscope:` 公共块 < 数据集级 `evalscope_args:`
+# < 用例级 `evalscope_args:`。
+datasets:
+  # ---- 数学 / 推理 ----
+  gsm8k:
+    # benchmarks 项目对 128k 上下文模型用 max_tokens 64000；这里的冒烟模型
+    # （Qwen，max_model_len 4096）给不了 —— vllm 会拒绝 prompt+max_tokens
+    # 超过 max_model_len 的请求。2048 给 Qwen 的 <think> 推理留足空间（512
+    # 会在推理中途截断、答案出不来）；换更大模型时调大 max_tokens（以及
+    # vllm 的 max_model_len）。
+    evalscope_args:
+      eval_batch_size: 3            # CPU 冒烟例外（公共默认 10）
+      generation_config: {max_tokens: 2048, timeout: 900}
+  aime25:
+    evalscope_args: {generation_config: {max_tokens: 100000}}
+  aime26:
+    evalscope_args:
+      eval_batch_size: 1            # 长生成串行例外（公共默认 10）
+      generation_config: {max_tokens: 64000, timeout: 6000}
+  hmmt_nov_2025:                              # HMMT 2025 年 11 月赛（evalscope 任务名：hmmt25）
+    dataset_name: hmmt25
+    evalscope_args: {generation_config: {max_tokens: 131072, timeout: 1800}}
+  math_500:
+    evalscope_args:
+      dataset_args: {trust_remote_code: true}
+      generation_config: {max_tokens: 128000, temperature: 0.0}
+  math_vista:                                 # 多模态
+    evalscope_args:
+      dataset_args: {eval_split: testmini}
+      generation_config: {max_tokens: 81920, retries: 2, retry_interval: 20, stream: false, timeout: 3600, top_k: 20}
+
+  # ---- 知识 / 考试 ----
+  ceval:
+    evalscope_args: {generation_config: {max_tokens: 100000, temperature: 0.0}}
+  mmlu_pro:
+    evalscope_args: {generation_config: {max_tokens: 131072, timeout: 1800}}
+  gpqa_diamond:
+    evalscope_args: {generation_config: {max_tokens: 131072, timeout: 6000}}
+  super_gpqa:
+    evalscope_args:
+      dataset_args: {eval_split: train}
+      generation_config: {max_tokens: 64000, timeout: 3600}
+  piqa:                                       # 物理常识二选一（0-shot 单选、无 CoT，合规回答就一个
+    # 字母；2048 连冒烟模型的 <think> 也够，推理型模型按需调大）
+    evalscope_args: {generation_config: {max_tokens: 2048, temperature: 0.0}}
+  race_high:                                  # 英语阅读理解·高中子集（evalscope 任务名：race，子集
+    # high；内置 3-shot CoT 单选）。3-shot 提示自带 3 篇短文、提示较长 ——
+    # 4096 上下文的冒烟模型可能拒收部分请求，真实模型（大 max_model_len）无碍。
+    dataset_name: race
+    evalscope_args:
+      dataset_args:
+        subset_list: [high]
+      generation_config: {max_tokens: 2048, temperature: 0.0}
+
+  # ---- 指令遵循 ----
+  ifeval:
+    # 数据源钉死 Google 官方仓库（evalscope 注册表默认 opencompass/ifeval；两仓库
+    # 的 ifeval_input_data.jsonl 内容逐字节相同，仅来源不同）。已存在的
+    # datasets/ifeval/ 会 shadow 本 repo id —— 重新下载需删除该目录或
+    # --download-dataset ifeval --force。
+    modelscope_dataset_id: google/IFEval
+    evalscope_args: {generation_config: {max_tokens: 131072}}
+  ifbench:
+    evalscope_args:
+      dataset_args: {trust_remote_code: true}
+      generation_config: {max_tokens: 128000, temperature: 0.0}
+
+  # ---- 代码 ----
+  humaneval:
+    evalscope_args: {generation_config: {max_tokens: 128000, n: 1, timeout: 12000}}
+  mbpp_plus:                                  # MBPP 强化版：代码生成 + 执行测试用例判分（主指标
+    # pass@1）。评分会【执行】模型生成的代码：默认在 evalscope 进程本地直接
+    # 跑，建议开沙箱（见 acc-mbpp-plus 用例的 evalscope_args.sandbox，需
+    # Docker + ms_enclave）。
+    evalscope_args: {generation_config: {max_tokens: 2048, temperature: 0.0}}
+  livecodebench_v6:                           # evalscope 任务名：live_code_bench，子集 v6
+    dataset_name: live_code_bench
+    evalscope_args:
+      dataset_args: {subset_list: [v6]}
+      generation_config: {max_tokens: 65536, stream: false, timeout: 3600}
+
+  # ---- 长上下文 ----
+  longbench_v2:
+    evalscope_args:
+      generation_config: {max_tokens: 15000, stream: false}
+      dataset_args: {subset_list: ["short", "medium"]}
+
+
+  # ---- 多模态 / VQA / OCR ----
+  real_world_qa:                              # 多模态；裁判：llm_recall（见文件头）
+    evalscope_args:
+      dataset_args:
+        prompt_template: 'Read the picture and solve the following problem step by step.The last line of your response should be of the form "ANSWER: [ANSWER]" (without quotes) where [ANSWER] is the answer to the problem.{question}Remember to put your answer on its own line at the end in the form "ANSWER: [ANSWER]" (without quotes) where [ANSWER] is the answer to the problem, and you do not need to use a \boxed command.'
+      generation_config: {max_tokens: 81920, min_p: 0.0, presence_probability: 1.5, repetition_penalty: 1.0, stream: false, timeout: 3600, top_k: 20}
+  mmmu:                                       # 多模态
+    evalscope_args:
+      dataset_args: {eval_split: validation}
+      generation_config: {max_tokens: 131072, retries: 2, retry_interval: 20, stream: false, timeout: 3600}
+  mmmu_pro:                                   # 多模态
+    evalscope_args: {generation_config: {max_tokens: 4096, temperature: 0.0, timeout: 6000, top_p: 1.0}}
+  ocr_bench:                                  # 多模态
+    evalscope_args:
+      dataset_args: {eval_split: test}
+      generation_config: {max_tokens: 81920, retries: 2, retry_interval: 20, stream: false, temperature: 0.6, timeout: 3600, top_k: 20}
+  simplevqa:                                  # 多模态（evalscope 任务名：simple_vqa）
+    dataset_name: simple_vqa
+    evalscope_args: {generation_config: {max_tokens: 81920, min_p: 0.0, presence_probability: 1.5, repetition_penalty: 1.0, stream: false, timeout: 3600, top_k: 20}}
+
+  # ---- 高难 / 其他 ----
+  hle:                                        # Humanity's Last Exam；裁判：llm（见文件头）
+    evalscope_args:
+      dataset_args:
+        extra_params: {include_multi_modal: false}
+      generation_config: {max_tokens: 128000, temperature: 0.0}
+  tau2_bench:                                 # 需要用户模拟器端点（见下方 dataset_args.extra_params）
+    evalscope_args:
+      dataset_args:
+        subset_list: [airline, retail, telecom]
+        # 运行 tau2_bench 前填入真实的用户模拟器端点。
+        extra_params:
+          user_model: "glm-5.1"
+          api_key: "EMPTY"
+          api_base: "http://100.100.135.166:9012/v1"
+          generation_config: {temperature: 0.7}
+      generation_config: {max_tokens: 128000, temperature: 0.0}
+
+  # ---- perf 语料（test_tool: evalscope_perf） ----
+  # `openqa` 插件逐行读 JSONL 的 {"question": ...}；`custom` 读纯文本行。
+  # dataset_path 工具无关：
+  #   - 普通 .jsonl/.txt 语料文件 -> 原样使用；
+  #   - raw store 目录（datasets/gsm8k）+ dataset_subset/dataset_split ->
+  #     派生成 JSONL 放 repo 外缓存（~/.cache/veriflow/perf），与精度
+  #     运行加载的是同一份原始文件。
+  gsm8k_perf:
+    evalscope_perf_dataset: openqa
+    dataset_path: datasets/gsm8k            # raw store（自动下载）
+    dataset_subset: main
+    dataset_split: test
+    # max_tokens 256 让 CPU 冒烟跑得快；真实模型按需调大。
+    evalscope_perf_args: {max_tokens: 256}
+
+# === 节点 ===
+nodes:
+  local:
+    host: localhost
+
+# === vLLM serve 默认参数 ===
+vllm:
+  host: 0.0.0.0
+  port: 8000
+  served_model_name: Qwen
+  trust_remote_code: true
+  max_model_len: 4096          # 按 0.6B 冒烟模型设置；真实模型按需调大
+  max_num_seqs: 16
+
+# === evalscope 公共参数（datasets / test_cases 级 evalscope_args: 块逐键覆盖） ===
+# 与数据集/用例级 `evalscope_args:` 块同 schema —— 每个键都是 evalscope eval
+# 命令的参数（generation_config / dataset_args 结构化，其余为普通 CLI
+# flag）。三级逐键深合并：本公共块 < 数据集级 `evalscope_args:` < 用例级
+# `evalscope_args:`（用例 `extra` 兜底，块优先）。
+evalscope:
+  eval_batch_size: 10
+  generation_config: {retries: 5, retry_interval: 10, stream: true, temperature: 1.0, timeout: 600, top_p: 0.95}
+
+# === 测试用例 ===
+# 前两个是 gsm8k 精度+性能冒烟对（小模型、CPU 友好）；其余覆盖目录中
+# 每个数据集。serve 签名相同的连续单机用例复用运行中的服务（模型只
+# 加载一次）。用例可加自己的 `evalscope_args:` 块（键同公共块）按用例
+# 覆盖 evalscope 参数 —— 最深层逐键优先。
+# 默认：node=local、spec_method=baseline（下面省略）；tool_timeout 默认
+# 0=不限时 —— 需封顶时按用例设正数。
+test_cases:
+  # ---- gsm8k 精度（evalscope eval，openai_api） ----
+  - name: acc-gsm8k
+    model: Qwen
+    test_tool: evalscope
+    dataset: gsm8k
+    # 完整 gsm8k = 1319 条；快速冒烟用 CLI 的 --limit 8。
+    criteria:
+      - metric: gsm8k.score
+        op: ">="
+        value: 0.2
+        description: "gsm8k overall score >= 0.2 (Qwen reference ~0.3-0.6)"
+
+  # ---- gsm8k 性能（evalscope perf） ----
+  - name: perf-gsm8k
+    model: Qwen
+    test_tool: evalscope_perf
+    dataset: gsm8k_perf
+    evalscope_perf_args:
+      parallel: 2
+      number: 8
+    criteria:
+      - metric: completed
+        op: ">="
+        value: 7
+        description: "at least 7/8 perf requests succeed"
+      - metric: output_throughput
+        op: ">"
+        value: 0
+        description: "nonzero output throughput"
+
+  # ---- 其余精度目录（用 --test-case 选择） ----
+  - name: acc-aime25
+    model: Qwen
+    test_tool: evalscope
+    dataset: aime25
+    criteria: [{metric: aime25.score, op: ">=", value: 0.0}]
+  - name: acc-aime26
+    model: Qwen
+    test_tool: evalscope
+    dataset: aime26
+    criteria: [{metric: aime26.score, op: ">=", value: 0.0}]
+  - name: acc-hmmt25
+    model: Qwen
+    test_tool: evalscope
+    dataset: hmmt_nov_2025
+    criteria: [{metric: hmmt25.score, op: ">=", value: 0.0}]
+  - name: acc-math500
+    model: Qwen
+    test_tool: evalscope
+    dataset: math_500
+    criteria: [{metric: math_500.score, op: ">=", value: 0.0}]
+  - name: acc-math-vista
+    model: Qwen
+    test_tool: evalscope
+    dataset: math_vista
+    criteria: [{metric: math_vista.score, op: ">=", value: 0.0}]
+  - name: acc-ceval
+    model: Qwen
+    test_tool: evalscope
+    dataset: ceval
+    criteria: [{metric: ceval.score, op: ">=", value: 0.0}]
+  - name: acc-mmlu-pro
+    model: Qwen
+    test_tool: evalscope
+    dataset: mmlu_pro
+    criteria: [{metric: mmlu_pro.score, op: ">=", value: 0.0}]
+  - name: acc-gpqa-diamond
+    model: Qwen
+    test_tool: evalscope
+    dataset: gpqa_diamond
+    criteria: [{metric: gpqa_diamond.score, op: ">=", value: 0.0}]
+  - name: acc-super-gpqa
+    model: Qwen
+    test_tool: evalscope
+    dataset: super_gpqa
+    criteria: [{metric: super_gpqa.score, op: ">=", value: 0.0}]
+  - name: acc-piqa
+    model: Qwen
+    test_tool: evalscope
+    dataset: piqa
+    criteria: [{metric: piqa.score, op: ">=", value: 0.0}]
+  - name: acc-race-high
+    model: Qwen
+    test_tool: evalscope
+    dataset: race_high
+    criteria: [{metric: race.score, op: ">=", value: 0.0}]
+  - name: acc-ifeval
+    model: Qwen
+    test_tool: evalscope
+    dataset: ifeval
+    criteria: [{metric: ifeval.score, op: ">=", value: 0.0}]
+  - name: acc-ifbench
+    model: Qwen
+    test_tool: evalscope
+    dataset: ifbench
+    criteria: [{metric: ifbench.score, op: ">=", value: 0.0}]
+  - name: acc-humaneval
+    model: Qwen
+    test_tool: evalscope
+    dataset: humaneval
+    criteria: [{metric: humaneval.score, op: ">=", value: 0.0}]
+  - name: acc-mbpp-plus
+    model: Qwen
+    test_tool: evalscope
+    dataset: mbpp_plus
+    # 评分会执行生成的代码：开沙箱更安全（需 Docker + pip install ms_enclave，
+    # evalscope 的沙箱引擎；当前 WSL venv 未装 ms_enclave，装上即可用）。
+    # 去掉本 evalscope_args 块则在 evalscope 进程本地直接执行（不安全）。
+    evalscope_args:
+      sandbox: '{"enabled": true, "engine": "docker"}'
+    criteria: [{metric: mbpp_plus.score, op: ">=", value: 0.0}]
+  - name: acc-livecodebench-v6
+    model: Qwen
+    test_tool: evalscope
+    dataset: livecodebench_v6
+    criteria: [{metric: live_code_bench.score, op: ">=", value: 0.0}]
+  - name: acc-longbench-v2
+    model: Qwen
+    test_tool: evalscope
+    dataset: longbench_v2
+    criteria: [{metric: longbench_v2.score, op: ">=", value: 0.0}]
+  - name: acc-realworldqa
+    model: Qwen
+    test_tool: evalscope
+    dataset: real_world_qa
+    criteria: [{metric: real_world_qa.score, op: ">=", value: 0.0}]
+  - name: acc-mmmu
+    model: Qwen
+    test_tool: evalscope
+    dataset: mmmu
+    criteria: [{metric: mmmu.score, op: ">=", value: 0.0}]
+  - name: acc-mmmu-pro
+    model: Qwen
+    test_tool: evalscope
+    dataset: mmmu_pro
+    criteria: [{metric: mmmu_pro.score, op: ">=", value: 0.0}]
+  - name: acc-ocr-bench
+    model: Qwen
+    test_tool: evalscope
+    dataset: ocr_bench
+    criteria: [{metric: ocr_bench.score, op: ">=", value: 0.0}]
+  - name: acc-simplevqa
+    model: Qwen
+    test_tool: evalscope
+    dataset: simplevqa
+    criteria: [{metric: simple_vqa.score, op: ">=", value: 0.0}]
+  - name: acc-hle
+    model: Qwen
+    test_tool: evalscope
+    dataset: hle
+    criteria: [{metric: hle.score, op: ">=", value: 0.0}]
+  - name: acc-tau2-bench
+    model: Qwen
+    test_tool: evalscope
+    dataset: tau2_bench
+    criteria: [{metric: tau2_bench.score, op: ">=", value: 0.0}]

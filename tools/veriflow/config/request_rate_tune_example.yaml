@@ -1,0 +1,133 @@
+# =============================================================================
+# Request rate 自动寻优示例（request_rate: tune_max）
+#
+# 场景：性能用例不指定并发数，而是让 veriflow 自动寻找能满足该用例全部
+# 验收准则的【最大 request rate】（vllm bench serve --request-rate，开环
+# 压测、不加并发上限），寻优完成后再按用例配置的 prompt 数跑正式测试。
+#
+# 寻优算法（三阶段，实现见 veriflow/request_rate_tuner.py）：
+#   1. 小探针搜索：从默认 rate（8/s）开始，每次探测跑 PROBE_NUM_PROMPTS(64)
+#      条请求，不满足 → 降低 rate（减半），满足 → 增大 rate（倍增），先括定
+#      "最大通过 rate / 最小失败 rate" 边界；再粗二分，直到边界间隔 <
+#      FULL_SCALE_INTERVAL_THRESHOLD(2.0)；
+#   2. 全量确认：改用真实 prompt 数（用例正式测试的条数，>64 时才进入本
+#      阶段）在当前最佳 rate 复测——小探针确认的 rate 在更长开环运行下会
+#      积压更深的队列，可能通过不了正式测试；若失败则回灌（失败值记为
+#      上界）并继续以全量 prompt 数向下搜索，直到找到全量通过的 rate；
+#   3. 精细二分：以真实 prompt 数在边界内二分，直到两次寻优的 rate 间隔
+#      < 门槛(0.2)；结果取"以真实 prompt 数确认通过"的最大 rate；
+#      若一路降到下限(0.05/s)仍无通过，该用例直接 FAIL（探测历史保留在
+#      <用例>/rate_tune/probe_NNN/）。
+#   每次探测（以及正式测试）前都会静默等待：轮询服务端 /metrics 直到
+#   running/waiting 请求数归零（残留排空），超时(900s)后告警放行。
+#
+# 可调参数（模块级变量，直接改 veriflow/request_rate_tuner.py）：
+#   DEFAULT_REQUEST_RATE = 8.0         # 寻优起始 rate
+#   RATE_INTERVAL_THRESHOLD = 0.2      # 停止寻优的间隔门槛
+#   PROBE_NUM_PROMPTS = 64             # 小探针的 prompt 数
+#   FULL_SCALE_INTERVAL_THRESHOLD = 2.0 # 边界间隔低于此值即切换到真实 prompt 数
+#   MIN_REQUEST_RATE = 0.05            # 寻优下限（低于即放弃，用例 FAIL）
+#   MAX_PROBES = 16                    # 探测次数上限
+#
+# 寻优结果复用：serve 配置（vllm 参数）+ 负载形状（数据集/输入输出长度等
+# bench 参数）+ criteria + 确认规模完全相同的后续用例，直接复用前面寻到的
+# rate，不重复探测（下例 tune-random-reuse 即演示复用）。确认规模 =
+# max(最终 prompt 数, 探测条数 64)：不超过 64 的条数归入同一桶，仅 prompt
+# 数不同的两个用例（如 64 与 32）互相复用不变；更大的条数（如 100、1000）
+# 单独成键——更长开环运行积压更深队列，仅按 64 条确认的 rate 不能冒充
+# 1000 条的结果。
+#
+# 报告：总览表新增"请求速率"列；用例详情含"请求速率: X/s（auto-tuned /
+# reused ...）"；case_result.json 的 raw.request_rate_history 记录每次探测。
+#
+# 运行：
+#   python3 run_veriflow.py -c request_rate_tune_example --dry-run   # 预览命令
+#   ./run_veriflow.sh request_rate_tune_example                      # 实际运行
+#
+# 说明：本示例用 CPU 冒烟模型（Qwen3-0.6B）+ 轻量负载（128/16 长度）验证
+# 流程；criteria 里的 TTFT/TPOT 上限是 CPU 的宽松值，真实项目按 SLA 收紧。
+# =============================================================================
+
+name: request_rate_tune_example
+description: "request rate 自动寻优：找到满足全部验收准则的最大请求速率"
+
+# === vLLM 引擎配置（与 project1 相同的 CPU 冒烟参数） ===
+vllm:
+  host: "0.0.0.0"
+  port: 8000
+  seed: 42
+  max_model_len: 4096
+  gpu_memory_utilization: 0.6
+  trust_remote_code: true
+
+# === vllm bench 公共参数 ===
+# 注意：不设 max_concurrency —— rate 驱动的开环压测不应有并发上限。
+vllm_bench:
+  num_prompts: 64                # 正式测试的 prompt 数（小探针固定用 PROBE_NUM_PROMPTS；>64 时寻优会以本值做全量确认）
+  ignore_eos: true
+  percentile_metrics: "ttft,tpot,itl,e2el"
+  metric_percentiles: "50,99"
+
+# === 模型定义 ===
+models:
+  Qwen3:
+    path: /mnt/d/models/Qwen3-0.6B
+    trust_remote_code: true
+
+# === 数据集定义 ===
+datasets:
+  random:
+    dataset_name: random        # vllm bench 内置随机提示生成器
+
+# === 测试用例 ===
+test_cases:
+  # ---- 1) 寻优：从 8/s 出发自动找最大可满足 rate，再跑正式测试 ----
+  - name: tune-random-ttft
+    model: Qwen3
+    test_tool: vllm_bench
+    dataset: random
+    request_rate: tune_max      # ← 触发自动寻优
+    tool_timeout: 10800          # 封顶每次探测/正式测试 3 小时
+    vllm_bench_args:
+      random_input_len: 128
+      random_output_len: 16
+    criteria:                   # 寻优即寻找"全部满足"的最大 rate
+      - {metric: mean_ttft_ms, op: "<=", value: 20000,
+         description: "平均首包延迟 <= 20s"}
+      - {metric: mean_tpot_ms, op: "<=", value: 2000,
+         description: "平均每 token 延迟 <= 2s"}
+      - {metric: completed, op: ">=", value: 32,
+         description: "至少完成 32 条请求"}
+
+  # ---- 2) 复用：serve 配置 + 负载 + criteria 与上例完全相同 ----
+  #      直接复用寻到的 rate（不重复探测）；仅 prompt 数不同（32）。
+  - name: tune-random-reuse
+    model: Qwen3
+    test_tool: vllm_bench
+    dataset: random
+    request_rate: tune_max
+    tool_timeout: 10800
+    vllm_bench_args:
+      num_prompts: 32           # ≤64：与上例同属探测规模桶 → 复用判定不变
+      random_input_len: 128
+      random_output_len: 16
+    criteria:                   # 必须与上例完全一致才复用（含阈值）
+      - {metric: mean_ttft_ms, op: "<=", value: 20000}
+      - {metric: mean_tpot_ms, op: "<=", value: 2000}
+      - {metric: completed, op: ">=", value: 32}
+
+  # ---- 3) 固定速率：固定开环速率不寻优，直接写进 vllm_bench_args.request_rate ----
+  #      CPU 服务能力约 ~1 req/s，0.5/s 明显低于服务能力 → 稳定小队列。
+  - name: fixed-rate-half-rps
+    model: Qwen3
+    test_tool: vllm_bench
+    dataset: random
+    tool_timeout: 10800
+    vllm_bench_args:
+      random_input_len: 128
+      random_output_len: 16
+      request_rate: 0.5
+    criteria:
+      - {metric: mean_ttft_ms, op: "<=", value: 90000,
+         description: "0.5/s 固定速率下平均首包延迟 <= 90s（CPU 宽松值）"}
+      - {metric: completed, op: ">=", value: 32}

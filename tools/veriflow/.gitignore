@@ -1,0 +1,49 @@
+config/test.yaml
+datasets/badcases
+
+# Compiled Dynamic libraries
+*.so
+*.dylib
+*.dll
+
+# Fortran module files
+*.mod
+*.smod
+
+# Compiled Static libraries
+*.lai
+*.la
+*.a
+*.lib
+
+# Executables
+*.exe
+*.out
+*.app
+
+# IDE
+.vscode/
+.idea/
+
+# python
+__pycache__/
+*.egg-info
+extra-info/
+dist/
+
+# data bin
+**/data/*.bin
+
+# user define
+build/
+output/
+temp/
+
+# log文件
+*.log
+
+# 数据集和结果
+results/
+# 原始数据集文件（datasets/<task>/，自动下载；大文件不进 git）
+# 已跟踪的 datasets/spec_bench/question.jsonl 等不受影响
+datasets/

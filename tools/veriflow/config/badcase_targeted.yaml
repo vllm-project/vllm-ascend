@@ -1,0 +1,30 @@
+name: badcase_targeted
+description: "targeted re-run of the 3 failed badcases to verify fixes"
+external_server:
+  host: 127.0.0.1
+  port: 8636
+models:
+  ZModel:
+    path: /mnt/share/weight/Qwen3.8-27B
+    trust_remote_code: true
+datasets:
+  badcases:
+    dataset_path: datasets/badcases
+nodes:
+  local:
+    host: localhost
+test_cases:
+  - name: badcase-suite
+    model: ZModel
+    external_server: {}
+    test_tool: badcase
+    dataset: badcases
+    badcase_args:
+      cases_dir: datasets/badcases
+      k_override: 1
+      skip_judge: false
+      only: "format02-xmlformat,format04-thinkleak,relevance02-irrelevant"
+      max_response_chars: 12000
+      http_timeout: 600
+    criteria:
+      - {metric: pass_rate, op: ">=", value: 1.0, description: "全部 badcase 回归通过"}

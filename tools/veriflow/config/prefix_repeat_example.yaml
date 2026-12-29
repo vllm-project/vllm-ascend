@@ -1,0 +1,142 @@
+# =============================================================================
+# 前缀重复率（prefix_repeat_rate）性能测试示例（test_tool: prefix_repeat）
+#
+# 场景：验证 vLLM prefix cache 在"每条请求 input 有 repeat_rate 比例的共享
+# 前缀"负载下的收益
+#
+# 数据构造（veriflow/prefix_dataset.py，与压测工具无关）：
+#   每条请求 input = 共享前缀 + 3 个唯一 token 断点 + 私有后缀
+#   prefix_len = int(input_len × repeat_rate) —— 3 个唯一 token 保证每条请求
+#   在 prefix_len 处立即分叉，实测命中率精确跟踪 repeat_rate。
+#
+# 两阶段执行（veriflow/runners/prefix_repeat.py）：
+#   阶段① 预热：发预热文件（dp×prefix_num 行，每行一个共享前缀），
+#          --output-len 1、并发=dp，把前缀灌进服务端 prefix cache；
+#   阶段② 正式压测：发主数据集（num_prompts 行）按 vllm_bench_args 的
+#          max_concurrency/输出长度压测。请求条数：显式 bench num_prompts
+#          （如 vllm_bench: 公共块）> 用例 limit 字段；全都未指定时正式
+#          阶段【不传 --num-prompts】，走 vllm bench 自身默认（1000，
+#          VLLM_BENCH_DEFAULT_NUM_PROMPTS），主文件也按 1000 行生成
+#          （文件更短会被 bench 过采样出重复行，重复行整体命中缓存会把
+#          命中率推得虚高）。本示例两用例都显式 num_prompts: 8。
+#   每阶段前后抓服务端 /metrics 的 vllm:prefix_cache_{queries,hits}_total
+#   差值 → 实测命中率（工具无关，对 vLLM 服务通用）。
+#
+# 命中率预期（写准则时参考）：
+#   - 正式阶段命中率 ≈ repeat_rate（tokenizer 编解码往返有 ±几个百分点偏差；
+#     vLLM 前缀缓存按 block 对齐 —— block 边界未对齐时再损失最多 1 个
+#     block 的 token。本示例 block_size=16、input_len=160、repeat_rate=0.9
+#     → prefix_len=144=9×16 精确对齐，理论命中率 90%）。
+#   - 预热阶段命中率 = (dp-1)/dp：每个前缀发 dp 份，第 1 份必然冷启动
+#     （dp=1 时预热只有 1 条请求，命中率为 0 属预期 —— 用 dp>1 才有预热命中）。
+#     DP是"data parallel"，DP 部署下每个引擎有独立 prefix cache，前缀要重复 dp 份才能把每个副本都灌warm
+#
+# 数据集字段（datasets.<name> 下的 prefix_* 系列）：
+#   repeat_rate: 0.9          # 共享前缀 token 占比（写 "90%" 亦可）
+#   prefix_input_len: 160     # 单条请求 input token 长度（定长模式）
+#   prefix_output_len: 16     # 正式阶段输出 token 数
+#   prefix_num: 1             # 共享前缀种类数（第 i 条用第 i%prefix_num 个前缀）
+#   prefix_dp: 1              # DP 域数：每个前缀在预热文件中重复 dp 份
+#   prefix_seed: 1024         # 生成种子（同参数 → 同数据，缓存复用）
+#   # 变长模式（可选）：prefix_length_mean/std（高斯）或
+#   # prefix_length_min/max（均匀）替代 prefix_input_len；
+#   # 或 random_range_ratio: 0.2 —— 以 prefix_input_len 为中心 ±比例 均匀采样
+#   # [len−int(len×ratio), len+int(len×ratio)]（同 vllm bench --random-range-ratio，
+#   # 需 prefix_input_len 作基准；与 prefix_length_* 同设时显式长度赢并告警）
+#
+# 用例级覆盖（test_cases.<case> 的 prefix: 块，仅 prefix_repeat 工具）：
+#   上述旋钮任意键都可在用例上覆盖（用例值胜过数据集值，未写的键继承数据集），
+#   用于多个用例共享一个数据集、只差个别旋钮的场景 —— 比如同一语料测不同
+#   序列长度（见下方 prefix-rr90-pn4-dp4 用例覆盖 prefix_num/prefix_dp）。
+#   注意：写进块里的键即生效（null/0 也算覆盖）；语料源字段
+#   （dataset_path/subset/split）不可在此覆盖 —— 换语料请另建数据集条目。
+#
+# 数据集缓存：生成的预热/主 jsonl 落在 ~/.cache/veriflow/prefix_repeat/，
+# 文件名编码全部参数，重复运行直接复用。语料经 dataset_store 解析：
+# dataset_path 指向 raw store（datasets/gsm8k + subset/split）或任意
+# {"question": ...} jsonl / 纯文本文件。
+#
+# 运行：
+#   python3 run_veriflow.py -c prefix_repeat_example --dry-run   # 预览两阶段命令
+#   ./run_veriflow.sh prefix_repeat_example                      # 实际运行
+#
+# 说明：本示例用 CPU 冒烟模型（Qwen-0.6B）；TTFT/TPOT 阈值是 CPU 宽松值，
+# 真实项目按 SLA 收紧。prefix cache 需服务端开启（vllm.enable_prefix_caching）。
+# =============================================================================
+name: prefix_repeat_example
+description: "前缀重复率性能测试：共享前缀负载下的 prefix cache 命中率与延迟收益"
+
+vllm:
+  host: "0.0.0.0"
+  port: 8000
+  seed: 42
+  max_model_len: 4096
+  gpu_memory_utilization: 0.75
+  trust_remote_code: true
+  enable_prefix_caching: true   # prefix cache 必须开启（0.19.x 默认开，显式声明）
+  block_size: 16                # 命中率按 block 对齐；16 让 160/144 的量化误差 <= 10%
+
+models:
+  Qwen:
+    path: /mnt/d/models/Qwen3-0.6B
+    trust_remote_code: true
+
+# === vllm bench 公共参数（两阶段 bench 共享；output-len/并发等协议参数由 runner 控制） ===
+vllm_bench:
+  percentile_metrics: "ttft,tpot,itl,e2el"
+  metric_percentiles: "50,99"
+
+datasets:
+  # 语料：gsm8k raw store（datasets/gsm8k/main/test-*.parquet → 派生 jsonl，
+  # 与 evalscope/evalscope_perf 共享同一份原始数据）；前缀/后缀从中抽取。
+  gsm8k_prefix:
+    dataset_path: datasets/gsm8k
+    dataset_subset: main
+    dataset_split: test
+    repeat_rate: 0.9            # 共享前缀占 90%
+    prefix_input_len: 160       # 160 × 0.9 = 144 = 9×block(16)，精确块对齐
+    prefix_output_len: 16
+    prefix_num: 1
+    prefix_dp: 1
+    prefix_seed: 1024
+
+test_cases:
+  # ---- 1) 单前缀、dp=1：最小配置；预热 1 条（冷启动，预热命中率 0 属预期） ----
+  - name: prefix-rr90-dp1
+    model: Qwen
+    test_tool: prefix_repeat
+    dataset: gsm8k_prefix
+    vllm_bench_args:
+      max_concurrency: 2
+      num_prompts: 8
+    tool_timeout: 10800
+    criteria:
+      - {metric: prefix_cache_hit_rate, op: ">=", value: 0.75,
+         description: "正式压测 prefix cache 命中率 ≈ repeat_rate(0.9)，容忍 tokenizer/block 偏差"}
+      - {metric: completed, op: ">=", value: 8,
+         description: "全部请求完成"}
+      - {metric: mean_ttft_ms, op: "<=", value: 60000,
+         description: "CPU 宽松值：平均首包延迟 <= 60s"}
+
+  # ---- 2) 用例级 prefix: 覆盖：同数据集（同语料/长度/rr），只把
+  #      prefix_num/dp 改成 4/4 → 预热 16 行，预热命中率 (4-1)/4=75%。
+  #      （serve 配置与用例 1 相同 → 服务端复用，不重复加载模型）
+  - name: prefix-rr90-pn4-dp4
+    model: Qwen
+    test_tool: prefix_repeat
+    dataset: gsm8k_prefix
+    prefix:
+      prefix_num: 4
+      prefix_dp: 4
+    vllm_bench_args:
+      max_concurrency: 2
+      num_prompts: 8
+    tool_timeout: 10800
+    criteria:
+      - {metric: prefix_cache_hit_rate, op: ">=", value: 0.75,
+         description: "正式压测命中率 ≈ 0.9"}
+      - {metric: warmup_prefix_cache_hit_rate, op: ">=", value: 0.6,
+         description: "预热命中率 (dp-1)/dp = 75%（>= 60% 留余量）"}
+      - {metric: completed, op: ">=", value: 8}
+      - {metric: mean_tpot_ms, op: "<=", value: 10000,
+         description: "CPU 宽松值：平均每 token 延迟 <= 10s"}

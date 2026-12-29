@@ -1,0 +1,98 @@
+# Veriflow project config — lm_eval (lm-evaluation-harness) example.
+#
+# Runs the gsm8k accuracy task against a locally-served vLLM model via
+# lm_eval's `local-completions` model type. This config reproduces an
+# invocation equivalent to:
+#
+#   lm_eval --model local-completions \
+#     --model_args model=Qwen/Qwen3,\
+# base_url=http://127.0.0.1:8000/v1/completions,\
+# tokenized_requests=False,trust_remote_code=True \
+#     --tasks gsm8k --output_path ./
+#
+# The gsm8k dataset definition reuses the one from datasets/ (the
+# vllm_bench-oriented `dataset_name: custom` / `dataset_path` fields are kept
+# for cross-tool consistency and are simply ignored by lm_eval) and extends it
+# with the lm_eval-specific fields (`lm_eval_task`, `num_fewshot`, and the
+# verbatim `lm_eval_model_args` that carries the user's exact model_args).
+#
+# Expected gsm8k results (Qwen3, 5-shot):
+#   exact_match  flexible-extract ~ 0.3215
+#   exact_match  strict-match     ~ 0.2077
+# Criteria below are set just under those reference values to account for
+# run-to-run variance; tighten them per your accuracy SLA.
+#
+# Run:
+#   ./run_veriflow.sh imeval_example
+#   python3 run_veriflow.py -c imeval_example --list
+#   python3 run_veriflow.py -c imeval_example --dry-run
+#
+# No cross-node hardware is required: this is a single-node accuracy flow.
+# `--dry-run` prints the exact `vllm serve` + `lm_eval` commands without
+# launching anything (use it to verify the deploy matches this example).
+
+name: imeval
+description: "lm_eval (lm-evaluation-harness) gsm8k accuracy example — single node"
+
+# === 模型定义 ===
+models:
+  Qwen3:
+    path: /mnt/d/models/Qwen3-0.6B
+    served_model_name: Qwen3      # evalscope --model must match this
+    trust_remote_code: true
+
+# === 数据集/任务定义 ===
+# gsm8k is reused from the standard datasets definition (dataset_name: custom
+# + dataset_path, the vllm_bench fields) and augmented with the lm_eval fields.
+datasets:
+  gsm8k:
+    # --- vllm_bench fields (reused; ignored by lm_eval) ---
+    dataset_name: custom
+    dataset_path: /home/dcn/datasets/gsm8k
+    # --- lm_eval fields ---
+    lm_eval_task: gsm8k
+    num_fewshot: 5
+    # Verbatim --model_args for lm_eval. {base_url} is substituted with the
+    # running server's completions URL (http://127.0.0.1:8000/v1/completions
+    # for a local server on port 8000). This reproduces the user's exact
+    # `model=...,base_url=...,tokenized_requests=False,trust_remote_code=True`.
+    lm_eval_model_args: "model=Qwen/Qwen3,base_url={base_url},tokenized_requests=False,trust_remote_code=True"
+
+# === 节点 ===
+nodes:
+  local:
+    host: localhost
+
+# === vLLM serve 默认参数 ===
+vllm:
+  host: 0.0.0.0
+  port: 8000
+  served_model_name: Qwen3
+  trust_remote_code: true
+  # gsm8k answers are short; a modest length is enough and keeps CPU/local
+  # runs cheap. Drop these for a real accelerator run.
+  max_model_len: 4096
+  max_num_seqs: 16
+
+# === 测试用例 ===
+# node defaults to local and spec_method to baseline (both omitted).
+test_cases:
+  - name: acc-gsm8k-5shot
+    model: Qwen3
+    test_tool: lm_eval
+    dataset: gsm8k
+    # lm_eval has no case-level load knob — to cap concurrency, add
+    # `num_concurrent=N,` inside the dataset's lm_eval_model_args above.
+    # Limit is optional; unset runs the full gsm8k test split (1319 items).
+    # Use a small --limit on the CLI for a quick smoke: --limit 32.
+    criteria:
+      # exact_match,flexible-extract — reference ~0.3215
+      - metric: "gsm8k.exact_match,flexible-extract"
+        op: ">="
+        value: 0.30
+        description: "gsm8k 5-shot exact_match (flexible-extract) >= 0.30"
+      # exact_match,strict-match — reference ~0.2077
+      - metric: "gsm8k.exact_match,strict-match"
+        op: ">="
+        value: 0.20
+        description: "gsm8k 5-shot exact_match (strict-match) >= 0.20"

@@ -1,0 +1,152 @@
+# ============================================================
+# Veriflow 验收流程配置 —— GLM-5.2-w4a8c8 两节点数据并行部署
+# 一个文件定义1个客户项目（project）。本例为跨节点（2×Atlas 800 A2）
+# 数据并行（data-parallel, dp=2）部署：单节点装不下 w4a8c8 权重，
+# 2 节点是 A2 系列的最低配置。
+#
+# node0 = master（对外提供 API，--port 7000，会被健康检查）
+# node1 = worker（--headless，无 API，不健康检查）
+# 两个节点通过 --data-parallel-address <node0_ip> --data-parallel-rpc-port
+# 13389 协调。
+#
+# ⚠️ 以下 IP/网卡为占位符，真实部署前请在 nodes.<name>.env 中填入
+#    ifconfig 查到的真实 local_ip / nic_name（node0_ip 与 node0 的
+#    local_ip 保持一致）。模型路径按实际存放位置调整。
+# ============================================================
+
+results_dir: results
+
+env:
+  # 本机/远端节点共用的 CANN/NPU 环境脚本（不存在则跳过）
+  ascend_scripts:
+    - /usr/local/Ascend/cann-8.5.1/aarch64-linux/bin/setenv.bash
+    - /usr/local/Ascend/nnal/atb/set_env.sh
+  # === 所有节点共用的环境变量（export 到每个节点的 vllm serve 进程）===
+  # 节点独有的 nic_name / local_ip / node0_ip 见 nodes.<name>.env；
+  # HCCL_IF_IP 由 local_ip 自动推导，*SOCKET_IFNAME 由 nic_name 自动推导
+  # （env_utils._derive_network_env），无需在此重复。
+  vars:
+    HCCL_OP_EXPANSION_MODE: AIV
+    VLLM_RPC_TIMEOUT: "360000"
+    VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "30000"
+    HCCL_EXEC_TIMEOUT: "200"
+    HCCL_CONNECT_TIMEOUT: "120"
+    OMP_PROC_BIND: "false"
+    OMP_NUM_THREADS: "10"
+    PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+    ACL_OP_INIT_MODE: "1"
+    TASK_QUEUE_ENABLE: "1"
+    CPU_AFFINITY_CONF: "1"
+    VLLM_ENGINE_READY_TIMEOUT_S: "1200"
+
+# ============================================================
+# 计算节点定义（跨节点 SSH 拉起 vLLM，密钥认证，不支持密码）
+# 真实部署时把 host / user / key_path / work_dir / env 填成真实值。
+# ============================================================
+nodes:
+  node0:                       # master 节点
+    host: 10.0.0.10            # ← 真实 IP
+    user: root
+    key_path: ~/.ssh/id_rsa
+    work_dir: /root/veriflow_run
+    vllm_bin: vllm
+    env:
+      nic_name: eth0           # ← ifconfig 查到的网卡名
+      local_ip: 10.0.0.10      # ← 本节点 IP（与 host 一致）
+      node0_ip: 10.0.0.10      # ← master 的 local_ip
+  node1:                       # worker 节点
+    host: 10.0.0.11            # ← 真实 IP
+    user: root
+    key_path: ~/.ssh/id_rsa
+    work_dir: /root/veriflow_run
+    vllm_bin: vllm
+    env:
+      nic_name: eth0
+      local_ip: 10.0.0.11      # ← 本节点 IP
+      node0_ip: 10.0.0.10      # ← 与 master 的 local_ip 一致
+
+# === vLLM 引擎配置（两节点共用，每条键原样转成 CLI flag） ===
+vllm:
+  served_model_name: glm-52          # → --served-model-name
+  max_model_len: 40000
+  max_num_batched_tokens: 4096
+  seed: 1024
+  gpu_memory_utilization: 0.95
+  api_server_count: 1
+  max_num_seqs: 16
+  # --- 数据并行（两节点共用）---
+  data_parallel_size: 2
+  data_parallel_size_local: 1
+  data_parallel_address: 10.0.0.10    # = node0_ip（master 的 local_ip）
+  data_parallel_rpc_port: 13389
+  tensor_parallel_size: 8
+  enable_expert_parallel: true
+  quantization: ascend
+  port: 7000
+  safetensors_load_strategy: prefetch
+  additional_config: '{"multistream_overlap_shared_expert": true}'
+  compilation_config: '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
+
+# === 模型定义 ===
+models:
+  GLM-5.2-w4a8c8:
+    path: /root/.cache/modelscope/hub/models/vllm-ascend/GLM-5.2-w4a8c8
+    served_model_name: glm-52        # bench 用此名作为 --model，与 serve 对齐
+
+# === 投机解码方法 ===
+spec_methods:
+  deepseek_mtp:
+    method: deepseek_mtp
+    num_speculative_tokens: 5
+    extra_args:
+      enforce_eager: true
+
+# === 数据集定义 ===
+datasets:
+  spec_bench:
+    dataset_name: spec_bench
+    dataset_path: ./datasets/spec_bench/question.jsonl
+    # dataset_category: writing
+    # spec_bench_output_len: 256
+
+# ============================================================
+# 测试用例
+# deploy.nodes: 多节点分布式部署，第 1 个为 master（提供 API + 健康检查），
+# 其余为 worker（headless，不健康检查）。每节点可在 vllm_flags 中覆盖
+# 共用 flag；worker 独有的 --headless / --data-parallel-start-rank /
+# --block-size 在此给出。
+# ============================================================
+test_cases:
+  - name: perf-glm52-multinode-dp2
+    model: GLM-5.2-w4a8c8
+    test_tool: vllm_bench
+    dataset: spec_bench
+    spec_method: deepseek_mtp
+    deploy:
+      nodes:
+        - node: node0              # master：对外提供 API（port 7000）
+          role: master
+          # master 不需要 --headless；共用 flag 已含 data-parallel-* 等
+        - node: node1              # worker：headless，从 rank 1 起
+          role: worker
+          vllm_flags:
+            headless: true
+            data_parallel_start_rank: 1
+            block_size: 128
+    vllm_bench_args:
+      backend: openai-chat
+      endpoint: /v1/chat/completions
+      model: glm-52
+      extra-body: '{"chat_template_kwargs":{"enable_thinking":false}}'
+      max_concurrency: 16
+      num_prompts: 480
+    # 验收标准（冒烟基线；真实硬件下应按性能指标收紧）
+    criteria:
+      - metric: completed
+        op: ">="
+        value: 1
+        description: 至少完成 1 条请求
+      - metric: output_throughput
+        op: ">"
+        value: 0
+        description: 输出吞吐大于 0
