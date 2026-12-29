@@ -54,8 +54,44 @@ class Layout:
             result.append([table[page] * BLOCK + pos for table in tables])
         return result
 
+    def slot_rows(self, sender):
+        """Expand local-first tile starts into [receiver, row] in absolute rank order."""
+        starts = self.destinations(sender)
+        return [
+            [tile[(receiver - sender) % self.ranks] + offset for tile in starts for offset in range(TILE)]
+            for receiver in range(self.ranks)
+        ]
+
 
 def split_programs(cores, q_programs):
     if not 0 < q_programs < cores:
         raise ValueError("Reserve at least one program each for Q and KV")
     return q_programs, cores - q_programs
+
+
+@dataclass(frozen=True)
+class Case:
+    name: str
+    target: str
+    launches: tuple[tuple[int, int], ...]
+
+    @property
+    def writes_q(self):
+        return not self.launches or any(nq > 0 for nq, _ in self.launches)
+
+
+def cases(cores, split, breakdown):
+    """Hold the worker budget fixed when comparing local and peer stores."""
+    nq, nkv = split
+    result = []
+    if breakdown:
+        result.append(Case("native_q", "none", ()))
+        for budget, q_count, kv_count in (("full", cores, cores), ("split", nq, nkv)):
+            result.append(Case(f"q_{budget}", "none", ((q_count, 0),)))
+            for target in ("local", "peer", "local_pair", "ipc"):
+                result.append(Case(f"kv_{target}_{budget}", target, ((0, kv_count),)))
+    return result + [
+        Case("serial", "ipc", ((0, cores), (cores, 0))),
+        Case("serial_split", "ipc", ((0, nkv), (nq, 0))),
+        Case("concurrent", "ipc", (split,)),
+    ]

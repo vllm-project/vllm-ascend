@@ -208,11 +208,12 @@ def prepare_qfa_pcp(
 
     The caller owns the mappings and fences both ranks before consuming KV.
     slots[receiver, token] is the physical slot of this sender's token there.
-    Optional program counts and preallocated Q outputs support the serial controls.
+    Explicit KV-only benchmarks can supply a single destination to isolate one store path.
     """
     q_tokens, q_heads, width = query.shape
     tokens, heads, _ = key.shape
     peers = addresses.numel()
+    single_writer = peers == 1 and programs is not None and programs[0] == 0 and programs[1] > 0
     if (
         (q_heads, heads, width) != (32, 2, 256)
         or key.shape != (tokens, heads, width)
@@ -222,7 +223,7 @@ def prepare_qfa_pcp(
         or block <= 0
         or pitch % 4 != 0
         or pitch < heads * block * (2 * width + 4)
-        or peers not in (2, 4)
+        or (peers not in (2, 4) and not single_writer)
         or addresses.ndim != 1
         or slots.shape != (peers, tokens)
         or slots.stride(1) != 1

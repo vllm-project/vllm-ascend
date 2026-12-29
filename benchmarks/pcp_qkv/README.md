@@ -43,14 +43,57 @@ with the same device ordering and a trusted Gloo group. From the repository
 root in an Ascend vLLM environment, run each case on idle devices.
 
 ```bash
-torchrun --standalone --nproc-per-node=2 -m benchmarks.pcp_qkv.benchmark --tokens 16384
-torchrun --standalone --nproc-per-node=4 -m benchmarks.pcp_qkv.benchmark --tokens 8192
+export PYTHONPATH="$PWD/benchmarks:$PWD:$PYTHONPATH"
+torchrun --standalone --nproc-per-node=2 -m pcp_qkv.benchmark --tokens 16384
+torchrun --standalone --nproc-per-node=4 -m pcp_qkv.benchmark --tokens 8192
 ```
 
-`--tokens` counts global tokens. The default is 8192. For a 48-vector-core
+`--tokens` counts global tokens. The default without `--breakdown` is 8192. For a 48-vector-core
 device, try `--q-programs 16`, `24` and `32` with the same inputs. The
 default reserves half the grid for Q. Each setting changes JIT constants.
 `--repeats` sets the timed sample count per mode (default 30).
+
+### Isolate Q and KV costs on two devices
+
+From the checkout root, put the benchmark directory on the import path.
+This avoids collisions with the upstream vLLM `benchmarks` package.
+
+```bash
+PYTHONPATH="$PWD/benchmarks:$PWD:$PYTHONPATH" \
+  torchrun --standalone --nproc-per-node=2 -m pcp_qkv.benchmark \
+  --breakdown --tokens 15232 --q-programs 24 --warmup 5 --repeats 50
+```
+
+With `--breakdown`, the default global token count is 15,232. The two
+senders each hold 7,616 rows of contiguous BF16 Q [7616, 32, 256] and
+K/V [7616, 2, 256]. The experiment uses 119 active pages of 128 rows
+with a pitch of 132,096 bytes. The slot view has stride (15232, 1),
+matching a sender column in the gathered receiver tables. Inputs, V
+scales and page IDs are synthetic. A fixed seed keeps inputs identical
+between modes. The cache includes two guard pages.
+
+| Case | Timed work |
+| --- | --- |
+| `native_q` | NPU dynamic Q quantization and contiguous NT descales |
+| `q_*` | Triton Q only, with preallocated outputs |
+| `kv_local_*` | KV quantization, reordering and one local cache write |
+| `kv_peer_*` | The same operations with one remote destination |
+| `kv_local_pair_*` | Write two distinct local buffers using both receivers' slots |
+| `kv_ipc_*` | Write the local cache and the peer cache using the same slots |
+
+The `full` suffix gives the branch all vector programs. The `split`
+suffix uses its allocation from the concurrent launch. At 48 programs
+and a 24/24 split, compare `q_split` and `kv_ipc_split` to identify the
+longer isolated branch. Compare `concurrent` with the slower branch
+and `serial_split` to estimate scheduling overlap. Compare
+`kv_ipc_split` with `kv_local_pair_split` to hold the write volume
+constant. This difference includes any changes in contention and
+cannot measure link latency in isolation.
+
+A partial writer checks only its assigned logical rows against the
+reference and verifies the rest remain untouched, including rows in a
+page shared by both senders. Q-only runs check for stray cache writes.
+KV-only runs check both Q output canaries.
 
 ### Data and ownership
 
@@ -66,7 +109,8 @@ replica. All slots in a tile are contiguous and within one page.
 - KV programs dynamically quantize K, apply per-head V scales and transpose
   fragments once. The sender writes a 256-byte strip per fragment and eight
   FP32 K descales per head into each mapped replica, including its own.
-  The receiver's page pitch covers K, K descales, V and 512 padding bytes.
+  The regular benchmark adds 512 padding bytes per page. The PCP2
+  breakdown uses compact page spacing.
 - The two program ranges are independent. The grid gives the device an
   opportunity to overlap Q with remote stores. Actual co-residency, link
   contention and speedup depend on the device and compiler.
@@ -93,9 +137,11 @@ counts fixed and with `serial` to measure the cost of dividing the grid.
 Fewer launches can also affect latency. Use a hardware trace to establish
 overlap before attributing any change to communication hiding.
 
-Each sample records NPU event time and host wall time through the completion
+Each mode warms up before timing (`--warmup`, default 3). Each sample
+records NPU event time and host wall time through the completion
 barrier. For each metric the benchmark takes the slowest rank per sample
-and reports the median in microseconds. Setup, mapping, compilation, the
+and reports the median in microseconds. Device percentiles use the slower
+rank per sample. Per-rank medians are also reported. Setup, mapping, compilation, the
 initial rendezvous, reference checks and attention are outside the timer.
 The Gloo fence is included only in wall time. These controls compare two
 ways of scheduling IPC writes. They do not measure HCCL or serving latency.
