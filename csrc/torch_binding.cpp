@@ -41,6 +41,7 @@
 #include "gmm/grouped_matmul_swiglu_quant_v2/grouped_matmul_swiglu_quant_v2_torch_adpt.h"
 #include "gmm/gmm_swiglu_oai_mx_quant/gmm_swiglu_oai_mx_quant_torch_adpt.h"
 #include "gmm/matmul_swiglu/matmul_swiglu_torch_adpt.h"
+#include "gmm/ln_matmul/ln_matmul_torch_adpt.h"
 #include "attention/sparse_flash_attention_vllm/sparse_flash_attention_vllm_torch_adpt.h"
 #include "attention/sparse_flash_mla_vllm/sparse_flash_mla_vllm_torch_adpt.h"
 #include "attention/sparse_flash_mla_int8_kv/sparse_flash_mla_int8_kv_torch_adpt.h"
@@ -3060,6 +3061,11 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 
     ops.def("matmul_swiglu(Tensor x, Tensor weight) -> Tensor");
     ops.impl("matmul_swiglu", torch::kPrivateUse1, &ascend_kernel::matmul_swiglu);
+
+    ops.def(
+        "ln_matmul(Tensor x, Tensor weight, Tensor? bias, Tensor gamma, Tensor beta, "
+        "bool transpose_weight=False) -> Tensor");
+    ops.impl("ln_matmul", torch::kPrivateUse1, &ascend_kernel::ln_matmul);
 
     ops.def(
         "grouped_matmul_situ_quant(Tensor x, Tensor weight, Tensor weight_scale, Tensor? weight_assist_matrix, "

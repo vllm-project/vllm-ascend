@@ -1727,6 +1727,17 @@ at::Tensor matmul_swiglu_meta(const at::Tensor& x, const at::Tensor& weight)
     return at::empty_symint(output_shape, x.options());
 }
 
+at::Tensor ln_matmul_meta(const at::Tensor& x, const at::Tensor& weight,
+                          const c10::optional<at::Tensor>& bias, const at::Tensor& gamma, const at::Tensor& beta,
+                          bool transpose_weight)
+{
+    TORCH_CHECK(x.dim() >= 2 && weight.dim() == 2, "ln_matmul: x must be >=2-D and weight must be 2-D");
+    c10::SymIntArrayRef xSizes = x.sym_sizes();
+    c10::SymDimVector output_shape(xSizes.begin(), xSizes.end());
+    output_shape.back() = transpose_weight ? weight.sym_size(0) : weight.sym_size(1);
+    return at::empty_symint(output_shape, x.options());
+}
+
 } // namespace meta
 } // namespace vllm_ascend
 
@@ -1765,6 +1776,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("dequant_situ_quant", &vllm_ascend::meta::dequant_situ_quant_meta);
     ops.impl("gmm_swiglu_oai_mx_quant", &vllm_ascend::meta::gmm_swiglu_oai_mx_quant_meta);
     ops.impl("matmul_swiglu", &vllm_ascend::meta::matmul_swiglu_meta);
+    ops.impl("ln_matmul", &vllm_ascend::meta::ln_matmul_meta);
 
     ops.impl("grouped_matmul_situ_quant", &vllm_ascend::meta::grouped_matmul_situ_quant_meta);
     ops.impl("grouped_matmul_situ_quant.list", &vllm_ascend::meta::grouped_matmul_situ_quant_list_meta);
