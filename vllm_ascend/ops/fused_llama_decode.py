@@ -35,8 +35,11 @@ def can_use_qkv_rope(
     total_out = (num_q_heads + 2 * num_kv_heads) * _HEAD_DIM
     if weight.dim() != 2 or weight.shape != (total_out, hidden):
         return False
+    device = x.device
     for tensor in (x, weight, cos, sin):
         if tensor.dtype != torch.bfloat16 or not tensor.is_contiguous():
+            return False
+        if tensor.device != device:
             return False
     return cos.numel() >= _HEAD_DIM and sin.numel() >= _HEAD_DIM
 

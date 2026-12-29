@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import torch
+
 from vllm_ascend.ops.fused_llama_decode import can_use_qkv_rope
 
 
@@ -40,3 +41,4 @@ def test_can_use_qkv_rope_rejects_unsupported_inputs():
     assert not can_use_qkv_rope(x, weight, cos[..., :64].contiguous(), sin, 16, 2)
     assert not can_use_qkv_rope(x, weight, cos, sin, 0, 2)
     assert not can_use_qkv_rope(x, weight, cos, sin, 16, 0)
+    assert not can_use_qkv_rope(x, weight, cos, sin.to("meta"), 16, 2)

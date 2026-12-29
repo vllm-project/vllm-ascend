@@ -60,6 +60,7 @@ public:
         pipe_->InitBuffer(cosBuffer_, kHeadDim * sizeof(float));
         pipe_->InitBuffer(sinBuffer_, kHeadDim * sizeof(float));
         pipe_->InitBuffer(yBuffer_, kHeadDim * sizeof(float));
+        pipe_->InitBuffer(reduceDstBuffer_, 8 * sizeof(float));
         pipe_->InitBuffer(outQueue_, 1, kHeadDim * sizeof(bfloat16_t));
     }
 
@@ -75,11 +76,19 @@ public:
             AscendC::LocalTensor<float> xFp32 = tmpBufferX_.Get<float>();
             AscendC::LocalTensor<float> wFp32 = tmpBufferW_.Get<float>();
             AscendC::LocalTensor<float> reduceWork = reduceWorkBuffer_.Get<float>();
+            AscendC::LocalTensor<float> reduceDst = reduceDstBuffer_.Get<float>();
+
+            AscendC::LocalTensor<bfloat16_t> wLocal = inQueueW_.AllocTensor<bfloat16_t>();
+            AscendC::DataCopy(wLocal, wGm_[rowBase * (int64_t)hidden_], hidden_);
+            inQueueW_.EnQue(wLocal);
 
             for (uint32_t r = 0; r < kHeadDim; ++r) {
-                AscendC::LocalTensor<bfloat16_t> wLocal = inQueueW_.AllocTensor<bfloat16_t>();
-                AscendC::DataCopy(wLocal, wGm_[(rowBase + (int64_t)r) * (int64_t)hidden_], hidden_);
-                inQueueW_.EnQue(wLocal);
+                if (r + 1 < kHeadDim) {
+                    AscendC::LocalTensor<bfloat16_t> wNext = inQueueW_.AllocTensor<bfloat16_t>();
+                    AscendC::DataCopy(
+                        wNext, wGm_[(rowBase + (int64_t)r + 1) * (int64_t)hidden_], hidden_);
+                    inQueueW_.EnQue(wNext);
+                }
                 AscendC::LocalTensor<bfloat16_t> wDeq = inQueueW_.DeQue<bfloat16_t>();
                 AscendC::Cast(wFp32, wDeq, AscendC::RoundMode::CAST_NONE, hidden_);
                 AscendC::PipeBarrier<PIPE_V>();
@@ -87,10 +96,12 @@ public:
 
                 AscendC::Mul(wFp32, xFp32, wFp32, hidden_);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::LocalTensor<float> ySlice = yLocal[r];
-                AscendC::ReduceSum<float>(ySlice, wFp32, reduceWork, hidden_);
+                AscendC::ReduceSum<float>(reduceDst, wFp32, reduceWork, hidden_);
                 AscendC::PipeBarrier<PIPE_V>();
+                vllm_ascend::SetWaitFlag<AscendC::HardEvent::V_S>();
+                yLocal.SetValue(r, reduceDst.GetValue(0));
             }
+            vllm_ascend::SetWaitFlag<AscendC::HardEvent::S_V>();
 
             bool isQ = head < (int64_t)q_heads_;
             bool isK = head >= (int64_t)q_heads_ && head < (int64_t)(q_heads_ + kv_heads_);
@@ -193,6 +204,7 @@ private:
     AscendC::TBuf<AscendC::TPosition::VECCALC> cosBuffer_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> sinBuffer_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> yBuffer_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> reduceDstBuffer_;
     AscendC::GlobalTensor<bfloat16_t> xGm_;
     AscendC::GlobalTensor<bfloat16_t> wGm_;
     AscendC::GlobalTensor<bfloat16_t> cosGm_;
