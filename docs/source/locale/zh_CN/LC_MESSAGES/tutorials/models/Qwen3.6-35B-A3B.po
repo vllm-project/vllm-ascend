@@ -179,6 +179,26 @@ msgid ""
 msgstr ""
 "| 场景 | 节点角色 | NPU数量 | TP | DP | 最大序列数 | 最大模型长度 | 最大批量Token数 | 前缀缓存 | 主要优化 |"
 
+msgid ""
+"| Long context | Single node | 2 or more | 2 | 1 | 128 | 262144 | 16384 | On | FullGraph, sequence parallelism, shared expert overlap, CPU binding |"
+msgstr "| 长上下文 | 单节点 | 2个或更多 | 2 | 1 | 128 | 262144 | 16384 | On | FullGraph, 序列并行, 共享专家重叠, CPU 绑定 |"
+
+msgid ""
+"| Long context (950DT Products) | Single node | 1 | 1 | 1 | 128 | 135168 | 4096 | On | Model Runner V2, full decode ACLGraph, static kernel, MTP, CPU binding |"
+msgstr "| 长上下文 (950DT Products) | 单节点 | 1 | 1 | 1 | 128 | 135168 | 4096 | On | Model Runner V2, 全解码 ACLGraph, 静态内核, MTP, CPU 绑定 |"
+
+msgid ""
+"| Long context (A2/A3 Series) | Single node | 2 | 2 | 1 | 128 | 135168 | 4096 | On | Model Runner V2, `FULL_AND_PIECEWISE` ACLGraph, expert parallelism, shared expert overlap, MTP, CPU binding |"
+msgstr "| 长上下文 (A2/A3 Series) | 单节点 | 2 | 2 | 1 | 128 | 135168 | 4096 | On | Model Runner V2, `FULL_AND_PIECEWISE` ACLGraph, 专家并行, 共享专家重叠, MTP, CPU 绑定 |"
+
+msgid ""
+"| High throughput | Single node | 8 or more | 2 | 4 or more | 32 per DP | 65536 | 8192 | On | FullGraph, sequence parallelism, async scheduling, shared expert overlap |"
+msgstr "| 高吞吐量 | 单节点 | 8个或更多 | 2 | 4个或更多 | 每个 DP 32 个 | 65536 | 8192 | On | FullGraph, 序列并行, 异步调度, 共享专家重叠 |"
+
+msgid ""
+"| Low latency | Single node | 2 or more | 2 | 1 | Tune by concurrency | 32768 or 65536 | 1024 to 4096 | Workload dependent | FullGraph, CPU binding, speculative decoding disabled |"
+msgstr "| 低延迟 | 单节点 | 2个或更多 | 2 | 1 | 根据并发度调整 | 32768 或 65536 | 1024 到 4096 | 视工作负载而定 | FullGraph, CPU 绑定, 禁用投机解码 |"
+
 msgid "| Optimization | Enablement | Benefit | Notes |"
 msgstr "| 优化项 | 启用方式 | 收益 | 备注 |"
 
