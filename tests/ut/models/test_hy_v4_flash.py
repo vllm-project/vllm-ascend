@@ -940,11 +940,6 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
     monkeypatch.setattr(
         attn_utils, "_resolve_cache_attention_groups", lambda *args: (layers, {"alias": "a"}, runtime_groups)
     )
-
-    def reject_legacy_reshape(*args, **kwargs):
-        raise AssertionError("Packed cache allocation must produce final shared runtime views")
-
-    monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", reject_legacy_reshape)
     views = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBHNC, [kernel_size] * 2)
     assert views["alias"] is views["a"]
     for name in ("a", "b", "c"):
@@ -1052,24 +1047,17 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     assert all(torch.all(layers[f"layer.{index}"].kv_cache[0] == 9) for index in range(0, 42, 6))
     assert not layers["layer.1"].kv_cache.any()
 
-    # Pool sizing lives on AscendKVCacheConfigBuilder and unified allocation
-    # requires an opted-in model type, compatible layout, and capable backends.
+    # Pool sizing lives on AscendKVCacheConfigBuilder; unified allocation
+    # rejects non-block-compact layouts and backends without runtime views.
     assert AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(runtime, groups) == 6 * full.page_size_bytes
-    _, _, attn_groups = attn_utils._resolve_cache_attention_groups(runtime, config, [64] * 7)
-    original_model_type = runtime.model_config.hf_text_config.model_type
-    for layout, model_type, expected in (
-        (KVCacheLayout.LBHNC, original_model_type, True),
-        (KVCacheLayout.BLHNC, original_model_type, False),
-        (KVCacheLayout.LBHNC, "other_model", False),
-    ):
-        runtime.model_config.hf_text_config.model_type = model_type
-        assert attn_utils._can_use_unified_kv_cache(runtime, config, layout, attn_groups) is expected
-    runtime.model_config.hf_text_config.model_type = original_model_type
+    with pytest.raises(ValueError, match="block-compact layout"):
+        attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LHBNC, [64] * 7)
 
-    # One cache owner without runtime-view capability must prevent unified routing.
-    with patch.object(layers["layer.41"], "get_attn_backend", return_value=CacheOnlyAttentionBackend):
-        _, _, mixed_groups = attn_utils._resolve_cache_attention_groups(runtime, config, [64] * 7)
-        assert not attn_utils._can_use_unified_kv_cache(runtime, config, KVCacheLayout.LBHNC, mixed_groups)
+    with (
+        patch.object(layers["layer.41"], "get_attn_backend", return_value=CacheOnlyAttentionBackend),
+        pytest.raises(NotImplementedError, match="get_runtime_shapes_and_dtypes"),
+    ):
+        attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBHNC, [64] * 7)
 
 
 @pytest.mark.parametrize(

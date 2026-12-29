@@ -524,8 +524,6 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
         return backing
 
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", record_allocation)
-    monkeypatch.setattr(attn_utils, "_allocate_kv_cache", Mock(side_effect=AssertionError("legacy allocation")))
-    monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", Mock(side_effect=AssertionError("legacy reshape")))
     monkeypatch.setattr(
         dsa_v41.DeepseekV41CacheBackend,
         "get_kv_cache_shape",
@@ -636,8 +634,6 @@ def test_producer_dcp_resolves_layer_major_layout_and_allocates_unified_pool(run
     planned = place_deepseek_v41_cache(runtime, groups, num_blocks=2)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils, "_allocate_kv_cache", Mock(side_effect=AssertionError("legacy allocation")))
-    monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", Mock(side_effect=AssertionError("legacy reshape")))
 
     caches = attn_utils.allocate_kv_cache_main(planned, torch.device("cpu"), layout, [g.block_size for g in groups])
     placements = {d.layers[0]: d for d in planned.kv_cache_tensors}

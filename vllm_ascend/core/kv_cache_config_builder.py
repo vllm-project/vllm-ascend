@@ -51,7 +51,6 @@ from vllm_ascend.core.kv_cache_interface import (
     KVCacheBackingLayout,
     get_shared_backing_layers,
     may_override_num_blocks,
-    supports_unified_kv_cache_layout,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
@@ -425,44 +424,13 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if hy4_bytes is not None:
             return hy4_bytes
         device_groups = [group for group in native_groups if not getattr(group, "host_resident", False)]
-        if len(device_groups) > 1:
-            needs_per_layer_sum = False
-            hardware_profile = get_current_hardware_profile()
-            if not hardware_profile.supports(HardwareCapability.STANDARD_WORKER_PATCHES):
-                from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
+        if len(device_groups) > 1 and not get_current_hardware_profile().supports(
+            HardwareCapability.STANDARD_WORKER_PATCHES
+        ):
+            from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
 
-                layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
-                needs_per_layer_sum = not get_310p_shared_cache_slots(device_groups, layout)
-            else:
-                model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
-                get_layout = getattr(getattr(vllm_config, "cache_config", None), "get_resolved_kv_cache_layout", None)
-                layout = get_layout() if get_layout is not None else None
-                has_host_offload = any(
-                    getattr(spec, "store_on_host", False)
-                    for group in native_groups
-                    for spec in get_group_layer_layouts(group).values()
-                )
-                pa_forces_contiguous = False
-                if (
-                    getattr(vllm_config, "speculative_config", None) is None
-                    and hardware_profile.supports(HardwareCapability.PAGED_ATTENTION)
-                    and bool((getattr(vllm_config, "additional_config", None) or {}).get("pa_shape_list"))
-                ):
-                    from vllm.config.compilation import CUDAGraphMode
-
-                    compilation = getattr(vllm_config, "compilation_config", None)
-                    pa_forces_contiguous = getattr(compilation, "cudagraph_mode", None) == CUDAGraphMode.FULL_DECODE_ONLY
-                if (
-                    has_host_offload
-                    or pa_forces_contiguous
-                    or (layout is not None and not supports_unified_kv_cache_layout(model_type, layout))
-                ):
-                    specs = [spec for group in device_groups for spec in get_group_layer_layouts(group).values()]
-                    if sum(bool(group.layer_names) for group in device_groups) > 1 and all(
-                        isinstance(spec, AttentionSpec) and not isinstance(spec, MLAAttentionSpec) for spec in specs
-                    ):
-                        needs_per_layer_sum = True
-            if needs_per_layer_sum:
+            layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+            if not get_310p_shared_cache_slots(device_groups, layout):
                 return sum(
                     spec.page_size_bytes for group in device_groups for spec in get_group_layer_layouts(group).values()
                 )

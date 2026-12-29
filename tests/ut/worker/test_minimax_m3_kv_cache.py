@@ -186,7 +186,6 @@ def test_minimax_msa_component_layout(monkeypatch, cache_dtype, dtype, cache_for
     runtime.cache_config.get_resolved_kv_cache_layout = lambda: layout
     layer.get_attn_backend = lambda: AscendMiniMaxM3SparseBackend
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {"msa": layer})
-    monkeypatch.setattr(attn_utils, "_allocate_kv_cache", lambda *_a, **_kw: pytest.fail("unexpected legacy path"))
     with set_current_vllm_config(runtime):
         spec = MiniMaxM3SparseAttention.get_kv_cache_spec(layer, runtime)
         builder = AscendKVCacheConfigBuilder()
@@ -234,7 +233,6 @@ def test_unpaired_indexer_cp_unified_pages(monkeypatch, cache_dtype, dtype, head
         config = builder.get_kv_cache_config_from_groups(runtime, groups, 3)
         assert config.kv_cache_tensors[0].block_stride == page_bytes
         monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {"indexer": indexer})
-        monkeypatch.setattr(attn_utils, "_allocate_kv_cache", lambda *_a, **_kw: pytest.fail("unexpected legacy path"))
         key, scale = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128])["indexer"]
     assert key.shape == (3, 128, head_size)
     assert key.is_contiguous() and scale.is_contiguous()
@@ -315,7 +313,6 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
     layers_by_name["indexer"] = SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3IndexerBackend)
     layers_by_name.update(dict.fromkeys(pairs, draft_layer))
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers_by_name)
-    monkeypatch.setattr(attn_utils, "_allocate_kv_cache", lambda *_a, **_kw: pytest.fail("unexpected legacy path"))
     with set_current_vllm_config(runtime):
         caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128, 128])
 
@@ -436,7 +433,6 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
         }
         monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
         monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers_by_name)
-        monkeypatch.setattr(attn_utils, "_allocate_kv_cache", lambda *_a, **_kw: pytest.fail("unexpected legacy path"))
         caches = attn_utils.allocate_kv_cache_main(
             built, torch.device("cpu"), layout, [128] * len(built.kv_cache_groups)
         )

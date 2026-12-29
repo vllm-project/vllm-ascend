@@ -125,9 +125,7 @@ def test_inkling_cache_budget_and_allocation_follow_both_backends(monkeypatch):
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: owners)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     layout = config.cache_config.get_resolved_kv_cache_layout()
-    _, _, attn_groups = attn_utils._resolve_cache_attention_groups(config, cache, ())
     assert AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(config, _native_groups(cache)) is None
-    assert attn_utils._can_use_unified_kv_cache(config, cache, layout, attn_groups)
     shapes, _ = attention.get_runtime_shapes_and_dtypes(full.kv_cache_spec, cache.num_blocks)
     assert shapes == ((cache.num_blocks, 2, 1, 8),) * 2
     conv_shapes, conv_dtypes = conv.get_runtime_shapes_and_dtypes(conv_spec, cache.num_blocks, layout)
@@ -152,7 +150,10 @@ def test_inkling_cache_budget_and_allocation_follow_both_backends(monkeypatch):
     assert torch.count_nonzero(second_conv.kv_cache) == 0
 
     monkeypatch.delattr(conv, "get_runtime_shapes_and_dtypes")
-    assert not attn_utils._can_use_unified_kv_cache(config, cache, layout, attn_groups)
+    with pytest.raises(NotImplementedError, match="get_runtime_shapes_and_dtypes"):
+        attn_utils.allocate_kv_cache_main(
+            cache, torch.device("cpu"), layout, [full.kv_cache_spec.block_size, conv_spec.block_size]
+        )
 
 
 @pytest.mark.parametrize("budget_source", ["profiled", "explicit", "startup_plan"])
@@ -221,7 +222,6 @@ def test_step3p5_and_step3p7_unified_full_and_sliding_cache(monkeypatch, model_t
     layer = SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: dict.fromkeys(_specs(cache), layer))
-    monkeypatch.setattr(attn_utils, "_allocate_kv_cache", Mock(side_effect=AssertionError("legacy allocation")))
 
     kernel_sizes = [group.kv_cache_spec.block_size for group in cache.kv_cache_groups]
     caches = attn_utils.allocate_kv_cache_main(cache, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_sizes)
@@ -307,10 +307,6 @@ def test_gemma4_uses_unified_kv_cache_and_keeps_blocks_isolated(
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: owners)
     monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda *_: shared_layers)
-    monkeypatch.setattr(attn_utils, "_allocate_kv_cache", Mock(side_effect=AssertionError("legacy allocation")))
-
-    _, _, attn_groups = attn_utils._resolve_cache_attention_groups(config, cache, [2] * len(cache.kv_cache_groups))
-    assert attn_utils._can_use_unified_kv_cache(config, cache, layout, attn_groups)
 
     caches = attn_utils.allocate_kv_cache_main(
         cache,
@@ -370,86 +366,18 @@ def test_gemma4_uses_unified_kv_cache_and_keeps_blocks_isolated(
             assert torch.count_nonzero(v_cache[-ratio:]) == 0
 
 
-def test_gemma4_unified_kv_cache_rejects_blhnc_layout(monkeypatch):
+def test_gemma4_unified_kv_cache_rejects_non_block_compact_layout(monkeypatch):
     cache = _cache_config(head_size=512)
     owners = {
         name: SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend, num_heads=4) for name in _specs(cache)
     }
     config = _config()
-    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.BLHNC
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LHBNC
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: owners)
     monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda *_: {})
 
-    _, _, attn_groups = attn_utils._resolve_cache_attention_groups(config, cache, [2] * len(cache.kv_cache_groups))
-    assert not attn_utils._can_use_unified_kv_cache(config, cache, KVCacheLayout.BLHNC, attn_groups)
-
-
-@pytest.mark.parametrize("layout", [KVCacheLayout.BLHNC, KVCacheLayout.BLNHC])
-@pytest.mark.parametrize("model_type", ["gemma4_text", "step3p5", "other_dense_hybrid"])
-def test_shared_dense_multi_group_budget_uses_per_layer_sum_for_block_outer_layout(monkeypatch, layout, model_type):
-    from vllm_ascend.core import kv_cache_config_builder as builder_module
-    from vllm_ascend.device.hardware import AscendDeviceType
-    from vllm_ascend.device.hardware_profile import get_hardware_profile
-
-    monkeypatch.setattr(
-        builder_module,
-        "get_current_hardware_profile",
-        lambda: get_hardware_profile(AscendDeviceType.A3),
-    )
-    builder = builder_module.AscendKVCacheConfigBuilder()
-    cache = _cache_config(head_size=512)
-    groups = _native_groups(cache)
-    expected_sum = sum(spec.page_size_bytes for spec in _specs(cache).values())
-
-    config = _config()
-    config.model_config.hf_text_config.model_type = model_type
-    config.cache_config.get_resolved_kv_cache_layout = lambda: layout
-    # Block-outer layouts bypass unified allocation and fall back to per-layer allocation,
-    # so budget per-layer totals instead of rejecting other models or under-budgeting.
-    assert builder._get_pool_bytes_per_block(config, groups) == expected_sum
-
-    # Native upstream AttentionSpec groups (including unequal page sizes when max_model_len <= sliding_window)
-    # must also trigger per-layer budgeting under block-outer layouts.
-    full_native = AttentionSpec(block_size=128, num_kv_heads=1, head_size=512, dtype=torch.bfloat16)
-    sliding_native = AttentionSpec(block_size=128, num_kv_heads=4, head_size=256, dtype=torch.bfloat16)
-    native_attn_groups = [
-        replace(groups[0], kv_cache_specs=dict.fromkeys(groups[0].layer_names, full_native)),
-        replace(groups[1], kv_cache_specs=dict.fromkeys(groups[1].layer_names, sliding_native)),
-    ]
-    expected_native_sum = len(groups[0].layer_names) * full_native.page_size_bytes + (
-        len(groups[1].layer_names) * sliding_native.page_size_bytes
-    )
-    assert builder._get_pool_bytes_per_block(config, native_attn_groups) == expected_native_sum
-
-    # Compact LBNHC shares the pool by default, but PA forces per-layer sums.
-    from vllm.config.compilation import CUDAGraphMode
-
-    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBNHC
-    config.model_config.hf_text_config.model_type = "muse_glimmer_text"
-    assert builder._get_pool_bytes_per_block(config, groups) is None
-    config.additional_config = {"pa_shape_list": [32]}
-    config.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
-    assert builder._get_pool_bytes_per_block(config, groups) == expected_sum
-    config.additional_config = {}
-    config.compilation_config = None
-    config.cache_config.get_resolved_kv_cache_layout = lambda: layout
-
-    # A PP stage with only one nonempty group does not trigger the multi-group fallback.
-    config.model_config.hf_text_config.model_type = model_type
-    single_nonempty_groups = [groups[0], replace(groups[1], kv_cache_specs={})]
-    assert builder._get_pool_bytes_per_block(config, single_nonempty_groups) is None
-
-    # Mixed host+device offload bypasses unified allocation even under compact LBNHC,
-    # so device groups must also use per-layer budgeting (and tolerate hf_text_config=None).
-    from dataclasses import dataclass
-
-    @dataclass(frozen=True)
-    class _HostOffloadSpec:
-        page_size_bytes: int
-        store_on_host: bool = True
-
-    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBNHC
-    config.model_config.hf_text_config = None
-    host_spec = _HostOffloadSpec(page_size_bytes=full_native.page_size_bytes)
-    host_group = replace(groups[0], kv_cache_specs={"host.0": host_spec}, host_resident=True)
-    assert builder._get_pool_bytes_per_block(config, [*groups, host_group]) == expected_sum
+    with pytest.raises(ValueError, match="block-compact layout"):
+        attn_utils.allocate_kv_cache_main(
+            cache, torch.device("cpu"), KVCacheLayout.LHBNC, [2] * len(cache.kv_cache_groups)
+        )

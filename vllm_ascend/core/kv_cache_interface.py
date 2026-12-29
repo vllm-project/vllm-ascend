@@ -32,16 +32,6 @@ from vllm_ascend.core.kv_cache_compat import (
     legacy_block_table_width,
 )
 
-UNIFIED_BLNHC_MODEL_TYPES = ("step5", "step5_vl", "step5_mtp")
-
-
-def supports_unified_kv_cache_layout(model_type: str | None, layout: KVCacheLayout) -> bool:
-    """Keep the planner's cache budget consistent with the worker's shared layout."""
-    if layout is KVCacheLayout.BLNHC:
-        return model_type in UNIFIED_BLNHC_MODEL_TYPES
-    return layout.is_layer_compact and layout.is_block_compact
-
-
 @dataclass(frozen=True)
 class KVCacheBackingLayout:
     """Logical block span and the physical owner of each independently scheduled layer."""

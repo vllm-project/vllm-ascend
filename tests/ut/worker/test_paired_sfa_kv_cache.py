@@ -494,11 +494,6 @@ def test_generic_sfa_mixed_group_uses_unified_isolated_views(monkeypatch, vllm_c
     layers = _make_paired_layers(specs)
     vllm_config.compilation_config = SimpleNamespace(static_forward_context=layers)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(
-        attn_utils,
-        "_allocate_kv_cache",
-        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("SFA must use unified allocator")),
-    )
 
     caches = attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [BLOCK_SIZE])
     assert len({part.untyped_storage().data_ptr() for parts in caches.values() for part in parts}) == 1

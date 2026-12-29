@@ -119,16 +119,6 @@ def _patch_glm_dsa_allocator(monkeypatch, runtime, specs):
         return backing
 
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
-    monkeypatch.setattr(
-        attn_utils,
-        "_allocate_kv_cache",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("Must use unified allocator")),
-    )
-    monkeypatch.setattr(
-        attn_utils,
-        "_reshape_kv_cache_v2",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("Must not use legacy reshape")),
-    )
     return allocations
 
 
@@ -257,11 +247,14 @@ def test_glm_dsa_layerwise_rejects_incompatible_kv_cache_layout(monkeypatch):
     worker_config = apply_layerwise_kv_cache_plan(native_config, runtime.kv_transfer_config, reuse_layout)
     _patch_glm_dsa_allocator(monkeypatch, runtime, specs)
 
-    for bad_layout in (KVCacheLayout.BLHNC, KVCacheLayout.LHBNC):
+    for bad_layout, expected_alloc_error in (
+        (KVCacheLayout.BLHNC, "does not support layerwise cache reuse"),
+        (KVCacheLayout.LHBNC, "block-compact layout"),
+    ):
         bad_runtime = _make_glm_dsa_runtime("bfloat16", layout=bad_layout)
         with pytest.raises(ValueError, match=rf"layer-compact, block-compact.*{bad_layout.name}"):
             plan_layerwise_cache_reuse(native_config, bad_runtime)
-        with pytest.raises(ValueError, match="Layerwise KV cache reuse requires unified KV cache allocation"):
+        with pytest.raises(ValueError, match=expected_alloc_error):
             attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), bad_layout, [128])
 
 

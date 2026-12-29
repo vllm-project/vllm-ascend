@@ -148,8 +148,6 @@ def _allocate_unified(
         patch.object(attn_utils, "get_current_vllm_config", return_value=runtime),
         patch.object(attn_utils, "get_layers_from_vllm_config", return_value=layers),
         patch.object(attn_utils, "_allocate_int8_cache_tensor", return_value=raw) as allocator,
-        patch.object(attn_utils, "_allocate_kv_cache", side_effect=AssertionError("Must not use legacy allocator")),
-        patch.object(attn_utils, "_reshape_kv_cache_v2", side_effect=AssertionError("Must not use legacy reshape")),
     ):
         caches = attn_utils.allocate_kv_cache_main(
             config,
@@ -624,13 +622,16 @@ def test_incompatible_mla_layouts_fail_fast_instead_of_legacy_fallback(monkeypat
         for name, spec in specs.items()
     }
     runtime.compilation_config.static_forward_context = layers
-    legacy = MagicMock(side_effect=AssertionError("MLA/SFA must never fall back to legacy allocator"))
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils, "_allocate_kv_cache", legacy)
 
     sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
-    with pytest.raises(ValueError, match="MLA/SFA KV caches require unified KV cache allocation"):
+    expected_error = (
+        "Contiguous KV cache components cannot share a cross-group slot"
+        if scenario == "multi_group_layerwise"
+        else "Contiguous cache components.*require dense unpadded layer blocks"
+    )
+    with pytest.raises(ValueError, match=expected_error):
         attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes)
 
 
@@ -716,7 +717,6 @@ def test_unified_models_fail_fast_on_mismatched_descriptor_sizes(monkeypatch, mo
     )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils, "_allocate_kv_cache", MagicMock(side_effect=AssertionError("unexpected fallback")))
     with pytest.raises(ValueError, match="share one backing allocation"):
         attn_utils.allocate_kv_cache_main(bad_config, torch.device("cpu"), KVCacheLayout.LBNHC, [4])
 
@@ -1349,16 +1349,6 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", _capture_alloc)
-    monkeypatch.setattr(
-        attn_utils,
-        "_allocate_kv_cache",
-        MagicMock(side_effect=AssertionError("KVPP must use unified allocator")),
-    )
-    monkeypatch.setattr(
-        attn_utils,
-        "_reshape_kv_cache_v2",
-        MagicMock(side_effect=AssertionError("KVPP must not use legacy reshape")),
-    )
     sizes = [get_group_layout(group).block_size for group in worker_config.kv_cache_groups]
     caches = attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, sizes)
     assert len(allocations) == 1

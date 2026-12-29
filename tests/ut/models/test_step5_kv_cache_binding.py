@@ -272,18 +272,13 @@ def test_step5_blnhc_views_bind_to_upstream_ring_and_summary_layers(monkeypatch)
     assert ring_layer_2.rows.storage_offset() - ring_layer.rows.storage_offset() == RING_PAGE // 2
 
 
-def test_step5_blnhc_keeps_host_cache_out_of_unified_allocation():
-    host = SimpleNamespace(layer_names=[L0], kv_cache_spec=SimpleNamespace(store_on_host=True))
-    plan = SimpleNamespace(kv_cache_groups=[host])
-    assert not attn_utils_v2._can_use_unified_kv_cache(_vllm_config(), plan, KVCacheLayout.BLNHC, [])
-
-
-def test_blnhc_rejects_host_groups_and_kvpp(monkeypatch):
-    plan = SimpleNamespace(kv_cache_groups=[SimpleNamespace(host_resident=True)])
-    assert not attn_utils_v2._can_use_unified_kv_cache(_vllm_config(), plan, KVCacheLayout.BLNHC, [])
-    plan.kv_cache_groups = []
+def test_blnhc_rejects_kvpp(monkeypatch):
+    config, _ = _plan_and_allocate(monkeypatch)
     monkeypatch.setattr(attn_utils_v2, "get_kvpp_allocation_plan", lambda _: object())
-    assert not attn_utils_v2._can_use_unified_kv_cache(_vllm_config(), plan, KVCacheLayout.BLNHC, [])
+    with pytest.raises(ValueError, match="KVPP"):
+        attn_utils_v2.allocate_kv_cache_main(
+            config, torch.device("cpu"), KVCacheLayout.BLNHC, [BLOCK] * len(config.kv_cache_groups)
+        )
 
 
 def test_blnhc_rejects_zero_layer_stride(monkeypatch):
@@ -297,10 +292,6 @@ def test_blnhc_rejects_zero_layer_stride(monkeypatch):
 
 
 def test_blnhc_writes_preserve_sibling_layers_and_other_block_ids(monkeypatch):
-    def reject_legacy(*args, **kwargs):
-        pytest.fail("BLNHC must use the unified allocator")
-
-    monkeypatch.setattr(attn_utils_v2, "_allocate_kv_cache", reject_legacy)
     _, caches = _plan_and_allocate(monkeypatch)
     # A physical ID belongs to just one group at a time. Exercise DSA with
     # summaries on block 0, SWA on block 1, and the circular buffers on 2.
@@ -323,16 +314,16 @@ def test_blnhc_writes_preserve_sibling_layers_and_other_block_ids(monkeypatch):
 
 
 @pytest.mark.parametrize("backend", [AscendAttentionBackend, FA1Backend])
-def test_blnhc_keeps_dense_backend_layout_guards(backend):
-    with pytest.raises(ValueError, match="BLNHC"):
-        backend.get_runtime_shapes_and_dtypes(_specs()[L1], 3, layout=KVCacheLayout.BLNHC)
+def test_blnhc_dense_backends_support_block_compact_layouts(backend):
+    shapes, dtypes = backend.get_runtime_shapes_and_dtypes(_specs()[L1], 3, layout=KVCacheLayout.BLNHC)
+    assert shapes == ((3, BLOCK, NUM_KV_HEADS, HEAD_DIM), (3, BLOCK, NUM_KV_HEADS, HEAD_DIM))
+    assert dtypes == (torch.bfloat16, torch.bfloat16)
+    with pytest.raises(ValueError, match="LHBNC"):
+        backend.get_runtime_shapes_and_dtypes(_specs()[L1], 3, layout=KVCacheLayout.LHBNC)
 
 
-@pytest.mark.parametrize(
-    "model_type, shared",
-    [("step5", True), ("step5_vl", True), ("step5_mtp", True), ("gemma4_text", False), ("other", False)],
-)
-def test_blnhc_dense_only_stage_respects_unified_model_list(monkeypatch, model_type, shared):
+@pytest.mark.parametrize("model_type", ["step5", "step5_vl", "step5_mtp", "gemma4_text", "other"])
+def test_blnhc_dense_only_stage_shares_unified_backing(monkeypatch, model_type):
     # A PP stage may have only dense layers and still use the layout resolved by the other stages.
     config = _vllm_config()
     config.model_config.hf_config = config.model_config.hf_text_config = SimpleNamespace(model_type=model_type)
@@ -346,4 +337,4 @@ def test_blnhc_dense_only_stage_respects_unified_model_list(monkeypatch, model_t
     monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
     assert get_supported_kv_cache_layouts([AscendFlashAttentionBackend])[0] is KVCacheLayout.LBNHC
     caches = attn_utils_v2.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.BLNHC, [BLOCK])
-    assert (caches[L0][0].untyped_storage().data_ptr() == caches[L1][0].untyped_storage().data_ptr()) is shared
+    assert caches[L0][0].untyped_storage().data_ptr() == caches[L1][0].untyped_storage().data_ptr()

@@ -568,11 +568,6 @@ def test_real_allocator_separates_host_target_and_persistent_mla_draft(monkeypat
 
     monkeypatch.setattr(sparse_kv_offload_manager, "allocate_kv_cache_tensors_for_sparse_kv_offload", allocate_host)
     monkeypatch.setattr(sparse_kv_offload_manager, "reshape_kv_cache_tensors_for_sparse_kv_offload", reshape_host)
-    monkeypatch.setattr(
-        attn_utils,
-        "_allocate_kv_cache",
-        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Must not fall back to legacy allocator")),
-    )
     caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128, 128])
     assert caches["target.attn"] is host_reshaped
     assert caches["target.shared"] is host_reshaped

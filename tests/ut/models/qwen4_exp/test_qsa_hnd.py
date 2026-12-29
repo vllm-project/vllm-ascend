@@ -83,7 +83,15 @@ def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_
     assert value.stride(0) == expected_page_stride
     assert value.data_ptr() - key.data_ptr() == page_bytes
     assert AscendQSABackend.supported_kv_cache_layouts() == (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
-    for unsupported in (KVCacheLayout.BLNHC, KVCacheLayout.BLHNC):
+    assert AscendQSABackend.get_runtime_shapes_and_dtypes(main_spec, num_blocks, layout=KVCacheLayout.BLNHC)[0] == (
+        (6, 128, 2, 256),
+        (6, 128, 2, 256),
+    )
+    assert AscendQSABackend.get_runtime_shapes_and_dtypes(main_spec, num_blocks, layout=KVCacheLayout.BLHNC)[0] == (
+        (6, 2, 128, 256),
+        (6, 2, 128, 256),
+    )
+    for unsupported in (KVCacheLayout.LHBNC, KVCacheLayout.BHLNC):
         with pytest.raises(ValueError, match="does not support KV cache layout"):
             AscendQSABackend.get_runtime_shapes_and_dtypes(main_spec, num_blocks, layout=unsupported)
 

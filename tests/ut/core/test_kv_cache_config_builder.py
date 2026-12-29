@@ -1282,7 +1282,6 @@ def test_planner_sets_zeroing_when_one_pipeline_stage_needs_it(monkeypatch):
 
 
 def test_multi_group_pool_bytes_follow_hardware_and_pa_config(monkeypatch):
-    from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
     from vllm_ascend.device.hardware import AscendDeviceType
@@ -1308,25 +1307,19 @@ def test_multi_group_pool_bytes_follow_hardware_and_pa_config(monkeypatch):
     runtime.kv_transfer_config = None
     builder = AscendKVCacheConfigBuilder()
 
-    for device_type, model_type, groups, pa_enabled, expected in (
-        (AscendDeviceType.A3, "qwen3_5_text", mismatched_groups, False, None),
-        (AscendDeviceType.A3, "qwen3_5_text", mismatched_groups, True, None),
-        (AscendDeviceType.A3, "cohere_asr", attn_groups, False, None),
-        (AscendDeviceType.A3, "cohere_asr", attn_groups, True, 2 * attn_spec.page_size_bytes),
-        (AscendDeviceType._310P, "qwen3_5_text", uniform_groups, False, None),
+    for device_type, model_type, groups, expected in (
+        (AscendDeviceType.A3, "qwen3_5_text", mismatched_groups, None),
+        (AscendDeviceType.A3, "cohere_asr", attn_groups, None),
+        (AscendDeviceType._310P, "qwen3_5_text", uniform_groups, None),
         (
             AscendDeviceType._310P,
             "qwen3_5_text",
             mismatched_groups,
-            False,
             attn_spec.page_size_bytes + mismatched_mamba.page_size_bytes,
         ),
     ):
         runtime.model_config.hf_text_config = SimpleNamespace(model_type=model_type)
-        runtime.additional_config = {"pa_shape_list": [32]} if pa_enabled else {}
-        runtime.compilation_config = SimpleNamespace(
-            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY if pa_enabled else CUDAGraphMode.NONE
-        )
+        runtime.additional_config = {}
         runtime.speculative_config = None
         monkeypatch.setattr(
             builder_module,

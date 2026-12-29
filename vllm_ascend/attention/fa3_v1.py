@@ -43,8 +43,8 @@ class AscendFABackend(AttentionBackend):
         kernel_block_size: int | None = None,
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
         """Describe FA3 training-consistency K/V views in NHD order."""
-        if layout is not KVCacheLayout.LBNHC:
-            raise ValueError(f"{cls.__name__} only supports LBNHC (NHD) KV cache layout, got {layout.name}.")
+        if layout not in (KVCacheLayout.LBNHC, KVCacheLayout.BLNHC):
+            raise ValueError(f"{cls.get_name()} only supports NHD KV cache layouts, got {layout.name}.")
         return AscendAttentionBackend.get_runtime_shapes_and_dtypes(
             spec,
             num_blocks,

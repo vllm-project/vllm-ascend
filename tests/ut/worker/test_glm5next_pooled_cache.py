@@ -144,11 +144,6 @@ def test_v2_glm_unified_shared_slots_share_one_aligned_backing(monkeypatch):
         return allocate(size, alignment, device)
 
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", record_allocate)
-    monkeypatch.setattr(
-        attn_utils,
-        "_allocate_kv_cache",
-        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("GLM-Next must use unified_allocate_kv_cache")),
-    )
 
     caches = attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [8, 2, 8])
 
