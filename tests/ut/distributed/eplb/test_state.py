@@ -103,20 +103,30 @@ def test_configured_policy_keeps_upstream_registry_unchanged():
     assert "stair" not in upstream_eplb_state.EPLB_POLICIES
 
 
-def test_drain_async_accepts_last_changed_layer_before_model_end():
+def test_drain_async_accepts_last_changed_layer_before_model_end(monkeypatch):
     consumed_event = MagicMock()
     model_state = SimpleNamespace(
         rebalanced=True,
         model=SimpleNamespace(num_moe_layers=3),
+        communicator=SimpleNamespace(),
         pending_result=SimpleNamespace(
             layer_idx=0,
             is_last_result=True,
             consumed_event=consumed_event,
         ),
     )
-    state = SimpleNamespace(
-        is_async=True,
-        model_states={"model": model_state},
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.is_async = True
+    state.async_worker = SimpleNamespace(is_alive=lambda: True)
+    state._hixl_session = None
+    state._close_error = None
+    state.parallel_config = SimpleNamespace(enable_fault_tolerance=False)
+    state.ft_reset_epoch = 0
+    state.model_states = {"model": model_state}
+    monkeypatch.setattr(
+        eplb_state,
+        "get_ep_group",
+        lambda: SimpleNamespace(cpu_group=SimpleNamespace(size=lambda: 1)),
     )
 
     AscendEplbState.drain_async(state)
@@ -311,9 +321,10 @@ def test_sync_rearrange_refreshes_all_model_routing_tables(monkeypatch):
     sentinel = object()
     model_states = {"model": object()}
 
-    def upstream_rearrange(self, is_profile=False, rank_mapping=None):
+    def upstream_rearrange(self, is_profile=False, rank_mapping=None, use_last_expert_load=False):
         assert not is_profile
         assert rank_mapping == {0: 0}
+        assert not use_last_expert_load
         return sentinel
 
     refresh = MagicMock()
@@ -340,15 +351,21 @@ def test_async_rearrange_defers_routing_refresh_to_workspace_hook(monkeypatch):
     monkeypatch.setattr(
         upstream_eplb_state.EplbState,
         "rearrange",
-        lambda self, is_profile=False, rank_mapping=None: None,
+        lambda self, is_profile=False, rank_mapping=None, use_last_expert_load=False: None,
     )
     refresh = MagicMock()
     monkeypatch.setattr(eplb_state, "refresh_model_routing_tables", refresh)
+    monkeypatch.setattr(
+        eplb_state,
+        "get_eplb_group",
+        lambda: SimpleNamespace(cpu_group=object()),
+    )
     state = AscendEplbState.__new__(AscendEplbState)
     state._hixl_session = None
     state._close_error = None
     state._suspended = False
     state.is_async = True
+    state.ft_reset_epoch = 0
     state.model_states = {"model": object()}
 
     state.rearrange(rank_mapping={0: 0})
@@ -827,7 +844,9 @@ def test_ratio_gated_export_lifecycle_and_rank0_only_write(monkeypatch, tmp_path
     )
     monkeypatch.setattr(eplb_state, "all_reduce", fake_reduce)
     monkeypatch.setattr(
-        upstream_eplb_state.EplbState, "rearrange", lambda self, is_profile=False, rank_mapping=None: None
+        upstream_eplb_state.EplbState,
+        "rearrange",
+        lambda self, is_profile=False, rank_mapping=None, use_last_expert_load=False: None,
     )
     monkeypatch.setattr(eplb_state, "refresh_model_routing_tables", MagicMock())
 
@@ -1025,3 +1044,143 @@ def test_allgather_dummy_step_still_follows_the_gathered_contract():
 
     assert upstream_step.call_args.kwargs["is_dummy"] is True
     assert int(state._local_load_collection_mask[0]) == 0
+
+
+def test_drain_async_keeps_unfinished_readiness_work():
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.is_async = True
+    state.async_worker = SimpleNamespace(is_alive=lambda: True)
+    state._hixl_session = None
+    state._close_error = None
+    state.ft_reset_epoch = 0
+    state.async_worker_fatal_error = None
+    state.async_worker_error = None
+    state.async_worker_recoverable_error = None
+    work = SimpleNamespace(wait=MagicMock(return_value=False))
+    flag = object()
+    model_state = SimpleNamespace(
+        rebalanced=True,
+        pending_result=None,
+        _eplb_ready_work=work,
+        _eplb_ready_flag=flag,
+    )
+    state.model_states = {"model": model_state}
+
+    with pytest.raises(TimeoutError, match="readiness vote"):
+        AscendEplbState.drain_async(state)
+
+    assert model_state._eplb_ready_work is work
+    assert model_state._eplb_ready_flag is flag
+
+
+def test_stop_async_loop_closes_policy_and_accepts_timeout():
+    state = _shutdown_state()
+    state._stop_async.set()
+    join = MagicMock()
+    state.async_worker = SimpleNamespace(is_alive=lambda: False, join=join)
+    policy_process = MagicMock()
+    policy = MagicMock()
+    state.policy_process = policy_process
+    state.policy = policy
+    model_state = SimpleNamespace(rebalanced=True, pending_result=object())
+    state.model_states = {"model": model_state}
+
+    AscendEplbState.stop_async_loop(state, timeout=0.25)
+
+    join.assert_called_once_with(timeout=0.25)
+    policy_process.close.assert_called_once_with()
+    policy.close.assert_called_once_with()
+    assert state.policy_process is None
+    assert state.async_worker is None
+    assert not model_state.rebalanced
+    assert model_state.pending_result is None
+
+
+def test_rearrange_passes_saved_load_to_upstream_without_custom_stats(monkeypatch):
+    sentinel = object()
+    calls = []
+
+    def upstream_rearrange(self, is_profile=False, rank_mapping=None, use_last_expert_load=False):
+        calls.append((is_profile, rank_mapping, use_last_expert_load))
+        return sentinel
+
+    monkeypatch.setattr(upstream_eplb_state.EplbState, "rearrange", upstream_rearrange)
+    monkeypatch.setattr(eplb_state, "get_eplb_group", lambda: SimpleNamespace(cpu_group=object()))
+    state = AscendEplbState.__new__(AscendEplbState)
+    state._suspended = False
+    state.static_mode = False
+    state.is_async = True
+    state.ft_reset_epoch = 2
+    state._load_stats_epoch = 2
+    state._has_fresh_recorded_load = True
+    state.parallel_config = SimpleNamespace(enable_elastic_ep=True)
+    state.policy = SimpleNamespace(prepare_local_load_stats=lambda *_: None)
+    state.collect_global_load_stats = MagicMock()
+    state.model_states = {}
+
+    result = state.rearrange(use_last_expert_load=True)
+
+    assert result is sentinel
+    assert calls == [(False, None, True)]
+    state.collect_global_load_stats.assert_not_called()
+    if eplb_state.vllm_version_is("0.36.0"):
+        assert state.rearrange_epoch == 2
+
+
+def test_stale_load_sampling_epoch_clears_freshness():
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.ft_reset_epoch = 3
+    state._load_stats_epoch = 2
+    state._has_fresh_recorded_load = True
+    state.model_states = {}
+
+    state._sync_load_sampling_epoch()
+
+    assert state._load_stats_epoch == 3
+    assert state._has_fresh_recorded_load is False
+
+
+def test_fail_closed_rearrange_event_marks_session_on_wait_error():
+    error = RuntimeError("device wait failed")
+    event = SimpleNamespace(wait_on_device=MagicMock(side_effect=error))
+    session = SimpleNamespace(_error=None, _usable=True)
+    state = SimpleNamespace(_hixl_session=session)
+    adapter = eplb_state._FailClosedRearrangeEvent(event, state)
+
+    with pytest.raises(RuntimeError, match="device wait failed"):
+        adapter.wait_on_device(None)
+
+    assert session._error is error
+    assert session._usable is False
+
+
+def test_profile_rearrange_does_not_touch_async_publication(monkeypatch):
+    calls = []
+
+    def upstream_rearrange(self, is_profile=False, rank_mapping=None, use_last_expert_load=False):
+        calls.append((is_profile, rank_mapping, use_last_expert_load))
+        return None
+
+    monkeypatch.setattr(upstream_eplb_state.EplbState, "rearrange", upstream_rearrange)
+    monkeypatch.setattr(
+        eplb_state,
+        "get_eplb_group",
+        MagicMock(side_effect=AssertionError("profile rearrange must not read the EPLB group")),
+    )
+    state = AscendEplbState.__new__(AscendEplbState)
+    state._suspended = False
+    state.static_mode = False
+    state.is_async = True
+    state.model_states = {}
+
+    state.rearrange(is_profile=True)
+
+    assert calls == [(True, None, False)]
+    assert not hasattr(state, "rearrange_epoch")
+
+
+def test_migration_batching_is_rejected_at_startup():
+    parallel_config = SimpleNamespace(eplb_config=SimpleNamespace(migration_batching_enabled=True))
+
+    with pytest.raises(NotImplementedError, match="migration_batching_enabled"):
+        AscendEplbState(parallel_config, torch.device("cpu"))

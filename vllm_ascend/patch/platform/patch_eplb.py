@@ -28,6 +28,7 @@ from vllm_ascend.distributed.eplb.async_transfer import transfer_cycle
 from vllm_ascend.distributed.eplb.eplb_state import (
     EXPERT_MAPPING_EP_SIZE,
     AscendEplbState,
+    _mark_hixl_session_failed,
 )
 from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
 from vllm_ascend.utils import vllm_version_is
@@ -416,10 +417,7 @@ def _patch_changed_layer_transfer() -> None:
                 # transfer error under FT without recording it. Keep an
                 # epoch-tagged copy so the foreground readiness vote reports it.
                 state._record_release_cycle_error(error, epoch)
-            session = getattr(state, "_hixl_session", None)
-            if session is not None:
-                session._error = session._error or error
-                session._usable = False
+            _mark_hixl_session_failed(state, error)
             raise
 
     setattr(_transfer_cycle, _PATCH_MARKER, True)

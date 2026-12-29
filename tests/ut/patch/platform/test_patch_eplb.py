@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import sys
+import threading
 from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
@@ -262,6 +263,20 @@ def test_ascend_communicator_factory_is_local_to_state(monkeypatch, backend, cls
     )
     assert state.model_state_cls is AscendEplbModelState
     assert patch_eplb._eplb_state.EplbState.model_state_cls is patch_eplb._eplb_state.EplbModelState
+
+
+def test_ascend_communicator_rejects_hixl_reconfiguration(monkeypatch):
+    factory = MagicMock()
+    monkeypatch.setattr(state_module, "AscendHixlEplbCommunicator", factory)
+    coordinator = MagicMock()
+    model = SimpleNamespace(expert_weights=[[object()]])
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.parallel_config = SimpleNamespace(eplb_config=SimpleNamespace(communicator="hixl"))
+
+    with pytest.raises(RuntimeError, match="HIXL EPLB communicator does not support"):
+        state.create_model_communicator(model, [object()], coordinator, prev_communicator=object())
+
+    factory.assert_not_called()
 
 
 def _snapshot(stats):
@@ -1132,12 +1147,8 @@ def test_vote_only_acknowledges_active_models(monkeypatch, scenario):
     monkeypatch.setattr(torch.distributed, "all_reduce", vote)
     monkeypatch.setattr(patch_eplb._async_worker, "CpuGpuEvent", lambda: SimpleNamespace(wait=consume))
     worker = _run_cycles
-    if scenario == "mismatch":
-        with pytest.raises(RuntimeError, match="rebalanced"):
-            worker(state, None)
-    else:
-        worker(state, None)
-        assert not model.rebalanced
+    worker(state, None)
+    assert not model.rebalanced
     assert votes == ([[1, int(scenario == "remote_stale"), 1]] if scenario.endswith("stale") else [[1, 0, 1, 0]])
     assert model.pending_result is None and inactive.pending_result is None
 
@@ -1217,6 +1228,15 @@ def test_release_ft_records_recoverable_cycle_error(monkeypatch, ft, reset_epoch
         assert getattr(state, "async_worker_recoverable_error", None) is None
 
 
+def test_release_error_is_ignored_while_worker_stops():
+    state = _release_state()
+    state.async_worker_stop = SimpleNamespace(is_set=lambda: True)
+
+    state._record_release_cycle_error(RuntimeError("shutdown failed"), state.ft_reset_epoch)
+
+    assert state.async_worker_recoverable_error is None
+
+
 def test_release_three_arg_transfer_cycle_forwards_publication_epoch(monkeypatch):
     state = AscendEplbState.__new__(AscendEplbState)
     state.parallel_config = SimpleNamespace(enable_fault_tolerance=False)
@@ -1276,26 +1296,26 @@ def test_drain_async_fails_fast_on_recoverable_error():
 
 class _FakeReleaseEvent:
     def __init__(self):
-        self.recorded = False
+        self._recorded_event = threading.Event()
         self.wait_error = None
         self.wait_result = True
         self.records = 0
 
     @property
     def _recorded(self):
-        return SimpleNamespace(is_set=lambda: self.recorded)
+        return self._recorded_event
 
     def record(self, *args, **kwargs):
         self.records += 1
-        self.recorded = True
+        self._recorded_event.set()
 
     def wait(self, stream=None, timeout=None):
         if self.wait_error is not None:
-            self.recorded = False
+            self._recorded_event.clear()
             raise self.wait_error
         if not self.wait_result:
             return False
-        self.recorded = False
+        self._recorded_event.clear()
         return True
 
 
@@ -1326,8 +1346,32 @@ def test_release_event_snapshots_publication_before_wait():
     assert adapter.take_waited_publication() is None
 
 
+def test_release_event_snapshots_after_record_wait():
+    state = _release_state(epoch=3)
+    event = _FakeReleaseEvent()
+    adapter = state_module._ReleaseRearrangeEvent(event, state)
+    result = {}
+
+    def waiter():
+        result["ready"] = adapter.wait(stream=None, timeout=2)
+
+    thread = threading.Thread(target=waiter)
+    thread.start()
+    new_group = object()
+    state.rearrange_epoch = 4
+    state.rearrange_cpu_group = new_group
+    adapter.record()
+    thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert result["ready"] is True
+    assert adapter.take_waited_publication() == (4, new_group)
+
+
 def test_release_event_wait_failure_records_and_clears_stale_epoch():
     state = _release_state(epoch=3)
+    session = SimpleNamespace(_error=None, _usable=True)
+    state._hixl_session = session
     event = _FakeReleaseEvent()
     error = RuntimeError("device wait failed")
     event.wait_error = error
@@ -1337,6 +1381,8 @@ def test_release_event_wait_failure_records_and_clears_stale_epoch():
     with pytest.raises(RuntimeError, match="device wait failed"):
         adapter.wait(stream=None, timeout=0.1)
     assert state.async_worker_recoverable_error == (error, 3)
+    assert session._error is error
+    assert session._usable is False
 
     stale_state = _release_state(epoch=2)
     stale_event = _FakeReleaseEvent()
@@ -1358,6 +1404,9 @@ def test_release_event_timeout_and_unrecorded_guard():
     adapter.record()
     assert adapter.wait(stream=None, timeout=0.1) is False
     assert state.async_worker_recoverable_error is None
+
+    unrecorded = state_module._ReleaseRearrangeEvent(_FakeReleaseEvent(), state)
+    assert unrecorded.wait(stream=None, timeout=0.01) is False
 
     state2 = _release_state()
     event2 = _FakeReleaseEvent()
@@ -1387,3 +1436,143 @@ def test_release_transfer_cycle_uses_waited_publication_snapshot(monkeypatch):
     args = transfer_cycle.call_args.args
     assert args[0] is state and args[1] is stream
     assert args[2:] == (1, old_group)
+
+
+def test_multi_model_noop_returns_early_after_stop(monkeypatch):
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.ft_reset_epoch = 0
+    state.async_worker_stop = threading.Event()
+    state.model_states = {
+        "first": SimpleNamespace(rebalanced=True),
+        "second": SimpleNamespace(rebalanced=True),
+    }
+    state.owner_stats_ready = MagicMock(return_value=state_module.PublicationOutcome.ACK_NOOP)
+    published = []
+
+    def publish_noop(*args):
+        published.append(args[1])
+        state.async_worker_stop.set()
+        return True
+
+    monkeypatch.setattr(async_transfer, "_publish_noop", publish_noop)
+    cpu_group = SimpleNamespace(size=lambda: 2)
+    group = SimpleNamespace(cpu_group=cpu_group, device_group=object())
+    monkeypatch.setattr(async_transfer._async_worker, "get_eplb_group", lambda: group)
+    reduce_mock = MagicMock()
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce_mock)
+
+    async_transfer.transfer_cycle(state, MagicMock(), 0, cpu_group)
+
+    assert published == [state.model_states["first"]]
+    reduce_mock.assert_not_called()
+
+
+def test_stale_cycle_skips_local_preparation(monkeypatch):
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.ft_reset_epoch = 1
+    state.async_worker_stop = threading.Event()
+    state.model_states = {"model": SimpleNamespace(rebalanced=True)}
+    state.owner_stats_ready = MagicMock(return_value=state_module.PublicationOutcome.PLAN)
+    cpu_group = SimpleNamespace(size=lambda: 2)
+    group = SimpleNamespace(cpu_group=cpu_group, device_group=object())
+    monkeypatch.setattr(async_transfer._async_worker, "get_eplb_group", lambda: group)
+    plan = MagicMock(side_effect=AssertionError("local preparation must be skipped"))
+    monkeypatch.setattr(async_transfer, "_plan", plan)
+    votes = []
+
+    def all_reduce(flag, *, group):
+        votes.append(flag.tolist())
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+
+    async_transfer.transfer_cycle(state, MagicMock(), 0, cpu_group)
+
+    plan.assert_not_called()
+    assert votes == [[0, 0, 0, 0]]
+
+
+def test_plan_stream_error_on_cancel_marks_hixl_session(monkeypatch):
+    error = RuntimeError("set_stream failed")
+    session = SimpleNamespace(_error=None, _usable=True)
+    cpu_group = SimpleNamespace()
+    group = SimpleNamespace(cpu_group=cpu_group, device_group=object())
+    monkeypatch.setattr(async_transfer._async_worker, "get_eplb_group", lambda: group)
+    state = SimpleNamespace(
+        ft_reset_epoch=0,
+        parallel_config=SimpleNamespace(enable_fault_tolerance=True),
+        async_worker_stop=threading.Event(),
+        _hixl_session=session,
+    )
+    model = SimpleNamespace(
+        eplb_stats=None,
+        communicator=SimpleNamespace(set_stream=MagicMock(side_effect=error)),
+    )
+    monkeypatch.setattr(async_transfer, "_vote", lambda *args, **kwargs: False)
+
+    with pytest.raises(RuntimeError, match="set_stream failed"):
+        async_transfer._plan(state, model, MagicMock(), 0, cpu_group)
+
+    assert session._error is error
+    assert session._usable is False
+
+
+def test_cancel_old_cycle_does_not_vote_on_replaced_group(monkeypatch):
+    state = SimpleNamespace(
+        ft_reset_epoch=0,
+        async_worker_stop=threading.Event(),
+        cancel_publication=MagicMock(),
+    )
+    current_group = object()
+    old_group = object()
+    monkeypatch.setattr(
+        async_transfer._async_worker,
+        "get_eplb_group",
+        lambda: SimpleNamespace(cpu_group=current_group),
+    )
+    vote = MagicMock()
+    monkeypatch.setattr(async_transfer, "_vote", vote)
+
+    async_transfer._cancel_old_cycle(state, 0, old_group, has_more_work=True)
+
+    vote.assert_not_called()
+    state.cancel_publication.assert_called_once_with(0)
+
+    async_transfer._cancel_old_cycle(state, 0, current_group, has_more_work=True)
+
+    vote.assert_called_once_with(state, 0, current_group, False)
+
+
+def test_empty_plan_noop_failure_joins_next_model_vote(monkeypatch):
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.ft_reset_epoch = 0
+    state.async_worker_stop = threading.Event()
+    state.model_states = {
+        "first": SimpleNamespace(rebalanced=True),
+        "second": SimpleNamespace(rebalanced=True),
+    }
+    state.owner_stats_ready = MagicMock(return_value=state_module.PublicationOutcome.PLAN)
+    cpu_group = SimpleNamespace(size=lambda: 2)
+    group = SimpleNamespace(cpu_group=cpu_group, device_group=object())
+    monkeypatch.setattr(async_transfer._async_worker, "get_eplb_group", lambda: group)
+    mapping = torch.zeros((1, 2))
+    plan = async_transfer._PlanOutcome(
+        old=mapping,
+        plan=async_transfer._MigrationPlan(mapping, [], None, None),
+    )
+    plan_mock = MagicMock(return_value=plan)
+    monkeypatch.setattr(async_transfer, "_plan", plan_mock)
+
+    def publish_noop(*args):
+        state.ft_reset_epoch = 1
+        state.model_states["first"].rebalanced = False
+        return False
+
+    monkeypatch.setattr(async_transfer, "_publish_noop", publish_noop)
+    vote = MagicMock(side_effect=[True, False])
+    monkeypatch.setattr(async_transfer, "_vote", vote)
+
+    async_transfer.transfer_cycle(state, MagicMock(), 0, cpu_group)
+
+    assert plan_mock.call_count == 1
+    assert vote.call_count == 2
+    assert vote.call_args_list[1].args[3] is False

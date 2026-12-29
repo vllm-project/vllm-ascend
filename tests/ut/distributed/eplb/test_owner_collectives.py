@@ -3,6 +3,7 @@
 
 """Use real Gloo collectives for staggered FT recovery and policy errors."""
 
+import sys
 import threading
 from datetime import timedelta
 from types import SimpleNamespace
@@ -349,6 +350,84 @@ def _check_stop(state, group, rank):
     assert not model.rebalanced
 
 
+def _check_transfer_failure(state, group, rank):
+    model = state.model_states["target"]
+    model.model = SimpleNamespace(
+        num_physical_experts=2,
+        num_expert_groups=1,
+        expert_weights=[[], []],
+    )
+
+    class Ack:
+        def wait(self, stream=None, timeout=None):
+            if rank == 1:
+                state.ft_reset_epoch += 1
+                model.rebalanced = False
+            model.pending_result = None
+            return True
+
+        def record(self):
+            pass
+
+    for fail_mode in ("transfer", "publish", "post_publish"):
+        model.physical_to_logical_map = torch.tensor([[0, 1], [0, 1]])
+        model.logical_to_physical_map = torch.empty((2, 2, 1), dtype=torch.long)
+        model.logical_replica_count = torch.ones((2, 2), dtype=torch.long)
+        model.rebalanced = True
+        model.pending_result = None
+        model.eplb_stats = object()
+        state.async_worker_stop = threading.Event()
+        state.parallel_config = SimpleNamespace(enable_fault_tolerance=True)
+        state.ft_reset_epoch = 0
+        state._load_stats_epoch = 0
+        state._close_error = None
+        state._hixl_session = None
+        state.async_worker_recoverable_error = None
+        error = RuntimeError(f"{fail_mode} failed")
+        original_publish = async_transfer._publish_layer_result
+
+        def transfer_layer(*args, fail_mode=fail_mode, error=error, **kwargs):
+            if fail_mode == "transfer" and rank == 0 and kwargs.get("layer_idx") == 0:
+                raise error
+            return None
+
+        def publish_layer_result(
+            model_state_arg,
+            model_arg,
+            result,
+            epoch,
+            stream,
+            fail_mode=fail_mode,
+            error=error,
+            original_publish=original_publish,
+        ):
+            if fail_mode == "publish" and rank == 0 and result.layer_idx == 0:
+                raise error
+            published = original_publish(model_state_arg, model_arg, result, epoch, stream)
+            if fail_mode == "post_publish" and rank == 0 and result.layer_idx == 0:
+                raise error
+            return published
+
+        transfer = MagicMock(side_effect=transfer_layer)
+        with (
+            patch.object(async_worker, "run_rebalance_experts", lambda *_args: model.physical_to_logical_map.flip(1)),
+            patch.object(async_worker, "transfer_layer", transfer),
+            patch.object(async_worker, "CpuGpuEvent", Ack),
+            patch.object(async_transfer, "_publish_layer_result", publish_layer_result),
+            patch.object(eplb_state._eplb_state, "move_from_buffer"),
+            patch.object(eplb_state, "refresh_model_routing_tables"),
+        ):
+            if rank == 0:
+                with pytest.raises(RuntimeError, match=f"{fail_mode} failed"):
+                    transfer_cycle(state, MagicMock(), 0, group.cpu_group)
+                assert state.async_worker_recoverable_error == (error, 0)
+            else:
+                transfer_cycle(state, MagicMock(), 0, group.cpu_group)
+            assert transfer.call_count == 1
+            assert model.pending_result is None
+            assert not model.rebalanced
+
+
 def _run_rank(rank, path):
     dist.init_process_group(
         "gloo", init_method=f"file://{path}", rank=rank, world_size=2, timeout=timedelta(seconds=20)
@@ -367,10 +446,14 @@ def _run_rank(rank, path):
             _check_prepare_failure(state, group, rank)
             _check_stair_success_order(state, group, rank)
             _check_stop(state, group, rank)
+            _check_transfer_failure(state, group, rank)
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires CPU Gloo")
 def test_two_rank_staggered_reset_and_policy_failure(tmp_path):
-    torch.multiprocessing.start_processes(_run_rank, args=(str(tmp_path / "store"),), nprocs=2, start_method="fork")
+    start_method = "spawn" if sys.platform == "win32" else "fork"
+    torch.multiprocessing.start_processes(
+        _run_rank, args=(str(tmp_path / "store"),), nprocs=2, start_method=start_method
+    )

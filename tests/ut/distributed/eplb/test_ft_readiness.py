@@ -3,6 +3,7 @@
 
 """Foreground EPLB readiness across fault recovery on two real Gloo ranks."""
 
+import sys
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -35,7 +36,7 @@ def _run_rank(rank, path, scenario):
 
             @property
             def _recorded(self):
-                return SimpleNamespace(is_set=lambda: False)
+                return SimpleNamespace(is_set=lambda: False, wait=lambda timeout=None: True)
 
             def record(self):
                 pass
@@ -78,6 +79,17 @@ def _run_rank(rank, path, scenario):
                     state.ft_reset_epoch += 1
                     model.pending_result = object()
                     assert state._all_ranks_result_ready(model)
+            elif scenario == "drain_recoverable_error":
+                state.is_async = True
+                model.pending_result = None
+                state.model_states = {"model": model}
+                if rank == 0:
+                    state.async_worker_recoverable_error = (
+                        RuntimeError("transfer failed"),
+                        state.ft_reset_epoch,
+                    )
+                with pytest.raises(RuntimeError, match="Async EPLB worker failed"):
+                    state.drain_async()
             elif scenario != "reset_between_votes":
                 if rank == 0:
                     model.pending_result = None
@@ -106,9 +118,17 @@ def _run_rank(rank, path, scenario):
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires CPU Gloo")
 @pytest.mark.parametrize(
     "scenario",
-    ["one_rank_error", "fatal_exit", "reset_between_votes", "release_recoverable_error", "release_wait_failure"],
+    [
+        "one_rank_error",
+        "fatal_exit",
+        "reset_between_votes",
+        "release_recoverable_error",
+        "release_wait_failure",
+        "drain_recoverable_error",
+    ],
 )
 def test_ft_readiness(tmp_path, scenario):
+    start_method = "spawn" if sys.platform == "win32" else "fork"
     torch.multiprocessing.start_processes(
-        _run_rank, args=(str(tmp_path / "store"), scenario), nprocs=2, start_method="fork"
+        _run_rank, args=(str(tmp_path / "store"), scenario), nprocs=2, start_method=start_method
     )

@@ -9,6 +9,8 @@ import os
 import socket
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, dataclass
 from heapq import heapify, heappop, heappush
@@ -33,6 +35,7 @@ _PLANNER_THREAD_ENV = {
     "NUMEXPR_NUM_THREADS": "1",
 }
 _PLANNER_SHUTDOWN_TIMEOUT_SECONDS = 1.0
+_PLANNER_RESPONSE_TIMEOUT_SECONDS = 300.0
 
 
 @dataclass(frozen=True)
@@ -280,44 +283,55 @@ class StairEplbPolicy(AbstractEplbPolicy):
         self.config = config
         self._planner_process: subprocess.Popen[bytes] | None = None
         self._planner_connection: Connection | None = None
+        self._planner_lock = threading.RLock()
+        self._planner_generation = 0
+        self._active_request: object | None = None
 
     def _start_planner_process(self) -> None:
-        process = self._planner_process
-        if process is not None and process.poll() is None:
-            return
-        self._stop_planner_process()
+        with self._planner_lock:
+            process = self._planner_process
+            if process is not None and process.poll() is None:
+                return
+            self._stop_planner_process_locked()
 
-        parent_socket, child_socket = socket.socketpair()
-        environment = os.environ.copy()
-        environment.update(_PLANNER_THREAD_ENV)
-        try:
-            process = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "vllm_ascend.distributed.eplb.policy._stair_process",
-                    str(child_socket.fileno()),
-                ],
-                pass_fds=(child_socket.fileno(),),
-                close_fds=True,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                env=environment,
-            )
-        except Exception:
-            parent_socket.close()
+            parent_socket, child_socket = socket.socketpair()
+            environment = os.environ.copy()
+            environment.update(_PLANNER_THREAD_ENV)
+            try:
+                process = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "vllm_ascend.distributed.eplb.policy._stair_process",
+                        str(child_socket.fileno()),
+                    ],
+                    pass_fds=(child_socket.fileno(),),
+                    close_fds=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    env=environment,
+                )
+            except Exception:
+                parent_socket.close()
+                child_socket.close()
+                raise
             child_socket.close()
-            raise
-        child_socket.close()
-        self._planner_process = process
-        self._planner_connection = Connection(parent_socket.detach())
+            self._planner_generation += 1
+            self._planner_process = process
+            self._planner_connection = Connection(parent_socket.detach())
 
     def _stop_planner_process(self) -> None:
+        with self._planner_lock:
+            self._stop_planner_process_locked()
+
+    def _stop_planner_process_locked(self) -> None:
         connection = getattr(self, "_planner_connection", None)
         process = getattr(self, "_planner_process", None)
         self._planner_connection = None
         self._planner_process = None
+        self._planner_generation += 1
+        self._active_request = None
 
         if connection is not None:
             connection.close()
@@ -335,6 +349,16 @@ class StairEplbPolicy(AbstractEplbPolicy):
         if process.stderr is not None:
             process.stderr.close()
 
+    def _stop_planner_if_active(self, token: object, generation: int) -> None:
+        with self._planner_lock:
+            if self._active_request is not token or self._planner_generation != generation:
+                return
+            self._stop_planner_process_locked()
+
+    def close(self) -> None:
+        """Stop the private planner process; the next plan restarts it lazily."""
+        self._stop_planner_process()
+
     def _plan_in_subprocess(
         self,
         logical_load_values: np.ndarray,
@@ -346,34 +370,67 @@ class StairEplbPolicy(AbstractEplbPolicy):
     ) -> StairPlan:
         """Run one CPU plan in STAIR's persistent subprocess."""
         self._start_planner_process()
-        connection = self._planner_connection
+        token = object()
+        with self._planner_lock:
+            connection = self._planner_connection
+            generation = self._planner_generation
+            self._active_request = token
         if connection is None:
             raise RuntimeError("STAIR planner subprocess did not provide a socket")
+        deadline = time.monotonic() + _PLANNER_RESPONSE_TIMEOUT_SECONDS
+        timed_out = threading.Event()
+
+        def expire() -> None:
+            timed_out.set()
+            self._stop_planner_if_active(token, generation)
+
+        timer = threading.Timer(_PLANNER_RESPONSE_TIMEOUT_SECONDS, expire)
+        timer.daemon = True
+        timer.start()
         try:
-            send_planner_request(
-                connection,
-                (
-                    logical_load_values,
-                    current_rank_expert_ids,
-                    last_committed_mean_ratios,
-                    rank_node_ids,
-                    asdict(config),
-                    sample_counts,
-                ),
-            )
-            remote_error_type, remote_error, plan_fields = receive_planner_response(connection)
+            try:
+                send_planner_request(
+                    connection,
+                    (
+                        logical_load_values,
+                        current_rank_expert_ids,
+                        last_committed_mean_ratios,
+                        rank_node_ids,
+                        asdict(config),
+                        sample_counts,
+                    ),
+                )
+                remaining = deadline - time.monotonic()
+                poll = getattr(connection, "poll", None)
+                if remaining <= 0 or (poll is not None and not poll(remaining)):
+                    raise TimeoutError("STAIR planner subprocess did not respond within the deadline")
+                remote_error_type, remote_error, plan_fields = receive_planner_response(connection)
+                if timed_out.is_set():
+                    raise TimeoutError("STAIR planner subprocess did not respond within the deadline")
+            finally:
+                timer.cancel()
+        except TimeoutError as error:
+            self._stop_planner_if_active(token, generation)
+            raise RuntimeError("STAIR planner subprocess timed out") from error
         except (EOFError, OSError, TypeError, ValueError) as error:
-            process = self._planner_process
+            if timed_out.is_set():
+                self._stop_planner_if_active(token, generation)
+                raise RuntimeError("STAIR planner subprocess timed out") from error
+            with self._planner_lock:
+                process = self._planner_process if self._planner_generation == generation else None
             details = (
                 process.stderr.read().decode(errors="replace").strip()
                 if process is not None and process.poll() is not None and process.stderr is not None
                 else ""
             )
-            self._stop_planner_process()
+            self._stop_planner_if_active(token, generation)
             message = "STAIR planner subprocess terminated unexpectedly"
             if details:
                 message += f": {details}"
             raise RuntimeError(message) from error
+        with self._planner_lock:
+            if self._active_request is token:
+                self._active_request = None
         if remote_error is not None:
             error_class = ValueError if remote_error_type == "ValueError" else RuntimeError
             raise error_class(f"STAIR planner subprocess failed:\n{remote_error.rstrip()}")

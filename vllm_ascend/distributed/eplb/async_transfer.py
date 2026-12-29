@@ -20,6 +20,7 @@ from vllm_ascend.distributed.eplb.eplb_state import (
     ASYNC_EPLB_CYCLE_COMMITTED_LOG,
     PublicationOutcome,
     _AscendAsyncLayerResult,
+    _mark_hixl_session_failed,
     _receive_buffer_for_layer,
 )
 from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
@@ -40,6 +41,7 @@ class _PlanOutcome:
     old: torch.Tensor | None = None
     plan: _MigrationPlan | None = None
     policy_error: Exception | None = None
+    skipped: bool = False
 
 
 def _worker_stopping(state) -> bool:
@@ -149,6 +151,8 @@ def _stage_inputs(model, prepared, stream):
 
 def _plan(state, model, stream, epoch, group):
     # TODO: use upstream staging when it can copy counts and mapping together.
+    if epoch != state.ft_reset_epoch or _worker_stopping(state):
+        return _PlanOutcome(skipped=True)
     snapshot = getattr(model, "eplb_stats", None)
     prepared = snapshot if isinstance(snapshot, AscendEplbStats) else None
     old = None
@@ -175,16 +179,20 @@ def _plan(state, model, stream, epoch, group):
     # All ranks finish local preparation (stream setup, staging and STAIR
     # validation/conversion) before any rank enters a planner collective.
     try:
-        if not _vote(state, epoch, group, model.rebalanced and preparation_error is None, preparation_error):
+        ready = _vote(state, epoch, group, model.rebalanced and preparation_error is None, preparation_error)
+        if not ready:
+            if stream_error is not None:
+                _mark_hixl_session_failed(state, stream_error)
+                raise stream_error
             return None
     except Exception:
         # HIXL needs the original local stream error to fail closed on the
         # session after the vote has coordinated peers.
         if stream_error is not None:
+            _mark_hixl_session_failed(state, stream_error)
             raise stream_error
         raise
-    if preparation_error is not None:
-        return _PlanOutcome(old, policy_error=preparation_error)
+    assert preparation_error is None
     try:
         assert old is not None
         if prepared_stair is not None:
@@ -280,6 +288,42 @@ def _log_cycle(model_state, plan):
     )
 
 
+def _coordinate_transfer_error(state, epoch: int, cpu_group, error: Exception, has_more_work: bool) -> None:
+    """Let a failed rank and its peers cancel the old cycle before surfacing the error."""
+    if not getattr(getattr(state, "parallel_config", None), "enable_fault_tolerance", False):
+        return
+    if isinstance(error, EplbPolicyProcessError):
+        return
+    recorder = getattr(state, "_record_release_cycle_error", None)
+    if callable(recorder):
+        recorder(error, epoch)
+    elif getattr(state, "ft_reset_epoch", None) == epoch:
+        state.async_worker_recoverable_error = (error, epoch)
+    if _worker_stopping(state) or not has_more_work:
+        return
+    if cpu_group is not _async_worker.get_eplb_group().cpu_group:
+        return
+    try:
+        # A peer that was waiting for its layer ACK reaches this vote after the
+        # reset (next layer, or the next model's first vote). Matching shape
+        # and order here prevents it from meeting the next epoch's owner vote.
+        _vote(state, epoch, cpu_group, False)
+    except Exception:
+        logger.exception("EPLB failed to coordinate a transfer error across ranks")
+    finally:
+        state.cancel_publication(epoch)
+
+
+def _cancel_old_cycle(state, epoch: int, cpu_group, has_more_work: bool) -> None:
+    """Cancel an old cycle, joining the peer's next four-element vote when one exists."""
+    if not _worker_stopping(state) and has_more_work and cpu_group is _async_worker.get_eplb_group().cpu_group:
+        try:
+            _vote(state, epoch, cpu_group, False)
+        except Exception:
+            logger.exception("EPLB failed to coordinate a cancelled cycle across ranks")
+    state.cancel_publication(epoch)
+
+
 def transfer_cycle(state, stream, epoch: int, cpu_group) -> None:
     """Execute one published cycle, retaining the group across all cancellation points."""
     device_group = _async_worker.get_eplb_group().device_group
@@ -287,13 +331,35 @@ def transfer_cycle(state, stream, epoch: int, cpu_group) -> None:
     if outcome is PublicationOutcome.CANCEL:
         state.cancel_publication(epoch)
         return
-    for model in state.model_states.values():
+    models = list(state.model_states.values())
+    for model_index, model in enumerate(models):
         if outcome is PublicationOutcome.ACK_NOOP:
-            if model.rebalanced:
-                _publish_noop(state, model, epoch, stream)
-            continue
+            if _worker_stopping(state):
+                return
+            if not model.rebalanced:
+                continue
+            if _publish_noop(state, model, epoch, stream):
+                continue
+            if _worker_stopping(state):
+                return
+            state.cancel_publication(epoch)
+            return
+        if epoch != state.ft_reset_epoch or _worker_stopping(state):
+            if cpu_group is not _async_worker.get_eplb_group().cpu_group:
+                state.cancel_publication(epoch)
+                return
+            _vote(state, epoch, cpu_group, False)
+            state.cancel_publication(epoch)
+            return
         planned = _plan(state, model, stream, epoch, cpu_group)
         if planned is None:
+            state.cancel_publication(epoch)
+            return
+        if planned.skipped:
+            if cpu_group is not _async_worker.get_eplb_group().cpu_group:
+                state.cancel_publication(epoch)
+                return
+            _vote(state, epoch, cpu_group, False)
             state.cancel_publication(epoch)
             return
         prepared_maps = None
@@ -320,8 +386,23 @@ def transfer_cycle(state, stream, epoch: int, cpu_group) -> None:
         assert planned.plan is not None and planned.old is not None
         old, plan = planned.old, planned.plan
         if not plan.layers:
-            _publish_noop(state, model, epoch, stream)
-            continue
+            try:
+                published = _publish_noop(state, model, epoch, stream)
+            except Exception as error:
+                _coordinate_transfer_error(
+                    state,
+                    epoch,
+                    cpu_group,
+                    error,
+                    has_more_work=model_index + 1 < len(models),
+                )
+                raise
+            if published:
+                continue
+            if _worker_stopping(state):
+                return
+            _cancel_old_cycle(state, epoch, cpu_group, has_more_work=model_index + 1 < len(models))
+            return
 
         assert prepared_maps is not None
         new, logical, replicas = prepared_maps
@@ -334,24 +415,35 @@ def transfer_cycle(state, stream, epoch: int, cpu_group) -> None:
                 return
             if epoch == state.ft_reset_epoch:
                 model.worker_progress = 2 * layer
-            metadata = _transfer_layer(model, old, new, plan, layer, device_group, stream, previous)
-            event = _async_worker.CpuGpuEvent()
-            result = _AscendAsyncLayerResult(
-                layer_idx=layer,
-                new_physical_to_logical_map=new[layer],
-                new_logical_to_physical_map=logical[layer],
-                new_logical_replica_count=replicas[layer],
-                transfer_metadata=metadata,
-                consumed_event=event,
-                is_last_result=index == len(plan.layers) - 1,
-                predicted_ratio=None if plan.sources is None else plan.sources.predicted_mean_ratios[layer],
-            )
-            if _publish_layer_result(state, model, result, epoch, stream):
-                # record() replaces the underlying device event on the foreground.
-                previous = getattr(event, "_event", None)
-                if result.is_last_result and device_group.rank() == 0:
-                    _log_cycle(model, plan)
-            elif _worker_stopping(state):
+            try:
+                metadata = _transfer_layer(model, old, new, plan, layer, device_group, stream, previous)
+                event = _async_worker.CpuGpuEvent()
+                result = _AscendAsyncLayerResult(
+                    layer_idx=layer,
+                    new_physical_to_logical_map=new[layer],
+                    new_logical_to_physical_map=logical[layer],
+                    new_logical_replica_count=replicas[layer],
+                    transfer_metadata=metadata,
+                    consumed_event=event,
+                    is_last_result=index == len(plan.layers) - 1,
+                    predicted_ratio=None if plan.sources is None else plan.sources.predicted_mean_ratios[layer],
+                )
+                published = _publish_layer_result(state, model, result, epoch, stream)
+                if published:
+                    # record() replaces the underlying device event on the foreground.
+                    previous = getattr(event, "_event", None)
+                    if result.is_last_result and device_group.rank() == 0:
+                        _log_cycle(model, plan)
+            except Exception as error:
+                _coordinate_transfer_error(
+                    state,
+                    epoch,
+                    cpu_group,
+                    error,
+                    has_more_work=(index + 1 < len(plan.layers) or model_index + 1 < len(models)),
+                )
+                raise
+            if not published and _worker_stopping(state):
                 return
             # After reset, still participate in the next cancellation vote
             # if another layer or model is pending on the same group.

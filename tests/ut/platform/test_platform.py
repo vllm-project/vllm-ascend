@@ -1557,6 +1557,14 @@ class TestNPUPlatform(TestBase):
         static_config = MagicMock(eplb_config=EplbConfig(mode="static", expert_placement_path="deployment.json"))
         _fix_upstream_eplb_config(vllm_config, static_config)
 
+    def test_fix_upstream_eplb_config_rejects_migration_batching(self):
+        vllm_config = self.mock_vllm_config()
+        vllm_config.parallel_config.enable_eplb = True
+        vllm_config.parallel_config.eplb_config = MagicMock(enable_migration_batching=True)
+
+        with self.assertRaisesRegex(ValueError, "enable_migration_batching"):
+            _fix_upstream_eplb_config(vllm_config, MagicMock(eplb_config=EplbConfig()))
+
     def test_validate_eplb_config_async_rejects_elastic_ep(self):
         vllm_config = self.mock_vllm_config()
         vllm_config.parallel_config.enable_eplb = True

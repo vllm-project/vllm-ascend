@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -1515,3 +1517,158 @@ class TestStairValidatePlan(unittest.TestCase):
                     predicted_mean_ratios=plan.predicted_mean_ratios,
                 )
                 StairEplbPolicy.validate_plan(cur.astype(dtype), p, E, np.array([0, 1]), -1, -1)
+
+
+class TestStairPlannerLifecycle(unittest.TestCase):
+    def test_close_stops_private_planner_process(self):
+        policy = StairEplbPolicy(StairConfig())
+        connection = Mock()
+        process = Mock()
+        process.stderr = Mock()
+        policy._planner_connection = connection
+        policy._planner_process = process
+
+        policy.close()
+
+        connection.close.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=1.0)
+        process.stderr.close.assert_called_once_with()
+        self.assertIsNone(policy._planner_connection)
+        self.assertIsNone(policy._planner_process)
+
+    def test_planner_response_timeout_stops_process(self):
+        policy = StairEplbPolicy(StairConfig())
+        connection = Mock()
+        connection.poll.return_value = False
+        process = Mock()
+        process.poll.return_value = None
+        process.stderr = Mock()
+        policy._planner_connection = connection
+        policy._planner_process = process
+
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            policy._plan_in_subprocess(
+                np.ones((2, 1, 3)),
+                np.array([[[0, 1, 2]]]),
+                np.array([1.2]),
+                np.array([0]),
+                StairConfig(),
+                sample_counts=np.array([1, 1]),
+            )
+
+        connection.close.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=1.0)
+        self.assertIsNone(policy._planner_connection)
+        self.assertIsNone(policy._planner_process)
+
+    def test_planner_watchdog_unblocks_a_stalled_send(self):
+        policy = StairEplbPolicy(StairConfig())
+        released = threading.Event()
+
+        class BlockingConnection:
+            def send_bytes(self, data):
+                released.wait(2)
+                raise OSError("closed by watchdog")
+
+            def close(self):
+                released.set()
+
+            def poll(self, timeout=None):
+                return True
+
+        connection = BlockingConnection()
+        process = Mock()
+        process.poll.return_value = None
+        process.stderr = Mock()
+        policy._planner_connection = connection
+        policy._planner_process = process
+
+        with (
+            patch("vllm_ascend.distributed.eplb.policy.stair._PLANNER_RESPONSE_TIMEOUT_SECONDS", 0.05),
+            self.assertRaisesRegex(RuntimeError, "timed out"),
+        ):
+            policy._plan_in_subprocess(
+                np.ones((2, 1, 3)),
+                np.array([[[0, 1, 2]]]),
+                np.array([1.2]),
+                np.array([0]),
+                StairConfig(),
+                sample_counts=np.array([1, 1]),
+            )
+
+        process.wait.assert_called_once_with(timeout=1.0)
+        self.assertIsNone(policy._planner_connection)
+        self.assertIsNone(policy._planner_process)
+
+    def test_stale_planner_expire_does_not_stop_new_request(self):
+        policy = StairEplbPolicy(StairConfig())
+        process = Mock()
+        process.stderr = Mock()
+        connection = Mock()
+        policy._planner_process = process
+        policy._planner_connection = connection
+        policy._planner_generation = 4
+        old_token = object()
+        new_token = object()
+
+        policy._active_request = new_token
+        policy._stop_planner_if_active(old_token, 4)
+        self.assertIs(policy._planner_process, process)
+        self.assertIs(policy._planner_connection, connection)
+
+        policy._active_request = old_token
+        policy._stop_planner_if_active(old_token, 3)
+        self.assertIs(policy._planner_process, process)
+        self.assertIs(policy._planner_connection, connection)
+        process.wait.assert_not_called()
+        connection.close.assert_not_called()
+
+        policy._active_request = new_token
+        policy._stop_planner_if_active(new_token, 4)
+        self.assertIsNone(policy._planner_process)
+        self.assertIsNone(policy._planner_connection)
+        process.wait.assert_called_once_with(timeout=1.0)
+        connection.close.assert_called_once_with()
+
+    def test_close_waits_for_starting_planner_and_stops_it(self):
+        policy = StairEplbPolicy(StairConfig())
+        started = threading.Event()
+        release = threading.Event()
+        process = Mock()
+        process.poll.return_value = None
+        process.stderr = Mock()
+        parent_socket = Mock()
+        child_socket = Mock()
+        parent_socket.detach.return_value = object()
+
+        def popen(*args, **kwargs):
+            started.set()
+            if not release.wait(2):
+                raise RuntimeError("test Popen timed out")
+            return process
+
+        with (
+            patch(
+                "vllm_ascend.distributed.eplb.policy.stair.socket.socketpair",
+                return_value=(parent_socket, child_socket),
+            ),
+            patch("vllm_ascend.distributed.eplb.policy.stair.subprocess.Popen", side_effect=popen),
+            patch("vllm_ascend.distributed.eplb.policy.stair.Connection", Mock()),
+        ):
+            start_thread = threading.Thread(target=policy._start_planner_process)
+            start_thread.start()
+            self.assertTrue(started.wait(2))
+            close_thread = threading.Thread(target=policy.close)
+            close_thread.start()
+            time.sleep(0.05)
+            self.assertTrue(close_thread.is_alive())
+            release.set()
+            start_thread.join(2)
+            close_thread.join(2)
+
+        self.assertFalse(start_thread.is_alive())
+        self.assertFalse(close_thread.is_alive())
+        process.wait.assert_called_once_with(timeout=1.0)
+        child_socket.close.assert_called_once_with()
+        self.assertIsNone(policy._planner_connection)
+        self.assertIsNone(policy._planner_process)
