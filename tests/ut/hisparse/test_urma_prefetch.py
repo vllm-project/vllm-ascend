@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 import torch
 
-from vllm_ascend.hisparse.urma import copy as fc
 from vllm_ascend.hisparse.urma import layout as fl
+from vllm_ascend.hisparse.urma import prefetch as fc
 from vllm_ascend.hisparse.urma import sync as fs
 
 

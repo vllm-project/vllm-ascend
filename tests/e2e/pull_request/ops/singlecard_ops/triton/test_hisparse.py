@@ -357,7 +357,7 @@ def test_recycled_groups(monkeypatch, hot, blocks, page_rows):
 @requires_950
 def test_urma_descriptors_match_compact_plan(topk, case):
     """Compare active fields against a CPU reference, including a partial last tile."""
-    from vllm_ascend.hisparse.urma.copy import UrmaDescriptorFrame, allocate_descriptor_bank
+    from vllm_ascend.hisparse.urma.prefetch import UrmaDescriptorFrame, allocate_descriptor_bank
 
     width, page = 656, 128
     # The kernel only forms addresses. Never submit these synthetic packets for transfer.
