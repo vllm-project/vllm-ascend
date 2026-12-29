@@ -923,7 +923,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         )
 
     def _layerwise_save_mask(self, keys: Iterable[str], group_id: int = 0) -> list[bool] | None:
-        if not self._uses_pcp_save_mask(group_id):
+        if (
+            self.pcp_size == 1
+            or self._group_uses_dcp_keys(group_id)
+            or self.use_kvpp
+            or group_id in self.sharded_mamba_group_ids
+        ):
             return None
         tp_replicas = 1 if self.group_uses_align_state[group_id] else self.put_step
         writer_count = self.pcp_size * tp_replicas
