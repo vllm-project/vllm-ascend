@@ -142,7 +142,7 @@ def build_qsa_indexer_metadata(
     search_steps = max(0, num_reqs - 1).bit_length()
     raw_rows = raw.block_table.shape[0] if raw is not None and raw.block_table.shape[1] else 0
     compressed_rows, compressed_columns = compressed.block_table.shape if compressed is not None else (0, 0)
-    block = 64
+    block = 8 if num_tokens <= 256 else 64
     _build_qsa_indexer_metadata_kernel[(triton.cdiv(num_tokens, block),)](
         query_start_loc,
         seq_lens,

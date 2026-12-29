@@ -5,8 +5,10 @@
 The Qwen4Exp Ascend indexer builder prepares token coordinates and cache write
 slots in persistent buffers. The QSA builders share a batch for one MRV2 metadata build and pair raw and
 compressed owners with the same query and sequence-length views and live extent.
-MRV2 finalizes registered work before preparing inputs that read these buffers. One program handles 64 token
-rows. Each lane searches device query boundaries for its request and computes
+MRV2 finalizes registered work before preparing inputs that read these buffers.
+Each program handles 8 token rows when the output has at most 256 rows,
+including graph padding, and 64 token rows for larger outputs.
+Each lane searches the device query boundaries for its request and computes
 the logical position as `seq_len + (row - query_end)`. The two owners receive
 the same coordinates in their respective buffers to retain stable addresses.
 An individual owner can also be built on its own.
@@ -32,8 +34,8 @@ per-request lengths, so the builder returns empty views for `visible_blocks`
 and `k_work_metadata`. MTP prefill tail selection preserves an empty
 `visible_blocks` view and selects tail rows when the Torch builder populates
 the field. Union prefill retains its separate visible-length input.
-Request and token counts are runtime parameters. Layout strides, ring size,
-compression geometry and the presence of each owner specialize the kernel.
+Request and token counts are runtime parameters. Tile size, layout strides, ring
+size, compression geometry and the presence of each owner specialize the kernel.
 
 ## Test cases
 
