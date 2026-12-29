@@ -58,9 +58,9 @@ def collect_local_routing_rows(
             from vllm_ascend.ops.register_custom_ops import _get_ep_local_sizes
 
             # EP gather unpads TP shards in DP, PCP, TP order.
-            sizes = _get_ep_local_sizes(ctx.dp_metadata, config.ep_group)
-            assert sizes is not None and sum(sizes) == topk_ids.shape[0]
-            start = sum(sizes[: rank * tp_size])
+            ep_sizes = _get_ep_local_sizes(ctx.dp_metadata, config.ep_group)
+            assert ep_sizes is not None and sum(ep_sizes) == topk_ids.shape[0]
+            start = sum(ep_sizes[: rank * tp_size])
         elif method.prepare_finalize.flat_ep:
             start = rank * _EXTRA_CTX.max_tokens_across_dp
         else:
