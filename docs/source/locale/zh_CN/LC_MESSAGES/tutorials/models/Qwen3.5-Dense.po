@@ -184,7 +184,7 @@ msgid "**Accuracy Evaluation Config File:**"
 msgstr "**精度评估配置文件：**"
 
 msgid "| Model | dataset | version | metric | mode | vllm-api-general-chat |"
-msgstr "| Model | dataset | version | metric | mode | vllm-api-general-chat |"
+msgstr "| 模型 | 数据集 | 版本 | 指标 | 模式 | vllm-api-general-chat |"
 
 msgid "| Qwen3.5-2B | gsm8k | - | accuracy | gen | 77.71 |"
 msgstr "| Qwen3.5-2B | gsm8k | - | accuracy | gen | 77.71 |"

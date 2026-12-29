@@ -127,11 +127,15 @@ jobs:
       - name: Validate translation coverage
         if: steps.translate.outcome == 'success'
         id: validate
+        # No --ignore-validation-error here: a file that still contains empty
+        # msgstr entries means the rendered zh page will fall back to English.
+        # Failing this step turns the run red while the commit/PR steps below
+        # still execute, so the gap is visible instead of being silently
+        # shipped in the auto-translation PR.
         run: |
           python .github/workflows/scripts/po_translate.py \
             --files "${{ steps.detect.outputs.files }}" \
-            --validate-only \
-            --ignore-validation-error
+            --validate-only
 
       - name: Process translated files
         if: steps.translate.outcome == 'success'

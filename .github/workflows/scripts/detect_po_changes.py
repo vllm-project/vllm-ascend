@@ -55,6 +55,8 @@ TAB_RE = __import__("re").compile(r'^===\s+"[^"]*"\s*$')
 TABLE_ROW_RE = __import__("re").compile(r"^\|.*\|$")
 # Match the entire delimiter row, not just an empty first header cell.
 TABLE_SEPARATOR_RE = __import__("re").compile(r"^\|(?:[ \t]*:?-+:?[ \t]*\|)+$")
+# Bullet or ordered list item, including nested (indented) items.
+LIST_ITEM_RE = __import__("re").compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 
 
 def _is_translatable_paragraph(paragraph: str) -> bool:
@@ -140,6 +142,28 @@ def _is_table_data_row(row: str) -> bool:
     return has_data_cell
 
 
+def _split_list_paragraph(paragraph: str) -> list[str]:
+    """Split a bullet/ordered-list paragraph into one entry per item.
+
+    A parameter list written as N list items used to be extracted as one giant
+    msgid, so editing a single bullet invalidated the translation of the whole
+    block. Emitting one entry per item keeps the blast radius to the edited
+    item. Returns ``[paragraph]`` unchanged when the block is not a pure list
+    (e.g. a lead-in sentence followed by a wrapped bullet).
+    """
+    lines = [line for line in paragraph.split("\n") if line.strip()]
+    if len(lines) < 2:
+        return [paragraph]
+    # Allow one leading prose line before the list (e.g. a "Key Parameter
+    # Descriptions:" lead-in); every other line must be a list item.
+    body = lines[1:] if not LIST_ITEM_RE.match(lines[0]) else lines
+    if not body or not all(LIST_ITEM_RE.match(line) for line in body):
+        return [paragraph]
+    if len(body) < 2:
+        return [paragraph]
+    return [line.strip() for line in lines]
+
+
 def _flush_paragraph(current: list[str], paragraphs: list[str]) -> None:
     """Flush *current* accumulated lines into *paragraphs*.
 
@@ -174,6 +198,16 @@ def _flush_paragraph(current: list[str], paragraphs: list[str]) -> None:
                 current.clear()
                 return
         # No separator found — fall through to normal handling.
+
+    # Split long bullet lists into one entry per item so that editing a single
+    # bullet does not invalidate the translation of the whole list.
+    items = _split_list_paragraph(para)
+    if len(items) > 1:
+        for item in items:
+            if _is_translatable_paragraph(item):
+                paragraphs.append(item)
+        current.clear()
+        return
 
     if _is_translatable_paragraph(para):
         paragraphs.append(para)

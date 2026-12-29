@@ -170,6 +170,29 @@ CRITICAL RULES — violations will cause the translation to be rejected:
 
 {content}"""
 
+# Fallback protocol for oversized entries (typically a whole bullet list that
+# `detect_po_changes.py` extracted as one paragraph). Such an entry can never
+# be packed into a chunk with other entries, and the echo-based protocol above
+# requires the model to reproduce a multi-KB msgid verbatim -- an exact-match
+# round-trip that fails silently and doubles the output budget. Here the model
+# only has to produce the translation, and the block structure is validated
+# before it is written back.
+SINGLE_ENTRY_PROMPT = """Translate the following markdown content from English to Simplified Chinese (简体中文).
+
+Output ONLY the translation. Do not output gettext `msgid`/`msgstr` syntax, quotes, or code fences.
+
+Structural rules (a violation makes the answer unusable):
+1. Keep EXACTLY the same number of lines as the input.
+2. Keep the leading spaces of every line EXACTLY as-is; they encode markdown nesting.
+3. Every line starting with "- ", "* ", "> " or "N. " in the input must start with the same marker.
+4. Keep all inline code (`...`), CLI flags, URLs, file paths, environment variables and
+   table separators unchanged.
+5. Keep product/project names verbatim (vLLM, vLLM Ascend, vllm-ascend, CANN, Atlas, ...),
+   except the standalone word "Ascend", which becomes "昇腾".
+6. Do not merge, split, reorder, add, or drop list items.
+
+{content}"""
+
 _SIMPLIFIED_CONVERSION_PROTECTED_TERMS = ("昇腾",)
 
 
@@ -234,6 +257,10 @@ class POTranslator:
         self.client = AsyncOpenAI(api_key=api_key, base_url=base_url)
         self.model = normalize_model(model)
         self.max_concurrent = max_concurrent
+        # Number of entries left without a translation by the last call to
+        # translate_file(); surfaced so the caller can fail loudly instead of
+        # merging a PR that still contains English paragraphs.
+        self.last_untranslated = 0
 
     async def _call_api(self, content: str, chunk_info: str = "") -> str | None:
         prompt = TRANSLATION_PROMPT.format(content=content)
@@ -257,8 +284,68 @@ class POTranslator:
         cleaned = self._clean_response(text)
         return cleaned if cleaned else None  # empty means retry needed
 
+    @staticmethod
+    def _strip_fences(text: str) -> str:
+        text = (text or "").strip()
+        if text.startswith("```"):
+            lines = text.split("\n")[1:]
+            while lines and lines[-1].strip().startswith("```"):
+                lines.pop()
+            text = "\n".join(lines)
+        return text.strip("\n")
+
+    @staticmethod
+    def _validate_direct_translation(msgid: str, msgstr: str) -> str | None:
+        """Accept a translation-only answer only if the block structure survives.
+
+        Line count, per-line indentation and list markers must match the msgid,
+        because the generated markdown is later spliced back into the source by
+        `generate_zh_docs.py` on the original paragraph boundaries.
+        """
+        if not msgstr or not msgstr.strip() or msgstr.strip() == msgid.strip():
+            return None
+        src_lines = msgid.split("\n")
+        out_lines = msgstr.strip("\n").split("\n")
+        if len(src_lines) != len(out_lines):
+            return None
+        for src, out in zip(src_lines, out_lines):
+            if len(src) - len(src.lstrip(" ")) != len(out) - len(out.lstrip(" ")):
+                return None
+            src_body, out_body = src.lstrip(" "), out.lstrip(" ")
+            for marker in ("- ", "* ", "> "):
+                if src_body.startswith(marker) != out_body.startswith(marker):
+                    return None
+        return "\n".join(out_lines)
+
+    async def _translate_direct(self, entry: POEntry) -> str | None:
+        """Translate a single entry without requiring the model to echo msgid."""
+        prompt = SINGLE_ENTRY_PROMPT.format(content=entry.msgid)
+        for attempt in range(3):
+            try:
+                response = await self.client.chat.completions.create(
+                    model=self.model,
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": prompt},
+                    ],
+                    max_tokens=8000,
+                    temperature=0.2,
+                )
+            except Exception:
+                if attempt < 2:
+                    await asyncio.sleep(2)
+                continue
+            if response.choices[0].finish_reason == "length":
+                continue
+            text = self._strip_fences(response.choices[0].message.content)
+            validated = self._validate_direct_translation(entry.msgid, text)
+            if validated:
+                return validated
+        return None
+
     async def translate_file(self, po_path: str) -> bool:
         path = Path(po_path)
+        self.last_untranslated = 0
         if not path.exists() or path.suffix != ".po":
             print(f"  Skip: {po_path} (not found or not .po)")
             return False
@@ -288,12 +375,14 @@ class POTranslator:
                 if translated_chunks is None:
                     shutil.copy2(backup, po_path)
                     print("FAILED (all chunks)")
+                    self.last_untranslated = len(untranslated)
                     return False
                 # Filter out failed chunks (None values).
                 successful = [c for c in translated_chunks if c is not None]
                 if not successful:
                     shutil.copy2(backup, po_path)
                     print("FAILED (no successful chunks)")
+                    self.last_untranslated = len(untranslated)
                     return False
                 if len(successful) < len(chunks):
                     print(
@@ -328,17 +417,35 @@ class POTranslator:
                 if translated_snippet is None:
                     shutil.copy2(backup, po_path)
                     print("FAILED")
+                    self.last_untranslated = len(untranslated)
                     return False
                 merged = self._merge_translations(po, untranslated, translated_snippet)
+
+            # Second chance for whatever is still empty -- in practice the
+            # oversized single-entry chunks, which the echo-based protocol
+            # above cannot round-trip reliably. See SINGLE_ENTRY_PROMPT.
+            for entry in (e for e in untranslated if not e.msgstr):
+                direct = await self._translate_direct(entry)
+                if direct:
+                    entry.msgstr = direct
+                    merged += 1
 
             if merged == 0:
                 shutil.copy2(backup, po_path)
                 print("FAILED (merge)")
+                self.last_untranslated = len(untranslated)
                 return False
 
             _convert_po_to_simplified(po)
             po.save(str(path))
-            if merged < len(untranslated):
+            remaining = [e for e in untranslated if not e.msgstr]
+            self.last_untranslated = len(remaining)
+            if remaining:
+                print(f"OK ({merged}/{len(untranslated)} merged, {len(remaining)} STILL EMPTY)")
+                for entry in remaining[:5]:
+                    preview = entry.msgid[:70].replace("\n", "\\n")
+                    print(f'    EMPTY[{len(entry.msgid)} chars] msgid="{preview}..."')
+            elif merged < len(untranslated):
                 print(f"OK ({merged}/{len(untranslated)} merged)")
             else:
                 print("OK")
@@ -620,6 +727,12 @@ async def async_main():
         help="When used with --validate-only, print warnings instead of failing on untranslated entries. "
         "When used without --validate-only, translation failures do not cause a non-zero exit code.",
     )
+    parser.add_argument(
+        "--fail-on-untranslated",
+        action="store_true",
+        help="Exit with code 3 when entries are still untranslated after the run, "
+        "so CI cannot merge a translation PR with English paragraphs left behind.",
+    )
     args = parser.parse_args()
 
     if args.validate_only:
@@ -646,13 +759,17 @@ async def async_main():
         max_concurrent=args.max_concurrent,
     )
     success_files = []
+    untranslated_files: dict[str, int] = {}
 
     for fp in file_list:
         if await translator.translate_file(fp):
             success_files.append(fp)
+        if translator.last_untranslated:
+            untranslated_files[fp] = translator.last_untranslated
 
     results = {
         "success_files": success_files,
+        "untranslated_files": untranslated_files,
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "total_files": len(file_list),
         "success_count": len(success_files),
@@ -662,6 +779,13 @@ async def async_main():
     out.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
 
     print(f"\nResult: {len(success_files)}/{len(file_list)} translated -> {args.output_json}")
+    if untranslated_files:
+        total = sum(untranslated_files.values())
+        print(f"WARNING: {total} entr(y/ies) still untranslated in {len(untranslated_files)} file(s):")
+        for fp, count in untranslated_files.items():
+            print(f"    {fp}: {count}")
+    if args.fail_on_untranslated and untranslated_files:
+        return 3
     if args.ignore_validation_error:
         if len(success_files) < len(file_list):
             print("Translation errors ignored (--ignore-validation-error), continuing with successful files.")
