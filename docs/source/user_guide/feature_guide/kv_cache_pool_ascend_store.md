@@ -86,39 +86,6 @@ on the same instances that previously exported the environment variable.
 
 ## Scenario 1: Mooncake Backend
 
-### GLM-5.4 layerwise pooling on Prefill
-
-After setting up Mooncake Store, use the following `--kv-transfer-config` on the Prefill worker. To compare with whole-block pooling, change only `use_layerwise` to `false` and run each mode with a fresh cache namespace.
-
-```json
-{
-    "kv_connector": "AscendStoreConnector",
-    "kv_role": "kv_producer",
-    "kv_connector_extra_config": {
-        "backend": "mooncake",
-        "use_layerwise": true,
-        "load_async": false
-    }
-}
-```
-
-Leave `layerwise_num_shared_buffers` unset. All layers keep their local KV allocation. The worker transfers layer ranges to Mooncake as the model runs and can reuse a resident prefix across prefill chunks.
-
-For TP=PP=1, the following examples show the native GLM-5.4 layout with a 128-token page.
-
-| PCP | DCP | Main attention and indexer | Sliding window |
-| --- | --- | --- | --- |
-| 1 | 1 | One object per 128 tokens | One object per live 128-token page |
-| 8 | 1 | PCP rank 0 writes the replicated block | PCP rank 0 writes each live page |
-| 8 | 8 | Each rank writes one shard of a 1024-token block | PCP rank 0 writes each live 128-token page |
-
-The stacked layout requires the model to supply a DCP-sharded main group and unsharded window groups. Other layouts retain the normal DCP validation.
-
-With PCP=DCP greater than one, all main shards and the required window pages must be readable for a prefix hit. The scheduler can combine complete local blocks with a longer prefix from Mooncake. Keep KVPP and `prefix_match_unit` disabled for this layout.
-
-To verify remote reuse, send a prompt long enough to fill multiple main blocks, wait for the writes to complete, then send the same prefix to a fresh Prefill worker using the same pool and layout. Compare the output with the whole-block baseline and check the external hit length. Repeating the request on the same worker can give a local hit instead.
-
-
 With whole-block Mooncake pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In PD deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
 
 ### Choose a transport for Mooncake
