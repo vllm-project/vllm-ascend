@@ -15,22 +15,6 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8Dyna
 GLM54_MTP_PREFIX = "mtp"
 
 
-class Glm54MXFP8IndexerProjection(DequantLinearMethod):
-    """Decode the Indexer wk scale before Core dequantizes the weight on device."""
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if layer.weight.dtype != torch.float8_e4m3fn:
-            return super().process_weights_after_loading(layer)
-        # Ascend cannot cast E8M0 to FP32 directly. Preserve the checkpoint bytes for reloads.
-        scale = layer.weight_scale
-        encoded = scale.data
-        scale.data = encoded.cpu().view(torch.float8_e8m0fnu).float().to(encoded.device)
-        try:
-            super().process_weights_after_loading(layer)
-        finally:
-            scale.data = encoded
-
-
 class _Glm54MXFP8Projection(AscendLinearMethod):
     """Restore a BF16 projection before the MXFP8 matmul path packs the checkpoint."""
 

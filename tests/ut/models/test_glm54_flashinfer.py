@@ -149,6 +149,18 @@ class TestFlashInferGLM54(unittest.TestCase):
             fi.load_qli.cache_clear()
             self.assertIsNone(Glm54IndexerBackend(NS(mxfp8=True), 64).indexer_select)
 
+    def test_hisparse_keeps_its_cache_writer_and_physical_page_mapping(self):
+        from vllm_ascend.models.glm54.attention import Glm54HiSparseIndexerBackend
+
+        backend = Glm54HiSparseIndexerBackend
+        self.assertTrue(Glm54IndexerBackend.supports_fused_cache_store())
+        self.assertFalse(backend.supports_fused_cache_store())
+        self.assertIs(backend.write_cache, indexer.AscendHiSparseIndexerBackend.write_cache)
+        self.assertIs(backend.forward, Glm54IndexerBackend.forward)
+        builder = backend.get_builder_cls()
+        self.assertTrue(issubclass(builder, Glm54IndexerMetadataBuilder))
+        self.assertIs(builder._build, indexer.AscendHiSparseIndexerMetadataBuilder._build)
+
     def test_mla_is_automatic_only_for_compatible_layers(self):
         owner = _mla_owner()
         native = Mock()

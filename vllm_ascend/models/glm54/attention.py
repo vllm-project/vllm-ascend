@@ -20,7 +20,6 @@ from vllm_ascend.attention.context_parallel.sfa_cp import (
 from vllm_ascend.attention.indexer import (
     AscendHiSparseIndexerBackend,
     AscendHiSparseIndexerMetadataBuilder,
-    AscendSFAIndexerBackend,
 )
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl, AscendHiSparseMetadata, AscendHiSparseMetadataBuilder
@@ -41,7 +40,7 @@ from vllm_ascend.models.glm54 import catlass
 from vllm_ascend.models.glm54.config import GLM54_MTP_TYPE
 from vllm_ascend.models.glm54.indexer import Glm54IndexerBackend as _BaseGlm54IndexerBackend
 from vllm_ascend.models.glm54.indexer import Glm54IndexerMetadataBuilder, uses_model_rope
-from vllm_ascend.models.glm54.quantization import Glm54MXFP8KVProjection, configure_indexer_wk
+from vllm_ascend.models.glm54.quantization import Glm54MXFP8KVProjection
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
 
@@ -139,37 +138,6 @@ class _Glm54RoPEMixin:
 
 
 class Glm54IndexerBackend(_BaseGlm54IndexerBackend):
-    def _resolve_cache_quantization(self, vllm_config: VllmConfig) -> tuple[bool, bool]:
-        quant = vllm_config.quant_config
-        if (
-            vllm_config.model_config.hf_config.model_type != GLM54_MTP_TYPE
-            or quant is None
-            or quant.get_name() != ASCEND_QUANTIZATION_METHOD
-        ):
-            return super()._resolve_cache_quantization(vllm_config)
-        # The target's expanded layer IDs cannot identify the physical predictor.
-        description = getattr(quant, "quant_description", None)
-        if not isinstance(description, dict):
-            return False, False
-        prefix = self.k_cache.prefix.removesuffix(".k_cache")
-        quant_type = description.get(f"{prefix}.quant_type", description.get(f"{prefix}.wq_b.weight"))
-        dtype = vllm_config.attention_config.indexer_kv_dtype
-        c8 = dtype in ("int8", "fp8") and quant_type in ("INT8_DYNAMIC", "W8A8_MXFP8")
-        if dtype == "int8" and quant_type == "W8A8_DYNAMIC":
-            c8 = hardware_profile.get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
-        c4 = dtype == "mxfp4" and quant_type == "W8A8_MXFP8"
-        return c8, c4
-
-
-class _Glm54IndexerMixin(AscendSFAIndexerBackend):
-    """Keep GLM-5.4 scoring independent of the cache writer and metadata builder."""
-
-    def __init__(self, vllm_indexer, qk_rope_head_dim):
-        super().__init__(vllm_indexer, qk_rope_head_dim)
-        configure_indexer_wk(vllm_indexer)
-        self.is_rope_neox_style = False
-        self.use_torch_npu_lightning_indexer = True
-
     def _resolve_cache_quantization(self, vllm_config: VllmConfig) -> tuple[bool, bool]:
         quant = vllm_config.quant_config
         if (
@@ -404,11 +372,11 @@ class Glm54SFADCPImpl(AscendSFADCPImpl, Glm54SFAImpl):
         )
 
 
-class Glm54HiSparseIndexerMetadataBuilder(_Glm54RoPEMixin, AscendHiSparseIndexerMetadataBuilder):
+class Glm54HiSparseIndexerMetadataBuilder(Glm54IndexerMetadataBuilder, AscendHiSparseIndexerMetadataBuilder):
     pass
 
 
-class Glm54HiSparseIndexerBackend(_Glm54IndexerMixin, AscendHiSparseIndexerBackend):
+class Glm54HiSparseIndexerBackend(Glm54IndexerBackend, AscendHiSparseIndexerBackend):
     @staticmethod
     def get_builder_cls():
         return Glm54HiSparseIndexerMetadataBuilder

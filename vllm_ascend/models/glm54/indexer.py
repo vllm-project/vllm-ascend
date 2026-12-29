@@ -127,7 +127,8 @@ class Glm54IndexerBackend(AscendSFAIndexerBackend):
 
     @classmethod
     def supports_fused_cache_store(cls) -> bool:
-        return True
+        # HiSparse must use its own shared-slab writer.
+        return cls is Glm54IndexerBackend
 
     @staticmethod
     def get_builder_cls():

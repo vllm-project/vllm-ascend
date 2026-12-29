@@ -393,8 +393,9 @@ def projection(method_cls):
     return SimpleNamespace(quant_method=SimpleNamespace(quant_method=method))
 
 
+@pytest.mark.parametrize("hisparse", [False, True])
 @pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float8_e8m0fnu])
-def test_indexer_wk_load_and_reload_preserve_fused_bf16_rows(monkeypatch, scale_dtype):
+def test_indexer_wk_load_and_reload_preserve_fused_bf16_rows(monkeypatch, scale_dtype, hisparse):
     scheme = AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
     scheme.group_size = 32
     wk = nn.Module()
@@ -403,7 +404,8 @@ def test_indexer_wk_load_and_reload_preserve_fused_bf16_rows(monkeypatch, scale_
     wk.quant_method.bf16_method = Mock()  # Skip platform-specific GEMM packing.
     monkeypatch.setattr(dequant_linear, "_dequantize", Mock(side_effect=AssertionError("unsupported E8M0 cast")))
     monkeypatch.setattr(indexer_module.AscendSFAIndexerBackend, "__init__", lambda self, *_: nn.Module.__init__(self))
-    glm54_attention.Glm54IndexerBackend(SimpleNamespace(wk=wk), 64)
+    backend = glm54_attention.Glm54HiSparseIndexerBackend if hisparse else glm54_attention.Glm54IndexerBackend
+    backend(SimpleNamespace(wk=wk), 64)
 
     # Core loads FP8 bytes at offset zero. The last row belongs to weights_proj.
     fused = torch.full((3, 64), 7, dtype=torch.bfloat16)
