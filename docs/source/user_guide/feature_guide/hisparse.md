@@ -104,6 +104,27 @@ to HiSparse over HCCS.
 AccOffload extension. If it is missing, source the CANN environment and run
 `mfcli kernel install --soc-version A3`.
 
+#### A5 local URMA prefetch
+
+If `SHARED+AICPU` initialization times out, check the Linux kernel and logs on the Decode host.
+
+```bash
+uname -r
+dmesg -T | grep -Ei 'ipourma|NETDEV WATCHDOG|transmit queue|queue stopped'
+```
+
+On openEuler 24.03 LTS SP3, we observed intermittent `ipourma0` transmit timeouts on
+`6.6.0-145.3.38.169` and `6.6.0-145.3.41.172`. The same checks passed on
+`6.6.0-145.3.43.174`. Ask your platform team to verify the
+[`ipourma` fixes listed in #26131](https://github.com/vllm-project/vllm-ascend/pull/26131)
+and upgrade the host kernel if they are missing. Other builds may include backports.
+
+In the worker environment, check the following before benchmarking.
+
+- **CANN.** For small KV rows, use a build with the [HComm multi-channel URMA fix](https://gitcode.com/cann/hcomm/pull/7934) or a backport. Check `commit_id` in `share/info/hcomm/version.info` under the active CANN installation. We tested CANN `9.3.0.P035` and `9.3.0.P036` with `MF_HYBM_URMA_CHANNEL_NUM=6`.
+- **MemFabric.** Use the paired `memfabric-hybrid` and `memcache-hybrid` versions pinned by your checkout. Run `mfcli kernel info` to verify the AICPU kernel installation.
+- **Graph capture.** If FULL capture reports `NPU graphs must be captured on a non-default stream`, check the loaded vLLM version. For main-to-main deployments, use the Core revision in your checkout's `.github/vllm-main-verified.commit`.
+
 ### Colocated Prefill and Decode
 
 Set `MODEL_PATH` to a checkpoint that supports 1M tokens (1,048,576 tokens). The C8
@@ -240,6 +261,20 @@ in `MultiConnector` and set `host_pool_gib` there.
 
 On A5, [reserve static huge pages](#reserve-static-huge-pages-on-a5-950pr-and-950dt)
 before starting Decode.
+
+**A5 Decode workers.** Set `hisparse_shared_urma` under `kv_connector_extra_config` of
+the Decode `MooncakeConnectorV2` child to control [local Host-to-NPU prefetch](#a5-local-urma-prefetch).
+`memfabric_transfer_protocol` controls cross-node KV transfer separately.
+
+- Omit `hisparse_shared_urma` for automatic selection. Eligible FP8 C8 groups with one leader and three followers use URMA for pure Decode FULL graphs with `TP=PP=PCP=DCP=1`. With `TP>1`, Decode uses `SHARED+MTE` and AIV gather.
+- Set `"hisparse_shared_urma": true` to require URMA during initialization. A local pool failure then stops startup. Set it to `false` to skip local URMA initialization.
+
+Leave `MF_DEVICE_URMA_ENABLE_UBOE` unset for native UB super-plane transfers.
+For UBoE, set `MF_DEVICE_URMA_ENABLE_UBOE=1` on both hosts. With MemFabric
+`1.5.0.dev20261221`, we observed local channel creation failures even when
+cross-node UBoE worked. Upgrade the paired packages to a build with the
+[MemFabric coexistence fix](https://gitcode.com/Ascend/memfabric_hybrid/commit/67aade95e51ec720872b4f8b53bc260d1aba1b45)
+or a backport. To keep using UBoE on an affected build, set `"hisparse_shared_urma": false` on Decode.
 
 === "A3"
 
@@ -415,6 +450,13 @@ counter. The counter can stay at zero when selected rows are already on the NPU.
 ```bash
 curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:hisparse_cache_misses_total'
 ```
+
+For A5 P/D, check **each Decode worker** for `SHARED+AICPU pool ready`, a nonzero
+`HiSparse URMA bound` count and `HiSparse URMA captured` in the startup log.
+Confirm `HybmUrmaDeviceCopyMultiLane` in a Decode trace. In automatic mode,
+`SHARED+MTE pool ready (mode=auto_fallback)` means that worker recovered from
+a local pool initialization failure using AIV gather. This fallback does not
+retry failed URMA copies during graph replay.
 
 #### Monitoring AscendStore prefix reuse
 
