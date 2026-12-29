@@ -206,6 +206,14 @@ def is_deepseek_v41_cache(specs_or_groups):
     return any(getattr(spec, "model_version", None) == "deepseek_v41" for spec in specs)
 
 
+def is_replicated_v41_swa(group: KVCacheGroup) -> bool:
+    """Check every layer because a draft may use a different window layout."""
+    return not group.dcp_sharded and all(
+        isinstance(spec, AscendSlidingWindowMLASpec) and spec.model_version == "deepseek_v41"
+        for spec in group.kv_cache_specs.values()
+    )
+
+
 def _layer_number(name):
     return int(name.rsplit(".layers.", 1)[1].split(".", 1)[0])
 

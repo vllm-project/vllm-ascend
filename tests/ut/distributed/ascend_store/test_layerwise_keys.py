@@ -14,12 +14,20 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 # isort: split
 import torch
 from vllm.config.model import ModelConfig
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
 
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import infer_cacheable_group_ids
 
 
 class TestBoundLayerwiseKeys(unittest.TestCase):
@@ -154,6 +162,34 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
                                 self.assertEqual(len(set(multi_head_keys)), 8)
                     self.assertTrue(all(keys.isdisjoint(other) for other in key_sets))
                     key_sets.append(keys)
+
+    def test_mooncake_stacked_dcp_v41_group_keys(self):
+        def make_cache(version):
+            fields = dict(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16)
+            kv = AscendMLAAttentionSpec(**fields, model_version=version)
+            state = CircularBufferSpec(**fields)
+            swa = AscendSlidingWindowMLASpec(**fields, model_version=version, sliding_window=16, dcp_sharded=False)
+            groups = [
+                self.make_group(["model.layers.0.long_kv_cache", "model.layers.0.indexer.k_cache"], kv),
+                self.make_group(["model.layers.0.state_cache"], state, CircularBufferManager),
+                self.make_group(["model.layers.0.swa_cache"], swa, SlidingWindowManager, sliding_window=16),
+            ]
+            return SimpleNamespace(kv_cache_groups=groups)
+
+        with self.assertRaisesRegex(ValueError, "DCP-sharded"):
+            self.bind_keys(MooncakeBackend, pcp=2, dcp=2, interleave=16, use_mla=True, cache=make_cache("deepseek_v4"))
+
+        cache = make_cache("deepseek_v41")
+        self.assertEqual(infer_cacheable_group_ids(cache.kv_cache_groups), [0, 2])
+        for dcp in (2, 4):
+            with self.subTest(dcp=dcp):
+                keys = self.bind_keys(MooncakeBackend, pcp=2, dcp=dcp, interleave=16, use_mla=True, cache=cache)
+                self.assertEqual(keys.dcp_sharded_group_ids, {0})
+                self.assertEqual(len(set(keys.make_hit_check_keys(0, "hash", 1))), dcp)
+                self.assertEqual(
+                    keys.make_hit_check_keys(2, "hash", 1),
+                    [keys.make_full_key(2, "hash", 0, 0, pcp_rank=1, dcp_rank=dcp - 1)],
+                )
 
     def test_memcache_stacked_dcp_mamba_group_keys(self):
         # Replicated Mamba (e.g. PLE) is excluded from DCP sharding and omits @dcp_rank:.

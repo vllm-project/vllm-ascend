@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
 from copy import copy
 from typing import Any
 
@@ -17,8 +16,8 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import layerwise_cp_layout_digest
+from vllm_ascend.models.deepseek_v41.cache_config import is_replicated_v41_swa
 
 
 def make_block_key(
@@ -144,24 +143,16 @@ def validate_pp_groups(
 
 def validate_dcp_groups(kv_cache_config: KVCacheConfig, *, v41_stacked_cp: bool = False) -> None:
     """Validate sharded cache groups and the replicated V4.1 sliding window."""
-    groups: Sequence[KVCacheGroup] = kv_cache_config.kv_cache_groups
-    if not groups:
-        return None
     group_block_sizes: list[int] = []
-    for group in groups:
-        if v41_stacked_cp and not group.prefix_cacheable:
+    for group in kv_cache_config.kv_cache_groups:
+        if group.prefix_cacheable:
+            group_block_sizes.append(int(group.block_size))
+        elif v41_stacked_cp:
+            # Private state stays local and needs no DCP key.
             continue
+
         if issubclass(group.manager_cls, SlidingWindowManager):
-            # A draft may have a different window layout from its V4.1 target.
-            shared_swa = (
-                v41_stacked_cp
-                and not group.dcp_sharded
-                and all(
-                    isinstance(spec, AscendSlidingWindowMLASpec) and spec.model_version == "deepseek_v41"
-                    for spec in group.kv_cache_specs.values()
-                )
-            )
-            if not shared_swa:
+            if not (v41_stacked_cp and is_replicated_v41_swa(group)):
                 raise ValueError("Mooncake layerwise DCP does not support sliding-window cache groups.")
         elif is_mamba_prefix_caching_group(group):
             raise ValueError("Mooncake layerwise DCP does not support recurrent/align-state cache groups.")
@@ -170,11 +161,9 @@ def validate_dcp_groups(kv_cache_config: KVCacheConfig, *, v41_stacked_cp: bool 
                 "Mooncake layerwise DCP requires every cache group to be DCP-sharded; "
                 f"found {group.manager_cls.__name__}."
             )
-        if not group.prefix_cacheable:
-            continue
-        group_block_sizes.append(int(group.block_size))
+
     if not group_block_sizes:
-        return None
+        return
     smallest_block_size = min(group_block_sizes)
     if any(size % smallest_block_size for size in group_block_sizes):
         raise ValueError(
