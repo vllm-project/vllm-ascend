@@ -675,6 +675,11 @@ class NPUModelRunner(GPUModelRunner):
         # layers. Building them with target lengths submits unused schedules.
         if draft_layer_names:
             self.attn_groups = target_attn_groups_without_draft_flashmla(self.attn_groups, draft_layer_names)
+            if getattr(self.speculative_config, "method", None) == "dflash":
+                from vllm_ascend.worker.v2.spec_decode.dflash.target_metadata import configure_target_groups
+
+                self.attn_groups, self._device_draft_qfa_lengths = configure_target_groups(self, draft_layer_names)
+
         self.use_fia = any(
             (group.backend is AscendAttentionBackend or group.backend is AscendMLABackend)
             and any(layer_name not in draft_layer_names for layer_name in group.layer_names)
@@ -1121,7 +1126,7 @@ class NPUModelRunner(GPUModelRunner):
 
         req_ids = batch_req_state.req_ids
 
-        self._update_seq_lens_cpu(scheduler_output, batch_req_state)
+        exact_lengths = self._update_seq_lens_cpu(scheduler_output, batch_req_state) is True
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
@@ -1351,6 +1356,17 @@ class NPUModelRunner(GPUModelRunner):
             prompt_lens=prompt_lens,
             # extra attributes for ascend npus.
             seq_lens_np=self.input_buffers.seq_lens_np,
+            # Both prepare_pos_seq_lens and the CPU mirror clear inactive rows.
+            # Padded FIA query boundaries do not add tokens to the KV lengths.
+            has_exact_decode_lengths=(
+                exact_lengths
+                and not adaptive_verification_active
+                and batch_desc.cg_mode == CUDAGraphMode.FULL
+                and 0 < num_reqs <= num_reqs_padded <= self.max_num_reqs
+                and len(seq_lens) == num_reqs_padded
+                and self.pcp_manager is None
+                and self.parallel_config.decode_context_parallel_size == 1
+            ),
             attn_state=attn_state,
             **mamba_prefill_checkpoint_fields(scheduler_output, req_ids),
         )
@@ -1527,6 +1543,9 @@ class NPUModelRunner(GPUModelRunner):
         """Allow device lengths for supported speculative-decoding paths."""
         if self.sync_spec_pp_cpu_counts:
             return False
+
+        if getattr(self, "_device_draft_qfa_lengths", False):
+            return True
 
         if is_deepseek_v41(self.model_config.hf_config):
             spec = self.speculative_config
@@ -1708,7 +1727,9 @@ class NPUModelRunner(GPUModelRunner):
         self,
         scheduler_output: SchedulerOutput,
         batch_req_state: BatchReqState,
-    ):
+    ) -> bool:
+        """Return whether every DFlash row was refreshed from the corrected counts."""
+        exact = False
         req_ids = batch_req_state.req_ids
         req_id_to_index = self.req_states.req_id_to_index
         # PCP already consumes this NumPy counter, so update it in place.
@@ -1727,12 +1748,21 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 d2h_num_computed_tokens_cpu = self.num_computed_tokens_cpu.numpy()
                 num_computed_tokens_cpu[cached_indices] = d2h_num_computed_tokens_cpu[cached_indices]
+                spec = getattr(self, "speculative_config", None)
+                exact = (
+                    getattr(spec, "method", None) == "dflash"
+                    and not spec.enable_adaptive_verification
+                    and self.parallel_config.pipeline_parallel_size == 1
+                    and len(cached_req_ids) == len(req_ids)
+                    and set(cached_req_ids) == set(req_ids)
+                )
 
         # Without a CPU consumer, retain the upstream optimistic upper bound.
         # prepare_pos_seq_lens still reads exact rejection-corrected NPU state.
         self.input_buffers.seq_lens_np[: len(req_ids)] = (
             num_computed_tokens_cpu[batch_req_state.idx_mapping_np] + batch_req_state.num_scheduled_tokens
         )
+        return exact
 
     def _pad_query_start_loc_for_fia(
         self,

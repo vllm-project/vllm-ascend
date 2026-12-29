@@ -439,6 +439,33 @@ def is_pcp_enabled(vllm_config: VllmConfig | None = None) -> bool:
 
 
 @dataclass
+class BatchLengthSnapshot:
+    """Read one immutable batch tensor once while its attention groups are built."""
+
+    source: torch.Tensor
+    mirror: torch.Tensor | None = None
+    values: list[int] | None = None
+    prefill_flags: torch.Tensor | None = None
+    has_prefill: bool = False
+
+    def any_prefill(self, flags: torch.Tensor) -> bool:
+        if flags is not self.prefill_flags:
+            self.has_prefill = bool(flags.any())
+            self.prefill_flags = flags
+        return self.has_prefill
+
+    def read(self, lengths: torch.Tensor, mirror: torch.Tensor | None) -> list[int]:
+        if lengths is not self.source:
+            return lengths.tolist()
+        if self.values is None:
+            # Only a rejection-corrected mirror for this exact batch is eligible.
+            if mirror is not None and mirror is self.mirror and len(mirror) == len(lengths):
+                lengths = mirror
+            self.values = lengths.tolist()
+        return self.values.copy()
+
+
+@dataclass
 class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     """
     Per-batch attention metadata, shared across layers and backends.
@@ -446,6 +473,8 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
 
     For many of the tensors we keep both NPU and CPU versions.
     """
+
+    batch_lengths: BatchLengthSnapshot | None = field(default=None, repr=False, compare=False)
 
     # CPU tensor of sequence lengths for host-side operations.
     # E.g., tensor([128, 256, 64]) for 3 requests with different seq lengths.

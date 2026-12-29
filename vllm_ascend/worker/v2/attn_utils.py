@@ -70,6 +70,7 @@ from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
+    BatchLengthSnapshot,
     requires_contiguous_pa_kv_cache,
     supports_strided_mla_cache,
     use_component_major_mla_pd_layout,
@@ -282,6 +283,7 @@ def build_attn_metadata(
     slot_mapping_rows: tuple[torch.Tensor, ...] | None = None,
     common_metadata_callback=None,
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
+    has_exact_decode_lengths: bool = False,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     # Keep cache-group indices aligned with block_tables and slot_mappings.
@@ -383,6 +385,16 @@ def build_attn_metadata(
                 dsa_builder.tq_group_block_sizes = block_sizes
             plan = get_dsa_attn_kv_plan(dsa_builder.vllm_config, dsa_builder.compressor_ratio)
             formatted_slot_mappings = plan.format_dsa_slot_mapping(slot_mappings[:, :num_input_tokens], block_sizes)
+    # Keep the snapshot local to one metadata build. Graph capture and
+    # variants with their own length tensors follow the regular builder.
+    batch_lengths = None
+    if (
+        not for_cudagraph_capture
+        and common_metadata_callback is None
+        and (has_exact_decode_lengths or len(kv_cache_groups) > 1)
+        and active_seq_lens.device.type == "npu"
+    ):
+        batch_lengths = BatchLengthSnapshot(active_seq_lens, seq_lens_cpu if has_exact_decode_lengths else None)
     for i, kv_cache_spec in enumerate(kv_cache_groups):
         # Resident/hot storage groups have no Attention metadata consumer.
         if not attn_groups[i]:
@@ -409,6 +421,7 @@ def build_attn_metadata(
             seq_lens_cpu=seq_lens_cpu,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             seq_lens=active_seq_lens,
+            batch_lengths=batch_lengths,
             num_reqs=num_reqs,
             num_computed_tokens_cpu=num_computed_tokens_cpu,
             num_actual_tokens=num_actual_tokens,

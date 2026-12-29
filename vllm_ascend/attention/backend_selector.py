@@ -48,6 +48,15 @@ def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | Non
     target = spec.target_model_config
     if spec.method == "dflash":
         target_text_config = getattr(target, "hf_text_config", None)
+        # Ordinary DFlash GQA drafts can construct the attention plan on A5.
+        # Keep the target and non-dense backends on their existing routes.
+        if model_tag == "dflash_head" and "DFlashDraftModel" in (spec.draft_model_config.architectures or ()):
+            draft = spec.draft_model_config.hf_text_config
+            return (
+                getattr(draft, "head_dim", None) == 128
+                and getattr(draft, "num_key_value_heads", 0) > 0
+                and not getattr(draft, "use_mla", False)
+            )
         return (
             model_tag == "dflash_head"
             and target_text_config is not None

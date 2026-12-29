@@ -1,0 +1,6 @@
+pr: 28878
+entries:
+  - category: performance
+    text: >-
+      Reduce repeated sequence-length reads during DFlash decode and avoid building draft-owned
+      attention metadata in target verification on supported Ascend A5 workers.
