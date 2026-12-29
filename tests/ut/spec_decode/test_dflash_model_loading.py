@@ -247,8 +247,8 @@ def test_draft_tp_prefetch_standalone_loader(monkeypatch):
     install.assert_called_once_with(draft.model, 2048)
 
 
-def test_draft_tp_prefetch_brackets_projection(monkeypatch):
-    events = []
+def test_draft_tp_prefetch_brackets_projection(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[tuple[str] | tuple[str, SimpleNamespace] | tuple[str, torch.Tensor, torch.Tensor, int, int]] = []
     current = SimpleNamespace(wait_stream=lambda s: events.append(("join", s)))
     side = SimpleNamespace(wait_stream=lambda s: events.append(("start", s)))
     npu = SimpleNamespace(current_stream=lambda: current, stream=lambda s: nullcontext())
