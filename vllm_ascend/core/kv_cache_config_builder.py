@@ -14,7 +14,6 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields, replace
 from typing import cast
 
-import torch
 from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, can_share_block_table
@@ -264,24 +263,7 @@ def _plan_dflash_windows(vllm_config, groups, kv_cache_spec):
     # Keep the DFlash-specific manager dependency off the default path.
     from .dflash_kv_cache import share_full_block_table
 
-    separate: list[KVCacheGroup] = []
-    for group in groups:
-        specs = group.kv_cache_specs
-        if issubclass(group.manager_cls, FullAttentionManager):
-            dense = {
-                name: spec
-                for name, spec in specs.items()
-                if kv_cache_spec[name].is_draft and spec.dtype != torch.float8_e4m3fn
-            }
-            rest = {name: spec for name, spec in specs.items() if name not in dense}
-            if dense and any(spec.dtype == torch.float8_e4m3fn for spec in rest.values()):
-                logger.info("Separating %d dense draft layers from %d MXFP8 group layers", len(dense), len(rest))
-                separate.extend(replace(group, kv_cache_specs=bucket) for bucket in (rest, dense))
-                continue
-        separate.append(group)
-
-    planned = share_full_block_table(vllm_config, separate, kv_cache_spec)
-    return planned if planned and getattr(planned[-1], "split_window", False) else groups
+    return share_full_block_table(vllm_config, groups, kv_cache_spec)
 
 
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):

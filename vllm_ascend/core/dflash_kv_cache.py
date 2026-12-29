@@ -119,30 +119,6 @@ def _supports_dflash_pools(config: VllmConfig) -> bool:
     )
 
 
-def _target_specs(config: VllmConfig, groups: list[KVCacheGroup], layers) -> set[KVCacheSpec] | None:
-    """Recognize the same QFA/state and draft layout before and after compaction."""
-    if not _supports_dflash_pools(config):
-        return None
-    states: set[KVCacheSpec] = set()
-    attention: set[KVCacheSpec] = set()
-    has_draft = False
-    for name, spec in ((n, s) for g in groups for n, s in g.kv_cache_specs.items()):
-        if isinstance(spec, MambaSpec):
-            states.add(spec)
-        elif isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)) and layers[name].is_draft:
-            if spec.dtype != torch.bfloat16:
-                return None
-            has_draft = True
-        elif isinstance(spec, FullAttentionSpec) and spec.dtype == torch.float8_e4m3fn:
-            attention.add(spec)
-        else:
-            return None
-    targets = states | attention
-    if not (states and attention and has_draft) or len({s.page_size_bytes for s in targets}) != 1:
-        return None
-    return targets
-
-
 def _pools_by_page_size(groups: list[KVCacheGroup]) -> list[list[KVCacheGroup]]:
     """Project groups for physical placement only. The scheduler keeps the original groups."""
     pools: dict[int, list[KVCacheGroup]] = defaultdict(list)
@@ -174,81 +150,121 @@ def _bytes_per_block(groups: list[KVCacheGroup]) -> int:
     return sum(max(g.page_size_bytes for g in pool) for pool in _pools_by_page_size(groups))
 
 
-def share_full_block_table(config, groups, layers, *, window_span=640):
-    """Retain the group budget while sharing dense draft and target block IDs."""
-    if len(groups) != 6 or config.cache_config.enable_prefix_caching or any(not g.kv_cache_specs for g in groups):
-        return groups
-    targets = _target_specs(config, groups, layers)
-    if not targets:
-        return groups
-    states = [g for g in groups if all(isinstance(s, MambaSpec) for s in g.kv_cache_specs.values())]
-    full = [g for g in groups if issubclass(g.manager_cls, FullAttentionManager)]
-    windows = [g for g in groups if g.manager_cls is DFlashSlidingWindowManager]
-    if (len(states), len(full), len(windows)) != (3, 2, 1):
-        return groups
-    target, draft = sorted(full, key=lambda g: layers[g.layer_names[0]].is_draft)
-    if target.manager_config != draft.manager_config or target.dcp_sharded != draft.dcp_sharded:
-        return groups
-    if any(layers[n].is_draft for n in target.layer_names) or not all(layers[n].is_draft for n in draft.layer_names):
-        return groups
-    if not all(g.manager_config == states[0].manager_config and g.block_size == states[0].block_size for g in states):
-        return groups
-    sample = next(iter(target.kv_cache_specs.values()))
-    page = round_up(max(s.real_page_size_bytes for s in targets), lcm(4096, *map(_target_alignment, targets)))
+def _combine(groups: list[KVCacheGroup]) -> KVCacheGroup | None:
+    """Combine only layers with identical manager, transfer and sharding policies."""
+    if not groups:
+        return None
+    first = groups[0]
+    specs = {}
+    for group in groups:
+        if replace(group, kv_cache_specs=first.kv_cache_specs) != first or specs.keys() & group.kv_cache_specs.keys():
+            return None
+        specs.update(group.kv_cache_specs)
+    return replace(first, kv_cache_specs=specs)
+
+
+def _kernel_unit(specs) -> int | None:
+    alignments = [s.block_stride_alignment for s in specs]
+    if not alignments or not all(isinstance(a, MultipleOf) and a.base > 0 for a in alignments):
+        return None
+    return lcm(*(a.base for a in alignments))
+
+
+def _compact_full(full: KVCacheGroup, states: KVCacheGroup, layers) -> tuple[KVCacheGroup, int] | None:
+    """Fit complete QFA kernel pages alongside the largest state, leaving BF16 unpadded."""
+    specs = full.kv_cache_specs
+    target = {s for n, s in specs.items() if not layers[n].is_draft}
+    unit = _kernel_unit(specs.values())
+    if len(target) != 1 or not unit or not any(layers[n].is_draft for n in specs):
+        return None
+    sample = next(iter(target))
+    state_specs = set(states.kv_cache_specs.values())
+    if any(s.page_size_bytes != sample.page_size_bytes for s in state_specs):
+        return None
+    packet = replace(sample, block_size=unit, page_size_padded=None).real_page_size_bytes
+    if not packet:
+        return None
+    alignment = lcm(packet, *map(_target_alignment, state_specs))
+    page = round_up(max(s.real_page_size_bytes for s in state_specs | target), alignment)
     if page > sample.page_size_bytes:
-        return groups
-    unit = lcm(512, 128)
-    span = (page * sample.block_size // sample.real_page_size_bytes) // unit * unit
-    if span < unit:
-        return groups
-    while span >= target.block_size:
-        revised = {n: replace(s, block_size=span, page_size_padded=None) for n, s in target.kv_cache_specs.items()}
-        if all(s.real_page_size_bytes <= page and page % s.get_block_stride_alignment() == 0 for s in revised.values()):
-            break
-        span -= unit
-    else:
-        return groups
-    combined = {n: replace(s, page_size_padded=page) for n, s in revised.items()}
-    combined.update({n: replace(s, block_size=span, page_size_padded=None) for n, s in draft.kv_cache_specs.items()})
-    merged = replace(target, kv_cache_specs=combined, block_size=span)
-    # Independent of the full page byte size. Retain the validated logical
-    # window span, with the BF16 backend still using its own kernel pages.
-    window = windows[0]
-    if (
-        window_span <= 0
-        or span % window_span
-        or any(
-            not isinstance(spec.block_stride_alignment, MultipleOf) or window_span % spec.block_stride_alignment.base
-            for spec in window.kv_cache_specs.values()
-        )
+        return None
+    span = page // packet * unit
+    resized = {}
+    for name, spec in specs.items():
+        draft = layers[name].is_draft
+        raw = replace(spec, block_size=span, page_size_padded=None)
+        stride = raw.real_page_size_bytes if draft else page
+        if raw.real_page_size_bytes > stride or stride % raw.get_block_stride_alignment():
+            return None
+        if not draft and stride % _target_alignment(raw):
+            return None
+        resized[name] = replace(raw, page_size_padded=None if draft else page)
+    return replace(full, block_size=span, kv_cache_specs=resized), page
+
+
+def _resize_window(window: KVCacheGroup, full_span: int, page: int, window_span: int | None) -> SplitWindowGroup | None:
+    """Choose the largest aligned divisor that fits one target page per layer."""
+    specs = window.kv_cache_specs
+    unit = _kernel_unit(specs.values())
+    if not unit or full_span % unit or any(not s.real_page_size_bytes for s in specs.values()):
+        return None
+    if window_span is None:
+        limit = min(page * s.block_size // s.real_page_size_bytes for s in specs.values())
+        limit = min(limit, window.block_size, full_span)
+        window_span = next((n for n in range(limit // unit * unit, 0, -unit) if full_span % n == 0), 0)
+    if window_span <= 0 or full_span % window_span or window_span % unit:
+        return None
+    resized = {n: replace(s, block_size=window_span, page_size_padded=None) for n, s in specs.items()}
+    if any(
+        s.real_page_size_bytes > page or s.real_page_size_bytes % s.get_block_stride_alignment()
+        for s in resized.values()
     ):
+        return None
+    window = replace(window, block_size=window_span, kv_cache_specs=resized)
+    return SplitWindowGroup(**{f.name: getattr(window, f.name) for f in fields(KVCacheGroup) if f.init})
+
+
+def share_full_block_table(config, groups, layers, *, window_span=None):
+    """Derive both pool layouts from the incoming specs or keep the native plan intact."""
+    if not _supports_dflash_pools(config) or config.cache_config.enable_prefix_caching:
         return groups
-    window = replace(
-        window,
-        block_size=window_span,
-        kv_cache_specs={
-            n: replace(spec, block_size=window_span, page_size_padded=None) for n, spec in window.kv_cache_specs.items()
-        },
-    )
-    names = [(n, replace(s, page_size_padded=page)) for g in states for n, s in g.kv_cache_specs.items()]
-    count = len(states) + 1
-    q, r = divmod(len(names), count)
-    if not q:
+    states, full, windows = [], [], []
+    for group in groups:
+        specs = group.kv_cache_specs
+        if not specs or group.host_resident:
+            return groups
+        if all(isinstance(s, MambaSpec) and not layers[n].is_draft for n, s in specs.items()):
+            states.append(group)
+        elif group.manager_cls is DFlashSlidingWindowManager and all(
+            isinstance(s, SlidingWindowSpec) and layers[n].is_draft and s.dtype == torch.bfloat16
+            for n, s in specs.items()
+        ):
+            windows.append(group)
+        elif issubclass(group.manager_cls, FullAttentionManager) and all(
+            isinstance(s, FullAttentionSpec)
+            and s.dtype == (torch.bfloat16 if layers[n].is_draft else torch.float8_e4m3fn)
+            for n, s in specs.items()
+        ):
+            full.append(group)
+        else:
+            return groups
+    state, dense, window = _combine(states), _combine(full), _combine(windows)
+    if state is None or dense is None or window is None:
         return groups
-    result = []
-    offset = 0
-    for i in range(count):
-        end = offset + q + (i < r)
-        result.append(replace(states[0], kv_cache_specs=dict(names[offset:end])))
-        offset = end
-    result.extend([merged, window])
-    assert len(result) == len(groups) and sorted(n for g in result for n in g.layer_names) == sorted(
-        n for g in groups for n in g.layer_names
-    )
-    # Restrict this draft to the geometry covered by the allocation replay.
-    if [g.block_size for g in result] != [133120] * 4 + [2560, window_span]:
+    plan = _compact_full(dense, state, layers)
+    if plan is None:
         return groups
-    result[-1] = SplitWindowGroup(**{f.name: getattr(window, f.name) for f in fields(KVCacheGroup) if f.init})
+    merged, page = plan
+    split = _resize_window(window, merged.block_size, page, window_span)
+    if split is None:
+        return groups
+
+    # Each state group can reuse the full width of the target pool. More
+    # groups beyond this point consume extra block IDs without saving bytes.
+    width = sum(not layers[n].is_draft for n in dense.layer_names)
+    items = [(n, replace(s, page_size_padded=page)) for n, s in state.kv_cache_specs.items()]
+    result = [replace(state, kv_cache_specs=dict(items[i : i + width])) for i in range(0, len(items), width)]
+    result.extend([merged, split])
     return result
 
 
