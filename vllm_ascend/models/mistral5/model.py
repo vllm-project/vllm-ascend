@@ -30,7 +30,7 @@ class NanoMoE(moe.MistralLatentMoE):
 
     def __init__(self, config, prefix, *, wide_residual=True):
         nn.Module.__init__(self)
-        if not vllm_version_is("0.35.0"):
+        if not vllm_version_is("0.36.0"):
             # MistralLatentMoE.forward reads this on main; NanoExperts all-reduces internally.
             self.fuse_routed_ar_norm = False
         hidden, latent = config.hidden_size, config.moe_latent_size

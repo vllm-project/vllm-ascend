@@ -111,6 +111,8 @@ def _unified_apply_activation(
     elif activation == MoEActivation.GELU_TANH:
         gate, up = hidden_states.chunk(2, dim=-1)
         hidden_states = torch.nn.functional.gelu(gate, approximate="tanh") * up
+    elif activation == MoEActivation.RELU2_NO_MUL:
+        hidden_states = hidden_states.relu().square_()
     else:
         if mlp_compute_input.swiglu_limit > 0:
             gate, up = hidden_states.chunk(2, dim=-1)

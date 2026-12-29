@@ -19,7 +19,7 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get i
 )
 from vllm_ascend.utils import vllm_version_is
 
-if TYPE_CHECKING or not vllm_version_is("0.35.0"):
+if TYPE_CHECKING or not vllm_version_is("0.36.0"):
     from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import bypasses_encoder
     from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import TensorSpec
 else:
@@ -76,7 +76,7 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
             identifier = feature.identifier
             if feature.modality != "image" or identifier in self._local_cache:
                 continue
-            if not vllm_version_is("0.35.0") and bypasses_encoder(self._vllm_config, feature.modality):
+            if not vllm_version_is("0.36.0") and bypasses_encoder(self._vllm_config, feature.modality):
                 continue
             state = self._store_get_states.get(identifier)
             if state in (_StoreGetState.PENDING, _StoreGetState.ABANDONED):

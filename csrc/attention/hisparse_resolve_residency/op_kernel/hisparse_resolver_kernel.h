@@ -247,6 +247,57 @@ __simt_callee__ inline void compact_attention(
     asc_syncthreads();
 }
 
+// Produce the CATLASS input in the same AIV that owns this request.
+// Preserve the original attention slots and bitmap for Loop2 and native fallback.
+__simt_callee__ inline void pack_gather_refill(
+    __ubuf__ uint64_t* d, __ubuf__ int* scratch, int row, bool has_misses) {
+    if (!d[57]) return;
+    const int tid = threadIdx.x;
+    const int rows = int(d[32]);
+    const int topk = int(d[33]);
+    const int64_t stride = topk + kOverlapBitmapSuffix;
+    auto plan = (__gm__ int32_t*)d[10];
+    auto attention = (__gm__ int32_t*)d[9] + int64_t(row) * d[50];
+    auto source = plan + rows * stride;
+    auto target = source + int64_t(rows) * topk;
+    auto counts = target + int64_t(rows) * topk;
+    const int64_t base = int64_t(row) * topk;
+    auto masks = (__ubuf__ uint32_t*)scratch;
+    const int tiles = topk / 32;  // Gather is specialized for TopK 2048.
+    auto offsets = scratch + tiles;
+    auto sums = offsets + tiles;
+    int total = 0;
+    asc_syncthreads();
+    if (has_misses) {
+        for (int col = tid; col < topk; col += kThreads) {
+            const bool read = plan[row * stride + col] != -1 && attention[col] >= 0;
+            const uint32_t mask = asc_ballot(int(read));
+            if ((tid & 31) == 0) masks[col >> 5] = mask;
+        }
+        asc_syncthreads();
+        const int count = tid < tiles ? __popc(masks[tid]) : 0;
+        const int preceding = prefix(count, sums, tid);
+        if (tid < tiles) offsets[tid] = preceding - count;
+        total = sums[kTotal];
+        asc_syncthreads();
+    }
+    for (int col = tid; col < topk; col += kThreads) {
+        const int slot = attention[col];
+        const int ref = total && slot >= 0 ? plan[row * stride + col] : -1;
+        int pos = col;
+        if (total) {
+            const uint32_t lower = (uint32_t(1) << (col & 31)) - 1;
+            const int before = offsets[col >> 5] + __popc(masks[col >> 5] & lower);
+            pos = ref != -1 ? before : total + col - before;
+        }
+        // A duplicate reads Host for attention but only the owner writes Hot.
+        source[base + pos] = ref == -1 ? (slot >= 0 ? 0 : -1) : (ref >= 0 ? ref : -2 - ref);
+        target[base + pos] = ref < -1 ? -1 : slot;
+    }
+    if (tid == 0) counts[row] = total;
+    asc_syncthreads();
+}
+
 template<bool kBlock128, int kTopk, int kHot, bool kPow2Hash, bool kOverlap>
 __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     __ubuf__ uint64_t* d, __ubuf__ int* scratch, int first) {
@@ -298,7 +349,10 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
             if (counts) counts[int64_t(first) * counts_stride] = 0;
             if (swap_counts) swap_counts[first] = 0;
         }
-        if constexpr (kOverlap) clear_overlap_bitmap(resolved, first, topk);
+        if constexpr (kOverlap) {
+            clear_overlap_bitmap(resolved, first, topk);
+            pack_gather_refill(d, scratch, first, false);
+        }
         return;
     }
 
@@ -399,7 +453,10 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                     if (tid == 0) counts[int64_t(first) * counts_stride] = scratch[kTotal];
                 }
                 if (tid == 0 && swap_counts) swap_counts[first] = 0;
-                if constexpr (kOverlap) clear_overlap_bitmap(resolved, first, topk);
+                if constexpr (kOverlap) {
+                    clear_overlap_bitmap(resolved, first, topk);
+                    pack_gather_refill(d, scratch, first, false);
+                }
                 // Nonleader error rows were untouched by the original path.
                 if (errors && (first == 0 || requests[first - 1] != request) && tid < 8) errors[first * 8 + tid] = 0;
                 return;
@@ -511,6 +568,9 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                     attn_out[i] = attention_row<kBlock128>(phys_row[i], hot_blk, attn_blk_stride, attn_limit);
                 }
             }
+        }
+        if constexpr (kOverlap) {
+            for (int row = first; row < end; ++row) pack_gather_refill(d, scratch, row, false);
         }
         if (tid == 0 && failed && errors) errors[first * 8] = -1;
         return;
@@ -821,6 +881,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                 // Both compaction paths reach a barrier before reading the final plan.
                 publish_overlap_bitmap(resolved + int64_t(row) * resolved_stride, topk);
             }
+            pack_gather_refill(d, scratch, row, total_misses > 0);
         }
     }
     if (tid == 0 && stats) {

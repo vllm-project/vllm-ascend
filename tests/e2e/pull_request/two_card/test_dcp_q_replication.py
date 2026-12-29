@@ -26,7 +26,6 @@ from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.four_card.context_parallel.test_accuracy_v2 import (
     MAX_NUM_SEQS,
     InferenceCase,
-    _match_outputs_with_goldens,
 )
 
 DCP_Q_REPLICATE_MLA_MODEL = "deepseek-ai/DeepSeek-V2-Lite"
@@ -134,9 +133,9 @@ def test_dcp_q_replication(graph_mode: str | None, monkeypatch: pytest.MonkeyPat
                 outputs = []
                 for prompt, (token_ids, text, _) in zip(case.prompts, generated_outputs, strict=True):
                     assert token_ids
-                    outputs.append((token_ids, prompt + text))
+                    outputs.append((prompt + text).strip())
                 generations.append(outputs)
             results.append(generations)
     # Compare OFF/ON at matching cache states, using OFF outputs as reference goldens.
     for baseline, replicated in zip(*results, strict=True):
-        _match_outputs_with_goldens(replicated, [text for _, text in baseline])
+        assert replicated == baseline

@@ -10,31 +10,24 @@ permissions:
 jobs:
   triage:
     runs-on: linux-cpu-1
+    # Match the title prefix without requiring the trailing colon so stacked
+    # titles like "[Bug][A3] ..." also reach the labeler.
     if: |
-      startsWith(github.event.issue.title, '[Bug]:') ||
-      startsWith(github.event.issue.title, '[Installation]:') ||
-      startsWith(github.event.issue.title, '[Usage]:') ||
-      startsWith(github.event.issue.title, '[Doc]:') ||
-      startsWith(github.event.issue.title, '[Misc]:')
+      startsWith(github.event.issue.title, '[Bug]') ||
+      startsWith(github.event.issue.title, '[Installation]') ||
+      startsWith(github.event.issue.title, '[Usage]') ||
+      startsWith(github.event.issue.title, '[Doc]') ||
+      startsWith(github.event.issue.title, '[Misc]') ||
+      startsWith(github.event.issue.title, '[RFC]') ||
+      startsWith(github.event.issue.title, '[Feature]') ||
+      startsWith(github.event.issue.title, '[New Model]') ||
+      startsWith(github.event.issue.title, '[Performance]') ||
+      startsWith(github.event.issue.title, '[Perf]')
     steps:
-    - uses: github/issue-labeler@v3.4 
+    - uses: github/issue-labeler@v3.4
       with:
         configuration-path: .github/issue-labeler.yml
         enable-versioned-regex: 0
         repo-token: ${{ secrets.GITHUB_TOKEN }}
         include-title: 1
         include-body: 0
-
-  rfc:
-    runs-on: linux-cpu-1
-    if: startsWith(github.event.issue.title, '[RFC]')
-    steps:
-    - uses: actions/github-script@v9
-      with:
-        script: |
-          await github.rest.issues.addLabels({
-            owner: context.repo.owner,
-            repo: context.repo.repo,
-            issue_number: context.issue.number,
-            labels: ['RFC']
-          })
