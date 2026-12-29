@@ -159,7 +159,7 @@ def validate_shared_pool(config, cache_config, *, worker=True):
         raise ValueError("Shared pool currently publishes complete cache blocks only")
     if config.kv_events_config and config.kv_events_config.enable_kv_cache_events:
         raise ValueError("Shared pool KV events are not implemented")
-    if extra.get("layerwise_num_shared_buffers", 0) or extra.get("layerwise_prefetch_layers", 0):
+    if "layerwise_num_shared_buffers" in extra or "layerwise_prefetch_layers" in extra:
         raise ValueError("Shared pool buffer reuse requires separate lifetime validation")
     if not worker:
         # Per-owner validation belongs to the worker, before registration.

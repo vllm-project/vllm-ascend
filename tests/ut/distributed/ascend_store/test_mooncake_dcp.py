@@ -5,6 +5,7 @@
 
 import unittest
 from itertools import product
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -15,6 +16,50 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from tests.ut.distributed.ascend_store import test_mooncake_hybrid as hybrid_tests
 from tests.ut.distributed.ascend_store import test_mooncake_pipeline as pipeline_tests
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import LoadSpec, ReqMeta
+
+
+class TestMooncakeLayerwiseKvppDcp(unittest.TestCase):
+    """The matrix records Mooncake layerwise DCP as incompatible with KVPP."""
+
+    @staticmethod
+    def _bind(dcp_size: int, enable_kvpp: bool):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import (
+            MooncakeBackend,
+        )
+
+        vllm_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=dcp_size,
+                tensor_parallel_size=2,
+            ),
+            additional_config={"enable_kvpp": enable_kvpp},
+            cache_config=None,
+            model_config=SimpleNamespace(use_mla=True),
+        )
+        return MooncakeBackend.bind_layerwise_keys(
+            vllm_config=vllm_config,
+            kv_cache_config=None,
+            model_name="model",
+            use_hybrid=False,
+            grouped_block_size=[128],
+        )
+
+    MESSAGE = "Mooncake layerwise DCP does not support enable_kvpp layer-sharded caches"
+
+    def test_dcp_with_kvpp_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, self.MESSAGE):
+            self._bind(dcp_size=2, enable_kvpp=True)
+
+    def test_the_rejection_needs_both_dcp_and_kvpp(self):
+        # Either one alone must not produce this error. Both combinations stop
+        # later for unrelated reasons here, so only the message is asserted.
+        for dcp_size, enable_kvpp in ((2, False), (1, True)):
+            with self.subTest(dcp_size=dcp_size, enable_kvpp=enable_kvpp):
+                try:
+                    self._bind(dcp_size=dcp_size, enable_kvpp=enable_kvpp)
+                except Exception as error:  # noqa: BLE001 - any other failure is fine
+                    self.assertNotIn(self.MESSAGE, str(error))
 
 
 class TestMooncakeDCP(unittest.TestCase):
