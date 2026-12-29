@@ -8,16 +8,29 @@ import pytest
 import torch
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig, FusedMoEParallelConfig, RoutingMethodType
+from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
+from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.patch.platform import patch_fused_moe
+from vllm_ascend.platform import NPUPlatform
+from vllm_ascend.utils import vllm_version_is
 
 
 def test_fused_moe_config_allows_nongated_relu2_only_on_npu():
+    assert NPUPlatform.supports_non_gated_moe() is True
     npu_platform = SimpleNamespace(
-        device_type="npu", is_cuda_alike=lambda: False, is_xpu=lambda: False, is_cpu=lambda: False
+        device_type="npu",
+        is_cuda_alike=lambda: False,
+        is_xpu=lambda: False,
+        is_cpu=lambda: False,
+        supports_non_gated_moe=NPUPlatform.supports_non_gated_moe,
     )
     other_oot_platform = SimpleNamespace(
-        device_type="other", is_cuda_alike=lambda: False, is_xpu=lambda: False, is_cpu=lambda: False
+        device_type="other",
+        is_cuda_alike=lambda: False,
+        is_xpu=lambda: False,
+        is_cpu=lambda: False,
+        supports_non_gated_moe=lambda: False,
     )
     config_kwargs = dict(
         num_experts=4,
@@ -34,6 +47,9 @@ def test_fused_moe_config_allows_nongated_relu2_only_on_npu():
     )
 
     patch_fused_moe._patch_fused_moe_config()
+    is_v036 = vllm_version_is("0.36.0")
+    assert getattr(FusedMoEConfig.__post_init__, patch_fused_moe._PATCH_MARKER, False) is is_v036
+
     with (
         patch.object(patch_fused_moe, "current_platform", npu_platform),
         patch("vllm.model_executor.layers.fused_moe.config.current_platform", npu_platform),
@@ -42,8 +58,17 @@ def test_fused_moe_config_allows_nongated_relu2_only_on_npu():
         assert not config.is_act_and_mul
         assert config.w13_num_shards == 1
         assert config.intermediate_size_per_partition == 64
-        with pytest.raises(NotImplementedError, match="is_act_and_mul=False"):
-            FusedMoEConfig(**{**config_kwargs, "activation": MoEActivation.SILU_NO_MUL})
+        if is_v036:
+            with pytest.raises(NotImplementedError, match="is_act_and_mul=False"):
+                FusedMoEConfig(**{**config_kwargs, "activation": MoEActivation.SILU_NO_MUL})
+        else:
+            unsupported = FusedMoEConfig(**{**config_kwargs, "activation": MoEActivation.SILU_NO_MUL})
+            scheme = SimpleNamespace(supported_non_gated_activations={MoEActivation.RELU2_NO_MUL.value})
+            layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
+            with patch.object(RoutedExperts, "_get_quant_method", return_value=scheme):
+                assert layer._get_quant_method("experts", None, config) is scheme
+                with pytest.raises(NotImplementedError, match="does not support non-gated activation silu_no_mul"):
+                    layer._get_quant_method("experts", None, unsupported)
 
     with (
         patch.object(patch_fused_moe, "current_platform", other_oot_platform),

@@ -27,6 +27,8 @@ class _AscendFusedRouterMixin:
     """
 
     _default_use_grouped_topk: bool = False
+    e_score_correction_bias: torch.Tensor | None
+    bias_vl: torch.Tensor | None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -34,7 +36,7 @@ class _AscendFusedRouterMixin:
         self.tid2eid = getattr(self, "_hash_indices_table", None)
         if self.e_score_correction_bias is not None:
             self.num_logical_experts = self.e_score_correction_bias.numel()
-        if self.bias_vl is None and not hasattr(self, "_hash_indices_table"):
+        if self.bias_vl is None and self.tid2eid is None:
             self.image_sentinel_lo = 0
 
     def _compute_routing(

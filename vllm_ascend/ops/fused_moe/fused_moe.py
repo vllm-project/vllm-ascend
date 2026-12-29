@@ -201,11 +201,27 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
 
         self.quant_type = routed_experts.quant_type
         self.routed_experts.router = router
+        if hasattr(router, "num_logical_experts"):
+            router.num_logical_experts = moe_config.num_logical_experts
         if getattr(router, "eplb_state", None) is not None:
             from vllm_ascend.ops.triton.eplb import _EPLB_MAP_KERNEL
 
             # The model runner holds its JIT registry window during construction.
             _EPLB_MAP_KERNEL.register_warmup(moe_config.num_logical_experts, moe_config.experts_per_token)
+        # Upstream FusedMoEFactory constructs plain FusedTopKRouter without
+        # forwarding routed_scaling_factor even under RoutedScaleMode.ROUTER,
+        # while RoutedExperts always receives the router-side factor. Sync it
+        # onto the router once before snapshotting so both 910 and 310P kernels
+        # apply the configured scale exactly once.
+        router_scale = getattr(router, "routed_scaling_factor", None)
+        routed_experts_scale = getattr(routed_experts, "routed_scaling_factor", 1.0)
+        if (
+            not routed_scale_mode.scales_output
+            and router_scale == 1.0
+            and routed_experts_scale is not None
+            and routed_experts_scale != 1.0
+        ):
+            router.routed_scaling_factor = routed_experts_scale
         # The gating kernel takes routed_scaling_factor as an argument, so a
         # factor owned by the runner can be applied inside the kernel instead
         # of by a separate multiply on topk_weights (see forward). Snapshot

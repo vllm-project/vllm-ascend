@@ -9,6 +9,7 @@ import torch
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.model_executor.custom_op import PluggableLayer, op_registry_oot
+from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
 from vllm.model_executor.layers.fused_moe.router import router_factory
 from vllm.model_executor.layers.fused_moe.router.custom_routing_router import CustomRoutingRouter
@@ -499,6 +500,38 @@ def test_routing_fallback_preserves_scores(_oot_moe_config, monkeypatch, scoring
     torch.testing.assert_close(weights, expected_weights, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("use_310", [False, True])
+def test_bias_router_fallback_uses_unbiased_scores(_oot_moe_config, use_310):
+    from vllm_ascend._310p.fused_moe.pluggable_router import AscendBiasRouter310
+
+    bias = torch.tensor([0.2, 0.0, 0.0, 0.0], dtype=torch.float32)
+    if use_310:
+        router = AscendBiasRouter310(
+            top_k=1,
+            global_num_experts=4,
+            e_score_correction_bias=bias,
+            renormalize=False,
+            scoring_func="sigmoid",
+        )
+    else:
+        router = router_factory.create_fused_moe_router(
+            top_k=1,
+            global_num_experts=4,
+            use_grouped_topk=True,
+            num_expert_group=1,
+            topk_group=1,
+            renormalize=False,
+            scoring_func="sigmoid",
+            e_score_correction_bias=bias,
+        )
+        assert type(router) is AscendBiasRouter
+
+    assert router.image_sentinel_lo == 0
+    weights, ids = router.select_experts(torch.zeros(1, 16), torch.zeros(1, 4))
+    assert ids.tolist() == [[0]]
+    torch.testing.assert_close(weights, torch.tensor([[0.5]]), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("assign_after_init", [False, True])
 def test_eplb_router_wraps_state_and_skips_fused_map(_oot_moe_config, monkeypatch, assign_after_init):
     monkeypatch.setattr(
@@ -569,7 +602,11 @@ def test_factory_builds_ascend_components_and_model_overrides(_oot_moe_config, m
     )
     monkeypatch.setattr(fused_moe_module, "get_moe_comm_method", lambda *_: None)
 
+    layer_idx = 0
+
     def make_moe(**kwargs):
+        nonlocal layer_idx
+        layer_idx += 1
         return FusedMoEFactory(
             num_experts=8,
             top_k=2,
@@ -579,17 +616,45 @@ def test_factory_builds_ascend_components_and_model_overrides(_oot_moe_config, m
             tp_size=1,
             dp_size=1,
             pcp_size=1,
-            prefix="migration",
+            prefix=f"migration_{layer_idx}",
             **kwargs,
         )
 
     try:
+        from vllm_ascend._310p.fused_moe.pluggable_router import AscendTopKRouter310
+
         runner = make_moe(enable_eplb=True, num_redundant_experts=2)
         assert isinstance(runner, fused_moe_module.AscendMoERunner)
         assert isinstance(runner.routed_experts, AscendRoutedExperts)
         assert type(runner.router) is AscendTopKRouter
+        assert runner.router.num_logical_experts == 8
+        assert runner.router.image_sentinel_lo == 0
         assert isinstance(runner.eplb_state, AscendEplbLayerState)
         assert runner.routed_experts.w13_weight.shape[0] == 10
+
+        scaled_router_runner = make_moe(routed_scaling_factor=2.0, routed_scale_mode=RoutedScaleMode.ROUTER)
+        assert type(scaled_router_runner.router) is AscendTopKRouter
+        assert scaled_router_runner.router.routed_scaling_factor == 2.0
+        assert scaled_router_runner._router_routed_scaling_factor == 2.0
+        assert scaled_router_runner.routed_scaling_factor == 1.0
+
+        scaled_output_runner = make_moe(routed_scaling_factor=2.0, routed_scale_mode=RoutedScaleMode.OUTPUT)
+        assert scaled_output_runner.router.routed_scaling_factor == 1.0
+        assert scaled_output_runner._router_routed_scaling_factor == 1.0
+        assert scaled_output_runner.routed_scaling_factor == 2.0
+
+        scaled_310_runner = make_moe(
+            router=AscendTopKRouter310(top_k=2, global_num_experts=8),
+            routed_scaling_factor=2.0,
+            routed_scale_mode=RoutedScaleMode.ROUTER,
+        )
+        assert scaled_310_runner.router.routed_scaling_factor == 2.0
+        assert scaled_310_runner._router_routed_scaling_factor == 2.0
+        assert scaled_310_runner.routed_scaling_factor == 1.0
+
+        assert runner.routed_experts.n_shared_experts == 0
+        shared_runner = make_moe(routed_experts_args={"n_shared_experts": 1})
+        assert shared_runner.routed_experts.n_shared_experts == 1
 
         state = TransformersMoEState()
         explicit_router = FusedTopKRouter(top_k=2, global_num_experts=8)

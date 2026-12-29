@@ -248,19 +248,19 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.layers.fused_moe.config.FusedMoEConfig.__post_init__`
 #    Why:
-#       Upstream FusedMoEConfig.__post_init__ rejects non-gated activations
-#       (`is_act_and_mul=False`) on OOT platforms before Ascend can select its
-#       supported ReLU-squared (`relu2_no_mul`) experts. MoE routers, experts,
-#       and runners themselves use PluggableLayer OOT registration without
-#       patching FusedMoEFactory.
+#       v0.36.0 rejects non-gated activations (`is_act_and_mul=False`) on OOT
+#       platforms before Ascend can select its supported ReLU-squared
+#       (`relu2_no_mul`) experts. MoE routers, experts, and runners themselves
+#       use PluggableLayer OOT registration without patching FusedMoEFactory.
 #    How:
-#       Wrap FusedMoEConfig.__post_init__ to allow `MoEActivation.RELU2_NO_MUL`
-#       on NPU while preserving all other upstream validation errors.
+#       Gate the patch on `vllm_version_is("0.36.0")`: vLLM main uses
+#       `NPUPlatform.supports_non_gated_moe()` (vllm-project/vllm#78471) without
+#       patching, while v0.36.0 wraps `FusedMoEConfig.__post_init__` to allow
+#       `MoEActivation.RELU2_NO_MUL` on NPU and preserve all other errors.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/78471
 #    Future Plan:
-#       Remove this patch once upstream FusedMoEConfig delegates non-gated
-#       activation support to the active platform.
+#       Remove this patch once v0.36.0 support ends.
 #
 # ** 9. File: platform/patch_kv_cache_coordinator.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

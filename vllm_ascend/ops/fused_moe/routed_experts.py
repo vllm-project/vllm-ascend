@@ -412,7 +412,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
     def __init__(
         self,
         *args,
-        n_shared_experts: int = 0,
+        n_shared_experts: int | None = None,
         **kwargs,
     ):
         with expert_offload_weights(self, get_ascend_config()):
@@ -424,6 +424,11 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.router: FusedMoERouter | None = None
         ascend_config = get_ascend_config()
         vllm_config = get_current_vllm_config()
+        if n_shared_experts is None:
+            # Upstream FusedMoEConfig does not carry n_shared_experts; when
+            # upstream fused shared experts are enabled, ExpertMapManager holds
+            # the count instead.
+            n_shared_experts = getattr(getattr(self, "expert_map_manager", None), "num_fused_shared_experts", 0)
         self.n_shared_experts = n_shared_experts
         self.mix_placement = getattr(ascend_config, "mix_placement", False)
         self.enable_npugraph_ex_static_kernel = ascend_config.ascend_compilation_config.enable_static_kernel

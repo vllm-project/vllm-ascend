@@ -23,10 +23,17 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.platforms import current_platform
 
+from vllm_ascend.utils import vllm_version_is
+
 _PATCH_MARKER = "_vllm_ascend_fused_moe_config_patch"
 
 
 def _patch_fused_moe_config() -> None:
+    # vLLM main (vllm-project/vllm#78471) delegates non-gated MoE support to
+    # Platform.supports_non_gated_moe(), which NPUPlatform implements. Only
+    # v0.36.0 needs this workaround; remove this patch once v0.36.0 support ends.
+    if not vllm_version_is("0.36.0"):
+        return
     original_post_init = FusedMoEConfig.__post_init__
     if getattr(original_post_init, _PATCH_MARKER, False):
         return
@@ -36,10 +43,10 @@ def _patch_fused_moe_config() -> None:
         try:
             original_post_init(self)
         except NotImplementedError as exc:
-            # TODO: Remove this workaround once upstream FusedMoEConfig.__post_init__
-            # delegates non-gated activation support to the active platform
-            # (https://github.com/vllm-project/vllm/pull/78471).
-            # Upstream's final platform check rejects non-gated activations on OOT
+            # TODO: Remove this workaround once v0.36.0 support ends
+            # (vLLM main uses Platform.supports_non_gated_moe() from
+            # https://github.com/vllm-project/vllm/pull/78471).
+            # v0.36.0's final platform check rejects non-gated activations on OOT
             # platforms before Ascend can select its supported ReLU-squared experts.
             if (
                 current_platform.device_type != "npu"
@@ -52,4 +59,5 @@ def _patch_fused_moe_config() -> None:
     FusedMoEConfig.__post_init__ = _post_init  # type: ignore[method-assign]
 
 
-_patch_fused_moe_config()
+if vllm_version_is("0.36.0"):
+    _patch_fused_moe_config()

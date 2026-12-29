@@ -116,9 +116,14 @@ class AscendGroupedTopKRouter(AscendEplbRouter):
             return topk_weights * self.routed_scaling_factor, topk_ids
 
         if self.e_score_correction_bias is not None:
-            topk_weights = topk_weights + self.e_score_correction_bias
-
-        topk_weights, topk_ids = topk_weights.topk(self.top_k, dim=-1)
+            # Use biased scores only to select expert IDs and gather weights
+            # from the original unbiased scores, matching the grouped path.
+            original_weights = topk_weights
+            scores_for_choice = topk_weights + self.e_score_correction_bias
+            topk_ids = torch.topk(scores_for_choice.to(torch.float32), k=self.top_k, dim=-1)[1]
+            topk_weights = original_weights.gather(1, topk_ids)
+        else:
+            topk_weights, topk_ids = topk_weights.topk(self.top_k, dim=-1)
 
         # Required by npu_moe_init_routing
         topk_ids = topk_ids.to(torch.int32)
