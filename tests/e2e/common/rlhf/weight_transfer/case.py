@@ -644,13 +644,11 @@ DEEPSEEK_V4_DSPARK_CASE = DraftWeightUpdateCase(
         DEEPSEEK_V4_CASE,
         id="deepseek-v4-flash-dspark-target",
         model="deepseek-ai/DeepSeek-V4-Flash-0731",
-        skip_reason=None,
     ),
     draft=replace(
         DEEPSEEK_V4_CASE,
         id="deepseek-v4-flash-dspark-draft",
         model="deepseek-ai/DeepSeek-V4-Flash-0731",
-        skip_reason=None,
         checkpoint_parameter_adapter=partial(deepseek_v4_draft_parameters, method="dspark"),
         hf_overrides={
             "num_hidden_layers": 4,
@@ -679,12 +677,10 @@ DEEPSEEK_V4_MTP_CASE = DraftWeightUpdateCase(
     target=replace(
         DEEPSEEK_V4_CASE,
         id="deepseek-v4-flash-mtp-target",
-        skip_reason=None,
     ),
     draft=replace(
         DEEPSEEK_V4_CASE,
         id="deepseek-v4-flash-mtp-draft",
-        skip_reason=None,
         hf_overrides={
             "num_hidden_layers": 4,
             "n_routed_experts": 8,

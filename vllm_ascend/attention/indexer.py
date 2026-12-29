@@ -66,7 +66,6 @@ from vllm_ascend.utils import (
     enable_sfa_dcp_replicated_indexer,
     enable_sfa_dcp_sharded_indexer,
     is_pd_decode_recompute_scheduler_enabled,
-    vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, wait_for_device_metadata
 
@@ -832,7 +831,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         # PCP+DCP decode can carry rank-local slots. Match the replicated
         # prefix used by _build_cache_scatter_indices before calling the
         # main gather helper, which only accepts rank-expanded mappings.
-        if not vllm_version_is("0.35.0") and slot_mapping.shape[0] <= local_rows and num_replicated_tokens:
+        if slot_mapping.shape[0] <= local_rows and num_replicated_tokens:
             return (
                 k_li[:num_replicated_tokens],
                 k_li_scale[:num_replicated_tokens] if k_li_scale is not None else None,
@@ -1879,7 +1878,11 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         qli_dcp_args = None
         kv_gather_block_ids = None
         pcp_context = common_attn_metadata.pcp_context if pcp_partitioned else None
-        if self.use_sharded_dcp and pcp_context is not None and bool(pcp_context.global_batch.is_prefilling_np.any()):
+        if (
+            self.use_sharded_dcp
+            and pcp_context is not None
+            and has_requests_to_run_as_prefill(pcp_context.global_batch)
+        ):
             group_idx = common_attn_metadata.pcp_cache_group_idx
             if group_idx is None:
                 raise RuntimeError("PCP+DCP indexer metadata requires the PCP cache-group index.")

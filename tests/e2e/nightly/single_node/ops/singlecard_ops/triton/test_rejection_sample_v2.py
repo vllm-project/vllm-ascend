@@ -730,7 +730,7 @@ def test_entropy_verify_reduces_all_vocab_blocks(has_draft_logits):
     assert np.any(expected != reference(_entropy_thresholds(p[:, :1], 1.0, 1.0)))
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="NaN draft-logit fallback is main-only")
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="NaN draft-logit fallback is main-only")
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
