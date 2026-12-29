@@ -213,8 +213,7 @@ class MultiNodeConfig:
             master_ip=master_ip,
         ).build()
         if _colocated_recipe_prefix(self):
-            # Both pods mount /root/.cache from the same PVC. Keep JIT locks and
-            # build products local while sharing model weights and startup markers.
+            # Keep JIT locks off the shared PVC.
             self.envs["TORCH_EXTENSIONS_DIR"] = f"/tmp/torch_extensions/internal_dp_{self.cur_index}"
         logger.info("Node %d envs: %s", self.cur_index, self.envs)
 
@@ -263,63 +262,55 @@ class MultiNodeConfig:
 def _colocated_recipe_prefix(config: MultiNodeConfig) -> str | None:
     prefix = os.getenv("LOG_PREFIX")
     if (
-        not prefix
-        or os.getenv("CONFIG_BASE_PATH") != f"{prefix}/recipe"
-        or not os.getenv("LWS_LEADER_ADDRESS")
-        or config.disagg_cfg
-        or len(config.nodes) != 2
-        or config.nodes[0].headless
-        or not config.nodes[1].headless
+        prefix
+        and os.getenv("CONFIG_BASE_PATH") == f"{prefix}/recipe"
+        and os.getenv("LWS_LEADER_ADDRESS")
+        and not config.disagg_cfg
+        and [node.headless for node in config.nodes] == [False, True]
     ):
-        return None
-    return prefix
+        return prefix
+    return None
 
 
 @contextmanager
 def colocated_startup(config: MultiNodeConfig, timeout: float = 1800) -> Iterator[None]:
-    """Synchronize two LWS pods after installation, before the headless handshake starts."""
+    """Wait for both pods to finish setup, then gate the worker on the leader's DP RPC port."""
     prefix = _colocated_recipe_prefix(config)
     if not prefix:
         yield
         return
 
-    # LOG_PREFIX is shared on the PVC and unique to this LWS invocation.
     directory = Path(prefix) / "internal_dp_startup"
     directory.mkdir(parents=True, exist_ok=True)
-    rank = config.cur_index
-    peer = 1 - rank
-
+    rank, peer = config.cur_index, 1 - config.cur_index
     deadline = time.monotonic() + timeout
 
-    def check_peer(stage: str) -> None:
-        if (directory / f"failed_{peer}").exists():
-            raise RuntimeError(f"Node {peer} failed while node {rank} waited for {stage}")
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"Node {rank} timed out waiting for {stage} in {directory}")
+    def waiting(stage: str) -> Iterator[None]:
+        while True:
+            if (directory / f"failed_{peer}").exists():
+                raise RuntimeError(f"Node {peer} failed while node {rank} waited for {stage}")
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Node {rank} timed out waiting for {stage} in {directory}")
+            yield
+            time.sleep(1)
 
     try:
         (directory / f"ready_{rank}").touch()
-        logger.info("Node %d ready, waiting for node %d in %s", rank, peer, directory)
-        while True:
-            check_peer(f"node {peer} preparation")
+        for _ in waiting(f"node {peer} preparation"):
             if (directory / f"ready_{peer}").exists():
                 break
-            time.sleep(1)
-
-        # HTTP health depends on DP1 joining. Wait only for the leader's RPC listener.
         if not config.is_master:
+            # HTTP health depends on the worker joining first.
             port = re.search(r"(?:^|\s)--data-parallel-rpc-port(?:=|\s+)(\d+)(?=\s|$)", config.server_cmd)
             if not port:
                 raise ValueError("Missing or invalid internal DP RPC port")
             address = (config.master_ip, int(port.group(1)))
-            logger.info("Waiting for leader DP RPC at %s", address)
-            while True:
-                check_peer(f"leader DP RPC {address}")
+            for _ in waiting(f"leader DP RPC {address}"):
                 try:
                     with socket.create_connection(address, timeout=2):
                         break
                 except OSError:
-                    time.sleep(1)
+                    continue
         logger.info("Node %d released from internal DP startup barrier", rank)
         yield
     except Exception:
