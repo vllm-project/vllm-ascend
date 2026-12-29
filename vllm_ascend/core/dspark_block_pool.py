@@ -4,6 +4,7 @@
 
 from vllm.logger import logger
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheGroup
 
@@ -55,3 +56,12 @@ class DSparkWindowManager(DFlashSlidingWindowManager):
         # SchedulerOutput flattens all groups into one zeroing list. Tag
         # private IDs only in that list; block tables always hold local IDs.
         return [-block_id for block_id in super().take_new_block_ids()]
+
+    def take_pending_cow_copies(self) -> list[tuple[KVCacheBlock, KVCacheBlock]]:
+        # DFlashSlidingWindowManager only accepts whole draft blocks on a
+        # prefix hit. Only target managers can therefore emit CoW. Reject
+        # unexpected draft copies before core strips their pool identity.
+        copies = super().take_pending_cow_copies()
+        if copies:
+            raise RuntimeError("Independent DSpark draft blocks cannot issue untagged copy-on-write requests.")
+        return copies

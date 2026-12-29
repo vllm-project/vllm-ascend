@@ -304,6 +304,22 @@ def test_dspark_private_zeroing_ids_leave_tables_untouched(monkeypatch):
     assert not manager.take_new_block_ids()
 
 
+def test_dspark_private_cow_cannot_reach_flat_copy_list(monkeypatch):
+    config, layers = _dspark_35b(monkeypatch, prefix=True)
+    _, manager, draft = _private_manager(config, layers)
+    target = manager.coordinator.single_type_managers[0]
+    src, dst = manager.block_pool.get_new_blocks(2)
+    target._pending_cow_copies.append((src, dst))
+    copies, retained = manager.take_kv_cache_block_copies()
+    assert [(c.src_block_id, c.dst_block_id) for c in copies] == [(src.block_id, dst.block_id)]
+    assert retained == [src, dst]
+    # A future change to draft hit alignment must not silently copy target pages.
+    a, b = draft.block_pool.get_new_blocks(2)
+    draft._pending_cow_copies.append((a, b))
+    with pytest.raises(RuntimeError, match="untagged copy-on-write"):
+        manager.take_kv_cache_block_copies()
+
+
 def test_dspark_private_prefix_lifecycle(monkeypatch):
     config, layers = _dspark_35b(monkeypatch, prefix=True)
     _, manager, draft = _private_manager(config, layers)
