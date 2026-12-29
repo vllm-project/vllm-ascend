@@ -4,8 +4,8 @@
 
 import torch
 
-from vllm_ascend.hisparse import urma_sync as sync
-from vllm_ascend.hisparse.urma_layout import MAX_BATCH, NUM_FOLLOWERS, urma_packet_layout
+from vllm_ascend.hisparse.urma import sync
+from vllm_ascend.hisparse.urma.layout import MAX_BATCH, NUM_FOLLOWERS, urma_packet_layout
 
 
 class UrmaDescriptorFrame:

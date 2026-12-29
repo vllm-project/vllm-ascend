@@ -9,8 +9,8 @@ from dataclasses import dataclass
 import torch
 from vllm.logger import logger
 
-from vllm_ascend.hisparse import urma_sync
-from vllm_ascend.hisparse.urma_copy import UrmaPrefetchResources, allocate_descriptor_bank, capture_device
+from vllm_ascend.hisparse.urma import sync
+from vllm_ascend.hisparse.urma.copy import UrmaPrefetchResources, allocate_descriptor_bank, capture_device
 
 _urma_resources: weakref.WeakSet[UrmaPrefetchResources] = weakref.WeakSet()
 
@@ -31,7 +31,7 @@ def profile_descriptor_bank(group, manager) -> None:
     capacity = min(rows, MAX_URMA_ROWS) * topk
     stream = group.copy_stream
     try:
-        producer_ptr = urma_sync._pointer(stream)
+        producer_ptr = sync._pointer(stream)
     except (RuntimeError, OSError) as exc:
         logger.warning_once("HiSparse URMA producer unavailable (%s).", str(exc))
         group._ascend_urma_bank = None
@@ -79,7 +79,7 @@ def prepare_prefetch(runtime) -> UrmaPrefetchWorkspace:
     pool = runtime.registered_host_pool._hisparse_registration._urma_pool
     if pool is None or pool.device != bank.tensor.device:
         raise RuntimeError("HiSparse URMA requires an AICPU host pool on the descriptor bank's device")
-    if bank.producer_ptr != urma_sync._pointer(group.copy_stream):
+    if bank.producer_ptr != sync._pointer(group.copy_stream):
         raise RuntimeError("HiSparse URMA copy stream changed since profiling")
     capacity = min(rows, MAX_URMA_ROWS) * topk
     if bank.capacity != capacity:
@@ -106,7 +106,7 @@ def prefetch_followers(runtime, followers, source, destination, counts, copy_str
 
     ws = runtime.cache_ops.urma_prefetch_workspace
     pool = ws.pool
-    if not urma_sync.capturing():
+    if not sync.capturing():
         raise RuntimeError("URMA follower prefetch requires a tracked FULL graph capture")
     rows, topk = source.shape
     if len(followers) != 3 or topk != ws.topk or copy_stream.device != pool.device:

@@ -128,7 +128,7 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, vllm_config:
 
     # Reserve optional banks only after all mandatory per-group storage is in place.
     if vllm_config is not None:
-        from vllm_ascend.hisparse.urma_group import prepare_urma_descriptor_banks
+        from vllm_ascend.hisparse.urma.group import prepare_urma_descriptor_banks
 
         prepare_urma_descriptor_banks(leaders, vllm_config, current_workspace_manager() if leaders else None)
 
@@ -291,7 +291,7 @@ class AscendHiSparseBackend(HiSparseBackend):
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops
         if getattr(group, "_ascend_urma_bank", None) is not None:
-            from vllm_ascend.hisparse.urma_group import bind_urma_group
+            from vllm_ascend.hisparse.urma.group import bind_urma_group
 
             bind_urma_group(runtime, ops)
         return ops

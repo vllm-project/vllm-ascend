@@ -28,7 +28,7 @@ def _require_mapped_host_device():
 
 
 def test_urma_triton_descriptors_replay_across_batch_boundary():
-    from vllm_ascend.hisparse.urma_copy import UrmaDescriptorFrame, allocate_descriptor_bank
+    from vllm_ascend.hisparse.urma.copy import UrmaDescriptorFrame, allocate_descriptor_bank
     from vllm_ascend.ops.triton.hisparse import build_urma_descriptors
 
     # Synthetic addresses only. No transfer or MemFabric connection is required.
