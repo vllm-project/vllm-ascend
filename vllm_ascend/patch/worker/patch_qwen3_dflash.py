@@ -49,8 +49,8 @@ def precompute_and_store_context_kv(
 
     # A missing mapping for one layer means its cache is not being updated.
     # Preserve the full preparation on a mapping-free warmup call.
-    per_layer = isinstance(context_slot_mapping, (list, tuple))
-    active = [i for i in range(L) if not per_layer or context_slot_mapping[i] is not None]
+    layer_mappings = context_slot_mapping if isinstance(context_slot_mapping, (list, tuple)) else None
+    active = [i for i in range(L) if layer_mappings is None or layer_mappings[i] is not None]
     if not active:
         return
 
@@ -72,7 +72,7 @@ def precompute_and_store_context_kv(
 
     all_k_final = all_k_flat.view(len(active), num_ctx, nkv, hd)
     for packed_idx, i in enumerate(active):
-        slot_mapping = context_slot_mapping[i] if per_layer else context_slot_mapping
+        slot_mapping = layer_mappings[i] if layer_mappings is not None else context_slot_mapping
         attn = self._attn_layers[i]
         kv_cache = attn.kv_cache
         attn.impl.do_kv_cache_update(
