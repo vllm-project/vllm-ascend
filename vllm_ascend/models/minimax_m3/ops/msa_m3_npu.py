@@ -775,6 +775,7 @@ def _exchange_index_pages(packed: torch.Tensor, tokens: int, group: GroupCoordin
     if (
         packed.nbytes * (group.world_size - 1) >= _MIN_INDEX_EXCHANGE_SAVINGS
         and packed.is_contiguous()
+        and tokens > 0
         and packed.shape[0] % (group.world_size * tokens) == 0
     ):
         received = torch.empty_like(packed)
