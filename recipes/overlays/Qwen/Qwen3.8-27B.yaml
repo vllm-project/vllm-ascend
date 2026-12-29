@@ -382,6 +382,7 @@ presets:
   ascend_910b_python:
     label: A2 Python frontend
     hardware: ascend_910b
+    strategy: single_node_tp
     default: true
     select:
       frontend: python
