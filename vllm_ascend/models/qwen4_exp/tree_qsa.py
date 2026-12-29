@@ -78,7 +78,15 @@ def terminal_fork_depth(parents: tuple[int, ...]) -> int:
 
 
 class QSATerminalForkStep:
-    """One layer's branch-local transaction for the current eager batch."""
+    """One layer's branch-local transaction for the current eager batch.
+
+    APC ownership is established by the cache manager before this transaction:
+    shared prefix pages are read-only, a partial-hit tail must already have
+    completed its group-specific CoW, and raw rings are request-private.
+    Journaling restores rejected writes; it cannot make a shared tail private.
+    Prefix hits must align with the compression ratio so an empty private raw
+    ring does not need the previous request's open compression group.
+    """
 
     def __init__(self, layer: Any, batch: Any, tree: Any):
         self.layer = layer

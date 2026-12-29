@@ -20,6 +20,11 @@ class Qwen4TreeState(AscendTreeState):
         self.ple_transactions = []
         self.qsa_layers = []
         self.gdn_commit = AscendMambaCommit(self)
+        self.prefix_caching = config.cache_config.enable_prefix_caching
+        self.gdn_layers = []
+        self.gdn_metadata = {}
+        self.accepted_before = None
+        self.spec_accepted_before = None
 
     def record(self, batch, prefill, num_reqs, capture, slots):
         if capture:
@@ -43,7 +48,36 @@ class Qwen4TreeState(AscendTreeState):
             transaction.commit(path, num_sampled)
         for layer in self.qsa_layers:
             layer.commit_tree_step(batch, num_sampled)
-        if self.slot_mappings is None:
+        if self.prefix_caching:
+            self._linearize_gdn_state(batch, path)
+        elif self.slot_mappings is None:
             self.history[batch.idx_mapping] = self.initial
         else:
             self.gdn_commit.commit(batch, num_sampled)
+
+    def _linearize_gdn_state(self, batch, path):
+        from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+
+        from .tree_apc import linearize_gdn_tree_state
+
+        for layer in self.gdn_layers:
+            metadata = self.gdn_metadata.get(layer.prefix)
+            if metadata is None or metadata.spec_state_indices_tensor is None:
+                continue
+            spec_row = 0
+            for row, count in enumerate(self.counts_host):
+                if count < 0:
+                    continue
+                current = spec_row
+                spec_row += 1
+                if count == 0:
+                    continue
+                pages = metadata.spec_state_indices_tensor[current, : count + 1]
+                # The convolution is stored wholly in the request's first page.
+                # index_select/index_copy avoid advanced-index views on padded NPU pages.
+                conv, temporal = layer.kv_cache
+                index = pages[:1].long()
+                page = conv.index_select(0, index)
+                canonical = page[0].transpose(0, 1) if is_conv_state_dim_first() else page[0]
+                linearize_gdn_tree_state(canonical, temporal, pages, path[row, : count + 1], self.width)
+                conv.index_copy_(0, index, page)

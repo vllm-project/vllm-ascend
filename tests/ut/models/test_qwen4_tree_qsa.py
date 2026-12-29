@@ -17,43 +17,51 @@ _MODULE = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_MODULE)
 
 
+@dataclass
+class MainMetadata:
+    num_actual_tokens: int
+    max_query_len: int
+    block_table: torch.Tensor
+    slot_mapping: torch.Tensor
+
+
+def indexer_metadata(table, starts, storage=4):
+    from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerMetadata
+
+    tokens = starts[-1]
+    requests = len(starts) - 1
+    width = max(np.diff(starts))
+    return QSAIndexerMetadata(
+        block_table=torch.tensor(table),
+        slot_mapping=torch.arange(tokens),
+        seq_lens=torch.zeros(requests, dtype=torch.long),
+        query_start_loc=torch.tensor(starts),
+        token_to_req=torch.zeros(tokens, dtype=torch.long),
+        logical_positions=torch.arange(tokens),
+        visible_blocks=torch.zeros(tokens, dtype=torch.int32),
+        k_work_metadata=torch.empty((0, 2), dtype=torch.int32),
+        common_slot_mapping=torch.arange(tokens),
+        num_actual_tokens=tokens,
+        num_decodes=requests,
+        num_decode_tokens=tokens,
+        num_prefills=0,
+        num_prefill_tokens=0,
+        max_query_len=width,
+        decode_query_len=width,
+        max_seq_len=512,
+        storage_block_size=storage,
+        compress_ratio=4,
+    )
+
+
 class TestQwen4TreeQSA(unittest.TestCase):
     def test_stage_rebuilds_sibling_slots_at_compression_and_ring_boundaries(self):
-        from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerMetadata
-
-        @dataclass
-        class MainMetadata:
-            num_actual_tokens: int
-            max_query_len: int
-            block_table: torch.Tensor
-            slot_mapping: torch.Tensor
-
         main = MainMetadata(8, 4, torch.tensor([[1, 2, 3], [4, 5, 6]]), torch.arange(8))
-
-        def side(table):
-            return QSAIndexerMetadata(
-                block_table=torch.tensor(table),
-                slot_mapping=torch.arange(8),
-                seq_lens=torch.tensor([8, 9]),
-                query_start_loc=torch.tensor([0, 4, 8]),
-                token_to_req=torch.tensor([0] * 4 + [1] * 4),
-                logical_positions=torch.arange(8),
-                visible_blocks=torch.zeros(8, dtype=torch.int32),
-                k_work_metadata=torch.empty((0, 2), dtype=torch.int32),
-                common_slot_mapping=torch.arange(8),
-                num_actual_tokens=8,
-                num_decodes=2,
-                num_decode_tokens=8,
-                num_prefills=0,
-                num_prefill_tokens=0,
-                max_query_len=4,
-                decode_query_len=4,
-                max_seq_len=9,
-                storage_block_size=4,
-                compress_ratio=4,
-            )
-
-        metadata = {"main": main, "raw": side([[1], [2]]), "compressed": side([[3], [4]])}
+        metadata = {
+            "main": main,
+            "raw": indexer_metadata([[1], [2]], [0, 4, 8]),
+            "compressed": indexer_metadata([[3], [4]], [0, 4, 8]),
+        }
         layer = SimpleNamespace(
             layer_name="main",
             kv_cache=(torch.empty((7, 4, 1, 1)),),
@@ -99,6 +107,61 @@ class TestQwen4TreeQSA(unittest.TestCase):
                 torch.testing.assert_close(journal.read(), expected)
                 # Padded slot must not corrupt page zero.
                 torch.testing.assert_close(cache[0], original[0])
+
+    def test_apc_shared_prefix_survives_private_tail_branch_commits(self):
+        for root in (64, 128):
+            with self.subTest(prefix_hit_tokens=root):
+                # At 64 the allocator has copied shared page 1 into private
+                # pages 2/3. At 128 page 1 stays shared and 2/3 are new tails.
+                tables = [[2, 4], [3, 5]] if root == 64 else [[1, 2], [1, 3]]
+                main = torch.arange(6 * 128).reshape(6, 128, 1, 1).float()
+                compressed = torch.arange(6 * 32).reshape(6, 32, 1, 1).float()
+                raw = torch.arange(3 * 8).reshape(3, 8, 1, 1).float()
+                for cache in (main, compressed):
+                    cache[2].copy_(cache[1])
+                    cache[3].copy_(cache[1])
+                before = [cache.clone() for cache in (main, raw, compressed)]
+                layer = SimpleNamespace(
+                    layer_name="main",
+                    kv_cache=(main,),
+                    _qsa_tree_row_axis=1,
+                    indexer=SimpleNamespace(
+                        compress_ratio=4,
+                        raw_key_cache=SimpleNamespace(prefix="raw", key_cache=raw, rope_position_cache=None),
+                        compressed_key_cache=SimpleNamespace(prefix="compressed", kv_cache=compressed),
+                    ),
+                )
+                metadata = {
+                    "main": MainMetadata(10, 5, torch.tensor(tables), torch.arange(10)),
+                    "raw": indexer_metadata([[1], [2]], [0, 5, 10], storage=8),
+                    "compressed": indexer_metadata(tables, [0, 5, 10], storage=32),
+                }
+                batch = SimpleNamespace(num_reqs=2, query_start_loc_np=np.array([0, 5, 10]))
+                tree = SimpleNamespace(parents_host=(-1, 0, 1, 2, 2), counts_host=(4, 4))
+                step = _MODULE.QSATerminalForkStep(layer, batch, tree)
+                positions = torch.tensor([root, root + 1, root + 2, root + 3, root + 3] * 2)
+                _, _, view = step._stage(metadata, [0, 1], range(3), positions)
+                step.spine_journals = step._make_journals(view)
+                for journal in step.spine_journals:
+                    journal.write(journal.parent + 10)
+                    journal.save_leaf()
+                _, _, view = step._stage(metadata, [0, 1], [3], positions)
+                step.journals = step._make_journals(view)
+                for offset in (20, 30):
+                    for journal in step.journals:
+                        journal.write(journal.parent + offset)
+                        journal.save_leaf()
+                        journal.restore_parent()
+                step._request_indices = torch.tensor([0, 1])
+                step.commit(torch.tensor([[0, 1, 2, 4]] * 2), torch.tensor([1, 4]))
+                torch.testing.assert_close(main[1], before[0][1])
+                torch.testing.assert_close(compressed[1], before[2][1])
+                row = root % 128
+                torch.testing.assert_close(main[2, row + 1], before[0][2, row + 1])
+                torch.testing.assert_close(main[3, row + 3], before[0][3, row + 3] + 30)
+                compressed_row = root // 4 % 32
+                torch.testing.assert_close(compressed[2, compressed_row], before[2][2, compressed_row])
+                torch.testing.assert_close(compressed[3, compressed_row], before[2][3, compressed_row] + 30)
 
     def test_terminal_topology_and_prefill_discrimination(self):
         for parents, depth in (((-1, 0, 1, 2, 2, 2), 3), ((-1, 0, 0, 0), 1), ((-1, 0, 1), 2)):

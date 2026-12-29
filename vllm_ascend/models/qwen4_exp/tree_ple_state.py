@@ -6,6 +6,7 @@ from copy import copy
 
 import torch
 
+from .tree_apc import ple_linear_timeline, ple_prefix_window
 from .tree_ple import accepted_ple_prefix, tree_ple_convolution
 
 
@@ -31,6 +32,12 @@ class Qwen4PLETreeTransaction:
             spec_row = sum(c >= 0 for c in tree.counts_host[:row])
             slot = metadata.spec_state_indices_tensor[spec_row : spec_row + 1].long()
             prefix = conv_state.index_select(0, slot)[:, : layer.conv_state_len].clone()
+            if getattr(tree, "prefix_caching", False):
+                prefix = ple_prefix_window(
+                    conv_state.index_select(0, slot),
+                    layer.conv_state_len,
+                    metadata.num_accepted_tokens[spec_row : spec_row + 1],
+                )
             x = inputs[start:stop].unsqueeze(0).clone()
             parents = tree.batch.spec_tree_parents[row : row + 1, : stop - start].long()
             old_residual = residual[start:stop].clone()
@@ -127,7 +134,6 @@ class Qwen4PLETreeTransaction:
                 num_decode_tokens=0,
                 num_spec_decodes=len(root_rows),
                 num_spec_decode_tokens=len(root_rows),
-                spec_query_len=1,
                 spec_query_start_loc=torch.arange(len(root_rows) + 1, dtype=torch.int32, device=inputs.device),
                 spec_state_indices_tensor=metadata.spec_state_indices_tensor.index_select(0, root_indices),
                 num_accepted_tokens=metadata.num_accepted_tokens.index_select(0, root_indices),
@@ -146,6 +152,12 @@ class Qwen4PLETreeTransaction:
             start, stop = int(starts[row]), int(starts[row + 1])
             slot = metadata.spec_state_indices_tensor[current_spec_row : current_spec_row + 1].long()
             prefix = conv_state.index_select(0, slot)[:, : layer.conv_state_len].clone()
+            if getattr(tree, "prefix_caching", False):
+                prefix = ple_prefix_window(
+                    conv_state.index_select(0, slot),
+                    layer.conv_state_len,
+                    metadata.num_accepted_tokens[current_spec_row : current_spec_row + 1],
+                )
             x = inputs[start:stop].unsqueeze(0).clone()
             parents = tree.batch.spec_tree_parents[row : row + 1, : stop - start].long()
             output = tree_ple_convolution(x, parents, prefix, conv_weights, layer.short_conv_dilation)[0]
@@ -157,6 +169,11 @@ class Qwen4PLETreeTransaction:
     def commit(self, path, num_sampled):
         for row, slot, prefix, inputs, cache in self.pending:
             state = cache.index_select(0, slot)
+            if getattr(self.tree, "prefix_caching", False):
+                timeline = ple_linear_timeline(inputs, prefix, path[row : row + 1, : inputs.shape[1]])
+                state[:, : timeline.shape[1]].copy_(timeline)
+                cache.index_copy_(0, slot, state)
+                continue
             state[:, : prefix.shape[1]].copy_(
                 accepted_ple_prefix(inputs, prefix, path[row : row + 1, : inputs.shape[1]], num_sampled[row : row + 1])
             )

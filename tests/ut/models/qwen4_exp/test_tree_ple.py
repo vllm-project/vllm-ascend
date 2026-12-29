@@ -218,6 +218,72 @@ class TreePLETest(unittest.TestCase):
                 self.assertIsNone(calls[1][2])
                 self.assertEqual(metadata.num_spec_decodes, 2)
 
+    def test_apc_transaction_reads_shifted_prefix_and_commits_linear_timeline(self):
+        x = torch.arange(10).reshape(5, 2).float()
+        cache = torch.arange(-28, 0).reshape(1, 14, 2).float()
+        prefix = cache[:, 1:10].clone()
+        tree = SimpleNamespace(
+            prefix_caching=True,
+            counts_host=(4,),
+            batch=SimpleNamespace(query_start_loc_np=[0, 5], spec_tree_parents=torch.tensor([[-1, 0, 1, 1, 1]])),
+        )
+        weights = torch.ones(2, 4)
+        residual = torch.zeros_like(x)
+
+        def dispatch(**kwargs):
+            self.fail("APC tree nodes must not enter stock speculative convolution")
+
+        transaction = _state.Qwen4PLETreeTransaction(tree)
+        transaction.verify(
+            SimpleNamespace(conv_state_len=9, short_conv_dilation=3),
+            dispatch,
+            inputs=x,
+            residual=residual,
+            outer_residual=None,
+            metadata=SimpleNamespace(
+                spec_state_indices_tensor=torch.tensor([0]), num_accepted_tokens=torch.tensor([2])
+            ),
+            conv_state=cache,
+            conv_weights=weights,
+        )
+        expected = _module.tree_ple_convolution(x.unsqueeze(0), tree.batch.spec_tree_parents, prefix, weights, 3)[0]
+        torch.testing.assert_close(residual, expected)
+        path = torch.tensor([[0, 1, 4, -1, -1]])
+        transaction.commit(path, torch.tensor([3]))
+        causal = torch.cat((prefix, x[[0, 1, 4]].unsqueeze(0)), dim=1)[:, -9:]
+        torch.testing.assert_close(cache[:, 2:11], causal)
+
+    def test_apc_root_only_keeps_original_speculative_offset_bound(self):
+        tree = SimpleNamespace(
+            prefix_caching=True,
+            counts_host=(0, 4),
+            batch=SimpleNamespace(
+                query_start_loc_np=[0, 1, 6], spec_tree_parents=torch.tensor([[-1, 0, 1, 1, 1]]).expand(2, -1)
+            ),
+        )
+        calls = []
+
+        def dispatch(**kwargs):
+            view = kwargs["metadata"]
+            calls.append((view.spec_query_len, view.num_accepted_tokens.tolist()))
+
+        transaction = _state.Qwen4PLETreeTransaction(tree)
+        transaction.verify(
+            SimpleNamespace(conv_state_len=9, short_conv_dilation=3),
+            dispatch,
+            inputs=torch.randn(6, 2),
+            residual=torch.zeros(6, 2),
+            outer_residual=None,
+            metadata=SimpleNamespace(
+                spec_state_indices_tensor=torch.tensor([0, 1]),
+                num_accepted_tokens=torch.tensor([3, 1]),
+                spec_query_len=5,
+            ),
+            conv_state=torch.randn(2, 14, 2),
+            conv_weights=torch.ones(2, 4),
+        )
+        self.assertEqual(calls, [(5, [3])])
+
     def test_pure_tree_bypasses_stock_dispatch(self):
         tree = SimpleNamespace(
             counts_host=(4,),

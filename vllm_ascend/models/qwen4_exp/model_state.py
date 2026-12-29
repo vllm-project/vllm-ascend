@@ -52,6 +52,8 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
 
     # Eager reference support; performance and graph support require separate validation.
     supports_mtp_tree = True
+    # A development capability gate; device/APC correctness is validated separately.
+    supports_mtp_tree_prefix_caching = True
 
     _skip_spec_cpu_length_sync: bool
     ngram_context: torch.Tensor
@@ -198,6 +200,21 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
                 model_specific_attn_metadata=model_specific_attn_metadata,
             )
         self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
+        if self.tree is not None and self.tree.prefix_caching:
+            self.tree.gdn_metadata = metadata
+            accepted = self.tree.spec_accepted_before
+            if accepted is not None and accepted.numel():
+                for transaction in self.tree.ple_transactions:
+                    entry = metadata.get(transaction.layer_prefix)
+                    if entry is not None and entry.spec_sequence_masks is not None:
+                        if entry.num_spec_decodes != accepted.numel():
+                            raise ValueError("PLE speculative metadata does not match tree request ordering")
+                        if (
+                            entry.spec_state_indices_tensor is None
+                            or entry.spec_state_indices_tensor.shape[0] < accepted.numel()
+                        ):
+                            raise ValueError("PLE speculative metadata is missing request state slots")
+                        entry.num_accepted_tokens = accepted
         return metadata
 
     def _uses_global_mamba_pcp(self) -> bool:
@@ -287,8 +304,10 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
                 raise ValueError("Qwen4 tree verification requires the Ascend PLE transaction backend")
             if isinstance(layer, AscendGatedDeltaNetAttention):
                 layer.tree_state = self.tree
+                self.tree.gdn_layers.append(layer)
             elif isinstance(layer, AscendPLELayer):
                 transaction = Qwen4PLETreeTransaction(self.tree)
+                transaction.layer_prefix = layer.prefix
                 layer.tree_transaction = transaction
                 self.tree.ple_transactions.append(transaction)
         if self.uses_ngram_embedding:
@@ -309,7 +328,19 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             raise ValueError("Qwen4 MTP tree topology must be bound before verification")
         if self.tree is None:
             raise ValueError("Qwen4 tree state has not been initialized")
-        return self.tree.record(batch, prefill, num_reqs, capture, slots)
+        if self.tree.prefix_caching:
+            # The pre-copy may have reset acceptance to the neutral offset.
+            mapping = batch.idx_mapping[: batch.num_reqs].long()
+            accepted = self.num_accepted_tokens_gpu.index_select(0, mapping)
+            self.tree.history[mapping] = accepted[:, None] - 1 + self.tree.initial
+        result = self.tree.record(batch, prefill, num_reqs, capture, slots)
+        if self.tree.prefix_caching:
+            from .tree_apc import gather_tree_accepted
+
+            self.tree.accepted_before, self.tree.spec_accepted_before = gather_tree_accepted(
+                self.num_accepted_tokens_gpu, batch.idx_mapping, self.tree.counts_host
+            )
+        return result
 
     def commit_tree_step(self, input_batch, num_sampled):
         if self.tree is not None:

@@ -80,7 +80,7 @@ class TreeSpecConfig:
             raise ValueError("MegaTree does not support decode context parallelism")
         if getattr(vllm_config.cache_config, "use_replayssm", False):
             raise ValueError("MegaTree requires standard GDN state storage")
-        if vllm_config.cache_config.enable_prefix_caching:
+        if vllm_config.cache_config.enable_prefix_caching and not is_mtp:
             raise ValueError("MegaTree requires --no-enable-prefix-caching")
 
     def _validate_mtp_runtime(self, vllm_config: VllmConfig) -> None:
@@ -103,6 +103,10 @@ class TreeSpecConfig:
         state_cls = get_state() if get_state is not None else None
         if not getattr(state_cls, "supports_mtp_tree", False):
             raise ValueError("MTP terminal trees require a target model state with MTP tree verification support")
+        if vllm_config.cache_config.enable_prefix_caching and not getattr(
+            state_cls, "supports_mtp_tree_prefix_caching", False
+        ):
+            raise ValueError("MTP terminal trees require explicit target state support for prefix caching")
         if not target.enforce_eager or spec.enforce_eager is False:
             raise ValueError("MTP terminal trees currently require eager target and draft execution")
 
