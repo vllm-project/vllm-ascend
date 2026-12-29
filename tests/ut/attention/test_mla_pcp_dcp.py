@@ -41,7 +41,6 @@ def _make_mla_impl(monkeypatch, is_draft, pcp, dcp, *, tp=None, impl_cls=AscendM
         speculative_config=None,
     )
     monkeypatch.setattr(mla_v1, "get_current_vllm_config", lambda: draft)
-    monkeypatch.setattr(mla_v1, "get_ascend_config", lambda: SimpleNamespace(enable_kv_nz=False))
     monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False))
     monkeypatch.setattr(mla_v1, "enable_fa_quant", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(mla_v1, "enabling_mlapo", lambda *_: False)
@@ -432,10 +431,14 @@ def test_context_chunks_cover_each_request_without_exceeding_workspace(contexts)
         assert offset == context
 
 
-@pytest.mark.parametrize("dcp_size,interleave", [(2, 1), (4, 4), (4, 128)])
+@pytest.mark.parametrize("dcp_size,interleave", [(2, 1), (2, 128), (4, 4), (4, 128)])
 @pytest.mark.parametrize("use_pcp", [False, True])
 def test_packed_chunks_reorg_covers_each_history_once(dcp_size, interleave, use_pcp):
     global_lens = [1300, 0, 39, 900, 17]
+    if use_pcp and interleave == 128:
+        # Check empty shards and both sides of a virtual block against the original token positions.
+        block = dcp_size * interleave
+        global_lens.extend([23, block - 1, block, block + 1])
     mapping = [row for row in range(len(global_lens)) for _ in range(2)] if use_pcp else list(range(len(global_lens)))
     histories = [max(0, global_lens[row] - (index % 2) * 7) for index, row in enumerate(mapping)]
     if not use_pcp:

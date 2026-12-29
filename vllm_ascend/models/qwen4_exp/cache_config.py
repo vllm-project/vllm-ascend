@@ -146,7 +146,7 @@ def _collect_qwen4_role_members(
             # the legacy group-level EAGLE flag.
             from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 
-            is_dflash_window = manager_config.manager_cls is DFlashSlidingWindowManager
+            is_dflash_window = issubclass(manager_config.manager_cls, DFlashSlidingWindowManager)
         group_spec = getattr(group, "kv_cache_spec", None)
         missing = (
             set(group.layer_names) - group_spec.kv_cache_specs.keys()

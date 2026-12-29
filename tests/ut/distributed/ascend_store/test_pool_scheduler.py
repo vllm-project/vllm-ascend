@@ -795,9 +795,7 @@ class TestKVPoolScheduler(unittest.TestCase):
         """Embedding-only prompts have prompt_token_ids=None and must not raise TypeError."""
         mock_client_cls.return_value.lookup.return_value = StoreLookupResult(32)
         config = self._make_config()
-        scheduler = KVPoolScheduler(
-            config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False
-        )
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
         request = MagicMock(
             prompt_token_ids=None,
             num_prompt_tokens=64,
@@ -830,9 +828,7 @@ class TestKVPoolScheduler(unittest.TestCase):
     def test_build_req_meta_embedding_prompt_falls_back_to_request_len(self, mock_client_cls):
         """Unset tracker.num_prompt_tokens still yields an int prompt_len for embedding prompts."""
         config = self._make_config()
-        scheduler = KVPoolScheduler(
-            config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False
-        )
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
         # Mimic a tracker created during lookup before num_prompt_tokens is filled in.
         tracker = RequestTracker("emb-r1", 32, allocated_block_ids=[[1, 2]])
         self.assertIsNone(tracker.num_prompt_tokens)
@@ -863,9 +859,7 @@ class TestKVPoolScheduler(unittest.TestCase):
             block_hashes=[b"h"] * 4,
         )
         scheduler._unfinished_requests["emb-r1"] = (request, [[1, 2, 3, 4]])
-        tracker = RequestTracker(
-            "emb-r1", 100, allocated_block_ids=[[1, 2, 3, 4]], num_prompt_tokens=64
-        )
+        tracker = RequestTracker("emb-r1", 100, allocated_block_ids=[[1, 2, 3, 4]], num_prompt_tokens=64)
         meta = scheduler._build_req_meta(tracker, request, None, None, False)
         self.assertIsNotNone(meta)
         self.assertEqual(tracker.token_len, 64)
@@ -1145,6 +1139,43 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
                 self.assertEqual(meta.requests[0].save_start_token, 16)
                 self.assertEqual(meta.requests[0].save_end_token, 32)
                 self.assertFalse(meta.requests[0].is_last_chunk)
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_prefill_fills_existing_tail_block(self, mock_client_cls):
+        config = self._make_config()
+        scheduler = KVPoolScheduler(config, False, make_resolved_cache_config(config))
+        self._set_running_chunk(scheduler)
+        request = scheduler._unfinished_requests["r1"][0]
+        tracker = scheduler._request_trackers["r1"]
+        tracker.allocated_block_ids = [1, 2, 3, 4]
+        tracker.num_saved_tokens = 48
+        tracker.token_len = 60
+        tracker.token_ids = list(range(60))
+
+        # Leave one slot free in the last block, then fill it without allocating.
+        request.num_computed_tokens = 60
+        output = self._make_running_chunk_output(None, 60)
+        output.num_scheduled_tokens["r1"] = 3
+        with patch.object(scheduler, "_process_running_cached_request") as process:
+            self.assertEqual(self._build_connector_meta(scheduler, output).requests, [])
+            process.assert_not_called()
+        self.assertEqual(tracker.num_saved_tokens, 48)
+
+        request.num_computed_tokens = 63
+        output = self._make_running_chunk_output(None, 63)
+        output.num_scheduled_tokens["r1"] = 1
+        (save,) = self._build_connector_meta(scheduler, output).requests
+        self.assertTrue(save.can_save)
+        self.assertTrue(save.is_last_chunk)
+        self.assertEqual((save.save_start_token, save.save_end_token), (48, 64))
+        self.assertEqual(save.token_ids, list(range(48, 64)))
+
+        request.num_computed_tokens = 64
+        output = self._make_running_chunk_output(None, 64)
+        output.num_scheduled_tokens["r1"] = 1
+        with patch.object(scheduler, "_process_running_cached_request") as process:
+            self.assertEqual(self._build_connector_meta(scheduler, output).requests, [])
+            process.assert_not_called()
 
     def _build_connector_meta(self, scheduler, output, **kwargs):
         # Core offers current tables lazily after allocation, including updates
