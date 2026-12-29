@@ -59,7 +59,6 @@ class TestMooncakeOffload(unittest.TestCase):
             layers=(0, 1, 2, 3),
             cache_layer_indices={name: layer for layer, name in enumerate(names)},
             kv_cache_tensors=(),
-            cache_view_sizes={},
             prefetch_layer_map={layer: (layer - step,) for layer in range(step, 4)},
             independent_layers=[],
             num_prefetch_layers=2,

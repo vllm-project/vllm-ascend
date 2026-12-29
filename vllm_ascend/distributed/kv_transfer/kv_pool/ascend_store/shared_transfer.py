@@ -244,14 +244,14 @@ def _certified_shared_slots(config, caches):
     if blocks <= 0:
         return {}
 
-    # Group layer placements sharing one physical slot window across both
-    # positive-layer_stride overlay descriptors and legacy layer_stride == 0.
+    # Group layer placements sharing one physical slot window across
+    # positive-layer_stride overlay descriptors.
     candidates: dict[tuple[int, int, int, int, int], list[tuple[str, tuple[torch.Tensor, ...]]]] = {}
     for descriptor in getattr(config, "kv_cache_tensors", ()):
         stride = descriptor.block_stride
         layer_stride = descriptor.layer_stride
         slot_bytes = stride * blocks
-        if stride <= 0 or layer_stride < 0 or descriptor.offset < 0:
+        if stride <= 0 or layer_stride <= 0 or descriptor.offset < 0:
             continue
         for layer_idx, name in enumerate(descriptor.layers):
             slot_offset = descriptor.offset + layer_idx * layer_stride

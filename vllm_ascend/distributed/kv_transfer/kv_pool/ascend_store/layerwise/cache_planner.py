@@ -141,8 +141,6 @@ class LayerwiseCachePlanner:
         num_blocks = self.config.num_blocks
         # Block stride in bytes -> cache entry names eligible for rotation.
         reusable_entries_by_stride: dict[int, list[str]] = defaultdict(list)
-        # Cache entry name -> length of its native cache view in bytes.
-        cache_view_sizes: dict[str, int] = {}
         # Each slot is (byte offset in backing, block stride in bytes, entry names).
         slot_layouts: list[tuple[int, int, list[str]]] = []
         backing_bytes = 0
@@ -262,17 +260,25 @@ class LayerwiseCachePlanner:
                 next_slot = (slot_index + 1) % slot_count
         kv_cache_tensors: tuple[KVCacheTensor, ...] = ()
         if save_dependencies_by_layer:
+            # Emit one singleton descriptor per entry sharing each physical
+            # slot's offset with a positive layer stride so upstream Core
+            # (segments, layer_spans, prepare_kernel_block_sizes) sees dense
+            # layer-outermost aliases directly without layer_stride == 0.
             kv_cache_tensors = tuple(
                 KVCacheTensor(
-                    size=backing_bytes, layers=entry_names, layer_stride=0, block_stride=block_stride, offset=offset
+                    size=backing_bytes,
+                    layers=[entry_name],
+                    layer_stride=num_blocks * block_stride,
+                    block_stride=block_stride,
+                    offset=offset,
                 )
                 for offset, block_stride, entry_names in slot_layouts
+                for entry_name in entry_names
             )
         return LayerwiseReuseLayout(
             layers=self.target_layer_ids,
             cache_layer_indices=self.layer_id_by_entry,
             kv_cache_tensors=kv_cache_tensors,
-            cache_view_sizes=cache_view_sizes,
             prefetch_layer_map={layer: tuple(sorted(sources)) for layer, sources in save_dependencies_by_layer.items()},
             independent_layers=independent,
             num_prefetch_layers=settings.num_prefetch_layers,
@@ -295,6 +301,15 @@ def plan_layerwise_cache_reuse(
     policy = get_cache_reuse_policy(vllm_config)
     if policy is None:
         return None
+    # Layerwise reuse slices each layer as a contiguous [num_blocks, block_stride]
+    # slab and relies on unified_allocate_kv_cache, which only admits
+    # layer-compact, block-compact layouts (LBNHC / LBHNC).
+    resolved_layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    if not (resolved_layout.is_layer_compact and resolved_layout.is_block_compact):
+        raise ValueError(
+            "Layerwise shared-buffer offload requires a layer-compact, block-compact "
+            f"KV cache layout, got {resolved_layout.name}."
+        )
     planner = LayerwiseCachePlanner(
         kv_cache_config,
         vllm_config,
