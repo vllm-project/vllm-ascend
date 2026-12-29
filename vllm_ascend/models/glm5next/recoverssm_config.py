@@ -6,13 +6,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from vllm_ascend.utils import is_glm5_next_model
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 
 def is_glm_recoverssm_model(vllm_config: VllmConfig) -> bool:
-    model_config = vllm_config.model_config
-    return model_config is not None and model_config.hf_text_config.model_type in ("glm5_next", "glm5_next_text")
+    return is_glm5_next_model(vllm_config.model_config)
 
 
 def use_glm_recoverssm(vllm_config: VllmConfig) -> bool:

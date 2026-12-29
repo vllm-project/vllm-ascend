@@ -162,13 +162,12 @@ def test_dspark_flashmla_selection_requires_all_mla_groups(monkeypatch, choices,
         ("glm5_next", AscendAttentionBackend, [109, 212, 0]),
         ("glm5_next_text", AscendAttentionBackend, [109, 212, 0]),
         ("glm5_next_text", AscendFlashAttentionBackend, None),
-        ("qwen3", AscendAttentionBackend, None),
+        ("glm_moe_dsa", AscendAttentionBackend, None),
     ],
 )
-def test_dspark_gqa_uses_exact_host_lengths_only_for_glm5next_fia(monkeypatch, model_type, draft_backend, expected):
+def test_dspark_glm5next_fia_host_lengths(monkeypatch, model_type, draft_backend, expected):
     spec = initialize_attention(monkeypatch, draft_backend, model_type=model_type)
     spec.input_buffers = SimpleNamespace(seq_lens=torch.tensor([109, 212, 999], dtype=torch.int32))
-    spec.target_input_buffers = SimpleNamespace(seq_lens_cpu=torch.tensor([115, 215, 0], dtype=torch.int32))
     lengths = spec._prepare_draft_dcp_metadata_inputs(2, 3)
     assert (lengths.tolist() if lengths is not None else None) == expected
 

@@ -130,7 +130,8 @@ def test_pcp_store_enables_recoverssm(tp_size):
     assert config.cache_config.use_kda_recoverssm
 
 
-def test_other_models_and_disabled_switch_keep_upstream_validation(monkeypatch):
+@pytest.mark.parametrize("model_type", ["kimi_k3", "glm_moe_dsa"])
+def test_other_models_and_disabled_switch_keep_upstream_validation(monkeypatch, model_type):
     config = make_config()
     called = []
 
@@ -139,7 +140,7 @@ def test_other_models_and_disabled_switch_keep_upstream_validation(monkeypatch):
         return value
 
     monkeypatch.setattr(patch_replayssm_config, "_original_validate", original_validate)
-    config.model_config.hf_text_config.model_type = "kimi_k3"
+    config.model_config.hf_text_config.model_type = model_type
     assert not use_glm_recoverssm(config)
     assert patch_replayssm_config.validate_mamba_cached_kernel(config) is config
     config.model_config.hf_text_config.model_type = "glm5_next_text"
