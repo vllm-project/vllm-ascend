@@ -36,6 +36,14 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cache_interleave_size
+from vllm_ascend.core.dflash_kv_cache import (
+    SplitCacheConfig,
+    SplitWindowGroup,
+    SplitWindowManager,
+    _pools_by_page_size,
+    share_full_block_table,
+    split_cost,
+)
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -253,19 +261,6 @@ _PER_LAYER_MULTI_GROUP_MODEL_TYPES = (
 )
 
 
-def _plan_dflash_windows(vllm_config, groups, kv_cache_spec):
-    if (
-        getattr(vllm_config.speculative_config, "method", None) != "dflash"
-        or vllm_config.cache_config.cache_dtype != "mxfp8"
-        or vllm_config.cache_config.enable_prefix_caching
-    ):
-        return groups
-    # Keep the DFlash-specific manager dependency off the default path.
-    from .dflash_kv_cache import share_full_block_table
-
-    return share_full_block_table(vllm_config, groups, kv_cache_spec)
-
-
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
@@ -290,7 +285,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             speculative = getattr(vllm_config, "speculative_config", None)
             if speculative is not None and speculative.method == "dspark":
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
-        groups = _plan_dflash_windows(vllm_config, groups, kv_cache_spec)
+        groups = share_full_block_table(vllm_config, groups, kv_cache_spec)
 
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
@@ -350,14 +345,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return config
         host_pool_plan: AbstractContextManager[None] = nullcontext()
         if kv_cache_groups and getattr(kv_cache_groups[-1], "split_window", False):
-            from .dflash_kv_cache import (
-                SplitCacheConfig,
-                SplitWindowGroup,
-                SplitWindowManager,
-                _pools_by_page_size,
-                split_cost,
-            )
-
             cost = split_cost(vllm_config, kv_cache_groups)
             win = cost.window_count(num_blocks)
             if cost.capacity(num_blocks, vllm_config.scheduler_config.max_num_seqs) < 1:
@@ -470,8 +457,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     ) -> int | None:
         """Return the pool cost used to build the native descriptors."""
         if kv_cache_groups and getattr(kv_cache_groups[-1], "split_window", False):
-            from .dflash_kv_cache import split_cost
-
             return split_cost(vllm_config, kv_cache_groups).bytes_per_main_block
         if is_hisparse_enabled(vllm_config):
             return super()._get_pool_bytes_per_block(vllm_config, kv_cache_groups)

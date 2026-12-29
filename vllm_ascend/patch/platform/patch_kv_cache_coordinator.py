@@ -8,6 +8,8 @@ from math import lcm
 import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator as _native_factory
 
+from vllm_ascend.core.dflash_kv_cache import SplitFreeRouter, SplitWindowManager
+
 
 class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
     """Use native cache managers with Ascend's prefix lookup policy."""
@@ -56,8 +58,6 @@ def get_kv_cache_coordinator(
     )
 
     if getattr(kv_cache_config, "window_blocks", 0):
-        from vllm_ascend.core.dflash_kv_cache import SplitFreeRouter, SplitWindowManager
-
         (window,) = (m for m in coordinator.single_type_managers if isinstance(m, SplitWindowManager))
         coordinator.block_pool = SplitFreeRouter(coordinator.block_pool, window.block_pool)
     return coordinator

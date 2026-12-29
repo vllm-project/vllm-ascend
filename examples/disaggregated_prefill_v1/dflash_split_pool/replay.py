@@ -15,6 +15,7 @@ from vllm_ascend.core.dflash_kv_cache import share_full_block_table, split_cost
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, SlidingWindowSpec
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.qwen_gdn_recoverssm import gdn_mamba_state_dtype_from_config, gdn_mamba_state_shape_from_config
+from vllm_ascend.patch.platform.patch_kv_cache_coordinator import get_kv_cache_coordinator
 
 
 def make_case():
@@ -113,8 +114,6 @@ def make_case():
 
 
 def replay():
-    from vllm_ascend.patch.platform.patch_kv_cache_coordinator import get_kv_cache_coordinator
-
     config, groups, layers = make_case()
     gs = share_full_block_table(config, groups, layers)
     assert [len(g.layer_names) for g in gs] == [15, 15, 15, 16, 5]

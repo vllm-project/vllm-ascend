@@ -14,6 +14,7 @@ from typing import NamedTuple
 import torch
 from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv, round_up
+from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager, MambaManager
@@ -109,7 +110,11 @@ class SplitFreeRouter:
 
 def _supports_dflash_pools(config: VllmConfig) -> bool:
     speculative = getattr(config, "speculative_config", None)
-    if speculative is None or speculative.method != "dflash" or config.cache_config.cache_dtype != "mxfp8":
+    if (
+        getattr(speculative, "method", None) != "dflash"
+        or config.cache_config.cache_dtype != "mxfp8"
+        or config.cache_config.enable_prefix_caching
+    ):
         return False
     if config.cache_config.get_resolved_kv_cache_layout() is not KVCacheLayout.LBHNC:
         return False
@@ -159,7 +164,7 @@ def _target_alignment(spec: KVCacheSpec) -> int:
     alignment = spec.block_stride_alignment
     if isinstance(alignment, MultipleOf):
         # Each QFA kernel page starts on an FP32 K-descale boundary.
-        return (spec.block_size // gcd(spec.block_size, alignment.base)) * torch.float32.itemsize
+        return (spec.block_size // gcd(spec.block_size, alignment.base)) * get_dtype_size(torch.float32)
     return spec.get_block_stride_alignment()
 
 
@@ -289,7 +294,7 @@ def _resize_window(config, window, main, page, window_span):
 
 def share_full_block_table(config, groups, layers, *, window_span=None):
     """Derive both pool layouts from the incoming specs or keep the native plan intact."""
-    if not _supports_dflash_pools(config) or config.cache_config.enable_prefix_caching:
+    if not _supports_dflash_pools(config):
         return groups
     states, full, windows = [], [], []
     seen = set()
