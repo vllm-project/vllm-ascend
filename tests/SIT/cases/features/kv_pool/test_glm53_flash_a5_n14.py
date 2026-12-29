@@ -187,6 +187,11 @@ def _build_memcache_pool_config(underfs_root: str) -> MemcacheKVPoolConfig:
             "meta": {
                 "ock.mmc.log_level": "info",
                 "ock.mmc.meta_service.metrics_url": f"http://127.0.0.1:{METRICS_PORT}",
+                # With SSD enabled, 70/60 keep ~6.4GiB headroom on the 16GiB
+                # DRAM tier for 133K-prompt rewarm (~3.5GiB); defaults 90/80
+                # leave only ~3.2GiB and rewarm allocations fail.
+                "ock.mmc.evict_threshold_high": 70,
+                "ock.mmc.evict_threshold_low": 60,
                 # Layerwise scheduler waits for SSD -> DRAM prefetch only when this is on.
                 "ock.mmc.storage.prefetch.enabled": True,
                 "ock.mmc.storage.pending_wait.timeout": 30000,
@@ -403,6 +408,11 @@ def test_glm53_flash_a5_memcache_ssd_130k(tmp_path: Path) -> None:
                     f"tier3 pressure did not flush to UnderFS: flush_delta={flush_delta}, "
                     f"files={file_count}, bytes={bytes_on_disk}"
                 )
+                # Let in-flight eviction drain to the low watermark before R2
+                # reads the evicted prefix back.
+                while time.monotonic() < deadline and _metric(_read_memcache_metrics(), "memcache_evict_running") != 0:
+                    time.sleep(1)
+                metrics = _read_memcache_metrics()
                 probe_state["before_r2_memcache"] = metrics
                 print(
                     f"[kv_pool_tier3] case={CASE_NAME} pressure evict+{evict_delta:.0f} "
