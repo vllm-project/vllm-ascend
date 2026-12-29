@@ -124,12 +124,12 @@ class HardwareCapability(Enum):
     # FLA recurrentGDN V2 can fuse Q/K L2 norm, gate and beta sigmoid.
     FLA_GDN_RECURRENT_FUSION = auto()
     # Short-window GDN MIX verification, unrolled commit and in-place conv skip.
-    # TODO: Replace with the MegaGDN operator and remove this capability along
-    # with the corresponding RecoverSSM kernels.
+    # TODO(Nothing-98): Replace with the MegaGDN operator and remove this
+    # capability along with the corresponding RecoverSSM kernels.
     GDN_RECOVERSSM_SHORT_WINDOW = auto()
     # Larger Verify and Commit tiles, grouped heads and 2-D history gathers.
-    # TODO: Replace with the MegaGDN operator and remove this capability along
-    # with the corresponding RecoverSSM kernels.
+    # TODO(Nothing-98): Replace with the MegaGDN operator and remove this
+    # capability along with the corresponding RecoverSSM kernels.
     GDN_RECOVERSSM_WIDE_TILES = auto()
     # Hardware eligibility for A5 chunk32.
     FLA_GDN_PREFILL_CHUNK32 = auto()
