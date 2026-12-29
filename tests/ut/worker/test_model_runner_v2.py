@@ -743,13 +743,12 @@ def test_prepare_inputs_preserves_pcp_tokens_and_forwards_graph_padding():
 
 def _make_dump_runner(debugger=None, *, started=False):
     runner = _make_runner()
-    runner._msprobe = None if debugger is None else MsProbeDumper(debugger)
-    if runner._msprobe is not None:
-        # Graph-mode dumping opens its window in load_model(); tests that do not
-        # get there seed the open window directly.
-        runner._msprobe._started = started
     runner.model = Mock()
-    runner.prompt_logprobs_worker = None
+    runner._msprobe = None if debugger is None else MsProbeDumper(debugger)
+    if started:
+        # Simulate load_model() opening the graph window before the tested step.
+        runner._start_dump_data()
+        debugger.reset_mock()
     return runner
 
 

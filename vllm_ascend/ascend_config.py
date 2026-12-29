@@ -20,7 +20,7 @@ import importlib.util
 import json
 import math
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from statistics import NormalDist
@@ -1629,7 +1629,9 @@ class AscendConfig:
         return dump_config_file_path
 
     @classmethod
-    def _resolve_dump_config_path(cls, additional_config: dict[str, Any], *, is_mm_encoder_only: bool) -> str | None:
+    def _resolve_dump_config_path(
+        cls, additional_config: dict[str, Any], *, is_mm_encoder_only: Callable[[], bool]
+    ) -> str | None:
         dump_config_path = additional_config.get("dump_config_path")
         dump_config = additional_config.get("dump_config")
         if dump_config_path is not None and dump_config is not None:
@@ -1642,14 +1644,16 @@ class AscendConfig:
             raise ValueError(
                 f"additional_config.dump_config_path must be a string, got {type(dump_config_path).__name__}."
             )
-        # Encoder-only workers bypass the NPU runner and never bind a dumper.
         source = dump_config if dump_config is not None else dump_config_path
-        if is_mm_encoder_only and source is not None:
+        if source is None:
+            return None
+        # Encoder-only workers bypass the NPU runner and never bind a dumper.
+        if is_mm_encoder_only():
             from vllm_ascend.observability.msprobe_dumper import MsProbeDumper
 
             if MsProbeDumper.dump_startup_enabled(source):
                 raise ValueError("dump_startup is not supported for encoder-only serving.")
-        return cls._materialize_dump_config_to_file(dump_config) if dump_config is not None else dump_config_path
+        return cls._materialize_dump_config_to_file(source) if isinstance(source, dict) else source
 
     @staticmethod
     def _has_sparse_li_layer_config(quant_config: Any) -> bool:
@@ -2393,13 +2397,9 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         vllm_config, additional_config.get("sparse_kv_offload_config", {})
     )
     kvpp_config = KVPPConfig.from_vllm_config(vllm_config)
-    # dump_config: keep the mutual-exclusion / materialize logic as a factory
-    # pre-step; the resolved path is passed as the dump_config_path field.
-    dump_config_path = None
-    if "dump_config" in additional_config or "dump_config_path" in additional_config:
-        dump_config_path = AscendConfig._resolve_dump_config_path(
-            additional_config, is_mm_encoder_only=vllm_config.is_mm_encoder_only
-        )
+    dump_config_path = AscendConfig._resolve_dump_config_path(
+        additional_config, is_mm_encoder_only=lambda: vllm_config.is_mm_encoder_only
+    )
     # Unsupported eplb_config keys are dropped from the typed config instead of
     # being filtered in additional_config; extra="forbid" would reject them.
     eplb_config = EplbConfig.from_additional_config(additional_config.get("eplb_config", {}))

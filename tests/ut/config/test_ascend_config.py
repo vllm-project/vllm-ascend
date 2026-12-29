@@ -1525,6 +1525,14 @@ class TestAscendConfig(TestBase):
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_disabled_dump_does_not_require_multimodal_metadata(self, mock_fix_incompatible_config):
+        config = VllmConfig()
+        config.model_config = self._make_model_config()
+        config.additional_config = {"dump_config": None, "dump_config_path": None}
+        self.assertIsNone(init_ascend_config(config).dump_config_path)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_dump_startup_rejects_encoder_only(self, mock_fix_incompatible_config):
         config = VllmConfig()
         config.model_config.multimodal_config = SimpleNamespace(mm_encoder_only=True)

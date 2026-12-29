@@ -32,9 +32,9 @@ class MsProbeDumper:
 
     def __init__(self, debugger: Any) -> None:
         self._debugger = debugger
-        self._started = False
         self._profile_enabled = False
-        self._is_profile = False
+        # None when closed, otherwise the is_profile flag of the matching start().
+        self._window_is_profile: bool | None = None
 
     @classmethod
     def dump_startup_enabled(cls, dump_config: dict[str, Any] | str) -> bool:
@@ -77,15 +77,14 @@ class MsProbeDumper:
     @property
     def started(self) -> bool:
         """Whether a dump window is currently open."""
-        return self._started
+        return self._window_is_profile is not None
 
     def start(self, model: Any, *, is_profile: bool = False, **kwargs: Any) -> None:
         """Open a dump window around ``model``, unless one is already open."""
-        if self._started or (is_profile and not self._profile_enabled):
+        if self.started or (is_profile and not self._profile_enabled):
             return
         self._debugger.start(model, **kwargs)
-        self._is_profile = is_profile
-        self._started = True
+        self._window_is_profile = is_profile
 
     def finalize(self, *, is_profile: bool = False, **kwargs: Any) -> None:
         """Close the current step and hand it to msprobe.
@@ -96,11 +95,11 @@ class MsProbeDumper:
         across steps, so for it only ``step()`` runs here.
         """
         # Dummy flushes cannot close a profile, nor can profiling advance a graph window.
-        if not self._started or is_profile != self._is_profile:
+        if self._window_is_profile != is_profile:
             return
         if hasattr(self._debugger, "stop"):
             self._debugger.stop()
-            self._started = False
+            self._window_is_profile = None
         self._debugger.step(**kwargs)
 
 
