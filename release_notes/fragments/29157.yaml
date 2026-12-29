@@ -1,0 +1,7 @@
+pr: 29157
+entries:
+  - category: feature
+    text: >-
+      Users can now run INT8 full-quant MLA decode on Ascend A3 through the
+      arch22 QuantFlashMLA operator. It is selected automatically on a decode
+      instance started with `--kv-cache-dtype int8`.

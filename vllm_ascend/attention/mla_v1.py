@@ -1823,7 +1823,12 @@ class AscendMLAImpl(MLAAttentionImpl):
         """Keep a bounded dense PROLOG workspace alive across graph replay."""
         if getattr(self, "use_quant_flashmla_int8", False):
             if getattr(self, "_quant_flashmla_int8_writer_buffers", None) is None:
-                if self.fak_descale_float.numel() != 1 or self.fak_descale_reciprocal.numel() != 1:
+                if (
+                    self.fak_descale_float is None
+                    or self.fak_descale_reciprocal is None
+                    or self.fak_descale_float.numel() != 1
+                    or self.fak_descale_reciprocal.numel() != 1
+                ):
                     raise ValueError("QuantFlashMLA INT8 requires a single per-tensor latent KV scale")
                 capacity = self.vllm_config.scheduler_config.max_num_batched_tokens
                 block_size = min(AscendMLABackend.get_supported_kernel_block_sizes())
