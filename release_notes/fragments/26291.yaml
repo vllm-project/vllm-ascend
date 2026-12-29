@@ -1,0 +1,6 @@
+pr: 26291
+entries:
+  - category: documentation
+    text: >-
+      The RL guide now shows how to compare Qwen3-8B response logprobs from vLLM Ascend and verl FSDP2 on one Atlas A2,
+      including single-request and mixed-length replays across KV cache blocks.

@@ -902,6 +902,192 @@ curl http://127.0.0.1:8000/inference/v1/generate \
 
 The output tokens will always be `[15, 284, 1026, 374]`. The logprobs reflect the model's true probability for each forced token under the current inference configuration.
 
+## Compare Qwen3 rollout and trainer logprobs
+
+Use `examples/rl/compare_logprobs.py` to measure how vLLM and verl score
+the same response before a weight update. Run the stages sequentially on
+one NPU. Share the trace files and the same local BF16 checkpoint of
+`Qwen/Qwen3-8B` (revision `b968826d9c46dd6066d109eabc6255188de91218`)
+between environments. In each shell, set `RUN` to the same new absolute path
+outside the checkout. Copy only the script to avoid importing the checkout.
+
+### Capture the token IDs
+
+The example was tested on one Atlas A2 (910B2, 64 GB), TP=1 and eager execution.
+The capture environment used Python 3.11, vLLM and vLLM-Ascend 0.23.0,
+CANN 9.1.0, PyTorch 2.10.0, torch_npu 2.10.0.post4 and Transformers 5.5.4.
+Start in the repository root using Bash. The example generates 12 tokens
+greedily per prompt. The tokenizer produces input lengths of 5, 17, 8, 127,
+128, 129, 255 and 257 tokens. The last five exercise 128-token KV page boundaries.
+
+```bash
+set -e
+mkdir "${RUN:?Set RUN to a new shared directory}"
+cp examples/rl/compare_logprobs.py "$RUN/"
+cd "$RUN"
+python compare_logprobs.py rollout /models/Qwen3-8B capture.json
+```
+
+### Prepare the replay environment
+
+The replay environment used the ARM64 build of vLLM 0.34.0 (`62d4bc3c7`),
+vLLM-Ascend `0.30.0.post2.dev324+gf50334171`, CANN 9.3.0.P253, Python 3.12, PyTorch 2.13.0,
+torch_npu 2.13.0.post1 and Transformers 5.19.0. The components came from
+`quay.io/ascend/vllm-ascend@sha256:03b3e0c471826ba9f883cb49f22fb852d4651a27f7bd618a3be95f717a35c2a6`.
+
+The image included the [batch-invariant device operators](./batch_invariance.md).
+For this build, compile the [FA3](./flash_attention.md) extension with its
+pinned CATLASS submodule (`v1.3.1-notla`) and rebuild the 2.0.0 Python
+bindings without the tensor naming APIs removed in PyTorch 2.13.
+In the replay shell, build both extensions in a temporary directory.
+
+```bash
+set -e
+cd "${RUN:?}"
+export TORCH_USE_RTLD_GLOBAL=1
+work=$(mktemp -d)
+(
+    cd "$work"
+    git clone https://github.com/MinghuasLab/flash-attention-npu.git fa3
+    cd fa3
+    git checkout 429a64f2437ed332f513c7be409b272ea3a8d188
+    git submodule update --init csrc/catlass
+    test "$(git -C csrc/catlass rev-parse HEAD)" = c8948c340c4f30fb5964ccdd6e3a0bc7615fe202
+    FLASH_ATTENTION_FORCE_BUILD=TRUE FLASH_ATTN_BUILD_VERSION=v3 python setup.py bdist_wheel
+    python -m pip install --no-deps --target "$work/ext" dist/*.whl
+
+    cd "$work"
+    curl -fsSL https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/vllm-ascend/batch_invariant-torch_ops_extension-2.0.0.zip -o ops.zip
+    echo '88c0a69d5a9487ccc54bc71ef4e3581756098f47d87188da52c299e792ab76c2  ops.zip' | sha256sum -c -
+    python -m zipfile -e ops.zip .
+    cd torch_ops_extension/batch_invariant_ops
+    sed -i.orig -E '/at::NoNamesGuard|at::namedinference::/d' csrc/npu_{mm,matmul}_batch_invariant.cpp
+    MAX_JOBS=4 USE_NINJA=1 PKG_VERSION=2.0.0 python setup.py bdist_wheel
+    python -m pip install --no-deps --target "$work/ext" dist/*.whl
+)
+export PYTHONPATH="$work/ext${PYTHONPATH:+:$PYTHONPATH}"
+python - <<'PY'
+from importlib.metadata import version
+
+import torch
+import torch_npu
+import vllm
+import vllm_ascend
+import batch_invariant_ops
+from flash_attn_npu_v3 import flash_attn_with_kvcache
+
+print(vllm.__version__, vllm.__file__)
+print(version("vllm-ascend"), vllm_ascend.__file__)
+print(flash_attn_with_kvcache, torch.ops.batch_invariant_ops.npu_matmul_batch_invariant)
+PY
+```
+
+### Replay the same responses
+
+In the same shell, start a fresh process per configuration. The script clears
+`VLLM_BATCH_INVARIANT`, `HCCL_DETERMINISTIC` and `LCCL_DETERMINISTIC` before
+loading vLLM. The flags `--fa3` and `--batch-invariant` set
+`rl_config.enable_training_consistency` and `rl_config.enable_batch_invariant`,
+respectively. Run once per prompt and again with groups of four requests
+of different lengths. Each replay checks both prompt and response IDs.
+Prefix caching and chunked prefill are disabled. Check for
+`FA3 will be enabled` and `Enabling batch-invariant mode` in the
+respective startup logs to confirm which paths ran.
+
+```bash
+set -e
+cd "${RUN:?}"
+export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_WORKER_MULTIPROC_METHOD=spawn
+replay() {
+    python compare_logprobs.py rollout /models/Qwen3-8B "$@" --replay-from capture.json
+}
+for n in 1 4; do
+    replay "reference-$n.json" --batch-size "$n"
+    replay "fa3-$n.json" --batch-size "$n" --fa3
+    replay "batch-$n.json" --batch-size "$n" --batch-invariant
+    replay "both-$n.json" --batch-size "$n" --fa3 --batch-invariant
+done
+```
+
+### Score the same IDs with verl
+
+Use the capture stack in a separate virtual environment with verl 0.10.0
+and NumPy 2.2.6. Keep the PyTorch, torch_npu and Transformers pins from
+capture. Isolate this environment because NumPy 2.2.6 conflicts with the
+capture image's triton-ascend 3.2.2 requirement of NumPy 1.26.4.
+
+The script verifies that all traces have identical prompt and response IDs
+before loading the trainer. FSDP2 scores each sequence once at temperature 1
+and reuses its unscaled logprobs for all eight comparisons.
+The last prompt position predicts the first response
+token. The final position has no next token and is excluded.
+
+```bash
+set -e
+cd "${RUN:?}"
+python -m torch.distributed.run --standalone --nproc-per-node=1 \
+    compare_logprobs.py trainer /models/Qwen3-8B {reference,fa3,batch,both}-{1,4}.json
+```
+
+Each summary gives the mean and maximum absolute logprob differences
+over 96 response tokens. It also reports the largest discrepancy by prompt
+and response position (both one-based), token ID and both logprobs.
+Of the 96 positions, 31 use a page beyond the last prompt page.
+
+| Rollout configuration | Single mean | Single max | Mixed mean | Mixed max |
+| --- | ---: | ---: | ---: | ---: |
+| Both options off | 0.004485 | 0.057131 | 0.005994 | 0.075699 |
+| Batch invariance | 0.003869 | 0.099205 | 0.003869 | 0.099205 |
+| FA3 | 14.264308 | 25.397938 | 12.947081 | 24.356525 |
+| FA3 and batch invariance | 14.306615 | 25.464756 | 12.962786 | 24.417984 |
+
+The table compares each rollout to the trainer. To check batch
+invariance separately, compare the `scores` arrays across batch sizes
+for the same prompt and response IDs.
+
+The large FA3 differences reproduce [#18769](https://github.com/vllm-project/vllm-ascend/issues/18769).
+The first prompt had only five tokens but used physical page 1. K and V
+shared storage. Each page held 131,072 elements, with consecutive K pages
+262,144 elements apart. The pinned FA3 kernel assumes packed pages and
+reads V page 0 in place of K page 1.
+
+To isolate the layout effect, apply the `fa3_v1.py` change from
+[PR #18729](https://github.com/vllm-project/vllm-ascend/pull/18729) (commit `34fbac6456`)
+to the pinned rollout checkout and repeat the FA3 rows with fresh output
+files. With both options enabled, the mixed-batch mean dropped from
+12.962786 to 0.003825 and the maximum from 24.417984 to 0.099205.
+The number of rollout scores that changed with the batch dropped from
+84 of 96 to zero.
+
+### Investigate the remaining differences
+
+With both options off, recomputing logprobs in FP32 on the same trainer
+logits changed the mixed-batch maximum from 0.075699 to 0.073781.
+Two earlier operations also contributed in a separate full-sequence
+forward on the capture stack for prompt 2 (29 positions).
+
+- **QKV projection.** With identical inputs and weights, one fused BF16
+  linear projection and three separate projections differed at 35 of
+  178,176 elements (maximum 0.000488). Replacing just the first trainer
+  projection with the fused result reduced the maximum logprob difference
+  on that sequence from 0.030650 to 0.024756.
+- **Rotary embeddings.** With that projection held fixed, the trainer had
+  rounded 63 of 64 inverse frequencies to BF16 during model loading
+  ([verl #8154](https://github.com/verl-project/verl/issues/8154)).
+  Recomputing them in FP32 aligned the first-layer rotated Q and K exactly.
+  One of 118,784 attention output elements still differed (0.000122).
+  Applying the parameter-only cast from
+  [verl #9008](https://github.com/verl-project/verl/pull/9008) to verl
+  0.10.0 reproduced all 96 trainer scores from recomputing the frequencies.
+  The single-request maximum with both options off fell from 0.057131 to
+  0.050785, but the mixed-batch maximum rose from 0.075699 to 0.084789.
+
+To check the attention backends separately, compare the same replay with
+FA3 off and with the page addressing correction, keeping batch invariance
+off. For single requests, only the 255- and 257-token prompts changed
+scores (16 of 96 positions in total). These are observations on the
+pinned traces, not pass thresholds.
+
 ## Configuration checklist
 
 | Setting | When to use it | Purpose |
