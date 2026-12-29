@@ -1252,6 +1252,24 @@ def test_quant_metadata_respects_batch_limit_when_reserving_padding_rows(runtime
     torch.testing.assert_close(captured.cu, replay_cu)
 
 
+@pytest.mark.parametrize("quantized", [False, True])
+def test_flashmla_uses_device_decode_lengths_after_compaction(runtime, quantized):
+    builder = runtime.builder(size=1, quantized=quantized, query_capacity=4)
+    inputs = common([34, 61, 100], [4, 1, 9])
+    inputs.num_reqs = 3
+    inputs.is_prefilling = torch.tensor([False, False, True])
+    # The host splits three drafts evenly. The device assigns all three to the first request.
+    inputs.query_start_loc_cpu = torch.tensor([0, 3, 5, 14], dtype=torch.int32)
+    inputs.seq_lens_cpu = torch.tensor([34, 64, 100], dtype=torch.int32)
+
+    decodes, prefills, decode_tokens, prefill_tokens = runtime.api.split_flashmla_requests(inputs)
+    assert (decodes, prefills, decode_tokens, prefill_tokens) == (2, 1, 5, 9)
+    flash = builder.build(inputs, decodes, decode_tokens, has_prefill=bool(prefills))
+    assert flash.cu[:3].tolist() == [0, 4, 5]
+    assert flash.used_q[:2].tolist() == [4, 1]
+    assert flash.cache_lens[:2].tolist() == [34, 61]
+
+
 def test_quant_metadata_excludes_mixed_prefill_and_padding(runtime):
     builder = runtime.builder(quantized=True, query_capacity=4, max_requests=64)
     inputs = common([4, 128], [4, 128], causal=False)
