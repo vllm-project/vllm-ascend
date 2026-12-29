@@ -303,7 +303,7 @@ def test_model_get_dispatches_while_normal_transfer_waits_for_pool():
     worker._buffer_device = "cpu"
     worker._producer_pushes = AscendProducerPushManager()
     worker._bind_push_source = lambda tensor, key: worker._producer_pushes.bind_source(key, tensor, None)
-    worker._reserve_remote = lambda spec: [
+    reservation = [
         {
             "ready": True,
             "cached": False,
@@ -314,6 +314,11 @@ def test_model_get_dispatches_while_normal_transfer_waits_for_pool():
             "dst_ptr": 1234,
         }
     ]
+    if vllm_version_is("0.36.0"):
+        worker._reserve_remote = lambda spec: reservation
+    else:
+        # Main batches reservations even for a single Store hit.
+        worker._reserve_remote_many = lambda specs, *, preserved, deadline: [reservation for _ in specs]
     worker._notify_completions = MagicMock()
     worker._run_fanout = lambda tasks, on_submit: [task() for task in tasks]
     source = torch.arange(8, dtype=torch.float32).view(2, 4)

@@ -177,6 +177,7 @@ def runtime(config):
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1,
             decode_context_parallel_size=1,
+            max_dcp_size=1,
             prefill_context_parallel_size=1,
             tensor_parallel_size=1,
         ),
@@ -547,6 +548,7 @@ def test_producer_dcp_resolves_layer_major_layout_and_allocates_unified_pool(run
     runtime.cache_config = CacheConfig(block_size=128)
     runtime.parallel_config.prefill_context_parallel_size = 2
     runtime.parallel_config.decode_context_parallel_size = 2
+    runtime.parallel_config.max_dcp_size = 2
     runtime.attention_config.backend = None
     runtime.model_config.hf_text_config.model_type = "deepseek_v41_text"
 
