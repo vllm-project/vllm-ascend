@@ -10,6 +10,7 @@ no longer needs a monkey patch for these decisions.
 """
 
 from collections import defaultdict
+from collections.abc import Iterable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields, replace
 from typing import cast
@@ -122,11 +123,11 @@ class _DSparkKVCacheGroup(KVCacheGroup):
     backing_layers: dict[str, str] = field(default_factory=dict, compare=False)
 
 
-def _select_layout_policy(configs: dict[str, KVCacheLayerConfig]):
+def _select_layout_policy(layers: Iterable[KVCacheLayerConfig]):
     """Select one policy for the whole plan, even if only some layers opt in."""
     policies = {
         policy
-        for layer_type in set(map(type, configs.values()))
+        for layer_type in set(map(type, layers))
         if (policy := getattr(layer_type, "ascend_layout_policy", None)) is not None
     }
     if len(policies) > 1:
@@ -256,6 +257,13 @@ _PER_LAYER_MULTI_GROUP_MODEL_TYPES = (
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
+    def filter_kv_cache_layouts(self, vllm_config, candidates, layer_configs):
+        policy = _select_layout_policy(layer_configs)
+        select_layers = getattr(policy, "select_layout_layers", None)
+        if select_layers is not None:
+            layer_configs = select_layers(vllm_config, layer_configs)
+        return super().filter_kv_cache_layouts(vllm_config, candidates, layer_configs)
+
     def get_kv_cache_groups(
         self,
         vllm_config: VllmConfig,
@@ -288,7 +296,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             hisparse_groups = layout.make_groups(vllm_config, configs, builder=self)
             return _apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
 
-        policy = _select_layout_policy(configs)
+        policy = _select_layout_policy(configs.values())
         if policy is not None:
             return policy.group_layers(vllm_config, configs)
 

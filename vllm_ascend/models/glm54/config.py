@@ -288,6 +288,8 @@ def validate_glm54_config(vllm_config):
         transfer is not None and transfer.kv_connector == "HiSparseConnector" and transfer.kv_role == "kv_both"
     )
     if local_hisparse or is_hisparse_enabled(vllm_config):
+        if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
+            raise ValueError("GLM-5.4 local HiSparse requires PCP=1 and DCP=1")
         if transfer is not None and not transfer.has_connector("HiSparseConnector"):
             raise ValueError("GLM-5.4 supports only local HiSparse KV transfer")
         # With prefix caching, Core adds Indexer offload after this hook
@@ -305,10 +307,6 @@ def validate_glm54_config(vllm_config):
             raise ValueError("GLM-5.4 HiSparse requires packed C8 KV")
     elif transfer is not None:
         raise ValueError("GLM-5.4 text generation requires colocated KV cache")
-    if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
-        raise ValueError("GLM-5.4 text generation requires PCP=1 and DCP=1")
-    if getattr(parallel, "enable_eplb", False):
-        raise ValueError("GLM-5.4 text generation does not support dynamic EPLB")
     if getattr(parallel, "enable_dbo", False):
         raise ValueError("GLM-5.4 does not support DBO")
     if getattr(config, "llama_4_scaling", None) is not None:

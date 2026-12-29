@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.core import kv_cache_planning
+from vllm.v1.core.kv_cache_config_builder import KVCacheConfigBuilder
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -20,9 +22,29 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
 )
 
+# vLLM 0.35 and 0.36 resolve layouts before the platform builder sees the layers.
+_RESOLVE_BEFORE_GROUPING = not hasattr(KVCacheConfigBuilder, "filter_kv_cache_layouts")
+
+
+def window_cache_spec(vllm_config: VllmConfig, source: MLAAttentionSpec) -> MLAAttentionSpec:
+    """Each DCP rank stores a full window with its source's physical page layout."""
+    if vllm_config.parallel_config.decode_context_parallel_size > 1:
+        return replace(source, dcp_sharded=False)
+    return source
+
 
 class Glm54CacheLayoutPolicy:
     """Pack independent window groups over the full group's MLA prefix."""
+
+    @staticmethod
+    def select_layout_layers(
+        vllm_config: VllmConfig, layers: Sequence[KVCacheLayerConfig]
+    ) -> Sequence[KVCacheLayerConfig]:
+        if vllm_config.parallel_config.decode_context_parallel_size == 1:
+            return layers
+        # The source constrains its replicated window's layout. Independent
+        # drafts still participate in the upstream mixed-page checks.
+        return [layer for layer in layers if not isinstance(layer, Glm54WindowLayerConfig)]
 
     @staticmethod
     def group_layers(vllm_config: VllmConfig, configs: dict[str, KVCacheLayerConfig]) -> list[KVCacheGroup]:
@@ -39,6 +61,12 @@ class Glm54WindowLayerConfig(KVCacheLayerConfig):
 
     ascend_layout_policy = Glm54CacheLayoutPolicy
     source_layer_name: str
+
+    @staticmethod
+    def layout_spec(vllm_config: VllmConfig, source: MLAAttentionSpec) -> MLAAttentionSpec:
+        # Older Core would classify the replicated window as an independent
+        # draft. Report the owner's layout until we form the window group.
+        return source if _RESOLVE_BEFORE_GROUPING else window_cache_spec(vllm_config, source)
 
 
 @dataclass
@@ -81,8 +109,11 @@ def get_glm54_kv_cache_groups(
         if not isinstance(layer, Glm54WindowLayerConfig) or layer.source_layer_name not in main:
             raise ValueError(f"Loop cache has no physical attention owner: {name}")
         owner = layer.source_layer_name
-        if specs[name] != specs[owner] or not specs[owner].contiguous_cache_components:
+        source = specs[owner]
+        assert isinstance(source, AscendMLAAttentionSpec)
+        if specs[name] != layer.layout_spec(vllm_config, source) or not source.contiguous_cache_components:
             raise ValueError("GLM-5.4 shared cache layers require matching component layouts")
+        specs[name] = window_cache_spec(vllm_config, source)
         params = layer.manager_config.params
         assert isinstance(params, SlidingWindowManager.Params)
         windows[params.sliding_window].append(name)
@@ -109,12 +140,12 @@ def get_glm54_kv_cache_config(
     if layout not in (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC):
         raise ValueError(f"GLM-5.4 requires LBNHC or LBHNC KV cache layout, got {layout.name}")
 
-    # The Top-K producer is independent of the MLA page layout. Ignore its
-    # role only for this comparison, preserving the specs for Core and the worker.
+    # Top-K ownership and DCP sharding do not affect physical page layout.
+    # Normalize only for comparison, preserving the specs for Core and the worker.
     def slot_specs(group: KVCacheGroup):
         return [
-            replace(spec, is_index_group_leader=False)
-            if isinstance(spec, MLAAttentionSpec) and spec.is_index_group_leader
+            replace(window_cache_spec(vllm_config, spec), is_index_group_leader=False)
+            if isinstance(spec, MLAAttentionSpec)
             else spec
             for spec in group.kv_cache_specs.values()
         ]
