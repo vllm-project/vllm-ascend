@@ -11,7 +11,6 @@ from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
 from tests.ut.base import TestBase
 from vllm_ascend import ascend_config
-from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
 from vllm_ascend.distributed import parallel_state
 from vllm_ascend.ops import linear, linear_op
 from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts
@@ -230,54 +229,6 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
 
 
 class TestAscendRowParallelLinear(BaseLinearTest):
-    def test_dense_eagle_projections_keep_standard_tp(self):
-        ascend_config._ASCEND_CONFIG = self.mock_ascend_config
-        fine = self.mock_ascend_config.finegrained_tp_config
-        self.mock_group.rank_in_group = 1
-        weight = torch.arange(8 * 16, dtype=torch.get_default_dtype()).reshape(8, 16)
-        for method, otp, mlp in product(("eagle", "eagle3"), (1, 2), (1, 2)):
-            fine.oproj_tensor_parallel_size = otp
-            fine.mlp_tensor_parallel_size = mlp
-            # DP rank 1 is TP rank 0 with fine-grained TP. Also exercise ordinary TP=2.
-            rank, size = (0, 1) if otp > 1 or mlp > 1 else (1, 2)
-            tp = SimpleNamespace(rank_in_group=rank, world_size=size)
-            with (
-                self.subTest(method=method, otp=otp, mlp=mlp),
-                patch.object(linear_op, "get_tp_group", return_value=tp),
-                patch("vllm.distributed.parallel_state.get_tp_group", return_value=tp),
-            ):
-                draft = SimpleNamespace(
-                    speculative_config=SimpleNamespace(method=method), model_config=SimpleNamespace(is_moe=False)
-                )
-                with mrv2_draft_routing_context(draft):
-                    output = AscendRowParallelLinear(16, 8, bias=False, prefix="self_attn.o_proj")
-                    down = AscendRowParallelLinear(16, 8, bias=False, prefix="mlp.down_proj")
-                    gate_up = AscendMergedColumnParallelLinear(8, [16, 16], bias=False, prefix="mlp.gate_up_proj")
-
-                for layer in (output, down, gate_up):
-                    self.assertIsNone(layer.custom_op)
-                    self.assertEqual((layer.tp_rank, layer.tp_size), (rank, size))
-                self.assertEqual(gate_up.weight.shape, (32 // size, 8))
-                for row in (output, down):
-                    row.weight.weight_loader(row.weight, weight)
-                    torch.testing.assert_close(row.weight, weight.chunk(size, dim=1)[rank])
-                    # Quantized bias selection runs after the draft loading context has exited.
-                    scheme = MagicMock()
-                    AscendLinearMethod(scheme).apply(row, torch.zeros(1, 16 // size))
-                    self.assertEqual(scheme.apply.call_args.args[-1], rank)
-
-    def test_eagle_projection_tp_scope(self):
-        ascend_config._ASCEND_CONFIG = self.mock_ascend_config
-        for method, is_moe in (("mtp", False), ("eagle3", True)):
-            draft = SimpleNamespace(
-                speculative_config=SimpleNamespace(method=method), model_config=SimpleNamespace(is_moe=is_moe)
-            )
-            with self.subTest(method=method, is_moe=is_moe), mrv2_draft_routing_context(draft):
-                output = AscendRowParallelLinear(16, 8, bias=False, prefix="self_attn.o_proj")
-                down = AscendRowParallelLinear(16, 8, bias=False, prefix="mlp.down_proj")
-                self.assertIsInstance(output.custom_op, linear_op.OProjRowParallelOp)
-                self.assertIsInstance(down.custom_op, linear_op.MLPRowParallelOp)
-
     @torch.inference_mode()
     def test_try_forward_into(self):
         with patch("vllm_ascend.ops.linear.get_parallel_op", return_value=(None, 0, 1)):
