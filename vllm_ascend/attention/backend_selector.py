@@ -94,7 +94,8 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
     if model_tag == "backbone" and getattr(getattr(config, "quant_config", None), "enable_c8_quant", False):
         return False
     if (
-        has_draft
+        spec is not None
+        and spec.draft_model_config is not None
         and model_tag == "dspark_head"
         and {
             "MiniMaxM31FlashA3DSparkModel",
@@ -105,7 +106,7 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
     if (
         not qwen3_dense
         and not _is_step3p5_architecture(config)
-        and not (has_draft and _is_supported_flash_attn_draft(spec, model_tag))
+        and not (spec is not None and has_draft and _is_supported_flash_attn_draft(spec, model_tag))
     ):
         return False
 
