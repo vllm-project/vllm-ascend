@@ -1,0 +1,8 @@
+pr: 29190
+entries:
+  - category: bugfix
+    hardware: [A5]
+    text: >-
+      Fixed a startup failure when the requested batch exceeded the CANN
+      MegaMoE input buffer. Oversized batches now use a smaller token budget
+      with a warning. Enable chunked prefill for prompts that exceed this budget.
