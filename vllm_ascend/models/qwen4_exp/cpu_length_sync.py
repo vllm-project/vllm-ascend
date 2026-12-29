@@ -23,14 +23,14 @@ def _optional_symbol(module_name: str, attr: str) -> Any:
         module = sys.modules.get(module_name)
         if module is None:
             module = importlib.import_module(module_name)
+        return getattr(module, attr, None)
     except Exception:
         return None
-    return getattr(module, attr, None)
 
 
-def _present(*symbols: Any) -> tuple[Any, ...]:
-    """Drop unavailable symbols so they can never whitelist a metadata builder."""
-    return tuple(symbol for symbol in symbols if symbol is not None)
+def _present(*symbols: Any) -> tuple[type, ...]:
+    """Drop unavailable or non-class symbols so they never whitelist a builder."""
+    return tuple(symbol for symbol in symbols if isinstance(symbol, type))
 
 
 def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
@@ -102,7 +102,7 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
         qsa_state_builders: tuple[type, ...] = _present(QSAIndexerMetadataBuilder)
         ascend_state_builder = getattr(ascend_qsa, "AscendQSAStateMetadataBuilder", None)
         if (
-            QSAIndexerMetadataBuilder is not None
+            isinstance(QSAIndexerMetadataBuilder, type)
             and isinstance(ascend_state_builder, type)
             and issubclass(ascend_state_builder, QSAIndexerMetadataBuilder)
         ):
