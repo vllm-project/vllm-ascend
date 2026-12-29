@@ -13,13 +13,13 @@ import pytest
 import torch
 from vllm.config import KVTransferConfig
 from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBackend
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MambaSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.models.test_qwen4_exp_cache_config import _groups
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
 from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
 from vllm_ascend.models.qwen4_exp import oscar, qsa
@@ -159,7 +159,7 @@ def test_bf16_qsa_cache_planning(monkeypatch):
     spec = attn_utils_v2.get_kv_cache_spec(config)["target"]
     assert spec.dtype == torch.bfloat16 and not spec.is_draft
     assert spec.num_head_slots == 2 and spec.state_content_bytes == 256 * 2
-    assert layer.get_kv_cache_spec(config).dtype == torch.bfloat16
+    assert layer.get_kv_cache_config(config).spec.dtype == torch.bfloat16
 
 
 @pytest.mark.parametrize(
@@ -219,18 +219,12 @@ def _allocate_unified_qsa_kv_cache(
     )
     layers = {}
     for group in config.kv_cache_groups:
-        spec = group.kv_cache_spec
-        layer_specs = (
-            spec.kv_cache_specs
-            if isinstance(spec, UniformTypeKVCacheSpecs)
-            else {name: spec for name in group.layer_names}
-        )
-        for name, layer_spec in layer_specs.items():
+        for name, layer_spec in group.kv_cache_specs.items():
             if isinstance(layer_spec, HiddenStateCacheSpec):
                 backend = CacheOnlyAttentionBackend
             elif isinstance(layer_spec, MambaSpec):
                 backend = PleShortConvAttentionBackend if layer_spec.tp_replicated else AscendGDNAttentionBackend
-            elif isinstance(layer_spec, (CircularBufferSpec, MLAAttentionSpec)):
+            elif group.manager_cls is CircularBufferManager or isinstance(layer_spec, MLAAttentionSpec):
                 backend = qsa.AscendQSAIndexerBackend
             else:
                 backend = qsa.AscendQSABackend
@@ -252,8 +246,10 @@ def _allocate_unified_qsa_kv_cache(
 def test_a5_mxfp_scale_regions_and_mooncake_views(monkeypatch, cache_dtype, dtype, width, page_stride, gdn_ssm_rows):
     groups = _groups()
     layer, config = _make_qsa(monkeypatch, cache_dtype=cache_dtype)
-    groups[0].kv_cache_spec = layer.get_kv_cache_spec(config)
-    groups[3].kv_cache_spec = replace(groups[3].kv_cache_spec, shapes=((64, 4), (gdn_ssm_rows, 128)))
+    main_spec = layer.get_kv_cache_config(config).spec
+    groups[0] = replace(groups[0], kv_cache_specs=dict.fromkeys(groups[0].layer_names, main_spec))
+    gdn_spec = replace(next(iter(groups[3].kv_cache_specs.values())), shapes=((64, 4), (gdn_ssm_rows, 128)))
+    groups[3] = replace(groups[3], kv_cache_specs=dict.fromkeys(groups[3].layer_names, gdn_spec))
     config = _three_block_config(groups)
     tensors = {tensor.layers[0]: tensor for tensor in config.kv_cache_tensors}
     # GDN state layers must overlay onto the QSA MXFP8/MXFP4 main slots rather than
@@ -279,7 +275,7 @@ def test_a5_mxfp_scale_regions_and_mooncake_views(monkeypatch, cache_dtype, dtyp
     conv[0].fill_(7)
     ssm[0].fill_(9)
     for tag, (src, dst) in enumerate(zip(caches[name], receiver[name], strict=True), start=1):
-        shape = MooncakeBaseConnectorWorker._get_transfer_block_shape(groups[0].kv_cache_spec, src)
+        shape = MooncakeBaseConnectorWorker._get_transfer_block_shape(main_spec, src)
         page_bytes = src[0].numel() * src.element_size()
         assert shape[0] == 1
         stride = src.stride(0) * src.element_size()
@@ -310,13 +306,12 @@ def test_mixed_qsa_cache_keeps_mxfp_stride_and_private_bf16_pages(monkeypatch, c
     groups = _groups()
     layer, config = _make_qsa(monkeypatch, cache_dtype=cache_dtype, heads=2)
     main = groups[0]
-    bf16 = replace(main.kv_cache_spec, head_size=256, head_size_v=256)
-    specs = dict.fromkeys(main.layer_names, layer.get_kv_cache_spec(config))
+    bf16 = replace(next(iter(main.kv_cache_specs.values())), head_size=256, head_size_v=256)
+    specs = dict.fromkeys(main.layer_names, layer.get_kv_cache_config(config).spec)
     assert specs[main.layer_names[0]].state_content_bytes == 2 * (width + 8)
-    groups[0] = replace(main, kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs.copy()))
     for name in main.layer_names[1:]:
         specs[name] = bf16
-    groups[0] = replace(main, kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs))
+    groups[0] = replace(main, kv_cache_specs=specs)
     config = _three_block_config(groups)
     caches = _allocate_unified_qsa_kv_cache(config, monkeypatch, layout=KVCacheLayout.LBHNC)
     k, v, ks, vs = caches[main.layer_names[0]]
@@ -504,7 +499,7 @@ def test_mx_prefill_uses_original_pages_on_producer(monkeypatch, cache_dtype, ro
     )
     builder = qsa.AscendQSAMetadataBuilder.__new__(qsa.AscendQSAMetadataBuilder)
     layer, config = _make_qsa(monkeypatch, cache_dtype=cache_dtype)
-    builder.kv_cache_spec = layer.get_kv_cache_spec(config)
+    builder.kv_cache_spec = layer.get_kv_cache_config(config).spec
     config.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnector", kv_role=role) if role else None
     builder.vllm_config = config
     monkeypatch.setattr(
@@ -620,10 +615,10 @@ def test_unified_fp8_indexer_binding_and_int8_c8_views(monkeypatch) -> None:
     # Single-component QSA indexer views unwrap to a tensor in create_kv_cache_runtime_views,
     # while two-component quantized indexers keep their (key, scale) tuple.
     groups = _groups()
-    groups[0].kv_cache_spec = QSAInt8C8Spec(
-        block_size=256, num_kv_heads=2, head_size=256, head_size_v=256, dtype=torch.int8
-    )
-    groups[2].kv_cache_spec = replace(groups[2].kv_cache_spec, head_size=132, dtype=torch.uint8)
+    int8_spec = QSAInt8C8Spec(block_size=256, num_kv_heads=2, head_size=256, head_size_v=256, dtype=torch.int8)
+    groups[0] = replace(groups[0], kv_cache_specs=dict.fromkeys(groups[0].layer_names, int8_spec))
+    fp8_indexer = replace(next(iter(groups[2].kv_cache_specs.values())), head_size=132, dtype=torch.uint8)
+    groups[2] = replace(groups[2], kv_cache_specs=dict.fromkeys(groups[2].layer_names, fp8_indexer))
     config = _three_block_config(groups)
     caches = _allocate_unified_qsa_kv_cache(config, monkeypatch, layout=KVCacheLayout.LBHNC)
     for name in groups[0].layer_names:

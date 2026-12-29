@@ -1474,7 +1474,6 @@ def _pooled_pd_cache():
                 num_kv_heads=1,
                 head_size=128,
                 dtype=torch.float32,
-                sliding_window=4,
                 compress_ratio=4,
             ),
         ),

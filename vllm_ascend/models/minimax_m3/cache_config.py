@@ -3,9 +3,9 @@
 """MiniMax M3 DSpark cache placement policy."""
 
 import torch
-from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, SlidingWindowSpec
 from vllm_ascend.core.kv_cache_interface import (
     AscendMiniMaxM3Int8CacheSpec,
     AscendSFAIndexerCacheSpec,
@@ -13,24 +13,40 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 
 
-def get_dspark_backing_layout(specs: dict[str, KVCacheSpec]) -> KVCacheBackingLayout | None:
+def get_dspark_backing_layout(layer_configs: dict[str, KVCacheLayerConfig]) -> KVCacheBackingLayout | None:
     """Pair draft windows with unquantized target layers in model order."""
-    if {type(s) for s in specs.values()} != {
-        FullAttentionSpec,
-        AscendMiniMaxM3Int8CacheSpec,
-        AscendSFAIndexerCacheSpec,
-        SlidingWindowSpec,
-    }:
+    indexers: list[AscendSFAIndexerCacheSpec] = []
+    owners: dict[str, tuple[AttentionSpec, bool]] = {}
+    windows: list[str] = []
+    seen_roles: set[str] = set()
+    for name, lc in layer_configs.items():
+        spec = lc.spec
+        if isinstance(spec, AscendMiniMaxM3Int8CacheSpec):
+            seen_roles.add("int8")
+        elif isinstance(spec, AscendSFAIndexerCacheSpec):
+            seen_roles.add("indexer")
+            indexers.append(spec)
+        elif isinstance(spec, AttentionSpec) and not isinstance(spec, MLAAttentionSpec):
+            if lc.manager_cls is FullAttentionManager:
+                seen_roles.add("full")
+                owners[name] = (spec, lc.is_draft)
+            elif isinstance(lc.manager_config.params, SlidingWindowManager.Params):
+                seen_roles.add("window")
+                windows.append(name)
+            else:
+                return None
+        else:
+            return None
+
+    if seen_roles != {"full", "int8", "indexer", "window"}:
         return None
 
-    indexers = [s for s in specs.values() if isinstance(s, AscendSFAIndexerCacheSpec)]
     span = indexers[0].block_size
     if any(s.indexer_cp_size <= 1 or s.block_size != span for s in indexers):
         return None
 
-    # C8 layers also inherit FullAttentionSpec but cannot back BF16 windows.
-    owners = {name: s for name, s in specs.items() if type(s) is FullAttentionSpec}
-    windows = [name for name, s in specs.items() if isinstance(s, SlidingWindowSpec)]
-    if len(owners) < len(windows) or any(s.dtype != torch.bfloat16 or s.is_draft for s in owners.values()):
+    if len(owners) < len(windows) or any(
+        spec.dtype != torch.bfloat16 or is_draft for spec, is_draft in owners.values()
+    ):
         return None
     return KVCacheBackingLayout(block_size=span, backing_layers=dict(zip(windows, owners)))

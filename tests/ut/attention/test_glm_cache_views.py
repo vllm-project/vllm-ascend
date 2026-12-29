@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
 import ctypes
+from collections.abc import Collection
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -102,9 +103,10 @@ def _build_glm_plan(
     specs: dict[str, AscendMLAAttentionSpec | AscendSFAIndexerCacheSpec | FullAttentionSpec | SlidingWindowSpec],
     *,
     num_blocks: int = 3,
+    draft_names: Collection[str] = (),
 ) -> KVCacheConfig:
     builder = AscendKVCacheConfigBuilder()
-    builder_inputs = make_layer_cache_configs(specs)
+    builder_inputs = make_layer_cache_configs(specs, draft_names=draft_names)
     groups = builder.get_kv_cache_groups(runtime, builder_inputs)
     return builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=num_blocks)
 
@@ -1049,7 +1051,6 @@ def _glm5_next_specs(
         "model.layers.1.self_attn.indexer.tail_cache": AscendIndexerKPoolTailSpec(
             block_size=pool,
             ring_capacity=ring_capacity,
-            sliding_window=pool,
             compress_ratio=pool,
             num_kv_heads=1,
             head_size=8 if block_size == 8 else 128,
@@ -1110,15 +1111,19 @@ def test_glm5_next_layerwise_buffer_reuse_routes_to_unified_allocator():
         block_size=8, shapes=((2, 4), (2, 4, 4)), dtypes=(torch.bfloat16, torch.float32), mamba_cache_mode="align"
     )
     specs: dict[str, object] = {f"model.layers.{i}.linear_attn": mamba for i in (0, 2, 4)}
+    draft_names: set[str] = set()
     for layer_id in (1, 3, 5):
         for suffix, key in (
             ("attn", "model.layers.1.self_attn.attn"),
             ("indexer.k_cache", "model.layers.1.self_attn.indexer.k_cache"),
             ("indexer.tail_cache", "model.layers.1.self_attn.indexer.tail_cache"),
         ):
-            specs[f"model.layers.{layer_id}.self_attn.{suffix}"] = replace(base[key], is_draft=(layer_id == 5))
+            name = f"model.layers.{layer_id}.self_attn.{suffix}"
+            specs[name] = base[key]
+            if layer_id == 5:
+                draft_names.add(name)
 
-    config = _build_glm_plan(runtime, specs, num_blocks=3)  # type: ignore[arg-type]
+    config = _build_glm_plan(runtime, specs, num_blocks=3, draft_names=draft_names)  # type: ignore[arg-type]
     reuse_layout = plan_layerwise_cache_reuse(config, runtime)
     assert reuse_layout is not None
     assert reuse_layout.prefetch_layer_map == {3: (1,), 4: (2,)}

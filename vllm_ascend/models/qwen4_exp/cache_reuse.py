@@ -5,14 +5,20 @@
 from types import MappingProxyType
 
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     HiddenStateCacheSpec,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
 )
 
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, SlidingWindowSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import SpecReuseRules
+
+
+def _is_qsa_main_attention(spec: KVCacheSpec) -> bool:
+    # QSA main attention holds K and V (head_size_v > 0); the raw indexer
+    # circular buffer stores keys only (head_size_v == 0).
+    return isinstance(spec, AttentionSpec) and spec.head_size_v > 0
 
 
 def _is_gdn_state(spec: KVCacheSpec) -> bool:
@@ -22,11 +28,9 @@ def _is_gdn_state(spec: KVCacheSpec) -> bool:
 
 _QWEN4_EXP_SPEC_REUSE_RULES: SpecReuseRules = MappingProxyType(
     {
-        FullAttentionSpec: True,
+        AttentionSpec: _is_qsa_main_attention,
         MambaSpec: _is_gdn_state,
         MLAAttentionSpec: True,
-        SlidingWindowSpec: False,
-        CircularBufferSpec: False,
         HiddenStateCacheSpec: False,
     }
 )

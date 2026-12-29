@@ -12,16 +12,11 @@ from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts, res
 from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.core import kv_cache_config_builder as builder_module
-from vllm_ascend.core.kv_cache_compat import (
-    KVCacheGroupSpec,
-    SlidingWindowSpec,
-    get_group_layer_layouts,
-)
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -59,7 +54,7 @@ def test_indexer_views_split_scheduler_blocks_into_kernel_pages(
     config = KVCacheConfig(
         num_blocks=2,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
+        kv_cache_groups=[KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec)})],
     )
     group = SimpleNamespace(
         kernel_block_size=None,
@@ -99,20 +94,22 @@ def _minimax_groups(config, tp):
         num_kv_heads=1, head_dim=128, kv_cache_torch_dtype=torch.bfloat16, kv_cache_dtype="auto"
     )
     shards = tp if config.attention_config.indexer_decode_cp else 1
-    specs = {
-        "main": MiniMaxM3SparseAttention.get_kv_cache_spec(attention, config),
-        "draft": SlidingWindowSpec(block_size=128, sliding_window=128, **args),
-        "main.index_cache": AscendSFAIndexerCacheSpec(
-            block_size=128 * shards, indexer_cp_size=shards, tokens_per_state=shards, max_tp_shards=shards, **args
+    main = MiniMaxM3SparseAttention.get_kv_cache_config(attention, config)
+    assert main.spec.block_size == (128 * shards if config.scheduler_config.disable_hybrid_kv_cache_manager else 128)
+    layers = {
+        "main": main,
+        "draft": SlidingWindowManager.layer_config(AttentionSpec(block_size=128, **args), sliding_window=128),
+        "main.index_cache": FullAttentionManager.layer_config(
+            AscendSFAIndexerCacheSpec(
+                block_size=128 * shards,
+                indexer_cp_size=shards,
+                tokens_per_state=shards,
+                max_tp_shards=shards,
+                **args,
+            )
         ),
     }
-    assert specs["main"].block_size == (
-        128 * shards if config.scheduler_config.disable_hybrid_kv_cache_manager else 128
-    )
-    draft = specs["draft"]
-    specs = {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
-    specs["draft"] = SlidingWindowManager.layer_config(draft, sliding_window=128)
-    return AscendKVCacheConfigBuilder().get_kv_cache_groups(config, specs, resolve_dcp_interleave=False)
+    return AscendKVCacheConfigBuilder().get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
 
 
 def _config(tp, max_len):
@@ -177,9 +174,10 @@ def test_minimax_msa_component_layout(monkeypatch, cache_dtype, dtype, cache_for
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {"msa": layer})
     monkeypatch.setattr(attn_utils, "_allocate_kv_cache", lambda *_a, **_kw: pytest.fail("unexpected legacy path"))
     with set_current_vllm_config(runtime):
-        spec = MiniMaxM3SparseAttention.get_kv_cache_spec(layer, runtime)
+        main = MiniMaxM3SparseAttention.get_kv_cache_config(layer, runtime)
+        spec = main.spec
         builder = AscendKVCacheConfigBuilder()
-        layers = {"msa": FullAttentionManager.layer_config(spec)}
+        layers = {"msa": main}
         groups = builder.get_kv_cache_groups(runtime, layers, resolve_dcp_interleave=False)
         config = builder.get_kv_cache_config_from_groups(runtime, groups, 3)
         k, v, *scales = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128])["msa"]
@@ -263,7 +261,7 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
         )
     args = dict(block_size=128, num_kv_heads=1, head_size=128)
     msa = SimpleNamespace(num_kv_heads=1, head_dim=128, kv_cache_torch_dtype=torch.bfloat16, kv_cache_dtype="auto")
-    owner_spec = MiniMaxM3SparseAttention.get_kv_cache_spec(msa, runtime)
+    owner_spec = MiniMaxM3SparseAttention.get_kv_cache_config(msa, runtime).spec
     window = SlidingWindowManager.layer_config(AttentionSpec(**args, dtype=torch.bfloat16), sliding_window=4096)
     draft_layer = SimpleNamespace(
         is_draft_layer=True,
@@ -386,7 +384,7 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
     config.cache_config.get_resolved_kv_cache_layout = lambda: layout
     shards = tp if enabled else 1
     groups = _minimax_groups(config, tp)
-    layouts = {name: spec for group in groups for name, spec in get_group_layer_layouts(group).items()}
+    layouts = {name: spec for group in groups for name, spec in group.kv_cache_specs.items()}
     by_name = {name: group for group in groups for name in group.layer_names}
     page_bytes = 128 * 128 * torch.bfloat16.itemsize
     if not hybrid:
@@ -398,7 +396,8 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
         }
     else:
         assert by_name["draft"] is not by_name["main"]
-        assert layouts["main"].block_size == layouts["draft"].block_size == layouts["draft"].sliding_window == 128
+        assert layouts["main"].block_size == layouts["draft"].block_size == 128
+        assert by_name["draft"].manager_config.params.sliding_window == 128
         assert issubclass(by_name["main"].manager_cls, FullAttentionManager)
         assert issubclass(by_name["draft"].manager_cls, SlidingWindowManager)
         if layout == KVCacheLayout.LBNHC:

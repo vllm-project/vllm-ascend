@@ -4,7 +4,7 @@
 import inspect
 import math
 from collections.abc import Iterable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from typing import Any, Literal
 
 import torch
@@ -13,7 +13,9 @@ from vllm.config import CacheConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheGroup,
+    KVCacheLayerConfig,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
@@ -24,9 +26,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
-    FullAttentionSpec,
     SlidingWindowMLASpec,
-    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     legacy_allocation_blocks,
     legacy_block_table_width,
@@ -53,6 +53,47 @@ class KVCacheBackingLayout:
 def get_shared_backing_layers(groups: list[KVCacheGroup]) -> dict[str, str]:
     """The draft group follows its target and shares pages, but not block IDs."""
     return getattr(groups[-1], "backing_layers", {}) if groups else {}
+
+
+@dataclass
+class AscendKVCacheGroup(KVCacheGroup):
+    """KVCacheGroup carrying per-layer draft ownership across PP projection.
+
+    Upstream ``KVCacheLayerConfig.is_draft`` is not retained on
+    ``KVCacheGroup`` (which uses ``slots=True``). Storing ``draft_layers``
+    here keeps exact per-layer draft ownership through ``dataclasses.replace``
+    PP projection without tagging ``KVCacheSpec``.
+    """
+
+    # TODO(#26398): Remove once upstream KVCacheGroup retains per-layer draft ownership.
+    draft_layers: frozenset[str] = field(default_factory=frozenset, compare=False)
+
+
+def get_draft_layer_names(group: KVCacheGroup) -> frozenset[str]:
+    """Return the draft-owned layer names in ``group``."""
+    draft_layers = getattr(group, "draft_layers", None)
+    if draft_layers:
+        return frozenset(name for name in draft_layers if name in group.kv_cache_specs)
+    if getattr(group, "draft_prefix_only", False):
+        return frozenset(group.layer_names)
+    return frozenset()
+
+
+def with_draft_layers(group: KVCacheGroup, draft_layers: Iterable[str]) -> KVCacheGroup:
+    """Return ``group`` annotated with its draft-owned layer names, if any."""
+    draft_set = frozenset(name for name in draft_layers if name in group.kv_cache_specs)
+    if not draft_set:
+        if isinstance(group, AscendKVCacheGroup) and group.draft_layers:
+            return replace(group, draft_layers=frozenset())
+        return group
+    if isinstance(group, AscendKVCacheGroup):
+        return replace(group, draft_layers=draft_set)
+    if type(group) is not KVCacheGroup:
+        raise TypeError(f"Cannot preserve subclass fields when annotating {type(group).__name__} with draft layers.")
+    return AscendKVCacheGroup(
+        **{f.name: getattr(group, f.name) for f in fields(KVCacheGroup)},
+        draft_layers=draft_set,
+    )
 
 
 @dataclass(kw_only=True)
@@ -377,15 +418,15 @@ class AscendIndexerKPoolSpec(AscendMLAAttentionSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
-class AscendMiniMaxM3Int8CacheSpec(FullAttentionSpec):
+class AscendMiniMaxM3Int8CacheSpec(AttentionSpec):
     """INT8 K/V with one FP32 GBSA K scale per token and head."""
 
     @staticmethod
-    def get_backing_layout(specs: dict[str, KVCacheSpec]) -> KVCacheBackingLayout | None:
+    def get_backing_layout(layer_configs: dict[str, KVCacheLayerConfig]) -> KVCacheBackingLayout | None:
         # Loading the model package eagerly would import the model on unrelated workers.
         from vllm_ascend.models.minimax_m3.cache_config import get_dspark_backing_layout
 
-        return get_dspark_backing_layout(specs)
+        return get_dspark_backing_layout(layer_configs)
 
     @property
     def state_content_size_bytes(self) -> int:
@@ -552,7 +593,7 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
 
 
 @dataclass(frozen=True, kw_only=True)
-class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
+class AscendIndexerKPoolTailSpec(AttentionSpec):
     """One fixed FP32 ``[ring_capacity, 2 * head_size]`` page per request.
 
     ``block_size`` is the logical pool size (``compress_ratio``), while
@@ -566,14 +607,6 @@ class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
     model_version: str = "glm5_next"
     cache_role: str = "indexer_tail"
     indexes_kv_by_block_stride: bool = True
-
-    @property
-    def is_circular(self) -> bool:
-        return True
-
-    @property
-    def prefix_cacheable(self) -> bool:
-        return False
 
     def get_num_kernel_states(self, kernel_block_size: int) -> int:
         # One logical pool block owns the whole ring, including lookahead.
@@ -594,34 +627,6 @@ class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
             raise ValueError("Tail ring capacity must be at least the compression ratio, which must exceed one.")
         if self.block_size != self.compress_ratio:
             raise ValueError("Tail logical block size must equal the compression ratio.")
-        if self.sliding_window != self.compress_ratio:
-            raise ValueError("Tail sliding_window describes the logical pool size and must equal compress_ratio.")
-
-    @classmethod
-    def merge(cls, specs: list[Self]) -> Self:
-        assert all(isinstance(spec, cls) for spec in specs)
-        first = specs[0]
-        assert all(spec == first for spec in specs), "All indexer tails must use the same cache layout."
-        return replace(first)
-
-    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        del vllm_config
-        return self.page_size_bytes
-
-    def max_admission_blocks_per_request(self, max_in_flight_tokens: int, max_model_len: int) -> int:
-        return 1
-
-    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        return 1
-
-    def is_uniform_with_collection(self, kv_cache_specs: dict[str, KVCacheSpec]) -> bool:
-        return all(
-            isinstance(spec, AscendIndexerKPoolTailSpec)
-            and spec.block_size == self.block_size
-            and spec.compress_ratio == self.compress_ratio
-            and spec.ring_capacity == self.ring_capacity
-            for spec in kv_cache_specs.values()
-        )
 
 
 @dataclass(frozen=True, kw_only=True)

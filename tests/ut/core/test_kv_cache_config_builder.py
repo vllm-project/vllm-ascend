@@ -253,14 +253,15 @@ def _make_pooled_hisparse_fixture(monkeypatch, *, dtype_mode: str = "fp8", tp_si
     monkeypatch.setattr(
         feature_validation, "get_current_hardware_profile", lambda: SimpleNamespace(device_adaptor_family=family)
     )
-    index = kv_cache.Glm5NextIndexerCache(
+    indexer_cache = kv_cache.Glm5NextIndexerCache(
         head_dim=128,
         dtype=cache_dtype,
         cache_role="indexer",
         cache_config=config.cache_config,
         prefix="idx",
         compress_ratio=4,
-    ).get_kv_cache_spec(config)
+    )
+    index = indexer_cache.get_kv_cache_config(config).spec
     main = replace(
         sparse_attention_specs()["main"],
         dtype=cache_dtype,
@@ -328,7 +329,6 @@ def test_pooled_hisparse_layout_and_fine_grained_hits(
         num_kv_heads=1,
         head_size=128,
         dtype=torch.float32,
-        sliding_window=4,
         ring_capacity=9,
         compress_ratio=4,
     )
@@ -1142,14 +1142,17 @@ def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch, backend, s
 
 def test_glm_next_layout_takes_precedence_over_ascend_grouping(monkeypatch):
     specs = generic_specs()
-    sentinel = [KVCacheGroupSpec(["layer.a"], specs["layer.a"])]
+    runtime = make_runtime()
+    inputs = builder_inputs(specs)
+    sentinel = [KVCacheGroup.from_layers({"layer.a": inputs["layer.a"]})]
     glm_mock = Mock(return_value=sentinel)
     ascend_mock = Mock()
     monkeypatch.setattr(builder_module, "is_glm5_next_cache_spec", lambda spec: True)
     monkeypatch.setattr(builder_module, "get_glm5_next_kv_cache_groups", glm_mock)
     monkeypatch.setattr(builder_module, "group_and_unify_kv_cache_specs", ascend_mock)
-    result = AscendKVCacheConfigBuilder().get_kv_cache_groups(make_runtime(), builder_inputs(specs))
-    assert [get_group_layer_layouts(group) for group in result] == [{"layer.a": specs["layer.a"]}]
+    result = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
+    assert result is sentinel
+    glm_mock.assert_called_once_with(runtime, inputs)
     ascend_mock.assert_not_called()
 
 

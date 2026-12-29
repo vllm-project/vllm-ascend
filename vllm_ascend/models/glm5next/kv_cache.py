@@ -8,13 +8,14 @@ import torch
 from torch import nn
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheSpec, SparseCacheRole
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, KVCacheSpec, SparseCacheRole
 
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolSpec,
     AscendIndexerKPoolTailSpec,
 )
+from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
 
 
 def is_glm5_next_cache_spec(spec: KVCacheSpec) -> bool:
@@ -96,11 +97,7 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         static_context[prefix] = self
 
-    def get_kv_cache_config(self, vllm_config: VllmConfig):
-        spec = self.get_kv_cache_spec(vllm_config)
-        return FullAttentionManager.layer_config(spec)
-
-    def get_kv_cache_spec(self, vllm_config: VllmConfig | None) -> KVCacheSpec:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         # Core needs the byte width of a pooled K and its scale to size the
         # shared slab. The two components are bound as separate page views.
         from vllm_ascend.hisparse.utils import is_hisparse_enabled
@@ -109,7 +106,7 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
         if use_hisparse and self.dtype not in (torch.float8_e4m3fn, torch.int8):
             raise ValueError("Pooled HiSparse requires an FP8 or INT8 indexer.")
         scale_dtype = {torch.float8_e4m3fn: torch.float32, torch.int8: torch.float16}.get(self.dtype, torch.int8)
-        return AscendIndexerKPoolSpec(
+        spec = AscendIndexerKPoolSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
             head_size=self.head_dim,
@@ -124,6 +121,7 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
             state_content_bytes=self.head_dim + scale_dtype.itemsize if use_hisparse else None,
             block_stride_alignment=math.lcm(self.head_dim, scale_dtype.itemsize) if use_hisparse else None,
         )
+        return FullAttentionManager.layer_config(spec)
 
     def get_attn_backend(self):
         from vllm_ascend.attention.indexer_kpool import (
@@ -166,21 +164,17 @@ class Glm5NextTailCache(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         static_context[prefix] = self
 
-    def get_kv_cache_config(self, vllm_config: VllmConfig):
-        spec = self.get_kv_cache_spec(vllm_config)
-        return KpoolTailManager.layer_config(spec)
-
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         del vllm_config
-        return AscendIndexerKPoolTailSpec(
+        spec = AscendIndexerKPoolTailSpec(
             block_size=self.compress_ratio,
             ring_capacity=self.ring_capacity,
             num_kv_heads=1,
             head_size=self.head_dim,
             dtype=self.dtype,
-            sliding_window=self.compress_ratio,
             compress_ratio=self.compress_ratio,
         )
+        return AscendCircularBufferManager.layer_config(spec)
 
     def get_attn_backend(self):
         from vllm_ascend.attention.indexer_kpool import (
@@ -190,9 +184,3 @@ class Glm5NextTailCache(nn.Module, AttentionLayerBase):
         return AscendIndexerKPoolTailBackend
 
     def forward(self): ...
-
-
-class KpoolTailManager(CircularBufferManager):
-    """Reserve one zeroed ring block per request."""
-
-    zeroes_new_blocks = True

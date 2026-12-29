@@ -200,7 +200,6 @@ def test_disabled_prefix_cache_preserves_private_tail_allocation(with_private_ta
         tail = AscendIndexerKPoolTailSpec(
             block_size=4,
             ring_capacity=9,
-            sliding_window=4,
             compress_ratio=4,
             num_kv_heads=1,
             head_size=8,
@@ -258,14 +257,13 @@ def test_disabled_prefix_cache_preserves_private_tail_allocation(with_private_ta
 @pytest.mark.parametrize("scheduler_size", [16, 32])
 @pytest.mark.parametrize("ring_capacity", [4, 9])
 def test_real_tail_coordinator_preserves_prefix_hit_and_private_lifecycle(wrapped, scheduler_size, ring_capacity):
-    from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
+    from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
 
     register_all_kvcache_specs(None)
     full = FullAttentionSpec(block_size=scheduler_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     tail = AscendIndexerKPoolTailSpec(
         block_size=4,
         ring_capacity=ring_capacity,
-        sliding_window=4,
         compress_ratio=4,
         num_kv_heads=1,
         head_size=8,
@@ -296,7 +294,7 @@ def test_real_tail_coordinator_preserves_prefix_hit_and_private_lifecycle(wrappe
         max_in_flight_tokens=64,
     )
     full_mgr, tail_mgr = coordinator.single_type_managers
-    assert isinstance(tail_mgr, KpoolTailManager)
+    assert isinstance(tail_mgr, AscendCircularBufferManager)
     assert len(coordinator.attention_groups) == 1
     full_mgr.allocate_new_blocks("old", 64, 64)
     tail_mgr.allocate_new_blocks("old", 64, 64)
@@ -330,7 +328,6 @@ def test_glm_speculative_tail_preserves_main_and_mamba_scheduler_boundaries(dcp)
     tail = AscendIndexerKPoolTailSpec(
         block_size=4,
         ring_capacity=9,
-        sliding_window=4,
         compress_ratio=4,
         num_kv_heads=1,
         head_size=8,
@@ -370,7 +367,6 @@ def test_partial_hash_alignment_reaches_real_managers_and_cached_blocks():
         AscendIndexerKPoolTailSpec(
             block_size=4,
             ring_capacity=4,
-            sliding_window=4,
             compress_ratio=4,
             num_kv_heads=1,
             head_size=8,
@@ -731,7 +727,6 @@ def test_glm5_next_hashes_exclude_private_tail_after_engine_min_block_update(
     state_spec = AscendIndexerKPoolTailSpec(
         block_size=16,
         ring_capacity=16,
-        sliding_window=16,
         compress_ratio=16,
         num_kv_heads=1,
         head_size=256,
@@ -791,7 +786,7 @@ def test_glm5_next_hashes_exclude_private_tail_after_engine_min_block_update(
     vllm_config.cache_config.block_size = min(group.block_size for group in scheduler_config.kv_cache_groups)
     assert vllm_config.cache_config.block_size == 16
     assert state_spec.block_size == state_spec.compress_ratio == 16
-    assert not state_spec.prefix_cacheable
+    assert not scheduler_config.kv_cache_groups[1].prefix_cacheable
     if prefix_match_unit is not None and prefix_match_unit % indexer_spec.tokens_per_state:
         # Main validates every cacheable layer's stored-token alignment.
         with pytest.raises(ValueError, match="per-state compression"):
@@ -832,7 +827,6 @@ def test_glm5_next_single_cacheable_group_ignores_private_tail_block_size() -> N
     tail_spec = AscendIndexerKPoolTailSpec(
         block_size=16,
         ring_capacity=16,
-        sliding_window=16,
         compress_ratio=16,
         num_kv_heads=1,
         head_size=256,
@@ -857,7 +851,7 @@ def test_glm5_next_single_cacheable_group_ignores_private_tail_block_size() -> N
     # Match EngineCore: the tail participates in the global minimum before
     # resolve excludes request-private groups from prefix hashing.
     assert vllm_config.cache_config.block_size == tail_spec.block_size
-    assert not tail_spec.prefix_cacheable
+    assert not kv_cache_config.kv_cache_groups[1].prefix_cacheable
 
     assert resolve_kv_cache_block_sizes(kv_cache_config, vllm_config) == (384, 384)
 
