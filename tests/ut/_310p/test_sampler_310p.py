@@ -457,6 +457,23 @@ def test_temperature_reuses_fp32_logit_storage() -> None:
     torch.testing.assert_close(storage[:, 5], original[:, 5])
 
 
+def test_temperature_preserves_request_state() -> None:
+    from vllm_ascend._310p.worker.v2.sample.temperature import apply_temperature
+
+    for mapping, temperatures in (
+        (torch.tensor(0), torch.tensor([0.0, 0.5])),
+        (torch.tensor(0), torch.tensor([[0.0, 0.5]])),
+        (torch.tensor([1, 0, 1]), torch.tensor([0.0, 0.5])),
+    ):
+        expected = temperatures.clone()
+        divisors = expected[mapping]
+        logits = torch.tensor([[1.0, -2.0]]).repeat(divisors.numel(), 1)
+        scaled = logits / divisors.masked_fill(divisors == 0.0, 1.0).unsqueeze(-1)
+        apply_temperature(logits, mapping, temperatures)
+        torch.testing.assert_close(temperatures, expected, rtol=0, atol=0)
+        torch.testing.assert_close(logits, scaled, rtol=0, atol=0)
+
+
 def test_sampler_temperature_scales_logits_before_argmax() -> None:
     """Non-1 temperature must change relative logits before greedy/top paths."""
     from vllm_ascend._310p.worker.v2.sample.temperature import apply_temperature

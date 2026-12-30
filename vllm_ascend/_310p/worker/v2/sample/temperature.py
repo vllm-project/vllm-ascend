@@ -16,7 +16,13 @@ def apply_temperature(
     temps = temperature[expanded_idx_mapping].to(dtype=torch.float32)
     # Greedy rows use the identity divisor. Select it per row before
     # broadcasting to avoid a second full-vocabulary result for torch.where.
-    divisors = temps.masked_fill(temps == 0.0, 1.0).unsqueeze(-1)
+    # A scalar index can alias the persistent temperature table. A vector
+    # of request IDs always gathers a separate tensor that we can reuse.
+    if isinstance(expanded_idx_mapping, torch.Tensor) and expanded_idx_mapping.ndim == 1:
+        temps.masked_fill_(temps == 0.0, 1.0)
+    else:
+        temps = temps.masked_fill(temps == 0.0, 1.0)
+    divisors = temps.unsqueeze(-1)
     if logits.dtype == torch.float32:
         logits.div_(divisors)
         return
