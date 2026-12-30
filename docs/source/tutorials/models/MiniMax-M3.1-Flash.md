@@ -1963,17 +1963,13 @@ On both platforms, `MultiConnector` combines two connectors. `MooncakeConnectorV
 
 === "950DT products"
 
-    Save `memcache_env.sh` next to `mmc-local.conf` on each host. On P, also put `mmc-meta.conf` in that directory. MetaService, Prefill and Decode source `memcache_env.sh` to share the Python hash seed and Device UB settings. If `PY_LIB` is unset or empty, the script finds the package directory for the active `python3`. To use a different local configuration file, export `MMC_LOCAL_CONFIG_PATH` before starting the scripts on that host.
+    Save `memcache_env.sh` next to `mmc-local.conf` on each host. On P, also put `mmc-meta.conf` in that directory. MetaService, Prefill and Decode source `memcache_env.sh` to share the Python hash seed and Device UB settings. If `PY_LIB` is unset or empty, the script finds the package directory for the active `python3`. Only the Prefill and Decode scripts set `MMC_LOCAL_CONFIG_PATH`. To use a different local configuration file, export this variable before launching the worker on that host.
 
     ```bash
     #!/usr/bin/env bash
     MMC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    if [ -z "${PY_LIB:-}" ]; then
-        PY_LIB="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
-        export PY_LIB
-    fi
+    PY_LIB="${PY_LIB:-$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')}"
     export LD_LIBRARY_PATH="$PY_LIB/memfabric_hybrid/lib:$PY_LIB/memcache_hybrid/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    export MMC_LOCAL_CONFIG_PATH="${MMC_LOCAL_CONFIG_PATH:-$MMC_DIR/mmc-local.conf}"
     export PYTHONHASHSEED=0
     export ASCEND_LOCAL_COMM_RES_PATH=/etc/hixlep/
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -2084,6 +2080,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     source "$(dirname "${BASH_SOURCE[0]}")/memcache_env.sh"
+    export MMC_LOCAL_CONFIG_PATH="${MMC_LOCAL_CONFIG_PATH:-$MMC_DIR/mmc-local.conf}"
     KV_ROLE=kv_producer
     LOOKUP_RPC_PORT=37000
 
@@ -2200,6 +2197,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     source "$(dirname "${BASH_SOURCE[0]}")/memcache_env.sh"
+    export MMC_LOCAL_CONFIG_PATH="${MMC_LOCAL_CONFIG_PATH:-$MMC_DIR/mmc-local.conf}"
     KV_ROLE=kv_consumer
     LOOKUP_RPC_PORT=37100
 
@@ -2320,6 +2318,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     source "$(dirname "${BASH_SOURCE[0]}")/memcache_env.sh"
+    export MMC_LOCAL_CONFIG_PATH="${MMC_LOCAL_CONFIG_PATH:-$MMC_DIR/mmc-local.conf}"
     KV_ROLE=kv_consumer
     LOOKUP_RPC_PORT=37100
 
@@ -2451,8 +2450,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
     set -eu
     source "$(dirname "${BASH_SOURCE[0]}")/memcache_env.sh"
     export MMC_META_CONFIG_PATH="${MMC_META_CONFIG_PATH:-$MMC_DIR/mmc-meta.conf}"
-    test -r "$MMC_LOCAL_CONFIG_PATH" || { echo "Cannot read $MMC_LOCAL_CONFIG_PATH" >&2; exit 1; }
-    test -r "$MMC_META_CONFIG_PATH" || { echo "Cannot read $MMC_META_CONFIG_PATH" >&2; exit 1; }
+    printf 'Starting MetaService with %s\n' "$MMC_META_CONFIG_PATH"
     python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
     ```
 
