@@ -38,7 +38,7 @@ from vllm_ascend.core.kv_cache_interface import (
 from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
 from vllm_ascend.hisparse.layout import get_hisparse_layout
 from vllm_ascend.models.glm54.attention import Glm54SFAImpl
-from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig
+from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig, get_glm54_kv_cache_groups
 from vllm_ascend.models.glm54.config import GlmLoopTextConfig
 from vllm_ascend.models.glm54.loop import LoopKVCache
 from vllm_ascend.platform import NPUPlatform
@@ -82,7 +82,7 @@ def make_config(layout=KVCacheLayout.LBNHC):
         model_config=SimpleNamespace(hf_config=text, hf_text_config=text, max_model_len=1024),
         attention_config=SimpleNamespace(hisparse_config=None),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1, pipeline_parallel_size=1),
         cache_config=SimpleNamespace(
             enable_prefix_caching=False,
             num_gpu_blocks_override=None,
@@ -107,6 +107,16 @@ def make_builder(config):
 
 def make_groups(config, specs):
     return make_builder(config).get_kv_cache_groups(config, make_layer_configs(specs))
+
+
+def test_pp_stage_without_window_layers():
+    config = make_config()
+    layers = make_layer_configs(make_specs(loop_layers=()))
+    with pytest.raises(ValueError, match="cache roles"):
+        get_glm54_kv_cache_groups(config, layers)
+    config.parallel_config.pipeline_parallel_size = 2
+    (group,) = get_glm54_kv_cache_groups(config, layers)
+    assert set(group.kv_cache_specs) == set(layers)
 
 
 @pytest.mark.parametrize(

@@ -1792,6 +1792,28 @@ def test_init_spec_pp_full_graph_and_speculator(method, scheduled_tokens):
     assert runner.decode_query_len == 2
 
 
+@pytest.mark.parametrize("depth", [2, 3, 4])
+def test_deep_pp_posts_sampled_receives_immediately(depth):
+    from vllm.distributed import pp_transport
+
+    from vllm_ascend.distributed.pp_transport import configure_sampled_broadcast
+
+    if not hasattr(getattr(pp_transport, "NcclBroadcast", None), "can_defer_recv"):
+        pytest.skip("Upstream does not defer receives")
+    handler = _pp_handler_with_group(object())
+    handler.broadcast_specs = {"sampled": {"tokens": (torch.int64, 4), "counts": (torch.int32, 4)}}
+    handler.device = torch.device("cpu")
+    sampled, drafts = handler.broadcasts["sampled"], handler.broadcasts["drafts"]
+    configure_sampled_broadcast(handler, depth)
+    assert handler.broadcasts["drafts"] is drafts
+    if depth == 2:
+        assert handler.broadcasts["sampled"] is sampled
+    else:
+        assert handler.broadcasts["sampled"] is not sampled
+        assert not handler.broadcasts["sampled"].can_defer_recv()
+        assert handler.broadcasts["sampled"].dtypes == sampled.dtypes
+
+
 def test_sample_tokens_leaves_draft_broadcast_to_upstream():
     runner = _make_runner()
     runner.is_last_pp_rank = True

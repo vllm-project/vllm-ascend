@@ -98,7 +98,8 @@ def test_forward_tags_each_loop_replay(monkeypatch):
     nn.Module.__init__(model)
     hidden_size = 4
     # prelude 0..1, one physical loop layer replayed twice (1..2, 2..3), coda 3..5.
-    model.loop_layout = SimpleNamespace(start=1, first_loop_end=2, loop_layers=1, coda_start=3)
+    model.loop_layout = SimpleNamespace(start=1, first_loop_end=2, loop_layers=1, coda_start=3, effective_layers=5)
+    model.start_layer = 0
     model.end_layer = 5
     model.rope_frequency = model.rope_axes = None
     model.rope_layer_names = ()

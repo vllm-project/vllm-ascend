@@ -282,6 +282,7 @@ class TestNPUWorkerV2(TestBase):
         group.is_last_rank = False
         worker = self._make_worker_for_lifecycle_test()
         worker.vllm_config.parallel_config.pipeline_parallel_size = 3
+        worker.vllm_config.parallel_config.prefill_context_parallel_size = 1
         worker.vllm_config.parallel_config.distributed_executor_backend = "ray"
         worker.profiler = None
         worker.model_runner.is_pooling_model = False
@@ -308,6 +309,45 @@ class TestNPUWorkerV2(TestBase):
                 if sends:
                     expected.append(call.transport.send(output.tensors, group))
                 self.assertEqual(calls.mock_calls, expected)
+
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
+    @patch("vllm_ascend.worker.worker.get_pp_group")
+    def test_pp_sends_empty_pcp_metadata_to_completion(self, mock_get_pp_group, mock_get_ascend_config):
+        from vllm.distributed import pp_transport
+
+        if not hasattr(pp_transport, "NcclTransport"):
+            self.skipTest("Requires upstream tensor specs")
+        mock_get_ascend_config.return_value.msmonitor_use_daemon = False
+        group = mock_get_pp_group.return_value
+        group.is_first_rank = True
+        group.is_last_rank = False
+        worker = self._make_worker_for_lifecycle_test()
+        worker.vllm_config.parallel_config.prefill_context_parallel_size = 16
+        worker.profiler = None
+        worker._pp_transport = MagicMock()
+        batch = SimpleNamespace(total_num_scheduled_tokens=2)
+        empty = {"hidden_states": torch.empty(0, 8), "pp_kv_26": torch.empty(0, 4)}
+        worker.model_runner.execute_model.return_value = IntermediateTensors(empty)
+        # Alternative transports keep their own protocol, even with zero rows.
+        worker.execute_model(batch)
+        worker._pp_transport.send.assert_called_once_with(empty, group)
+        group.send_tensor_dict.assert_not_called()
+        worker._pp_transport = MagicMock(spec=pp_transport.NcclTransport)
+        worker._pp_transport.send_specs = {}
+        with self.assertRaisesRegex(RuntimeError, "PP intermediate tensors"):
+            worker.execute_model(batch)
+        group.send_tensor_dict.assert_not_called()
+        worker._pp_transport.send_specs = pp_transport.intermediate_tensor_specs(
+            IntermediateTensors(empty), frozenset()
+        )
+        worker.execute_model(batch)
+        group.send_tensor_dict.assert_called_once_with(empty)
+        worker._pp_transport.send.assert_not_called()
+        real = {"hidden_states": torch.zeros(1, 8), "pp_kv_26": torch.zeros(1, 4)}
+        worker.model_runner.execute_model.return_value = IntermediateTensors(real)
+        worker.execute_model(batch)
+        worker._pp_transport.send.assert_called_once_with(real, group)
+        group.send_tensor_dict.assert_called_once()
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.get_pp_group")
