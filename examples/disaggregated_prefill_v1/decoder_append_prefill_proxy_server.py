@@ -117,6 +117,21 @@ def update_cached_tokens_in_chunk(chunk_json: dict, cached_tokens: int | None) -
     return True
 
 
+def _valid_nonstream_choices(api: str, choices: Any) -> bool:
+    if not isinstance(choices, list) or not choices:
+        return False
+    if any(not isinstance(choice, dict) or not choice for choice in choices):
+        return False
+
+    # The first choice can signal a retry or KV loss without a completion payload.
+    if choices[0].get("stop_reason") in (DECODER_CACHE_MISS, DECODER_CACHE_LOST_AFTER_OUTPUT, "recomputed"):
+        return True
+    if api == "/completions":
+        return all(isinstance(choice.get("text"), str) for choice in choices)
+    # A chat message can contain a tool call with no text.
+    return all(isinstance(choice.get("message"), dict) and choice["message"] for choice in choices)
+
+
 def encode_response_chunk(chunk_json: dict, is_sse: bool) -> bytes:
     chunk = json.dumps(chunk_json, ensure_ascii=False).encode("utf-8")
     return b"data: " + chunk + b"\n\n" if is_sse else chunk
@@ -1852,13 +1867,8 @@ async def handle_completions_impl(api: str, request: Request):
                                 response_status_code = 502
                                 yield event
                                 return
-                            # A complete response needs choices, but a tool call need not contain text.
                             choices = chunk_json.get("choices") if isinstance(chunk_json, dict) else None
-                            if (
-                                not isinstance(choices, list)
-                                or not choices
-                                or any(not isinstance(choice, dict) or not choice for choice in choices)
-                            ):
+                            if not _valid_nonstream_choices(api, choices):
                                 raise BackendContractError(
                                     "Decoder returned no completion", "decode_backend_incomplete"
                                 )

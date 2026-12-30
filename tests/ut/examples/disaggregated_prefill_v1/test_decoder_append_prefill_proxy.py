@@ -952,6 +952,7 @@ def test_sse_size_limit_applies_per_event_not_http_chunk():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("chat", [False, True], ids=["completion", "chat"])
 @pytest.mark.parametrize("warm", [False, True])
 @pytest.mark.parametrize(
     "body,error_code",
@@ -963,6 +964,7 @@ def test_sse_size_limit_applies_per_event_not_http_chunk():
         pytest.param(b'{"choices":"oops"}', "decode_backend_incomplete", id="invalid-choices"),
         pytest.param(b'{"choices":[null]}', "decode_backend_incomplete", id="null-choice"),
         pytest.param(b'{"choices":[{}]}', "decode_backend_incomplete", id="empty-choice"),
+        pytest.param(b'{"choices":[{"index":0}]}', "decode_backend_incomplete", id="missing-output"),
         pytest.param(b'{"error":{"code":"backend_failure"}}', "backend_failure", id="backend-error"),
         pytest.param(
             b'{"error":{"code":"backend_failure"},"choices":[{"stop_reason":-1}]}',
@@ -971,7 +973,7 @@ def test_sse_size_limit_applies_per_event_not_http_chunk():
         ),
     ],
 )
-async def test_failed_nonstream_decode_does_not_advance_session(monkeypatch, warm, body, error_code):
+async def test_failed_nonstream_decode_does_not_advance_session(monkeypatch, chat, warm, body, error_code):
     scheduler = make_dp4_scheduler()
     if warm:
         bind_and_finish_first_turn(scheduler)
@@ -987,7 +989,9 @@ async def test_failed_nonstream_decode_does_not_advance_session(monkeypatch, war
         mock_backends(monkeypatch, scheduler, backend=backend),
         httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy.app), base_url="http://proxy") as client,
     ):
-        response = await client.post("/v1/completions", headers={"X-Session-ID": "session-1"}, json={"prompt": "hello"})
+        path = "/v1/chat/completions" if chat else "/v1/completions"
+        payload: dict[str, Any] = {"messages": [{"role": "user", "content": "hello"}]} if chat else {"prompt": "hello"}
+        response = await client.post(path, headers={"X-Session-ID": "session-1"}, json=payload)
     assert response.status_code == 502
     assert response.json()["error"]["code"] == error_code
     assert ports == ([8200] if warm else [8100, 8200])
@@ -996,6 +1000,35 @@ async def test_failed_nonstream_decode_does_not_advance_session(monkeypatch, war
         assert scheduler.session_affinities["session-1"].turn_count == 1
     else:
         assert "session-1" not in scheduler.session_affinities
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat", [False, True], ids=["empty-text", "tool-call"])
+async def test_nonstream_accepts_empty_text_or_chat_tool_call(monkeypatch, chat):
+    scheduler = make_dp4_scheduler()
+    payload: dict[str, Any]
+    choice: dict[str, Any]
+    if chat:
+        api = "/chat/completions"
+        payload = {"messages": [{"role": "user", "content": "hello"}]}
+        tool = {"id": "call1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+        choice = {"message": {"role": "assistant", "content": None, "tool_calls": [tool]}}
+    else:
+        api = "/completions"
+        payload = {"prompt": "hello"}
+        choice = {"text": ""}
+
+    async def decode(*args, **kwargs):
+        yield json.dumps({"choices": [choice]}).encode()
+
+    async with mock_backends(monkeypatch, scheduler):
+        monkeypatch.setattr(proxy, "stream_service_response", decode)
+        response = await proxy.handle_completions_impl(api, FakeRequest({"X-Session-ID": "session-1"}, payload))
+        result = json.loads(b"".join([chunk async for chunk in response.body_iterator]))
+    assert response.status_code == 200
+    assert result["choices"] == [choice]
+    assert scheduler.session_affinities["session-1"].turn_count == 1
+    assert_no_active_requests(scheduler)
 
 
 @pytest.mark.asyncio
