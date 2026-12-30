@@ -16,10 +16,9 @@
 
 from collections.abc import Callable, Iterable
 from itertools import islice
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 import torch
-from typing_extensions import Self
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
@@ -31,6 +30,8 @@ from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.gdn_projection import prepare_packed_gdn_projection
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -292,6 +293,14 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel = vllm_config.parallel_config
+        if get_ascend_config().enable_fused_gdn_projection:
+            if (
+                vllm_config.lora_config is not None
+                or vllm_config.quant_config is not None
+                or parallel.prefill_context_parallel_size != 1
+                or parallel.decode_context_parallel_size != 1
+            ):
+                raise ValueError("Packed BF16 GDN projection requires no LoRA/quantization and PCP/DCP1")
         use_pcp = parallel.prefill_context_parallel_size > 1
         head_parallel_group = None
         if use_pcp:
@@ -351,6 +360,10 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        if get_ascend_config().enable_fused_gdn_projection:
+            for layer in self.layers[self.start_layer : self.end_layer]:
+                if hasattr(layer, "linear_attn"):
+                    prepare_packed_gdn_projection(layer.linear_attn)
 
     def _apply(self, fn: "Callable[[Tensor], Tensor]", recurse: bool = True) -> Self:
         if not recurse or not self._share_qsa_topk_buffers:
