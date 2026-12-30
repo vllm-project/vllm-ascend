@@ -29,9 +29,7 @@ def checkouts(tmp_path, monkeypatch):
     # environment and the installed wheels on CPU developer machines.
     prefix = l0.source_prefix
     monkeypatch.setattr(l0, "source_prefix", lambda source, soc: prefix(source, soc, "cann:ci"))
-    monkeypatch.setattr(
-        l0.importlib.metadata, "distribution", lambda name: SimpleNamespace(version="1", read_text=lambda _: name)
-    )
+    monkeypatch.setattr(l0, "distribution", lambda name: SimpleNamespace(version="1", read_text=lambda _: name))
     monkeypatch.setenv("SOC_VERSION", "ascend910_9391")
     source = tmp_path / "source"
     image = tmp_path / "image"
@@ -55,7 +53,15 @@ def checkouts(tmp_path, monkeypatch):
     return source, image
 
 
-def test_handoff_loads_native_code_and_keeps_pr_python(checkouts, tmp_path, monkeypatch):
+def restore_pr(source, monkeypatch, soc="a3"):
+    output = source.parent / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(sys, "argv", ["l0", "restore", "--source", str(source), "--soc", soc])
+    l0.main()
+    return output.read_text() if output.exists() else ""
+
+
+def test_handoff_loads_native_code_and_keeps_pr_python(checkouts, monkeypatch):
     source, image = checkouts
     native = image / "vllm_ascend"
     subprocess.run(
@@ -65,12 +71,7 @@ def test_handoff_loads_native_code_and_keeps_pr_python(checkouts, tmp_path, monk
     )
     (native / "__init__.py").write_text("PR = False")
     l0.record(image)
-    output = tmp_path / "output"
-    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
-    argv = ["l0", "restore", "--source", str(source), "--soc", "a3-560t"]
-    monkeypatch.setattr(sys, "argv", argv)
-    l0.main()
-    assert output.read_text() == "hit=true\n"
+    assert restore_pr(source, monkeypatch, "a3-560t") == "hit=true\n"
     assert ctypes.CDLL(str(source / "vllm_ascend/vllm_ascend_C.so")).answer() == 42
     assert (source / "vllm_ascend/__init__.py").read_text() == "PR = True"
 
@@ -78,16 +79,13 @@ def test_handoff_loads_native_code_and_keeps_pr_python(checkouts, tmp_path, monk
 @pytest.mark.parametrize(
     "change", ["source", "soc", "abi", "flags", "damaged", "missing", "opapi", "link", "manifest", "old-image"]
 )
-def test_miss_leaves_checkout_clean(checkouts, tmp_path, monkeypatch, change):
+def test_miss_leaves_checkout_clean(checkouts, monkeypatch, change):
     source, image = checkouts
     l0.record(image)
-    argv = ["l0", "restore", "--source", str(source), "--soc", "a3"]
     native = image / "vllm_ascend"
     if change == "source":
         (source / "setup.py").write_text("# changed")
         subprocess.run(["git", "add", "setup.py"], cwd=source, check=True)
-    elif change == "soc":
-        argv[-1] = "a2"
     elif change == "abi":
         monkeypatch.setattr(l0.sysconfig, "get_config_var", lambda _: "other-abi")
     elif change == "flags":
@@ -103,13 +101,9 @@ def test_miss_leaves_checkout_clean(checkouts, tmp_path, monkeypatch, change):
         (native / "_cann_ops_custom/link").symlink_to(source)
     elif change == "manifest":
         (image / l0.MANIFEST).write_text("{")
-    else:
+    elif change == "old-image":
         (image / l0.MANIFEST).unlink()
-    output = tmp_path / "output"
-    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
-    monkeypatch.setattr(sys, "argv", argv)
-    l0.main()
-    assert not output.exists()
+    assert not restore_pr(source, monkeypatch, "a2" if change == "soc" else "a3")
     assert not list(source.glob("tmp*"))
     assert not list((source / "vllm_ascend").rglob("*.so"))
     assert (source / "vllm_ascend/_cann_ops_custom/.gitkeep").is_file()
@@ -146,13 +140,13 @@ def test_partial_install_rolls_back(checkouts, monkeypatch):
 
 
 def run_installer_step(name, workspace, prelude):
-    steps = [
-        step
+    steps = {
+        step["name"]: step["run"]
         for path in ACTIONS.glob("*-nightly-source/action.yaml")
         for step in yaml.safe_load(path.read_text())["runs"]["steps"]
-    ]
-    script = next(step["run"] for step in steps if step.get("name") == name)
-    script = script.replace("/vllm-workspace/vllm-ascend", '"$IMAGE_DIR"')
+        if "run" in step
+    }
+    script = steps[name].replace("/vllm-workspace/vllm-ascend", '"$IMAGE_DIR"')
     script = script.replace("/vllm-workspace/nightly-l1.", "./nightly-l1.")
     return subprocess.run(["bash", "-ec", prelude + "\n" + script], cwd=workspace, capture_output=True, text=True)
 
@@ -174,12 +168,23 @@ def test_runtime_requirements_keep_nested_paths(tmp_path):
     assert run_installer_step("Install nightly dependencies", tmp_path, prelude).returncode != 0
 
 
-@pytest.mark.parametrize("hit", ["true", "false"])
-def test_checkout_replacement(tmp_path, hit):
+@pytest.mark.parametrize(
+    "hit,obs,expected",
+    [
+        ("true", "skipped", ["0"]),
+        ("false", "skipped", ["unset"]),
+        ("false", "restored", ["Nightly L1 source: OBS", "unset"]),
+        ("false", "failure", ["::warning::Nightly L1 restore from OBS failed", "unset"]),
+    ],
+)
+def test_checkout_replacement(tmp_path, hit, obs, expected):
     dest = tmp_path / "image"
     dest.mkdir()
     inode = dest.stat().st_ino
     (dest / ".stale").touch()
+    marker = tmp_path / "csrc/build_cache/.updated"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
     src = tmp_path / "temp-vllm-ascend"
     src.mkdir()
     (src / "setup.py").touch()
@@ -193,9 +198,10 @@ def test_checkout_replacement(tmp_path, hit):
     step = "Install the requested checkout"
     rejected = run_installer_step(step, tmp_path, prelude + "IMAGE_DIR=$PWD")
     assert rejected.returncode != 0 and (src / "setup.py").is_file()
-    result = run_installer_step(step, tmp_path, prelude + f"IMAGE_DIR=$PWD/image L0_HIT={hit}")
+    result = run_installer_step(step, tmp_path, prelude + f"IMAGE_DIR=$PWD/image L0_HIT={hit} OBS_RESULT={obs}")
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == ("0" if hit == "true" else "unset")
+    assert result.stdout.splitlines() == expected
+    assert marker.exists() == (obs != "restored")
     assert dest.stat().st_ino == inode
     assert sorted(p.name for p in dest.iterdir()) == [".git", "setup.py"]
 
@@ -216,6 +222,7 @@ def test_image_l1_survives_checkout_replacement(tmp_path):
     assert (tmp_path / "out").read_text() == "staged=true\n"
     env = dict(line.split("=", 1) for line in (tmp_path / "env").read_text().splitlines())
     staged = tmp_path / env["VLLM_ASCEND_BUILD_CACHE_DIR"]
+    assert not cache.exists()
     shutil.rmtree(tmp_path / "image")
     assert (staged / "protoc").is_symlink() and (staged / "protoc").read_bytes() == b"cached"
     assert not (staged / ".updated").exists()
@@ -235,19 +242,14 @@ def test_obs_restore_is_a_job_step_in_each_container():
 
 
 def test_l1_report_distinguishes_snapshot_from_unit_hits(tmp_path):
-    events = [
-        ("custom_operator", "HIT"),
-        ("custom_operator", "MISS"),
-        ("custom_operator", "SAVED"),
-        ("third_party", "HIT"),
-    ]
+    events = [("custom_operator", status) for status in ("HIT", "MISS", "SAVED")]
+    events.append(("third_party", "HIT"))
     (tmp_path / "events").write_text(
         "".join(json.dumps(dict(event="cache_result", domain=d, status=s)) + "\n" for d, s in events)
     )
     result = run_installer_step(
-        "Report Nightly L1 reuse", tmp_path, "OBS_RESULT=restored; export VLLM_ASCEND_BUILD_CACHE_EVENT_LOG=$PWD/events"
+        "Report Nightly L1 reuse", tmp_path, "export VLLM_ASCEND_BUILD_CACHE_EVENT_LOG=$PWD/events"
     )
     assert result.returncode == 0, result.stderr
-    assert "source: OBS" in result.stdout
     assert "custom_operator HIT=1 MISS=1" in result.stdout
     assert "third_party HIT=1 MISS=0" in result.stdout

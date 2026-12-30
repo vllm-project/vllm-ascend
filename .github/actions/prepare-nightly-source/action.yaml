@@ -75,32 +75,17 @@ runs:
       continue-on-error: true
       run: |
         image=/vllm-workspace/vllm-ascend/csrc/build_cache
-        if [[ ! -d "$image" || -L "$image" || -z "$(find "$image" -name manifest.json -type f -print -quit)" ]]; then
-          echo "::notice::No image L1 entries, trying OBS"
-          exit 0
-        fi
-        # protoc must be executable. Some runners mount /tmp with noexec.
+        [[ -d "$image" && ! -L "$image" ]] || exit 0
+        [[ -n "$(find "$image" -type f -name manifest.json -print -quit)" ]] || exit 0
+
+        # Keep protoc on an executable filesystem. /tmp can be mounted noexec.
         cache=$(mktemp -d /vllm-workspace/nightly-l1.XXXXXX)
-        cp -a "$image/." "$cache/"
-        rm -f "$cache/.updated" "$cache/events.jsonl"
-        echo "VLLM_ASCEND_BUILD_CACHE_DIR=$cache" >> "$GITHUB_ENV"
+        mv -- "$image" "$cache/"
+        rm -f "$cache/build_cache/.updated" "$cache/build_cache/events.jsonl"
+        echo "VLLM_ASCEND_BUILD_CACHE_DIR=$cache/build_cache" >> "$GITHUB_ENV"
         echo "VLLM_ASCEND_BUILD_CACHE_EVENT_LOG=$cache/events.jsonl" >> "$GITHUB_ENV"
         echo "staged=true" >> "$GITHUB_OUTPUT"
         echo "Nightly L1 source: image (entries validated at build time)"
-
-    - name: Prepare zstd for the OBS snapshot
-      if: steps.l0.outcome == 'success' && steps.l0.outputs.hit != 'true' && steps.image-l1.outputs.staged != 'true'
-      shell: bash
-      continue-on-error: true
-      run: |
-        if ! command -v zstd >/dev/null; then
-          if command -v apt-get >/dev/null; then
-            timeout 60 apt-get update -qq
-            timeout 60 apt-get install -y --no-install-recommends zstd
-          else
-            timeout 60 yum install -y zstd
-          fi
-        fi
 
     - name: Prepare OBS restore keys
       id: key
@@ -112,3 +97,15 @@ runs:
       run: |
         python3 "$GITHUB_ACTION_PATH/../../workflows/scripts/prepare_csrc_l1_restore.py" \
           --cache-dir csrc/build_cache --architecture "$ARCH" --soc-version "$SOC" --source-root temp-vllm-ascend
+
+    - name: Prepare zstd for the OBS snapshot
+      if: steps.l0.outcome == 'success' && steps.key.outputs.primary_key != ''
+      shell: bash
+      continue-on-error: true
+      run: |
+        command -v zstd && exit 0
+        if command -v apt-get >/dev/null; then
+          timeout 60 apt-get update -qq && timeout 60 apt-get install -y --no-install-recommends zstd
+        else
+          timeout 60 yum install -y zstd
+        fi

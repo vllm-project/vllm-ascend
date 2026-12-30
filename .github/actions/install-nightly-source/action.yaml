@@ -16,6 +16,7 @@ runs:
     - name: Install the requested checkout
       shell: bash -el {0}
       env:
+        OBS_RESULT: ${{ inputs.obs-result }}
         BACKUP: ${{ inputs.backup-benchmark }}
         L0_HIT: ${{ inputs.l0-hit }}
         PIP_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi https://triton-ascend.osinfra.cn/pypi/simple https://download.pytorch.org/whl/cpu/"
@@ -28,9 +29,11 @@ runs:
           echo "::error::Expected separate PR and nightly image checkouts"
           exit 1
         fi
-        if [[ "$L0_HIT" != true ]]; then
-          rm -f csrc/build_cache/.updated
-        fi
+        case "$OBS_RESULT" in
+          restored) echo "Nightly L1 source: OBS"; rm -f csrc/build_cache/.updated ;;
+          failure) echo "::warning::Nightly L1 restore from OBS failed" ;;
+          success) echo "::notice::No matching Nightly L1 snapshot in OBS" ;;
+        esac
         pip uninstall -y vllm-ascend || true
         if [[ "$BACKUP" == true ]]; then
           cp -r "$dest/benchmark" /tmp/aisbench-backup || true
@@ -52,26 +55,14 @@ runs:
       if: always() && inputs.l0-hit != 'true'
       shell: bash
       continue-on-error: true
-      env:
-        OBS_RESULT: ${{ inputs.obs-result }}
       run: |
-        if [[ "$OBS_RESULT" == restored ]]; then
-          echo "Nightly L1 source: OBS"
-        elif [[ "$OBS_RESULT" == failure ]]; then
-          echo "::warning::Nightly L1 restore from OBS failed"
-        elif [[ "$OBS_RESULT" == success ]]; then
-          echo "::notice::No matching Nightly L1 snapshot in OBS"
-        fi
+        [[ -f "$VLLM_ASCEND_BUILD_CACHE_EVENT_LOG" ]] || { echo "No Nightly L1 events recorded"; exit 0; }
         python3 - <<'PY'
-        import collections, json, os
-        counts = collections.Counter()
-        path = os.environ.get("VLLM_ASCEND_BUILD_CACHE_EVENT_LOG")
-        if path and os.path.isfile(path):
-            with open(path) as events:
-                for line in events:
-                    event = json.loads(line)
-                    if event.get("event") == "cache_result":
-                        counts[event["domain"], event["status"]] += 1
+        import json, os
+        from collections import Counter
+        with open(os.environ["VLLM_ASCEND_BUILD_CACHE_EVENT_LOG"]) as events:
+            counts = Counter((e["domain"], e["status"]) for e in map(json.loads, events)
+                             if e.get("event") == "cache_result")
         for domain in ("custom_operator", "third_party"):
             print("Nightly L1", domain, *(f"{s}={counts[domain, s]}" for s in ("HIT", "MISS", "BYPASS")))
         PY

@@ -4,7 +4,6 @@
 
 import argparse
 import hashlib
-import importlib.metadata
 import json
 import os
 import platform
@@ -13,7 +12,10 @@ import subprocess
 import sysconfig
 import tempfile
 from contextlib import ExitStack
+from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
+
+from prepare_csrc_l1_restore import _tracked_csrc_hash
 
 MANIFEST = ".nightly-csrc-l0.json"
 NATIVE_DIRS = ("_cann_ops_custom", "lib", "include")
@@ -29,12 +31,9 @@ def digest(path: Path) -> str:
 
 
 def source_prefix(source: Path, soc: str, toolchain_image: str = "") -> str:
-    # Match the L1 source inputs, but never accept its empty-index fallback.
-    paths = ["csrc", "setup.py", "CMakeLists.txt", "cmake"]
-    manifest = subprocess.check_output(
-        ["git", "-c", f"safe.directory={source}", "ls-files", "-s", "--", *paths], cwd=source
-    )
-    if not manifest:
+    # L1 can validate individual entries without an index. L0 cannot.
+    csrc_hash = _tracked_csrc_hash(source)
+    if csrc_hash == "adhoc":
         raise ValueError("No tracked csrc inputs found")
     # Use the engine's exact source + runtime prefix, never the broader L1 compatibility prefix.
     keys = subprocess.check_output(
@@ -45,7 +44,7 @@ def source_prefix(source: Path, soc: str, toolchain_image: str = "") -> str:
             f"--architecture={platform.machine()}",
             f"--soc-version={soc}",
             f"--toolchain-image={toolchain_image}",
-            f"--csrc-hash={hashlib.sha256(manifest).hexdigest()}",
+            f"--csrc-hash={csrc_hash}",
             "--unique-suffix=l0",
         ],
         text=True,
@@ -59,30 +58,20 @@ def identity(source: Path, soc: str) -> dict:
     prefix = source_prefix(source, soc)
     packages = {}
     for name in ("torch", "torch-npu"):
-        dist = importlib.metadata.distribution(name)
+        dist = distribution(name)
         record = dist.read_text("RECORD")
         if not record:
             raise ValueError(f"Missing {name} installation record")
         packages[name] = [dist.version, hashlib.sha256(record.encode()).hexdigest()]
     configs = ("pyproject.toml", "vllm_ascend/envs.py", "requirements.txt", "requirements-nightly.txt", "packages.txt")
-    flags = (
-        "SOC_VERSION",
-        "CMAKE_BUILD_TYPE",
-        "CC",
-        "CXX",
-        "C_COMPILER",
-        "CXX_COMPILER",
-        "CFLAGS",
-        "CXXFLAGS",
-        "LDFLAGS",
-        "VLLM_ASCEND_ENABLE_BATCH_MEMCPY",
-    )
+    compilers = ("CC", "CXX", "C_COMPILER", "CXX_COMPILER")
+    flags = ("SOC_VERSION", "CMAKE_BUILD_TYPE", "CFLAGS", "CXXFLAGS", "LDFLAGS", "VLLM_ASCEND_ENABLE_BATCH_MEMCPY")
     return {
         "source": prefix,
         "abi": sysconfig.get_config_var("SOABI"),
         "packages": packages,
         "config": {f: digest(source / f) for f in configs if (source / f).is_file()},
-        "env": {k: os.environ.get(k, "") for k in flags},
+        "env": {k: os.environ.get(k, "") for k in compilers + flags},
     }
 
 
@@ -103,22 +92,18 @@ def inventory(package: Path) -> dict:
                 files[str(path.relative_to(package))] = {"link": str(path.readlink())}
             elif path.is_file():
                 files[str(path.relative_to(package))] = digest(path)
-    if not any(p.stat().st_size for p in package.glob("vllm_ascend_C*.so")):
-        raise ValueError("Missing vllm_ascend_C")
-    if not any(p.stat().st_size for p in (package / "_cann_ops_custom").glob("vendors/*/op_api/lib/libcust_opapi.so")):
-        raise ValueError("Missing custom operator library")
-    if not os.environ["SOC_VERSION"].lower().startswith("ascend950") and not any(
-        p.stat().st_size for p in package.glob("*vllm_ascend_kernels*.so")
-    ):
-        raise ValueError("Missing direct kernels")
+    required = ["vllm_ascend_C*.so", "_cann_ops_custom/vendors/*/op_api/lib/libcust_opapi.so"]
+    if not os.environ["SOC_VERSION"].lower().startswith("ascend950"):
+        required.append("*vllm_ascend_kernels*.so")
+    for pattern in required:
+        if not any(p.is_file() and p.stat().st_size for p in package.glob(pattern)):
+            raise ValueError(f"Missing native library: {pattern}")
     return files
 
 
 def record(source: Path) -> None:
-    manifest = source / MANIFEST
-    package = source / "vllm_ascend"
-    data = {"identity": identity(source, os.environ["SOC_VERSION"]), "files": inventory(package)}
-    manifest.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+    data = {"identity": identity(source, os.environ["SOC_VERSION"]), "files": inventory(source / "vllm_ascend")}
+    (source / MANIFEST).write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
 
 
 def restore(source: Path, soc: str) -> None:
@@ -175,8 +160,8 @@ def main() -> None:
         KeyError,
         TypeError,
         RuntimeError,
+        PackageNotFoundError,
         subprocess.CalledProcessError,
-        importlib.metadata.PackageNotFoundError,
     ) as exc:
         print(f"::notice::Nightly L0 miss ({exc}), falling back to L1")
         return
