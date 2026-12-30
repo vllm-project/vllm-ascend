@@ -18,9 +18,19 @@ from vllm_ascend.utils import enable_custom_op
 @pytest.mark.parametrize(
     ("num_tokens", "capture_graph"),
     [
+        # Exercise idle AIVs and both coefficient schedules at the 32-token boundary.
         (1, False),
+        (8, True),
+        (31, False),
+        (32, True),
         (33, False),
         (36, True),
+        # One row per AIV on 20/24-Cube devices, then one extra row on a single AIV.
+        (40, True),
+        (41, False),
+        (48, True),
+        (49, False),
+        (96, True),
         (127, False),
         (128, True),
         (129, True),
@@ -100,6 +110,7 @@ def test_hc_post_pre_norm_matches_split_path(num_tokens, capture_graph):
             bf16_only = fused(return_fp32=False)
         for _ in range(2):
             attn_out.mul_(-1)
+            weight.mul_(0.5)  # Each replay must reload gamma before reusing it across rows.
             graph.replay()
             check(full)
             check_bf16_only(bf16_only, full)

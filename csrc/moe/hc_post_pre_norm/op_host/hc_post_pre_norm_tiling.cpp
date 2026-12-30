@@ -349,22 +349,34 @@ ge::graphStatus TilingForHcPostPreNorm(gert::TilingContext *context)
     OPS_ERR_IF(data.get_stage1MFactor() == 0 || !TileCoefficients(data, tokens, vectors, ubBytes),
         OPS_LOG_E(context->GetNodeName(), "Insufficient UB for HcPostPreNorm"), return ge::GRAPH_FAILED);
 
-    // Projection casts, partial products and square sums precede the BF16 PostMix buffer.
+    // Both coefficient schedules can consume residuals from the row-fused path.
+    const uint64_t rowUb = HcPostPreNorm::kRowUbBytes + (writeFp32 ? 2 * HcPostPreNorm::kFp32RowBytes : 0);
+    const bool fuseNorm = ubBytes >= rowUb;
+
+    // Whole rows go directly to RMSNorm in UB. Only the split-tile path needs mixedInput in GM.
     const int64_t parts = data.get_cubeBlockDimK();
     const int64_t casts = cubes * 2 * data.get_mL1Size() * data.get_cvLoopKSize() * sizeof(float);
     const int64_t products = RoundUp(parts * tokens * RoundUp(kMixCount, 128) * sizeof(float), 512);
     const int64_t squares = RoundUp(parts * RoundUp(tokens, 16) * kSquareSumSize * sizeof(float), 512);
     data.set_mixedInputOffset(casts + products + squares);
     const auto systemBytes = std::max<uint64_t>(16 * 1024 * 1024, platform.GetLibApiWorkSpaceSize());
-    context->GetWorkspaceSizes(1)[0] =
-        data.get_mixedInputOffset() + RoundUp(tokens * kHiddenSize * sizeof(uint16_t), 512) + systemBytes;
+    const int64_t mixedBytes = fuseNorm ? 0 : RoundUp(tokens * HcPostPreNorm::kBf16RowBytes, 512);
+    context->GetWorkspaceSizes(1)[0] = data.get_mixedInputOffset() + mixedBytes + systemBytes;
 
     context->SetBlockDim(cubes);
     if (tokens > kOriginalMaxRows) {
         OPS_ERR_IF(context->SetScheduleMode(1) != ge::GRAPH_SUCCESS,
             OPS_LOG_E(context->GetNodeName(), "Failed to enable MPMD scheduling"), return ge::GRAPH_FAILED);
+        if (fuseNorm) {
+            context->SetTilingKey(
+                writeFp32 ? HcPostPreNorm::kRowWithFp32TilingKey : HcPostPreNorm::kRowWithoutFp32TilingKey);
+        } else {
+            context->SetTilingKey(
+                writeFp32 ? HcPostPreNorm::kMpmdWithFp32TilingKey : HcPostPreNorm::kMpmdWithoutFp32TilingKey);
+        }
+    } else if (fuseNorm) {
         context->SetTilingKey(
-            writeFp32 ? HcPostPreNorm::kMpmdWithFp32TilingKey : HcPostPreNorm::kMpmdWithoutFp32TilingKey);
+            writeFp32 ? HcPostPreNorm::kSmallRowWithFp32TilingKey : HcPostPreNorm::kSmallRowWithoutFp32TilingKey);
     } else {
         context->SetTilingKey(writeFp32 ? HcPostPreNorm::kWithFp32TilingKey : HcPostPreNorm::kWithoutFp32TilingKey);
     }

@@ -10,6 +10,40 @@
 using namespace AscendC;
 using namespace RmsNormCast;
 
+namespace RmsNormCast {
+// Normalize a complete FP32 row in place. The caller owns both scratch tensors.
+__aicore__ inline void NormalizeRow(LocalTensor<float> x_fp32, LocalTensor<float> work, LocalTensor<float> reduce,
+                                  uint32_t numCols, float invNumCols, float epsilon)
+{
+    Mul(work, x_fp32, x_fp32, numCols);
+    PipeBarrier<PIPE_V>();
+    Muls(work, work, invNumCols, numCols);
+    PipeBarrier<PIPE_V>();
+    ReduceSumCustom(work, work, reduce, numCols);
+    PipeBarrier<PIPE_V>();
+    Adds(work, work, epsilon, 1);
+    PipeBarrier<PIPE_V>();
+    Sqrt(work, work, 1);
+    Duplicate(reduce, 1.0f, 1);
+    PipeBarrier<PIPE_V>();
+    Div(work, reduce, work, 1);
+    PipeBarrier<PIPE_V>();
+
+    event_t vector_to_scalar = static_cast<event_t>(
+        GetTPipePtr()->FetchEventID(HardEvent::V_S));
+    SetFlag<HardEvent::V_S>(vector_to_scalar);
+    WaitFlag<HardEvent::V_S>(vector_to_scalar);
+    const float rstd = work.GetValue(0);
+    event_t scalar_to_vector = static_cast<event_t>(
+        GetTPipePtr()->FetchEventID(HardEvent::S_V));
+    SetFlag<HardEvent::S_V>(scalar_to_vector);
+    WaitFlag<HardEvent::S_V>(scalar_to_vector);
+
+    Muls(x_fp32, x_fp32, rstd, numCols);
+    PipeBarrier<PIPE_V>();
+}
+}  // namespace RmsNormCast
+
 template <typename T, bool WriteFp32 = true>
 class KernelRmsNormCast {
 public:
@@ -87,37 +121,6 @@ public:
     }
 
 private:
-    __aicore__ inline void Normalize(LocalTensor<float> x_fp32, LocalTensor<float> work)
-    {
-        LocalTensor<float> reduce = reduce_buf_.Get<float>();
-        Mul(work, x_fp32, x_fp32, num_col_);
-        PipeBarrier<PIPE_V>();
-        Muls(work, work, inv_num_col_, num_col_);
-        PipeBarrier<PIPE_V>();
-        ReduceSumCustom(work, work, reduce, num_col_);
-        PipeBarrier<PIPE_V>();
-        Adds(work, work, epsilon_, 1);
-        PipeBarrier<PIPE_V>();
-        Sqrt(work, work, 1);
-        Duplicate(reduce, 1.0f, 1);
-        PipeBarrier<PIPE_V>();
-        Div(work, reduce, work, 1);
-        PipeBarrier<PIPE_V>();
-
-        event_t vector_to_scalar = static_cast<event_t>(
-            GetTPipePtr()->FetchEventID(HardEvent::V_S));
-        SetFlag<HardEvent::V_S>(vector_to_scalar);
-        WaitFlag<HardEvent::V_S>(vector_to_scalar);
-        const float rstd = work.GetValue(0);
-        event_t scalar_to_vector = static_cast<event_t>(
-            GetTPipePtr()->FetchEventID(HardEvent::S_V));
-        SetFlag<HardEvent::S_V>(scalar_to_vector);
-        WaitFlag<HardEvent::S_V>(scalar_to_vector);
-
-        Muls(x_fp32, x_fp32, rstd, num_col_);
-        PipeBarrier<PIPE_V>();
-    }
-
     __aicore__ inline void LoadInput(const GlobalTensor<T> &src)
     {
         auto input = input_queue_.AllocTensor<T>();
@@ -148,7 +151,7 @@ private:
             PipeBarrier<PIPE_V>();
             input_queue_.FreeTensor(input);
 
-            Normalize(xFp32, work);
+            NormalizeRow(xFp32, work, reduce_buf_.Get<float>(), num_col_, inv_num_col_, epsilon_);
             Mul(xFp32, xFp32, gammaFp32, num_col_);
             PipeBarrier<PIPE_V>();
             auto y = output_queue_.AllocTensor<T>();
@@ -188,7 +191,7 @@ private:
         WaitFlag<HardEvent::MTE2_V>(x_ready);
         Cast(x_fp32, x_local, RoundMode::CAST_NONE, num_col_);
         PipeBarrier<PIPE_V>();
-        Normalize(x_fp32, work);
+        NormalizeRow(x_fp32, work, reduce_buf_.Get<float>(), num_col_, inv_num_col_, epsilon_);
         if constexpr (IsSame<T, half>::value) {
             Cast(x_local, x_fp32, RoundMode::CAST_NONE, num_col_);
             PipeBarrier<PIPE_V>();
