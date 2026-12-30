@@ -531,34 +531,38 @@ echo 100352 | sudo tee /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
 #### Option B: Reserve 1 GiB HugeTLB pages (for ample-RAM hosts)
 
 On hosts with enough contiguous free memory (commonly fresh aarch64 nodes), you
-can attempt runtime allocation:
+can save the current host-wide `nr_hugepages` target and attempt runtime
+allocation:
 
 ```bash
+ORIG_1G=$(cat /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages)
 # Example (DeepSeek-V4.1-Flash):
-#   950DT&950PR official MXFP -> 208 GiB (208 x 1 GiB); on TP4/TP8 also add 6 GiB (3072 x 2 MiB) for <1 GiB scale shards
-#   A2/A3 W4A8 or W8A8        -> 224 GiB (TP1-4) or 256 GiB (TP8)
-echo 208 | sudo tee /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages
+#   950DT&950PR official MXFP -> add 208 GiB (208 x 1 GiB); on TP4/TP8 also add 6 GiB (3072 x 2 MiB) for <1 GiB scale shards
+#   A2/A3 W4A8 or W8A8        -> add 224 GiB (TP1-4) or 256 GiB (TP8)
+echo $((ORIG_1G + 208)) | sudo tee /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages
 ```
 
 On x86_64, smaller-RAM hosts, or long-running servers, runtime 1 GiB allocation
-often returns `0` or only a partial pool (for example, 100 instead of 208) even
-when hundreds of GiB are free: a 1 GiB page requires 262,144 contiguous 4 KiB
-pages, so a single unmovable kernel page (slab, page table, driver/IOMMU
-mapping, or pinned buffer) blocks that 1 GiB region. Running `drop_caches` only
-reclaims file page cache and cannot relocate unmovable kernel pages, so it
-rarely fixes runtime 1 GiB allocation (unlike 2 MiB HugeTLB).
+often adds `0` or only a partial pool (for example, reaching 100 instead of
+`ORIG_1G + 208`) even when hundreds of GiB are free: a 1 GiB page requires
+262,144 contiguous 4 KiB pages, so a single unmovable kernel page (slab, page
+table, driver/IOMMU mapping, or pinned buffer) blocks that 1 GiB region.
+Running `drop_caches` only reclaims file page cache and cannot relocate
+unmovable kernel pages, so it rarely fixes runtime 1 GiB allocation (unlike
+2 MiB HugeTLB).
 
-- **To use 1 GiB HugeTLB reliably**, reserve the pool at boot in
+- **To use 1 GiB HugeTLB reliably**, reserve the total pool at boot in
   `GRUB_CMDLINE_LINUX`—for example `hugepagesz=1G hugepages=208` (or `224` /
-  `256` per your model's sizing table)—regenerate the GRUB configuration, and
-  reboot.
+  `256` per your model's sizing table, plus any pre-existing host
+  reservations)—regenerate the GRUB configuration, and reboot.
 - **If runtime 1 GiB allocation only obtains a partial pool and you cannot
-  reboot**, reset `hugepages-1048576kB/nr_hugepages` back to `0` so unused
-  1 GiB pages do not remain locked out of `MemAvailable`, then use
-  **Option A (2 MiB HugeTLB)** instead:
+  reboot**, restore `hugepages-1048576kB/nr_hugepages` to `"$ORIG_1G"` (`0` if
+  the pool started empty) so newly added unused 1 GiB pages do not remain
+  locked out of `MemAvailable` without shrinking pre-existing reservations,
+  then use **Option A (2 MiB HugeTLB)** instead:
 
 ```bash
-echo 0 | sudo tee /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages
+echo "$ORIG_1G" | sudo tee /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages
 ```
 
 #### Container and Kubernetes notes
