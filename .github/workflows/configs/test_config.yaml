@@ -207,6 +207,9 @@ runner_mapping:
     default: a2-1
   tests/e2e/pull_request/one_card/kv_pool/test_qwen38_mooncake_layerwise_tier3_a2\.py$:
     default: a2-1
+  # Huginn LoopMax parity is validated on Ascend 910B3.
+  tests/e2e/pull_request/one_card/model_runner_v2/test_huginn_loopmax\.py$:
+    default: a2-b3-1
   # Exercise the 12-head concatenated Q/K FIA path that leaves empty KV rows unwritten on A5.
   tests/e2e/pull_request/one_card/test_mla_empty_context\.py$:
     default: a5-1
@@ -280,6 +283,9 @@ partition:
   a2-1:
     runner_label: linux-aarch64-a2-1
     count: 7
+  a2-b3-1:
+    runner_label: linux-aarch64-a2b3-1
+    count: 1
   a3-2:
     runner_label: linux-aarch64-a3-800i-2
     count: 5

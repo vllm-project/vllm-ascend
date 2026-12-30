@@ -1803,6 +1803,14 @@ def test_sample_tokens_leaves_draft_broadcast_to_upstream():
     runner.pp_handler.broadcast_drafts.assert_not_called()
 
 
+def test_take_draft_token_ids_applies_each_request_limit():
+    runner = _make_runner()
+    runner.speculator = SimpleNamespace(draft_token_limits={"short": 15, "prefill": 0})
+    draft_ids = SimpleNamespace(req_ids=["short", "other", "prefill"], draft_token_ids=[[-1] * 31 for _ in range(3)])
+    with patch.object(GPUModelRunner, "take_draft_token_ids", return_value=draft_ids):
+        assert runner.take_draft_token_ids().draft_token_ids == [[-1] * 15, [-1] * 31, []]
+
+
 @pytest.mark.parametrize("a5", [False, True])
 @pytest.mark.parametrize("architecture", ["DeepseekV41ForCausalLM", "OtherModel"])
 def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture):
@@ -2294,6 +2302,8 @@ def _run_prepare_inputs(
     ):
         prepared = runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc, 0)
         batch.is_padding = make_batch.call_args.kwargs["is_padding"]
+        batch.num_reqs_after_padding = make_batch.call_args.kwargs["num_reqs_after_padding"]
+        batch.query_start_loc_np = make_batch.call_args.kwargs["query_start_loc_np"]
         batch.mamba_prefill_checkpoints = make_batch.call_args.kwargs["mamba_prefill_checkpoints"]
         assert make_batch.call_args.kwargs["decode_graph_eligible"] == batch_req_state.decode_graph_eligible
         assert make_batch.call_args.kwargs["prefill_runs_as_decode_np"] is batch_req_state.prefill_runs_as_decode_np
@@ -2311,6 +2321,29 @@ def test_prepare_inputs_common_path():
     assert out.mamba_prefill_checkpoints == {1: {1: (2, 7)}}
     runner.eplb.set_batch_phase.assert_called_once_with(True)
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
+
+
+@pytest.mark.parametrize("graph_reqs, lengths", [(1, [1, 3]), (2, [2, 3]), (4, [2, 3])])
+def test_loopmax_mixed_graph_preserves_real_attention_boundaries(graph_reqs, lengths):
+    runner, scheduler_output, state, desc = _prepare_inputs_runner(draft=True, full_cg=True)
+    runner.speculative_config = SimpleNamespace(custom_method="loopmax")
+    runner.decode_query_len = 4
+    state.has_prefill = False
+    state.decode_graph_eligible = True
+    state.is_prefilling_np = np.zeros(2, dtype=bool)
+    state.num_computed_prefill_tokens_np = state.prefill_len_np.copy()
+    state.num_scheduled_tokens = np.array(lengths, dtype=np.int32)
+    state.num_draft_tokens_np = state.num_scheduled_tokens - 1
+    state.num_tokens = sum(lengths)
+    scheduler_output.num_scheduled_tokens = dict(zip(state.req_ids, lengths, strict=True))
+    desc.num_reqs = graph_reqs
+    desc.num_tokens = graph_reqs * 4
+    desc.uniform_token_count = 4
+
+    batch, _ = _run_prepare_inputs(runner, scheduler_output, state, desc)
+    assert batch.num_reqs_after_padding == 2
+    np.testing.assert_array_equal(batch.query_start_loc_np, [0, lengths[0], state.num_tokens])
+    assert batch.is_padding.tolist() == [False] * state.num_tokens + [True] * (desc.num_tokens - state.num_tokens)
 
 
 @pytest.mark.parametrize("enabled", [True, False])
