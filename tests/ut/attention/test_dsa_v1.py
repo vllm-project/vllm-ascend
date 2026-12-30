@@ -40,6 +40,7 @@ from vllm_ascend.attention.dsa_v1 import (
     AscendDSAMetadataBuilder,
     AscendDSAReqMetadata,
     OProjBufferPool,
+    _prefill_row_shard_hardware_supported,
     build_compressor_metadata_out,
     build_dspark_swa_indices,
     build_vision_bidirectional_swa_indices,
@@ -60,6 +61,7 @@ from vllm_ascend.attention.utils import (
     get_sparse_flash_mla_plan_buffer_size,
 )
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
 from vllm_ascend.models.deepseek_v4.grouped_wo_a import WO_A_SMALL_M_LIMIT, AscendDeepseekV4GroupedWoA
 from vllm_ascend.models.deepseek_v4.indexer import (
@@ -3457,11 +3459,27 @@ def _gate_builder() -> AscendDSAIndexerMetadataBuilder:
 class TestPrefillRowShardGate:
     def test_returns_the_declared_policy_on_pure_tp_prefill(self):
         builder = _gate_builder()
-        with patch(
-            "vllm_ascend.attention.dsa_v1.get_tensor_model_parallel_world_size",
-            return_value=4,
+        with (
+            patch("vllm_ascend.attention.dsa_v1.get_tensor_model_parallel_world_size", return_value=4),
+            patch("vllm_ascend.attention.dsa_v1._prefill_row_shard_hardware_supported", return_value=True),
         ):
             assert builder._prefill_row_shard_policy(full_graph_mode=False) is _UT_SHARD_POLICY
+
+    def test_declines_on_the_compressed_cache_part(self):
+        builder = _gate_builder()
+        with (
+            patch("vllm_ascend.attention.dsa_v1.get_tensor_model_parallel_world_size", return_value=4),
+            patch("vllm_ascend.attention.dsa_v1._prefill_row_shard_hardware_supported", return_value=False),
+        ):
+            assert builder._prefill_row_shard_policy(full_graph_mode=False) is None
+
+    @pytest.mark.parametrize(("is_a5", "expected"), [(True, False), (False, True)])
+    def test_hardware_gate_is_the_compressed_cache_capability(self, is_a5, expected):
+        profile = SimpleNamespace(
+            supports=lambda capability: is_a5 and capability is HardwareCapability.DSV4_COMPRESSED_CACHE
+        )
+        with patch("vllm_ascend.attention.dsa_v1.get_current_hardware_profile", return_value=profile):
+            assert _prefill_row_shard_hardware_supported() is expected
 
     @pytest.mark.parametrize(
         ("override", "value"),
@@ -3492,9 +3510,9 @@ class TestPrefillRowShardGate:
         if override == "compressor_ratio":
             builder.compressor_ratio = value
         full_graph_mode = value if override == "full_graph_mode" else False
-        with patch(
-            "vllm_ascend.attention.dsa_v1.get_tensor_model_parallel_world_size",
-            return_value=world_size,
+        with (
+            patch("vllm_ascend.attention.dsa_v1.get_tensor_model_parallel_world_size", return_value=world_size),
+            patch("vllm_ascend.attention.dsa_v1._prefill_row_shard_hardware_supported", return_value=True),
         ):
             assert builder._prefill_row_shard_policy(full_graph_mode) is None
 
@@ -3521,6 +3539,7 @@ def _rebase_as_rank_1(builder: AscendDSAIndexerMetadataBuilder, common: SimpleNa
             return_value=2,
         ),
         patch("vllm_ascend.attention.dsa_v1.get_tensor_model_parallel_rank", return_value=1),
+        patch("vllm_ascend.attention.dsa_v1._prefill_row_shard_hardware_supported", return_value=True),
         patch(
             "vllm_ascend.attention.dsa_v1.balanced_indexer_row_shard",
             return_value=(3, 7),

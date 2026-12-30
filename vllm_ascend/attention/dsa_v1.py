@@ -138,6 +138,14 @@ class AscendDSAPrefillRowShard:
     max_seqlen_kv: int
 
 
+def _prefill_row_shard_hardware_supported() -> bool:
+    # A5 runs the packaged CANN indexer ops with fp8/mxfp4 indexer KV (#24279);
+    # the rank-local QLI metadata the sharded path feeds them is validated on
+    # A2/A3 only, so A5 keeps the replicated path and reserves no workspace.
+    # TODO: drop this gate once the sharded path is validated on A5.
+    return not get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE)
+
+
 class OProjBufferPool:
     """Model-owned, address-stable OTP scratch storage shared by sequential layers."""
 
@@ -975,7 +983,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         # and keep the rebased QLI buffers persistent so the sharded path
         # never allocates at step time.
         self._prefill_row_shard: AscendDSAPrefillRowShard | None = None
-        if self._prefill_shard_exchange_eligible:
+        if self._prefill_shard_exchange_eligible and _prefill_row_shard_hardware_supported():
             self.prefill_shard_qli_metadata_buffer = torch.zeros(
                 qli_metadata_buffer_size, dtype=torch.int32, device=self.device
             )
@@ -2116,7 +2124,8 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
             return None
         policy = get_indexer_prefill_row_shard_policy(self.model_config.hf_config.model_type)
         if (
-            policy is None
+            not _prefill_row_shard_hardware_supported()
+            or policy is None
             or self.compressor_ratio != 4
             or get_tensor_model_parallel_world_size() <= 1
             or parallel_config.prefill_context_parallel_size != 1
