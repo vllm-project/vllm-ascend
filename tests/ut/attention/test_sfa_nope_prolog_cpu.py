@@ -329,6 +329,7 @@ def test_prolog_preserves_cache_storage_slots_and_indexer_scales(state, storage_
         (192, 128, "no_metadata", False),
         (192, 128, "reuse_kernel", False),
         (192, 128, "capture", False),
+        (192, 128, "a2", True),
         (192, 128, "a5", False),
         (192, 128, "other_model", False),
         (192, 128, "missing_package", False),
@@ -353,9 +354,9 @@ def test_glm_prefill_prolog_dispatch(state, monkeypatch, dim, tokens, mode, use_
     state.profile.device_adaptor_family = "fp8_optimized" if mode == "a5" else "standard"
     load = state.wrapper["_load_glm_prefill_prolog"]
     flash = Mock()
-    glm = SimpleNamespace(flash_kda=Mock()) if mode == "missing_op" else SimpleNamespace(mla_prolog_v3=flash)
-    monkeypatch.setitem(sys.modules, "flashinfer.glm", None if mode == "missing_package" else glm)
-    hardware = SimpleNamespace(soc_model="Ascend910C")
+    glm_v5 = SimpleNamespace() if mode == "missing_op" else SimpleNamespace(mla_prolog=flash)
+    monkeypatch.setitem(sys.modules, "flashinfer.glm_v5", None if mode == "missing_package" else glm_v5)
+    hardware = SimpleNamespace(soc_model="Ascend910B" if mode == "a2" else "Ascend910C")
     monkeypatch.setitem(sys.modules, "flashinfer.runtime", SimpleNamespace(current_hardware=lambda: hardware))
     prepare = Mock(side_effect=RuntimeError("missing AOT") if mode == "missing_binary" else None)
     monkeypatch.setitem(sys.modules, "flashinfer.runtime.runner", SimpleNamespace(selected_runner=prepare))
@@ -401,7 +402,7 @@ def test_glm_prefill_prolog_dispatch(state, monkeypatch, dim, tokens, mode, use_
     selected.assert_called_once()
     assert selected.call_args.kwargs["kv_cache"] is pages and result[1].data_ptr() == query.data_ptr()
     if use_flashinfer:
-        kernel = "ascendc/glm/mla_prolog_v3/native/Ascend910C"
+        kernel = f"ascendc/glm_v5/mla_prolog/native/{hardware.soc_model}"
         prepare.assert_called_once_with(kernel, prepare=True)
         assert flash.call_args.kwargs["kernel_id"] == kernel
 

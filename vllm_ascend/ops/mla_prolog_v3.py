@@ -23,15 +23,15 @@ if TYPE_CHECKING:
 @cache
 def _load_glm_prefill_prolog() -> Callable | None:
     try:
-        from flashinfer.glm import mla_prolog_v3
+        from flashinfer.glm_v5 import mla_prolog
         from flashinfer.runtime import current_hardware
         from flashinfer.runtime.runner import selected_runner
 
-        kernel_id = f"ascendc/glm/mla_prolog_v3/native/{current_hardware().soc_model}"
+        kernel_id = f"ascendc/glm_v5/mla_prolog/native/{current_hardware().soc_model}"
         selected_runner(kernel_id, prepare=True)
-        return partial(mla_prolog_v3, kernel_id=kernel_id)
+        return partial(mla_prolog, kernel_id=kernel_id)
     except (ImportError, OSError, RuntimeError, ValueError, AttributeError, TypeError, KeyError) as exc:
-        logger.info_once("FlashInfer GLM MLA Prolog V3 unavailable, using torch_npu: %s", exc)
+        logger.info_once("FlashInfer GLM V5 MLA Prolog unavailable, using torch_npu: %s", exc)
         return None
 
 
