@@ -20,11 +20,15 @@ DRAFT_MODEL = "niannianxu/Qwen3.8-27B-LiLiCorr-block8-epoch0"
 NUM_SPECULATIVE_TOKENS = 7
 MAX_TOKENS = 128
 PADDED_MAX_TOKENS = 64
-# Qwen3.8-27B's 48 BF16 GDN layers accumulate recurrent-state drift between
-# single-token target decode and multi-token (q_len=8) speculative verify;
-# both eager and graph drafts can see ~0.56 logprob gap at token 41+.
-GREEDY_NEAR_TIE_LOGPROB_GAP = 0.75
-GREEDY_TOP_LOGPROBS = 5
+# Comparing single-token plain decode against multi-token (q_len=8) speculative
+# verify on Qwen3.8-27B's 48 BF16 GDN layers accumulates recurrent-state drift
+# past ~40 tokens (observed at token 41 across both eager and graph drafts).
+# Check a 32-token prefix against the plain target, and verify full-length
+# greedy parity (128 / 64 tokens) against the matched eager-draft baseline.
+GREEDY_PLAIN_VERIFY_TOKENS = 32
+GREEDY_PLAIN_NEAR_TIE_LOGPROB_GAP = 0.50
+GREEDY_NEAR_TIE_LOGPROB_GAP = 0.25
+GREEDY_TOP_LOGPROBS = 20
 
 
 class _BaseRunnerKwargs(TypedDict):
@@ -118,13 +122,13 @@ def greedy_reference(mrv2_environment):
         async_scheduling=True,
         compilation_config=GRAPH_COMPILATION_CONFIG,
     ) as runner:
-        for prompts, length in ((PROMPTS_SHORT, MAX_TOKENS), (PROMPTS_SHORT[:3], PADDED_MAX_TOKENS)):
+        for prompts in (PROMPTS_SHORT, PROMPTS_SHORT[:3]):
             outputs = runner.model.generate(
                 prompts,
                 SamplingParams(
                     temperature=0.0,
                     seed=0,
-                    max_tokens=length,
+                    max_tokens=GREEDY_PLAIN_VERIFY_TOKENS,
                     ignore_eos=True,
                     logprobs=GREEDY_TOP_LOGPROBS,
                 ),
@@ -213,8 +217,22 @@ def _run_lilicorr_case(
         total_counts = _read_acceptance_counts(runner.model.get_metrics())
 
     reference, padded_reference = greedy_reference
-    _check_outputs(outputs, reference, MAX_TOKENS, temperature)
-    _check_outputs(padded_outputs, padded_reference, PADDED_MAX_TOKENS, temperature)
+    _check_outputs(
+        outputs,
+        reference,
+        MAX_TOKENS,
+        temperature,
+        verify_prefix=GREEDY_PLAIN_VERIFY_TOKENS,
+        near_tie_gap=GREEDY_PLAIN_NEAR_TIE_LOGPROB_GAP,
+    )
+    _check_outputs(
+        padded_outputs,
+        padded_reference,
+        PADDED_MAX_TOKENS,
+        temperature,
+        verify_prefix=GREEDY_PLAIN_VERIFY_TOKENS,
+        near_tie_gap=GREEDY_PLAIN_NEAR_TIE_LOGPROB_GAP,
+    )
 
     first_drafts, first_accepted, first_per_pos = first_counts
     total_drafts, total_accepted, total_per_pos = total_counts
@@ -232,12 +250,15 @@ def _run_lilicorr_case(
         "initial_accepted_per_position": first_per_pos,
         "padded_acceptance_length": padded_accept,
         "padded_accepted_per_position": padded_per_pos,
+        "outputs": outputs,
+        "padded_outputs": padded_outputs,
     }
 
 
 def _record_case_properties(result: dict[str, Any], record_property) -> None:
     for key, value in result.items():
-        record_property(key, value)
+        if key not in ("outputs", "padded_outputs"):
+            record_property(key, value)
 
 
 @pytest.fixture(scope="module")
@@ -305,18 +326,31 @@ def test_qwen38_lilicorr_tp2(
     )
     _record_case_properties(result, record_property)
 
-    if draft_sample_method == "greedy" and not draft_enforce_eager:
+    if not draft_enforce_eager and temperature == 0.0:
         baseline_result = request.getfixturevalue("async_eager_draft_greedy_baseline")
-        for workload in ("initial", "padded"):
-            key = f"{workload}_acceptance_length"
-            actual = result[key]
-            baseline = baseline_result[key]
-            relative_error = abs(actual - baseline) / baseline
-            assert relative_error <= ACCEPTANCE_LENGTH_RTOL, (
-                f"{workload}: greedy graph acceptance length {actual:.3f} diverged from "
-                f"eager-draft baseline {baseline:.3f} (relative error {relative_error:.2%}, "
-                f"tolerance {ACCEPTANCE_LENGTH_RTOL:.0%})"
-            )
+        _check_outputs(
+            result["outputs"],
+            [output.outputs[0] for output in baseline_result["outputs"]],
+            MAX_TOKENS,
+            temperature,
+        )
+        _check_outputs(
+            result["padded_outputs"],
+            [output.outputs[0] for output in baseline_result["padded_outputs"]],
+            PADDED_MAX_TOKENS,
+            temperature,
+        )
+        if draft_sample_method == "greedy":
+            for workload in ("initial", "padded"):
+                key = f"{workload}_acceptance_length"
+                actual = result[key]
+                baseline = baseline_result[key]
+                relative_error = abs(actual - baseline) / baseline
+                assert relative_error <= ACCEPTANCE_LENGTH_RTOL, (
+                    f"{workload}: greedy graph acceptance length {actual:.3f} diverged from "
+                    f"eager-draft baseline {baseline:.3f} (relative error {relative_error:.2%}, "
+                    f"tolerance {ACCEPTANCE_LENGTH_RTOL:.0%})"
+                )
 
 
 def _read_acceptance_counts(metrics):
@@ -347,20 +381,31 @@ def _check_acceptance(num_drafts, num_accepted, accepted_per_pos, workload) -> f
     return 1 + num_accepted / num_drafts
 
 
-def _check_outputs(outputs, reference, length, temperature):
+def _check_outputs(
+    outputs,
+    reference,
+    length,
+    temperature,
+    *,
+    verify_prefix: int | None = None,
+    near_tie_gap: float = GREEDY_NEAR_TIE_LOGPROB_GAP,
+):
     assert all(output.finished and len(output.outputs) == 1 for output in outputs)
     tokens = [list(output.outputs[0].token_ids) for output in outputs]
     assert len(tokens) == len(reference)
     assert all(len(ids) == length for ids in tokens)
     if temperature == 0.0:
+        check_len = length if verify_prefix is None else min(length, verify_prefix)
         for request_idx, (actual_ids, baseline) in enumerate(zip(tokens, reference, strict=True)):
-            baseline_ids = list(baseline.token_ids[:length])
-            assert len(baseline_ids) == length
+            actual_prefix = actual_ids[:check_len]
+            baseline_prefix = list(baseline.token_ids[:check_len])
+            assert len(baseline_prefix) == check_len
             first_diff = next(
-                (i for i, (actual, expected) in enumerate(zip(actual_ids, baseline_ids)) if actual != expected), None
+                (i for i, (actual, expected) in enumerate(zip(actual_prefix, baseline_prefix)) if actual != expected),
+                None,
             )
             if first_diff is None:
-                assert actual_ids == baseline_ids
+                assert actual_prefix == baseline_prefix
                 continue
 
             # Different verify batch shapes can change a BF16 argmax near a
@@ -368,11 +413,11 @@ def _check_outputs(outputs, reference, length, temperature):
             # agree; later tokens have different autoregressive contexts.
             actual = outputs[request_idx].outputs[0]
             for side, completion, selected, alternative in (
-                ("baseline", baseline, baseline_ids[first_diff], actual_ids[first_diff]),
-                ("speculative", actual, actual_ids[first_diff], baseline_ids[first_diff]),
+                ("baseline", baseline, baseline_prefix[first_diff], actual_prefix[first_diff]),
+                ("speculative", actual, actual_prefix[first_diff], baseline_prefix[first_diff]),
             ):
                 assert completion.logprobs is not None
-                assert len(completion.logprobs) >= length
+                assert len(completion.logprobs) >= check_len
                 scores = completion.logprobs[first_diff]
                 assert selected in scores
                 assert alternative in scores, (
@@ -380,7 +425,7 @@ def _check_outputs(outputs, reference, length, temperature):
                     f"alternative token {alternative} is outside top {GREEDY_TOP_LOGPROBS}"
                 )
                 gap = scores[selected].logprob - scores[alternative].logprob
-                assert -1e-5 <= gap <= GREEDY_NEAR_TIE_LOGPROB_GAP, (
+                assert -1e-5 <= gap <= near_tie_gap, (
                     f"request {request_idx}, token {first_diff}, {side}: logprob gap {gap:.4f} "
-                    f"exceeds near-tie bound {GREEDY_NEAR_TIE_LOGPROB_GAP}"
+                    f"exceeds near-tie bound {near_tie_gap}"
                 )
