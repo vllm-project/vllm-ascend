@@ -1,0 +1,8 @@
+pr: 29489
+entries:
+  - category: performance
+    text: >-
+      HY4 Flash eager decode on Ascend 950DT avoids waiting for sequence lengths
+      on the CPU and batches IndexPool and sliding-window cache reads. After
+      draft rejection, masked padding can change floating-point rounding and
+      which draft tokens are accepted.
