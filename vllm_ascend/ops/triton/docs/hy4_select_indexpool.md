@@ -33,7 +33,7 @@ The table groups parameters shared by the interfaces above; a parameter belongs 
 
 ## Constraints
 
-Production fixed geometry is 16 heads, D=128, ratio=4 and budget=511. Native batch/query support is constrained by the wrapper and caller tiling; do not infer unrestricted B/Q support from the tensor dimensions. BF16 and quantized pages use distinct native paths and scale requirements. Partial groups are masked before top-k and expanded afterward. Unsupported native eligibility retains the existing caller path. Selection state must match the same geometry and device inputs used at replay.
+Production fixed geometry is 16 heads, D=128, ratio=4 and budget=511. The A5 paged FP8 sparse Decode path with six queries uses [batched BF16 scoring with FP32 ranking](hy4_indexpool_scores.md) for 9–32 requests, with no split at eight. Other shapes retain the original routing. Native batch/query support is constrained by the wrapper and caller; do not infer unrestricted B/Q support from the tensor dimensions. BF16 and quantized pages use distinct native paths and scale requirements. Partial groups are masked before top-k and expanded afterward. Unsupported native eligibility retains the existing caller path. Selection state must match the same geometry and device inputs used at replay.
 
 ### JIT specialization and graph lifetime
 
@@ -55,12 +55,12 @@ There is no new standalone warmup registration in this file. Use the same public
 ## Origin and Differences
 
 - **Origin**: The existing HY4 adaptation split from #24524 and the retained target operator implementation described in [the integration overview](hy4_flash_cache.md). Upstream HY4 reference mathematics are reused where imported by the source; internal helpers and CANN composition remain Ascend-specific.
-- **Differences**: The interfaces and constraints above describe the existing implementation, not a replacement kernel. This patch changes documentation only. No arithmetic, dispatch guard, allocation, JIT key, launch option, dtype, mutation or output layout is changed.
+- **Differences**: The C8 expansion also accepts preordered logical group IDs from batched Triton scoring.
 - **Temporary override/removal**: N/A; these model-owned wrappers are not entries replacing an upstream Triton symbol. Follow the model integration retirement plan if a matching upstream implementation becomes reusable.
 
 ## Test Cases
 
-The existing [NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_select_indexpool.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons; floating arithmetic uses that test's independent reference and explicit tolerance. This documentation patch does not add or claim a new hardware run.
+The existing [NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_select_indexpool.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons; floating arithmetic uses that test's independent reference and explicit tolerance. A5 validation of the batched path is pending.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_select_indexpool.py
@@ -72,4 +72,4 @@ Host/model regression entry:
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/models/test_hy_v4_flash.py
 ```
 
-Model accuracy, throughput and ITL: N/A for this documentation change. Operator/CPU checks do not establish an end-to-end score or a performance improvement. Retained integration evidence and its scope are described in [the overview](hy4_flash_cache.md).
+Operator/CPU checks do not establish an end-to-end score or a performance improvement. Retained integration evidence and its scope are described in [the overview](hy4_flash_cache.md).

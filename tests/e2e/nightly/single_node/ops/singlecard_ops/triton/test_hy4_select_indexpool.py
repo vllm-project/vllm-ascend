@@ -276,3 +276,255 @@ def test_graph_replay_seeds_only_imported_history_before_decode_tail():
             if row == incoming:
                 expected[:groups] = keys.cpu()[:groups]
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("batch,block_size", [(2, 64), (4, 128), (8, 64), (8, 128), (9, 64), (16, 128), (32, 128)])
+@torch.inference_mode()
+def test_c8_batched_tail_matches_ordered_writes_on_graph_replay(batch, block_size):
+    """Shared physical groups must have the same last writer in both caches."""
+    page = block_size // 4
+    table = torch.zeros(batch, 3, dtype=torch.int32, device="npu")[:, :2]
+    keys = torch.randn(batch, 2, 128, device="npu")
+    first = torch.full((batch,), page - 1, dtype=torch.long, device="npu")
+    end = first + 2
+    cache = torch.zeros(2 * batch * block_size, 1000, dtype=torch.uint8, device="npu")
+    pages = torch.zeros(2 * batch, page, 1, 128, dtype=torch.float8_e4m3fn, device="npu")
+    scales = torch.ones(2 * batch, page, 1, device="npu")
+
+    def update():
+        pool_cache_ops.write_c8_tail(cache, pages, scales, table, keys, first, end, block_size)
+
+    update()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        update()
+    for offset in (0, 1):
+        ids = torch.arange(2 * batch, dtype=torch.int32).view(batch, 2).roll(offset, 0)
+        ids[::2, 0] = ids[0, 0].item()
+        ids[1::2, 1] = ids[1, 1].item()
+        table.copy_(ids)
+        keys.normal_()
+        end.copy_(first + 2 - torch.arange(batch, device="npu") % 3)
+        cache.zero_()
+        pages.view(torch.uint8).zero_()
+        scales.fill_(1)
+        ref_cache, ref_pages, ref_scales = cache.clone(), pages.clone(), scales.clone()
+        for i in range(batch):
+            pool_cache_ops.copy_pool_keys(
+                ref_cache,
+                table[i],
+                keys[i],
+                first[i],
+                block_size,
+                4,
+                write=True,
+                end_group=end[i],
+                c8_pages=(ref_pages, ref_scales),
+            )
+        graph.replay()
+        assert torch.equal(cache.cpu(), ref_cache.cpu())
+        assert torch.equal(pages.view(torch.uint8).cpu(), ref_pages.view(torch.uint8).cpu())
+        assert torch.equal(scales.cpu(), ref_scales.cpu())
+
+
+@pytest.mark.parametrize("batch,block", [(9, 64), (16, 128), (32, 128)])
+@torch.inference_mode()
+def test_batched_pool_graph_matches_b1_and_stable_ties(batch, block):
+    from vllm_ascend.ops.triton.hy_v4_flash.indexpool_scores import select_batched_pool
+
+    groups = 2112
+    page = block // 4
+    rng = torch.Generator().manual_seed(78)
+    keys = torch.randn(batch * groups, 128, generator=rng).bfloat16()
+    cache = torch.zeros(batch * groups * 4, 500, dtype=torch.bfloat16)
+    cache[:, -32:] = keys.view(-1, 32)
+    cache = cache.view(torch.uint8).npu()
+    ids = torch.randperm(batch * groups // page, generator=rng).int().view(batch, -1)
+    table = ids.npu()
+    q = torch.randn(batch * 6, 16, 128, generator=rng).bfloat16().npu()
+    weights = torch.rand(batch * 6, 16, generator=rng).npu()
+    pos = torch.arange(batch)[:, None] + torch.arange(6) + 8200
+    pos[0] = -1
+    pos[1] = torch.arange(2044, 2050)
+    visible = pos.npu()
+
+    def run():
+        return select_batched_pool(q, weights, cache, table, visible, block, groups)
+
+    run()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        actual = run()
+    for tied in (False, True):
+        if tied:
+            weights.zero_()
+            pos[2, -2:] = -1
+            visible.copy_(pos)
+            ids = ids.flip(1)
+            table.copy_(ids)
+        graph.replay()
+        result = actual.cpu()
+        for i in range(batch):
+            dense = torch.arange(2048).expand(6, -1)
+            dense = dense.masked_fill(dense > pos[i, :, None], -1)
+            if tied:
+                tail = pos[i, :, None] // 4 * 4 + torch.arange(4)
+                sparse = torch.cat((dense[:, :2044], tail.masked_fill(tail > pos[i, :, None], -1)), 1)
+            else:
+                pool = keys.view(-1, page, 128)[ids[i].long()].reshape(groups, 128).npu()
+                rows = slice(i * 6, i * 6 + 6)
+                sparse = attention_ops.native_indexpool_select(
+                    q[rows], weights[rows], pool, visible[i], fuse_postprocess=True
+                ).cpu()
+            expected = torch.where((pos[i] // 4 > 511)[:, None], sparse, dense)
+            torch.testing.assert_close(result[i], expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("block", [64, 128])
+def test_read_c8_tail_cross_page(block):
+    cache = torch.randint(-10000, 10000, (3 * block, 250), dtype=torch.int32)
+    table = torch.tensor([[2, 0], [1, 2], [-1, -1]], dtype=torch.int32)
+    first = torch.full((3,), block // 4 - 1)
+    end = first + torch.tensor([2, 1, 0])
+    keys, coords = pool_cache_ops.read_c8_tail(
+        cache.view(torch.uint8).npu(), table.npu(), first.npu(), end.npu(), block, 656, 2
+    )
+    rows = torch.cat((cache[-4:], cache[:4], cache[2 * block - 4 : 2 * block], torch.zeros_like(cache[:12])))
+    assert torch.equal(keys.cpu().view(torch.int32), rows[:, 164:228])
+    assert torch.equal(coords.T.contiguous().cpu().view(torch.int32), rows[:, 228:234])
+
+
+@torch.inference_mode()
+def test_c8_graph_seed_refreshes_codes_and_scales_only_on_admission():
+    cache = torch.zeros(4 * 128, 1000, device="npu", dtype=torch.uint8)
+    table = torch.tensor([[3, 1], [2, 0]], dtype=torch.int32, device="npu")
+    for row in range(2):
+        keys = torch.randn(64, 128, device="npu") * (row + 1)
+        pool_cache_ops.copy_pool_keys(cache, table[row], keys, 0, 128, 4, write=True)
+    pages = torch.zeros(4, 32, 1, 128, dtype=torch.float8_e4m3fn, device="npu")
+    scales = torch.ones(4, 32, 1, device="npu")
+    flags = torch.tensor([1, 0], dtype=torch.int32, device="npu")
+    lengths = torch.tensor([151, 242], dtype=torch.int64, device="npu")
+
+    def seed():
+        pool_cache_ops.seed_history(cache, pages, table, lengths, flags, 128, 6, 4, scales=scales)
+
+    seed()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        seed()
+    for i, length in enumerate((151, 242)):
+        flags.copy_(torch.tensor([1 - i, i], dtype=torch.int32))
+        pages.view(torch.uint8).zero_()
+        scales.fill_(1)
+        expected, reference = pages.clone(), scales.clone()
+        pool_cache_ops.refresh_pages(cache, expected, table[i], 128, length - 6, scales=reference)
+        graph.replay()
+        assert torch.equal(pages.view(torch.uint8).cpu(), expected.view(torch.uint8).cpu())
+        assert torch.equal(scales.cpu(), reference.cpu())
+
+
+@pytest.mark.parametrize("batch,block", [(2, 64), (4, 128), (8, 64), (8, 128), (16, 128), (32, 128)])
+@torch.inference_mode()
+def test_c8_fused_history_tail_replay(batch, block):
+    """Replay changed lengths, refresh masks and strided shared tables against separate launches."""
+    ids = torch.arange(batch * 4, dtype=torch.int32).view(batch, 4)
+    ids[:, 0] = 0
+    tables = ids.npu()[:, :3]
+    cache = torch.randn(batch * 4 * block, 500, dtype=torch.bfloat16).view(torch.uint8).npu()
+    pages = torch.zeros(batch * 4, block // 4, 1, 128, dtype=torch.float8_e4m3fn, device="npu")
+    scales = torch.ones(batch * 4, block // 4, 1, device="npu")
+    lengths = torch.zeros(batch, dtype=torch.int32, device="npu")
+    flags = torch.zeros_like(lengths)
+    first, end = torch.empty_like(lengths), torch.empty_like(lengths)
+
+    def fused():
+        return pool_cache_ops.read_c8_tail(
+            cache, tables, first, end, block, 656, 2, lengths=lengths, flags=flags, pages=pages, scales=scales
+        )
+
+    fused()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        raw, coords = fused()
+    for step in range(3):
+        offsets = torch.arange(batch, dtype=torch.int32)
+        lengths.copy_(torch.where(offsets == step, 0, 2 * block + 3 + offsets % 5))
+        flags.copy_((offsets + step) % 2 if step else torch.zeros_like(offsets))
+        tables.copy_(ids.roll(step, 0)[:, :3])
+        pages.view(torch.uint8).zero_()
+        scales.fill_(1)
+        ref_pages, ref_scales = pages.clone(), scales.clone()
+        start = (lengths - 6).clamp_min(0) // 4
+        stop = lengths // 4
+        pool_cache_ops.seed_history(cache, ref_pages, tables, lengths, flags, block, 6, 4, scales=ref_scales)
+        expected, positions = pool_cache_ops.read_c8_tail(cache, tables, start, stop, block, 656, 2)
+        graph.replay()
+        for actual, ref in (
+            (first, start),
+            (end, stop),
+            (raw, expected),
+            (coords, positions),
+            (pages, ref_pages),
+            (scales, ref_scales),
+        ):
+            assert torch.equal(actual.contiguous().view(torch.uint8).cpu(), ref.contiguous().view(torch.uint8).cpu())
+
+
+@torch.inference_mode()
+def test_b8_fused_c8_update_matches_sequential_topk():
+    """Check selection after a mixture of shared history, new tails and warm requests."""
+    from vllm_ascend.ops.triton.hy_v4_flash import pool_norm
+
+    batch, block, blocks = 8, 128, 20
+    table = torch.arange(batch * blocks, dtype=torch.int32).reshape(batch, blocks)
+    table[:, :4] = table[0, :4].clone()
+    table = table.npu()
+    cache = torch.randn(batch * blocks * block, 500, dtype=torch.bfloat16).view(torch.uint8).npu()
+    pages = torch.zeros(batch * blocks, block // 4, 1, 128, dtype=torch.float8_e4m3fn, device="npu")
+    scales = torch.ones(batch * blocks, block // 4, 1, device="npu")
+    lengths = torch.arange(2304, 2304 + batch, dtype=torch.int64, device="npu")
+    flags = torch.ones(batch, dtype=torch.int32, device="npu")
+    projection = torch.randn(256, 128, device="npu")
+    ape = torch.randn(4, 128, device="npu")
+    gamma = torch.ones(128, device="npu")
+    query = torch.randn(batch * 6, 16, 128, dtype=torch.bfloat16, device="npu")
+    weights = torch.randn(batch, 6, 16, device="npu")
+    visible = lengths[:, None] - 6 + torch.arange(6, device="npu")
+
+    def encode(raw):
+        return pool_norm.pool_norm(raw.reshape(-1, 4, 128), projection, ape, gamma, 1e-6).reshape(batch, 2, 128)
+
+    def select(data, scale):
+        return select_indexpool_ops.select_pages(
+            query, weights, data, table, visible, blocks * block // 4, scales=scale
+        )
+
+    ref_cache, ref_pages, ref_scales = cache.clone(), pages.clone(), scales.clone()
+    first, end = (lengths - 6) // 4, lengths // 4
+    pool_cache_ops.seed_history(ref_cache, ref_pages, table, lengths, flags, block, 6, 4, scales=ref_scales)
+    history = first[:, None] * 4 + torch.arange(8, device="npu")
+    history.masked_fill_(history >= end[:, None] * 4, 0)
+    slots = table.long().gather(1, history // block) * block + history % block
+    ref_keys = encode(ref_cache.index_select(0, slots.flatten())[:, 656:912].contiguous().view(torch.bfloat16))
+    for i in range(batch):
+        pool_cache_ops.copy_pool_keys(
+            ref_cache,
+            table[i],
+            ref_keys[i],
+            first[i],
+            block,
+            4,
+            write=True,
+            end_group=end[i],
+            c8_pages=(ref_pages, ref_scales),
+        )
+    start, stop = torch.empty_like(lengths), torch.empty_like(lengths)
+    raw, _ = pool_cache_ops.read_c8_tail(
+        cache, table, start, stop, block, 656, 2, lengths=lengths, flags=flags, pages=pages, scales=scales
+    )
+    pool_cache_ops.write_c8_tail(cache, pages, scales, table, encode(raw), start, stop, block)
+    assert torch.equal(cache.cpu(), ref_cache.cpu())
+    assert torch.equal(pages.view(torch.uint8).cpu(), ref_pages.view(torch.uint8).cpu())
+    assert torch.equal(scales.cpu(), ref_scales.cpu())
+    assert torch.equal(select(pages, scales).cpu(), select(ref_pages, ref_scales).cpu())
