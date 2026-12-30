@@ -140,6 +140,7 @@ def test_preempt_offload_connector_scheduler_methods_forward():
 
     manager = _make_kv_cache_manager()
     connector.bind_kv_cache_manager(manager)
+    assert connector._kv_cache_manager is manager
     scheduler_manager.bind_kv_cache_manager.assert_called_once_with(manager)
     assert connector.supports_divergent_local_hybrid_hits is True
     assert connector.get_num_new_matched_tokens(request, 4) == (8, True)
@@ -509,7 +510,15 @@ def test_preempt_offload_bound_manager_preserves_hash_and_refcount(monkeypatch, 
     connector.bind_kv_cache_manager(manager)
 
     bound = connector.scheduler_manager._kv_cache_manager
-    assert bound is not None
+    has_public_api = all(
+        callable(getattr(KVCacheManager, name, None))
+        for name in ("get_block_hash_info", "touch_block_ids", "free_block_ids")
+    )
+    if missing_api is None and has_public_api:
+        assert bound is manager
+    else:
+        assert isinstance(bound, preempt_manager._LegacyBlockAccess)
+
     info = bound.get_block_hash_info(block.block_id)
     assert info.block_hash == block.block_hash
     assert info.num_tokens == 32
