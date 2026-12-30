@@ -901,6 +901,8 @@ class AscendConfig:
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
+    # Opt in because aligning 96 INT8 codes and six FP32 scales costs 8 extra bytes per row.
+    enable_packed_int8_engram: bool = Field(default=False, strict=True)
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.
@@ -1067,6 +1069,18 @@ class AscendConfig:
                 raise ValueError("shared_engram requires --shutdown-timeout > 0 to retire reader leases")
             os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "120")
         engram_config = getattr(vc, "engram_config", None)
+        if self.enable_packed_int8_engram:
+            # Keep Triton initialization out of the config import path.
+            from vllm.triton_utils import HAS_TRITON
+
+            if not is_950() or not HAS_TRITON:
+                raise ValueError("enable_packed_int8_engram requires Ascend 950 and Triton")
+            if not engram_config or not engram_config.cpu_offload or shared_config is not None:
+                raise ValueError("enable_packed_int8_engram requires local Engram CPU offload")
+            if vc.parallel_config.tensor_parallel_size != 1 or vc.load_config.load_format == "dummy":
+                raise ValueError("enable_packed_int8_engram requires TP=1 and checkpoint loading")
+            if vc.kv_transfer_config is not None and vc.kv_transfer_config.kv_role != "kv_consumer":
+                raise ValueError("enable_packed_int8_engram requires colocated serving or a decode consumer")
         if isinstance(shared_config, SharedEngramConfig) and shared_config.backend == "a3":
             if not engram_config or not engram_config.cpu_offload:
                 raise ValueError("shared_engram requires Engram cpu_offload")

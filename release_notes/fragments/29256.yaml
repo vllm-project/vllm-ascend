@@ -1,0 +1,10 @@
+pr: 29256
+entries:
+  - category: performance
+    text: >-
+      HY4 Flash can pack CPU-offloaded INT8 G16 Engram rows with
+      `--additional-config '{"enable_packed_int8_engram":true}'` (off by default).
+      In one decode-only run with simulated prefill and speculative acceptance on
+      eight Ascend 950DT NPUs (DP8, TP1, 133,141 input and 1,024 output tokens,
+      concurrency 64), throughput rose from 7.69 to 8.08 requests/s (+5.03%).
+      Shared host memory for the tables grew from 73.76 to 78.68 GiB.

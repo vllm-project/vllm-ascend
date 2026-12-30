@@ -30,6 +30,7 @@ from vllm.models.hy_v4_flash.common.engram import FlashNgramHashState as Upstrea
 from vllm.models.hy_v4_flash.common.engram import head_range
 from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
 from vllm_ascend.ops.triton.hy_v4_flash import engram_lookup as engram_lookup_ops
@@ -518,7 +519,16 @@ class PageableEngramBuffer:
 
 class FlashEmbedding(nn.Module):
     def __init__(
-        self, sizes, dim, dtype, cpu_offload, dp_shared_memory=False, *, map_host_weight=False, map_decode_bf16=False
+        self,
+        sizes,
+        dim,
+        dtype,
+        cpu_offload,
+        dp_shared_memory=False,
+        *,
+        map_host_weight=False,
+        map_decode_bf16=False,
+        pack_int8_rows: bool = False,
     ):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -533,6 +543,19 @@ class FlashEmbedding(nn.Module):
         self._host_buffers = {}
         self.map_host_weight = map_host_weight
         self.map_decode_bf16 = map_decode_bf16
+        # The packed kernels read complete 16-head, 96-channel rows on one TP rank.
+        # Check the checkpoint dtype and scale group as each leaf arrives.
+        self._want_pack128 = (
+            pack_int8_rows
+            and cpu_offload
+            and map_decode_bf16
+            and self.tp_size == 1
+            and dim == 96
+            and self.head_start == self.vocab_start == 0
+            and self.head_end == len(sizes) == 16
+            and self.vocab_end > 0
+            and dtype in (None, torch.int8)
+        )
         if dp_shared_memory:
             if not cpu_offload:
                 raise ValueError("Flash Engram dp_shared_memory requires CPU offload")
@@ -570,11 +593,58 @@ class FlashEmbedding(nn.Module):
                 set_weight_attrs(parameter, {"weight_loader": self._load_shard})
 
     def _allocate_storage(self, shape, dtype, leaf):
+        if self._want_pack128 and shape[0]:
+            rows = self.vocab_end
+            eligible = (leaf == "weight" and dtype == torch.int8 and shape == (rows, 96)) or (
+                leaf == "scale" and dtype == torch.float32 and shape == (rows, 6)
+            )
+            if eligible:
+                if "packed128" not in self._host_buffers:
+                    # One registration for both strided checkpoint views. New shared
+                    # memory is zero-filled, and only the DP owner writes its leaves.
+                    self._allocate_standard_storage((rows, 128), torch.int8, "packed128")
+                packed = self._host_buffers.get("packed128")
+                if packed is not None:
+                    if leaf == "weight":
+                        return packed.tensor[:, :96]
+                    return packed.tensor[:, 96:120].view(torch.float32)
+            # A weight-first checkpoint can reveal a different group size
+            # when the scale arrives. Move the first leaf before graph capture.
+            self._want_pack128 = False
+            if "packed128" in self._host_buffers:
+                self._unpack_first_leaf()
+        return self._allocate_standard_storage(shape, dtype, leaf)
+
+    def _unpack_first_leaf(self):
+        for key in ("weight", "scale"):
+            parameter = getattr(self.embedding, key, None)
+            if parameter is not None and parameter.numel():
+                standard = self._allocate_standard_storage(tuple(parameter.shape), parameter.dtype, key)
+                self._copy_shared_weight(standard, parameter.detach())
+                parameter.data = standard
+        error = None
+        try:
+            self._host_buffers["packed128"].close()
+        except RuntimeError as exc:
+            if self._shared_group is None:
+                raise
+            error = str(exc)
+        # All ranks must finish unregistering before any enters the next
+        # shared allocation. Keep failed mappings owned for cleanup retries.
+        if self._shared_group is not None:
+            self._check_shared_load(error)
+        del self._host_buffers["packed128"]
+        if "_host_packed128_ptrs" in self._buffers:
+            delattr(self, "_host_packed128_ptrs")
+
+    def _allocate_standard_storage(self, shape, dtype, leaf):
         buffer: Any
         map_int8 = (self.map_host_weight or self.map_decode_bf16) and (
             (leaf == "weight" and dtype == torch.int8) or leaf == "scale"
         )
-        read_only = map_int8 or (self.map_decode_bf16 and leaf == "weight" and dtype == torch.bfloat16)
+        read_only = (
+            leaf == "packed128" or map_int8 or (self.map_decode_bf16 and leaf == "weight" and dtype == torch.bfloat16)
+        )
         map_prefill_weight = self.map_host_weight and dtype != torch.int8 and leaf != "scale"
         map_weight = map_prefill_weight or read_only
         if self._shared_group is not None and shape[0]:
@@ -616,10 +686,15 @@ class FlashEmbedding(nn.Module):
                 # Never hide its cleanup-error subclass or unrelated failures.
                 if type(exc) is not RuntimeError or not str(exc).startswith("aclrtHostRegisterV2 failed: rc=507899 "):
                     raise
+                if leaf == "packed128":
+                    # Retry through the existing per-leaf registration and CPU fallback.
+                    return None
                 self.map_host_weight = False
                 logger.warning("HYV4 Engram host registration unsupported; retaining CPU gather: %s", exc)
             else:
                 self._host_buffers[leaf] = buffer
+                if leaf == "packed128":
+                    buffer.tensor[:, 120:].zero_()
                 return buffer.tensor
         parameter = getattr(self.embedding, leaf, None)
         storage = {"device": parameter.device} if parameter is not None else {}
@@ -641,9 +716,12 @@ class FlashEmbedding(nn.Module):
                 default_weight_loader(parameter, shard)
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
+        self._check_shared_load(error)
+
+    def _check_shared_load(self, error):
+        group = self._shared_group
         errors = [None] * group.world_size
-        # Publish the one writer's completed copy (or error) before either DP
-        # replica can look up its own tokens from the shared CPU table.
+        # Publish completion or failure before any DP rank uses the shared table.
         dist.all_gather_object(errors, error, group=group.cpu_group)
         if any(errors):
             raise RuntimeError(f"Flash Engram shared table loading failed: {errors}")
@@ -651,8 +729,13 @@ class FlashEmbedding(nn.Module):
     def close_host_offload(self):
         for leaf, buffer in tuple(self._host_buffers.items()):
             buffer.close()
-            parameter = getattr(self.embedding, leaf)
-            parameter.data = torch.empty(0, dtype=parameter.dtype, device="cpu")
+            # After successful unregister, detach both strided views. On
+            # failure the owner and views stay intact so cleanup is retryable.
+            fields = ("weight", "scale") if leaf == "packed128" else (leaf,)
+            for field in fields:
+                parameter = getattr(self.embedding, field, None)
+                if parameter is not None:
+                    parameter.data = torch.empty(0, dtype=parameter.dtype, device="cpu")
             name = f"_host_{leaf}_ptrs"
             if name in self._buffers:
                 delattr(self, name)
@@ -735,6 +818,13 @@ class FlashEmbedding(nn.Module):
         return (codes * scales).flatten(-2)
 
     def _prefetch_int8(self, hashes, *, out=None):
+        packed = self._host_buffers.get("packed128")
+        if hashes.device.type == "npu" and packed is not None:
+            if self.scale_group != 16 or self.embedding.scale is None or self.embedding.weight.numel() == 0:
+                raise ValueError("Incomplete HY4 packed128 INT8G16 weight or scale")
+            return engram_lookup_ops.gather_engram_rows_packed128(
+                hashes, packed.ptrs, self.vocab_end, chunk_rows=CHUNK_ROWS, out=out
+            )
         weight: Any = self._host_buffers.get("weight")
         scale: Any = self._host_buffers.get("scale")
         if (
@@ -823,7 +913,10 @@ class FlashEmbedding(nn.Module):
     def forward(self, hashes):
         # Eager serving also has stable table mappings; it does not need graph
         # capture to consume the same mapped BF16/FP8 row-gather wrapper.
-        if hashes.device.type == "npu" and getattr(self._host_buffers.get("weight"), "ptrs", None) is not None:
+        if hashes.device.type == "npu" and (
+            getattr(self._host_buffers.get("weight"), "ptrs", None) is not None
+            or (self.int8 and "packed128" in self._host_buffers)
+        ):
             return self.prefetch_rows(hashes)
         rows, flat_local = self.gather_rows(hashes)
         if self.int8:
@@ -867,6 +960,7 @@ class FlashEngram(nn.Module):
             storage.dp_shared_memory,
             map_host_weight=storage.cpu_offload and HAS_TRITON and is_950() and uses_prefill_ops(vllm_config),
             map_decode_bf16=map_decode_bf16,
+            pack_int8_rows=map_decode_bf16 and get_ascend_config().enable_packed_int8_engram,
         )
         self.hidden_size, self.hc_mult = config.hidden_size, config.hc_mult
         self._use_small_aiv = HAS_TRITON and is_950() and uses_prefill_ops(vllm_config)
@@ -1209,6 +1303,8 @@ def has_decode_engram_mapping(embedding):
     if not getattr(embedding, "int8", False) or not getattr(embedding, "map_decode_bf16", False):
         return False
     buffers = embedding._host_buffers
+    if "packed128" in buffers:
+        return embedding.scale_group == 16 and getattr(buffers["packed128"], "ptrs", None) is not None
     return all(getattr(buffers.get(leaf), "ptrs", None) is not None for leaf in ("weight", "scale"))
 
 
@@ -1470,6 +1566,24 @@ class FlashModelState(AscendModelState):
     def _prepare_engram_rows(self, hashes, rows, *, use_uva, packed_hashes=None):
         embeddings = self._engram_embeddings
         if use_uva and rows:
+            if (
+                len(embeddings) == NUM_LAYERS
+                and all(
+                    getattr(e, "int8", False)
+                    and getattr(e, "scale_group", None) == 16
+                    and "packed128" in e._host_buffers
+                    for e in embeddings
+                )
+                and engram_lookup_ops.try_gather_decode_engram_rows_packed128(
+                    hashes,
+                    tuple(e._host_buffers["packed128"].ptrs for e in embeddings),
+                    tuple(e.vocab_end for e in embeddings),
+                    rows,
+                    chunk_rows=CHUNK_ROWS,
+                )
+            ):
+                logger.info_once("HY4 Decode uses fused four-layer packed128 INT8G16 Engram UVA lookup")
+                return
             if (
                 len(embeddings) == NUM_LAYERS
                 and all(

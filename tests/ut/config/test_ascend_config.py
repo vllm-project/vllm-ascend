@@ -3267,6 +3267,21 @@ class TestKVPPConfig(TestBase):
 
 
 class TestEngramSharedMemoryDefaults(TestBase):
+    @patch("vllm_ascend.ascend_config.is_950", return_value=True)
+    @patch("vllm.triton_utils.HAS_TRITON", True)
+    def test_packed_int8_engram_requires_local_cpu_offload(self, _is_950):
+        from vllm.config import EngramConfig
+
+        vc = VllmConfig(device_config=DeviceConfig(device="cpu"))
+        vc.engram_config = EngramConfig(cpu_offload=True)
+        config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), enable_packed_int8_engram=True)
+        config.derive_and_validate(vc)
+        vc.engram_config = None
+        with self.assertRaisesRegex(ValueError, "requires local Engram CPU offload"):
+            config.derive_and_validate(vc)
+        with self.assertRaises(ValidationError):
+            AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), enable_packed_int8_engram="false")
+
     def test_deepseek_cpu_tables_require_sharing_with_dp_or_pcp(self):
         from vllm.config import EngramConfig
 

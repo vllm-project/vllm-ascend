@@ -2036,6 +2036,64 @@ def test_int8_storage_loads_group_scales_and_matches_cpu_lookup(monkeypatch):
     torch.testing.assert_close(embedding.prefetch_rows(hashes), expected.view(3, 1, 4), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("scale_first", [False, True])
+@pytest.mark.parametrize("group_size", [16, 32])
+def test_shared_int8_row_packing_and_fallback(shared_embedding, monkeypatch, scale_first, group_size):
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_world_size", lambda: 1)
+    embedding = engram.FlashEmbedding([1] * 16, 96, None, True, True, map_decode_bf16=True, pack_int8_rows=True)
+    codes = torch.arange(16 * 96).view(16, 96).to(torch.int8)
+    scales = torch.arange(1, 16 * (96 // group_size) + 1).view(16, -1).float() / 8
+    leaves = [("weight", codes), ("scale", scales)]
+    if scale_first:
+        leaves.reverse()
+    embedding.load_weight(*leaves[0])
+    initial_pack = embedding._host_buffers.get("packed128")
+    embedding.load_weight(*leaves[1])
+
+    table = embedding.embedding
+    if group_size == 16:
+        assert set(embedding._host_buffers) == {"packed128"}
+        packed = embedding._host_buffers["packed128"].tensor
+        assert packed.shape == (16, 128)
+        assert table.weight.data_ptr() == packed.data_ptr() and table.weight.stride() == (128, 1)
+        assert table.scale.data_ptr() == packed.data_ptr() + 96 and table.scale.stride() == (32, 1)
+        # A reader must attach to the same backing without overwriting the owner.
+        shared_embedding.rank_in_group = 1
+        reader = engram.FlashEmbedding([1] * 16, 96, None, True, True, map_decode_bf16=True, pack_int8_rows=True)
+        reader.load_weight("weight", torch.zeros_like(codes))
+        reader.load_weight("scale", torch.zeros_like(scales))
+        assert reader.embedding.weight.data_ptr() == table.weight.data_ptr()
+        reader.close_host_offload()
+    else:
+        # The group size can be unknown until after the weight has been copied.
+        assert set(embedding._host_buffers) == {"weight", "scale"}
+        assert table.weight.is_contiguous() and table.scale.is_contiguous()
+        if initial_pack is not None:
+            assert initial_pack.closed
+    expected = codes.float() * scales.repeat_interleave(group_size, dim=1)
+    torch.testing.assert_close(embedding.prefetch_rows(torch.arange(16)[None]), expected[None], rtol=0, atol=0)
+
+    owners = tuple(embedding._host_buffers.values())
+    embedding.close_host_offload()
+    assert all(owner.closed for owner in owners) and not embedding._host_buffers
+    assert table.weight.numel() == table.scale.numel() == 0
+
+
+def test_shared_int8_group_change_propagates_unregister_failure(shared_embedding, monkeypatch):
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_world_size", lambda: 1)
+    embedding = engram.FlashEmbedding([1] * 16, 96, None, True, True, map_decode_bf16=True, pack_int8_rows=True)
+    embedding.load_weight("weight", torch.ones(16, 96, dtype=torch.int8))
+    owner = embedding._host_buffers["packed128"]
+    with (
+        patch.object(owner, "close", side_effect=RuntimeError("unregister failed")),
+        pytest.raises(RuntimeError, match="shared table loading failed.*unregister failed"),
+    ):
+        embedding.load_weight("scale", torch.ones(16, 3))
+    assert embedding._host_buffers["packed128"] is owner
+    embedding.close_host_offload()
+    assert owner.closed
+
+
 def test_dummy_graph_inputs_clear_replayed_rows_without_reallocating():
     state = engram.FlashModelState.__new__(engram.FlashModelState)
     state.model = SimpleNamespace(token_lookback_depth=2)

@@ -212,6 +212,136 @@ def _decode_four_int8_rows(
     )
 
 
+@triton.jit
+def _read_packed128_rows(ptrs, ids, output, end, count, CHUNK: tl.constexpr, CORES: tl.constexpr, ROWS: tl.constexpr):
+    # Each mapped row has 24 words of INT8 codes, six unmodified FP32 scales,
+    # and two padding words. The low byte of each word is the first channel.
+    lane = tl.arange(0, 32)
+    col = tl.arange(0, 128)
+    for tile in range(tl.program_id(0), tl.cdiv(count, ROWS), CORES):
+        for i in tl.static_range(ROWS):
+            row = tile * ROWS + i
+            if ROWS == 1:
+                index = tl.load(ids + row).to(tl.int64)
+            else:
+                index = tl.load(ids + row, row < count, other=-1).to(tl.int64)
+            valid = (index >= 0) & (index < end)
+            x = tl.minimum(tl.maximum(index, 0), end - 1)
+            base = tl.load(ptrs + x // CHUNK).to(tl.pointer_type(tl.int32))
+            raw = tl.load(base + (x % CHUNK) * 32 + lane)
+            scale = tl.gather(raw, 24 + lane // 4, 0).to(tl.float32, bitcast=True)
+            p0 = ((raw << 24) >> 24).to(tl.float32) * scale
+            p1 = ((raw << 16) >> 24).to(tl.float32) * scale
+            p2 = ((raw << 8) >> 24).to(tl.float32) * scale
+            p3 = (raw >> 24).to(tl.float32) * scale
+            values = tl.reshape(tl.join(tl.join(p0, p2), tl.join(p1, p3)), (128,))
+            tl.store(output + row * 96 + col, tl.where(valid, values, 0.0), (row < count) & (col < 96))
+
+
+@triton.jit(do_not_specialize=["count", "stride"])
+def _decode_four_packed128_rows(
+    hashes,
+    w0,
+    w1,
+    w2,
+    w3,
+    o0,
+    o1,
+    o2,
+    o3,
+    count,
+    stride,
+    END0: tl.constexpr,
+    END1: tl.constexpr,
+    END2: tl.constexpr,
+    END3: tl.constexpr,
+    CHUNK: tl.constexpr,
+    CORES: tl.constexpr,
+    ROWS: tl.constexpr = 1,
+):
+    layer = tl.program_id(1)
+    if layer == 0:
+        ptrs, output, end = w0, o0, END0
+    elif layer == 1:
+        ptrs, output, end = w1, o1, END1
+    elif layer == 2:
+        ptrs, output, end = w2, o2, END2
+    else:
+        ptrs, output, end = w3, o3, END3
+    # The graph input slice retains its capacity stride between layers.
+    _read_packed128_rows(ptrs, hashes + layer * stride, output, end, count, CHUNK, CORES, ROWS)
+
+
+@triton.jit(do_not_specialize=["count"])
+def _single_packed128_rows(ptrs, hashes, output, count, END: tl.constexpr, CHUNK: tl.constexpr, CORES: tl.constexpr):
+    _read_packed128_rows(ptrs, hashes, output, END, count, CHUNK, CORES, 1)
+
+
+def _packed128_valid(ptrs, end, chunk_rows, out, tokens, device):
+    return (
+        end > 0
+        and chunk_rows > 0
+        and ptrs is not None
+        and ptrs.dtype == torch.int64
+        and ptrs.device == device
+        and ptrs.ndim == 1
+        and ptrs.is_contiguous()
+        and ptrs.numel() >= (end + chunk_rows - 1) // chunk_rows
+        and out.shape == (tokens, 16, 96)
+        and out.dtype == torch.float32
+        and out.device == device
+        and out.is_contiguous()
+    )
+
+
+def try_gather_decode_engram_rows_packed128(hashes, weight_ptrs, vocab_ends, outputs, *, chunk_rows):
+    """Gather all four packed tables, or decline without modifying the graph buffers."""
+    if (
+        not (len(weight_ptrs) == len(vocab_ends) == len(outputs) == 4)
+        or hashes.ndim != 3
+        or hashes.shape[0] != 4
+        or hashes.shape[2] != 16
+        or hashes.device.type != "npu"
+        or hashes.dtype != torch.int32
+        or hashes.stride(1) != 16
+        or hashes.stride(2) != 1
+    ):
+        return False
+    tokens = hashes.shape[1]
+    if not all(
+        _packed128_valid(p, end, chunk_rows, out, tokens, hashes.device)
+        for p, end, out in zip(weight_ptrs, vocab_ends, outputs, strict=True)
+    ):
+        return False
+    if tokens:
+        # Fixed launch shape across decode buckets. Two rows per tile amortize the loop overhead.
+        cores = 64
+        _decode_four_packed128_rows[(cores, 4)](
+            hashes, *weight_ptrs, *outputs, tokens * 16, hashes.stride(0), *vocab_ends, chunk_rows, cores, 2
+        )
+    return True
+
+
+def gather_engram_rows_packed128(hashes, ptrs, vocab_end, *, chunk_rows, out=None):
+    """Read one packed table into an optional caller-owned FP32 output, zeroing invalid IDs."""
+    if (
+        hashes.ndim != 2
+        or hashes.shape[1] != 16
+        or hashes.device.type != "npu"
+        or hashes.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError("Invalid HY4 packed128 Engram hashes")
+    tokens = hashes.shape[0]
+    if out is None:
+        out = torch.empty((tokens, 16, 96), device=hashes.device, dtype=torch.float32)
+    if not _packed128_valid(ptrs, vocab_end, chunk_rows, out, tokens, hashes.device):
+        raise ValueError("Invalid HY4 packed128 mapping or output")
+    if tokens:
+        cores = 64
+        _single_packed128_rows[(cores,)](ptrs, hashes.contiguous(), out, tokens * 16, vocab_end, chunk_rows, cores)
+    return out
+
+
 def try_gather_decode_engram_rows(hashes, weight_ptrs, vocab_ends, outputs, *, scale_ptrs=None):
     """Gather four complete BF16 or group-16 INT8 tables into the existing Decode graph inputs in one launch."""
     layers = 4

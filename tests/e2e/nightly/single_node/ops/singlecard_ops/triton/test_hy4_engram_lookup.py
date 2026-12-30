@@ -308,12 +308,12 @@ def test_grouped_rms_mask_and_optional_inverse(mode, precomputed):
     assert torch.count_nonzero(out[:, ::2]) == 0
 
 
-@pytest.mark.parametrize("tokens", [1, 6, 12, 48, 97])
+@pytest.mark.parametrize("tokens", [0, 1, 6, 12, 48, 97])
 def test_four_layer_int8_group16_lookup(tokens):
     device = torch.device("npu", torch.npu.current_device())
-    heads, width, rows = 16, 96, 127
+    heads, width, rows, chunk = 16, 96, 127, 64
     hashes = torch.randint(-1, rows + 1, (4, 128, heads), dtype=torch.int32)
-    hashes[:, 0, :3] = torch.tensor([-1, 0, rows])
+    hashes[:, 0, :6] = torch.tensor([-1, 0, chunk - 1, chunk, rows - 1, rows])
     codes = [torch.randint(-128, 128, (rows, width), dtype=torch.int8) for _ in range(4)]
     scales = [torch.rand(rows, width // 16) for _ in range(4)]
     weights = [w.to(device) for w in codes]
@@ -335,3 +335,45 @@ def test_four_layer_int8_group16_lookup(tokens):
         expected = table[ids.clamp(0, rows - 1)]
         expected[(ids < 0) | (ids >= rows)] = 0
         torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+    _check_packed128_lookup(ids_device, codes, scales, outputs, chunk)
+
+
+def _check_packed128_lookup(hashes, codes, scales, reference, chunk):
+    from vllm_ascend.models.hy_v4_flash.engram import ReadOnlyHostUvaBuffer
+
+    device = hashes.device
+    _, tokens, heads = hashes.shape
+    rows, width = codes[0].shape
+    storage = torch.full((4, tokens + 1, heads, width), float("nan"), device=device, dtype=torch.float32)
+    outputs = tuple(layer[:tokens] for layer in storage)
+    owner = torch.nn.Module()
+    with ExitStack() as stack:
+        ptrs = []
+        for layer, (weight, scale) in enumerate(zip(codes, scales, strict=True)):
+            mapped = ReadOnlyHostUvaBuffer((rows + 1, 128), torch.int8, device, f"packed{layer}", owner)
+            stack.callback(mapped.close)
+            # Leave a gap so a contiguous read cannot pass the chunk-boundary check.
+            packed = torch.zeros(rows, 128, dtype=torch.int8)
+            packed[:, :96] = weight
+            packed[:, 96:120] = scale.view(torch.int8)
+            mapped.tensor[:chunk].copy_(packed[:chunk])
+            mapped.tensor[chunk + 1 :].copy_(packed[chunk:])
+            ptrs.append(mapped.ptrs[:1] + torch.tensor([0, (chunk + 1) * 128], device=device, dtype=torch.int64))
+
+        assert not engram_lookup_ops.try_gather_decode_engram_rows_packed128(
+            hashes, [*ptrs[:3], ptrs[3][:1]], (rows,) * 4, outputs, chunk_rows=chunk
+        )
+        assert torch.isnan(storage.cpu()).all()
+        assert engram_lookup_ops.try_gather_decode_engram_rows_packed128(
+            hashes, ptrs, (rows,) * 4, outputs, chunk_rows=chunk
+        )
+        torch.testing.assert_close(storage[:, :tokens].cpu(), torch.stack(reference).cpu(), rtol=0, atol=0)
+        assert torch.isnan(storage[:, tokens].cpu()).all()
+
+        out = outputs[0].fill_(float("nan"))
+        actual = engram_lookup_ops.gather_engram_rows_packed128(
+            hashes[0].long(), ptrs[0], rows, chunk_rows=chunk, out=out
+        )
+        assert actual is out
+        torch.testing.assert_close(actual.cpu(), reference[0].cpu(), rtol=0, atol=0)
+        assert torch.isnan(storage[0, tokens].cpu()).all()
