@@ -954,6 +954,13 @@ class NPUWorker(GPUWorker):
                 self.model_runner.intermediate_tensors,
                 self.model_runner.pp_handler,
             )
+            # DSA top-k indices are rank-local. Transfer each TP rank's
+            # own indices over PP without splitting or gathering them.
+            if self.model_config.architecture == "GlmMoeDsaForCausalLM":
+                for attr in ("send_all_gather", "recv_all_gather"):
+                    overrides = getattr(self._pp_transport, attr, None)
+                    if overrides is not None:
+                        overrides["pp_transport_topk_indices_0"] = False
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner

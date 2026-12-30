@@ -537,6 +537,13 @@ vllm serve Qwen/Qwen3-8B \
 
 #### Hidden State Extraction
 
+For GLM-5.3, select global layer IDs across the two pipeline stages.
+Use `--pipeline-parallel-size 2` with either `--tensor-parallel-size 4`
+or `--prefill-context-parallel-size 4` on eight NPUs. Use eager execution
+and disable prefix caching for this setup. With PP and PCP together,
+overlap of prefill chunks is limited to a single outstanding request
+that needs multiple chunks and generates one token.
+
 Use `extract_hidden_states` with `num_speculative_tokens=1` to collect training
 data for EAGLE-style drafts. Select layers with
 `draft_model_config.hf_config.eagle_aux_hidden_state_layer_ids` and use

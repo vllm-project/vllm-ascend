@@ -46,6 +46,7 @@ def test_topk_boundary_combines_indexshare_and_indexcache(indexer_type, use_inde
         ("eagle3", "MiniMaxM3SparseForConditionalGeneration", True),
         ("dspark", "DeepseekV4ForCausalLM", True),
         ("dspark", "GlmMoeDsaForCausalLM", True),
+        ("extract_hidden_states", "GlmMoeDsaForCausalLM", True),
     ],
 )
 @pytest.mark.parametrize("pp_size", [1, 2])
@@ -62,7 +63,7 @@ def test_resolve_spec_pp_support(method, architecture, needs_aux, pp_size):
         assert support.needs_aux_hidden_states is needs_aux
 
 
-@pytest.mark.parametrize("method", [None, "ngram", "eagle3"])
+@pytest.mark.parametrize("method", [None, "ngram", "eagle3", "extract_hidden_states"])
 def test_unregistered_spec_pp_support(method):
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(pipeline_parallel_size=2),
