@@ -41,7 +41,7 @@ from examples.disaggregated_prefill_v1 import (  # noqa: E402
 
 
 def _frame(content: str, stop_reason: str | None = None) -> bytes:
-    payload = {
+    payload: dict[str, object] = {
         "id": "x",
         "choices": [
             {
@@ -152,6 +152,16 @@ async def _run_proxy(
         monkeypatch.undo()
 
 
+def test_invalid_stream_options_rejected_before_registration(monkeypatch):
+    state = Mock(spec=_FakeProxyState)
+    monkeypatch.setattr(proxy, "proxy_state", state)
+    request = _FakeResponse({"prompt": "hi", "stream": True, "stream_options": True})
+    response = asyncio.run(proxy._handle_completions("/completions", request))
+    assert response.status_code == 400
+    assert json.loads(response.body)["error"]["param"] == "stream_options"
+    state.next_req_id.assert_not_called()
+
+
 def test_frame_split_across_chunks_is_reassembled():
     """A frame split across two reads still drives the recompute retry.
 
@@ -223,7 +233,7 @@ def test_recompute_budget_counts_token_ids_not_frames(grouped):
     # 75 tokens in 74 or 75 frames, followed by a zero-token control frame.
     first = event([7]) * 73 + (event([7, 7]) if grouped else event([7]) * 2)
     control = event([], "recomputed")
-    requests = []
+    requests: list[dict[str, object]] = []
     chunks = asyncio.run(
         _run_proxy(
             [[first + control], [event([8, 9]) + control], [DONE]],
@@ -242,7 +252,7 @@ def test_recompute_rejects_unknown_or_exhausted_budget(usage):
     # A token count on the control frame alone cannot account for earlier text.
     first = proxy.encode_response({"choices": [{"text": "ab"}]}, True)
     payload = {"choices": [{"text": "", "token_ids": [], "stop_reason": "recomputed"}], "usage": usage}
-    requests = []
+    requests: list[dict[str, object]] = []
     chunks = asyncio.run(_run_proxy([[first, proxy.encode_response(payload, True)]], requests=requests))
     assert len(requests) == 1
     assert chunks[0] == first
@@ -915,7 +925,7 @@ def test_recompute_text_budget_and_chat_replay(monkeypatch, stream, chat, max_to
         result = b"".join([part async for part in response.body_iterator]) if stream else response.body
         assert response.status_code == 200
         if chat:
-            assert body["messages"][0]["role"] == "system"
+            assert body["messages"][0] == {"role": "system", "content": first_message}
             assert body["messages"][1]["content"] == "hi"
             assert body["max_completion_tokens"] == 3
         for backend in state.prefillers + state.decoders:

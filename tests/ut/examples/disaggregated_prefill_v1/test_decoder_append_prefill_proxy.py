@@ -638,6 +638,18 @@ async def test_pd_preserves_user_stop_string(monkeypatch, stop):
 
 
 @pytest.mark.asyncio
+async def test_invalid_stream_options_rejected_before_routing(monkeypatch):
+    scheduler = make_dp4_scheduler()
+    request = FakeRequest({"X-Session-ID": "session-1"}, {"prompt": "hi", "stream": True, "stream_options": 1})
+    async with mock_backends(monkeypatch, scheduler) as (_, seen):
+        response = await proxy.handle_completions_impl("/completions", request)
+        assert response.status_code == 400
+        assert json.loads(response.body)["error"]["param"] == "stream_options"
+        assert not seen
+        assert_no_active_requests(scheduler)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "stream,warm,signal",
     [(False, False, -1), (True, True, -1), (False, False, "recomputed"), (True, False, "recomputed")],

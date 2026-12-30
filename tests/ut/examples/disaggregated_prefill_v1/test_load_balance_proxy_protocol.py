@@ -454,6 +454,15 @@ def test_backend_transport_retries(stage, failure):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("options", ["invalid", []])
+def test_invalid_stream_options_rejected_before_prefill(exchange, options):
+    payload = {"prompt": "hi", "stream": True, "stream_options": options}
+    response, calls = exchange("/completions", payload, [])
+    assert response.status_code == 400
+    assert response.json()["error"]["param"] == "stream_options"
+    assert calls == {"prefill": [], "decode": []}
+
+
 @pytest.mark.parametrize("api", ["/chat/completions", "/completions"])
 def test_completions_reassign_after_recompute(exchange, api):
     payload = {"model": "m", "stream": True, "max_tokens": 80}

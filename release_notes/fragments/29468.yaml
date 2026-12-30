@@ -6,3 +6,5 @@ entries:
       no longer exceed `max_tokens` or `max_completion_tokens` after recomputation.
       If the proxy cannot determine the remaining token budget or the budget is
       exhausted, it returns an error instead of retrying.
+      The proxies reject `stream_options` values other than an object or `null`
+      with HTTP 400 before sending the request to a backend.

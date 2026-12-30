@@ -1313,7 +1313,20 @@ async def handle_completions_impl(api: str, request: Request):
     args = get_global_args()
     request_released = False
     try:
-        req_data = (await request.json()).copy()
+        req_body = await request.body()
+        # Recompute mutates nested fields; keep Starlette's cached JSON untouched.
+        req_data = json.loads(req_body)
+        native = api in ("/messages", "/responses")
+        options = None if native else req_data.get("stream_options")
+        if options is None:
+            options = {}
+        elif not isinstance(options, dict):
+            error = {
+                "message": "stream_options must be an object or null.",
+                "type": "invalid_request_error",
+                "param": "stream_options",
+            }
+            return JSONResponse(status_code=400, content={"error": error})
         if api == "/responses":
             # Reject before scheduling: P must finish before D starts, and
             # response history is local to each backend instance.
@@ -1330,15 +1343,12 @@ async def handle_completions_impl(api: str, request: Request):
             req_data["user"] = session_id
         if request_id := request.headers.get("X-Request-Id"):
             req_data["request_id"] = request_id
-        req_body = await request.body()
         request_length = len(req_body)
         instance_info = await assign_instances(api, req_data, request_length, is_initial_request=True)
         stream_flag = bool(req_data.get("stream", False))
-        native = api in ("/messages", "/responses")
         chat_flag = api in ("/chat/completions", "/messages")
         if stream_flag and not native:
             # We stop reading at recompute, before the decoder's final usage event.
-            options = req_data.get("stream_options") or {}
             include_usage = options.get("include_usage", False)
             continuous_usage = include_usage and options.get("continuous_usage_stats", False)
             req_data["stream_options"] = dict(options, include_usage=True, continuous_usage_stats=True)

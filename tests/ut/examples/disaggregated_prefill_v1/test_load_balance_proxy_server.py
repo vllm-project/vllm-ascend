@@ -71,7 +71,7 @@ def _encode_items(items: list[dict]) -> list[dict]:
 
 
 def _sse(content: str = "hi", stop_reason: str | None = None) -> bytes:
-    obj = {
+    obj: dict[str, object] = {
         "id": "x",
         "choices": [
             {"index": 0, "delta": {"content": content}, "finish_reason": None, "stop_reason": stop_reason},

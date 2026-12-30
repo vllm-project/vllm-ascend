@@ -761,8 +761,19 @@ async def _handle_completions(api: str, request: Request):
                 cleanup_request_id = None
 
     try:
-        req_data = (await request.json()).copy()
         req_body = await request.body()
+        # Recompute mutates nested fields; keep Starlette's cached JSON untouched.
+        req_data = json.loads(req_body)
+        options = req_data.get("stream_options")
+        if options is None:
+            options = {}
+        elif not isinstance(options, dict):
+            error = {
+                "message": "stream_options must be an object or null.",
+                "type": "invalid_request_error",
+                "param": "stream_options",
+            }
+            return JSONResponse(status_code=400, content={"error": error})
         request_length = len(req_body)
         request_id: str = await proxy_state.next_req_id()
         cleanup_request_id = request_id
@@ -788,7 +799,6 @@ async def _handle_completions(api: str, request: Request):
             "max_completion_tokens" if chat_flag and req_data.get("max_completion_tokens") is not None else "max_tokens"
         )
         # We stop reading at recompute, before the decoder's final usage event.
-        options = req_data.get("stream_options") or {}
         include_usage = options.get("include_usage", False)
         continuous_usage = include_usage and options.get("continuous_usage_stats", False)
         if stream_flag:
