@@ -392,6 +392,7 @@ class _DCPDeviceTestCase(unittest.TestCase):
         self.enter(patch.object(torch, "empty", self._cpu_empty))
         self.new_event = self.enter(patch.object(torch.npu, "Event", side_effect=self._count_event))
         self.capture = self.enter(patch.object(torch.npu, "is_current_stream_capturing", return_value=False))
+        self.enter(patch.object(sfa_v1, "get_cos_and_sin_mla", return_value=(None, None)))
         self.enter(patch.object(demand, "_current_stream", side_effect=lambda device: self.stream))
         self.enter(patch.object(torch.Tensor, "record_stream", lambda x, stream: self.retained.append((id(x), stream))))
         self.enter(
@@ -814,7 +815,6 @@ class TestAscendSFADCPOnDemandPlanLifecycle(_DCPDeviceTestCase):
 class TestAscendSFADCPOnDemandForward(_DCPDeviceTestCase):
     def setUp(self):
         super().setUp()
-        self.enter(patch.object(sfa_v1, "get_cos_and_sin_mla", return_value=(None, None)))
         self.exec_kv = self.enter(patch.object(sfa_v1.AscendSFAImpl, "exec_kv", return_value=()))
         self.sfa = self.enter(patch.object(sfa_cp.DeviceOperator, "execute_sparse_flash_attention_process"))
 
@@ -956,7 +956,9 @@ class TestAscendSFADCPOnDemandForward(_DCPDeviceTestCase):
             self.assertEqual(other.dcp_context.kv_gather_block_ids.tolist(), [1, 2, 3])
 
     def test_leader_forward_stages_the_follower_dictionary_and_reuses_only_addresses(self):
-        cases = [(size, mixed, None) for size, mixed in product(_DCP_SIZES, (False, True))]
+        cases: list[tuple[int, bool, str | None]] = [
+            (size, mixed, None) for size, mixed in product(_DCP_SIZES, (False, True))
+        ]
         cases.extend([(8, True, "copy"), (8, True, "record")])
         for dcp_size, mixed, failure in cases:
             with self.subTest(dcp_size=dcp_size, mixed=mixed, failure=failure):
@@ -964,11 +966,14 @@ class TestAscendSFADCPOnDemandForward(_DCPDeviceTestCase):
                 self._run_leader_forward(dcp_size, mixed, failure)
 
     def _fail_leader_prefetch(self, owner, owner_meta, cache, follower_meta, failure):
+        stream = self.stream
+        assert stream is not None
+
         def synchronize():
             self.trace.append("sync")
-            self.unrecorded.pop(self.stream)()
+            self.unrecorded.pop(stream)()
 
-        self.stream.synchronize.side_effect = synchronize
+        stream.synchronize.side_effect = synchronize
         with patch.object(self, "count_failure", failure), self.assertRaisesRegex(RuntimeError, f"{failure} failed"):
             self._forward(owner, owner_meta, cache, marker=17)
 
@@ -976,7 +981,7 @@ class TestAscendSFADCPOnDemandForward(_DCPDeviceTestCase):
         # recorded count event or KV work to wait on yet.
         attempted = ["copy"] if failure == "copy" else ["copy", "record"]
         self.assertEqual(self.trace, ["write", "full", *attempted, "sync", "wait full"])
-        self.stream.synchronize.assert_called_once_with()
+        stream.synchronize.assert_called_once_with()
         self.sfa.assert_not_called()
         self.assertIsNone(owner._index_group.source.current)
         for meta in (owner_meta, follower_meta):
