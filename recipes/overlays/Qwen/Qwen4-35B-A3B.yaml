@@ -106,15 +106,15 @@ presets:
     env:
       ASCEND_RT_VISIBLE_DEVICES: '0,1'
     runbook: |
-      Measured on Atlas 800I A2 with `quay.io/ascend/vllm-ascend:nightly-main`
-
       ## Deployment
 
-      Start one engine on Atlas 800I A2 with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+      Container image: `quay.io/ascend/vllm-ascend:nightly-main`.
+
+      Start the service on Atlas 800I A2 with `vllm serve` and the preset args. Wait for the HTTP health check to answer before sending requests.
 
       ## Config rationale
 
-      Prefill and decode share 1 node(s): one engine per node. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 1048576 `--speculative-config` runs `mtp` with 3 draft tokens.
+      Prefill and decode share one node: TP2. `--max-model-len` is 1048576. `--speculative-config` runs `mtp` with 3 draft tokens.
   ascend_910b_bf16_measured:
     label: 1 node Colocated 1024K
     description: >-
@@ -131,15 +131,15 @@ presets:
     env:
       ASCEND_RT_VISIBLE_DEVICES: '0,1'
     runbook: |
-      Measured on Atlas 800I A2 with `quay.io/ascend/vllm-ascend:nightly-main`
-
       ## Deployment
 
-      Start one engine on Atlas 800I A2 with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+      Container image: `quay.io/ascend/vllm-ascend:nightly-main`.
+
+      Start the service on Atlas 800I A2 with `vllm serve` and the preset args. Wait for the HTTP health check to answer before sending requests.
 
       ## Config rationale
 
-      Prefill and decode share 1 node(s): one engine per node. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 1048576 `--speculative-config` runs `mtp` with 3 draft tokens.
+      Prefill and decode share one node: TP2. `--max-model-len` is 1048576. `--speculative-config` runs `mtp` with 3 draft tokens.
   a3_single_node:
     label: 1 node Colocated 1024K
     description: >-
@@ -222,19 +222,19 @@ presets:
   # shared_node splits the full host in half. Use explicit, disjoint device
   # lists and point both role endpoints at the same host instead.
     runbook: |
-      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:nightly-main-a3`
-
       ## Deployment
 
-      Start one engine on Atlas 800I A3 with `vllm serve` and the preset args; the API listens on port 18440. Wait for the HTTP health check to answer before sending requests.
+      Container image: `quay.io/ascend/vllm-ascend:nightly-main-a3`.
+
+      Start the service on Atlas 800I A3 with `vllm serve` and the preset args; the API listens on port 18440. Wait for the HTTP health check to answer before sending requests.
 
       ## Config rationale
 
-      Prefill and decode share 1 node(s): TP2. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 1048576 `--speculative-config` runs `mtp` with 3 draft tokens.
+      Prefill and decode share one node: TP2. `--max-model-len` is 1048576. `--speculative-config` runs `mtp` with 3 draft tokens.
   ascend_910c_pd:
-    label: 2 nodes PD 132K
+    label: 1 node PD 132K
     description: >-
-      Prefill: 1 host, topo TP1 × PP2; Decode: 1 host, topo TP1 × DP2 (2 per host). 910C hosts (64GB × 16 NPUs each);
+      Prefill: 1 instance, topo TP1 × PP2; Decode on the same host, topo TP1 × DP2 (2 per host). 910C host (64GB × 16 NPUs);
       mtp speculative decoding with 3 draft tokens.
     hardware: ascend_910c
     strategy: pd_cluster
@@ -406,13 +406,13 @@ presets:
               kv_buffer_device: npu
               kv_port: '33480'
     runbook: |
-      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:nightly-main-a3`
-
       ## Deployment
 
-      Start 1 Prefill host(s) and 1 Decode host(s) on Atlas 800I A3. Prefill serves HTTP on port 18347 and Decode on port 18348. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 18510.
+      Container image: `quay.io/ascend/vllm-ascend:nightly-main-a3`.
 
-      Run both workers on one 910C host even if the page counts two nodes.
+      Run Prefill and Decode on the same host. Prefill HTTP port: 18347. Decode HTTP port: 18348. Once the workers are ready, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host and start the proxy on port 18510.
+
+      Run both workers on one 910C host.
       In Endpoints, set `PREFILL_NODE_1` and `DECODE_NODE_1` to the same
       reachable service IP and `IFACE_NAME` to its data network interface.
       Use NPUs 0,1 for Prefill (PP2/TP1/DP1) and NPUs 2,3 for Decode (DP2/TP1/PP1).
@@ -441,7 +441,7 @@ presets:
 
       ## Config rationale
 
-      Prefill: 1 host, topo TP1 × PP2; Decode: 1 host, topo TP1 × DP2. `--kv-cache-dtype` is auto and `kv_offload` is off; `--max-model-len` is 135168 `--speculative-config` runs `mtp` with 3 draft tokens.
+      Prefill: 1 instance, topo TP1 × PP2; Decode on the same host, topo TP1 × DP2. `--kv-cache-dtype` is auto and `kv_offload` is off; `--max-model-len` is 135168. `--speculative-config` runs `mtp` with 3 draft tokens.
   a5_single_node:
     label: 1 node Colocated 128K
     description: >-
@@ -487,19 +487,19 @@ presets:
   # shared_node splits the full host in half. Use explicit, disjoint device
   # lists and point both role endpoints at the same host instead.
     runbook: |
-      Measured on 950DT with `quay.io/ascend/vllm-ascend:nightly-main-a5`
-
       ## Deployment
 
-      Start one engine on 950DT with `vllm serve` and the preset args; the API listens on port 8062. Wait for the HTTP health check to answer before sending requests.
+      Container image: `quay.io/ascend/vllm-ascend:nightly-main-a5`.
+
+      Start the service on 950DT with `vllm serve` and the preset args; the API listens on port 8062. Wait for the HTTP health check to answer before sending requests.
 
       ## Config rationale
 
-      Prefill and decode share 1 node(s): one engine per node. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 131072 `--speculative-config` runs `mtp` with 3 draft tokens.
+      Prefill and decode share one node: TP1. KV cache uses `--kv-cache-dtype mxfp8`. `--max-model-len` is 131072. `--speculative-config` runs `mtp` with 3 draft tokens.
   ascend_950dt_pd:
-    label: 2 nodes PD 140K
+    label: 1 node PD 140K
     description: >-
-      Prefill: 1 host; Decode: 1 host. 950DT hosts (96GB × 8 NPUs each); mxfp8 KV cache; mtp speculative decoding with
+      Prefill: 1 instance; Decode on the same host. 950DT host (96GB × 8 NPUs); mxfp8 KV cache; mtp speculative decoding with
       2 draft tokens.
     hardware: ascend_950dt
     strategy: pd_cluster
@@ -602,13 +602,13 @@ presets:
               kv_buffer_device: npu
               kv_port: '32100'
     runbook: |
-      Measured on 950DT with `quay.io/ascend/vllm-ascend:nightly-main-a5`
-
       ## Deployment
 
-      Start 1 Prefill host(s) and 1 Decode host(s) on 950DT. Prefill serves HTTP on port 8111 and Decode on port 8112. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8110.
+      Container image: `quay.io/ascend/vllm-ascend:nightly-main-a5`.
 
-      Run both workers on one 950DT host even if the page counts two nodes.
+      Run Prefill and Decode on the same host. Prefill HTTP port: 8111. Decode HTTP port: 8112. Once the workers are ready, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host and start the proxy on port 8110.
+
+      Run both workers on one 950DT host.
       In Endpoints, set `PREFILL_NODE_1` and `DECODE_NODE_1` to the same
       reachable service IP. Use NPU 2 for Prefill and NPU 3 for Decode (TP1 each).
 
@@ -636,7 +636,7 @@ presets:
 
       ## Config rationale
 
-      Prefill: 1 host, topo TP1; Decode: 1 host, topo TP1. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 143360 `--speculative-config` runs `mtp` with 2 draft tokens.
+      Prefill: 1 instance, topo TP1; Decode on the same host, topo TP1. KV cache uses `--kv-cache-dtype mxfp8`. `--max-model-len` is 143360. `--speculative-config` runs `mtp` with 2 draft tokens.
 
   pd_measured:
     label: 'PD disaggregation (measured): prefill DP1 + TP1 + PP2, decode DP2 + TP1'
