@@ -22,6 +22,8 @@ _RANK = 256
 _WIDTH = _STREAMS * _HIDDEN_SIZE
 _DOWN_COLS = round_up(_RANK + _STREAMS, 16)
 _EPS = 1e-6
+_MIX_MIN_ROWS = get_current_hardware_profile().qwen4exp_hc_prefill_mix_min_rows
+_MIX_ROWS = (3072, 3073, 3076, 3105, 3456, 3457, 3584, 3585, 3840, 3841, 4095, 4096, 6144)
 
 
 @pytest.fixture(scope="module")
@@ -52,15 +54,12 @@ def test_hc_channels_and_fallback(rows, dtype):
 
 @pytest.mark.parametrize(
     "rows,use_combine",
-    [(n, True) for n in (None, 3072, 3073, 3076, 3105, 3456, 3457, 3584, 3585, 3840, 3841, 4095, 4096, 6144)]
-    + [(None, False), (3073, False)],
+    [(n, True) for n in dict.fromkeys((_MIX_MIN_ROWS, *_MIX_ROWS))] + [(_MIX_MIN_ROWS, False), (3073, False)],
 )
 @torch.inference_mode()
 def test_hc_mix_prefill_matches_rowpair_and_textgr(rows, use_combine, hc_prefill_enabled):
     if not hc_prefill_enabled:
         pytest.skip("Requires HC prefill support")
-    if rows is None:
-        rows = get_current_hardware_profile().qwen4exp_hc_prefill_mix_min_rows
 
     torch.manual_seed(rows)
     opts = dict(device="npu", dtype=torch.bfloat16)
