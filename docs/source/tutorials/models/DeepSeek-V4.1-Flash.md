@@ -4389,9 +4389,13 @@ or `hugepages-1048576kB` directory exists.
 
 Runtime reservations can partially succeed even when the write exits `0`;
 always verify the actual `nr_hugepages` and per-NUMA `free_hugepages` counts
-afterward:
+afterward. On a host with heavy file page cache, flushing reclaimable caches
+and triggering compaction first often helps free contiguous 2 MiB blocks:
 
 ```bash
+# Optional on fragmented hosts with heavy file page cache:
+# sync && echo 3 | sudo tee /proc/sys/vm/drop_caches && echo 1 | sudo tee /proc/sys/vm/compact_memory
+
 # 950DT&950PR (official MXFP): reserve 196 GiB (100352 x 2 MiB)
 echo 100352 | sudo tee /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
 
@@ -4413,12 +4417,27 @@ echo 208 | sudo tee /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages
 # echo 3072 | sudo tee /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
 ```
 
-On x86_64 or long-running servers where runtime 1 GiB allocation returns fewer
-pages than requested due to fragmentation, reserve the pool at boot in
-`GRUB_CMDLINE_LINUX`—for example `hugepagesz=1G hugepages=208` (950DT&950PR
-MXFP), `hugepagesz=1G hugepages=224` (A2/A3 TP1–4), or
-`hugepagesz=1G hugepages=256` (A2/A3 TP8)—regenerate the GRUB configuration,
-and reboot.
+On x86_64, smaller-RAM hosts, or long-running servers, runtime 1 GiB allocation
+often returns `0` or only a partial pool (for example, 100 instead of 208) even
+when hundreds of GiB are free: a 1 GiB page requires 262,144 contiguous 4 KiB
+pages, so a single unmovable kernel page (slab, page table, driver/IOMMU
+mapping, or pinned buffer) blocks that 1 GiB region. Running `drop_caches` only
+reclaims file page cache and cannot relocate unmovable kernel pages, so it
+rarely fixes runtime 1 GiB allocation (unlike 2 MiB HugeTLB).
+
+- **To use 1 GiB HugeTLB reliably**, reserve the pool at boot in
+  `GRUB_CMDLINE_LINUX`—for example `hugepagesz=1G hugepages=208` (950DT&950PR
+  MXFP), `hugepagesz=1G hugepages=224` (A2/A3 TP1–4), or
+  `hugepagesz=1G hugepages=256` (A2/A3 TP8)—regenerate the GRUB configuration,
+  and reboot.
+- **If runtime 1 GiB allocation only obtains a partial pool and you cannot
+  reboot**, reset `hugepages-1048576kB/nr_hugepages` back to `0` so unused
+  1 GiB pages do not remain locked out of `MemAvailable`, then use
+  **Option A (2 MiB HugeTLB)** instead:
+
+```bash
+echo 0 | sudo tee /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages
+```
 
 #### Container and Kubernetes notes
 
