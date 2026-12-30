@@ -108,6 +108,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
+from vllm_ascend.kvtc.kvtc_config import uses_kvtc
 from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
@@ -222,6 +223,15 @@ class NPUModelRunner(GPUModelRunner):
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
         self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] = {}
+        self.kvtc_cache_dumper = None
+        if uses_kvtc(vllm_config):
+            from vllm_ascend.kvtc.calibration import KVCacheDumper
+            from vllm_ascend.kvtc.kvtc_config import KVTCConfig
+
+            transfer_config = vllm_config.kv_transfer_config
+            kvtc_config = KVTCConfig.from_extra(transfer_config.kv_connector_extra_config or {})
+            if kvtc_config.kvtc_dump:
+                self.kvtc_cache_dumper = KVCacheDumper(kvtc_config.kvtc_dump_dir)
         # Adaptive verification uses this flag to apply FIA-specific query
         # boundary and sequence length padding during FULL graph execution.
         self.use_fia = False
@@ -715,6 +725,8 @@ class NPUModelRunner(GPUModelRunner):
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 
         expert_offload.shutdown(self)
+        if getattr(self, "kvtc_cache_dumper", None) is not None:
+            self.kvtc_cache_dumper.close()
         cow_page_views = getattr(self, "_cow_page_views", None)
         if cow_page_views is not None:
             cow_page_views.clear()
@@ -838,6 +850,18 @@ class NPUModelRunner(GPUModelRunner):
         if not profile_only:
             self._zero_null_block()
         return size
+
+    def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
+        dumper = self.kvtc_cache_dumper
+        if dumper is not None and scheduler_output.finished_req_ids:
+            dumper.dump_finished(
+                scheduler_output.finished_req_ids - (scheduler_output.preempted_req_ids or set()),
+                self.req_states,
+                self.block_tables,
+                self.kv_cache_config,
+                self.kv_caches_by_layer,
+            )
+        super().finish_requests(scheduler_output)
 
     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
     # wave sync keeps running inside the inference-mode context.
