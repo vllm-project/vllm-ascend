@@ -328,27 +328,15 @@ def _on_demand_batch(rank, batch, queries):
 
 
 def _on_demand_cache(pages, rank, dtype, rng):
-    shape = (pages, 128, 1)
-    if dtype == torch.int8:
-        # A3 QSFA dequantizes four groups of 128 latent values per row.
-        latent = torch.randint(-32, 33, (*shape, 512), dtype=dtype, generator=rng)
-        rope = torch.randn(*shape, 64, dtype=torch.bfloat16, generator=rng)
-        scales = torch.rand(*shape, 4, dtype=torch.float32, generator=rng) * 0.04 + 0.03
-        return (torch.cat((latent, rope.view(dtype), scales.view(dtype)), dim=-1).npu(),)
-    if dtype == torch.float8_e4m3fn:
-        # A3 transports FP8 as bytes. Include signed zeros and NaN payloads.
-        raw = torch.randint(256, (*shape, 656), dtype=torch.uint8, generator=rng)
-        raw[..., :4] = torch.tensor([0, 128, 127, 255], dtype=torch.uint8)
-        return (raw.npu().view(dtype),)
     # One sender has strided rows. All senders must agree on the wire.
     gap = int(rank == 1)
     return tuple(
-        torch.randn(pages * 128, width + gap, dtype=dtype, generator=rng).npu()[:, gap:].view(*shape, width)
+        torch.randn(pages * 128, width + gap, dtype=dtype, generator=rng).npu()[:, gap:].view(pages, 128, 1, width)
         for width in (512, 64)
     )
 
 
-def _on_demand_layers(rank, group, dtype, topk, *, enabled):
+def _on_demand_layers(rank, group, topk, *, enabled):
     buffer = torch.full_like(topk, -1)
     prefix = "model" if enabled else "baseline"
     layers = []
@@ -358,9 +346,7 @@ def _on_demand_layers(rank, group, dtype, topk, *, enabled):
         impl._on_demand_candidate = enabled
         impl.dcp_rank, impl.dcp_size, impl.dcp_group = rank, RANKS, group
         impl.has_indexer, impl._is_mtp_layer = True, False
-        impl.enable_sparse_sfa_c8 = dtype.itemsize == 1
-        impl.enable_sparse_sfa_turboquant = impl.is_kimi_k31 = False
-        impl.use_glm_int8_qsfa = dtype == torch.int8
+        impl.enable_sparse_sfa_c8 = impl.enable_sparse_sfa_turboquant = impl.is_kimi_k31 = False
         impl.qk_rope_head_dim, impl.scale = 64, 1 / 24
         impl.topk_indices_buffer = buffer
         impl.use_index_cache = True
@@ -416,9 +402,6 @@ def _require_on_demand_support(group, *, require_sk=False):
         ("mixed_sk", torch.bfloat16),
         ("shared", torch.bfloat16),
         ("mixed", torch.float16),
-        ("mixed", torch.int8),
-        ("selected", torch.float8_e4m3fn),
-        ("mixed", torch.float8_e4m3fn),
     ],
 )
 def test_on_demand_followers_against_full(context, batch, dtype):
@@ -430,8 +413,8 @@ def test_on_demand_followers_against_full(context, batch, dtype):
     full_sk = not batch.startswith("selected") and RANKS == 8 and dtype == torch.bfloat16
     _require_on_demand_support(group, require_sk=full_sk or sk_rows is not None)
     baseline, metadata, topk, selected, used = _on_demand_batch(rank, batch, queries=56 if sk_rows else 4)
-    native = _on_demand_layers(rank, group, dtype, topk, enabled=False)
-    layers = _on_demand_layers(rank, group, dtype, topk, enabled=True)
+    native = _on_demand_layers(rank, group, topk, enabled=False)
+    layers = _on_demand_layers(rank, group, topk, enabled=True)
     by_layer = {impl.layer_name: baseline for impl in native}
     by_layer.update({impl.layer_name: metadata for impl in layers})
     with (
@@ -464,9 +447,6 @@ def _compare_followers(native, followers, baseline, metadata, selected, used, dt
     pages = dcp.kv_gather_block_ids.numel()
     tokens = metadata.num_actual_tokens
     live = used.flatten().nonzero().flatten().int().npu()
-    # Sample unused C8 rows to check that every restored cache was cleared.
-    c8 = native[0].enable_sparse_sfa_c8
-    holes = (~used).flatten().nonzero().flatten()[::128].int().npu() if c8 else None
     rng = torch.Generator().manual_seed(941 + rank)
 
     def gather(impl, batch, cache, *, attend=False):
@@ -483,9 +463,8 @@ def _compare_followers(native, followers, baseline, metadata, selected, used, dt
             ).float()
         return tuple(x.contiguous() for x in impl._finish_dcp_kv_gather(cache, batch))
 
-    query_dtype = torch.bfloat16 if c8 else dtype
-    tolerance, max_error = (2**-9, 0.1) if query_dtype == torch.float16 else (2**-6, 1)
-    query, rope = [torch.randn(tokens, 64, width, dtype=query_dtype, generator=rng).npu() for width in (512, 64)]
+    tolerance, max_error = (2**-9, 0.1) if dtype == torch.float16 else (2**-6, 1)
+    query, rope = [torch.randn(tokens, 64, width, dtype=dtype, generator=rng).npu() for width in (512, 64)]
     for i, follower in enumerate(followers[:2]):
         cache = _on_demand_cache(pages, rank, dtype, rng)
         reference = gather(native[i], baseline, cache)
@@ -513,21 +492,18 @@ def _compare_followers(native, followers, baseline, metadata, selected, used, dt
             got = field.view(torch.uint8).flatten(0, 1)
             raw = expected.view(torch.uint8).flatten(0, 1)
             assert torch.equal(got.index_select(0, live).cpu(), raw.index_select(0, live).cpu())
-            if holes is not None:
-                assert not got.index_select(0, holes).cpu().any()
-        if dtype != torch.float8_e4m3fn:
-            # Exercise the normal DCP consumer, including contiguous restoration.
-            expected_output = gather(native[i], baseline, cache, attend=True)
-            if sk_widths:
-                op = torch.ops._C_ascend.npu_scatter_nd_update_sk
-                with patch.object(torch.ops._C_ascend, "npu_scatter_nd_update_sk", wraps=op) as scatter:
-                    output = gather(follower, metadata, cache, attend=True)
-                assert [call.args[0].shape[1] for call in scatter.call_args_list] == sk_widths
-                scatter.reset_mock()  # Release the wire and caches before timing subsequent followers.
-            else:
+        # Exercise the normal DCP consumer, including contiguous restoration.
+        expected_output = gather(native[i], baseline, cache, attend=True)
+        if sk_widths:
+            op = torch.ops._C_ascend.npu_scatter_nd_update_sk
+            with patch.object(torch.ops._C_ascend, "npu_scatter_nd_update_sk", wraps=op) as scatter:
                 output = gather(follower, metadata, cache, attend=True)
-            torch.testing.assert_close(output, expected_output, rtol=tolerance, atol=tolerance)
-            assert (output - expected_output).abs().max().item() <= max_error
+            assert [call.args[0].shape[1] for call in scatter.call_args_list] == sk_widths
+            scatter.reset_mock()  # Release the wire and caches before timing subsequent followers.
+        else:
+            output = gather(follower, metadata, cache, attend=True)
+        torch.testing.assert_close(output, expected_output, rtol=tolerance, atol=tolerance)
+        assert (output - expected_output).abs().max().item() <= max_error
 
     # Include contiguous restoration on both paths and exclude SFA and validation.
     elapsed = []

@@ -631,8 +631,8 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         if self._index_group is not None and self.skip_topk and not defer_wait:
             assert isinstance(attn_metadata, AscendSFADCPMetadata)
             if attn_metadata.on_demand is not None:
-                # Only split caches are committed here. Packed and mixed
-                # batches can overlap planning with the query projection.
+                # Pure Selected can launch now. Mixed batches overlap only
+                # planning with the query projection and gather Full first.
                 attn_metadata.on_demand.on_cache_written(self, kv_cache, attn_metadata, before_query=True)
         return result
 

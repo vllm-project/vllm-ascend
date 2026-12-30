@@ -32,7 +32,6 @@ from vllm_ascend.attention.context_parallel.sfa_cp import (
     AscendSFADCPMetadata,
     AscendSFADCPMetadataBuilder,
 )
-from vllm_ascend.attention.context_parallel.sfa_dcp_utils import as_byte_view
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, is_replicated_draft_model_tag
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -65,7 +64,10 @@ def is_on_demand_config(config: VllmConfig) -> bool:
     """Check the model and parallel layout without probing a worker device."""
     parallel = config.parallel_config
     return (
-        parallel.decode_context_parallel_size == parallel.tensor_parallel_size
+        # All ranks must skip binding and voting together. Only the main KV
+        # cache needs split floating-point planes, regardless of indexer dtype.
+        config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
+        and parallel.decode_context_parallel_size == parallel.tensor_parallel_size
         and parallel.decode_context_parallel_size in _SUPPORTED_DCP_SIZES
         and parallel.prefill_context_parallel_size == 1
         and enable_sfa_dcp_replicated_indexer(config)
@@ -200,7 +202,7 @@ class _IndexGroup:
             or not impl.skip_topk
             or impl.runtime_has_indexer
             or impl._is_mtp_layer
-            or impl.enable_sparse_sfa_turboquant
+            or impl.uses_packed_sfa_main_cache
             or impl.topk_indices_buffer is not self.source.buffer
             or not _valid_topk(self.source.buffer, metadata)
             or _in_graph()
@@ -329,7 +331,7 @@ def prepare_on_demand(builder: AscendSFADCPMetadataBuilder, layer_names: list[st
         for name in layer_names
         if isinstance(impl := getattr(layers[name], "impl", None), AscendSFADCPImpl)
         and (group := impl._index_group) is not None
-        and any(not follower.enable_sparse_sfa_turboquant for follower in group.followers)
+        and any(not follower.uses_packed_sfa_main_cache for follower in group.followers)
     ]
     # Even unsupported ranks must participate in the protocol vote.
     eligible = bool(groups) and all(group.source.supported_layout for group in groups)
@@ -552,13 +554,13 @@ class KVTransfer:
 
     def start_full(self, fields: tuple[torch.Tensor, ...], plan: FullPlan, group) -> None:
         self.full_plan = plan
-        blocks = [as_byte_view(x).index_select(0, plan.ids) for x in fields]
+        blocks = [x.index_select(0, plan.ids) for x in fields]
         if self.field_major:
             # Each owner sends all of its Main rows before its RoPE rows.
             # Gather in 2D so the receive buffer is ND even for NCHW caches.
             self.full_send = torch.cat([x.flatten() for x in blocks]).view(plan.ids.numel(), -1)
         else:
-            self.full_send = blocks[0].contiguous() if len(blocks) == 1 else torch.cat(blocks, dim=-1).contiguous()
+            self.full_send = torch.cat(blocks, dim=-1).contiguous()
         self.full_recv, self.full_work = all_gather_async(self.full_send, group)
         self._prepare_full(plan)
 
@@ -584,9 +586,8 @@ class KVTransfer:
         from vllm_ascend.ops.triton.dcp.sfa_on_demand import copy_kv
 
         self.plan = plan
-        fields = tuple(as_byte_view(x) for x in fields)
         rows = plan.local.numel()
-        self.send, self.recv = self.pool.borrow(rows, sum(self.widths), fields[0].dtype, self.device, self.stream)
+        self.send, self.recv = self.pool.borrow(rows, sum(self.widths), self.dtype, self.device, self.stream)
         wire = self.send[:rows]
         copy_kv(fields, plan.local, wire, pack=True, field_major=self.field_major, owners=1, live=plan.live)
         _, self.work = all_gather_async(wire, group, output=self.recv[: plan.dest.numel()])
@@ -654,14 +655,11 @@ class KVTransfer:
                 self.full_work.wait()
             if not restore:
                 return ()  # Drain on error, even if packing never started.
-            # Allocate ND planes separately for the scatter. Packed
-            # SFA can preprocess entire pages, including unselected rows.
+            # Allocate ND planes separately for the scatter.
             fields = tuple(
                 self.recv.new_empty((self.pages * _BLOCK, width)).view(self.pages, _BLOCK, 1, width)
                 for width in self.widths
             )
-            if len(fields) == 1:
-                fields[0].zero_()
             if self.full_recv is not None:
                 self._restore_full(fields, self.full_plan, self.full_recv)
         finally:
@@ -669,7 +667,7 @@ class KVTransfer:
             if self.work is not None:
                 self.work.wait()
         self._restore_selected(fields, self.recv[: self.plan.dest.numel()])
-        return tuple(x.view(self.dtype) for x in fields)
+        return fields
 
 
 def _valid_topk(buffer: torch.Tensor, metadata: AscendSFADCPMetadata) -> bool:
@@ -682,25 +680,17 @@ def _valid_topk(buffer: torch.Tensor, metadata: AscendSFADCPMetadata) -> bool:
     )
 
 
-def _cache_fields(
-    cache: tuple[torch.Tensor, ...], packed: bool, device: torch.device
-) -> tuple[torch.Tensor, ...] | None:
+def _cache_fields(cache: tuple[torch.Tensor, ...], device: torch.device) -> tuple[torch.Tensor, ...] | None:
     # Only group-wide model and cache allocator contracts may affect the wire layout.
-    fields = cache[:1] if packed else cache[:2]
-    if len(fields) != (1 if packed else 2):
-        return None
-    dtype = fields[0].dtype
-    if packed:
-        if dtype not in (torch.int8, torch.float8_e4m3fn, torch.float8_e5m2):
-            return None
-    elif dtype not in (torch.bfloat16, torch.float16):
+    fields = cache[:2]
+    if len(fields) != 2 or fields[0].dtype not in (torch.bfloat16, torch.float16):
         return None
     if any(
         x.ndim != 4
         or not x.shape[0]
         or x.shape[:3] != (fields[0].shape[0], _BLOCK, 1)
         or not 0 < x.shape[-1] <= _MAX_FIELD_WIDTH
-        or x.dtype != dtype
+        or x.dtype != fields[0].dtype
         or x.device != device
         or x.stride(-1) != 1
         or is_internal_npu_format(x)
@@ -886,7 +876,7 @@ class AscendSFADCPSelectedContext:
     ) -> bool:
         """Return True when this follower handles its KV, otherwise use native Full."""
         if self.transfer is not None:
-            # Split pure Selected has already launched at the end of exec_kv.
+            # Pure Selected has already launched at the end of exec_kv.
             return True
         group = impl._index_group
         publication = group.current_publication(impl, metadata) if group is not None else None
@@ -894,8 +884,7 @@ class AscendSFADCPSelectedContext:
             self.invalidate()
             return False
         buffer = publication.group.source.buffer
-        packed = impl.uses_packed_sfa_main_cache
-        fields = _cache_fields(kv_cache, packed, buffer.device)
+        fields = _cache_fields(kv_cache, buffer.device)
         if fields is None:
             self.invalidate()
             return False
@@ -904,7 +893,7 @@ class AscendSFADCPSelectedContext:
         stream = _current_stream(buffer.device)
         publication.group.source.use_on(stream, already_waiting_for=self.stream)
         self._use_layout(stream)
-        stage_only = before_query and (packed or self.full_plan is not None)
+        stage_only = before_query and self.full_plan is not None
         try:
             if not stage_only:
                 self.transfer = KVTransfer(fields, self.ids.numel(), self.pool, stream)
