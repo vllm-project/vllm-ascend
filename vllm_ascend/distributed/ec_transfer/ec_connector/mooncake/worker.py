@@ -213,18 +213,16 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             if not use_store_independent_te():
                 raise ValueError("Store transport requires an independent Store engine")
             self._producer_memory._allocator.store_only = True
-            store_config = (
+            ec_config = vllm_config.ec_transfer_config
+            assert ec_config is not None
+            self._transport_store_config = (
                 build_embedding_namespace(vllm_config),
                 config.store_max_pending_items,
                 config.store_max_pending_bytes,
                 config.store_read_buffer_bytes,
+                None if vllm_version_is("0.36.0") else ec_config.get_from_extra_config("preferred_segment", None),
             )
-            if vllm_version_is("0.36.0"):
-                self._store_config = store_config
-            else:
-                segment = vllm_config.ec_transfer_config.get_from_extra_config("preferred_segment", None)
-                self._store_config = (*store_config, segment)
-            timeout = vllm_config.ec_transfer_config.get_from_extra_config("store_timeout_s", 10)
+            timeout = ec_config.get_from_extra_config("store_timeout_s", 10)
             self._store_timeout = self._validate_store_timeout(timeout)
 
     @staticmethod
@@ -412,7 +410,9 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         )
 
         producer_memory = cast(AscendProducerMemoryPool, self._producer_memory)
-        if vllm_version_is("0.36.0"):
+        if self._store_transport:
+            namespace, max_items, max_bytes, read_bytes, preferred_segment = self._transport_store_config
+        elif vllm_version_is("0.36.0"):
             namespace, max_items, max_bytes, read_bytes = self._store_config
             preferred_segment = None
         else:
