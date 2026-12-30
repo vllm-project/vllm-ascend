@@ -146,10 +146,12 @@ def test_verify_accepts_raw_beta_and_request_records(monkeypatch, verify_dtype, 
     assert kernel.calls[0][2]["normalized_key_cache_ptr"].dtype == verify_dtype
 
 
-@pytest.mark.parametrize("is_a5", [False, True])
+@pytest.mark.parametrize("chip", ["A2", "A3", "A5"])
 @pytest.mark.parametrize("align", [False, True])
 @pytest.mark.parametrize("verify_dtype", [torch.bfloat16, torch.float32])
-def test_commit_launches_for_request_records(monkeypatch, verify_dtype, is_a5, align):
+def test_commit_launches_for_request_records(monkeypatch, verify_dtype, chip, align):
+    is_a5 = chip == "A5"
+    monkeypatch.setattr(recoverssm, "get_ascend_device_type", lambda: recoverssm.AscendDeviceType[chip])
     monkeypatch.setattr(recoverssm, "is_950", lambda: is_a5)
     layers = [make_layer(verify_dtype=verify_dtype)]
     context = recoverssm.KDARecoverSSMCommitContext.create(layers, spec_query_len=4, max_num_reqs=4)
@@ -178,8 +180,9 @@ def test_commit_launches_for_request_records(monkeypatch, verify_dtype, is_a5, a
     assert [kwargs["ALIGN_MODE"] for _, _, kwargs in commit.calls] == expected_launches
     for grid, _, kwargs in commit.calls:
         assert kwargs["VERIFY_RECORD_DTYPE"] is expected_dtype
-        if is_a5:
+        if is_a5 or (chip == "A3" and not kwargs["ALIGN_MODE"]):
             assert grid == (8,)
             assert kwargs["batch"] == 2
         else:
             assert "batch" not in kwargs
+            assert kwargs["num_stages"] == 2

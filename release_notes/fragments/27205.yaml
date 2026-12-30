@@ -1,0 +1,6 @@
+pr: 27205
+entries:
+  - category: performance
+    text: >-
+      GLM-5.3-Flash with MTP5 on Atlas A3 delivered 2.5% higher output throughput at 96
+      concurrent requests with 768 input and 256 output tokens.

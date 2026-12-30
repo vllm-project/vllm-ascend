@@ -72,7 +72,7 @@ def _records(q, batch, heads, window=WINDOW):
     )
 
 
-def _verify(inputs, rec, workspace, lower_bound=LOWER_BOUND, *, window=WINDOW):
+def _verify(inputs, rec, workspace, lower_bound=LOWER_BOUND, *, window=WINDOW, write_key_gate=True):
     q, k, v, gate, beta, a_log, bias, checkpoint, starts, pages = inputs
     return recoverssm.kda_recoverssm_verify(
         q,
@@ -93,6 +93,7 @@ def _verify(inputs, rec, workspace, lower_bound=LOWER_BOUND, *, window=WINDOW):
         decay_cache=rec.decay_cache,
         normalized_key_cache=rec.normalized_key_cache,
         chunked_workspace=workspace,
+        write_key_gate=write_key_gate,
     )
 
 
@@ -241,6 +242,13 @@ def test_kda_chunked_verify_preserves_ragged_records_and_commit(
         torch.npu.synchronize()
         return state, conv_state
 
+    # GLM skips raw key writes. A stale key record must neither be
+    # overwritten by chunked Verify nor influence accepted-state recovery.
+    result.key_gate.fill_(17)
+    actual = _verify(inputs, result, workspace, lower_bound, window=window, write_key_gate=False)
+    assert actual is result.out
+    assert (result.key_gate == 17).all()
+    torch.testing.assert_close(actual, reference.out, atol=2e-3, rtol=2e-2)
     expected_state, expected_conv = commit(reference)
     actual_state, actual_conv = commit(result)
     torch.testing.assert_close(actual_state, expected_state, atol=1e-3, rtol=2e-2)
