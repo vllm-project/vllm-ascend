@@ -40,6 +40,7 @@ def test_swiglu_quant_launch_contract(monkeypatch, group_list_dtype, expected_al
     assert scale.shape == (4,)
     assert scale.dtype == torch.float32
     assert capture.grid == (40,)
+    assert capture.kwargs is not None
     assert capture.kwargs["TOTAL_COLS"] == 256
     assert capture.kwargs["HALF_COLS"] == 128
     assert capture.kwargs["NUM_EXPERTS"] == 2
