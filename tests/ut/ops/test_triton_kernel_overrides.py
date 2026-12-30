@@ -46,6 +46,15 @@ from vllm_ascend.utils import vllm_version_is
 # XPress adds two host wrappers.
 EXPECTED_OVERRIDE_COUNT = 29
 
+# The sampler entry each lane must override. v0.36.0 gates the inner Triton
+# kernel on device support (CUDA/ROCm only), so the target is the outer
+# function the worker and speculative verification call on both lanes.
+TOP_K_TOP_P_TARGET = (
+    "vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p"
+    if vllm_version_is("0.36.0")
+    else "vllm.v1.worker.gpu.sample.topk_topp_sampler.apply_top_k_top_p"
+)
+
 
 def _resolve(key: str):
     """Resolve one table key the way the dispatcher does it.
@@ -121,14 +130,68 @@ def test_register_triton_kernels_hands_over_the_whole_table(monkeypatch):
                 ),
             }
         register.assert_called_once_with(expected)
-        expected_key = (
-            "vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton"
-            if vllm_version_is("0.35.0")
-            else "vllm.v1.worker.gpu.sample.topk_topp_sampler.apply_top_k_top_p"
-        )
-        assert expected[expected_key] is topk_topp_impl_module.apply_top_k_top_p
+        assert expected[TOP_K_TOP_P_TARGET] is topk_topp_impl_module.apply_top_k_top_p
     finally:
         overrides.register_triton_kernels.cache_clear()
+
+
+def test_topk_topp_target_is_the_symbol_the_worker_calls():
+    """The table must name the outer sampler the worker actually calls.
+
+    Patching the inner Triton kernel on v0.36.0 leaves the override
+    unreachable on Ascend: the outer entry checks device support first and
+    falls back to the sorting path. The dispatcher only rebinds references
+    to the exact object it is given, so a target the worker never calls
+    would silently keep the slow fallback.
+    """
+    import vllm.v1.worker.gpu.sample.states as worker_states
+
+    from vllm_ascend.triton_kernel_overrides import _TOP_K_TOP_P_TARGET
+
+    assert _TOP_K_TOP_P_TARGET == TOP_K_TOP_P_TARGET
+    module_name, _, attr = TOP_K_TOP_P_TARGET.rpartition(".")
+    target = getattr(importlib.import_module(module_name), attr)
+    assert target is worker_states.apply_top_k_top_p
+
+
+def test_registered_topk_topp_override_dispatches_from_sampling_states(monkeypatch):
+    """Call the sampler the way the worker does after registration.
+
+    ``SamplingStates.apply_top_k_top_p`` is the path that runs for top-p
+    requests (and for target logits before speculative verification). With
+    the override unreachable, this call lands in the sorting fallback and
+    the fused NPU operator is never invoked.
+    """
+    import vllm.triton_utils.dispatcher as dispatcher
+    import vllm.v1.worker.gpu.sample.states as worker_states
+
+    calls = []
+
+    def fake_npu_top_k_top_p(logits, k=None, p=None):
+        calls.append((logits, k, p))
+        return logits
+
+    monkeypatch.setattr(topk_topp_impl_module, "_USE_NPU_TOP_K_TOP_P", True)
+    monkeypatch.setattr(topk_topp_impl_module.torch_npu, "npu_top_k_top_p", fake_npu_top_k_top_p)
+
+    module_name, _, attr = TOP_K_TOP_P_TARGET.rpartition(".")
+    host = importlib.import_module(module_name)
+    original = getattr(host, attr)
+    dispatcher.register_kernels({TOP_K_TOP_P_TARGET: TRITON_KERNEL_OVERRIDES[TOP_K_TOP_P_TARGET]})
+    replacement = getattr(host, attr)
+    try:
+        logits = torch.randn(2, 8)
+        k = torch.tensor([2, 2])
+        p = torch.full((2,), 0.9, dtype=logits.dtype)
+        assert worker_states.apply_top_k_top_p(logits, k, p) is logits
+        assert len(calls) == 1
+        assert calls[0][1] is k and calls[0][2] is p
+    finally:
+        # Undo the dispatcher's defining-attribute swap and the identity
+        # sweep over every module that imported the symbol.
+        setattr(host, attr, original)
+        dispatcher._rebind_impls([(replacement, original)])
+        dispatcher._registry.pop(TOP_K_TOP_P_TARGET, None)
 
 
 def _original_from_logits(dummy):

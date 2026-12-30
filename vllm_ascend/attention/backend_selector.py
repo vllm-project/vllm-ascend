@@ -9,6 +9,7 @@ import torch
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.tree_attention.common_tree import tree_spec_enabled
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     FlashAttentionNpu3Model,
@@ -19,6 +20,14 @@ from vllm_ascend.models.config import _MINIMAX_M3_ARCHITECTURES
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
+
+_STEP3P5_ARCHITECTURES = frozenset(
+    {
+        "Step3p5ForCausalLM",
+        "Step3p7ForConditionalGeneration",
+        "Step3p5MTP",
+    }
+)
 
 QWEN_FA3_TARGETS = frozenset(
     {
@@ -82,9 +91,11 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
         "DSparkMiniMaxDraftModel",
     }.intersection(spec.draft_model_config.architectures or ()):
         return _validate_minimax_dspark_flash_attn(config, selector)
-    if "Qwen3ForCausalLM" not in (
-        config.model_config.hf_config.architectures or ()
-    ) and not _is_supported_flash_attn_draft(spec, model_tag):
+    if (
+        "Qwen3ForCausalLM" not in (config.model_config.hf_config.architectures or ())
+        and not _is_step3p5_architecture(config)
+        and not _is_supported_flash_attn_draft(spec, model_tag)
+    ):
         return False
 
     from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
@@ -103,6 +114,17 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
             or selector.use_per_head_quant_scales
         )
     )
+
+
+def _is_step3p5_architecture(config) -> bool:
+    """Match Step3.5/Step3.7 targets, inner text configs, and MTP drafts."""
+    # TODO: Remove this function once attention_v1 can be safely removed.
+    hf_config = config.model_config.hf_config
+    architectures = set(getattr(hf_config, "architectures", None) or ())
+    text_config = getattr(hf_config, "text_config", None)
+    if text_config is not None:
+        architectures.update(getattr(text_config, "architectures", None) or ())
+    return not _STEP3P5_ARCHITECTURES.isdisjoint(architectures)
 
 
 def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
@@ -171,6 +193,40 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
     )
 
 
+# TODO(vllm-project/vllm#71940): [PATCH] Adopt check_spec_tree_support for FA3 and GDN. Keep the custom mask check.
+def _resolve_tree_fa3_backend(backend: str, selector) -> str:
+    """Require the mask-aware FA3 pair for both MegaTree decoder loaders."""
+    # Model configuration imports platforms during initialization.
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.v1.attention.backend import AttentionType
+
+    config = get_current_vllm_config_or_none()
+    if config is None or not tree_spec_enabled(config) or selector.attn_type != AttentionType.DECODER:
+        return backend
+    mask_error = "MegaTree requires a callable flash_attn_npu_3.custom_mask.fa3_custom_mask"
+    if util.find_spec("flash_attn_npu_3") is None:
+        raise ValueError(mask_error)
+    dense_backends = (
+        "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
+        "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend",
+    )
+    if (
+        backend not in dense_backends
+        or not get_current_hardware_profile().supports(HardwareCapability.FLASH_ATTN_NPU_3)
+        or selector.use_pcp
+        or not _validate_fa3_common_constraints(config, selector)
+        or not _validate_fa3_global_constraints(config, allow_local_draft=False)
+    ):
+        raise ValueError(f"MegaTree requires a compatible dense FA3 decoder, got {backend} with {selector}")
+    try:
+        from flash_attn_npu_3.custom_mask import fa3_custom_mask
+    except ImportError as exc:
+        raise ValueError(mask_error) from exc
+    if not callable(fa3_custom_mask):
+        raise ValueError(mask_error)
+    return "vllm_ascend.attention.tree_attention.fa3_tree.AscendTreeDraftFA3AttentionBackend"
+
+
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     """Select the optional FA3 backend for compatible target and draft layers."""
     profile = get_current_hardware_profile()
@@ -186,6 +242,15 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     spec = config.speculative_config
     if spec is None or spec.draft_model_config is None:
         return False
+
+    draft_architectures = getattr(spec.draft_model_config, "architectures", None) or ()
+    if (
+        spec.method == "dflash"
+        and FlashAttentionNpu3Model.DFLASH in profile.flash_attn_npu_3_models
+        and "DFlashDraftModel" in draft_architectures
+    ):
+        return _validate_fa3_common_constraints(config, selector)
+
     from vllm.compilation import backends
 
     model_tag = getattr(backends, "model_tag", None)

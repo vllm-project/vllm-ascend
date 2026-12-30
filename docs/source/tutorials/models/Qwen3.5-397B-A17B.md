@@ -141,7 +141,7 @@ sysctl kernel.sched_migration_cost_ns=50000
 
 !!! note
 
-    `--shm-size=64g` is recommended for the documented 397B long-context deployment recipes. Use both sufficient shared memory and an unlimited memlock setting: a 1GB shared memory or the default 64 MB locked-memory limit is too small, and worker startup and memory profiling can fail with `torch.OutOfMemoryError` / `aclrtMallocHostWithCfg error 207001` (host memory allocation failure) and HCCL link setup can time out. If the container runtime does not permit `--ulimit memlock=-1`, configure the host/runtime policy or grant the minimum required capability. Increasing `--shm-size` alone does not remove the memlock limit.
+    `--shm-size=64g` is recommended for the documented 397B long-context deployment recipes. Use both sufficient shared memory and an unlimited memlock setting: a 1GB shared memory or the default 64MB locked-memory limit is too small, and worker startup and memory profiling can fail with `torch.OutOfMemoryError` / `aclrtMallocHostWithCfg error 207001` (host memory allocation failure) and HCCL link setup can time out. If the container runtime does not permit `--ulimit memlock=-1`, configure the host/runtime policy or grant the minimum required capability. Increasing `--shm-size` alone does not remove the memlock limit.
 
     The CPU governor and `sysctl` tuning commands must run on the host before starting the container; see the host preparation block at the top of this section. Do not run them inside the serving container, where `/sys` and `/proc/sys` are read-only.
 
@@ -830,7 +830,6 @@ export HCCL_BUFFSIZE=3072
 export HCCL_BUFFSIZE_EP=3072
 export HCCL_OP_EXPANSION_MODE=AIV
 export VLLM_USE_FASTOKENS=1
-export VLLM_SSM_CONV_STATE_LAYOUT=DS
 export VLLM_USE_RUST_FRONTEND=0
 export VLLM_USE_MODELSCOPE=True
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
@@ -955,7 +954,6 @@ export HCCL_BUFFSIZE=3072
 export HCCL_BUFFSIZE_EP=3072
 export HCCL_OP_EXPANSION_MODE=AIV
 export VLLM_USE_FASTOKENS=1
-export VLLM_SSM_CONV_STATE_LAYOUT=DS
 export VLLM_USE_RUST_FRONTEND=0
 export VLLM_USE_MODELSCOPE=True
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
@@ -1411,30 +1409,6 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export LD_LIBRARY_PATH=/usr/local/Ascend/cann/opp/vendors/custom_transformer/op_api/lib:$LD_LIBRARY_PATH
 export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:$LD_LIBRARY_PATH
 export ASCEND_BUFFER_POOL="0:0"
-export FLASHINFER_NPU_JIT_DISABLE=1
-
-export ASCEND_CUSTOM_OPP_PATH=$(python3 -c "
-import json
-from flashinfer._resources import data_root
-prefixes=('ascendc/attention/quant_flash_attn/native/',
-          'ascendc/attention/quant_flash_attn_metadata/native/')
-matched={p: [] for p in prefixes}
-for m in sorted((data_root()/'op_packages').glob('*/manifest.json')):
-    kid=str(json.loads(m.read_text())['spec'].get('kernel_id',''))
-    for p in prefixes:
-        if kid.startswith(p):
-            pkg=json.loads((m.parent/'op-package.json').read_text())
-            matched[p].append(str(m.parent/pkg['vendor_path']))
-for p, vs in matched.items():
-    if len(vs) != 1:
-        if not vs:
-            reason='the operator package is missing (non-standard flashinfer wheel?)'
-        else:
-            reason='several SoC variants are installed (uninstall the flashinfer wheel that does not match this machine)'
-        raise SystemExit('%s: expected exactly one vendor path, got %d (%s); %s'
-                         % (p, len(vs), ', '.join(vs) or 'none', reason))
-print(':'.join(v[0] for v in matched.values()))")
-echo "ASCEND_CUSTOM_OPP_PATH=$ASCEND_CUSTOM_OPP_PATH"  # must show two colon-joined vendor paths
 vllm serve "${MODEL_PATH}" \
   --enable-auto-tool-choice \
   --tool-call-parser qwen3_coder \
@@ -1528,30 +1502,6 @@ export ASCEND_RT_VISIBLE_DEVICES="${1:-0,1,2,3,4,5,6,7}"
 export LD_LIBRARY_PATH=/usr/local/Ascend/cann/opp/vendors/custom_transformer/op_api/lib:$LD_LIBRARY_PATH
 export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:$LD_LIBRARY_PATH
 export ASCEND_BUFFER_POOL="0:0"
-export FLASHINFER_NPU_JIT_DISABLE=1
-
-export ASCEND_CUSTOM_OPP_PATH=$(python3 -c "
-import json
-from flashinfer._resources import data_root
-prefixes=('ascendc/attention/quant_flash_attn/native/',
-          'ascendc/attention/quant_flash_attn_metadata/native/')
-matched={p: [] for p in prefixes}
-for m in sorted((data_root()/'op_packages').glob('*/manifest.json')):
-    kid=str(json.loads(m.read_text())['spec'].get('kernel_id',''))
-    for p in prefixes:
-        if kid.startswith(p):
-            pkg=json.loads((m.parent/'op-package.json').read_text())
-            matched[p].append(str(m.parent/pkg['vendor_path']))
-for p, vs in matched.items():
-    if len(vs) != 1:
-        if not vs:
-            reason='the operator package is missing (non-standard flashinfer wheel?)'
-        else:
-            reason='several SoC variants are installed (uninstall the flashinfer wheel that does not match this machine)'
-        raise SystemExit('%s: expected exactly one vendor path, got %d (%s); %s'
-                         % (p, len(vs), ', '.join(vs) or 'none', reason))
-print(':'.join(v[0] for v in matched.values()))")
-echo "ASCEND_CUSTOM_OPP_PATH=$ASCEND_CUSTOM_OPP_PATH"  # must show two colon-joined vendor paths
 
 vllm serve "${MODEL_PATH}" \
   --enable-auto-tool-choice \
@@ -1571,7 +1521,8 @@ vllm serve "${MODEL_PATH}" \
   --gpu-memory-utilization 0.90 \
   --quantization ascend \
   --kv-cache-dtype int8 \
-  --no-enable-prefix-caching \
+  --enable-prefix-caching \
+  --prefix-match-unit 64 \
   --async-scheduling \
   --all2all-backend allgather_reducescatter \
   --mm-processor-cache-gb 0 \
@@ -1620,12 +1571,11 @@ Common Issues Tip: If the decode node fails to initialize, check that `--data-pa
 - Decode uses `--data-parallel-size 4` and `--tensor-parallel-size 2`. This creates 4 DP groups with TP2 on one node, and the EP world size stays 8.
 - `--max-num-batched-tokens` is larger on the prefill node and smaller on the decode node because prefill is prompt-token intensive while decode is latency sensitive.
 - `--kv-cache-dtype int8` enables int8 KV cache and must match the checkpoint's KV quantization recipe.
-- Prefix caching is enabled on Prefill and disabled on Decode in this recipe.
+- Prefix caching is enabled on both Prefill and Decode in this recipe.
 - `scheduler_config.recompute_scheduler_enable` sends requests back to the prefill side to recompute KV cache when decode KV cache is insufficient. Enable it only on the decode node in PD mode.
 - `--kv-transfer-config` sets `MooncakeConnectorV2`. `kv_role` is `kv_producer` on prefill and `kv_consumer` on decode, and both sides must declare the same topology: prefill DP1/TP8 and decode DP4/TP2.
 - `kv_connector_extra_config.prefill.dp_size/tp_size` and `decode.dp_size/tp_size` must match the actual global DP and TP layout.
 - `--compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'` is recommended on the decode node to reduce decode dispatch overhead.
-- `ASCEND_CUSTOM_OPP_PATH` points to the FlashInfer NPU operator packages. The inline Python snippet fails fast when exactly one vendor path per kernel prefix cannot be resolved.
 
 Run the two scripts on their respective hosts after filling in each host's NIC, IP, and model path. The HTTP ports are fixed in the scripts: Prefill uses 30050 and Decode uses 30060. Both device lists default to NPUs 0-7; `run_d.sh` accepts an optional device list as its first argument. The connector topology is fixed to prefill DP1/TP8 and decode DP4/TP2; changing it also requires updating the connector JSON on both sides and the device allocation. Set the A2 proxy's `--prefiller-ports` and `--decoder-ports` in [Section 5.6.3](#563-proxy) to 30050 and 30060.
 
@@ -1708,7 +1658,7 @@ This example deploys Qwen3.5-397B-A17B W4A8C8 on two 8-NPU 950DT hosts connected
 | Prefill | 1 / 8 | 30060 | 55220 | `memcache / true` | Look up, load, and save prefixes layer by layer |
 | Decode | 4 / 2 | 30050 | 56010 | `memcache / false` | Pool lookup disabled; receive KV from Prefill |
 
-#### 5.8.1 Prepare MemCache
+#### 5.8.1 Prepare Memcache
 
 Use the same W4A8C8 checkpoint revision and tokenizer on both nodes. Use a Model Runner V2 build that supports Qwen3.5 hybrid attention and Memcache layerwise loading with MultiConnector. Verify MXFP8 KV-scale preservation with this connector configuration as described in [Section 5.5.4](#554-c8-accuracy-and-compatibility-requirements). Keep the hybrid KV cache manager enabled.
 

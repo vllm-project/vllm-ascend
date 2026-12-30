@@ -9,6 +9,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace as NS
+from typing import Any, cast
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -50,6 +51,7 @@ from vllm_ascend.hisparse.backend import AscendHiSparseBackend  # noqa: E402
 from vllm_ascend.hisparse.binding import (
     _bind_indexer_views,
     align_hisparse_indexer_specs,
+    hisparse_indexer_transfer_views,
 )
 from vllm_ascend.hisparse.c8 import (
     C8_ROW_BYTES,
@@ -90,12 +92,16 @@ def test_c8_prolog_requires_matching_fp8_weight_scheme(mxfp8, cache_dtype):
     from vllm_ascend.attention.utils import PreprocessType
     from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod
 
-    method = AscendW8A8MXFP8DynamicLinearMethod if mxfp8 else AscendW8A8DynamicLinearMethod
+    quant_method = (
+        AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
+        if mxfp8
+        else AscendW8A8DynamicLinearMethod.__new__(AscendW8A8DynamicLinearMethod)
+    )
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.enable_sparse_sfa_c8 = True
     impl.use_pcp = True
     impl.c8_cache_dtype = cache_dtype
-    impl.fused_qkv_a_proj = NS(quant_method=NS(quant_method=method.__new__(method)))
+    impl.fused_qkv_a_proj = NS(quant_method=NS(quant_method=quant_method))
     impl.is_kv_consumer, impl.has_indexer = False, False
     impl.dcp_group = None
     impl.qk_rope_head_dim = 64
@@ -559,7 +565,7 @@ def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups
         leader = NS(
             index_group=owner,
             max_swap_rows=max_rows,
-            **({"region_stride": hot_rows} if vllm_version_is("0.35.0") else {"hot_buffer_stride": hot_rows}),
+            hot_buffer_stride=hot_rows,
             max_union_rows=union_rows,
             device=torch.device("cpu"),
             kv_dtype=torch.bfloat16,
@@ -641,6 +647,10 @@ def test_expanded_indexer_alias_preserves_shared_slab_offsets(indexer_spec, bloc
     assert view.storage_offset() == original.storage_offset()
     assert view.untyped_storage().data_ptr() == backing.data_ptr()
     assert layer.hisparse_block_stride == stride
+    # Transfers must skip the gaps between logical blocks without copying the storage.
+    (transfer,) = hisparse_indexer_transfer_views(caches["indexer"], layer)
+    assert transfer.data_ptr() == original.data_ptr()
+    torch.testing.assert_close(transfer, original.transpose(1, 2))
     for block in range(blocks):
         torch.testing.assert_close(view[block * stride, :, 0], original[block, 0])
     view[(blocks - 1) * stride, 1, 0, 2] = -73
@@ -1069,19 +1079,15 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
     impl.index_group = NS(set_logical_topk_ready=lambda index: None, physical_kv_cache=lambda index: None)
     impl.enable_sparse_sfa_c8 = False
     impl.hisparse_cache = NS(runtime=NS(cache_ops=NS(attention_capacity=0)))
-    if vllm_version_is("0.35.0"):
-        impl.hisparse_cache.source_block_table = metadata.block_table
-        impl.hisparse_cache.swap_in = Mock(return_value=None)
-    else:
-        impl.hisparse_cache.host_block_table = metadata.block_table
-        impl.hisparse_cache.resolve_residency = Mock(return_value=None)
+    impl.hisparse_cache.host_block_table = metadata.block_table
+    impl.hisparse_cache.resolve_residency = Mock(return_value=None)
 
     def resident_prefill(query, query_rope, logical, *args):
         observed.append(logical.clone())
         return query
 
-    impl._try_c8_resident_prefill = resident_prefill
-    impl._attention_physical = lambda query, *args, **kwargs: query
+    impl._try_c8_resident_prefill = resident_prefill  # type: ignore[method-assign]
+    impl._attention_physical = lambda query, *args, **kwargs: query  # type: ignore[method-assign]
     query = torch.zeros((rows, 1, 4))
     logical = torch.arange(rows * 4, dtype=torch.int32).reshape(rows, 4)
     logical[0, 0] = -1
@@ -1155,7 +1161,8 @@ def test_c8_prefetch_shares_aux_stream_and_avoids_capture_alias(monkeypatch, pre
     assert first.index_group.copy_stream is switched
 
 
-def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
+@pytest.mark.parametrize("gather,k,topk", [(False, 128, 128), (False, 2048, 1024), (True, 2048, 2048)])
+def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch, gather, k, topk):
     """Exercise Core's swap and wait logic with synchronous CPU copies."""
     stream = MagicMock()
     compute = Mock()
@@ -1166,8 +1173,7 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
     monkeypatch.setattr(hisparse_ops, "_load_resolver", lambda: native)
     monkeypatch.setattr(hisparse_ops, "_check_packed_cache", lambda cache: None)
     monkeypatch.setattr(hisparse_ops.triton, "cdiv", lambda a, b: (a + b - 1) // b, raising=False)
-    k = 128
-    row = torch.zeros((1, k), dtype=torch.int32)
+    row = torch.zeros((1, topk), dtype=torch.int32)
     page = torch.zeros((1, 1), dtype=torch.int32)
     shared = NS(
         physical_topk_indices=row.clone(),
@@ -1182,15 +1188,21 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
         followers=[],
         copy_stream=stream,
         logical_topk_ready=None,
-        device_global_indices=row.clone(),
-        lru_slots=row.short(),
+        device_global_indices=torch.zeros((1, k), dtype=torch.int32),
+        lru_slots=torch.zeros((1, k), dtype=torch.int16),
         swap_stats=None,
     )
-    workspace = hisparse_ops.ResolverWorkspace(1, k, k, torch.device("cpu"), overlap=True)
+    workspace = hisparse_ops.ResolverWorkspace(1, k, k, torch.device("cpu"), overlap=True, gather=gather)
 
     monkeypatch.setattr(hisparse_runtime, "get_hisparse_backend", Mock())
     monkeypatch.setattr(hisparse_runtime, "HiSparseIndexGroup", lambda *args: group)
-    config = NS(device_buffer_size=k, max_union_rows=k, top_k=k, eager_host_mirror=False)
+    config = NS(
+        device_buffer_size=k,
+        max_union_rows=k,
+        top_k=topk,
+        eager_host_mirror=False,
+    )
+    config.in_units = lambda unit: config
 
     def layer(index):
         runtime = hisparse_runtime.HiSparseRuntime(
@@ -1201,13 +1213,16 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
         )
         runtime._host_cache = torch.full((k, C8_ROW_BYTES), index * 10, dtype=torch.int8)
         runtime._host_cache[1] += 1
+        if not vllm_version_is("0.36.0"):
+            runtime.residency_hot = runtime.hot
+            runtime.residency_host_cache = runtime.host_cache
         runtime.hot_block_table = page
-        runtime.cache_ops = hisparse_ops.HiSparseNPUOps(NS(), workspace, attention_capacity=k)
+        runtime.cache_ops = hisparse_ops.HiSparseNPUOps(cast(Any, NS()), workspace, attention_capacity=k)
         runtime.cache_ops.overlap_host_cache = runtime.host_cache.unsqueeze(1)
-        runtime.cache_ops.hisparse_gather_compact = gather
+        runtime.cache_ops.hisparse_gather_compact = copy_miss  # type: ignore[method-assign]
         return runtime
 
-    def gather(host, hot, src, dst, counts):
+    def copy_miss(host, hot, src, dst, counts):
         assert counts.item() == 1
         hot[0, dst[0, 0]] = host[src[0, 0]]
 
@@ -1227,17 +1242,14 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
     handle = sfa_hisparse.AscendHiSparseCacheHandle(cache)
     for step in range(2):
         table = torch.tensor([[step]], dtype=torch.int32)
-        if vllm_version_is("0.35.0"):
-            cache.source_block_table = table
-        else:
-            cache.host_block_table = table
+        cache.host_block_table = table
         group.leader.begin_forward()
         _, plan, _ = handle.resolve_residency(page[0], row.fill_(step), k, page[0] + 1, prefetch_followers=True)
         assert resolver.c8.call_args.args[4] is table
-        assert plan.shape == (1, k + 8) and plan[0, 0] == step
+        assert plan.shape == (1, 3 * topk + 9 if gather else topk + 8) and plan[0, 0] == step
         assert stream.wait_stream.call_count == step + 1
         events = [
-            follower._layer_ready_event if vllm_version_is("0.35.0") else follower._layer_ready_events[None]
+            follower._layer_ready_event if vllm_version_is("0.36.0") else follower._layer_ready_events[None]
             for follower in group.followers
         ]
         assert len(events) == 2 and events[0] is not events[1]
@@ -1250,11 +1262,50 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
                 follower.wait_for_staged_swap()
 
 
-def test_c8_overlap_does_not_retry_after_dispatch(monkeypatch):
-    # Run the real packed attention path with CPU storage standing in for NPU tensors.
-    class NPUTensor(torch.Tensor):
-        device = NS(type="npu")
+class NPUTensor(torch.Tensor):
+    """CPU storage with the device tag expected by the NPU wrappers."""
 
+    device = NS(type="npu")
+
+
+@pytest.mark.parametrize(
+    ("is_950", "writes", "expected"),
+    [
+        (False, 64, "batched"),
+        (False, 65, "batched"),
+        (False, 4096, "batched"),
+        (True, 65, "direct"),
+        (True, 4096, "sorted"),
+    ],
+)
+def test_written_slot_invalidation_dispatch(monkeypatch, is_950, writes, expected):
+    """Pin kernel selection even when all three kernels produce identical tags."""
+    monkeypatch.setattr(hisparse_ops, "is_950", lambda: is_950)
+    monkeypatch.setattr(hisparse_ops.triton, "cdiv", lambda a, b: (a + b - 1) // b, raising=False)
+    kernels = {
+        "batched": "invalidate_written_slots_batched",
+        "direct": "invalidate_kernel",
+        "sorted": "invalidate_written_slots_sorted",
+    }
+    launches = {route: MagicMock() for route in kernels}
+    for route, name in kernels.items():
+        monkeypatch.setattr(hisparse_ops, name, launches[route])
+    monkeypatch.setattr(hisparse_ops, "pack_written_slot_keys", MagicMock())
+    monkeypatch.setattr(torch, "empty", lambda size, *, dtype, device: torch.zeros(size, dtype=dtype))
+    hisparse_ops.HiSparseNPUOps.hisparse_invalidate_written_slots(
+        torch.zeros(3, dtype=torch.int64).as_subclass(NPUTensor),
+        torch.arange(5, dtype=torch.int32).as_subclass(NPUTensor),
+        torch.zeros(writes, dtype=torch.int32).as_subclass(NPUTensor),
+        torch.arange(writes, dtype=torch.int64).as_subclass(NPUTensor),
+        5,
+        10240,
+    )
+    assert {route: op.__getitem__.return_value.call_count for route, op in launches.items()} == {
+        route: int(route == expected) for route in kernels
+    }
+
+
+def test_c8_overlap_does_not_retry_after_dispatch(monkeypatch):
     query = torch.zeros(1, 8, 512, dtype=torch.bfloat16).as_subclass(NPUTensor)
     rope = query[:, :, :64]
     cache = torch.empty(1, 128, C8_ROW_BYTES, dtype=torch.int8).as_subclass(NPUTensor)
@@ -1262,7 +1313,7 @@ def test_c8_overlap_does_not_retry_after_dispatch(monkeypatch):
     plan = mapped.new_full((1, 136), -1)
     lengths = (mapped.new_tensor([1]), mapped.new_tensor([128]))
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
-    impl.kv_lora_rank, impl.scale = 512, 0.5
+    impl.kv_lora_rank, impl.qk_rope_head_dim, impl.sfa_qsfa_packed_kv_head_dim, impl.scale = 512, 64, C8_ROW_BYTES, 0.5
     fused = Mock(side_effect=RuntimeError("C8 execution failed"))
     native = NS(npu_fused_sparse_attention_overlap=NS(c8=fused), npu_kv_quant_sparse_flash_attention_vllm=Mock())
     monkeypatch.setattr(torch.ops, "_C_ascend", native)
@@ -1280,13 +1331,13 @@ def test_c8_overlap_refreshes_shared_route_on_every_leader_forward(prefill_mask_
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.enable_sparse_sfa_c8 = True
     impl.use_pcp = False
-    impl._c8_length_workspace = lambda: None
+    impl._c8_length_workspace = lambda: None  # type: ignore[method-assign]
     impl.qk_rope_head_dim = impl.index_group_index = 0
     group = NS(followers=[NS()])
     leader = NS(is_group_leader=True, index_group=group, cache_ops=NS(overlap_host_cache=object()))
     group.leader = leader
     cache = hisparse_runtime.HiSparseCacheHandle(leader)
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         cache.prefetch_decode_group = True
     else:
         cache._forwards[None] = replace(cache.forward, prefetch_decode_group=True)
@@ -1339,12 +1390,13 @@ def test_decode_metadata_does_not_allocate_prefill_mask(prefill_mask_builder):
 
 
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
-def test_c8_packing_preserves_opaque_rope_scale_and_nan_payloads(dtype):
+@pytest.mark.parametrize("rope_dim", [0, 64])
+def test_c8_packing_preserves_opaque_rope_scale_and_nan_payloads(dtype, rope_dim):
     rows = 3
-    raw = [torch.arange(rows * width).to(torch.uint8).reshape(rows, width) for width in (512, 128, 16)]
+    raw = [torch.arange(rows * width).to(torch.uint8).reshape(rows, width) for width in (512, 2 * rope_dim, 16)]
     components = [values.view(dtype) for values in raw]
-    packed = pack_c8_components(*components)
-    assert packed.dtype == torch.uint8 and packed.shape == (rows, 656)
+    packed = pack_c8_components(*components, rope_head_dim=rope_dim)
+    assert packed.dtype == torch.uint8 and packed.shape == (rows, 528 + 2 * rope_dim)
     torch.testing.assert_close(packed, torch.cat(raw, dim=-1), rtol=0, atol=0)
 
 
@@ -1371,10 +1423,10 @@ def test_c8_storage_mapping_preserves_shared_slab_offsets(stride_rows, dtype):
     assert backing[offset + 2 * stride_rows * width + 1] == 123
 
 
-@pytest.mark.parametrize("pages,stride_rows,max_rows", [(2, 128, 9), (3, 136, 37)])
+@pytest.mark.parametrize("pages,stride_rows,max_rows,width", [(2, 128, 9, 656), (3, 136, 37, 656), (2, 384, 9, 528)])
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
 def test_c8_decode_lengths_follow_binding_geometry_and_survive_rebind(
-    monkeypatch, pages, stride_rows, max_rows, prepare_workspaces, dtype
+    monkeypatch, pages, stride_rows, max_rows, width, prepare_workspaces, dtype
 ):
     monkeypatch.setattr(
         hisparse_ops, "_load_resolver", lambda: NS(hisparse_resolver_validate_scratch=lambda hot, union: None)
@@ -1384,7 +1436,7 @@ def test_c8_decode_lengths_follow_binding_geometry_and_survive_rebind(
     runtime = NS(
         index_group=group,
         max_swap_rows=max_rows,
-        **({"region_stride": 128} if vllm_version_is("0.35.0") else {"hot_buffer_stride": 128}),
+        hot_buffer_stride=128,
         max_union_rows=64,
         device=torch.device("cpu"),
         kv_dtype=dtype,
@@ -1394,9 +1446,11 @@ def test_c8_decode_lengths_follow_binding_geometry_and_survive_rebind(
     group.leader = runtime
 
     def bind(num_pages):
-        backing = torch.empty(num_pages * stride_rows * 656, dtype=dtype)
-        cache = backing.as_strided((num_pages, 128, 656), (stride_rows * 656, 656, 1))
-        runtime.hot = NS(cache=cache, attention_cache=cache, block_size=128)
+        backing = torch.empty(num_pages * stride_rows * width, dtype=dtype)
+        cache = backing.as_strided((num_pages, 128, width), (stride_rows * width, width, 1))
+        # Core's dense alias includes the other layers after the final NoPE page.
+        dense = backing.view(-1, 128, width) if stride_rows % 128 == 0 else cache
+        runtime.hot = NS(cache=cache, attention_cache=dense, block_size=128)
         if prepare_workspaces is not None:
             prepare_workspaces([runtime])
             pending = runtime._ascend_profiled_cache_ops
@@ -1415,7 +1469,7 @@ def test_c8_decode_lengths_follow_binding_geometry_and_survive_rebind(
     first.workspace.errors.fill_(17)
     for rows in (1, max_rows, 3, 1):
         torch.testing.assert_close(query[rows : rows + 1], torch.tensor([rows], dtype=torch.int32))
-    expected = (pages - 1) * stride_rows + 128
+    expected = pages * stride_rows if stride_rows % 128 == 0 else (pages - 1) * stride_rows + 128
     torch.testing.assert_close(key, torch.tensor([expected], dtype=torch.int32))
     second = bind(pages + 1)
     if prepare_workspaces is not None:
@@ -1519,4 +1573,64 @@ def test_c8_indexer_views_and_writes_preserve_neighboring_slab_bytes(
         expected[start : start + scale_size] = scale_bytes[i]
     scatter_indices = torch.stack((slots // spec.block_size, slots % spec.block_size), dim=-1)
     writer.write_cache(values, scales, slots, scatter_indices)
+    torch.testing.assert_close(raw, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype,scale_dtype", [(torch.int8, torch.float16), (torch.float8_e4m3fn, torch.float32)])
+def test_c8_expanded_indexer_subpages_share_the_correct_k_and_scale(monkeypatch, indexer_spec, dtype, scale_dtype):
+    from vllm_ascend.attention.indexer import AscendHiSparseIndexerMetadataBuilder, AscendSFAIndexerMetadataBuilder
+
+    manager_size = 256
+    width, kernel_size = 128, 128
+    spec = replace(
+        indexer_spec,
+        block_size=manager_size,
+        head_size=width,
+        dtype=dtype,
+        scale_dim=1,
+        scale_dtype=scale_dtype,
+        cache_sparse_li_c8=True,
+    )
+    row_bytes = width + scale_dtype.itemsize
+    page_bytes = kernel_size * row_bytes
+    stride = 5 * page_bytes
+    raw = torch.full((stride + 3 * page_bytes,), 165, dtype=torch.uint8)
+    cache = raw.view(dtype).as_strided(
+        (2, 1, manager_size, row_bytes), (stride, manager_size * row_bytes, row_bytes, 1)
+    )
+    layer = NS()
+    caches = {"indexer": cache}
+    _bind_indexer_views(caches, {"indexer": spec}, {"indexer": layer})
+    key, scale = caches["indexer"]
+    assert (layer.hisparse_manager_block_size, layer.hisparse_block_stride) == (256, 5)
+    (transfer,) = hisparse_indexer_transfer_views(caches["indexer"], layer)
+    assert transfer.shape == (2, 2 * page_bytes)
+    assert transfer.stride() == (stride, 1)
+    assert transfer.data_ptr() == raw.data_ptr()
+    assert key.shape == (7, 128, 1, 128)
+    assert scale.shape == (7, 128, 1, 1)
+    metadata = NS(block_table=torch.tensor([[0, 1, 2, 3]]), slot_mapping=torch.tensor([127, 128, 383, 384, -1]))
+    monkeypatch.setattr(AscendSFAIndexerMetadataBuilder, "_build", lambda *args, **kwargs: metadata)
+    builder = AscendHiSparseIndexerMetadataBuilder.__new__(AscendHiSparseIndexerMetadataBuilder)
+    builder._cache_layers = [layer]
+    builder.kernel_block_size = kernel_size
+    builder._physical_metadata_buffers = {}
+    builder._table_capacity = (1, 4)
+    builder._slot_capacity = 5
+    builder.device = torch.device("cpu")
+    mapped = builder._build(None, 0, False, False)
+    assert mapped.block_table.tolist() == [[0, 1, 5, 6]]
+    assert mapped.slot_mapping.tolist() == [127, 128, 767, 768, -1]
+
+    expected = raw.clone()
+    for slot, value in zip(mapped.slot_mapping.tolist()[:-1], range(7, 11), strict=True):
+        page, row = divmod(slot, kernel_size)
+        key.view(torch.uint8)[page, row, 0].fill_(value)
+        scale[page, row, 0].fill_(value)
+        start = page * page_bytes
+        expected[start + row * width : start + (row + 1) * width] = value
+        scale_start = start + kernel_size * width + row * scale_dtype.itemsize
+        expected[scale_start : scale_start + scale_dtype.itemsize] = torch.tensor([value], dtype=scale_dtype).view(
+            torch.uint8
+        )
     torch.testing.assert_close(raw, expected, rtol=0, atol=0)

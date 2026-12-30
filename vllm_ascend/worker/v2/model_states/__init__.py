@@ -117,10 +117,16 @@ def _resolve_ascend_model_state_cls(
 
             return AscendHybridEncoderModelState
 
+        from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
         from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
             AscendMambaHybridModelState,
         )
 
+        # TODO(vllm-project/vllm#71962): [PATCH] Drop once Qwen returns the tree state from get_model_state_cls.
+        if get_tree_spec_config(vllm_config) is not None:
+            from vllm_ascend.worker.v2.model_states.qwen3_5 import AscendQwen3_5ModelState
+
+            return AscendQwen3_5ModelState
         return AscendMambaHybridModelState
 
     if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):

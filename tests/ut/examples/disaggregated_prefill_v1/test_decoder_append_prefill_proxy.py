@@ -4,9 +4,11 @@
 
 import argparse
 import asyncio
+import base64
 import contextlib
 import copy
 import json
+import logging
 import os
 import shutil
 import signal
@@ -1077,6 +1079,38 @@ def running_proxy(tmp_path, launch_mode: str, workers: int):
                     process.wait(timeout=5)
 
 
+@pytest.mark.parametrize("module", [proxy, base_proxy])
+def test_manager_config_uses_private_directory_and_owner_only_file(monkeypatch, tmp_path, module):
+    monkeypatch.setattr(module.tempfile, "gettempdir", lambda: str(tmp_path))
+    authkey = b"test-manager-authkey"
+    port = 18765
+    try:
+        module.write_manager_config(port, "127.0.0.1", 19765, authkey)
+        path = module.manager_config_path(port)
+        if os.name != "nt":
+            assert path.parent.stat().st_mode & 0o777 == 0o700
+            assert path.stat().st_mode & 0o777 == 0o600
+        assert module.read_manager_config(port) == {
+            "host": "127.0.0.1",
+            "port": 19765,
+            "authkey": base64.b64encode(authkey).decode("ascii"),
+        }
+    finally:
+        module.cleanup_manager_config(port)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink directory permissions are POSIX-specific")
+@pytest.mark.parametrize("module", [proxy, base_proxy])
+def test_manager_config_rejects_symlinked_runtime_directory(monkeypatch, tmp_path, module):
+    monkeypatch.setattr(module.tempfile, "gettempdir", lambda: str(tmp_path))
+    target = tmp_path / "attacker-dir"
+    target.mkdir()
+    (tmp_path / f"vllm_lb_proxy_manager_{os.getuid()}").symlink_to(target, target_is_directory=True)
+    with pytest.raises(RuntimeError, match="unsafe manager config directory"):
+        module.write_manager_config(18766, "127.0.0.1", 19766, b"secret")
+    assert list(target.iterdir()) == []
+
+
 @pytest.mark.parametrize("launch_mode", ["script", "isolated-module"])
 def test_proxy_entrypoint_starts_with_its_own_scheduler(tmp_path, launch_mode):
     with running_proxy(tmp_path, launch_mode, workers=1) as (client, _):
@@ -1129,3 +1163,28 @@ def test_foreign_role_preserves_prefill_affinity():
     first = scheduler._pick_server(role, 100.0, kv_cache=True, affinity_key="conversation")
     second = scheduler._pick_server(role, 1.0, kv_cache=True, affinity_key="conversation")
     assert second["key"] == first["key"]
+
+
+def test_releasing_more_decoder_load_than_tracked_clamps_active_tokens():
+    """A decoder load released twice must not leave a negative balance behind."""
+    scheduler = make_scheduler()
+    decoder = scheduler.pick_decoder(100.0)
+
+    scheduler.release_decoder(decoder["key"], 100.0)
+    scheduler.release_decoder(decoder["key"], 100.0)
+
+    assert scheduler.decoders[decoder["key"]].active_tokens == 0.0
+
+
+def test_releasing_more_decoder_load_than_tracked_is_logged(caplog):
+    """The clamp hides an over-release from the balance, so the log has to report it."""
+    scheduler = make_scheduler()
+    decoder = scheduler.pick_decoder(100.0)
+
+    with caplog.at_level(logging.WARNING, logger=proxy.logger.name):
+        scheduler.release_decoder(decoder["key"], 100.0)
+        assert not caplog.records
+        scheduler.release_decoder(decoder["key"], 100.0)
+
+    assert len(caplog.records) == 1
+    assert "more load than it holds" in caplog.records[0].getMessage()

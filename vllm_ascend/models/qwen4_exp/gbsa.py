@@ -8,6 +8,7 @@ from vllm_ascend.ops.gbsa import (
     generic_block_sparse_attention,
     generic_block_sparse_attention_metadata,
 )
+from vllm_ascend.ops.triton.qwen4_exp.gate import qsa_masked_sigmoid_mul_out
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_COMPRESS_RATIO,
@@ -47,6 +48,8 @@ def qsa_gbsa_attention(
     p_scale: torch.Tensor | None = None,
     used_q: torch.Tensor | None = None,
     has_visible: torch.Tensor | None = None,
+    gate_out: torch.Tensor | None = None,
+    full_output: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Execute BF16, A5 MXFP8/MXFP4, or A2/A3 INT8 GBSA attention over 128-token paged QSA caches."""
     if key_cache.ndim != 4 or value_cache.ndim != 4:
@@ -57,7 +60,7 @@ def qsa_gbsa_attention(
         raise ValueError("QSA GBSA requires matching Q/K head dimensions")
     is_int8 = p_scale is not None
     if is_int8 and not query.shape[0]:
-        output.zero_()
+        (full_output if full_output is not None else output).zero_()
         return output
     if is_int8:
         block_table = block_table[: seq_lens.shape[0]]
@@ -110,11 +113,18 @@ def qsa_gbsa_attention(
         )
         if output.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("QSA MX output must be FP16/BF16")
-        for scale, shape in zip((q_scale, k_scale, v_scale), expected_shapes):
+        for scale, shape, is_paged in zip((q_scale, k_scale, v_scale), expected_shapes, (False, True, True)):
             if scale.shape != shape:
                 raise ValueError("QSA MX scale shapes do not match the GBSA contract")
-            if scale.dtype != torch.float8_e8m0fnu or not scale.is_contiguous():
-                raise ValueError("QSA MX scales must be contiguous E8M0 tensors")
+            if scale.dtype != torch.float8_e8m0fnu:
+                raise ValueError("QSA MX scales must be E8M0 tensors")
+            if is_paged:
+                if not scale[:1].is_contiguous():
+                    raise ValueError("QSA MX paged scales must have contiguous page contents")
+            elif not scale.is_contiguous():
+                raise ValueError("QSA MX Q scale must be a contiguous E8M0 tensor")
+        if not v_scale.is_contiguous() and v_scale.shape[0] > 1 and (v_scale.stride(0) * v_scale.element_size()) % 512:
+            raise ValueError("QSA MX V scale page stride must be aligned to 512 bytes for CANN GBSA")
     elif k_scale is not None or v_scale is not None:
         raise ValueError("QSA MX GBSA requires all three scales")
     elif query.dtype not in (torch.float16, torch.bfloat16):
@@ -164,6 +174,18 @@ def qsa_gbsa_attention(
         # Single-token draft graphs replay one query per row, including padded requests.
         query_start_loc = torch.arange(query.shape[0] + 1, dtype=torch.int64, device=query.device)
 
+    fused_used_q = None
+    if (
+        used_q is None
+        and quant_mode == GBSAQuantMode.MXFP8
+        and query_start_loc is not None
+        and query_start_loc.is_contiguous()
+        and not saved_row_lengths
+        and seq_lens.dtype == torch.int32
+        and query.shape[0] >= block_table.shape[0]
+    ):
+        fused_used_q = torch.empty_like(seq_lens, memory_format=torch.contiguous_format)
+        used_q = fused_used_q
     sparse_idx, sparse_count, kv_lengths, cu_q, page_table = prepare_qsa_gbsa_inputs(
         compact_indices,
         logical_positions,
@@ -172,7 +194,8 @@ def qsa_gbsa_attention(
         block_table,
         num_kv_heads,
         query_start_loc,
-        **({"saved_row_lengths": True} if saved_row_lengths else {}),
+        used_q_out=fused_used_q,
+        saved_row_lengths=saved_row_lengths,
     )
     # FULL graph slots can reserve more queries than a padded request has KV.
     # Keep storage offsets for indexing and pass the usable causal span separately.
@@ -244,7 +267,12 @@ def qsa_gbsa_attention(
             mask = ((logical_positions >= 0) & (kv_lengths[req_idx] > 0)).view(-1, 1, 1)
         else:
             mask = (kv_lengths > 0).view(-1, 1, 1)
-        torch.where(mask, result, result.new_zeros(()), out=output)
+        if gate_out is not None and output.device.type == "npu":
+            qsa_masked_sigmoid_mul_out(
+                result, gate_out, mask, full_output if full_output is not None else output, result.shape[0]
+            )
+        else:
+            torch.where(mask, result, result.new_zeros(()), out=output)
     elif not use_direct_output:
         output.copy_(result)
     return output
@@ -267,9 +295,12 @@ def qsa_int8_c8_attention(
     prefill_kv_length: int | None = None,
     layer: object = None,
     attn_metadata: object = None,
+    gate_out: torch.Tensor | None = None,
+    full_output: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Resolve prepared/draft query boundaries and execute A2/A3 INT8 GBSA (`quant_mode=7`)."""
     if attn_metadata is not None and getattr(attn_metadata, "qsa_idle_eager", False):
+        (full_output if full_output is not None else output).zero_()
         return output
     num_tokens = query.shape[0]
     reuse_selection = bool(layer is not None and getattr(getattr(layer, "indexer", None), "skip_topk", False))
@@ -335,6 +366,8 @@ def qsa_int8_c8_attention(
         p_scale=p_scale,
         used_q=used_q,
         has_visible=has_vis,
+        gate_out=gate_out,
+        full_output=full_output,
     )
 
 

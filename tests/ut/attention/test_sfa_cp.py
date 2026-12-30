@@ -1683,10 +1683,18 @@ def test_sfa_dcp_metadata_keeps_standalone_kpool_addresses_local(has_kpool, use_
 
 
 @pytest.mark.parametrize(
-    "is_consumer,is_producer,recompute", [(True, False, True), (True, False, False), (False, True, True)]
+    "is_consumer,is_producer,recompute,pcp_partitioned,expect_decode",
+    [
+        (True, False, True, False, True),
+        (True, False, False, False, False),
+        (False, True, True, False, False),
+        (True, False, True, True, False),
+    ],
 )
 @pytest.mark.parametrize("query_lens", [[1, 1], [3, 3], [3, 5]])
-def test_sfa_dcp_split_uses_builder_config_without_current_context(is_consumer, is_producer, recompute, query_lens):
+def test_sfa_dcp_split_uses_builder_config_without_current_context(
+    is_consumer, is_producer, recompute, pcp_partitioned, expect_decode, query_lens
+):
     builder = _make_builder()
     builder.use_dcp = True
     builder.decode_threshold = 3
@@ -1703,6 +1711,7 @@ def test_sfa_dcp_split_uses_builder_config_without_current_context(is_consumer, 
     blocks = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
     common = SimpleNamespace(
         max_query_len=max(query_lens),
+        pcp_partitioned=pcp_partitioned,
         num_reqs=2,
         num_actual_tokens=sum(query_lens),
         num_input_tokens=sum(query_lens),
@@ -1714,7 +1723,7 @@ def test_sfa_dcp_split_uses_builder_config_without_current_context(is_consumer, 
         dcp_local_seq_lens=torch.tensor([6, 12], dtype=torch.int32),
     )
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
-    metadata.pcp_partitioned = True
+    metadata.pcp_partitioned = pcp_partitioned
     with (
         patch("vllm.config.get_current_vllm_config_or_none", return_value=None),
         patch(
@@ -1731,7 +1740,7 @@ def test_sfa_dcp_split_uses_builder_config_without_current_context(is_consumer, 
         patch.object(builder, "_build_compact_kv_gather_metadata", return_value=(torch.arange(4), blocks)) as gather,
     ):
         result = builder._build_with_metadata_view(common, lambda: metadata)
-    num_decodes = sum(q <= 3 for q in query_lens) if is_consumer and not is_producer and recompute else 0
+    num_decodes = sum(q <= 3 for q in query_lens) if expect_decode else 0
     assert result.num_decodes == num_decodes
     assert result.num_prefills == 2 - num_decodes
     assert result.num_decode_tokens == sum(query_lens[:num_decodes])
@@ -1892,6 +1901,7 @@ def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(cache_dtype, pcp_size,
             return_value=output,
         ) as preprocess,
         patch("vllm_ascend.attention.sfa_v1.copy_pcp_kv_cache", return_value=packed) as read,
+        patch("vllm_ascend.attention.sfa_v1.DeviceOperator.scatter_cache") as scatter,
         patch("vllm_ascend.attention.sfa_v1.DeviceOperator.reshape_and_cache") as write,
     ):
         _run_fused_forward(impl, hidden, cache, slots.flatten(), metadata)
@@ -1905,6 +1915,7 @@ def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(cache_dtype, pcp_size,
     if not rows:
         read.assert_not_called()
         group.all_gather.assert_not_called()
+        scatter.assert_not_called()
         write.assert_not_called()
         return
     read.assert_called_once()
@@ -1913,18 +1924,22 @@ def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(cache_dtype, pcp_size,
     assert main_cache[0] is cache[0]
     torch.testing.assert_close(local_slots, slots[rank, num_decode_tokens:])
     group.all_gather.assert_called_once_with(packed, dim=0)
+    if c8:
+        write.assert_not_called()
+        scatter.assert_called_once()
+        dest, indices, updates = scatter.call_args.args
+        assert dest.data_ptr() == cache[0].data_ptr()
+        assert dest.dtype == torch.int8 and dest.shape == (cache_blocks * 8, width)
+        torch.testing.assert_close(indices, slots[:, num_decode_tokens:].reshape(-1, 1))
+        assert updates is gathered
+        return
+    scatter.assert_not_called()
     write.assert_called_once()
     args = write.call_args.kwargs
     torch.testing.assert_close(args["slot_mapping"], slots[:, num_decode_tokens:].flatten())
-    if c8:
-        assert args["key"] is args["value"] and args["key_cache"] is args["value_cache"]
-        assert args["key_cache"].dtype == torch.int8
-        assert args["key_cache"].data_ptr() == cache[0].data_ptr()
-        torch.testing.assert_close(args["key"], gathered.unsqueeze(1), rtol=0, atol=0)
-    else:
-        assert args["key_cache"] is cache[0] and args["value_cache"] is cache[1]
-        torch.testing.assert_close(args["key"], gathered[:, :3].unsqueeze(1))
-        torch.testing.assert_close(args["value"], gathered[:, 3:].unsqueeze(1))
+    assert args["key_cache"] is cache[0] and args["value_cache"] is cache[1]
+    torch.testing.assert_close(args["key"], gathered[:, :3].unsqueeze(1))
+    torch.testing.assert_close(args["value"], gathered[:, 3:].unsqueeze(1))
 
 
 def _make_sfa_split_builder(threshold: int = 1) -> AscendSFAMetadataBuilder:

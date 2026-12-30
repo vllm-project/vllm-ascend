@@ -8,19 +8,32 @@ import pytest
 import torch
 from vllm.config import KVTransferConfig
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheTensor, MambaSpec
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheTensor,
+    MambaSpec,
+    MLAAttentionSpec,
+)
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.core.kv_cache_interface import (
+    AscendMLAAttentionSpec,
+    AscendSFAIndexerCacheSpec,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     LayerwiseCachePlanner,
+    get_cache_reuse_policy,
     get_layerwise_offload_config,
     plan_layerwise_cache_reuse,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    CacheReusePolicy,
     LayerwiseCacheConfig,
     allocate_cache_backing,
     apply_layerwise_kv_cache_plan,
+    get_cache_layer_indices,
     get_cache_views,
     get_layerwise_reuse_layout,
     get_physical_layer_index,
@@ -55,6 +68,7 @@ def _runtime(num_layers, num_buffers, model_type="glm5_next_text", **extra):
             hf_text_config=SimpleNamespace(model_type=model_type),
         ),
         cache_config=SimpleNamespace(num_gpu_blocks_override=None),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         kv_transfer_config=KVTransferConfig(
             kv_connector="AscendStoreConnector",
             kv_role="kv_producer",
@@ -70,7 +84,10 @@ def _runtime(num_layers, num_buffers, model_type="glm5_next_text", **extra):
 
 def _plan(config, runtime, rules):
     return LayerwiseCachePlanner(
-        config, runtime, runtime.kv_transfer_config.kv_connector_extra_config, spec_reuse_rules=rules
+        config,
+        runtime,
+        runtime.kv_transfer_config.kv_connector_extra_config,
+        reuse_policy=CacheReusePolicy(spec_reuse_rules=rules),
     ).build()
 
 
@@ -210,6 +227,40 @@ def test_physical_layer_index_supports_mtp_names(
     assert get_physical_layer_index(layer_name, 4) == expected
 
 
+def test_glm_loop_mtp_cache_ownership_sets_execution_order():
+    target = "language_model.model.layers.78.self_attn.attn"
+    target_indexer = "language_model.model.layers.78.self_attn.indexer.k_cache"
+    draft = "mtp.model.layers.78.self_attn.attn"
+    draft_indexer = "mtp.model.layers.78.self_attn.indexer.k_cache"
+    next_draft = "model.layers.79.self_attn.attn"
+    indexer_spec = AscendSFAIndexerCacheSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=torch.int8)
+    specs = {
+        target: SimpleNamespace(is_draft=False),
+        target_indexer: indexer_spec,
+        draft_indexer: indexer_spec,
+        draft: SimpleNamespace(is_draft=True),
+        next_draft: SimpleNamespace(is_draft=True),
+        "model.mtp.0.self_attn.attn": SimpleNamespace(is_draft=True),
+        "model.mtp.layers.1.self_attn.attn": SimpleNamespace(is_draft=True),
+        "model.layers.77.self_attn.attn": SimpleNamespace(is_draft=True),
+    }
+
+    hf_config = SimpleNamespace(loop_physical_num_hidden_layers=78)
+    expected = {
+        target: 78,
+        target_indexer: 78,
+        draft: 106,
+        draft_indexer: 106,
+        next_draft: 107,
+        "model.mtp.0.self_attn.attn": 106,
+        "model.mtp.layers.1.self_attn.attn": 107,
+        "model.layers.77.self_attn.attn": 77,
+    }
+    indices = get_cache_layer_indices(specs, 106, hf_config)
+    assert indices == expected
+    assert list(indices) == list(specs)
+
+
 def test_pp_stage_uses_global_independent_layers():
     names = [f"model.layers.{index}.attn" for index in range(4, 8)]
     config = _native_config([_group(names, _attention_spec())])
@@ -229,6 +280,37 @@ def test_no_reuse_preserves_native_descriptors(num_buffers, model_type):
     original_tensors = tuple(config.kv_cache_tensors)
     assert plan_layerwise_cache_reuse(config, _runtime(6, num_buffers, model_type)) is None
     assert tuple(config.kv_cache_tensors) == original_tensors
+
+
+def test_kimi_k3_reuse_policy():
+    policy = get_cache_reuse_policy(_runtime(24, 3, model_type="kimi_linear"))
+    assert policy is not None
+    assert policy.supported_backends == ("memcache",)
+    mla = MLAAttentionSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    assert LayerwiseCachePlanner.can_reuse_spec(mla, policy.spec_reuse_rules)
+    assert not LayerwiseCachePlanner.can_reuse_spec(_attention_spec(), policy.spec_reuse_rules)
+
+
+def test_kimi_k3_rotates_mla_and_kda_but_keeps_layer_zero_and_draft_resident():
+    mla = AscendMLAAttentionSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    kda = MambaSpec(
+        block_size=2,
+        shapes=((2, 4), (1, 2, 2)),
+        dtypes=(torch.bfloat16, torch.float32),
+    )
+    # Each group of four target layers contains three KDA layers followed by one MLA layer.
+    layers = [f"language_model.model.layers.{i}.self_attn" for i in range(24)]
+    attention = [f"{name}.attn" for name in layers[3::4]]
+    draft = "model.layers.24.self_attn.attn"
+    groups = [_group([*attention, draft], mla)]
+    groups.extend(_group(layers[i::4], kda, MambaManager, enable_prefix_caching=True) for i in range(3))
+    layout = plan_layerwise_cache_reuse(_native_config(groups), _runtime(24, 3, model_type="kimi_linear"))
+
+    assert layout is not None
+    assert layout.draft_entry_names == {draft}
+    assert layout.reused_cache_names.isdisjoint({layers[0], draft})
+    assert layout.prefetch_layer_map[13] == (1,)
+    assert layout.prefetch_layer_map[15] == (3,)
 
 
 @pytest.mark.parametrize("num_blocks", [1, 3])
@@ -300,3 +382,30 @@ def test_invalid_native_view_is_rejected(changes, message):
     config.kv_cache_tensors[-1] = replace(config.kv_cache_tensors[-1], **changes)
     with pytest.raises(ValueError, match=message):
         _plan(config, _runtime(3, 1), {AttentionSpec: True})
+
+
+@pytest.mark.parametrize(
+    ("window_layers", "buffers", "expected"),
+    [
+        ((78, 58, 59, 60, 55), 4, {5: (1,), 78: (55,)}),
+        # The second layer-78 entry cannot overwrite the first, even with an intervening writer.
+        ((78, 55, 78), 1, {2: (1,), 78: (55,)}),
+    ],
+)
+def test_glm54_window_writers_follow_execution_order(window_layers, buffers, expected):
+    # Each native view pairs an early full-attention layer with a later window.
+    full = [f"model.layers.{i + 1}.attn" for i in range(len(window_layers))]
+    window = [f"model.layers.{layer}.window_{i}" for i, layer in enumerate(window_layers)]
+    spec = AscendMLAAttentionSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    config = _native_config([_group(full, spec), _group(window, spec)], num_blocks=1)
+    page = spec.page_size_bytes
+    config.kv_cache_tensors = [
+        KVCacheTensor(size=len(full) * page, layers=[name], offset=i * page, layer_stride=0, block_stride=page)
+        for entries in (full, window)
+        for i, name in enumerate(entries)
+    ]
+    layout = plan_layerwise_cache_reuse(config, _runtime(106, buffers, "glm_loop_text"))
+    assert layout is not None
+    assert layout.prefetch_layer_map == expected
+    if window_layers[0] == window_layers[-1]:
+        assert not any({window[0], window[-1]} <= set(t.layers) for t in layout.kv_cache_tensors)

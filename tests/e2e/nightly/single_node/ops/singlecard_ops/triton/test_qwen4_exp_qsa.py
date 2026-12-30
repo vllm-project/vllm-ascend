@@ -2,10 +2,11 @@ import math
 from collections.abc import Callable
 from importlib import import_module
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
 from vllm.triton_utils import HAS_TRITON
 
 from tests.e2e.nightly.single_node.ops.singlecard_ops.test_hisparse_resolve_residency import (
@@ -27,16 +28,13 @@ from vllm_ascend.models.qwen4_exp.hisparse import (
     _expand_decode_indices,
     run_qsa_hisparse,
 )
+from vllm_ascend.models.qwen4_exp.input_adapter import Qwen4ExpPreparedInputAdapter
 from vllm_ascend.models.qwen4_exp.lightning_indexer import (
     qsa_select_paged_tokens_lightning_v2,
     store_quantized_indexer_rows,
 )
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
-from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import (
-    _pack_dynamic_qk,
-    quantize_qsa_mxfp4,
-    store_qsa_mxfp4_kv,
-)
+from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_qsa_mxfp4_kv
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     pack_qsa_group_indices_npu,
     qsa_compress_groups_with_ratio,
@@ -44,7 +42,6 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     store_qsa_mxfp8_kv,
 )
 from vllm_ascend.ops.triton.qwen4_exp.qsa_hisparse import expand_qsa_decode_indices
-from vllm_ascend.utils import vllm_version_is
 
 pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
 requires_a5 = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
@@ -141,11 +138,11 @@ def test_qsa_indexer_fp8_rounding(tokens, heads):
 @requires_a5
 @pytest.mark.parametrize(("heads", "hnd"), [(1, False), (1, True), (2, False), (2, True)])
 def test_qsa_mxfp8_store_across_pages(heads, hnd):
-    # Keep different K/V page pitches and check untouched padding as well.
+    # Keep different K/V/scale page pitches and check untouched padding as well.
     rows = [torch.randint(1, 255, (4, heads, width), dtype=torch.uint8) for width in (256, 256, 8)]
     backing = [
         torch.zeros((2, size, heads, width), dtype=torch.uint8, device="npu")
-        for size, width in ((129, 256), (130, 256), (128, 8))
+        for size, width in ((129, 256), (130, 256), (131, 8))
     ]
     axes = (heads, 128) if hnd else (128, heads)
     caches = [x[:, :128].view(2, *axes, x.shape[-1]) for x in backing]
@@ -310,11 +307,11 @@ def test_qsa_decode_across_residency_changes():
         indexer=SimpleNamespace(token_topk=groups * GBSA_COMPRESS_RATIO),
         num_kv_heads=1,
     )
-    resolve = cache.swap_in if vllm_version_is("0.35.0") else cache.resolve_residency
+    resolve = cache.resolve_residency
     for block, resident in ((1, True), (0, False), (2, True)):
         update = SimpleNamespace(pages=[0], block_ids=([block],))
         update_hisparse_residency(residency, {"r": update}, ["r"], states)
-        cache.all_context_pages_resident = cache.all_context_pages_on_device = resident
+        cache.all_context_pages_on_device = resident
         packed.fill_(float("nan"))
         if resident:
             packed[block].copy_(host[1])
@@ -585,13 +582,50 @@ def test_qsa_gbsa_preparation_reuses_saved_mtp_tail(packed: bool) -> None:
         assert cu_query is offsets and row_table is block_table
 
 
+@requires_qsa_devices
+@torch.inference_mode()
+def test_qsa_mrope_replay_reads_updated_rows_after_a_larger_batch():
+    generator = torch.Generator().manual_seed(27801)
+    cache = torch.randn(64, 64, dtype=torch.bfloat16, generator=generator).npu()
+    rotary = torch.nn.Module()
+    rotary.cos_sin_cache = cache
+    rotary.head_size = 256
+    rotary.rotary_dim = 64
+    rotary.mrope_interleaved = True
+    rotary.is_neox_style = True
+    rotary.mrope_section = [11, 11, 10]
+    layer = SimpleNamespace(layer_name="qsa", rotary_emb=rotary, q_norm=SimpleNamespace(weight=cache[0]))
+    adapter = Qwen4ExpPreparedInputAdapter([layer], max_num_tokens=16)
+    query = torch.randn(4, 16 * 256, dtype=cache.dtype, generator=generator).npu()
+    key = torch.randn(4, 2 * 256, dtype=cache.dtype, generator=generator).npu()
+    positions = torch.zeros(3, 4, dtype=torch.long, device="npu")
+    adapter.prepare_positions(positions, 4)
+    address = layer.rotary_emb._prepared_cos_sin.data_ptr()
+    layer.rotary_emb(positions, query.clone(), key.clone())
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        actual = layer.rotary_emb(positions, query.clone(), key.clone())
+
+    # Overwrite all three axes, then repack the shorter batch at the captured address.
+    adapter.prepare_positions(torch.arange(48, device="npu").view(3, 16), 16)
+    assert layer.rotary_emb._prepared_cos_sin.data_ptr() == address
+    positions.copy_(torch.arange(12, device="npu").view(3, 4) + 1)
+    adapter.prepare_positions(positions, 4)
+    graph.replay()
+    cos, sin = cache[positions].chunk(2, dim=-1)
+    expected = triton_mrope(
+        query.clone(), key.clone(), cos.contiguous(), sin.contiguous(), rotary.mrope_section, 256, 64, True, True
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @requires_a5
 @pytest.mark.parametrize("query_width", [1, 3])
 @torch.inference_mode()
 def test_qsa_request_page_table_graph_replay(query_width):
     from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
     from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
-    from vllm_ascend.models.qwen4_exp.input_adapter import Qwen4ExpPreparedInputAdapter
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSAImpl, AscendQSAMetadataBuilder, qsa_metadata_build_scope
 
     rows = 3 * query_width
@@ -618,7 +652,7 @@ def test_qsa_request_page_table_graph_replay(query_width):
         block_size=key.shape[1], num_kv_heads=key.shape[2], head_size=key.shape[3], dtype=key.dtype
     )
     impl = AscendQSAImpl(12, 256, 256**-0.5, 1, "auto")
-    adapter = Qwen4ExpPreparedInputAdapter([])
+    adapter = Qwen4ExpPreparedInputAdapter([], max_num_tokens=rows)
 
     def prepare(counts, lengths, *, capture=False, eager=False):
         starts = torch.tensor([0, *torch.tensor(counts).cumsum(0).tolist()], dtype=torch.int32)
@@ -780,18 +814,19 @@ E8M0_BIAS = 127
 
 @requires_a5
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("tokens", [1, 1023, 1024, 1025])
+@pytest.mark.parametrize("tokens", [0, 1, 1023, 1024, 1025])
 def test_mxfp4_four_head_pack_matches_independent_heads(tokens, dtype):
     heads, dim = 4, 128
     x = torch.randn(tokens, heads, dim, dtype=dtype, generator=torch.Generator().manual_seed(293))
     x[:, 0].zero_()
     x[:, 1, 0] = torch.finfo(dtype).max
     x = x.npu()
-    # Keep the reference per-head and check that the actual launch packs a full token.
     expected, expected_scales = quantize_qsa_mxfp4(x.flatten(0, 1))
-    with patch.object(_pack_dynamic_qk, "run", wraps=_pack_dynamic_qk.run) as launch:
-        packed, scales = quantize_qsa_mxfp4(x)
-    assert launch.call_args.args[-2:] == (tokens, heads * dim)
+    packed, scales = quantize_qsa_mxfp4(x)
+    assert packed.dtype == torch.uint8
+    assert packed.shape == (tokens, heads, dim // 2)
+    assert scales.dtype == torch.float8_e8m0fnu
+    assert scales.shape == (tokens, heads, dim // MX_CHANNELS_PER_SCALE_PAIR, 2)
     assert torch.equal(packed.cpu(), expected.unflatten(0, (tokens, heads)).cpu())
     assert torch.equal(
         scales.view(torch.uint8).cpu(), expected_scales.view(torch.uint8).unflatten(0, (tokens, heads)).cpu()
@@ -803,12 +838,14 @@ def test_mxfp4_four_head_pack_matches_independent_heads(tokens, dtype):
 def test_mxfp4_qk_grid_boundary(rows):
     dtype = torch.float16 if rows == ASCEND_MAX_CORE_DIM else torch.bfloat16
     x = torch.ones((rows, 1, 192), dtype=dtype)
-    # A finite FP16 maximum overflows during FA3 normalization. Its scale must still be 2**14.
+    # The largest finite FP16 value needs a scale of 2**14.
     x[0].fill_(torch.finfo(torch.float16).max)
-    # With amax=1.875, FA3 selects scale 0.5. Halfway values round away from zero.
+    # CANN keeps scale 0.25 at 7 * 0.25 and switches to 0.5 above it. Ties round away from zero.
+    x[-2, 0, :2] = torch.tensor([1.75, 0.0625])
     x[-1, 0, :4] = torch.tensor([1.875, 0.125, -0.625, 1.25])
     packed, scales = quantize_qsa_mxfp4(x.npu())
     expected = torch.full(packed.shape, 0x66, dtype=torch.uint8)
+    expected[-2, 0, 0] = 0x17  # E2M1 codes for 6 (low nibble) and 0.5 (high nibble).
     expected[-1, 0, : MX_CHANNELS_PER_SCALE // 2] = 0x44
     expected[-1, 0, :2] = torch.tensor([0x16, 0x5B], dtype=torch.uint8)
     expected_scales = torch.full(scales.shape, E8M0_BIAS - 2, dtype=torch.uint8)
@@ -1034,3 +1071,30 @@ def test_qsa_mxfp4_topk_reads_strided_pages_and_group_scales():
     expected = torch.full((2, compression), -1, dtype=torch.int32)
     expected[:, 0] = torch.tensor([7, states - 1], dtype=torch.int32)
     torch.testing.assert_close(selected.cpu(), expected)
+
+
+@torch.inference_mode()
+def test_packed_used_q_replay_with_padding() -> None:
+    indices = torch.full((128, 515), -1, device="npu", dtype=torch.int32)
+    pos = torch.arange(128, device="npu", dtype=torch.int64)
+    lengths = torch.full((32,), 131072, device="npu", dtype=torch.int32)
+    owners = torch.arange(32, device="npu", dtype=torch.int32).repeat_interleave(4)
+    table = torch.zeros(32, 1120, device="npu", dtype=torch.int32)
+    offsets = torch.arange(0, 129, 4, device="npu", dtype=torch.int64)
+    used = torch.empty_like(lengths)
+
+    def run():
+        prepare_qsa_gbsa_inputs(indices, pos, lengths, owners, table, 1, offsets, used_q_out=used)
+
+    run()
+    torch.testing.assert_close(used.cpu(), torch.full((32,), 4, dtype=torch.int32))
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        run()
+    # Exercise a zero-query request independently of KV clamping and restore both on replay.
+    for span, limit in ((0, 4), (4, 1), (4, 4)):
+        lengths[3] = limit
+        offsets[1] = span
+        used.fill_(-1)
+        graph.replay()
+        torch.testing.assert_close(used.cpu(), torch.minimum(offsets.cpu().diff().int(), lengths.cpu()))

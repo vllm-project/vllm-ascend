@@ -113,11 +113,13 @@ elif [[ "$SOC_VERSION" =~ ^ascend910b ]]; then
         "quant_lightning_indexer_v2_metadata"
         "quant_sparse_lightning_indexer_metadata"
         "sparse_flash_mla_vllm"
+        "sparse_flash_mla_int8_kv"
         "sparse_flash_mla_metadata_vllm"
         "sparse_attn_sharedkv"
         "sparse_attn_sharedkv_metadata"
         "hc_pre"
         "hc_post"
+        "hc_post_pre_norm"
         "inplace_partial_rotary_mul"
         "rms_norm_dynamic_quant"
         "dequant_situ_quant"
@@ -163,11 +165,13 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "quant_lightning_indexer_v2_metadata"
         "quant_sparse_lightning_indexer_metadata"
         "sparse_flash_mla_vllm"
+        "sparse_flash_mla_int8_kv"
         "sparse_flash_mla_metadata_vllm"
         "sparse_attn_sharedkv"
         "sparse_attn_sharedkv_metadata"
         "hc_pre"
         "hc_post"
+        "hc_post_pre_norm"
         "inplace_partial_rotary_mul"
         "rms_norm_dynamic_quant"
         "dequant_situ_quant"
@@ -229,20 +233,6 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
     SOC_ARG="ascend950"
-elif [[ "$SOC_VERSION" =~ ^ascend960 ]]; then
-    log "matched SOC branch: ascend960"
-
-    CUSTOM_OPS_ARRAY=(
-        "compressor_metadata"
-    )
-
-    SOC_ARG="${SOC_VERSION%%_*}"
-    SOC_ARG="${SOC_ARG,,}"
-    if [[ ! "$SOC_ARG" =~ ^ascend960(dt|pr)$ ]]; then
-        log "WARN: unrecognized ascend960 variant '${SOC_VERSION}', falling back to ascend960dt"
-        SOC_ARG="ascend960dt"
-    fi
-    CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
 else
     # others
     # currently, no custom aclnn ops for other series
