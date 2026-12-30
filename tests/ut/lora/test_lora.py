@@ -370,11 +370,20 @@ def test_preprocess_lora_indices_skips_missing_split() -> None:
     assert not hasattr(context, "permuted_lora_indices")
 
 
-def test_preprocess_lora_indices_repeats_and_permutes() -> None:
-    context = SimpleNamespace(split_lora_indices=torch.tensor([0, 1]))
-    reversed_mapping = torch.tensor([2, 0, 3, 1])
-    preprocess_lora_indices(context, topk_ids=torch.zeros(2, 2), reversed_permutation_mapping=reversed_mapping)
-    assert torch.equal(context.permuted_lora_indices, torch.tensor([0, 1, 0, 1]))
+@pytest.mark.parametrize(
+    "slots, mapping, expected",
+    [
+        ([0, 1], [[2, 0], [3, 1]], [0, 1, 0, 1]),
+        ([3, -1, 3], [[1], [2], [0]], [3, 3, -1]),
+    ],
+)
+def test_preprocess_lora_indices_repeats_and_permutes(slots, mapping, expected) -> None:
+    context = SimpleNamespace(split_lora_indices=torch.tensor(slots, dtype=torch.int32))
+    reversed_mapping = torch.tensor(mapping, dtype=torch.int32)
+    preprocess_lora_indices(
+        context, topk_ids=torch.zeros_like(reversed_mapping), reversed_permutation_mapping=reversed_mapping
+    )
+    torch.testing.assert_close(context.permuted_lora_indices, torch.tensor(expected, dtype=torch.int32))
 
 
 def test_postprocess_lora_indices_skips_missing_exchange() -> None:
@@ -383,10 +392,17 @@ def test_postprocess_lora_indices_skips_missing_exchange() -> None:
     assert not hasattr(context, "exchanged_lora_indices")
 
 
-def test_postprocess_lora_indices_reorders_exchanged_slots() -> None:
-    context = SimpleNamespace(exchanged_lora_indices=torch.tensor([10, 20, 30, 40]))
-    postprocess_lora_indices(context, reversed_permutation_mapping=torch.tensor([2, 0, 3, 1]))
-    assert torch.equal(context.exchanged_lora_indices, torch.tensor([20, 40, 10, 30]))
+@pytest.mark.parametrize(
+    "slots, mapping, expected",
+    [
+        ([10, 20, 30, 40], [2, 0, 3, 1], [20, 40, 10, 30]),
+        ([], [], []),
+    ],
+)
+def test_postprocess_lora_indices_reorders_exchanged_slots(slots, mapping, expected) -> None:
+    context = SimpleNamespace(exchanged_lora_indices=torch.tensor(slots, dtype=torch.long))
+    postprocess_lora_indices(context, reversed_permutation_mapping=torch.tensor(mapping, dtype=torch.long))
+    torch.testing.assert_close(context.exchanged_lora_indices, torch.tensor(expected, dtype=torch.long))
 
 
 def test_all2all_lora_indices_skips_missing_permuted() -> None:
