@@ -13,6 +13,7 @@ from __future__ import annotations
 import ctypes
 import math
 import mmap
+import socket
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -68,7 +69,8 @@ class MemFabricSharedHostRegion:
 
     def __init__(self, tensor_sizes: list[int], *, group=None) -> None:
         from memfabric_hybrid import offload
-        from vllm.utils.network_utils import get_open_port
+        from vllm.distributed import get_dp_group, model_parallel_is_initialized
+        from vllm.utils.network_utils import _get_reserved_port_range, get_open_port
         from vllm.v1.hisparse.runtime import check_hisparse_host_memory
 
         self._size = sum(tensor_sizes)
@@ -76,13 +78,22 @@ class MemFabricSharedHostRegion:
             raise ValueError("Shared HiSparse Host tensors must be nonempty")
         rank = group.rank_in_group if group is not None else 0
         leader = rank == 0
+        multi_dp = model_parallel_is_initialized() and get_dp_group().world_size > 1
         pool_size = triton.cdiv(self._size, 1024**3) * 1024**3
         port = error = None
         if leader:
             try:
                 # Offload commits the physical pool in initialize(), before empty().
                 check_hisparse_host_memory(pool_size)
-                port = get_open_port()
+                if multi_dp:
+                    # Concurrent TP leaders would all start scanning from the same VLLM_PORT.
+                    reserved = _get_reserved_port_range()
+                    while port is None or port in reserved:
+                        with socket.socket() as listener:
+                            listener.bind(("127.0.0.1", 0))
+                            port = listener.getsockname()[1]
+                else:
+                    port = get_open_port()
             except Exception as exc:
                 error = str(exc)
         if group is not None:
@@ -96,7 +107,9 @@ class MemFabricSharedHostRegion:
         config.world_size = group.world_size if group is not None else 1
         config.rank_id = rank
         config.scene = offload.Scene.SHARED
-        config.flags = offload.OFFLOAD_FLAG_HOST_SHM
+        # TODO: Use HOST_SHM across DP once the SDK scopes its rank-named files to the TP group.
+        # The shared VMM arena keeps the same one-allocation-per-replica contract.
+        config.flags = 0 if multi_dp else offload.OFFLOAD_FLAG_HOST_SHM
         config.store_url = f"tcp://127.0.0.1:{port}"
         # The SDK owns both the shared storage and its per-device mappings.
         try:

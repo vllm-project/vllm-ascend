@@ -221,12 +221,45 @@ class IndexerManager(SingleTypeKVCacheManager):
         new_pages = cdiv(num_tokens, self.block_size) - len(blocks)
         return self.block_pool.slabs_needed(new_pages, blocks[-1] if blocks else None, new_computed_blocks)
 
-    def allocate_new_blocks(self, request_id: str, num_tokens: int, num_tokens_main_model: int) -> list[KVCacheBlock]:
-        blocks = self.req_to_blocks[request_id]
-        count = cdiv(num_tokens, self.block_size) - len(blocks)
+    def _allocate_pages(
+        self, blocks: list[KVCacheBlock], count: int, *, record_for_zeroing: bool
+    ) -> list[KVCacheBlock]:
         if count <= 0:
             return []
-        zero_ids = self.new_block_ids if self.records_new_block_ids else None
+        zero_ids = self.new_block_ids if (self.records_new_block_ids and record_for_zeroing) else None
         pages = self.block_pool.get_new_blocks(count, blocks[-1] if blocks else None, zero_ids)
         blocks.extend(pages)
         return pages
+
+    def allocate_external_computed_blocks(
+        self,
+        request_id: str,
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+        record_for_zeroing: bool = True,
+        num_tokens_main_model: int = 0,
+    ) -> None:
+        num_total_computed_tokens = num_local_computed_tokens + num_external_computed_tokens
+        num_skipped_tokens = self.get_num_skipped_tokens(num_total_computed_tokens)
+        if num_skipped_tokens > 0:
+            num_external_computed_tokens = min(
+                num_total_computed_tokens - num_skipped_tokens,
+                num_external_computed_tokens,
+            )
+        if num_external_computed_tokens <= 0:
+            return
+
+        req_blocks = self.req_to_blocks[request_id]
+        num_computed_blocks = cdiv(num_total_computed_tokens, self.block_size)
+        num_null_blocks = min(
+            self._num_unbacked_leading_blocks(num_tokens_main_model),
+            num_computed_blocks,
+        ) - len(req_blocks)
+        req_blocks.extend([self._null_block] * max(num_null_blocks, 0))
+        num_new_blocks = max(0, num_computed_blocks - len(req_blocks))
+        self._allocate_pages(req_blocks, num_new_blocks, record_for_zeroing=record_for_zeroing)
+
+    def allocate_new_blocks(self, request_id: str, num_tokens: int, num_tokens_main_model: int) -> list[KVCacheBlock]:
+        blocks = self.req_to_blocks[request_id]
+        count = cdiv(num_tokens, self.block_size) - len(blocks)
+        return self._allocate_pages(blocks, count, record_for_zeroing=True)
