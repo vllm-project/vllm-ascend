@@ -20,8 +20,42 @@ from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerMetadataB
 from vllm_ascend.models.minimax_m3.ops import msa_m3_npu
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import index_decode_topk_fused
 from vllm_ascend.ops.triton.msa.msa_m3_index_topk import merge_index_pages
+from vllm_ascend.ops.triton.msa.pack_page_scores import pack_page_scores
 from vllm_ascend.ops.triton.msa.remap_index_slots import remap_index_slots
 from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths, pack_local_candidates
+
+
+@pytest.mark.parametrize(
+    "batch,query_len,width,topk,world",
+    [(11, 1, 96, 8, 2), (7, 3, 129, 16, 2), (40, 8, 260, 16, 4), (13, 8, 260, 16, 4), (10, 3, 512, 32, 4)],
+)
+def test_pack_page_scores(batch, query_len, width, topk, world):
+    """Compare unordered packed pairs against a stable sort, including cutoff ties."""
+    tokens, page_size = batch * query_len, 128
+    pages = torch.tensor([0, 1, topk, topk + 1, 4 * topk, width // 2, width], dtype=torch.int32)
+    pages = pages.repeat(batch).narrow(0, 0, batch)
+    limits = pages.repeat_interleave(query_len)
+    limits[1::3] = (limits[1::3] - 1).clamp_min(0)
+    scores = torch.randint(-3, 4, (world, tokens, width), generator=torch.Generator().manual_seed(42)).float()
+    scores[0] = 0
+    masked = scores.masked_fill(torch.arange(width) >= pages.repeat_interleave(query_len)[:, None], -torch.inf)
+    values, ids = masked.sort(descending=True, stable=True)
+    values, ids = values[..., :topk], ids[..., :topk].int()
+    for rank in range(world):
+        actual = pack_page_scores(
+            scores.npu(), (pages * page_size).npu(), limits.npu(), world, rank, topk, 1, page_size
+        )
+        global_ids = ids * world + rank
+        valid = values.isfinite() & (ids < limits[:, None]) & (global_ids >= 1)
+        expected = torch.stack(
+            (global_ids.masked_fill(~valid, -1), values.masked_fill(~valid, -torch.inf).view(torch.int32)), -1
+        )
+
+        def by_id(pairs):
+            pairs = pairs.reshape(-1, topk, 2)
+            return pairs.gather(1, pairs[..., :1].argsort(1).expand_as(pairs))
+
+        assert torch.equal(by_id(actual.cpu()), by_id(expected))
 
 
 @pytest.mark.parametrize("shards,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)])
