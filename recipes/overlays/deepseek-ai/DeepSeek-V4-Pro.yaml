@@ -19,8 +19,8 @@ meta:
     # 390 tok/s, TPOT 90.5 ms) on the v0.23.0rc1 pre-release from the same
     # v0.23.0 line the stable tag below pins; accuracy run planned for
     # December (companion Ascend recipe vllm-ascend/vllm-ascend-recipes#130).
-    ascend_910c: supported
-    ascend_950dt: supported
+    ascend_910c: verified
+    ascend_950dt: verified
 
 hardware_notes:
   ascend_950dt:

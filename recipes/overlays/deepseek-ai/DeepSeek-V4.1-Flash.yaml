@@ -10,9 +10,9 @@ meta:
     ascend_910c: [ascend_w4a8, ascend_w4a8_1214]
     ascend_950dt: [default, fp8_1214]
   hardware:
-    ascend_910b: supported
-    ascend_910c: supported
-    ascend_950dt: supported
+    ascend_910b: verified
+    ascend_910c: verified
+    ascend_950dt: verified
 hardware_notes:
   ascend_950dt:
     title: Docker setup for Ascend 950DT
@@ -365,12 +365,15 @@ presets:
       - '--gpu-memory-utilization'
       - '0.9'
       - '--async-scheduling'
-      - '--no-swa-bounded-replay'
       - '--compilation-config'
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - '--additional-config'
       - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"enable_fused_mc2":1,"enable_flashcomm1":false,"enable_shared_expert_dp":true}'
     env:
+      HCCL_IF_IP: $NODE_IP
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
       HCCL_BUFFSIZE: '1024'
       HCCL_OP_EXPANSION_MODE: AIV
     source:

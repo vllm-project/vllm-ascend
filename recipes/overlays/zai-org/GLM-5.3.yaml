@@ -7,10 +7,10 @@ meta:
     ascend_910c: [ascend_w8a8c8]
     ascend_950dt: [ascend_w8a8c8_mxfp8, ascend_w4a4c8_mxfp4]
   hardware:
-    ascend_950pr_8x: supported
-    ascend_910b: supported
-    ascend_910c: supported
-    ascend_950dt: supported
+    ascend_950pr_8x: verified
+    ascend_910b: verified
+    ascend_910c: verified
+    ascend_950dt: verified
   default_variant:
     ascend_910b: ascend_w8a8c8
     ascend_910c: ascend_w8a8c8
@@ -1136,6 +1136,7 @@ presets:
     args: *a3_pd_args
     env:
       <<: *a3_pd_env
+      ASCEND_ENABLE_USE_FABRIC_MEM: '1'
       MMC_LOCAL_CONFIG_PATH: $MMC_LOCAL_CONFIG_PATH
       LD_LIBRARY_PATH: ${MEMFABRIC_LIB_DIR}:${PYTHON_LIB_DIR}:/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
     pd_launch:
@@ -1166,6 +1167,8 @@ presets:
             ock.mmc.local_service.dram.size = 0GB
             ock.mmc.local_service.max.dram.size = 1024GB
             ock.mmc.local_service.storage.enabled = false
+            ock.mmc.client.batch_option.chunk.size = 16MB
+            ock.mmc.client.aggregate.num = 2048
         - id: standalone
           host: proxy
           path: ${MEMCACHE_CONFIG_DIR}/mmc-standalone.conf
@@ -1241,6 +1244,7 @@ presets:
                   kv_connector_extra_config:
                     backend: memcache
                     use_layerwise: true
+                    use_scheduler_lookup: true
                     layerwise_prefetch_layers: 4
         processes:
           - {id: p0, host: p0, group: pp, dp_start: 0, local_dp: 1, devices: &a3_devices [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
@@ -1304,8 +1308,19 @@ presets:
       visible as device 0. Size host DRAM for the device_sdma provider
       using the formula in `mmc-standalone.conf`. Start the provider
       after MetaService and leave it running while the four zero-capacity
-      engine clients use the pool. For an existing pool, make its approved
-      `mmc-standalone.conf` readable on the proxy for the endpoint checks.
+      engine clients use the pool.
+
+      For an existing pool, keep the approved configuration files in place.
+      The endpoint checks do not write client settings. To match a new pool,
+      check the `mmc-local.conf` file that `MMC_LOCAL_CONFIG_PATH` points to
+      on each of P0, P1, D0 and D1. Confirm both settings.
+
+      - `ock.mmc.client.batch_option.chunk.size = 16MB`
+      - `ock.mmc.client.aggregate.num = 2048`
+
+      Keep `mmc-standalone.conf` readable on the proxy for the endpoint checks.
+      The standalone provider does not need these client settings.
+
       Use the proxy host's address reachable from all four 910C hosts for
       `HOST_PROXY`. Start the layerwise proxy on port 8000
       once P0 and all 16 Decode endpoints are healthy. Allow callbacks from the
