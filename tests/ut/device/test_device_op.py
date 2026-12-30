@@ -1,14 +1,64 @@
 import math
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
+from typing import Any
 from unittest import mock
 
 import pytest
 import torch
+import torch_npu
 
 from vllm_ascend.attention.indexer import QLIMetadataBuffers, QLIMetadataConfig
+from vllm_ascend.device import device_op as dop
 from vllm_ascend.device.device_op import A5DeviceAdaptor, Ascend310PDeviceAdaptor, BaseDeviceAdaptor
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
+
+
+@pytest.mark.parametrize("registered", [True, False])
+@pytest.mark.parametrize("adapter", [BaseDeviceAdaptor, Ascend310PDeviceAdaptor])
+def test_megamhc_custom_op_availability(registered, adapter, monkeypatch):
+    monkeypatch.setattr(BaseDeviceAdaptor, "_hc_post_pre_norm", None)
+    enabled = registered and adapter is BaseDeviceAdaptor
+    ops = SimpleNamespace()
+    x = torch.empty(1, 5120, dtype=torch.bfloat16)
+    residual = x[:, None].expand(-1, 4, -1)
+    op = mock.Mock(return_value=(x, None, residual, None, None, None))
+    if registered:
+        ops.npu_hc_post_pre_norm = op
+    hc_post = mock.Mock(return_value=residual)
+    with (
+        mock.patch.object(torch.ops, "_C_ascend", ops),
+        mock.patch("vllm_ascend.utils.enable_custom_op", return_value=True) as enable,
+    ):
+        args = (
+            x,
+            residual,
+            SimpleNamespace(post=None, comb=None, pre=None),
+            None,
+            None,
+            None,
+            SimpleNamespace(weight=x[0], variance_epsilon=1e-6),
+            1e-6,
+            1e-6,
+            3,
+        )
+        outputs, fp32, packed_qkv = adapter.megamhc(*args, hc_post=hc_post)
+        # A missing registration must not prevent a later call from finding the op.
+        ops.npu_hc_post_pre_norm = op
+        adapter.megamhc(*args, hc_post=hc_post)
+        if adapter is Ascend310PDeviceAdaptor:
+            enable.assert_not_called()
+        else:
+            assert enable.call_count == (1 if registered else 2)
+    updated, hidden, _, _, _ = outputs
+    assert updated is residual
+    assert fp32 is None and packed_qkv is None
+    assert (hidden is x) == enabled
+    expected_calls = (1 + int(registered)) if adapter is BaseDeviceAdaptor else 0
+    assert op.call_count == expected_calls
+    assert hc_post.call_count == 2 - expected_calls
 
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
@@ -59,9 +109,61 @@ def test_rms_norm_cast_only_uses_supported_fused_operator(device, custom_ops):
         op.assert_not_called()
 
 
-def test_host_registration_flags_follow_runtime_abi():
-    assert BaseDeviceAdaptor.host_register_flags() == 0x10000002
-    assert A5DeviceAdaptor.host_register_flags() == 0x2
+@pytest.mark.parametrize(
+    ("dtype_kind", "policy", "expected_scale_alg"),
+    [
+        ("torch_npu_fp4", DynamicMXQuantScaleAlg.CEIL, int(DynamicMXQuantScaleAlg.FP4_CEIL)),
+        ("torch_fp4", DynamicMXQuantScaleAlg.CEIL, int(DynamicMXQuantScaleAlg.FP4_CEIL)),
+        ("fp8", DynamicMXQuantScaleAlg.CEIL, int(DynamicMXQuantScaleAlg.CEIL)),
+        ("torch_npu_fp4", DynamicMXQuantScaleAlg.MAX_EXPONENT, int(DynamicMXQuantScaleAlg.MAX_EXPONENT)),
+        ("fp8", DynamicMXQuantScaleAlg.MAX_EXPONENT, int(DynamicMXQuantScaleAlg.MAX_EXPONENT)),
+    ],
+)
+def test_a5_mx_input_quantization_selects_scale_algorithm(dtype_kind, policy, expected_scale_alg):
+    dtype = {
+        "torch_npu_fp4": torch_npu.float4_e2m1fn_x2,
+        "torch_fp4": torch.float4_e2m1fn_x2,
+        "fp8": torch.float8_e4m3fn,
+    }[dtype_kind]
+    x = torch.ones(4, 128, dtype=torch.bfloat16)
+    quantized = torch.empty(4, 128 if dtype_kind == "fp8" else 64, dtype=torch.uint8)
+    raw_scale = torch.empty(4, 4, dtype=torch.uint8)
+    with (
+        mock.patch(
+            "vllm_ascend.quantization.utils.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ),
+        mock.patch("vllm.forward_context.is_forward_context_available", return_value=True),
+        mock.patch(
+            "vllm.forward_context.get_forward_context",
+            return_value=SimpleNamespace(additional_kwargs={"dynamic_mx_quant_scale_alg": policy}),
+        ),
+        mock.patch(
+            "vllm_ascend.device.device_op.torch_npu.npu_dynamic_mx_quant", return_value=(quantized, raw_scale)
+        ) as quant,
+    ):
+        actual, actual_scale = A5DeviceAdaptor.npu_dynamic_quant(x, act_quant_type=dtype, use_mxfp_quant=True)
+    quant.assert_called_once_with(x, dst_type=dtype, scale_alg=expected_scale_alg)
+    assert actual is quantized
+    assert actual_scale.shape == (4, 2, 2)
+
+
+def test_a5_mx_input_quantization_reuses_existing_scale():
+    x = torch.empty(4, 64, dtype=torch.uint8)
+    scale_2d = torch.empty(4, 4, dtype=torch.uint8)
+    scale_3d = torch.empty(4, 2, 2, dtype=torch.uint8)
+    with mock.patch("vllm_ascend.device.device_op.torch_npu.npu_dynamic_mx_quant") as quant:
+        out_x_2d, out_scale_2d = A5DeviceAdaptor.npu_dynamic_quant(
+            x, scale_2d, act_quant_type=torch_npu.float4_e2m1fn_x2, use_mxfp_quant=True
+        )
+        out_x_3d, out_scale_3d = A5DeviceAdaptor.npu_dynamic_quant(
+            x, scale_3d, act_quant_type=torch_npu.float4_e2m1fn_x2, use_mxfp_quant=True
+        )
+    quant.assert_not_called()
+    assert out_x_2d is x
+    assert out_scale_2d.shape == (4, 2, 2)
+    assert out_x_3d is x
+    assert out_scale_3d is scale_3d
 
 
 def test_deepseek_v41_backend_is_device_routed():
@@ -314,9 +416,9 @@ def test_a5_forward_unpacks_cache_without_indexer(compress_ratio):
     compressed, swa, state = (torch.empty(0) for _ in range(3))
     layer = SimpleNamespace(
         compress_ratio=compress_ratio,
-        swa_cache_layer=SimpleNamespace(kv_cache=[swa]),
-        compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=[state])),
-        dsa_attn=SimpleNamespace(kv_cache=[compressed]),
+        swa_cache_layer=SimpleNamespace(kv_cache=(swa,)),
+        compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=(state,))),
+        dsa_attn=SimpleNamespace(kv_cache=(compressed,)),
     )
     with mock.patch(
         "vllm_ascend.device.hardware_profile._CURRENT_HARDWARE_PROFILE",
@@ -343,12 +445,12 @@ def test_a5_indexer_reconstructs_combined_cache_from_shared_components():
     state = torch.empty(0)
     layer = SimpleNamespace(
         compress_ratio=4,
-        swa_cache_layer=SimpleNamespace(kv_cache=[torch.empty(0)]),
-        compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=[torch.empty(0)])),
-        dsa_attn=SimpleNamespace(kv_cache=[torch.empty(0)]),
+        swa_cache_layer=SimpleNamespace(kv_cache=(torch.empty(0),)),
+        compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=(torch.empty(0),))),
+        dsa_attn=SimpleNamespace(kv_cache=(torch.empty(0),)),
         indexer=SimpleNamespace(
-            compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=[state])),
-            k_cache=SimpleNamespace(kv_cache=[data, scales]),
+            compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=(state,))),
+            k_cache=SimpleNamespace(kv_cache=(data, scales)),
         ),
     )
     with mock.patch(
@@ -641,3 +743,148 @@ def test_c4_selector_metadata_config_uses_logical_head_dim(topk):
         spec, SimpleNamespace(index_n_heads=32, index_head_dim=128, index_topk=topk)
     )
     assert config == QLIMetadataConfig(32, 128, 5, topk=topk)
+
+
+def test_a5_part1_defaults_to_fp8_writer():
+    kv = torch.zeros((1, 128), dtype=torch.float8_e4m3fn)
+    key_cache = torch.zeros((1, 1, 1, 128), dtype=torch.float8_e4m3fn)
+    scale_cache = torch.zeros((1, 1, 1, 1), dtype=torch.float32)
+    slot = torch.zeros((1,), dtype=torch.int32)
+    with mock.patch.object(dop, "_write_index_key") as writer:
+        out_kv, out_scale = A5DeviceAdaptor.indexer_quant_scatter_part1(
+            kv, key_cache, None, slot, indexer_scale_cache=scale_cache
+        )
+    assert out_kv is kv
+    assert out_scale is None
+    writer.assert_called_once_with("fp8", kv, slot, key_cache, scale_cache)
+
+
+def test_a5_part1_uses_explicit_format():
+    kv = torch.zeros((1, 128), dtype=torch.bfloat16)
+    key_cache = torch.zeros((1, 1, 1, 64), dtype=torch.uint8)
+    scale_cache = torch.zeros((1, 1, 1, 4), dtype=torch.uint8)
+    slot = torch.zeros((1,), dtype=torch.int32)
+    with mock.patch.object(dop, "_write_index_key") as writer:
+        A5DeviceAdaptor.indexer_quant_scatter_part1(
+            kv,
+            key_cache,
+            None,
+            slot,
+            indexer_scale_cache=scale_cache,
+            indexer_kv_format="fp8",
+        )
+    writer.assert_called_once_with("fp8", kv, slot, key_cache, scale_cache)
+
+
+def test_a5_warmup_writes_fp8_dummy_cache():
+    hidden = torch.zeros((2, 128), dtype=torch.bfloat16)
+    slot = torch.zeros((2,), dtype=torch.int32)
+    with mock.patch.object(dop, "_write_index_key") as writer:
+        A5DeviceAdaptor.warmup_indexer_quant_scatter(hidden, slot)
+    quant_mode, key, written_slot, data_cache, scale_cache = writer.call_args.args
+    assert quant_mode == "fp8"
+    assert key is hidden
+    torch.testing.assert_close(written_slot, torch.full_like(slot, -1))
+    assert data_cache.shape == (1, 1, 1, 128)
+    assert data_cache.dtype == torch.float8_e4m3fn
+    assert scale_cache.shape == (1, 1, 1, 1)
+    assert scale_cache.dtype == torch.float32
+
+
+def test_write_index_key_routes_both_formats_to_the_packaged_writer():
+    raw = mock.Mock()
+    ops_mod: Any = ModuleType("cann_ops_transformer.ops")
+    ops_mod.indexer_quant_cache = raw
+    top_mod: Any = ModuleType("cann_ops_transformer")
+    top_mod.ops = ops_mod
+    key = torch.zeros((2, 128), dtype=torch.bfloat16)
+    slot = torch.tensor([3, -1], dtype=torch.int32)
+    fp8_data = torch.zeros((1, 1, 1, 128), dtype=torch.float8_e4m3fn)
+    fp8_scale = torch.zeros((1, 1, 1, 1), dtype=torch.float32)
+    mx_data = torch.zeros((1, 1, 1, 64), dtype=torch.uint8)
+    mx_scale = torch.zeros((1, 1, 1, 4), dtype=torch.uint8)
+
+    with mock.patch.dict(sys.modules, {"cann_ops_transformer": top_mod, "cann_ops_transformer.ops": ops_mod}):
+        dop._write_index_key("fp8", key, slot, fp8_data, fp8_scale)
+        dop._write_index_key("mxfp4", key, slot, mx_data, mx_scale)
+
+    fp8_call, mx_call = raw.call_args_list
+    assert fp8_call.args[0] is fp8_data
+    assert fp8_call.args[1] is fp8_scale
+    assert fp8_call.args[2].data_ptr() == key.data_ptr()
+    assert fp8_call.args[3].dtype == torch.int32
+    assert fp8_call.kwargs == {"quant_mode": "fp8", "round_scale": False}
+    assert mx_call.args[0] is mx_data
+    assert mx_call.args[1] is mx_scale
+    assert mx_call.kwargs == {"quant_mode": "mxfp4"}
+
+
+def test_pack_mxfp4_scale_accepts_flat_and_paired_bytes():
+    flat = torch.arange(8, dtype=torch.uint8).reshape(2, 4)
+    packed = dop._pack_mxfp4_scale(flat)
+    assert packed.dtype == torch.float8_e8m0fnu
+    assert packed.shape == (2, 2, 2)
+    torch.testing.assert_close(packed.view(torch.uint8), flat.reshape(2, 2, 2), rtol=0, atol=0)
+
+    paired = flat.reshape(2, 2, 2)
+    torch.testing.assert_close(dop._pack_mxfp4_scale(paired).view(torch.uint8), paired, rtol=0, atol=0)
+
+
+def test_a5_prepare_dsa_indexer_key_scale_uses_cache_dtype():
+    key_scale = torch.arange(8, dtype=torch.uint8).reshape(1, 2, 1, 4)
+    prepared_key_scale = A5DeviceAdaptor.prepare_dsa_indexer_key_scale(key_scale)
+    assert prepared_key_scale.shape == (1, 2, 1, 2, 2)
+    assert prepared_key_scale.dtype == torch.float8_e8m0fnu
+    fp8_key_scale = torch.ones((1, 2, 1, 1), dtype=torch.float32)
+    prepared_fp8 = A5DeviceAdaptor.prepare_dsa_indexer_key_scale(fp8_key_scale)
+    assert prepared_fp8.shape == (1, 2, 1)
+    assert prepared_fp8.dtype == torch.float32
+
+
+def test_a5_indexer_quantize_query_routes_by_format():
+    fp8_query = torch.zeros((1, 2, 4), dtype=torch.float8_e4m3fn)
+    fp8_scale = torch.ones((1, 2), dtype=torch.float32)
+    mx_query = torch.arange(8, dtype=torch.uint8).reshape(1, 2, 4)
+    mx_scale = torch.arange(8, dtype=torch.uint8).reshape(1, 2, 2, 2)
+    with (
+        mock.patch.object(torch_npu, "npu_dynamic_quant", return_value=(fp8_query, fp8_scale)) as fp8_op,
+        mock.patch.object(torch_npu, "npu_dynamic_mx_quant", return_value=(mx_query, mx_scale), create=True) as mx_op,
+    ):
+        q, s = A5DeviceAdaptor.indexer_quantize_query("q", indexer_kv_format="fp8")
+        assert q is fp8_query
+        assert s.dtype == torch.float32
+        fp8_op.assert_called_once_with("q", dst_type=torch.float8_e4m3fn)
+        q, s = A5DeviceAdaptor.indexer_quantize_query("q", indexer_kv_format="mxfp4")
+        assert q.shape == (1, 2, 4)
+        assert q.dtype == torch.float4_e2m1fn_x2
+        assert s.shape == (1, 2, 2, 2)
+        assert s.dtype == torch.float8_e8m0fnu
+        mx_op.assert_called_once_with("q", dst_type=torch_npu.float4_e2m1fn_x2)
+
+
+def test_get_dsa_indexer_quant_mode_follows_format():
+    assert BaseDeviceAdaptor.get_dsa_indexer_quant_mode("int8") == 2
+    assert A5DeviceAdaptor.get_dsa_indexer_quant_mode("fp8") == 1
+    assert A5DeviceAdaptor.get_dsa_indexer_quant_mode("mxfp4") == 5
+
+
+def test_get_dsa_indexer_kv_dtype_follows_format():
+    assert BaseDeviceAdaptor.get_dsa_indexer_kv_dtype("int8") == torch.int8
+    assert A5DeviceAdaptor.get_dsa_indexer_kv_dtype("fp8") == torch.float8_e4m3fn
+    assert A5DeviceAdaptor.get_dsa_indexer_kv_dtype("mxfp4") == torch.uint8
+
+
+def test_dsa_lightning_indexer_metadata_buffer_size_follows_device_cores():
+    assert BaseDeviceAdaptor.get_dsa_lightning_indexer_metadata_buffer_size(torch.device("cpu")) == 1024
+    with mock.patch.object(
+        torch.npu,
+        "get_device_properties",
+        return_value=SimpleNamespace(cube_core_num=32, vector_core_num=64),
+    ):
+        assert A5DeviceAdaptor.get_dsa_lightning_indexer_metadata_buffer_size(torch.device("cpu")) == 1024
+    with mock.patch.object(
+        torch.npu,
+        "get_device_properties",
+        return_value=SimpleNamespace(cube_core_num=48, vector_core_num=96),
+    ):
+        assert A5DeviceAdaptor.get_dsa_lightning_indexer_metadata_buffer_size(torch.device("cpu")) == 2048

@@ -1,0 +1,7 @@
+pr: 26335
+entries:
+  - category: dependency
+    text: >-
+      Users of the Ubuntu and openEuler Docker images for Ascend 910B (A2),
+      A3 and 950 (A5) now receive the December 14, 2026 CANN 9.3.0
+      ops-transformer subpackages on both aarch64 and x86_64.

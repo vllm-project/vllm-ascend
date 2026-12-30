@@ -3,20 +3,22 @@
 """GLM-5.3-Flash KDA layer with a fused convolution and a bounded safe gate."""
 
 from dataclasses import replace
+from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
-from vllm.distributed import divide, get_pcp_group, get_tp_group
+from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.distributed import divide, get_pcp_group
+from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
-    MergedColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import (
@@ -24,27 +26,48 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateShapeCalculator,
     is_conv_state_dim_first,
 )
-from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
-from vllm.utils.torch_utils import direct_register_custom_op
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBackend, AscendGDNHostMetadataBuilder
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_compute_start
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
+from vllm_ascend.ops.head_parallel import (
+    HeadParallelColumnLinear,
+    HeadParallelMergedColumnLinear,
+    HeadParallelRowLinear,
+    get_head_parallel_rank,
+    get_head_parallel_size,
+    get_projection_parallel_size,
+    load_head_shard,
+)
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
+from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
 if TYPE_CHECKING:
+    from vllm.models.glm5next.common.kda import _Glm5NextMergedColumnParallelLinear
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata as GDNAttentionMetadata
+
+    from vllm_ascend.attention.gdn_attn_builder import (
+        AscendGDNHostMetadataBackend as AscendGDNHostMetadataBackend,
+    )
+    from vllm_ascend.attention.gdn_attn_builder import (
+        AscendGDNHostMetadataBuilder as AscendGDNHostMetadataBuilder,
+    )
+    from vllm_ascend.models.glm5next.gdn_metadata import (
+        Glm5NextGDNHostMetadataBackend as Glm5NextGDNHostMetadataBackend,
+    )
+    from vllm_ascend.models.glm5next.gdn_metadata import (
+        Glm5NextGDNHostMetadataBuilder as Glm5NextGDNHostMetadataBuilder,
+    )
     from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
 
 
@@ -104,209 +127,60 @@ class Glm5NextPCPMetadataMixin:
         return metadata
 
 
-class Glm5NextGDNHostMetadataBuilder(Glm5NextPCPMetadataMixin, AscendGDNHostMetadataBuilder):
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        vllm_config = prepare_glm_pcp_config(vllm_config)
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
+@cache
+def _get_kda_projection_cls(use_head_parallel: bool) -> type["_Glm5NextMergedColumnParallelLinear"]:
+    # Upstream GLM imports FLA. Wait until the worker has selected its device.
+    from vllm.models.glm5next.common.kda import _Glm5NextMergedColumnParallelLinear
 
-    def build(self, *args, **kwargs):
-        return self._attach_pcp_permutation(super().build(*args, **kwargs))
+    if not use_head_parallel:
+        return _Glm5NextMergedColumnParallelLinear
 
+    class _GlmHeadParallelLinear(_Glm5NextMergedColumnParallelLinear, HeadParallelMergedColumnLinear):
+        # Pickle resolves this name through the module's __getattr__ in a fresh worker.
+        __qualname__ = "_GlmHeadParallelLinear"
 
-class Glm5NextGDNHostMetadataBackend(AscendGDNHostMetadataBackend):
-    @staticmethod
-    def get_builder_cls():
-        builder_cls = AscendGDNHostMetadataBackend.get_builder_cls()
-        if builder_cls is AscendGDNHostMetadataBuilder:
-            return Glm5NextGDNHostMetadataBuilder
-        return builder_cls
-
-    @classmethod
-    def supports_pcp(cls) -> bool:
-        # The GLM KDA layer gathers PCP tokens before its head-sharded
-        # recurrent update and restores the PCP-local output afterward.
-        return True
+    return _GlmHeadParallelLinear
 
 
-def get_kda_parallel_size(parallel_config: ParallelConfig) -> int:
-    """Number of head shards shared by projections and KDA state."""
-    return parallel_config.tensor_parallel_size * parallel_config.prefill_context_parallel_size
+def __getattr__(name: str):
+    if name == "_GlmHeadParallelLinear":
+        return _get_kda_projection_cls(True)
+    # vLLM's GDN backend imports FLA through the FlashInfer KDA checkpoint
+    # module. Defer the existing metadata exports until the caller needs them.
+    if name == "GDNAttentionMetadata":
+        from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+        return GDNAttentionMetadata
+    if name in ("AscendGDNHostMetadataBackend", "AscendGDNHostMetadataBuilder"):
+        from vllm_ascend.attention import gdn_attn_builder
+
+        return getattr(gdn_attn_builder, name)
+    if name in ("Glm5NextGDNHostMetadataBackend", "Glm5NextGDNHostMetadataBuilder"):
+        from vllm_ascend.models.glm5next import gdn_metadata
+
+        return getattr(gdn_metadata, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def _get_kda_parallel_rank(tp_group, pcp_group) -> int:
-    # Match the TP-major ordering of Mooncake state transfer.
-    return tp_group.rank_in_group * pcp_group.world_size + pcp_group.rank_in_group
-
-
-class PCPColumnParallelLinear(ColumnParallelLinear):
-    """Column-parallel projection using combined TP and PCP head shards."""
-
-    def __init__(self, input_size: int, output_size: int, *, tp_group=None, **kwargs) -> None:
-        # An explicit input-projection group already defines all its shards.
-        self.pcp_group = get_pcp_group() if tp_group is None else None
-        self.tp_group = get_tp_group() if tp_group is None else tp_group
-        rank = self.tp_group.rank_in_group
-        size = self.tp_group.world_size
-        if self.pcp_group is not None:
-            rank = _get_kda_parallel_rank(self.tp_group, self.pcp_group)
-            size *= self.pcp_group.world_size
-        super().__init__(
-            input_size,
-            output_size,
-            tp_rank=rank,
-            tp_size=size,
-            **kwargs,
-        )
-
-    def forward(self, input_):
-        bias = self.bias if not self.skip_bias_add else None
-        output = self.quant_method.apply(self, input_, bias)
-        if self.gather_output:
-            if self.pcp_group is not None and self.pcp_group.world_size > 1:
-                output = self.pcp_group.all_gather(output, dim=-1)
-            if self.tp_group.world_size > 1:
-                output = self.tp_group.all_gather(output, dim=-1)
-        if not self.return_bias:
-            return output
-        return output, self.bias if self.skip_bias_add else None
-
-
-class PCPRowParallelLinear(RowParallelLinear):
-    """Row-parallel projection reducing PCP and TP head contributions separately."""
-
-    def __init__(self, input_size: int, output_size: int, *, tp_group=None, **kwargs) -> None:
-        self.pcp_group = get_pcp_group() if tp_group is None else None
-        self.tp_group = get_tp_group() if tp_group is None else tp_group
-        rank = self.tp_group.rank_in_group
-        shard_count = self.tp_group.world_size
-        if self.pcp_group is not None:
-            rank = _get_kda_parallel_rank(self.tp_group, self.pcp_group)
-            shard_count *= self.pcp_group.world_size
-        # The pinned RowParallelLinear has no rank/size overrides. Allocate
-        # the local input shard, then bind its inherited weight loaders to the combined rank.
-        super().__init__(divide(input_size, shard_count), output_size, disable_tp=True, **kwargs)
-        self.input_size = input_size
-        self.disable_tp = False
-        self.tp_size = shard_count
-        self.tp_rank = rank
-        self.update_param_tp_status()
-
-    def forward(self, input_, pcp_output_indices=None):
-        if self.input_is_parallel:
-            input_parallel = input_
-        else:
-            input_parallel = input_.chunk(self.tp_size, dim=-1)[self.tp_rank].contiguous()
-        bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
-        output = self.quant_method.apply(self, input_parallel, bias)
-        # The decoder can defer TP reduction to sequence-parallel reduce-scatter.
-        # It does not reduce over PCP, so always combine those shards here.
-        if self.pcp_group is not None and self.pcp_group.world_size > 1:
-            if pcp_output_indices is not None:
-                output = self.pcp_group.reduce_scatter(output[pcp_output_indices], dim=0)
-            else:
-                output = self.pcp_group.all_reduce(output)
-        if self.reduce_results and self.tp_group.world_size > 1:
-            if self.pcp_group is None and pcp_output_indices is not None:
-                output = self.tp_group.reduce_scatter(output[pcp_output_indices], dim=0)
-            else:
-                output = self.tp_group.all_reduce(output)
-        if not self.return_bias:
-            return output
-        return output, self.bias if self.skip_bias_add else None
-
-
-class _Glm5NextMergedColumnParallelLinear(MergedColumnParallelLinear):
-    """Merged projection with multiple replicated output shards.
-
-    Extends K3's ``_KimiGDNMergedColumnParallelLinear`` to support two
-    replicated shards (f_a, g_a) instead of one. Pre-multiplies each
-    replicated entry's output_size by tp_size so the per-rank shard
-    divides back to the full size, and forces tp_rank=0 during weight
-    loading for replicated shards.
-    """
-
-    # Owned by the base class; declared here so the temporary override in the
-    # weight loaders below does not read the attribute before its type is known.
-    tp_rank: int
-
-    def __init__(
-        self,
-        input_size: int,
-        output_sizes: list[int],
-        replicated_shard_ids: tuple[int, ...],
-        tp_size: int,
+def _make_kda_input_projection(
+    input_size: int,
+    output_sizes: list[int],
+    *,
+    use_pcp_head_sharding: bool,
+    tp_group: GroupCoordinator | None = None,
+    **kwargs,
+) -> "_Glm5NextMergedColumnParallelLinear":
+    use_head_parallel = use_pcp_head_sharding or tp_group is not None
+    projection = _get_kda_projection_cls(use_head_parallel)
+    if use_head_parallel:
+        kwargs["tp_group"] = tp_group
+    return projection(
+        input_size,
+        output_sizes,
+        replicated_shard_ids=(4, 5),
+        tp_size=get_projection_parallel_size(tp_group),
         **kwargs,
-    ) -> None:
-        self.replicated_shard_ids = set(replicated_shard_ids)
-        output_sizes = output_sizes.copy()
-        for sid in self.replicated_shard_ids:
-            output_sizes[sid] *= tp_size
-        super().__init__(input_size, output_sizes, **kwargs)
-
-    def weight_loader(
-        self,
-        param: nn.Parameter,
-        loaded_weight: torch.Tensor,
-        loaded_shard_id: tuple[int, ...] | int | None = None,
-    ) -> None:
-        tp_rank = self.tp_rank
-        param_tp_rank = getattr(param, "tp_rank", None)
-        if loaded_shard_id in self.replicated_shard_ids:
-            self.tp_rank = 0
-            if param_tp_rank is not None:
-                param.tp_rank = 0
-        try:
-            super().weight_loader(param, loaded_weight, loaded_shard_id)
-        finally:
-            self.tp_rank = tp_rank
-            if param_tp_rank is not None:
-                param.tp_rank = param_tp_rank
-
-    def weight_loader_v2(
-        self,
-        param: nn.Parameter,
-        loaded_weight: torch.Tensor,
-        loaded_shard_id: tuple[int, ...] | int | None = None,
-    ) -> None:
-        tp_rank = self.tp_rank
-        param_tp_rank = getattr(param, "tp_rank", None)
-        if loaded_shard_id in self.replicated_shard_ids:
-            self.tp_rank = 0
-            if param_tp_rank is not None:
-                param.tp_rank = 0
-        try:
-            super().weight_loader_v2(param, loaded_weight, loaded_shard_id)
-        finally:
-            self.tp_rank = tp_rank
-            if param_tp_rank is not None:
-                param.tp_rank = param_tp_rank
-
-
-class PCPGlm5NextMergedColumnParallelLinear(_Glm5NextMergedColumnParallelLinear, PCPColumnParallelLinear):
-    """PCP-sharded Q/K/V/b with replicated low-rank f_a/g_a shards."""
-
-    def __init__(
-        self,
-        input_size: int,
-        output_sizes: list[int],
-        replicated_shard_ids: tuple[int, ...],
-        tp_size: int,
-        **kwargs,
-    ) -> None:
-        self.replicated_shard_ids = set(replicated_shard_ids)
-        # #66784's inherited merged loaders read this even for unpadded PCP
-        # projections, whose constructor bypasses the merged initializer.
-        self.padding_size = 0
-        self.output_sizes = output_sizes.copy()
-        for sid in self.replicated_shard_ids:
-            self.output_sizes[sid] *= tp_size
-        # MergedColumnParallelLinear's constructor hardcodes the TP group.
-        # Retain its shard loaders while allocating through the PCP column layer.
-        PCPColumnParallelLinear.__init__(self, input_size, sum(self.output_sizes), **kwargs)
-        # vLLM #63752: the PCP allocation bypasses the stacked initializer.
-        self.shard_ids = tuple(range(len(self.output_sizes)))
-        self.loaded_shard_ids: dict[str, set[str | int]] = {}
+    )
 
 
 def _fused_qkv_conv1d(
@@ -338,11 +212,9 @@ def _fused_qkv_conv1d(
 
 
 class Glm5NextLinearAttention(GatedDeltaNetAttention):
+    # The cache planner sizes the physical pages shared by KDA and MLA.
     use_contiguous_conv_indices = True
     use_shared_conv_output = True
-    # Ascend RecoverSSM only implements the Triton commit path; the upstream
-    # metadata builder reads this attribute when creating the commit context.
-    recoverssm_backend = "triton"
 
     tp_size: int
     head_dim: int
@@ -376,6 +248,21 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             num_spec=self.num_spec,
         )
 
+    def _init_chunked_verify_workspace(self, max_num_seqs: int) -> KDAChunkedVerifyWorkspace | None:
+        if self.pcp_size != 1:
+            return None
+        if not get_current_hardware_profile().supports(HardwareCapability.KDA_CHUNKED_VERIFY):
+            return None
+        if self.get_state_dtype()[1] != torch.bfloat16:
+            return None
+
+        workspace = KDAChunkedVerifyWorkspace.for_worker(
+            max_num_seqs, self.local_num_heads, self.A_log.device, window=self.num_spec + 1
+        )
+        if workspace is not None:
+            logger.info_once("Enabled KDA RecoverSSM chunked verification for MTP%d.", self.num_spec)
+        return workspace
+
     def __init__(
         self,
         config: Glm5NextTextConfig,
@@ -408,14 +295,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self.use_pcp_head_sharding = self.pcp_size > 1
         column_linear = ColumnParallelLinear
-        merged_linear = _Glm5NextMergedColumnParallelLinear
         row_linear = RowParallelLinear
         if self.use_pcp_head_sharding:
-            self.tp_size = get_kda_parallel_size(vllm_config.parallel_config)
-            self.tp_rank = _get_kda_parallel_rank(get_tp_group(), self.pcp_group)
-            column_linear = PCPColumnParallelLinear
-            merged_linear = PCPGlm5NextMergedColumnParallelLinear
-            row_linear = PCPRowParallelLinear
+            self.tp_size = get_head_parallel_size(vllm_config.parallel_config)
+            self.tp_rank = get_head_parallel_rank()
+            column_linear = HeadParallelColumnLinear
+            row_linear = HeadParallelRowLinear
 
         self.head_dim = config.linear_head_dim
         self.num_heads = config.linear_num_heads
@@ -428,21 +313,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         projection_size = self.head_dim * self.num_heads
         self.local_projection_size = divide(projection_size, self.tp_size)
-        projection_tp_size = self.tp_size
-        merged_linear_kwargs = {}
+        iproj_group = None
         self.projection_tp: KDAInputProjectionTP | None = None
         qkv_iproj_tp_size = get_ascend_config().finegrained_tp_config.qkv_iproj_tensor_parallel_size
         if qkv_iproj_tp_size > 1:
-            group = get_qkv_iproj_tp_group()
-            projection_tp_size = group.world_size
-            self.projection_tp = KDAInputProjectionTP(group, self.num_heads, self.head_dim)
-            merged_linear = PCPGlm5NextMergedColumnParallelLinear
-            merged_linear_kwargs["tp_group"] = group
+            iproj_group = get_qkv_iproj_tp_group()
+            self.projection_tp = KDAInputProjectionTP(iproj_group, self.num_heads, self.head_dim)
 
-        # Merge q, k, v, b, f_a, g_a projections into one GEMM (6→1 launches).
-        # Order matches checkpoint's fused_qkvbfg_a_proj convention.
-        # Shards 4 (f_a) and 5 (g_a) are replicated across head-sharding ranks.
-        self.in_proj_qkvbfg_a = merged_linear(
+        self.in_proj_qkvbfg_a = _make_kda_input_projection(
             self.hidden_size,
             [
                 projection_size,  # q (shard 0)
@@ -452,12 +330,11 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 self.head_dim,  # f_a (shard 4, replicated)
                 self.head_dim,  # g_a (shard 5, replicated)
             ],
-            replicated_shard_ids=(4, 5),
-            tp_size=projection_tp_size,
+            use_pcp_head_sharding=self.use_pcp_head_sharding,
+            tp_group=iproj_group,
             bias=False,
             quant_config=self.quant_config,
             prefix=f"{prefix}.in_proj_qkvbfg_a",
-            **merged_linear_kwargs,
         )
 
         self.f_b_proj = column_linear(
@@ -491,13 +368,18 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             # Defer it until the worker has selected its device.
             from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords as KDARecords
 
+            max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+            chunked_workspace = self._init_chunked_verify_workspace(max_num_seqs)
+            # Preserve decay and normalized-key precision across both verify paths.
             self.recoverssm_records = KDARecords.allocate(
-                vllm_config.scheduler_config.max_num_seqs,
+                max_num_seqs,
                 self.local_num_heads,
                 self.num_spec + 1,
                 self.head_dim,
                 vllm_config.model_config.dtype,
                 self.A_log.device,
+                verify_dtype=torch.float32,
+                chunked_workspace=chunked_workspace,
             )
 
         self.g_b_proj = column_linear(
@@ -537,9 +419,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # Process-global conv-state layout, resolved once here instead of on
         # every _forward_core call (it reads an env-derived flag each time).
         self._conv_state_dim_first = is_conv_state_dim_first()
-        # Piecewise graph capture needs a graph-owned output address for the
-        # eager KDA op between captured segments. Other modes can return the
-        # op's own output and skip a hidden_size-wide copy per layer.
+        # Only piecewise capture needs a stable output address across the eager break.
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
 
     @torch.inference_mode()
@@ -564,17 +444,17 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self._merged_conv_weight.copy_(merged)
 
     def _dt_bias_weight_loader(self, param, loaded_weight):
-        shard_size = param.shape[0]
-        default_weight_loader(param, loaded_weight.narrow(0, self.tp_rank * shard_size, shard_size))
+        load_head_shard(param, loaded_weight, self.tp_rank)
 
     def _a_log_weight_loader(self, param, loaded_weight):
         # Checkpoints store A_log as 1-D; the model parameter is 4-D.
         if loaded_weight.dim() == 1:
             loaded_weight = loaded_weight.view(1, 1, -1, 1)
-        shard_size = param.shape[2]
-        default_weight_loader(param, loaded_weight.narrow(2, self.tp_rank * shard_size, shard_size))
+        load_head_shard(param, loaded_weight, self.tp_rank, dim=2)
 
     def get_attn_backend(self):
+        from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextGDNHostMetadataBackend
+
         return Glm5NextGDNHostMetadataBackend
 
     def forward(
@@ -582,31 +462,97 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
-        if self._needs_output_buffer:
-            # Allocate in the compiled graph so downstream captures retain the
-            # same output address when this split op executes on each
-            # invocation.
-            output = torch.empty_like(hidden_states)
-            torch.ops.vllm.glm5next_kda_forward_with_output(hidden_states, output, self.prefix)
-            return output
-        return torch.ops.vllm.glm5next_kda_forward(hidden_states, self.prefix)
+        if self.pcp_size == 1 and self.projection_tp is None:
+            return self._forward_regular_tp(hidden_states)
 
+        if self._needs_output_buffer:
+            # Allocate before the break so replay writes to the address captured downstream.
+            output = torch.empty_like(hidden_states)
+            self._forward(hidden_states, output)
+            return output
+
+        output = self._forward(hidden_states, None)
+        assert output is not None
+        return output
+
+    def _forward_regular_tp(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # Only the core needs live metadata. Capture both projections and the norm.
+        qkv, g1, beta, g2 = self._input_projection(hidden_states)
+
+        core_attn_out = torch.empty(
+            (1, hidden_states.size(0), self.local_num_heads, self.head_dim),
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
+
+        self._forward_core(qkv, g1, beta, core_attn_out)
+
+        output = self.o_norm(core_attn_out, g2)
+        output = output.reshape(output.size(1), -1)
+        return self.o_proj(output)[0]
+
+    def _input_projection(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
+        projected = self.in_proj_qkvbfg_a(hidden_states)[0]
+        return self._finish_input_projection(projected)
+
+    def _pcp_input_projection(
+        self, hidden_states: torch.Tensor, restore_idx: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        projection = self.in_proj_qkvbfg_a
+        projected = None
+        if get_current_hardware_profile().supports(HardwareCapability.KDA_PCP_AGMM):
+            from vllm_ascend.ops.agmm import try_pcp_all_gather_matmul
+
+            projected = try_pcp_all_gather_matmul(projection, hidden_states, self.pcp_group)
+        # Restore request order on every rank before recurrent state updates.
+        if projected is None:
+            gathered = self.pcp_group.all_gather(hidden_states, dim=0)[restore_idx]
+            result = projection(gathered)
+            del gathered
+            projected = result[0] if isinstance(result, tuple) else result
+        else:
+            projected = projected[restore_idx]
+        return self._finish_input_projection(projected)
+
+    def _finish_input_projection(
+        self, projected: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        qkv, beta_raw, f_a, g_a = projected.split(
+            [
+                3 * self.local_projection_size,
+                self.local_num_heads,
+                self.head_dim,
+                self.head_dim,
+            ],
+            dim=-1,
+        )
+
+        # Beta stays raw (bf16) here: the recurrent kernel sigmoids it in fp32
+        # at load (SIGMOID_BETA), and only the chunked prefill path needs the
+        # pre-computed fp32 sigmoid — computed lazily in _forward_core. Pure decode
+        # / spec-verify steps then skip the separate sigmoid and its fp32
+        # intermediate entirely.
+        beta = beta_raw.unsqueeze(0)
+        g1 = self.f_b_proj(f_a)[0]
+        g1 = g1.reshape(1, -1, self.local_num_heads, self.head_dim)
+
+        g_proj_states = self.g_b_proj(g_a)[0]
+        # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
+        g2 = g_proj_states.reshape(-1, self.local_num_heads, self.head_dim)
+
+        return qkv, g1, beta, g2
+
+    # PCP and fine-grained TP also need live metadata for projections and token routing.
+    @eager_break_during_capture
     def _forward(self, hidden_states: torch.Tensor, output_buffer: torch.Tensor | None) -> torch.Tensor | None:
         attn_metadata_raw = get_forward_context().attn_metadata
         attn_metadata = attn_metadata_raw.get(self.prefix) if isinstance(attn_metadata_raw, dict) else None
         pcp_context = getattr(attn_metadata, "pcp_context", None)
-        gather_pcp_tokens = pcp_context is not None and (
-            self.is_pcp_decode_sharded or pcp_context.global_batch.has_prefill
-        )
-        local_num_tokens = hidden_states.size(0)
-        if gather_pcp_tokens:
-            assert pcp_context is not None
-            assert pcp_context.padded_gather_idx is not None
-            # Restore both split prefills and single-owner decodes to global
-            # request order. Every rank must advance its KDA state, including
-            # ranks with no local requests and requests whose owner changes.
-            # State heads are sharded across the combined TP and PCP ranks.
-            hidden_states = self.pcp_group.all_gather(hidden_states, dim=0)[pcp_context.hidden_restore_idx]
+        if pcp_context is not None and not (self.is_pcp_decode_sharded or pcp_context.global_batch.has_prefill):
+            pcp_context = None
         if self.projection_tp is not None:
             projections = self.projection_tp.project(self, hidden_states)
             if projections is None:
@@ -617,64 +563,69 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             qkv, g1, beta, g2 = projections
             core_attn_out = hidden_states.new_zeros((1, qkv.shape[0], self.local_num_heads, self.head_dim))
         else:
-            num_tokens = hidden_states.size(0)
-            # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
-            projected = self.in_proj_qkvbfg_a(hidden_states)[0]
-            qkv, beta_raw, f_a, g_a = projected.split(
-                [
-                    3 * self.local_projection_size,
-                    self.local_num_heads,
-                    self.head_dim,
-                    self.head_dim,
-                ],
-                dim=-1,
-            )
-
-            # Beta stays raw (bf16) here: the recurrent kernel sigmoids it in fp32
-            # at load (SIGMOID_BETA), and only the chunked prefill path needs the
-            # pre-computed fp32 sigmoid — computed lazily in _forward_core. Pure decode
-            # / spec-verify steps then skip the separate sigmoid and its fp32
-            # intermediate entirely.
-            beta = beta_raw.unsqueeze(0)
-            g1 = self.f_b_proj(f_a)[0]
-            g1 = g1.reshape(1, -1, self.local_num_heads, self.head_dim)
-
-            g_proj_states = self.g_b_proj(g_a)[0]
-            # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
-            g2 = g_proj_states.reshape(-1, self.local_num_heads, self.head_dim)
-
+            if pcp_context is not None:
+                assert pcp_context.padded_gather_idx is not None
+                qkv, g1, beta, g2 = self._pcp_input_projection(hidden_states, pcp_context.hidden_restore_idx)
+            else:
+                qkv, g1, beta, g2 = self._input_projection(hidden_states)
             core_attn_out = torch.empty(
-                (1, num_tokens, self.local_num_heads, self.head_dim),
+                (1, qkv.shape[0], self.local_num_heads, self.head_dim),
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
             )
-        # Keep the layer's dispatch outside piecewise graph compilation.
+
+        # The inner break executes inline while the outer break has paused capture.
         self._forward_core(
             qkv_proj_states=qkv,
             g1=g1,
             beta=beta,
             core_attn_out=core_attn_out,
         )
-        core_attn_out = self.o_norm(core_attn_out, g2)
-        core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
-        use_pcp_reduce_scatter = False
-        if gather_pcp_tokens:
-            assert pcp_context is not None
+        return self._output_projection(
+            core_attn_out,
+            g2,
+            local_num_tokens=hidden_states.size(0),
+            output_buffer=output_buffer,
+            pcp_context=pcp_context,
+        )
+
+    def _output_projection(
+        self,
+        core_attn_out: torch.Tensor,
+        g2: torch.Tensor,
+        local_num_tokens: int,
+        output_buffer: torch.Tensor | None,
+        pcp_context=None,
+    ) -> torch.Tensor | None:
+        """Normalize and project in request order or directly into rank-local output rows."""
+        indices: torch.Tensor | slice | None = None
+        if pcp_context is not None:
             if pcp_context.padded_gather_idx.numel() != self.pcp_size * local_num_tokens:
                 raise RuntimeError("KDA PCP token mapping does not match the rank-local model input.")
             # Sharded decodes have one owner, just like prefill chunks. Only
             # replicated mixed batches need the full AllReduce output.
-            use_pcp_reduce_scatter = isinstance(self.o_proj, PCPRowParallelLinear) and (
+            if isinstance(self.o_proj, HeadParallelRowLinear) and (
                 self.is_pcp_decode_sharded or bool(pcp_context.global_batch.is_prefilling_np.all())
-            )
-        if use_pcp_reduce_scatter:
-            assert pcp_context is not None
-            logger.info_once("KDA PCP sharded output uses packed ReduceScatter.")
-            output = self.o_proj(core_attn_out, pcp_output_indices=pcp_context.padded_gather_idx)[0]
+            ):
+                indices = pcp_context.padded_gather_idx
+        if (
+            indices is not None
+            and get_current_hardware_profile().supports(HardwareCapability.KDA_PCP_PACKED_OUTPUT)
+            and isinstance(self.o_proj.quant_method, UnquantizedLinearMethod)
+            and getattr(self.o_norm, "supports_token_indices", False)
+        ):
+            core_attn_out = self.o_norm(core_attn_out, g2, token_indices=pcp_context.padded_gather_idx)
+            # Indexed RMSNorm already produced the rows in scatter order.
+            indices = slice(None)
+        else:
+            core_attn_out = self.o_norm(core_attn_out, g2)
+        core_attn_out = core_attn_out.squeeze(0).flatten(1)
+        if indices is not None:
+            logger.info_once("KDA PCP sharded output uses ReduceScatter.")
+            output = self.o_proj(core_attn_out, pcp_output_indices=indices)[0]
         else:
             output = self.o_proj(core_attn_out)[0]
-            if gather_pcp_tokens:
-                assert pcp_context is not None
+            if pcp_context is not None:
                 local_start = self.pcp_rank * local_num_tokens
                 local_indices = pcp_context.padded_gather_idx[local_start : local_start + local_num_tokens]
                 if output_buffer is None:
@@ -689,6 +640,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         output_buffer.copy_(output)
         return None
 
+    @eager_break_during_capture
     def _forward_core(
         self,
         qkv_proj_states: torch.Tensor,
@@ -709,9 +661,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             # Profile/warmup dummy runs may omit mamba-family metadata.
             core_attn_out.zero_()
             return
+        from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
         assert isinstance(attn_metadata_narrowed, GDNAttentionMetadata)
         wait_for_kv_layer_from_connector(self.prefix)
-        record_attention_compute_start()
         non_spec_query_start_loc = attn_metadata_narrowed.non_spec_query_start_loc
         non_spec_state_indices_tensor = attn_metadata_narrowed.non_spec_state_indices_tensor  # noqa: E501
         num_actual_tokens = attn_metadata_narrowed.num_actual_tokens
@@ -777,7 +730,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if use_spec:
             assert spec_state_indices_tensor is not None
             assert num_accepted_tokens is not None
-            conv_meta = attn_metadata_narrowed.spec_decode_metadata.spec_causal_conv1d
+            spec_meta = attn_metadata_narrowed.spec_decode_metadata
+            conv_meta = spec_meta.spec_causal_conv1d
             qkv_spec = causal_conv1d(
                 qkv_spec,
                 conv_weights,
@@ -787,6 +741,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 run_mode=1,
                 num_accepted_tokens=conv_meta.num_accepted_tokens,
                 output_buffer=conv_meta.output_buffer,
+                use_upstream_conv=spec_meta.use_upstream_conv,
+                max_query_len=self.num_spec + 1,
             )
             q_spec, k_spec, v_spec = qkv_spec.split(self.local_projection_size, dim=-1)
 
@@ -851,7 +807,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     self.num_spec + 1,
                     decay_cache=records.decay_cache,
                     normalized_key_cache=records.normalized_key_cache,
-                    store_raw_gate=records.decay_cache is None,
+                    chunked_workspace=records.chunked_workspace,
                 )
             else:
                 spec_output = recurrent_kda(
@@ -867,6 +823,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     self.dt_bias,
                     lower_bound,
                     num_accepted_tokens,
+                    use_upstream_recurrent=spec_meta.use_upstream_recurrent,
                 )
             if spec_token_indx is None:
                 core_attn_out[:, : spec_output.shape[1]].copy_(spec_output)
@@ -920,44 +877,3 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         else:
             core_attn_out[0, : output.shape[1]].copy_(output[0])
         maybe_save_kv_layer_to_connector(self.prefix, [])
-
-
-@eager_break_during_capture
-def glm5next_kda_forward_with_output(hidden_states: torch.Tensor, output: torch.Tensor, layer_name: str) -> None:
-    layer = get_forward_context().no_compile_layers[layer_name]
-    layer._forward(hidden_states, output)
-
-
-def glm5next_kda_forward_with_output_fake(hidden_states: torch.Tensor, output: torch.Tensor, layer_name: str) -> None:
-    return
-
-
-direct_register_custom_op(
-    op_name="glm5next_kda_forward_with_output",
-    op_func=glm5next_kda_forward_with_output,
-    mutates_args=["output"],
-    fake_impl=glm5next_kda_forward_with_output_fake,
-)
-
-
-# Returning variant for an unsplit FX graph. No eager_break_during_capture:
-# a freshly returned tensor would change address on each eager replay, which
-# is exactly what the breakable-capture contract forbids. forward() selects
-# this one only when the layer is not a splitting op.
-def glm5next_kda_forward(hidden_states: torch.Tensor, layer_name: str) -> torch.Tensor:
-    layer = get_forward_context().no_compile_layers[layer_name]
-    output = layer._forward(hidden_states, None)
-    assert output is not None
-    return output
-
-
-def glm5next_kda_forward_fake(hidden_states: torch.Tensor, layer_name: str) -> torch.Tensor:
-    return torch.empty_like(hidden_states)
-
-
-direct_register_custom_op(
-    op_name="glm5next_kda_forward",
-    op_func=glm5next_kda_forward,
-    mutates_args=[],
-    fake_impl=glm5next_kda_forward_fake,
-)

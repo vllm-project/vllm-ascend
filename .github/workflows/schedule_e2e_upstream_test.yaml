@@ -48,13 +48,23 @@ env:
   AWS_REGION: ap-southeast-1
   RUNS_ON_RUNNER_NAME: ""
 
+permissions:
+  contents: read
+
 jobs:
     resolve-tag:
-        runs-on: linux-amd64-cpu-1-hk
+        runs-on: linux-cpu-1
         outputs:
             release_tag: ${{ steps.vllm.outputs.release_tag }}
         steps:
           - uses: actions/checkout@v7
+            with:
+              persist-credentials: false
+              sparse-checkout: |
+                .github/actions/read-vllm-release-tag/**
+                .github/vllm-release-tag.commit
+                .github/vllm-main-verified.commit
+              sparse-checkout-cone-mode: false
           - name: Read vLLM release tag
             id: vllm
             uses: ./.github/actions/read-vllm-release-tag
@@ -75,11 +85,10 @@ jobs:
         strategy:
           fail-fast: false
           matrix:
-            part: [0, 1, 2, 3, 4, 5]
-            image_tag: [9.2.1-910b-ubuntu22.04-py3.12]
+            part: [0, 1, 2, 3, 4, 5, 6, 7]
             num_npus: [1]
         container:
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:${{ matrix.image_tag }}
+          image: ${{ fromJSON(needs.ensure-csrc-cache.outputs.images)['a2-arm64-ubuntu'] }}
           env:
             VLLM_LOGGING_LEVEL: ERROR
             HF_HUB_OFFLINE: 1
@@ -89,6 +98,7 @@ jobs:
           - name: Checkout vllm-project/vllm-ascend repo
             uses: actions/checkout@v7
             with:
+              persist-credentials: false
               submodules: recursive
           - name: Check npu and CANN info
             run: |
@@ -112,6 +122,7 @@ jobs:
           - name: Checkout vllm-project/vllm repo
             uses: actions/checkout@v7
             with:
+              persist-credentials: false
               repository: vllm-project/vllm
               ref: ${{ needs.resolve-tag.outputs.release_tag }}
               path: ./vllm-empty
@@ -127,34 +138,6 @@ jobs:
               pip install -e tests/plugins/colbert_query_plugin
               pip install -e tests/plugins/vllm_add_dummy_endpoint_plugin
 
-          - name: Get csrc hash
-            id: get_csrc_hash
-            run: |
-              # Fail closed so a git error cannot silently produce sha256(empty).
-              set -euo pipefail
-              git config --global --add safe.directory "$GITHUB_WORKSPACE"
-              cd "$GITHUB_WORKSPACE"
-
-              # Match the standalone cache producer's tracked csrc build inputs.
-              CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake)
-              if [ -z "$CSRC_MANIFEST" ]; then
-                echo "::error::No tracked csrc inputs found."
-                exit 1
-              fi
-
-              CSRC_HASH=$(printf '%s\n' "$CSRC_MANIFEST" | sha256sum | awk '{print $1}')
-              echo "CSRC_HASH=$CSRC_HASH" >> "$GITHUB_OUTPUT"
-
-          - name: Get architecture
-            id: get_arch
-            run: |
-              ARCH=$(uname -m)
-              case "$ARCH" in
-                x86_64) echo "arch=X64" >> "$GITHUB_OUTPUT" ;;
-                aarch64) echo "arch=ARM64" >> "$GITHUB_OUTPUT" ;;
-                *) echo "arch=$ARCH" >> "$GITHUB_OUTPUT" ;;
-              esac
-
           - name: Restore vllm-ascend csrc cache
             id: cache-csrc
             uses: runs-on/cache/restore@v5
@@ -164,7 +147,7 @@ jobs:
                 vllm_ascend/*.so
                 vllm_ascend/lib
                 vllm_ascend/include
-              key: vllm-ascend-build-v2-${{ steps.get_arch.outputs.arch }}-${{ matrix.image_tag }}-${{ steps.get_csrc_hash.outputs.CSRC_HASH }}
+              key: ${{ fromJSON(needs.ensure-csrc-cache.outputs.keys)['a2-arm64-ubuntu'] }}
               # During the rollout, tolerate misses so CI can fall back to the
               # existing NPU build while CPU cache production proves stable.
               # Restore fail-on-cache-miss to true after the transition period.
@@ -203,11 +186,13 @@ jobs:
               uv pip install msguard openpyxl
               uv pip install --no-deps mhc==0.5.5
               uv pip install "smg-grpc-servicer==0.16.0"
+              uv pip install --no-deps botocore boto3 s3transfer
 
-          - name: Install FLA NPU for A2 upstream tests
+          - name: Install FLA NPU and FlashInfer Ascend for A2 upstream tests
             run: |
               set -euo pipefail
-              uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261126
+              uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
+              uv pip install --no-deps flashinfer-ascend-a2===0.1.0b4
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test
@@ -221,7 +206,7 @@ jobs:
               python3 ../.github/workflows/scripts/run_suite.py \
                 --suite e2e-upstream_singlecard \
                 --auto-partition-id "${{ matrix.part }}" \
-                --auto-partition-size 6 \
+                --auto-partition-size 8 \
                 --continue-on-error
 
     e2e-upstream_multicard:
@@ -231,10 +216,9 @@ jobs:
           fail-fast: false
           matrix:
             part: [0]
-            image_tag: [9.2.1-910b-ubuntu22.04-py3.12]
             num_npus: [2, 4]
         container:
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:${{ matrix.image_tag }}
+          image: ${{ fromJSON(needs.ensure-csrc-cache.outputs.images)['a2-arm64-ubuntu'] }}
           env:
             VLLM_LOGGING_LEVEL: ERROR
             HF_HUB_OFFLINE: 1
@@ -244,6 +228,7 @@ jobs:
           - name: Checkout vllm-project/vllm-ascend repo
             uses: actions/checkout@v7
             with:
+              persist-credentials: false
               submodules: recursive
           - name: Check npu and CANN info
             run: |
@@ -267,6 +252,7 @@ jobs:
           - name: Checkout vllm-project/vllm repo
             uses: actions/checkout@v7
             with:
+              persist-credentials: false
               repository: vllm-project/vllm
               ref: ${{ needs.resolve-tag.outputs.release_tag }}
               path: ./vllm-empty
@@ -279,34 +265,6 @@ jobs:
               pip uninstall -y triton
               sed -i '5i\import vllm_ascend.patch.platform\nimport vllm_ascend.patch.worker' tests/conftest.py
 
-          - name: Get csrc hash
-            id: get_csrc_hash
-            run: |
-              # Fail closed so a git error cannot silently produce sha256(empty).
-              set -euo pipefail
-              git config --global --add safe.directory "$GITHUB_WORKSPACE"
-              cd "$GITHUB_WORKSPACE"
-
-              # Match the standalone cache producer's tracked csrc build inputs.
-              CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake)
-              if [ -z "$CSRC_MANIFEST" ]; then
-                echo "::error::No tracked csrc inputs found."
-                exit 1
-              fi
-
-              CSRC_HASH=$(printf '%s\n' "$CSRC_MANIFEST" | sha256sum | awk '{print $1}')
-              echo "CSRC_HASH=$CSRC_HASH" >> "$GITHUB_OUTPUT"
-
-          - name: Get architecture
-            id: get_arch
-            run: |
-              ARCH=$(uname -m)
-              case "$ARCH" in
-                x86_64) echo "arch=X64" >> "$GITHUB_OUTPUT" ;;
-                aarch64) echo "arch=ARM64" >> "$GITHUB_OUTPUT" ;;
-                *) echo "arch=$ARCH" >> "$GITHUB_OUTPUT" ;;
-              esac
-
           - name: Restore vllm-ascend csrc cache
             id: cache-csrc
             uses: runs-on/cache/restore@v5
@@ -316,7 +274,7 @@ jobs:
                 vllm_ascend/*.so
                 vllm_ascend/lib
                 vllm_ascend/include
-              key: vllm-ascend-build-v2-${{ steps.get_arch.outputs.arch }}-${{ matrix.image_tag }}-${{ steps.get_csrc_hash.outputs.CSRC_HASH }}
+              key: ${{ fromJSON(needs.ensure-csrc-cache.outputs.keys)['a2-arm64-ubuntu'] }}
               # During the rollout, tolerate misses so CI can fall back to the
               # existing NPU build while CPU cache production proves stable.
               # Restore fail-on-cache-miss to true after the transition period.
@@ -344,10 +302,11 @@ jobs:
               uv pip install tblib
               uv pip install "mteb[bm25s]"
 
-          - name: Install FLA NPU for A2 upstream tests
+          - name: Install FLA NPU and FlashInfer Ascend for A2 upstream tests
             run: |
               set -euo pipefail
-              uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261126
+              uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
+              uv pip install --no-deps flashinfer-ascend-a2===0.1.0b4
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test
@@ -371,10 +330,9 @@ jobs:
           fail-fast: false
           matrix:
             part: [0]
-            image_tag: [9.2.1-910b-ubuntu22.04-py3.12]
             num_npus: [1]
         container:
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:${{ matrix.image_tag }}
+          image: ${{ fromJSON(needs.ensure-csrc-cache.outputs.images)['a2-arm64-ubuntu'] }}
           env:
             VLLM_LOGGING_LEVEL: ERROR
             HF_HUB_OFFLINE: 0
@@ -382,6 +340,7 @@ jobs:
           - name: Checkout vllm-project/vllm-ascend repo
             uses: actions/checkout@v7
             with:
+              persist-credentials: false
               submodules: recursive
           - name: Check npu and CANN info
             run: |
@@ -405,6 +364,7 @@ jobs:
           - name: Checkout vllm-project/vllm repo
             uses: actions/checkout@v7
             with:
+              persist-credentials: false
               repository: vllm-project/vllm
               ref: ${{ needs.resolve-tag.outputs.release_tag }}
               path: ./vllm-empty
@@ -417,34 +377,6 @@ jobs:
               pip uninstall -y triton
               sed -i '5i\import vllm_ascend.patch.platform\nimport vllm_ascend.patch.worker' tests/conftest.py
 
-          - name: Get csrc hash
-            id: get_csrc_hash
-            run: |
-              # Fail closed so a git error cannot silently produce sha256(empty).
-              set -euo pipefail
-              git config --global --add safe.directory "$GITHUB_WORKSPACE"
-              cd "$GITHUB_WORKSPACE"
-
-              # Match the standalone cache producer's tracked csrc build inputs.
-              CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake)
-              if [ -z "$CSRC_MANIFEST" ]; then
-                echo "::error::No tracked csrc inputs found."
-                exit 1
-              fi
-
-              CSRC_HASH=$(printf '%s\n' "$CSRC_MANIFEST" | sha256sum | awk '{print $1}')
-              echo "CSRC_HASH=$CSRC_HASH" >> "$GITHUB_OUTPUT"
-
-          - name: Get architecture
-            id: get_arch
-            run: |
-              ARCH=$(uname -m)
-              case "$ARCH" in
-                x86_64) echo "arch=X64" >> "$GITHUB_OUTPUT" ;;
-                aarch64) echo "arch=ARM64" >> "$GITHUB_OUTPUT" ;;
-                *) echo "arch=$ARCH" >> "$GITHUB_OUTPUT" ;;
-              esac
-
           - name: Restore vllm-ascend csrc cache
             id: cache-csrc
             uses: runs-on/cache/restore@v5
@@ -454,7 +386,7 @@ jobs:
                 vllm_ascend/*.so
                 vllm_ascend/lib
                 vllm_ascend/include
-              key: vllm-ascend-build-v2-${{ steps.get_arch.outputs.arch }}-${{ matrix.image_tag }}-${{ steps.get_csrc_hash.outputs.CSRC_HASH }}
+              key: ${{ fromJSON(needs.ensure-csrc-cache.outputs.keys)['a2-arm64-ubuntu'] }}
               # During the rollout, tolerate misses so CI can fall back to the
               # existing NPU build while CPU cache production proves stable.
               # Restore fail-on-cache-miss to true after the transition period.
@@ -483,10 +415,11 @@ jobs:
               uv pip install "runai-model-streamer[s3,gcs]"
               uv pip install timm "accelerate>=1.1.0" 
 
-          - name: Install FLA NPU for A2 upstream tests
+          - name: Install FLA NPU and FlashInfer Ascend for A2 upstream tests
             run: |
               set -euo pipefail
-              uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261126
+              uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
+              uv pip install --no-deps flashinfer-ascend-a2===0.1.0b4
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test

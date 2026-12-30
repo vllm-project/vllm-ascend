@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import unittest
+from io import BytesIO
 from multiprocessing import Pipe
 
 import numpy as np
@@ -43,3 +44,12 @@ class TestStairProcessProtocol(unittest.TestCase):
             np.testing.assert_array_equal(actual, expected)
         parent.close()
         child.close()
+
+    def test_error_response_contains_only_error_bytes(self):
+        parent, child = Pipe(duplex=True)
+        with parent, child:
+            _stair_process._send_planner_response(child, ("ValueError", "invalid placement", None))
+            with np.load(BytesIO(parent.recv_bytes()), allow_pickle=False) as archive:
+                self.assertEqual(archive.files, ["error"])
+                self.assertEqual(archive["error"].dtype, np.uint8)
+                self.assertEqual(archive["error"].tobytes(), b"ValueError\ninvalid placement")

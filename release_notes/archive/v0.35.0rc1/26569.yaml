@@ -1,0 +1,10 @@
+pr: 26569
+entries:
+  - category: performance
+    model: Qwen4Exp
+    hardware: [A2]
+    text: >-
+      Qwen4Exp inference on Ascend A2 now packs sparse attention indices and
+      writes the KV cache in a single step when the QSA kernels are available.
+      With prefill context parallelism and sequence parallelism enabled, GDN
+      can also skip a separate tensor-parallel scatter for aligned token rows.

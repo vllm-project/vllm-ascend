@@ -19,7 +19,8 @@ from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, PreprocessType
 from vllm_ascend.models import register_model
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention
 from vllm_ascend.ops import rotary_embedding
-from vllm_ascend.patch.platform.patch_kimi_k31_config import AscendKimiModelConfig, KimiK31Config, KimiK31TextConfig
+from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config, KimiK31TextConfig
+from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
 
 
@@ -52,6 +53,7 @@ def test_nested_dsa_config_roundtrip_and_layer_numbering():
     assert text.is_dsa_layer(3)
     assert text.is_dsa_layer(4)
     restored = KimiK31Config(**config.to_dict())
+    assert restored.supports_dspark_device_length_flash_attn is True
     assert restored.text_config.dsa_config == text.dsa_config
     assert restored.text_config.is_dsa_layer(4)
 
@@ -86,14 +88,18 @@ def test_kimi_dsa_config_preserves_ascend_cache_and_draft_selection(method, targ
     assert spec.attention_backend is backend
 
 
-def test_kimi_dsa_config_retains_native_model_quantization_resolution():
+@pytest.mark.parametrize(
+    "arch", ["KimiK3ForConditionalGeneration", "KimiK3MTPModel", "KimiK31ForConditionalGeneration"]
+)
+def test_kimi_native_mxfp4_keeps_compressed_tensors(arch):
     configs = [
         SimpleNamespace(quantization_config={"quant_method": "compressed-tensors", "format": "mxfp4-pack-quantized"})
         for _ in range(3)
     ]
     model = SimpleNamespace(hf_config=configs[0], hf_text_config=configs[1], model_arch_config=configs[2])
-    AscendKimiModelConfig.verify_and_update_model_config(model)
-    assert all(config.quantization_config["quant_method"] == "mxfp4" for config in configs)
+    MODELS_CONFIG_MAP[arch].verify_and_update_model_config(model)
+    NPUPlatform.verify_quantization(model.model_arch_config.quantization_config["quant_method"])
+    assert all(config.quantization_config["quant_method"] == "compressed-tensors" for config in configs)
 
 
 @pytest.mark.parametrize("inner_kind", ["k31_nope", "k31_rope", "kimi_linear", "llama"])
@@ -117,10 +123,10 @@ def test_sfa_k31_identity_in_registered_inner_model_context(tmp_path, monkeypatc
             limit_mm_per_prompt={"image": 0, "video": 0},
         )
     )
+    assert outer.model_config.hf_config.supports_dspark_device_length_flash_attn is True
     ascend_config = SimpleNamespace(
         enable_sparse_sfa_c8=False,
         enable_sparse_sfa_turboquant=False,
-        enable_mlapo=False,
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
     )
     monkeypatch.setattr("vllm_ascend.attention.sfa_v1.get_ascend_config", lambda: ascend_config)
@@ -175,6 +181,10 @@ def test_sfa_k31_identity_in_registered_inner_model_context(tmp_path, monkeypatc
         # An instance field must not impersonate the dedicated config class.
         inner_hf.is_kimi_k31 = True
     elif inner_kind == "llama":
+        from vllm.model_executor.models import llama
+
+        # Main can select native Llama directly, before registry resolution.
+        monkeypatch.setattr(llama, "LlamaForCausalLM", CaptureInnerModel)
         inner_hf = LlamaConfig(architectures=["LlamaForCausalLM"])
         architectures = ["LlamaForCausalLM"]
 
@@ -193,7 +203,7 @@ def test_sfa_k31_identity_in_registered_inner_model_context(tmp_path, monkeypatc
     expected_k31 = inner_kind.startswith("k31_")
     assert inner.impl.is_kimi_k31 is expected_k31
     assert inner.impl.use_rope is (inner_kind != "k31_nope")
-    with patch.object(inner.impl, "_try_enable_type", return_value=True):
+    with patch.object(inner.impl, "_try_enable_prolog_v3", return_value=True):
         # Quantized SFA selects PROLOG_V3 independently of the model family.
         assert inner.impl._resolve_preprocess_type(torch.bfloat16) == PreprocessType.PROLOG_V3
     if inner_kind == "k31_nope":

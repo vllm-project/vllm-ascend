@@ -1,0 +1,7 @@
+pr: 27913
+entries:
+  - category: feature
+    text: >-
+      Mistral 5 Nano now supports native multi-token prediction for BF16 text generation
+      on Ascend 950DT. Use --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
+      with --no-enable-prefix-caching to draft up to three tokens per step.

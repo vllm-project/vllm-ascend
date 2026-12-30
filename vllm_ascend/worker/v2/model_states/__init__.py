@@ -17,12 +17,17 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import inspect
+import sys
+
 import torch
 import torch.nn as nn
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention import Attention, CrossAttention
+from vllm.model_executor.model_loader import get_model_cls
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.model_states.interface import ModelState
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
@@ -51,14 +56,46 @@ def init_asecnd_model_state(
     return cls(vllm_config, model, encoder_cache, device)
 
 
+def _model_state_override(model):
+    if not hasattr(model, "get_model_state_cls"):
+        return None
+
+    cls = model.get_model_state_cls()
+    # A hook returning the diffusion state has already loaded its module.
+    # Avoid importing this optional model for unrelated state overrides.
+    diffusion = sys.modules.get("vllm.model_executor.models.diffusion_gemma")
+    if cls is not None and cls is getattr(diffusion, "DiffusionGemmaModelState", None):
+        from vllm_ascend.worker.v2.model_states.diffusion_gemma import AscendDiffusionGemmaModelState
+
+        return AscendDiffusionGemmaModelState
+    return cls
+
+
+def get_runner_model_state_cls(vllm_config: VllmConfig):
+    """Resolve class-level overrides before MC2 setup, without loading model weights.
+
+    Layer-dependent defaults are selected after load and share ModelState's
+    input layout and token count.
+    """
+    model_config = getattr(vllm_config, "model_config", None)
+    if model_config is None:
+        return ModelState
+    model_cls = get_model_cls(model_config)
+    # Instance hooks (e.g. Engram) must wait for the loaded model.
+    hook = inspect.getattr_static(model_cls, "get_model_state_cls", None)
+    if not isinstance(hook, (staticmethod, classmethod)):
+        return ModelState
+    return _model_state_override(model_cls)
+
+
 def _resolve_ascend_model_state_cls(
     vllm_config: VllmConfig,
     model: nn.Module,
 ):
     """Pick the Ascend model state class; mirrors upstream ``resolve_model_state_cls``."""
-    # Keep model-provided state overrides ahead of the platform defaults.
-    if hasattr(model, "get_model_state_cls"):
-        return model.get_model_state_cls()
+    cls = _model_state_override(model)
+    if cls is not None:
+        return cls
 
     # 310P uses Triton-free states under ``vllm_ascend._310p.worker.v2.model_state``.
     if vllm_config.model_config.is_hybrid:
@@ -80,10 +117,16 @@ def _resolve_ascend_model_state_cls(
 
             return AscendHybridEncoderModelState
 
+        from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
         from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
             AscendMambaHybridModelState,
         )
 
+        # TODO(vllm-project/vllm#71962): [PATCH] Drop once Qwen returns the tree state from get_model_state_cls.
+        if get_tree_spec_config(vllm_config) is not None:
+            from vllm_ascend.worker.v2.model_states.qwen3_5 import AscendQwen3_5ModelState
+
+            return AscendQwen3_5ModelState
         return AscendMambaHybridModelState
 
     if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):

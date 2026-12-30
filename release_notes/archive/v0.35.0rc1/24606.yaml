@@ -1,0 +1,13 @@
+pr: 24606
+entries:
+  - category: feature
+    text: >-
+      DeepSeek V4.1 Flash on Ascend 950 can shard HBM Engram tables across
+      data-parallel ranks and fetch rows across nodes using DeepEP. Enable
+      embedding_across_dp in the Engram configuration with TP, PCP and DCP
+      set to 1 and DP shared memory disabled. The deployment pipeline provides
+      ABI-matched DeepEP-Ascend and TileKernels wheels and matching kernel caches.
+      The startup warmup compiles Engram request indexing and token hashing
+      before ACLGraph capture when JIT warmup is enabled.
+    model: DeepSeek V4.1 Flash
+    hardware: [A5]

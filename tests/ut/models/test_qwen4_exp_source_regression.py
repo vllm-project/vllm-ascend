@@ -30,9 +30,19 @@ def test_qwen4_exp_ascend_wrapper_reuses_upstream_pp_sp_control_flow() -> None:
     mtp = _source("vllm_ascend/models/qwen4_exp/mtp.py")
     model_state = _source("vllm_ascend/models/qwen4_exp/model_state.py")
     ple = _source("vllm_ascend/models/qwen4_exp/ple.py")
-    assert "class AscendQwen4ExpDecoderLayer" not in model
-    assert model.count("def forward(") == 1
-    assert "for layer_idx" not in model
+    # v0.36.0 has no aux tap API, so the wrapper mirrors the tap locally. Keep
+    # that override inside the version-guarded block so upstream ownership on
+    # main is unchanged.
+    guard_start = model.index('if vllm_version_is("0.36.0"):\n    _AUX_HIDDEN_STATE_SOURCES')
+    model_class_start = model.index("class AscendQwen4ExpModel(")
+    assert guard_start < model.index("class AscendQwen4ExpDecoderLayer") < model_class_start
+    assert (
+        guard_start
+        < model.index("upstream_model.Qwen4ExpDecoderLayer = AscendQwen4ExpDecoderLayer")
+        < model_class_start
+    )
+    assert model.count("class AscendQwen4ExpDecoderLayer") == 1
+    assert model.count("def forward(") == 2
     assert "output = super().forward(" in model
     assert 'sp_all_gather(output["hidden_states"])' in model
     assert '"hidden_states": sp_shard(hidden_states)' in model
@@ -40,17 +50,18 @@ def test_qwen4_exp_ascend_wrapper_reuses_upstream_pp_sp_control_flow() -> None:
     assert "output.tensors" in model
     assert "pp_intermediate_tensors_are_full_tokens = True" in model
     assert "upstream_model.sp_all_gather = sp_all_gather" in model
-    assert "upstream_model.sp_reduce_scatter = sp_reduce_scatter" in model
+    assert "upstream_model.sp_reduce_scatter = _qwen4_exp_sp_reduce_scatter" in model
     assert "upstream_model.sp_shard = sp_shard" in model
     assert "upstream_ple.sp_all_gather = sp_all_gather" in model
     assert "upstream_ple.sp_reduce_scatter = sp_reduce_scatter" in model
     assert "upstream_ple.sp_shard = sp_shard" in model
     assert "upstream_model.Qwen4ExpQSAAttention = AscendQwen4ExpQSAAttention" in model
     assert "AscendQwen4ExpSparseMoeBlock" not in model
-    assert "upstream_model.Qwen4ExpSparseMoeBlock" not in model
+    # Only read the upstream class (instance check); never replace it.
+    assert "upstream_model.Qwen4ExpSparseMoeBlock =" not in model
+    assert "class AscendQwen4ExpSparseMoeBlock" not in model
     assert "inputs_embeds: torch.Tensor | None = None" in model
     assert "inputs_embeds=inputs_embeds" in model
-    assert "hidden_states.shape[0] == positions.shape[-1]" not in model + mtp
     assert "if self.use_hc_sequence_parallel:" in mtp
     assert "hidden_states = sp_shard(hidden_states)" in mtp
     assert "sequence_parallel_chunk" not in model + mtp
@@ -86,7 +97,7 @@ def test_qwen4_exp_is_wired_only_through_mrv2() -> None:
     assert "AscendQwen4ExpModelState" in model
     assert "Qwen4ExpModelState" in model_state
     assert "AscendMambaHybridModelState" in model_state
-    assert "build_qwen4_kv_cache_layout" in v2_attn
+    assert "build_qwen4_kv_cache_layout" not in v2_attn
     assert "QSAMetadataBuilder" in v2_attn
     assert "AscendQSABackend" in v2_speculator
     assert 'self.attn_architecture = "QSA"' in v2_speculator
@@ -100,10 +111,14 @@ def test_qsa_hot_paths_do_not_add_host_tensor_syncs() -> None:
             "vllm_ascend/models/qwen4_exp/ops.py",
             "vllm_ascend/models/qwen4_exp/lightning_indexer.py",
             "vllm_ascend/ops/triton/qwen4_exp/qsa.py",
+            "vllm_ascend/ops/triton/linearnorm/qsa_rmsnorm_mrope.py",
+            "vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_mrope.py",
         )
     )
     assert ".item(" not in qsa_sources
     assert "torch.equal(" not in qsa_sources
+    # Position clamping may be fused into RoPE; its numerical boundary cases
+    # are covered by the per-operator *_mrope.py NPU tests, not launch counts.
 
 
 def test_qsa_metadata_ignores_full_graph_dummy_request_boundaries() -> None:
@@ -119,11 +134,11 @@ def test_qsa_metadata_ignores_full_graph_dummy_request_boundaries() -> None:
 
 def test_qsa_uses_fused_sparse_backends_and_upstream_qkv_projection() -> None:
     qsa = _source("vllm_ascend/models/qwen4_exp/qsa.py")
-    assert "return qsa_select_paged_tokens_lightning_v2(" in qsa
-    assert "return dispatch_qsa_attention(" in qsa
+    assert "selected = qsa_select_paged_tokens_lightning_v2(" in qsa
+    assert "result = qsa_gbsa_attention(" in qsa
     assert "torch.ops.vllm.triton_qsa_rmsnorm_mrope(" in qsa
-    assert "torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(" not in qsa
-    assert "def _project_qkv_gate(" not in qsa
+    assert "torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(" in qsa
+    assert "def _project_qkv_gate(" in qsa
     for fallback in (
         "qsa_select_paged_tokens_reference",
         "qsa_select_paged_tokens_triton",

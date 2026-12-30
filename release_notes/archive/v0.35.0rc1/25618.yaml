@@ -1,0 +1,7 @@
+pr: 25618
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a `ValueError` ("A3 MLA must return (out, lse, out_accum, lse_accum)")
+      in DSpark DCP history attention when flash-attn-npu 0.6.0.post2 is installed.
+      Users on that version no longer hit the error during decode.

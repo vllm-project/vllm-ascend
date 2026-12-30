@@ -16,8 +16,8 @@
 #
 """Determine which tests to run.
 
-Test selection is driven by the coverage/AST based precision testing pipeline
-(``test_selector.py``) and four mutually exclusive input modes:
+Test selection is driven by the precision-test plugin recommendation and four
+mutually exclusive input modes:
 
 - ``--test-list-file``: File-driven. The input is a text file with one
   pytest target per line (UT or E2E). Lines starting with ``#`` and
@@ -44,11 +44,11 @@ Pipeline (all modes):
   5. Partition  -- select exact runner labels and split groups by estimated time.
   6. Output     -- write test_groups / has_tests / matched_modules.
 
-Routing is driven by ``test_config.yaml`` ``runner_mapping:`` (regex patterns).
+Routing is driven by ``configs/test_config.yaml`` ``runner_mapping:`` (regex patterns).
 Each entry in ``partition:`` selects an exact label from runner_label.json and
 defines the number of load-balanced groups. Per-file estimated times come from
 ``estimated_times.yaml``.
-See ``test_config.yaml`` for details.
+See ``configs/test_config.yaml`` for details.
 """
 
 from __future__ import annotations
@@ -66,8 +66,9 @@ import regex as re
 import yaml
 
 _SCRIPT_DIR = Path(__file__).parent
-_CONFIG_PATH = _SCRIPT_DIR / "test_config.yaml"
-_RUNNER_LABEL_PATH = _SCRIPT_DIR / "runner_label.json"
+_CONFIG_PATH = _SCRIPT_DIR.parent / "configs" / "test_config.yaml"
+_RUNNER_LABEL_PATH = _SCRIPT_DIR.parent / "configs" / "runner_label.json"
+_ACTIONLINT_PATH = _SCRIPT_DIR.parents[1] / "actionlint.yaml"
 
 
 class NpuType(str, Enum):
@@ -97,8 +98,8 @@ PartitionKey = str
 _DEFAULT_KEY: PartitionKey = "cpu-0"
 
 # The coverage-based recommendation emits this batch label (not a real pytest
-# path) to represent the always-on CPU UT suite. Map it to ``tests/ut`` so
-# the ``--test-list-file`` flow runs the CPU UT suite. All UTs run on CPU.
+# path) to represent the CPU UT suite. Map it to ``tests/ut`` so the
+# ``--test-list-file`` flow runs that suite. All UTs run on CPU.
 CPU_UT_BATCH_ALIAS = "cpu-ut"
 CPU_UT_BATCH_PATH = "tests/ut"
 
@@ -106,10 +107,11 @@ CPU_UT_BATCH_PATH = "tests/ut"
 _ALL_TESTS_ROOTS = ("tests/ut", "tests/e2e/pull_request")
 
 # When set via --skip-cpu-ut, tests/ut targets are dropped from every selection
-# mode. CPU UTs are executed by the cpu-ut job on every PR; the PR test
-# scheduling path must not reserve a runner for them. Scheduled full-suite
-# coverage runs (schedule_test_coverage.yaml) do NOT pass this flag, so their
-# --all-tests runs keep collecting CPU UT coverage.
+# mode. The PR workflow uses --separate-cpu-ut instead: CPU UT stays in the
+# selection, but is emitted separately so it can run before E2E and only when
+# the selection actually contains UT. Scheduled full-suite coverage runs
+# (schedule_test_coverage.yaml) pass neither flag, so their --all-tests runs
+# keep collecting CPU UT coverage in the main matrix.
 _SKIP_CPU_UT = False
 
 # Generic ``linux-aarch64-a3-N`` labels are mixed pools of 560T and 752T
@@ -121,12 +123,31 @@ _SKIP_CPU_UT = False
 _A3_560T_LABEL_MAP = {
     "linux-aarch64-a3-2": "linux-aarch64-a3-800i-2",
     "linux-aarch64-a3-4": "linux-aarch64-a3-800i-4",
-    "linux-aarch64-a3-8": "linux-aarch64-a3-800i-8",
 }
 
+# Operator tests stay on the generic A3 2-card pool. They do not need the
+# 560T machines used by accuracy runs, and a full-suite run must not move them.
+_A3_OPS_PARTITION = "a3-2-ops"
+_OPS_TEST_PREFIX = "tests/e2e/pull_request/two_card/ops/"
+# Used only if the operator partition is given more than one group. The
+# configured count is 1, so scheduling does not split these files. The run
+# script places one pytest process on each card of that runner.
+_OPS_ESTIMATED_SECONDS = 45.0
+
 # Populated by _load_runner_mapping(). Ordered list of
-# (regex, {variant: logical partition key}).
-_RUNNER_MAPPING: list[tuple[re.Pattern, dict[str, PartitionKey]]] = []
+# (regex, {variant: logical partition key}, extra partitions copied after dedup).
+_RUNNER_MAPPING: list[tuple[re.Pattern, dict[str, PartitionKey], tuple[PartitionKey, ...]]] = []
+
+
+def _parse_also_partitions(pattern_str: str, raw_also: object) -> tuple[PartitionKey, ...]:
+    """Normalize the optional ``also`` field of one runner_mapping entry."""
+    if raw_also is None:
+        return ()
+    if isinstance(raw_also, str) and raw_also:
+        return (raw_also,)
+    if isinstance(raw_also, list) and raw_also and all(isinstance(item, str) and item for item in raw_also):
+        return tuple(raw_also)
+    raise ValueError(f"runner_mapping pattern {pattern_str!r} has an invalid 'also' value")
 
 
 def _load_runner_mapping(meta: dict) -> None:
@@ -138,18 +159,27 @@ def _load_runner_mapping(meta: dict) -> None:
           <regex_pattern>:
             default: <partition_key>
             "310p": <partition_key>   # optional override for 310P files
+            also: <partition_key>     # optional extra partition; string or list
 
     Patterns are sorted longest first so more specific patterns match first.
+    ``also`` is applied after skip filtering and dedup so the extra group
+    keeps the same targets without being collapsed by the global dedup pass.
     """
     global _RUNNER_MAPPING
     _RUNNER_MAPPING = []
     raw = list((meta.get("runner_mapping", {}) or {}).items())
     raw.sort(key=lambda x: -len(x[0]))
     for pattern_str, runner_config in raw:
+        if not isinstance(runner_config, dict):
+            raise ValueError(f"runner_mapping pattern {pattern_str!r} must be a mapping")
         runners: dict[str, PartitionKey] = {}
         for key, val in runner_config.items():
+            if key == "also":
+                continue
             runners[key] = str(val)
-        _RUNNER_MAPPING.append((re.compile(pattern_str), runners))
+        pattern = re.compile(pattern_str)
+        also = _parse_also_partitions(pattern_str, runner_config.get("also"))
+        _RUNNER_MAPPING.append((pattern, runners, also))
 
 
 def _resolve_partition(file_path: str) -> PartitionKey | None:
@@ -160,7 +190,7 @@ def _resolve_partition(file_path: str) -> PartitionKey | None:
     a ``"310p"`` entry, that entry is returned instead.
     """
     route_path = _as_posix_path(_pytest_node_file_path(file_path))
-    for pattern, runners in _RUNNER_MAPPING:
+    for pattern, runners, _also in _RUNNER_MAPPING:
         if pattern.search(route_path):
             if "_310p" in Path(route_path).name and "310p" in runners:
                 return runners["310p"]
@@ -198,6 +228,23 @@ def _load_runners() -> dict[str, RunnerInfo]:
         )
         for label, info in raw.items()
     }
+
+
+def _load_actionlint_labels() -> set[str]:
+    """Load self-hosted runner labels declared in .github/actionlint.yaml."""
+    if not _ACTIONLINT_PATH.is_file():
+        raise ValueError(f"Missing actionlint allowlist: {_ACTIONLINT_PATH}")
+    data = yaml.safe_load(_ACTIONLINT_PATH.read_text()) or {}
+    section = data.get("self-hosted-runner") if isinstance(data, dict) else None
+    raw = section.get("labels") if isinstance(section, dict) else None
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"{_ACTIONLINT_PATH} must define self-hosted-runner.labels as a non-empty list")
+    labels = set()
+    for item in raw:
+        if not isinstance(item, str) or not item or item.strip() != item:
+            raise ValueError(f"Invalid runner label {item!r} in {_ACTIONLINT_PATH}")
+        labels.add(item)
+    return labels
 
 
 def _is_skipped_test_target(target: str, skip_tests: set[str]) -> bool:
@@ -355,6 +402,37 @@ def _route_explicit_test_target(
     )
 
 
+def _also_partitions_for(target: str) -> tuple[PartitionKey, ...]:
+    """Return the extra partitions declared by the first matching mapping rule."""
+    route_path = _as_posix_path(_pytest_node_file_path(target))
+    for pattern, _runners, also in _RUNNER_MAPPING:
+        if pattern.search(route_path):
+            return also
+    return ()
+
+
+def _apply_also_partitions(groups: dict[PartitionKey, list[str]]) -> None:
+    """Copy selected tests onto every ``also`` partition from runner_mapping.
+
+    The primary route still sends each file to its ``default`` partition.
+    This copy runs after skip filtering and dedup so the extra groups keep
+    the same targets without being collapsed by the global dedup pass.
+    """
+    extras: dict[PartitionKey, list[str]] = defaultdict(list)
+    seen: dict[PartitionKey, set[str]] = defaultdict(set)
+    for tests in groups.values():
+        for target in tests:
+            normalized = _as_posix_path(target)
+            for partition in _also_partitions_for(target):
+                if normalized in seen[partition]:
+                    continue
+                extras[partition].append(target)
+                seen[partition].add(normalized)
+    for partition, targets in extras.items():
+        existing = {_as_posix_path(target) for target in groups.get(partition, [])}
+        groups[partition].extend(target for target in targets if _as_posix_path(target) not in existing)
+
+
 def _dedup_groups(groups: dict[PartitionKey, list[str]]) -> None:
     """Deduplicate exact targets and file/nodeid containment across groups.
 
@@ -458,13 +536,24 @@ def _validate_runner_config(
     runners: dict[str, RunnerInfo],
     partition_config: dict[PartitionKey, PartitionInfo],
 ) -> None:
+    actionlint_labels = _load_actionlint_labels()
+    undeclared_labels = sorted(set(runners) - actionlint_labels)
+    if undeclared_labels:
+        raise ValueError(
+            "Runner label(s) in runner_label.json are missing from .github/actionlint.yaml: "
+            + ", ".join(undeclared_labels)
+        )
+
     unknown_labels = sorted(
         {info.runner_label for info in partition_config.values() if info.runner_label not in runners}
     )
     if unknown_labels:
         raise ValueError("Partition configuration references unknown runner label(s): " + ", ".join(unknown_labels))
 
-    referenced_partitions = {partition_key for _, variants in _RUNNER_MAPPING for partition_key in variants.values()}
+    referenced_partitions = {
+        partition_key for _, variants, _also in _RUNNER_MAPPING for partition_key in variants.values()
+    }
+    referenced_partitions.update(partition_key for _, _variants, also in _RUNNER_MAPPING for partition_key in also)
     unknown_partitions = sorted(referenced_partitions - partition_config.keys())
     if unknown_partitions:
         raise ValueError(
@@ -491,10 +580,13 @@ def _prefer_560t_partitions(
 
     The generic ``linux-aarch64-a3-N-`` labels are mixed 560T/752T pools;
     accuracy runs must land on 560T only, so swap the labels. Counts are kept
-    because the 800i partitions declare the same group counts.
+    because the 800i partitions declare the same group counts. The operator
+    partition stays on its configured 2-card pool.
     """
     updated = dict(partition_config)
     for key, info in updated.items():
+        if key == _A3_OPS_PARTITION:
+            continue
         target_label = _A3_560T_LABEL_MAP.get(info.runner_label)
         if target_label is not None:
             updated[key] = PartitionInfo(runner_label=target_label, count=info.count)
@@ -543,13 +635,16 @@ def _lookup_estimated_time(
 ) -> float:
     """Look up the estimated time for *test_name*, falling back to defaults.
 
-    Lookup is file-level only: strip any ``::nodeid`` suffix and try the
-    file path. Otherwise use *default*.
+    Strip any ``::nodeid`` suffix and look up the file-level estimate first.
+    If no estimate exists, use the shorter operator fallback for files under
+    ``two_card/ops`` and *default* for all other files.
     """
     base = _pytest_node_file_path(test_name)
     val = estimated_times.get(base)
     if val is not None:
         return val
+    if _as_posix_path(base).startswith(_OPS_TEST_PREFIX):
+        return _OPS_ESTIMATED_SECONDS
     return default
 
 
@@ -652,10 +747,56 @@ def _resolve_to_runners(
     return result
 
 
+def _separate_cpu_ut_groups(test_groups: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Split CPU UT groups out of the E2E matrix.
+
+    The PR workflow runs the CPU groups in the cpu-ut job, and only when this
+    list is non-empty. ``partition_name`` is renamed to ``cpu-ut`` so the
+    reusable-workflow job name still matches the ci-gate check.
+    """
+    ut_groups: list[dict] = []
+    other_groups: list[dict] = []
+    for group in test_groups:
+        if group.get("npu_type") == NpuType.CPU.value:
+            ut_group = dict(group)
+            ut_group["partition_name"] = "cpu-ut"
+            ut_groups.append(ut_group)
+        else:
+            other_groups.append(group)
+    return ut_groups, other_groups
+
+
+def _assert_output_safe(value) -> None:
+    """Reject selection values that could break the consuming shell steps.
+
+    Collected paths come from the repository tree - including files a PR
+    adds - and are consumed later inside double-quoted shell contexts, so a
+    name carrying a shell metacharacter must fail the job here rather than
+    flow into the downstream steps.
+    """
+    unsafe_chars = "\"'`$;&|\\\n\r"
+    if isinstance(value, dict):
+        for item in value.values():
+            _assert_output_safe(item)
+    elif isinstance(value, list):
+        for item in value:
+            _assert_output_safe(item)
+    elif isinstance(value, str):
+        if value.startswith("-") or any(ch in unsafe_chars for ch in value):
+            print(f"::error::Refusing unsafe value in test selection output: {value!r}")
+            raise SystemExit(1)
+
+
 def _write_output(
     test_groups: list[dict],
     matched_modules: list[str],
+    ut_groups: list[dict] | None = None,
 ) -> None:
+    _assert_output_safe(test_groups)
+    _assert_output_safe(matched_modules)
+    if ut_groups is not None:
+        _assert_output_safe(ut_groups)
+
     has_tests = len(test_groups) > 0
     groups_json = json.dumps(test_groups, separators=(",", ":"))
     cache_target_ids = sorted({group["csrc_cache_target"] for group in test_groups if group.get("csrc_cache_target")})
@@ -666,6 +807,9 @@ def _write_output(
         "csrc_cache_target_ids": json.dumps(cache_target_ids, separators=(",", ":")),
         "matched_modules": ",".join(matched_modules),
     }
+    if ut_groups is not None:
+        outputs["ut_test_groups"] = json.dumps(ut_groups, separators=(",", ":"))
+        outputs["has_ut"] = str(bool(ut_groups)).lower()
 
     github_output = os.environ.get("GITHUB_OUTPUT")
     if github_output:
@@ -676,13 +820,14 @@ def _write_output(
         for key, value in outputs.items():
             print(f"{key}={value}")
 
-    _print_summary(test_groups, matched_modules, has_tests)
+    _print_summary(test_groups, matched_modules, has_tests, ut_groups)
 
 
 def _print_summary(
     test_groups: list[dict],
     matched_modules: list[str],
     has_tests: bool,
+    ut_groups: list[dict] | None = None,
 ) -> None:
     divider = "=" * 60
     print(f"\n{divider}", file=sys.stderr)
@@ -690,8 +835,10 @@ def _print_summary(
     print(divider, file=sys.stderr)
     print(f"Matched modules: {matched_modules or '(none)'}", file=sys.stderr)
     print(f"Has tests to run: {has_tests}", file=sys.stderr)
+    if ut_groups is not None:
+        print(f"Has CPU UT to run: {bool(ut_groups)}", file=sys.stderr)
 
-    for group in test_groups:
+    for group in list(ut_groups or []) + list(test_groups):
         runner = group["runner"]
         tests = group["tests"].split()
         partition_name = group["partition_name"]
@@ -724,7 +871,7 @@ def main():
         help="Path to a text file listing pytest targets to run (one per line). "
         "Supports UT and E2E paths, directories, and ``::nodeid`` suffixes for "
         "test classes or methods. Blank lines and ``#`` comments are ignored. "
-        "Used by the coverage/AST based precision-testing recommendation flow.",
+        "Used by the precision-test plugin recommendation flow.",
     )
     input_group.add_argument(
         "--all-tests",
@@ -759,18 +906,20 @@ def main():
     parser.add_argument(
         "--skip-cpu-ut",
         action="store_true",
-        help="Drop tests/ut targets from every selection mode. Used by the PR "
-        "scheduling path, where CPU UTs run in the cpu-ut job instead of "
-        "on a reserved runner. Scheduled full-suite coverage runs do not pass "
-        "this flag, so --all-tests keeps collecting CPU UT coverage.",
+        help="Drop tests/ut targets from every selection mode. Scheduled "
+        "full-suite coverage runs do not pass this flag, so --all-tests keeps "
+        "collecting CPU UT coverage.",
     )
     parser.add_argument(
-        "--skip-a5",
+        "--separate-cpu-ut",
         action="store_true",
-        help="Exclude A5 runner groups. PR precision/full runs use this while "
-        "A5 capacity is limited; A5 tests run separately under ready-a5.",
+        help="Emit CPU UT groups as ut_test_groups/has_ut and keep test_groups "
+        "for the remaining runners. The PR workflow runs UT only when has_ut "
+        "is true, then runs E2E after that UT succeeds.",
     )
     args = parser.parse_args()
+    if args.skip_cpu_ut and args.separate_cpu_ut:
+        parser.error("--skip-cpu-ut and --separate-cpu-ut cannot be used together")
     global _SKIP_CPU_UT
     _SKIP_CPU_UT = args.skip_cpu_ut
     meta = yaml.safe_load(args.config.read_text()) or {}
@@ -883,12 +1032,18 @@ def main():
             )
         except ValueError as exc:
             parser.error(str(exc))
+    else:
+        # An override already places every non-CPU test on one runner.
+        # Copying onto ``also`` partitions again would run those files twice.
+        _apply_also_partitions(all_groups)
 
     test_groups = _resolve_to_runners(all_groups, runners, partition_config, estimated_times)
-    if args.skip_a5:
-        test_groups = [group for group in test_groups if group["npu_type"] != NpuType.A5.value]
 
-    _write_output(test_groups, matched_modules)
+    ut_groups = None
+    if args.separate_cpu_ut:
+        ut_groups, test_groups = _separate_cpu_ut_groups(test_groups)
+
+    _write_output(test_groups, matched_modules, ut_groups)
 
 
 if __name__ == "__main__":

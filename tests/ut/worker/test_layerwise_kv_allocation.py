@@ -6,11 +6,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import KVTransferConfig
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheTensor
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import LayerwiseCachePlanner
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    CacheReusePolicy,
     apply_layerwise_kv_cache_plan,
 )
 
@@ -57,9 +59,8 @@ def test_layerwise_plan_shares_each_physical_slot(reuse, indexer_c8):
         kv_connector_extra_config={"backend": "memcache", "use_layerwise": True, **extra_config},
     )
     runtime = SimpleNamespace(model_config=SimpleNamespace(get_total_num_hidden_layers=lambda: 4))
-    layout = LayerwiseCachePlanner(
-        config, runtime, extra_config, spec_reuse_rules={AscendMLAAttentionSpec: True}
-    ).build()
+    policy = CacheReusePolicy(spec_reuse_rules={AscendMLAAttentionSpec: True})
+    layout = LayerwiseCachePlanner(config, runtime, extra_config, reuse_policy=policy).build()
     original_tensors = list(config.kv_cache_tensors)
     assert layout.has_layer_reuse is reuse
     if not reuse:

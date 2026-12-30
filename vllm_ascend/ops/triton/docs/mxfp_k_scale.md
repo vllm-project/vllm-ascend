@@ -69,17 +69,17 @@ All three arguments are required. The Python function returns `None` and updates
 
 ## Test Cases
 
-The NPU suite is located under the nightly single-card Triton operator directory:
+The NPU suite is located under the single-card Triton operator directory:
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mxfp_k_scale_scatter.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_mxfp_k_scale_scatter.py
 ```
 
 For a focused run that includes the operator fixtures without loading model-level E2E fixtures:
 
 ```bash
-pytest --confcutdir=tests/e2e/nightly/single_node/ops -q \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mxfp_k_scale_scatter.py
+pytest --confcutdir=tests/e2e/pull_request/ops -q \
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_mxfp_k_scale_scatter.py
 ```
 
 The suite defines 64 NPU cases covering:
@@ -120,7 +120,7 @@ from vllm_ascend.ops.triton.mxfp_k_scale import scatter_k_scales
 blocks, heads, dim, block_size = 4, 2, 256, 512
 pitch = mxfp_packet_size_bytes(heads, block_size, dim, dim)
 raw = torch.zeros(blocks * pitch, dtype=torch.int8, device="npu")
-cache = mxfp_paged_cache_views(raw, blocks, heads, dim, dim, block_size)[2]
+cache = mxfp_paged_cache_views(raw, blocks, heads, dim, dim, block_size)[1]
 slots = torch.tensor([512, 527, 528, 1023], dtype=torch.int64, device="npu")
 indices = mxfp_k_scale_slot_index(slots, block_size)
 values = torch.full((4, heads, dim // 64, 2), 120, dtype=torch.uint8, device="npu")

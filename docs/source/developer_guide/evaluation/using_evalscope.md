@@ -8,7 +8,7 @@ You can run Docker container to start the vLLM server on a single NPU:
 
 The container needs [Ascend Docker Runtime](../../getting_started/installation.md#installation-ascend-docker-runtime) on the host; it selects the NPUs with `ASCEND_VISIBLE_DEVICES`.
 
-```bash
+```shell
 # Update ASCEND_VISIBLE_DEVICES according to the NPU you want (/dev/davinci[0-7])
 export ASCEND_VISIBLE_DEVICES=7
 # Update the vllm-ascend image
@@ -50,7 +50,7 @@ curl http://localhost:8000/v1/completions \
 
 You can install EvalScope as follows:
 
-```bash
+```shell
 python3 -m venv .venv-evalscope
 source .venv-evalscope/bin/activate
 pip install gradio plotly evalscope
@@ -72,7 +72,7 @@ evalscope eval \
 
 After 1 to 2 minutes, the output is shown below:
 
-```shell
+```output
 +---------------------+-----------+-----------------+----------+-------+---------+---------+
 | Model               | Dataset   | Metric          | Subset   |   Num |   Score | Cat.0   |
 +=====================+===========+=================+==========+=======+=========+=========+
@@ -109,7 +109,7 @@ evalscope perf \
 
 After 1 to 2 minutes, the output is shown below:
 
-```shell
+```output
 Benchmarking summary:
 +-----------------------------------+---------------------------------------------------------------+
 | Key                               | Value                                                         |
