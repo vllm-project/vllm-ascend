@@ -10,9 +10,9 @@ meta:
     ascend_910c: [ascend_w4a8, ascend_w4a8_1214]
     ascend_950dt: [default, fp8_1214]
   hardware:
-    ascend_910b: supported
-    ascend_910c: supported
-    ascend_950dt: supported
+    ascend_910b: verified
+    ascend_910c: verified
+    ascend_950dt: verified
 hardware_notes:
   ascend_950dt:
     title: Docker setup for Ascend 950DT
