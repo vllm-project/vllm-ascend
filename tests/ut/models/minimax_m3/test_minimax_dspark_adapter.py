@@ -51,6 +51,7 @@ def _load_model_module(monkeypatch, *, draft_loader=None):
     assert loader is not None
     model_module = importlib.util.module_from_spec(spec)
     loader.exec_module(model_module)
+    monkeypatch.setattr(model_module, "_dspark_fusions", lambda config: ())
     return model_module
 
 
@@ -141,6 +142,7 @@ def test_constructor_delegates_to_dspark_parent(constructor_model_module, confid
     assert model.enable_confidence_head is confidence
     assert model.has_own_embed_tokens is False
     assert model.has_own_lm_head is False
+    assert not hasattr(model, "sample_markov_chain")
 
 
 @pytest.mark.parametrize("target_vocab", [5, 7])
@@ -342,7 +344,8 @@ def test_model_loader_passes_bf16_weights_to_the_existing_dspark_loader(
         assert model.received[normalized] is tensor
 
 
-def test_mxfp8_context_kv_uses_native_quantized_projection(adapter_model_module, monkeypatch):
+@pytest.mark.parametrize("fused", [None, False, True])
+def test_mxfp8_context_kv_uses_native_quantized_projection(adapter_model_module, monkeypatch, fused):
     module = adapter_model_module
     model = module.MiniMaxFlashDSparkModel.__new__(module.MiniMaxFlashDSparkModel)
     torch.nn.Module.__init__(model)
@@ -361,12 +364,20 @@ def test_mxfp8_context_kv_uses_native_quantized_projection(adapter_model_module,
         rotary_emb=lambda pos, keys, _: (keys + 10, None),
         attn=SimpleNamespace(impl=SimpleNamespace(do_kv_cache_update=update), kv_cache=object()),
     )
-    model.layers = [SimpleNamespace(self_attn=attn)]
+    writer = Mock(return_value=fused) if fused is not None else None
+    model.layers = [SimpleNamespace(self_attn=attn, context_writer=writer)]
     monkeypatch.setattr(module.F, "linear", Mock(side_effect=AssertionError("Must not dequantize/fuse MXFP8 KV")))
     model._build_fused_kv_buffers()
     assert model.context_kv_modules() == [model]
-    model.precompute_and_store_context_kv(context, torch.arange(2), torch.arange(2))
+    positions, slots = torch.arange(2), torch.arange(2)
+    model.precompute_and_store_context_kv(context, positions, slots)
     attn.qkv_proj.assert_called_once_with(context)
+    if writer is not None:
+        writer.assert_called_once_with(attn, projected, positions, slots, 0)
+    if fused:
+        update.assert_not_called()
+        return
+    update.assert_called_once()
     torch.testing.assert_close(update.call_args.args[1], (projected[:, 4:6] + 11).reshape(2, 1, 2))
     torch.testing.assert_close(update.call_args.args[2], projected[:, 6:].reshape(2, 1, 2))
 

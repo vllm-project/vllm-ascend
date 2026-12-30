@@ -4,8 +4,8 @@
 """Experimental M3.1 Flash DSpark adapter using the existing Ascend protocol.
 
 Only draft model differences are implemented here: Flash norms, MLP,
-BF16/MXFP8 weight validation and NPU context KV preparation.
-Target verification, Markov drafting, confidence, batching and cache
+BF16/MXFP8 weight validation, NPU context KV preparation and optional
+A5 draft fusions. Target verification, confidence, batching and cache
 metadata use the supplied vLLM/vLLM-Ascend implementations unchanged.
 
 Draft configuration and quantization metadata use upstream normalization.
@@ -13,6 +13,7 @@ Draft configuration and quantization metadata use upstream normalization.
 
 from copy import copy
 
+import torch
 import torch.nn.functional as F
 from torch import nn
 from vllm.config import set_current_vllm_config
@@ -135,6 +136,79 @@ def iter_draft_weights(weights, config):
     yield from MiniMaxM3DSparkForCausalLM._rename_checkpoint_weights(tensors.items())
 
 
+def _dspark_fusions(vllm_config):
+    from vllm.triton_utils import HAS_TRITON
+
+    from vllm_ascend.ascend_config import get_ascend_config
+    from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+
+    stages = get_ascend_config().ascend_fusion_config.dspark_fusions
+    if (
+        not stages
+        or not HAS_TRITON
+        or vllm_config.parallel_config.tensor_parallel_size != 1
+        or vllm_config.parallel_config.prefill_context_parallel_size != 1
+        or vllm_config.kv_transfer_config is not None
+        or get_ascend_device_type() != AscendDeviceType.A5
+    ):
+        return ()
+    return stages
+
+
+def _can_fuse_markov(spec, base, out):
+    return (
+        spec.use_confidence_head
+        and spec.draft_logits is None
+        and spec._draft_topk is None
+        and spec.acceptance_estimator is None
+        and not spec.use_acceptance_estimator
+        and not spec._fuse_markov_bias
+        and getattr(spec, "draft_watermarker", None) is None
+        and getattr(spec, "_sharded_sequential_comm", None) is None
+        and not hasattr(spec.model, "apply_output_logit_transform")
+        and not hasattr(spec.model, "sample_sequential")
+        and not getattr(spec.model, "has_recurrent_markov_head", False)
+        and getattr(spec.model, "draft_id_to_target_id", None) is None
+        and spec.num_speculative_steps == 7
+        and base.device.type == "npu"
+        and base.device == out.device
+        and base.ndim == 3
+        and base.shape[1:] == (7, 200064)
+        and base.shape[0] > 0
+        and base.dtype == torch.bfloat16
+        and base.stride(2) == 1
+        and out.shape == base.shape[:2]
+        and out.dtype == torch.int64
+        and out.is_contiguous()
+    )
+
+
+def _sample_markov_chain(spec, base_logits, prev, idx_map, sample_pos, out_tokens, *, prev_indices=None):
+    """Return the embeddings expected by the upstream DSpark confidence head."""
+    if not _can_fuse_markov(spec, base_logits, out_tokens):
+        return None
+
+    from vllm_ascend.ops.triton.spec_decode.dspark_add_argmax import DSparkGreedyWorkspace
+
+    workspace = DSparkGreedyWorkspace(base_logits)
+    if prev_indices is not None:
+        prev = prev[prev_indices]
+    embeds = []
+    for i in range(spec.num_speculative_steps):
+        embed = spec.model.markov_embed(prev)
+        embeds.append(embed)
+        bias = spec.model.markov_bias(embed)
+        column = out_tokens[:, i]
+        if workspace.try_run(base_logits[:, i], bias, column):
+            prev = workspace.prev
+        else:
+            # A bias with a different dtype requires the original promoted sum.
+            # Complete this step in place, without restarting a partially written chain.
+            prev = spec._sample_logits(base_logits[:, i] + bias, idx_map[:, i], sample_pos[:, i], i)
+            column.copy_(prev)
+    return torch.stack(embeds, dim=1)
+
+
 class MiniMaxFlashDraftLayer(DFlashQwen3DecoderLayer):
     def __init__(self, vllm_config, *, config, layer_idx, cache_config=None, quant_config=None, prefix=""):
         nn.Module.__init__(self)
@@ -145,8 +219,19 @@ class MiniMaxFlashDraftLayer(DFlashQwen3DecoderLayer):
         # so backend selection does not depend on the loader's model tag.
         attn_config = copy(vllm_config)
         attn_config.model_config = vllm_config.speculative_config.draft_model_config
+        stages = _dspark_fusions(vllm_config)
+        self.context_writer = None
+        if "context_kv" in stages and quant_config is not None:
+            from .dspark_attention import try_context
+
+            self.context_writer = try_context
+        attention_cls = DFlashQwen3Attention
+        if "query_kv" in stages:
+            from .dspark_attention import DSparkDraftAttention
+
+            attention_cls = DSparkDraftAttention
         with set_current_vllm_config(attn_config, prefix=prefix):
-            self.self_attn = DFlashQwen3Attention(
+            self.self_attn = attention_cls(
                 hidden_size=config.hidden_size,
                 num_heads=config.num_attention_heads,
                 num_kv_heads=config.num_key_value_heads,
@@ -229,6 +314,10 @@ class MiniMaxFlashDSparkModel(Qwen3DSparkModel):
             nkv, hd = attn.num_kv_heads, attn.head_dim
             if self.quant_config is not None:
                 qkv, _ = attn.qkv_proj(normalized)
+                if layer.context_writer is not None and layer.context_writer(
+                    attn, qkv, context_positions, context_slot_mapping, i
+                ):
+                    continue
                 _, keys, values = qkv.split([attn.q_size, attn.kv_size, attn.kv_size], dim=-1)
                 keys, values = keys.reshape(length, nkv, hd), values.reshape(length, nkv, hd)
             else:
@@ -256,6 +345,9 @@ class MiniMaxFlashDSparkForCausalLM(AscendQwen3DSparkForCausalLM):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         if config.vocab_size != self.target_vocab_size:
             raise ValueError("The unembedded Flash draft must match target vocabulary")
+        if "greedy_markov" in _dspark_fusions(vllm_config):
+            # vLLM looks up this optional hook on the draft model instance.
+            self.sample_markov_chain = _sample_markov_chain
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()

@@ -280,7 +280,7 @@ class AscendCompilationConfig:
 
 @config
 class AscendFusionConfig:
-    """Configuration for controlling whether to use a fused operator gmmswigluquant.
+    """Configuration for optional fused operators.
 
     Migrated to ``@config`` (pydantic dataclass): bool field gets lax coercion
     (``"false"``→False) and unknown keys are forbidden (``extra="forbid"``),
@@ -288,6 +288,9 @@ class AscendFusionConfig:
     """
 
     fusion_ops_gmmswigluquant: bool = True
+
+    dspark_fusions: list[Literal["context_kv", "query_kv", "greedy_markov"]] = dataclasses.field(default_factory=list)
+    """Opt-in MiniMax M3.1 Flash draft stages on A5 with TP1."""
 
 
 @config(config=ConfigDict(frozen=True))
@@ -804,7 +807,8 @@ class AscendConfig:
                 "fuse_muls_add": true
             },
             "ascend_fusion_config": {
-                "fusion_ops_gmmswigluquant": true
+                "fusion_ops_gmmswigluquant": true,
+                "dspark_fusions": []
             },
             "ascend_warmup_config": {
                 "enable_early_kernel_warmup": false,
