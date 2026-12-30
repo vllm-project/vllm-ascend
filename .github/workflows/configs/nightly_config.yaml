@@ -42,6 +42,10 @@ a2:
         run-on-recipe: true
   multi_node:
     test_config:
+      - name: GLM-5.3-Flash-W8A8-A2-PD-4k-1
+        config_file_path: GLM-5.3-Flash-W8A8-A2-PD-4k-1.yaml
+        config_base_path: tests/SIT/cases/models/configs/GLM
+        size: 4
   accuracy:
     nightly:
       - name: accuracy-group-1
