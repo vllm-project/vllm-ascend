@@ -19,6 +19,7 @@ import torch
 from vllm import envs
 from vllm.distributed import get_tp_group, model_parallel_is_initialized
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import qli_padded_query_heads
@@ -64,8 +65,14 @@ def _prepare_tp_lightning(
     signature: tuple[object, ...],
     prepared_this_step: dict[tuple[object, ...], Any],
 ) -> TPIndexerPlan | None:
+    try:
+        qsa_prefill_query_sharding = get_ascend_config().qsa_prefill_query_sharding
+    except RuntimeError:
+        # Unit-test and bootstrap paths may prepare metadata before global config initialization.
+        qsa_prefill_query_sharding = False
     if (
         request_plan is None
+        or not qsa_prefill_query_sharding
         or envs.VLLM_BATCH_INVARIANT
         or not get_current_hardware_profile().supports(HardwareCapability.QSA_TP_PREFILL_INDEXER)
         or not model_parallel_is_initialized()

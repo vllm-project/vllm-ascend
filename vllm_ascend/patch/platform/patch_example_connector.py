@@ -28,11 +28,18 @@
 # consumer. Non-EC deployments and EC producer nodes fall through to the
 # original upstream implementation unchanged.
 
+from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
-from vllm_ascend.utils import vllm_version_is
 
-if TYPE_CHECKING or not vllm_version_is("0.36.0"):
+def _has_example_connector() -> bool:
+    try:
+        return find_spec("vllm.distributed.ec_transfer.ec_connector.example.connector") is not None
+    except ModuleNotFoundError:
+        return False
+
+
+if TYPE_CHECKING or _has_example_connector():
     from vllm.distributed.ec_transfer.ec_connector.example.connector import (
         ECExampleConnector,
         ECExampleConnectorMetadata,

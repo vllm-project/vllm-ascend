@@ -49,7 +49,6 @@ from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferMa
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
 from vllm_ascend.observability.msprobe_dumper import MsProbeDumper
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
@@ -1277,12 +1276,12 @@ def test_pcp_dummy_refreshes_captured_buffers_after_real_batch(num_reqs, num_tok
         dummy = AscendInputBatch.make_dummy(num_reqs, num_tokens, runner.input_buffers)
 
     # execute_model stages dummy inputs before preparing attention metadata.
-    if vllm_version_is("0.36.0"):
-        staged = manager.prepare_inputs_for_capture_or_profile(dummy)
-    else:
-        assert not manager.should_partition_profile(is_profile=True)
-        staged, sync_state = manager.prepare_inputs_for_capture_or_profile(dummy)
+    prepared = manager.prepare_inputs_for_capture_or_profile(dummy)
+    if isinstance(prepared, tuple):
+        staged, sync_state = prepared
         assert sync_state is None
+    else:
+        staged = prepared
     block_tables, slots = runner.prepare_dummy_attn(staged)
 
     for name, value in captured.items():
@@ -1432,20 +1431,21 @@ def _pp_handler_with_group(group):
     device = torch.device("cpu")
     sampled = {"tokens": (torch.int64, 4), "counts": (torch.int32, 4)}
     drafts = {"drafts": (torch.int64, 4)}
-    if vllm_version_is("0.36.0"):
-        # v0.36.0 binds every broadcast to the PP broadcast device group and source rank.
+    try:
+        # Older vLLM binds every broadcast to the PP device group and source rank.
         return SimpleNamespace(
             broadcasts={
                 "sampled": NcclBroadcast(group, 1, sampled, device),
                 "drafts": NcclBroadcast(group, 1, drafts, device),
             },
         )
-    return SimpleNamespace(
-        broadcasts={
-            "sampled": NcclBroadcast(sampled, device),
-            "drafts": NcclBroadcast(drafts, device),
-        },
-    )
+    except TypeError:
+        return SimpleNamespace(
+            broadcasts={
+                "sampled": NcclBroadcast(sampled, device),
+                "drafts": NcclBroadcast(drafts, device),
+            },
+        )
 
 
 def _parent_init(self, vllm_config, device, *, full_graph=False, speculative=False, use_pp=False):
@@ -1580,6 +1580,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     old_group = object()
     new_group = object()
     pp_handler = _pp_handler_with_group(old_group)
+    legacy_broadcast = hasattr(pp_handler.broadcasts["sampled"], "group")
     group_ranks = [[0, 2], [1, 3]]
     timeout = timedelta(seconds=30)
 
@@ -1634,8 +1635,8 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     assert runner.sync_spec_pp_cpu_counts is False
     assert runner.decode_query_len == 1
     broadcast.assert_not_called()
-    if vllm_version_is("0.36.0") and backend_name == "hccl":
-        # v0.36.0 builds pp_broadcast outside Ascend's GroupCoordinator patch,
+    if legacy_broadcast and backend_name == "hccl":
+        # Older vLLM builds pp_broadcast outside Ascend's GroupCoordinator patch,
         # so the runner re-creates it with the HCCL options.
         options = new_subgroups.call_args.kwargs["pg_options"]
         new_subgroups.assert_called_once_with(
@@ -1649,16 +1650,16 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         # applies the Ascend HCCL options, so nothing is rebuilt.
         new_subgroups.assert_not_called()
         destroy_group.assert_not_called()
-        if vllm_version_is("0.36.0"):
+        if legacy_broadcast:
             assert pp_handler.broadcasts["sampled"].group is old_group
-    if use_pp and vllm_version_is("0.36.0"):
+    if use_pp and legacy_broadcast:
         get_backend.assert_called_once_with(old_group)
     else:
         get_backend.assert_not_called()
     assert runner.pp_handler is (pp_handler if use_pp else None)
     if use_pp:
         tokens = torch.tensor([1])
-        if vllm_version_is("0.36.0"):
+        if legacy_broadcast:
             # Release broadcasts over the sibling device group bound at build time,
             # which the runner swaps for the HCCL-optioned one under PP.
             expected_group = new_group if backend_name == "hccl" else old_group

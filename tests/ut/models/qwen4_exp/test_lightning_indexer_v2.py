@@ -387,6 +387,7 @@ def test_int8_tp_prefill_quantizes_local_rows_and_reuses_their_schedule(selector
     group = SimpleNamespace(world_size=tp, rank_in_group=rank)
     profile = SimpleNamespace(supports=lambda _: True)
     monkeypatch.setattr(input_adapter, "get_tp_group", lambda: group)
+    monkeypatch.setattr(input_adapter, "get_ascend_config", lambda: SimpleNamespace(qsa_prefill_query_sharding=True))
     monkeypatch.setattr(input_adapter, "model_parallel_is_initialized", lambda: True)
     monkeypatch.setattr(input_adapter.envs, "VLLM_BATCH_INVARIANT", False)
     for target in (module, input_adapter):
@@ -404,7 +405,7 @@ def test_int8_tp_prefill_quantizes_local_rows_and_reuses_their_schedule(selector
     layer = AscendQwen4ExpQSAAttention()
     layer.indexer.qsa_indexer_format = module.QSAIndexerFormat.INT8_DYNAMIC
     layer.indexer.compressed_key_cache.kv_cache = cache
-    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer])
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer], max_num_tokens=rows)
     metadata = SimpleNamespace(
         num_actual_tokens=rows,
         max_query_len=max(sizes),

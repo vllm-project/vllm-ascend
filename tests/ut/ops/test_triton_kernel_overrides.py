@@ -22,6 +22,7 @@ must not trigger ``adapt_patch`` so the table is validated in isolation.
 
 import importlib
 import inspect
+from importlib.util import find_spec
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -46,12 +47,20 @@ from vllm_ascend.utils import vllm_version_is
 # XPress adds two host wrappers.
 EXPECTED_OVERRIDE_COUNT = 29
 
+
+def _has_v1_sample_ops() -> bool:
+    try:
+        return find_spec("vllm.v1.sample.ops.topk_topp_sampler") is not None
+    except ModuleNotFoundError:
+        return False
+
+
 # The sampler entry each lane must override. v0.36.0 gates the inner Triton
 # kernel on device support (CUDA/ROCm only), so the target is the outer
 # function the worker and speculative verification call on both lanes.
 TOP_K_TOP_P_TARGET = (
     "vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p"
-    if vllm_version_is("0.36.0")
+    if _has_v1_sample_ops()
     else "vllm.v1.worker.gpu.sample.topk_topp_sampler.apply_top_k_top_p"
 )
 
@@ -138,8 +147,8 @@ def test_register_triton_kernels_hands_over_the_whole_table(monkeypatch):
 def test_topk_topp_target_is_the_symbol_the_worker_calls():
     """The table must name the outer sampler the worker actually calls.
 
-    Patching the inner Triton kernel on v0.36.0 leaves the override
-    unreachable on Ascend: the outer entry checks device support first and
+    Patching the inner Triton kernel leaves the override unreachable on
+    Ascend: the outer entry checks device support first and
     falls back to the sorting path. The dispatcher only rebinds references
     to the exact object it is given, so a target the worker never calls
     would silently keep the slow fallback.

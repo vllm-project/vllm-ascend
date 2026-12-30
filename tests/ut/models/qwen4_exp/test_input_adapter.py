@@ -665,6 +665,41 @@ def test_shared_lightning_schedule_cache_hit_skips_derived_tensor_ops(monkeypatc
     assert calls["li"] == 1
 
 
+def test_tp_prefill_sharding_requires_explicit_opt_in(monkeypatch):
+    from vllm_ascend.models.qwen4_exp.attention_dispatch import build_qsa_request_plan, prepare_qsa_union_batches
+
+    adapter_cls, calls = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    adapter = adapter_cls([layer])
+    monkeypatch.setattr(input_adapter, "get_ascend_config", lambda: SimpleNamespace(qsa_prefill_query_sharding=False))
+    monkeypatch.setattr(input_adapter, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(input_adapter, "get_tp_group", lambda: SimpleNamespace(world_size=4, rank_in_group=0))
+    monkeypatch.setattr(input_adapter, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
+    monkeypatch.setattr(input_adapter.envs, "VLLM_BATCH_INVARIANT", False)
+
+    lengths = torch.tensor([4097], dtype=torch.int32)
+    offsets = torch.tensor([0, 4097], dtype=torch.int32)
+    table = torch.arange(64, dtype=torch.int32).view(1, -1)
+    plan = build_qsa_request_plan(offsets, 4097, torch.tensor([True]))
+    main = SimpleNamespace(qsa_request_plan=prepare_qsa_union_batches(plan, lengths, table, candidate_slots=512))
+    metadata = SimpleNamespace(
+        seq_lens=lengths,
+        query_start_loc=offsets,
+        num_actual_tokens=4097,
+        block_table=table,
+    )
+    raw = SimpleNamespace(
+        seq_lens=lengths,
+        token_to_req=torch.zeros(4097, dtype=torch.int32),
+        logical_positions=torch.arange(4097, dtype=torch.int32),
+    )
+
+    adapter.prepare_attention_metadata({layer.layer_name: main, "raw": raw, "compressed": metadata}, full_graph=False)
+
+    assert getattr(metadata, "qsa_tp_indexer", None) is None
+    assert calls["li"] == 1
+
+
 @pytest.mark.parametrize("fallback", ["graph", "batch_invariant", "pcp"])
 def test_tp_prefill_shares_shard_metadata_and_clears_stale_plan(monkeypatch, fallback):
     from vllm_ascend.models.qwen4_exp.attention_dispatch import build_qsa_request_plan, prepare_qsa_union_batches
@@ -676,6 +711,7 @@ def test_tp_prefill_shares_shard_metadata_and_clears_stale_plan(monkeypatch, fal
     next_layer.indexer.compressed_key_cache.prefix = "next_compressed"
     adapter = adapter_cls([layer, next_layer])
     monkeypatch.setattr(input_adapter, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(input_adapter, "get_ascend_config", lambda: SimpleNamespace(qsa_prefill_query_sharding=True))
     monkeypatch.setattr(input_adapter, "get_tp_group", lambda: SimpleNamespace(world_size=4, rank_in_group=0))
     monkeypatch.setattr(input_adapter, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
     monkeypatch.setattr(input_adapter.envs, "VLLM_BATCH_INVARIANT", False)
@@ -730,6 +766,7 @@ def test_tp_prefill_reuses_fallback_only_within_the_same_request_plan(monkeypatc
         return SimpleNamespace(supports=lambda _: True)
 
     monkeypatch.setattr(input_adapter, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(input_adapter, "get_ascend_config", lambda: SimpleNamespace(qsa_prefill_query_sharding=True))
     monkeypatch.setattr(input_adapter, "get_tp_group", lambda: SimpleNamespace(world_size=4, rank_in_group=0))
     monkeypatch.setattr(input_adapter, "get_current_hardware_profile", profile)
     monkeypatch.setattr(input_adapter.envs, "VLLM_BATCH_INVARIANT", False)
