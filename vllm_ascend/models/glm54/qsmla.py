@@ -116,18 +116,13 @@ def _run(
 
 def pcp_window_layout(config, common, metadata) -> tuple[tuple[int, int, int], ...] | None:
     """Return (global request, local query end, sequence length bound) for each verified segment."""
-    parallel = config.parallel_config
     ctx = common.pcp_context
     ranks = getattr(ctx, "segments_by_rank", None)
     if (
-        not config.model_config.enforce_eager
-        or config.cache_config.cache_dtype != "int8"
-        or parallel.prefill_context_parallel_size != 16
-        or parallel.decode_context_parallel_size != 1
+        config.cache_config.cache_dtype != "int8"
         or not ranks
-        or len(ranks) != parallel.prefill_context_parallel_size
+        or len(ranks) != config.parallel_config.prefill_context_parallel_size
         or ctx.global_batch.is_dummy
-        or ctx.global_batch.num_draft_tokens
         or not metadata.num_actual_tokens
         or metadata.positions is None
         or metadata.query_start_loc is None
@@ -188,8 +183,10 @@ def try_window(impl, q, rope, indices, main, window, metadata, local, window_siz
     layout = None
     if metadata.pcp_partitioned and metadata.pcp_has_global_prefill:
         layout = getattr(metadata, PCP_WINDOW_LAYOUT_ATTR, None)
+        # Gathered KV has the complete causal history for each PCP segment.
+        # A shard-local length cannot describe that segment's global end.
         if (
-            context is not None
+            sharded
             or not layout
             or layout != getattr(local, PCP_WINDOW_LAYOUT_ATTR, None)
             or q.shape[0] != layout[-1][1]

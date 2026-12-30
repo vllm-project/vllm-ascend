@@ -205,8 +205,8 @@ class Glm54SFADCPMetadataBuilder(_Glm54RoPEMixin, AscendSFADCPMetadataBuilder):
     """Use model-owned RoPE with the sharded main cache."""
 
 
-class Glm54SFAPCPDCPMetadataBuilder(_Glm54RoPEMixin, AscendSFAPCPDCPMetadataBuilder):
-    """Use model-owned RoPE with combined prefill and decode sharding."""
+class Glm54SFAPCPDCPMetadataBuilder(Glm54SFAMetadataBuilder, AscendSFAPCPDCPMetadataBuilder):
+    """Validate the same PCP segments for the DCP history and the replicated window."""
 
 
 class Glm54SFABackend(AscendSFABackend):

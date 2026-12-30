@@ -12,7 +12,7 @@ import torch
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata, AscendSFAMetadataBuilder
 from vllm_ascend.models.glm54 import qsmla
-from vllm_ascend.models.glm54.attention import Glm54HiSparseImpl, Glm54SFAMetadataBuilder
+from vllm_ascend.models.glm54.attention import Glm54HiSparseImpl, Glm54SFAMetadataBuilder, Glm54SFAPCPDCPMetadataBuilder
 from vllm_ascend.models.glm54.hisparse import make_two_bank_attention
 
 
@@ -78,23 +78,24 @@ def test_window_pads_heads_preserves_offsets_and_propagates_launch_failure(batch
 
 
 @pytest.fixture
-def pcp_layout(monkeypatch):
-    # PCP16 rank 0 owns the first two and last one of 63 scheduled tokens.
-    # They share a request, but the second segment is not adjacent to the first.
-    group = NS(world_size=16, rank_in_group=0)
+def pcp_layout(monkeypatch, request):
+    # Two chunks per rank, with a short final chunk. Rank 0 owns the first two
+    # tokens and the last one, which belong to the same request but are disjoint.
+    group = NS(world_size=getattr(request, "param", 4), rank_in_group=0)
+    tokens = 4 * group.world_size - 1
     monkeypatch.setattr("vllm.distributed.get_pcp_group", lambda: group)
     ranks: list[list[NS]] = [[] for _ in range(group.world_size)]
     ranks[0] = [
         NS(global_batch_req_idx=0, global_batch_slice=slice(0, 2), rank_local_batch_slice=slice(0, 2)),
-        NS(global_batch_req_idx=0, global_batch_slice=slice(62, 63), rank_local_batch_slice=slice(2, 3)),
+        NS(global_batch_req_idx=0, global_batch_slice=slice(tokens - 1, tokens), rank_local_batch_slice=slice(2, 3)),
     ]
     global_batch = NS(
-        num_reqs=1, is_dummy=False, num_draft_tokens=0, query_start_loc_np=[0, 63], num_computed_tokens_np=[128]
+        num_reqs=1, is_dummy=False, num_draft_tokens=0, query_start_loc_np=[0, tokens], num_computed_tokens_np=[128]
     )
     config = NS(
         model_config=NS(enforce_eager=True),
         cache_config=NS(cache_dtype="int8"),
-        parallel_config=NS(prefill_context_parallel_size=16, decode_context_parallel_size=1),
+        parallel_config=NS(prefill_context_parallel_size=group.world_size, decode_context_parallel_size=1),
     )
     common = NS(
         pcp_context=NS(global_batch=global_batch, segments_by_rank=ranks),
@@ -107,11 +108,11 @@ def pcp_layout(monkeypatch):
         pcp_has_global_prefill=True,
         query_start_loc=common.query_start_loc_cpu.clone(),
         cum_query_lens=common.query_start_loc_cpu[1:],
-        positions=torch.tensor([127, 128, 189]),
+        positions=torch.tensor([127, 128, 126 + tokens]),
         slot_mapping=torch.arange(3),
         # The CPU upper bounds certify the split. Only actual lengths go to the kernel.
-        seq_lens_cpu=torch.tensor([130, 191], dtype=torch.int32),
-        seq_lens=torch.tensor([129, 190], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([130, 128 + tokens], dtype=torch.int32),
+        seq_lens=torch.tensor([129, 127 + tokens], dtype=torch.int32),
         block_table=torch.tensor([[0, 1], [0, 1]], dtype=torch.int32),
         sin=None,
         cos=None,
@@ -119,13 +120,14 @@ def pcp_layout(monkeypatch):
     return config, common, meta
 
 
-def _build_pcp_bank(config, common, metadata):
-    builder = Glm54SFAMetadataBuilder.__new__(Glm54SFAMetadataBuilder)
+def _build_pcp_bank(config, common, metadata, builder_cls=Glm54SFAMetadataBuilder):
+    builder = builder_cls.__new__(builder_cls)
     builder.vllm_config = config
     with patch.object(AscendSFAMetadataBuilder, "_build", return_value=metadata):
         return builder._build(common)
 
 
+@pytest.mark.parametrize("pcp_layout", [2, 4, 8, 16], indirect=True)
 def test_pcp_window_keeps_disjoint_segments_and_actual_lengths(batch, pcp_layout):
     q, rope, pages, slots, _, op = batch
     config, common, main = pcp_layout
@@ -143,7 +145,45 @@ def test_pcp_window_keeps_disjoint_segments_and_actual_lengths(batch, pcp_layout
     assert not op.call_args.kwargs["return_softmax_lse"]
 
 
-@pytest.mark.parametrize("reason", ["missing", "offset", "bound", "graph", "dcp", "draft", "pcp", "dtype", "empty"])
+@pytest.mark.parametrize("gather_kv", [True, False])
+def test_pcp_window_requires_complete_dcp_history(batch, pcp_layout, gather_kv):
+    q, rope, pages, slots, _, op = batch
+    config, common, main = pcp_layout
+    config.parallel_config.decode_context_parallel_size = 2
+    local = _build_pcp_bank(config, common, replace(main))
+    main = _build_pcp_bank(config, common, main, Glm54SFAPCPDCPMetadataBuilder)
+    handle = Mock()
+    table = main.block_table.flip(1)
+    main.dcp_context = NS(
+        kv_gather_block_ids=torch.tensor([0, 1]) if gather_kv else None,
+        kv_gather_block_table=table if gather_kv else None,
+        gather_context=handle,
+    )
+    gathered = pages.clone()
+    impl = NS(dcp_size=2, scale=0.125, sfa_qsfa_tile_size=128, _finish_dcp_kv_gather=Mock(return_value=(gathered,)))
+    result = qsmla.try_window(impl, q, rope, slots, pages, pages, main, local, 128)
+    if gather_kv:
+        torch.testing.assert_close(result, q)
+        assert op.call_args.args[2] is gathered and op.call_args.args[4] is table
+        assert op.call_args.args[7] is main.seq_lens
+        assert not op.call_args.kwargs["return_softmax_lse"]
+    else:
+        assert result is None and main.dcp_context.gather_context is handle
+        impl._finish_dcp_kv_gather.assert_not_called()
+        op.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["decode_graph", "draft"])
+def test_pcp_window_uses_verified_segments_in_mixed_batches(pcp_layout, reason):
+    config, common, meta = pcp_layout
+    if reason == "decode_graph":
+        config.model_config.enforce_eager = False
+    else:
+        common.pcp_context.global_batch.num_draft_tokens = 1
+    assert qsmla.pcp_window_layout(config, common, meta) == ((0, 2, 130), (0, 3, 143))
+
+
+@pytest.mark.parametrize("reason", ["missing", "offset", "bound", "dummy", "rank_count", "dtype", "empty"])
 def test_pcp_window_rejects_unverified_layout(pcp_layout, reason):
     config, common, meta = pcp_layout
     if reason == "missing":
@@ -152,18 +192,14 @@ def test_pcp_window_rejects_unverified_layout(pcp_layout, reason):
         common.query_start_loc_cpu[1] = 1
     elif reason == "bound":
         meta.seq_lens_cpu[0] += 1
-    elif reason == "graph":
-        config.model_config.enforce_eager = False
-    elif reason == "draft":
-        common.pcp_context.global_batch.num_draft_tokens = 1
-    elif reason == "pcp":
-        config.parallel_config.prefill_context_parallel_size = 8
+    elif reason == "dummy":
+        common.pcp_context.global_batch.is_dummy = True
+    elif reason == "rank_count":
+        config.parallel_config.prefill_context_parallel_size += 1
     elif reason == "dtype":
         config.cache_config.cache_dtype = "auto"
-    elif reason == "empty":
-        meta.num_actual_tokens = 0
     else:
-        config.parallel_config.decode_context_parallel_size = 2
+        meta.num_actual_tokens = 0
     assert qsmla.pcp_window_layout(config, common, meta) is None
 
 
