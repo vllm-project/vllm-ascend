@@ -46,7 +46,7 @@ def packed_cache_row_capacity(cache: torch.Tensor) -> int:
 def _allocate_resolver_workspace(runtime: HiSparseRuntime):
     from vllm_ascend.hisparse.cache_ops import ResolverWorkspace
 
-    return ResolverWorkspace(
+    workspace = ResolverWorkspace(
         max_rows=runtime.max_swap_rows,
         hot_size=runtime.hot_buffer_stride,
         max_union_rows=runtime.max_union_rows,
@@ -55,6 +55,14 @@ def _allocate_resolver_workspace(runtime: HiSparseRuntime):
         overlap=getattr(runtime, "_ascend_c8_cache", None) is not None,
         gather=getattr(runtime.index_group, "_ascend_gather_plan", False),
     )
+    if workspace.aligned_buffers:
+        # Preserve native compact-plan packing instead of cropping away swaps
+        # that spill between logical query rows. Core forwards these views to
+        # the backend gather unchanged; attention's logical TopK stays intact.
+        shared = runtime.index_group.shared_topk
+        shared.swap_host_physical_rows = workspace.aligned_buffers["swap_host_physical_rows"]
+        shared.swap_device_physical_rows = workspace.aligned_buffers["swap_device_physical_rows"]
+    return workspace
 
 
 def _bind_overlap_host_cache(runtime: HiSparseRuntime, ops: HiSparseNPUOps) -> None:
