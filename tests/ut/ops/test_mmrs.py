@@ -326,21 +326,22 @@ def test_non_parallel_input_is_split_before_fallback(harness):
     h.fused.assert_not_called()
 
 
-def test_config_switch_disables_fusion(harness):
+def test_config_switch_blocks_the_fused_kernel_but_keeps_the_op(harness):
     # enable_mmrs_fusion=false is the explicit opt-out (escape hatch) for
     # deployments where another MC2-family operator holds the AI CPU (KFC)
-    # comm resources and the fused kernel fails with 507018. The static gate
-    # marks the op disabled (the DeepSeek model then skips installing it,
-    # matching the workaround verified in the issue), and any installed op
-    # stays on the plain MM + ReduceScatter fallback for every batch.
+    # comm resources and the fused kernel fails with 507018. Like the MegaMoe
+    # guard, only the fused kernel is blocked: the op stays installed so
+    # aligned decode batches keep the sharded direct write, and pure-prefill
+    # batches fall back to plain MM + ReduceScatter.
     h = harness
     ascend_config = SimpleNamespace(enable_mmrs_fusion=False)
     with patch.object(mmrs, "get_ascend_config", return_value=ascend_config):
         op = make_op(h.layer)
-    assert op._static_reason == "disabled by enable_mmrs_fusion=false"
-    assert op.enabled is False
-    assert op._block_fused_kernel is False
+    assert op._static_reason is None
+    assert op.enabled is True
+    assert op._block_fused_kernel is True
     x = torch.ones(4, 256, dtype=torch.bfloat16)
+    assert op._can_fuse(x) is False
     torch.testing.assert_close(op.run(x), h.scatter(h.projection(h.layer, x, None)))
     h.fused.assert_not_called()
     h.reduce_scatter.assert_called_once()

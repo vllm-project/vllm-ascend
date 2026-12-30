@@ -957,8 +957,9 @@ class AscendConfig:
     # and its graph fusion pass (MatmulReduceScatterFusionPass) in NPU graph
     # mode. Keep True unless another MC2-family operator in the same process
     # holds the AI CPU (KFC) comm resources and the fused op fails
-    # HcclAllocComResourceByTiling (507018); the projection then runs plain
-    # matmul + reduce-scatter.
+    # HcclAllocComResourceByTiling (507018). Like the MegaMoe guard, only the
+    # fused prefill kernel is blocked: the op stays installed and aligned
+    # decode batches keep the sharded direct write.
     enable_mmrs_fusion: bool = True
     enable_mlapo: bool = True
     # When True, keep MLAPO prefill weights on NPU instead of freeing them

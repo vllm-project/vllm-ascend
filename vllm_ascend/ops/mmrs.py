@@ -63,26 +63,29 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         self._previous_op = layer.custom_op
         self._static_reason = self._find_static_reason()
         # MegaMoe owns the device AI CPU (KFC) comm resources; the fused MM+RS
-        # kernel must not run in the same process (507018). The op stays
-        # installed so aligned decode batches keep the sharded direct write.
-        self._block_fused_kernel = self._static_reason is None and use_cann_megamoe(get_current_vllm_config())
+        # kernel must not run in the same process (507018). enable_mmrs_fusion=false
+        # is the explicit opt-out for other MC2-family holders of those resources.
+        # The op stays installed so aligned decode batches keep the sharded direct
+        # write; only the fused prefill kernel is blocked.
+        self._block_fused_kernel = self._static_reason is None and (
+            use_cann_megamoe(get_current_vllm_config()) or not get_ascend_config().enable_mmrs_fusion
+        )
         if self._static_reason is None:
             logger.info_once("Layer MMRS enabled for %s", self.prefix)
         else:
             logger.info_once("Layer MMRS disabled for %s: %s", self.prefix, self._static_reason)
         if self._block_fused_kernel:
             logger.info_once(
-                "Layer MMRS fused kernel blocked for %s: MegaMoe owns the AI CPU communication resources", self.prefix
+                "Layer MMRS fused kernel blocked for %s: %s",
+                self.prefix,
+                "disabled by enable_mmrs_fusion=false"
+                if not get_ascend_config().enable_mmrs_fusion
+                else "MegaMoe owns the AI CPU communication resources",
             )
 
     def _find_static_reason(self) -> str | None:
         """Collect the facts fixed after loading; None leaves fusion possible."""
         layer = self.layer
-        # Explicit opt-out wins over every automatic gate: an escape hatch for
-        # deployments where another MC2-family operator holds the AI CPU (KFC)
-        # comm resources and the fused kernel fails with 507018.
-        if not get_ascend_config().enable_mmrs_fusion:
-            return "disabled by enable_mmrs_fusion=false"
         if self._previous_op is not None:
             return "an existing custom linear op owns the communication"
         if layer.reduce_results or not layer.input_is_parallel or layer.disable_tp:

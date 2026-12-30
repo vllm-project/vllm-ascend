@@ -153,6 +153,32 @@ def test_enable_wo_b_mmrs_installs_op_with_megamoe_but_blocks_fused_kernel():
     assert layer.self_attn.output_token_shard_size == 4
 
 
+def test_enable_wo_b_mmrs_installs_op_with_opt_out_but_blocks_fused_kernel():
+    # enable_mmrs_fusion=false is the explicit opt-out for MC2-family holders
+    # of the AI CPU (KFC) resources; like the MegaMoe guard it only blocks the
+    # fused kernel, keeping the op installed for the sharded direct-write
+    # ReduceScatter on aligned decode batches.
+    wo_b = _make_wo_b(tp_size=4)
+    layer = _make_decoder_layer(use_sp=True, wo_b=wo_b)
+    group, config, profile = _patch_mmrs_env(tp_size=4)
+
+    with (
+        patch.object(dsv41_model_module, "oproj_tp_enable", return_value=False),
+        patch("vllm_ascend.ops.linear_op.get_tp_group", return_value=group),
+        patch.object(mmrs_module, "get_current_vllm_config", return_value=config),
+        patch.object(mmrs_module, "get_current_hardware_profile", return_value=profile),
+        patch.object(mmrs_module, "get_ascend_config", return_value=_make_config(mmrs_fusion=False)),
+        patch.object(mmrs_module, "use_cann_megamoe", return_value=False),
+        patch.object(mmrs_module.torch_npu, "npu_mm_reduce_scatter_base", create=True),
+    ):
+        enabled = layer._enable_wo_b_mm_reduce_scatter()
+
+    assert enabled is True
+    assert isinstance(wo_b.custom_op, SequenceParallelMMReduceScatterOp)
+    assert wo_b.custom_op._block_fused_kernel is True
+    assert layer.self_attn.output_token_shard_size == 4
+
+
 @pytest.mark.parametrize(
     ("shard_size", "num_tokens", "expected_rows"),
     [
