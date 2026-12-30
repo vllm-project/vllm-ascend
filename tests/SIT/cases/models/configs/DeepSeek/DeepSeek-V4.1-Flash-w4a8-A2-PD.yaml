@@ -34,10 +34,10 @@ config:
   - node_index: 0
     port_start: 7100
     dp_rpc_port: 12321
-    dp_size: 2
+    dp_size: 1
     dp_size_local: 2
     dp_rank_start: 0
-    tp_size: 1
+    tp_size: 2
     cp_size: 4
     pp_size: 1
     dp_address: "${NODE_0_IP}"
@@ -45,10 +45,10 @@ config:
   - node_index: 1
     port_start: 7100
     dp_rpc_port: 12321
-    dp_size: 8
+    dp_size: 4
     dp_size_local: 8
     dp_rank_start: 0
-    tp_size: 1
+    tp_size: 2
     cp_size: 1
     pp_size: 1
     dp_address: "${NODE_1_IP}"
@@ -150,7 +150,7 @@ templates:
       - --additional-config
       - '{"enable_cpu_binding": true, "enable_flashcomm1": false, "enable_shared_expert_dp": true}'
       - --kv-transfer-config
-      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": "30000", "kv_connector_extra_config": {"prefill": {"dp_size": 2, "tp_size": 1, "pp_size": 1}, "decode": {"dp_size": 8, "tp_size": 1, "pp_size": 1}, "pull_transfer_mode": "batch"}}'
+      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": "30000", "kv_connector_extra_config": {"prefill": {"dp_size": 1, "tp_size": 2, "pp_size": 1}, "decode": {"dp_size": 4, "tp_size": 2, "pp_size": 1}, "pull_transfer_mode": "batch"}}'
       - --speculative-config
       - '{"num_speculative_tokens": 5, "method": "dspark"}'
 
@@ -215,7 +215,7 @@ templates:
       - --additional-config
       - '{"ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": false}, "enable_flashcomm1": false, "enable_cpu_binding": true, "multistream_overlap_shared_expert": true, "recompute_scheduler_enable": true}'
       - --kv-transfer-config
-      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30100", "kv_connector_extra_config": {"prefill": {"dp_size": 2, "tp_size": 1, "pp_size": 1}, "decode": {"dp_size": 8, "tp_size": 1, "pp_size": 1}, "pull_transfer_mode": "batch"}}'
+      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30100", "kv_connector_extra_config": {"prefill": {"dp_size": 1, "tp_size": 2, "pp_size": 1}, "decode": {"dp_size": 4, "tp_size": 2, "pp_size": 1}, "pull_transfer_mode": "batch"}}'
       - --speculative-config
       - '{"num_speculative_tokens": 5, "method": "dspark", "enforce_eager": true}'
 
