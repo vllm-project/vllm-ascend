@@ -65,7 +65,6 @@ class _EagerDecodePlan(NamedTuple):
     visible: torch.Tensor
     ends: torch.Tensor
     window: torch.Tensor | None = None
-    rows: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 @dataclass
@@ -625,8 +624,18 @@ def _attend_eager(
         and layer.native_decode_attention
         and (layer.indexer is None or layer.incremental_index_pool)
     ):
-        plan = _eager_geometry(layer, meta, cache, block_size, positions.ndim, query.dtype)
-    for i, seq_len in enumerate(meta.seq_lens):
+        plan = _eager_geometry(layer, meta, cache, block_size, positions.ndim)
+    first = 0
+    if (
+        plan is not None
+        and plan.window is not None
+        and snapshot is None
+        and _can_gather_decode_rows(layer, cache, query.dtype)
+    ):
+        _attend_eager_window(layer, meta, cache, block_size, query, wv, plan.window, write_output)
+        first = plan.window.shape[0]
+    for i in range(first, len(meta.seq_lens)):
+        seq_len = meta.seq_lens[i]
         start, stop = meta.query_start_loc[i : i + 2]
         if start == stop:
             continue
@@ -1095,8 +1104,8 @@ def _compact_c8_context(
     return contexts[0] if len(contexts) == 1 else torch.cat(contexts, dim=0)
 
 
-def _eager_geometry(layer, meta, cache, block_size, position_ndim, dtype):
-    """Reuse device geometry within one step. Keep per-layer KV and per-request attention separate."""
+def _eager_geometry(layer, meta, cache, block_size, position_ndim):
+    """Reuse device geometry within one step without sharing KV between layers."""
     # A mixed batch can still have a contiguous uniform decode prefix.
     n = len(meta.seq_lens) - sum(meta.prefill_reqs)
     if not n or any(meta.prefill_reqs[:n]):
@@ -1138,14 +1147,21 @@ def _eager_geometry(layer, meta, cache, block_size, position_ndim, dtype):
         window = min(layer.window, layer.max_model_len)
         if meta.eager_window is None or meta.eager_window.shape[-1] != window:
             meta.eager_window = window_candidates(visible.flatten(), window).view(n, width, window)
-        rows = None
-        # Bound the temporary packed KV allocation to 32 full DFly verification requests.
-        if n > 1 and n * width <= 32 * BATCH_VERIFY_MAX_QUERIES and _can_gather_decode_rows(layer, cache, dtype):
-            rows = gather_compact_c8_packed_rows(
-                cache, meta.block_table[:n], block_size, meta.eager_window.flatten(0, 1), queries_per_request=width
-            )
-        return _EagerDecodePlan(visible, ends, meta.eager_window, rows)
+        return _EagerDecodePlan(visible, ends, meta.eager_window)
     return _EagerDecodePlan(visible, ends)
+
+
+def _attend_eager_window(layer, meta, cache, block_size, query, wv, window, write_output):
+    """Batch independent SWA query rows, bounding temporary KV and FP32 scores per tile."""
+    batch, width, _ = window.shape
+    for requests in _compact_request_tiles(batch):
+        start, stop = requests.start * width, requests.stop * width
+        selected = window[requests].flatten(0, 1)
+        rows = gather_compact_c8_packed_rows(
+            cache, meta.block_table[requests], block_size, selected, queries_per_request=width
+        )
+        context = mla_context(query[start:stop], selected, rows, layer.learnable_sink_param, layer.scale)
+        write_output(start, stop, _head_bmm(context, wv))
 
 
 def _attend_decode_request(
@@ -1279,10 +1295,7 @@ def _attend_decode_request(
         )
         store(out, _head_bmm(context, wv))
         return
-    if plan is not None and plan.rows is not None:
-        packed = plan.rows
-        rows = type(packed)(packed[0][start:stop], packed[1][start:stop])
-    elif _can_gather_decode_rows(layer, cache, query.dtype):
+    if _can_gather_decode_rows(layer, cache, query.dtype):
         rows = gather_compact_c8_packed_rows(cache, table, block_size, selected)
     else:
         rows = layer._gather_attention_rows(cache, table, block_size, selected, mask_padding=True)

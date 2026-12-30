@@ -532,36 +532,55 @@ class TestHY4FlashMLA(unittest.TestCase):
         return SimpleNamespace(**scope)
 
     def test_uniform_eager_geometry_masks_rejected_slots_and_batches_layer_reads(self):
-        read = Mock(return_value=(torch.empty(4, 3, 8), torch.empty(4, 3, dtype=torch.bool)))
+        values = torch.randn(4, 3, 8)
+        read = Mock(return_value=values)
+        context = _top_level_function(
+            "vllm_ascend/ops/triton/hy_v4_flash/attention_ops.py", "mla_context", {"torch": torch, "PackedC8KV": tuple}
+        )
         update = Mock()
-        prepare = self._eager_ops(
+        ops = self._eager_ops(
             "_eager_geometry",
+            "_compact_request_tiles",
+            "_attend_eager_window",
             _EagerDecodePlan=lambda *args: args,
-            _can_gather_decode_rows=lambda *_: True,
+            _COMPACT_C8_REQUEST_TILE=8,
+            mla_context=context,
             gather_compact_c8_packed_rows=read,
             _update_decode_pool_batched=update,
-        )._eager_geometry
+        )
+        prepare = ops._eager_geometry
         meta = self.metadata([14, 12], 2, [0, 1])
         meta.device_seq_lens = torch.tensor([10, 8])
         meta.slot_mapping = torch.tensor([8, 9, 6, -1])
         meta.eager_geometry = meta.eager_window = None
-        layer = SimpleNamespace(indexer=None, window=3, max_model_len=32)
+        layer = SimpleNamespace(indexer=None, window=3, max_model_len=32, learnable_sink_param=torch.zeros(2), scale=1)
         cache = torch.empty(2, 16, 8)
         with _no_host_reads():
-            visible, ends, window, rows = prepare(layer, meta, cache, 16, 1, torch.bfloat16)
-            again = prepare(layer, meta, cache, 16, 1, torch.bfloat16)
+            visible, ends, window = prepare(layer, meta, cache, 16, 1)
+            again = prepare(layer, meta, cache, 16, 1)
             layer.indexer = object()
             layer.decode_index_pages = None
-            prepare(layer, meta, cache, 16, 1, torch.bfloat16)
+            prepare(layer, meta, cache, 16, 1)
             meta.query_start_loc = (0, 1, 4)
-            assert prepare(layer, meta, cache, 16, 1, torch.bfloat16) is None
+            assert prepare(layer, meta, cache, 16, 1) is None
         assert torch.equal(visible, torch.tensor([[8, 9], [6, -1]]))
         assert torch.equal(ends, torch.tensor([10, 7]))
         assert torch.equal(update.call_args.kwargs["history_len"], torch.tensor([8, 6]))
         assert update.call_count == 1
         assert again[2] is window
-        assert rows is read.return_value
-        assert read.call_count == 2
+        write = Mock()
+        query = torch.randn(5, 2, 8)
+        ops._attend_eager_window(layer, meta, cache, 16, query, None, window, write)
+        assert write.call_args.args[:2] == (0, 4)
+        expected = torch.cat(
+            [
+                context(query[i : i + 2], window[i // 2], values[i : i + 2], layer.learnable_sink_param, 1)
+                for i in (0, 2)
+            ]
+        )
+        torch.testing.assert_close(write.call_args.args[2], expected, rtol=0, atol=0)
+        assert not expected[-1].count_nonzero()
+        assert read.call_count == 1
         assert read.call_args.kwargs["queries_per_request"] == 2
         assert torch.equal(read.call_args.args[3], window.flatten(0, 1))
 
@@ -579,9 +598,9 @@ class TestHY4FlashMLA(unittest.TestCase):
         layer = SimpleNamespace(indexer=object(), decode_index_pages=object())
         cache = torch.empty(3, 16, 8)
         with _no_host_reads():
-            visible, ends = prepare(layer, meta, cache, 16, 1, torch.bfloat16)
+            visible, ends = prepare(layer, meta, cache, 16, 1)
             meta.prefill_reqs = (False, True, False)
-            assert prepare(layer, meta, cache, 16, 1, torch.bfloat16) is None
+            assert prepare(layer, meta, cache, 16, 1) is None
         assert torch.equal(visible, torch.tensor([[8, 9], [6, 7]]))
         assert torch.equal(ends, torch.tensor([10, 8]))
         update.assert_called_once()
