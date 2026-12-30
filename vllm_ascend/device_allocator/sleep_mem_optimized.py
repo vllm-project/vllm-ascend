@@ -257,8 +257,9 @@ class HcclSleepWakeupManager:
 
     def sleep(self) -> None:
         if torch.distributed.is_available() and torch.distributed.is_initialized():
-            if (transport := getattr(self.worker, "_pp_transport", None)) is not None:
-                transport.wait_sends()
+            for handle in getattr(self.worker, "_pp_send_work", []):
+                handle.wait()
+            self.worker._pp_send_work = []
             torch.npu.synchronize()
             num_destroyed = self.destroy_hccl()
             if num_destroyed > 0:
