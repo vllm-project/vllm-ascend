@@ -38,6 +38,11 @@ on:
         required: false
         default: 'all'
         type: string
+      priority:
+        description: 'NPU runner priority (1-10, higher runs first)'
+        required: false
+        type: string
+        default: '5'
       request_id:
         description: 'Unique request ID from the triggering workflow for run identification'
         required: false
@@ -218,12 +223,15 @@ jobs:
         id: set-matrix
         env:
           MATRIX_FILE: ${{ github.event_name == 'workflow_dispatch' && inputs.vllm_ascend_ref != '' && './pr/.github/workflows/configs/weekly_config.yaml' || '.github/workflows/configs/weekly_config.yaml' }}
+          RUNNER_PRIORITY: ${{ inputs.priority }}
+          GH_TOKEN: ${{ github.token }}
           MATRIX_OUTPUTS: '{"single_node":"310p.single_node.test_config"}'
         run: |
           GITHUB_OUTPUT="$GITHUB_OUTPUT.matrix" python3 .github/workflows/scripts/resolve_nightly_tests.py --mode=matrix
           python3 .github/workflows/scripts/runner_labels.py --matrix "$GITHUB_OUTPUT.matrix" >> "$GITHUB_OUTPUT"
 
   build-image:
+    needs: setup-vars
     name: Build weekly-310p image
     if: >-
       (github.event_name == 'workflow_dispatch' && inputs.skip_build_image != 'true')
@@ -248,6 +256,7 @@ jobs:
     needs: [setup-vars, parse-trigger, build-image]
     if: >-
       always() &&
+      needs.setup-vars.result == 'success' &&
       needs.parse-trigger.outputs.run == 'true' &&
       (needs.build-image.result == 'success' || needs.build-image.result == 'skipped')
     strategy:

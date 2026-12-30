@@ -39,7 +39,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-          sparse-checkout: .github/workflows/scripts/command_router.py
+          sparse-checkout: |
+            .github/workflows/scripts/command_router.py
+            .github/workflows/scripts/runner_labels.py
           sparse-checkout-cone-mode: false
           fetch-depth: 1
 

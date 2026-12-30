@@ -39,14 +39,14 @@ def _setup_repo(tmp_path, monkeypatch, *, base_labels, pr_labels=None, pr_entrie
     monkeypatch.chdir(tmp_path)
 
 
-def _run_matrix(monkeypatch, matrix_file, outputs, github_output):
+def _run_matrix(monkeypatch, matrix_file, outputs, github_output, priority=5):
     monkeypatch.setenv("MATRIX_FILE", matrix_file)
     monkeypatch.setenv("MATRIX_OUTPUTS", json.dumps(outputs))
     monkeypatch.setenv("GITHUB_OUTPUT", str(github_output))
     resolve_nightly_tests.cmd_matrix(None)
     result = {}
     with github_output.open(encoding="utf-8") as lines:
-        for line in label_matrices(lines, outputs):
+        for line in label_matrices(lines, outputs, priority):
             key, value = line.split("=", 1)
             result[key] = json.loads(value)
     return result
@@ -86,14 +86,20 @@ def test_runs_on_comes_from_the_validated_pool(tmp_path, monkeypatch, runner):
     assert out["nightly_matrix"] == [{"name": "sample", "os": runner, "runs_on": [runner, "prior=5"]}]
 
 
-def test_multi_node_priority_applies_to_the_controller(tmp_path, monkeypatch):
+@pytest.mark.parametrize("priority", [1, 5, 10])
+def test_multi_node_controllers_use_only_the_pool_label(tmp_path, monkeypatch, priority):
     _setup_repo(tmp_path, monkeypatch, base_labels=["linux-aarch64-a2b3-0", "linux-cpu-8"])
     _write(
         tmp_path / BASE_MATRIX_FILE,
         "a2:\n  multi_node:\n    test_config:\n      - name: cpu\n      - name: recipe\n        run-on-recipe: true\n",
     )
-    out = _run_matrix(monkeypatch, BASE_MATRIX_FILE, {"multi": "a2.multi_node.test_config"}, tmp_path / "github_output")
-    assert [entry["runs_on"] for entry in out["multi"]] == [["linux-cpu-8"], ["linux-aarch64-a2b3-0", "prior=5"]]
+    out = _run_matrix(
+        monkeypatch, BASE_MATRIX_FILE, {"multi": "a2.multi_node.test_config"}, tmp_path / "github_output", priority
+    )
+    assert [entry["runs_on"] for entry in out["multi"]] == [
+        ["linux-cpu-8"],
+        ["linux-aarch64-a2b3-0"],
+    ]
 
 
 def test_pr_matrix_ignores_pr_actionlint_copy(tmp_path, monkeypatch):
@@ -152,6 +158,7 @@ def test_base_entry_may_use_dispatch_box(tmp_path, monkeypatch):
     )
     out = _run_matrix(monkeypatch, BASE_MATRIX_FILE, OUTPUTS, tmp_path / "github_output")
     assert [entry["name"] for entry in out["nightly_matrix"]] == ["dispatch"]
+    assert out["nightly_matrix"][0]["runs_on"] == ["linux-aarch64-a2b3-0"]
 
 
 @pytest.mark.parametrize("label", ["linux-aarch64-a3-800i-8", "prior=5"])

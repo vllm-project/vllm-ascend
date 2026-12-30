@@ -39,6 +39,11 @@ on:
         required: false
         default: 'all'
         type: string
+      priority:
+        description: 'NPU runner priority (1-10, higher runs first)'
+        required: false
+        type: string
+        default: '5'
       request_id:
         description: 'Unique request ID from the triggering workflow for run identification'
         required: false
@@ -121,7 +126,7 @@ jobs:
     name: Parse trigger and determine test scope
     if: >-
       github.event_name == 'workflow_dispatch'
-    runs-on: [linux-a5-0, "prior=5"]
+    runs-on: linux-a5-0
     outputs:
       run: ${{ steps.parse.outputs.run }}
       filter: ${{ steps.parse.outputs.filter }}
@@ -263,12 +268,15 @@ jobs:
         id: set-matrix
         env:
           MATRIX_FILE: ${{ github.event_name == 'workflow_dispatch' && inputs.vllm_ascend_ref != '' && './pr/.github/workflows/configs/nightly_config.yaml' || '.github/workflows/configs/nightly_config.yaml' }}
+          RUNNER_PRIORITY: ${{ inputs.priority }}
+          GH_TOKEN: ${{ github.token }}
           MATRIX_OUTPUTS: '{"multi_node":"a5.multi_node.test_config","single_node":"a5.single_node.test_config"}'
         run: |
           GITHUB_OUTPUT="$GITHUB_OUTPUT.matrix" python3 .github/workflows/scripts/resolve_nightly_tests.py --mode=matrix
           python3 workflow-src/.github/workflows/scripts/runner_labels.py --matrix "$GITHUB_OUTPUT.matrix" >> "$GITHUB_OUTPUT"
 
   build-image:
+    needs: setup-vars
     name: Build nightly-a5 image
     if: >-
       (github.event_name == 'workflow_dispatch' && inputs.skip_build_image != 'true')
@@ -455,7 +463,7 @@ jobs:
       HW_OBS_PROFILE_SK: ${{ secrets.HW_OBS_PROFILE_SK }}
 
   clear-pre-logs:
-    runs-on: [linux-a5-0, "prior=5"]
+    runs-on: linux-a5-0
     needs: [multi-node-tests]
     if: needs.multi-node-tests.outputs.cluster_launched == 'true'
     steps:
@@ -480,7 +488,7 @@ jobs:
       always() &&
       github.event_name == 'workflow_dispatch' &&
       needs.parse-trigger.result == 'success'
-    runs-on: [linux-a5-0, "prior=5"]
+    runs-on: linux-a5-0
     steps:
       - name: Merge all benchmark result artifacts
         continue-on-error: true

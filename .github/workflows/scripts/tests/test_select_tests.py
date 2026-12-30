@@ -30,8 +30,6 @@ def test_a5_suite_uses_smallest_registered_runners(tmp_path, monkeypatch):
 
     written = dict(line.split("=", 1) for line in output.read_text().splitlines())
     groups = json.loads(written["test_groups"])
-    for group in groups:
-        assert group["runs_on"] == [group["runner"], "prior=5"]
     routes = {
         path: (group["runner"], group["npu_type"], group["num_npus"])
         for group in groups
@@ -128,8 +126,6 @@ def test_selected_ops_file_also_runs_on_a5_single_card():
     assert "a5-1" in by_partition
     assert by_partition["a3-2-ops"]["runner"] == "linux-aarch64-a3-2"
     assert by_partition["a5-1"]["runner"] == "linux-a5-1"
-    assert by_partition["a3-2-ops"]["runs_on"] == ["linux-aarch64-a3-2", "prior=5"]
-    assert by_partition["a5-1"]["runs_on"] == ["linux-a5-1", "prior=5"]
     assert by_partition["a5-1"]["num_npus"] == 1
     assert by_partition["a5-1"]["npu_type"] == "a5"
     ops_target = "tests/e2e/pull_request/two_card/ops/test_bgmv_expand.py"
@@ -150,4 +146,3 @@ def test_selected_ops_file_also_runs_on_a5_single_card():
     assert sum(group["tests"].split().count(ops_target) for group in overridden) == 1
     assert len(overridden) == 1
     assert overridden[0]["runner"] == "linux-a5-4"
-    assert overridden[0]["runs_on"] == ["linux-a5-4", "prior=5"]

@@ -7,9 +7,48 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 from collections.abc import Iterable, Iterator
 from functools import cache
 from pathlib import Path
+
+DEFAULT_PRIORITY = 5
+PRIORITY_LEVELS = frozenset(str(level) for level in range(1, 11))
+ROLE_PRIORITY_LIMITS = {"triage": 7, "write": 8, "maintain": 9, "admin": 10}
+
+
+def parse_priority(value: str) -> int:
+    """Accept a single decimal level from the comment or workflow input."""
+    value = value.strip()
+    if value not in PRIORITY_LEVELS:
+        raise ValueError("Runner priority must be an integer from 1 to 10.")
+    return int(value)
+
+
+def authorize_priority(priority: int, permission: dict) -> None:
+    """Use the named role first: GitHub also reports maintain as write."""
+    role = permission.get("role_name")
+    if role not in ROLE_PRIORITY_LIMITS:
+        # Custom repository roles report their base permission separately.
+        role = permission.get("permission")
+    limit = ROLE_PRIORITY_LIMITS.get(role, DEFAULT_PRIORITY)
+    if priority > limit:
+        raise ValueError(f"Requested runner priority {priority} exceeds your maximum of {limit}. Choose 1–{limit}.")
+
+
+def dispatch_priority() -> int:
+    """Authorize manual Nightly and Weekly requests before emitting the matrix."""
+    value = os.environ.get("RUNNER_PRIORITY", "").strip()
+    priority = parse_priority(value) if value else DEFAULT_PRIORITY
+    # The comment router authorizes the original requester before bot dispatch.
+    if priority <= DEFAULT_PRIORITY or os.environ["GITHUB_ACTOR"] == "github-actions[bot]":
+        return priority
+
+    repo = os.environ["GITHUB_REPOSITORY"]
+    actor = os.environ["GITHUB_ACTOR"]
+    permission = subprocess.check_output(["gh", "api", f"repos/{repo}/collaborators/{actor}/permission"])
+    authorize_priority(priority, json.loads(permission))
+    return priority
 
 
 def runner_pool_labels(actionlint: dict, source: Path) -> set[str]:
@@ -34,11 +73,11 @@ def load_runner_config() -> dict[str, dict]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def build_runner_labels(runner: str) -> list[str]:
-    """Keep the pool first and set an explicit priority for every registered NPU pool."""
+def build_runner_labels(runner: str, priority: int = DEFAULT_PRIORITY) -> list[str]:
+    """Only runners that allocate NPUs support a priority label."""
     pool = load_runner_config().get(runner)
-    if pool is not None and pool["chip"] != "cpu":
-        return [runner, "prior=5"]
+    if pool is not None and pool["npu_num"] > 0:
+        return [runner, f"prior={priority}"]
     return [runner]
 
 
@@ -53,13 +92,13 @@ def _matrix_runner(path: str, entry: dict) -> str:
     return entry["os"]
 
 
-def label_matrices(lines: Iterable[str], sections: dict[str, str]) -> Iterator[str]:
+def label_matrices(lines: Iterable[str], sections: dict[str, str], priority: int = DEFAULT_PRIORITY) -> Iterator[str]:
     """Apply the workflow's scheduling policy after the target branch has validated its matrix."""
     for line in lines:
         name, payload = line.split("=", 1)
         entries = json.loads(payload)
         for entry in entries:
-            entry["runs_on"] = build_runner_labels(_matrix_runner(sections[name], entry))
+            entry["runs_on"] = build_runner_labels(_matrix_runner(sections[name], entry), priority)
         yield f"{name}={json.dumps(entries, separators=(',', ':'))}"
 
 
@@ -72,8 +111,12 @@ def main():
     if args.matrix is None:
         print(json.dumps(build_runner_labels(args.runner)))
     else:
+        try:
+            priority = dispatch_priority()
+        except ValueError as exc:
+            parser.error(str(exc))
         with args.matrix.open(encoding="utf-8") as lines:
-            for output in label_matrices(lines, json.loads(os.environ["MATRIX_OUTPUTS"])):
+            for output in label_matrices(lines, json.loads(os.environ["MATRIX_OUTPUTS"]), priority):
                 print(output)
 
 

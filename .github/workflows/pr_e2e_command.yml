@@ -130,6 +130,7 @@ jobs:
             ***
             > [!NOTE]
             > **🤖 vLLM Ascend Bot** · `/ci e2e` triggered
+            > NPU runner priority: ${{ github.event.client_payload.slash_command.priority || 5 }}/10
             > See [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) for details.
           reactions: rocket
 
@@ -287,6 +288,7 @@ jobs:
       base_ref: ${{ needs.e2e-test.outputs.pr_base_ref }}
       base_sha: ${{ needs.e2e-test.outputs.pr_base_sha }}
       test_groups: ${{ needs.e2e-test.outputs.test_groups }}
+      priority: ${{ github.event.client_payload.slash_command.priority || 5 }}
 
   report:
     name: Report result

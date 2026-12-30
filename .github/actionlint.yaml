@@ -66,6 +66,6 @@ self-hosted-runner:
     # csrc cache build runners (arch-specific)
     - linux-amd64-cpu-16
     - linux-arm64-cpu-16
-    # NPU jobs need an explicit priority to avoid random queue ordering.
+    # Only runners with one or more NPUs support a priority label.
     # This secondary label cannot select a runner pool on its own.
     - prior=5

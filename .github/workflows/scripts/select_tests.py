@@ -64,7 +64,7 @@ from pathlib import Path
 
 import regex as re
 import yaml
-from runner_labels import build_runner_labels, load_runner_config, runner_pool_labels
+from runner_labels import load_runner_config, runner_pool_labels
 
 _SCRIPT_DIR = Path(__file__).parent
 _CONFIG_PATH = _SCRIPT_DIR.parent / "configs" / "test_config.yaml"
@@ -676,7 +676,6 @@ def _build_test_group(
         "num_npus": runner.num_npus,
         "npu_type": runner.npu_type.value,
         "runner": runner.label,
-        "runs_on": build_runner_labels(runner.label),
         "tests": " ".join(sorted(tests)),
         "partition_name": partition_name,
         "partition": partition,

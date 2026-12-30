@@ -1,6 +1,6 @@
 # Slash Commands
 
-vLLM Ascend supports slash commands in pull request and issue comments to trigger CI workflows. See the [Permission](#permission) section for who can trigger each command.
+vLLM Ascend supports slash commands in pull request and issue comments to trigger CI workflows. See [Permission](#permission) for who can trigger each command and [NPU runner priority](#npu-runner-priority) for how to prioritize a test run.
 
 ## Available Commands
 
@@ -588,6 +588,31 @@ use the general dispatcher flow:
 1. When you comment a slash command, a 👀 reaction is added to your comment to indicate it has been received.
 2. The corresponding CI workflow is triggered asynchronously.
 3. Upon completion, a 🎉 reaction and a summary comment are added.
+
+## NPU runner priority
+
+Use `--priority N` or `--priority=N` once per command to set the priority of all NPU runner jobs in that request. Higher numbers take precedence when runners are busy. The default is **5**.
+
+```text
+/ci run --priority 7
+/ci e2e tests/e2e/pull_request/one_card/test_packed_clone_order.py --priority=8
+/ci nightly gemma4 --priority 9
+/ci weekly all --priority 10
+```
+
+For a manual Nightly or Weekly test run, enter the number in the `priority` field under **Run workflow** in GitHub Actions.
+
+Choose an integer from 1 through the maximum for your repository role. The same limits apply to individual tests and full suites. CI rejects values above your limit. The usual command permissions and PR label requirements still apply.
+
+| Repository role | Maximum priority |
+|---|---|
+| PR author without a higher role | 5 |
+| Triage | 7 |
+| Write | 8 |
+| Maintain | 9 |
+| Admin | 10 |
+
+Only runners that allocate NPUs receive a priority label. CPU jobs and zero-card controllers use their pool label alone. Kubernetes LeaderWorkerSet (LWS) scheduling is unchanged. On branches that still trigger CI through the `ci-run` label, `/ci run` supports only the default priority.
 
 ## Scope
 

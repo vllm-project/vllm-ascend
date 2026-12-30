@@ -212,7 +212,7 @@ jobs:
       ${{ inputs.request_id != '' &&
           (inputs.aop_multi_enabled && 1560 || 360) ||
           inputs.job_timeout }}
-    # Only zero-card Ascend controllers use runner priority. LWS pods queue separately.
+    # Zero-card controllers do not support priority labels. LWS pods queue separately.
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     if: ${{ inputs.should_run }}
     container:
