@@ -22,7 +22,7 @@
 ## Constraints
 
 - Use `1 <= B <= 128`. Node 0 is the root; its column in `parents` stays untouched. Draft node `i` occupies column `i-1` in `tokens` and column `i` in `parents`.
-- Use contiguous ranked inputs on the same device, with candidate slots in `[0,64)`. The first transition uses parent slot zero. Supply width 32 for budgets up to 32 or width 64 for larger budgets.
+- Use contiguous ranked inputs on the same device, with candidate slots in `[0,64)`. The first transition uses parent slot zero. Any `1 <= W <= C` is accepted; `min(C, B)` is sufficient because a parent contributes at most one child per output slot.
 - Only the `tokens` output accepts row padding. Keep `parents` dense and preserve captured allocations during replay.
 
 ## Origin and Differences

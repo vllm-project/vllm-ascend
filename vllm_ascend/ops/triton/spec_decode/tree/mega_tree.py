@@ -19,10 +19,6 @@ index_select_simd = _resolve_triton_ascend_op("index_select_simd")
 
 # Operand rows packed per program by the scoring kernel.
 _PACK_ROWS = 16
-# Ranked children per parent row. A parent contributes at most one child per
-# output slot, so any ranked width >= budget selects the same nodes; the two
-# buckets keep the best-first constexpr domain small for JIT warmup.
-_RANKED_WIDTHS = (32, 64)
 
 
 @triton.jit
@@ -282,12 +278,13 @@ class BuildTreeBestFirstKernel(AscendTritonJitKernel["BuildTreeBestFirstKernel.C
         ids_dtype: torch.dtype,
         slots_dtype: torch.dtype,
     ) -> list["BuildTreeBestFirstKernel.CompileKey"]:
-        # Width and LANES are bucketed, so the whole constexpr domain is
-        # reachable from the startup configuration alone.
+        # The whole constexpr set is pinned by the startup configuration
+        # (budget, lattice and dtypes), so each registration expands to
+        # exactly one key.
         return self._trace_dispatch(self.dispatch)(
             depth=int(depth),
             candidates=int(candidates),
-            width=_ranked_width(int(budget), int(candidates)),
+            width=min(int(candidates), int(budget)),
             lanes=max(32, triton.next_power_of_2(int(budget))),
             id_block=triton.next_power_of_2(int(depth) * int(candidates)),
             ids_dtype=ids_dtype,
@@ -343,25 +340,12 @@ class BuildTreeBestFirstKernel(AscendTritonJitKernel["BuildTreeBestFirstKernel.C
 _BUILD_TREE_BEST_FIRST_KERNEL = BuildTreeBestFirstKernel()
 
 
-def _ranked_width(budget: int, candidates: int) -> int:
-    """Bucket the ranked width so the constexpr set stays {32, 64}.
-
-    A parent contributes at most one child per output slot, so any ranked
-    width >= budget selects the same nodes as the exact per-budget width.
-    """
-    return min(candidates, _RANKED_WIDTHS[1] if budget > _RANKED_WIDTHS[0] else _RANKED_WIDTHS[0])
-
-
 def build_tree_from_sorted_child_scores(
     candidate_token_ids, sorted_child_log_probs, sorted_child_candidate_slots, tokens, parents
 ):
     requests, depth, candidates = candidate_token_ids.shape
     budget = tokens.shape[1]
     width = sorted_child_log_probs.shape[-1]
-    if width not in _RANKED_WIDTHS or width > candidates:
-        raise ValueError(
-            f"MegaTree best-first expansion requires a ranked width of 32 or 64, got {width}"
-        )
     assert 1 <= budget <= 128, f"budget must be in [1, 128], got {budget}"
     # The kernel writes parents at a dense budget+1 row pitch and tokens
     # column-major inside each row; only the token row pitch may be padded.
@@ -399,9 +383,8 @@ def build_dflash2_tree(
         candidate_ids, projected_hidden, root_token_ids, predecessor_codebook, successor_codebook
     )
     scores = corrections.float() + unary_logits.float().unsqueeze(2)
-    # Bucket the ranked width to the {32, 64} constexpr domain; see
-    # _ranked_width for why this selects the same nodes.
-    width = _ranked_width(tokens.shape[1], candidate_ids.shape[-1])
+    # A parent can contribute at most one sibling per available output slot.
+    width = min(candidate_ids.shape[-1], tokens.shape[1])
     values, slots = torch.topk(torch.log_softmax(scores, dim=-1), width, dim=-1, sorted=True)
     return build_tree_from_sorted_child_scores(candidate_ids, values, slots, tokens, parents)
 
