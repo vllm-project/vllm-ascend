@@ -17,6 +17,7 @@ from vllm.logger import logger
 from vllm.model_executor.utils import refill_derived
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -119,6 +120,8 @@ class AscendTextGatedResidual(GatedResidual):
         # Derived FP32 norm affine kept as a plain attribute so level-2 sleep
         # skips redundant buffer backups while refill_derived preserves its
         # ACLGraph address across weight reloads.
+        self._hc_prefill_window_enabled = get_ascend_config().enable_qwen4_hc_prefill_window
+        self._hc_prefill_weights = None
         self._textgr_gamma = None
         # Must be set before Linear post-load processing; the vendor ABI
         # consumes ND weights, not linear-layer NZ storage.
@@ -207,6 +210,98 @@ class AscendTextGatedResidual(GatedResidual):
         refill_derived(self, "_textgr_nz_up", nz_up)
         return True
 
+    def prepare_hc_prefill_weights(self) -> None:
+        if (
+            not self._hc_prefill_window_enabled
+            or self.hc_count != 4
+            or self.hyper_hidden_size != 8192
+            or self.config.hc_lowrank != 256
+            or not getattr(self.config, "hc_per_branch_norm", True)
+            or float(self.config.rms_norm_eps) != 1e-6
+            or get_ascend_device_type() != AscendDeviceType.A3
+        ):
+            self._hc_prefill_weights = None
+            return
+        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+        from vllm_ascend.ops.triton.qwen4_exp.hc_prefill_window import (
+            CANN_EXT_AVAILABLE,
+            get_prefill_arena,
+            interleave_up_weight,
+        )
+
+        source = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
+        down, up, norm = source.weight.detach(), self.input_mix_weight_up.weight.detach(), self.hc_norm.weight.detach()
+        logical_rows = 260 if self.use_combine else 256
+        physical_rows = logical_rows + (getattr(self, "pad_size", 0) if self.use_combine else 0)
+        if (
+            not CANN_EXT_AVAILABLE
+            or down.shape != (physical_rows, 8192)
+            or up.shape != (8192, 256)
+            or down.dtype != torch.bfloat16
+            or up.dtype != down.dtype
+            or down.device.type != "npu"
+            or up.device != down.device
+            or norm.device != down.device
+            or norm.dtype not in (torch.bfloat16, torch.float32)
+            or norm.numel() not in (2048, 8192)
+            or not all(
+                isinstance(layer.quant_method, UnquantizedLinearMethod) for layer in (source, self.input_mix_weight_up)
+            )
+        ):
+            self._hc_prefill_weights = None
+            return
+        import torch_npu
+
+        gamma = norm.float().reshape(-1)
+        scale = (1.0 + gamma).repeat(4) if gamma.numel() == 2048 else (1.0 + gamma)
+        padded = F.pad(down[:logical_rows], (0, 0, 0, 288 - logical_rows)).contiguous()
+        dt_nz = torch_npu.npu_format_cast(padded, ACL_FORMAT_FRACTAL_NZ).t()
+        interleaved = interleave_up_weight(up.contiguous(), bn_c=128)
+        refill_derived(self, "_hc_prefill_scale", scale.contiguous())
+        refill_derived(self, "_hc_prefill_dt_nz", dt_nz)
+        refill_derived(self, "_hc_prefill_up", interleaved)
+        self._hc_prefill_weights = (self._hc_prefill_scale, self._hc_prefill_dt_nz, self._hc_prefill_up)
+        get_prefill_arena(scale)
+
+    def _can_prefill_window(self, hidden_states, block=None, previous=None) -> bool:
+        if (
+            self._hc_prefill_weights is None
+            or torch.compiler.is_compiling()
+            or _in_aclgraph_capture_or_warmup()
+            or not is_forward_context_available()
+            or hidden_states.device != self._hc_prefill_weights[0].device
+        ):
+            return False
+        from vllm_ascend.ops.triton.qwen4_exp.hc_prefill_window import eligible_prefill_window
+
+        if not eligible_prefill_window(
+            hidden_states.shape,
+            hidden_states.dtype,
+            hidden_states.is_contiguous(),
+            get_forward_context().attn_metadata,
+            False,
+        ):
+            return False
+        return block is None or (
+            block.ndim == 2
+            and 0 <= block.shape[0] <= hidden_states.shape[0]
+            and block.shape[1] == 2048
+            and block.dtype == hidden_states.dtype
+            and block.device == hidden_states.device
+            and block.is_contiguous()
+            and previous is not None
+            and previous.shape == (block.shape[0], 4)
+            and previous.dtype == block.dtype
+            and previous.device == block.device
+            and previous.is_contiguous()
+        )
+
+    def _run_prefill_window(self, hidden_states, block=None, previous=None):
+        from vllm_ascend.ops.triton.qwen4_exp.hc_prefill_window import run_prefill_window
+
+        return run_prefill_window(hidden_states, block, previous, *self._hc_prefill_weights, self.use_combine)
+
     def _can_mix_textgr_nz(self, hidden_states: torch.Tensor) -> bool:
         return (
             self._textgr_gamma is not None
@@ -270,6 +365,8 @@ class AscendTextGatedResidual(GatedResidual):
         return hidden_states, mixed, injection
 
     def mix(self, hidden_states: torch.Tensor):
+        if self._can_prefill_window(hidden_states):
+            return self._run_prefill_window(hidden_states)
         if not getattr(self, "_textgr_enabled", True):
             return super().mix(hidden_states)
 
@@ -302,6 +399,8 @@ class AscendTextGatedResidual(GatedResidual):
         return hidden_states, mixed.squeeze(0), injection
 
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
+        if self._can_prefill_window(hidden_states, prev_block_output, prev_injection):
+            return self._run_prefill_window(hidden_states, prev_block_output, prev_injection)
         if not getattr(self, "_textgr_enabled", True):
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
         # Fused norm consumes a full row of block output for every residual row.
@@ -336,6 +435,7 @@ def prepare_model_textgr_weights(model: torch.nn.Module) -> None:
     for module in model.modules():
         if isinstance(module, AscendTextGatedResidual):
             module.prepare_textgr_weights()
+            module.prepare_hc_prefill_weights()
             if module.prepare_textgr_nz_weights():
                 nz_down, nz_up = module._textgr_nz_down, module._textgr_nz_up
                 if nz_down is None or nz_up is None:

@@ -994,6 +994,8 @@ class AscendConfig:
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit
     # numerical equivalence and performance are qualified on supported NPUs.
     gdn_internal_prefill_checkpoints: bool = False
+    # A3 BF16 pure-Prefill HC4 merged-window path; off by default.
+    enable_qwen4_hc_prefill_window: bool = False
     enable_shared_expert_dp: bool = False
     # Kept for compatibility after vLLM removed the sequence-parallel compilation pass.
     enable_sp_by_pass: bool = False
@@ -1059,6 +1061,8 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.enable_qwen4_hc_prefill_window and getattr(vc, "lora_config", None) is not None:
+            raise ValueError("HC Prefill window weights do not include LoRA adapters")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
