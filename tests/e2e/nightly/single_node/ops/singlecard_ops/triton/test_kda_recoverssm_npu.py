@@ -1438,12 +1438,11 @@ def test_commit_window_uses_device_path(
                     kwargs["BV"] * kwargs["BK"] * context.correction_caches[0].element_size() * matrix_buffers
                     <= recoverssm_module.get_ub_size_bytes()
                 )
-                if is_950():
-                    assert grid == (recoverssm_module.get_vectorcore_num(),)
-                    assert kwargs["batch"] == batch
-                else:
-                    assert "batch" not in kwargs
-                    assert grid == (((dim + kwargs["BV"] - 1) // kwargs["BV"]) * len(layers) * heads * batch,)
+                total_tasks = ((dim + kwargs["BV"] - 1) // kwargs["BV"]) * len(layers) * heads * batch
+                num_cores = recoverssm_module.get_vectorcore_num()
+                expected_grid = (num_cores if is_950() else min(num_cores, total_tasks),)
+                assert grid == expected_grid
+                assert kwargs["batch"] == batch
                 return launch(*args, **kwargs)
 
             return invoke
