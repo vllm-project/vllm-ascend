@@ -588,9 +588,12 @@ def test_ratio_gated_export_lifecycle_and_rank0_only_write(monkeypatch, tmp_path
     path, improved_map, loads = tmp_path / "placement.json", torch.tensor([[0, 2, 1, 0]]), [90.0, 10.0]
 
     def fake_reduce(tensor: torch.Tensor, op=torch.distributed.ReduceOp.SUM, group=None):
-        tensor.fill_(
-            1 if tensor.dtype == torch.int32 else (max(loads) if op == torch.distributed.ReduceOp.MAX else sum(loads))
-        )
+        if tensor.dtype == torch.int32:
+            tensor.fill_(1)
+        elif op == torch.distributed.ReduceOp.MAX:
+            tensor.fill_(max(loads))
+        else:
+            tensor.fill_(sum(loads))
 
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
@@ -781,14 +784,12 @@ def test_stop_async_loop(close_error, worker_stays_alive, expected_error, match)
 
 def test_rearrange_saved_load_profile_and_startup_guards(monkeypatch):
     sentinel, calls = object(), []
-    monkeypatch.setattr(
-        upstream_eplb_state.EplbState,
-        "rearrange",
-        lambda self, is_profile=False, rank_mapping=None, use_last_expert_load=False: (
-            calls.append((is_profile, rank_mapping, use_last_expert_load)),
-            sentinel,
-        )[1],
-    )
+
+    def fake_rearrange(self, is_profile=False, rank_mapping=None, use_last_expert_load=False):
+        calls.append((is_profile, rank_mapping, use_last_expert_load))
+        return sentinel
+
+    monkeypatch.setattr(upstream_eplb_state.EplbState, "rearrange", fake_rearrange)
     monkeypatch.setattr(eplb_state, "get_eplb_group", lambda: SimpleNamespace(cpu_group=object()))
     state = _shutdown_state()
     state.static_mode, state.ft_reset_epoch, state._load_stats_epoch, state._has_fresh_recorded_load = False, 2, 2, True
@@ -813,9 +814,15 @@ def test_rearrange_saved_load_profile_and_startup_guards(monkeypatch):
 
     err = RuntimeError("device wait failed")
     session = SimpleNamespace(_error=None, _usable=True)
+    recorded = threading.Event()
     adapter = eplb_state._FailClosedRearrangeEvent(
-        SimpleNamespace(wait_on_device=MagicMock(side_effect=err)), SimpleNamespace(_hixl_session=session)
+        SimpleNamespace(wait_on_device=MagicMock(side_effect=err), _recorded=recorded),
+        SimpleNamespace(_hixl_session=session),
     )
+    adapter.ensure_unrecorded()
+    recorded.set()
+    with pytest.raises(RuntimeError, match="consumed by wait"):
+        adapter.ensure_unrecorded()
     with pytest.raises(RuntimeError, match="device wait failed"):
         adapter.wait_on_device(None)
     assert session._error is err and session._usable is False
@@ -1000,7 +1007,8 @@ def _check_gloo_policy_failure_and_stair_order(group, rank: int) -> None:
     state, model = _two_rank_cycle_state(ft=False)
     policy = StairEplbPolicy(StairConfig())
     state.policy, model.eplb_stats = policy, _stair_stats(model)
-    calls, orig_ar, orig_ag = [], dist.all_reduce, dist.all_gather
+    calls: list[tuple[object, ...]] = []
+    orig_ar, orig_ag = dist.all_reduce, dist.all_gather
 
     def log_ar(tensor, *args, **kwargs):
         calls.append(("all_reduce", tuple(tensor.shape), kwargs.get("op", dist.ReduceOp.SUM)))

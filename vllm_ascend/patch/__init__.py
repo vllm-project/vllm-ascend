@@ -213,8 +213,7 @@
 #    How:
 #       AscendEplbState selects its own model state and communicator. Only
 #       non-profile Ascend cycles use the sparse scheduler. Upstream owns
-#       worker startup, signal handling and shutdown; the cycle hook mirrors
-#       upstream's recoverable-error reporting on the v0.36.0 release lane.
+#       worker startup, signal handling and shutdown.
 #    Related PR: https://github.com/vllm-project/vllm/pull/49700
 #    Related RFC: https://github.com/vllm-project/vllm/issues/49702
 #    Future Plan:

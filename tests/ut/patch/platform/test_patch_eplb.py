@@ -223,11 +223,12 @@ def test_ascend_communicator_factory_is_local_to_state(monkeypatch, backend, cls
 @pytest.mark.parametrize("prev_communicator", [None, object()])
 def test_ascend_communicator_factory_forwards_prev_communicator_to_super(monkeypatch, prev_communicator):
     sentinel, calls = object(), []
-    monkeypatch.setattr(
-        state_module._eplb_state.EplbState,
-        "create_model_communicator",
-        lambda *args, prev_communicator=None: (calls.append((*args, prev_communicator)), sentinel)[1],
-    )
+
+    def fake_create(*args, prev_communicator=None):
+        calls.append((*args, prev_communicator))
+        return sentinel
+
+    monkeypatch.setattr(state_module._eplb_state.EplbState, "create_model_communicator", fake_create)
     coordinator, model, buffer = MagicMock(), SimpleNamespace(expert_weights=[[object()]]), [object()]
     state = AscendEplbState.__new__(AscendEplbState)
     state.parallel_config = SimpleNamespace(eplb_config=SimpleNamespace(communicator="torch_nccl"))
@@ -471,15 +472,16 @@ def test_async_worker_logs_cycle_statistics_after_consumption(monkeypatch, rank,
             raise RuntimeError("layer transfer failed")
         return object()
 
+    def fake_rebalance(_m, _s, cur, _st):
+        model_state.rebalanced = scenario != "canceled"
+        return target_for(cur)
+
     _patch_async_worker(
         monkeypatch,
         group=lambda: SimpleNamespace(
             device_group=SimpleNamespace(rank=lambda: rank), cpu_group=SimpleNamespace(size=lambda: 2)
         ),
-        rebalance=lambda _m, _s, cur, _st: (
-            setattr(model_state, "rebalanced", scenario != "canceled"),
-            target_for(cur),
-        )[1],
+        rebalance=fake_rebalance,
         event=lambda: SimpleNamespace(wait=consume),
         transfer=transfer_layer,
         all_reduce=lambda flag, **_kwargs: flag.mul_(2),
@@ -966,11 +968,13 @@ def test_multi_model_noop_returns_early_after_stop(monkeypatch):
         owner_stats_ready=MagicMock(return_value=state_module.PublicationOutcome.ACK_NOOP),
     )
     published = []
-    monkeypatch.setattr(
-        async_transfer,
-        "_publish_noop",
-        lambda _s, m, *_a: (published.append(m), state.async_worker_stop.set(), True)[2],
-    )
+
+    def fake_publish_noop(_s, m, *_a):
+        published.append(m)
+        state.async_worker_stop.set()
+        return True
+
+    monkeypatch.setattr(async_transfer, "_publish_noop", fake_publish_noop)
     reduce_mock = MagicMock()
     monkeypatch.setattr(torch.distributed, "all_reduce", reduce_mock)
     async_transfer.transfer_cycle(state, MagicMock(), 0, cpu_group)

@@ -338,6 +338,16 @@ class _FailClosedRearrangeEvent:
             _mark_hixl_session_failed(self._state, error)
             raise
 
+    def ensure_unrecorded(self) -> None:
+        ensure = getattr(self._event, "ensure_unrecorded", None)
+        if ensure is not None:
+            ensure()
+            return
+        # Fallback for vLLM v0.36.0 CpuGpuEvent, which checks _recorded in record().
+        recorded = getattr(self._event, "_recorded", None)
+        if recorded is not None and recorded.is_set():
+            raise RuntimeError("CpuGpuEvent.record() called before the previous event was consumed by wait()")
+
 
 @dataclass
 class _AscendAsyncLayerResult:
