@@ -187,7 +187,8 @@ def _leaf_changes(old: Any, new: Any, prefix: str = "") -> list[str]:
             else:
                 out.extend(_leaf_changes(old[key], new[key], path))
         return out
-    if old != new:
+    # True == 1 in Python, but dump.manual_dump uses them for continuous and watermark modes.
+    if old != new or isinstance(old, bool) != isinstance(new, bool):
         path = prefix or "<root>"
         return [f"{path}: {old!r} -> {new!r}"]
     return []

@@ -471,6 +471,25 @@ def test_manual_dump_skip_when_target_leq_done(tmp_path: Path):
     assert json.loads(cfg_path.read_text(encoding="utf-8"))["dump"]["manual_dump"] == 2
 
 
+@pytest.mark.parametrize(("initial", "updated"), [(True, 1), (1, True)])
+def test_manual_dump_mode_change_syncs_to_follower(tmp_path: Path, initial: bool | int, updated: bool | int):
+    path = tmp_path / "runtime_config.json"
+    leader = RuntimeConfig(config_path=path, hot_reload=True)
+    follower = RuntimeConfig(config_path=path, hot_reload=True)
+
+    for mode in (initial, updated):
+        _write(path, {"dump": {"manual_dump": mode}})
+        payload, changed = leader.build_config_sync_payload()
+        leader.apply_config_sync_payload(payload, is_leader=True, leader_changed=changed)
+        follower.apply_config_sync_payload(payload, is_leader=False)
+        assert follower.manual_dump_continuous() is (mode is True)
+        assert follower.manual_dump_target() == (0 if mode is True else 1)
+
+    version = leader.config_version
+    leader.reload(force=True)
+    assert leader.config_version == version
+
+
 def test_manual_dump_hand_edit_raises_target_while_catching_up(tmp_path: Path):
     cfg_path = tmp_path / "runtime_config.json"
     _write(cfg_path, {})
