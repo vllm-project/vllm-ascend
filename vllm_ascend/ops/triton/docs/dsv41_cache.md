@@ -11,6 +11,7 @@ indices are different coordinate systems; callers must not interchange them.
 | `packed_cache_slot_mapping.py`: `build_packed_cache_slot_mapping` | INT64 physical slots and positions, INT32 query boundaries; coordinate `[T,2]` and flat `[T]` output buffers | Convert physical slots to page/row coordinates. Ratio 2 writes only completed pairs. Mask negative slots, graph padding and skipped state updates to `-1`. |
 | `build_window_indices.py`: `build_window_indices_triton` | Positions `[T]`; INT32 indices `[T,1,W]` and lengths `[T,1]` | Enumerate visible positions within each query's sliding window; unused entries are `-1`. Optional output buffers retain their addresses for graph replay. |
 | `c2_ring_metadata.py`: `build_c2_ring_metadata` | Request boundaries, positions, block tables and ring controls | Derive compressor state addresses and request controls on device, avoiding per-request host synchronization. |
+| `compressor/compressor_triton.py`: [pack_pcp_c2_rows](#pcp-c2-packing) | FP32 KV/gate projections and INT64/BOOL send controls; FP32 `[S,2D]` output | Pack selected C2 communication rows directly and zero invalid rows. |
 | `compressor/compressor_triton.py`: [compressor_from_projected](#c2-pooling) | FP32 KV/gate projections and ring controls; token-aligned BF16 output | Pool C2 pairs, reading leading predecessors from gathered rows or the persistent ring. |
 | `compressor/compressor_triton.py`: [write_pcp_ring_rows](#pcp-ring-writes) | Gathered FP32 KV/gate rows and request-relative offsets; persistent ring | Write canonical PCP request tails after local pooling reads complete. |
 | `quantize_mxfp4_indexer.py`: `quantize_mxfp4_indexer` | BF16 query with final dimension 128; UINT8 packed data and scales | Quantize groups of 32 to FP4, packing two values per byte. Store power-of-two scales in E8M0. |
@@ -74,6 +75,31 @@ softmax-pool complete token pairs into BF16 output, then applies RMSNorm.
 - `max_query_len` bounds segment length; `num_cores` bounds launch parallelism.
   Inputs must be contiguous on the same NPU, with valid extents and
   rejection-corrected start positions. Inactive segments use block zero.
+
+## PCP C2 packing
+
+`pack_pcp_c2_rows` packs selected FP32 KV and gate-score rows before
+PCP `all_gather`, replacing `cat -> index_select -> copy -> masked_fill`.
+
+Inputs are matching `[T,D]` projections, contiguous INT64 `[S]` indices
+and BOOL `[S]` masks on the same NPU. The caller supplies contiguous FP32
+`[S,2D]` output, which must not share storage with inputs. Projection
+strides and storage offsets are supported.
+
+Each output row contains `[kv[i], scores[i]]` when its mask is true and
+`0 <= i < T`; otherwise it is zero. Empty inputs are supported, and every
+output element is overwritten when `S > 0`.
+
+The PCP compressor-state metadata builder registers compile-only warmup
+for the model width and contiguous projection strides. Other layouts
+may require additional compilation.
+
+Validation uses one parameterized accuracy test with observed serving
+shapes, strided projections and boundary cases:
+
+```bash
+python -m pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compressor_triton.py -k pack_pcp_c2_rows
+```
 
 ## PCP ring writes
 
