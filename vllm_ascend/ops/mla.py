@@ -48,7 +48,9 @@ class IndexerWrapper(nn.Module):
     ``AscendSFAIndexerBackend`` instance it owns.
     """
 
-    def __init__(self, vllm_indexer: nn.Module, qk_rope_head_dim: int) -> None:
+    def __init__(
+        self, vllm_indexer: nn.Module, qk_rope_head_dim: int, backend_cls: type[nn.Module] | None = None
+    ) -> None:
         super().__init__()
         # Register the indexer weights directly on the wrapper so module-tree
         # paths keep the pre-backend layout ("...indexer.<name>") that weight
@@ -68,10 +70,13 @@ class IndexerWrapper(nn.Module):
             for name, parameter in vllm_indexer.named_parameters(recurse=False):
                 self.register_parameter(name, parameter)
 
-        backend_factory = getattr(type(vllm_indexer), "get_ascend_indexer_backend_cls", None)
-        backend_cls = (
-            backend_factory(vllm_indexer) if backend_factory is not None else vllm_indexer.k_cache.get_attn_backend()
-        )
+        if backend_cls is None:
+            backend_factory = getattr(type(vllm_indexer), "get_ascend_indexer_backend_cls", None)
+            backend_cls = (
+                backend_factory(vllm_indexer)
+                if backend_factory is not None
+                else vllm_indexer.k_cache.get_attn_backend()
+            )
         self.impl = backend_cls(vllm_indexer, qk_rope_head_dim)
 
     # Interface consumed by the SFA impl - delegated to the backend impl.
@@ -226,6 +231,7 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
     ) -> None:
         nn.Module.__init__(self)
         self.hidden_size = hidden_size
+        self.num_heads = num_heads
         self.output_token_shard_size = 1
         self.kv_lora_rank = kv_lora_rank
         self.qk_rope_head_dim = qk_rope_head_dim
@@ -246,8 +252,10 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         hf_config = get_current_vllm_config().model_config.hf_text_config
         self.tp_size = get_tensor_model_parallel_world_size()
         self.layers = hf_config.num_hidden_layers
+        get_backends = getattr(type(hf_config), "get_ascend_mla_backends", None)
+        attn_backend, indexer_backend = get_backends() if get_backends is not None else (None, None)
         if mla_modules.indexer is not None:
-            ascend_indexer = IndexerWrapper(mla_modules.indexer, self.qk_rope_head_dim)
+            ascend_indexer = IndexerWrapper(mla_modules.indexer, self.qk_rope_head_dim, indexer_backend)
         else:
             ascend_indexer = None
         q_projection = mla_modules.q_b_proj if q_lora_rank is not None else mla_modules.q_proj
@@ -268,6 +276,7 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         # vllm_ascend.attention.mla_v1) instead of mutating the shared upstream
         # MLAAttention class.
         self.mla_attn = AscendMLAAttention(
+            attn_backend=attn_backend,
             num_heads=num_heads,
             scale=scale,
             qk_nope_head_dim=self.qk_nope_head_dim,
@@ -349,12 +358,20 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         # traced forward cannot hand the impl a previous step's tensor. A model
         # that passes them must install a set_log_positions hook.
         log_positions: torch.Tensor | None = None,
+        *,
+        skip_o_proj: bool = False,
     ) -> torch.Tensor:
-        hidden_dim = self.hidden_size
-        num_output_tokens = (hidden_states.shape[0] + self.output_token_shard_size - 1) // self.output_token_shard_size
+        if skip_o_proj:
+            # Return local heads for every input token, before any projection-side reduce-scatter.
+            hidden_dim = self.num_heads * self.v_head_dim
+            num_output_tokens = hidden_states.shape[0]
+        else:
+            hidden_dim = self.hidden_size
+            shard_size = self.output_token_shard_size
+            num_output_tokens = (hidden_states.shape[0] + shard_size - 1) // shard_size
         output = torch.empty((num_output_tokens, hidden_dim), dtype=hidden_states.dtype, device=hidden_states.device)
 
-        torch.ops.vllm.mla_forward(hidden_states, output, self.prefix, log_positions)
+        torch.ops.vllm.mla_forward(hidden_states, output, self.prefix, log_positions, skip_o_proj)
         output = output.view(-1, hidden_dim)
         return output
 
@@ -365,6 +382,7 @@ def mla_forward(
     output: torch.Tensor,
     layer_name: str,
     log_positions: torch.Tensor | None = None,
+    skip_o_proj: bool = False,
 ) -> None:
     forward_context: ForwardContext = get_forward_context()
     self = forward_context.no_compile_layers[layer_name]
@@ -387,8 +405,12 @@ def mla_forward(
         attn_metadata = forward_context.attn_metadata[self.mla_attn.layer_name]
     else:
         attn_metadata = forward_context.attn_metadata
-    kv_cache = self.mla_attn.kv_cache
-    self.mla_attn.impl.forward(self.mla_attn.layer_name, hidden_states, kv_cache, attn_metadata, output)
+    args = (self.mla_attn.layer_name, hidden_states, self.mla_attn.kv_cache, attn_metadata, output)
+    if skip_o_proj:
+        self.mla_attn.impl.forward(*args, skip_o_proj=True)
+    else:
+        # The SFA backend shares this op but only supports projected output.
+        self.mla_attn.impl.forward(*args)
     return
 
 
@@ -397,6 +419,7 @@ def mla_forward_fake(
     output: torch.Tensor,
     layer_name: str,
     log_positions: torch.Tensor | None = None,
+    skip_o_proj: bool = False,
 ) -> None:
     return
 

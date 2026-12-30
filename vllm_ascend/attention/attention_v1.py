@@ -109,13 +109,12 @@ class AscendAttentionBackend(AttentionBackend):
             and spec.kv_quant_mode == KVQuantMode.CUSTOM
             and spec.state_content_bytes == 2 * spec.head_size + 4  # INT8 K/V plus FP32 K descale
         ):
-            from vllm_ascend.attention.attention_int8_gqa import qfa_int8_packet_shapes
+            from vllm_ascend.attention.attention_int8_gqa import qfa_int8_packet_shapes_and_dtypes
 
             if spec.head_size_v != spec.head_size:
                 raise ValueError("QFA INT8 requires equal K and V head sizes.")
             # PA_NZ fixes the axes of K, K_descale and V for both pool layouts.
-            shapes = qfa_int8_packet_shapes(runtime_blocks, spec.num_kv_heads, spec.head_size, block_size)
-            return shapes, (torch.int8, torch.float32, torch.int8)
+            return qfa_int8_packet_shapes_and_dtypes(runtime_blocks, spec.num_kv_heads, spec.head_size, block_size)
 
         if (
             spec.tokens_per_state != 1

@@ -16,7 +16,8 @@ variants:
       - ascend_910c
     tp: 4
     min_vllm_version: 0.16.0
-    description: BF16 checkpoint on one Atlas 800 A3 node (16x 64G Ascend 910C NPUs), TP4 with full-decode ACLGraph — the single-node configuration of the v0.23.0.post1 tutorial. That tutorial is discontinued since vLLM-Ascend v0.30.0, so keep the v0.23.0.post1 image tag.
+    description: >-
+      Native BF16 checkpoint for 910C. https://www.modelscope.cn/models/Qwen/Qwen3-Next-80B-A3B-Instruct
     extra_args:
       - '--max-model-len'
       - '32768'

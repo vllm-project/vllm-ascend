@@ -13,7 +13,7 @@
   plans. `HiSparseNPUOps` validates them and launches the kernels below on the
   current stream. Completion dependencies remain owned by the runtime/connector.
 - **Supported modes**: 950PR&950DT Products with the qualified CANN 9.2 stack.
-  A2/A3 use batched written-slot invalidation for small writes. A3 also supports
+  A2/A3 use batched written-slot invalidation for all write counts. A3 also supports
   batched recycled-block invalidation. Refill, layout and written-slot
   invalidation have eager and ACLGraph test cases. Recycled-block invalidation
   runs outside capture and uses an initialization-time sentinel warmup.
@@ -135,11 +135,15 @@ use `HOT_ROWS` and `TOP_K`.
 
 ### `invalidate_kernel` and `invalidate_written_slots_batched`
 
-On A2/A3, up to 64 writes use one program per group and tag tile, processing
-writes sequentially within that owner. Contiguous stores preserve unmatched
-tags and avoid the cross-program locking of masked scatter stores. INT64
-written slots are range-checked before INT32 comparison. Larger writes and
-950PR&950DT Products retain the existing direct/sorted dispatch.
+On A2/A3, `hisparse_invalidate_written_slots` uses `invalidate_written_slots_batched`
+for both decode and prefill. Crossing 64 writes does not change the kernel.
+One program owns each group and Hot tag tile and processes writes in order.
+Contiguous stores preserve unmatched tags and avoid cross-program locking.
+The kernel checks INT64 slot IDs before narrowing them to INT32.
+
+On 950PR&950DT Products, the wrapper chooses between `invalidate_kernel` and
+`invalidate_written_slots_sorted` based on the estimated scan work and the
+temporary memory needed for sorting.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
@@ -152,7 +156,7 @@ written slots are range-checked before INT32 comparison. Larger writes and
 
 ### `pack_written_slot_keys` and `invalidate_written_slots_sorted`
 
-The large-write route packs `(state << 31) | host_row` keys, sorts them and
+The sorted route on 950PR&950DT Products packs `(state << 31) | host_row` keys, sorts them and
 binary-searches those keys while scanning each Hot table. Invalid writes use
 the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 
@@ -227,8 +231,7 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
   IDs skip a copy. A nonnegative Host ID beyond capacity writes a zero row.
   Padded request states skip copies and produce `-1` Attention indices.
 - Written-slot invalidation changes tags only. The sorted route treats writes
-  outside INT32 range as nonmatching sentinels. The wrapper selects direct or
-  sorted invalidation from the actual geometry and device capability.
+  outside INT32 range as nonmatching sentinels.
 - Packed KV scatter requires unique valid destinations within one launch. Padding and
   rows beyond the optional valid prefix must leave other storage unchanged.
 - Resident gather follows Core's negative-ID-to-row-zero convention; it is not
@@ -283,7 +286,7 @@ pytest -sv tests/e2e/pull_request/one_card/test_hisparse_integration.py -k urma_
 ```
 
 The operator suite covers compact and masked refill, page gaps, padding, changing
-Graph inputs, direct/sorted written-slot invalidation, packed KV write/read,
+Graph inputs, batched, direct and sorted written-slot invalidation, packed KV write/read,
 Resident BF16-576 and C8-656 rows, recycled-block bucket boundaries, and
 successive flag windows with different membership at the same offsets.
 Native resolver/DMA and direct-mirror integration cases remain separately in
@@ -293,6 +296,7 @@ operator tests.
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse.py
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse_invalidate_written_slots.py
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/distributed/kv_transfer/test_hisparse_foundation_cpu.py -k invalidation_dispatch
 pytest -sv tests/ut/model_executor/warmup/test_hisparse_recycled_invalidate.py
 pytest -sv tests/ut/model_executor/warmup/test_hisparse_representatives.py
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse_representatives.py

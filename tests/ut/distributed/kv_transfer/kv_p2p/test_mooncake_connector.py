@@ -57,7 +57,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     transfer_groups_need_independent_block_ids,
     zmq_ctx,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
+from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 GET_META_MSG = b"get_meta_msg"
 DONE_RECVING_MSG = b"done_recving_msg"
@@ -1225,12 +1225,10 @@ class TestCoreFunctionality(unittest.TestCase):
         req = dict(self.test_req)
         req["local_block_ids"] = [[2, 3, 4]]
         req["remote_block_ids"] = [[7, 8, 9]]
-        with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config") as mock_config:
-            mock_config.return_value.enable_kv_nz = False
-            self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x3000]]}
-            self.thread.block_size_scale = [[2]]
-            self.thread.remote_block_size_scale["remote_engine"] = {6666: [[2]]}
-            self.thread._transfer_kv_cache_all_groups(req)
+        self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x3000]]}
+        self.thread.block_size_scale = [[2]]
+        self.thread.remote_block_size_scale["remote_engine"] = {6666: [[2]]}
+        self.thread._transfer_kv_cache_all_groups(req)
 
         call_args, _ = self.engine.batch_transfer_sync_read.call_args
         self.assertEqual(call_args[1], [0x1000 + 2 * 1024])
@@ -1256,12 +1254,10 @@ class TestCoreFunctionality(unittest.TestCase):
         self.thread.group_compress_ratios = {0: 4}
 
         req["remote_block_ids"] = [[6, 7]]
-        with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config") as mock_config:
-            mock_config.return_value.enable_kv_nz = False
-            self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x3000]]}
-            self.thread.block_size_scale = [[2]]
-            self.thread.remote_block_size_scale["remote_engine"] = {6666: [[2]]}
-            self.thread._transfer_kv_cache_all_groups(req)
+        self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x3000]]}
+        self.thread.block_size_scale = [[2]]
+        self.thread.remote_block_size_scale["remote_engine"] = {6666: [[2]]}
+        self.thread._transfer_kv_cache_all_groups(req)
 
         # compress_ratio / block_size_scale no longer affect the transfer stage:
         # kernel-block expansion happens upstream in _get_kv_split_metadata, so the
@@ -1283,12 +1279,10 @@ class TestCoreFunctionality(unittest.TestCase):
         req["local_block_ids"] = [[1, 2]]
         req["remote_block_ids"] = [[3, 4]]
         req["num_computed_tokens"] = 0
-        with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config") as mock_config:
-            mock_config.return_value.enable_kv_nz = False
-            self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x3000]]}
-            self.thread.block_size_scale = [[1]]
-            self.thread.remote_block_size_scale["remote_engine"] = {6666: [[2]]}
-            self.thread._transfer_kv_cache_all_groups(req)
+        self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x3000]]}
+        self.thread.block_size_scale = [[1]]
+        self.thread.remote_block_size_scale["remote_engine"] = {6666: [[2]]}
+        self.thread._transfer_kv_cache_all_groups(req)
 
         call_args, _ = self.engine.batch_transfer_sync_read.call_args
         self.assertEqual(call_args[1], [0x1000 + 1024])
@@ -1301,15 +1295,13 @@ class TestCoreFunctionality(unittest.TestCase):
         req = dict(self.test_req)
         req["local_block_ids"] = [[1, 2]]
         req["remote_block_ids"] = [[3, 4]]
-        with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config") as mock_config:
-            mock_config.return_value.enable_kv_nz = False
-            self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x3000]]}
-            self.thread.remote_block_size_scale["remote_engine"] = {6666: [[1]]}
-            self.thread.block_len_per_addr = [[1024]]
-            self.thread.block_stride_per_addr = [[2048]]
-            self.thread.remote_block_stride_per_addr["remote_engine"][6666] = [[4096]]
+        self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x3000]]}
+        self.thread.remote_block_size_scale["remote_engine"] = {6666: [[1]]}
+        self.thread.block_len_per_addr = [[1024]]
+        self.thread.block_stride_per_addr = [[2048]]
+        self.thread.remote_block_stride_per_addr["remote_engine"][6666] = [[4096]]
 
-            self.thread._transfer_kv_cache_all_groups(req)
+        self.thread._transfer_kv_cache_all_groups(req)
 
         call_args, _ = self.engine.batch_transfer_sync_read.call_args
         self.assertEqual(call_args[1], [0x1000 + 1 * 2048, 0x1000 + 2 * 2048])
@@ -1354,18 +1346,16 @@ class TestCoreFunctionality(unittest.TestCase):
         req["local_block_ids_replicate_k"] = ([4, 5],)
         req["remote_block_ids_replicate_k"] = ([7, 8],)
 
-        with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config") as mock_config:
-            mock_config.return_value.enable_kv_nz = False
-            self.thread.enable_sfa_dcp_replicated_indexer = False
-            self.thread.kv_group2layeridx = {0: ({"kv_cache_spec_type": "AscendSFAIndexerCacheSpec"}, [0])}
-            self.thread.kv_caches_base_addr["local_engine"][5555] = [[0x2000]]
-            self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x4000]]}
-            self.thread.block_size_scale = [[1]]
-            self.thread.block_len_per_addr = [[2048]]
-            self.thread.block_stride_per_addr = [[2048]]
-            self.thread.remote_block_stride_per_addr["remote_engine"][6666] = [[8192]]
+        self.thread.enable_sfa_dcp_replicated_indexer = False
+        self.thread.kv_group2layeridx = {0: ({"kv_cache_spec_type": "AscendSFAIndexerCacheSpec"}, [0])}
+        self.thread.kv_caches_base_addr["local_engine"][5555] = [[0x2000]]
+        self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x4000]]}
+        self.thread.block_size_scale = [[1]]
+        self.thread.block_len_per_addr = [[2048]]
+        self.thread.block_stride_per_addr = [[2048]]
+        self.thread.remote_block_stride_per_addr["remote_engine"][6666] = [[8192]]
 
-            self.thread._transfer_kv_cache_all_groups(req)
+        self.thread._transfer_kv_cache_all_groups(req)
 
         call_args, _ = self.engine.batch_transfer_sync_read.call_args
         self.assertEqual(call_args[1], [0x2000 + 4 * 2048])
@@ -1381,14 +1371,12 @@ class TestCoreFunctionality(unittest.TestCase):
         req["local_block_ids_replicate_k"] = ([40, 41],)
         req["remote_block_ids_replicate_k"] = ([70, 71],)
 
-        with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config") as mock_config:
-            mock_config.return_value.enable_kv_nz = False
-            self.thread.enable_sfa_dcp_replicated_indexer = False
-            self.thread.kv_group2layeridx = {0: ({"kv_cache_spec_type": "MLAAttentionSpec"}, [0])}
-            self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x3000]]}
-            self.thread.remote_block_stride_per_addr["remote_engine"][6666] = [[1024]]
+        self.thread.enable_sfa_dcp_replicated_indexer = False
+        self.thread.kv_group2layeridx = {0: ({"kv_cache_spec_type": "MLAAttentionSpec"}, [0])}
+        self.thread.kv_caches_base_addr["remote_engine"] = {6666: [[0x3000]]}
+        self.thread.remote_block_stride_per_addr["remote_engine"][6666] = [[1024]]
 
-            self.thread._transfer_kv_cache_all_groups(req)
+        self.thread._transfer_kv_cache_all_groups(req)
 
         call_args, _ = self.engine.batch_transfer_sync_read.call_args
         self.assertEqual(call_args[1], [0x1000 + 1 * 1024])
@@ -1828,7 +1816,7 @@ def wire_transfer_contract(monkeypatch, request):
     monkeypatch.setattr(module, "get_tp_group", lambda: types.SimpleNamespace(rank_in_group=0, world_size=1))
     monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(module, "get_dcp_group", lambda: types.SimpleNamespace(world_size=1, rank_in_group=0))
-    monkeypatch.setattr(module, "get_ascend_config", lambda: types.SimpleNamespace(enable_kv_nz=False))
+    monkeypatch.setattr(module, "get_ascend_config", lambda: types.SimpleNamespace())
     # Constructor writes this setting; restore it after the case.
     monkeypatch.setenv("ASCEND_TRANSFER_TIMEOUT", "30")
     layer_name = "model.layers.0.self_attn"
@@ -2681,38 +2669,24 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
             block_size=16,
             dcp_sharded=local_spec.dcp_sharded,
         )
-        if vllm_version_is("0.35.0"):
-            empty_group = KVCacheGroup(
-                kv_cache_specs={},
-                manager_config=FullAttentionManager.config(),
-                block_size=32,
-                dcp_sharded=remote_spec.dcp_sharded,
-                unprojected_specs=(remote_spec,),
-            )
-            kv_cache_config = KVCacheConfig(
-                num_blocks=10,
-                kv_cache_tensors=[],
-                kv_cache_groups=[empty_group, local_group],
-            )
-        else:
-            global_group = KVCacheGroup(
-                kv_cache_specs={"layer0": remote_spec},
-                manager_config=FullAttentionManager.config(),
-                block_size=32,
-                dcp_sharded=remote_spec.dcp_sharded,
-            )
-            empty_group = KVCacheGroup(
-                kv_cache_specs={},
-                manager_config=FullAttentionManager.config(),
-                block_size=32,
-                dcp_sharded=remote_spec.dcp_sharded,
-            )
-            kv_cache_config = KVCacheConfig(
-                num_blocks=10,
-                kv_cache_tensors=[],
-                kv_cache_groups=[empty_group, local_group],
-                global_kv_cache_groups=(global_group, local_group),
-            )
+        global_group = KVCacheGroup(
+            kv_cache_specs={"layer0": remote_spec},
+            manager_config=FullAttentionManager.config(),
+            block_size=32,
+            dcp_sharded=remote_spec.dcp_sharded,
+        )
+        empty_group = KVCacheGroup(
+            kv_cache_specs={},
+            manager_config=FullAttentionManager.config(),
+            block_size=32,
+            dcp_sharded=remote_spec.dcp_sharded,
+        )
+        kv_cache_config = KVCacheConfig(
+            num_blocks=10,
+            kv_cache_tensors=[],
+            kv_cache_groups=[empty_group, local_group],
+            global_kv_cache_groups=(global_group, local_group),
+        )
 
         with (
             patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.init_ascend_config"),

@@ -533,7 +533,7 @@ On A3 and 950DT, both configurations use `MooncakeConnectorV2` for live KV trans
 
 All three configurations use DSpark with seven draft tokens. Prefill runs the target and draft models in eager mode. Decode uses `FULL_DECODE_ONLY` for the target model. A2 and A3 enable draft graphs, and 950DT uses the default draft execution mode. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration).
 
-A2 and A3 set this limit explicitly to 512 tokens per DP engine. With seven draft tokens, that covers up to 64 uniform requests per engine per step (`64 × (1 + 7) = 512`). Each A2 Decode host runs two local DP engines. Size the graph for the batch on one engine. If a full batch of 128 requests needs graph coverage, set `max_cudagraph_capture_size` to `1024` on all four A2 Decode hosts. For 950DT, follow the [input-specific Decode settings](#950dt-decode-settings).
+For the capture limit, A2 and A3 explicitly set it to 512 tokens per DP engine. With seven draft tokens, that covers up to 64 uniform requests per engine per step (`64 × (1 + 7) = 512`). Each A2 Decode host runs two local DP engines. Size the graph for the batch on one engine. If a full batch of 128 requests needs graph coverage, set `max_cudagraph_capture_size` to `1024` on all four A2 Decode hosts. For 950DT, follow the [input-specific Decode settings](#950dt-decode-settings).
 
 Capturing larger decode shapes can increase HBM usage and reduce the memory available for KV cache. CPU dispatch tests verified graph selection at the two caps. These tests do not quantify the HBM or throughput impact of changing only the capture limit.
 
@@ -923,7 +923,7 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     bash proxy_server.sh
     ```
 
-    Alternatively, run MindIE-Motor Coordinator on the proxy host in place of `bash proxy_server.sh`.
+    Alternatively, run MindIE Motor Coordinator on the proxy host in place of `bash proxy_server.sh`.
 
     ```bash
     PREFILL1_IP="<P1_IP>"
@@ -1838,7 +1838,7 @@ On both platforms, `MultiConnector` combines two connectors. `MooncakeConnectorV
 
     **Prepare one storage process on Prefill**
 
-    Install the [MemCache dependencies](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) on P. Keep the Mooncake transfer dependencies on all three hosts. Mount the host HCCN configuration in the Prefill container. Pass one dedicated cache device through to that container. D1 and D2 need no storage device.
+    Install the [Memcache dependencies](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) on P. Keep the Mooncake transfer dependencies on all three hosts. Mount the host HCCN configuration in the Prefill container. Pass one dedicated cache device through to that container. D1 and D2 need no storage device.
 
     !!! warning "Use an empty, dedicated device"
 
@@ -1997,7 +1997,7 @@ On A3, change only the Prefill script from [Section 5.3.1](#531-direct-pd-disagg
 | `MooncakeConnectorV2` | Keep the P→D transfer settings from Section 5.3.1. On 950DT, `kv_port` is `30000` on P. Local indices `0` and `1` use `25000` and `25032` on each Decode host. |
 | `AscendStoreConnector` | Set `backend` to `memcache`. On A3, use `lookup_rpc_port=39700` on P only. On 950DT, use `37000` on P and `37100 + DP_RANK` on Decode. |
 
-On A3, Prefill reads and writes the local MemCache pool in batches with `use_layerwise=false`. Both Decode hosts receive KV directly through `MooncakeConnectorV2`.
+On A3, Prefill reads and writes the local Memcache pool in batches with `use_layerwise=false`. Both Decode hosts receive KV directly through `MooncakeConnectorV2`.
 
 On 950DT, Prefill queries the pool for matching prefixes and transfers KV layer by layer. Decode workers contribute storage. Use these settings on 950DT.
 
@@ -2516,7 +2516,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
 #### 5.4.5 Verification
 
 1. Check the pool on each host that provides storage.
-    - **A3** — Check for `LocalService READY` in `storage.log` on P. Record the initial MemCache counters with `curl -fsS http://127.0.0.1:50283/metrics`.
+    - **A3** — Check for `LocalService READY` in `storage.log` on P. Record the initial Memcache counters with `curl -fsS http://127.0.0.1:50283/metrics`.
 
     - **950DT** — Check `meta.log` and the worker logs for LocalService registration and UBS IO initialization. Confirm that each host uses the dedicated device in its `mmc-local.conf`. Verify that the router lists four Decode endpoints, two per host.
 2. Send a request to the selected router on port `19080` with model name `minimax-m3.1-flash` as shown in [Section 6](#6-functional-verification). Check that Decode receives KV from Prefill through `MooncakeConnectorV2`.
@@ -3255,7 +3255,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         --workers 1
     ```
 
-    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+    Alternatively, start MindIE Motor Coordinator on the same host and port.
 
     ```bash
     PREFILL_IP="<PREFILL_NODE_IP>"

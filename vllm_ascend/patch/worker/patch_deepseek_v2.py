@@ -44,13 +44,13 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 
 from vllm_ascend.attention.context_parallel.common_cp import use_dcp_q_replicate
-from vllm_ascend.ops.linear import AscendDCPGroupColumnParallelLinear
-from vllm_ascend.utils import is_mtp_layer, should_reuse_topk, vllm_version_is
-from vllm_ascend.worker.v2 import pp_transport
-from vllm_ascend.worker.v2.pp_transport import (
+from vllm_ascend.distributed.pp_transport import pp_util as pp_transport
+from vllm_ascend.distributed.pp_transport.pp_util import (
     PPTransportDataType,
     configure_pp_topk_transport,
 )
+from vllm_ascend.ops.linear import AscendDCPGroupColumnParallelLinear
+from vllm_ascend.utils import is_mtp_layer, should_reuse_topk
 
 
 def _should_skip_indexer_init(
@@ -313,9 +313,6 @@ def _find_topk_indices_buffer(layers: Iterable[object]) -> torch.Tensor | None:
 
 def _patched_deepseek_v2_model_init(self, *args, **kwargs):
     _original_deepseek_v2_model_init(self, *args, **kwargs)
-    if vllm_version_is("0.35.0"):
-        # Only main tracks the sequence-parallel layout at the model level.
-        self.use_sequence_parallel_moe = False
     vllm_config = kwargs["vllm_config"]
     # GLM-5.x uses the generic DeepseekV2Model on Ascend. Provision the
     # last-stage embedding before the normal target checkpoint load, so

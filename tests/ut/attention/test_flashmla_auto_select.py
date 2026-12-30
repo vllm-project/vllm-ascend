@@ -12,7 +12,7 @@ import torch
 import vllm_ascend.ops  # noqa: F401  # Register ops before importing attention/device modules.
 from vllm_ascend.attention import mla_v1
 from vllm_ascend.attention import utils as flashmla
-from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, split_flashmla_requests
+from vllm_ascend.attention.flashmla import FlashMLAConfig, prepare_flashmla_batch_req_state, split_flashmla_requests
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl
 from vllm_ascend.device.hardware_profile import HardwareCapability
 
@@ -70,8 +70,8 @@ def test_flashmla_module_precheck_skips_absent_cann_import(monkeypatch):
         flashmla._has_flashmla_module.cache_clear()
 
 
-@pytest.mark.parametrize("num_heads", (16, 32))
-def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypatch, num_heads):
+@pytest.fixture
+def flashmla_impl(monkeypatch):
     config = SimpleNamespace(
         speculative_config=None,
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
@@ -85,7 +85,6 @@ def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypat
         qk_rope_head_dim=64,
         fa_quant_layer=False,
         dtype=torch.bfloat16,
-        enable_kv_nz=False,
         use_pcp=False,
         sliding_window=None,
     )
@@ -97,7 +96,12 @@ def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypat
     monkeypatch.setattr(mla_v1, "use_component_major_mla_pd_layout", lambda _config: True)
     monkeypatch.setattr(mla_v1, "get_flashmla_ops", lambda: (lambda: None, lambda: None))
     monkeypatch.setattr(mla_v1, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
+    return impl
 
+
+def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypatch, flashmla_impl):
+    impl = flashmla_impl
+    config = impl.vllm_config
     assert AscendMLAImpl._can_use_flashmla(impl)
 
     monkeypatch.setattr(mla_v1, "enable_sfa", lambda _config: True)
@@ -119,24 +123,40 @@ def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypat
     assert AscendMLAImpl._can_use_flashmla(impl)
 
     config.use_v2_model_runner = True
-    impl.num_heads = num_heads
+    impl.num_heads = 16
     assert AscendMLAImpl._can_use_flashmla(impl)
     impl.use_pcp = True
     assert not AscendMLAImpl._can_use_flashmla(impl)
-    impl.use_pcp = False
-    impl.num_heads = 48
-    assert not AscendMLAImpl._can_use_flashmla(impl)
 
-    impl.num_heads = 8
-    config.parallel_config.decode_context_parallel_size = 2
-    assert AscendMLAImpl._can_use_flashmla(impl)
 
-    config.parallel_config.decode_context_parallel_size = 8
-    assert AscendMLAImpl._can_use_flashmla(impl)
-    impl.num_heads = 12
-    assert AscendMLAImpl._can_use_flashmla(impl)
-    config.parallel_config.decode_context_parallel_size = 4
-    assert not AscendMLAImpl._can_use_flashmla(impl)
+@pytest.mark.parametrize(
+    "num_heads,dcp_size,expected",
+    [
+        (1, 1, True),
+        (6, 4, True),
+        (8, 2, True),
+        (8, 8, True),
+        (12, 4, True),
+        (12, 8, True),
+        (16, 8, True),
+        (24, 4, True),
+        (32, 1, True),
+        (48, 1, True),
+        (128, 1, True),
+        (24, 8, False),  # Only the gathered history query exceeds 128 heads.
+        (129, 1, False),
+    ],
+)
+def test_flashmla_selection_checks_local_and_gathered_q_heads(flashmla_impl, num_heads, dcp_size, expected):
+    flashmla_impl.num_heads = num_heads
+    flashmla_impl.vllm_config.parallel_config.decode_context_parallel_size = dcp_size
+    assert flashmla_impl._can_use_flashmla() is expected
+
+
+@pytest.mark.parametrize("num_heads", [0, 129])
+def test_flashmla_config_rejects_out_of_range_q_heads(num_heads):
+    with pytest.raises(ValueError, match="Q heads"):
+        FlashMLAConfig(num_heads, 0.125)
 
 
 def test_quant_flashmla_selection_is_k3_dspark_c8(monkeypatch):
@@ -155,7 +175,6 @@ def test_quant_flashmla_selection_is_k3_dspark_c8(monkeypatch):
         qk_rope_head_dim=64,
         fa_quant_layer=True,
         dtype=torch.float8_e4m3fn,
-        enable_kv_nz=False,
         use_pcp=False,
     )
     monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
@@ -169,12 +188,12 @@ def test_quant_flashmla_selection_is_k3_dspark_c8(monkeypatch):
     config.speculative_config = SimpleNamespace(method="dspark")
     impl._is_k3_dspark_draft = True
     assert AscendMLAImpl._can_use_quant_flashmla(impl)
+    impl.num_heads = 7
+    assert not AscendMLAImpl._can_use_quant_flashmla(impl)
+    impl.num_heads = 8
     impl.use_pcp = True
     assert not AscendMLAImpl._can_use_quant_flashmla(impl)
     impl.use_pcp = False
-    impl.enable_kv_nz = True
-    assert not AscendMLAImpl._can_use_quant_flashmla(impl)
-    impl.enable_kv_nz = False
     impl.fa_quant_layer = False
     assert not AscendMLAImpl._can_use_quant_flashmla(impl)
     impl.fa_quant_layer = True
@@ -204,7 +223,6 @@ def test_quant_flashmla_selection_supports_k31_dspark_draft_c8(monkeypatch):
         qk_rope_head_dim=64,
         fa_quant_layer=True,
         dtype=torch.float8_e4m3fn,
-        enable_kv_nz=False,
         use_pcp=False,
     )
     monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
@@ -248,7 +266,6 @@ def test_flashmla_dspark_target_model_gate(monkeypatch, dcp_size, pcp_size, mode
         qk_rope_head_dim=64,
         fa_quant_layer=False,
         dtype=torch.bfloat16,
-        enable_kv_nz=False,
         use_pcp=False,
         sliding_window=None,
     )
@@ -290,7 +307,6 @@ def test_flashmla_window_requires_a5_and_flashmla_ops(monkeypatch):
         qk_rope_head_dim=64,
         fa_quant_layer=False,
         dtype=torch.bfloat16,
-        enable_kv_nz=False,
         use_pcp=False,
         sliding_window=None,
     )

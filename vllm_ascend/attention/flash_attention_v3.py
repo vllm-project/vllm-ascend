@@ -239,13 +239,7 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
     def get_cudagraph_support(cls, vllm_config: VllmConfig, kv_cache_spec: AttentionSpec) -> AttentionCGSupport:
         return AttentionCGSupport.ALWAYS
 
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: AscendCommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> AscendFlashAttentionMetadata:
-        common = common_attn_metadata
+    def _get_tiling_params(self, common: AscendCommonAttentionMetadata, num_input_tokens: int) -> tuple[int, bool, int]:
         num_reqs = common.num_reqs
         # The runner can append zero-length or dummy requests for graph padding.
         # Its CPU offsets identify the active prefix without a device sync.
@@ -259,12 +253,6 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
                 num_reqs, int(torch.searchsorted(common.query_start_loc_cpu[: num_reqs + 1], common.num_actual_tokens))
             ),
         )
-        # The runner owns graph-stable buffers. Device tiling limits reads to
-        # active_reqs, so padding rows need neither copying nor sanitizing.
-        query_start_loc = common.query_start_loc[: active_reqs + 1]
-        seq_lens = common.seq_lens[:active_reqs]
-        block_tables = common.block_table_tensor[:active_reqs]
-        num_input_tokens = common.num_input_tokens or common.num_actual_tokens
         is_graph_capture_size = num_input_tokens in self.capture_sizes and (
             self.capture_query_len is None or common.max_query_len <= self.capture_query_len
         )
@@ -276,6 +264,22 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
             if is_graph_capture_size
             else common.max_query_len
         )
+        return active_reqs, is_graph_capture_size, max_query_len
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: AscendCommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> AscendFlashAttentionMetadata:
+        common = common_attn_metadata
+        num_input_tokens = common.num_input_tokens or common.num_actual_tokens
+        active_reqs, is_graph_capture_size, max_query_len = self._get_tiling_params(common, num_input_tokens)
+        # The runner owns graph-stable buffers. Device tiling limits reads to
+        # active_reqs, so padding rows need neither copying nor sanitizing.
+        query_start_loc = common.query_start_loc[: active_reqs + 1]
+        seq_lens = common.seq_lens[:active_reqs]
+        block_tables = common.block_table_tensor[:active_reqs]
         if is_graph_capture_size:
             # Distinct input buffers (including draft steps) and token buckets
             # must retain independent tiling storage even for identical specs.

@@ -213,51 +213,59 @@ def test_partition_refreshes_restore_and_write_indices_across_steps(dcp_size):
                 assert not local.seq_lens_cpu_upper_bound.any()
 
 
-@pytest.mark.parametrize(
-    "length,expected_chunks,expected_charge,expected_peak",
-    [(16, 2, 2, 2), (17, 1, 17, 17), (23, 1, 23, 23), (24, 2, 4, 3), (225, 2, 30, 29), (226, 2, 30, 30)],
-)
-def test_dcp_prefill_chunks_keep_indexer_charge_rank_invariant(length, expected_chunks, expected_charge, expected_peak):
+@pytest.mark.parametrize("length", [1, 3, 8, 16, 17, 23, 24, 225, 226])
+def test_dcp_prefill_matches_upstream_pcp_partition(length):
     config = _make_pcp_config(CUDAGraphMode.NONE)
     config.parallel_config = ParallelConfig(prefill_context_parallel_size=8, decode_context_parallel_size=8)
     batch = _make_policy_batch([length], [True])
+    batch.prefill_len_np = batch.seq_lens_np.copy()
+    # DCP must follow the installed PCP partitioner, including its tail policy.
+    pcp = PCPManager(8, 0, torch.device("cpu"), shard_decode_requests=True)
+    inputs = batch.num_scheduled_tokens, batch.is_prefilling_np
+    peak = pcp.get_num_tokens_for_dispatch(*inputs)
     for rank in range(8):
         manager = _make_factory_pcp_manager(config, rank, batch_capacity=length)
-        assert manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np) == expected_peak
+        assert manager.get_num_tokens_for_dispatch(*inputs) == peak
         with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
             local = _partition_batch(manager, batch)
-        assert local.num_tokens_after_padding == expected_peak
-        lengths = local.num_scheduled_tokens.tolist()
-        assert len(lengths) == expected_chunks
-        assert min(lengths) > 0
-        assert lengths[0] == max(lengths)
-        assert len(lengths) * max(lengths) == expected_charge
+        if vllm_version_is("0.36.0"):
+            chunks = pcp._iter_rank_chunks(rank, *inputs)
+        else:
+            chunks = pcp._partition_queries(*inputs)[rank]
+        rows = [i for _, start, size in chunks for i in range(start, start + size)]
+        assert local.num_tokens_after_padding == peak
+        assert local.num_tokens == len(rows)
+        torch.testing.assert_close(local.input_ids[: local.num_tokens], batch.input_ids[rows])
+        if rows:
+            assert min(local.num_scheduled_tokens) > 0
+        else:
+            assert not local.seq_lens.any()
+            assert not local.input_ids.any()
 
 
 def test_dcp_short_prefill_partition_restores_mixed_batch_and_writes_kv_once():
     config = _make_pcp_config(CUDAGraphMode.NONE)
     config.parallel_config = ParallelConfig(prefill_context_parallel_size=8, decode_context_parallel_size=8)
-    # Both decode and the 23-token prefill are replicated. The 225-token
-    # prefill is split into eight 15-token heads, one 14-token tail and seven 13-token tails.
+    # Replicate only decode, regardless of how upstream splits the prefill tails.
     batch = _make_policy_batch([1, 23, 225], [False, True, True])
     local_ids = []
+    prefill_ids = []
     for rank in range(8):
         manager = _make_factory_pcp_manager(
             config, rank, batch_capacity=batch.num_tokens, block_tables=_cpu_block_tables(capacity=batch.num_tokens)
         )
         with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
             local = _partition_batch(manager, batch)
-        tail_number = 7 - rank
-        tail_start = 120 + 13 * tail_number + min(tail_number, 1)
-        tail_length = 14 if tail_number == 0 else 13
-        rows = [*range(24), *range(24 + 15 * rank, 24 + 15 * (rank + 1))]
-        rows.extend(range(24 + tail_start, 24 + tail_start + tail_length))
-        assert local.num_tokens == len(rows)
-        assert local.num_tokens_after_padding == 53
-        torch.testing.assert_close(local.input_ids[: local.num_tokens], batch.input_ids[rows])
+        assert local.input_ids[0] == batch.input_ids[0]
+        assert local.num_tokens_after_padding == manager.get_num_tokens_for_dispatch(
+            batch.num_scheduled_tokens, batch.is_prefilling_np
+        )
+        rows = manager.build_attention_context().local_token_indices
         torch.testing.assert_close(local.positions[: local.num_tokens], batch.positions[rows])
         local_ids.append(local.input_ids.clone())
+        prefill_ids.append(local.input_ids[1 : local.num_tokens])
 
+    torch.testing.assert_close(torch.cat(prefill_ids).sort().values, batch.input_ids[1:])
     gathered = torch.cat(local_ids)
     context = manager.build_attention_context()
     torch.testing.assert_close(gathered[context.gathered_kv_write_mask].sort().values, batch.input_ids)
@@ -639,14 +647,14 @@ def _make_slot_mapping_case(dcp_size, batch_kind, mode, slot_dtype):
     config = _make_pcp_config(CUDAGraphMode.FULL_DECODE_ONLY if mode == CUDAGraphMode.FULL else mode)
     config.parallel_config.decode_context_parallel_size = dcp_size
     # Fixed global token IDs make the expected rank order independent of
-    # upstream's PCP partition algorithm. DCP replicates short prefills.
+    # upstream's PCP partition algorithm. DCP replicates only the two decode rows.
     query_len = 1
     if batch_kind == "mixed":
         batch = _make_policy_batch([1, 32, 3, 1], [False, True, True, False])
         outer = [*range(1, 9), *range(25, 33)]
         inner = list(range(9, 25))
         if dcp_size > 1:
-            tokens_by_rank = [[0, 36, *chunk, 33, 34, 35] for chunk in (outer, inner)]
+            tokens_by_rank = [[0, 36, *outer, 33], [0, 36, *inner, 34, 35]]
         else:
             tokens_by_rank = [[0, *outer, 33], [36, *inner, 34, 35]]
     elif batch_kind == "empty-owner":
@@ -751,8 +759,8 @@ def test_partition_slot_mappings_and_refresh(dcp_size, mode, batch_kind, slot_dt
         for table, source in zip(context.global_block_tables, tables.input_block_tables, strict=True):
             torch.testing.assert_close(table, source[: batch.num_reqs_after_padding])
         if dcp_size > 1 and batch.has_prefill:
-            # Decode rows precede both chunks of the long prefill and the replicated tail.
-            assert context.local_to_global_req_indices == (0, 3, 1, 1, 2)
+            # Decode rows precede both chunks of the long prefill and the short prefill.
+            assert context.local_to_global_req_indices == (0, 3, 1, 1, 2) + (2,) * rank
             snapshot = context.global_block_table_num_blocks
             tables.num_blocks.np.fill(0)
             assert snapshot.tolist() == [[7, 3, 5, 1], [15, 11, 13, 9]]
@@ -1038,12 +1046,11 @@ class TestReplicatedSpeculativeDecode(TestCase):
                     self.assertFalse(local.is_prefilling_np.any())
                     self.assertEqual(batch.num_draft_tokens, 3)
                     np.testing.assert_array_equal(batch.num_draft_tokens_per_req, drafts)
-                    if vllm_version_is("0.35.0"):
-                        self.assertEqual(local.num_draft_tokens, 0)
-                        self.assertIsNone(local.num_draft_tokens_per_req)
-                    else:
-                        self.assertEqual(local.num_draft_tokens, batch.num_draft_tokens)
-                        np.testing.assert_array_equal(local.num_draft_tokens_per_req, drafts)
+                    # Ascend restores the target verification width on every PCP
+                    # rank; v0.36.0's upstream partition resets it, so the
+                    # manager copies it back from the global batch.
+                    self.assertEqual(local.num_draft_tokens, batch.num_draft_tokens)
+                    np.testing.assert_array_equal(local.num_draft_tokens_per_req, drafts)
                     self.assertEqual(local.attn_state, batch.attn_state)
                     self.assertEqual(local.attn_state, AscendAttentionState.ChunkedPrefill)
                     self.assertEqual(
@@ -1110,6 +1117,7 @@ class TestPCPSampling(TestCase):
                     speculator.draft_attn_layer_names = {"draft.attn"}
                     manager.set_speculator(speculator)
                 batch = _make_policy_batch([1] * 6, [False] * 6)
+                request_ids = batch.req_ids.copy()
                 batch.is_dummy = False
                 if padded:
                     batch.num_tokens_after_padding = 8
@@ -1121,6 +1129,7 @@ class TestPCPSampling(TestCase):
                 if not strided:
                     hidden = hidden.contiguous()
                 self.assertEqual(local.num_tokens, len(hidden))
+                self.assertEqual(local.req_ids, request_ids[::2])
                 aux = [hidden + 1000] if method else None
 
                 def gather(value, dim, hidden=hidden):
@@ -1138,6 +1147,7 @@ class TestPCPSampling(TestCase):
                 if padded and not method:
                     expected = torch.cat([expected, hidden.new_zeros((2, 4))])
                 torch.testing.assert_close(restored, expected)
+                self.assertEqual(sampling.req_ids, request_ids)
                 self.assertEqual(sampling.num_tokens_after_padding, len(expected))
                 self.assertEqual(sampling.query_start_loc.tolist(), list(range(len(expected) + 1)))
                 self.assertEqual(sampling.query_start_loc_np.tolist(), sampling.query_start_loc.tolist())
@@ -1247,13 +1257,15 @@ class TestShortPrefillDispatch(TestCase):
         counts = np.array(counts, dtype=np.int32)
         computed = np.array(computed, dtype=np.int32)
         prefilling = np.array(prefilling, dtype=bool)
+        drafts = None if drafts is None else np.array(drafts, dtype=np.int32)
+        prompt_counts = counts if drafts is None else counts - drafts
         return vllm_model_runner.BatchReqState(
             req_ids=[f"req-{i}" for i in range(len(counts))],
             num_scheduled_tokens=counts,
             num_tokens=int(counts.sum()),
-            num_draft_tokens_np=None if drafts is None else np.array(drafts, dtype=np.int32),
+            num_draft_tokens_np=drafts,
             idx_mapping_np=np.arange(len(counts), dtype=np.intp),
-            prefill_len_np=computed + np.where(prefilling, counts if drafts is None else 1, 0),
+            prefill_len_np=computed + np.where(prefilling, prompt_counts, 0),
             num_computed_prefill_tokens_np=computed,
             is_prefilling_np=prefilling,
             has_prefill=bool(prefilling.any()),
@@ -1279,6 +1291,63 @@ class TestShortPrefillDispatch(TestCase):
                     max(4, tail),
                 )
 
+    def test_pd_recompute_replicates_one_prompt_token_with_draft_tokens(self):
+        config = _make_pcp_config(CUDAGraphMode.NONE)
+        config.parallel_config = ParallelConfig(prefill_context_parallel_size=8, decode_context_parallel_size=8)
+        manager = _make_factory_pcp_manager(config, 0)
+        for tail, computed in ((1, 0), (1, 127), (3, 127), (7, 127)):
+            with self.subTest(tail=tail, computed=computed):
+                batch = self.batch(
+                    [4, 4, 4, tail], [4, 4, 4, computed], [False, False, False, True], [3, 3, 3, tail - 1]
+                )
+                with patch(
+                    "vllm_ascend.worker.v2.pcp_manager.is_pd_decode_recompute_scheduler_enabled", return_value=True
+                ):
+                    classified = manager.prepare_pcp_batch_req_state(batch)
+                self.assertEqual(classified.prefill_runs_as_decode_np.tolist(), [False, False, False, True])
+                self.assertEqual(classified.is_prefilling_np.tolist(), [False, False, False, True])
+                self.assertTrue(classified.decode_graph_eligible)
+                manager.set_dispatch_batch_req_state(classified)
+                self.assertEqual(
+                    manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np),
+                    batch.num_tokens,
+                )
+
+    def test_pcp_dcp_replicates_cached_mtp_tail_before_real_prefill(self):
+        config = _make_pcp_config(
+            CUDAGraphMode.NONE, speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=5)
+        )
+        config.parallel_config.decode_context_parallel_size = 2
+        # Equal query lengths, but only the second request has one prompt token and five draft slots.
+        state = self.batch([6, 6], [10, 10], [True, True], [0, 5])
+        for rank, local_counts in ((0, [6, 2]), (1, [6, 2, 2])):
+            with self.subTest(rank=rank):
+                manager = _make_factory_pcp_manager(config, rank)
+                classified = manager.prepare_pcp_batch_req_state(state)
+                manager.set_dispatch_batch_req_state(classified)
+                self.assertFalse(classified.decode_graph_eligible)
+                self.assertEqual(
+                    manager.get_num_tokens_for_dispatch(state.num_scheduled_tokens, state.is_prefilling_np), 10
+                )
+
+                batch = _make_policy_batch(
+                    state.num_scheduled_tokens, state.is_prefilling_np, computed=state.num_computed_prefill_tokens_np
+                )
+                batch.prefill_len_np = state.prefill_len_np
+                batch.num_draft_tokens_per_req = state.num_draft_tokens_np
+                batch.num_draft_tokens = int(state.num_draft_tokens_np.sum())
+                batch.prefill_runs_as_decode_np = classified.prefill_runs_as_decode_np
+                batch.decode_graph_eligible = classified.decode_graph_eligible
+                with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", _mock_async_copy_to_cpu):
+                    local = _partition_batch(manager, batch)
+
+                # The ordinary prefill splits into [2, 2, 2, 0]. Rank 0 skips its empty tail chunk.
+                self.assertEqual(local.num_tokens, sum(local_counts))
+                self.assertEqual(local.num_scheduled_tokens.tolist(), local_counts)
+                self.assertEqual(local.prefill_runs_as_decode_np.tolist(), [True] + [False] * (len(local_counts) - 1))
+                torch.testing.assert_close(local.input_ids[:6], batch.input_ids[6:])
+                torch.testing.assert_close(local.positions[:6], batch.positions[6:])
+
     def test_dispatch_uses_only_the_published_batch(self):
         batch = self.batch([1, 1], [127, 128], [True, False])
         for step, next_batch in (
@@ -1286,7 +1355,6 @@ class TestShortPrefillDispatch(TestCase):
             ("decode", self.batch([1, 1], [128, 128], [False, False])),
             ("fresh", self.batch([1, 1], [0, 128], [True, False])),
             ("multi_token", self.batch([2, 1], [126, 128], [True, False])),
-            ("dcp", batch),
         ):
             with self.subTest(step=step):
                 manager = AscendPCPManager(2, 0, torch.device("cpu"), shard_decode_requests=True)
@@ -1298,9 +1366,6 @@ class TestShortPrefillDispatch(TestCase):
                 self.assertEqual(manager.get_num_tokens_for_dispatch(*probe), 2)
                 manager.set_dispatch_batch_req_state(classified)
                 self.assertEqual(manager.get_num_tokens_for_dispatch(*probe), 1)
-                if step == "dcp":
-                    manager.vllm_config.parallel_config.decode_context_parallel_size = 2
-                    manager.shard_decode_requests = False
                 result = manager.prepare_pcp_batch_req_state(next_batch)
                 self.assertIs(result, next_batch)
                 if result is not None:

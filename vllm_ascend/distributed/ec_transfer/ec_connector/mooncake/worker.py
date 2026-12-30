@@ -34,12 +34,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.worker import (
     _MAX_CANCELLED_TRANSFER_IDS,
     _RESERVATION_REFRESH_SECONDS,
     ECMooncakeWorker,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
-    make_embedding_key,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (
-    EmbeddingStoreOperationError,
+    _FanoutError,
 )
 from vllm.logger import logger
 from vllm.utils.math_utils import round_up
@@ -65,6 +60,16 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend imp
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.transfer import (
     AscendMooncakeTransfer,
 )
+from vllm_ascend.utils import vllm_version_is
+
+if TYPE_CHECKING or not vllm_version_is("0.36.0"):
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import make_embedding_key
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import EmbeddingStoreOperationError
+else:
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import make_embedding_key
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (
+        EmbeddingStoreOperationError,
+    )
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -338,7 +343,11 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         )
 
         producer_memory = cast(AscendProducerMemoryPool, self._producer_memory)
-        namespace, max_items, max_bytes, read_bytes = self._store_config
+        if vllm_version_is("0.36.0"):
+            namespace, max_items, max_bytes, read_bytes = self._store_config
+            preferred_segment = None
+        else:
+            namespace, max_items, max_bytes, read_bytes, preferred_segment = self._store_config
         ensure_mooncake_store_imported()
         use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
         use_independent_store = use_store_independent_te()
@@ -355,6 +364,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             producer_memory,
             registration_transfer,
             read_buffer_bytes=read_bytes,
+            preferred_segment=preferred_segment,
         )
         try:
             if not use_fabric_mem and not use_independent_store:
@@ -425,6 +435,19 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             self._control_executor.shutdown(wait=True)
         except BaseException as error:
             _record_error(error)
+        if not vllm_version_is("0.36.0"):
+            # Direct GET sends may be blocked on a parked reservation after
+            # the dispatcher exits. Resolve those futures before joining them.
+            aborted: list[Any] | tuple[Any, ...] = ()
+            try:
+                aborted = self._producer_pushes.abort_retries(RuntimeError("EC Mooncake worker is shutting down"))
+            except BaseException as error:
+                _record_error(error)
+            for record in aborted:
+                try:
+                    self._release_preserved_reservations(record)
+                except BaseException as error:
+                    _record_error(error)
         get_executor = getattr(self, "_get_executor", None)
         if get_executor is not None:
             try:
@@ -452,6 +475,11 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             self._control_client.close()
         except BaseException as error:
             _record_error(error)
+        if not vllm_version_is("0.36.0"):
+            try:
+                self._cleanup_executor.shutdown(wait=True)
+            except BaseException as error:
+                _record_error(error)
         if self._output_store is not None:
             # No producer task can choose or submit a Store path after this
             # point. Drain Store before releasing its arena or shared engine.
@@ -598,11 +626,14 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
                 and time.monotonic() - float(shard.get("_received_at", started_at)) >= _RESERVATION_REFRESH_SECONDS
             ]
             if stale:
-                reservations = self._refresh_remote_reservations(
-                    push.spec,
-                    reservations,
-                    push,
-                )
+                try:
+                    reservations = self._refresh_remote_reservations(push.spec, reservations, push)
+                except _FanoutError as exc:
+                    # Direct GET batches can span consumers. Only this push owns the failed shards.
+                    # TODO: Drop the version guard once the release includes vLLM #76727.
+                    if not vllm_version_is("0.36.0") and exc.retryable_shards:
+                        self._notify_failed_reserve(push.spec, str(exc), exc.retryable_shards)
+                    raise
                 self._producer_pushes.replace_reservations(push, reservations)
             self._producer_pushes.begin_writing(push)
             source = push.source_tensor
@@ -755,7 +786,9 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         deferred_store = cast(AscendDeferredStoreBackend, self._output_store)
         prepared: dict[str, PreparedStoreSave] = {}
         try:
-            prepared.update(deferred_store.prepare_saves(list(dict.fromkeys(push.spec.mm_hash for push in pushes))))
+            prepared.update(
+                deferred_store.claim_deferred_saves(list(dict.fromkeys(push.spec.mm_hash for push in pushes)))
+            )
             # The wave planner deduplicates by the active topology's identity.
             sources = [*ordered_pushes, *(push for push in pushes if push.spec.mm_hash in prepared)]
             self._push_source_waves(sources, ready, prepared)
@@ -826,7 +859,18 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             raise ValueError("Ascend ECMooncake source tensor must be on NPU")
         ready_event = torch.npu.Event()
         ready_event.record(torch.npu.current_stream(tensor.device))
-        self._producer_pushes.bind_source(mm_hash, tensor, ready_event)
+        if not vllm_version_is("0.36.0") and self.is_consumer:
+            # An ec_both worker can forward an input held by the receive pool.
+            # Pin it per bound push until the producer releases the source.
+            def acquire():
+                lease = self._consumer_memory.acquire_resident_lease(mm_hash, tensor)
+                if lease is None:
+                    return None
+                return partial(self._consumer_memory.release_cached, lease)
+
+            self._producer_pushes.bind_source(mm_hash, tensor, ready_event, acquire)
+        else:
+            self._producer_pushes.bind_source(mm_hash, tensor, ready_event)
 
     def save_caches(
         self,

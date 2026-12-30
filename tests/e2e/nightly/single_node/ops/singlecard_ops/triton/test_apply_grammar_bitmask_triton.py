@@ -20,6 +20,11 @@ BITMASK_WORDS = (VOCAB_SIZE + 31) // 32
 # Must exceed the largest position packed into the mapping.
 MASK_STRIDE = 8
 
+pytestmark = pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+
 
 def _build_reference(
     logits: torch.Tensor,
@@ -41,10 +46,6 @@ def _build_reference(
     return expected
 
 
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
-    reason="Requires Ascend A2/A3/A5",
-)
 def test_apply_grammar_bitmask_business_shape():
     generator = torch.Generator(device="cpu")
     generator.manual_seed(0)
@@ -116,4 +117,40 @@ def test_apply_grammar_bitmask_business_shape():
     )
     torch.npu.synchronize()
 
+    assert torch.equal(actual.cpu(), expected)
+
+
+@pytest.mark.parametrize(
+    "dtype,mask_stride,vocab_size",
+    [
+        (torch.bfloat16, 1, VOCAB_SIZE + 1),
+        (torch.float16, 1, VOCAB_SIZE + 1),
+        (torch.float32, 1, VOCAB_SIZE + 1),
+        (torch.float32, 4, BLOCK_SIZE + 1),
+    ],
+)
+def test_apply_grammar_bitmask_tail_and_padding(dtype, mask_stride, vocab_size):
+    # Reverse the mask order. A trimmed position can alias a live row of the next request.
+    lengths = [1] * ROWS if mask_stride == 1 else [1, 0, 2]
+    cu = torch.tensor([0, *lengths], dtype=torch.int32).cumsum(0, dtype=torch.int32)
+    num_masks = len(lengths) * mask_stride
+    mapping = torch.arange(num_masks - 1, -1, -1, dtype=torch.int32)
+    masks = torch.full((num_masks, (vocab_size + 31) // 32), -1, dtype=torch.int32)
+    masks[:, 0] = ~(1 << (torch.arange(num_masks, dtype=torch.int32) % 32))
+    masks[:, -1] = 0
+
+    storage = torch.ones((num_masks, vocab_size + 7), dtype=dtype)
+    expected = storage.clone()
+    for i, entry in enumerate(mapping.tolist()):
+        req, pos = divmod(entry, mask_stride)
+        if pos < lengths[req]:
+            expected[cu[req] + pos, i % 32] = -float("inf")
+            expected[cu[req] + pos, vocab_size - 1] = -float("inf")
+
+    actual = storage.npu()
+    logits = actual[: sum(lengths), :vocab_size]
+    mapping, cu, masks = mapping.npu(), cu.npu(), masks.npu()
+    apply_grammar_bitmask_npu(
+        logits, logits.stride(0), mapping, cu, masks, masks.stride(0), vocab_size, MASK_STRIDE=mask_stride
+    )
     assert torch.equal(actual.cpu(), expected)

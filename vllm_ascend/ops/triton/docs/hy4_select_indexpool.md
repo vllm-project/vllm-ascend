@@ -5,7 +5,7 @@
 - **Function**: Prepare native LightningIndexerV2 lengths, select recalled groups from BF16/FP8 pages and append the causal tail.
 - **Location and callers**: [implementation](../hy_v4_flash/select_indexpool.py), used by the model-specific [HY4 adapter](../../../models/hy_v4_flash/attention_backend.py). Utility re-exports and other module users are visible in the [inventory](../README.md#hy4-flash-operators). This is not a framework-wide override.
 - **Formula**: `Valid groups satisfy g < floor(visible/ratio); sparse history selects top budget groups, expands each to ratio tokens, and appends only current-group positions <= visible.`
-- **Algorithm flow**: Prepare device length/visibility state, run the supported native IndexPool selector or partial-Prefill scorer, mask/sort group IDs and expand to logical token IDs. Device helper kernels implement the geometry/postprocessing around the CANN selector.
+- **Algorithm flow**: Eligible C8 inputs use FlashInfer PKI. The paged LightningIndexer paths compute lengths and expand group IDs where needed. The caller handles partial Prefill outside native coverage through `sparse_candidates` in [build_indexpool_candidates.py](../hy_v4_flash/build_indexpool_candidates.py), rather than an entry in this module.
 - **Supported modes**: The deployed HY4 native path targets Ascend 950PR/950DT (A5). A2/A3 numerical qualification is N/A in the retained evidence; this document does not extend hardware support. Use only the model/caller dispatch and operator layout supported by the selected backend.
 
 ## Parameters
@@ -13,10 +13,9 @@
 Public host interfaces, including optional defaults and keyword-only controls:
 
 ```text
-prepare_paged_indexpool_selection(visible, max_groups, *, quantized, num_heads=16, head_dim=INDEX_DIM, ratio=RATIO, budget=BUDGET, fuse_postprocess=False)
-select_pages(query, weights, pages, table, visible, max_groups, *, scales=None, selection_state=None, ratio=RATIO, budget=BUDGET, fuse_postprocess=False)
-select_partial_prefill_pool(query, weights, keys, positions, ratio, budget)
-paged_indexer_lengths(visible)
+prepare_paged_indexpool_selection(visible, max_groups, *, quantized, num_heads=16, head_dim=INDEX_DIM, ratio=RATIO, budget=BUDGET, fuse_postprocess=False, use_pki=False)
+select_pages(query, weights, pages, table, visible, max_groups, *, scales=None, selection_state=None, ratio=RATIO, budget=BUDGET, fuse_postprocess=False, use_pki=False, pki_out=None)
+paged_indexer_lengths(visible, *, token_counts=False)
 paged_indexer_candidates(groups, visible, max_groups)
 ```
 
@@ -24,43 +23,45 @@ The table groups parameters shared by the interfaces above; a parameter belongs 
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| query, weights | Input | Paged queries [B,Q,H,128] and head weights [B,Q,H] | Floating / FP8 according to page mode | ND |
-| pages, keys, scales | Input | BF16 or E4M3 key pages; optional FP32 quantization scales; partial-Prefill keys | BF16/FP8/FP32 | Native page layout |
-| table, visible, positions, groups | Input | Per-request page tables, corrected query positions or selected group IDs | Integer | ND |
+| query, weights | Input | Paged queries [B,Q,H,128] and head weights [B,Q,H]; quantized selection packs the queries internally | Floating; FP32 weights in the model path | ND |
+| pages, scales | Input | BF16 or E4M3 key pages and optional FP32 page quantization scales | BF16/FP8 pages; FP32 scales | Native page layout |
+| table, visible, groups | Input | Per-request page tables, logical query positions [B,Q] with negative padding, or selected group IDs | Integer | ND |
 | max_groups, ratio, budget, num_heads, head_dim, quantized, fuse_postprocess | Attribute | Native selection geometry and postprocessing mode | int / bool | N/A |
-| selection_state | Input | Optional prepared length/query/key geometry buffers | Tuple / None | Stable graph storage |
+| use_pki | Attribute | Select FlashInfer PKI and its metadata for a caller-qualified quantized page path; default False | bool | N/A |
+| token_counts | Attribute | Use the PKI right-edge token-count convention when deriving group lengths and residuals; default False | bool | N/A |
+| selection_state | Input | Optional (lengths, residual, metadata) tuple prepared for the same geometry and backend | Tuple / None | Stable graph storage |
+| pki_out | Input/Output | Optional caller-owned PKI candidate buffer [B,Q,(budget+1)*ratio]; written and padding-masked in place when use_pki=True | INT32 / None | Contiguous ND |
 | return | Output | Prepared state, selected logical candidate IDs or length metadata according to entry | Tuple / integer tensors | ND |
 
 ## Constraints
 
-Production fixed geometry is 16 heads, D=128, ratio=4 and budget=511. Native batch/query support is constrained by the wrapper and caller tiling; do not infer unrestricted B/Q support from the tensor dimensions. BF16 and quantized pages use distinct native paths and scale requirements. Partial groups are masked before top-k and expanded afterward. Unsupported native eligibility retains the existing caller path. Selection state must match the same geometry and device inputs used at replay.
+Production fixed geometry is 16 heads, D=128, ratio=4 and budget=511. Native batch/query support is constrained by the wrapper and caller tiling; do not infer unrestricted B/Q support from the tensor dimensions. BF16 and quantized pages use distinct native paths and scale requirements. Partial groups are masked before top-k and expanded afterward. The model caller checks FlashInfer availability and native eligibility; these wrappers do not catch execution errors. `use_pki=True` requires the supported quantized path with page scales. Selection state must match the same geometry, `use_pki` mode and device inputs used at replay. PKI emits token candidate IDs directly; LightningIndexer results use group-to-token postprocessing.
+
+`paged_indexer_lengths` uses fixed `RATIO` and `BUDGET`. Both modes account for trailing padded query slots. With `token_counts=False`, it derives complete-group lengths from the aligned last position and clamps them to at least `BUDGET+1`. With `token_counts=True`, it first converts that position to a token count (at least the captured query width), then derives complete-group lengths and residuals without the budget floor. The returned lengths are group counts, not raw token counts.
 
 ### JIT specialization and graph lifetime
 
 | Kernel/helper | Explicit compile-time arguments | Decorator controls |
 | --- | --- | --- |
 | `_expand_paged_c8_positions` | `TILE`, `BUDGET`, `RATIO` | `triton.jit(do_not_specialize=['rows'])` |
-| `_fuse_partial_index_scores` | `TILE` | `triton.jit(do_not_specialize=['key_rows', 'key_tiles', 'query_rows'])` |
-| `_mask_partial_topk_indices` | `TILE` | `triton.jit(do_not_specialize=['count', 'sentinel'])` |
-| `_expand_partial_index_candidates` | `TILE` | `triton.jit(do_not_specialize=['rows'])` |
-| `_paged_indexer_lengths` | `BATCH`, `QUERIES`, `ROW_STRIDE`, `COLUMN_STRIDE`, `RATIO`, `LOG2_RATIO`, `MIN_USED`, `BLOCK`, `QUERY_BLOCK` | `triton.jit` |
+| `_paged_indexer_lengths` | `BATCH`, `QUERIES`, `ROW_STRIDE`, `COLUMN_STRIDE`, `RATIO`, `LOG2_RATIO`, `TOKEN_COUNTS`, `MIN_USED`, `BLOCK`, `QUERY_BLOCK` | `triton.jit` |
 | `_mask_paged_indexer_groups` | `ROWS`, `QUERIES`, `VISIBLE_ROW_STRIDE`, `VISIBLE_COLUMN_STRIDE`, `BUDGET`, `LOG2_RATIO`, `SENTINEL`, `BLOCK` | `triton.jit` |
 | `_expand_paged_indexer_groups` | `QUERIES`, `VISIBLE_ROW_STRIDE`, `VISIBLE_COLUMN_STRIDE`, `BUDGET`, `RATIO`, `LOG2_RATIO`, `SENTINEL`, `WIDTH`, `BLOCK` | `triton.jit` |
 | `_prepare_indexpool_geometry` | `ROWS`, `STRIDE`, `BLOCK`, `LOG2_RATIO`, `RATIO`, `MIN_USED` | `triton.jit` |
 
-Tensor pointer dtypes, optional-Tensor presence and effective compiler options also contribute to compilation. Runtime scalar alignment/value classes retain Triton's normal behavior unless explicitly suppressed by the decorators above. A grid change alone is not a new specialization; dimensions/strides passed as constexpr are. Source/compiler changes invalidate old cached artifacts. N/A for observed cold-compile counts: no new measurement was made for this documentation patch.
+Tensor pointer dtypes, optional-Tensor presence and effective compiler options also contribute to compilation. Runtime scalar alignment/value classes retain Triton's normal behavior unless explicitly suppressed by the decorators above. A grid change alone is not a new specialization; dimensions/strides passed as constexpr are. Source/compiler changes invalidate old cached artifacts. N/A for observed cold-compile counts: no new cold-compilation measurement is reported here.
 
 There is no new standalone warmup registration in this file. Use the same public wrapper during dummy/capture and runtime execution, preserving the selected branch, layout and persistent buffers. An eager allocation is not by itself evidence that arbitrary changed shapes or addresses are safe during replay.
 
 ## Origin and Differences
 
 - **Origin**: The existing HY4 adaptation split from #24524 and the retained target operator implementation described in [the integration overview](hy4_flash_cache.md). Upstream HY4 reference mathematics are reused where imported by the source; internal helpers and CANN composition remain Ascend-specific.
-- **Differences**: The interfaces and constraints above describe the existing implementation, not a replacement kernel. This patch changes documentation only. No arithmetic, dispatch guard, allocation, JIT key, launch option, dtype, mutation or output layout is changed.
+- **Differences**: The partial-Prefill Triton scoring and candidate-expansion entries have been retired. Their caller uses the existing tensor scorer; the paged FlashInfer PKI and LightningIndexer interfaces listed above remain.
 - **Temporary override/removal**: N/A; these model-owned wrappers are not entries replacing an upstream Triton symbol. Follow the model integration retirement plan if a matching upstream implementation becomes reusable.
 
 ## Test Cases
 
-The existing [NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_select_indexpool.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons; floating arithmetic uses that test's independent reference and explicit tolerance. This documentation patch does not add or claim a new hardware run.
+The existing [NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_select_indexpool.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons; floating arithmetic uses that test's independent reference and explicit tolerance. No new hardware run is claimed by this reference.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_select_indexpool.py
@@ -72,4 +73,4 @@ Host/model regression entry:
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/models/test_hy_v4_flash.py
 ```
 
-Model accuracy, throughput and ITL: N/A for this documentation change. Operator/CPU checks do not establish an end-to-end score or a performance improvement. Retained integration evidence and its scope are described in [the overview](hy4_flash_cache.md).
+Model accuracy, throughput and ITL: no new measurements are reported here. Operator/CPU checks do not establish an end-to-end score or a performance improvement. Retained integration evidence and its scope are described in [the overview](hy4_flash_cache.md).

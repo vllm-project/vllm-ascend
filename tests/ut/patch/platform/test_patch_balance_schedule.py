@@ -788,6 +788,47 @@ def test_balance_schedule_reports_sync_kv_loads(external_tokens, load_kv_async, 
     assert output.has_sync_kv_loads is expected
 
 
+@pytest.mark.parametrize("remote_hit, load_async", [(16, False), (8, True)])
+def test_balance_schedule_arbitrates_partial_tail(remote_hit, load_async):
+    scheduler = _make_balance_scheduler()
+    manager = scheduler.kv_cache_manager
+    scheduler.connector = MagicMock()
+    scheduler.connector.get_num_new_matched_tokens.return_value = (remote_hit, load_async)
+    request = _create_requests(1, num_tokens=32)[0]
+    scheduler.add_request(request)
+
+    # An 8-token local hit shares the first 16-token block with the remote load.
+    tail = manager.create_kv_cache_blocks((manager.block_pool.get_new_blocks(1),))
+    with patch.object(scheduler, "_get_local_prefix_cache_hit", return_value=(tail, 8, 0, False)):
+        output = scheduler.schedule()
+
+    scheduler.connector.get_num_new_matched_tokens.assert_called_once_with(request, 0)
+    assert output.num_scheduled_tokens[request.request_id] == 32 - remote_hit
+    assert bool(output.kv_cache_block_copies) == (remote_hit == 8)
+
+
+def test_balance_schedule_reconciles_missing_gdn_without_external_tokens():
+    scheduler = _make_balance_scheduler()
+    scheduler.has_mamba_layers = True
+    manager = scheduler.kv_cache_manager
+    scheduler.connector = MagicMock(supports_divergent_local_hybrid_hits=True)
+    scheduler.connector.get_num_new_matched_tokens.return_value = (0, False)
+    request = _create_requests(1, num_tokens=32)[0]
+    scheduler.add_request(request)
+
+    # The connector can restore missing GDN state only when it supplies a load.
+    empty = manager.empty_kv_cache_blocks
+    with (
+        patch.object(manager, "get_computed_blocks_for_connector", return_value=(empty, 16, 0, True)),
+        patch.object(manager, "get_computed_blocks", return_value=(empty, 0, 16)),
+    ):
+        output = scheduler.schedule()
+
+    scheduler.connector.get_num_new_matched_tokens.assert_called_once_with(request, 16)
+    assert output.num_scheduled_tokens[request.request_id] == 32
+    assert request.shared_prefix_boundary == 16
+
+
 def test_balance_schedule_reports_sync_kv_loads_for_mixed_batch():
     """A batch mixing a sync and an async external load must flag the sync one.
 

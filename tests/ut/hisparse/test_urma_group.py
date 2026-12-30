@@ -51,7 +51,7 @@ def _make_case():
         return "physical"
 
     cache = SimpleNamespace(runtime=leader, index_group_caches=members)
-    if urma_group.vllm_version_is("0.35.0"):
+    if urma_group.vllm_version_is("0.36.0"):
         cache.prefetch_decode_group = True
     else:
         cache.forward = SimpleNamespace(prefetch_decode_group=True)
@@ -84,7 +84,7 @@ def test_ineligible_keeps_original(condition):
         assert entry(case.cache, lambda value: value, "physical") == "physical"
 
 
-@pytest.mark.parametrize("legacy", [True, False], ids=["v0.35.0", "main"])
+@pytest.mark.parametrize("legacy", [True, False], ids=["v0.36.0", "main"])
 def test_batch_selection_reads_current_prefetch_flag(legacy):
     with patch.object(urma_group, "vllm_version_is", return_value=legacy):
         case, _ = _make_case()

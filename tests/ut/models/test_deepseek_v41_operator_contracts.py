@@ -10,12 +10,16 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 def test_deepseek_v41_model_call_sites_use_compiled_operator_layouts():
     """Keep framework call sites aligned with the operator PR contracts."""
     source = ast.parse((REPO_ROOT / "vllm_ascend/attention/dsa_v41.py").read_text())
+    assert {
+        ast.unparse(node.value)
+        for node in ast.walk(source)
+        if isinstance(node, ast.Assign) and any(ast.unparse(target) == "attention_op" for target in node.targets)
+    } == {"torch.ops._C_ascend.npu_sparse_flash_mla", "torch.ops._C_ascend.npu_sparse_flash_mla_int8_kv"}
     calls = [
         node
         for node in ast.walk(source)
         if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr in ("npu_sparse_flash_mla", "npu_sparse_flash_mla_metadata")
+        and ast.unparse(node.func) in ("attention_op", "torch.ops._C_ascend.npu_sparse_flash_mla_metadata")
     ]
     assert len(calls) == 2
     for call in calls:

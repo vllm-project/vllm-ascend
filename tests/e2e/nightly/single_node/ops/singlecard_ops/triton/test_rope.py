@@ -387,3 +387,37 @@ def test_rotary_embedding_triton_kernel_siso(
     torch.testing.assert_close(q_trt.view(q_gold.size()), q_gold, atol=DEFAULT_ATOL, rtol=DEFAULT_RTOL)
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend 950")
+@pytest.mark.parametrize("multimodal", [False, True])
+@torch.inference_mode()
+def test_glm54_siso_rope_graph_replay(multimodal):
+    from vllm_ascend.models.glm54.loop import interleaved_rope, mrope_axis_map
+
+    torch.manual_seed(54)
+    positions = torch.tensor([0, 1, 127, 512, 6678, 7941, 134999], device="npu")
+    if multimodal:
+        positions = torch.stack((positions, positions + 17, positions + 63))
+    axes = torch.tensor(mrope_axis_map([8, 12, 12]), device="npu")
+    frequency = 8000000 ** (-torch.arange(0, 64, 2, device="npu").float() / 64)
+    index = torch.randn(positions.shape[-1], 32, 128, dtype=torch.bfloat16, device="npu") * 0.2
+
+    def run():
+        cos, sin = interleaved_rope(positions, frequency, axes, index.dtype)
+        return rope_forward_triton_siso(index.clone(), cos, sin, rope_dim=64, is_neox_style=False)
+
+    def check(output):
+        # SISO consumes the first half of the duplicated MLA rotation cache.
+        cos, sin = interleaved_rope(positions, frequency, axes, index.dtype)
+        expected = _rope_siso_pytorch_native(index, cos[:, 0, 0, :32], sin[:, 0, 0, :32], 64, False)
+        torch.testing.assert_close(output, expected, atol=DEFAULT_ATOL, rtol=DEFAULT_RTOL)
+
+    check(run())
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, capture_error_mode="thread_local", auto_dispatch_capture=True):
+        captured = run()
+    positions.add_(5)
+    graph.replay()
+    torch.npu.synchronize()
+    check(captured)
