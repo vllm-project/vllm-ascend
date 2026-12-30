@@ -1014,6 +1014,7 @@ class TestAscendConfig(TestBase):
         self.assertTrue(ascend_fusion_config.fusion_ops_gmmswigluquant)
         self.assertFalse(ascend_config.rl_config.enabled)
         self.assertEqual(ascend_config.fp8_mode, "mxfp8")
+        self.assertFalse(ascend_config.enable_mxfp8_qbmm_nk_layout)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
@@ -1096,6 +1097,25 @@ class TestAscendConfig(TestBase):
             self.assertEqual(ascend_config.weight_nz_mode, 0)
             self.assertNotIn("VLLM_ASCEND_ENABLE_NZ", os.environ)
             self.assertEqual(os.environ["VLLM_SERVER_DEV_MODE"], "1")
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_mxfp8_qbmm_nk_layout_rejects_rl_weight_nz_override(self, mock_fix):
+        vc = VllmConfig()
+        vc.additional_config = {
+            "enable_mxfp8_qbmm_nk_layout": True,
+            "rl_config": {"enabled": True},
+        }
+        vc.kv_transfer_config = KVTransferConfig(
+            kv_connector="MooncakeConnectorV2",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={"prefill": {"tp_size": 1}, "decode": {"tp_size": 1}},
+        )
+        with (
+            patch("vllm_ascend.ascend_config.is_950", return_value=True),
+            self.assertRaisesRegex(ValueError, "incompatible with rl_config.enabled"),
+        ):
+            init_ascend_config(vc)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
@@ -2507,6 +2527,7 @@ class TestTopLevelSwitchTypeValidation(TestBase):
             "msmonitor_use_daemon": "false",
             "enable_transpose_kv_cache_by_block": "false",
             "weight_nz_mode": "2",
+            "enable_mxfp8_qbmm_nk_layout": "false",
         }
 
         config = init_ascend_config(vc)
@@ -2516,6 +2537,7 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         self.assertFalse(config.msmonitor_use_daemon)
         self.assertFalse(config.enable_transpose_kv_cache_by_block)
         self.assertEqual(config.weight_nz_mode, 2)
+        self.assertFalse(config.enable_mxfp8_qbmm_nk_layout)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
@@ -2525,6 +2547,62 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
         with self.assertRaisesRegex(ValueError, "weight_nz_mode must be one of 0, 1, or 2"):
             init_ascend_config(vc)
+
+    @_clean_up
+    def test_mxfp8_qbmm_nk_layout_validates_hardware_and_nz_mode(self):
+        cases = (
+            (False, 1, "requires Ascend 950"),
+            (True, 0, "requires weight_nz_mode != 0"),
+        )
+        for is_a5, weight_nz_mode, message in cases:
+            with (
+                self.subTest(is_a5=is_a5, weight_nz_mode=weight_nz_mode),
+                patch("vllm_ascend.ascend_config.is_950", return_value=is_a5),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                AscendConfig(
+                    sparse_kv_offload_config=SparseKVOffloadConfig(),
+                    enable_mxfp8_qbmm_nk_layout=True,
+                    weight_nz_mode=weight_nz_mode,
+                )
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_mxfp8_qbmm_nk_layout_requires_pd_decode_consumer(self, mock_fix):
+        vc = VllmConfig()
+        vc.additional_config = {"enable_mxfp8_qbmm_nk_layout": "true"}
+        kv_extra = {"prefill": {"tp_size": 1}, "decode": {"tp_size": 1}}
+        with patch("vllm_ascend.ascend_config.is_950", return_value=True):
+            with self.assertRaisesRegex(ValueError, "requires a PD decode consumer"):
+                init_ascend_config(vc)
+            vc.kv_transfer_config = KVTransferConfig(
+                kv_connector="MooncakeConnectorV2",
+                kv_role="kv_producer",
+                kv_connector_extra_config=kv_extra,
+            )
+            with self.assertRaisesRegex(ValueError, "requires a PD decode consumer"):
+                init_ascend_config(vc)
+            vc.kv_transfer_config = KVTransferConfig(
+                kv_connector="MooncakeConnectorV2",
+                kv_role="kv_both",
+                kv_connector_extra_config=kv_extra,
+            )
+            with self.assertRaisesRegex(ValueError, "requires a PD decode consumer"):
+                init_ascend_config(vc)
+            vc.kv_transfer_config = KVTransferConfig(
+                kv_connector="DecodeBenchConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config=kv_extra,
+            )
+            config = init_ascend_config(vc)
+            self.assertTrue(config.enable_mxfp8_qbmm_nk_layout)
+            vc.kv_transfer_config = KVTransferConfig(
+                kv_connector="MooncakeConnectorV2",
+                kv_role="kv_consumer",
+                kv_connector_extra_config=kv_extra,
+            )
+            config = init_ascend_config(vc)
+        self.assertTrue(config.enable_mxfp8_qbmm_nk_layout)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

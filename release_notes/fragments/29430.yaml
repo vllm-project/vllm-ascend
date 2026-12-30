@@ -1,0 +1,12 @@
+pr: 29430
+entries:
+  - category: performance
+    text: >-
+      On Ascend 950 PD decode consumers or standalone DecodeBenchConnector
+      decode benchmark nodes, enabling the new off-by-default
+      `enable_mxfp8_qbmm_nk_layout` option lets eligible group-size-32 MXFP8
+      projections with local `N=6144` and `K` in `{3072, 6144, 8192, 12288}`
+      use the 32-block NK-NZ QBMM layout instead of 24 blocks. Other shapes,
+      hardware, and roles keep the existing layout; keep the option disabled
+      on decode consumers that also serve large local-prefill batches.
+    hardware: [A5]

@@ -504,6 +504,11 @@ class RlConfig:
     def apply(self, ascend_config: AscendConfig) -> None:
         if not self.enabled:
             return
+        if ascend_config.enable_mxfp8_qbmm_nk_layout:
+            raise ValueError(
+                "enable_mxfp8_qbmm_nk_layout is incompatible with rl_config.enabled "
+                "because RL requires weight_nz_mode=0."
+            )
 
         if ascend_config.weight_nz_mode != 0:
             logger.warning(
@@ -792,6 +797,7 @@ class AscendConfig:
             "enable_transpose_kv_cache_by_block": true,
             "weight_nz_mode": 1,
             "fp8_mode": "mxfp8",
+            "enable_mxfp8_qbmm_nk_layout": false,
             "enable_shared_expert_dp": false,
             "enable_sparse_sfa_c8": false,
             "enable_sparse_li_c8": false,
@@ -968,6 +974,7 @@ class AscendConfig:
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
+    enable_mxfp8_qbmm_nk_layout: bool = False
     # NPU operator execution timeout in seconds (default: 60; values below 1 are invalid).
     npu_op_timeout_seconds: int = Field(default=60, ge=1)
 
@@ -1023,6 +1030,11 @@ class AscendConfig:
             raise ValueError("force_eplb_peak_to_mean > 1 requires enable_force_eplb=true")
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
+        if self.enable_mxfp8_qbmm_nk_layout:
+            if not is_950():
+                raise ValueError("enable_mxfp8_qbmm_nk_layout requires Ascend 950 (A5).")
+            if self.weight_nz_mode == 0:
+                raise ValueError("enable_mxfp8_qbmm_nk_layout requires weight_nz_mode != 0.")
         if self.mega_moe_max_tokens < 0:
             raise ValueError(f"mega_moe_max_tokens must be a non-negative integer, got {self.mega_moe_max_tokens}")
         if self.mlapo_keep_prefill_weights and not self.enable_mlapo:
@@ -1242,6 +1254,21 @@ class AscendConfig:
                 "(e.g., DeepSeek). The prefill weights are only freed by MLAPO "
                 "in the MLA attention path."
             )
+        if self.enable_mxfp8_qbmm_nk_layout:
+            kv_transfer_config = vc.kv_transfer_config
+            is_decode_bench = getattr(kv_transfer_config, "kv_connector", None) == "DecodeBenchConnector"
+            is_decode_node = kv_transfer_config is not None and (
+                is_decode_bench
+                or (
+                    getattr(kv_transfer_config, "is_kv_consumer", False)
+                    and not getattr(kv_transfer_config, "is_kv_producer", False)
+                )
+            )
+            if not is_decode_node:
+                raise ValueError(
+                    "enable_mxfp8_qbmm_nk_layout requires a PD decode consumer "
+                    "(kv_transfer_config.kv_role='kv_consumer') or DecodeBenchConnector."
+                )
 
         # PD tp_ratio / head_ratio / num_head_replica derivation
         if vc.kv_transfer_config is not None and vc.model_config is not None and not vc.model_config.is_deepseek_mla:

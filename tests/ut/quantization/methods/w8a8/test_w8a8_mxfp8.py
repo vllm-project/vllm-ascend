@@ -19,6 +19,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DSDynamicLinearMethod,
     AscendW8A8MXFP8DynamicFusedMoEMethod,
     AscendW8A8MXFP8DynamicLinearMethod,
+    _is_mxfp8_qbmm_nk_shape,
     _per_expert_nz_weights,
 )
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
@@ -96,6 +97,156 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
         self.assertEqual(layer.weight_scale.shape, (4, 128, 2))
         self.assertTrue(layer.weight.data.is_contiguous())
         self.assertTrue(layer.weight_scale.data.is_contiguous())
+
+    def test_mxfp8_qbmm_nk_shape_matches_logical_k(self):
+        cases = (
+            (32, 6144, 96, True),
+            (32, 6144, 192, True),
+            (32, 6144, 256, True),
+            (32, 6144, 384, True),
+            (32, 6144, 64, False),
+            (32, 3072, 96, False),
+            (64, 6144, 96, False),
+        )
+        for group_size, n_dim, scale_k_dim, expected in cases:
+            with self.subTest(group_size=group_size, n_dim=n_dim, scale_k_dim=scale_k_dim):
+                self.assertEqual(_is_mxfp8_qbmm_nk_shape(group_size, n_dim, scale_k_dim), expected)
+
+    def test_qbmm_nk_layout_opt_in_is_limited_to_decode_consumers(self):
+        cases = (
+            (False, True, False, False),
+            ("false", True, False, False),
+            ("true", True, False, True),
+            (True, False, False, False),
+            (True, True, True, False),
+        )
+        for enabled, is_consumer, is_producer, expected in cases:
+            with self.subTest(enabled=enabled, is_consumer=is_consumer, is_producer=is_producer):
+                vllm_config = create_mock_vllm_config(
+                    kv_transfer_config=SimpleNamespace(
+                        is_kv_consumer=is_consumer,
+                        is_kv_producer=is_producer,
+                    )
+                )
+                vllm_config.additional_config = {"enable_mxfp8_qbmm_nk_layout": enabled}
+                with (
+                    patch(
+                        "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config",
+                        return_value=vllm_config,
+                    ),
+                    allow_mx_weight_format(),
+                ):
+                    scheme = AscendW8A8MXFP8DynamicLinearMethod()
+                self.assertEqual(scheme.enable_mxfp8_qbmm_nk_layout, expected)
+
+    def test_qbmm_nk_layout_allows_decode_bench_connector(self):
+        vllm_config = create_mock_vllm_config(
+            kv_transfer_config=SimpleNamespace(
+                kv_connector="DecodeBenchConnector",
+                is_kv_consumer=True,
+                is_kv_producer=True,
+            )
+        )
+        vllm_config.additional_config = {"enable_mxfp8_qbmm_nk_layout": True}
+        with (
+            patch(
+                "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config",
+                return_value=vllm_config,
+            ),
+            allow_mx_weight_format(),
+        ):
+            scheme = AscendW8A8MXFP8DynamicLinearMethod()
+        self.assertTrue(scheme.enable_mxfp8_qbmm_nk_layout)
+
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8._should_trans_nz", return_value=True)
+    def test_qbmm_nk_layout_rejects_ineligible_target_layers(self, mock_should_trans_nz):
+        weight = torch.empty((6144, 3072), dtype=torch.float8_e4m3fn)
+        layer = nn.Module()
+        cases = (
+            ("eligible", True, 32, 6144, 96, 0, 0, None, True),
+            ("disabled", False, 32, 6144, 96, 0, 0, None, False),
+            ("group_size", True, 64, 6144, 96, 0, 0, None, False),
+            ("n_dim", True, 32, 3072, 96, 0, 0, None, False),
+            ("k_dim", True, 32, 6144, 64, 0, 0, None, False),
+            ("prefix_padding", True, 32, 6144, 96, 1, 0, None, False),
+            ("suffix_padding", True, 32, 6144, 96, 0, 1, None, False),
+            ("single_group", True, 32, 6144, 96, 0, 0, "_single_group_gmm_nz", False),
+            ("fused_preprocess", True, 32, 6144, 96, 0, 0, "_fused_preprocess_managed", False),
+            ("skip_nz", True, 32, 6144, 96, 0, 0, "skip_weight_nz_conversion", False),
+        )
+        for name, enabled, group_size, n_dim, scale_k_dim, prefix, suffix, attr, expected in cases:
+            with self.subTest(case=name):
+                self.scheme.enable_mxfp8_qbmm_nk_layout = enabled
+                self.scheme.group_size = group_size
+                for flag in ("_single_group_gmm_nz", "_fused_preprocess_managed", "skip_weight_nz_conversion"):
+                    if hasattr(layer, flag):
+                        delattr(layer, flag)
+                if attr is not None:
+                    setattr(layer, attr, True)
+                self.assertEqual(
+                    self.scheme._should_use_mxfp8_qbmm_nk_layout(layer, weight, n_dim, scale_k_dim, prefix, suffix),
+                    expected,
+                )
+        for flag in ("_single_group_gmm_nz", "_fused_preprocess_managed", "skip_weight_nz_conversion"):
+            if hasattr(layer, flag):
+                delattr(layer, flag)
+        mock_should_trans_nz.return_value = False
+        self.assertFalse(self.scheme._should_use_mxfp8_qbmm_nk_layout(layer, weight, 6144, 96, 0, 0))
+
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8._should_trans_nz", return_value=True)
+    @patch("torch_npu.npu_format_cast", side_effect=lambda weight, fmt, **kwargs: weight.clone())
+    def test_qbmm_nk_layout_reorders_weight_and_scale_in_place_across_reload(self, mock_cast, mock_should_trans_nz):
+        n_dim = 6144
+        k_dim = 3072
+        scale_k_dim = k_dim // self.scheme.group_size
+        weight = torch.zeros((n_dim, k_dim), dtype=torch.bfloat16)
+        weight[0, 0] = 1.0
+        weight[17, k_dim - 3] = 2.0
+        weight[n_dim - 1, k_dim - 1] = 4.0
+        weight = weight.to(torch.float8_e4m3fn)
+        scale = torch.randint(0, 255, (n_dim, scale_k_dim), dtype=torch.uint8)
+        layer = nn.Module()
+        layer.weight = nn.Parameter(weight, requires_grad=False)
+        layer.weight_scale = nn.Parameter(scale, requires_grad=False)
+        self.scheme.enable_mxfp8_qbmm_nk_layout = True
+
+        self.scheme.process_weights_after_loading(layer)
+
+        self.assertTrue(layer._mxfp8_qbmm_nk_layout)
+        self.assertFalse(layer._mxfp8_gmm_nz_layout)
+        self.assertEqual(layer.weight.shape, (k_dim, n_dim))
+        self.assertEqual(layer.weight.stride(), (1, k_dim))
+        self.assertEqual(layer.weight_scale.shape, (scale_k_dim // 2, n_dim, 2))
+        self.assertEqual(layer.weight_scale.stride(), (2, scale_k_dim, 1))
+        self.assertEqual(layer._mxfp8_weight_buf.shape, (n_dim, k_dim))
+        self.assertTrue(layer._mxfp8_weight_buf.is_contiguous())
+        self.assertTrue(layer._mxfp8_scale_buf.is_contiguous())
+        torch.testing.assert_close(layer.weight.float(), weight.T.float(), rtol=0, atol=0)
+        torch.testing.assert_close(layer.weight_scale, scale.reshape(n_dim, scale_k_dim // 2, 2).transpose(0, 1))
+        mock_cast.assert_called_once()
+        self.assertEqual(mock_cast.call_args.args[0].shape, (n_dim, k_dim))
+        self.assertEqual(mock_cast.call_args.args[1], ACL_FORMAT_FRACTAL_NZ)
+        self.assertEqual(mock_cast.call_args.kwargs, {"customize_dtype": torch.float8_e4m3fn})
+
+        weight_ptr = layer._mxfp8_weight_buf.data_ptr()
+        scale_ptr = layer._mxfp8_scale_buf.data_ptr()
+        self.scheme.restore_weights_for_rl_loading(layer)
+        new_weight = torch.zeros((n_dim, k_dim), dtype=torch.bfloat16)
+        new_weight[1, 2] = 0.5
+        new_weight = new_weight.to(torch.float8_e4m3fn)
+        new_scale = torch.randint(0, 255, scale.shape, dtype=torch.uint8)
+        layer.weight.data.copy_(new_weight)
+        layer.weight_scale.data.copy_(new_scale)
+        self.scheme.process_weights_after_loading(layer)
+
+        self.assertEqual(layer._mxfp8_weight_buf.data_ptr(), weight_ptr)
+        self.assertEqual(layer._mxfp8_scale_buf.data_ptr(), scale_ptr)
+        self.assertEqual(layer.weight.stride(), (1, k_dim))
+        self.assertEqual(layer.weight_scale.stride(), (2, scale_k_dim, 1))
+        self.assertTrue(layer._mxfp8_qbmm_nk_layout)
+        mock_cast.assert_called_once()
+        torch.testing.assert_close(layer.weight.float(), new_weight.T.float(), rtol=0, atol=0)
+        torch.testing.assert_close(layer.weight_scale, new_scale.reshape(n_dim, scale_k_dim // 2, 2).transpose(0, 1))
 
     def _prepare_pcp_o_proj(self, world_size, rank):
         layer = nn.Module()

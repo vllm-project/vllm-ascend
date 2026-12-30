@@ -29,6 +29,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dyna
 from vllm.model_executor.utils import replace_parameter
 from vllm.utils.math_utils import cdiv
 
+from vllm_ascend.ascend_config import validate_additional_config_bool
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
@@ -64,6 +65,19 @@ from ..base import (
 from ..registry import register_scheme
 
 _MIN_AVG_ROWS_PER_EXPERT = 513
+_MXFP8_NK_LAYOUT_N_DIM = 6144
+_MXFP8_NK_LAYOUT_K_DIMS = frozenset((3072, 6144, 8192, 12288))
+_MXFP8_NK_LAYOUT_GROUP_SIZE = 32
+_MXFP8_NK_LAYOUT_CONFIG_KEY = "enable_mxfp8_qbmm_nk_layout"
+
+
+def _is_mxfp8_qbmm_nk_shape(group_size: int, n_dim: int, scale_k_dim: int) -> bool:
+    """Return whether an MXFP8 weight uses a target QBMM NK-layout shape."""
+    return (
+        group_size == _MXFP8_NK_LAYOUT_GROUP_SIZE
+        and n_dim == _MXFP8_NK_LAYOUT_N_DIM
+        and scale_k_dim * group_size in _MXFP8_NK_LAYOUT_K_DIMS
+    )
 
 
 def _per_expert_nz_weights(weight: torch.Tensor) -> list[torch.Tensor]:
@@ -96,6 +110,7 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
     """
 
     quant_type: QuantType = QuantType.W8A8MXFP
+    enable_mxfp8_qbmm_nk_layout: bool = False
     model_dtype = None
     weight_switch_gather_specs = (
         WeightSwitchGatherSpec("weight"),
@@ -114,6 +129,24 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
         self.group_size = quant_description.get("group_size", 32)
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
+        additional_config = getattr(vllm_config, "additional_config", None)
+        nk_layout_enabled = isinstance(additional_config, dict) and validate_additional_config_bool(
+            additional_config.get(_MXFP8_NK_LAYOUT_CONFIG_KEY, False),
+            f"additional_config.{_MXFP8_NK_LAYOUT_CONFIG_KEY}",
+        )
+        kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+        is_decode_bench = getattr(kv_transfer_config, "kv_connector", None) == "DecodeBenchConnector"
+        is_decode_node = bool(
+            kv_transfer_config is not None
+            and (
+                is_decode_bench
+                or (
+                    getattr(kv_transfer_config, "is_kv_consumer", False)
+                    and not getattr(kv_transfer_config, "is_kv_producer", False)
+                )
+            )
+        )
+        self.enable_mxfp8_qbmm_nk_layout = is_decode_node and nk_layout_enabled
 
     def prepare_layer_for_parallel_weight_load(
         self,
@@ -278,6 +311,35 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             return kMxfp8Dynamic
         return None
 
+    def _should_use_mxfp8_qbmm_nk_layout(
+        self,
+        layer: torch.nn.Module,
+        padded_weight: torch.Tensor,
+        n_dim: int,
+        scale_k_dim: int,
+        prefix_padding: int,
+        suffix_padding: int,
+    ) -> bool:
+        """Whether a loaded MXFP8 weight benefits from an NK-NZ view.
+
+        The N=6144 window makes the CANN QBMM tiling select 32 x 192 instead of
+        24 x 256 once B is transposed. This layout is opt-in and limited to PD
+        decode consumers because the same weights may serve large prefill
+        batches in other deployments.
+        """
+        return (
+            self.enable_mxfp8_qbmm_nk_layout
+            and _is_mxfp8_qbmm_nk_shape(self.group_size, n_dim, scale_k_dim)
+            and prefix_padding == 0
+            and suffix_padding == 0
+            and padded_weight.shape == (n_dim, scale_k_dim * self.group_size)
+            and padded_weight.dtype == torch.float8_e4m3fn
+            and not getattr(layer, "_single_group_gmm_nz", False)
+            and not getattr(layer, "_fused_preprocess_managed", False)
+            and not getattr(layer, "skip_weight_nz_conversion", False)
+            and _should_trans_nz(padded_weight)
+        )
+
     def process_weights_after_loading(self, layer):
         """Process weights after loading for MXFP8 inference.
 
@@ -323,58 +385,90 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
                 value=0,
             )
 
-        n_dim, k_dim = layer.weight_scale.data.shape
+        n_dim, scale_k_dim = layer.weight_scale.data.shape
         # Shape should be padded if it cannot be divided by 2
-        if layer.weight_scale.data.shape[-1] % 2 != 0:
+        if scale_k_dim % 2 != 0:
             reshaped_scale = F.pad(layer.weight_scale.data, (0, 1), mode="constant", value=0)
-            reshaped_scale = reshaped_scale.reshape(n_dim, k_dim // 2 + 1, 2)
+            reshaped_scale = reshaped_scale.reshape(n_dim, scale_k_dim // 2 + 1, 2)
         else:
-            reshaped_scale = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)
-        target_scale = reshaped_scale.transpose(0, 1)
-
-        transposed_weight = padded_weight.transpose(0, 1).contiguous()
+            reshaped_scale = layer.weight_scale.data.reshape(n_dim, scale_k_dim // 2, 2)
+        use_nk_layout = self._should_use_mxfp8_qbmm_nk_layout(
+            layer,
+            padded_weight,
+            n_dim,
+            scale_k_dim,
+            prefix_padding,
+            suffix_padding,
+        )
+        layer._mxfp8_qbmm_nk_layout = use_nk_layout
         skip_weight_nz_conversion = getattr(layer, "skip_weight_nz_conversion", False)
         layer._mxfp8_gmm_nz_layout = (
-            getattr(layer, "_single_group_gmm_nz", False)
+            not use_nk_layout
+            and getattr(layer, "_single_group_gmm_nz", False)
             and not getattr(layer, "_fused_preprocess_managed", False)
             and not skip_weight_nz_conversion
-            and _should_trans_nz(transposed_weight)
+            and _should_trans_nz(padded_weight.transpose(0, 1).contiguous())
         )
-        if layer._mxfp8_gmm_nz_layout:
-            # Add the group dimension before casting: WeightNz GMM needs
-            # physical rank-5 NZ storage, not a view of rank-4 NZ storage.
-            transposed_weight = transposed_weight.unsqueeze(0)
-            target_scale = target_scale.unsqueeze(0)
 
-        if not hasattr(layer, "_mxfp8_weight_buf"):
-            # First call: allocate the persistent transformed buffers.
-            layer._mxfp8_weight_buf = transposed_weight
-            fused_preprocess_managed = getattr(layer, "_fused_preprocess_managed", False)
-            if not fused_preprocess_managed and not skip_weight_nz_conversion:
-                layer._mxfp8_weight_buf = maybe_trans_nz(layer._mxfp8_weight_buf, **mxfp8_nz().cast_kwargs())
-            layer._mxfp8_scale_buf = target_scale.contiguous()
+        if use_nk_layout:
+            # TODO: Remove this opt-in NK-NZ layout once CANN QBMM can use all
+            # 32 A5 Cube cores for the existing KN-NZ N=6144 layout.
+            # Keep physical [N, K] NZ storage and expose the transposed [K, N]
+            # and scale views expected by the inherited QMM path. CANN uses the
+            # strides to select transB and a 16-element N tiling alignment.
+            nk_scale = reshaped_scale.contiguous()
+            nk_weight = padded_weight.contiguous()
+            if not hasattr(layer, "_mxfp8_weight_buf"):
+                layer._mxfp8_weight_buf = maybe_trans_nz(nk_weight, **mxfp8_nz().cast_kwargs())
+                layer._mxfp8_scale_buf = nk_scale
+            else:
+                weight_buffer = layer._mxfp8_weight_buf
+                if weight_buffer.device.type == "npu":
+                    destination_format = torch_npu.get_npu_format(weight_buffer)
+                    if torch_npu.get_npu_format(nk_weight) != destination_format:
+                        nk_weight = torch_npu.npu_format_cast(nk_weight, destination_format, **mxfp8_nz().cast_kwargs())
+                weight_buffer.copy_(nk_weight)
+                layer._mxfp8_scale_buf.copy_(nk_scale)
+            layer.weight.data = layer._mxfp8_weight_buf.transpose(0, 1)
+            layer.weight_scale.data = layer._mxfp8_scale_buf.transpose(0, 1)
         else:
-            # Ordinary Linear can also own an NZ buffer. Match its physical format
-            # before copying in place to preserve the address captured by ACL graphs.
-            weight_buffer = layer._mxfp8_weight_buf
-            if weight_buffer.device.type == "npu":
-                destination_format = torch_npu.get_npu_format(weight_buffer)
-                if torch_npu.get_npu_format(transposed_weight) != destination_format:
-                    transposed_weight = torch_npu.npu_format_cast(
-                        transposed_weight, destination_format, **mxfp8_nz().cast_kwargs()
-                    )
-            elif layer._mxfp8_gmm_nz_layout:
-                transposed_weight = maybe_trans_nz(transposed_weight, **mxfp8_nz().cast_kwargs())
-            weight_buffer.copy_(transposed_weight)
-            layer._mxfp8_scale_buf.copy_(target_scale.contiguous())
+            target_scale = reshaped_scale.transpose(0, 1)
+            transposed_weight = padded_weight.transpose(0, 1).contiguous()
+            if layer._mxfp8_gmm_nz_layout:
+                # Add the group dimension before casting: WeightNz GMM needs
+                # physical rank-5 NZ storage, not a view of rank-4 NZ storage.
+                transposed_weight = transposed_weight.unsqueeze(0)
+                target_scale = target_scale.unsqueeze(0)
+
+            if not hasattr(layer, "_mxfp8_weight_buf"):
+                # First call: allocate the persistent transformed buffers.
+                layer._mxfp8_weight_buf = transposed_weight
+                fused_preprocess_managed = getattr(layer, "_fused_preprocess_managed", False)
+                if not fused_preprocess_managed and not skip_weight_nz_conversion:
+                    layer._mxfp8_weight_buf = maybe_trans_nz(layer._mxfp8_weight_buf, **mxfp8_nz().cast_kwargs())
+                layer._mxfp8_scale_buf = target_scale.contiguous()
+            else:
+                # Ordinary Linear can also own an NZ buffer. Match its physical format
+                # before copying in place to preserve the address captured by ACL graphs.
+                weight_buffer = layer._mxfp8_weight_buf
+                if weight_buffer.device.type == "npu":
+                    destination_format = torch_npu.get_npu_format(weight_buffer)
+                    if torch_npu.get_npu_format(transposed_weight) != destination_format:
+                        transposed_weight = torch_npu.npu_format_cast(
+                            transposed_weight, destination_format, **mxfp8_nz().cast_kwargs()
+                        )
+                elif layer._mxfp8_gmm_nz_layout:
+                    transposed_weight = maybe_trans_nz(transposed_weight, **mxfp8_nz().cast_kwargs())
+                weight_buffer.copy_(transposed_weight)
+                layer._mxfp8_scale_buf.copy_(target_scale.contiguous())
+
+            layer.weight.data = layer._mxfp8_weight_buf
+            layer.weight_scale.data = layer._mxfp8_scale_buf
 
         # V3 keeps views of the original ND storage. Ordinary QMM still uses NZ.
         if hasattr(layer, "agmm_v3_weight"):
             layer.agmm_v3_weight = padded_weight.t()
             layer.agmm_v3_scale = reshaped_scale
-
-        layer.weight.data = layer._mxfp8_weight_buf
-        layer.weight_scale.data = layer._mxfp8_scale_buf
 
         # Mark post-load processing complete
         layer._already_called_process_weights_after_loading = True
@@ -424,6 +518,7 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         # MXFP8 packs pairs of scales, padding the last pair for odd group counts.
         groups = layer._mxfp8_original_shapes["weight_scale"][1]
         layer.weight_scale.data = scale.transpose(0, 1).flatten(1)[:, :groups].contiguous()
+        layer._mxfp8_qbmm_nk_layout = False
 
         # Allow post-load processing after the next weight load
         layer._already_called_process_weights_after_loading = False
