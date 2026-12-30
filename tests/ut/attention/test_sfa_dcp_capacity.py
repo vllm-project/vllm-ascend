@@ -6,10 +6,10 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.ascend_config import AscendFusionConfig
 from vllm_ascend.attention.context_parallel.common_cp import DCPMetadataBuilderMixin
 from vllm_ascend.attention.context_parallel.generic_dcp import _validate_initial_dcp_kv_interleave
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
@@ -33,13 +33,14 @@ def _config(max_len, interleave):
             cp_kv_cache_interleave_size=interleave,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=30, max_num_batched_tokens=120),
-        model_config=SimpleNamespace(max_model_len=max_len, hf_text_config=SimpleNamespace()),
+        model_config=SimpleNamespace(max_model_len=max_len, hf_text_config=SimpleNamespace(index_topk=2048)),
         speculative_config=SimpleNamespace(num_speculative_tokens=3),
     )
 
 
-def _create_attention_group(spec, config, indexer):
+def _create_attention_group(spec, config):
     # Exercise the real upstream factory, including its kernel-size spec copy.
+    indexer = isinstance(spec, AscendSFAIndexerCacheSpec)
     cls = AscendSFAIndexerMetadataBuilder if indexer else AscendSFADCPMetadataBuilder
     backend = SimpleNamespace(
         get_builder_cls=lambda: cls,
@@ -56,17 +57,11 @@ def _create_attention_group(spec, config, indexer):
     with (
         patch.object(DCPMetadataBuilderMixin, "__init__", init_base),
         patch("vllm_ascend.attention.context_parallel.sfa_cp.is_dcp_enabled", return_value=True),
-        patch("vllm_ascend.attention.indexer.enable_sfa_dcp_sharded_indexer", return_value=True),
-        patch(
-            "vllm_ascend.attention.indexer.get_ascend_config",
-            return_value=SimpleNamespace(ascend_fusion_config=AscendFusionConfig()),
-        ),
     ):
-        kwargs = {}
-        from vllm.v1.kv_cache_interface import KVCacheGroup
-
-        kwargs["kv_cache_group"] = KVCacheGroup.from_layers(make_layer_cache_configs({"layer": spec}))
-        group.create_metadata_builders(config, torch.device("cpu"), kernel_block_size=128, **kwargs)
+        kv_cache_group = KVCacheGroup.from_layers(make_layer_cache_configs({"layer": spec}))
+        group.create_metadata_builders(
+            config, torch.device("cpu"), kernel_block_size=128, kv_cache_group=kv_cache_group
+        )
     return group
 
 
@@ -74,10 +69,8 @@ def _create_attention_group(spec, config, indexer):
 @pytest.mark.parametrize("max_len", [135807, 135808, 135809, 135811, 140000])
 def test_dcp_factory_preserves_complete_physical_pages(physical_size, max_len):
     config = _config(max_len, physical_size)
-    indexer = False
-    spec_cls = AscendMLAAttentionSpec
-    spec = spec_cls(block_size=physical_size, num_kv_heads=1, head_size=128, dtype=torch.uint8)
-    group = _create_attention_group(spec, config, indexer)
+    spec = AscendMLAAttentionSpec(block_size=physical_size, num_kv_heads=1, head_size=128, dtype=torch.uint8)
+    group = _create_attention_group(spec, config)
     builder = group.get_metadata_builder()
     physical_cols = spec.max_num_blocks_per_req(config, max_len)
     split = physical_size // 128
@@ -111,14 +104,16 @@ def test_dcp_factory_preserves_complete_physical_pages(physical_size, max_len):
 
 
 @pytest.mark.parametrize("physical_size", [128, 768, 1536])
-def test_indexer_builder_uses_owner_local_metadata_without_replica_buffers(physical_size):
+def test_indexer_builder_uses_owner_local_pages(physical_size):
     config = _config(140000, physical_size)
     spec = AscendSFAIndexerCacheSpec(block_size=physical_size, num_kv_heads=1, head_size=128, dtype=torch.uint8)
-    builder = _create_attention_group(spec, config, indexer=True).get_metadata_builder()
+    group = _create_attention_group(spec, config)
+    builder = group.get_metadata_builder()
     assert builder.use_sharded_dcp
     assert builder.kernel_block_size == 128
-    assert not hasattr(builder, "replicated_col_idx_buf")
-    assert not hasattr(builder, "_dcp_block_table_buffers")
+    blocks = group.map_to_kernel_block_table(torch.tensor([[2]], dtype=torch.int32))
+    split = physical_size // 128
+    assert blocks.tolist() == [list(range(2 * split, 3 * split))]
 
 
 @pytest.mark.parametrize("spec_cls", [AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec])
@@ -135,7 +130,7 @@ def test_kernel_spec_copy_keeps_manager_size_without_mutating_original(spec_cls)
 def test_report_boundary_and_attention_prefill_view_addresses():
     config = _config(140000, 768)
     spec = AscendMLAAttentionSpec(block_size=768, num_kv_heads=1, head_size=128, dtype=torch.uint8)
-    builder = _create_attention_group(spec, config, False).get_metadata_builder()
+    builder = _create_attention_group(spec, config).get_metadata_builder()
     assert builder.max_local_block_table_cols == 138
     # 135807 + four verify tokens crosses local token 17536 (column 137).
     local = torch.arange(138, dtype=torch.int32).view(1, -1) + 6
@@ -167,7 +162,7 @@ def test_wider_table_is_packed_with_operator_row_stride():
 def test_dcp_builder_refreshes_captured_local_block_table():
     config = _config(140000, 768)
     spec = AscendMLAAttentionSpec(block_size=768, num_kv_heads=1, head_size=128, dtype=torch.uint8)
-    builder = _create_attention_group(spec, config, False).get_metadata_builder()
+    builder = _create_attention_group(spec, config).get_metadata_builder()
     backing = torch.arange(2 * 144, dtype=torch.int32).reshape(2, 144)
     captured = builder._get_dcp_local_block_table(backing, 2)
     other = backing.clone()
@@ -181,6 +176,23 @@ def test_dcp_builder_refreshes_captured_local_block_table():
     assert current.stride() == (138, 1)
 
 
+@pytest.mark.parametrize(
+    "dcp,features,sharded",
+    [
+        (1, {"index_topk": 2048}, False),
+        (2, {"index_topk": 2048}, True),
+        (4, {"index_topk": 2048, "index_kpool": 8}, False),
+        (4, {"index_topk": 2048, "compress_ratios": [4]}, False),
+        (4, {}, False),
+    ],
+)
+def test_dcp_shards_only_lightning_indexer(dcp, features, sharded):
+    config = _config(140000, 768)
+    config.parallel_config.decode_context_parallel_size = dcp
+    config.model_config.hf_text_config = SimpleNamespace(**features)
+    assert enable_sfa_dcp_sharded_indexer(config) is sharded
+
+
 @pytest.mark.parametrize("interleave", [1, 128, 768])
 def test_kimi_k31_dcp_uses_final_physical_interleave(interleave):
     config = _config(140000, interleave)
@@ -192,6 +204,6 @@ def test_kimi_k31_dcp_uses_final_physical_interleave(interleave):
     assert config.parallel_config.cp_kv_cache_interleave_size == 768
     assert enable_sfa_dcp_sharded_indexer(config)
     spec = AscendMLAAttentionSpec(block_size=768, num_kv_heads=1, head_size=128, dtype=torch.uint8)
-    builder = _create_attention_group(spec, config, False).get_metadata_builder()
+    builder = _create_attention_group(spec, config).get_metadata_builder()
     assert builder.cp_kv_cache_interleave_size == 768
     assert builder.max_local_block_table_cols == 138

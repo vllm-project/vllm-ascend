@@ -7,18 +7,21 @@ from unittest.mock import Mock
 
 import msgspec
 import pytest
+import torch
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake import test_push_sending
-from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import make_attention_spec, make_group
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import (
+    make_group,
+    make_sfa_indexer_spec,
+)
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.test_push_sending import (
     drive,
     multi_cache_remote,
     remote_metadata,
     target_params,
 )
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import push_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
 
@@ -26,8 +29,9 @@ worker = test_push_sending.worker
 
 
 def configure(worker, monkeypatch, dcp=2, tp=2, interleave=4, local_scale=1, remote_scale=1, pcp=1):
-    spec = Mock(spec=push_worker.MLAAttentionSpec, dcp_sharded=True, sliding_window=None, is_circular=False)
-    worker.kv_cache_specs = [spec]
+    worker.kv_cache_specs = [
+        push_worker.MLAAttentionSpec(block_size=4 * local_scale, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    ]
     local = worker.transfer_metadata
     local.layer_block_sizes[:] = [4 * local_scale]
     local.block_size_scales[:] = [[local_scale]]
@@ -71,16 +75,8 @@ def test_chunked_write_matches_token_oracle(
     worker, monkeypatch, dcp, tp, interleave, local_scale, remote_scale, prefix, cache_kind
 ):
     remote = configure(worker, monkeypatch, dcp, tp, interleave, local_scale, remote_scale)
-    if cache_kind != "mla":
-        worker.kv_cache_specs = [
-            Mock(
-                spec=AscendSFAIndexerCacheSpec,
-                dcp_sharded=True,
-                sliding_window=None,
-                is_circular=False,
-                indexer_cp_size=1,
-            )
-        ]
+    if cache_kind == "sharded_indexer":
+        worker.kv_cache_specs = [make_sfa_indexer_spec(block_size=4 * local_scale)]
     source = (ctypes.c_ubyte * 256)(*([255] * 256))
     targets = [(ctypes.c_ubyte * 256)(*([255] * 256)) for _ in range(tp)]
     for token in range(32):
@@ -186,40 +182,29 @@ def test_mamba_dcp_rejects_noninteger_tp_ratio_before_write(worker, monkeypatch,
     assert all("integer ratio" in call.args[1] for call in worker._send_done.call_args_list)
 
 
-@pytest.mark.parametrize("kind", ["swa", "circular", "sharded_indexer"])
+@pytest.mark.parametrize("kind", ["swa", "circular-mla", "circular-indexer"])
 def test_effective_dcp_depends_on_cache_layout(worker, monkeypatch, kind):
     remote = configure(worker, monkeypatch)
-    spec_type = {
-        "swa": push_worker.SlidingWindowMLASpec,
-        "circular": push_worker.MLAAttentionSpec,
-        "sharded_indexer": AscendSFAIndexerCacheSpec,
-    }[kind]
-    worker.kv_cache_specs = [
-        Mock(
-            spec=spec_type,
-            dcp_sharded=kind != "swa",
-            indexer_cp_size=1,
-        )
-    ]
-    if kind == "circular":
-        worker.dcp_size = 2
-        worker.kv_cache_config.kv_cache_groups[0] = make_group(
-            replace(make_attention_spec(4), dcp_sharded=True), CircularBufferManager.config()
-        )
-    remote.metadata_by_pp_rank[0].dcp_sharded[:] = [kind != "swa"]
-    remote.metadata_by_pp_rank[0].layer_dcp_sizes[:] = [2 if kind == "sharded_indexer" else 1]
-    assert worker._get_layer_dcp_sizes("model.layers.0.attn", remote, (0, 0, 0)) == (
-        1,
-        2 if kind == "sharded_indexer" else 1,
-    )
+    worker.dcp_size = 2
+    if kind == "swa":
+        spec = Mock(spec=push_worker.SlidingWindowMLASpec, dcp_sharded=False)
+    else:
+        spec = make_sfa_indexer_spec(4) if kind == "circular-indexer" else worker.kv_cache_specs[0]
+        worker.kv_cache_config.kv_cache_groups[0] = make_group(spec, CircularBufferManager.config())
+    worker.kv_cache_specs = [spec]
+    remote.metadata_by_pp_rank[0].dcp_sharded[:] = [spec.dcp_sharded]
+    remote.metadata_by_pp_rank[0].layer_dcp_sizes[:] = [1]
+    assert worker._get_layer_dcp_sizes("model.layers.0.attn", remote, (0, 0, 0)) == (1, 1)
 
 
 @pytest.mark.parametrize("p_sharded,d_sharded", [(False, False), (False, True), (True, False), (True, True)])
 @pytest.mark.parametrize("p_dcp,d_dcp", [(1, 4), (2, 4), (4, 2)])
-def test_dcp_sharding_flags_are_independent(worker, monkeypatch, p_sharded, d_sharded, p_dcp, d_dcp):
+@pytest.mark.parametrize("indexer", [False, True], ids=["mla", "indexer"])
+def test_dcp_sharding_flags_are_independent(worker, monkeypatch, p_sharded, d_sharded, p_dcp, d_dcp, indexer):
     remote = configure(worker, monkeypatch, dcp=d_dcp, tp=4)
     worker.dcp_size = p_dcp
-    worker.kv_cache_specs[0].dcp_sharded = p_sharded
+    spec = make_sfa_indexer_spec(4) if indexer else worker.kv_cache_specs[0]
+    worker.kv_cache_specs = [replace(spec, dcp_sharded=p_sharded)]
     remote.metadata_by_pp_rank[0].dcp_sharded[:] = [d_sharded]
     remote.metadata_by_pp_rank[0].layer_dcp_sizes[:] = [d_dcp if d_sharded else 1]
     assert worker._get_layer_dcp_sizes("model.layers.0.attn", remote, (0, 0, 0)) == (

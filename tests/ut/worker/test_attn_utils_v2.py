@@ -3037,17 +3037,16 @@ def test_v2_sparse_offload_marks_main_mla_cache_host_resident(monkeypatch):
 
 @pytest.mark.parametrize("hybrid_backing", [False, True])
 @pytest.mark.parametrize(
-    "dtype,scale_dim,scale_dtype,dcp_size",
+    "dtype,scale_dim,scale_dtype",
     [
-        (torch.int8, 1, torch.float16, 1),
-        (torch.bfloat16, 0, torch.float16, 1),
-        (torch.float8_e4m3fn, 1, torch.float32, 1),
-        (torch.float8_e4m3fn, 1, torch.float32, 8),
+        (torch.int8, 1, torch.float16),
+        (torch.bfloat16, 0, torch.float16),
+        (torch.float8_e4m3fn, 1, torch.float32),
     ],
 )
 @pytest.mark.parametrize("kernel_parts", [1, 2])
 def test_sfa_indexer_allocates_and_reshapes_scale_views(
-    monkeypatch, hybrid_backing, dtype, scale_dim, scale_dtype, dcp_size, kernel_parts
+    monkeypatch, hybrid_backing, dtype, scale_dim, scale_dtype, kernel_parts
 ):
     layer_name = "model.layers.0.self_attn.indexer.k_cache"
     spec = AscendSFAIndexerCacheSpec(

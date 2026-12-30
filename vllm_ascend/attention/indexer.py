@@ -1,6 +1,6 @@
 from collections.abc import Callable, Hashable
 from contextlib import contextmanager
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from importlib.util import find_spec
 from typing import Any
 
@@ -36,7 +36,6 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
-    _index_select_kv_blocks,
     as_byte_view,
     build_sfa_dcp_compact_kv_metadata,
     get_sfa_dcp_local_block_table,
@@ -239,6 +238,36 @@ class AscendSFAIndexerMetadata:
     qli_inputs: QLIMetadata | None = None
     # Temporary full-history read addresses; persistent cache writes stay sharded.
     kv_gather_block_ids: torch.Tensor | None = None
+    # Sequential layers in this cache group share storage for one prefill step.
+    gather_history: Callable | None = field(default=None, init=False, repr=False, compare=False)
+
+
+def _make_indexer_history_gather(cache: tuple[torch.Tensor, ...], block_ids: torch.Tensor):
+    """Allocate once per metadata group. Only the layer's source cache changes."""
+    group = get_dcp_group()
+    pages = block_ids.numel()
+    blocks = tuple(as_byte_view(t).new_empty((pages, *t.shape[1:])) for t in cache)
+    # Keep a single plane in its wire dtype. Pack K and scale by page for one collective.
+    parts = tuple(t.view(torch.int8).flatten(1) for t in blocks) if len(blocks) > 1 else ()
+    widths = [part.size(1) for part in parts]
+    send = parts[0].new_empty((pages, sum(widths))) if parts else blocks[0]
+    recv = send.new_empty((group.world_size * pages, *send.shape[1:])) if group.world_size > 1 else send
+
+    if parts:
+        # QLI reads the packed page stride directly for both K and scale.
+        views = tuple(t.view(src.dtype).view(-1, *src.shape[1:]) for t, src in zip(recv.split(widths, dim=1), cache))
+    else:
+        views = (recv.view(cache[0].dtype),)
+
+    def gather(layer_cache: tuple[torch.Tensor, ...]):
+        for src, dst in zip(layer_cache, blocks, strict=True):
+            torch.index_select(as_byte_view(src), 0, block_ids, out=dst)
+        if parts:
+            torch.cat(parts, dim=1, out=send)
+        _, handle = all_gather_async(send, group, output=recv)
+        return views, handle
+
+    return gather
 
 
 class AscendSFAIndexerCache(DeepseekV32IndexerCache):
@@ -1189,15 +1218,13 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             return None
 
         kv_cache = self.k_cache.kv_cache
-        handles = []
-        if indexer_metadata.kv_gather_block_ids is not None:
-            gathered_cache = []
-            for cache in kv_cache:
-                blocks = _index_select_kv_blocks(cache, indexer_metadata.kv_gather_block_ids)
-                gathered, handle = all_gather_async(as_byte_view(blocks), get_dcp_group())
-                gathered_cache.append(gathered.view(cache.dtype))
-                handles.append(handle)
-            kv_cache = tuple(gathered_cache)
+        block_ids = indexer_metadata.kv_gather_block_ids
+        history_handle = None
+        # All ranks join, even those without local queries.
+        if block_ids is not None and block_ids.numel():
+            if indexer_metadata.gather_history is None:
+                indexer_metadata.gather_history = _make_indexer_history_gather(kv_cache, block_ids)
+            kv_cache, history_handle = indexer_metadata.gather_history(kv_cache)
 
         if indexer_metadata.num_actual_tokens > 0:
             assert self.wk_weights_proj is not None
@@ -1216,19 +1243,16 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             else:
                 q_li, q_li_scale, q_li_shape_ori = q_result
 
-        # Q/weight projections do not read the gathered cache. Join the
-        # collectives only before top-k consumes it, allowing these projections
-        # to overlap communication. Empty PCP receivers must still join.
-        for handle in handles:
-            if handle is not None:
-                handle.wait()
+        # Q and weight projections can overlap the history gather.
+        if history_handle is not None:
+            history_handle.wait()
         if indexer_metadata.num_actual_tokens == 0:
             return None
 
         topk_selector = getattr(indexer_metadata, "topk_selector", None)
         if topk_selector is not None:
             return topk_selector(q_li, weights, self, indexer_metadata, q_li_scale)
-        if self._sharded_dcp and indexer_metadata.kv_gather_block_ids is None:
+        if self._sharded_dcp and block_ids is None:
             from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
 
             rows = q_li_shape_ori[0] if q_li_shape_ori is not None else q_li.shape[0]

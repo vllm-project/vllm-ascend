@@ -384,9 +384,8 @@ def test_glm_mla_draft_with_split_blocks_and_sharded_indexer(flashmla):
     assert nope.is_contiguous() and rope.is_contiguous()
 
     key, scale = caches["indexer.0"]
-    expected_pages = 3 * 2
-    assert key.shape == (expected_pages, 128, 1, 128)
-    assert scale.shape == (expected_pages, 128, 1, 1)
+    assert key.shape == (6, 128, 1, 128)
+    assert scale.shape == (6, 128, 1, 1)
     assert key.is_contiguous() and scale.is_contiguous()
     assert scale.data_ptr() == key.data_ptr() + key.nbytes
 

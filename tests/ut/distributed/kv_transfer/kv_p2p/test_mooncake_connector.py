@@ -5056,6 +5056,9 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                         self.assertNotIn("remote_block_ids_replicate_k", receive)
 
     def test_sfa_decode_only_dcp_maps_global_blocks_to_each_rank(self):
+        def kernel_blocks(pages):
+            return [tuple([page * scale + k for page in pages for k in range(scale)] for scale in (2, 8))]
+
         for rank, remote_pcp_size in ((rank, pcp) for rank in range(8) for pcp in (1, 2)):
             for prompt_blocks, prefix_blocks in ((1, 0), (17, 0), (17, 9)):
                 with self.subTest(rank=rank, pcp=remote_pcp_size, prompt=prompt_blocks, prefix=prefix_blocks):
@@ -5088,20 +5091,8 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                     ports, local_ids, remote_ids = worker._get_kv_split_metadata("r", cast(ReqMeta, meta))
                     selected = [g for g in range(prefix_blocks, prompt_blocks) if g % 8 == rank]
                     self.assertEqual(ports, [[30000 + remote_pcp_size - 1]])
-                    # Both caches follow the same DCP ownership. Their kernel
-                    # page widths differ, so expand each transfer group separately.
-                    self.assertEqual(
-                        local_ids,
-                        [
-                            tuple(
-                                [scale * (20 + g // 8) + k for g in selected for k in range(scale)] for scale in (2, 8)
-                            )
-                        ],
-                    )
-                    self.assertEqual(
-                        remote_ids,
-                        [tuple([scale * (100 + g) + k for g in selected for k in range(scale)] for scale in (2, 8))],
-                    )
+                    self.assertEqual(local_ids, kernel_blocks([20 + g // 8 for g in selected]))
+                    self.assertEqual(remote_ids, kernel_blocks([100 + g for g in selected]))
 
 
 @pytest.mark.parametrize("payload", ["tokens", "embeds", "missing"])

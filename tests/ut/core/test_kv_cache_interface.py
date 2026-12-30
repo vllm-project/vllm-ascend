@@ -61,14 +61,17 @@ def test_mixed_mla_indexer_specs_are_not_uniform(indexer_first):
 
 @pytest.mark.parametrize("block_size", [128, 768])
 @pytest.mark.parametrize(
-    "dtype,head_size,scale_dim,scale_dtype",
+    "dtype,head_size,scale_dim,scale_dtype,row_bytes",
     [
-        (torch.bfloat16, 128, 0, torch.int8),
-        (torch.int8, 128, 1, torch.float16),
-        (torch.uint8, 64, 4, torch.float8_e8m0fnu),
+        (torch.bfloat16, 128, 0, torch.int8, 256),
+        (torch.int8, 128, 1, torch.float16, 130),
+        (torch.float8_e4m3fn, 128, 1, torch.float32, 132),
+        (torch.uint8, 64, 4, torch.float8_e8m0fnu, 68),
     ],
 )
-def test_indexer_layout_strides_cover_local_keys_and_scales(block_size, dtype, head_size, scale_dim, scale_dtype):
+def test_indexer_layout_strides_cover_local_keys_and_scales(
+    block_size, dtype, head_size, scale_dim, scale_dtype, row_bytes
+):
     spec = AscendSFAIndexerCacheSpec(
         block_size=block_size,
         num_kv_heads=1,
@@ -79,8 +82,9 @@ def test_indexer_layout_strides_cover_local_keys_and_scales(block_size, dtype, h
     )
     num_blocks = 3
     layer_stride, block_stride, *_ = compute_layout_strides(spec, num_blocks, 2, KVCacheLayout.LBNHC)
-    assert block_stride == spec.page_size_bytes
-    assert layer_stride == num_blocks * spec.page_size_bytes
+    assert spec.state_content_size_bytes == row_bytes
+    assert block_stride == spec.page_size_bytes == block_size * row_bytes
+    assert layer_stride == num_blocks * block_stride
     assert spec.unpadded_page_size_bytes == spec.page_size_bytes
 
 
