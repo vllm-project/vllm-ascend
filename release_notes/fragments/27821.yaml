@@ -1,0 +1,7 @@
+pr: 27821
+entries:
+  - category: bugfix
+    text: >-
+      Fixed NaN outputs in Kimi Delta Attention (KDA) when the key dimension
+      is not a power of two. KDA could also return incorrect results for
+      large batches with more than 2^31 elements in the attention state.
