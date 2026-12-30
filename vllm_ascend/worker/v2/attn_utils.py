@@ -1499,6 +1499,7 @@ _UNIFIED_KV_CACHE_MODEL_TYPES = (
     "glm5_next_text",
     "glm_loop_text",
     "glm_moe_dsa",
+    "hy_v4",
     "hy_v4_flash",
     "hy_v4_flash_vl",
     "inkling2",

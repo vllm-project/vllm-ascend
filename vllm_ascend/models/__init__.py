@@ -37,6 +37,8 @@ def register_model():
             "Mistral5ForCausalLM", "vllm_ascend.models.mistral5.model:AscendMistral5NanoForCausalLM"
         )
 
+    ModelRegistry.register_model("HYV4ForCausalLM", "vllm_ascend.models.hy_v4.model:AscendHYV4ForCausalLM")
+
     # Both upstream HY4 architecture names need the Ascend cache/Engram adapter.
     # String registrations keep model imports lazy in non-worker processes.
     ModelRegistry.register_model(
