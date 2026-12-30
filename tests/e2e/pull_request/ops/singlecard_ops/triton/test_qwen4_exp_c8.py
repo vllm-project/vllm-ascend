@@ -32,6 +32,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (  # noqa: E402
     qsa_compress_groups_with_ratio,
     qsa_store_key_position_rows,
 )
+from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_decode_prepare import qsa_c8_decode_prepare  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_idx_k_compress import qsa_indexer_prepare  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_main_kv import qsa_c8_main_prepare  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_query  # noqa: E402
@@ -594,3 +595,156 @@ def test_mxfp8_indexer_prepare_and_state_commit(n: int, h: int) -> None:
     assert torch.equal(comp_act.view(torch.uint8), comp_ref.view(torch.uint8)) and torch.equal(scale_act, scale_ref)
     assert torch.equal(raw_act, raw_ref) and torch.equal(rope_act, rope_ref)
     assert torch.equal(qli_act[0].view(torch.uint8), qc.view(torch.uint8)) and torch.equal(qli_act[1], qs.squeeze(-1))
+
+
+@_REQUIRES_INT8_C8
+@pytest.mark.parametrize("qlen", [1, 2])
+@pytest.mark.parametrize("kv_layout", ["LBNHC", "LBHNC"])
+@torch.inference_mode()
+def test_qsa_c8_decode_prepare_matches_four_kernel_chain(qlen: int, kv_layout: str) -> None:
+    """Verify single-kernel qsa_c8_decode_prepare matches the 4-kernel C8 Decode chain bit-for-bit."""
+    init_device_properties_triton()
+    nq, nkv, niq, hdim, idim, rdim, ratio, state_sz = 16, 2, 4, 256, 128, 64, 4, 6
+    bs = 16
+    live = bs * qlen
+    total = live + 4
+    q_sz, kv_sz = nq * hdim, nkv * hdim
+    main_w = 2 * (q_sz + kv_sz)
+    gen = torch.Generator(device="cpu").manual_seed(4026 + qlen + (1 if kv_layout == "LBHNC" else 0))
+
+    proj = torch.randn(total, main_w + (niq + 1) * idim, generator=gen, dtype=torch.bfloat16).npu()
+    pos = torch.randint(0, 256, (3, total), generator=gen, dtype=torch.int64).npu()
+    ang = torch.randn(512, 32, generator=gen)
+    cos_sin = torch.cat([ang.cos(), ang.sin()], dim=-1).bfloat16().npu()
+    q_w, k_w = [(torch.randn(hdim, generator=gen, dtype=torch.bfloat16) * 0.1).npu() for _ in range(2)]
+    iq_w, ik_w = [(torch.randn(idim, generator=gen, dtype=torch.bfloat16) * 0.1).npu() for _ in range(2)]
+    v_scale = (torch.rand(nkv, hdim, generator=gen, dtype=torch.float32) * 0.4 + 0.1).npu()
+
+    req_starts = [r * qlen for r in range(bs + 1)]
+    cstarts = [100 + r for r in range(bs)]
+    lpos_cpu, t2r_cpu, raw_slots_cpu, comp_slots_cpu, k_work_list = [], [], [], [], []
+    next_c = 0
+    for r, cs in enumerate(cstarts):
+        w = 0
+        for i in range(qlen):
+            lp = cs + i
+            lpos_cpu.append(lp)
+            t2r_cpu.append(r)
+            raw_slots_cpu.append(r * state_sz + (lp % state_sz))
+            if (lp + 1) % ratio == 0:
+                comp_slots_cpu.append(next_c)
+                k_work_list.append([r, w])
+                next_c, w = next_c + 1, w + 1
+            else:
+                comp_slots_cpu.append(-1)
+        if w == 0:
+            k_work_list.append([r, 0])
+
+    main_slots = torch.arange(live, dtype=torch.int64, device="npu")
+    lpos = torch.tensor(lpos_cpu, dtype=torch.int64, device="npu")
+    t2r = torch.tensor(t2r_cpu, dtype=torch.int32, device="npu")
+    qsl = torch.tensor(req_starts, dtype=torch.int32, device="npu")
+    st_tbl = torch.arange(bs, dtype=torch.int32, device="npu").unsqueeze(1)
+    rslots = torch.tensor(raw_slots_cpu, dtype=torch.int64, device="npu")
+    cslots = torch.tensor(comp_slots_cpu, dtype=torch.int64, device="npu")
+    k_work = torch.tensor(k_work_list, dtype=torch.int32, device="npu")
+
+    kv_shape = (2, 128, nkv, hdim) if kv_layout == "LBNHC" else (2, nkv, 128, hdim)
+    kc_ref, vc_ref = [torch.zeros(kv_shape, dtype=torch.int8, device="npu") for _ in range(2)]
+    ks_ref = torch.zeros(2, nkv, 128, 1, dtype=torch.float32, device="npu")
+    kc_act, vc_act, ks_act = kc_ref.clone(), vc_ref.clone(), ks_ref.clone()
+    raw_ref = torch.randn(bs, state_sz, 1, idim, generator=gen, dtype=torch.bfloat16).npu()
+    rope_ref = torch.randint(0, 64, (bs, state_sz, 1, 3), generator=gen, dtype=torch.int64).npu()
+    raw_act, rope_act = raw_ref.clone(), rope_ref.clone()
+    comp_ref = torch.zeros(2, 32, 1, 132, dtype=torch.int8, device="npu")
+    comp_act = torch.zeros_like(comp_ref)
+    gate_ref = torch.empty(total, q_sz, dtype=torch.bfloat16, device="npu")
+    gate_act = torch.empty_like(gate_ref)
+
+    _, _, c8_q_ref = qsa_c8_main_prepare(
+        proj,
+        positions=pos,
+        cos_sin=cos_sin,
+        q_weight=q_w,
+        k_weight=k_w,
+        gate_output=gate_ref,
+        num_live_tokens=live,
+        num_q_heads=nq,
+        num_kv_heads=nkv,
+        head_size=hdim,
+        main_eps=1e-6,
+        rope_dim=rdim,
+        write_bf16_qkv=False,
+        fuse_main_c8_query=True,
+        main_key_cache=kc_ref,
+        main_value_cache=vc_ref,
+        main_key_scale_cache=ks_ref,
+        main_v_scale=v_scale,
+        main_slot_mapping=main_slots,
+    )
+    qli_ref = qsa_indexer_prepare(
+        proj[:, main_w:],
+        positions=pos,
+        cos_sin=cos_sin,
+        index_q_weight=iq_w,
+        index_k_weight=ik_w,
+        compressor_state_cache=raw_ref,
+        rope_position_cache=rope_ref,
+        compressor_state_table=st_tbl,
+        raw_slots=rslots,
+        query_start_loc=qsl,
+        logical_positions=lpos,
+        compressed_slots=cslots,
+        k_work_metadata=k_work,
+        compressed_cache=comp_ref,
+        num_live_tokens=live,
+        index_num_q_heads=niq,
+        index_head_size=idim,
+        index_q_eps=1e-6,
+        index_k_eps=1e-6,
+        rope_dim=rdim,
+        fuse_qli_query=True,
+    )
+    c8_q_act, qli_act = qsa_c8_decode_prepare(
+        proj,
+        proj[:, main_w:],
+        positions=pos,
+        cos_sin=cos_sin,
+        q_weight=q_w,
+        k_weight=k_w,
+        index_q_weight=iq_w,
+        index_k_weight=ik_w,
+        gate_output=gate_act,
+        main_key_cache=kc_act,
+        main_value_cache=vc_act,
+        main_key_scale_cache=ks_act,
+        main_v_scale=v_scale,
+        main_slot_mapping=main_slots,
+        compressor_state_cache=raw_act,
+        rope_position_cache=rope_act,
+        compressor_state_table=st_tbl,
+        raw_slots=rslots,
+        query_start_loc=qsl,
+        logical_positions=lpos,
+        compressed_slots=cslots,
+        token_to_req=t2r,
+        compressed_cache=comp_act,
+        num_live_tokens=live,
+        num_q_heads=nq,
+        num_kv_heads=nkv,
+        head_size=hdim,
+        index_num_q_heads=niq,
+        index_head_size=idim,
+        main_eps=1e-6,
+        index_q_eps=1e-6,
+        index_k_eps=1e-6,
+        rope_dim=rdim,
+        fuse_qli_query=True,
+    )
+    assert c8_q_ref is not None and qli_ref is not None and qli_act is not None
+    assert torch.equal(gate_act, gate_ref)
+    assert all(torch.equal(a, b) for a, b in zip(c8_q_act, c8_q_ref))
+    assert torch.equal(kc_act, kc_ref) and torch.equal(vc_act, vc_ref) and torch.equal(ks_act, ks_ref)
+    assert all(torch.equal(a, b) for a, b in zip(qli_act, qli_ref))
+    assert torch.equal(raw_act, raw_ref) and torch.equal(rope_act, rope_ref)
+    assert torch.equal(comp_act, comp_ref)
