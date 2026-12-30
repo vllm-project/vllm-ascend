@@ -365,6 +365,7 @@ def pull_layout(cls=_HiSparsePullThread):
         nhd_layers=(),
         block_lens=[[4, 2]],
         block_strides=[[4, 2]],
+        kv_transforms={},
         metadata_by_pcp_rank={0: NS(metadata_by_tp_rank={0: peer})},
     )
     return thread, remote
@@ -571,7 +572,7 @@ def test_pull_reorders_split_page_before_bucket_completes(
     peer = remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
     peer.kv_caches_base_addr = [[first.ctypes.data, second.ctypes.data]]
     peer.local_ip, peer.te_rpc_port = "127.0.0.1", 9000
-    thread.local_metadata = NS(local_ip="127.0.0.1")
+    thread.local_metadata = NS(local_ip="127.0.0.1", kv_transforms={})
     thread.tp_rank = 0
     blocks = [0, 1, 0] if duplicate_page else [0, 1]
     fail_read = bool(qsa_heads and duplicate_page)
