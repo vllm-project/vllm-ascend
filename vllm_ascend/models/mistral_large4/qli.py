@@ -35,17 +35,18 @@ class MistralQLIMetadataBuilder(AscendSFAIndexerMetadataBuilder):
         graph_mode = vllm_config.compilation_config.cudagraph_mode
         buffers = self._qli_metadata_buffers
         self._prefill_hook = None
+        # PCP already shards the query rows across ranks. Keep PCP4 and PCP8
+        # on the native indexer path; only PCP2 uses the additional TP split.
+        pcp_size = parallel.prefill_context_parallel_size
         if (
             parallel.tensor_parallel_size in _TP_SIZES
-            and parallel.prefill_context_parallel_size in (1, 2)
+            and pcp_size in (1, 2)
             and parallel.decode_context_parallel_size == 1
             and graph_mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY)
             and buffers is not None
             and buffers.config == _QLI_CONFIG
         ):
-            self._prefill_hook = partial(
-                self._partition_prefill, get_tp_group(), parallel.prefill_context_parallel_size
-            )
+            self._prefill_hook = partial(self._partition_prefill, get_tp_group(), pcp_size == 2)
 
     def _build(self, common_attn_metadata, buffer_key, use_cached_rope, copy_rope, **kwargs):
         metadata = super()._build(common_attn_metadata, buffer_key, use_cached_rope, copy_rope, **kwargs)
@@ -53,7 +54,7 @@ class MistralQLIMetadataBuilder(AscendSFAIndexerMetadataBuilder):
             self._prefill_hook(common_attn_metadata, metadata)
         return metadata
 
-    def _partition_prefill(self, group, pcp_size, common, metadata):
+    def _partition_prefill(self, group, use_pcp, common, metadata):
         tokens = common.num_actual_tokens
         tp_size = group.world_size
         if (
@@ -61,10 +62,11 @@ class MistralQLIMetadataBuilder(AscendSFAIndexerMetadataBuilder):
             or tokens != common.num_input_tokens
             or tokens % tp_size
             or metadata.num_decode_tokens
+            or metadata.pcp_partitioned != use_pcp
         ):
             return
 
-        if pcp_size == 2:
+        if use_pcp:
             pcp_context = common.pcp_context
             if (
                 pcp_context is None
@@ -80,7 +82,8 @@ class MistralQLIMetadataBuilder(AscendSFAIndexerMetadataBuilder):
         qli_inputs = cast(QLIMetadata, metadata.qli_inputs)
         rows = tokens // tp_size
         rank = group.rank_in_group
-        ranks_per_segment = tp_size // pcp_size
+        # DualChunkSwap produces two local segments regardless of PCP group size.
+        ranks_per_segment = tp_size // common.num_reqs
         segment, rank_in_segment = divmod(rank, ranks_per_segment)
         # Each PCP segment has its own causal KV end and block-table row.
         query_ends = qli_inputs.query_start_loc.new_full((1,), rows)
