@@ -53,10 +53,6 @@ from ..base import (
 )
 from ..registry import register_scheme
 
-# Rows per npu_dynamic_quant call when quantizing an online LM head copy;
-# bounds temporary NPU allocations for large vocabulary shards.
-_LM_HEAD_QUANT_CHUNK_ROWS = 4096
-
 
 def scale_from_float_to_int64(scale):
     """Convert float32 scale to int64 representation."""
@@ -183,18 +179,9 @@ class AscendW8A8DynamicLmHeadMethod(AscendW8A8DynamicLinearMethod):
         return super().get_perchannel_param(output_size, torch.float32)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        weight = layer.weight.data
-        quantized_weight = torch.empty_like(weight, dtype=torch.int8)
-        weight_scale = torch.empty(weight.shape[0], device=weight.device, dtype=torch.float32)
-        # Bound temporary NPU allocations for large vocabulary shards.
-        for start in range(0, weight.shape[0], _LM_HEAD_QUANT_CHUNK_ROWS):
-            end = min(start + _LM_HEAD_QUANT_CHUNK_ROWS, weight.shape[0])
-            quantized_chunk, scale = torch_npu.npu_dynamic_quant(weight[start:end].contiguous(), dst_type=torch.int8)
-            quantized_weight[start:end].copy_(quantized_chunk)
-            weight_scale[start:end].copy_(scale)
-        layer.weight.data = quantized_weight
-        del weight, quantized_weight
-        layer.weight_scale.data = weight_scale
+        layer.weight.data, layer.weight_scale.data = torch_npu.npu_dynamic_quant(
+            layer.weight.data.contiguous(), dst_type=torch.int8
+        )
         layer.weight_offset.data.zero_()
         super().process_weights_after_loading(layer)
 
