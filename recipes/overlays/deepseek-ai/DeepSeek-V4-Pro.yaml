@@ -530,22 +530,27 @@ presets:
       transcription.
 
       Transcribed from tutorial §5.2 (Multi-Node PD Separation Deployment,
-      910B series tab). Differences against the tutorial commands: the
-      --served-model-name dsv4 rename is omitted (page curls use the
-      variant model_id), matching the recipe family treatment. The tutorial
-      deploys Mooncake and the PD proxy outside the engine commands. This
-      lane uses MooncakeHybridConnector per the tutorial. Note that the
-      tutorial §5.1 910B tab currently shows the w4a8-mtp checkpoint for the
-      co-located lane, while this PD lane (and the co-located preset above)
-      documents the 0813-w4a8 checkpoint. The 950DT presets below use the
-      original 0813 checkpoint.
+      910B series tab). Both the four Prefill and four Decode commands retain
+      `--served-model-name dsv4` from the shared W4A8 variant, so requests
+      should set `"model": "dsv4"`; confirm the served name via the
+      Router's `/v1/models` endpoint. The tutorial deploys Mooncake and the
+      PD proxy outside the engine commands. This lane uses
+      MooncakeHybridConnector per the tutorial. Note that the tutorial §5.1
+      910B tab currently shows the w4a8-mtp checkpoint for the co-located
+      lane, while this PD lane (and the co-located preset above) documents
+      the 0813-w4a8 checkpoint. The 950DT presets below use the original
+      0813 checkpoint.
 
       ### Startup order
 
       Fill the rendered $PREFILL_NODE_n / $DECODE_NODE_n / $IFACE_NAME /
-      $ROUTER_PORT addresses, start the four Prefill ranks and then the four
-      Decode ranks, and finally run the Ascend Router proxy command on the
-      proxy node; verify /health on every rank before sending requests.
+      $PREFILL_DP_RPC_PORT / $DECODE_DP_RPC_PORT / $ROUTER_PORT placeholders.
+      For each pool, pick an available RPC port on its first node that is
+      reachable from all other nodes in that pool and use the same value on
+      all four ranks. Start the four Prefill ranks first, then start the
+      four Decode ranks. Verify `:8001/health` succeeds on all four Prefill
+      ranks and `:8002/health` succeeds on all four Decode ranks before
+      starting the Ascend Router proxy command on the proxy node.
 
       Each Prefill node (P0–P3) serves HTTP on 8001. Each Decode node (D0–D3) serves HTTP on 8002. No rank is
       headless. Check `/health` on every listed endpoint. In the proxy shell, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` before starting the Ascend proxy on `$ROUTER_PORT`.
