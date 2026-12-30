@@ -9,22 +9,12 @@ address the NPU gather kernel reads, so an offloaded table needs neither an H2D
 copy nor a host-side gather.
 """
 
-import array
-import contextlib
 import ctypes
 import logging
 import mmap
-import os
-import platform
-import select
-import socket
-import tempfile
-import threading
-import uuid
-from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 from multiprocessing import shared_memory
-from time import monotonic, perf_counter, sleep
+from time import monotonic
 from typing import cast
 from unittest.mock import patch
 
@@ -355,316 +345,14 @@ def gather_dequantize_host_uva(
     return output
 
 
-_THP_2M = 2 * (1 << 20)
-_MAP_FIXED = 0x10
-_MADV_HUGEPAGE = getattr(mmap, "MADV_HUGEPAGE", 14)
-_MPOL_INTERLEAVE = 3
-# Linux __NR_mbind differs between x86_64 and asm-generic (aarch64).
-_SYS_MBIND_BY_ARCH: dict[str, int] = {
-    "x86_64": 237,
-    "AMD64": 237,
-    "aarch64": 235,
-    "arm64": 235,
-}
-_MEMFD_PAYLOAD_PREFIX = "memfd:"
-_PREFAULT_MAX_WORKERS = 32
-_FD_ACCEPT_TIMEOUT_S = 120.0
-_FD_CONNECT_TIMEOUT_S = 30.0
-
-
-@cache
-def _libc_mmap() -> ctypes.CDLL:
-    """Load libc mmap/munmap/madvise/memset/syscall entry points for 2 MiB-aligned memfd mapping."""
-    libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    libc.mmap.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int64,
-    ]
-    libc.mmap.restype = ctypes.c_void_p
-    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-    libc.munmap.restype = ctypes.c_int
-    libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
-    libc.madvise.restype = ctypes.c_int
-    libc.memset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
-    libc.memset.restype = ctypes.c_void_p
-    libc.syscall.restype = ctypes.c_long
-    return libc
-
-
-def _numa_online_mask() -> int:
-    """Return a bitmask of online NUMA nodes (capped to nodes 0..62 for 64-bit mbind)."""
-    try:
-        with open("/sys/devices/system/node/online", encoding="utf-8") as handle:
-            raw = handle.read().strip()
-        mask = 0
-        for part in raw.split(","):
-            part = part.strip()
-            if "-" in part:
-                start_s, end_s = part.split("-", 1)
-                for node in range(int(start_s), int(end_s) + 1):
-                    if 0 <= node < 63:
-                        mask |= 1 << node
-            elif part.isdigit():
-                node = int(part)
-                if 0 <= node < 63:
-                    mask |= 1 << node
-        return mask or 1
-    except (OSError, ValueError):
-        return 1
-
-
-def _mbind_interleave(addr: int, size: int) -> None:
-    """Best-effort NUMA interleave across online nodes to avoid single-node THP exhaustion."""
-    mask_val = _numa_online_mask()
-    if mask_val == 0 or (mask_val & (mask_val - 1)) == 0:
-        return
-    sys_mbind = _SYS_MBIND_BY_ARCH.get(platform.machine())
-    if sys_mbind is None:
-        return
-    try:
-        nodemask = ctypes.c_ulong(mask_val)
-        rc = _libc_mmap().syscall(
-            ctypes.c_long(sys_mbind),
-            ctypes.c_void_p(addr),
-            ctypes.c_ulong(size),
-            ctypes.c_int(_MPOL_INTERLEAVE),
-            ctypes.byref(nodemask),
-            ctypes.c_ulong(64),
-            ctypes.c_uint(0),
-        )
-        if rc != 0:
-            err = ctypes.get_errno()
-            logger.debug("mbind(MPOL_INTERLEAVE, mask=0x%x) skipped: %s", mask_val, os.strerror(err))
-    except OSError as exc:
-        logger.debug("mbind(MPOL_INTERLEAVE) skipped: %s", exc)
-
-
-def _map_memfd_2m_aligned(fd: int, map_size: int) -> tuple[int, int]:
-    """Map ``fd`` at a 2 MiB-aligned virtual address with ``MADV_HUGEPAGE``.
-
-    Reserves ``map_size + 2 MiB``, maps ``fd`` via ``MAP_FIXED`` at the aligned
-    base, and unmaps any leading or trailing slack so only the aligned mapping
-    remains in the process address space.
-    """
-    if map_size <= 0:
-        raise ValueError(f"map_size must be positive, got {map_size}")
-    page_size = mmap.PAGESIZE
-    mapped_size = ((map_size + page_size - 1) // page_size) * page_size
-    libc = _libc_mmap()
-    raw_size = mapped_size + _THP_2M
-    raw = libc.mmap(None, raw_size, 0, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, -1, 0)
-    if raw is None or raw == ctypes.c_void_p(-1).value:
-        err = ctypes.get_errno()
-        raise OSError(err, f"anonymous mmap reserve failed size={raw_size}: {os.strerror(err)}")
-    raw_addr = int(raw)
-    aligned = (raw_addr + _THP_2M - 1) & ~(_THP_2M - 1)
-    ptr = libc.mmap(
-        ctypes.c_void_p(aligned),
-        mapped_size,
-        mmap.PROT_READ | mmap.PROT_WRITE,
-        mmap.MAP_SHARED | _MAP_FIXED,
-        fd,
-        0,
-    )
-    if ptr != aligned:
-        err = ctypes.get_errno()
-        libc.munmap(ctypes.c_void_p(raw_addr), raw_size)
-        raise OSError(err, f"MAP_FIXED memfd mmap failed size={mapped_size}: {os.strerror(err)}")
-    head_slack = aligned - raw_addr
-    if head_slack > 0:
-        libc.munmap(ctypes.c_void_p(raw_addr), head_slack)
-    tail_addr = aligned + mapped_size
-    tail_slack = (raw_addr + raw_size) - tail_addr
-    if tail_slack > 0:
-        libc.munmap(ctypes.c_void_p(tail_addr), tail_slack)
-    if libc.madvise(ctypes.c_void_p(aligned), mapped_size, _MADV_HUGEPAGE) != 0:
-        err = ctypes.get_errno()
-        logger.warning("madvise(MADV_HUGEPAGE) failed for memfd Engram: %s", os.strerror(err))
-    return aligned, mapped_size
-
-
-def _prefault_parallel(addr: int, size: int, workers: int | None = None) -> None:
-    """Pre-fault one byte per 2 MiB page across worker threads before CANN registration."""
-    if size <= 0:
-        return
-    num_pages = (size + _THP_2M - 1) // _THP_2M
-    max_workers = workers if workers is not None else min(_PREFAULT_MAX_WORKERS, max(1, os.cpu_count() or 8))
-    n_workers = max(1, min(max_workers, num_pages))
-    libc_memset = _libc_mmap().memset
-
-    def _touch_pages(page_range: tuple[int, int]) -> None:
-        start_page, end_page = page_range
-        for page_idx in range(start_page, end_page):
-            # Call libc.memset via CDLL (instead of ctypes.memset) so worker
-            # threads release the GIL and fault writable THP folios and local
-            # PTEs concurrently while preserving the zero-initialized memfd.
-            libc_memset(addr + page_idx * _THP_2M, 0, 1)
-
-    if n_workers == 1:
-        _touch_pages((0, num_pages))
-        return
-
-    base, extra = divmod(num_pages, n_workers)
-    ranges: list[tuple[int, int]] = []
-    cursor = 0
-    for idx in range(n_workers):
-        count = base + (1 if idx < extra else 0)
-        ranges.append((cursor, cursor + count))
-        cursor += count
-    with ThreadPoolExecutor(max_workers=n_workers) as executor:
-        list(executor.map(_touch_pages, ranges))
-
-
-def _send_fd(sock: socket.socket, fd: int) -> None:
-    """Send a single file descriptor over a Unix domain socket via ``SCM_RIGHTS``."""
-    sock.sendmsg([b"x"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
-
-
-def _recv_fd(sock: socket.socket) -> int:
-    """Receive a single file descriptor over a Unix domain socket via ``SCM_RIGHTS``."""
-    fds = array.array("i")
-    _, ancdata, _, _ = sock.recvmsg(1, socket.CMSG_SPACE(fds.itemsize))
-    for cmsg_level, cmsg_type, cmsg_data in ancdata:
-        if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
-            fds.frombytes(cmsg_data[: len(cmsg_data) - (len(cmsg_data) % fds.itemsize)])
-    if not fds:
-        raise RuntimeError("SCM_RIGHTS received no file descriptor")
-    for extra_fd in fds[1:]:
-        with contextlib.suppress(OSError):
-            os.close(extra_fd)
-    return int(fds[0])
-
-
-def _memfd_socket_path(sock_id: str) -> str:
-    """Resolve a short Unix domain socket path for ``sock_id`` within the ``sun_path`` limit."""
-    candidate = os.path.join(tempfile.gettempdir(), f"{sock_id}.sock")
-    if len(os.fsencode(candidate)) <= 100:
-        return candidate
-    return os.path.join("/tmp", f"{sock_id}.sock")
-
-
-def _recv_fd_from_socket(sock_path: str, timeout_s: float = _FD_CONNECT_TIMEOUT_S) -> int:
-    """Connect to the leader's Unix socket with bounded retries and receive the shared memfd."""
-    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    client.settimeout(_FD_ACCEPT_TIMEOUT_S)
-    try:
-        deadline = perf_counter() + timeout_s
-        while True:
-            try:
-                client.connect(sock_path)
-                break
-            except (BlockingIOError, ConnectionRefusedError, FileNotFoundError, OSError):
-                if perf_counter() >= deadline:
-                    raise
-                sleep(0.01)
-        return _recv_fd(client)
-    finally:
-        client.close()
-
-
-class _MemfdServer:
-    """Serve a leader's memfd over a local Unix socket until all peers finish attaching."""
-
-    def __init__(self, fd: int, sock_path: str, backlog: int) -> None:
-        self._fd = fd
-        self._sock_path = sock_path
-        self._closed = False
-        self._srv: socket.socket | None = None
-        self._wakeup_r: socket.socket | None = None
-        self._wakeup_w: socket.socket | None = None
-        self._thread: threading.Thread | None = None
-        try:
-            if os.path.exists(sock_path):
-                os.unlink(sock_path)
-            self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self._srv.bind(sock_path)
-            os.chmod(sock_path, 0o600)
-            self._srv.listen(max(backlog, 16))
-            self._wakeup_r, self._wakeup_w = socket.socketpair()
-            self._thread = threading.Thread(target=self._serve, name="engram-memfd-server", daemon=True)
-            self._thread.start()
-        except Exception:
-            self.close()
-            raise
-
-    def _serve(self) -> None:
-        assert self._srv is not None and self._wakeup_r is not None
-        while True:
-            try:
-                readable, _, _ = select.select([self._srv, self._wakeup_r], [], [])
-            except (OSError, ValueError):
-                break
-            if self._wakeup_r in readable:
-                break
-            if self._srv in readable:
-                try:
-                    conn, _ = self._srv.accept()
-                except OSError:
-                    break
-                try:
-                    conn.settimeout(_FD_ACCEPT_TIMEOUT_S)
-                    _send_fd(conn, self._fd)
-                except OSError as exc:
-                    logger.debug("Engram memfd FD send failed: %s", exc)
-                finally:
-                    conn.close()
-
-    def close(self) -> None:
-        """Stop accepting connections, close sockets, and remove the temp socket file."""
-        if self._closed:
-            return
-        self._closed = True
-        if self._wakeup_w is not None:
-            with contextlib.suppress(OSError):
-                self._wakeup_w.send(b"x")
-        if self._thread is not None:
-            self._thread.join(timeout=5.0)
-            self._thread = None
-        for sock in (self._srv, self._wakeup_r, self._wakeup_w):
-            if sock is not None:
-                with contextlib.suppress(OSError):
-                    sock.close()
-        self._srv = None
-        self._wakeup_r = None
-        self._wakeup_w = None
-        if os.path.exists(self._sock_path):
-            try:
-                os.unlink(self._sock_path)
-            except OSError as exc:
-                logger.warning("Engram memfd socket unlink failed: %s", exc)
-
-
-def _can_use_memfd(size: int) -> bool:
-    """Use memfd + 2 MiB THP mapping for buffers at least one huge page in size."""
-    return (
-        size >= _THP_2M and hasattr(os, "memfd_create") and hasattr(socket, "AF_UNIX") and hasattr(socket, "SCM_RIGHTS")
-    )
-
-
-def _memfd_map_size(size: int) -> int:
-    """Round a memfd mapping size up to a 2 MiB multiple for full THP coverage."""
-    return ((max(size, 1) + _THP_2M - 1) // _THP_2M) * _THP_2M
-
-
 class SharedUvaBuffer:
     """One host range mapped and registered by every rank of a local group.
 
-    For multi-MiB tables on Linux, the leader allocates an anonymous ``memfd``,
-    maps it at a 2 MiB-aligned virtual address with ``MADV_HUGEPAGE``, and
-    shares the file descriptor via ``SCM_RIGHTS`` over a local Unix socket;
-    every rank then applies best-effort NUMA interleave and pre-faults its
-    mapping in parallel before ``aclrtHostRegisterV2``.
-    This avoids ``/dev/shm`` tmpfs quotas and accelerates ``aclrtHostRegisterV2``.
-    Sub-2 MiB tables and environments where ``memfd_create`` or Unix FD passing
-    is unavailable fall back to ``multiprocessing.shared_memory.SharedMemory``.
+    The leader creates the SharedMemory segment; every rank registers its own
+    mapping with CANN. The leader unlinks it after all ranks have attached.
     """
 
     def __init__(self, shape, dtype, device, group, buffer_name, module, *, checkpoint_layer_id: int | None = None):
-        """Allocate or attach the shared host buffer and register it with CANN."""
         self.lib = _host_library()
         self.group = group
         rows = int(shape[0])
@@ -672,11 +360,6 @@ class SharedUvaBuffer:
         self.row_bytes = row_elements * torch.empty((), dtype=dtype).element_size()
         size = rows * self.row_bytes
         self.shm = None
-        self._memfd: int | None = None
-        self._mmap_addr: int = 0
-        self._mmap_size: int = 0
-        self._mmap_buf = None
-        self._fd_server: _MemfdServer | None = None
         self.tensor = None
         self.ptrs = None
         self.pointer = ctypes.c_void_p()
@@ -685,7 +368,15 @@ class SharedUvaBuffer:
         leader = dist.get_global_rank(cpu_group, 0)
         payload: list[str | None] = [None]
         if group.rank_in_group == 0:
-            payload = [self._create_leader_backing(size, buffer_name, checkpoint_layer_id, group.world_size)]
+            try:
+                self.shm = shared_memory.SharedMemory(create=True, size=size)
+                payload = [self.shm.name]
+            except Exception as exc:  # noqa: BLE001 - reported to the group
+                if self.shm is not None:
+                    self.shm.unlink()
+                    self.shm.close()
+                    self.shm = None
+                payload = [f"ERROR: {type(exc).__name__}: {exc}"]
         try:
             dist.broadcast_object_list(payload, src=leader, group=cpu_group)
             name = payload[0]
@@ -696,39 +387,22 @@ class SharedUvaBuffer:
             raise
 
         error = None
-        use_memfd = name.startswith(_MEMFD_PAYLOAD_PREFIX)
         try:
-            if use_memfd:
-                map_size = _memfd_map_size(size)
-                if self._memfd is None:
-                    sock_id = name.removeprefix(_MEMFD_PAYLOAD_PREFIX)
-                    self._memfd = _recv_fd_from_socket(_memfd_socket_path(sock_id))
-                    self._mmap_addr, self._mmap_size = _map_memfd_2m_aligned(self._memfd, map_size)
-                # Apply NUMA interleave and pre-fault on every rank so physical
-                # THP folios interleave regardless of which rank faults first
-                # and follower PTEs are populated before aclrtHostRegisterV2.
-                _mbind_interleave(self._mmap_addr, map_size)
-                _prefault_parallel(self._mmap_addr, map_size)
-                address_of_mapping = ctypes.c_void_p(self._mmap_addr)
-                backing_desc = "backend=memfd"
-            else:
-                if self.shm is None:
-                    # Python 3.12 tracks attachments as owners. Match vLLM's
-                    # SharedMemory attach path so only the creator unlinks it.
-                    with patch("multiprocessing.resource_tracker.register", lambda *args, **kwargs: None):
-                        self.shm = shared_memory.SharedMemory(name=name)
-                assert self.shm.size >= size
-                address_of_mapping = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(self.shm.buf)))
-                _madvise_hugepage(self.shm, size)
-                backing_desc = f"shm={name}"
-
+            if self.shm is None:
+                # Python 3.12 tracks attachments as owners. Match vLLM's
+                # SharedMemory attach path so only the creator unlinks it.
+                with patch("multiprocessing.resource_tracker.register", lambda *args, **kwargs: None):
+                    self.shm = shared_memory.SharedMemory(name=name)
+            assert self.shm.size >= size
+            address_of_mapping = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(self.shm.buf)))
+            _madvise_hugepage(self.shm, size)
             flags = DeviceOperator.host_register_flags()
             reporting_error = ""
             log_registration = checkpoint_layer_id is not None and logger.isEnabledFor(logging.INFO)
             if log_registration:
                 rank = dist.get_global_rank(cpu_group, group.rank_in_group)
                 table = buffer_name.removeprefix("_").removesuffix("_uva")
-                registration = f"rank={rank} layer={checkpoint_layer_id} table={table} bytes={size} {backing_desc}"
+                registration = f"rank={rank} layer={checkpoint_layer_id} table={table} bytes={size} shm={name}"
                 logger.info("Shared Engram registration start %s", registration)
                 started = monotonic()
             rc = self.lib.aclrtHostRegisterV2(address_of_mapping, size, flags)
@@ -749,12 +423,7 @@ class SharedUvaBuffer:
             rc = self.lib.aclrtHostGetDevicePointer(self.pointer, ctypes.byref(address), 0)
             if rc:
                 raise RuntimeError(f"aclrtHostGetDevicePointer failed: rc={rc}")
-            if use_memfd:
-                self._mmap_buf = (ctypes.c_char * size).from_address(self._mmap_addr)
-                self.tensor = torch.frombuffer(self._mmap_buf, dtype=dtype, count=rows * row_elements).reshape(shape)
-            else:
-                assert self.shm is not None
-                self.tensor = torch.frombuffer(self.shm.buf, dtype=dtype, count=rows * row_elements).reshape(shape)
+            self.tensor = torch.frombuffer(self.shm.buf, dtype=dtype, count=rows * row_elements).reshape(shape)
             self.ptrs = torch.tensor(
                 [address.value + start * self.row_bytes for start in range(0, rows, CHUNK_ROWS)],
                 dtype=torch.int64,
@@ -787,55 +456,6 @@ class SharedUvaBuffer:
         if group.rank_in_group == 0:
             self._unlink()
 
-    def _create_leader_backing(
-        self, size: int, buffer_name: str, checkpoint_layer_id: int | None, world_size: int
-    ) -> str:
-        """Create the leader's shared backing, preferring memfd THP with SharedMemory fallback."""
-        if _can_use_memfd(size):
-            try:
-                return self._create_memfd_backing(size, buffer_name, checkpoint_layer_id, world_size)
-            except (OSError, AttributeError) as exc:
-                logger.warning("Engram memfd THP backing unavailable (%s); falling back to SharedMemory", exc)
-                self._release_memfd_resources()
-        try:
-            self.shm = shared_memory.SharedMemory(create=True, size=size)
-            return self.shm.name
-        except Exception as exc:  # noqa: BLE001 - reported to the group
-            if self.shm is not None:
-                self.shm.unlink()
-                self.shm.close()
-                self.shm = None
-            return f"ERROR: {type(exc).__name__}: {exc}"
-
-    def _create_memfd_backing(
-        self, size: int, buffer_name: str, checkpoint_layer_id: int | None, world_size: int
-    ) -> str:
-        """Allocate, 2 MiB-align, and expose a memfd for local peers."""
-        map_size = _memfd_map_size(size)
-        table = buffer_name.removeprefix("_").removesuffix("_uva")
-        fd = os.memfd_create(f"engram_l{checkpoint_layer_id}_{table}"[:64], 0)
-        self._memfd = fd
-        os.ftruncate(fd, map_size)
-        self._mmap_addr, self._mmap_size = _map_memfd_2m_aligned(fd, map_size)
-        sock_id = f"engram_{os.getpid()}_{uuid.uuid4().hex[:12]}"
-        self._fd_server = _MemfdServer(fd, _memfd_socket_path(sock_id), backlog=max(world_size * 4, 16))
-        return f"{_MEMFD_PAYLOAD_PREFIX}{sock_id}"
-
-    def _release_memfd_resources(self) -> None:
-        """Release any memfd server, mapping, and file descriptor owned by this buffer."""
-        if self._fd_server is not None:
-            self._fd_server.close()
-            self._fd_server = None
-        self._mmap_buf = None
-        if self._mmap_addr:
-            _libc_mmap().munmap(ctypes.c_void_p(self._mmap_addr), self._mmap_size)
-            self._mmap_addr = 0
-            self._mmap_size = 0
-        if self._memfd is not None:
-            with contextlib.suppress(OSError):
-                os.close(self._memfd)
-            self._memfd = None
-
     def _rollback_initialization(self, initialization_error: BaseException) -> None:
         # Unlink before close() clears the leader's handle. When a collective
         # fails, there is no working group to coordinate further cleanup.
@@ -848,9 +468,6 @@ class SharedUvaBuffer:
             raise HostUvaBufferCleanupError(self, initialization_error, cleanup_error) from cleanup_error
 
     def _unlink(self) -> None:
-        if self._fd_server is not None:
-            self._fd_server.close()
-            self._fd_server = None
         try:
             shm = self.shm
             if shm is not None:
@@ -878,7 +495,6 @@ class SharedUvaBuffer:
         self.pointer = ctypes.c_void_p()
         self.tensor = None
         self.ptrs = None
-        self._release_memfd_resources()
         if self.shm is not None:
             self.shm.close()
             self.shm = None

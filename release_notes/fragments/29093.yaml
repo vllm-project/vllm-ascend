@@ -2,10 +2,9 @@ pr: 29093
 entries:
   - category: performance
     text: >-
-      DeepSeek-V4.1 host-offloaded Engram tables now share multi-MiB host
-      memory through 2 MiB THP-aligned anonymous memory instead of `/dev/shm`
-      and load native MXFP8 checkpoints directly into host memory with parallel
-      reads. Deployments using Engram CPU offload no longer require large
-      `/dev/shm` tmpfs mounts and benefit from faster cold-boot host
-      registration and table loading, with automatic fallback when unavailable.
+      DeepSeek-V4.1 host-offloaded MXFP8 Engram embedding tables now load
+      native safetensors codes and E8M0 scales directly into host memory via
+      bounded multi-threaded `libc.pread` with best-effort `POSIX_FADV_DONTNEED`,
+      accelerating cold-boot table loading while falling back automatically to
+      `safe_open` when unavailable.
     model: DeepSeek-V4.1
