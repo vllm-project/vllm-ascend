@@ -119,9 +119,6 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
 )
-from vllm_ascend.distributed.pp_transport.pp_util import (
-    make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
-)
 from vllm_ascend.models.common.ops.fused_norm_quant import (
     is_fused_add_norm_quant_enabled,
     maybe_fused_add_norm_quant,
@@ -176,6 +173,9 @@ from vllm_ascend.utils import (
     get_ascend_device_type,
     is_rl_weight_update_enabled,
     maybe_trans_nz,
+)
+from vllm_ascend.worker.v2.pp_transport import (
+    make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
 
 _FP8_E4M3_MAX = 448.0
