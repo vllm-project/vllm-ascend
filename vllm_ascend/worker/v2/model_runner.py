@@ -136,7 +136,7 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
-from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_compilation
+from vllm_ascend.worker.utils import capture_prefill_tails, defer_grouped_kv_cache_copies, disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_state,
@@ -221,6 +221,7 @@ class NPUModelRunner(GPUModelRunner):
         state_cls = get_runner_model_state_cls(vllm_config)
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
+        self._cow_prefill_tails: dict[tuple[str, int], dict[int, int]] | None = None
         self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] = {}
         # Adaptive verification uses this flag to apply FIA-specific query
         # boundary and sequence length padding during FULL graph execution.
@@ -586,6 +587,7 @@ class NPUModelRunner(GPUModelRunner):
         kv_cache_config: KVCacheConfig,
         kv_cache_allocation_context: AbstractContextManager | None = None,
     ) -> None:
+        self._cow_prefill_tails = None
         self._cow_page_views = {}
         # Match V1's physical buffer plan without mutating the scheduler's
         # logical cache configuration. Allocation must honor zero-stride aliases.
@@ -739,6 +741,7 @@ class NPUModelRunner(GPUModelRunner):
     def shutdown(self) -> None:
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 
+        self._cow_prefill_tails = None
         expert_offload.shutdown(self)
         cow_page_views = getattr(self, "_cow_page_views", None)
         if cow_page_views is not None:
@@ -1028,16 +1031,32 @@ class NPUModelRunner(GPUModelRunner):
                 self.max_num_tokens = global_tokens
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        # Consume once, even on failure, an empty step or a skipped request.
+        previous = getattr(self, "_cow_prefill_tails", None)
+        self._cow_prefill_tails = None
         if not scheduler_output.kv_cache_block_copies:
-            return super().update_requests(scheduler_output)
-        with defer_grouped_kv_cache_copies(
-            scheduler_output,
-            getattr(self, "kv_cache_config", None),
-            getattr(self, "kv_caches_by_layer", None),
-            getattr(self, "replayssm_block_copy_tensors", None),
-            getattr(self, "_cow_page_views", None),
-        ):
             super().update_requests(scheduler_output)
+        else:
+            with defer_grouped_kv_cache_copies(
+                scheduler_output,
+                getattr(self, "kv_cache_config", None),
+                getattr(self, "kv_caches_by_layer", None),
+                getattr(self, "replayssm_block_copy_tensors", None),
+                getattr(self, "_cow_page_views", None),
+                getattr(self, "kv_caches", None),
+                previous,
+            ):
+                super().update_requests(scheduler_output)
+        if getattr(scheduler_output, "scheduled_new_reqs", None):
+            config = getattr(self, "vllm_config", None)
+            if (
+                config is not None
+                and config.kv_transfer_config is None
+                and config.parallel_config.pipeline_parallel_size == 1
+                and config.scheduler_config.scheduler_cls is None
+                and self.kv_cache_config is not None
+            ):
+                self._cow_prefill_tails = capture_prefill_tails(scheduler_output, self.kv_cache_config)
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)

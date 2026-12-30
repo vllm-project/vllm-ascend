@@ -539,3 +539,338 @@ def test_grouped_copy_refreshes_views_when_component_changes(grouped_copy_runner
     assert torch.equal(conv_state[2], conv_state[0])
     assert torch.equal(new_ssm_state[2], new_ssm_state[0])
     assert (old_ssm_state[2] == -1).all()
+
+
+@pytest.mark.parametrize("unknown_first", [False, True])
+def test_mixed_copy_keeps_full_pages_for_unowned_blocks(grouped_copy_runner, monkeypatch, unknown_first):
+    from vllm_ascend.worker import utils
+
+    runner = grouped_copy_runner
+    main = runner.kv_caches_by_layer["attention"]
+    state = main[:, 1:4]
+    runner.kv_caches_by_layer["gdn"] = (state, None)
+    extra = main.clone() + 100
+    runner.kv_caches = [main, state, extra]
+    copies = [KVCacheBlockCopy(0, 2), KVCacheBlockCopy(1, 3)]
+    if unknown_first:
+        copies.reverse()
+    output = _make_grouped_copy_output(copies, cached_tables=[None, ([2], [])])
+    seen: list[int] = []
+    copy_pages = utils._copy_disjoint_kv_pages
+
+    def track(blocks, items):
+        assert output.kv_cache_block_copies is copies
+        seen.extend(item.dst_block_id for item in items)
+        copy_pages(blocks, items)
+
+    def prepare_requests(self, out):
+        assert out.kv_cache_block_copies is None
+        main[2:].zero_()
+        extra[2:].zero_()
+
+    monkeypatch.setattr(upstream.GPUModelRunner, "update_requests", prepare_requests)
+    monkeypatch.setattr(utils, "_copy_disjoint_kv_pages", track)
+    runner.update_requests(output)
+    assert output.kv_cache_block_copies is copies
+    assert seen == ([3, 3, 2] if unknown_first else [2, 3, 3])
+    assert torch.equal(state[2], state[0])
+    assert main[2, 0] == 0 and not main[2, 4:].any() and not extra[2].any()
+    assert torch.equal(main[3], main[1]) and torch.equal(extra[3], extra[1])
+
+
+@pytest.mark.parametrize("layout", ["shifted", "different-pitch", "absent", "not-on-device"])
+def test_mixed_copy_cannot_prove_layout(grouped_copy_runner, monkeypatch, layout):
+    runner = grouped_copy_runner
+    data = torch.arange(12)
+    if layout == "shifted":
+        runner.kv_caches = [data[:4], data[1:5]]
+    elif layout == "different-pitch":
+        runner.kv_caches = [data[::3], data[:8:2]]
+    elif layout == "not-on-device":
+        runner.kv_caches = [data[:4]]
+    if layout in ("shifted", "different-pitch"):
+        runner.kv_caches_by_layer["gdn"] = runner.kv_caches[0]
+    copies = [KVCacheBlockCopy(0, 2), KVCacheBlockCopy(1, 3)]
+    output = _make_grouped_copy_output(copies, new_tables=[([2], [])])
+
+    def prepare_requests(self, out):
+        assert out.kv_cache_block_copies is copies
+
+    monkeypatch.setattr(upstream.GPUModelRunner, "update_requests", prepare_requests)
+    runner.update_requests(output)
+    assert not runner._cow_page_views
+
+
+@pytest.mark.parametrize("strides", [(8, 0, 1), (8, 1, 1)])
+def test_mixed_copy_uses_parent_when_state_has_internal_overlap(grouped_copy_runner, monkeypatch, strides):
+    runner = grouped_copy_runner
+    main = torch.arange(32).reshape(4, 8)
+    state = main.as_strided((4, 2, 2), strides, storage_offset=1)
+    runner.kv_caches_by_layer["gdn"] = state
+    runner.kv_caches = [state, main]
+    copies = [KVCacheBlockCopy(0, 2), KVCacheBlockCopy(1, 3)]
+    output = _make_grouped_copy_output(copies, new_tables=[([2], [])])
+
+    def prepare_requests(self, out):
+        from vllm_ascend.worker import utils
+
+        assert out.kv_cache_block_copies is copies
+        utils.copy_kv_cache_blocks_inplace(self.kv_caches, 4, copies)
+
+    monkeypatch.setattr(upstream.GPUModelRunner, "update_requests", prepare_requests)
+    runner.update_requests(output)
+    assert torch.equal(main[2:], main[:2])
+
+
+def test_mixed_copy_restores_scheduler_output_on_error(grouped_copy_runner, monkeypatch):
+    runner = grouped_copy_runner
+    runner.kv_caches = list(runner.kv_caches_by_layer.values())
+    copies = [KVCacheBlockCopy(0, 2), KVCacheBlockCopy(1, 3)]
+    output = _make_grouped_copy_output(copies, new_tables=[([2], [])])
+    before = [view.clone() for view in runner.kv_caches]
+
+    def prepare_requests(self, out):
+        assert out.kv_cache_block_copies is None
+        raise RuntimeError("failed to zero cache")
+
+    monkeypatch.setattr(upstream.GPUModelRunner, "update_requests", prepare_requests)
+    with pytest.raises(RuntimeError, match="failed to zero cache"):
+        runner.update_requests(output)
+    assert output.kv_cache_block_copies is copies
+    assert all(torch.equal(a, b) for a, b in zip(runner.kv_caches, before))
+
+
+@pytest.mark.parametrize("cause", ["replay", "conflict", "overlap", "duplicate", "invalid"])
+def test_mixed_copy_rejects_unsafe_batch(grouped_copy_runner, monkeypatch, cause):
+    runner = grouped_copy_runner
+    runner.kv_caches = list(runner.kv_caches_by_layer.values())
+    copies = [KVCacheBlockCopy(0, 2), KVCacheBlockCopy(1, 3)]
+    if cause == "replay":
+        runner.replayssm_block_copy_tensors = torch.ones(2)
+    elif cause == "overlap":
+        copies[1] = KVCacheBlockCopy(2, 3)
+    elif cause == "duplicate":
+        copies.append(KVCacheBlockCopy(0, 3))
+    elif cause == "invalid":
+        copies[1] = KVCacheBlockCopy(1, 4)
+    tables: list[tuple[list[int], list[int]]] = [([2], [])]
+    if cause == "conflict":
+        tables.append(([], [2]))
+    output = _make_grouped_copy_output(copies, new_tables=tables)
+
+    def prepare_requests(self, out):
+        assert out.kv_cache_block_copies is copies
+
+    monkeypatch.setattr(upstream.GPUModelRunner, "update_requests", prepare_requests)
+    runner.update_requests(output)
+    assert not runner._cow_page_views
+
+
+@pytest.mark.parametrize(
+    ("owners", "split"),
+    [
+        pytest.param([0, 0, 1], False, id="more-calls"),
+        pytest.param([0, 1, 1], True, id="fewer-calls"),
+        pytest.param([0, 1], True, id="same-calls-fewer-bytes"),
+    ],
+)
+def test_mixed_copy_weighs_views_by_destination_count(grouped_copy_runner, monkeypatch, owners, split):
+    from vllm_ascend.worker import utils
+
+    runner = grouped_copy_runner
+    runner.kv_cache_config.num_blocks = 8
+    main = torch.arange(8 * 128).reshape(8, 128)
+    states = tuple(main[:, i : i + 32] for i in (0, 32, 64))
+    extra = main.clone() + 2000
+    # The full plan collapses the three state views into their parent.
+    runner.kv_caches_by_layer = {"gdn": states, "attention": main}
+    runner.kv_caches = [main, *states, extra]
+    copies = [KVCacheBlockCopy(i, i + 4) for i in range(len(owners) + 1)]
+    tables: tuple[list[int], list[int]] = ([], [])
+    for i, owner in enumerate(owners):
+        tables[owner].append(i + 4)
+    output = _make_grouped_copy_output(copies, new_tables=[tables])
+
+    def prepare_requests(self, out):
+        if split:
+            assert out.kv_cache_block_copies is None
+        else:
+            assert out.kv_cache_block_copies is copies
+            utils.copy_kv_cache_blocks_inplace(self.kv_caches, 8, copies)
+
+    monkeypatch.setattr(upstream.GPUModelRunner, "update_requests", prepare_requests)
+    before = main.clone()
+    runner.update_requests(output)
+    assert output.kv_cache_block_copies is copies
+    assert torch.equal(main[4, :96], before[0, :96])
+    assert torch.equal(main[4, 96:], before[4 if split else 0, 96:])
+    assert torch.equal(extra[len(owners) + 4], extra[len(owners)])
+
+
+def _prefill_cow_pair(runner, packed=True, scratch=1):
+    from array import array
+
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+
+    runner.vllm_config = SimpleNamespace(
+        kv_transfer_config=None,
+        scheduler_config=SimpleNamespace(scheduler_cls=None),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+    )
+    runner.kv_cache_config.block_pool_ids = (0, 0)
+    runner.kv_cache_config.num_blocks = 8
+    gdn, attention = runner.kv_cache_config.kv_cache_groups
+    gdn.block_size = 4096
+    gdn.manager_cls = MambaManager
+    gdn.manager_config = SimpleNamespace(
+        params=MambaManager.Params(enable_prefix_caching=True, num_speculative_blocks=scratch)
+    )
+    attention.manager_cls = FullAttentionManager
+    runner.kv_caches_by_layer = {name: tensor.view(8, -1) for name, tensor in runner.kv_caches_by_layer.items()}
+    runner.kv_caches = list(runner.kv_caches_by_layer.values())
+    tables = ([1, 2, *range(3, 3 + scratch)], [6])
+    request = SimpleNamespace(req_id="reader", num_computed_tokens=4096, prompt_len=4610)
+    if packed:
+        request.packed_block_ids = tuple(array("i", ids) for ids in tables)
+    else:
+        request.block_ids = tables
+
+    first = _make_grouped_copy_output(None)
+    first.scheduled_new_reqs = [request]
+    first.num_scheduled_tokens = {"reader": 512}
+    first.scheduled_spec_decode_tokens = {}
+    second = _make_grouped_copy_output([KVCacheBlockCopy(2, 7)], cached_tables=[None])
+    second.num_scheduled_tokens = {"reader": 2}
+    second.scheduled_cached_reqs.req_ids = ["reader"]
+    second.scheduled_cached_reqs.num_computed_tokens = [4608]
+    second.scheduled_cached_reqs.num_output_tokens = [0]
+    second.finished_req_ids = set()
+    second.preempted_req_ids = None
+    return first, second
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("scratch", [0, 1, 3])
+def test_cow_prefill_tail_uses_live_column_once(grouped_copy_runner, monkeypatch, packed, scratch):
+    runner = grouped_copy_runner
+    first, second = _prefill_cow_pair(runner, packed, scratch)
+    calls = []
+    monkeypatch.setattr(
+        upstream.GPUModelRunner, "update_requests", lambda self, output: calls.append(output.kv_cache_block_copies)
+    )
+    copies = second.kv_cache_block_copies
+    gdn = runner.kv_caches_by_layer["gdn"].view(8, -1)
+    other = runner.kv_caches_by_layer["attention"]
+    before = other.clone()
+    runner.update_requests(first)
+    runner.update_requests(second)
+    assert calls == [None, None]
+    assert second.kv_cache_block_copies is copies
+    assert torch.equal(gdn[2], gdn[7])
+    assert torch.equal(other, before)
+    assert not runner._cow_page_views
+    runner.update_requests(second)
+    assert calls[-1] is copies
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "complete",
+        "preempted",
+        "released",
+        "rewound",
+        "reused",
+        "decode",
+        "scratch",
+        "pool",
+        "connector",
+        "layout",
+        "missing",
+        "conflict",
+        "gap",
+        "spec",
+    ],
+)
+def test_cow_prefill_tail_falls_back(grouped_copy_runner, monkeypatch, case):
+    runner = grouped_copy_runner
+    first, second = _prefill_cow_pair(runner)
+    calls = []
+    monkeypatch.setattr(
+        upstream.GPUModelRunner, "update_requests", lambda self, output: calls.append(output.kv_cache_block_copies)
+    )
+    if case == "complete":
+        first.scheduled_new_reqs[0].prompt_len = 4608
+    elif case == "preempted":
+        second.preempted_req_ids = {"reader"}
+    elif case == "released":
+        second.finished_req_ids = {"reader"}
+    elif case == "rewound":
+        second.scheduled_cached_reqs.num_computed_tokens = [4096]
+    elif case == "reused":
+        second.scheduled_new_reqs = first.scheduled_new_reqs
+        second.scheduled_spec_decode_tokens = {}
+    elif case == "decode":
+        second.scheduled_cached_reqs.num_output_tokens = [1]
+    elif case == "scratch":
+        second.kv_cache_block_copies = [KVCacheBlockCopy(3, 7)]
+    elif case == "pool":
+        runner.kv_cache_config.block_pool_ids = (0, 1)
+    elif case == "connector":
+        runner.vllm_config.kv_transfer_config = object()
+    elif case == "layout":
+        runner.kv_caches_by_layer["gdn"] = torch.arange(32).reshape(8, 4)
+    elif case == "missing":
+        runner.kv_caches = []
+    elif case == "conflict":
+        second.scheduled_cached_reqs.new_block_ids = [([], [2])]
+    elif case == "spec":
+        first.scheduled_spec_decode_tokens = {"reader": [3]}
+
+    runner.update_requests(first)
+    if case == "gap":
+        runner.update_requests(_make_grouped_copy_output(None))
+    runner.update_requests(second)
+    assert calls[-1] is second.kv_cache_block_copies
+    assert not runner._cow_page_views
+
+
+def test_cow_prefill_tail_failure_drops_witness(grouped_copy_runner, monkeypatch):
+    runner = grouped_copy_runner
+    first, second = _prefill_cow_pair(runner)
+    copies = second.kv_cache_block_copies
+
+    def update(self, output):
+        if output is second:
+            assert output.kv_cache_block_copies is None
+            raise RuntimeError("injected update failure")
+
+    monkeypatch.setattr(upstream.GPUModelRunner, "update_requests", update)
+    runner.update_requests(first)
+    with pytest.raises(RuntimeError, match="injected update failure"):
+        runner.update_requests(second)
+    assert second.kv_cache_block_copies is copies
+    assert not runner._cow_prefill_tails
+
+
+def test_cow_prefill_tail_coexists_with_table_and_full_copies(grouped_copy_runner, monkeypatch):
+    runner = grouped_copy_runner
+    first, second = _prefill_cow_pair(runner, scratch=0)
+    # An in-flight state, a copy with unknown ownership, and a new attention block.
+    copies = [KVCacheBlockCopy(2, 7), KVCacheBlockCopy(1, 4), KVCacheBlockCopy(6, 5)]
+    second.kv_cache_block_copies = copies
+    second.scheduled_cached_reqs.new_block_ids = [([], [5])]
+    gdn, attention = (runner.kv_caches_by_layer[name] for name in ("gdn", "attention"))
+    expected_gdn, expected_attention = gdn.clone(), attention.clone()
+    expected_gdn[7], expected_gdn[4] = gdn[2], gdn[1]
+    expected_attention[4], expected_attention[5] = attention[1], attention[6]
+
+    def update(self, output):
+        assert output.kv_cache_block_copies is None
+
+    monkeypatch.setattr(upstream.GPUModelRunner, "update_requests", update)
+    runner.update_requests(first)
+    runner.update_requests(second)
+    assert second.kv_cache_block_copies is copies
+    assert torch.equal(gdn, expected_gdn)
+    assert torch.equal(attention, expected_attention)
