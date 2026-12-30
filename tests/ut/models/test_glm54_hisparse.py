@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import replace
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, Mock
 
@@ -23,6 +24,7 @@ from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSF
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.binding import _bind_packed_window_views, align_hisparse_indexer_specs
+from vllm_ascend.hisparse.layout import get_hisparse_layout
 from vllm_ascend.models.glm54 import hisparse as sparse
 from vllm_ascend.models.glm54 import loop
 from vllm_ascend.models.glm54.attention import Glm54HiSparseImpl
@@ -133,6 +135,60 @@ def test_window_alias_preserves_offset_and_neighbor_bytes(dtype, stride):
     alias.view(torch.uint8)[stride, 7, 0].fill_(9)
     original[offset + stride * page + 7 * width : offset + stride * page + 8 * width] = 9
     torch.testing.assert_close(raw, original, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("padding", [0, 384])
+def test_hisparse_mxfp8_indexer_writes_four_scale_bytes_per_key(monkeypatch, padding):
+    from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
+    from vllm_ascend.hisparse.binding import _quantized_indexer_views
+    from vllm_ascend.models.glm54.attention import Glm54HiSparseIndexerBackend
+    from vllm_ascend.ops.triton import sfa_indexer_store
+
+    source = AscendSFAIndexerCacheSpec(
+        block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, cache_role=SparseCacheRole.INDEXER
+    )
+    monkeypatch.setattr(AscendSFAIndexerBackend, "_build_cache_spec", lambda self, spec, cfg: spec)
+    backend = Glm54HiSparseIndexerBackend.__new__(Glm54HiSparseIndexerBackend)
+    backend.head_dim = 128
+    backend.enable_sparse_li_c8 = False
+    cfg = NS(attention_config=NS(indexer_kv_dtype="mxfp8"))
+    spec = backend._build_cache_spec(source, cfg)
+    spec = align_hisparse_indexer_specs({"indexer": spec})["indexer"]
+    assert spec.cache_sparse_li_c8 and spec.state_content_size_bytes == 132
+
+    # Leave a guard before the first page and between pages to catch incorrect offsets or strides.
+    pitch = 128 * 132 + padding
+    slab = torch.full((128 + 2 * pitch,), 83, dtype=torch.uint8)
+    cache = slab[128:].view(spec.dtype).as_strided((2, 1, 128, 132), (pitch, 128 * 132, 132, 1))
+    key, scale = _quantized_indexer_views(cache, spec)
+    assert scale.shape == (2, 128, 1, 4) and scale.dtype == torch.float8_e8m0fnu
+    backend.k_cache = NS(kv_cache=(key, scale))
+
+    def store(values, words, slots, keys, scales, *, block_size, key_block_stride, scale_block_stride):
+        assert words.dtype == scales.dtype == torch.int32
+        assert key_block_stride == pitch and scale_block_stride * 4 == pitch
+        for row, slot in enumerate(slots.tolist()):
+            page, token = divmod(slot, block_size)
+            keys[page, token, 0].copy_(values[row])
+            scales[page, token, 0, 0] = words[row]
+
+    monkeypatch.setattr(sfa_indexer_store, "store_indexer_key_scale", store)
+    values = torch.arange(256, dtype=torch.uint8).reshape(2, 128)
+    exponents = torch.tensor([[0, 1, 254, 255], [129, 141, 5, 6]], dtype=torch.uint8)
+    slots = torch.tensor([127, 128])
+    expected = slab.clone()
+    for row, (page, token) in enumerate(((0, 127), (1, 0))):
+        start = 128 + page * pitch
+        k = start + token * 128
+        s = start + 128 * 128 + token * 4
+        expected[k : k + 128] = values[row]
+        expected[s : s + 4] = exponents[row]
+
+    scales = exponents.view(torch.float8_e8m0fnu).reshape(2, 2, 2)
+    backend.write_cache(values.view(torch.float8_e4m3fn), scales, slots)
+    assert torch.equal(slab, expected)
+    with pytest.raises(ValueError, match="MXFP8"):
+        backend.write_cache(values.view(torch.float8_e4m3fn), scales[:, 0], slots)
 
 
 def test_hisparse_preserves_glm54_indexer_math(monkeypatch):
@@ -329,6 +385,32 @@ def test_hisparse_configuration_retains_transfer_boundary():
         validate_glm54_config(value)
 
 
+def test_hisparse_window_config_keeps_whole_page_alignment():
+    source_impl = Glm54HiSparseImpl.__new__(Glm54HiSparseImpl)
+    source_impl.c8_cache_dtype = torch.int8
+    source_spec = AscendMLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=656,
+        dtype=torch.int8,
+        cache_dtype_str="int8",
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        cache_sparse_sfa_c8=True,
+        block_stride_alignment=16 * 656,
+    )
+    source = NS(impl=source_impl, layer_name="main", get_kv_cache_spec=lambda _: source_spec)
+    layer = loop.LoopKVCache.__new__(loop.LoopKVCache)
+    torch.nn.Module.__init__(layer)
+    layer.impl = loop.HiSparseLoopAttentionImpl(source, 128)
+    layer.kv_lora_rank = 512
+    layer.qk_rope_head_dim = 64
+    window = layer.get_kv_cache_config(NS(parallel_config=NS(decode_context_parallel_size=1)))
+    assert window.spec.get_block_stride_alignment() == 128 * 656
+    assert window.spec.uses_packed_sfa_main_cache
+    assert not window.spec.dcp_sharded
+
+
 def test_hisparse_planner_keeps_source_hot_and_window_owners():
     value, original = _cache_configs(pool_connector=None, block_size=128)
     value.model_config.hf_config.model_type = "glm_loop_text"
@@ -364,8 +446,11 @@ def test_hisparse_planner_keeps_source_hot_and_window_owners():
     assert window_tensor.block_stride % (128 * 656) == 0
 
 
-@pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
-def test_window_device_budget_against_independent_hisparse_plan(dtype):
+@pytest.mark.parametrize(
+    "dtype,manager_size,stride_pages,other_blocks",
+    [(torch.int8, 1920, 65, 12), (torch.float8_e4m3fn, 896, 33, 16)],
+)
+def test_window_device_budget_against_independent_hisparse_plan(dtype, manager_size, stride_pages, other_blocks):
     value, _ = _cache_configs(pool_connector=None, block_size=128)
     value.model_config.hf_config.model_type = "glm_loop_text"
     value.model_config.max_model_len = 1 << 20
@@ -419,7 +504,8 @@ def test_window_device_budget_against_independent_hisparse_plan(dtype):
     builder = make_builder(value)
 
     def plan(inputs):
-        layers = builder_inputs(align_hisparse_indexer_specs(inputs, packed_row_bytes=656))
+        aligned = align_hisparse_indexer_specs(inputs, packed_row_bytes=656)
+        layers = builder_inputs(aligned)
         for name, spec in inputs.items():
             if name.endswith(".window"):
                 layers[name] = Glm54WindowLayerConfig(
@@ -427,7 +513,11 @@ def test_window_device_budget_against_independent_hisparse_plan(dtype):
                     manager_config=SlidingWindowManager.config(sliding_window=128),
                     source_layer_name=name.removesuffix(".window") + ".main",
                 )
-        return builder.get_kv_cache_groups(value, layers)
+        layout = get_hisparse_layout(aligned.values(), layers)
+        final = layout.finalize_specs(value, aligned)
+        return builder.get_kv_cache_groups(
+            value, {name: replace(layer, spec=final[name]) for name, layer in layers.items()}
+        )
 
     others = plan({name: spec for name, spec in specs.items() if not name.endswith(".window")})
     groups = plan(specs)
@@ -445,19 +535,19 @@ def test_window_device_budget_against_independent_hisparse_plan(dtype):
     stride = _pool_bytes_per_block(value, groups)
     assert stride <= 2 * _pool_bytes_per_block(value, same_grouping)
 
-    # Independently planned C8 baselines for this 1M fixture. With native
-    # 128-token Indexer blocks the 28-layer window sets the shared stride.
+    # Without windows this fixture keeps native Indexer pages. With windows,
+    # the pool stride grows but each Indexer block covers more tokens.
     base_stride = _pool_bytes_per_block(value, others)
     base_bytes = _max_memory_usage_bytes_from_groups(builder, value, others)
     window_bytes = _max_memory_usage_bytes_from_groups(builder, value, groups)
-    indexer_blocks = value.model_config.max_model_len // 128
+    indexer = next(group for group in groups if "layers.0.indexer" in group.layer_names)
     assert base_stride == 356_864
-    assert stride == 28 * 128 * 656
-    # Resident, Hot and Window share the same pool. Their combined block
-    # count changes with grouping, even though Indexer still needs 8192 blocks.
-    assert base_bytes == base_stride * (indexer_blocks + 80)
-    assert window_bytes == stride * (indexer_blocks + 16)
-    assert window_bytes / base_bytes == pytest.approx(6.53726)
+    assert base_bytes == base_stride * (value.model_config.max_model_len // 128 + 80)
+    assert indexer.block_size == manager_size
+    assert stride == stride_pages * 128 * 656
+    indexer_blocks = (value.model_config.max_model_len + manager_size - 1) // manager_size
+    assert window_bytes == stride * (indexer_blocks + other_blocks)
+    assert window_bytes < 28 * 128 * 656 * (value.model_config.max_model_len // 128 + 16)
     cache = builder.get_kv_cache_config_from_groups(value, groups, num_blocks=14)
     tensors = [tensor for tensor in cache.kv_cache_tensors if set(tensor.layers) & set(names)]
     assert sum(len(tensor.layers) for tensor in tensors) == 28

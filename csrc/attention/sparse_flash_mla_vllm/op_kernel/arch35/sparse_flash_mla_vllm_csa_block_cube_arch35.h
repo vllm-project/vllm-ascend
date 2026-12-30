@@ -77,14 +77,22 @@ TEMPLATES_DEF
 class CSABlockCube {
 public:
     /* =================编译期常量的基本块信息================= */
-    static constexpr uint32_t s1BaseSize = 64;
+    static constexpr uint32_t s1BaseSize = IS_WIDE_G ? 80U : 64U;
     static constexpr uint32_t s2BaseSize = 128;
     static constexpr uint32_t dBaseSize = 512;
     static constexpr uint32_t dBaseMatmulSize = 128;
     static constexpr uint32_t rightBufNum = 3;
     static constexpr uint32_t rightBufSingleSize = s2BaseSize * dBaseSize;
     static constexpr uint32_t rightBufTotalSize = rightBufSingleSize * rightBufNum;
-    static constexpr uint32_t l1QBufNum = 3;                // L1 Q 三缓冲
+    // Wide CSA keeps two halves of one Q in L1. The three KV slots are unchanged.
+    static constexpr uint32_t l1QBufNum = IS_WIDE_G ? 2U : 3U;
+    static constexpr uint32_t qHalfElems = s1BaseSize * (dBaseSize / 2U);
+    static constexpr uint32_t l0AElems = s1BaseSize * dBaseMatmulSize;
+    // Dedicated QK and PV slots need 40 and 160 KiB for 80 aligned rows.
+    static constexpr uint32_t qkElems = IS_WIDE_G ? s1BaseSize * s2BaseSize : L0C_ELEM_PER_BUF;
+    static constexpr uint32_t pvElems = s1BaseSize * dBaseSize;
+    static_assert((qkElems + pvElems) * sizeof(T) <= L0C_SHARED_SIZE_256K);
+    static_assert(2U * l0AElems * sizeof(Q_T) <= L0AB_SHARED_SIZE_64K);
     static constexpr uint32_t l1KBufNum = 3;                // L1 K 三缓冲
     static constexpr uint32_t qHalfNum = 2;                 // Q 沿 d 轴切半
     static constexpr uint32_t crossCoreMte2SyncFlagId = 15; // IS_SPLIT_G 核间 MTE2 同步 flag ID
@@ -93,10 +101,10 @@ public:
     __aicore__ inline void InitLocalBuffer(uint32_t l1BaseAddr);
     __aicore__ inline void InitGlobalBuffer(__gm__ uint8_t *query, __gm__ uint8_t *oriKv, __gm__ uint8_t *cmpKv,
                                             __gm__ uint8_t *cmpSparseIndices, __gm__ uint8_t *oriBlockTable,
-                                            __gm__ uint8_t *cmpBlockTable, __gm__ uint8_t *sequsedQ,
+                                            __gm__ uint8_t *cmpBlockTable,
                                             __gm__ uint8_t *cuSeqlensQ, __gm__ uint8_t *cuSeqlensOriKv,
-                                            __gm__ uint8_t *cuSeqlensCmpKv, __gm__ uint8_t *seqUsedOriKV,
-                                            __gm__ uint8_t *seqUsedCmpKV, const ConstInfo &constInfo);
+                                            __gm__ uint8_t *cuSeqlensCmpKv,
+                                            const ConstInfo &constInfo);
 
     // SWA/HCA场景
     __aicore__ inline void IterateLoadQK(RunInfo &runInfo, ConstInfo &constInfo, bool isFirstLoop);
@@ -111,9 +119,17 @@ public:
     __aicore__ inline void FreeEvent();
 
 private:
-    __aicore__ inline void InitGmTensor(__gm__ uint8_t *cuSeqlensQ, __gm__ uint8_t *sequsedQ,
+    // TND stores [0, end0, end1, ...]. The shared ACCUM parser takes just the ends.
+    // Physical offsets use cuSeqlens. The kernel handles logical seqUsed lengths separately.
+    __aicore__ inline GlobalTensor<int32_t> TndEnds(__gm__ uint8_t *cuSeqlens)
+    {
+        GlobalTensor<int32_t> ends;
+        ends.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(cuSeqlens) + 1);
+        return ends;
+    }
+
+    __aicore__ inline void InitGmTensor(__gm__ uint8_t *cuSeqlensQ,
                                         __gm__ uint8_t *cuSeqlensOriKv, __gm__ uint8_t *cuSeqlensCmpKv,
-                                        __gm__ uint8_t *seqUsedOriKV, __gm__ uint8_t *seqUsedCmpKV,
                                         const ConstInfo &constInfo);
     __aicore__ inline void CalcS2Coord(const RunInfo &runInfo, const ConstInfo &constInfo);
     __aicore__ inline void CopyQGmToL1(RunInfo &runInfo, ConstInfo &constInfo);
@@ -128,17 +144,14 @@ private:
     /* =====================GM变量==================== */
     static constexpr GmFormat Q_FORMAT = GetQueryGmFormat<LAYOUT_T>();
     static constexpr GmFormat KV_FORMAT = GetKvGmFormat<KV_LAYOUT_T>();
-    static constexpr bool Q_WITH_ZERO_HEAD = (LAYOUT_T == SMLA_LAYOUT::TND);
-    FaGmTensor<Q_T, Q_FORMAT, int32_t, Q_WITH_ZERO_HEAD> queryGm;
-    static constexpr bool KV_WITH_ZERO_HEAD = (KV_LAYOUT_T == SMLA_LAYOUT::TND);
-    FaGmTensor<KV_T, KV_FORMAT, int32_t, KV_WITH_ZERO_HEAD> oriKvGm;
-    FaGmTensor<KV_T, KV_FORMAT, int32_t, KV_WITH_ZERO_HEAD> cmpKvGm;
+    FaGmTensor<Q_T, Q_FORMAT, int32_t> queryGm;
+    FaGmTensor<KV_T, KV_FORMAT, int32_t> oriKvGm;
+    FaGmTensor<KV_T, KV_FORMAT, int32_t> cmpKvGm;
     GlobalTensor<int32_t> cmpSparseIndicesGm;
     GlobalTensor<int32_t> oriBlockTableGm;
     GlobalTensor<int32_t> cmpBlockTableGm;
     GlobalTensor<int32_t> blockTableGm;
-    FaGmTensor<KV_T, KV_FORMAT, int32_t, KV_WITH_ZERO_HEAD> curKvGm;
-    GlobalTensor<int32_t> cuSeqlensQGm;
+    FaGmTensor<KV_T, KV_FORMAT, int32_t> curKvGm;
 
     /* =====================运行时变量==================== */
     CubeCoordInfo coordInfo[3];
@@ -165,12 +178,10 @@ __aicore__ inline void CSABlockCube<TEMPLATE_ARGS>::InitLocalBuffer(uint32_t l1B
     if ASCEND_IS_AIC {
         uint32_t l1Addr = l1BaseAddr;
 
-        l1QBufs[0] = {LocalTensor<Q_T>(TPosition::A1, l1Addr, L1Q_ELEM_PER_BUF), 0};
-        l1Addr += L1Q_ELEM_PER_BUF * sizeof(Q_T);
-        l1QBufs[1] = {LocalTensor<Q_T>(TPosition::A1, l1Addr, L1Q_ELEM_PER_BUF), 1};
-        l1Addr += L1Q_ELEM_PER_BUF * sizeof(Q_T);
-        l1QBufs[2] = {LocalTensor<Q_T>(TPosition::A1, l1Addr, L1Q_ELEM_PER_BUF), 2};
-        l1Addr += L1Q_ELEM_PER_BUF * sizeof(Q_T);
+        for (uint32_t i = 0; i < l1QBufNum; ++i) {
+            l1QBufs[i] = {LocalTensor<Q_T>(TPosition::A1, l1Addr, qHalfElems), static_cast<uint8_t>(i)};
+            l1Addr += qHalfElems * sizeof(Q_T);
+        }
 
         l1RightBufs[0] = {LocalTensor<Q_T>(TPosition::B1, l1Addr, L1_RIGHT_ELEM_PER_BLOCK), 0};
         l1Addr += L1_RIGHT_ELEM_PER_BLOCK * sizeof(Q_T);
@@ -180,9 +191,9 @@ __aicore__ inline void CSABlockCube<TEMPLATE_ARGS>::InitLocalBuffer(uint32_t l1B
         l1Addr += L1_RIGHT_ELEM_PER_BLOCK * sizeof(Q_T);
 
         uint32_t l0aAddr = 0;
-        l0ABufs[0] = {LocalTensor<Q_T>(TPosition::A2, l0aAddr, L0A_ELEM_PER_BUF), 0};
-        l0aAddr += L0A_ELEM_PER_BUF * sizeof(Q_T);
-        l0ABufs[1] = {LocalTensor<Q_T>(TPosition::A2, l0aAddr, L0A_ELEM_PER_BUF), 1};
+        l0ABufs[0] = {LocalTensor<Q_T>(TPosition::A2, l0aAddr, l0AElems), 0};
+        l0aAddr += l0AElems * sizeof(Q_T);
+        l0ABufs[1] = {LocalTensor<Q_T>(TPosition::A2, l0aAddr, l0AElems), 1};
 
         uint32_t l0bAddr = 0;
         l0BBufs[0] = {LocalTensor<Q_T>(TPosition::B2, l0bAddr, L0B_ELEM_PER_BUF), 0};
@@ -190,9 +201,9 @@ __aicore__ inline void CSABlockCube<TEMPLATE_ARGS>::InitLocalBuffer(uint32_t l1B
         l0BBufs[1] = {LocalTensor<Q_T>(TPosition::B2, l0bAddr, L0B_ELEM_PER_BUF), 1};
 
         uint32_t l0cAddr = 0;
-        l0CBufs[0] = {LocalTensor<T>(TPosition::CO1, l0cAddr, L0C_ELEM_PER_BUF), 0};
-        l0cAddr += L0C_ELEM_PER_BUF * sizeof(T);
-        l0CBufs[1] = {LocalTensor<T>(TPosition::CO1, l0cAddr, L0C_ELEM_PER_BUF), 1};
+        l0CBufs[0] = {LocalTensor<T>(TPosition::CO1, l0cAddr, qkElems), 0};
+        l0cAddr += qkElems * sizeof(T);
+        l0CBufs[1] = {LocalTensor<T>(TPosition::CO1, l0cAddr, pvElems), 1};
 
         l0A = RingBuffer<Q_T>(l0ABufs, 2);
         l0B = RingBuffer<Q_T>(l0BBufs, 2);
@@ -214,9 +225,9 @@ __aicore__ inline void CSABlockCube<TEMPLATE_ARGS>::InitLocalBuffer(uint32_t l1B
 TEMPLATES_DEF_NO_DEFAULT
 __aicore__ inline void CSABlockCube<TEMPLATE_ARGS>::InitGlobalBuffer(
     __gm__ uint8_t *query, __gm__ uint8_t *oriKv, __gm__ uint8_t *cmpKv, __gm__ uint8_t *cmpSparseIndices,
-    __gm__ uint8_t *oriBlockTable, __gm__ uint8_t *cmpBlockTable, __gm__ uint8_t *sequsedQ, __gm__ uint8_t *cuSeqlensQ,
-    __gm__ uint8_t *cuSeqlensOriKv, __gm__ uint8_t *cuSeqlensCmpKv, __gm__ uint8_t *seqUsedOriKV,
-    __gm__ uint8_t *seqUsedCmpKV, const ConstInfo &constInfo)
+    __gm__ uint8_t *oriBlockTable, __gm__ uint8_t *cmpBlockTable, __gm__ uint8_t *cuSeqlensQ,
+    __gm__ uint8_t *cuSeqlensOriKv, __gm__ uint8_t *cuSeqlensCmpKv,
+    const ConstInfo &constInfo)
 {
     if ASCEND_IS_AIC {
         this->queryGm.gmTensor.SetGlobalBuffer((__gm__ Q_T *)query);
@@ -234,7 +245,7 @@ __aicore__ inline void CSABlockCube<TEMPLATE_ARGS>::InitGlobalBuffer(
         if constexpr (TEMPLATE_MODE == SMLATemplateMode::CSA_TEMPLATE_MODE) {
             this->cmpSparseIndicesGm.SetGlobalBuffer((__gm__ int32_t *)cmpSparseIndices);
         }
-        InitGmTensor(cuSeqlensQ, sequsedQ, cuSeqlensOriKv, cuSeqlensCmpKv, seqUsedOriKV, seqUsedCmpKV, constInfo);
+        InitGmTensor(cuSeqlensQ, cuSeqlensOriKv, cuSeqlensCmpKv, constInfo);
     }
 }
 
@@ -255,22 +266,17 @@ __aicore__ inline void CSABlockCube<TEMPLATE_ARGS>::FreeEvent()
 
 /* 初始化GmTensor,设置shape信息并计算strides */
 TEMPLATES_DEF_NO_DEFAULT
-__aicore__ inline void CSABlockCube<TEMPLATE_ARGS>::InitGmTensor(__gm__ uint8_t *cuSeqlensQ, __gm__ uint8_t *sequsedQ,
+__aicore__ inline void CSABlockCube<TEMPLATE_ARGS>::InitGmTensor(__gm__ uint8_t *cuSeqlensQ,
                                                                  __gm__ uint8_t *cuSeqlensOriKv,
                                                                  __gm__ uint8_t *cuSeqlensCmpKv,
-                                                                 __gm__ uint8_t *seqUsedOriKV,
-                                                                 __gm__ uint8_t *seqUsedCmpKV,
                                                                  const ConstInfo &constInfo)
 {
     if constexpr (LAYOUT_T == SMLA_LAYOUT::BSND) {
         this->queryGm.offsetCalculator.Init(constInfo.bSize, constInfo.n2Size, constInfo.gSize, constInfo.s1Size,
                                             constInfo.dSize);
     } else { // SMLA_LAYOUT::TND
-        cuSeqlensQGm.SetGlobalBuffer((__gm__ int32_t *)cuSeqlensQ);
-        uint32_t sequsedQSize = (sequsedQ == nullptr) ? 0 : constInfo.bSize;
-        ActualSeqLensParser<ActualSeqLensMode::ACCUM, int32_t, true> parser;
-        parser.Init(cuSeqlensQ, constInfo.bSize + 1, sequsedQ, sequsedQSize);
-        this->queryGm.offsetCalculator.Init(constInfo.n2Size, constInfo.gSize, constInfo.dSize, parser);
+        this->queryGm.offsetCalculator.Init(constInfo.n2Size, constInfo.gSize, constInfo.dSize,
+                                            TndEnds(cuSeqlensQ), constInfo.bSize);
     }
 
     if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::PA_BBND) {
@@ -281,16 +287,12 @@ __aicore__ inline void CSABlockCube<TEMPLATE_ARGS>::InitGmTensor(__gm__ uint8_t 
                                                 this->cmpBlockTableGm, constInfo.cmpMaxBlockNumPerBatch);
         }
     } else if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::TND) {
-        uint32_t seqUsedOriKvSize = (seqUsedOriKV == nullptr) ? 0 : constInfo.bSize;
-        ActualSeqLensParser<ActualSeqLensMode::ACCUM, int32_t, true> parser;
-        parser.Init(cuSeqlensOriKv, constInfo.actualSeqLenSize + 1, seqUsedOriKV, seqUsedOriKvSize);
-        this->oriKvGm.offsetCalculator.Init(constInfo.n2Size, constInfo.dSize, parser);
+        this->oriKvGm.offsetCalculator.Init(constInfo.n2Size, constInfo.dSize, TndEnds(cuSeqlensOriKv),
+                                            constInfo.bSize);
         if constexpr (TEMPLATE_MODE != SMLATemplateMode::SWA_TEMPLATE_MODE &&
                       TEMPLATE_MODE != SMLATemplateMode::ORI_SPARSE_TEMPLATE_MODE) {
-            uint32_t seqUseCmpKvSize = (seqUsedCmpKV == nullptr) ? 0 : constInfo.bSize;
-            ActualSeqLensParser<ActualSeqLensMode::ACCUM, int32_t, true> parser;
-            parser.Init(cuSeqlensCmpKv, constInfo.actualSeqLenSize + 1, seqUsedCmpKV, seqUseCmpKvSize);
-            this->cmpKvGm.offsetCalculator.Init(constInfo.n2Size, constInfo.dSize, parser);
+            this->cmpKvGm.offsetCalculator.Init(constInfo.n2Size, constInfo.dSize, TndEnds(cuSeqlensCmpKv),
+                                                constInfo.bSize);
         }
     } else {
         // BSND不需要初始化
@@ -403,26 +405,69 @@ __aicore__ inline void CSABlockCube<TEMPLATE_ARGS>::IterateLoadQK(
         isSparse = runInfo.isCmp ? true : false;
     }
 
+    if (constInfo.decodeGather != nullptr) {
+        WaitFlag<HardEvent::MTE1_MTE2>(INNERCORE_L1KV(l1KLoadBufId));
+        LocalTensor<Q_T> dst = l1RightBufs[runInfo.taskIdMod3].tensor;
+        if (isSparse) {
+            GlobalTensor<Q_T> kv;
+            kv.SetGlobalBuffer(reinterpret_cast<__gm__ Q_T *>(constInfo.decodeGather));
+            const auto row = runInfo.s2StartIdx + (runInfo.s2LoopCount - runInfo.oriKvLoopEndIdx) * 128;
+            if (TEMPLATE_MODE == SMLATemplateMode::CSA_TEMPLATE_MODE && runInfo.isCmp &&
+                runInfo.s2RealSize == 128 && constInfo.dSize == 512) {
+                CopyToL1Nd2Nz<Q_T>(dst, kv[row * 512], 128, 256, constInfo.mm1Kb);
+                SetFlag<HardEvent::MTE2_MTE1>(6 + runInfo.taskIdMod2);
+                CopyToL1Nd2Nz<Q_T>(dst[32768], kv[row * 512 + 256], 128, 256, constInfo.mm1Kb);
+            } else {
+                CopyToL1Nd2Nz<Q_T>(dst, kv[row * constInfo.dSize], runInfo.s2RealSize, constInfo.dSize, constInfo.mm1Kb);
+            }
+        } else {
+            CalcS2Coord(runInfo, constInfo);
+            LoadKGmToL1(dst, runInfo, constInfo);
+        }
+        SetFlag<HardEvent::MTE2_MTE1>(INNERCORE_L1KV(l1KLoadBufId));
+        l1KLoadBufId = (l1KLoadBufId + 1) % l1KBufNum;
+        return;
+    }
+    if constexpr (IS_SPLIT_G) {
+        // Publish KV readiness before waiting for the local L1 slot. The paired
+        // Cube can start its copy while this Cube finishes reading the old slot.
+        if (isSparse) {
+            v0ResGm.WaitCrossCore();
+        }
+        // Dense tiles also participate to match the padded rounds in ProcessMainLoop.
+        CrossCoreSetFlag<0, PIPE_MTE2>(crossCoreMte2SyncFlagId);
+    }
     WaitFlag<HardEvent::MTE1_MTE2>(INNERCORE_L1KV(l1KLoadBufId));
     LocalTensor<Q_T> dst = l1RightBufs[runInfo.taskIdMod3].tensor;
     if (!isSparse) {
-        if constexpr (IS_SPLIT_G) {
-            CrossCoreSetFlag<0, PIPE_MTE2>(crossCoreMte2SyncFlagId);
-            CrossCoreWaitFlag<0, PIPE_MTE2>(crossCoreMte2SyncFlagId);
-        }
         // cube直接从kv cache搬运K
         CalcS2Coord(runInfo, constInfo);
         LoadKGmToL1(dst, runInfo, constInfo);
     } else {
-        v0ResGm.WaitCrossCore();
         if constexpr (IS_SPLIT_G) {
-            CrossCoreSetFlag<0, PIPE_MTE2>(crossCoreMte2SyncFlagId);
+            // Both halves of the shared gather must be ready before this DMA.
             CrossCoreWaitFlag<0, PIPE_MTE2>(crossCoreMte2SyncFlagId);
+        } else {
+            v0ResGm.WaitCrossCore();
         }
         GlobalTensor<Q_T> v0ResGmTensor = v0ResGm.template GetTensor<Q_T>();
-        CopyToL1Nd2Nz<Q_T>(dst, v0ResGmTensor, runInfo.s2RealSize, constInfo.dSize, constInfo.mm1Kb);
+        if (TEMPLATE_MODE == SMLATemplateMode::CSA_TEMPLATE_MODE && runInfo.isCmp &&
+            runInfo.s2RealSize == 128 && constInfo.dSize == 512) {
+            CopyToL1Nd2Nz<Q_T>(dst[128 * 0], v0ResGmTensor[0], 128, 256, constInfo.mm1Kb);
+            SetFlag<HardEvent::MTE2_MTE1>(6 + runInfo.taskIdMod2);
+            CopyToL1Nd2Nz<Q_T>(dst[128 * 256], v0ResGmTensor[256], 128, 256, constInfo.mm1Kb);
+        } else {
+            CopyToL1Nd2Nz<Q_T>(dst, v0ResGmTensor, runInfo.s2RealSize, constInfo.dSize, constInfo.mm1Kb);
+        }
     }
     SetFlag<HardEvent::MTE2_MTE1>(INNERCORE_L1KV(l1KLoadBufId));
+    if constexpr (IS_SPLIT_G) {
+        if (!isSparse) {
+            // Dense K comes directly from the cache. Allow MTE1 to consume it
+            // while MTE2 finishes the same barrier round as the sparse cores.
+            CrossCoreWaitFlag<0, PIPE_MTE2>(crossCoreMte2SyncFlagId);
+        }
+    }
     l1KLoadBufId = (l1KLoadBufId + 1) % l1KBufNum;
 }
 
@@ -448,10 +493,15 @@ __aicore__ inline void CSABlockCube<TEMPLATE_ARGS>::IterateBmm1Impl(StaticBuffer
                                                                     ConstInfo &constInfo)
 {
     LocalTensor<Q_T> curL1RightTensor = l1RightBufs[runInfo.taskIdMod3].tensor;
-    WaitFlag<HardEvent::MTE2_MTE1>(INNERCORE_L1KV(l1KMatmul1BufId));
+    const bool splitTransfer = TEMPLATE_MODE == SMLATemplateMode::CSA_TEMPLATE_MODE && runInfo.isCmp && runInfo.s2RealSize == 128 && constInfo.dSize == 512;
+    if (splitTransfer) {
+        WaitFlag<HardEvent::MTE2_MTE1>(6 + runInfo.taskIdMod2);
+    } else {
+        WaitFlag<HardEvent::MTE2_MTE1>(INNERCORE_L1KV(l1KMatmul1BufId));
+    }
     l1KMatmul1BufId = (l1KMatmul1BufId + 1) % l1KBufNum;
 
-    StaticBuffer<T> &cBuf = l0C.GetNext();
+    StaticBuffer<T> &cBuf = IS_WIDE_G ? l0CBufs[0] : l0C.GetNext();
     WaitFlag<HardEvent::FIX_M>(INNERCORE_L0C(cBuf.idx));
     MMParam param = {
         static_cast<uint32_t>(runInfo.mRealSize),    // singleM
@@ -472,6 +522,9 @@ __aicore__ inline void CSABlockCube<TEMPLATE_ARGS>::IterateBmm1Impl(StaticBuffer
     curL1QBufId = (curL1QBufId + 1) % l1QBufNum;
     if (unlikely(runInfo.s2LoopCount == 0)) {
         WaitFlag<HardEvent::MTE2_MTE1>(INNERCORE_L1Q(curL1QBufId));
+    }
+    if (splitTransfer) {
+        WaitFlag<HardEvent::MTE2_MTE1>(INNERCORE_L1KV(runInfo.taskIdMod3));
     }
     param.singleK = constInfo.dSize - param.singleK;
     param.isOutKFisrt = false;
@@ -527,7 +580,7 @@ __aicore__ inline void CSABlockCube<TEMPLATE_ARGS>::IterateBmm2Impl(StaticBuffer
     CrossCoreWaitFlag<CROSS_CORE_SYNC_MODE, PIPE_MTE1>(CROSSCORE_L1P(l1PBuffer.idx));
     CrossCoreWaitFlag<CROSS_CORE_SYNC_MODE, PIPE_MTE1>(CROSSCORE_L1P(l1PBuffer.idx) + AIV0_AIV1_OFFSET);
 
-    StaticBuffer<T> &cBuf = l0C.GetNext();
+    StaticBuffer<T> &cBuf = IS_WIDE_G ? l0CBufs[1] : l0C.GetNext();
     WaitFlag<HardEvent::FIX_M>(INNERCORE_L0C(cBuf.idx));
     MMParam param = {
         static_cast<uint32_t>(runInfo.mRealSize),  // singleM
@@ -573,10 +626,10 @@ public:
     __aicore__ inline void InitLocalBuffer(uint32_t l1BaseAddr) {}
     __aicore__ inline void InitGlobalBuffer(__gm__ uint8_t *query, __gm__ uint8_t *oriKv, __gm__ uint8_t *cmpKv,
                                             __gm__ uint8_t *cmpSparseIndices, __gm__ uint8_t *oriBlockTable,
-                                            __gm__ uint8_t *cmpBlockTable, __gm__ uint8_t *sequsedQ,
+                                            __gm__ uint8_t *cmpBlockTable,
                                             __gm__ uint8_t *cuSeqlensQ, __gm__ uint8_t *cuSeqlensOriKv,
-                                            __gm__ uint8_t *cuSeqlensCmpKv, __gm__ uint8_t *seqUsedOriKV,
-                                            __gm__ uint8_t *seqUsedCmpKV, const ConstInfo &constInfo)
+                                            __gm__ uint8_t *cuSeqlensCmpKv,
+                                            const ConstInfo &constInfo)
     {}
     __aicore__ inline void FreeEvent() {}
 };
