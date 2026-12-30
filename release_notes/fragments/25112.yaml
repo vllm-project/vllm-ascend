@@ -1,0 +1,7 @@
+pr: 25112
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a division by zero when quantizing all-zero SwiGLU activations
+      in W8A8 mixture-of-experts models. Also fixed a risk of incorrect
+      SwiGLU outputs for very large expert batches.
