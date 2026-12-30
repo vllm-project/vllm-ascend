@@ -3172,7 +3172,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             or select_rows is not None
             or getattr(self, "hisparse_cache", None) is not None
             or getattr(self, "q_rot", None) is not None
-            or getattr(self, "rotary_emb", None) is None
             or getattr(main_metadata, "qsa_dcp_batches", None) is not None
             or getattr(side_metadata, "pcp_context", None) is not None
             or not self._fused_prepare_rope_eligible(positions)
@@ -3186,20 +3185,14 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             if (
                 not self._has_native_qsa_impl()
                 or getattr(self, "is_mtp_qsa", False)
-                or getattr(self.indexer, "skip_topk", False)
-                or getattr(self.indexer, "qsa_indexer_format", None) is not QSAIndexerFormat.FP8_E4M3
                 or not getattr(self.indexer, "supports_fused_fp8_raw_qk", False)
                 or plan is None
                 # decode_spans is a tuple tested for truthiness. Mypy infers a bool default from the surrounding or.
                 or getattr(plan, "decode_spans", ())  # type: ignore[arg-type]
                 or getattr(plan, "covered_rows", -1) != num_tokens
                 or comp_meta is None
-                or getattr(comp_meta, "qsa_score_weights", None) is None
-                or getattr(comp_meta, "k_work_metadata", None) is None
-                or (
-                    callable(can_fuse_fp8_idx)
-                    and not can_fuse_fp8_idx(positions, side_metadata, comp_meta, allow_fp8=True)
-                )
+                or not callable(can_fuse_fp8_idx)
+                or not can_fuse_fp8_idx(positions, side_metadata, comp_meta, allow_fp8=True)
             ):
                 return False
         main_w, idx_w = self._qsa_projection_widths()
