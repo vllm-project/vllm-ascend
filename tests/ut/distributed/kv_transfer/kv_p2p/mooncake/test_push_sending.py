@@ -1893,12 +1893,17 @@ def test_write_arrays_api_and_legacy_fallback(worker, monkeypatch, array_api, ba
     assert all(call.args[1] is None for call in worker._send_done.call_args_list)
 
 
-@pytest.mark.parametrize("remote_len", [64, 0])
-def test_build_attention_transfer_arrays_rejects_slice_length_mismatch(worker, remote_len):
+@pytest.mark.parametrize(
+    "side, block_len, heads",
+    [("remote", 64, 2), ("remote", 0, 2), ("remote", 0, 0), ("local", 0, 0)],
+)
+def test_build_attention_transfer_arrays_rejects_slice_length_mismatch(worker, side, block_len, heads):
     remote = remote_metadata()
     pp = remote.metadata_by_pp_rank[0]
     tp_worker = pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
-    pp.block_lens[0][0] = remote_len
+    metadata = worker.transfer_metadata if side == "local" else pp
+    metadata.block_lens[0][0] = block_len
+    metadata.block_shapes[0][0] = (heads, 4, 2)
     bad_len = push_worker.LayerTransferBatch(
         "model.layers.0.attn",
         (0, 0, 0),
