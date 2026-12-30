@@ -57,6 +57,7 @@ variants:
     description: "Official 0.6B checkpoint, BF16, one Ascend 910C NPU; historical image only."
     supported_hardware:
       - ascend_910c
+    supported_frontends: [python]
     hardware_overrides:
       ascend_910c:
         docker_image: "quay.io/ascend/vllm-ascend:v0.23.0rc1-a3"

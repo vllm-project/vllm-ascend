@@ -36,6 +36,7 @@ variants:
     precision: bf16
     vram_minimum_gb: 5
     supported_hardware: [ascend_910c]
+    supported_frontends: [python]
     hardware_overrides:
       ascend_910c:
         docker_image: "quay.io/ascend/vllm-ascend:v0.23.0.post1-a3"

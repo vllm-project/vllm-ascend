@@ -12,6 +12,7 @@ variants:
       parallelism. https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp
     supported_hardware:
       - ascend_910c
+    supported_frontends: [python]
     tp:
       ascend_910c: 4
     min_vllm_version: 0.30.0

@@ -11,6 +11,7 @@ variants:
     label: BF16 (Ascend)
     vram_minimum_gb: 708
     supported_hardware: [ascend_910c]
+    supported_frontends: [python]
     tp: 16
     min_vllm_version: "0.30.0"
     description: >-
