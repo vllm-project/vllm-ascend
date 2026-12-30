@@ -20,6 +20,7 @@ from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.third_party_ops import ops_transformer
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
     _grouped_gemma_rmsnorm,
     _hc_combine_final_norm,
@@ -142,11 +143,8 @@ class AscendTextGatedResidual(GatedResidual):
         # Keep the upstream implementation available when the optional CANN
         # extension is absent.  The operator is registered by the import below.
         try:
-            from cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual import (
-                text_gated_residual_op_builder,  # noqa: F401
-            )
-
-            registered_op = torch.ops.cann_ops_transformer.text_gated_residual
+            ops_transformer.get_op_module("mhc.text_gated_residual.text_gated_residual")
+            registered_op = ops_transformer.get_torch_op("text_gated_residual")
             del registered_op
         except (ImportError, AttributeError, OSError, RuntimeError) as exc:
             self._textgr_enabled = False
@@ -287,7 +285,8 @@ class AscendTextGatedResidual(GatedResidual):
         else:
             w_down = down.weight.detach()
             w_gate = None
-        outputs = torch.ops.cann_ops_transformer.text_gated_residual(
+        text_gated_residual = ops_transformer.get_torch_op("text_gated_residual")
+        outputs = text_gated_residual(
             hidden_states.unsqueeze(0),
             w_down,
             self.input_mix_weight_up.weight.detach(),

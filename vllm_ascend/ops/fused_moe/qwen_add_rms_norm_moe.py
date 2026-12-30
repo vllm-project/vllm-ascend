@@ -8,7 +8,6 @@ GMM parameters and descriptors intact for fallback.
 import math
 import weakref
 from collections.abc import Callable
-from functools import partial
 
 import torch
 from vllm.forward_context import get_forward_context
@@ -113,30 +112,9 @@ direct_register_custom_op(
 
 def load_backend() -> Callable:
     # Only eligible workers need the optional 910C binary.
-    from vllm_ascend.device.device_config import get_ascend_device_type
-    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.ops.third_party_ops import flashinfer
 
-    if get_ascend_device_type() != AscendDeviceType.A3:
-        raise ValueError("unsupported_soc")
-    from flashinfer.fused_moe import add_rms_norm_moe
-    from flashinfer.runtime import Backend, GraphCapability, current_hardware, get_global_registry
-
-    try:
-        soc = current_hardware().soc_model
-        kernel_ids = [
-            desc.kernel_id
-            for desc in get_global_registry().descriptors("fused_moe.add_rms_norm_moe")
-            if desc.backend == Backend.ASCENDC
-            and desc.target_soc == soc
-            and desc.graph_capability == GraphCapability.CAPTURE_SAFE
-            and not desc.graph_param_updates
-        ]
-    except (AttributeError, KeyError) as exc:
-        raise ValueError("Missing FlashInfer kernel metadata") from exc
-    if len(kernel_ids) != 1:
-        raise ValueError(f"Expected one capture-safe AddRmsNormMoe kernel for {soc}, found {len(kernel_ids)}")
-    # Pin the checked implementation so capture cannot select a different one.
-    return partial(add_rms_norm_moe, kernel_id=kernel_ids[0])
+    return flashinfer.load_add_rms_norm_moe_backend()
 
 
 def alias_nz_storage(weight: torch.Tensor, shape: tuple[int, ...]) -> torch.Tensor:

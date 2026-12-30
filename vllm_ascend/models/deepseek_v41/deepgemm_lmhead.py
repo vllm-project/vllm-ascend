@@ -3,16 +3,17 @@
 """Replicated DSV4.1 BF16 vocabulary projection for target and DSpark."""
 
 from functools import cache
-from importlib import import_module
 
 import torch
 import torch_npu
 from vllm.config import VllmConfig
 
+from vllm_ascend.ops.third_party_ops import deep_gemm
+
 
 @cache
 def _load_bf16_gemm_nt():
-    return getattr(import_module("deep_gemm"), "bf16_gemm_nt", None)
+    return deep_gemm.load_bf16_gemm_nt()
 
 
 def configure_deepgemm_lmhead(head, vllm_config: VllmConfig) -> None:

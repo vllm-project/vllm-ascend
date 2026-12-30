@@ -7,10 +7,11 @@
 
 from typing import Any
 
-import tile_kernels  # type: ignore[import-not-found]
 import tilelang
 import tilelang.ascend.language as T
 import torch
+
+from vllm_ascend.ops.third_party_ops import tile_kernels
 
 
 @tilelang.jit(out_idx=[4, 5, 6], target="ascend", pass_configs={tilelang.PassConfigKey.TIR_DISABLE_VECTORIZE: True})

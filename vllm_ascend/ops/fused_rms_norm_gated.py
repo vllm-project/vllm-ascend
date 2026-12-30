@@ -12,9 +12,11 @@ the module cache preserves class identity across repeated requests.
 # TODO: Move this class back to layernorm.py and restore eager registration
 # once supported vLLM FLA or Triton Ascend versions fix that import side effect.
 from vllm.model_executor.custom_op import CustomOp
-from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 
+from vllm_ascend.ops.third_party_ops import flash_linear_attention
 from vllm_ascend.ops.triton.kda.kda import rms_norm_gated
+
+FusedRMSNormGated = flash_linear_attention.get_fused_rms_norm_gated()
 
 
 @CustomOp.register_oot(name="FusedRMSNormGated")

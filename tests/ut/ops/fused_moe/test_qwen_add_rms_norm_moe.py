@@ -13,7 +13,35 @@ from unittest.mock import Mock, patch
 import torch
 
 
-def load_adapter() -> tuple[ModuleType, torch.library.Library]:
+def load_third_party_flashinfer() -> ModuleType:
+    # Load the third-party wrapper leaf without importing vllm_ascend.ops.
+    third_party_dir = Path(__file__).resolve().parents[4] / "vllm_ascend/ops/third_party_ops"
+    package_name = "vllm_ascend.ops.third_party_ops"
+    package = ModuleType(package_name)
+    package.__path__ = [str(third_party_dir)]
+    base_name = f"{package_name}._base"
+    base_spec = importlib.util.spec_from_file_location(base_name, third_party_dir / "_base.py")
+    assert base_spec is not None and base_spec.loader is not None
+    base = importlib.util.module_from_spec(base_spec)
+    flashinfer_name = f"{package_name}.flashinfer"
+    flashinfer_spec = importlib.util.spec_from_file_location(flashinfer_name, third_party_dir / "flashinfer.py")
+    assert flashinfer_spec is not None and flashinfer_spec.loader is not None
+    flashinfer = importlib.util.module_from_spec(flashinfer_spec)
+    with patch.dict(
+        sys.modules,
+        {
+            package_name: package,
+            base_name: base,
+            flashinfer_name: flashinfer,
+            "vllm_ascend.logger": NS(init_logger_ascend=lambda name: Mock()),
+        },
+    ):
+        base_spec.loader.exec_module(base)
+        flashinfer_spec.loader.exec_module(flashinfer)
+    return flashinfer
+
+
+def load_adapter() -> tuple[ModuleType, torch.library.Library, ModuleType]:
     # Load the leaf module with scoped collaborators so these CPU tests can
     # also run without importing the accelerator plugin/worker package.
     path = Path(__file__).resolve().parents[4] / "vllm_ascend/ops/fused_moe/qwen_add_rms_norm_moe.py"
@@ -43,7 +71,7 @@ def load_adapter() -> tuple[ModuleType, torch.library.Library]:
         },
     ):
         spec.loader.exec_module(module)
-    return module, library
+    return module, library, load_third_party_flashinfer()
 
 
 def make_config():
@@ -130,10 +158,11 @@ class TestQwenMoEAdapter(unittest.TestCase):
     op: ClassVar[ModuleType]
     # Retain the CPU registrations for the lifetime of the test class.
     _test_library: ClassVar[torch.library.Library]
+    flashinfer_ops: ClassVar[ModuleType]
 
     @classmethod
     def setUpClass(cls):
-        cls.op, cls._test_library = load_adapter()
+        cls.op, cls._test_library, cls.flashinfer_ops = load_adapter()
 
     def setUp(self):
         # CPU and meta tensors emulate the physical allocation with a regular view.
@@ -261,6 +290,7 @@ class TestQwenMoEAdapter(unittest.TestCase):
             {
                 "vllm_ascend.device.device_config": NS(get_ascend_device_type=lambda: "A3"),
                 "vllm_ascend.device.hardware": NS(AscendDeviceType=NS(A3="A3")),
+                "vllm_ascend.ops.third_party_ops": NS(flashinfer=self.flashinfer_ops),
                 "flashinfer.fused_moe": NS(add_rms_norm_moe=backend),
                 "flashinfer.runtime": runtime,
             },

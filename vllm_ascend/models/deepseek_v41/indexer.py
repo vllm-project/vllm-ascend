@@ -108,9 +108,9 @@ class DeepseekV41Indexer(nn.Module):
             and self.weights_proj.weight.dtype == torch.bfloat16
             and main_q_projection.can_share_mxfp8_input(self.wq_b, group_size=32)
         ):
-            from ops.indexer_prologue_qw_vllm import indexer_prologue_qw  # type: ignore[import-not-found]
+            from vllm_ascend.ops.third_party_ops import ops as _ops_pkg
 
-            self.fused_prologue_qw = indexer_prologue_qw
+            self.fused_prologue_qw = _ops_pkg.get_indexer_prologue_qw()
         if owns_k:
             self.wk = nn.Linear(
                 config.head_dim,
@@ -545,9 +545,9 @@ def prepare_mqa_sources(attn_metadata, group_id, heads, topk):
         return None
 
     def prepare():
-        from vllm_ascend.third_party.deepgemm import load_deepgemm
+        from vllm_ascend.ops.third_party_ops import deep_gemm as _deep_gemm
 
-        deep_gemm = load_deepgemm()
+        deep_gemm = _deep_gemm.load_deepgemm()
         schedules = {}
         for key, (plan, positions, slots, index) in planes.items():
             lengths = torch.empty_like(positions, dtype=torch.int32)
@@ -580,9 +580,9 @@ def _paged_logits(
     plan=None,
     row_offset=0,
 ):
-    from vllm_ascend.third_party.deepgemm import load_deepgemm
+    from vllm_ascend.ops.third_party_ops import deep_gemm as _deep_gemm
 
-    deep_gemm = load_deepgemm()
+    deep_gemm = _deep_gemm.load_deepgemm()
     tokens, heads, _ = query.shape
     if plan is None:
         visible, owners, table = build_mqa_rows(
@@ -654,14 +654,14 @@ def _c2_prefill_pitch(tokens, metadata, max_context):
 
 
 def _select_contiguous_c2(views, query, scale, weights, positions, metadata, pitch, output, lengths):
+    from vllm_ascend.ops.third_party_ops import deep_gemm as _deep_gemm
     from vllm_ascend.ops.triton.paged_mqa_rows import gather_c2_prefill
-    from vllm_ascend.third_party.deepgemm import load_deepgemm
 
     gathered = gather_c2_prefill(views, positions, metadata, pitch, output.shape[1], lengths)
     if gathered is None:
         return None
     kv, starts, stops, visible = gathered
-    deep_gemm = load_deepgemm()
+    deep_gemm = _deep_gemm.load_deepgemm()
     tokens, heads, _ = query.shape
     chunk_size = _mqa_chunk_size(tokens, pitch)
     for first in range(0, tokens, chunk_size):
@@ -684,7 +684,7 @@ def _select_contiguous_c2(views, query, scale, weights, positions, metadata, pit
 
 
 def select_c2_mqa(views, query, scale, weights, positions, slots, metadata, max_context, output, lengths, *, plan=None):
-    import deep_select  # type: ignore[import-not-found]
+    from vllm_ascend.ops.third_party_ops import deep_select
 
     topk = output.shape[1]
     out_alignment = deep_select.get_stride_requirement()[1]
@@ -735,9 +735,9 @@ def select_c2_mqa(views, query, scale, weights, positions, slots, metadata, max_
 
 
 def _topk(scores, valid, output, *, sorted_index=False):
-    import deep_select  # type: ignore[import-not-found]
+    from vllm_ascend.ops.third_party_ops import deep_select
 
-    deep_select.topk(
+    deep_select.get_topk()(
         scores,
         output.shape[1],
         end=valid,
@@ -757,10 +757,10 @@ def _select_candidates(scores, visible, candidates, block_size):
 
 
 def _sparse_select(view, query, scale, weights, candidates, plan, block_size, output, lengths):
+    from vllm_ascend.ops.third_party_ops import deep_gemm as _deep_gemm
     from vllm_ascend.ops.tilelang.restore_candidate_indices import restore_candidate_indices_
-    from vllm_ascend.third_party.deepgemm import load_deepgemm
 
-    deep_gemm = load_deepgemm()
+    deep_gemm = _deep_gemm.load_deepgemm()
 
     visible, owners, pages, compact, schedule = plan
     packed_scale = scale.view(torch.int16).view(-1, 2)
@@ -806,8 +806,7 @@ def select_c1_mqa(
     *,
     plan=None,
 ):
-    import deep_select  # type: ignore[import-not-found]
-
+    from vllm_ascend.ops.third_party_ops import deep_select
     from vllm_ascend.ops.tilelang.candidate_compact_lengths import candidate_compact_lengths
 
     tokens = positions.numel()

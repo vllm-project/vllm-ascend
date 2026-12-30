@@ -7,7 +7,6 @@ from os import getenv
 import torch
 import torch_npu
 from einops import rearrange
-from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import divide
@@ -53,6 +52,8 @@ from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
+from vllm_ascend.ops.third_party_ops import fla_npu as _fla_npu
+from vllm_ascend.ops.third_party_ops._base import LazyCallable
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicLinearMethod,
@@ -63,6 +64,9 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
 )
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import npu_stream_switch
+
+causal_conv1d_fn = LazyCallable(_fla_npu.get_causal_conv1d_fn)
+causal_conv1d_update = LazyCallable(_fla_npu.get_causal_conv1d_update)
 
 if HAS_TILELANG:
     from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import kda_recoverssm_verify

@@ -215,13 +215,23 @@ class TestSharedActivationOverlap(unittest.TestCase):
         sys.modules["cann_ops_nn"] = SimpleNamespace(  # type: ignore[assignment]
             situ_mx_quant=self.cann_situ_mx_quant
         )
-        self.addCleanup(
-            lambda: (
-                sys.modules.__setitem__("cann_ops_nn", previous_cann_ops_nn)
-                if previous_cann_ops_nn is not None
-                else sys.modules.pop("cann_ops_nn", None)
-            )
+        third_party_ops_module = "vllm_ascend.ops.third_party_ops"
+        previous_third_party_ops = sys.modules.get(third_party_ops_module)
+        sys.modules[third_party_ops_module] = SimpleNamespace(  # type: ignore[assignment]
+            ops_nn=SimpleNamespace(get_situ_mx_quant=lambda: self.cann_situ_mx_quant)
         )
+
+        def restore_modules():
+            for module_name, previous in (
+                ("cann_ops_nn", previous_cann_ops_nn),
+                (third_party_ops_module, previous_third_party_ops),
+            ):
+                if previous is not None:
+                    sys.modules[module_name] = previous
+                else:
+                    sys.modules.pop(module_name, None)
+
+        self.addCleanup(restore_modules)
         self.namespace["situ_mx_quant"] = Mock(
             side_effect=AssertionError("shared experts must import the CANN operator at the call site")
         )

@@ -14,7 +14,6 @@ Two paths share the MixedQuantSparseFlashMla (cann_ops_transformer) operator:
 
 from collections.abc import Callable
 from functools import lru_cache
-from importlib import import_module
 
 import torch
 
@@ -23,16 +22,18 @@ from vllm_ascend.attention.sparse_flash_mla import (
     _drop_paged_kv_cu_seqlens,
     _ensure_sinks,
 )
+from vllm_ascend.ops.third_party_ops import ops_transformer
 from vllm_ascend.quantization.methods.kv_cache.turboquant import COMPRESS_RATIO
 
 
 @lru_cache
 def _get_mixed_quant_sparse_flash_mla_ops() -> tuple[Callable, Callable]:
     try:
-        import_module("cann_ops_transformer")
-        namespace = torch.ops.cann_ops_transformer
-        return namespace.mixed_quant_sparse_flash_mla, namespace.mixed_quant_sparse_flash_mla_metadata
-    except (ImportError, AttributeError) as exc:
+        return (
+            ops_transformer.get_torch_op("mixed_quant_sparse_flash_mla"),
+            ops_transformer.get_torch_op("mixed_quant_sparse_flash_mla_metadata"),
+        )
+    except (ImportError, AttributeError, ops_transformer.CannOpsUnavailableError) as exc:
         raise RuntimeError(
             "DeepSeek V4 TurboQuant requires MixedQuantSparseFlashMla from a matching ops-transformer package."
         ) from exc

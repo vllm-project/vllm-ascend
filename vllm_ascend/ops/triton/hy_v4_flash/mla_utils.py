@@ -6,6 +6,7 @@ import torch
 import torch_npu
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.ops.third_party_ops import ops_transformer
 
 TRANSPOSE_BMM_MAX_TOKENS = 65536
 _LATENT, _ROPE_BYTES, _SCALE_BYTES = 512, 128, 16
@@ -57,8 +58,7 @@ def c8_sparse_attention(
             query, kv, indices, sink, scale, layout.get("actual_seq_lengths_kv"), block_table=layout.get("block_table")
         )
 
-    from cann_ops_transformer import kv_quant_sparse_flash_attention
-
+    kv_quant_sparse_flash_attention = ops_transformer.get_op("kv_quant_sparse_flash_attention")
     context, _, _ = kv_quant_sparse_flash_attention(
         query,
         kv,

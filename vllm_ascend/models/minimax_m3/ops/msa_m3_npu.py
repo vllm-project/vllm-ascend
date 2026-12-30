@@ -13,6 +13,7 @@ from vllm.distributed import get_tp_group
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.minimax_m3.ops.msa_m3_mxfp4 import mxfp4_index_score
+from vllm_ascend.ops.third_party_ops import ops_transformer
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import index_decode_topk_fused
 from vllm_ascend.ops.triton.msa.msa_m3_index_topk import merge_index_pages
 from vllm_ascend.ops.triton.sharded_indexer import (
@@ -176,8 +177,7 @@ def _build_generic_block_sparse_attention_metadata(
     quant_mode: int,
     softmax_precision: int,
 ) -> torch.Tensor:
-    from cann_ops_transformer.ops import generic_block_sparse_attention_metadata
-
+    generic_block_sparse_attention_metadata = ops_transformer.get_op("generic_block_sparse_attention_metadata")
     return generic_block_sparse_attention_metadata(
         topk_idx,
         select_num_idx,
@@ -347,8 +347,7 @@ def _run_generic_block_sparse_attention(
         raise TypeError("MiniMax-M3 sparse attention requires Q, K, and V to have the same dtype")
 
     block_shape = [1, block_size]
-    from cann_ops_transformer.ops import generic_block_sparse_attention
-
+    generic_block_sparse_attention = ops_transformer.get_op("generic_block_sparse_attention")
     # Fused C8 IndexScore provides layer-independent counts even for ragged prefill.
     reuse_metadata = (
         gbsa_metadata_cache is not None
@@ -450,8 +449,7 @@ def _minimax_m3_index_score(
         raise ValueError("Packed index queries require an MXFP4 cache")
     key = _as_ascendc_index_kv_cache(index_kv_cache)
     if key.dtype == torch.int8:
-        from cann_ops_transformer.ops import msa_index_score_v2
-
+        msa_index_score_v2 = ops_transformer.get_op("msa_index_score_v2")
         idx_q_int8, query_scale = _quantize_index_int8(idx_q)
         return msa_index_score_v2(
             idx_q_int8,
@@ -468,8 +466,7 @@ def _minimax_m3_index_score(
             init_blocks=0,
             local_blocks=0,
         )
-    from cann_ops_transformer.ops import msa_index_score
-
+    msa_index_score = ops_transformer.get_op("msa_index_score")
     if torch.float8_e4m3fn == key.dtype and idx_q.dtype != key.dtype:
         idx_q = _to_fp8_e4m3(idx_q)
     return msa_index_score(
@@ -534,14 +531,12 @@ def _minimax_m3_index_score_topk(
 
     if isinstance(idx_q, tuple):
         raise ValueError("Packed index queries require an MXFP4 cache")
-    from cann_ops_transformer.ops import msa_index_score
-
+    msa_index_score = ops_transformer.get_op("msa_index_score")
     index_kv_cache_bbnd = _as_ascendc_index_kv_cache(index_kv_cache)
     if index_kv_cache_bbnd.dtype == torch.int8:
         # INT8 C8 index cache: score through the A8C8 operator and ride its
         # fused TopK output, mirroring the BF16 route below.
-        from cann_ops_transformer.ops import msa_index_score_v2
-
+        msa_index_score_v2 = ops_transformer.get_op("msa_index_score_v2")
         idx_q_int8, query_scale = _quantize_index_int8(idx_q)
         output = msa_index_score_v2(
             idx_q_int8,
@@ -613,11 +608,9 @@ def _index_score_has_return_choice(*, use_v2: bool = False) -> bool:
     with ``TypeError`` instead of reaching the kernel.
     """
     try:
-        if use_v2:
-            from cann_ops_transformer.ops import msa_index_score_v2 as index_score
-        else:
-            from cann_ops_transformer.ops import msa_index_score as index_score
-
+        index_score = ops_transformer.find_op("msa_index_score_v2" if use_v2 else "msa_index_score")
+        if index_score is None:
+            return False
         return "return_choice" in signature(index_score).parameters
     except Exception:  # noqa: BLE001 -- optional toolchain, any failure -> no fusion
         return False

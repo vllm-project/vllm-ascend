@@ -396,8 +396,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         from vllm_ascend.utils import register_ascend_fla_customop
 
         register_ascend_fla_customop()
-        from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
+        from vllm_ascend.ops.third_party_ops import flash_linear_attention
 
+        FusedRMSNormGated = flash_linear_attention.get_fused_rms_norm_gated()
         self.o_norm = FusedRMSNormGated(self.head_dim, activation="sigmoid")
         self.o_proj = row_linear(
             projection_size,

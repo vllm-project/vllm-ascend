@@ -2,8 +2,6 @@ import enum
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from functools import lru_cache
-from importlib import import_module
-from importlib.util import find_spec
 from inspect import Parameter, signature
 from math import prod
 from typing import TYPE_CHECKING, Any
@@ -36,6 +34,7 @@ from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_load_kv
+from vllm_ascend.ops.third_party_ops import ops_transformer
 from vllm_ascend.ops.triton.attention_update import prepare_attention_update
 from vllm_ascend.utils import (
     _is_glm_model,
@@ -170,7 +169,7 @@ def supports_strided_mla_cache(
 @lru_cache(maxsize=1)
 def _has_flashmla_module() -> bool:
     """Whether the CANN ops-transformer distribution is discoverable."""
-    return find_spec("cann_ops_transformer") is not None
+    return ops_transformer.is_available()
 
 
 def get_flashmla_ops() -> tuple[Callable, Callable] | None:
@@ -183,15 +182,8 @@ def get_flashmla_ops() -> tuple[Callable, Callable] | None:
     if not _has_flashmla_module():
         return None
 
-    try:
-        ops = import_module("cann_ops_transformer.ops")
-    except ModuleNotFoundError as exc:
-        if exc.name in ("cann_ops_transformer", "cann_ops_transformer.ops"):
-            return None
-        raise
-
-    attention_op = getattr(ops, "flash_mla", None)
-    metadata_op = getattr(ops, "flash_mla_metadata", None)
+    attention_op = ops_transformer.find_op("flash_mla")
+    metadata_op = ops_transformer.find_op("flash_mla_metadata")
     if callable(attention_op) and callable(metadata_op):
         return attention_op, metadata_op
     return None
@@ -234,15 +226,8 @@ def get_quant_flashmla_ops() -> tuple[Callable, Callable] | None:
     if not _has_flashmla_module():
         return None
 
-    try:
-        ops = import_module("cann_ops_transformer.ops")
-    except ModuleNotFoundError as exc:
-        if exc.name in ("cann_ops_transformer", "cann_ops_transformer.ops"):
-            return None
-        raise
-
-    attention_op = getattr(ops, "quant_flash_mla", None)
-    metadata_op = getattr(ops, "quant_flash_mla_metadata", None)
+    attention_op = ops_transformer.find_op("quant_flash_mla")
+    metadata_op = ops_transformer.find_op("quant_flash_mla_metadata")
     if callable(attention_op) and callable(metadata_op):
         return attention_op, metadata_op
     return None

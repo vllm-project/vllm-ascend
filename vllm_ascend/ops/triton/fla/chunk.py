@@ -46,8 +46,9 @@ def chunk_gated_delta_rule_fwd(
     # import time, which would initialize the NPU before the worker has
     # selected the device (#19210). Importing it here keeps the kernel
     # override table loadable without device side effects.
-    from vllm.third_party.flash_linear_attention.ops.utils import SUPPRESS_LEVEL
+    from vllm_ascend.ops.third_party_ops import flash_linear_attention
 
+    SUPPRESS_LEVEL = flash_linear_attention.get_suppress_level()
     chunk_size = 64
     block_indices_cumsum = None if prebuilt_meta is None else prebuilt_meta.block_indices_cumsum
     cu_seqlens_host = None if prebuilt_meta is None else prebuilt_meta.cu_seqlens_host

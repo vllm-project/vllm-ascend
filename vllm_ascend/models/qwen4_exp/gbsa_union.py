@@ -19,8 +19,9 @@ GBSA_PAGE_SIZE = 128
 
 def _cann_union_inputs(compact_indices: torch.Tensor, prepared: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Translate Qwen compact rows into the CANN UnionSparseGen input contract."""
-    from cann_ops_nn import union_sparse_gen
+    from vllm_ascend.ops.third_party_ops import ops_nn
 
+    union_sparse_gen = ops_nn.get_union_sparse_gen()
     # Direct LI rows contain only block IDs. Packed rows also carry three residual tokens.
     blocks = compact_indices if compact_indices.shape[1] == prepared.candidate_slots else compact_indices[:, :-3]
     indices = blocks.contiguous().unsqueeze(0)

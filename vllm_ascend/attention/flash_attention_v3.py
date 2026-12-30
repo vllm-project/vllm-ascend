@@ -8,10 +8,6 @@ from typing import ClassVar
 
 import torch
 import vllm.envs as envs_vllm
-from flash_attn_npu_3 import (  # type: ignore[import-not-found,import-untyped]
-    flash_attn_with_kvcache,
-    get_scheduler_metadata,
-)
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.logger import logger
 from vllm.v1.attention.backend import (
@@ -38,6 +34,11 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
+from vllm_ascend.ops.third_party_ops import flash_attn_npu as _flash_attn_npu
+from vllm_ascend.ops.third_party_ops._base import LazyCallable
+
+flash_attn_with_kvcache = LazyCallable(_flash_attn_npu.get_flash_attn_with_kvcache_3)
+get_scheduler_metadata = LazyCallable(_flash_attn_npu.get_scheduler_metadata_3)
 
 
 def _get_window_size(sliding_window: int | None, causal: bool) -> tuple[int, int]:

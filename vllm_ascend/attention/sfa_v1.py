@@ -75,6 +75,7 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendRowParallelLinear
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.rotary_embedding import apply_mla_rope, get_cos_and_sin_mla
+from vllm_ascend.ops.third_party_ops import ops_transformer
 from vllm_ascend.ops.tilelang import is_ascend_tilelang_available
 from vllm_ascend.ops.tilelang.mla_preprocess.nope_decode_eligibility import supports_decode_norm_layer
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
@@ -1403,9 +1404,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         if not self.use_rope:
             # Resolve in the model worker before graph capture. CANN's V4
             # entry disables RoPE while preserving the learned tail dimension.
-            from cann_ops_transformer import mla_prolog
-
-            self._prolog_v3_op = mla_prolog
+            self._prolog_v3_op = ops_transformer.get_op("mla_prolog")
 
         qt = self._quant_type
 

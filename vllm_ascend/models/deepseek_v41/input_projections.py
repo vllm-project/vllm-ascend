@@ -11,9 +11,9 @@ MX_GROUP_SIZE = 32
 
 
 def load_deepgemm():
-    from vllm_ascend.third_party.deepgemm import load_deepgemm_for_flashmla
+    from vllm_ascend.ops.third_party_ops import deep_gemm
 
-    return load_deepgemm_for_flashmla()
+    return deep_gemm.load_deepgemm_for_flashmla()
 
 
 @torch.library.custom_op("vllm_ascend::dsv41_c2_project", mutates_args=())
@@ -95,9 +95,9 @@ def project_qkv(hidden_states, weight, weight_scale, *, prefill_quantize=None, p
         quantized, scale = packed_input
         packed = (quantized[:rows], scale[:rows])
     elif prefill_quantize is None:
-        from tile_kernels.quant import per_token_cast  # type: ignore[import-not-found]
+        from vllm_ascend.ops.third_party_ops import tile_kernels
 
-        packed = per_token_cast(
+        packed = tile_kernels.get_per_token_cast()(
             hidden_states,
             fmt="e4m3",
             num_per_channels=MX_GROUP_SIZE,
@@ -116,10 +116,11 @@ def project_qkv(hidden_states, weight, weight_scale, *, prefill_quantize=None, p
 
 
 def project_decode_qkv(impl, attn, hidden_states, swa_metadata, positions, *, packed_input=None):
-    from tile_kernels.quant import norm_forward_and_per_token_cast  # type: ignore[import-not-found]
-
     from vllm_ascend.attention.dsa_v41 import dsv4_dsa_overlap_stream
+    from vllm_ascend.ops.third_party_ops import tile_kernels
     from vllm_ascend.utils import npu_stream_switch
+
+    norm_forward_and_per_token_cast = tile_kernels.get_norm_forward_and_per_token_cast()
 
     q_a, kv = project_qkv(hidden_states, attn.packed_qkv_weight, attn.packed_qkv_scale, packed_input=packed_input)
     aux_stream = dsv4_dsa_overlap_stream() if impl.multistream_dsv4_dsa_overlap else None

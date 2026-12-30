@@ -19,23 +19,9 @@ PKI_MAX_PHYSICAL_PAGES = 2**24
 @lru_cache(maxsize=2)
 def _flashinfer_ops_available(*operators: str) -> bool:
     """Probe optional public APIs without running kernels or hiding execution errors."""
-    try:
-        import flashinfer
-    except ModuleNotFoundError as exc:
-        if exc.name != "flashinfer":
-            raise
-        logger.warning_once("FlashInfer is not installed; HY4 uses the existing KeyPool and indexer paths.")
-        return False
+    from vllm_ascend.ops.third_party_ops import flashinfer
 
-    namespace = getattr(flashinfer, "hy_v4", None)
-    missing = [name for name in operators if not callable(getattr(namespace, name, None))]
-    if missing:
-        logger.warning_once(
-            "FlashInfer HY4 operators %s are unavailable; using the existing path for this component.",
-            ", ".join(missing),
-        )
-        return False
-    return True
+    return flashinfer.has_hy_v4_ops(*operators)
 
 
 def keypool_enabled():
@@ -48,8 +34,9 @@ def pki_enabled():
 
 def pool_complete_groups(raw, wk, gate, ape, *, gamma=None, eps=1e-6, rope=None):
     """Decode optionally rotates the RMS-normalized keys before the final BF16 cast."""
-    from flashinfer import hy_v4
+    from vllm_ascend.ops.third_party_ops import flashinfer
 
+    hy_v4 = flashinfer.get_hy_v4_namespace()
     groups, ratio, width = raw.shape
     assert ratio == 4 and width == 128
     assert wk.shape == gate.shape == (128, 128)
@@ -79,8 +66,9 @@ def pool_complete_groups(raw, wk, gate, ape, *, gamma=None, eps=1e-6, rope=None)
 
 @lru_cache(maxsize=1024)
 def _pki_metadata(device, stream_handle, rows, groups, tail, heads, ratio, topk):
-    from flashinfer import hy_v4
+    from vllm_ascend.ops.third_party_ops import flashinfer
 
+    hy_v4 = flashinfer.get_hy_v4_namespace()
     tails = torch.full((1,), tail, dtype=torch.int32, device=device)
     return hy_v4.pool_key_indexer_metadata(
         heads, topk, ratio, tails, max_seqlen_q=rows, max_seqlen_k=groups, backend="ascendc"
@@ -110,8 +98,9 @@ def supports_prefill_pki(query, rows, visible, pool_rows, *, tp_shard, ratio, bu
 
 
 def pool_key_indices(query, weights, packed_pool, visible, ratio, topk):
-    from flashinfer import hy_v4
+    from vllm_ascend.ops.third_party_ops import flashinfer
 
+    hy_v4 = flashinfer.get_hy_v4_namespace()
     q, q_scale = query
     k, k_scale = packed_pool
     rows, heads, width = q.shape

@@ -79,7 +79,7 @@ def context(backend_module):
 
 def test_selecting_mega_moe_requires_shared_build(backend_module):
     with (
-        patch.dict(sys.modules, {"vllm_ascend.third_party.deepgemm": None}),
+        patch.dict(sys.modules, {"vllm_ascend.ops.third_party_ops.deep_gemm": None}),
         pytest.raises(RuntimeError, match="Install the November DeepGEMM-Ascend build"),
     ):
         backend_module.load_deepgemm()
@@ -88,7 +88,7 @@ def test_selecting_mega_moe_requires_shared_build(backend_module):
 @pytest.mark.parametrize(
     ("missing_module", "error", "message"),
     [
-        ("vllm_ascend.third_party", RuntimeError, "Install the November DeepGEMM-Ascend build"),
+        ("vllm_ascend.ops", RuntimeError, "Install the November DeepGEMM-Ascend build"),
         ("tilelang", ModuleNotFoundError, "missing tilelang"),
     ],
 )
@@ -98,7 +98,7 @@ def test_mega_moe_distinguishes_missing_loader_parent_from_internal_failure(
     original_import = __import__
 
     def import_with_missing_dependency(name, *args, **kwargs):
-        if name == "vllm_ascend.third_party.deepgemm":
+        if name == "vllm_ascend.ops.third_party_ops.deep_gemm":
             raise ModuleNotFoundError(f"missing {missing_module}", name=missing_module)
         return original_import(name, *args, **kwargs)
 
@@ -108,9 +108,9 @@ def test_mega_moe_distinguishes_missing_loader_parent_from_internal_failure(
 
 def test_selecting_mega_moe_uses_only_the_deepgemm_operator_exports(backend_module):
     runtime = SimpleNamespace(mega_mhc=MagicMock(), bf16_mega_gate=MagicMock(), fp8_fp4_mega_moe=MagicMock())
-    shared_package = SimpleNamespace(load_deepgemm=lambda: runtime)
+    shared_package = SimpleNamespace(load_deepgemm_mega_moe=lambda: runtime)
     with (
-        patch.dict(sys.modules, {"vllm_ascend.third_party.deepgemm": shared_package}),
+        patch.dict(sys.modules, {"vllm_ascend.ops.third_party_ops.deep_gemm": shared_package}),
         patch.object(torch.ops, "_C_ascend", SimpleNamespace()),
     ):
         assert backend_module.load_deepgemm() is runtime
@@ -120,9 +120,9 @@ def test_selecting_mega_moe_uses_only_the_deepgemm_operator_exports(backend_modu
 def test_selecting_mega_moe_requires_all_runtime_operators(backend_module, missing):
     operators = {name: MagicMock() for name in ("mega_mhc", "bf16_mega_gate", "fp8_fp4_mega_moe")}
     del operators[missing]
-    package = SimpleNamespace(load_deepgemm=lambda: SimpleNamespace(**operators))
+    package = SimpleNamespace(load_deepgemm_mega_moe=lambda: SimpleNamespace(**operators))
     with (
-        patch.dict(sys.modules, {"vllm_ascend.third_party.deepgemm": package}),
+        patch.dict(sys.modules, {"vllm_ascend.ops.third_party_ops.deep_gemm": package}),
         pytest.raises(RuntimeError, match=f"must export {missing}"),
     ):
         backend_module.load_deepgemm()

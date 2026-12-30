@@ -5,11 +5,12 @@
 import math
 from collections.abc import Callable
 from functools import cache, lru_cache
-from importlib import import_module
 
 import numpy as np
 import numpy.typing as npt
 import torch
+
+from vllm_ascend.ops.third_party_ops import ops_nn
 
 from . import HEAD_DIM
 
@@ -23,9 +24,8 @@ _LEGACY_LLOYD_MAX_SAMPLE_COUNT = 400_000
 @lru_cache
 def _get_turbo_quant_op() -> Callable:
     try:
-        import_module("cann_ops_nn")
-        return torch.ops.cann_ops_nn.turbo_quant
-    except (ImportError, AttributeError) as exc:
+        return ops_nn.get_turbo_quant()
+    except RuntimeError as exc:
         raise RuntimeError("DeepSeek V4 TurboQuant requires TurboQuant from a matching ops-nn package.") from exc
 
 

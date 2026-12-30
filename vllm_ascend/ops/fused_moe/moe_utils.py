@@ -18,7 +18,6 @@
 import inspect
 from collections.abc import Callable
 from functools import lru_cache
-from importlib import import_module
 from typing import Any
 
 import regex as re
@@ -31,6 +30,7 @@ from torch.nn.functional import pad
 from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import logger
 
+from vllm_ascend.ops.third_party_ops import ops_transformer
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import enable_custom_op
 
@@ -144,10 +144,12 @@ def gather_from_sequence_parallel_region(
 @lru_cache(maxsize=1)
 def supports_cann_mega_moe_mixed_int_shared() -> bool:
     """Check that CANN can describe INT4 routed and INT8 shared weights independently."""
+    mega_moe = ops_transformer.find_op("mega_moe")
+    if mega_moe is None:
+        return False
     try:
-        mega_moe = import_module("cann_ops_transformer.ops").mega_moe
         parameters = inspect.signature(mega_moe).parameters
-    except (ImportError, AttributeError, TypeError, ValueError):
+    except (TypeError, ValueError):
         return False
     required = {
         "shared_l1_weights",
@@ -167,22 +169,14 @@ def supports_cann_mega_moe_mixed_int_shared() -> bool:
 
 
 def load_cann_mega_moe_ops():
-    ops_module = import_module("cann_ops_transformer.ops")
-    get_symm_buffer_for_mega_moe = ops_module.get_symm_buffer_for_mega_moe
-    mega_moe = ops_module.mega_moe
+    get_symm_buffer_for_mega_moe = ops_transformer.get_op("get_symm_buffer_for_mega_moe")
+    mega_moe = ops_transformer.get_op("mega_moe")
     # A5's communication extension is lazy-loaded by SymmBuffer. Compile it
     # during initialization, before TorchDynamo / ACL graph capture starts.
-    try:
-        comm_context = import_module("cann_ops_transformer.ops.mc2.common.comm_context")
-    except ModuleNotFoundError as exc:
-        if exc.name not in {
-            "cann_ops_transformer.ops.mc2",
-            "cann_ops_transformer.ops.mc2.common",
-            "cann_ops_transformer.ops.mc2.common.comm_context",
-        }:
-            raise
+    comm_context = ops_transformer.find_op_module("mc2.common.comm_context")
+    if comm_context is None:
         # Older CANN packages keep the communication extension at this path.
-        comm_context = import_module("cann_ops_transformer.ops.comm_context")
+        comm_context = ops_transformer.get_op_module("comm_context")
         comm_context.CommContextManager._ensure_loaded()
     else:
         comm_context.comm_context_op_builder.load()

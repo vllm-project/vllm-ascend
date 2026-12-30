@@ -12,11 +12,10 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from importlib import import_module
-from importlib.metadata import PackageNotFoundError, version
+from importlib.metadata import version
 from typing import Any
 
 import torch
-from packaging.version import Version
 
 ROPE_DIM = 64
 LATENT_DIM = 512
@@ -26,37 +25,20 @@ OPERATOR_MODULE = "flash_attn_npu_3"
 
 
 def supports_a3_mla_window() -> bool:
+    from vllm_ascend.ops.third_party_ops import flash_attn_npu
+
     # Older 910 wheels export the same Python APIs but cannot execute split Q/Qv.
-    try:
-        return Version(version("flash-attn-npu")) >= Version("0.5.1.post1")
-    except PackageNotFoundError:
-        return False
+    return flash_attn_npu.supports_a3_mla_window(version_fn=version)
 
 
 def get_a3_mla_ops():
     """Select before cache allocation, following the A5 package availability policy."""
-    try:
-        module = import_module(OPERATOR_MODULE)
-    except ModuleNotFoundError as exc:
-        if exc.name == OPERATOR_MODULE:
-            return None
-        raise
-    except ImportError as exc:
-        from vllm_ascend.logger import init_logger_ascend
+    from vllm_ascend.ops.third_party_ops import flash_attn_npu
 
-        init_logger_ascend(__name__).warning_once(
-            "flash-attn-npu is installed but its native module failed to "
-            "import (%s); falling back to the default MLA attention path. "
-            "Rebuild flash-attn-npu against the installed torch-npu to "
-            "restore the A3 split-Q MLA fast path.",
-            exc,
-        )
-        return None
-    attention = getattr(module, "flash_attn_with_kvcache", None)
-    metadata = getattr(module, "get_scheduler_metadata", None)
-    if callable(attention) and callable(metadata):
-        return attention, metadata
-    return None
+    return flash_attn_npu.get_a3_mla_ops(
+        import_module_fn=import_module,
+        operator_module=OPERATOR_MODULE,
+    )
 
 
 @dataclass(frozen=True)

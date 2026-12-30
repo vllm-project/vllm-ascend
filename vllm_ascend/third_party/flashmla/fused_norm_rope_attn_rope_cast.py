@@ -9,7 +9,7 @@ scale factors packed two per int16 for DeepGEMM.
 
 import torch
 
-from ._load import get_op
+from vllm_ascend.ops.third_party_ops.flash_mla import get_op
 
 
 def prefill(
