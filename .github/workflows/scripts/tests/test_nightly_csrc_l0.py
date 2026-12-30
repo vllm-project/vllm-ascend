@@ -10,26 +10,22 @@ from types import SimpleNamespace
 import nightly_csrc_l0 as l0
 import pytest
 import yaml
-from csrc_hash import tracked_csrc_hash
 
 ENGINE = Path(__file__).resolve().parents[4] / "csrc/scripts/build_cache.py"
 
 
-def test_empty_index_is_only_allowed_for_l1(tmp_path):
+def test_empty_index_cannot_hit(tmp_path):
     subprocess.run(["git", "init", "-q", tmp_path], check=True)
     with pytest.raises(ValueError, match="No tracked"):
-        tracked_csrc_hash(tmp_path)
-    assert tracked_csrc_hash(tmp_path, allow_empty=True) == "adhoc"
+        l0.source_prefix(tmp_path, "a3")
 
 
 @pytest.fixture
 def checkouts(tmp_path, monkeypatch):
     # Use the real snapshot-key CLI and Git index. Substitute only the CANN
     # environment and the installed wheels on CPU developer machines.
-    keys = l0.snapshot_keys
-    monkeypatch.setattr(
-        l0, "snapshot_keys", lambda engine, arch, soc, _, *args: keys(engine, arch, soc, "cann:ci", *args)
-    )
+    prefix = l0.source_prefix
+    monkeypatch.setattr(l0, "source_prefix", lambda source, soc: prefix(source, soc, "cann:ci"))
     monkeypatch.setattr(
         l0.importlib.metadata, "distribution", lambda name: SimpleNamespace(version="1", read_text=lambda _: name)
     )
@@ -56,8 +52,7 @@ def checkouts(tmp_path, monkeypatch):
     return source, image
 
 
-@pytest.mark.parametrize("bundle", [False, True], ids=["image", "cpu-artifact"])
-def test_handoff_loads_native_code_and_keeps_pr_python(checkouts, tmp_path, monkeypatch, bundle):
+def test_handoff_loads_native_code_and_keeps_pr_python(checkouts, tmp_path, monkeypatch):
     source, image = checkouts
     native = image / "vllm_ascend"
     subprocess.run(
@@ -66,14 +61,10 @@ def test_handoff_loads_native_code_and_keeps_pr_python(checkouts, tmp_path, monk
         check=True,
     )
     (native / "__init__.py").write_text("PR = False")
-    archive = tmp_path / "csrc.tar" if bundle else None
-    l0.record(image, archive)
+    l0.record(image)
     output = tmp_path / "output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     argv = ["l0", "restore", "--source", str(source), "--soc", "a3-560t"]
-    if bundle:
-        shutil.rmtree(image)
-        argv += ["--archive", str(archive)]
     monkeypatch.setattr(sys, "argv", argv)
     l0.main()
     assert output.read_text() == "hit=true\n"
@@ -82,7 +73,7 @@ def test_handoff_loads_native_code_and_keeps_pr_python(checkouts, tmp_path, monk
 
 
 @pytest.mark.parametrize(
-    "change", ["source", "soc", "abi", "flags", "damaged", "missing", "opapi", "link", "archive", "old-image"]
+    "change", ["source", "soc", "abi", "flags", "damaged", "missing", "opapi", "link", "manifest", "old-image"]
 )
 def test_miss_leaves_checkout_clean(checkouts, tmp_path, monkeypatch, change):
     source, image = checkouts
@@ -102,13 +93,13 @@ def test_miss_leaves_checkout_clean(checkouts, tmp_path, monkeypatch, change):
         next(native.rglob("libcust_opapi.so")).rename(native / "unrelated.so")
     elif change == "damaged":
         (native / "vllm_ascend_C.so").write_bytes(b"bad")
+        (native / "_cann_ops_custom").chmod(0o555)
     elif change == "missing":
         (native / "libvllm_ascend_kernels.so").unlink()
     elif change == "link":
         (native / "_cann_ops_custom/link").symlink_to(source)
-    elif change == "archive":
-        (tmp_path / "bad.tar").write_bytes(b"partial")
-        argv += ["--archive", str(tmp_path / "bad.tar")]
+    elif change == "manifest":
+        (image / l0.MANIFEST).write_text("{")
     else:
         (image / l0.MANIFEST).unlink()
     output = tmp_path / "output"
@@ -116,16 +107,18 @@ def test_miss_leaves_checkout_clean(checkouts, tmp_path, monkeypatch, change):
     monkeypatch.setattr(sys, "argv", argv)
     l0.main()
     assert not output.exists()
+    assert not list(source.glob("tmp*"))
     assert not list((source / "vllm_ascend").rglob("*.so"))
     assert (source / "vllm_ascend/_cann_ops_custom/.gitkeep").is_file()
 
 
-def test_a5_does_not_require_direct_kernels(checkouts, monkeypatch):
+@pytest.mark.parametrize("soc", ["ascend950dt_9582", "Ascend950DT_9582"])
+def test_a5_does_not_require_direct_kernels(checkouts, monkeypatch, soc):
     source, image = checkouts
-    monkeypatch.setenv("SOC_VERSION", "ascend950dt_9582")
+    monkeypatch.setenv("SOC_VERSION", soc)
     (image / "vllm_ascend/libvllm_ascend_kernels.so").unlink()
     l0.record(image)
-    l0.restore(image, source, l0.identity(source, "a5"))
+    l0.restore(source, "a5")
     assert (source / "vllm_ascend/vllm_ascend_C.so").is_file()
 
 
@@ -144,7 +137,7 @@ def test_partial_install_rolls_back(checkouts, monkeypatch):
 
     monkeypatch.setattr(Path, "rename", fail_second_file)
     with pytest.raises(OSError, match="out of space"):
-        l0.restore(image, source, l0.identity(source, "a3"))
+        l0.restore(source, "a3")
     assert not list((source / "vllm_ascend").rglob("*.so"))
     assert (source / "vllm_ascend/_cann_ops_custom/.gitkeep").is_file()
 

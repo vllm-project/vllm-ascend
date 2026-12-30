@@ -62,10 +62,6 @@ on:
         type: string
         default: ''
         description: branch name used as prefix in artifact/benchmark names to distinguish dual-branch test runs
-      nightly_l0:
-        type: string
-        default: ''
-        description: PR Nightly L0 source (image or run-local artifact name), disabled when empty
       request_id:
         required: false
         type: string
@@ -265,7 +261,7 @@ jobs:
         with:
           ref: ${{ inputs.vllm_ascend_ref }}
           soc: ${{ inputs.soc_version }}
-          l0: ${{ inputs.request_id != 'daily' && !startsWith(inputs.request_id, 'daily-') && inputs.nightly_l0 || '' }}
+          request-id: ${{ inputs.request_id }}
           backup-benchmark: 'true'
 
       - name: Uninstall Triton for 310P tests

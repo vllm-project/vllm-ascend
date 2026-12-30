@@ -49,6 +49,7 @@ RUN --mount=type=bind,source=tools/image_versions,target=/run/vllm-image-version
 
 # Record the installed runtime and the base image's own source, even for /presmoke.
 RUN --mount=type=bind,source=.github/workflows/scripts,target=/run/ci-scripts \
-    python3 -B /run/ci-scripts/nightly_csrc_l0.py record || echo "Nightly L0 unavailable, PRs will build from source"
+    bash -elc 'python3 -B /run/ci-scripts/nightly_csrc_l0.py record' || \
+    echo "Nightly L0 unavailable, PRs will build from source"
 
 CMD ["/bin/bash"]

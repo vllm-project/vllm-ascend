@@ -7,19 +7,12 @@ inputs:
   soc:
     required: true
     description: Target SoC
-  l0:
-    default: ''
-    description: Use the image or a run-local artifact name. Empty disables L0.
+  request-id:
+    required: true
+    description: Request ID supplied by the calling workflow
   backup-benchmark:
     default: 'false'
     description: Preserve the benchmark checkout for AISBench
-  producer:
-    default: 'false'
-    description: Build a bundle on an image miss instead of running tests
-outputs:
-  artifact:
-    description: Present only after a successful run-local upload
-    value: ${{ steps.upload.outputs.artifact-id && format('nightly-csrc-{0}', github.run_attempt) || '' }}
 runs:
   using: composite
   steps:
@@ -51,29 +44,18 @@ runs:
           requirements.txt > "$runtime"
         uv pip install -r "$runtime"
 
-    - name: Download run-local native outputs
-      id: download
-      if: inputs.l0 != '' && inputs.l0 != 'image'
-      continue-on-error: true
-      uses: actions/download-artifact@v8
-      with:
-        name: ${{ inputs.l0 }}
-        path: nightly-native
-
-    - name: Validate nightly L0
+    # Weekly reuses the single-node workflows. Daily dispatches Nightly with a daily ID.
+    - name: Validate nightly image
       id: l0
-      if: inputs.l0 != ''
+      if: >-
+        startsWith(github.workflow, 'Nightly-') && inputs.request-id != '' &&
+        inputs.request-id != 'daily' && !startsWith(inputs.request-id, 'daily-')
       shell: bash -el {0}
       env:
         SOC: ${{ inputs.soc }}
-        DOWNLOADED: ${{ steps.download.outcome }}
       run: |
-        args=()
-        if [[ "$DOWNLOADED" == success ]]; then
-          args+=(--archive nightly-native/csrc.tar)
-        fi
         python3 "$GITHUB_ACTION_PATH/../../workflows/scripts/nightly_csrc_l0.py" restore \
-          --source temp-vllm-ascend --soc "$SOC" "${args[@]}"
+          --source temp-vllm-ascend --soc "$SOC"
 
     - name: Restore incremental cache for source checkout
       if: steps.l0.outputs.hit != 'true'
@@ -85,10 +67,8 @@ runs:
         source-root: ./temp-vllm-ascend
 
     - name: Install the requested checkout
-      if: inputs.producer != 'true' || steps.l0.outputs.hit != 'true'
       shell: bash -el {0}
       env:
-        PRODUCER: ${{ inputs.producer }}
         BACKUP: ${{ inputs.backup-benchmark }}
         L0_HIT: ${{ steps.l0.outputs.hit }}
         PIP_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi https://triton-ascend.osinfra.cn/pypi/simple https://download.pytorch.org/whl/cpu/"
@@ -115,23 +95,5 @@ runs:
         git config --global --add safe.directory "$PWD"
         if [[ "$L0_HIT" == true ]]; then
           export COMPILE_CUSTOM_KERNELS=0
-        elif [[ "$PRODUCER" == true ]]; then
-          # CPU runners need the CANN stubs in place of the NPU driver.
-          export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:/usr/local/Ascend/ascend-toolkit/latest/$(uname -m)-linux/devlib"
         fi
         uv pip install -e . --no-deps
-
-    - name: Package native outputs
-      if: inputs.producer == 'true' && steps.l0.outputs.hit != 'true'
-      shell: bash -el {0}
-      run: python3 "$GITHUB_ACTION_PATH/../../workflows/scripts/nightly_csrc_l0.py" record --archive csrc.tar
-
-    - name: Share native outputs only within this workflow run
-      id: upload
-      if: inputs.producer == 'true' && steps.l0.outputs.hit != 'true'
-      uses: actions/upload-artifact@v7
-      with:
-        name: nightly-csrc-${{ github.run_attempt }}
-        path: csrc.tar
-        if-no-files-found: error
-        retention-days: 1

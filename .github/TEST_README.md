@@ -66,14 +66,9 @@ The image records its own checkout, which can differ from the Docker build
 context. A match skips native compilation for the editable PR install.
 The consumer always installs the PR Python code and its runtime dependencies.
 
-For `all` or comma-separated case lists using the image's vLLM, one ARM64 CPU
-job checks the same image. On a miss it builds with read-only L1 and uploads
-a native bundle for the current workflow run. No PR job publishes to OBS.
-Consumers validate the bundle again because the nightly tag can move.
-Missing metadata, an incompatible bundle, or a failed producer leaves the
-L1-assisted source install available. Single cases and requests overriding
-vLLM use the image check directly. Daily requests keep their source install
-with L1. Scheduled runs and multi-node pods keep their existing paths.
+If the image has no manifest or validation fails, the runner uses the same
+L1-assisted source build as before. Each runner checks its own image.
+Daily, Weekly, scheduled and multi-node runs do not use this optimization.
 
 ## Lint Images
 

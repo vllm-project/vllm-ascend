@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd.
 
-"""Record native outputs in a nightly image or a run-local build, then validate before reuse."""
+"""Record a Nightly image's native outputs and verify them before reuse by a PR."""
 
 import argparse
 import hashlib
@@ -11,13 +11,9 @@ import platform
 import shutil
 import subprocess
 import sysconfig
-import tarfile
 import tempfile
 from contextlib import ExitStack
 from pathlib import Path
-
-from csrc_hash import tracked_csrc_hash
-from prepare_csrc_l1_restore import snapshot_keys
 
 MANIFEST = ".nightly-csrc-l0.json"
 NATIVE_DIRS = ("_cann_ops_custom", "lib", "include")
@@ -32,12 +28,35 @@ def digest(path: Path) -> str:
     return sha.hexdigest()
 
 
+def source_prefix(source: Path, soc: str, toolchain_image: str = "") -> str:
+    # Match the L1 source inputs, but never accept its empty-index fallback.
+    paths = ["csrc", "setup.py", "CMakeLists.txt", "cmake"]
+    manifest = subprocess.check_output(
+        ["git", "-c", f"safe.directory={source}", "ls-files", "-s", "--", *paths], cwd=source
+    )
+    if not manifest:
+        raise ValueError("No tracked csrc inputs found")
+    # Use the engine's exact source + runtime prefix, never the broader L1 compatibility prefix.
+    keys = subprocess.check_output(
+        [
+            "python3",
+            str(source / "csrc/scripts/build_cache.py"),
+            "snapshot-key",
+            f"--architecture={platform.machine()}",
+            f"--soc-version={soc}",
+            f"--toolchain-image={toolchain_image}",
+            f"--csrc-hash={hashlib.sha256(manifest).hexdigest()}",
+            "--unique-suffix=l0",
+        ],
+        text=True,
+    ).splitlines()
+    if len(keys) != 3 or not all(keys):
+        raise ValueError("Invalid snapshot-key response")
+    return keys[1]
+
+
 def identity(source: Path, soc: str) -> dict:
-    # The mutable nightly tag is not a toolchain identity. Reuse L1's exact
-    # runtime + source prefix (including architecture, SoC, CANN and libc).
-    prefix = snapshot_keys(
-        source / "csrc/scripts/build_cache.py", platform.machine(), soc, "", tracked_csrc_hash(source), "l0"
-    )[1]
+    prefix = source_prefix(source, soc)
     packages = {}
     for name in ("torch", "torch-npu"):
         dist = importlib.metadata.distribution(name)
@@ -88,37 +107,32 @@ def inventory(package: Path) -> dict:
         raise ValueError("Missing vllm_ascend_C")
     if not any(p.stat().st_size for p in (package / "_cann_ops_custom").glob("vendors/*/op_api/lib/libcust_opapi.so")):
         raise ValueError("Missing custom operator library")
-    if not os.environ["SOC_VERSION"].startswith("ascend950") and not any(
+    if not os.environ["SOC_VERSION"].lower().startswith("ascend950") and not any(
         p.stat().st_size for p in package.glob("*vllm_ascend_kernels*.so")
     ):
         raise ValueError("Missing direct kernels")
     return files
 
 
-def record(source: Path, archive: Path | None = None) -> None:
+def record(source: Path) -> None:
     manifest = source / MANIFEST
     package = source / "vllm_ascend"
     data = {"identity": identity(source, os.environ["SOC_VERSION"]), "files": inventory(package)}
     manifest.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
-    if archive:
-        with tarfile.open(archive, "w") as tar:
-            for path in [manifest, *outputs(package)]:
-                tar.add(path, arcname=path.relative_to(source))
 
 
-def restore(root: Path, source: Path, expected: dict) -> None:
-    manifest = json.loads((root / MANIFEST).read_text(encoding="utf-8"))
-    if manifest["identity"] != expected:
+def restore(source: Path, soc: str) -> None:
+    manifest = json.loads((ROOT / MANIFEST).read_text(encoding="utf-8"))
+    if manifest["identity"] != identity(source, soc):
         raise ValueError("Source or runtime changed")
     dest = source / "vllm_ascend"
     if dest.is_symlink() or not dest.is_dir():
         raise ValueError("Invalid destination")
-    # Stage on the checkout filesystem. No partial download or failed copy
-    # should leave stale binaries in the subsequent source build.
+    # Stage on the checkout filesystem so a failed copy leaves the source build clean.
     with tempfile.TemporaryDirectory(dir=source) as tmp:
         staging = Path(tmp) / "native"
         staging.mkdir()
-        for item in outputs(root / "vllm_ascend"):
+        for item in outputs(ROOT / "vllm_ascend"):
             if item.is_dir():
                 shutil.copytree(item, staging / item.name, symlinks=True)
             else:
@@ -146,28 +160,21 @@ def main() -> None:
     parser.add_argument("operation", choices=("record", "restore"))
     parser.add_argument("--source", type=Path, default=ROOT)
     parser.add_argument("--soc")
-    parser.add_argument("--archive", type=Path)
     args = parser.parse_args()
     source = args.source.resolve()
     if args.operation == "record":
-        record(source, args.archive)
+        record(source)
         return
+    if not args.soc:
+        parser.error("restore requires --soc")
     try:
-        expected = identity(source, args.soc)
-        if args.archive:
-            with tempfile.TemporaryDirectory() as tmp, tarfile.open(args.archive) as tar:
-                tar.extractall(tmp, filter="data")
-                restore(Path(tmp), source, expected)
-        else:
-            restore(ROOT, source, expected)
+        restore(source, args.soc)
     except (
         OSError,
         ValueError,
         KeyError,
         TypeError,
         RuntimeError,
-        EOFError,
-        tarfile.TarError,
         subprocess.CalledProcessError,
         importlib.metadata.PackageNotFoundError,
     ) as exc:

@@ -418,25 +418,9 @@ jobs:
       OBS_SECRET_ACCESS_KEY: ${{ secrets.OBS_SECRET_ACCESS_KEY }}
       OPENLIBING_SECRET: ${{ secrets.OPENLIBING_SECRET }}
 
-  # Amortize compilation across a PR suite. A single case can use image L0
-  # directly, without waiting for another runner to pull the nightly image.
-  prepare-nightly-csrc:
-    needs: [setup-vars, parse-trigger, build-image]
-    if: >-
-      !cancelled() && inputs.request_id != '' && inputs.request_id != 'daily' &&
-      !startsWith(inputs.request_id, 'daily-') && inputs.vllm_ascend_ref != '' &&
-      inputs.vllm_ref == '' && (inputs.test_cases == 'all' || contains(inputs.test_cases, ',')) &&
-      needs.setup-vars.result == 'success' && needs.parse-trigger.outputs.run == 'true' &&
-      (needs.build-image.result == 'success' || needs.build-image.result == 'skipped')
-    uses: ./.github/workflows/_prepare_nightly_csrc.yaml
-    with:
-      source_ref: ${{ inputs.vllm_ascend_ref }}
-      soc: a3
-      image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ fromJSON(needs.setup-vars.outputs.vllm_ascend_branches)[0] }}-a3${{ inputs.image_tag_suffix }}"
-
   single-node-tests:
     name: single-node
-    needs: [setup-vars, parse-trigger, build-image, prepare-nightly-csrc]
+    needs: [setup-vars, parse-trigger, build-image]
     if: >-
       always() &&
       needs.parse-trigger.outputs.run == 'true' &&
@@ -451,7 +435,6 @@ jobs:
         test_config: ${{ fromJson(needs.setup-vars.outputs.single_node) }}
     uses: ./.github/workflows/_e2e_nightly_single_node.yaml
     with:
-      nightly_l0: ${{ needs.prepare-nightly-csrc.outputs.artifact || 'image' }}
       runner: ${{ matrix.test_config.os }}
       soc_version: a3
       image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a3${{ inputs.image_tag_suffix }}"
@@ -492,7 +475,7 @@ jobs:
 
   multi-card-tests:
     name: single-node
-    needs: [setup-vars, parse-trigger, build-image, prepare-nightly-csrc]
+    needs: [setup-vars, parse-trigger, build-image]
     if: >-
       always() &&
       needs.parse-trigger.outputs.run == 'true' &&
@@ -506,7 +489,6 @@ jobs:
         test_config: ${{ fromJson(needs.setup-vars.outputs.multi_card) }}
     uses: ./.github/workflows/_e2e_nightly_single_node.yaml
     with:
-      nightly_l0: ${{ needs.prepare-nightly-csrc.outputs.artifact || 'image' }}
       runner: ${{ matrix.test_config.os }}
       soc_version: a3
       image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a3${{ inputs.image_tag_suffix }}"
