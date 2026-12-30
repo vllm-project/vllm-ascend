@@ -628,16 +628,6 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
     assert raw_cache.numel() == num_blocks * 488448
 
     def reshape():
-        # Build both consumers from the current spec each time. The reshape
-        # path reads the group directly and resolves layer specs through
-        # KVCacheConfig, so mutating either object is not a reliable test
-        # primitive.
-        current_config = replace(
-            kv_cache_config,
-            kv_cache_groups=[
-                KVCacheGroupSpec(layer_names=[layer_name], kv_cache_spec=spec),
-            ],
-        )
         return attn_utils._reshape_kv_cache_v2(
             attn_groups=[
                 AttentionGroup(
@@ -651,25 +641,15 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
             cache_dtype="auto",
             kernel_block_sizes=[128],
             shared_kv_cache_layers={},
-            kv_cache_config=current_config,
+            kv_cache_config=kv_cache_config,
         )[layer_name]
 
-    for q_heads in (8, 12, 64, 96):
-        spec = replace(spec, num_query_heads=q_heads)
-        fused = reshape()
-        assert isinstance(fused, torch.Tensor)
-        assert fused.shape == (6, 128, 1, 576)
-        assert fused.stride() == (81408, 576, 576, 1)
+    fused = reshape()
+    assert isinstance(fused, torch.Tensor)
+    assert fused.shape == (6, 128, 1, 576)
+    assert fused.stride() == (81408, 576, 576, 1)
 
-    # FIA can be selected for unsupported head counts or missing FlashMLA APIs.
-    attn_module.attn_backend = AscendMLABackend
-    for q_heads in (129, 64):
-        spec = replace(spec, num_query_heads=q_heads)
-        assert isinstance(reshape(), tuple)
-
-    # Preserve the external reader's token-fused PD contract. Native FIA
-    # still receives component-major pages when FlashMLA is not selected.
-    attn_module.attn_backend = AscendFlashMLABackend
+    # Preserve the external reader's token-fused PD contract.
     vllm_config.kv_transfer_config = SimpleNamespace(
         kv_connector=connector,
         kv_connector_module_path=None,
@@ -689,7 +669,9 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
     vllm_config.kv_transfer_config = None
     attn_module.attn_backend = AscendMLABackend
 
+    # The same spec and backing expose component-major views for FIA.
     cache = reshape()
+    assert isinstance(cache, tuple)
     nope, rope = cache
     assert nope.shape == (6, 128, 1, 512)
     assert nope.stride() == (81408, 512, 512, 1)

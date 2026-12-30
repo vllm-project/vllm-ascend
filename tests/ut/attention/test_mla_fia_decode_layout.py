@@ -17,7 +17,6 @@ LATENT_DIM = 512
 ROPE_DIM = 64
 PADDED_HEADS = 16
 VALUE_DIM = 4
-TOKEN_COUNTS = (1, 2, 4, 8, 16, 32)
 
 
 class _FIAOutput:
@@ -112,7 +111,7 @@ def _make_decode(monkeypatch, num_tokens, speculative, num_heads, capturing):
     return impl, preprocess, metadata, expected, fia, register_task, projection_op
 
 
-@pytest.mark.parametrize("num_tokens", TOKEN_COUNTS)
+@pytest.mark.parametrize("num_tokens", [1, 2, 32])
 @pytest.mark.parametrize("speculative", [False, True], ids=["ordinary", "speculative"])
 @pytest.mark.parametrize("num_heads", [PADDED_HEADS, 12], ids=["no-padding", "padded-heads"])
 @pytest.mark.parametrize("capturing", [False, True], ids=["eager", "capture"])

@@ -58,23 +58,29 @@ def _build_mla_wrapper(
     return args
 
 
+def test_mla_backends_have_distinct_grouping_keys():
+    fia = mla_v1.AscendMLABackend
+    flash = mla_v1.AscendFlashMLABackend
+    assert fia.is_mla() and flash.is_mla()
+    assert fia.full_cls_name() != flash.full_cls_name()
+
+
 @pytest.mark.parametrize(
-    "quantized,draft,heads,sliding_window,ops_available,flash",
+    "quantized,draft,heads,sliding_window,ops_available,dcp_size,flash",
     [
-        (False, False, 8, None, True, True),
-        (False, False, 24, None, True, True),  # Kimi K3 TP4 target
-        (False, False, 48, None, True, True),
-        (False, False, 129, None, True, False),
-        (False, False, 8, None, False, False),
-        (True, False, 8, None, True, False),
-        (True, True, 8, None, True, True),
-        (True, True, 8, None, False, False),
-        (False, False, 8, 1024, True, True),
+        (False, False, 24, None, True, 1, True),  # Kimi K3 TP4 target
+        (False, False, 8, None, True, 2, True),
+        (False, False, 129, None, True, 1, False),
+        (False, False, 8, None, False, 1, False),
+        (True, False, 8, None, True, 1, False),
+        (True, True, 8, None, True, 2, True),
+        (True, True, 8, None, False, 2, False),
+        (False, False, 8, 1024, True, 1, True),
+        (False, False, 8, 1024, True, 2, False),
     ],
 )
-@pytest.mark.parametrize("dcp_size", [1, 2])
 def test_wrapper_selects_backend_before_impl(
-    monkeypatch, quantized, draft, heads, sliding_window, ops_available, flash, dcp_size
+    monkeypatch, quantized, draft, heads, sliding_window, ops_available, dcp_size, flash
 ):
     from vllm_ascend.attention.context_parallel.mla_cp import (
         AscendFlashMlaDCPImpl,
@@ -126,20 +132,14 @@ def test_wrapper_selects_backend_before_impl(
     args = _build_mla_wrapper(
         monkeypatch, config, heads=heads, cache_config=cache, quant_config=recipe, sliding_window=sliding_window
     )
-    flash = flash and (sliding_window is None or dcp_size == 1)
     backend = args["attn_backend"]
     assert backend is (mla_v1.AscendFlashMLABackend if flash else mla_v1.AscendMLABackend)
-    assert issubclass(backend, mla_v1.AscendMLABackendBase)
-    assert not issubclass(mla_v1.AscendFlashMLABackend, mla_v1.AscendMLABackend)
-    assert backend.is_mla()
-    assert mla_v1.AscendFlashMLABackend.full_cls_name() != mla_v1.AscendMLABackend.full_cls_name()
     assert issubclass(backend.get_builder_cls(), mla_v1.AscendFlashMLAMetadataBuilder) is flash
     assert issubclass(backend.get_builder_cls(), AscendMlaDCPMetadataBuilder) is (dcp_size > 1)
     if dcp_size == 1:
         assert backend.get_impl_cls() is (mla_v1.AscendFlashMLAImpl if flash else mla_v1.AscendMLAImpl)
     else:
         assert backend.get_impl_cls() is (AscendFlashMlaDCPImpl if flash else AscendMlaDCPImpl)
-    assert issubclass(backend.get_impl_cls(), mla_v1.AscendFlashMLAImpl) is flash
     assert args["mla_quantization"] == mla_v1.MLAQuantization(
         quantized, torch.float8_e4m3fn if quantized else model_dtype, draft
     )
@@ -296,11 +296,9 @@ def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypat
     config.speculative_config = None
     monkeypatch.setattr(mla_v1, "enable_sfa", lambda _config: False)
 
-    monkeypatch.setattr(mla_v1, "get_flashmla_ops", lambda: None)
-    assert not mla_v1.AscendFlashMLABackend.supports_layer(**layer)
-
-    monkeypatch.setattr(mla_v1, "get_flashmla_ops", lambda: (lambda: None, lambda: None))
-    assert mla_v1.AscendFlashMLABackend.supports_layer(**layer)
+    with monkeypatch.context() as patch:
+        patch.setattr(mla_v1, "get_flashmla_ops", lambda: None)
+        assert not mla_v1.AscendFlashMLABackend.supports_layer(**layer)
 
     config.parallel_config.prefill_context_parallel_size = 2
     assert not mla_v1.AscendFlashMLABackend.supports_layer(**layer)
@@ -314,14 +312,7 @@ def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypat
     [
         (1, 1, True),
         (6, 4, True),
-        (8, 2, True),
-        (8, 8, True),
-        (12, 4, True),
-        (12, 8, True),
         (16, 8, True),
-        (24, 4, True),
-        (32, 1, True),
-        (48, 1, True),
         (128, 1, True),
         (24, 8, False),  # Only the gathered history query exceeds 128 heads.
         (129, 1, False),

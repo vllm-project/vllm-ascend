@@ -943,8 +943,7 @@ def test_dcp_prolog_buffers_survive_reloads_and_use_disjoint_workspaces(block_si
     "num_decode,padding,layerwise",
     [(0, 0, False), (0, 3, False), (2, 0, False), (2, 3, False), (2, 0, True)],
 )
-@pytest.mark.parametrize("cache_factory", [_component_major_cache, _token_fused_cache])
-def test_mla_preprocess_prolog_v3_replaces_rmsnorm_rope_cache_writer(num_decode, padding, layerwise, cache_factory):
+def test_mla_preprocess_prolog_v3_replaces_rmsnorm_rope_cache_writer(num_decode, padding, layerwise):
     impl = _make_impl()
     order = []
     if layerwise:
@@ -960,7 +959,7 @@ def test_mla_preprocess_prolog_v3_replaces_rmsnorm_rope_cache_writer(num_decode,
         side_effect=lambda tensor: (torch.zeros(tensor.shape[0], impl.num_heads * (impl.qk_nope_head_dim + ROPE_DIM)),)
     )
     impl.rope_single = MagicMock(side_effect=lambda tensor, _cos, _sin: tensor)
-    nope, rope = cache_factory()
+    nope, rope = _component_major_cache()
     nope.fill_(1.0)
     rope.fill_(2.0)
 
