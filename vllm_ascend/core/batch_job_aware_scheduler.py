@@ -52,6 +52,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_ascend.ascend_config import BatchJobSchedConfig
+from vllm_ascend.utils import vllm_version_is
 
 
 class JobNameParser:
@@ -509,7 +510,12 @@ class BatchJobAwareRequestQueue(RequestQueue):
         return self._job_buckets[job_name]
 
     def _free_blocks(self) -> int:
-        return self._scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+        manager = self._scheduler.kv_cache_manager
+        # TODO(#28316): v0.36.0 lacks the getter added in vllm-project/vllm#74533.
+        # Remove the pool fallback when support for v0.36.0 ends.
+        if vllm_version_is("0.36.0"):
+            return manager.block_pool.get_num_free_blocks()
+        return manager.get_num_free_blocks()
 
     def _admission_budget(self) -> int:
         """Calculate admission budget in tokens."""
