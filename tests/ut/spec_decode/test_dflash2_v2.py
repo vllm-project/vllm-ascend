@@ -117,6 +117,7 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
         method="dflash",
         target_model_config=target_config,
         draft_model_config=draft_config,
+        draft_tensor_parallel_size=None,
         enforce_eager=True,
         attention_backend=None,
         kv_cache_dtype="auto",
@@ -129,7 +130,9 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
         attention_config=AttentionConfig(),
         cache_config=CacheConfig(cache_dtype="fp8"),
         load_config=object(),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=1, decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, decode_context_parallel_size=1, tensor_parallel_size=1
+        ),
         quant_config=None,
     )
     draft_model = SimpleNamespace(model=object(), config=draft_config.hf_config)
@@ -247,6 +250,7 @@ def test_dflash2_bf16_draft_shares_fp16_target_head(monkeypatch):
     draft_config = SimpleNamespace(dtype=torch.bfloat16, hf_config=SimpleNamespace(num_hidden_layers=1))
     spec = SimpleNamespace(
         draft_model_config=draft_config,
+        draft_tensor_parallel_size=None,
         attention_backend=None,
         kv_cache_dtype=None,
         apply_draft_eplb_overrides=lambda config: config,
@@ -257,6 +261,7 @@ def test_dflash2_bf16_draft_shares_fp16_target_head(monkeypatch):
         attention_config=AttentionConfig(),
         cache_config=None,
         load_config=None,
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
     )
     target = torch.nn.Module()
     target.lm_head = torch.nn.Linear(2, 2, bias=False, dtype=torch.float16)
@@ -585,6 +590,7 @@ def test_lilicorr_draft_loading_with_lora_embedding(monkeypatch, context_only):
         ),
         attention_backend=None,
         draft_load_config=None,
+        draft_tensor_parallel_size=None,
         kv_cache_dtype=None,
         apply_draft_eplb_overrides=lambda cfg: cfg,
     )
@@ -596,6 +602,7 @@ def test_lilicorr_draft_loading_with_lora_embedding(monkeypatch, context_only):
         cache_config=None,
         load_config=LoadConfig(),
         model_config=SimpleNamespace(dtype=base.weight.dtype),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
     )
     if context_only:
         assert proposer.load_draft_model(target, set()) is draft
