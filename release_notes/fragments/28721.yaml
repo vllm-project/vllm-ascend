@@ -1,0 +1,8 @@
+pr: 28721
+entries:
+  - category: performance
+    text: >-
+      On A3, set `enable_compact_topk_topp=true` to reduce the number of logits
+      filtered during eager FP32 sampling with large vocabularies and K from 1 to 32.
+      The full vocabulary is filtered again if the candidates might exclude a valid
+      token. The option defaults to false and requires a build with ACLNN recovery support.
