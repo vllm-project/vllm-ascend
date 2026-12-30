@@ -23,6 +23,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from tests.ut.base import TestBase
 from vllm_ascend._310p import kv_block_zeroer
 from vllm_ascend._310p.kv_block_zeroer import AscendKVBlockZeroer310
+from vllm_ascend._310p.worker.v2.kv_block_zeroer import AscendKVBlockZeroer310V2
 
 
 class TestAscendKVBlockZeroer310(TestBase):
@@ -60,6 +61,28 @@ class TestAscendKVBlockZeroer310(TestBase):
             self.assertTrue(torch.all(kv[:2] == 1))
             self.assertTrue(torch.all(kv[2:4] == 0))
             self.assertTrue(torch.all(kv[4:] == 1))
+
+    def test_v2_zeroing_uses_each_attention_groups_kernel_size(self):
+        zeroer = AscendKVBlockZeroer310V2(torch.device("cpu"), pin_memory=False)
+        spec = AttentionSpec(block_size=128, num_kv_heads=2, head_size=128, dtype=torch.float16)
+        caches = {"wide": torch.ones(4, 2, 3), "split": torch.ones(8, 2, 3)}
+        groups = [
+            SimpleNamespace(kv_cache_spec=spec, kv_cache_group_id=0, layer_names=[name], kernel_block_size=size)
+            for name, size in (("wide", None), ("split", 64))
+        ]
+        zeroer.init_meta(
+            groups,
+            [128],
+            "float16",
+            set(),
+            {name: SimpleNamespace(kv_cache=(cache, cache)) for name, cache in caches.items()},
+        )
+        zeroer.zero_block_ids([1])
+        for name, start, end in (("wide", 1, 2), ("split", 2, 4)):
+            with self.subTest(layer=name):
+                self.assertTrue(torch.all(caches[name][:start] == 1))
+                self.assertTrue(torch.all(caches[name][start:end] == 0))
+                self.assertTrue(torch.all(caches[name][end:] == 1))
 
     def test_zero_block_ids_enqueues_one_memset_for_adjacent_pages(self):
         kv = torch.ones(8, 2, 3)
