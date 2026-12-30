@@ -31,6 +31,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
     LayerwiseKeyBuilder,
+    get_dcp_sharded_group_ids,
     with_mtp_layer_order_namespace,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
@@ -38,7 +39,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     MemoryLocation,
     buffer_arrays,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import get_sharded_mamba_group_ids
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
+    get_sharded_mamba_group_ids,
+    supports_resident_window_prefix,
+)
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import QOS_KEY
 from vllm_ascend.distributed.parallel_state import get_global_rank
@@ -334,7 +338,14 @@ class MooncakeBackend(Backend):
         if dcp_size > 1 and (getattr(vllm_config, "additional_config", None) or {}).get("enable_kvpp", False):
             raise ValueError("Mooncake layerwise DCP does not support enable_kvpp layer-sharded caches")
         if dcp_size > 1:
-            mooncake_layerwise.validate_dcp_groups(kv_cache_config)
+            transfer = getattr(vllm_config, "kv_transfer_config", None)
+            mooncake_layerwise.validate_dcp_groups(
+                kv_cache_config,
+                grouped_block_size,
+                allow_replicated_windows=(
+                    stacked_cp and use_hybrid and supports_resident_window_prefix(kv_cache_config, transfer)
+                ),
+            )
             model_config = getattr(vllm_config, "model_config", None)
             tp_size = parallel.tensor_parallel_size
             if stacked_cp:
@@ -395,8 +406,17 @@ class MooncakeBackend(Backend):
                     pp_rank=stage if pp_size > 1 else None,
                 )
 
+            dcp_groups = None
+            if dcp_size > 1:
+                dcp_groups = get_dcp_sharded_group_ids(kv_cache_config.kv_cache_groups, pcp_sharded_group_ids)
             return LayerwiseKeyBuilder(
-                make_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size, owner_stages=owner_stages
+                make_key,
+                pp_size,
+                pcp_size,
+                pcp_sharded_group_ids,
+                dcp_size,
+                dcp_sharded_group_ids=dcp_groups,
+                owner_stages=owner_stages,
             )
 
         def make_single_group_key(group: int, block_hash: str, head: int, stage: int) -> str:

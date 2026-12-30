@@ -11,7 +11,7 @@ from typing import Any
 from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
 
 
@@ -292,6 +292,17 @@ def infer_group_block_sizes(
         return [cache_block_size * dcp_size]
 
     return [resolve_dcp_kv_block_size(group, dcp_size) for group in kv_cache_groups]
+
+
+def supports_resident_window_prefix(config: KVCacheConfig, transfer: Any) -> bool:
+    """Allow local prefix reuse for resident full attention and sliding windows on prefill."""
+    if getattr(transfer, "kv_role", None) != "kv_producer":
+        return False
+    if getattr(transfer, "kv_connector_extra_config", {}).get("layerwise_num_shared_buffers") is not None:
+        return False
+
+    managers = {group.manager_cls for group in config.kv_cache_groups if group.prefix_cacheable}
+    return managers == {FullAttentionManager, SlidingWindowManager}
 
 
 def get_sharded_mamba_group_ids(kv_cache_config: KVCacheConfig) -> set[int]:

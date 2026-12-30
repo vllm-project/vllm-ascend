@@ -19,6 +19,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     get_sharded_mamba_group_ids,
+    supports_resident_window_prefix,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -74,6 +75,11 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self.layerwise_offload = self.use_layerwise and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
         self._prefetched_external_hit: tuple[Request, StoreLookupResult | None] | None = None
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
+        self._use_resident_window_prefix = (
+            self.block_key_hybrid
+            and not self.layerwise_offload
+            and supports_resident_window_prefix(kv_cache_config, vllm_config.kv_transfer_config)
+        )
         self.layerwise_keys = (
             self.layerwise_backend.bind_layerwise_keys(
                 vllm_config=vllm_config,
@@ -394,7 +400,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         num_computed_tokens: int,
     ) -> int:
         if self.block_key_hybrid:
-            return self._lookup_layerwise_with_coordinator(request, token_len)
+            local_tokens = num_computed_tokens if self._use_resident_window_prefix else 0
+            return self._lookup_layerwise_with_coordinator(request, token_len, local_tokens)
         return self._lookup_block_key_contiguous(request, token_len, num_computed_tokens)
 
     def _lookup_layerwise_with_coordinator(
