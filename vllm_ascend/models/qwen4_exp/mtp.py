@@ -172,6 +172,10 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
 
     _prefill_rows: torch.Tensor | None = None
 
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        AscendTextGatedResidual.adapt_mtp_mixer(self.hyper_connection_mixer)
+
     def set_prefill_rows(self, rows: torch.Tensor) -> None:
         """Bind the V2 speculator's device buffer, updated in place for each batch."""
         if self.num_mtp_layers != 1 or not get_pp_group().is_last_rank:
@@ -223,10 +227,6 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))
-
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
-        AscendTextGatedResidual.adapt_mtp_mixer(self.hyper_connection_mixer)
 
     def forward(
         self,
