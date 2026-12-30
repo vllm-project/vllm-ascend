@@ -16,6 +16,7 @@ from vllm_ascend.models.glm54.config import GLM54_INDEX_TOPK
 
 _PAGE = 128
 _HEADS = (4, 8, 16, 64)
+PCP_WINDOW_LAYOUT_ATTR = "pcp_window_layout"
 
 
 @lru_cache(maxsize=1)
@@ -113,8 +114,8 @@ def _run(
     return output, lse
 
 
-def pcp_window_layout(config, common, metadata):
-    """Check once per metadata build that each local query row describes one contiguous segment."""
+def pcp_window_layout(config, common, metadata) -> tuple[tuple[int, int, int], ...] | None:
+    """Return (global request, local query end, sequence length bound) for each verified segment."""
     parallel = config.parallel_config
     ctx = common.pcp_context
     ranks = getattr(ctx, "segments_by_rank", None)
@@ -186,11 +187,11 @@ def try_window(impl, q, rope, indices, main, window, metadata, local, window_siz
         return None
     layout = None
     if metadata.pcp_partitioned and metadata.pcp_has_global_prefill:
-        layout = getattr(metadata, "pcp_window_layout", None)
+        layout = getattr(metadata, PCP_WINDOW_LAYOUT_ATTR, None)
         if (
             context is not None
             or not layout
-            or layout != getattr(local, "pcp_window_layout", None)
+            or layout != getattr(local, PCP_WINDOW_LAYOUT_ATTR, None)
             or q.shape[0] != layout[-1][1]
         ):
             return None

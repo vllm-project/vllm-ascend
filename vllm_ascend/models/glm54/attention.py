@@ -195,7 +195,9 @@ class Glm54SFAMetadataBuilder(_Glm54RoPEMixin, AscendSFAMetadataBuilder):
     def _build(self, common_attn_metadata, draft_index=None):
         metadata = super()._build(common_attn_metadata, draft_index=draft_index)
         if metadata.pcp_partitioned and metadata.pcp_has_global_prefill:
-            metadata.pcp_window_layout = qsmla.pcp_window_layout(self.vllm_config, common_attn_metadata, metadata)
+            # Only GLM-5.4 QSMLA needs the per-step segment layout on both banks.
+            layout = qsmla.pcp_window_layout(self.vllm_config, common_attn_metadata, metadata)
+            setattr(metadata, qsmla.PCP_WINDOW_LAYOUT_ATTR, layout)
         return metadata
 
 

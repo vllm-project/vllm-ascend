@@ -1,6 +1,6 @@
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 import torch
@@ -627,8 +627,6 @@ class AscendSFAMetadata:
     pcp_prolog_global_slots: torch.Tensor | None = None
     # All PCP ranks must join prefill KV gathers even when a rank has only padding.
     pcp_has_global_prefill: bool = False
-    # Each verified window segment records the global request, local query end and sequence length bound.
-    pcp_window_layout: tuple[tuple[int, int, int], ...] | None = field(default=None, init=False, repr=False)
     # The dimension of the attention heads
     head_dim: int | None = None
     attn_mask: torch.Tensor = None

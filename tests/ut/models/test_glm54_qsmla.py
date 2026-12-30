@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import sys
+from dataclasses import replace
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
@@ -9,8 +10,9 @@ import pytest
 import torch
 
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
+from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata, AscendSFAMetadataBuilder
 from vllm_ascend.models.glm54 import qsmla
-from vllm_ascend.models.glm54.attention import Glm54HiSparseImpl
+from vllm_ascend.models.glm54.attention import Glm54HiSparseImpl, Glm54SFAMetadataBuilder
 from vllm_ascend.models.glm54.hisparse import make_two_bank_attention
 
 
@@ -76,7 +78,7 @@ def test_window_pads_heads_preserves_offsets_and_propagates_launch_failure(batch
 
 
 @pytest.fixture
-def pcp_layout(monkeypatch, batch):
+def pcp_layout(monkeypatch):
     # PCP16 rank 0 owns the first two and last one of 63 scheduled tokens.
     # They share a request, but the second segment is not adjacent to the first.
     group = NS(world_size=16, rank_in_group=0)
@@ -99,26 +101,37 @@ def pcp_layout(monkeypatch, batch):
         num_reqs=2,
         query_start_loc_cpu=torch.tensor([0, 2, 3], dtype=torch.int32),
     )
-    meta = batch[4]
-    meta.pcp_partitioned = meta.pcp_has_global_prefill = True
-    meta.num_actual_tokens = 3
-    meta.query_start_loc = common.query_start_loc_cpu.clone()
-    meta.positions = torch.tensor([127, 128, 189])
-    # The CPU upper bounds certify the split. Only actual lengths go to the kernel.
-    meta.seq_lens_cpu = torch.tensor([130, 191], dtype=torch.int32)
-    meta.seq_lens = torch.tensor([129, 190], dtype=torch.int32)
-    meta.block_table = torch.tensor([[0, 1], [0, 1]], dtype=torch.int32)
+    meta = AscendSFAMetadata(
+        num_actual_tokens=3,
+        pcp_partitioned=True,
+        pcp_has_global_prefill=True,
+        query_start_loc=common.query_start_loc_cpu.clone(),
+        cum_query_lens=common.query_start_loc_cpu[1:],
+        positions=torch.tensor([127, 128, 189]),
+        slot_mapping=torch.arange(3),
+        # The CPU upper bounds certify the split. Only actual lengths go to the kernel.
+        seq_lens_cpu=torch.tensor([130, 191], dtype=torch.int32),
+        seq_lens=torch.tensor([129, 190], dtype=torch.int32),
+        block_table=torch.tensor([[0, 1], [0, 1]], dtype=torch.int32),
+        sin=None,
+        cos=None,
+    )
     return config, common, meta
+
+
+def _build_pcp_bank(config, common, metadata):
+    builder = Glm54SFAMetadataBuilder.__new__(Glm54SFAMetadataBuilder)
+    builder.vllm_config = config
+    with patch.object(AscendSFAMetadataBuilder, "_build", return_value=metadata):
+        return builder._build(common)
 
 
 def test_pcp_window_keeps_disjoint_segments_and_actual_lengths(batch, pcp_layout):
     q, rope, pages, slots, _, op = batch
     config, common, main = pcp_layout
-    local = NS(**vars(main))
-    local.block_table = torch.tensor([[2, 3], [2, 3]], dtype=torch.int32)
-    local.seq_lens = main.seq_lens.clone()
-    for metadata in (main, local):
-        metadata.pcp_window_layout = qsmla.pcp_window_layout(config, common, metadata)
+    local = replace(main, block_table=torch.tensor([[2, 3], [2, 3]], dtype=torch.int32), seq_lens=main.seq_lens.clone())
+    main = _build_pcp_bank(config, common, main)
+    local = _build_pcp_bank(config, common, local)
     impl = NS(scale=0.125, sfa_qsfa_tile_size=128)
     result = qsmla.try_window(impl, q, rope, slots, pages, pages, main, local, 128)
     torch.testing.assert_close(result, q)
@@ -158,12 +171,11 @@ def test_pcp_window_rejects_unverified_layout(pcp_layout, reason):
 def test_pcp_window_falls_back_before_launch(batch, pcp_layout, reason):
     q, rope, pages, slots, _, op = batch
     config, common, main = pcp_layout
-    main.pcp_window_layout = qsmla.pcp_window_layout(config, common, main)
-    assert main.pcp_window_layout is not None
-    local = NS(**vars(main))
-    if reason == "missing_layout":
-        local.pcp_window_layout = None
-    else:
+    local = replace(main)
+    main = _build_pcp_bank(config, common, main)
+    assert getattr(main, qsmla.PCP_WINDOW_LAYOUT_ATTR) is not None
+    if reason == "short_table":
+        local = _build_pcp_bank(config, common, local)
         local.block_table = local.block_table[:, :1].contiguous()
     impl = NS(scale=0.125, sfa_qsfa_tile_size=128)
     assert qsmla.try_window(impl, q, rope, slots, pages, pages, main, local, 128) is None
