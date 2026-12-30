@@ -420,6 +420,106 @@ def _index_topk_postprocess_kernel(
     tl.store(select_num_idx_ptr + pid_h * stride_select_h + pid_b * stride_select_b, valid_count)
 
 
+@triton.jit(do_not_specialize=["tokens", "query_len"])
+def _merge_index_pages_kernel(
+    pairs_ptr,
+    seq_lens_ptr,
+    indices_ptr,
+    counts_ptr,
+    tokens,
+    first_head,
+    query_len,
+    NUM_HEADS: tl.constexpr,
+    TOPK: tl.constexpr,
+    NUM_CANDIDATES: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    INIT_BLOCKS: tl.constexpr,
+    LOCAL_BLOCKS: tl.constexpr,
+    SENTINEL: tl.constexpr,
+):
+    # Read this rank's heads directly from [peer, head, token, candidate, pair].
+    row = tl.program_id(0)
+    token = row % tokens
+    col = tl.arange(0, NUM_CANDIDATES)
+    offset = ((col // TOPK * NUM_HEADS + first_head) * tokens + row) * (2 * TOPK) + col % TOPK * 2
+    ids = tl.load(pairs_ptr + offset).to(tl.float32)
+    scores = tl.load(pairs_ptr + offset + 1).to(tl.float32, bitcast=True)
+
+    length = tl.load(seq_lens_ptr + token // query_len)
+    visible = tl.maximum(length - query_len + token % query_len + 1, 0)
+    pages = (visible + PAGE_SIZE - 1) // PAGE_SIZE
+    recent = tl.maximum(pages - LOCAL_BLOCKS, 0)
+    initial = tl.minimum(tl.minimum(recent, INIT_BLOCKS), TOPK)
+    forced = initial + tl.minimum(pages - recent, TOPK - initial)
+    num_needed = tl.minimum(pages, TOPK) - forced
+
+    # Select by score, resolving only the cutoff tie by ascending global page ID.
+    # Each better score consumes one slot before the tied pages in the second sort.
+    ordered = tl.extra.cann.extension.sort(scores, dim=0, descending=True)
+    cutoff_score = tl.max(tl.where(col == num_needed - 1, ordered, -float("inf")), axis=0)
+    priority = tl.where(scores > cutoff_score, -1.0, tl.where(scores == cutoff_score, ids, SENTINEL))
+    ties = tl.extra.cann.extension.sort(priority, dim=0, descending=False)
+    cutoff_id = tl.max(tl.where(col == num_needed - 1, ties, -1.0), axis=0)
+    chosen = (scores > cutoff_score) | ((scores == cutoff_score) & (ids <= cutoff_id))
+    valid = chosen & (ids >= 0) & (ids < pages) & (num_needed > 0)
+
+    # Packing excluded forced pages. The FP32 sentinel (2**24) sorts padding
+    # after all valid page IDs while preserving exact integer comparisons.
+    forced_ids = tl.where(col < initial, col, recent + col - initial)
+    pair = tl.join(tl.where(valid, ids, SENTINEL), tl.where(col < forced, forced_ids.to(tl.float32), SENTINEL))
+    keys = tl.reshape(pair, (2 * NUM_CANDIDATES,))
+    result = tl.extra.cann.extension.sort(keys, dim=0, descending=False)
+    dst = tl.arange(0, 2 * NUM_CANDIDATES)
+    keep = (dst < TOPK) & (result < SENTINEL)
+    tl.store(counts_ptr + row, tl.sum(keep.to(tl.int32), axis=0))
+    tl.store(indices_ptr + row * TOPK + dst, tl.where(keep, result, -1.0).to(tl.int32), dst < TOPK)
+
+
+def merge_index_pages(
+    gathered: torch.Tensor,
+    seq_lens: torch.Tensor,
+    tokens: int,
+    query_len: int,
+    rank: int,
+    world_size: int,
+    init_blocks: int,
+    local_blocks: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Merge MiniMax M3 TopK16 candidates for the heads owned by this TP2/TP4 rank.
+
+    Both inputs are read-only, contiguous INT32 tensors. The gathered pairs
+    [world_size * heads * tokens, 16, 2] store global page IDs and FP32 score
+    bits in peer, head, token order. seq_lens [batch] holds final sequence
+    lengths, with tokens = batch * query_len > 0.
+
+    Return new INT32 tensors of ascending page IDs [local_heads, tokens, 16]
+    padded with -1 and valid counts [local_heads, tokens].
+    """
+    heads = gathered.shape[0] // (world_size * tokens)
+    local_heads = heads // world_size
+    topk = gathered.shape[1]
+    indices = gathered.new_empty((local_heads, tokens, topk))
+    counts = gathered.new_empty((local_heads, tokens))
+    _merge_index_pages_kernel[(counts.numel(),)](
+        gathered,
+        seq_lens,
+        indices,
+        counts,
+        tokens,
+        rank * local_heads,
+        query_len,
+        NUM_HEADS=heads,
+        TOPK=topk,
+        NUM_CANDIDATES=world_size * topk,
+        PAGE_SIZE=SPARSE_BLOCK_SIZE,
+        INIT_BLOCKS=init_blocks,
+        LOCAL_BLOCKS=local_blocks,
+        SENTINEL=float(FP32_INDEX_SENTINEL),
+        multibuffer=False,
+    )
+    return indices, counts
+
+
 @triton.jit
 def _index_topk_sorted_postprocess_kernel(
     ti_in_ptr,
@@ -442,8 +542,6 @@ def _index_topk_sorted_postprocess_kernel(
     ROWS: tl.constexpr,
     TILE: tl.constexpr,
     SENTINEL: tl.constexpr,
-    INIT_BLOCKS: tl.constexpr,
-    LOCAL_BLOCKS: tl.constexpr,
 ):
     rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     head = tl.program_id(1)
@@ -454,25 +552,11 @@ def _index_topk_sorted_postprocess_kernel(
     kv_len = tl.maximum(seq_len - decode_query_len + offset + 1, 0)
     num_blocks = (kv_len + BLOCK_SIZE - 1) // BLOCK_SIZE
     mask = (rows[:, None] < total_q) & (cols[None, :] < TOPK)
-    read_cols = cols[None, :]
-    if INIT_BLOCKS or LOCAL_BLOCKS:
-        recent = tl.maximum(num_blocks - LOCAL_BLOCKS, 0)
-        initial_count = tl.minimum(tl.minimum(recent, INIT_BLOCKS), TOPK)
-        recent_count = tl.minimum(num_blocks - recent, TOPK - initial_count)
-        forced_count = initial_count + recent_count
-        read_cols = tl.maximum(cols[None, :] - forced_count[:, None], 0)
     raw = tl.load(
-        ti_in_ptr + head * stride_in_h + rows[:, None] * stride_in_q + read_cols * stride_in_t,
+        ti_in_ptr + head * stride_in_h + rows[:, None] * stride_in_q + cols[None, :] * stride_in_t,
         mask=mask,
         other=-1,
     ).to(tl.int32)
-    if INIT_BLOCKS or LOCAL_BLOCKS:
-        forced = tl.where(
-            cols[None, :] < initial_count[:, None],
-            cols[None, :],
-            recent[:, None] + cols[None, :] - initial_count[:, None],
-        )
-        raw = tl.where(cols[None, :] < forced_count[:, None], forced, raw)
     valid_slot = cols[None, :] < tl.minimum(TOPK, num_blocks[:, None])
     valid = valid_slot & (raw >= 0) & (raw < num_blocks[:, None])
     counts = tl.sum(valid.to(tl.int32), axis=1)
@@ -806,15 +890,8 @@ def _decode_index_postprocess_sorted(
     indices: torch.Tensor,
     counts: torch.Tensor,
     decode_query_len: int,
-    *,
-    init_blocks: int = 0,
-    local_blocks: int = 0,
 ) -> None:
-    """Order valid block IDs in one kernel, preserving output-buffer strides.
-
-    Indexer CP inserts forced pages ahead of ordinary winners, which
-    must exclude those pages. Caller-owned outputs retain their storage.
-    """
+    """Order valid block IDs in one kernel, preserving output-buffer strides."""
     heads, tokens, topk = raw.shape
     if not tokens:
         return
@@ -837,8 +914,6 @@ def _decode_index_postprocess_sorted(
         ROWS=rows,
         TILE=max(_SORTED_TOPK_TILE, triton.next_power_of_2(topk)),
         SENTINEL=float(FP32_INDEX_SENTINEL),
-        INIT_BLOCKS=init_blocks,
-        LOCAL_BLOCKS=local_blocks,
     )
 
 

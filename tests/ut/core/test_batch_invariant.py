@@ -36,15 +36,11 @@ class TestBatchInvariant:
         x.dtype = dtype
         expected = MagicMock(spec=torch.Tensor)
 
-        with patch.object(
-            batch_invariant.torch.ops.batch_invariant_ops,
-            "npu_reduce_sum_batch_invariant",
-            return_value=expected,
-            create=True,
-        ) as mock_reduce:
+        with patch.object(batch_invariant, "batch_invariant_ops", create=True) as ops:
+            ops.npu_reduce_sum_batch_invariant.return_value = expected
             result = batch_invariant.reduce_sum(x, dim=-1, keepdim=True)
 
-        mock_reduce.assert_called_once_with(x, -1, True)
+        ops.npu_reduce_sum_batch_invariant.assert_called_once_with(x, -1, True)
         assert result is expected
 
     @patch("vllm_ascend.batch_invariant.HAS_TRITON", False)
@@ -73,16 +69,12 @@ class TestBatchInvariant:
 
         with (
             patch("vllm_ascend.batch_invariant.torch_sum", return_value=expected) as native_sum,
-            patch.object(
-                batch_invariant.torch.ops.batch_invariant_ops,
-                "npu_reduce_sum_batch_invariant",
-                create=True,
-            ) as custom_sum,
+            patch.object(batch_invariant, "batch_invariant_ops", create=True) as ops,
         ):
             result = batch_invariant.reduce_sum(x, dim=dim, keepdim=keepdim)
 
         native_sum.assert_called_once_with(x, dim, keepdim)
-        custom_sum.assert_not_called()
+        ops.npu_reduce_sum_batch_invariant.assert_not_called()
         assert result is expected
 
     def test_override_envs_for_invariance(self):
@@ -186,6 +178,7 @@ class TestBatchInvariant:
             patch.object(batch_invariant, "mm_batch_invariant", kernels["mm_batch_invariant"], create=True),
             patch.object(batch_invariant, "matmul_batch_invariant", kernels["matmul_batch_invariant"], create=True),
             patch.object(batch_invariant, "linear_batch_invariant", kernels["linear_batch_invariant"], create=True),
+            patch.object(batch_invariant, "mean_batch_invariant", create=True) as mean,
             patch.object(batch_invariant, "softmax_batch_invariant", kernels["softmax_batch_invariant"], create=True),
         ):
             # Call function
@@ -193,12 +186,13 @@ class TestBatchInvariant:
 
             # Verify operator registrations
             assert mock_torch_npu.npu_add_rms_norm is batch_invariant.add_rms_norm
-            assert mock_library.impl.call_count == 7
+            assert mock_library.impl.call_count == 8
             mock_library.impl.assert_any_call("aten::addmm", kernels["addmm_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::bmm", kernels["bmm_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::mm", kernels["mm_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::matmul", kernels["matmul_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::linear", kernels["linear_batch_invariant"], "NPU")
+            mock_library.impl.assert_any_call("aten::mean.dim", mean, "NPU")
             mock_library.impl.assert_any_call("aten::softmax", kernels["softmax_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::_softmax", kernels["softmax_batch_invariant"], "NPU")
 

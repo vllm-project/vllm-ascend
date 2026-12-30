@@ -23,14 +23,18 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
+from vllm.utils.math_utils import round_up
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
+from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.models.qwen4_exp.input_adapter import (
     Qwen4ExpPreparedInputAdapter,
 )
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
     AscendMambaHybridModelState,
 )
@@ -43,12 +47,13 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     preparation from :class:`Qwen4ExpModelState`, while ``prepare_attn``
     resolves to :class:`AscendMambaHybridModelState`, which builds Ascend
     attention metadata and stores it on the state for FULL aclgraph replay
-    (``update_full_graph_params`` reads ``model_state.attn_metadata``).
+    (UpdatableGraph task resolution reads model_state.attn_metadata).
     """
 
     _skip_spec_cpu_length_sync: bool
     ngram_context: torch.Tensor
     ple_query_start_loc: torch.Tensor
+    recoverssm: Any
 
     def __init__(
         self, vllm_config: VllmConfig, model: nn.Module, encoder_cache: EncoderCache | None, device: torch.device
@@ -63,7 +68,16 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         from .qsa import AscendQwen4ExpQSAAttention
 
         layers = get_layers_from_vllm_config(vllm_config, AscendQwen4ExpQSAAttention)
-        self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(layers.values())
+        max_capture = vllm_config.compilation_config.max_cudagraph_capture_size or 0
+        rope_capacity = round_up(
+            max(self.max_num_tokens, max_capture), vllm_config.parallel_config.tensor_parallel_size
+        )
+        self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(layers.values(), max_num_tokens=rope_capacity)
+        self._use_triton_indexer_metadata = (
+            any(layer.hisparse_cache is not None for layer in layers.values())
+            and (vllm_config.speculative_config is None or vllm_config.speculative_config.method == "mtp")
+            and vllm_config.parallel_config.prefill_context_parallel_size == 1
+        )
         if self.uses_ngram_embedding and vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # DualChunkSwap can put two segments of each request on one rank.
             capacity = 2 * self.max_num_reqs
@@ -124,19 +138,54 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             layer_names = (name for group in kv_cache_config.kv_cache_groups for name in group.layer_names)
             bind_qsa_hisparse_kv_caches(self.vllm_config.compilation_config.static_forward_context, layer_names)
         super().initialize_kv_cache(kv_cache_config, block_tables)
+        if self.recoverssm is not None:
+            from vllm_ascend.attention.recoverssm_gdn import prepare_gdn_recoverssm
 
-    def prepare_attn(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            # The V2 runner keeps the registry active across the entire upstream
+            # initialization. Mamba cache views now have their final strides.
+            prepare_gdn_recoverssm(self.vllm_config, kv_cache_config)
+
+    def _should_use_triton_indexer(self, batch: AscendInputBatch, mode: CUDAGraphMode, for_capture: bool) -> bool:
+        if not self._use_triton_indexer_metadata:
+            return False
+        # Idle DP ranks prepare metadata as dummy captures. The Indexer
+        # builder checks uniformity and masks padded rows on every rank.
+        if mode == CUDAGraphMode.FULL and self.vllm_config.parallel_config.data_parallel_size > 1:
+            return True
+        if for_capture or batch.is_dummy:
+            return False
+        return mode == CUDAGraphMode.NONE or (
+            mode == CUDAGraphMode.FULL and batch.num_tokens == batch.num_tokens_after_padding
+        )
+
+    def prepare_attn(
+        self,
+        input_batch: AscendInputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        for_capture: bool = False,
+        ubatch_idx: int = 0,
+        model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+    ) -> dict[str, Any]:
         from .qsa import qsa_metadata_build_scope
 
-        cudagraph_mode = kwargs.get("cudagraph_mode")
-        if cudagraph_mode is None and len(args) > 1:
-            cudagraph_mode = args[1]
-        for_capture = kwargs.get("for_capture")
-        if for_capture is None and len(args) > 6:
-            for_capture = args[6]
         full_graph = (cudagraph_mode == CUDAGraphMode.FULL) or bool(for_capture)
-        with qsa_metadata_build_scope(full_graph=full_graph):
-            metadata = super().prepare_attn(*args, **kwargs)
+        use_triton_indexer = self._should_use_triton_indexer(input_batch, cudagraph_mode, for_capture)
+        with qsa_metadata_build_scope(full_graph=full_graph, use_triton_indexer=use_triton_indexer):
+            metadata = super().prepare_attn(
+                input_batch,
+                cudagraph_mode,
+                block_tables,
+                slot_mappings,
+                attn_groups,
+                kv_cache_config,
+                for_capture=for_capture,
+                ubatch_idx=ubatch_idx,
+                model_specific_attn_metadata=model_specific_attn_metadata,
+            )
         self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
         return metadata
 

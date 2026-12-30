@@ -1,0 +1,10 @@
+pr: 22755
+entries:
+  - category: performance
+    text: >-
+      MiniMax-M3.1 on A5 can use compact FP4 KV pages for GBSA decode and FP8
+      Union prefill. Eligible eager MooncakeConnectorV2 pull producers default
+      to native FP8 with a shared compact transfer window sized from the
+      scheduler limits and pipeline size. Start with a fresh pool when switching
+      layouts or set `minimax_fp8_wire_pages` to zero on the producer to
+      retain compact prefill.

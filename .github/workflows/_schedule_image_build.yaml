@@ -88,6 +88,9 @@ defaults:
 env:
   SWR_REPO: ${{ inputs.swr_repo }}
 
+permissions:
+  contents: read
+
 jobs:
   build-push-digest:
     name: build
@@ -105,7 +108,7 @@ jobs:
       max-parallel: 2
       matrix:
         runner_info:
-          - {runner: linux-aarch64-cpu-4, tag: arm64}
+          - {runner: linux-arm64-cpu-4, tag: arm64}
           - {runner: linux-amd64-cpu-4, tag: amd64}
 
     steps:

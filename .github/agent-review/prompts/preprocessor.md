@@ -44,6 +44,26 @@ code plus 300 lines of repetitive unit tests is still one compact change that
 does not need splitting. Avoid over-splitting — fewer, cohesive, balanced
 groups beat many fragmented reviewers that repeatedly read the same core files.
 
+**L1 baseline for every PR.** `L1/checklist.md` is cross-domain and applies to
+every PR, not only to compact ones. A split plan must still cover every L1 rule
+for every required path: either add `L1/checklist.md` to each group that owns
+paths, or add one L1-only group (`open_ended: false`) whose `paths` cover all
+required paths. Do not rely solely on the L1 lists in the group recipes below;
+those lists are extra lenses, not an exhaustive assignment. Apply this baseline
+to docs/CI-only and multi-group PRs too.
+
+**RL weight reloads.** For changes outside registered RL paths,
+check whether modified loading or post-processing hooks affect
+repeated weight updates. If so, assign the relevant rules from
+`L2/rl/checklist.md`. Cold-start-only changes are out of scope.
+
+**Mandatory checklist pairing for speculative decoding and ReplaySSM.**
+For each path under review matching `speculative-decoding` or `replay-ssm`,
+assign `L2/speculative-decoding-common/checklist.md` first and the full
+matching domain checklist to the same reviewer. Use whole checklist paths
+in `rules`. For a group covering both domains, include the shared workflow
+once and both domain checklists. Keep these together when splitting other rules.
+
 1. **Compact / single-focus PRs stay as 1 group.** When the substantive
    production change is small or forms one tight fix, put all required paths
    into **1 single group** with `rules` covering `L0/general.md`,
@@ -97,8 +117,8 @@ groups beat many fragmented reviewers that repeatedly read the same core files.
      `L1#tests-run`, plus test-specific L2 rules (e.g.,
      `L2-speculative-decoding#regression-assertion`,
      `L2-speculative-decoding#acceptance-metrics`), and optionally lightweight
-     code-hygiene L1 rules (`L1#no-new-env-vars`, `L1#no-raw-dict-config`,
-     `L1#top-level-imports`, `L1#no-new-globals`, `L1#no-magic-numbers`).
+     code-hygiene L1 rules (`L1#top-level-imports`, `L1#no-new-globals`,
+     `L1#no-magic-numbers`).
    - *Doc / release-note / CI L2 compliance (`open_ended: false`, when PR
      touches docs, release notes, or CI/E2E tests):* docs, release notes, and
      CI/E2E files; rules = `L2/doc-quality/checklist.md`,

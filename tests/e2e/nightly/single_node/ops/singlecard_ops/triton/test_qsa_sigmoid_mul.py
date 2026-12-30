@@ -4,18 +4,20 @@
 import pytest
 import torch
 
-from vllm_ascend.ops.triton.qwen4_exp.gate import qsa_sigmoid_mul_
+from vllm_ascend.ops.triton.qwen4_exp.broadcast_union_inputs import broadcast_union_inputs
+from vllm_ascend.ops.triton.qwen4_exp.gate import (
+    qsa_masked_sigmoid_mul_out,
+    qsa_sigmoid_mul_,
+    qsa_sigmoid_mul_out,
+)
+from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
-# Exercise semantic boundaries in each supported dtype without multiplying
-# every TP width and storage layout by the dtype matrix.
 CORE_CASES = [
     pytest.param(1, 768, 1, id="decode"),
     pytest.param(4, 768, 0, id="zero-live"),
     pytest.param(4, 768, 3, id="mtp3-padding"),
     pytest.param(129, 768, 128, id="prefill-tail"),
 ]
-# Keep the TP8/TP1 width endpoints: multi-row tiles and the maximum row tile.
-# BF16 covers dtype-independent empty/boundary cases, strided tiles and long prefill.
 LAYOUT_CASES = [
     pytest.param(0, 768, 0, 0, id="empty-rows"),
     pytest.param(3, 0, 0, 0, id="empty-width"),
@@ -53,7 +55,6 @@ def _check_qsa_sigmoid_mul(rows, width, live, dtype, row_padding=0):
     if width and rows:
         gate[:, 0] = -100
         gate[:, -1] = 100
-    # Invalid rows must be zero even if unused storage contains NaNs.
     output[live:] = float("nan")
     gate[live:] = float("nan")
     original_gate = gate.clone()
@@ -88,7 +89,6 @@ def test_qsa_sigmoid_mul_graph_replay(rows):
     def apply():
         torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(output, gate, rows)
 
-    # Compile before capture; exercise the same registered op used by QSA.
     apply()
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
@@ -96,7 +96,7 @@ def test_qsa_sigmoid_mul_graph_replay(rows):
         apply()
     for gate_value in (-4.0, 0.0, 4.0):
         output.fill_(2)
-        output[-1].zero_()  # Production attention initializes graph padding.
+        output[-1].zero_()
         gate.fill_(gate_value)
         expected = (output.float() * torch.sigmoid(gate.float())).to(output.dtype)
         graph.replay()
@@ -137,3 +137,40 @@ def test_qsa_sigmoid_mul_invalid_inner_stride():
     gate = torch.empty_like(output)
     with pytest.raises(ValueError, match="last dimension"):
         qsa_sigmoid_mul_(output[:, ::2], gate[:, ::2], 4)
+
+
+def test_qsa_sigmoid_mul_out_and_masked_out() -> None:
+    torch.manual_seed(17)
+    rows, live, width = 257, 250, 2048
+    src = torch.empty((live, width), dtype=torch.bfloat16, device="npu").uniform_(-2.0, 2.0)
+    gate = torch.empty((rows, width), dtype=torch.bfloat16, device="npu").uniform_(-6.0, 6.0)
+    gate[live:] = float("nan")
+    output = torch.full((rows, width), 77.0, dtype=torch.bfloat16, device="npu")
+
+    qsa_sigmoid_mul_out(src, gate, output, live)
+    expected = torch.zeros_like(output)
+    expected[:live] = (src.float() * torch.sigmoid(gate[:live].float())).to(output.dtype)
+    assert_gate_close(output, expected)
+    assert torch.count_nonzero(output[live:]).item() == 0
+
+    vis = (torch.arange(live, device="npu") % 3 != 1).view(live, 1, 1)
+    base = torch.full((rows, 8, 260), -13.0, dtype=torch.bfloat16, device="npu")
+    masked_out = base[:, :, :256]
+    qsa_masked_sigmoid_mul_out(src.view(live, 8, 256), gate.view(rows, 8, 256), vis, masked_out, live)
+    exp_masked = expected.view(rows, 8, 256).clone()
+    exp_masked[:live] = torch.where(vis, exp_masked[:live], torch.zeros_like(exp_masked[:live]))
+    assert_gate_close(masked_out, exp_masked)
+    assert torch.equal(base[:, :, 256:], torch.full((rows, 8, 4), -13.0, dtype=torch.bfloat16, device="npu"))
+
+
+@torch.inference_mode()
+def test_broadcast_union_inputs_npu() -> None:
+    init_device_properties_triton()
+    gen = torch.Generator(device="cpu").manual_seed(919)
+    inputs = (
+        torch.randint(-1, 512, (1, 63, 131), generator=gen, dtype=torch.int32).npu(),
+        torch.randint(0, 131, (1, 63), generator=gen, dtype=torch.int32).npu(),
+        torch.randint(0, 256, (1, 503, 37), generator=gen, dtype=torch.int32).npu(),
+    )
+    for act, src in zip(broadcast_union_inputs(inputs, 2), inputs):
+        assert act.is_contiguous() and torch.equal(act, src.expand(2, *src.shape[1:]).contiguous())

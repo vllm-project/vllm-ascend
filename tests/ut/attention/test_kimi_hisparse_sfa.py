@@ -110,7 +110,9 @@ def test_cold_mixed_prefill_masks_padded_topk_during_capture():
         return first[:, None, None].expand_as(query)
 
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.ascend_hisparse_cache_handle = None
     impl.enable_sparse_sfa_c8 = True
+    impl.qk_rope_head_dim = 64
     impl.index_group_index = 0
     impl.index_group = SimpleNamespace(
         set_logical_topk_ready=lambda layer_index: None,
@@ -118,8 +120,6 @@ def test_cold_mixed_prefill_masks_padded_topk_during_capture():
         stage_prefill_rows=stage_prefill_rows,
     )
     impl.hisparse_cache = SimpleNamespace(
-        source_block_table=torch.zeros((3, 1), dtype=torch.int32),
-        swap_in=lambda *args, **kwargs: physical_decode,
         runtime=SimpleNamespace(
             host_cache=slab.view(-1, 656),
             cache_ops=SimpleNamespace(
@@ -128,6 +128,9 @@ def test_cold_mixed_prefill_masks_padded_topk_during_capture():
             ),
         ),
     )
+    host_block_table = torch.zeros((3, 1), dtype=torch.int32)
+    impl.hisparse_cache.host_block_table = host_block_table
+    impl.hisparse_cache.resolve_residency = lambda *args, **kwargs: physical_decode
     impl._attention_physical = read_physical_indices
 
     query = torch.empty((num_input_tokens, 12, 512), dtype=torch.bfloat16)
