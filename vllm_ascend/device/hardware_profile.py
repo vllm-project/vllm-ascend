@@ -499,6 +499,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             | {
                 HardwareCapability.FLASH_ATTN_NPU_3,
                 HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
+                HardwareCapability.NATIVE_INT8_SPARSE,
                 HardwareCapability.ENGRAM_ROTATED_GATE,
                 HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
                 HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
