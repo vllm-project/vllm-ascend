@@ -280,7 +280,7 @@ class AscendCompilationConfig:
 
 @config
 class AscendFusionConfig:
-    """Configuration for controlling whether to use a fused operator gmmswigluquant.
+    """Configuration for fused operators and optional FlashInfer paths.
 
     Migrated to ``@config`` (pydantic dataclass): bool field gets lax coercion
     (``"false"``→False) and unknown keys are forbidden (``extra="forbid"``),
@@ -288,6 +288,38 @@ class AscendFusionConfig:
     """
 
     fusion_ops_gmmswigluquant: bool = True
+    fusion_ops_flashinfer_mla_prolog: bool = False
+    """Use FlashInfer for supported static GLM-5.3 MXFP8 Prolog V3 layers."""
+    fusion_ops_flashinfer_mla_prolog_graph: bool = False
+    """Also enable warmed full Decode and MTP graphs on the KV consumer."""
+    fusion_ops_flashinfer_qli_prolog: bool = False
+    """Use GLM-5.3 QLI preprocessing on P, or on P and D with a shared MX cache."""
+    fusion_ops_flashinfer_qli_mx_cache: bool = False
+    """Use PA128 FP8 keys with four E8M0 scales per row on both sides of PD."""
+    fusion_ops_flashinfer_qli: bool = False
+    """Use FlashInfer QLI on GLM-5.3 prefill, or on both roles with the MX cache."""
+    fusion_ops_flashinfer_qli_short_kv: bool = False
+    """Bound QLI prefill to the validated CPU sequence length on PCP8."""
+    fusion_ops_flashinfer_qli_pcp_overlap: bool = False
+    """Overlap QLIProlog with the prefill KV gather on PCP8."""
+    fusion_ops_flashinfer_qsfa: bool = False
+    """Use FlashInfer QSFA on compatible GLM-5.3 eager prefill steps."""
+
+    def validate_flashinfer_cache(self, vc: VllmConfig) -> None:
+        # A local kernel can fall back. The cache format must agree across all
+        # layers and workers before any of them publishes a page.
+        if not self.fusion_ops_flashinfer_qli_mx_cache:
+            return
+        from vllm_ascend.attention.glm53_mx_indexer import check_config, use_mx_cache
+
+        if not use_mx_cache(vc, self):
+            return
+        check_config(vc, self)
+        if (
+            get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED
+            or vc.attention_config.indexer_kv_dtype != "fp8"
+        ):
+            raise ValueError("FlashInfer MX cache requires Ascend 950 and indexer_kv_dtype=fp8")
 
 
 @config(config=ConfigDict(frozen=True))
@@ -1285,6 +1317,7 @@ class AscendConfig:
         self.enable_sparse_sfa_turboquant = cache_dtype == "turboquant_4bit_nc" and use_sparse_sfa
         self.enable_sparse_sfa_c8 = vllm_config.cache_config.cache_dtype in ["fp8", "int8"] and use_sparse_sfa
         indexer_kv_dtype = vc.attention_config.indexer_kv_dtype
+        self.ascend_fusion_config.validate_flashinfer_cache(vc)
         self.enable_sparse_li_c8 = indexer_kv_dtype in ("fp8", "int8") and use_sparse
         self.enable_sparse_li_c4 = indexer_kv_dtype == "mxfp4" and use_sparse
         quant_config = getattr(vc, "quant_config", None)

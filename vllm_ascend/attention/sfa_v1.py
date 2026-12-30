@@ -34,6 +34,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
+from vllm_ascend.attention.flashinfer_qsfa import FlashInferQSFA, get_qsfa_kernel, supports_qsfa
 from vllm_ascend.attention.indexer import AscendSFAIndexerCache
 from vllm_ascend.attention.sparse_flash_mla import (
     HIF8_QUANT_MODE,
@@ -649,6 +650,7 @@ class AscendSFAMetadata:
     smla_topk_length: torch.Tensor | None = None
     smla_valid_mask: torch.Tensor | None = None
     smla_sinks: torch.Tensor | None = None
+    flashinfer_qsfa: FlashInferQSFA | None = None
 
 
 M = TypeVar("M", bound=AscendSFAMetadata)
@@ -696,6 +698,8 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
     understand this class
     """
 
+    use_flashinfer_qsfa: bool = False
+
     def __init__(
         self,
         kv_cache_spec,
@@ -715,6 +719,15 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         # AttentionGroup.create_metadata_builders() passes a copied spec whose
         # block_size is the final per-group kernel block size.
         self.kernel_block_size = kv_cache_spec.block_size
+
+        # Subclasses own different KV layouts and may update the table after the build.
+        if type(self) is AscendSFAMetadataBuilder and supports_qsfa(vllm_config, self.kernel_block_size):
+            fusion = getattr(get_ascend_config(), "ascend_fusion_config", None)
+            self.use_flashinfer_qsfa = (
+                getattr(fusion, "fusion_ops_flashinfer_qsfa", False) is True
+                and get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
+                and get_qsfa_kernel() is not None
+            )
 
         layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
         self.nope = layer.qk_rope_head_dim == 0
@@ -885,6 +898,17 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         )
         if self.nope:
             self._prepare_nope_metadata(metadata, draft_index)
+        elif (
+            self.use_flashinfer_qsfa
+            and draft_index is None
+            and common_attn_metadata.copy_sfa_draft_index is None
+            and metadata.num_prefills > 0
+            and not metadata.num_decodes
+            and not metadata.num_decode_tokens
+        ):
+            metadata.flashinfer_qsfa = FlashInferQSFA.prepare(metadata, common_attn_metadata.query_start_loc_cpu)
+            if metadata.flashinfer_qsfa is None and metadata.num_actual_tokens:
+                logger.warning_once("FlashInfer QSFA received incompatible step metadata. Using native SFA.")
         return metadata
 
     def _prepare_nope_metadata(self, metadata: AscendSFAMetadata, draft_index: int | None) -> None:
@@ -1116,6 +1140,15 @@ class AscendSFAImpl(MLAAttentionImpl):
             )
         # Shared signed-Hadamard transform plus the ops-nn quantizer.
         self.turboquant = TurboQuantLatent() if self.enable_sparse_sfa_turboquant else None
+        self._fi_mla_prolog = None
+        self._fi_mla_prolog_opts = None
+        fi = getattr(ascend_config, "ascend_fusion_config", None)
+        if (
+            getattr(fi, "fusion_ops_flashinfer_mla_prolog", False) is True
+            and type(self) is AscendSFAImpl
+            and get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
+        ):
+            self._fi_mla_prolog_opts = fi
         self.preprocess_type = PreprocessType.NATIVE
 
         # HIF8 C8 is per-layer (ModelSlim QK_HIF8_PER_TENSOR recipe): the
@@ -1178,6 +1211,11 @@ class AscendSFAImpl(MLAAttentionImpl):
         return self.has_indexer and not getattr(self, "skip_indexer_pre_process", False)
 
     def process_weights_after_loading(self, act_dtype: torch.dtype):
+        previous = getattr(self, "_fi_mla_prolog", None)
+        if previous is not None:
+            if previous.captured:
+                raise RuntimeError("Recreate the GLM-5.3 worker before reloading captured MLA231 weights")
+            self._fi_mla_prolog = None
         # kv_b_proj is absorbed into W_UK/W_UV below and then disposed, so it never runs a
         # matmul. What matters is that whichever quant method owns it left a dense weight
         # behind; a quantized one would have replaced it with a layout we cannot split.
@@ -1448,6 +1486,11 @@ class AscendSFAImpl(MLAAttentionImpl):
 
             uq_scale = self.q_proj.weight_scale.data.transpose(0, 1)
             self.weight_uq_qr_scale = uq_scale.reshape(-1, uq_scale.shape[1] * uq_scale.shape[2])
+            opts = getattr(self, "_fi_mla_prolog_opts", None)
+            if opts is not None:
+                from vllm_ascend.attention.glm53_mla231 import prepare
+
+                self._fi_mla_prolog = prepare(self, opts)
 
         # Same reasoning as kv_b_proj: once the fused projections are consumed by
         # PROLOG_V3 they are pure load sources, but discarding their storage
@@ -1764,21 +1807,22 @@ class AscendSFAImpl(MLAAttentionImpl):
             sin = sin.view(sin.shape[0], sin.shape[-1])
         else:
             cos = sin = None
-        # Cache the cast once per step, including equivalent DCP slot views.
-        cache_index = (
-            _int64_kv_slots(slot_mapping, attn_metadata) if attn_metadata is not None else slot_mapping.to(torch.int64)
-        ).view(-1)
-
+        fi = getattr(self, "_fi_mla_prolog", None)
+        result = None
         if qt is not None:
             if qt is AscendW8A8MXFP8DynamicLinearMethod:
                 token_x, ds = torch_npu.npu_dynamic_mx_quant(hidden_states, dst_type=torch.float8_e4m3fn)
-                branch = dict(
-                    dequant_scale_x=ds.reshape(token_x.shape[0], -1).view(torch.float8_e8m0fnu),
-                    dequant_scale_w_dq=self.weight_dq_scale.view(torch.float8_e8m0fnu),
-                    dequant_scale_w_uq_qr=self.weight_uq_qr_scale.view(torch.float8_e8m0fnu),
-                    dequant_scale_w_dkv_kr=self.weight_dkv_kr_scale.view(torch.float8_e8m0fnu),
-                    weight_quant_mode=3,
-                )
+                sx = ds.reshape(token_x.shape[0], -1).view(torch.float8_e8m0fnu)
+                if fi is not None:
+                    result = fi.run(self, token_x, sx, kv_cache_nope, kr_cache, slot_mapping, sin, cos, common)
+                if result is None:
+                    branch = dict(
+                        dequant_scale_x=sx,
+                        dequant_scale_w_dq=self.weight_dq_scale.view(torch.float8_e8m0fnu),
+                        dequant_scale_w_uq_qr=self.weight_uq_qr_scale.view(torch.float8_e8m0fnu),
+                        dequant_scale_w_dkv_kr=self.weight_dkv_kr_scale.view(torch.float8_e8m0fnu),
+                        weight_quant_mode=3,
+                    )
             else:
                 assert qt is AscendW8A8DynamicLinearMethod, (
                     f"PROLOG_V3 only supports W8A8Dynamic or W8A8MXFP8 quant, "
@@ -1802,18 +1846,25 @@ class AscendSFAImpl(MLAAttentionImpl):
                 weight_quant_mode=0,
             )
 
-        ql_nope, q_pe, _, q_c, q_c_scale = self._prolog_v3_op(
-            token_x=token_x,
-            rope_sin=sin,
-            rope_cos=cos,
-            kv_cache=kv_cache_nope,
-            kr_cache=kr_cache,
-            cache_index=cache_index,
-            kv_cache_quant_mode=3 if use_c8 else 0,
-            **common,
-            **branch,
-            **extra_kwargs,
-        )
+        if result is None:
+            cache_index = (
+                _int64_kv_slots(slot_mapping, attn_metadata)
+                if attn_metadata is not None
+                else slot_mapping.to(torch.int64)
+            ).view(-1)
+            result = self._prolog_v3_op(
+                token_x=token_x,
+                rope_sin=sin,
+                rope_cos=cos,
+                kv_cache=kv_cache_nope,
+                kr_cache=kr_cache,
+                cache_index=cache_index,
+                kv_cache_quant_mode=3 if use_c8 else 0,
+                **common,
+                **branch,
+                **extra_kwargs,
+            )
+        ql_nope, q_pe, _, q_c, q_c_scale = result
         num_h = self.local_num_heads
         ql_nope = ql_nope.view(-1, num_h, self.kv_lora_rank)
         q_pe = q_pe.view(hidden_states.shape[0], num_h, self.qk_rope_head_dim)
@@ -1941,6 +1992,19 @@ class AscendSFAImpl(MLAAttentionImpl):
         if self.qk_rope_head_dim == 0:
             # Present packed NoPE cache with the logical page size used by its metadata.
             kv_cache = (_view_cache_as_operator_pages(kv_cache[0], attn_metadata.block_size), *kv_cache[1:])
+        qsfa = getattr(attn_metadata, "flashinfer_qsfa", None)
+        if (
+            isinstance(qsfa, FlashInferQSFA)
+            and not self._is_mtp_layer
+            and block_table is None
+            and actual_seq_lengths_query is attn_metadata.cum_query_lens
+            and actual_seq_lengths_key is attn_metadata.seq_lens
+        ):
+            output = qsfa.run(ql_nope, q_pe, kv_cache[0], topk_indices, self.scale)
+            if output is not None:
+                logger.info_once("FlashInfer QSFA executed via flashinfer.glm_v5.quant_sparse_flash_attention.")
+                return output
+            logger.warning_once("FlashInfer QSFA received incompatible layer inputs. Using native SFA.")
         output = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope,
@@ -1997,6 +2061,9 @@ class AscendSFAImpl(MLAAttentionImpl):
         _write_paged_cache(kv_cache[0], packed_kv, slot_mapping_sfa[: packed_kv.shape[0]])
 
     def _sync_pcp_kv_cache(self, kv_cache: tuple[torch.Tensor, ...], attn_metadata: M) -> None:
+        self._gather_pcp_kv_cache(kv_cache, attn_metadata)
+
+    def _gather_pcp_kv_cache(self, kv_cache: tuple[torch.Tensor, ...], attn_metadata: M, *, indexer_stage=None):
         local_slots = attn_metadata.pcp_prolog_local_slots
         global_slots = attn_metadata.pcp_prolog_global_slots
         assert local_slots is not None and global_slots is not None
@@ -2011,6 +2078,13 @@ class AscendSFAImpl(MLAAttentionImpl):
         main_cache = kv_cache[:1] if self.enable_sparse_sfa_c8 else kv_cache[:2]
         packed = copy_pcp_kv_cache(main_cache, local_slots[num_replicated_tokens:])
         group = get_pcp_group()
+        if indexer_stage is not None and group.world_size == 8:
+            prolog, backend, hidden, q_c, k_hidden, metadata = indexer_stage
+
+            def scatter(gathered):
+                _write_paged_cache(main_cache[0].view(torch.int8), gathered, global_slots)
+
+            return prolog.stage_pcp(backend, hidden, q_c, k_hidden, metadata, packed, group, all_gather_async, scatter)
         gathered = group.all_gather(packed, dim=0)
         if self.enable_sparse_sfa_c8:
             # C8 packs K, RoPE and scales in one row. Preserve the raw bytes even with FP8 storage.
@@ -2328,6 +2402,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         if self.preprocess_type == PreprocessType.NATIVE and gate_hidden_states is not None:
             gate_hidden_states = hidden_states
 
+        staged_indexer = None
         if self.preprocess_type == PreprocessType.PROLOG_V3:
             self._prefetch_o_proj_in_preprocess()
             # Keep the raw hidden states for the indexer's k path: the fused
@@ -2358,11 +2433,40 @@ class AscendSFAImpl(MLAAttentionImpl):
                 # npu_mla_prolog_v3 requires int64 cache indices; reuse
                 # the per-step conversion so all layers of a step share
                 # one Cast kernel (the .to() inside is a no-op on int64).
-                slot_mapping=_int64_kv_slots(fused_slots, attn_metadata),
+                slot_mapping=fused_slots
+                if getattr(self, "_fi_mla_prolog", None) is not None
+                else _int64_kv_slots(fused_slots, attn_metadata),
                 attn_metadata=attn_metadata,
             )
             if gather_pcp_kv:
-                self._sync_pcp_kv_cache(kv_cache, attn_metadata)
+                # The wrapper accepts only standard arguments. Consume a staged
+                # result on the backend that created it, within this same forward.
+                stage_backend = getattr(self.indexer, "impl", self.indexer) if self.runtime_has_indexer else None
+                bridge = getattr(stage_backend, "_fi_qli_prolog", None)
+                if (
+                    getattr(bridge, "pcp_overlap", False) is True
+                    and type(self) is AscendSFAImpl
+                    and self.enable_sparse_sfa_c8
+                    and not self.skip_topk
+                    and not self._is_mtp_layer
+                    and not attn_metadata.num_decode_tokens
+                    and attn_metadata.num_actual_tokens > 0
+                    and bridge.can_stage(stage_backend, hidden_states, k_hidden_states, indexer_attn_metadata)
+                ):
+                    staged_indexer = self._gather_pcp_kv_cache(
+                        kv_cache,
+                        attn_metadata,
+                        indexer_stage=(
+                            bridge,
+                            stage_backend,
+                            hidden_states,
+                            q_c,
+                            k_hidden_states,
+                            indexer_attn_metadata,
+                        ),
+                    )
+                else:
+                    self._sync_pcp_kv_cache(kv_cache, attn_metadata)
             self._on_query_ready(ql_nope, q_pe, attn_metadata)
             self._on_kv_cache_written(kv_cache, attn_metadata)
         # native
@@ -2453,14 +2557,25 @@ class AscendSFAImpl(MLAAttentionImpl):
             assert indexer_attn_metadata is not None
             self._prepare_indexer_metadata(indexer_attn_metadata, attn_metadata)
             self._before_indexer(attn_metadata)
-            topk_indices = self.indexer(
-                hidden_states,
-                q_c,
-                k_hidden_states,
-                indexer_attn_metadata,
-                compute_topk=not self.skip_topk
-                and (has_local_query or getattr(indexer_attn_metadata, "kv_gather_block_ids", None) is not None),
-            )
+            if staged_indexer is not None:
+                topk_indices = stage_backend(
+                    hidden_states,
+                    q_c,
+                    k_hidden_states,
+                    indexer_attn_metadata,
+                    compute_topk=True,
+                    glm53_staged=staged_indexer,
+                )
+                staged_indexer = None
+            else:
+                topk_indices = self.indexer(
+                    hidden_states,
+                    q_c,
+                    k_hidden_states,
+                    indexer_attn_metadata,
+                    compute_topk=not self.skip_topk
+                    and (has_local_query or getattr(indexer_attn_metadata, "kv_gather_block_ids", None) is not None),
+                )
             # Release pending indexer receive buffers after their consumer.
             k_hidden_states = None
             if self.skip_topk:

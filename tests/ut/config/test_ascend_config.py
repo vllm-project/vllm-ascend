@@ -1959,6 +1959,30 @@ class TestSubconfigPydanticTypeValidation(TestBase):
         with self.assertRaises(ValueError):
             AscendFusionConfig(unknown_key=1)
 
+    @patch(
+        "vllm_ascend.ascend_config.get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A5)
+    )
+    def test_flashinfer_mx_cache_validates_only_matching_indexers(self, _profile):
+        hf = SimpleNamespace(model_type="kimi_k31", num_hidden_layers=78, hidden_size=6144)
+        vc = SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=hf, enforce_eager=True),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=1, decode_context_parallel_size=1, prefill_context_parallel_size=8
+            ),
+            attention_config=SimpleNamespace(indexer_kv_dtype="int8"),
+        )
+        cfg = AscendFusionConfig(fusion_ops_flashinfer_qli_mx_cache=True)
+        cfg.validate_flashinfer_cache(vc)
+        hf.model_type = "glm_moe_dsa"
+        AscendFusionConfig(fusion_ops_flashinfer_qli_mx_cache="false").validate_flashinfer_cache(vc)
+        with self.assertRaisesRegex(ValueError, "both QLIProlog and QLI"):
+            cfg.validate_flashinfer_cache(vc)
+        cfg.fusion_ops_flashinfer_qli = cfg.fusion_ops_flashinfer_qli_prolog = True
+        with self.assertRaisesRegex(ValueError, "indexer_kv_dtype=fp8"):
+            cfg.validate_flashinfer_cache(vc)
+        vc.attention_config.indexer_kv_dtype = "fp8"
+        cfg.validate_flashinfer_cache(vc)
+
     def test_ascend_warmup_config_bool_lax_and_forbid(self):
         cfg = AscendWarmupConfig(enable_early_kernel_warmup="true", enable_early_nz_warmup="false")
         self.assertTrue(cfg.enable_early_kernel_warmup)

@@ -37,6 +37,7 @@ The following table lists additional configuration options available in vLLM Asc
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
+| `ascend_fusion_config` | dict | `{}` | Control individual fusion paths. See [FlashInfer Ascend for GLM-5.3](#flashinfer-ascend-for-glm-53). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
@@ -507,6 +508,35 @@ llm = LLM(
 | `--attention-backend FLASH_ATTN` for FA3 consistency mode | `"rl_config": {"enabled": true, "enable_training_consistency": true}` |
 | top-level `"weight_nz_mode": 0` for RL | `"rl_config": {"enabled": true}` |
 | top-level `"enable_sleep_mode_extra_cleanup": true` | `"rl_config": {"enabled": true, "sleep_mode_extra_cleanup": true}` |
+
+### FlashInfer Ascend for GLM-5.3
+
+For GLM-5.3 on Ascend 950, set the following optional Boolean fields in `ascend_fusion_config` under `--additional-config`. Use MXFP8 weights, FP8 KV and indexer caches, and 128-token pages. Install FlashInfer Ascend with the selected operators and a compatible CATLASS DSL runtime with JIT enabled on the workers that use them. Leave these fields disabled for other checkpoints, including earlier GLM models with matching dimensions.
+
+| Field | Type | Default | Behavior when enabled |
+| --- | --- | --- | --- |
+| `fusion_ops_flashinfer_mla_prolog` | bool | `false` | Use MLAProlog on eligible MXFP8 layers during eager prefill or decode. |
+| `fusion_ops_flashinfer_mla_prolog_graph` | bool | `false` | Also allow MLAProlog during decode graph capture for warmed shapes on a capture-safe runtime. Requires MLAProlog. |
+| `fusion_ops_flashinfer_qli_prolog` | bool | `false` | Project and quantize indexer queries and keys on the prefill worker. |
+| `fusion_ops_flashinfer_qli` | bool | `false` | Select the top 2048 keys with the quantized lightning indexer (QLI) on the prefill worker. |
+| `fusion_ops_flashinfer_qli_mx_cache` | bool | `false` | Use MXFP8 indexer pages on prefill and decode workers. Requires QLIProlog and QLI on both sides. |
+| `fusion_ops_flashinfer_qli_short_kv` | bool | `false` | Use a validated CPU upper bound on the visible KV length for eager PCP8 prefill with QLI. |
+| `fusion_ops_flashinfer_qli_pcp_overlap` | bool | `false` | Overlap QLIProlog with KV collection during eligible PCP8 prefill steps. |
+| `fusion_ops_flashinfer_qsfa` | bool | `false` | Run quantized sparse flash attention (QSFA) on eager prefill batches with TP1 and DCP1. |
+
+With the default C8 indexer cache, prefill workers can use either QLIProlog or QLI independently. Decode workers keep the native indexer. To avoid converting keys between C8 and MXFP8, merge the following fields into the configuration of **every** prefill and decode worker.
+
+```json
+{
+  "ascend_fusion_config": {
+    "fusion_ops_flashinfer_qli_prolog": true,
+    "fusion_ops_flashinfer_qli": true,
+    "fusion_ops_flashinfer_qli_mx_cache": true
+  }
+}
+```
+
+The MX cache requires TP1, DCP1, PCP1 or PCP8, and eager execution or `FULL_DECODE_ONLY` without HiSparse. Each indexer row stores four E8M0 scales in the space of one FP32 scale. The formats are incompatible. Restart all workers with fresh cache pages when switching formats. The main attention cache keeps its original layout.
 
 ### Example
 
