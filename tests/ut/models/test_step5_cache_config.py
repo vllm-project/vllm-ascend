@@ -115,7 +115,7 @@ def _planned_groups():
 def _vllm_config(max_model_len: int = 8192, num_gpu_blocks_override: int | None = None):
     return SimpleNamespace(
         model_config=cache_model_config(Step5CacheMixin, max_model_len=max_model_len),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         max_in_flight_tokens=8192,
         cache_config=SimpleNamespace(
             num_gpu_blocks_override=num_gpu_blocks_override,

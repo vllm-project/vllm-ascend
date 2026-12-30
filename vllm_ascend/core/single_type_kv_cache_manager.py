@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Ascend retained Window cache manager for HiSparse Push."""
+"""Retained sliding-window cache managers for layerwise KV Push."""
 
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 

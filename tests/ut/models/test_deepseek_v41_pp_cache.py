@@ -8,13 +8,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.ut.kvpp_utils import cache_block_bytes, make_layer_cache_configs, project_cache_groups
+from tests.ut.kvpp_utils import cache_block_bytes, project_cache_groups
 
 pytest.importorskip("vllm.transformers_utils.configs.deepseek_v41")
 
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.sequence import IntermediateTensors
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.deepseek_v41_utils import allocate_cache_views, make_cache_config
@@ -23,6 +24,7 @@ from vllm_ascend.distributed.pp_transport import pp_util as pp_transport
 from vllm_ascend.models.deepseek_v41 import decoder_replay_layers as replay_mod
 from vllm_ascend.models.deepseek_v41 import model as v41_model
 from vllm_ascend.models.deepseek_v41.cache_config import (
+    get_deepseek_v41_pool_bytes_per_block,
     group_layer_configs,
     place_deepseek_v41_cache,
 )
@@ -303,7 +305,11 @@ def test_all_dependencies_survive_multiple_stage_forwarding(runtime, monkeypatch
 def test_mirrors_share_global_block_ids_without_local_page_aliases(runtime, monkeypatch, lengths, draft_layers):
     config = make_cache_config(17, head_size=8, index_size=4, draft_layers=draft_layers)
     global_groups = config.kv_cache_groups
-    global_specs = {n: s for g in global_groups for n, s in g.kv_cache_specs.items()}
+    global_configs = {
+        name: KVCacheLayerConfig(group.manager_config, spec)
+        for group in global_groups
+        for name, spec in group.kv_cache_specs.items()
+    }
     partitions = _partitions(lengths)
     monkeypatch.setattr(
         "vllm_ascend.core.kv_cache_config_builder.resolve_cache_model_cls",
@@ -323,8 +329,8 @@ def test_mirrors_share_global_block_ids_without_local_page_aliases(runtime, monk
         transport, layers = _stage(monkeypatch, partitions, rank, _shared())
         mirrors = {name for name, layer in layers.items() if isinstance(layer, v41_model.DeepseekV41CacheLayer)}
         local = {
-            name: spec
-            for name, spec in global_specs.items()
+            name: layer_config
+            for name, layer_config in global_configs.items()
             if name in mirrors
             or (".mtp." in "." + name and end == 40)
             or (".layers." in name and start <= int(name.split(".layers.")[1].split(".")[0]) < end)
@@ -332,9 +338,10 @@ def test_mirrors_share_global_block_ids_without_local_page_aliases(runtime, monk
         stage_groups = [project_cache_groups(global_groups, local)]
         if not draft_layers:
             # Also cover stage-local backbone grouping used for profiling.
-            stage_groups.append(group_layer_configs(make_layer_cache_configs(local)))
+            stage_groups.append(group_layer_configs(local))
         for groups in stage_groups:
             block_bytes = cache_block_bytes(planner, groups)
+            assert block_bytes == get_deepseek_v41_pool_bytes_per_block(groups)
             planned = place_deepseek_v41_cache(planner, groups, num_blocks=10**7 // block_bytes)
             assert {tensor.size for tensor in planned.kv_cache_tensors} == {planned.num_blocks * block_bytes}
             _, views = allocate_cache_views(planned)

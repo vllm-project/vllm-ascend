@@ -11,6 +11,7 @@ from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.quantization.dequant_linear import DequantLinearMethod
 
+import vllm_ascend.models.glm54.qsmla as qsmla
 from vllm_ascend.attention.context_parallel.sfa_cp import (
     AscendSFADCPImpl,
     AscendSFADCPMetadataBuilder,
@@ -191,15 +192,21 @@ class Glm54IndexerBackend(_Glm54IndexerMixin):
 
 
 class Glm54SFAMetadataBuilder(_Glm54RoPEMixin, AscendSFAMetadataBuilder):
-    pass
+    def _build(self, common_attn_metadata, draft_index=None):
+        metadata = super()._build(common_attn_metadata, draft_index=draft_index)
+        if metadata.pcp_partitioned and metadata.pcp_has_global_prefill:
+            # Only GLM-5.4 QSMLA needs the per-step segment layout on both banks.
+            layout = qsmla.pcp_window_layout(self.vllm_config, common_attn_metadata, metadata)
+            setattr(metadata, qsmla.PCP_WINDOW_LAYOUT_ATTR, layout)
+        return metadata
 
 
 class Glm54SFADCPMetadataBuilder(_Glm54RoPEMixin, AscendSFADCPMetadataBuilder):
     """Use model-owned RoPE with the sharded main cache."""
 
 
-class Glm54SFAPCPDCPMetadataBuilder(_Glm54RoPEMixin, AscendSFAPCPDCPMetadataBuilder):
-    """Use model-owned RoPE with combined prefill and decode sharding."""
+class Glm54SFAPCPDCPMetadataBuilder(Glm54SFAMetadataBuilder, AscendSFAPCPDCPMetadataBuilder):
+    """Validate the same PCP segments for the DCP history and the replicated window."""
 
 
 class Glm54SFABackend(AscendSFABackend):
@@ -342,7 +349,23 @@ class Glm54SFAImpl(_Glm54SFAMixin):
     def _attend_window(self, q_latent, q_rope, main_cache, window_cache, main_metadata, window_metadata, window_size):
         indices = _loop_indices.get() or _LoopIndices()
         selected, local = indices.get(self, window_metadata, window_size)
-        packed_query = torch.cat((q_latent, q_rope), dim=-1) if self.uses_packed_sfa_main_cache else None
+        packed_query = None
+        if self.uses_packed_sfa_main_cache:
+            if main_cache[0].dtype == torch.int8:
+                latent = qsmla.try_window(
+                    self,
+                    q_latent,
+                    q_rope,
+                    selected,
+                    main_cache[0],
+                    window_cache[0],
+                    main_metadata,
+                    window_metadata,
+                    window_size,
+                )
+                if latent is not None:
+                    return latent
+            packed_query = torch.cat((q_latent, q_rope), dim=-1)
 
         first = self._attend_history(q_latent, q_rope, main_cache, main_metadata, selected, packed_query)
         window = self._attend_bank(q_latent, q_rope, window_cache, window_metadata, local, packed_query)
@@ -414,12 +437,16 @@ class Glm54HiSparseSFABackend(Glm54SFABackend):
 class Glm54HiSparseImpl(_Glm54SFAMixin, AscendHiSparseImpl):
     has_kv_reuse_cache = False
     _loop_decode_kv: tuple[torch.Tensor, torch.Tensor, bool] | None = None
+    _int8_qsmla_op: Callable | None = None
     _qsfa_op: Callable | None = None
     _qsfa_gather: catlass.QSFAGather | None = None
     _qsmla_csa_op: Callable | None = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        if self.c8_cache_dtype == torch.int8:
+            self.hisparse_cache.runtime._ascend_logical_page_support = qsmla.supports_logical_pages
+            return
         if self.c8_cache_dtype != torch.float8_e4m3fn or self.num_heads not in (8, 64):
             return
         if not hardware_profile.get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
@@ -434,14 +461,15 @@ class Glm54HiSparseImpl(_Glm54SFAMixin, AscendHiSparseImpl):
 
     def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
         self._loop_decode_kv = None
+        self._int8_qsmla_op = qsmla.decode_op(self, attn_metadata)
         if (
-            (self._qsfa_op is not None or self._qsfa_gather is not None)
+            (self._int8_qsmla_op is not None or self._qsfa_op is not None or self._qsfa_gather is not None)
             and attn_metadata is not None
             and self.index_group_index == 0
             and attn_metadata.c8_overlap
             and (self._qsfa_gather is None or attn_metadata.num_prefills)
         ):
-            # Paged QSFA needs a completed refill. Only pure decode can consume the leader's overlap plan.
+            # Paged kernels need a completed refill. Only FP8 Gather can consume the leader's plan.
             attn_metadata = copy(attn_metadata)
             attn_metadata.c8_overlap = False
         return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
@@ -459,7 +487,14 @@ class Glm54HiSparseImpl(_Glm54SFAMixin, AscendHiSparseImpl):
     ):
         # Only C8 decode supplies lengths. Staged prefill can follow in the same batch.
         if self.has_kv_reuse_cache and lengths is not None:
-            self._loop_decode_kv = (packed_cache, physical_topk, indices_are_mapped)
+            # The resolver owns the shared rows. Keep Loop1's selection stable until Loop2.
+            retained = physical_topk.clone() if self._int8_qsmla_op is not None else physical_topk
+            self._loop_decode_kv = (packed_cache, retained, indices_are_mapped)
+        if self._int8_qsmla_op is not None and lengths is not None and overlap_inputs is None:
+            selection = (packed_cache, physical_topk, indices_are_mapped)
+            result = qsmla.try_decode(self._int8_qsmla_op, query, query_rope, selection, self.scale)
+            if result is not None:
+                return result
         if overlap_inputs is not None and self._qsfa_gather is not None and indices_are_mapped:
             plan, host = overlap_inputs
             result = self._qsfa_gather(query, query_rope, packed_cache, physical_topk, plan, host, self.scale)

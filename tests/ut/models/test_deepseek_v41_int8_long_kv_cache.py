@@ -9,16 +9,19 @@ from vllm.config import CacheConfig
 from vllm.v1.core import kv_cache_planning, kv_cache_utils
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
-
-from tests.ut.kvpp_utils import cache_model_config, make_layer_cache_configs
-from vllm_ascend.attention.kv_cache_interface import (
-    AscendMLAAttentionSpec,
-    AscendSlidingWindowMLASpec,
-    CircularBufferSpec,
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    SlidingWindowManager,
 )
+from vllm.v1.kv_cache_interface import AttentionSpec
+
+from tests.ut.kvpp_utils import cache_model_config
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.deepseek_v41.cache_config import (
     DSV41_INT8_CACHE_DTYPE,
     DeepseekV41CacheMixin,
+    get_deepseek_v41_pool_bytes_per_block,
     group_layer_configs,
     place_deepseek_v41_cache,
 )
@@ -27,45 +30,45 @@ from vllm_ascend.utils import vllm_version_is
 INT8_BLOCK_BYTES = 2 * (128 << 10)
 
 
-def _pool_bytes_per_block(groups):
-    return place_deepseek_v41_cache(NS(cache_config=CacheConfig()), groups, num_blocks=1).kv_cache_tensors[0].size
-
-
-def _cache_specs(int8_long_kv=False):
-    specs = {}
+def _cache_configs(int8_long_kv=False):
+    configs = {}
     for layer in range(40):
         prefix = f"model.layers.{layer}.self_attn"
-        specs[prefix + ".swa_cache"] = AscendSlidingWindowMLASpec(
-            block_size=128,
-            num_kv_heads=1,
-            head_size=512,
-            dtype=torch.bfloat16,
+        configs[prefix + ".swa_cache"] = SlidingWindowManager.layer_config(
+            AscendMLAAttentionSpec(
+                block_size=128,
+                num_kv_heads=1,
+                head_size=512,
+                dtype=torch.bfloat16,
+                model_version="deepseek_v41",
+            ),
             sliding_window=128,
-            model_version="deepseek_v41",
         )
         if layer not in (2, 8, 14, 20):
             continue
         ratio = 1 if layer == 20 else 2
         common = dict(block_size=128, num_kv_heads=1, tokens_per_state=ratio, model_version="deepseek_v41")
-        specs[prefix + ".long_kv_cache"] = AscendMLAAttentionSpec(
-            **common,
-            head_size=544,
-            dtype=torch.int8,
-            scale_dtype=torch.float32,
-            cache_dtype_str=DSV41_INT8_CACHE_DTYPE if int8_long_kv else None,
+        configs[prefix + ".long_kv_cache"] = FullAttentionManager.layer_config(
+            AscendMLAAttentionSpec(
+                **common,
+                head_size=544,
+                dtype=torch.int8,
+                scale_dtype=torch.float32,
+                cache_dtype_str=DSV41_INT8_CACHE_DTYPE if int8_long_kv else None,
+            )
         )
-        specs[prefix + ".indexer.k_cache"] = AscendMLAAttentionSpec(
-            **common, head_size=128, dtype=torch.int8, scale_dim=1, scale_dtype=torch.float16
+        configs[prefix + ".indexer.k_cache"] = FullAttentionManager.layer_config(
+            AscendMLAAttentionSpec(**common, head_size=128, dtype=torch.int8, scale_dim=1, scale_dtype=torch.float16)
         )
         if ratio == 2:
-            specs[prefix + ".compressor.state_cache"] = CircularBufferSpec(
-                block_size=32, num_kv_heads=1, head_size=1024, dtype=torch.float32, head_size_v=0
+            configs[prefix + ".compressor.state_cache"] = CircularBufferManager.layer_config(
+                AttentionSpec(block_size=32, num_kv_heads=1, head_size=1024, dtype=torch.float32, head_size_v=0)
             )
-    return specs
+    return configs
 
 
-def _cache_groups(specs):
-    return group_layer_configs(make_layer_cache_configs(specs))
+def _cache_groups(configs):
+    return group_layer_configs(configs)
 
 
 @pytest.mark.parametrize("a5,head_size", [(True, 512), (False, 256)])
@@ -81,13 +84,13 @@ def test_int8_long_kv_rejects_unsupported_layout(monkeypatch, a5, head_size):
 def test_int8_long_kv_views_and_capacity(draft_layers):
     from tests.deepseek_v41_utils import allocate_cache_views
 
-    specs = _cache_specs(int8_long_kv=True)
+    configs = _cache_configs(int8_long_kv=True)
     for layer in range(draft_layers):
-        specs[f"model.mtp.{layer}.swa_cache"] = specs["model.layers.0.self_attn.swa_cache"]
-    groups = _cache_groups(dict(reversed(list(specs.items()))))
+        configs[f"model.mtp.{layer}.swa_cache"] = configs["model.layers.0.self_attn.swa_cache"]
+    groups = _cache_groups(dict(reversed(list(configs.items()))))
     assert [len(g.layer_names) for g in groups] == [8, 2, 1] + [2] * 20 + ([2, 1] if draft_layers else [])
-    assert groups == _cache_groups(specs)
-    assert len({name for g in groups for name in g.layer_names}) == len(specs)
+    assert groups == _cache_groups(configs)
+    assert len({name for g in groups for name in g.layer_names}) == len(configs)
     page = INT8_BLOCK_BYTES
     assert _pool_bytes_per_block(groups) == page
     runtime = NS(cache_config=CacheConfig(prefix_cache_retention_interval=None))
@@ -111,16 +114,16 @@ def test_int8_long_kv_views_and_capacity(draft_layers):
             assert torch.all(view[-1] == i)
             assert torch.count_nonzero(view[:-1]) == 0
 
-    legacy = _cache_groups(_cache_specs())
-    assert _pool_bytes_per_block(legacy) == 4 * (128 << 10)
+    legacy = _cache_groups(_cache_configs())
+    assert get_deepseek_v41_pool_bytes_per_block(legacy) == 4 * (128 << 10)
 
 
 def test_int8_long_kv_rejects_padded_ring_pages():
-    specs = _cache_specs(int8_long_kv=True)
+    configs = _cache_configs(int8_long_kv=True)
     # An extra C1 source overflows a ring slot even with 128-token blocks.
     for suffix in ("long_kv_cache", "indexer.k_cache"):
-        specs[f"model.layers.24.self_attn.{suffix}"] = specs[f"model.layers.20.self_attn.{suffix}"]
-    groups = _cache_groups(specs)
+        configs[f"model.layers.24.self_attn.{suffix}"] = configs[f"model.layers.20.self_attn.{suffix}"]
+    groups = _cache_groups(configs)
     runtime = NS(cache_config=CacheConfig(prefix_cache_retention_interval=None))
     with pytest.raises(ValueError, match="contiguous C2 ring pages"):
         place_deepseek_v41_cache(runtime, groups, num_blocks=3)
@@ -130,7 +133,7 @@ def test_int8_long_kv_block_copy():
     from tests.deepseek_v41_utils import allocate_cache_views
     from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 
-    groups = _cache_groups(_cache_specs(int8_long_kv=True))
+    groups = _cache_groups(_cache_configs(int8_long_kv=True))
     runtime = NS(cache_config=CacheConfig(prefix_cache_retention_interval=None))
     cfg = place_deepseek_v41_cache(runtime, groups, num_blocks=3)
     (raw,), caches = allocate_cache_views(cfg)
@@ -149,8 +152,8 @@ def test_four_pcp_replicas_restore_and_store_int8_kv_in_their_packed_slots(monke
     from vllm_ascend.attention import dsa_v41
     from vllm_ascend.attention.context_parallel import dsa_v41_cp
 
-    specs = _cache_specs(int8_long_kv=True)
-    groups = _cache_groups(specs)
+    configs = _cache_configs(int8_long_kv=True)
+    groups = _cache_groups(configs)
     cfg = place_deepseek_v41_cache(NS(cache_config=CacheConfig()), groups, num_blocks=6)
     # Each PCP peer owns the front and back chunk of a prefill. Two physical
     # blocks in reverse order catch any accidental use of a local position.
@@ -208,7 +211,7 @@ def test_four_pcp_replicas_restore_and_store_int8_kv_in_their_packed_slots(monke
             rotary_emb=NS(layername="rope"),
             compressor=torch.nn.Identity(),
             indexer=NS(update_keys=lambda *_: None),
-            long_kv_cache=NS(kv_cache=view, spec=specs[name]),
+            long_kv_cache=NS(kv_cache=view, spec=configs[name].spec),
         )
         impl._compress_and_write_caches(attn, latent[rank_rows], None, None, NS(swa=local_swa), meta)
         expected = torch.full_like(backing, 29)
@@ -248,7 +251,7 @@ def test_h8_smoke_maps_long_and_swa_rows_into_the_shared_pool(monkeypatch):
 def _plan_int8_long_kv(pcp, tp):
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
-    specs = _cache_specs(int8_long_kv=True)
+    layer_configs = _cache_configs(int8_long_kv=True)
     runtime = NS(
         model_config=cache_model_config(
             DeepseekV41CacheMixin,
@@ -262,6 +265,7 @@ def _plan_int8_long_kv(pcp, tp):
             pipeline_parallel_size=1,
             prefill_context_parallel_size=pcp,
             decode_context_parallel_size=1,
+            max_dcp_size=1,
             tensor_parallel_size=tp,
         ),
         cache_config=CacheConfig(prefix_cache_retention_interval=None),
@@ -270,7 +274,6 @@ def _plan_int8_long_kv(pcp, tp):
         speculative_config=None,
     )
     builder = AscendKVCacheConfigBuilder()
-    layer_configs = make_layer_cache_configs(specs)
     groups = builder.get_kv_cache_groups(runtime, layer_configs)
     assert kv_cache_planning._pool_bytes_per_block_from_builder(builder, runtime, groups) == INT8_BLOCK_BYTES
     budgets = [(256 + i) * INT8_BLOCK_BYTES + 17 for i in range(8)]

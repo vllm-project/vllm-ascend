@@ -8,9 +8,11 @@ the generic MLA/MoE implementation and the Ascend KDA backend.
 """
 
 import math
+import sys
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Sequence
 from copy import copy
+from types import ModuleType
 from typing import Any, ClassVar, Literal, TypeAlias, TypeVar, cast
 
 import torch
@@ -63,21 +65,6 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
-from vllm.models.kimi_k3.amd.linear import (
-    KimiDecoderLayer as UpstreamKimiDecoderLayer,
-)
-from vllm.models.kimi_k3.amd.linear import KimiLinearForCausalLM as UpstreamKimiLinearForCausalLM
-from vllm.models.kimi_k3.amd.linear import KimiLinearModel as UpstreamKimiLinearModel
-from vllm.models.kimi_k3.amd.linear import (
-    KimiMLAAttention as UpstreamKimiMLAAttention,
-)
-from vllm.models.kimi_k3.amd.linear import (
-    KimiMLP,
-    KimiRoutedOutputTransform,
-)
-from vllm.models.kimi_k3.amd.model import (
-    KimiK3ForConditionalGeneration as UpstreamKimiK3ForConditionalGeneration,
-)
 from vllm.models.kimi_k3.common.mm_preprocess import (
     KimiK3DummyInputsBuilder,
     KimiK3MultiModalProcessor,
@@ -118,7 +105,48 @@ from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimCon
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
-from vllm_ascend.utils import get_rotation_path, is_950, npu_stream_switch
+from vllm_ascend.utils import get_rotation_path, is_950, npu_stream_switch, vllm_version_is
+
+
+# TODO: Remove this guard and restore direct imports once the verified vLLM
+# main pin includes https://github.com/vllm-project/vllm/pull/78537.
+# vLLM #70999 probes ROCm when amd.linear imports AttnRes. Ascend uses
+# _C_ascend.attn_res_fwd, so defer loading the AMD kernel until it is called.
+def _deferred_attn_res(*args: Any, **kwargs: Any) -> Any:
+    from vllm.models.kimi_k3.amd.ops.attn_res import attn_res
+
+    return attn_res(*args, **kwargs)
+
+
+_attn_res_module = "vllm.models.kimi_k3.amd.ops.attn_res"
+_deferred = ModuleType(_attn_res_module)
+_deferred.__dict__["attn_res"] = _deferred_attn_res
+if not vllm_version_is("0.36.0"):
+    sys.modules.setdefault(_attn_res_module, _deferred)
+try:
+    from vllm.models.kimi_k3.amd.linear import (
+        KimiDecoderLayer as UpstreamKimiDecoderLayer,
+    )
+    from vllm.models.kimi_k3.amd.linear import (
+        KimiLinearForCausalLM as UpstreamKimiLinearForCausalLM,
+    )
+    from vllm.models.kimi_k3.amd.linear import (
+        KimiLinearModel as UpstreamKimiLinearModel,
+    )
+    from vllm.models.kimi_k3.amd.linear import (
+        KimiMLAAttention as UpstreamKimiMLAAttention,
+    )
+    from vllm.models.kimi_k3.amd.linear import (
+        KimiMLP,
+        KimiRoutedOutputTransform,
+    )
+finally:
+    if sys.modules.get(_attn_res_module) is _deferred:
+        del sys.modules[_attn_res_module]
+
+from vllm.models.kimi_k3.amd.model import (  # noqa: E402
+    KimiK3ForConditionalGeneration as UpstreamKimiK3ForConditionalGeneration,
+)
 
 
 class AscendKimiK3RoutedLinear(ReplicatedLinear):

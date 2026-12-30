@@ -266,8 +266,8 @@
 #       choice to avoid remapping physical IDs, preserving upstream
 #       BaseRouter._select_experts. Remove this check when upstream exposes
 #       a routing-result contract for IDs already mapped by the backend.
-#       Select an Ascend MoE config for non-gated ReLU-squared experts until
-#       upstream permits this activation through its platform validation.
+#       Only v0.36.0 needs the Ascend config for non-gated ReLU-squared experts.
+#       Remove that override when the release supports the platform hook in vLLM #78471.
 #    Related PR (if no, explain why):
 #       No, vllm-ascend-specific MoE runner integration.
 #    Future Plan:
@@ -740,16 +740,13 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   MRv2-only (310P): CPU spec-decode helpers + draft MTP routing. Every target
 #   lives under `vllm.v1.worker.gpu.spec_decode.*` / `vllm_ascend.worker.v2.*`.
-#   1. `vllm.v1.worker.gpu.spec_decode.autoregressive.speculator.prepare_prefill_inputs`
-#   2. `vllm.v1.worker.gpu.spec_decode.autoregressive.speculator.prepare_decode_inputs`
-#   3. `vllm.v1.worker.gpu.spec_decode.autoregressive.speculator.update_draft_inputs`
-#      (on vLLM >= the #60335 rename these resolve to
-#      `vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator.*`)
+#   1. `vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator.prepare_prefill_inputs`
+#   2. `vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator.update_draft_inputs`
 #    Why:
 #       The upstream AR speculator builds draft inputs with GPU/tensor ops that
 #       310P cannot run; 310P moves that work to CPU helpers.
 #    How：
-#       Rebind the three module-level functions onto
+#       Rebind the two module-level functions onto
 #       `vllm_ascend._310p.worker.v2.spec_utils.*_cpu`.
 #    Related PR (if no, explain why):
 #       No, 310P-only hardware constraint.
@@ -757,17 +754,7 @@
 #       Remove when the upstream AR speculator builds these inputs on CPU or
 #       behind a device-agnostic path.
 #
-#   4. `vllm_ascend.worker.v2.aclgraph_utils.ModelWithContext.embed_input_ids`
-#    Why:
-#       The draft `ModelWithContext` wrapper does not forward `embed_input_ids`,
-#       which Qwen MTP needs.
-#    How：
-#       Add an `embed_input_ids` method that delegates to
-#       `self.original_model.embed_input_ids` when not already present.
-#    Future Plan:
-#       Remove when upstream forwards `embed_input_ids` from ModelWithContext.
-#
-#   5. The plain MTP entry in the MRv2 speculator map
+#   3. The plain MTP entry in the MRv2 speculator map
 #    Why:
 #       Plain MTP on 310P needs host slot mappings and the 310P draft loop.
 #    How:
@@ -937,17 +924,6 @@
 #    Future Plan:
 #       remove this when vllm-ascend's attention metadata is align with vllm.
 #
-#   2. `vllm.v1.worker.gpu.model_states.interface.ModelState.gather_mm_embeddings`
-#    Why:
-#       An idle PCP rank can retain a zero-token request inside an image span.
-#    How:
-#       Return empty media embeddings and a mask for an idle PCP rank so it
-#       can continue to the shared padded token embedding exchange.
-#    Related PR:
-#       https://github.com/vllm-project/vllm/pull/64435
-#    Future Plan:
-#       Remove the wrapper once the paired vLLM includes the upstream guard.
-#
 # ** 29. File: worker/patch_uva.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.buffer_utils.UvaBuffer`
@@ -1034,23 +1010,6 @@
 #       No upstream PR yet; vLLM #52162 still passes the global request count.
 #    Future Plan:
 #       Remove once upstream dispatches sharded PCP decode with local counts.
-#
-# ** 34. File: worker/patch_worker_profiler.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.profiler.wrapper.validate_worker_profiler_config`
-#      `vllm.v1.worker.gpu_worker.validate_worker_profiler_config`
-#    Why:
-#       The upstream profiler support table has no NPU entry, so enabled
-#       profiling prevents NPUWorker from using the parent constructor.
-#    How:
-#       Rebind the validator and its GPUWorker import before parent construction.
-#       Accept disabled/torch profiling on NPU and preserve upstream validation
-#       for other platforms. Elastic EP initialization remains upstream-owned.
-#    Related PR:
-#       https://github.com/vllm-project/vllm/pull/65565
-#    Future Plan:
-#       Once #65565 is included in all supported vLLM versions, remove this
-#       patch and implement the NPUWorker profiler-validation hook instead.
 #
 # ** 35. File: platform/patch_parallel_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

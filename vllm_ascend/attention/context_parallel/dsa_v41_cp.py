@@ -383,7 +383,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             cache_seq_lens=self._cache_seq_lens[:num_reqs].zero_(),
             slot_mapping=slots[:num_tokens].fill_(-1),
             flat_slot_mapping=self._flat_slot_mapping[:num_tokens].fill_(-1),
-            compress_ratio=get_kv_cache_compression_ratio(self.kv_cache_spec),
+            compress_ratio=int(self.kv_cache_spec.tokens_per_state),
             storage_block_size=self.kv_cache_spec.num_states,
             logical_block_size=self.kv_cache_spec.block_size,
             is_compressor_state=is_state,

@@ -24,7 +24,7 @@ from vllm_ascend.quantization.configs.modelslim_config import (
     _make_modelslim_moe_weight_loader,
     get_quant_type_for_layer,
 )
-from vllm_ascend.utils import get_rotation_path
+from vllm_ascend.utils import get_rotation_path, vllm_version_is
 
 
 class TestAscendModelSlimConfig(TestBase):
@@ -541,11 +541,36 @@ class TestAscendModelSlimConfig(TestBase):
         config._update_packed_modules_mapping("qwen3")
         self.assertNotIn("experts", config.packed_modules_mapping)
 
+    @patch("vllm_ascend.quantization.configs.modelslim_config.get_current_vllm_config")
+    def test_bailing_text_uses_mapped_attention_names(self, current):
+        from vllm.model_executor.model_loader.utils import configure_quant_config
+
+        from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod
+
+        if vllm_version_is("0.36.0"):
+            from vllm.model_executor.models import bailing_moe_v3 as bailing_v3  # type: ignore[import-not-found]
+        else:
+            from vllm.models import bailing_v3
+
+        current.return_value.model_config.hf_config.model_type = "bailing_hybrid"
+        layer = MagicMock(spec=LinearBase)
+        prefix = "model.layers.0.self_attn.o_proj"
+        v3 = AscendModelSlimConfig({"model.layers.0.attention.o_proj.weight": "W8A8_DYNAMIC"})
+        configure_quant_config(v3, bailing_v3.BailingMoeV3ForCausalLM)
+        legacy = AscendModelSlimConfig({"model.layers.0.attention.dense.weight": "W8A8_DYNAMIC"})
+        self.assertIsInstance(v3.get_quant_method(layer, prefix).quant_method, AscendW8A8DynamicLinearMethod)
+        self.assertNotIn("o_proj", v3.packed_modules_mapping)
+        self.assertIsInstance(legacy.get_quant_method(layer, prefix).quant_method, AscendW8A8DynamicLinearMethod)
+
     def test_update_packed_modules_mapping_applies_updated_entries(self):
         """_update_packed_modules_mapping merges UPDATED_PACKED_MODULES_MAPPING entries."""
         config = AscendModelSlimConfig()
         config._update_packed_modules_mapping("qwen3_vl_moe")
         self.assertEqual(config.packed_modules_mapping["gate_up_proj"], ["gate_proj", "up_proj"])
+
+        config = AscendModelSlimConfig()
+        config._update_packed_modules_mapping("bailing_moe_v3_vl")
+        self.assertEqual(config.packed_modules_mapping["fused_qkv_a_proj"], ["q_a_proj", "kv_a_proj_with_mqa"])
 
     def test_init_with_default_config(self):
         config = AscendModelSlimConfig()

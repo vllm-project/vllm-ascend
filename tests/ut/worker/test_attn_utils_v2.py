@@ -1164,6 +1164,7 @@ def test_draft_layer_specs_keep_ownership_and_sequence_capacity(monkeypatch, is_
             tensor_parallel_size=1,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=2,
+            max_dcp_size=2,
         ),
         attention_config=AttentionConfig(indexer_kv_dtype="auto"),
         cache_config=SimpleNamespace(cache_dtype="auto", block_size=128, sliding_window_cache_dtype=None),
@@ -3083,14 +3084,25 @@ def test_attn_state_mla_spec_and_metadata_wrappers(monkeypatch):
 
 
 def test_mrv2_binds_v41_cache_views_directly():
-    from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
+    from vllm_ascend.attention.dsa_v41 import (
+        DeepseekV41AttentionBackend,
+        DeepseekV41CacheLayer,
+        DeepseekV41IndexerBackend,
+    )
 
     vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context={}),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
-    v41_layer = DeepseekV41CacheLayer(vllm_config, "model.layers.0.self_attn.attn", object())
-    v41_indexer = DeepseekV41CacheLayer(vllm_config, "model.layers.2.self_attn.indexer.k_cache", object())
+    layer_config = FullAttentionManager.layer_config(
+        AttentionSpec(block_size=16, num_kv_heads=1, head_size=4, dtype=torch.float32)
+    )
+    v41_layer = DeepseekV41CacheLayer(
+        vllm_config, "model.layers.0.self_attn.attn", layer_config, DeepseekV41AttentionBackend
+    )
+    v41_indexer = DeepseekV41CacheLayer(
+        vllm_config, "model.layers.2.self_attn.indexer.k_cache", layer_config, DeepseekV41IndexerBackend
+    )
     other_layer = SimpleNamespace(kv_cache=None)
     other_layer.bind_kv_cache = lambda cache: setattr(other_layer, "kv_cache", cache)
     kv_caches = {

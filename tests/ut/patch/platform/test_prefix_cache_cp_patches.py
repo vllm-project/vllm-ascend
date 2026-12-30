@@ -201,7 +201,7 @@ def test_disabled_prefix_cache_preserves_private_tail_allocation(with_private_ta
                 enable_prefix_caching=False, block_size=full.block_size, prefix_match_unit=None
             ),
             kv_transfer_config=None,
-            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         ),
     )
     # The physical nine-row ring must not enlarge logical scheduling units.
@@ -563,6 +563,7 @@ def _make_vllm_config(
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=dcp,
+            max_dcp_size=dcp,
         ),
         kv_transfer_config=None,
     )
@@ -1125,7 +1126,7 @@ def test_deepseek_v4_main_restores_ascend_shared_tuple_planner(monkeypatch) -> N
         model_config=cache_model_config(
             DeepseekV4CacheMixin, max_model_len=4096, hf_config=SimpleNamespace(model_type="deepseek_v4")
         ),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         max_in_flight_tokens=1,
         attention_config=SimpleNamespace(hisparse_config=None),
     )
@@ -1303,7 +1304,7 @@ def test_deepseek_v4_admission_matches_generic_divisor_accounting() -> None:
             max_model_len=4096,
             hf_config=SimpleNamespace(model_type="deepseek_v4"),
         ),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         max_in_flight_tokens=1,
         attention_config=SimpleNamespace(hisparse_config=None),
     )

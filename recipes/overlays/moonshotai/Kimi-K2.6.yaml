@@ -8,7 +8,7 @@ meta:
   default_variant:
     ascend_910c: w4a8_ascend
   hardware:
-    ascend_950dt: supported
+    ascend_950dt: verified
     ascend_910c: verified
 hardware_notes:
   ascend_910c:
@@ -37,6 +37,7 @@ variants:
     supported_hardware:
     - ascend_950dt
     - ascend_910c
+    supported_frontends: [python]
     extra_args:
     - --quantization
     - ascend
@@ -168,6 +169,7 @@ variants:
     vram_minimum_gb: 600
     supported_hardware:
     - ascend_910c
+    supported_frontends: [python]
     supported_features:
     - tool_calling
     - reasoning
