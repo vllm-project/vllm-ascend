@@ -1,17 +1,13 @@
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import Any
 
 import torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
-from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import (  # type: ignore[import-not-found]
     BatchExecutionDescriptor,
 )
-from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
-from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.compilation.updatable_graph import (
@@ -45,38 +41,10 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         # because upstream's init_cudagraph_manager creates the manager without it.
         self.speculator = speculator
 
-    def capture(
-        self,
-        forward_fn: Callable,
-        input_buffers: InputBuffers,
-        block_tables: BlockTables,
-        attn_groups: list[list[AttentionGroup]],
-        kv_cache_config: KVCacheConfig,
-        max_model_len: int,
-        causal: bool | Mapping[int, bool] = False,
-        precompute_context_kv: Callable[[int], None] | None = None,
-        prepare_forward: Callable[[int, dict[str, Any] | None], None] | None = None,
-        progress_bar_desc: str = "Capturing CUDA graphs",
-    ) -> None:
-        """Capture ACL graphs for DFlash.
-
-        vLLM #60692 renamed ``precompute_context_kv(num_reqs)`` to
-        ``prepare_forward(num_reqs, attn_metadata)``; accept both and forward the
-        one the installed vLLM expects.
-        """
-        prepare_kwargs: dict[str, Any] = {"prepare_forward": prepare_forward}
+    def capture(self, *args: Any, **kwargs: Any) -> None:
+        # Upstream owns the per-graph draft width and the matching forward callbacks.
         with communicator_switch(), model_capture_wrapper(self.speculator, False):
-            super().capture(
-                forward_fn,
-                input_buffers,
-                block_tables,
-                attn_groups,
-                kv_cache_config,
-                max_model_len,
-                causal=causal,
-                progress_bar_desc=progress_bar_desc,
-                **prepare_kwargs,
-            )
+            super().capture(*args, **kwargs)
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""

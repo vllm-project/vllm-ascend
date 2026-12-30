@@ -100,10 +100,11 @@ def test_set_attn_preserves_cache_group_order(monkeypatch, expected_kernel_block
 
 @pytest.mark.parametrize("architecture", ["GQA", "MLA"])
 @pytest.mark.parametrize("graph_mode", [CUDAGraphMode.FULL, CUDAGraphMode.NONE])
-def test_draft_metadata_matches_full_or_actual_query_shape(monkeypatch, architecture, graph_mode):
+@pytest.mark.parametrize("width", [8, 3, 1])
+def test_draft_metadata_matches_full_or_actual_query_shape(monkeypatch, architecture, graph_mode, width):
     row_count = 5 if graph_mode == CUDAGraphMode.FULL else 4
     metadata = SimpleNamespace(
-        actual_seq_lengths_q=[8, 16, 24, 24, 32][:row_count],
+        actual_seq_lengths_q=[i * width for i in (1, 2, 3, 3, 4)][:row_count],
         seq_lens_list=[10, 20, 30, 0, 0][:row_count],
         seq_lens=torch.tensor([10, 20, 30, 0, 0][:row_count], dtype=torch.int32),
         seq_lens_cpu=torch.tensor([10, 20, 30, 0, 0][:row_count], dtype=torch.int32),
@@ -127,21 +128,22 @@ def test_draft_metadata_matches_full_or_actual_query_shape(monkeypatch, architec
         vllm_config=SimpleNamespace(parallel_config=object()),
     )
     speculator._prepare_draft_dcp_metadata_inputs = MagicMock(return_value=None)
-    batch_desc = BatchExecutionDescriptor(cg_mode=graph_mode, num_tokens=32, num_reqs=4)
+    batch_desc = BatchExecutionDescriptor(cg_mode=graph_mode, num_tokens=4 * width, num_reqs=4)
 
     result = speculator._build_uniform_attn_metadata(
         batch_desc=batch_desc,
         num_reqs=3,
-        num_query_per_req=8,
+        num_query_per_req=width,
         seq_lens_cpu_upper_bound=torch.tensor([8, 8, 8]),
-        step=8,
+        step=width,
     )
 
     assert result == {"draft.0": layer_metadata}
     assert parent_build.call_args.kwargs["batch_desc"] is batch_desc
-    np.testing.assert_array_equal(parent_build.call_args.kwargs["query_start_loc_np"], [0, 8, 16, 24])
-    assert metadata_factory.call_args.args[1] == (32 if graph_mode == CUDAGraphMode.FULL else 24)
-    assert metadata.actual_seq_lengths_q == ([8, 16, 24, 32] if graph_mode == CUDAGraphMode.FULL else [8, 16, 24, 24])
+    np.testing.assert_array_equal(parent_build.call_args.kwargs["query_start_loc_np"], np.arange(4) * width)
+    assert metadata_factory.call_args.args[1] == (4 if graph_mode == CUDAGraphMode.FULL else 3) * width
+    ends = (1, 2, 3, 4) if graph_mode == CUDAGraphMode.FULL else (1, 2, 3, 3)
+    assert metadata.actual_seq_lengths_q == [i * width for i in ends]
     expected_rows = row_count if architecture == "MLA" else 4
     assert metadata.seq_lens_list == [10, 20, 30, 0, 0][:expected_rows]
     torch.testing.assert_close(metadata.seq_lens, torch.tensor(metadata.seq_lens_list, dtype=torch.int32))

@@ -320,7 +320,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         if batch_desc.cg_mode == CUDAGraphMode.FULL and attn_metadata is not None:
             # FULL replay uses the captured padded Q, so FIA needs cumulative
             # query lengths through every padded request slot.
-            self._update_draft_attn_metadata(attn_metadata, num_reqs_padded)
+            # DFlash passes the current query width (K or K + 1) as step.
+            self._update_draft_attn_metadata(attn_metadata, num_reqs_padded, query_len=step)
             self.draft_graph_replay_metadata = attn_metadata
         return attn_metadata
 

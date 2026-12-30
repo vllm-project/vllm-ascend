@@ -82,7 +82,7 @@ def _dflash_local_slot(
     return tl.where(valid & is_local & (block_numbers != 0), slot, PAD_SLOT_ID)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_query_per_req", "num_speculative_steps"])
 def _prepare_dflash_inputs_kernel(
     # Outputs
     out_input_ids_ptr,

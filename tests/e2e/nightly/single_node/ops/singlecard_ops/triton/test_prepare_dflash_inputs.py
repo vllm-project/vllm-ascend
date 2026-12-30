@@ -403,7 +403,7 @@ def _build_inputs(case, device):
 def _build_reference(data, case):
     sample_from_anchor = case.get("sample_from_anchor", False)
     sample_off = 0 if sample_from_anchor else 1
-    expected_steps = case["num_query_per_req"] - sample_off
+    expected_steps = max(0, case["num_query_per_req"] - sample_off)
     assert case["num_speculative_steps"] == expected_steps
 
     num_reqs = case.get("num_reqs_override", data.input_batch.num_reqs)
@@ -539,9 +539,11 @@ def _validate_outputs(data, case, ref, *, query_capacity=None):
     _assert_exact(outputs.query_slot_mapping[:query_capacity], ref.query_slot_mapping[:query_capacity])
     _assert_exact(outputs.context_positions[:total_context], ref.context_positions)
     _assert_exact(outputs.context_slot_mapping[:total_context], ref.context_slot_mapping)
-    _assert_exact(outputs.sample_indices, ref.sample_indices)
-    _assert_exact(outputs.sample_pos, ref.sample_pos)
-    _assert_exact(outputs.sample_idx_mapping, ref.sample_idx_mapping)
+    # Narrow steps reuse the maximum-width buffers and consume only their packed prefix.
+    sample_rows = case["max_num_reqs"] * case["num_speculative_steps"]
+    _assert_exact(outputs.sample_indices[:sample_rows], ref.sample_indices)
+    _assert_exact(outputs.sample_pos[:sample_rows], ref.sample_pos)
+    _assert_exact(outputs.sample_idx_mapping[:sample_rows], ref.sample_idx_mapping)
 
     for state_idx, expected in ref.temperature.items():
         expected_tensor = torch.tensor(expected, dtype=torch.float32, device=outputs.temperature.device)
@@ -603,6 +605,27 @@ def _run_case(case):
 @pytest.mark.parametrize("case", ACCURACY_CASES, ids=lambda case: case["name"])
 def test_prepare_dflash_inputs_impl(case):
     _run_case(case)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("sample_from_anchor", [True, False])
+def test_dspark_width_switch_reuses_buffers(sample_from_anchor):
+    case = dict(
+        ACCURACY_CASES[0],
+        sample_from_anchor=sample_from_anchor,
+        num_speculative_steps=7,
+        num_query_per_req=7 if sample_from_anchor else 8,
+    )
+    data = _build_inputs(case, "npu")
+    for k in (7, 3, 1, 0, 7):
+        case["num_speculative_steps"] = k
+        case["num_query_per_req"] = k + int(not sample_from_anchor) if k else 0
+        prepare_dflash_inputs_triton(*_impl_args(data, case))
+        _validate_outputs(data, case, _build_reference(data, case))
+    _cleanup()
 
 
 @pytest.mark.skipif(
