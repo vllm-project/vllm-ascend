@@ -1,0 +1,7 @@
+pr: 5
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an assertion that could interrupt startup profiling for DeepSeek V4
+      and V4.1 with pipeline parallelism and dynamic expert load balancing
+      (`--enable-eplb`) enabled.
