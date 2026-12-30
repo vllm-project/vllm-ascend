@@ -41,11 +41,22 @@ def _get_vectorcore_num() -> int:
         return int(get_vectorcore_num())
 
 
+@triton.jit
+def _winning_block_argmax(row_ptr, block_max, vocab_size, temp, BLOCK: tl.constexpr, APPLY_TEMPERATURE: tl.constexpr):
+    """Reload only the winning block for greedy rows and the zero-mass fallback."""
+    start = tl.argmax(block_max, axis=0).to(tl.int64) * BLOCK
+    width = tl.minimum(vocab_size - start, BLOCK).to(tl.int32)
+    lanes = tl.arange(0, BLOCK)
+    logits = tl.load(row_ptr + start + lanes, mask=lanes < width, other=float("-inf")).to(tl.float32)
+    if APPLY_TEMPERATURE:
+        logits = logits / tl.where(temp != 0.0, temp, 1.0)
+    return start + tl.argmax(logits, axis=0)
+
+
 # Stage 1: scan logits and build hierarchical probability-mass metadata.
 # Stage 2: select coarse/fine blocks from metadata and sample one token.
 @triton.jit(
     do_not_specialize=[
-        "block_argmax_stride",
         "block_max_stride",
         "block_mass_stride",
         "fine_mass_stride_0",
@@ -59,8 +70,6 @@ def _get_vectorcore_num() -> int:
     ]
 )
 def _categorical_prepare_mass_kernel(
-    block_argmax_ptr,
-    block_argmax_stride,
     block_max_ptr,
     block_max_stride,
     block_mass_ptr,
@@ -127,7 +136,7 @@ def _categorical_prepare_mass_kernel(
         if temp != 0.0 and APPLY_TEMPERATURE:
             logits = logits / temp
 
-        block_max, block_argmax = tl.max(logits, axis=0, return_indices=True)
+        block_max = tl.max(logits, axis=0)
         has_mass = block_max > float("-inf")
         safe_block_max = tl.where(has_mass, block_max, 0.0)
 
@@ -136,10 +145,6 @@ def _categorical_prepare_mass_kernel(
         fine_mass_values = tl.sum(weights_2d, axis=1)
         block_mass = tl.sum(fine_mass_values, axis=0)
 
-        tl.store(
-            block_argmax_ptr + token_idx * block_argmax_stride + block_idx,
-            block_idx * COARSE_BLOCK_SIZE + block_argmax,
-        )
         tl.store(block_max_ptr + token_idx * block_max_stride + block_idx, block_max)
         tl.store(block_mass_ptr + token_idx * block_mass_stride + block_idx, block_mass)
         tl.store(
@@ -150,7 +155,6 @@ def _categorical_prepare_mass_kernel(
 
 @triton.jit(
     do_not_specialize=[
-        "block_argmax_stride",
         "block_max_stride",
         "block_mass_stride",
         "fine_mass_stride_0",
@@ -163,8 +167,6 @@ def _categorical_prepare_mass_kernel(
 )
 def _categorical_sample_kernel(
     sampled_ptr,
-    block_argmax_ptr,
-    block_argmax_stride,
     block_max_ptr,
     block_max_stride,
     block_mass_ptr,
@@ -213,8 +215,6 @@ def _categorical_sample_kernel(
             mask=valid_block_mask,
             other=float("-inf"),
         ).to(tl.float32)
-        greedy_block = tl.argmax(block_max, axis=0)
-        greedy_token = tl.load(block_argmax_ptr + token_idx * block_argmax_stride + greedy_block)
 
         stored_mass = tl.load(
             block_mass_ptr + token_idx * block_mass_stride + block_ids,
@@ -349,9 +349,17 @@ def _categorical_sample_kernel(
             selected_sub * SUB_BLOCK_SIZE + selected_lane,
             fallback_offset,
         )
-        categorical_token = tl.minimum(fine_base + selected_offset, vocab_size - 1)
-        categorical_token = tl.where(has_total_mass, categorical_token, greedy_token)
-        sampled_token = tl.where(is_random, categorical_token, greedy_token)
+        sampled_token = tl.minimum(fine_base + selected_offset, vocab_size - 1).to(tl.int64)
+        # Greedy rows have zero mass. Keep the same argmax fallback for random rows.
+        if not has_total_mass:
+            sampled_token = _winning_block_argmax(
+                logits_ptr + token_idx * logits_stride,
+                block_max,
+                vocab_size,
+                temp,
+                COARSE_BLOCK_SIZE,
+                APPLY_TEMPERATURE,
+            )
         tl.store(sampled_ptr + token_idx, sampled_token)
 
 
@@ -680,7 +688,6 @@ def _categorical_sample(
     num_blocks = triton.cdiv(vocab_size, _COARSE_BLOCK_SIZE)
     padded_num_blocks = triton.next_power_of_2(num_blocks)
     # Metadata produced once by the prepare kernel and consumed by the sample kernel.
-    block_argmax_workspace = torch.empty(num_tokens, num_blocks, dtype=torch.int64, device=logits.device)
     block_max_workspace = torch.empty(num_tokens, num_blocks, dtype=torch.float32, device=logits.device)
     block_mass_workspace = torch.empty(num_tokens, num_blocks, dtype=torch.float32, device=logits.device)
     fine_mass = torch.empty(num_tokens, num_blocks, _NUM_FINE_BLOCKS, dtype=torch.float32, device=logits.device)
@@ -691,8 +698,6 @@ def _categorical_sample(
     num_workers = min(_get_vectorcore_num(), total_tasks)
 
     _categorical_prepare_mass_kernel[(num_workers,)](
-        block_argmax_workspace,
-        block_argmax_workspace.stride(0),
         block_max_workspace,
         block_max_workspace.stride(0),
         block_mass_workspace,
@@ -721,8 +726,6 @@ def _categorical_sample(
     sample_workers = min(_get_vectorcore_num(), num_tokens)
     _categorical_sample_kernel[(sample_workers,)](
         sampled,
-        block_argmax_workspace,
-        block_argmax_workspace.stride(0),
         block_max_workspace,
         block_max_workspace.stride(0),
         block_mass_workspace,
