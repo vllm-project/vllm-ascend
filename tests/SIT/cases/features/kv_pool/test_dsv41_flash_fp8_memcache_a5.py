@@ -16,7 +16,7 @@ from tests.e2e.common.memcache_runtime import ensure_dockerenv_file
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager
 from tests.e2e.conftest import DPVllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
-    build_pool_accuracy_prompt,
+    build_pool_watch_prompts,
     expected_pool_hit_tokens,
     extract_pool_answer,
     resolve_model_path,
@@ -124,21 +124,22 @@ def _memcache_leg(use_pool: bool, case_name: str):
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_dsv41_flash_fp8_memcache_dp8() -> None:
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(MODEL), trust_remote_code=True)
-    prompt_ids = build_pool_accuracy_prompt(tokenizer, PROMPT_TOKENS, MAX_MODEL_LEN, secret=SECRET)
+    accuracy_ids, prompt_ids = build_pool_watch_prompts(tokenizer, PROMPT_TOKENS, MAX_MODEL_LEN, secret=SECRET)
 
     def accuracy(runner: Any) -> None:
-        outputs = runner.generate_greedy([prompt_ids] * DP_SIZE, max_tokens=MAX_OUTPUT_TOKENS)
+        outputs = runner.generate_greedy([accuracy_ids] * DP_SIZE, max_tokens=MAX_OUTPUT_TOKENS)
         assert len(outputs) == DP_SIZE
         answers = [extract_pool_answer(text) for _, text in outputs]
         assert answers == [SECRET] * DP_SIZE, answers
         print(f"[kv_pool_acc] dsv41-a5 memcache answers={answers}", flush=True)
 
     def hit(runner: Any) -> dict[str, Any]:
-        summary = run_pool_hit_sequence(
+        return run_pool_hit_sequence(
             runner,
             block_size=BLOCK_SIZE,
             prompt_tokens=len(prompt_ids),
             prompt_ids=prompt_ids,
+            check_cold_miss=True,
             replicas=DP_SIZE,
             max_tokens=MAX_OUTPUT_TOKENS,
             lcm_block_size=BLOCK_SIZE,
@@ -148,8 +149,6 @@ def test_dsv41_flash_fp8_memcache_dp8() -> None:
             answer_secret=SECRET,
             tag="a5-dsv41-fp8-memcache-dp8",
         )
-        summary["hit_outputs"] = summary["hit_outputs"][:1]
-        return summary
 
     run_pool_ab(
         case_name="a5_dsv41_flash_fp8_memcache_dp8",

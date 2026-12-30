@@ -17,7 +17,7 @@ from tests.e2e.common.memcache_runtime import ensure_dockerenv_file
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
-    build_pool_accuracy_prompt,
+    build_pool_watch_prompts,
     expected_pool_hit_tokens,
     extract_pool_answer,
     resolve_model_path,
@@ -131,10 +131,10 @@ def test_glm53_flash_w8a8_mxfp8_memcache_tp8(tmp_path: Path) -> None:
     # Share the quant_flash_mla build across both legs without sharing its lock with other CI jobs.
     os.environ["TORCH_EXTENSIONS_DIR"] = str(tmp_path / "torch_extensions")
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(MODEL), trust_remote_code=True)
-    prompt_ids = build_pool_accuracy_prompt(tokenizer, PROMPT_TOKENS, MAX_MODEL_LEN, secret=SECRET)
+    accuracy_ids, prompt_ids = build_pool_watch_prompts(tokenizer, PROMPT_TOKENS, MAX_MODEL_LEN, secret=SECRET)
 
     def accuracy(runner: Any) -> None:
-        outputs = runner.generate_greedy([prompt_ids], max_tokens=MAX_OUTPUT_TOKENS)
+        outputs = runner.generate_greedy([accuracy_ids], max_tokens=MAX_OUTPUT_TOKENS)
         answer = extract_pool_answer(outputs[0][1])
         assert answer == SECRET, answer
         print(f"[kv_pool_acc] glm53-a5 memcache answer={answer}", flush=True)
@@ -145,6 +145,7 @@ def test_glm53_flash_w8a8_mxfp8_memcache_tp8(tmp_path: Path) -> None:
             block_size=BLOCK_SIZE,
             prompt_tokens=len(prompt_ids),
             prompt_ids=prompt_ids,
+            check_cold_miss=True,
             max_tokens=MAX_OUTPUT_TOKENS,
             lcm_block_size=CACHE_ALIGNMENT_TOKENS,
             min_hit_tokens=expected_pool_hit_tokens(len(prompt_ids), CACHE_ALIGNMENT_TOKENS),

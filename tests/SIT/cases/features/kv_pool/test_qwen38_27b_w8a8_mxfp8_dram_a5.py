@@ -18,7 +18,7 @@ from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManag
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
     POOL_SECRET,
-    build_pool_accuracy_prompt,
+    build_pool_watch_prompts,
     expected_pool_hit_tokens,
     extract_pool_answer,
     resolve_model_path,
@@ -150,7 +150,7 @@ def _qwen_leg(backend: str, use_pool: bool, case_name: str):
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_qwen38_w8a8_mxfp8_pool_ab(backend: str) -> None:
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(MODEL), trust_remote_code=True)
-    prompt_ids = build_pool_accuracy_prompt(tokenizer, ACCURACY_PROMPT_TOKENS, MAX_MODEL_LEN)
+    accuracy_ids, prompt_ids = build_pool_watch_prompts(tokenizer, ACCURACY_PROMPT_TOKENS, MAX_MODEL_LEN)
     state: dict[str, int] = {}
 
     def accuracy(runner: Any) -> None:
@@ -189,25 +189,24 @@ def test_qwen38_w8a8_mxfp8_pool_ab(backend: str) -> None:
         )
         answers = runner.model.generate([question], SamplingParams(temperature=0, max_tokens=MAX_OUTPUT_TOKENS))
         assert answers[0].outputs[0].text.strip() == "5959", answers
-        secret_outputs = runner.generate_greedy([prompt_ids], max_tokens=MAX_OUTPUT_TOKENS)
+        secret_outputs = runner.generate_greedy([accuracy_ids], max_tokens=MAX_OUTPUT_TOKENS)
         answer = extract_pool_answer(secret_outputs[0][1])
         assert answer == POOL_SECRET, answer
         print(f"[kv_pool_acc] backend={backend} secret answer={answer}", flush=True)
 
     def hit(runner: Any) -> dict[str, Any]:
-        summary = run_pool_hit_sequence(
+        return run_pool_hit_sequence(
             runner,
             block_size=state["block_size"],
             prompt_tokens=len(prompt_ids),
             prompt_ids=prompt_ids,
+            check_cold_miss=True,
             lcm_block_size=CACHE_ALIGNMENT_TOKENS,
             min_hit_tokens=expected_pool_hit_tokens(len(prompt_ids), CACHE_ALIGNMENT_TOKENS),
             reset_local_cache=True,
             answer_secret=POOL_SECRET,
             tag=f"a5-qwen38-{backend}",
         )
-        summary["hit_outputs"] = summary["hit_outputs"][:1]
-        return summary
 
     def build_leg(use_pool: bool, case_name: str):
         return _qwen_leg(backend, use_pool, case_name)

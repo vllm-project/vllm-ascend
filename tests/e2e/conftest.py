@@ -59,6 +59,7 @@ from vllm.platforms import current_platform
 from vllm.transformers_utils.utils import maybe_model_redirect
 from vllm.utils.network_utils import get_open_port
 
+from tests.e2e.common import memcache_runtime
 from tests.e2e.common.multi_node.internal_dp.multi_node_config import DisaggregatedPrefillCfg, NodeInfo
 from tests.e2e.coverage_taxonomy import (
     validate_coverage_marker,
@@ -1604,22 +1605,6 @@ model_cache = ModelCache()
 
 
 SPEC_DECODE_HCCL_TIMEOUT_S = "300"
-CONTAINER_KEYWORDS = ("kubepods", "containerd", "docker", "crio", "lxc")
-DOCKERENV_FILE = Path("/.dockerenv")
-
-
-def running_in_container() -> bool:
-    """Tell whether the current process runs inside a container."""
-    with contextlib.suppress(OSError):
-        cgroup = Path("/proc/1/cgroup").read_text()
-        if any(keyword in cgroup for keyword in CONTAINER_KEYWORDS):
-            return True
-    try:
-        mountinfo = Path("/proc/self/mountinfo").read_text().splitlines()
-        root_mount = next(line.split() for line in mountinfo if line.split()[4] == "/")
-    except (OSError, StopIteration):
-        return False
-    return root_mount[root_mount.index("-") + 1] == "overlay"
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -1632,8 +1617,7 @@ def ensure_dockerenv_file():
     Kubernetes do not have this file. See also
     https://github.com/vllm-project/vllm-ascend/issues/27342.
     """
-    if not DOCKERENV_FILE.exists() and running_in_container():
-        DOCKERENV_FILE.touch()
+    memcache_runtime.ensure_dockerenv_file()
 
 
 @pytest.fixture(autouse=True)

@@ -15,7 +15,7 @@ from tests.e2e.common.kv_pool.config import MooncakeKVPoolConfig
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMooncakeManager
 from tests.e2e.conftest import DPVllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
-    build_pool_accuracy_prompt,
+    build_pool_watch_prompts,
     extract_pool_answer,
     resolve_model_path,
     run_pool_ab,
@@ -134,21 +134,24 @@ def _leg(use_pool: bool, case_name: str):
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_dsv41_flash_a5_mooncake_perf() -> None:
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(MODEL), trust_remote_code=True)
-    prompt_ids = build_pool_accuracy_prompt(tokenizer, POOL_PROMPT_TOKENS, POOL_MAX_MODEL_LEN, secret="7391")
+    accuracy_ids, prompt_ids = build_pool_watch_prompts(
+        tokenizer, POOL_PROMPT_TOKENS, POOL_MAX_MODEL_LEN, secret="7391"
+    )
 
     def accuracy(runner: Any) -> list[float]:
-        outputs = runner.generate_greedy([prompt_ids], max_tokens=32)
+        outputs = runner.generate_greedy([accuracy_ids], max_tokens=32)
         answer = extract_pool_answer(outputs[0][1])
         assert answer == "7391", answer
         print(f"[kv_pool_acc] secret answer={answer}", flush=True)
         return [1.0]
 
     def hit(runner: Any) -> dict[str, Any]:
-        summary = run_pool_hit_sequence(
+        return run_pool_hit_sequence(
             runner,
             block_size=POOL_BLOCK_SIZE,
             prompt_tokens=POOL_PROMPT_TOKENS,
             prompt_ids=prompt_ids,
+            check_cold_miss=True,
             replicas=DATA_PARALLEL_SIZE,
             lcm_block_size=POOL_LCM_BLOCK_SIZE,
             # DSpark can change token sequences while preserving the answer.
@@ -156,8 +159,6 @@ def test_dsv41_flash_a5_mooncake_perf() -> None:
             answer_secret="7391",
             tag="a5-dsv41-dp8-mooncake-perf",
         )
-        summary["hit_outputs"] = summary["hit_outputs"][:1]
-        return summary
 
     run_pool_ab(
         case_name=CASE_NAME,

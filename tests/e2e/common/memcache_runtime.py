@@ -23,8 +23,6 @@ def _running_in_container() -> bool:
 
 
 def ensure_dockerenv_file() -> None:
-    # TODO: Remove this marker once memcache can initialize without Docker
-    # detection. Otherwise its helper can hang (vllm-project/vllm-ascend#27342).
     if DOCKERENV_FILE.exists() or not _running_in_container():
         return
     try:
