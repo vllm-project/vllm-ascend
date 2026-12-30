@@ -57,7 +57,7 @@ The public wrapper is `fused_vocab_parallel_embedding(...)` in `vllm_ascend/ops/
       ```
     - Single-card NPU E2E accuracy, tile-boundary (`H = 128..9216`), unaligned slice, empty shard, and compiled `AscendVocabParallelEmbedding.forward` FX graph (`ascend_fused_vocab_parallel_embedding` + `all_reduce`, plus non-contiguous fallback) tests:
       ```bash
-      pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_vocab_parallel_embedding.py
+      pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_vocab_parallel_embedding.py
       ```
     - CPU unit tests covering empty inputs, fake meta implementation, zero-extra-allocation fallback on non-NPU/device-mismatch, internal NPU format, and failed device query, tile sizing, asymmetric single-rank added-vocab TP boundary, and CPU-fallback `fullgraph=True` FX graph compilation + TP reduction verification:
       ```bash
