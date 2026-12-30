@@ -118,7 +118,7 @@ def test_npu_tiering_validates_shared_mmap_option() -> None:
     validate_extra_config(config)
     if not vllm_version_is("0.36.0"):
         # TP ranks can share a canonical KV row even when DCP is disabled.
-        for dcp_size, replicas in ((1, 4), (2, 2)):
+        for dcp_size, replicas in ((1, 1), (1, 4), (2, 2)):
             parallel = replace(config.parallel, world_size=4, local_world_size=4, tp_size=4, dcp_size=dcp_size)
             compact = replace(config, parallel=parallel, canonical_layout=True, canonical_kv_replicas=replicas)
             with pytest.raises(ValueError, match="canonical_layout"):

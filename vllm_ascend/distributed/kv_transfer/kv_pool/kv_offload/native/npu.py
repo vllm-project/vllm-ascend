@@ -11,7 +11,6 @@ from typing_extensions import override
 from vllm.logger import logger
 from vllm.v1.kv_offload import base as offload_base
 from vllm.v1.kv_offload.base import CanonicalKVCaches, OffloadingManager, OffloadingWorker
-from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu import spec as cpu_spec
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec as _CPUOffloadingSpec
@@ -68,19 +67,11 @@ class NPUOffloadingSpec(_NPUWorkerMixin, _CPUOffloadingSpec):
 class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
     """CPU primary tier plus vLLM secondary tiers on Ascend NPU."""
 
+    # NPU DMA copies whole local pages and does not consume canonical mappings.
+    supports_canonical_layout = False
     extra_config_keys = _TieringOffloadingSpec.extra_config_keys | {"pin_shared_mmap"}
 
     _manager: OffloadingManager | None
-
-    def __init__(self, config: OffloadingConfig):
-        # TODO: Remove this guard when NPU DMA maps ranks to shared canonical
-        # rows (vLLM #74558). Even with DCP=1, TP ranks can share a row.
-        if not vllm_version_is("0.36.0") and config.canonical_layout and config.canonical_kv_replicas > 1:
-            raise ValueError(
-                "NPU tiered offloading cannot share canonical KV rows across ranks. "
-                "Disable canonical_layout in kv_connector_extra_config."
-            )
-        super().__init__(config)
 
     def _uses_shared_region(self) -> bool:
         # Unlike the CPU-only NPU spec, tiering always connects every worker
