@@ -565,6 +565,28 @@ class TestHY4FlashMLA(unittest.TestCase):
         assert read.call_args.kwargs["queries_per_request"] == 2
         assert torch.equal(read.call_args.args[3], window.flatten(0, 1))
 
+    def test_mixed_batch_updates_only_uniform_decode_prefix(self):
+        update = Mock()
+        prepare = self._eager_ops(
+            "_eager_geometry", _EagerDecodePlan=lambda *args: args, _update_decode_pool_batched=update
+        )._eager_geometry
+        meta = self.metadata([14, 12, 100], 2, [0, 1, 2])
+        meta.query_start_loc = (0, 2, 4, 104)
+        meta.device_seq_lens = torch.tensor([10, 8, 100])
+        meta.eager_geometry = meta.eager_window = None
+        meta.prefill_reqs = (False, False, True)
+        meta.seed_history_reqs = (False, False, True)
+        layer = SimpleNamespace(indexer=object(), decode_index_pages=object())
+        cache = torch.empty(3, 16, 8)
+        with _no_host_reads():
+            visible, ends = prepare(layer, meta, cache, 16, 1, torch.bfloat16)
+            meta.prefill_reqs = (False, True, False)
+            assert prepare(layer, meta, cache, 16, 1, torch.bfloat16) is None
+        assert torch.equal(visible, torch.tensor([[8, 9], [6, 7]]))
+        assert torch.equal(ends, torch.tensor([10, 8]))
+        update.assert_called_once()
+        assert update.call_args.args[2].shape[0] == 2
+
     def test_eager_decode_redistributes_rejected_drafts(self):
         ops = self._eager_ops("prepare_eager_lengths", "_attend_decode_request")
         # CPU predicts Q4/Q3/Q3 but device admits Q1/Q3/Q6.

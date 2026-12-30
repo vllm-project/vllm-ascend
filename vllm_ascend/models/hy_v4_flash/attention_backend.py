@@ -622,7 +622,6 @@ def _attend_eager(
     if (
         getattr(meta, "eager_prompt_tokens_cpu", None) is not None
         and not meta.eager_query_rows
-        and not any(meta.prefill_reqs)
         and layer.native_decode_attention
         and (layer.indexer is None or layer.incremental_index_pool)
     ):
@@ -1098,9 +1097,14 @@ def _compact_c8_context(
 
 def _eager_geometry(layer, meta, cache, block_size, position_ndim, dtype):
     """Reuse device geometry within one step. Keep per-layer KV and per-request attention separate."""
-    n = len(meta.seq_lens)
-    width = meta.query_start_loc[1] if n else 0
-    if not 0 < width <= BATCH_VERIFY_MAX_QUERIES or any(v != j * width for j, v in enumerate(meta.query_start_loc)):
+    # A mixed batch can still have a contiguous uniform decode prefix.
+    n = len(meta.seq_lens) - sum(meta.prefill_reqs)
+    if not n or any(meta.prefill_reqs[:n]):
+        return None
+    width = meta.query_start_loc[1]
+    if not 0 < width <= BATCH_VERIFY_MAX_QUERIES or any(
+        v != j * width for j, v in enumerate(meta.query_start_loc[: n + 1])
+    ):
         return None
     if meta.eager_geometry is None:
         lengths = meta.device_seq_lens[:n].long()
@@ -1112,11 +1116,11 @@ def _eager_geometry(layer, meta, cache, block_size, position_ndim, dtype):
     visible, ends, history = meta.eager_geometry
     if layer.indexer is not None:
         tables = meta.block_table[:n]
-        if layer.decode_index_pages is not None and any(meta.seed_history_reqs):
+        if layer.decode_index_pages is not None and any(meta.seed_history_reqs[:n]):
             from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import seed_history
 
             if meta.eager_flags is None:
-                flags = torch.tensor(meta.seed_history_reqs, dtype=torch.int32, device="cpu", pin_memory=True)
+                flags = torch.tensor(meta.seed_history_reqs[:n], dtype=torch.int32, device="cpu", pin_memory=True)
                 meta.eager_flags = flags.to(cache.device, non_blocking=True)
             seed_history(
                 cache,
