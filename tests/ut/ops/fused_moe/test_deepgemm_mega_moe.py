@@ -306,8 +306,8 @@ def test_optimized_deep_gemm_uses_the_pod_activation_and_weight_buffers(context,
 
 
 @pytest.mark.parametrize("cube_core_num, expected_sms", [(28, 28), (32, 32), (36, 32)])
-def test_pod_a4w4_sets_num_sms_from_cube_core_count(context, layer, cube_core_num, expected_sms):
-    backend, config, group, original = context
+def test_pod_a4w4_sets_num_sms_from_cube_core_count(context, cube_core_num, expected_sms):
+    backend, config, _, original = context
     config.kernel_config.moe_backend = "deep_gemm_mega_moe_opt"
     item = layer(ep_size=8)
     pod = MagicMock()
