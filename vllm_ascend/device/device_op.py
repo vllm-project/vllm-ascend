@@ -2012,7 +2012,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         if indexer_kv_format == "hif4":
             from vllm_ascend.device import indexer_c4
 
-            return indexer_c4.quantize(q)
+            return indexer_c4.quantize(q, force_hif4=True)
         if indexer_kv_format == "mxfp4":
             q_quant, q_scale = torch_npu.npu_dynamic_mx_quant(q, dst_type=torch_npu.float4_e2m1fn_x2)
             return q_quant.view(torch.float4_e2m1fn_x2), _pack_mxfp4_scale(q_scale)
@@ -2034,12 +2034,19 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         if indexer_kv_format == "hif4":
             from vllm_ascend.device import indexer_c4
 
-            q, q_scale = indexer_c4.quantize(q)
+            q, q_scale = indexer_c4.quantize(q, force_hif4=True)
             kv_out = None
             kv_scale = None
             if kv is not None:
-                kv_out, kv_scale = indexer_c4.quantize(kv)
-                indexer_c4.scatter_rows(indexer_k_cache, indexer_scale_cache, slot_mapping, kv_out, kv_scale)
+                kv_out, kv_scale = indexer_c4.quantize(kv, force_hif4=True)
+                indexer_c4.scatter_rows(
+                    indexer_k_cache,
+                    indexer_scale_cache,
+                    slot_mapping,
+                    kv_out,
+                    kv_scale,
+                    force_hif4=True,
+                )
             return q, q_scale, kv_out, kv_scale
         q, q_scale = A5DeviceAdaptor.indexer_quantize_query(q, indexer_kv_format)
         A5DeviceAdaptor.indexer_quant_scatter_part1(
@@ -2070,8 +2077,8 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         if indexer_kv_format == "hif4":
             from vllm_ascend.device import indexer_c4
 
-            kv_out, kv_scale = indexer_c4.quantize(kv)
-            indexer_c4.scatter_rows(indexer_k_cache, None, slot_mapping, kv_out, None)
+            kv_out, kv_scale = indexer_c4.quantize(kv, force_hif4=True)
+            indexer_c4.scatter_rows(indexer_k_cache, None, slot_mapping, kv_out, None, force_hif4=True)
             return kv_out, kv_scale
         _write_index_key(indexer_kv_format, kv, slot_mapping, indexer_k_cache, indexer_scale_cache)
         return kv, None
@@ -2082,7 +2089,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         if indexer_kv_format == "hif4" and kv_scale is not None:
             from vllm_ascend.device import indexer_c4
 
-            indexer_c4.scatter_scales(indexer_scale_cache, slot_mapping, kv_scale)
+            indexer_c4.scatter_scales(indexer_scale_cache, slot_mapping, kv_scale, force_hif4=True)
 
     @staticmethod
     def warmup_indexer_quant_scatter(hidden_states, slot_mapping):
@@ -2090,7 +2097,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         from vllm_ascend.device import indexer_c4
 
         if indexer_c4.hif4_enabled():
-            indexer_c4.quantize(hidden_states)
+            indexer_c4.quantize(hidden_states, force_hif4=True)
             return
         key = hidden_states.new_zeros((1, 1, 1, hidden_states.shape[-1]), dtype=torch.float8_e4m3fn)
         scale = hidden_states.new_zeros((1, 1, 1, 1), dtype=torch.float32)

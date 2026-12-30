@@ -222,6 +222,58 @@ def test_mxfp4_quantize_rejects_a_head_dim_off_the_mx_block(monkeypatch: MonkeyP
         indexer_c4.quantize(torch.randn(1, indexer_c4.MX_BLOCK + indexer_c4.MX_BLOCK // 2))
 
 
+@pytest.mark.parametrize("indexer_kv_dtype", ["hif4", "mxfp4"])
+def test_quantize_reads_explicit_config_without_current_context(
+    indexer_kv_dtype: str, monkeypatch: MonkeyPatch
+) -> None:
+    monkeypatch.setattr(indexer_c4, "_current_indexer_kv_dtype", lambda: None)
+    vllm_config = SimpleNamespace(attention_config=SimpleNamespace(indexer_kv_dtype=indexer_kv_dtype))
+
+    if indexer_kv_dtype == "hif4":
+        calls: list[tuple[tuple[int, ...], int]] = []
+        monkeypatch.setitem(sys.modules, _QUANT_UTILS, SimpleNamespace(hif4_dynamic_quant=_fake_hif4_quant(calls)))
+        values, scales = indexer_c4.quantize(torch.randn(2, HEAD_DIM), vllm_config)
+        assert calls == [((2, HEAD_DIM), -1)]
+        assert scales.dtype is torch.float32
+        assert scales.shape == (2, indexer_c4.scale_dim(HEAD_DIM, vllm_config))
+    else:
+        monkeypatch.setattr(indexer_c4, "fp4_dtype", lambda: _FP4_DTYPE)
+        dst: list[object] = []
+
+        def quant(x: torch.Tensor, dst_type=None) -> tuple[torch.Tensor, torch.Tensor]:
+            dst.append(dst_type)
+            return (
+                torch.zeros(x.shape[0], VALUES_PER_ROW, dtype=torch.int8),
+                torch.zeros(x.shape[0], HEAD_DIM // indexer_c4.MX_BLOCK, dtype=torch.uint8),
+            )
+
+        monkeypatch.setattr(torch_npu, "npu_dynamic_mx_quant", quant, raising=False)
+        values, scales = indexer_c4.quantize(torch.randn(2, HEAD_DIM), vllm_config)
+        assert dst == [_FP4_DTYPE]
+        assert scales.dtype is torch.float8_e8m0fnu
+        assert scales.shape == (2, indexer_c4.scale_dim(HEAD_DIM, vllm_config) // 2, 2)
+
+    assert values.dtype is torch.uint8
+    assert values.shape == (2, VALUES_PER_ROW)
+
+
+def test_scale_views_read_explicit_config_without_current_context(monkeypatch: MonkeyPatch) -> None:
+    monkeypatch.setattr(indexer_c4, "_current_indexer_kv_dtype", lambda: None)
+    hif4_config = SimpleNamespace(attention_config=SimpleNamespace(indexer_kv_dtype="hif4"))
+    mxfp4_config = SimpleNamespace(attention_config=SimpleNamespace(indexer_kv_dtype="mxfp4"))
+    pairs = torch.arange(8, dtype=torch.uint8).reshape(2, 1, 2, 2)
+
+    assert torch.equal(
+        indexer_c4.scale_view_for_op(indexer_c4.scale_view_for_cache(pairs, mxfp4_config), mxfp4_config),
+        pairs,
+    )
+    scales = torch.zeros(2, 1, 2, dtype=torch.float32)
+    assert indexer_c4.scale_view_for_cache(scales, hif4_config) is scales
+    assert indexer_c4.scale_view_for_op(scales, hif4_config) is scales
+    assert indexer_c4.scale_bytes(HEAD_DIM, hif4_config) == 8
+    assert indexer_c4.row_bytes(HEAD_DIM, hif4_config) == 72
+
+
 def test_fp4_dtype_reports_the_packed_npu_dtype(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr(torch_npu, "float4_e2m1fn_x2", _FP4_DTYPE, raising=False)
 

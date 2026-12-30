@@ -81,18 +81,23 @@ def _indexer_kv_dtype(vllm_config=None) -> str | None:
 
 
 def hif4_enabled(vllm_config=None) -> bool:
-    """Whether the indexer cache uses the HiFloat4 format."""
+    """Whether the DeepSeek-V4 indexer selects HiFloat4 via its attention config."""
     return _indexer_kv_dtype(vllm_config) == "hif4"
 
 
-def cache_format(vllm_config=None) -> str:
-    """The C4 format selected by ``attention_config.indexer_kv_dtype``."""
-    return "hif4" if hif4_enabled(vllm_config) else "mxfp4"
+def cache_format(vllm_config=None, *, force_hif4: bool = False) -> str:
+    """The C4 format selected by ``attention_config.indexer_kv_dtype``.
+
+    ``force_hif4`` lets a caller whose cache is selected outside that config
+    (GLM-Next's ``enable_indexer_cache_hif4`` switch) reuse this helper
+    without changing the format observed by DeepSeek-V4.
+    """
+    return "hif4" if force_hif4 or hif4_enabled(vllm_config) else "mxfp4"
 
 
-def quant_mode(vllm_config=None) -> int:
+def quant_mode(vllm_config=None, *, force_hif4: bool = False) -> int:
     """The ``quant_lightning_indexer_v2`` quant mode of the live cache format."""
-    return HIF4_QUANT_MODE if cache_format(vllm_config) == "hif4" else MXFP4_QUANT_MODE
+    return HIF4_QUANT_MODE if cache_format(vllm_config, force_hif4=force_hif4) == "hif4" else MXFP4_QUANT_MODE
 
 
 def enabled(vllm_config=None) -> bool:
@@ -100,34 +105,36 @@ def enabled(vllm_config=None) -> bool:
     return _indexer_kv_dtype(vllm_config) in C4_INDEXER_KV_DTYPES
 
 
-def scale_dim(head_dim: int, vllm_config=None) -> int:
+def scale_dim(head_dim: int, vllm_config=None, *, force_hif4: bool = False) -> int:
     """Scales per row: one per HiFloat4 (64) or MX (32) block."""
-    block = HIF4_BLOCK if cache_format(vllm_config) == "hif4" else MX_BLOCK
+    block = HIF4_BLOCK if cache_format(vllm_config, force_hif4=force_hif4) == "hif4" else MX_BLOCK
     return head_dim // block
 
 
-def scale_bytes(head_dim: int) -> int:
+def scale_bytes(head_dim: int, vllm_config=None, *, force_hif4: bool = False) -> int:
     """Bytes of scales per row: float32 for HiFloat4, one E8M0 byte for MX."""
-    return scale_dim(head_dim) * (4 if cache_format() == "hif4" else 1)
+    return scale_dim(head_dim, vllm_config, force_hif4=force_hif4) * (
+        4 if cache_format(vllm_config, force_hif4=force_hif4) == "hif4" else 1
+    )
 
 
-def row_bytes(head_dim: int) -> int:
+def row_bytes(head_dim: int, vllm_config=None, *, force_hif4: bool = False) -> int:
     """Packed 4-bit values plus their scales for one row."""
-    return head_dim // 2 + scale_bytes(head_dim)
+    return head_dim // 2 + scale_bytes(head_dim, vllm_config, force_hif4=force_hif4)
 
 
-def scale_dtype(vllm_config=None):
+def scale_dtype(vllm_config=None, *, force_hif4: bool = False):
     """The scale dtype the cache plane and the delivered op expect."""
-    return torch.float32 if cache_format(vllm_config) == "hif4" else torch.float8_e8m0fnu
+    return torch.float32 if cache_format(vllm_config, force_hif4=force_hif4) == "hif4" else torch.float8_e8m0fnu
 
 
-def quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def quantize(x: torch.Tensor, vllm_config=None, *, force_hif4: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize ``[..., head_dim]`` activations to packed 4-bit + scales.
 
     HiFloat4 returns ``([..., head_dim // 2] uint8, [..., head_dim // 64] float32)``;
     MX returns ``([..., head_dim // 2] uint8, [..., head_dim // 64, 2] e8m0)``.
     """
-    if cache_format() == "hif4":
+    if cache_format(vllm_config, force_hif4=force_hif4) == "hif4":
         from vllm_ascend.quantization.utils import hif4_dynamic_quant
 
         head_dim = x.shape[-1]
@@ -136,7 +143,7 @@ def quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         values, scales = hif4_dynamic_quant(x.reshape(-1, head_dim), axis=-1)
         return (
             values.view(*x.shape[:-1], head_dim // 2),
-            scales.reshape(*x.shape[:-1], scale_dim(head_dim)),
+            scales.reshape(*x.shape[:-1], scale_dim(head_dim, vllm_config, force_hif4=force_hif4)),
         )
 
     dst = fp4_dtype()
@@ -147,22 +154,22 @@ def quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     values, scales = torch_npu.npu_dynamic_mx_quant(x, dst_type=dst)
     if values.dtype != torch.uint8:
         values = values.view(torch.uint8)
-    scales = scales.view(*x.shape[:-1], scale_dim(x.shape[-1]) // 2, 2)
+    scales = scales.view(*x.shape[:-1], scale_dim(x.shape[-1], vllm_config, force_hif4=force_hif4) // 2, 2)
     if scales.dtype != torch.float8_e8m0fnu:
         scales = scales.view(torch.float8_e8m0fnu)
     return values, scales
 
 
-def scale_view_for_cache(scales: torch.Tensor) -> torch.Tensor:
+def scale_view_for_cache(scales: torch.Tensor, vllm_config=None, *, force_hif4: bool = False) -> torch.Tensor:
     """Flatten ``[..., d/64, 2]`` MX scales to the ``[..., d/32]`` cache layout."""
-    if cache_format() == "hif4":
+    if cache_format(vllm_config, force_hif4=force_hif4) == "hif4":
         return scales
     return scales.reshape(*scales.shape[:-2], scales.shape[-2] * scales.shape[-1])
 
 
-def scale_view_for_op(cache_scales: torch.Tensor) -> torch.Tensor:
+def scale_view_for_op(cache_scales: torch.Tensor, vllm_config=None, *, force_hif4: bool = False) -> torch.Tensor:
     """Inverse of :func:`scale_view_for_cache` for the MX cache; HiFloat4 is a pass-through."""
-    if cache_format() == "hif4":
+    if cache_format(vllm_config, force_hif4=force_hif4) == "hif4":
         return cache_scales
     return cache_scales.reshape(*cache_scales.shape[:-1], cache_scales.shape[-1] // 2, 2)
 
@@ -208,9 +215,20 @@ def _scatter(rows: torch.Tensor, slot_mapping: torch.Tensor, flat: torch.Tensor)
     rows[safe // rows.shape[1], safe % rows.shape[1]] = source
 
 
-def scatter_scales(scale_cache: torch.Tensor, slot_mapping: torch.Tensor, scales: torch.Tensor) -> None:
+def scatter_scales(
+    scale_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    scales: torch.Tensor,
+    *,
+    vllm_config=None,
+    force_hif4: bool = False,
+) -> None:
     """Write only the scales, for the split (part1/part3) scatter path."""
-    _scatter(scale_cache, slot_mapping, scale_view_for_cache(scales))
+    _scatter(
+        scale_cache,
+        slot_mapping,
+        scale_view_for_cache(scales, vllm_config, force_hif4=force_hif4),
+    )
 
 
 def scatter_rows(
@@ -219,6 +237,9 @@ def scatter_rows(
     slot_mapping: torch.Tensor,
     values: torch.Tensor,
     scales: torch.Tensor | None,
+    *,
+    vllm_config=None,
+    force_hif4: bool = False,
 ) -> None:
     """Write packed rows (and their scales) into the paged indexer cache.
 
@@ -229,4 +250,10 @@ def scatter_rows(
     """
     _scatter(k_cache, slot_mapping, values)
     if scale_cache is not None and scales is not None:
-        scatter_scales(scale_cache, slot_mapping, scales)
+        scatter_scales(
+            scale_cache,
+            slot_mapping,
+            scales,
+            vllm_config=vllm_config,
+            force_hif4=force_hif4,
+        )
