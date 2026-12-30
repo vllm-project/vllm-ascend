@@ -133,7 +133,13 @@ class CaMemAllocator(CuMemAllocator):
     def _copy(self, src_ptr: int, dst_ptr: int, nbytes: int) -> None:
         """Copy `nbytes` bytes from `src_ptr` to `dst_ptr`."""
         kind = ACL_MEMCPY_DEVICE_TO_HOST if src_ptr in self.pointer_to_data else ACL_MEMCPY_HOST_TO_DEVICE
-        memcpy(dst_ptr, nbytes, src_ptr, nbytes, kind)
+        ret = memcpy(dst_ptr, nbytes, src_ptr, nbytes, kind)
+        if ret is not None and ret != 0:
+            direction = "D2H" if kind == ACL_MEMCPY_DEVICE_TO_HOST else "H2D"
+            raise RuntimeError(
+                f"acl.rt.memcpy ({direction}) failed with error code {ret} "
+                f"(src={src_ptr:#x}, dst={dst_ptr:#x}, nbytes={nbytes})"
+            )
 
     def _get_pluggable_allocator(self) -> torch.npu.memory.NPUPluggableAllocator:
         init_module(self.python_malloc_callback, self.python_free_callback)
@@ -209,10 +215,12 @@ class CaMemAllocator(CuMemAllocator):
                 # to avoid the issue, we keep a reference of the data.
                 # see https://github.com/pytorch/pytorch/issues/146431 .
                 self.allocator_and_pools.setdefault(tag, []).append(data)
-                yield
-                # Pluggable allocators do not release free blocks on
-                # empty_cache(); trim the pool explicitly.
-                self._trim(data[0])
+                try:
+                    yield
+                finally:
+                    # Pluggable allocators do not release free blocks on
+                    # empty_cache(); trim the pool explicitly even if the body raises.
+                    self._trim(data[0])
         finally:
             # PyTorch's bug, calling torch.cuda.empty_cache() will error
             # when using pluggable allocator, see
