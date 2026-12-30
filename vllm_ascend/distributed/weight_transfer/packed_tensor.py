@@ -238,16 +238,9 @@ def packed_broadcast_consumer(
 
     # Byte metadata avoids upstream dtype views at unaligned offsets.
     expected: list[tuple[list[int], torch.dtype]] = []
-    previous_load: Any = None
 
-    def owning(tensors: list[tuple[str, torch.Tensor]]) -> None:
-        """Restore aligned, independent storage and order cross-slot loader reads."""
-        nonlocal previous_load
-        stream = torch.npu.current_stream()
-        # Upstream's wait_event covers receives, but our async clones run later.
-        # Chain callback completion to order cross-slot reads of those clones.
-        if previous_load is not None:
-            stream.wait_event(previous_load)
+    def restore(tensors: list[tuple[str, torch.Tensor]]) -> None:
+        """Upstream orders all loader callbacks on one unpack stream before slot reuse."""
         restored = []
         for (name, raw), (shape, dtype) in zip(tensors, expected):
             # Upstream orders slot reuse after load_planned's copies. Only
@@ -263,8 +256,6 @@ def packed_broadcast_consumer(
         except StopIteration as exc:
             # Do not let upstream treat loader failure as metadata exhaustion.
             raise RuntimeError("post_unpack_func raised StopIteration") from exc
-        previous_load = torch.npu.Event()
-        previous_load.record(stream)
 
     def metadata():
         for name, (shape, dtype) in iterator:
@@ -280,7 +271,7 @@ def packed_broadcast_consumer(
             metadata(),
             transport,
             src,
-            owning,
+            restore,
             buffer_size_bytes,
             num_buffers,
             device=f"npu:{torch.npu.current_device()}",
