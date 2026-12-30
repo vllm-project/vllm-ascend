@@ -73,6 +73,7 @@ def runtime():
         get_current_hardware_profile=lambda: profile,
         get_ascend_config=lambda: config,
         WeightLayoutPolicy=SimpleNamespace(FORCE_NZ="force"),
+        ACL_FORMAT_FRACTAL_ND=2,
         ACL_FORMAT_FRACTAL_NZ=29,
         MIN_MATMUL_WEIGHT_NDIMS=2,
         SINGLETON_DIM_SIZE=1,
@@ -269,17 +270,26 @@ def test_nk_restore_and_reload(runtime, k, manual_restore):
 
     if manual_restore:
         method.restore_weights_for_rl_loading(layer)
+        assert not layer._mxfp8_shared_nk_nz_layout
+        assert layer.weight.data_ptr() != captured_weight.data_ptr()
+        assert layer.weight_scale.data_ptr() != captured_scale.data_ptr()
+        cast = runtime.npu.npu_format_cast.call_args
+        assert cast.args[0] is layer._mxfp8_weight_buf
+        assert cast.args[1] == runtime.scope["ACL_FORMAT_FRACTAL_ND"]
         torch.testing.assert_close(layer.weight.float(), weight.float(), rtol=0, atol=0)
         torch.testing.assert_close(layer.weight_scale, scale)
     else:
         # vLLM clears the standard post-load guard when it restores checkpoint tensors.
         layer._already_called_process_weights_after_loading = False
 
-    # Replace both checkpoint tensors so only repacking can refresh the captured views.
     new_weight = (-weight.float()).to(weight.dtype)
     new_scale = scale + 1
-    layer.weight.data = new_weight
-    layer.weight_scale.data = new_scale
+    if manual_restore:
+        layer.weight.data.copy_(new_weight)
+        layer.weight_scale.data.copy_(new_scale)
+    else:
+        layer.weight.data = new_weight
+        layer.weight_scale.data = new_scale
     method.process_weights_after_loading(layer)
     assert layer.weight.data_ptr() == captured_weight.data_ptr()
     assert layer.weight_scale.data_ptr() == captured_scale.data_ptr()

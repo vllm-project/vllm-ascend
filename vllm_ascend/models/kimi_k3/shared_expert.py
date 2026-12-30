@@ -3,13 +3,14 @@
 """Kimi-only weight preparation for the shared expert's first projection."""
 
 import torch.nn.functional as F
+import torch_npu
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 
 from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.nz import mxfp8_nz
-from vllm_ascend.utils import _should_trans_nz, maybe_trans_nz
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, _should_trans_nz, maybe_trans_nz
 
 _MXFP8_GROUP_SIZE = 32
 
@@ -59,6 +60,22 @@ class _KimiSharedGateUpMXFP8LinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
         layer.weight.data = layer._mxfp8_weight_buf.transpose(0, 1)
         layer.weight_scale.data = layer._mxfp8_scale_buf.transpose(0, 1)
         layer._already_called_process_weights_after_loading = True
+
+    def restore_weights_for_rl_loading(self, layer):
+        if not getattr(layer, "_mxfp8_shared_nk_nz_layout", False):
+            return super().restore_weights_for_rl_loading(layer)
+        if not getattr(layer, "_already_called_process_weights_after_loading", False):
+            return
+
+        # Ascend 950 rejects copy_ into an NZ view. The physical [N, K] buffer
+        # already has checkpoint order, so cast its base directly back to ND.
+        layer.weight.data = torch_npu.npu_format_cast(
+            layer._mxfp8_weight_buf, ACL_FORMAT_FRACTAL_ND, **mxfp8_nz().cast_kwargs()
+        )
+        groups = layer._mxfp8_original_shapes["weight_scale"][1]
+        layer.weight_scale.data = layer._mxfp8_scale_buf.flatten(1)[:, :groups].clone()
+        layer._mxfp8_shared_nk_nz_layout = False
+        layer._already_called_process_weights_after_loading = False
 
 
 def _configure_shared_expert_mxfp8(shared_expert):
