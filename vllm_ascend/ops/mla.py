@@ -34,6 +34,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import AttentionMetadata  # type: ignore
 
+from vllm_ascend.attention.backend_selector import select_mla_decode_backend
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.projection_binding import MLA_PROJECTION_NAMES
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
@@ -249,11 +250,25 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         # ShardQ eligibility is another CUDA implementation hint (#63956).
         # Ascend retains its own attention/indexer layout for both values.
         del allow_short_prefill_indexer_scoring_skip, shardq_eligible
-        hf_config = get_current_vllm_config().model_config.hf_text_config
+        config = get_current_vllm_config()
+        hf_config = config.model_config.hf_text_config
         self.tp_size = get_tensor_model_parallel_world_size()
         self.layers = hf_config.num_hidden_layers
         get_backends = getattr(type(hf_config), "get_ascend_mla_backends", None)
         attn_backend, indexer_backend = get_backends() if get_backends is not None else (None, None)
+        decode_kernels = None
+        if attn_backend is None and not mla_modules.is_sparse:
+            attn_backend, decode_kernels = select_mla_decode_backend(
+                config,
+                layer_name=f"{prefix}.attn",
+                num_heads=num_heads,
+                kv_lora_rank=self.kv_lora_rank,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                cache_config=cache_config,
+                quant_config=quant_config,
+                sliding_window=sliding_window,
+                dflash_draft_window=dflash_draft_window,
+            )
         if mla_modules.indexer is not None:
             ascend_indexer = IndexerWrapper(mla_modules.indexer, self.qk_rope_head_dim, indexer_backend)
         else:
@@ -311,6 +326,7 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
             use_mla_rope=mla_modules.rotary_emb is not None,
             layer_name=f"{prefix}.attn",
             layer_quant_config=quant_config,
+            **({"decode_kernels": decode_kernels} if decode_kernels is not None else {}),
         )
         # Some model-specific speculative decoders (for example Mistral
         # DSpark) access the cache layer directly through the outer MLA

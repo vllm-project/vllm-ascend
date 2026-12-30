@@ -331,7 +331,18 @@ def maybe_auto_detect_quantization(vllm_config) -> None:
     vllm_config.quant_config = _VllmConfig._get_quantization_config(model_config, vllm_config.load_config)
 
 
-def enable_fa_quant(vllm_config, layer_name=None, *, draft_quant_config: "QuantizationConfig | None" = None) -> bool:
+def enable_fa_quant(
+    vllm_config,
+    layer_name=None,
+    *,
+    draft_quant_config: "QuantizationConfig | None" = None,
+    kv_cache_dtype: str | None = None,
+) -> bool:
+    # A layer may opt out of the global cache format even when it has a quantization recipe.
+    if kv_cache_dtype is None:
+        kv_cache_dtype = getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", None)
+    if kv_cache_dtype not in ("fp8", "int8"):
+        return False
     model_config = getattr(vllm_config, "model_config", None)
     quant_config = getattr(vllm_config, "quant_config", None)
     speculative_config = getattr(vllm_config, "speculative_config", None)
@@ -368,9 +379,6 @@ def enable_fa_quant(vllm_config, layer_name=None, *, draft_quant_config: "Quanti
             )
         if keep_floating_kv:
             return False
-    cache_config = getattr(vllm_config, "cache_config", None)
-    if cache_config is None or cache_config.cache_dtype not in ["fp8", "int8"]:
-        return False
     is_kv_consumer = vllm_config.kv_transfer_config is not None and vllm_config.kv_transfer_config.is_kv_consumer
     if not is_kv_consumer and not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
         return False
