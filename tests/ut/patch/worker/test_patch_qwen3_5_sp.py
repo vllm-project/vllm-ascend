@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dense sequence parallelism for the Qwen3.5 family (FlashComm SP switch)."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
+from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
+from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.patch.worker import patch_qwen3_5
 from vllm_ascend.patch.worker.patch_qwen3_5 import enable_dense_sp
 from vllm_ascend.utils import enable_sp
@@ -312,6 +315,31 @@ class TestSpDecoderLayerForward:
         assert output.shape[0] == 4
         assert out_residual.shape[0] == 4
 
+    def test_linear_attention_fused_norm_uses_active_gdn_projection(self):
+        mlp = lambda x: torch.full((4, 2), 5.0)
+        mlp.gate_up_proj = lambda x: (x, None)  # type: ignore[attr-defined]
+        layer = _make_forward_layer("linear_attention", use_sp=False, mlp=mlp)
+        qkv_proj = object()
+        attn = MagicMock(return_value=torch.full((4, 2), 3.0))
+        attn.in_proj_qkv, attn.in_proj_qkvz = qkv_proj, object()
+        layer.linear_attn = attn
+        hidden, residual, normalized = torch.zeros(4, 2), torch.zeros(4, 2), torch.full((4, 2), 1.0)
+        with (
+            patch.object(patch_qwen3_5, "gdn_supports_shared_mxfp8_input", return_value=True) as supports,
+            patch.object(
+                patch_qwen3_5,
+                "maybe_fused_add_norm_quant",
+                side_effect=[(normalized, residual), (hidden, residual)],
+            ) as fused,
+        ):
+            output, out_residual = layer.forward(
+                hidden_states=hidden, residual=residual, positions=torch.zeros(4, dtype=torch.long)
+            )
+        supports.assert_called_once_with(attn)
+        assert fused.call_args_list[0].args[3] is qkv_proj
+        assert attn.call_args.kwargs["hidden_states"] is normalized
+        assert output.shape == (4, 2) and out_residual is residual
+
 
 class TestSequenceParallelDenseMlp:
     def test_gathers_around_tp_sharded_weights_in_order(self):
@@ -358,6 +386,33 @@ class TestSequenceParallelDenseMlp:
 
         assert order == ["all_gather", "gate_up_proj", "act_fn", "down_proj", "reduce_scatter"]
         assert output.shape[0] == 2
+
+
+@pytest.mark.parametrize(
+    ("model_type", "has_capability", "as_draft", "expected"),
+    [
+        ("qwen3_5_text", True, False, True),
+        ("qwen3_5_text", False, False, False),
+        ("qwen3_5_text", True, True, True),
+        ("qwen3_5_moe_text", True, False, False),
+    ],
+)
+def test_gdn_decode_scope(monkeypatch, model_type, has_capability, as_draft, expected):
+    profile = SimpleNamespace(
+        supports=lambda capability: has_capability and capability is HardwareCapability.GDN_HOST_FUSED_METADATA,
+        supports_weight_format=lambda _: has_capability,
+    )
+    monkeypatch.setattr(patch_qwen3_5, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr("vllm_ascend.attention.gdn.get_current_hardware_profile", lambda: profile)
+    config = _make_vllm_config(model_type=model_type)
+    other_type = "qwen3_next" if model_type == "qwen3_5_text" else "qwen3_5_text"
+    layer = SimpleNamespace(vllm_config=_make_vllm_config(model_type=other_type) if as_draft else config)
+    with mrv2_draft_routing_context(config) if as_draft else nullcontext():
+        patch_qwen3_5._configure_gdn_decode(layer)
+    assert getattr(layer, "use_dense_decode", False) is (model_type == "qwen3_5_text")
+    assert getattr(layer, "use_host_fused_metadata", False) is expected
+    assert hasattr(layer, "process_weights_after_loading") is expected
+    assert hasattr(layer, "_ascend_refresh_after_weight_update") is expected
 
 
 class TestPatchInstallation:

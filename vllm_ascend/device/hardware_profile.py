@@ -125,6 +125,21 @@ class HardwareCapability(Enum):
     FLA_GDN_RECURRENT_FUSION = auto()
     # Hardware eligibility for A5 chunk32.
     FLA_GDN_PREFILL_CHUNK32 = auto()
+    # Use the 3D strided/gated RMSNorm Triton path for GDN output normalization.
+    # Enabled for the A5 profile only until A2/A3 verification is available.
+    GDN_GATED_RMSNORM_3D = auto()
+    # Use the wide 16x1024 FP16/BF16 GDN projection preparation tile for
+    # 8192 < W <= 16384. Enabled for the A5 profile only until A2/A3
+    # verification is available; other profiles keep the 1x1024 fallback.
+    GDN_PREPARE_WIDE_TILE = auto()
+    # Allow validated Qwen3.5-family dense models to use host fused GDN
+    # metadata construction. Enabled for the A5 profile only until A2/A3
+    # verification is available.
+    GDN_HOST_FUSED_METADATA = auto()
+    # Precompute contiguous convolution indices and convert eligible LM head
+    # weights to FRACTAL_NZ only on validated profiles.
+    GDN_CONV_INDEX_PREPARE = auto()
+    LM_HEAD_NZ = auto()
     # Enable the FP8/C8 attention KV-cache ABI and matching attention preprocess paths.
     # This is not a general statement that every FP8 operation is supported.
     FP8_ATTENTION = auto()
@@ -619,6 +634,11 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FLA_GDN_PREFILL,
                     HardwareCapability.FLA_GDN_RECURRENT_FUSION,
                     HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
+                    HardwareCapability.GDN_GATED_RMSNORM_3D,
+                    HardwareCapability.GDN_PREPARE_WIDE_TILE,
+                    HardwareCapability.GDN_HOST_FUSED_METADATA,
+                    HardwareCapability.GDN_CONV_INDEX_PREPARE,
+                    HardwareCapability.LM_HEAD_NZ,
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.HISPARSE_C8_OVERLAP,
                     HardwareCapability.CROSS_DP_HBM_ENGRAM,

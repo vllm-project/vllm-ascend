@@ -16,23 +16,29 @@
 #
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch import nn
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.model_loader.reload import (
     finalize_layerwise_reload,
     initialize_layerwise_reload,
     record_metadata_for_reloading,
 )
 
+from vllm_ascend.attention import gdn as gdn_module
 from vllm_ascend.attention.gdn import (
     _PACKED_CONV_WEIGHT_NAME,
     _get_base_conv1d,
     _get_packed_conv_weights,
     _split_head_first_conv_output,
+    gdn_supports_shared_mxfp8_input,
     initialize_packed_conv_weight,
 )
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 
 
 class _RecordingQuantMethod(QuantizeMethodBase):
@@ -128,6 +134,7 @@ def test_meta_weight_keeps_meta_placeholder():
 
 def test_layerwise_reload_repacks_updated_source_in_place():
     layer = _make_layer(_source_weight())
+    layer.use_dense_decode = True
     model = nn.Sequential(layer)
     initialize_packed_conv_weight(layer)
     base_conv = _get_base_conv1d(layer)
@@ -136,11 +143,13 @@ def test_layerwise_reload_repacks_updated_source_in_place():
     packed_ptr = base_conv.get_parameter(_PACKED_CONV_WEIGHT_NAME).data_ptr()
 
     loaded = torch.full_like(base_conv.weight, 11.0)
+    layer._gdn_shared_mxfp8_input_scale_alg = 0
     record_metadata_for_reloading(model)
     initialize_layerwise_reload(model)
     base_conv.weight.weight_loader(base_conv.weight, loaded)
     finalize_layerwise_reload(model, model_config=None)
 
+    assert not hasattr(layer, "_gdn_shared_mxfp8_input_scale_alg")
     assert base_conv.weight.data_ptr() == source_ptr
     assert base_conv.get_parameter(_PACKED_CONV_WEIGHT_NAME).data_ptr() == packed_ptr
     torch.testing.assert_close(base_conv.weight, loaded)
@@ -163,3 +172,97 @@ def test_head_first_conv_split_preserves_values_and_token_axis():
             assert result.untyped_storage().data_ptr() == head_first.untyped_storage().data_ptr()
             # The public view keeps tokens on the sequence axis.
             torch.testing.assert_close(result[:, 2:], reference[:, 2:])
+
+
+def _make_proj(*, group_size=32, scale_alg=0, tp_padding=(0, 0), key=kMxfp8Dynamic):
+    scheme = SimpleNamespace(group_size=group_size, dynamic_mx_quant_scale_alg=scale_alg, input_quant_key=lambda: key)
+    return SimpleNamespace(
+        _input_quant_key=key,
+        input_is_parallel=True,
+        custom_op=None,
+        requires_unquantized_input=False,
+        mxfp8_tp_padding=tp_padding,
+        quant_method=SimpleNamespace(quant_method=scheme),
+    )
+
+
+def _make_gdn(*, ba=None, pcp=None, **proj_kwargs):
+    return SimpleNamespace(
+        use_dense_decode=True,
+        in_proj_qkvz=_make_proj(**proj_kwargs),
+        in_proj_ba=ba or _make_proj(),
+        out_proj=SimpleNamespace(pcp_group=pcp),
+    )
+
+
+def test_gdn_shared_mxfp8_input_support_guards():
+    other = _make_gdn()
+    other.use_dense_decode = False
+    custom = _make_gdn()
+    custom.in_proj_qkvz.custom_op = object()
+    split = SimpleNamespace(
+        use_dense_decode=True,
+        in_proj_qkv=_make_proj(),
+        in_proj_ba=_make_proj(),
+        in_proj_z=_make_proj(),
+        out_proj=SimpleNamespace(pcp_group=None),
+    )
+    missing = SimpleNamespace(in_proj_qkvz=_make_proj(), out_proj=SimpleNamespace(pcp_group=None))
+    op = SimpleNamespace(npu_dynamic_mx_quant=lambda *args, **kwargs: None)
+    cases = (
+        (_make_gdn(), op, True),
+        (split, op, True),
+        (other, op, False),
+        (missing, op, False),
+        (custom, op, False),
+        (_make_gdn(tp_padding=(0, 16)), op, False),
+        (_make_gdn(group_size=64), op, False),
+        (_make_gdn(pcp=object()), op, False),
+        (_make_gdn(), SimpleNamespace(), False),
+    )
+    a5, a2 = get_hardware_profile(AscendDeviceType.A5), get_hardware_profile(AscendDeviceType.A2)
+    with patch.object(gdn_module, "get_current_hardware_profile", return_value=a5):
+        for layer, tnpu, expected in cases:
+            with patch.object(gdn_module, "torch_npu", tnpu):
+                assert gdn_supports_shared_mxfp8_input(layer) is expected
+    with patch.object(gdn_module, "get_current_hardware_profile", return_value=a2):
+        assert not gdn_supports_shared_mxfp8_input(_make_gdn())
+
+
+def test_gdn_shared_input_quantization_and_cache_lifecycle():
+    x = torch.randn(3, 64, dtype=torch.bfloat16)
+    data = torch.zeros_like(x, dtype=torch.float8_e4m3fn)
+    scale = torch.ones(3, 2)
+    a5, a2 = get_hardware_profile(AscendDeviceType.A5), get_hardware_profile(AscendDeviceType.A2)
+    with patch.object(gdn_module, "get_current_hardware_profile", return_value=a2):
+        assert gdn_module._maybe_quantize_gdn_input(_make_gdn(), x) is x
+    with (
+        patch.object(gdn_module, "get_current_hardware_profile", return_value=a5),
+        patch.object(gdn_module.torch_npu, "npu_dynamic_mx_quant", create=True, return_value=(data, scale)) as quant,
+    ):
+        layer = _make_gdn()
+        for unsupported in (x.t().contiguous().t(), x.float(), x[:, :31].contiguous()):
+            assert gdn_module._maybe_quantize_gdn_input(layer, unsupported) is unsupported
+        quant.assert_not_called()
+        qa = gdn_module._maybe_quantize_gdn_input(layer, x)
+        assert isinstance(qa, gdn_module.QuantizedActivation)
+        assert (qa.data, qa.scale, qa.orig_shape, qa.orig_dtype, qa.quant_key) == (
+            data,
+            scale,
+            x.shape,
+            x.dtype,
+            kMxfp8Dynamic,
+        )
+        quant.assert_called_once_with(
+            x, axis=-1, round_mode="rint", dst_type=torch.float8_e4m3fn, block_size=32, scale_alg=0
+        )
+        gdn_module.initialize_gdn_shared_input(layer)
+        layer.process_weights_after_loading()
+        assert layer._gdn_shared_mxfp8_input_scale_alg == 0 and gdn_supports_shared_mxfp8_input(layer)
+        layer.in_proj_qkvz.quant_method.quant_method.group_size = 64
+        assert gdn_supports_shared_mxfp8_input(layer)
+        gdn_module._invalidate_gdn_shared_input(layer)
+        assert not gdn_supports_shared_mxfp8_input(layer)
+        layer.in_proj_qkvz.quant_method.quant_method.group_size = 32
+        layer._ascend_refresh_after_weight_update()
+        assert layer._gdn_shared_mxfp8_input_scale_alg == 0 and gdn_supports_shared_mxfp8_input(layer)

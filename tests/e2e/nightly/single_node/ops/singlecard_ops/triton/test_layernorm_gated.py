@@ -4,7 +4,7 @@ import torch.nn.functional as F
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
+from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_3d_npu, layer_norm_fwd_npu
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 DEVICE = "npu"
@@ -190,3 +190,81 @@ def test_layer_norm_fwd_npu_rejects_invalid_group_size():
 
     with pytest.raises(AssertionError):
         layer_norm_fwd_npu(x, weight, None, 1e-5, group_size=6)
+
+
+def _reference_3d(x, weight, eps, z, norm_before_gate, activation):
+    xf = x.float()
+    zf = z.float() if z is not None else None
+    if zf is not None and not norm_before_gate:
+        xf = xf * (zf * torch.sigmoid(zf) if activation in ("swish", "silu") else torch.sigmoid(zf))
+    var = xf.pow(2).mean(dim=-1, keepdim=True)
+    y = xf * torch.rsqrt(var + eps) * weight.float()
+    if zf is not None and norm_before_gate:
+        y = y * (zf * torch.sigmoid(zf) if activation in ("swish", "silu") else torch.sigmoid(zf))
+    return y.to(x.dtype)
+
+
+@pytest.mark.skipif(not (hasattr(torch, "npu") and torch.npu.is_available()), reason="Requires NPU")
+@pytest.mark.parametrize(
+    ("shape", "z_packed_width", "activation", "norm_before_gate", "use_out"),
+    [
+        ((4, 48, 128), 128, "swish", False, False),
+        ((3, 48, 128), 256, "sigmoid", False, True),
+        ((2, 4, 96), 96, "swish", True, False),
+        # Padded row larger than UB, and a head grid beyond the device limit.
+        ((2, 3, 16384), 16400, "silu", True, True),
+        ((1, 65536, 7), None, "swish", False, True),
+    ],
+)
+def test_layer_norm_fwd_3d_npu_accuracy(shape, z_packed_width, activation, norm_before_gate, use_out):
+    torch.manual_seed(0)
+    T, H, D = shape
+    x = torch.randn(T, H, D, device="npu", dtype=torch.bfloat16)
+    weight = (torch.randn(D, device="npu", dtype=torch.float32) * 0.1 + 1.0).to(torch.bfloat16)
+    z = None
+    if z_packed_width is not None:
+        z_packed = torch.randn(T, H, z_packed_width, device="npu", dtype=torch.bfloat16)
+        z = z_packed[..., :D]
+    out = torch.empty_like(x) if use_out else None
+
+    expected = _reference_3d(
+        x.cpu(), weight.cpu(), 1e-6, z.cpu() if z is not None else None, norm_before_gate, activation
+    )
+    actual = layer_norm_fwd_3d_npu(
+        x, weight, 1e-6, z=z, out=out, norm_before_gate=norm_before_gate, activation=activation
+    )
+    if use_out:
+        assert actual is out
+    assert actual.shape == x.shape
+    assert actual.dtype == torch.bfloat16
+    # Require every element to pass the BF16 bound (stricter than the
+    # quality bar's 99% tolerance criterion, while keeping max error <= 1).
+    observed = actual.cpu().float()
+    torch.testing.assert_close(observed, expected.float(), rtol=2**-6, atol=2**-6)
+    assert (observed - expected.float()).abs().max() <= 1.0
+
+
+@pytest.mark.skipif(not (hasattr(torch, "npu") and torch.npu.is_available()), reason="Requires NPU")
+def test_strided_gate_aclgraph_replay_updates_only_active_rows():
+    torch.npu.set_device(0)
+    x = torch.randn(4, 48, 128, device="npu", dtype=torch.bfloat16)
+    gate = torch.randn(4, 96, 128, device=x.device, dtype=x.dtype)[:, :48]
+    weight = torch.ones(128, device=x.device, dtype=x.dtype)
+    output = torch.full((8, 48, 128), -7, device=x.device, dtype=x.dtype)
+    prefix, address = output[:4], output[:4].data_ptr()
+    main, stream, graph = torch.npu.current_stream(), torch.npu.Stream(), torch.npu.NPUGraph()
+    with torch.npu.stream(stream):
+        stream.wait_stream(main)
+        assert layer_norm_fwd_3d_npu(x, weight, 1e-6, z=gate, out=prefix) is prefix
+        torch.npu.synchronize()
+        with torch.npu.graph(graph, stream=stream):
+            layer_norm_fwd_3d_npu(x, weight, 1e-6, z=gate, out=prefix)
+        for step in (0.25, -0.75):
+            x.add_(step)
+            gate.mul_(-1)
+            graph.replay()
+            actual = output.cpu()
+            expected = _reference_3d(x.cpu(), weight.cpu(), 1e-6, gate.cpu(), True, "swish")
+            torch.testing.assert_close(actual[:4].float(), expected.float(), rtol=2**-6, atol=2**-6)
+            assert (actual[:4].float() - expected.float()).abs().max() <= 1 and (actual[4:] == -7).all()
+            assert prefix.data_ptr() == address

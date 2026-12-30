@@ -9,13 +9,22 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTens
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 
 _BLOCK_SIZE = 1024
-# Bound the full-row tile to the measured A3 UB budget. Wider/FP32
-# projections keep the bounded column tile; thresholds are documented with
-# the baseline comparison in docs/fused_gdn_prepare.md.
+# Bound the full-row tile to the measured A3 UB budget. FP32 and widths above
+# 16384 keep the bounded column tile; wider FP16/BF16 projections use the
+# capability-gated wide tile below. Thresholds are documented with the
+# baseline comparison in docs/fused_gdn_prepare.md.
 _MAX_FULL_ROW_WIDTH = 8192
+# Wide FP16/BF16 projections (e.g. Qwen3.8 packed GDN QKV width 10240) use a
+# 16x1024 tile on profiles with GDN_PREPARE_WIDE_TILE. The QKV tile is 16K
+# elements and core initialization can add up to 16K elements (64 KiB total in
+# BF16); A2/A3 keep the 1x1024 fallback until that footprint is validated.
+_MAX_WIDE_FULL_ROW_WIDTH = 16384
+_WIDE_FULL_ROW_ROWS = 16
+_WIDE_FULL_ROW_COLS = 1024
 _MIN_MULTI_ROW_TOKENS = 16
 _NARROW_MULTI_ROW_TOKENS = 1024
 _LONG_PREFILL_TOKENS = 8192
@@ -76,21 +85,30 @@ def fused_gdn_prepare_kernel(
     tl.store(a_ptr + row_start * BA_WIDTH + local_rows[:, None] * BA_WIDTH + heads[None, :], a_data, ba_mask)
 
 
-def _prepare_config(tokens, width, core_width, dtype):
+def _wide_prepare_tile_supported():
+    return get_current_hardware_profile().supports(HardwareCapability.GDN_PREPARE_WIDE_TILE)
+
+
+def _prepare_config(tokens, width, core_width, dtype, allow_wide_tile=False):
     # Full rows avoid redundant BA work and improve intermediate-batch packing.
-    # Keep wide / FP32 inputs on the bounded original column tiling.
+    # FP32 inputs, widths above 16384, and wide projections without the
+    # hardware capability stay on the bounded 1x1024 column tile.
     tile_width = max(width, core_width)
-    if tile_width <= _MAX_FULL_ROW_WIDTH and dtype in (torch.float16, torch.bfloat16):
-        rows = (
-            1
-            if tokens < _MIN_MULTI_ROW_TOKENS or (tile_width <= _BLOCK_SIZE and tokens < _NARROW_MULTI_ROW_TOKENS)
-            else 2
-        )
-        # Measured long, narrow prefills regress with two-row tiles;
-        # retain four-row packing in this regime.
-        if tokens >= _LONG_PREFILL_TOKENS and tile_width <= _LONG_PREFILL_WIDTH:
-            rows = 4
-        return rows, 1 << (tile_width - 1).bit_length()
+    if dtype in (torch.float16, torch.bfloat16):
+        if tile_width <= _MAX_FULL_ROW_WIDTH:
+            rows = (
+                1
+                if tokens < _MIN_MULTI_ROW_TOKENS or (tile_width <= _BLOCK_SIZE and tokens < _NARROW_MULTI_ROW_TOKENS)
+                else 2
+            )
+            # Measured long, narrow prefills regress with two-row tiles;
+            # retain four-row packing in this regime.
+            if tokens >= _LONG_PREFILL_TOKENS and tile_width <= _LONG_PREFILL_WIDTH:
+                rows = 4
+            return rows, 1 << (tile_width - 1).bit_length()
+        if allow_wide_tile and tile_width <= _MAX_WIDE_FULL_ROW_WIDTH and _wide_prepare_tile_supported():
+            rows = 1 if tokens < _MIN_MULTI_ROW_TOKENS else _WIDE_FULL_ROW_ROWS
+            return rows, _WIDE_FULL_ROW_COLS
     return 1, _BLOCK_SIZE
 
 
@@ -104,6 +122,7 @@ class GdnPrepareWarmupDescriptor:
     dtype: torch.dtype
     ba_dtype: torch.dtype
     max_tokens: int
+    allow_wide_tile: bool = False
 
 
 class GdnPrepareKernel(AscendTritonJitKernel["GdnPrepareKernel.CompileKey"]):
@@ -117,6 +136,7 @@ class GdnPrepareKernel(AscendTritonJitKernel["GdnPrepareKernel.CompileKey"]):
         dtype: torch.dtype
         ba_dtype: torch.dtype
         tokens: int
+        allow_wide_tile: bool = False
 
     def get_warmup_keys(self, descriptor: GdnPrepareWarmupDescriptor) -> list["GdnPrepareKernel.CompileKey"]:
         # The model produces aligned dense projections. Generic strided inputs
@@ -138,8 +158,10 @@ class GdnPrepareKernel(AscendTritonJitKernel["GdnPrepareKernel.CompileKey"]):
         configs: dict[tuple[int, int], GdnPrepareKernel.CompileKey] = {}
         for tokens in representatives:
             if tokens <= descriptor.max_tokens:
-                tile = _prepare_config(tokens, width, heads * dim, dtype)
-                configs.setdefault(tile, self.CompileKey(width, heads, dim, dtype, ba_dtype, tokens))
+                tile = _prepare_config(tokens, width, heads * dim, dtype, descriptor.allow_wide_tile)
+                configs.setdefault(
+                    tile, self.CompileKey(width, heads, dim, dtype, ba_dtype, tokens, descriptor.allow_wide_tile)
+                )
         return list(configs.values())
 
     def warmup_inputs(self, key: "GdnPrepareKernel.CompileKey") -> dict[str, Any]:
@@ -155,12 +177,24 @@ class GdnPrepareKernel(AscendTritonJitKernel["GdnPrepareKernel.CompileKey"]):
             qkv_width=key.width,
             num_v_heads=key.heads,
             core_width=core_width,
+            allow_wide_tile=key.allow_wide_tile,
         )
 
     def __call__(
-        self, mixed_qkv, b, a, core_attn_out, mixed_qkvz, mixed_ba, num_tokens, qkv_width, num_v_heads, core_width
+        self,
+        mixed_qkv,
+        b,
+        a,
+        core_attn_out,
+        mixed_qkvz,
+        mixed_ba,
+        num_tokens,
+        qkv_width,
+        num_v_heads,
+        core_width,
+        allow_wide_tile=False,
     ) -> None:
-        rows, cols = _prepare_config(num_tokens, qkv_width, core_width, mixed_qkvz.dtype)
+        rows, cols = _prepare_config(num_tokens, qkv_width, core_width, mixed_qkvz.dtype, allow_wide_tile)
         grid = ((num_tokens + rows - 1) // rows, (max(qkv_width, core_width) + cols - 1) // cols)
         # Keep one positional launch for runtime and metadata-only warmup. The
         # generic LaunchSpec binding adds measurable overhead to this copy-only
@@ -217,7 +251,7 @@ def supports_gdn_prepare(mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_di
     )
 
 
-def _prepare_fake(mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_dim):
+def _prepare_fake(mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_dim, allow_wide_tile=False):
     tokens = mixed_qkvz.shape[0]
     return (
         mixed_qkvz.new_empty((tokens, qkv_width)),
@@ -233,6 +267,7 @@ def _prepare(
     qkv_width: int,
     num_v_heads: int,
     head_v_dim: int,
+    allow_wide_tile: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     if not supports_gdn_prepare(mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_dim):
         raise ValueError("Unsupported packed GDN projection shape, dtype or stride")
@@ -243,7 +278,17 @@ def _prepare(
     core_width = num_v_heads * head_v_dim
     if tokens > 0:
         _GDN_PREPARE_KERNEL(
-            mixed_qkv, b, a, core_attn_out, mixed_qkvz, mixed_ba, tokens, qkv_width, num_v_heads, core_width
+            mixed_qkv,
+            b,
+            a,
+            core_attn_out,
+            mixed_qkvz,
+            mixed_ba,
+            tokens,
+            qkv_width,
+            num_v_heads,
+            core_width,
+            allow_wide_tile,
         )
     return mixed_qkv, b, a, core_attn_out
 
@@ -257,14 +302,14 @@ direct_register_custom_op(
 )
 
 
-def fused_gdn_prepare(mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_dim):
+def fused_gdn_prepare(mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_dim, allow_wide_tile=False):
     """Copy QKV/B/A and zero the full output in one Triton launch.
 
     Z remains a view. No normalization, gate activation or state update occurs.
     Callers must keep their existing path when the support predicate is false.
     """
     mixed_qkv, b, a, core = torch.ops.vllm.ascend_fused_gdn_prepare(
-        mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_dim
+        mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_dim, allow_wide_tile
     )
     z = mixed_qkvz[:, qkv_width:].reshape(mixed_qkvz.shape[0], num_v_heads, head_v_dim)
     return mixed_qkv, z, b, a, core

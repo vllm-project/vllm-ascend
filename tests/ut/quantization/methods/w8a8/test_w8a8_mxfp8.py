@@ -5,6 +5,7 @@ import torch
 import torch.nn as nn
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import RowParallelLinear
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.utils import get_live_param, kernel_parameters
 
 from tests.ut.base import TestBase
@@ -96,6 +97,27 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
         self.assertEqual(layer.weight_scale.shape, (4, 128, 2))
         self.assertTrue(layer.weight.data.is_contiguous())
         self.assertTrue(layer.weight_scale.data.is_contiguous())
+
+    def test_process_weights_exposes_input_quant_key_conditionally(self):
+        for model_type, overrides, expected in (
+            ("qwen3_5_moe_text", {}, False),
+            ("qwen3_5_text", {}, True),
+            ("qwen3_5_text", {"custom_op": object()}, False),
+            ("qwen3_5_text", {"input_is_parallel": False}, False),
+        ):
+            layer = nn.Module()
+            layer.weight = nn.Parameter(torch.randn(128, 256).to(torch.float8_e4m3fn), requires_grad=False)
+            layer.weight_scale = nn.Parameter(torch.randint(0, 255, (128, 8), dtype=torch.uint8), requires_grad=False)
+            config = create_mock_vllm_config()
+            config.model_config.hf_text_config = SimpleNamespace(model_type=model_type)
+            with patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config", return_value=config):
+                scheme = AscendW8A8MXFP8DynamicLinearMethod()
+            if overrides:
+                layer._input_quant_key = kMxfp8Dynamic
+                for key, value in overrides.items():
+                    setattr(layer, key, value)
+            scheme.process_weights_after_loading(layer)
+            self.assertEqual(getattr(layer, "_input_quant_key", None), kMxfp8Dynamic if expected else None)
 
     def _prepare_pcp_o_proj(self, world_size, rank):
         layer = nn.Module()

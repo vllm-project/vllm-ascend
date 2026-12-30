@@ -43,6 +43,7 @@ def _use_fusion_profile(monkeypatch, request):
         "vllm_ascend.worker.worker.get_current_hardware_profile",
         lambda: get_hardware_profile(request.param),
     )
+    return request.param
 
 
 @pytest.mark.parametrize("operation", ["reload_weights", "finish_weight_update"])
@@ -210,3 +211,83 @@ def test_failed_weight_transfer_finish_does_not_refresh_gdn_bias():
         worker.finish_weight_update()
     torch.testing.assert_close(model.linear_attn._recurrent_dt_bias_fp32, before)
     _model_refresh_hook(worker).assert_not_called()
+
+
+@pytest.mark.parametrize("dense_draft", [False, True])
+def test_draft_weight_update_refreshes_draft_derived_weights_once(monkeypatch, dense_draft):
+    monkeypatch.setattr(
+        "vllm_ascend.worker.worker.get_current_hardware_profile",
+        lambda: get_hardware_profile(AscendDeviceType.A5),
+    )
+    shared, target_layer, draft_layer = (nn.Linear(2, 2) for _ in range(3))
+    for layer in (shared, target_layer, draft_layer):
+        layer._ascend_refresh_after_weight_update = MagicMock()
+    target, draft = nn.Sequential(shared, target_layer), nn.Sequential(shared, draft_layer)
+
+    worker = NPUWorker.__new__(NPUWorker)
+    worker.model_runner = SimpleNamespace(
+        get_model=MagicMock(return_value=target),
+        get_draft_model=MagicMock(return_value=draft),
+        on_target_weights_replaced=MagicMock(),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        extensible_kv_cache=None,
+    )
+    worker.weight_transfer_engine = MagicMock()
+    _init_update_state(worker)
+    dense_cfg = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="qwen3_5_text"))
+    moe_cfg = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="qwen3_next"))
+    worker.vllm_config.model_config = moe_cfg if dense_draft else dense_cfg
+    worker.vllm_config.speculative_config = SimpleNamespace(draft_model_config=dense_cfg if dense_draft else moe_cfg)
+    worker._weight_update_is_draft = True
+    worker.finish_weight_update()
+
+    if not dense_draft:
+        for layer in (shared, target_layer, draft_layer):
+            layer._ascend_refresh_after_weight_update.assert_not_called()
+        worker.model_runner.get_model.assert_called()
+        return
+    shared._ascend_refresh_after_weight_update.assert_called_once_with()
+    draft_layer._ascend_refresh_after_weight_update.assert_called_once_with()
+    target_layer._ascend_refresh_after_weight_update.assert_not_called()
+    worker.model_runner.get_draft_model.assert_called()
+    worker.model_runner.get_model.assert_not_called()
+    worker.model_runner.on_target_weights_replaced.assert_not_called()
+
+
+@torch.no_grad()
+def test_same_checkpoint_mtp_reload_refreshes_gemma_buffers(monkeypatch, _use_fusion_profile):
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.model_loader.reload import layerwise as reload_layerwise
+    from vllm.model_executor.models.utils import AutoWeightsLoader
+
+    from vllm_ascend.ops.layernorm import AscendGemmaRMSNorm, gemma_weight_plus_one
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.norm = AscendGemmaRMSNorm(8)
+
+        def load_weights(self, weights):
+            return AutoWeightsLoader(self).load_weights(weights)
+
+    a5 = _use_fusion_profile == AscendDeviceType.A5
+    monkeypatch.setattr("vllm_ascend.ops.layernorm.DeviceOperator.gemma_rms_norm_uses_weight_plus_one", a5)
+    config = MagicMock()
+    config.compilation_config.custom_ops = ["all"]
+    config.model_config.hf_text_config.model_type = "qwen3_5_text"
+    with set_current_vllm_config(config):
+        for _ in range(2):
+            model = Model()
+            reload_layerwise.record_metadata_for_reloading(model)
+            model.load_weights([("norm.weight", torch.full((8,), 2.0))])
+            cached = gemma_weight_plus_one(model.norm)
+            reload_layerwise.initialize_layerwise_reload(model)
+            model.load_weights([("norm.weight", torch.full((8,), 5.0))])
+            reload_layerwise.finalize_layerwise_reload(model, model_config=None)
+            torch.testing.assert_close(model.norm.weight, torch.full((8,), 5.0))
+            if a5:
+                assert model.norm._gemma_weight_plus_one_cache is cached
+                torch.testing.assert_close(cached, torch.full((8,), 6.0))
+            else:
+                assert not hasattr(model.norm, "_gemma_weight_plus_one_cache")
+            torch.testing.assert_close(gemma_weight_plus_one(model.norm), torch.full((8,), 6.0))

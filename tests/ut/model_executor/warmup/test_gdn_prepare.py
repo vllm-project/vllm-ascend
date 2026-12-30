@@ -19,6 +19,7 @@ from tests.ut.model_executor.warmup.helpers import make_mock_vllm_config, make_r
 from vllm_ascend.attention import gdn
 from vllm_ascend.attention import gdn_attn_builder as builders
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMMetadataBuilder
+from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.ops import head_parallel
 from vllm_ascend.ops.triton.fla import fused_gdn_prepare as ops
 from vllm_ascend.ops.triton.qwen4_exp import fused_gdn_prepare as packed_ops
@@ -96,8 +97,10 @@ def standard_hardware(monkeypatch):
 @pytest.mark.parametrize("tp", [1, 2, 8])
 def test_model_descriptor_carries_tp_local_projection_metadata(tp):
     model = layer(tp=tp, dtype=torch.float16, ba_dtype=torch.float32)
-    describe = registered_descriptor
-    assert describe(model) == descriptor(tp=tp, dtype=torch.float16, ba_dtype=torch.float32)
+    assert registered_descriptor(model) == descriptor(tp=tp, dtype=torch.float16, ba_dtype=torch.float32)
+    assert registered_descriptor(model).allow_wide_tile is False
+    model.use_dense_decode = True
+    assert registered_descriptor(model).allow_wide_tile is True
 
 
 @pytest.mark.parametrize("tp", [1, 2, 4, 8, 16])
@@ -105,11 +108,39 @@ def test_model_descriptor_carries_tp_local_projection_metadata(tp):
 def test_keys_cover_runtime_thresholds_without_duplicate_tiles(tp, dtype):
     owner = ops.GdnPrepareKernel()
     keys = owner.get_warmup_keys(descriptor(tp=tp, maximum=32768, dtype=dtype, ba_dtype=torch.float32))
-    warmed = {ops._prepare_config(k.tokens, k.width, k.heads * k.dim, k.dtype) for k in keys}
+    warmed = {ops._prepare_config(k.tokens, k.width, k.heads * k.dim, k.dtype, k.allow_wide_tile) for k in keys}
     assert len(keys) == len(warmed)
     assert all(k.ba_dtype == torch.float32 for k in keys)
     for tokens in (1, 15, 16, 17, 1023, 1024, 1025, 8191, 8192, 8193, 32768):
         assert ops._prepare_config(tokens, 8192 // tp, 4096 // tp, dtype) in warmed
+
+
+@pytest.mark.parametrize(
+    "supported,expected_tiles",
+    [
+        (True, {(1, 1024), (16, 1024)}),
+        (False, {(1, 1024)}),
+    ],
+)
+def test_wide_projection_warmup_keys_respect_hardware_capability(monkeypatch, supported, expected_tiles):
+    profile = SimpleNamespace(supports=lambda c: supported and c is HardwareCapability.GDN_PREPARE_WIDE_TILE)
+    monkeypatch.setattr(ops, "get_current_hardware_profile", lambda: profile)
+    owner = ops.GdnPrepareKernel()
+    wide = ops.GdnPrepareWarmupDescriptor(
+        allow_wide_tile=True,
+        width=10240,
+        heads=48,
+        dim=128,
+        dtype=torch.bfloat16,
+        ba_dtype=torch.bfloat16,
+        max_tokens=32768,
+    )
+    keys = owner.get_warmup_keys(wide)
+    warmed = {ops._prepare_config(k.tokens, k.width, k.heads * k.dim, k.dtype, k.allow_wide_tile) for k in keys}
+    assert warmed == expected_tiles
+    for tokens in (1, 15, 16, 17, 1024, 8193):
+        assert ops._prepare_config(tokens, 10240, 48 * 128, torch.bfloat16, allow_wide_tile=True) in warmed
+    assert_compile_metadata_matches_runtime_launches(owner, keys, (1, 15, 16, 17, 1024, 8193))
 
 
 def test_scheduler_capture_and_pcp_bounds_limit_keys():
