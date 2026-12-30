@@ -70,6 +70,11 @@ to store long KV in INT8 with one FP32 scale per 64 channels. Sliding-window KV
 stays in BF16 for both the target model and the DSpark draft. The attention
 backend selects the kernel automatically based on the cache layout.
 
+A global `--kv-cache-dtype int8` (or `fp8`) is not a substitute for `int8_swa_bf16`:
+the V4.1 DSA path has no quant-aware dispatch for the sliding-window, NoPE and
+draft planes, so the engine rejects it at configuration time instead of failing
+during warmup with `Invalid_Argument_Tensor_Dtype(EZ0020)`.
+
 This format supports worker-local TP and replicated PCP, including PCP4/TP2.
 It requires PP=1 and DCP=1 with KV transfer disabled.
 
