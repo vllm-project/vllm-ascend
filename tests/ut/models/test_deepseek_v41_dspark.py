@@ -14,6 +14,7 @@ pytest.importorskip(
 )
 
 import torch
+from vllm.config import AttentionConfig
 from vllm.platforms import current_platform
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
@@ -21,6 +22,7 @@ from vllm_ascend.attention.dsa_v1 import AscendDSAImpl
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.common.ops import sequence_parallel as sp
+from vllm_ascend.models.deepseek_v41 import cache_config
 from vllm_ascend.models.deepseek_v41 import dspark as deepseek_v41_dspark_module
 from vllm_ascend.models.deepseek_v41 import model as deepseek_v41_module
 from vllm_ascend.models.deepseek_v41.dspark import (
@@ -121,6 +123,33 @@ def test_draft_cache_uses_v41_backend_and_explicit_deepseek_v41_spec(monkeypatch
     assert DeepseekV41DSparkAttention.swa_cache_cls is DeepseekV41DSparkSWACache
 
 
+@pytest.mark.parametrize("backend", ["FLASHINFER_MLA_SPARSE_DSV41", "FLASHMLA_MEGA_ATTN_DSV41"])
+def test_v41_draft_mx_cache_metadata_backend(monkeypatch, backend):
+    from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
+    from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLADraftBackend
+
+    config = SimpleNamespace(
+        attention_config=AttentionConfig(backend=backend),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    monkeypatch.setattr(deepseek_v41_module, "get_current_vllm_config", lambda: config)
+    native_flashmla = backend == "FLASHMLA_MEGA_ATTN_DSV41"
+    cache = DeepseekV41DSparkSWACache(
+        head_dim=512,
+        window_size=128,
+        dtype=torch.bfloat16,
+        prefix="mtp.0.self_attn.swa_cache",
+        cache_config=SimpleNamespace(block_size=128, cache_dtype="auto"),
+        use_flashmla=native_flashmla,
+        kv_format=cache_config.resolve_packed_kv_format(config),
+    )
+    spec = cache.get_kv_cache_config(config).spec
+    assert (spec.dtype, spec.head_size) == (torch.uint8, 528)
+    assert cache.get_attn_backend() is (FlashMLADraftBackend if native_flashmla else DeepseekV41CacheBackend)
+
+
 @pytest.mark.parametrize(
     "num_layers,selected",
     [(3, ()), (3, (0,)), (3, (1,)), (3, (2,)), (3, (0, 2)), (40, (37, 38, 39))],
@@ -200,7 +229,8 @@ def test_target_exports_residual_entering_selected_layers(monkeypatch, num_layer
     torch.testing.assert_close(output, hidden + num_layers * (num_layers + 1) // 2)
 
 
-def test_v41_draft_routes_to_v41():
+@pytest.mark.parametrize("backend", [None, "FLASHINFER_MLA_SPARSE_DSV41"])
+def test_v41_draft_routes_to_v41(backend):
     from vllm.compilation.backends import set_model_tag
 
     from vllm_ascend.models.deepseek_v41.model import DeepseekV41SWAAttention
@@ -208,6 +238,7 @@ def test_v41_draft_routes_to_v41():
     draft_backend = SimpleNamespace()
 
     def initialize_base(instance, **kwargs):
+        assert not kwargs.get("use_flashmla")
         torch.nn.Module.__init__(instance)
         instance.compress_ratio = 0
         instance.scale = 512**-0.5
@@ -219,6 +250,9 @@ def test_v41_draft_routes_to_v41():
         compilation_config=SimpleNamespace(static_forward_context={}),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=8),
     )
+    if backend:
+        config.attention_config = AttentionConfig(backend=backend)
+        config.parallel_config.prefill_context_parallel_size = 1
     with (
         patch.object(DeepseekV41SWAAttention, "__init__", initialize_base),
         set_model_tag("dspark_head"),
@@ -238,7 +272,13 @@ def test_v41_draft_routes_to_v41():
         draft = DeepseekV41DSparkAttention(vllm_config=config, prefix="mtp.0.self_attn")
     assert type(draft.v41_impl) is AscendDSAV41Impl
     assert config.compilation_config.static_forward_context[draft.v41_layer_name] is draft
-    assert draft.packed_cache_ops is draft_backend
+    assert not draft.is_native_flashmla_draft
+    if backend:
+        from vllm_ascend.models.deepseek_v41.flashinfer.mla import FlashInferPackedCacheOps
+
+        assert isinstance(draft.packed_cache_ops, FlashInferPackedCacheOps)
+    else:
+        assert draft.packed_cache_ops is draft_backend
     assert draft.softmax_scale == 512**-0.5
 
 
