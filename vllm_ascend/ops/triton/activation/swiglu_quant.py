@@ -37,7 +37,7 @@ def _swiglu_quant_kernel(
     row_end = tl.minimum((pid + 1) * block_size, total_rows)
 
     for row_idx in range(row_begin, row_end):
-        row_idx_i64 = row_idx.to(tl.int64)
+        row_idx_i64 = tl.cast(row_idx, tl.int64)
         # swiglu
         x_offsets = row_idx_i64 * TOTAL_COLS + tl.arange(0, TOTAL_COLS)
         cur_x = tl.load(x_ptr + x_offsets)
