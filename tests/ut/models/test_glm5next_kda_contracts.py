@@ -153,7 +153,7 @@ def _canonical_chunk_indices(cu_seqlens, chunk_size):
     list on every call and rejects a caller-supplied descriptor that differs
     from it, so the vllm-ascend side has to hand over exactly this form.
     """
-    indices = []
+    indices: list[int] = []
     for seq in range(len(cu_seqlens) - 1):
         length = cu_seqlens[seq + 1] - cu_seqlens[seq]
         for local in range((length + chunk_size - 1) // chunk_size):
