@@ -494,7 +494,7 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         # Both runners can profile the model before attention metadata exists.
         if attn_metadata is None:
             return output.fill_(0)
-        if key is not None and value is not None:
+        if key is not None and value is not None and self.kv_sharing_target_layer_name is None:
             slot_mapping = attn_metadata.slot_mapping
             if attn_metadata.pcp_partitioned:
                 num_input_tokens = attn_metadata.num_input_tokens

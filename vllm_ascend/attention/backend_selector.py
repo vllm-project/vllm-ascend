@@ -282,16 +282,12 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
 
 
 def _uses_gemma4_fa3(config, selector) -> bool:
-    """Select FA3 for A2/A3 Gemma 4 512-dim full-attention decoder layers."""
+    """Select FA3 for A2/A3/A5 Gemma 4 decoder layers (SWA and full attention)."""
     from vllm.v1.attention.backend import AttentionType
 
     if FlashAttentionNpu3Model.GEMMA4 not in get_current_hardware_profile().flash_attn_npu_3_models:
         return False
-    if (
-        getattr(selector, "head_size", None) != 512
-        or getattr(selector, "has_sliding_window", False)
-        or getattr(selector, "attn_type", AttentionType.DECODER) != AttentionType.DECODER
-    ):
+    if getattr(selector, "attn_type", AttentionType.DECODER) != AttentionType.DECODER:
         return False
     hf_text_config = getattr(config.model_config, "hf_text_config", None)
     return getattr(hf_text_config, "model_type", None) in {
@@ -304,24 +300,27 @@ def _uses_gemma4_fa3(config, selector) -> bool:
 
 
 def _require_gemma4_fa3(config, selector) -> None:
-    """Reject unsupported full-attention layers before binding the required FA3 backend."""
+    """Reject unsupported Gemma 4 decoder layers before binding the required FA3 backend."""
     # The inner HF config names Gemma4ForCausalLM. The resolved architecture
     # preserves SlotDecision even before it sets the document ranges on its layers.
     # TODO: Allow SlotDecision once FA3 consumes block-bidirectional document ranges.
     if getattr(config.model_config, "architecture", None) == "Gemma4ForSlotDecision":
-        raise ValueError("A2/A3 Gemma 4 FA3 does not support the document masks required by Gemma4ForSlotDecision.")
+        raise ValueError("Gemma 4 FA3 does not support the document masks required by Gemma4ForSlotDecision.")
     if getattr(selector, "use_non_causal", False):
-        raise ValueError("A2/A3 Gemma 4 FA3 requires causal full attention (use_non_causal=False).")
+        raise ValueError("Gemma 4 FA3 requires causal decoder attention (use_non_causal=False).")
     if util.find_spec("flash_attn_npu_3") is None:
         raise ValueError(
-            "A2/A3 Gemma 4 512-dim full attention requires flash_attn_npu_3 (FA3), "
+            "Gemma 4 decoder attention on A2/A3/A5 requires flash_attn_npu_3 (FA3), "
             "but flash_attn_npu_3 is not installed. Please install flash_attn_npu."
         )
-    # Standard Gemma 4 applies the bidirectional vision mask only to sliding layers.
-    # A query-only MTP layer may still inherit use_mm_prefix on a causal full layer.
+    if getattr(getattr(config, "attention_config", None), "hisparse_config", None) is not None:
+        raise ValueError("Gemma 4 FA3 does not support HiSparse sparse attention.")
+    # Standard Gemma 4 sets use_mm_prefix=True on sliding-window layers (and
+    # query-only MTP layers may inherit it on full layers). Ascend FIA did not
+    # consume mm_prefix_ranges either, so FA3 preserves existing causal behavior.
+    # TODO: Consume mm_prefix_ranges via fa3_custom_mask for bidirectional vision masks.
     if not (
         config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
-        and getattr(getattr(config, "attention_config", None), "hisparse_config", None) is None
         and _validate_fa3_common_constraints(config, selector, allow_mm_prefix=True)
         and _validate_fa3_global_constraints(
             config,
@@ -330,7 +329,7 @@ def _require_gemma4_fa3(config, selector) -> None:
         )
     ):
         raise ValueError(
-            "A2/A3 Gemma 4 512-dim full attention requires flash_attn_npu_3 (FA3) with FP16/BF16 KV cache "
+            "Gemma 4 decoder attention on A2/A3/A5 requires flash_attn_npu_3 (FA3) with FP16/BF16 KV cache "
             "and supported attention/parallelism settings."
         )
 

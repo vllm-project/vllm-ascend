@@ -71,7 +71,7 @@ python -c "import vllm_ascend; print(vllm_ascend.__version__)"
 
 Expected result: the command prints the installed vLLM Ascend version without errors.
 
-> **Note**: On Atlas A2 and Atlas A3, Gemma4 512-dimensional full attention requires `flash_attn_npu` (`flash_attn_npu_3`) with an FP16/BF16 KV cache. Official A2/A3 Docker images bundle this package; when installing from source, ensure a matching `flash_attn_npu` wheel is installed as well.
+> **Note**: On Atlas A2, Atlas A3, and 950PR&950DT Products (A5), all Gemma4 decoder attention layers (both sliding-window and full attention) require `flash_attn_npu` (`flash_attn_npu_3`) with an FP16/BF16 KV cache (C8/FP8 KV cache quantization is not supported). Official A2/A3/A5 Docker images bundle this package; when installing from source, ensure a matching `flash_attn_npu` wheel is installed as well.
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 

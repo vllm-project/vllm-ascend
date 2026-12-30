@@ -52,7 +52,6 @@ from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     _select_seq_lens,
     is_pcp_enabled,
-    needs_layer_aware_fia_graph_replay,
     notify_kv_cache_written,
     split_decodes_and_prefills,
     using_paged_attention,
@@ -653,8 +652,6 @@ class AscendAttentionBackendImpl(AttentionImpl):
                     "QK_INT8_DYNAMIC_V_INT8 (per-layer quant_type, QFA INT8) or C8 "
                     "(kv_cache_type), or run with --kv-cache-dtype mxfp8."
                 )
-        self._use_layer_aware_fia_graph_replay = needs_layer_aware_fia_graph_replay()
-        self._use_max_workspace_for_fia_graph = self._use_layer_aware_fia_graph_replay
         self.sinks = sinks
         self.layerIndex = 0
         # Some mixed-attention models cannot rely on the iteration order of
@@ -750,7 +747,6 @@ class AscendAttentionBackendImpl(AttentionImpl):
             key = key.contiguous()
             value = value.contiguous()
 
-        use_max_workspace = self._use_max_workspace_for_fia_graph
         workspace_key: str | tuple = _FIA_WORKSPACE_KEY
         is_diffusion = isinstance(getattr(attn_metadata, "diffusion_causal", None), torch.Tensor)
         if is_diffusion:
@@ -784,7 +780,6 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 sparse_mode=sparse_mode,
                 **extra_args,
             ),
-            use_max_workspace,
         )
         register_task(
             torch_npu.npu_fused_infer_attention_score.out,
@@ -836,7 +831,6 @@ class AscendAttentionBackendImpl(AttentionImpl):
             key = key.contiguous()
             value = value.contiguous()
 
-        use_max_workspace = self._use_max_workspace_for_fia_graph
         pre_tokens = self.sliding_window - 1 if self.sliding_window is not None else SWA_INT_MAX
         workspace = get_capture_resource(
             _FIA_V2_WORKSPACE_KEY,
@@ -858,7 +852,6 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 next_tokens=0,
                 learnable_sink=self.sinks,
             ),
-            use_max_workspace,
         )
         register_task(
             torch_npu.npu_fused_infer_attention_score_v2.out,

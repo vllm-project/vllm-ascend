@@ -423,6 +423,41 @@ def test_fa3_pcp_gathers_padded_kv_and_keeps_local_queries(fa3, sharded, replica
     assert fa3.DeviceOperator.reshape_and_cache.call_args.kwargs["key"].shape[0] == 3
 
 
+def test_pcp_kv_sharing_skips_gather_and_cache_write(fa3):
+    impl = fa3.AscendFlashAttentionImpl(
+        4, 128, 0.1, num_kv_heads=1, kv_sharing_target_layer_name="model.layers.0.self_attn.attn"
+    )
+    impl.vllm_config = NS(
+        cache_config=NS(kv_cache_layout="LBNHC", get_resolved_kv_cache_layout=lambda: NS(name="LBNHC")),
+        parallel_config=NS(pcp_shard_decode_requests=False),
+    )
+    query = torch.ones(4, 4, 128, dtype=torch.bfloat16)
+    cache = torch.zeros(2, 1, 128, 1, 128, dtype=torch.bfloat16)
+    metadata = NS(
+        pcp_partitioned=True,
+        num_actual_tokens=4,
+        num_input_tokens=4,
+        num_decode_tokens=0,
+        slot_mapping=torch.arange(4),
+        seq_lens=torch.tensor([4]),
+        block_tables=torch.tensor([[0]]),
+        query_start_loc=torch.tensor([0, 4]),
+        max_query_len=4,
+        causal=True,
+        scheduler_metadata={(4, 1, 128, torch.bfloat16, 0.1, 0.0, None): torch.tensor([1])},
+    )
+    fa3.flash_attn_with_kvcache.return_value = query
+    layer = NS(layer_name="model.layers.10.self_attn.attn", _k_scale_float=1.0, _v_scale_float=1.0)
+    out = torch.empty_like(query)
+
+    assert impl.forward(layer, query, query[:, :1], query[:, :1], cache, metadata, out) is out
+    fa3._gather_prefill_cache_inputs.assert_not_called()
+    fa3.DeviceOperator.reshape_and_cache.assert_not_called()
+    fa3.notify_kv_cache_written.assert_not_called()
+    fa3.flash_attn_with_kvcache.assert_called_once()
+    assert torch.equal(out, query)
+
+
 def test_cache_write_precedes_attention_and_transfer_completion(fa3):
     events = []
     fa3.DeviceOperator.reshape_and_cache.side_effect = lambda **kw: events.append("cache")

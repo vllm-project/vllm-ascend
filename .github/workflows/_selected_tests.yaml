@@ -389,6 +389,16 @@ jobs:
             "flash-attn-npu===0.6.0.post2+npu910cann93torch213torchnpu2130post1apiallabitrue"
           python3 -c "import flash_attn_npu_3"
 
+      - name: Install FlashAttention NPU for A5 Gemma 4 selected tests
+        if: ${{ matrix.group.npu_type == 'a5' && contains(matrix.group.tests, 'test_gemma4') }}
+        run: |
+          set -euo pipefail
+          # Pin the exact +npu950 wheel so uv neither builds the PyPI source distribution
+          # nor selects +npu910/+npuall by PEP 440 ordering.
+          uv pip install --no-deps --only-binary=flash-attn-npu \
+            "flash-attn-npu===0.6.0.post2+npu950cann93torch213torchnpu2130post1apiallabitrue"
+          python3 -c "import flash_attn_npu_3"
+
       - name: Install FlashInfer Ascend for A5 selected tests
         if: ${{ matrix.group.npu_type == 'a5' }}
         run: uv pip install --no-deps flashinfer-ascend-a5==0.1.0.dev20261223
