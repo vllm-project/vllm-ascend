@@ -55,3 +55,19 @@ else:
     from vllm.distributed import pp_transport
 
     create_pp_transport = pp_transport.create_pp_transport
+
+    class HcclBroadcast(pp_transport.NcclBroadcast):
+        """Post receives before an HCCL synchronization can block the last stage."""
+
+        def can_defer_recv(self) -> bool:
+            return False
+
+
+def configure_sampled_broadcast(handler: "PPHandler", pp_size: int) -> None:
+    # The single empty step at the end of warmup cannot drain a deeper
+    # pipeline. Keep PPHandler's FIFO and consume samples at the usual step.
+    if pp_size <= 2 or vllm_version_is("0.35.0"):
+        return
+    sampled = handler.broadcasts["sampled"]
+    if isinstance(sampled, pp_transport.NcclBroadcast) and hasattr(sampled, "can_defer_recv"):
+        handler.broadcasts["sampled"] = HcclBroadcast(handler.broadcast_specs["sampled"], handler.device)

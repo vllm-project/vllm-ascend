@@ -94,7 +94,8 @@ def get_glm54_kv_cache_groups(
             window.append(name)
         else:
             raise ValueError(f"Unexpected GLM-5.4 cache role: {name}")
-    if not main or not window:
+    # A stage before or after the loop may have no sliding-window layers.
+    if not main or (not window and vllm_config.parallel_config.pipeline_parallel_size == 1):
         raise ValueError("Unexpected GLM-5.4 cache roles")
     if len({spec.block_size for spec in specs.values()}) != 1:
         raise ValueError("GLM-5.4 cache owners must share one logical block size")

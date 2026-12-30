@@ -269,8 +269,8 @@ def validate_glm54_config(vllm_config):
     config = getattr(model, "hf_text_config", model.hf_config)
     layout = _validate_loop_config(config)
     parallel = vllm_config.parallel_config
-    if parallel.pipeline_parallel_size != 1:
-        raise ValueError("GLM-5.4 currently requires PP=1")
+    if parallel.pipeline_parallel_size > layout.cycles + 2:
+        raise ValueError("GLM-5.4 PP stages must fit the execution regions")
     if config.num_attention_heads % parallel.tensor_parallel_size:
         raise ValueError("GLM-5.4 attention heads must be divisible by TP size")
     if not model.enforce_eager and vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
@@ -296,6 +296,9 @@ def validate_glm54_config(vllm_config):
     # Core infers HiSparseConfig from a local connector after the model hook.
     local_hisparse = transfer is not None and transfer.has_connector("HiSparseConnector")
     if local_hisparse or is_hisparse_enabled(vllm_config):
+        # The relay carries device KV and Top-K, without the HiSparse page mappings.
+        if parallel.pipeline_parallel_size != 1:
+            raise ValueError("GLM-5.4 local HiSparse requires PP=1")
         if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
             raise ValueError("GLM-5.4 local HiSparse requires PCP=1 and DCP=1")
         if transfer is not None and not transfer.has_connector("HiSparseConnector"):

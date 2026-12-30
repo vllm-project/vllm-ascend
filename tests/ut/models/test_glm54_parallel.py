@@ -63,13 +63,17 @@ def test_dp8_allows_decode_context_parallelism_with_expert_parallel():
     assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
 
 
-@pytest.mark.parametrize(("tp", "pcp", "dcp"), [(1, 8, 1), (2, 2, 2)])
-def test_pcp_dp2_config_allows_sfa_topologies(tp, pcp, dcp):
+@pytest.mark.parametrize(
+    ("tp", "pcp", "dcp", "dp", "pp"),
+    [(1, 8, 1, 2, 1), (2, 2, 2, 2, 1), (1, 8, 1, 1, 4), (1, 16, 1, 1, 2)],
+)
+def test_pcp_config_allows_sfa_topologies(tp, pcp, dcp, dp, pp):
     value = config()
     value.parallel_config.tensor_parallel_size = tp
     value.parallel_config.prefill_context_parallel_size = pcp
     value.parallel_config.decode_context_parallel_size = dcp
-    value.parallel_config.data_parallel_size = 2
+    value.parallel_config.data_parallel_size = dp
+    value.parallel_config.pipeline_parallel_size = pp
     assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
 
 

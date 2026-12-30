@@ -101,7 +101,7 @@ def test_unsupported_execution_is_rejected(field):
     if field == "enforce_eager":
         value.model_config.enforce_eager = False
     elif field == "pp":
-        value.parallel_config.pipeline_parallel_size = 2
+        value.parallel_config.pipeline_parallel_size = 5
     elif field == "tp_heads":
         value.parallel_config.tensor_parallel_size = 3
     elif field == "quant":
@@ -116,7 +116,7 @@ def test_unsupported_execution_is_rejected(field):
         value.parallel_config.enable_dbo = True
     else:
         value.model_config.dtype = torch.float16
-    with pytest.raises(ValueError, match="PP=1" if field == "pp" else None):
+    with pytest.raises(ValueError, match="PP stages" if field == "pp" else None):
         validate_glm54_config(value)
 
 
@@ -845,6 +845,7 @@ def test_loop_reuses_layers_materializes_residuals_and_clears_step_state(fail_se
     model = Glm54Model.__new__(Glm54Model)
     nn.Module.__init__(model)
     model.loop_layout = Glm54Layout(2, 2, 2, 6)
+    model.start_layer = 0
     model.end_layer = 8
     metadata, _ = make_metadata(3)
     original = {"layer": metadata}
@@ -900,6 +901,7 @@ def test_cycle_input_is_preserved_when_decoder_updates_its_input_in_place():
     model.rope_frequency = model.rope_axes = None
     model.rope_layer_names = ()
     model.loop_layout = Glm54Layout(0, 1, 2, 1)
+    model.start_layer = 0
     model.end_layer = 2
 
     class Layer(nn.Module):

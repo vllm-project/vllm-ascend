@@ -1,0 +1,9 @@
+pr: 28293
+entries:
+  - category: feature
+    text: >-
+      For GLM-5.4 text generation in eager mode, set `--pipeline-parallel-size 2`
+      with `VLLM_PP_LAYER_PARTITION=54,52` or use four stages with `26,28,28,24`.
+      Both layouts duplicate the loop weights and main KV cache.
+      With two 16-device A3 hosts, you can combine two stages with
+      `--prefill-context-parallel-size 16` and `--decode-context-parallel-size 1`.

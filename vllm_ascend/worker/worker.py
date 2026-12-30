@@ -37,7 +37,12 @@ from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.config.profiler import validate_profile_prefix
-from vllm.distributed import ensure_model_parallel_initialized, get_pcp_group, init_distributed_environment
+from vllm.distributed import (
+    ensure_model_parallel_initialized,
+    get_pcp_group,
+    init_distributed_environment,
+    pp_transport,
+)
 from vllm.distributed.ec_transfer import (
     ensure_ec_transfer_initialized,
     get_ec_transfer,
@@ -902,7 +907,17 @@ class NPUWorker(GPUWorker):
         parallel_config = self.vllm_config.parallel_config
         assert parallel_config.distributed_executor_backend != ("external_launcher") and not get_pp_group().is_last_rank
         assert self._pp_transport is not None
-        self._pp_transport.send(output.tensors, get_pp_group())
+        if (
+            parallel_config.prefill_context_parallel_size > 1
+            and isinstance(self._pp_transport, getattr(pp_transport, "NcclTransport", ()))
+            and not any(t.numel() for t in output.tensors.values())
+        ):
+            # An empty PCP shard sends only the Gloo header. There is no
+            # device work handle to keep it alive until the next PP step.
+            pp_transport.check_intermediate_tensors(output.tensors, self._pp_transport.send_specs)
+            get_pp_group().send_tensor_dict(output.tensors)
+        else:
+            self._pp_transport.send(output.tensors, get_pp_group())
 
         # Model Runner V2 has no kv_connector_output to propagate from
         # non-last PP ranks.

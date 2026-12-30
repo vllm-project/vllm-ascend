@@ -106,6 +106,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     init_sparse_kv_offload_manager,
     make_d2h_plan_launch_hook,
 )
+from vllm_ascend.distributed.pp_transport import configure_sampled_broadcast
 from vllm_ascend.distributed.pp_transport.pp_util import resolve_spec_pp_support
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
@@ -259,6 +260,9 @@ class NPUModelRunner(GPUModelRunner):
                 for broadcast in broadcasts.values():
                     broadcast.group = broadcast_group  # type: ignore[attr-defined]
                 torch.distributed.destroy_process_group(old_broadcast_group)
+        elif self.use_pp:
+            assert self.pp_handler is not None
+            configure_sampled_broadcast(self.pp_handler, vllm_config.parallel_config.pipeline_parallel_size)
         # These FIA models need post-rejection host counts on every PP stage.
         # TODO: Remove this extra PP sync when FIA and its metadata builders
         # use device lengths instead of exact CPU lengths.

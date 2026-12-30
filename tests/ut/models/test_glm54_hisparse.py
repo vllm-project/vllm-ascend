@@ -276,6 +276,22 @@ def test_hisparse_first_build_defers_mrope(monkeypatch, dtype, indexer):
     assert result.cos.shape[0] == 4
 
 
+@pytest.mark.parametrize("inferred", [False, True])
+@pytest.mark.parametrize(("pp", "pcp"), [(2, 1), (1, 16), (2, 16)])
+def test_hisparse_requires_local_loop_state(pp, pcp, inferred):
+    value = config()
+    value.cache_config.cache_dtype = "fp8"
+    value.parallel_config.pipeline_parallel_size = pp
+    value.parallel_config.prefill_context_parallel_size = pcp
+    validate_glm54_config(value)
+    if inferred:
+        value.kv_transfer_config = KVTransferConfig(kv_connector="HiSparseConnector", kv_role="kv_both")
+    else:
+        value.attention_config = NS(hisparse_config=NS())
+    with pytest.raises(ValueError, match="HiSparse requires PP=1" if pp > 1 else "HiSparse requires PCP=1"):
+        validate_glm54_config(value)
+
+
 def test_local_hisparse_connector_before_core_infers_config():
     value = config()
     value.cache_config.cache_dtype = "int8"
