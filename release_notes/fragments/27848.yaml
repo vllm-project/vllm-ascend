@@ -1,0 +1,7 @@
+pr: 27848
+entries:
+  - category: bugfix
+    text: >-
+      Fixed garbled output from Qwen4-35B-A3B (BF16) in eager mode (without
+      cudagraph capture). The model now generates correct tokens without
+      requiring cudagraph_mode=FULL_DECODE_ONLY as a workaround.

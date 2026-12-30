@@ -11,13 +11,10 @@ from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
-from vllm.config.compilation import CUDAGraphMode
-from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.model_executor.utils import refill_derived
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
-from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
@@ -34,24 +31,7 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
 )
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
-
-def _in_aclgraph_capture_or_warmup() -> bool:
-    """Return True during ACLGraph warmup/capture, False in plain eager steps.
-
-    Warmup runs immediately before NPUGraph.capture_begin() execute under
-    cudagraph_runtime_mode != NONE so Triton kernels JIT-compile outside stream
-    capture, while eager prefill / eager MTP runs keep cudagraph_runtime_mode == NONE.
-    """
-    if _ACTIVE_GRAPH.get() is not None:
-        return True
-    if is_forward_context_available() and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE:
-        return True
-    npu = getattr(torch, "npu", None)
-    is_capturing = getattr(npu, "is_current_stream_capturing", None)
-    return bool(callable(is_capturing) and is_capturing())
-
-
-# Keep the graph-only decomposition within the established Decode/MTP tuning
+# Keep the decomposed Triton path within the established Decode/MTP tuning
 # range. Larger Prefill batches use the stock TextGatedResidual implementation;
 # this is a rollout/performance boundary, not a kernel shape restriction.
 _HC_DECOMPOSED_MAX_ROWS = 256
@@ -64,15 +44,6 @@ _HC_SEGMENTED_NORM_MIN_ROWS = 80
 @lru_cache(maxsize=1)
 def _textgr_decomposed_nz_supported() -> bool:
     return get_ascend_device_type() in {AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5}
-
-
-def _hc_decomposed_scope_active() -> bool:
-    # Dynamo traces the graph implementation, not the host capture lifecycle.
-    # The caller already checks shape, dtype and prepared NZ weights. Keep the
-    # decomposed implementation traceable without reading host ContextVars.
-    if torch.compiler.is_compiling():
-        return True
-    return _in_aclgraph_capture_or_warmup()
 
 
 def _textgr_decomposed_mix(
@@ -218,7 +189,6 @@ class AscendTextGatedResidual(GatedResidual):
             and hidden_states.shape[1] == self.hyper_hidden_size
             and 0 < hidden_states.shape[0] <= _HC_DECOMPOSED_MAX_ROWS
             and hidden_states.stride(-1) == 1
-            and _hc_decomposed_scope_active()
         )
 
     def mix_textgr_decomposed(

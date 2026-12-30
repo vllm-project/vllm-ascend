@@ -109,9 +109,8 @@ def test_nz_combine_and_mix_graph(rows, norm, nz_enabled):
     x = torch.randn(rows, 10240, device="npu", dtype=torch.bfloat16)
     block = torch.randn(rows, 2560, device="npu", dtype=x.dtype)
     injection = torch.rand(rows, 4, device="npu", dtype=x.dtype) * 2
-    # Warm the real NZ kernels before capture. Let capture select the path itself.
-    with patch.object(hc_fused, "_hc_decomposed_scope_active", return_value=True):
-        module.combine_and_mix(x, block, injection)
+    # Warm the real NZ kernels before capture.
+    module.combine_and_mix(x, block, injection)
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     with patch.object(hc_fused, norm, wraps=getattr(hc_fused, norm)) as selected:
