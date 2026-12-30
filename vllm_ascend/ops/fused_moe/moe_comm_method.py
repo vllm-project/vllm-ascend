@@ -27,6 +27,7 @@ from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_ma
 
 from vllm_ascend.ascend_config import (
     get_ascend_config,
+    is_deepgemm_mega_moe_full_fp4_enabled,
     is_deepgemm_mega_moe_requested,
     is_mega_moe_supported,
     is_optimized_deepgemm_mega_moe_requested,
@@ -54,7 +55,11 @@ from vllm_ascend.ops.fused_moe.token_dispatcher import (
     TokenDispatcherWithAllGather,
     TokenDispatcherWithMC2,
 )
-from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.quantization.quant_type import (
+    DEEPGEMM_MEGA_MOE_MMA_TYPES,
+    DEEPGEMM_MEGA_MOE_SUPPORTED_MMA_TYPES,
+    QuantType,
+)
 
 _MoECommMethods: dict[tuple[MoECommType | None, tuple[int, ...]], MoECommMethod] = {}
 
@@ -77,14 +82,32 @@ def get_moe_comm_method(
 def setup_moe_comm_method(
     moe_config, quant_type=QuantType.NONE, *, packed_weights: DeepGemmPackedWeights | None = None
 ):
-    moe_config.deepgemm_packed_weights = packed_weights
+    supported_mma_types = DEEPGEMM_MEGA_MOE_SUPPORTED_MMA_TYPES.get(quant_type, ())
+    matched_packed_weights = (
+        packed_weights if packed_weights is not None and packed_weights.mma_type in supported_mma_types else None
+    )
+    if (
+        matched_packed_weights is not None
+        and quant_type == QuantType.W4A4MXFP
+        and matched_packed_weights.mma_type == "fp4xfp4"
+        and is_deepgemm_mega_moe_full_fp4_enabled()
+    ):
+        matched_packed_weights = DeepGemmPackedWeights(
+            num_shared_experts=matched_packed_weights.num_shared_experts,
+            mma_type="fp4xfp4_full",
+        )
+    moe_config.deepgemm_packed_weights = matched_packed_weights
     # The weight loader and the model's communication snapshot must agree per layer.
+    # POD (`deep_gemm_mega_moe_opt`) targets W4A8 checkpoints via `deep_gemm_pod`
+    # and must not accept W8A8 or native W4A4 checkpoints.
+    is_supported_quant = quant_type == QuantType.W4A8MXFP or (
+        quant_type in DEEPGEMM_MEGA_MOE_MMA_TYPES and not is_optimized_deepgemm_mega_moe_requested()
+    )
     moe_config.deepgemm_mega_moe = (
         moe_config.ep_size > 1
-        and quant_type in (QuantType.W4A8MXFP, QuantType.W8A8MXFP)
-        and packed_weights is not None
+        and matched_packed_weights is not None
         and is_deepgemm_mega_moe_requested()
-        and not (is_optimized_deepgemm_mega_moe_requested() and packed_weights.mma_type != "fp8xfp4")
+        and is_supported_quant
         and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)
         and deepgemm_device_supported(moe_config.ep_group)
     )

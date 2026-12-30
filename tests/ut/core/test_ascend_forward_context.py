@@ -938,3 +938,34 @@ def test_prefill_mc2_capacity_keeps_per_rank_operator_limit(monkeypatch, fused, 
     config.speculative_config = None
     afc.set_mc2_tokens_capacity(config, 500, 1)
     assert afc.get_mc2_tokens_capacity() == expected
+
+
+@pytest.mark.parametrize(
+    ("recorded_deepgemm", "expected"),
+    [
+        (True, MoECommType.FUSED_MC2),
+        (False, MoECommType.ALLTOALL),
+    ],
+)
+def test_select_draft_moe_comm_routes_w4a4_follows_recorded_deepgemm_setup(monkeypatch, recorded_deepgemm, expected):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A5,
+        capacity=128,
+        ep_world_size=8,
+        deepgemm_mega_moe=True,
+    )
+    config = _make_vllm_config(world_size=8, top_k_experts=4)
+    draft_model_config = SimpleNamespace(
+        hf_text_config=config.model_config.hf_text_config,
+        draft_moe_quant_types={"draft.layer0": QuantType.W4A4MXFP},
+    )
+    config.speculative_config = SimpleNamespace(draft_model_config=draft_model_config)
+    monkeypatch.setattr(afc, "get_mrv2_draft_routing_config", lambda: SimpleNamespace(model_config=draft_model_config))
+    monkeypatch.setattr(afc, "is_deepgemm_mega_moe_requested", lambda _cfg=None: True)
+    monkeypatch.setattr(afc, "is_drafter_moe_model", lambda _cfg: True)
+    afc.record_deepgemm_moe_layer("draft.layer0", recorded_deepgemm)
+
+    route, overrides = afc.select_draft_moe_comm_routes(256, config)
+    assert route is expected
+    assert overrides == {}

@@ -152,6 +152,23 @@ def is_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> boo
     )
 
 
+def is_deepgemm_mega_moe_full_fp4_enabled(vllm_config: VllmConfig | None = None) -> bool:
+    """Return True when full-FP4 DeepGEMM MegaMoE (fp4xfp4_full) is opted in."""
+    if _ASCEND_CONFIG is not None and _is_ascend_config_initialized(_ASCEND_CONFIG):
+        return bool(_ASCEND_CONFIG.deepgemm_mega_moe_full_fp4)
+    if vllm_config is None:
+        from vllm.config import get_current_vllm_config_or_none
+
+        vllm_config = get_current_vllm_config_or_none() or _INIT_VLLM_CONFIG
+    additional_config = getattr(vllm_config, "additional_config", None)
+    if isinstance(additional_config, dict) and "deepgemm_mega_moe_full_fp4" in additional_config:
+        return validate_additional_config_bool(
+            additional_config["deepgemm_mega_moe_full_fp4"],
+            "additional_config.deepgemm_mega_moe_full_fp4",
+        )
+    return False
+
+
 def is_mega_moe_supported() -> bool:
     """Whether the megamoe op is available at runtime.
 
@@ -783,6 +800,7 @@ class AscendConfig:
             "mix_placement": false,
             "pa_shape_list": [],
             "mega_moe_max_tokens": 0,
+            "deepgemm_mega_moe_full_fp4": false,
             "ascend_log_path": "~/ascend/log/vllm_ascend",
             "enable_fused_mc2": 0,
             "enable_mlapo": true,
@@ -936,6 +954,13 @@ class AscendConfig:
     # Plain MC2 (enable_fused_mc2=1): the same value is passed as
     # dispatch_ffn_combine's max_output_size; 0 falls back to 65536 there.
     mega_moe_max_tokens: int = 0
+    # Opt in to full-FP4 DeepGEMM MegaMoE (`fp4xfp4_full`), which quantizes
+    # routed SwiGLU outputs to MXFP4 and runs native FP4xFP4 for routed
+    # Linear2 in addition to Linear1. Applies only to native W4A4MXFP models
+    # on the standard `deep_gemm_mega_moe` backend; default False keeps the
+    # hybrid `fp4xfp4` path (FP8 SwiGLU output, AIV-dequantized MXFP8xMXFP8
+    # Linear2).
+    deepgemm_mega_moe_full_fp4: bool = False
     # Deprecated: `ascend_log_path` will be removed in a future release.
     # Use `ascend_log_config` with `config_enabled=True` instead.
     ascend_log_path: str = dataclasses.field(default_factory=lambda: _DEFAULT_ASCEND_LOG_PATH)

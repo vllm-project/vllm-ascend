@@ -49,3 +49,17 @@ A5_SUPPORT_MEGA_MOE_QUANT_TYPES = frozenset(
         QuantType.W8A8MXFP,
     }
 )
+
+# Default mapping from MoE quantization type to DeepGEMM MegaMoE MMA mode.
+DEEPGEMM_MEGA_MOE_MMA_TYPES: dict[QuantType, str] = {
+    QuantType.W4A8MXFP: "fp8xfp4",
+    QuantType.W8A8MXFP: "fp8xfp8",
+    QuantType.W4A4MXFP: "fp4xfp4",
+}
+
+# All MMA modes supported by DeepGEMM MegaMoE per MoE quantization type.
+DEEPGEMM_MEGA_MOE_SUPPORTED_MMA_TYPES: dict[QuantType, tuple[str, ...]] = {
+    QuantType.W4A8MXFP: ("fp8xfp4",),
+    QuantType.W8A8MXFP: ("fp8xfp8",),
+    QuantType.W4A4MXFP: ("fp4xfp4", "fp4xfp4_full"),
+}
