@@ -1,0 +1,6 @@
+pr: 29148
+entries:
+  - category: bugfix
+    text: >-
+      Stabilized HC Pre K reduction ordering on Ascend A3 when deterministic
+      level 3 is enabled.
