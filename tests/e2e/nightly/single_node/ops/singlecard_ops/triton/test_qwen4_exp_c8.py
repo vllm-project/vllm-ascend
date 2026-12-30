@@ -120,6 +120,32 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
     expected = (keys.float() / scale).round().to(torch.int8)
     torch.testing.assert_close(kc_tok[1].cpu(), expected, rtol=0, atol=0)
 
+    # 2b. PCP deferred restore_idx (source_row_map) INT8 KV write with padding and negative slot
+    perm = torch.randperm(512, device="npu", dtype=torch.int64)
+    padded_k = torch.cat((k_in, torch.zeros(16, heads, dim, dtype=k_in.dtype, device="npu")), dim=0)
+    padded_v = torch.cat((v_in, torch.zeros(16, heads, dim, dtype=v_in.dtype, device="npu")), dim=0)
+    mapped_slots = kv_slots.clone()
+    mapped_slots[-1] = -1
+    kc_map, vc_map, ks_map = create_cache_component_views(
+        torch.zeros(4 * pitch, dtype=torch.uint8, device="npu"),
+        shapes,
+        dtypes,
+        block_stride=pitch,
+    )
+    kc_ref, vc_ref, ks_ref = create_cache_component_views(
+        torch.zeros(4 * pitch, dtype=torch.uint8, device="npu"),
+        shapes,
+        dtypes,
+        block_stride=pitch,
+    )
+    store_qsa_c8_kv_rows(kc_map, vc_map, ks_map, mapped_slots, padded_k, padded_v, v_scale, source_row_map=perm)
+    store_qsa_c8_kv_rows(
+        kc_ref, vc_ref, ks_ref, mapped_slots, padded_k.index_select(0, perm), padded_v.index_select(0, perm), v_scale
+    )
+    assert torch.equal(kc_map.cpu(), kc_ref.cpu())
+    assert torch.equal(vc_map.cpu(), vc_ref.cpu())
+    assert torch.equal(ks_map.cpu(), ks_ref.cpu())
+
     idx_cache = torch.zeros(4, 32, 1, 132, dtype=torch.int8, device="npu")
     idx_in = keys[:, :1, :128].contiguous()
     idx_expected, _ = quantize_qsa_rows(idx_in)
