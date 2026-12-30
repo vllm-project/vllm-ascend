@@ -149,7 +149,7 @@ NPU for follower layers. You can use cross-node KV transfer without enabling it.
   2 MiB pages plus headroom for other users.
 - **CANN and HComm.** For small-row bandwidth, use a build with the
   [HComm multi-channel URMA fix](https://gitcode.com/cann/hcomm/pull/7934).
-  We tested CANN `9.3.0.P035` and `9.3.0.P036` with `MF_HYBM_URMA_CHANNEL_NUM=6`.
+  We tested CANN `9.3.0.P035` and `9.3.0.P036`.
 - **MemFabric.** Use the paired `memfabric-hybrid` and `memcache-hybrid`
   versions pinned by your vLLM Ascend revision. Run `mfcli kernel info` to
   check the AICPU kernel. For UBoE, see the [P/D requirements](#prefill-and-decode-disaggregation).
@@ -168,6 +168,19 @@ For main-to-main testing, use the vLLM Core revision in
 `.github/vllm-main-verified.commit`. If FULL capture fails with
 `NPU graphs must be captured on a non-default stream`, check for a
 mismatched Core installation, as observed with vLLM 0.35.0.
+
+**Set the URMA channel count before startup.** To match our A5 tests, set
+six channels in each worker container before starting vLLM or MemCache.
+
+```bash
+export MF_HYBM_URMA_CHANNEL_NUM=6
+```
+
+MemFabric defaults to one channel per peer, which can limit prefetch bandwidth
+for 656-byte rows. Setting `enable_hisparse_urma_prefetch` to `true` does not
+change the channel count. This environment variable also affects other URMA
+transfers in the same process. For P/D over `device_urma`, set the same count
+on both Prefill and Decode.
 
 **Enable local prefetch.** Add the JSON boolean alongside `host_pool_gib`
 in the existing `HiSparseConnector` in `--kv-transfer-config`. Use only
