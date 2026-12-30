@@ -2481,8 +2481,8 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         lifecycle = MagicMock()
         worker.kv_send_thread = lifecycle.sender
         worker.kv_recv_thread = lifecycle.receiver
-        worker.kv_send_thread.is_alive.return_value = True
-        worker.kv_recv_thread.is_alive.return_value = True
+        worker.kv_send_thread.is_alive.side_effect = [True, False]
+        worker.kv_recv_thread.is_alive.side_effect = [True, False]
         worker.m_store = lifecycle.store
         worker.m_store.batch_remove_lease.return_value = 0
         worker._step_load_keys.add("key")
@@ -2497,13 +2497,79 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
                 call.sender.stop(),
                 call.receiver.stop(),
                 call.sender.is_alive(),
-                call.sender.join(),
+                call.sender.join(ANY),
+                call.sender.is_alive(),
                 call.receiver.is_alive(),
-                call.receiver.join(),
+                call.receiver.join(ANY),
+                call.receiver.is_alive(),
                 call.store.batch_remove_lease(["key"]),
                 call.store.close(),
             ],
         )
+
+    def test_worker_shutdown_stops_and_joins_before_store_close(self):
+        worker = make_worker(self, extra_config={"backend": "mooncake"})
+        lifecycle = MagicMock()
+        worker.kv_send_thread = lifecycle.sender
+        worker.kv_recv_thread = lifecycle.receiver
+        worker.kv_send_thread.is_alive.side_effect = [True, False]
+        worker.kv_recv_thread.is_alive.side_effect = [True, False]
+        worker.m_store = lifecycle.store
+        worker.shared_pool = None
+        worker._closed = False
+
+        worker.shutdown()
+        worker.shutdown()
+
+        self.assertTrue(worker._closed)
+        self.assertEqual(
+            lifecycle.mock_calls,
+            [
+                call.sender.stop(),
+                call.receiver.stop(),
+                call.sender.is_alive(),
+                call.sender.join(ANY),
+                call.sender.is_alive(),
+                call.receiver.is_alive(),
+                call.receiver.join(ANY),
+                call.receiver.is_alive(),
+                call.store.close(),
+            ],
+        )
+
+    def test_worker_shutdown_fails_closed_when_transfer_thread_stuck(self):
+        worker = make_worker(self, extra_config={"backend": "mooncake"})
+        lifecycle = MagicMock()
+        worker.kv_send_thread = lifecycle.sender
+        worker.kv_recv_thread = lifecycle.receiver
+        worker.kv_send_thread.is_alive.return_value = True
+        worker.kv_recv_thread.is_alive.return_value = True
+        worker.m_store = lifecycle.store
+        worker.shared_pool = None
+        worker._closed = False
+
+        with self.assertRaisesRegex(RuntimeError, "did not stop"):
+            worker.shutdown()
+
+        lifecycle.store.close.assert_not_called()
+        self.assertFalse(worker._closed)
+
+    def test_worker_shutdown_propagates_close_failure_and_allows_retry(self):
+        worker = make_worker(self, extra_config={"backend": "mooncake"})
+        worker.kv_send_thread = None
+        worker.kv_recv_thread = None
+        worker.shared_pool = None
+        worker.m_store = MagicMock()
+        worker.m_store.close.side_effect = [RuntimeError("native close failed"), None]
+        worker._closed = False
+
+        with self.assertRaisesRegex(RuntimeError, "native close failed"):
+            worker.shutdown()
+        self.assertFalse(worker._closed)
+
+        worker.shutdown()
+        self.assertTrue(worker._closed)
+        self.assertEqual(worker.m_store.close.call_count, 2)
 
     def test_start_load_kv_sync(self):
         load_spec = LoadSpec(vllm_cached_tokens=0, kvpool_cached_tokens=16, can_load=True, token_len=16)

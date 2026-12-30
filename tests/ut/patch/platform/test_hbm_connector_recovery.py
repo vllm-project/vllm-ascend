@@ -44,14 +44,17 @@ def test_pool_closes_store_only_after_transfers_exit(alive):
     transfer.stop.assert_called_once()
 
 
-def test_normal_shutdown_does_not_native_close_mooncake_store():
+def test_normal_shutdown_close_is_driver_gated():
     backend_tree = ast.parse((ROOT / BACKEND).read_text())
     backend = next(
         node for node in backend_tree.body if isinstance(node, ast.ClassDef) and node.name == "MooncakeBackend"
     )
-    backend_methods = {node.name for node in backend.body if isinstance(node, ast.FunctionDef)}
+    backend_methods = {node.name: node for node in backend.body if isinstance(node, ast.FunctionDef)}
     assert "release_for_recovery" in backend_methods
-    assert "close" not in backend_methods
+    close_src = ast.unparse(backend_methods["close"])
+    assert "_normal_close_supported" in close_src
+    assert "_release_store" in close_src
+    assert "_release_store" in ast.unparse(backend_methods["release_for_recovery"])
 
     base_tree = ast.parse((ROOT / BASE).read_text())
     base = next(node for node in base_tree.body if isinstance(node, ast.ClassDef) and node.name == "Backend")
@@ -63,6 +66,8 @@ def test_normal_shutdown_does_not_native_close_mooncake_store():
 
 def test_pool_close_releases_shared_engine_and_rebinds():
     release = load_method(BACKEND, "MooncakeBackend", "release_for_recovery")
+    release_store = load_method(BACKEND, "MooncakeBackend", "_release_store")
+    release_store_locked = load_method(BACKEND, "MooncakeBackend", "_release_store_locked")
     release_pool = load_method(SENTINEL, None, "_release_pool_transfers")
     restore_pool = load_method(SENTINEL, None, "_restore_pool_transfers")
     release_pool.__globals__["time"] = time
@@ -75,6 +80,8 @@ def test_pool_close_releases_shared_engine_and_rebinds():
     )
     calls.store.close.return_value = None
     backend.release_for_recovery = lambda: release(backend)
+    backend._release_store = lambda: release_store(backend)
+    backend._release_store_locked = lambda: release_store_locked(backend)
     manager = calls.manager
     manager.initialization_args = ("host", None)
     manager.release_engine_and_registrations.return_value = [(100, 20)]

@@ -1129,7 +1129,9 @@ class TestMooncakeBackendMethods(unittest.TestCase):
 
     def test_close_mixed_store_keeps_process_exit_cleanup(self):
         backend, store = self._registered_mixed_backend()
-        backend.close()
+        # Older/unknown drivers keep the #25677 process-exit reclaim.
+        with patch.object(mooncake_module, "_normal_close_supported", return_value=False):
+            backend.close()
         self.assertIs(backend.store, store)
         self.assertEqual(store.method_calls, [])
 
@@ -1138,7 +1140,8 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         backend._use_store_independent_te = True
         backend.store.register_buffer.return_value = 0
         backend.register_buffer([BufferDescriptor(address=100, size_bytes=8)])
-        backend.close()
+        with patch.object(mooncake_module, "_normal_close_supported", return_value=False):
+            backend.close()
         backend.store.unregister_buffer.assert_not_called()
         backend.store.close.assert_not_called()
 
@@ -1173,8 +1176,120 @@ class TestMooncakeBackendMethods(unittest.TestCase):
     def test_close_mixed_store_after_recovery_release(self):
         backend, store = self._registered_mixed_backend()
         backend.release_for_recovery()
-        backend.close()
+        with patch.object(mooncake_module, "_normal_close_supported", return_value=True):
+            backend.close()
         store.close.assert_called_once_with()
+
+    def test_close_releases_store_on_supported_driver(self):
+        backend, store = self._registered_mixed_backend()
+        with patch.object(mooncake_module, "_normal_close_supported", return_value=True):
+            backend.close()
+        store.close.assert_called_once_with()
+        self.assertIsNone(backend.store)
+        self.assertFalse(backend._store_initialized)
+        self.assertFalse(backend._uses_global_te)
+        self.assertEqual(backend._registered_regions, {})
+        self.assertEqual(backend._released_regions, set())
+
+    def test_close_is_idempotent_on_supported_driver(self):
+        backend, store = self._registered_mixed_backend()
+        with patch.object(mooncake_module, "_normal_close_supported", return_value=True):
+            backend.close()
+            backend.close()
+        store.close.assert_called_once_with()
+        self.assertIsNone(backend.store)
+
+    def test_close_uninitialized_store_is_safe(self):
+        backend = self._make_backend()
+        backend.store = None
+        backend._store_initialized = False
+        with patch.object(mooncake_module, "_normal_close_supported", return_value=True):
+            backend.close()
+            backend.close()
+        self.assertIsNone(backend.store)
+
+    def test_close_propagates_native_failure_and_keeps_ownership(self):
+        backend, store = self._registered_mixed_backend()
+        store.close.side_effect = [-1, 0]
+        with patch.object(mooncake_module, "_normal_close_supported", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "store close failed"):
+                backend.close()
+            self.assertIs(backend.store, store)
+            backend.close()
+        self.assertEqual(store.close.call_count, 2)
+        self.assertIsNone(backend.store)
+
+    def test_close_exception_keeps_ownership_for_retry(self):
+        backend, store = self._registered_mixed_backend()
+        store.close.side_effect = [RuntimeError("native teardown failed"), 0]
+        with patch.object(mooncake_module, "_normal_close_supported", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "native teardown failed"):
+                backend.close()
+            self.assertIs(backend.store, store)
+            backend.close()
+        self.assertIsNone(backend.store)
+
+    def test_close_overlapping_attempts_release_once(self):
+        backend, store = self._registered_mixed_backend()
+        backend._store_init_lock = threading.Lock()
+        started = threading.Event()
+        release = threading.Event()
+        errors = []
+
+        def slow_close():
+            started.set()
+            release.wait(5)
+            return 0
+
+        def call_close():
+            try:
+                backend.close()
+            except Exception as exc:  # pragma: no cover - failure path
+                errors.append(exc)
+
+        store.close.side_effect = slow_close
+        with patch.object(mooncake_module, "_normal_close_supported", return_value=True):
+            first = threading.Thread(target=call_close)
+            first.start()
+            self.assertTrue(started.wait(5))
+            second = threading.Thread(target=call_close)
+            second.start()
+            release.set()
+            first.join(5)
+            second.join(5)
+        self.assertEqual(errors, [])
+        store.close.assert_called_once_with()
+        self.assertIsNone(backend.store)
+
+    def test_release_for_recovery_ignores_normal_close_gate(self):
+        backend, store = self._registered_mixed_backend()
+        with patch.object(mooncake_module, "_normal_close_supported", return_value=False):
+            backend.release_for_recovery()
+        store.close.assert_called_once_with()
+        self.assertIsNone(backend.store)
+
+    def test_normal_close_gate_requires_supported_hdk(self):
+        cases = [
+            ("26.0.rc1", False),
+            ("26.1.0", False),
+            ("26.2.rc1", True),
+            ("26.2.0", True),
+            ("26.3.rc1", True),
+        ]
+        for raw, expected in cases:
+            with self.subTest(version=raw), tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "version.info")
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(f"Version={raw}\n")
+                mooncake_module._hdk_version.cache_clear()
+                with patch.object(mooncake_module, "_HDK_VERSION_INFO_PATH", path):
+                    mooncake_module._hdk_version.cache_clear()
+                    self.assertEqual(mooncake_module._normal_close_supported(), expected)
+        mooncake_module._hdk_version.cache_clear()
+        with patch.object(mooncake_module, "_HDK_VERSION_INFO_PATH", "/nonexistent/version.info"):
+            mooncake_module._hdk_version.cache_clear()
+            self.assertFalse(mooncake_module._normal_close_supported())
+        mooncake_module._hdk_version.cache_clear()
 
     def test_mixed_store_transfers_original_addresses(self):
         backend, store = self._registered_mixed_backend()

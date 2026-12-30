@@ -1,0 +1,7 @@
+pr: 24507
+entries:
+  - category: bugfix
+    text: >-
+      Fixed worker processes crashing or hanging at shutdown after serving with
+      the AscendStore Mooncake backend on HDK 26.2.RC1 and later. Older drivers
+      keep the previous process-exit cleanup path.

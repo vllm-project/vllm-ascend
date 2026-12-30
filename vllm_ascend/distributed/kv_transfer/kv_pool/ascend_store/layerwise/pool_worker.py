@@ -512,12 +512,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def shutdown(self) -> None:
         if self._closed:
             return
-        threads = [thread for thread in (self.kv_send_thread, self.kv_recv_thread) if thread is not None]
-        for thread in threads:
-            thread.stop()
-        for thread in threads:
-            if thread.is_alive():
-                thread.join()
+        self._stop_transfer_threads()
         try:
             if self._step_load_keys:
                 result = self.m_store.batch_remove_lease(list(self._step_load_keys))
