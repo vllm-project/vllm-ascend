@@ -2590,6 +2590,13 @@ class TestTopLevelSwitchTypeValidation(TestBase):
             with self.assertRaisesRegex(ValueError, "requires a PD decode consumer"):
                 init_ascend_config(vc)
             vc.kv_transfer_config = KVTransferConfig(
+                kv_connector="DecodeBenchConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config=kv_extra,
+            )
+            config = init_ascend_config(vc)
+            self.assertTrue(config.enable_mxfp8_qbmm_nk_layout)
+            vc.kv_transfer_config = KVTransferConfig(
                 kv_connector="MooncakeConnectorV2",
                 kv_role="kv_consumer",
                 kv_connector_extra_config=kv_extra,

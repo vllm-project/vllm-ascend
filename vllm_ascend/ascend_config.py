@@ -1256,14 +1256,18 @@ class AscendConfig:
             )
         if self.enable_mxfp8_qbmm_nk_layout:
             kv_transfer_config = vc.kv_transfer_config
-            if (
-                kv_transfer_config is None
-                or not getattr(kv_transfer_config, "is_kv_consumer", False)
-                or getattr(kv_transfer_config, "is_kv_producer", False)
-            ):
+            is_decode_bench = getattr(kv_transfer_config, "kv_connector", None) == "DecodeBenchConnector"
+            is_decode_node = kv_transfer_config is not None and (
+                is_decode_bench
+                or (
+                    getattr(kv_transfer_config, "is_kv_consumer", False)
+                    and not getattr(kv_transfer_config, "is_kv_producer", False)
+                )
+            )
+            if not is_decode_node:
                 raise ValueError(
                     "enable_mxfp8_qbmm_nk_layout requires a PD decode consumer "
-                    "(kv_transfer_config.kv_role='kv_consumer')."
+                    "(kv_transfer_config.kv_role='kv_consumer') or DecodeBenchConnector."
                 )
 
         # PD tp_ratio / head_ratio / num_head_replica derivation

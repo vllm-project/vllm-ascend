@@ -139,6 +139,25 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
                     scheme = AscendW8A8MXFP8DynamicLinearMethod()
                 self.assertEqual(scheme.enable_mxfp8_qbmm_nk_layout, expected)
 
+    def test_qbmm_nk_layout_allows_decode_bench_connector(self):
+        vllm_config = create_mock_vllm_config(
+            kv_transfer_config=SimpleNamespace(
+                kv_connector="DecodeBenchConnector",
+                is_kv_consumer=True,
+                is_kv_producer=True,
+            )
+        )
+        vllm_config.additional_config = {"enable_mxfp8_qbmm_nk_layout": True}
+        with (
+            patch(
+                "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config",
+                return_value=vllm_config,
+            ),
+            allow_mx_weight_format(),
+        ):
+            scheme = AscendW8A8MXFP8DynamicLinearMethod()
+        self.assertTrue(scheme.enable_mxfp8_qbmm_nk_layout)
+
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8._should_trans_nz", return_value=True)
     def test_qbmm_nk_layout_rejects_ineligible_target_layers(self, mock_should_trans_nz):
         weight = torch.empty((6144, 3072), dtype=torch.float8_e4m3fn)

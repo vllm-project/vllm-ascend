@@ -135,12 +135,18 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             f"additional_config.{_MXFP8_NK_LAYOUT_CONFIG_KEY}",
         )
         kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
-        is_decode_consumer = bool(
+        is_decode_bench = getattr(kv_transfer_config, "kv_connector", None) == "DecodeBenchConnector"
+        is_decode_node = bool(
             kv_transfer_config is not None
-            and getattr(kv_transfer_config, "is_kv_consumer", False)
-            and not getattr(kv_transfer_config, "is_kv_producer", False)
+            and (
+                is_decode_bench
+                or (
+                    getattr(kv_transfer_config, "is_kv_consumer", False)
+                    and not getattr(kv_transfer_config, "is_kv_producer", False)
+                )
+            )
         )
-        self.enable_mxfp8_qbmm_nk_layout = is_decode_consumer and nk_layout_enabled
+        self.enable_mxfp8_qbmm_nk_layout = is_decode_node and nk_layout_enabled
 
     def prepare_layer_for_parallel_weight_load(
         self,
