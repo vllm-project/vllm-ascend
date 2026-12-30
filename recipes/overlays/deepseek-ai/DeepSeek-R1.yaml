@@ -187,7 +187,7 @@ presets:
     default: true
     tp: 4
     description: >-
-      1 host with colocated Prefill and Decode, topo DP4 × TP4. 910C (16 NPUs per host, 64 GB each).
+      1 node with colocated Prefill and Decode, topo DP4 × TP4. 910C (16 NPUs per node, 64 GB each).
       Speculative decoding uses MTP with 3 draft tokens.
     select:
       frontend: python
@@ -214,18 +214,18 @@ presets:
 
       ## Deployment
 
-      Run the generated `vllm serve` command on host 0. Wait for `/health` on port 8000 before sending
+      Run the generated `vllm serve` command on node 0. Wait for `/health` on port 8000 before sending
       requests.
 
       ## Config rationale
 
-      Prefill and Decode share 1 host with DP4 × TP4. All ranks share one HTTP service. `--max-model-len` caps
+      Prefill and Decode share 1 node with DP4 × TP4. All ranks share one HTTP service. `--max-model-len` caps
       the context at 16384 tokens. `--speculative-config` selects mtp with 3 draft tokens.
   a3_w8a8_pd:
     label: 4 nodes PD 64K
     description: >-
-      Prefill: 2 hosts, topo DP4 × TP8 (2 ranks per host); Decode: 2 hosts, topo DP32 × TP1 (16 ranks per
-      host). 910C (16 NPUs per host, 64 GB each). Speculative decoding uses MTP with 1 draft token.
+      Prefill: 2 nodes, topo DP4 × TP8 (2 ranks per node); Decode: 2 nodes, topo DP32 × TP1 (16 ranks per
+      node). 910C (16 NPUs per node, 64 GB each). Speculative decoding uses MTP with 1 draft token.
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w8a8]
@@ -255,7 +255,7 @@ presets:
 
       ## Deployment
 
-      Each Prefill host (P0–P1) serves HTTP on 8001–8002. Each Decode host (D0–D1) serves HTTP on 8002–8017.
+      Each Prefill node (P0–P1) serves HTTP on 8001–8002. Each Decode node (D0–D1) serves HTTP on 8002–8017.
       No rank is headless. Check `/health` on every listed endpoint. In the proxy shell, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` before starting the Ascend proxy on `$ROUTER_PORT`.
 
       ### Evidence and versions
@@ -331,8 +331,8 @@ presets:
 
       ## Config rationale
 
-      Prefill: 2 hosts, topo DP4 × TP8 (2 ranks per host); Decode: 2 hosts, topo DP32 × TP1 (16 ranks per
-      host). The proxy routes requests across the HTTP endpoints while Mooncake transfers KV blocks between
+      Prefill: 2 nodes, topo DP4 × TP8 (2 ranks per node); Decode: 2 nodes, topo DP32 × TP1 (16 ranks per
+      node). The proxy routes requests across the HTTP endpoints while Mooncake transfers KV blocks between
       roles. `--max-model-len` caps the context at 65536 tokens. `--speculative-config` selects mtp with 1
       draft token.
     roles:

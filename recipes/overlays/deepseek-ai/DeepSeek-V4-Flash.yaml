@@ -74,7 +74,7 @@ variants:
     precision: int8
     vram_minimum_gb: 341
     description: >-
-      ModelSlim INT8 W8A8 quantization of the official DeepSeek-V4-Flash-0731 release for one 910B host (8 × 64 GB),
+      ModelSlim INT8 W8A8 quantization of the official DeepSeek-V4-Flash-0731 release for one 910B node (8 × 64 GB),
       served with TP8 and expert parallelism. https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Flash-0731-w8a8
     supported_hardware:
       - ascend_910b
@@ -361,7 +361,7 @@ presets:
     variants: [ascend_w8a8_0731]
     default: true
     description: >-
-      1 host with colocated Prefill and Decode, topo TP8. 910B (8 NPUs per host, 64 GB each). Speculative
+      1 node with colocated Prefill and Decode, topo TP8. 910B (8 NPUs per node, 64 GB each). Speculative
       decoding uses dspark with 7 draft tokens. Expert parallelism and INT8 indexer KV cache.
     source:
       label: "vllm-ascend#22746 measured run"
@@ -373,7 +373,7 @@ presets:
 
       ## Deployment
 
-      Run the generated `vllm serve` command on host 0. Wait for `/health` on port 8000 before sending
+      Run the generated `vllm serve` command on node 0. Wait for `/health` on port 8000 before sending
       requests.
 
       ### Evidence
@@ -395,7 +395,7 @@ presets:
 
       ## Config rationale
 
-      Prefill and Decode share 1 host with TP8. All ranks share one HTTP service. `--max-model-len` caps the
+      Prefill and Decode share 1 node with TP8. All ranks share one HTTP service. `--max-model-len` caps the
       context at 800000 tokens. `--speculative-config` selects dspark with 7 draft tokens. `--kv-cache-dtype
       auto` applies to the main KV cache. The Lightning Indexer uses INT8.
   ascend_a3_mixed:
@@ -405,7 +405,7 @@ presets:
     variants: [ascend_w8a8]
     default: true
     description: >-
-      1 host with colocated Prefill and Decode, topo DP4 × TP4. 910C (16 NPUs per host, 64 GB each).
+      1 node with colocated Prefill and Decode, topo DP4 × TP4. 910C (16 NPUs per node, 64 GB each).
       Speculative decoding uses MTP with 1 draft token. Expert parallelism and INT8 indexer KV cache.
     select:
       frontend: python
@@ -426,12 +426,12 @@ presets:
 
       ## Deployment
 
-      Run the generated `vllm serve` command on host 0. Wait for `/health` on port 8000 before sending
+      Run the generated `vllm serve` command on node 0. Wait for `/health` on port 8000 before sending
       requests.
 
       ## Config rationale
 
-      Prefill and Decode share 1 host with DP4 × TP4. All ranks share one HTTP service. `--max-model-len` caps
+      Prefill and Decode share 1 node with DP4 × TP4. All ranks share one HTTP service. `--max-model-len` caps
       the context at 1048576 tokens. `--speculative-config` selects mtp with 1 draft token. `--kv-cache-dtype
       auto` applies to the main KV cache. The Lightning Indexer uses INT8. Expert parallelism distributes the
       MoE experts across devices.
@@ -442,9 +442,9 @@ presets:
     variants: [ascend_w8a8]
     default: true
     description: >-
-      Prefill: 1 host, topo DP4 × TP4; Decode: 1 host, topo DP16 × TP1. 910C (16 NPUs per host, 64 GB each).
+      Prefill: 1 node, topo DP4 × TP4; Decode: 1 node, topo DP16 × TP1. 910C (16 NPUs per node, 64 GB each).
       Speculative decoding uses MTP with 1 draft token. Expert parallelism. Mooncake transfers KV blocks
-      between hosts behind the Ascend proxy.
+      between nodes behind the Ascend proxy.
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -586,7 +586,7 @@ presets:
 
       ## Config rationale
 
-      Prefill: 1 host, topo DP4 × TP4; Decode: 1 host, topo DP16 × TP1. The proxy routes requests across the
+      Prefill: 1 node, topo DP4 × TP4; Decode: 1 node, topo DP16 × TP1. The proxy routes requests across the
       HTTP endpoints while Mooncake transfers KV blocks between roles. `--max-model-len` caps the context at
       1048576 tokens. `--speculative-config` selects mtp with 1 draft token. `--kv-cache-dtype auto` applies
       to the main KV cache. The Lightning Indexer uses INT8. Expert parallelism distributes the MoE experts

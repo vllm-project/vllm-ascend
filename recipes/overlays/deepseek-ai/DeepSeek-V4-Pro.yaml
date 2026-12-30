@@ -144,7 +144,7 @@ variants:
     # 871 x 1.2 ~= 1045 GB. This is a capacity hint, not a hardware gate.
     vram_minimum_gb: 1045
     description: >-
-      ModelSlim INT4 W4A8 checkpoint for 910B. Each four-host DP4 × TP8 group uses expert parallelism (EP32)
+      ModelSlim INT4 W4A8 checkpoint for 910B. Each four-node DP4 × TP8 group uses expert parallelism (EP32)
       for colocated serving or one role in disaggregated serving.
       https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Pro-0813-w4a8
     supported_hardware:
@@ -308,7 +308,7 @@ variants:
         install:
           pip: false
     description: >-
-      ModelSlim W4A8 + MTP checkpoint for two 910C hosts with multi-node DP2 × TP16 and MTP speculative decoding.
+      ModelSlim W4A8 + MTP checkpoint for two 910C nodes with multi-node DP2 × TP16 and MTP speculative decoding.
       https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Pro-w4a8-mtp
 
   ascend_w4a8_0813_a3:
@@ -361,7 +361,7 @@ presets:
   ascend_a2_w4a8_multinode_dep:
     label: 4 nodes Colocated 132K
     description: >-
-      4 hosts with colocated Prefill and Decode, topo DP4 × TP8. 910B (8 NPUs per host, 64 GB each).
+      4 nodes with colocated Prefill and Decode, topo DP4 × TP8. 910B (8 NPUs per node, 64 GB each).
       Speculative decoding uses DSpark with 7 draft tokens.
     hardware: ascend_910b
     strategy: multi_node_dep
@@ -409,7 +409,7 @@ presets:
 
       ### Environment
 
-      Set the node IP and NIC per host. All four nodes must use the **same**
+      Set the node IP and NIC per node. All four nodes must use the **same**
       `--data-parallel-address` (node 0's service IP). The DP RPC port defaults
       to 12321 and must be reachable between nodes.
 
@@ -432,7 +432,7 @@ presets:
 
       ## Config rationale
 
-      Prefill and Decode share 4 hosts with DP4 × TP8. Each host runs one DP rank. `--max-model-len` caps the
+      Prefill and Decode share 4 nodes with DP4 × TP8. Each node runs one DP rank. `--max-model-len` caps the
       context at 135000 tokens. `--speculative-config` selects dspark with 7 draft tokens.
     args:
       # Topology is stated explicitly rather than left to the renderer. The
@@ -474,8 +474,8 @@ presets:
   ascend_pd_a2:
     label: 8 nodes PD 146K
     description: >-
-      Prefill: 4 hosts, topo DP4 × TP8 (1 rank per host); Decode: 4 hosts, topo DP4 × TP8 (1 rank per host).
-      910B (8 NPUs per host, 64 GB each). Speculative decoding uses DSpark with 7 draft tokens.
+      Prefill: 4 nodes, topo DP4 × TP8 (1 rank per node); Decode: 4 nodes, topo DP4 × TP8 (1 rank per node).
+      910B (8 NPUs per node, 64 GB each). Speculative decoding uses DSpark with 7 draft tokens.
     hardware: ascend_910b
     strategy: pd_cluster
     variants: [ascend_w4a8]
@@ -540,14 +540,14 @@ presets:
       Fill the rendered $PREFILL_NODE_n / $DECODE_NODE_n / $IFACE_NAME /
       $ROUTER_PORT addresses, start the four Prefill ranks and then the four
       Decode ranks, and finally run the Ascend Router proxy command on the
-      proxy host; verify /health on every rank before sending requests.
+      proxy node; verify /health on every rank before sending requests.
 
-      Each Prefill host (P0–P3) serves HTTP on 8001. Each Decode host (D0–D3) serves HTTP on 8002. No rank is
+      Each Prefill node (P0–P3) serves HTTP on 8001. Each Decode node (D0–D3) serves HTTP on 8002. No rank is
       headless. Check `/health` on every listed endpoint. In the proxy shell, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` before starting the Ascend proxy on `$ROUTER_PORT`.
 
       ## Config rationale
 
-      Prefill: 4 hosts, topo DP4 × TP8 (1 rank per host); Decode: 4 hosts, topo DP4 × TP8 (1 rank per host).
+      Prefill: 4 nodes, topo DP4 × TP8 (1 rank per node); Decode: 4 nodes, topo DP4 × TP8 (1 rank per node).
       The proxy routes requests across the HTTP endpoints while Mooncake transfers KV blocks between roles.
       `--max-model-len` caps the context at 150000 tokens. `--speculative-config` selects dspark with 7 draft
       tokens.
@@ -688,8 +688,8 @@ presets:
       - ascend_w4a8_0813_a3
     default: false
     description: >-
-      Prefill: 2 hosts, topo DP1 × TP2 × PCP8 × PP2; Decode: 2 hosts, topo DP16 × TP2 (8 ranks per host). 910C
-      (16 NPUs per host, 64 GB each). Speculative decoding uses DSpark with 5 draft tokens.
+      Prefill: 2 nodes, topo DP1 × TP2 × PCP8 × PP2; Decode: 2 nodes, topo DP16 × TP2 (8 ranks per node). 910C
+      (16 NPUs per node, 64 GB each). Speculative decoding uses DSpark with 5 draft tokens.
     source:
       label: DeepSeek-V4-Pro §5.2 (A3 series)
       href: https://github.com/vllm-project/vllm-ascend/blob/045f9af07bb078760506cf026f9f49286df5cbea/docs/source/tutorials/models/DeepSeek-V4-Pro.md#L884-L1079
@@ -706,15 +706,15 @@ presets:
       ## Deployment
 
       Stage Eco-Tech/DeepSeek-V4-Pro-0813-w4a8 from ModelScope on all four
-      hosts. Use the same checkpoint path in each container and set NODE_IP
-      and IFACE_NAME to the local service IP and interface on each host.
+      nodes. Use the same checkpoint path in each container and set NODE_IP
+      and IFACE_NAME to the local service IP and interface on each node.
 
       Start both pools in parallel. Prefill rank 0 serves HTTP and rank 1
       joins it as a headless worker. Both use KV port 30000 on their own
-      hosts. Decode uses 30100. The builder launches eight Decode ranks per
-      host with external load balancing in place of the tutorial launcher.
+      nodes. Decode uses 30100. The builder launches eight Decode ranks per
+      node with external load balancing in place of the tutorial launcher.
 
-      P0 serves HTTP on port 8001. P1 is a headless pipeline worker. Each Decode host (D0–D1) serves HTTP on
+      P0 serves HTTP on port 8001. P1 is a headless pipeline worker. Each Decode node (D0–D1) serves HTTP on
       8002–8009. All Decode ranks serve HTTP. Check `/health` on every listed endpoint. In the proxy shell,
       run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` before starting the Ascend proxy on
       `$ROUTER_PORT`.
@@ -724,8 +724,8 @@ presets:
 
       ## Config rationale
 
-      Prefill: 2 hosts, topo DP1 × TP2 × PCP8 × PP2; Decode: 2 hosts, topo DP16 × TP2 (8 ranks per host). Each
-      Prefill engine spans two hosts. The proxy routes requests across the HTTP endpoints while Mooncake
+      Prefill: 2 nodes, topo DP1 × TP2 × PCP8 × PP2; Decode: 2 nodes, topo DP16 × TP2 (8 ranks per node). Each
+      Prefill engine spans two nodes. The proxy routes requests across the HTTP endpoints while Mooncake
       transfers KV blocks between roles. `--max-model-len` caps the context at 150000 tokens.
       `--speculative-config` selects dspark with 5 draft tokens. `VLLM_PP_LAYER_PARTITION=32,29` assigns 32
       layers to the first stage and 29 to the second.
@@ -813,7 +813,7 @@ presets:
   ascend_950dt_colocated:
     label: 2 nodes Colocated 1024K
     description: >-
-      2 hosts with colocated Prefill and Decode, topo DP2 × TP1 × PCP8. 950DT (8 NPUs per host, 96 GB each).
+      2 nodes with colocated Prefill and Decode, topo DP2 × TP1 × PCP8. 950DT (8 NPUs per node, 96 GB each).
       Speculative decoding uses DSpark with 5 draft tokens.
     hardware: ascend_950dt
     strategy: multi_node_dep
@@ -894,24 +894,24 @@ presets:
       Start the API on node 0 and the `--headless` worker on node 1. Check `/health` on port 8000 of node 0
       once both ranks have joined.
 
-      Use two 950DT hosts with eight 96 GB NPUs each. Each host runs one
+      Use two 950DT nodes with eight 96 GB NPUs each. Each node runs one
       DP rank with PCP8 and handles both Prefill and Decode. Set `NODE_IP`
-      and `IFACE_NAME` locally on each host. Set `HEAD_IP` to the first
-      host’s service IP on both nodes and allow DP RPC on port 6987.
-      Start the API host first, then the headless rank on the second host.
-      Send a completion for `dsv4` to port 8000 on the first host.
+      and `IFACE_NAME` locally on each node. Set `HEAD_IP` to the first
+      node’s service IP on both nodes and allow DP RPC on port 6987.
+      Start the API node first, then the headless rank on the second node.
+      Send a completion for `dsv4` to port 8000 on the first node.
 
       ## Config rationale
 
-      Prefill and Decode share 2 hosts with DP2 × TP1 × PCP8. Each host runs one DP rank. `--max-model-len`
+      Prefill and Decode share 2 nodes with DP2 × TP1 × PCP8. Each node runs one DP rank. `--max-model-len`
       caps the context at 1048576 tokens. `--speculative-config` selects dspark with 5 draft tokens.
       `--kv-cache-dtype fp8` reduces KV storage per token.
 
   ascend_950dt_pd:
     label: 8 nodes PD 1024K
     description: >-
-      Prefill: 4 hosts, two independent DP1 × TP1 × PCP8 × PP2 engines; Decode: 4 hosts, topo DP32 × TP1 (8
-      ranks per host). 950DT (8 NPUs per host, 96 GB each). Speculative decoding uses DSpark with 5 draft
+      Prefill: 4 nodes, two independent DP1 × TP1 × PCP8 × PP2 engines; Decode: 4 nodes, topo DP32 × TP1 (8
+      ranks per node). 950DT (8 NPUs per node, 96 GB each). Speculative decoding uses DSpark with 5 draft
       tokens.
     hardware: ascend_950dt
     strategy: pd_cluster
@@ -1016,15 +1016,15 @@ presets:
 
       ## Deployment
 
-      Use eight hosts with eight 96 GB NPUs each. Each pair of Prefill hosts forms one PP2
-      engine with PCP8. Only the first host of each pair serves HTTP on
+      Use eight nodes with eight 96 GB NPUs each. Each pair of Prefill nodes forms one PP2
+      engine with PCP8. Only the first node of each pair serves HTTP on
       port 8000. The two engines use KV ports 30000 and 30200.
-      The four Decode hosts form one DP32 group on KV port 30100.
-      Set `IFACE_NAME` to the service interface on each host and choose
-      a free `ROUTER_PORT` on the proxy host.
+      The four Decode nodes form one DP32 group on KV port 30100.
+      Set `IFACE_NAME` to the service interface on each node and choose
+      a free `ROUTER_PORT` on the proxy node.
       The renderer uses the external-DP supervisor in place of the tutorial launcher.
 
-      P0 and P2 each serve HTTP on port 8000. P1 and P3 are their headless pipeline workers. Each Decode host
+      P0 and P2 each serve HTTP on port 8000. P1 and P3 are their headless pipeline workers. Each Decode node
       (D0–D3) serves HTTP on 8000–8007. All Decode ranks serve HTTP. Check `/health` on every listed endpoint.
       In the proxy shell, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` before starting the Ascend
       proxy on `$ROUTER_PORT`.
@@ -1032,8 +1032,8 @@ presets:
 
       ## Config rationale
 
-      Prefill: 4 hosts, two independent DP1 × TP1 × PCP8 × PP2 engines; Decode: 4 hosts, topo DP32 × TP1 (8
-      ranks per host). Each Prefill engine spans two hosts. The proxy routes requests across the HTTP
+      Prefill: 4 nodes, two independent DP1 × TP1 × PCP8 × PP2 engines; Decode: 4 nodes, topo DP32 × TP1 (8
+      ranks per node). Each Prefill engine spans two nodes. The proxy routes requests across the HTTP
       endpoints while Mooncake transfers KV blocks between roles. `--max-model-len` caps the context at
       1048576 tokens. `--speculative-config` selects dspark with 5 draft tokens. `--kv-cache-dtype fp8`
       reduces KV storage per token. `VLLM_PP_LAYER_PARTITION=32,29` assigns 32 layers to the first stage and
@@ -1044,8 +1044,8 @@ presets:
     strategy: pd_cluster
     variants: [default]
     description: >-
-      Prefill: 2 hosts, topo DP1 × TP1 × PCP8 × PP2; Decode: 4 hosts, topo DP32 × TP1 (8 ranks per host).
-      950DT (8 NPUs per host, 96 GB each). Speculative decoding uses DSpark with 5 draft tokens. Memcache with
+      Prefill: 2 nodes, topo DP1 × TP1 × PCP8 × PP2; Decode: 4 nodes, topo DP32 × TP1 (8 ranks per node).
+      950DT (8 NPUs per node, 96 GB each). Speculative decoding uses DSpark with 5 draft tokens. Memcache with
       DRAM.
     source:
       label: DeepSeek-V4-Pro §5.3 · 950DT (v0.34.0)
@@ -1196,22 +1196,22 @@ presets:
       ## Deployment
 
       For an existing pool, verify the running MetaService and local configuration. For a new pool, prepare
-      `mmc-meta.conf` on P0 and `mmc-local.conf` on each host under `MEMCACHE_CONFIG_DIR`. Start MetaService
+      `mmc-meta.conf` on P0 and `mmc-local.conf` on each node under `MEMCACHE_CONFIG_DIR`. Start MetaService
       on P0 using `MMC_META_CONFIG_PATH`. Confirm both roles can reach ports 5000 and 6000 before starting the
       workers.
 
-      P0 serves HTTP on port 8000. P1 is a headless pipeline worker. Each Decode host (D0–D3) serves HTTP on
+      P0 serves HTTP on port 8000. P1 is a headless pipeline worker. Each Decode node (D0–D3) serves HTTP on
       8000–8007. All Decode ranks serve HTTP. Check `/health` on every listed endpoint. In the proxy shell,
       run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` before starting the Ascend proxy on `1999`.
 
-      The pool launcher supports one PP2 Prefill engine. This six-host
+      The pool launcher supports one PP2 Prefill engine. This six-node
       configuration keeps the tutorial's PCP8, DP32 Decode group and
       connector settings. Use absolute paths for `MODEL_PATH` and
-      `MEMCACHE_CONFIG_DIR` on every host. Reserve 320 GB of DRAM per host
+      `MEMCACHE_CONFIG_DIR` on every node. Reserve 320 GB of DRAM per node
       for the eight embedded LocalServices. MetaService metrics use port
       18000 on P0 to avoid the API on 8000.
 
-      For the tutorial's eight-host two-Prefill setup, prepare a second Prefill
+      For the tutorial's eight-node two-Prefill setup, prepare a second Prefill
       pair with the same pool endpoint. Give the pair its own master
       address, engine ID 2 and KV port 30200 on both MultiConnector and
       MooncakeConnectorV2. Register its head on port 8000 with the proxy.
@@ -1223,13 +1223,13 @@ presets:
 
       ## Config rationale
 
-      Prefill: 2 hosts, topo DP1 × TP1 × PCP8 × PP2; Decode: 4 hosts, topo DP32 × TP1 (8 ranks per host). Each
-      Prefill engine spans two hosts. The proxy routes requests across the HTTP endpoints while Mooncake
+      Prefill: 2 nodes, topo DP1 × TP1 × PCP8 × PP2; Decode: 4 nodes, topo DP32 × TP1 (8 ranks per node). Each
+      Prefill engine spans two nodes. The proxy routes requests across the HTTP endpoints while Mooncake
       transfers KV blocks between roles. `--max-model-len` caps the context at 1048576 tokens.
       `--speculative-config` selects dspark with 5 draft tokens. `--kv-cache-dtype fp8` reduces KV storage per
       token. `VLLM_PP_LAYER_PARTITION=32,29` assigns 32 layers to the first stage and 29 to the second.
       `kv_offload=ascend_store_memcache` lets Prefill reuse cached prefixes across requests. The pool reserves
-      host DRAM for cached blocks.
+      system DRAM for cached blocks.
 
 notes:
   - title: "Ascend 910C: use W4A8-MTP for co-located serving"

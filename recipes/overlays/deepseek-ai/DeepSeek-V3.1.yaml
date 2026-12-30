@@ -46,7 +46,7 @@ variants:
           pip: false
           docker: true
     description: >-
-      ModelSlim W8A8 MTP QuaRot checkpoint for 910C. The single-host configuration uses DP4 × TP4. The PD
+      ModelSlim W8A8 MTP QuaRot checkpoint for 910C. The single-node configuration uses DP4 × TP4. The PD
       preset uses separate Prefill and Decode pools.
       https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V3.1-w8a8-mtp-QuaRot
 strategy_hardware:
@@ -99,8 +99,8 @@ presets:
   ascend_a3_w8a8_pd:
     label: 4 nodes PD 64K
     description: >-
-      Prefill: 2 hosts, topo DP4 × TP8 (2 ranks per host); Decode: 2 hosts, topo DP32 × TP1 (16 ranks per
-      host). 910C (16 NPUs per host, 64 GB each). Speculative decoding uses MTP with 1 draft token.
+      Prefill: 2 nodes, topo DP4 × TP8 (2 ranks per node); Decode: 2 nodes, topo DP32 × TP1 (16 ranks per
+      node). 910C (16 NPUs per node, 64 GB each). Speculative decoding uses MTP with 1 draft token.
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w8a8]
@@ -127,7 +127,7 @@ presets:
 
       ## Deployment
 
-      Each Prefill host (P0–P1) serves HTTP on 8001–8002. Each Decode host (D0–D1) serves HTTP on 8002–8017.
+      Each Prefill node (P0–P1) serves HTTP on 8001–8002. Each Decode node (D0–D1) serves HTTP on 8002–8017.
       No rank is headless. Check `/health` on every listed endpoint. In the proxy shell, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` before starting the Ascend proxy on `$ROUTER_PORT`.
 
       ### Evidence and versions
@@ -156,8 +156,8 @@ presets:
 
       ## Config rationale
 
-      Prefill: 2 hosts, topo DP4 × TP8 (2 ranks per host); Decode: 2 hosts, topo DP32 × TP1 (16 ranks per
-      host). The proxy routes requests across the HTTP endpoints while Mooncake transfers KV blocks between
+      Prefill: 2 nodes, topo DP4 × TP8 (2 ranks per node); Decode: 2 nodes, topo DP32 × TP1 (16 ranks per
+      node). The proxy routes requests across the HTTP endpoints while Mooncake transfers KV blocks between
       roles. `--max-model-len` caps the context at 65536 tokens. `--speculative-config` selects mtp with 1
       draft token.
     roles:
