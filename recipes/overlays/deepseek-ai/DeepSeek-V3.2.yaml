@@ -123,8 +123,8 @@ variants:
           pip: false
           docker: true
     description: >-
-      ModelSlim W8A8 checkpoint from vllm-ascend for 910B and 910C. Supports colocated serving and the 910C PD
-      preset. https://www.modelscope.cn/models/vllm-ascend/DeepSeek-V3.2-W8A8
+      ModelSlim W8A8 checkpoint from vllm-ascend for 910B and 910C. The 910C PD preset can also render this
+      checkpoint. https://www.modelscope.cn/models/vllm-ascend/DeepSeek-V3.2-W8A8
   ascend_w8a8_pd:
     hub: modelscope
     model_id: Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot
@@ -226,10 +226,8 @@ strategy_hardware:
   pd_cluster:
     # The supported PD route on ascend_910c is the a3_w8a8_pd preset below
     # (tutorial section 5.3: 2P2D on four Atlas 800 A3 nodes with Mooncake),
-    # applied by default on the QuaRot variant. Marking the strategy
-    # unsupported would disable the preset as well, so the plain pd_cluster
-    # pool (the base recipe's generic topology) stays reachable via Baseline
-    # and with the W8A8 MTP (ASCEND) variant, which the PD notes point out.
+    # applied by default for both W8A8 variants. Baseline still exposes
+    # the generic topology. The reported PD measurements used QuaRot.
     ascend_910c: supported
     # The PD lane is documented on Atlas 800 A3 nodes; no A2 PD lane exists.
     ascend_910b: unsupported
@@ -483,8 +481,8 @@ presets:
     variants:
       - ascend_w8a8_pd
       - ascend_w8a8
-    # Applied by default on ascend_910c x pd_cluster once the QuaRot variant
-    # is selected. Picking Baseline drops it.
+    # Both W8A8 variants default to this preset on ascend_910c with pd_cluster.
+    # Picking Baseline drops it.
     default: true
     router_port: 8000
     remove_args:
@@ -515,16 +513,15 @@ presets:
       ### Evidence and versions
 
       - Source: tutorial section 5.3 (v0.23.0 docs), transcribed value-by-value.
-      - First-party run 2026-12-07 on four Atlas 800 A3 nodes (two prefill
-        and two decode nodes, 10 engines) started with the tutorial's
-        per-node launcher, using these serving flags and env values; image
-        quay.io/ascend/vllm-ascend:v0.23.0-a3. gsm8k 95.91 behind the
-        load-balance proxy (see the accuracy reference).
-      - Image pinned by this preset: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
-        (the tutorial's image). That exact tag was not run first-party.
-      - Checkpoint: Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot (ModelScope), per
-        the tutorial's PD weight table; the single/two-node tiers use a
-        different checkpoint family (see the hardware note).
+      - The first-party run on 2026-12-07 used the tutorial's per-node launcher,
+        these serving flags and environment settings on four Atlas 800 A3 nodes
+        (two Prefill and two Decode nodes, 10 engines) behind the load-balancing proxy.
+      - The GSM8K score of 95.91% applies only to the ModelScope checkpoint
+        `Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot` on `quay.io/ascend/vllm-ascend:v0.23.0-a3`.
+        The preset also renders Mooncake commands for `vllm-ascend/DeepSeek-V3.2-W8A8`
+        (ModelSlim). No PD accuracy result is reported here for that checkpoint.
+      - The preset pins the tutorial image `quay.io/ascend/vllm-ascend:v0.23.0.post1-a3`.
+        That exact tag was not run first-party.
 
       ### Rendering notes
 
@@ -696,8 +693,8 @@ hardware_notes:
     title: Two checkpoint families across deployment tiers
     body: >-
       The single-node and two-node tiers use the ModelScope checkpoint
-      `vllm-ascend/DeepSeek-V3.2-W8A8`; the PD disaggregation tier (tutorial
-      section 5.3) uses a different quantized checkpoint,
+      `vllm-ascend/DeepSeek-V3.2-W8A8`. The reported PD run followed tutorial
+      section 5.3 and used a different quantized checkpoint,
       `Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot` (different quantization
       pipeline, ships MTP weights), on a different image generation. Accuracy
       figures across topologies therefore reflect different
@@ -726,40 +723,35 @@ meta:
     ascend_910b: supported
 
 notes:
-  - title: Use the W8A8 MTP (ASCEND) variant
+  - title: Use the W8A8 ModelSlim (Ascend) variant
     when: { hardware: [ascend_910c, ascend_910b] }
     body: |
       The default / nvfp4 / redhat_nvfp4 checkpoints above are GPU
       checkpoints that are not validated on Ascend (they are pinned to an
-      Ascend image for installability only). The deployment to use on either
-      Ascend profile is the **W8A8 MTP (ASCEND)** variant (DP2 x TP8 +
-      deepseek_mtp), the default variant on both; the same checkpoint serves
-      the single-node and two-node presets, while the PD preset uses
-      the QuaRot checkpoint family (see the hardware note).
+      Ascend image for installability only). **W8A8 ModelSlim (Ascend)** is
+      the default variant on both profiles. Use it for colocated serving.
+      On 910C, the PD preset can render both W8A8 variants. The reported PD
+      accuracy result applies only to **W8A8 QuaRot (Ascend)**.
   - title: Two-node data parallel on Ascend
     when: { hardware: [ascend_910c, ascend_910b], strategies: [multi_node_tp_dp] }
     body: |
-      The tutorial's two-node lanes (section 5.2; first-party run on A3
-      2026-12-07 — see the guide's accuracy reference) are the presets
-      **W8A8 two-node data parallel (A3)** on ascend_910c and **W8A8
-      two-node data parallel (A2)** on ascend_910b. Each renders TP across
-      every node and DP2 with one local DP rank per node, and is applied by
-      default on `multi_node_tp_dp`; picking **Baseline** drops it and
-      renders the plain pool, which lacks the tutorial's network-identity
+      Select **2 nodes Colocated 8K** on `ascend_910c` (A3, DP2 × TP16)
+      or `ascend_910b` (A2, DP2 × TP8). Both use one DP rank per node and
+      default to this preset on `multi_node_tp_dp` (tutorial §5.2). The A3
+      run on 2026-12-07 is documented in the accuracy reference.
+      Picking **Baseline** renders the plain pool without the tutorial's network-identity
       variables (`HCCL_IF_IP`, the TP and HCCL socket bindings), the DP RPC
       port and port 8077, and starts node 1 without `--headless`. The A2
       lane is transcribed from the tutorial and has not been validated
       first-party.
-  - title: PD on Ascend needs the QuaRot checkpoint variant
+  - title: Choose the 910C PD checkpoint
     when: { hardware: [ascend_910c], strategies: [pd_cluster], variants: [ascend_w8a8] }
     body: |
-      The tutorial's PD lane (section 5.3) runs a different checkpoint. With
-      the W8A8 MTP (ASCEND) variant, `pd_cluster` has no tutorial route and
-      renders the base recipe's generic topology (NixlConnector KV transfer
-      behind a vLLM router), which is not validated on Ascend. Switch to the
-      **W8A8 MTP QuaRot (ASCEND PD)** variant: its **W8A8 PD (2P2D)** preset
-      is applied by default.
-  - title: The W8A8 PD (2P2D) preset is applied by default
+      **4 nodes PD 66K** renders Mooncake commands for **W8A8 ModelSlim (Ascend)**
+      and **W8A8 QuaRot (Ascend)**. Select **W8A8 QuaRot (Ascend)** to match
+      the checkpoint used in tutorial §5.3 and the reported PD run. See the
+      runbook for the difference between the measured and preset images.
+  - title: The 4 nodes PD 66K preset is applied by default
     when: { hardware: [ascend_910c], strategies: [pd_cluster], variants: [ascend_w8a8_pd] }
     body: |
       Four Atlas 800 A3 nodes (one DP2 x TP16 prefill pool spanning two
@@ -771,14 +763,14 @@ notes:
       followed the tutorial's per-node launcher scripts (launch_online_dp.py
       / run_dp_template.sh) and its request proxy on the prefill master
       node; the images it used are listed in the guide's accuracy reference.
-  - title: Use the W8A8 MTP (ASCEND) variant outside PD
+  - title: Use the W8A8 ModelSlim (Ascend) variant outside PD
     when: { hardware: [ascend_910c], strategies: [single_node_tp, multi_node_tp_dp], variants: [ascend_w8a8_pd] }
     body: |
-      The **W8A8 MTP QuaRot (ASCEND PD)** variant exists for the
+      The **W8A8 QuaRot (Ascend)** variant exists for the
       `Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot` checkpoint that tutorial
       section 5.3 uses for PD disaggregation; it has no serving
       configuration of its own outside the PD preset. For single-node and
-      two-node serving switch to the **W8A8 MTP (ASCEND)** variant
+      two-node serving switch to the **W8A8 ModelSlim (Ascend)** variant
       (`vllm-ascend/DeepSeek-V3.2-W8A8`).
 
 guide_sections:
@@ -789,21 +781,19 @@ guide_sections:
     deploys DeepSeek-V3.2 on one Atlas 800 A3 node (16 x 64 GB NPUs) with
     DP2 x TP8 and 3-token deepseek_mtp speculative decoding, with two-node
     data-parallel lanes (section 5.2, one per profile) and a four-node PD
-    disaggregation lane (section 5.3) in the same tutorial. The builder
-    carries them as four presets, each applied by default on its hardware
-    and strategy (picking Baseline drops it): **W8A8 single node (A3)**,
-    **W8A8 two-node data parallel (A3)** and **W8A8 PD (2P2D)** on the
-    ascend_910c profile, **W8A8 two-node data parallel (A2)** on the
-    ascend_910b profile. The W8A8 MTP (ASCEND) variant is the default
-    variant on both profiles; the PD preset belongs to the **W8A8 MTP
-    QuaRot (ASCEND PD)** variant. The inherited GPU variants are not
-    validated for Ascend.
+    disaggregation lane (section 5.3) in the same tutorial. On `ascend_910c`
+    (A3), the presets are **1 node Colocated 8K**, **2 nodes Colocated 8K**
+    and **4 nodes PD 66K**. On `ascend_910b` (A2), choose **2 nodes Colocated 8K**.
+    Each preset is the default for its hardware and strategy. Selecting
+    **Baseline** drops the preset. **W8A8 ModelSlim (Ascend)** is the default
+    variant on both profiles. The inherited GPU variants have not been
+    validated on Ascend.
 
     - **Weights:** the single-node and two-node presets use
       `vllm-ascend/DeepSeek-V3.2-W8A8` from ModelScope (175 files, about
-      694 GB); the PD preset uses
-      `Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot` per tutorial section 5.3
-      (see the note on the two checkpoint families).
+      694 GB). The 910C PD preset can render that checkpoint as well.
+      The tutorial (§5.3) and the recorded PD run use **W8A8 QuaRot (Ascend)**
+      (`Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot`).
     - **Image:** `quay.io/ascend/vllm-ascend:v0.23.0.post1-a3` on A3; the A2
       lane uses the suffix-less `quay.io/ascend/vllm-ascend:v0.23.0.post1`.
     - **Served name:** the single-node and two-node commands pin
@@ -860,9 +850,9 @@ guide_sections:
     A2); node 1 adds `--headless` and `--data-parallel-start-rank 1` while
     pointing `--data-parallel-address` at node 0. All other serving flags
     match the single-node command above. Send requests to node 0 on port
-    8077 with `"model": "deepseek_v3_2"`. The **W8A8 two-node data parallel
-    (A3)** and **W8A8 two-node data parallel (A2)** presets render both node
-    commands. The A3 lane was run first-party on 2026-12-07; the A2 lane is
+    8077 with `"model": "deepseek_v3_2"`. The **2 nodes Colocated 8K** preset
+    renders both node commands on `ascend_910c` (A3) and `ascend_910b` (A2).
+    The A3 lane was run first-party on 2026-12-07. The A2 lane is
     transcribed from the tutorial and has not been validated first-party.
 
     #### PD disaggregation (section 5.3 lane)
@@ -871,9 +861,8 @@ guide_sections:
     DP2 x TP16 (one DP rank per node across two nodes) and one decode pool
     of DP8 x TP4 (four DP ranks per node across two nodes), with
     MooncakeConnectorV1 KV transfer. Mooncake is a prerequisite. The
-    **W8A8 PD (2P2D)** preset (on the **W8A8 MTP QuaRot (ASCEND PD)**
-    variant, applied by default on `pd_cluster`) renders the two pools;
-    note:
+    **4 nodes PD 66K** preset is the default on `pd_cluster` for either
+    W8A8 variant. Select **W8A8 QuaRot (Ascend)** for the tutorial checkpoint.
 
     - **Placeholders:** the pool commands carry `$PREFILL_NODE_1` /
       `$DECODE_NODE_1` (each pool's first node IP, the rendezvous address),
@@ -885,7 +874,7 @@ guide_sections:
       (engine ports 8001 prefill / 8002 decode, the builder's external
       load-balancing form); the tutorial's launcher starts one engine per DP
       rank instead.
-    - **Weights:** the PD tier uses the QuaRot checkpoint
+    - **Weights:** the reported PD run used the QuaRot checkpoint
       `Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot`, a different checkpoint
       family from the single-node/two-node tiers.
     - **KV transfer:** MooncakeConnectorV1; producer port 30000 on the

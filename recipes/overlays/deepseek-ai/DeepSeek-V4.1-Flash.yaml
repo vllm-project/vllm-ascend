@@ -1291,20 +1291,22 @@ presets:
 
       ## Deployment
 
-      Use the existing pool by default. Verify the running services and approved local files. Skip pool
-      creation and disk initialization. For SSD reuse, check `ubsio.standalone.force_new_disk = false` before
-      startup.
+      DRAM-only pools do not require `SSD_DEVICE_PATH`. For both new and existing SSD pools, set
+      `SSD_DEVICE_PATH` on each node before running the host checks. Reserve 5 GB per worker for SSD I/O.
 
-      For a new pool, choose DRAM alone or add the SSD tier. The SSD template clears the selected device. Set
-      `SSD_DEVICE_PATH` to a dedicated empty disk on each node before setup and reserve 5 GB for SSD I/O per
-      worker. For a new pool on P0 and D0, write `meta.conf` on P0 and `mmc-local.conf` on both nodes under
+      **Existing pool (default).** Verify the running services and approved local configuration.
+      For SSD, use the device specified in that configuration and verify
+      `ubsio.standalone.force_new_disk = false`. Do not initialize disks, regenerate configuration
+      files or restart pool services when reusing a pool.
+
+      **New pool.** If adding the SSD tier, use a dedicated empty disk on each node.
+      Initialization erases the selected device. For a new pool on P0 and D0, write `meta.conf` on P0 and `mmc-local.conf` on both nodes under
       `${MEMCACHE_CONFIG_DIR}`, export `MMC_META_CONFIG_PATH` on P0 and `MMC_LOCAL_CONFIG_PATH` on every
       member, and start MetaService on P0 (`tcp://<HOST_P>:5000`, config store `:6000`); each worker reserves
       25GB DRAM. Wait for ports 5000 and 6000 before launching workers.
 
       Prepare both nodes with the [Memcache backend guide](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/user_guide/feature_guide/kv_cache_pool_ascend_store.html#scenario-2-memcache-backend).
-      For SSD, commission the dedicated empty device on each node as described in [§5.3.1.1](https://github.com/vllm-project/vllm-ascend/blob/2f3a99760213fbd3661f5d0c134e97453966a378/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1778-L1864).
-      Every reused SSD LocalService configuration must explicitly set `ubsio.standalone.force_new_disk = false`.
+      For a new SSD pool, commission the dedicated empty device on each node as described in [§5.3.1.1](https://github.com/vllm-project/vllm-ascend/blob/2f3a99760213fbd3661f5d0c134e97453966a378/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1778-L1864).
 
       Wait for MetaService, then run one native multi-port DP launch on each node to start its eight workers.
       P0 serves HTTP on 7100–7107. D0 serves HTTP on 7100–7107. No rank is headless. Check `/health` on every
@@ -1352,7 +1354,7 @@ presets:
         name: deepseek-v41-950dt-1214-memcache
         shm_size: 512g
         volumes: *dsv41_pool_mounts
-        note: Verify the image dependencies and a dedicated unused NVMe device on each host before launch.
+        note: Verify the image dependencies and SSD_DEVICE_PATH on each node. Only new pools require an empty NVMe device.
       pool_service: *dsv41_pool_service
       stages: *dsv41_pool_stages
       pool_config:
@@ -1481,8 +1483,13 @@ presets:
 
       ## Deployment
 
-      Prepare the 36-Cube-core runtime and the SSD pool as described below. For a new pool only, set
-      `SSD_DEVICE_PATH` on each node to a dedicated empty disk before generating any files. Use `meta.conf` on
+      Prepare the 36-Cube-core runtime as described below. For both new and existing SSD pools,
+      set `SSD_DEVICE_PATH` on each node before running the host checks. For a new pool, use a
+      dedicated empty disk on each node. Initialization erases the selected device. For an existing
+      pool, use the device specified in the approved local configuration and verify
+      `ubsio.standalone.force_new_disk = false`. Do not initialize the disk or regenerate the configuration.
+
+      Use `meta.conf` on
       P0 (MetaService 5000, ConfigStore 6000, metrics 18000) and `mmc-local.conf` on both nodes with
       `device_urma`, `world_size 256`, 20 GB DRAM per worker, `max.dram.size 128GB`, `ubsio.mem.size_in_gb 5`
       and `ubsio.standalone.device_count 8`. Set `MMC_META_CONFIG_PATH` on P0 and `MMC_LOCAL_CONFIG_PATH` on
@@ -1514,9 +1521,10 @@ presets:
       Prefill uses `torch_gloo` with `window_size: 100` and `step_interval: 200` for frequent EPLB rebalancing during short benchmarks.
       For production, start with the defaults of `window_size: 1000` and `step_interval: 3000`.
       For a new pool on each node, follow the [Memcache setup in §5.4.1.1](https://github.com/vllm-project/vllm-ascend/blob/ee2000eb6311834dce7b1e0a68e8d3430d6fa918/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1879-L1962) to check the dedicated NVMe device for partitions, mounts and signatures.
-      For a new SSD pool, use only empty, dedicated devices. The current Memcache release requires `force_new_disk = true`, which reinitializes the SSD cache at every startup and can erase data.
-      For a new pool, select `pool_mode=new`, prepare the configuration files and start MetaService on Prefill.
-      For an existing pool, keep `pool_mode=existing` and verify the running MetaService and approved local configuration on both nodes. Skip disk setup, configuration generation and MetaService startup. The reuse check requires `ubsio.standalone.force_new_disk = false` for SSDs. If the check fails, stop and consult the pool operator.
+      For a new pool, select `pool_mode=new`, prepare the configuration files and start MetaService
+      on Prefill. The new SSD template uses `force_new_disk = true` and reinitializes the cache at startup.
+      For reuse, keep `pool_mode=existing` and verify the running MetaService. If the reuse check fails,
+      stop and consult the pool operator.
 
       Start both multi-port DP launches. P0 serves HTTP on 7100–7107. D0 serves HTTP on 7100–7107. No rank is
       headless. Check `/health` on every listed endpoint. In the proxy shell, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` before starting the Ascend proxy on `1999`. Use `--workers 4`.
@@ -1788,13 +1796,16 @@ presets:
 
       ## Deployment
 
-      Use the existing pool by default. Verify the running services and approved local files. Skip pool
-      creation and disk initialization. For SSD reuse, check `ubsio.standalone.force_new_disk = false` before
-      startup.
+      DRAM-only pools do not require `SSD_DEVICE_PATH`. For both new and existing SSD pools, set
+      `SSD_DEVICE_PATH` on each node before running the host checks. Reserve 50 GB per provider for SSD I/O.
 
-      For a new pool, choose DRAM alone or add the SSD tier. The SSD template clears the selected device. Set
-      `SSD_DEVICE_PATH` to a dedicated empty disk on each node before setup and reserve 50 GB for SSD I/O per
-      provider. For a new pool on P0 and D0, prepare `meta.conf` on P0, `mmc-local.conf` (vLLM clients) and
+      **Existing pool (default).** Verify the running services and approved local configuration.
+      For SSD, use the device specified in that configuration and verify
+      `ubsio.standalone.force_new_disk = false`. Do not initialize disks, regenerate configuration
+      files or restart pool services when reusing a pool.
+
+      **New pool.** If adding the SSD tier, use a dedicated empty disk on each node.
+      Initialization erases the selected device. For a new pool on P0 and D0, prepare `meta.conf` on P0, `mmc-local.conf` (vLLM clients) and
       `mmc-local-standalone.conf` (capacity provider, 80GB DRAM) on each node; export `MMC_META_CONFIG_PATH`
       and `MMC_LOCAL_CONFIG_PATH` and start MetaService on P0 (`tcp://<HOST_P>:5000`, config store `:6000`).
       Wait for ports 5000 and 6000 before launching workers.
@@ -1837,13 +1848,16 @@ presets:
 
       ## Deployment
 
-      Use the existing pool by default. Verify the running services and approved local files. Skip pool
-      creation and disk initialization. For SSD reuse, check `ubsio.standalone.force_new_disk = false` before
-      startup.
+      DRAM-only pools do not require `SSD_DEVICE_PATH`. For both new and existing SSD pools, set
+      `SSD_DEVICE_PATH` on each node before running the host checks. Reserve 50 GB per provider for SSD I/O.
 
-      For a new pool, choose DRAM alone or add the SSD tier. The SSD template clears the selected device. Set
-      `SSD_DEVICE_PATH` to a dedicated empty disk on each node before setup and reserve 50 GB for SSD I/O per
-      provider. For a new pool on P0 and D0, prepare `meta.conf` on P0, `mmc-local.conf` (vLLM clients) and
+      **Existing pool (default).** Verify the running services and approved local configuration.
+      For SSD, use the device specified in that configuration and verify
+      `ubsio.standalone.force_new_disk = false`. Do not initialize disks, regenerate configuration
+      files or restart pool services when reusing a pool.
+
+      **New pool.** If adding the SSD tier, use a dedicated empty disk on each node.
+      Initialization erases the selected device. For a new pool on P0 and D0, prepare `meta.conf` on P0, `mmc-local.conf` (vLLM clients) and
       `mmc-local-standalone.conf` (capacity provider, 80GB DRAM) on each node; export `MMC_META_CONFIG_PATH`
       and `MMC_LOCAL_CONFIG_PATH` and start MetaService on P0 (`tcp://<HOST_P>:5000`, config store `:6000`).
       Wait for ports 5000 and 6000 before launching workers.
@@ -2075,16 +2089,20 @@ presets:
 
       ## Deployment
 
-      Use the existing pool by default. Verify the running services and approved local files. Skip pool
-      creation and disk initialization. For SSD reuse, check `ubsio.standalone.force_new_disk = false` before
-      startup.
+      DRAM-only pools do not require `SSD_DEVICE_PATH`. For both new and existing SSD pools, set
+      `SSD_DEVICE_PATH` on each node before running the host checks. Reserve 10 GB per worker for SSD I/O.
 
-      For a new pool, choose DRAM alone or add the SSD tier. The SSD template clears the selected device. Set
-      `SSD_DEVICE_PATH` to a dedicated empty disk on each node before setup and reserve 10 GB for SSD I/O per
-      worker. For a new pool on P0 and D0, prepare `meta.conf` on P0 and `mmc-local.conf` on both nodes (25GB
+      **Existing pool (default).** Verify the running services and approved local configuration.
+      For SSD, use the device specified in that configuration and verify
+      `ubsio.standalone.force_new_disk = false`. Do not initialize disks, regenerate configuration
+      files or restart pool services when reusing a pool.
+
+      **New pool.** If adding the SSD tier, use a dedicated empty disk on each node.
+      Initialization erases the selected device. For a new pool on P0 and D0, prepare `meta.conf` on P0 and `mmc-local.conf` on both nodes (25GB
       DRAM per worker) under `${MEMCACHE_CONFIG_DIR}`; export `MMC_META_CONFIG_PATH` on P0 and
       `MMC_LOCAL_CONFIG_PATH` on every member, and start MetaService on P0 (`tcp://<HOST_P>:5000`, config
-      store `:6000`). Wait for ports 5000 and 6000 before launching workers.
+      store `:6000`). Before starting Prefill, confirm that MetaService, ConfigStore and the metrics
+      endpoint on P0 are listening on ports 5000, 6000 and 8000 respectively.
 
       This example uses two Atlas 800I A2 servers: one Prefill server and one Decode server. The Prefill role runs two DP ranks with TP1 and PCP4 (DP2/TP1/PCP4), so each DP rank uses four logical devices. The Decode role runs eight DP ranks with TP1 (DP8/TP1), so each DP rank uses one logical device. Both layouts consume all 8 logical devices on their server. Mooncake transfers KV cache from the Prefill engines to the Decode engines. Each DP rank exposes its own API port.
 

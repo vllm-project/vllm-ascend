@@ -1235,7 +1235,7 @@ notes:
   - title: "Ascend 910C: use W4A8-MTP for co-located serving"
     when: { hardware: [ascend_910c] }
     body: |
-      The default **W4A8 MTP (Ascend)** variant uses two Atlas 800 A3
+      The default **W4A8 (Ascend)** variant uses two Atlas 800 A3
       nodes with DP2×TP16 and MTP.
 
   - title: "Atlas 800 A2 (910B): use the A2 W4A8 preset"
@@ -1243,7 +1243,7 @@ notes:
       hardware: [ascend_910b]
       strategies: [multi_node_dep]
     body: |
-      The **Ascend A2 W4A8 multi-node DP4/TP8 (4 nodes)** preset is the
+      The **4 nodes Colocated 132K** preset is the
       verified configuration on this hardware and is selected by default; it
       renders the DP4 x local1 x TP8 (EP32) pool. The rendered commands carry
       no `--api-server-count`: add `--api-server-count 1` on node 0 by hand
@@ -1256,13 +1256,12 @@ notes:
       hardware: [ascend_910b, ascend_910c]
       strategies: [pd_cluster]
     body: |
-      On Atlas 800I A2 (`ascend_910b`), PD separation is offered as the
-      opt-in **0813-W4A8 PD (A2, 4P+4D)** preset transcribed from tutorial
-      §5.2 — select the preset when deploying PD, since the plain
-      `pd_cluster` pool renders the base recipe's generic topology, which
-      is not the validated Ascend route.
+      On Atlas 800I A2 (`ascend_910b`), **8 nodes PD 146K** is the default
+      PD preset for W4A8 0813. It uses four Prefill and four Decode nodes
+      (tutorial §5.2). Selecting **Baseline** renders the generic topology,
+      which is not the validated Ascend route.
 
-      On Atlas 800I A3, select **A3 W4A8 0813 PD** for the two-node
+      On Atlas 800I A3, select **W4A8 0813 (Ascend)** and **4 nodes PD 146K** for the two-node
       Prefill engine and two Decode nodes in §5.2. Only the Prefill
       master serves HTTP. The worker joins the same engine with
-      `--headless` and uses the same Mooncake port on its own host.
+      `--headless` and uses the same Mooncake port on its own node.

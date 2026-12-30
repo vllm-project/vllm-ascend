@@ -277,21 +277,19 @@ notes:
       For two-node data-parallel deployments the tutorial §5.2 carries
       handwritten per-node commands (DP4×TP4, documented on Atlas 800 A2);
       the PD preset below covers the disaggregated route.
-  - title: "Ascend 910C: use the W8A8 MTP QuaRot (Ascend) variant"
+  - title: "Ascend 910C: use the W8A8 (Ascend) variant"
     when: { hardware: [ascend_910c] }
     body: |
-      The verified deployment uses **W8A8 MTP QuaRot (Ascend)** on one
-      Atlas 800 A3 with TP4×DP4 and MTP.
+      The verified single-node deployment uses the **W8A8 (Ascend)** variant
+      with the QuaRot checkpoint, TP4×DP4 and MTP on one Atlas 800 A3.
   - title: "Prefill/decode separation on Ascend 910C"
     when: { hardware: [ascend_910c] }
     body: |
-      PD separation is offered as the opt-in **W8A8 PD (2P1D Layerwise)**
-      preset: four Atlas 800 A3 nodes (2 prefill nodes + one DP32×TP1
-      decode pool spanning 2 nodes) with Mooncake, per tutorial §5.3 —
-      2P1D is recommended over 1P1D there. **Select the preset when
-      deploying PD**: without it, the plain `pd_cluster` pool renders the
-      base recipe's generic topology (NixlConnector KV transfer behind a
-      vLLM router), which is not the validated Ascend route. The tutorial
+      Select **W8A8 (Ascend)** and explicitly choose the **4 nodes PD 64K**
+      preset for layerwise Mooncake KV transfer. It uses two Atlas 800 A3
+      nodes for Prefill and two for one DP32×TP1 Decode pool. Tutorial §5.3
+      recommends 2P1D over 1P1D. Without the preset, `pd_cluster` renders
+      the generic NixlConnector topology behind a vLLM router. The tutorial
       additionally uses per-node launcher scripts (launch_online_dp.py /
       run_dp_template.sh) and a request proxy on the prefill master node.
 

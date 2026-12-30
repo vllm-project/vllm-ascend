@@ -484,13 +484,13 @@ meta:
     ascend_910c: supported
 
 notes:
-  - title: Use the W8A8 (ASCEND) variant
+  - title: Use the W8A8 (Ascend) variant
     when: { hardware: [ascend_910c] }
     body: |
       The `default` / `r1_0528` / `nvfp4` / `redhat_nvfp4` checkpoints above
       are GPU checkpoints that are not validated on Ascend (they are pinned
       to an Ascend image for installability only). The deployment to use on
-      the ascend_910c profile is the **W8A8 (ASCEND)** variant (DP4 x TP4 +
+      the ascend_910c profile is the **W8A8 (Ascend)** variant (DP4 x TP4 +
       MTP), the default variant; the same checkpoint serves the PD preset
       below and the tutorial's handwritten two-node lane.
   - title: The Ascend checkpoint is a CI-testing build
@@ -535,7 +535,7 @@ notes:
       Tutorial section 5.3 gives no R1-specific PD commands and refers to
       the DeepSeek-V3.1 guide, which recommends 2P1D on 4 nodes over 1P1D on
       2 nodes (not enough NPU memory to serve high concurrency in 1P1D). The
-      **W8A8 PD (2P1D)** preset is applied by default on `pd_cluster` and
+      **4 nodes PD 64K** preset is applied by default on `pd_cluster` and
       transcribes that guide for this checkpoint. Picking **Baseline** drops
       the preset and renders the base recipe's generic topology
       (NixlConnector KV transfer behind a vLLM router), which is not the
@@ -554,12 +554,12 @@ guide_sections:
     node (16 x 64 GB NPUs) with DP4 x TP4 and MTP speculative decoding, and
     documents a two-node data-parallel lane (section 5.2) in the same
     tutorial; its PD section (5.3) refers to the DeepSeek-V3.1 guide, which
-    the builder carries as the **W8A8 PD (2P1D)** preset. Two lanes are
+    the builder carries as the **4 nodes PD 64K** preset. Two lanes are
     presets applied by default on their hardware and strategy (picking
-    Baseline drops them): **W8A8 single node (A3)**, **W8A8 PD (2P1D)**;
+    Baseline drops them): **1 node Colocated 16K**, **4 nodes PD 64K**;
     the two-node lane (section 5.2) is the tutorial's handwritten per-node
     command sequence and is not carried as a preset (see its note below).
-    The W8A8 (ASCEND) variant is the default variant; the inherited GPU
+    The W8A8 (Ascend) variant is the default variant; the inherited GPU
     variants are not validated for Ascend.
 
     - **Weights:** `vllm-ascend/DeepSeek-R1-W8A8` from ModelScope; its
@@ -637,7 +637,7 @@ guide_sections:
     TP8 replica group, and one decode pool of DP32 x TP1 spanning two nodes
     (16 DP ranks per node), with MooncakeConnectorV1 KV transfer. Mooncake
     is a prerequisite (both roles export the Mooncake `LD_LIBRARY_PATH`
-    entry). The **W8A8 PD (2P1D)** preset (applied by default on
+    entry). The **4 nodes PD 64K** preset (applied by default on
     `pd_cluster`) renders the two pools; note:
 
     - **Placeholders:** the pool commands carry `$PREFILL_NODE_1` /
