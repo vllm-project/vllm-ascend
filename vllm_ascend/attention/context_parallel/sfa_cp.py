@@ -449,13 +449,7 @@ class AscendSFADCPMetadataBuilder(
         }:
             raise NotImplementedError("Currently we only support building dummy metadata for DecodeOnly state")
 
-        if self._finalize_metadata is not None:
-            kwargs["_for_graph_capture"] = True
-        attn_metadata = self.build(
-            common_prefix_len=0,
-            common_attn_metadata=common_attn_metadata,
-            **kwargs,
-        )
+        attn_metadata = self.build_for_cudagraph_capture(common_attn_metadata, **kwargs)
         attn_metadata.attn_state = attn_state
         return attn_metadata
 

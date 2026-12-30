@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Exact single-card checks of SFA DCP planning, packing and restoration."""
 
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import pytest
@@ -28,11 +29,11 @@ def _require_triton_on_a3():
     name = torch.npu.get_device_name(torch.npu.current_device())
     if not HAS_TRITON or name not in ("Ascend910_9382", "Ascend910_9391"):
         pytest.skip(f"SFA on-demand DCP requires Triton on a supported A3 device, found {name}")
+    init_device_properties_triton()
 
 
 @pytest.mark.parametrize("cols,width", [(328, 2048), (329, 2051), (6144, 4096), (8192, 2051), (8193, 4096)])
 def test_mark_union_and_sentinel(cols, width, monkeypatch):
-    init_device_properties_triton()
     # For 2048 columns only the first row of each group is sampled. The
     # unsampled request and both odd partners must survive the filter.
     cores = get_vectorcore_num()
@@ -66,28 +67,24 @@ def test_mark_union_and_sentinel(cols, width, monkeypatch):
     storage = expected.npu()
 
     def mark(rows):
-        args = (topk[:rows], requests[:rows], visible[:rows], table)
-        mark_hits_into_scratch(*args, 128, storage[:-1])
+        mark_hits_into_scratch(topk[:rows], requests[:rows], visible[:rows], table, 128, storage[:-1])
+        assert torch.equal(storage.cpu(), expected)
 
-    mark(1)
     expected[2 * 128 + 1] = 1
     expected[-2] = int(width == 2051)  # Only tile padding can set this bit.
-    assert torch.equal(storage.cpu(), expected)
-    mark(8)
+    mark(1)
     expected[[128, 2 * 128, 6 * 128, 6 * 128 + 1, 7 * 128 + 11, 9 * 128 - 1, -2]] = 1
-    assert torch.equal(storage.cpu(), expected)
+    mark(8)
     # A full set of stripes must rediscover every hit, including the odd
     # partner, without inheriting any bits from the small-row fallback.
     storage[:-1].zero_()
     storage[5] = 1
     mark(len(topk))
-    assert torch.equal(storage.cpu(), expected)
     bitmap = sfa_dcp_mark.tla is not None and (cols, width) in ((328, 2048), (6144, 4096))
     assert dispatch == [False, False, bitmap]
 
 
 def test_mark_filter_switches_between_interleaved_requests():
-    init_device_properties_triton()
     rows = 8 * get_vectorcore_num() + 3
     table = torch.tensor([[0, 2], [1, 2]], dtype=torch.int32, device="npu")
     requests = torch.arange(rows, dtype=torch.int32) % 2
@@ -152,6 +149,11 @@ def test_wide_mark_striped_batch_and_partial_row_window():
     assert torch.equal(scratch.cpu(), expected)
 
 
+def _scan_buffers(owners, length=128, fill=0):
+    mask = torch.full((owners, length), fill, dtype=torch.int32, device="npu")
+    return mask, mask.new_zeros((owners, (length + 2047) // 2048)), mask.new_zeros(owners)
+
+
 @pytest.mark.parametrize("owners", [2, 4, 8])
 @pytest.mark.parametrize("dtype,rank", [(torch.int32, 0), (torch.int64, -1)])
 def test_count_and_scan_then_slots_rewrite_padding(owners, dtype, rank):
@@ -166,25 +168,23 @@ def test_count_and_scan_then_slots_rewrite_padding(owners, dtype, rank):
     mask[-1, [0, 127, 128, 2047, 2048, 4096, -1]] = 1
     mask[-1, 128], mask[-1, 129] = 5, -1
     mask[-1, 8192:] = 1  # A fully selected final tile can still be shorter than 2048 rows.
-    tile_ends = torch.empty(owners, 5, dtype=torch.int32, device="npu")
-    owner_totals = torch.empty(owners, dtype=torch.int32, device="npu")
-    local = torch.empty(2051, dtype=torch.int64, device="npu")
-    dest = torch.empty(owners * local.numel(), dtype=torch.int32, device="npu")
-    for step in range(3):
-        if step == 1:
-            mask.clamp_(0, 1)  # The planner passes the same hits as binary membership.
-        if step == 2:
-            mask.zero_()  # Even an empty owner's entire old suffix must disappear.
-        hits = mask.npu()
-        count_and_scan(hits, tile_ends, owner_totals, binary=step > 0)
-        expected_tile_ends = (mask > 0).cumsum(1, dtype=torch.int32)[:, [2047, 4095, 6143, 8191, -1]]
+    hits, tile_ends, owner_totals = _scan_buffers(owners, length)
+    device_ids = ids.npu()
+    local = hits.new_empty(2051, dtype=torch.int64)
+    dest = hits.new_empty(owners * local.numel())
+    # Reuse all outputs for counts, binary membership, then an empty union.
+    for sample, binary in ((mask, False), (mask.clamp(0, 1), True), (torch.zeros_like(mask), True)):
+        hits.copy_(sample)
+        count_and_scan(hits, tile_ends, owner_totals, binary=binary)
+        positive = sample > 0
+        expected_tile_ends = positive.cumsum(1, dtype=torch.int32)[:, [2047, 4095, 6143, 8191, -1]]
         assert torch.equal(tile_ends.cpu(), expected_tile_ends)
         assert torch.equal(owner_totals.cpu(), expected_tile_ends[:, -1])
-        build_slots(hits, tile_ends, ids.npu(), rank, local, dest)
+        build_slots(hits, tile_ends, device_ids, rank, local, dest)
         expected = torch.full((owners, local.numel()), -1, dtype=torch.int32)
         physical = torch.full((local.numel(),), -1, dtype=torch.int64)
         for owner in range(owners):
-            rows = (mask[owner] > 0).nonzero().flatten()
+            rows = positive[owner].nonzero().flatten()
             expected[owner, : len(rows)] = owner * length + rows
             if rank == owner:
                 physical[: len(rows)] = ids.long()[rows // 128] * 128 + rows % 128
@@ -196,11 +196,9 @@ def test_count_and_scan_then_slots_rewrite_padding(owners, dtype, rank):
 def test_count_and_scan_keeps_odd_prefixes(binary, length):
     # One missing hit makes every inclusive end odd, even above 2**24.
     hit = 1 if binary else torch.iinfo(torch.int32).max
-    mask = torch.full((2, length), hit, dtype=torch.int32, device="npu")
+    mask, tile_ends, totals = _scan_buffers(2, length, hit)
     mask[0, 0] = 0 if binary else torch.iinfo(torch.int32).min
     mask[1, :-1] = 0
-    tile_ends = mask.new_empty((2, (length + 2047) // 2048))
-    totals = mask.new_empty((2,))
     count_and_scan(mask, tile_ends, totals, binary=binary)
 
     expected = torch.zeros(tile_ends.shape, dtype=torch.int32)
@@ -213,11 +211,9 @@ def test_count_and_scan_keeps_odd_prefixes(binary, length):
 def test_slots_keep_large_compact_offsets_and_rewrite_empty_owners():
     owners = 8
     length = (1 << 24) // owners + 128
-    mask = torch.zeros((owners, length), dtype=torch.int32, device="npu")
+    mask, tile_ends, totals = _scan_buffers(owners, length)
     mask[-1, -3:] = 1
     ids = torch.arange(length // 128, dtype=torch.int64, device="npu")
-    tile_ends = mask.new_empty((owners, (length + 2047) // 2048))
-    totals = mask.new_empty((owners,))
     count_and_scan(mask, tile_ends, totals)
     assert totals.cpu().tolist() == [0] * (owners - 1) + [3]
     local = ids.new_full((4,), 27)
@@ -238,51 +234,57 @@ def test_slots_keep_large_compact_offsets_and_rewrite_empty_owners():
     assert dest.cpu().tolist() == [-1] * owners + [27] * (3 * owners)
 
 
-def test_invalid_owner_counts_and_layouts_are_rejected():
-    mask = torch.zeros((3, 128), device="npu", dtype=torch.int32)
-    tile_ends = mask.new_zeros((3, 1))
-    owner_totals = mask.new_zeros(3)
+@pytest.fixture
+def split_payload():
+    wire = torch.zeros((6, 1, 576), device="npu", dtype=torch.bfloat16)
+    fields = tuple(wire.new_zeros((128, width)).view(1, 128, 1, width) for width in (512, 64))
+    return fields, torch.arange(6, dtype=torch.int32, device="npu"), wire
+
+
+def _reject_both_directions(fields, slots, wire, reason):
+    for pack, indices, owners in ((True, slots.long(), 1), (False, slots, 2)):
+        with pytest.raises(ValueError, match=reason):
+            copy_kv(fields, indices, wire, pack=pack, field_major=True, owners=owners)
+
+
+def test_invalid_owner_counts_and_layouts_are_rejected(split_payload):
+    fields, dest, wire = split_payload
+    mask, ends, totals = _scan_buffers(3)
     with pytest.raises(ValueError, match="Expected mask"):
-        count_and_scan(mask, tile_ends, owner_totals)
+        count_and_scan(mask, ends, totals)
     with pytest.raises(ValueError, match="total per owner"):
-        count_and_scan(mask[:2], tile_ends[:2], owner_totals)
+        count_and_scan(mask[:2], ends[:2], totals)
     ids, local = mask.new_zeros(1), mask.new_zeros(3, dtype=torch.int64)
-    dest = mask.new_full((6,), -1)
     for rank, slots in ((2, dest), (1, dest[:-1])):
         with pytest.raises(ValueError, match="Expected rank"):
-            build_slots(mask[:2], tile_ends[:2], ids, rank, local, slots)
+            build_slots(mask[:2], ends[:2], ids, rank, local, slots)
 
     # Different data pointers can still refer to the same storage. A write
     # into another program's unread input would corrupt the plan.
-    with pytest.raises(ValueError, match="separate storage"):
-        count_and_scan(mask[:2], mask[1, 8:10].view(2, 1), owner_totals[:2])
-    with pytest.raises(ValueError, match="separate storage"):
-        count_and_scan(mask[:2], tile_ends[:2], tile_ends[1:, 0])
-    with pytest.raises(ValueError, match="separate storage"):
-        build_slots(mask[:2], tile_ends[:2], ids, 0, local, mask[1, 8:14])
-    with pytest.raises(ValueError, match="separate storage"):
-        build_slots(mask[:2], tile_ends[:2], ids, 0, local, local.view(torch.int32))
+    for tile_ends, owner_totals in ((mask[1, 8:10].view(2, 1), totals[:2]), (ends[:2], ends[1:, 0])):
+        with pytest.raises(ValueError, match="separate storage"):
+            count_and_scan(mask[:2], tile_ends, owner_totals)
+    for slots in (mask[1, 8:14], local.view(torch.int32)):
+        with pytest.raises(ValueError, match="separate storage"):
+            build_slots(mask[:2], ends[:2], ids, 0, local, slots)
 
     # Six rows divide evenly across three unsupported owners, but not four supported owners.
-    wire = torch.zeros((6, 1, 576), device="npu", dtype=torch.bfloat16)
-    fields = tuple(wire.new_zeros((128, width)).view(1, 128, 1, width) for width in (512, 64))
     for owners in (3, 4):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="matching DCP wire"):
             copy_kv(fields, dest, wire, pack=False, field_major=True, owners=owners)
     for live in (-1, 7):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="matching DCP wire"):
             copy_kv(fields, dest.long(), wire, pack=True, field_major=True, owners=1, live=live)
 
 
-def test_wrappers_reject_cpu_and_internal_storage(monkeypatch):
-    mask = torch.zeros((2, 128), device="npu", dtype=torch.int32)
-    ends, totals = mask.new_zeros((2, 1)), mask.new_zeros(2)
+def test_wrappers_reject_cpu_and_internal_storage(monkeypatch, split_payload):
+    fields, slots, wire = split_payload
+    mask, ends, totals = _scan_buffers(2)
     with pytest.raises(ValueError, match="same NPU"):
         count_and_scan(mask.cpu(), ends.cpu(), totals.cpu())
 
     ids = mask.new_zeros(1)
     local, dest = mask.new_zeros(1, dtype=torch.int64), mask.new_zeros(2)
-    fields = tuple(mask.new_zeros((1, 128, 1, w), dtype=torch.bfloat16) for w in (512, 64))
 
     # Simulate contiguous-looking NZ inputs and outputs even when the
     # allocator is configured to create only ordinary layouts.
@@ -296,13 +298,10 @@ def test_wrappers_reject_cpu_and_internal_storage(monkeypatch):
         count_and_scan(mask, ends, totals)
     with pytest.raises(ValueError, match="ND or NCHW"):
         build_slots(mask, ends, ids, 0, local, dest)
-    for pack, slots, owners in ((True, local, 1), (False, dest, 2)):
-        wire = fields[0].new_zeros((slots.numel(), 1, 576))
-        with pytest.raises(ValueError, match="ND or NCHW"):
-            copy_kv(fields, slots, wire, pack=pack, field_major=True, owners=owners)
+    _reject_both_directions(fields, slots, wire, "ND or NCHW")
 
 
-def test_mark_and_copy_reject_shared_storage_before_writing():
+def test_mark_and_copy_reject_shared_storage_before_writing(split_payload):
     storage = torch.zeros(8 + 128 + 1, dtype=torch.int32, device="npu")
     topk = storage[9:11].view(1, 2)
     request = storage.new_zeros(1)
@@ -310,18 +309,14 @@ def test_mark_and_copy_reject_shared_storage_before_writing():
         mark_hits_into_scratch(topk, request, request + 2, request.view(1, 1), 128, storage[8:])
     assert not storage.cpu().any()
 
-    fields = tuple(torch.zeros((1, 128, 1, w), dtype=torch.bfloat16, device="npu") for w in (512, 64))
-    slots = torch.arange(6, dtype=torch.int32, device="npu")
-    wire = fields[0].flatten()[16 : 16 + 6 * 576].view(6, 1, 576)
-    wire.fill_(73)
+    fields, slots, wire = split_payload
+    aliased = fields[0].flatten()[16 : 16 + wire.numel()].view_as(wire)
+    aliased.fill_(73)
     before = [field.cpu() for field in fields]
-    with pytest.raises(ValueError, match="separate storage"):
-        copy_kv(fields, slots.long(), wire, pack=True, field_major=True, owners=1)
-    with pytest.raises(ValueError, match="separate storage"):
-        copy_kv(fields, slots, wire, pack=False, field_major=True, owners=2)
+    _reject_both_directions(fields, slots, aliased, "separate storage")
     overlapping = (fields[0], fields[0][..., -64:])
     with pytest.raises(ValueError, match="separate storage"):
-        copy_kv(overlapping, slots, wire.clone(), pack=False, field_major=True, owners=2)
+        copy_kv(overlapping, slots, wire, pack=False, field_major=True, owners=2)
     for field, expected in zip(fields, before):
         assert torch.equal(field.cpu(), expected)
 
@@ -351,8 +346,7 @@ def test_scatter_rejects_overlapping_rows_and_pages():
     assert actual[span - width - 1] == actual[span + width] == 73
 
 
-@pytest.mark.parametrize("owners", [2, 4, 8])
-@pytest.mark.parametrize(
+_COPY_LAYOUTS = pytest.mark.parametrize(
     "dense,dtype,widths,field_major,rows",
     [
         (True, torch.bfloat16, (512, 64), True, 1027),
@@ -365,27 +359,33 @@ def test_scatter_rejects_overlapping_rows_and_pages():
         (False, torch.uint8, (656,), False, 8195),
     ],
 )
-def test_copy_exact_bytes(owners, dense, dtype, widths, field_major, rows):
-    # 8195 rows per owner exceeds the 65535-program limit of a row-sized grid.
+
+
+def _permuted_slots(rows):
+    slots = torch.arange(rows, dtype=torch.int32) + 7
+    slots[[5, 6]] = slots[[6, 5]]  # Interior permutation with consecutive endpoints.
+    return slots
+
+
+@_COPY_LAYOUTS
+def test_pack_exact_bytes(dense, dtype, widths, field_major, rows):
     pages = rows // 128 + 2
-    length = pages * 128
     generator = torch.Generator().manual_seed(941)
-    local = torch.arange(rows, dtype=torch.int64) + 7
-    local[[5, 6]] = local[[6, 5]]  # Interior permutation with consecutive endpoints.
-    local[-7:-5] = torch.tensor([length, 2**43])
+    local = _permuted_slots(rows).long()
+    local[-7:-5] = torch.tensor([pages * 128, 2**43])
     live = rows - 5
     if not field_major:
         local[live:] = -1
-    valid = (torch.arange(rows) < live) & (local < length)
+    valid = (torch.arange(rows) < live) & (local < pages * 128)
+    gap = 0 if dense else dtype.itemsize
+
+    def paged(x):
+        return x.view(pages, 129, 1, -1)[:, :128, :, gap:]
+
     fields, planes = [], []
     for width in widths:
         size = width * dtype.itemsize
-        gap = 0 if dense else dtype.itemsize
         raw = torch.randint(256, (pages, 129 * (size + gap)), dtype=torch.uint8, generator=generator)
-
-        def paged(x, gap=gap):
-            return x.view(pages, 129, 1, -1)[:, :128, :, gap:]
-
         fields.append(paged(raw.npu()).view(dtype))
         plane = torch.zeros(rows, size, dtype=torch.uint8)
         plane[valid] = paged(raw).reshape(-1, size)[local[valid]]
@@ -398,93 +398,89 @@ def test_copy_exact_bytes(owners, dense, dtype, widths, field_major, rows):
     expected = torch.cat([x.flatten() for x in planes]) if field_major else torch.cat(planes, -1).flatten()
     assert torch.equal(wire.view(torch.uint8).cpu().flatten(), expected)
 
-    # Independent sender bytes detect swapped owners or an incorrect RoPE pitch.
-    dest = torch.arange(owners, dtype=torch.int32)[:, None] * length + torch.arange(rows, dtype=torch.int32) + 7
-    dest[:, [5, 6]] = dest[:, [6, 5]]
+
+@pytest.mark.parametrize("owners", [2, 4, 8])
+@_COPY_LAYOUTS
+def test_copy_exact_bytes(owners, dense, dtype, widths, field_major, rows):
+    # 8195 rows per owner exceeds the 65535-program limit of a row-sized grid.
+    pages = rows // 128 + 2
+    length = pages * 128
+    dest = torch.arange(owners, dtype=torch.int32)[:, None] * length + _permuted_slots(rows)
     if owners == 8:
         dest[2, 4], dest[5, -1], dest[7] = -1, owners * length, -1
     else:
         dest[0, 4], dest[1, -1] = -1, owners * length
     valid = (dest >= 0) & (dest < owners * length)
-    payload = [torch.randint(256, (owners, rows, x.shape[-1]), dtype=torch.uint8, generator=generator) for x in planes]
+    # Independent sender bytes detect swapped owners or an incorrect RoPE pitch.
+    generator = torch.Generator().manual_seed(941)
+    sizes = [width * dtype.itemsize for width in widths]
+    payload = [torch.randint(256, (owners, rows, size), dtype=torch.uint8, generator=generator) for size in sizes]
     raw = torch.cat([x.flatten(1) for x in payload], 1) if field_major else torch.cat(payload, -1)
     gathered = raw.npu().view(dtype).view(owners * rows, 1, sum(widths))
     # Keep dense destinations for TLA, and force the general split scatter
     # through a strided view with a guard word in every row.
     gap = dtype.itemsize if field_major and not dense else 0
-    targets = [torch.full((owners * length, x.shape[-1] + gap), 73, device="npu", dtype=torch.uint8) for x in planes]
+    targets = [torch.full((owners * length, size + gap), 73, device="npu", dtype=torch.uint8) for size in sizes]
     out = tuple(x[:, gap:].view(dtype).view(owners * pages, 128, 1, -1) for x in targets)
     copy_kv(out, dest.npu(), gathered, pack=False, field_major=field_major, owners=owners)
-    for result, source in zip(targets, payload):
+    for result, source in zip(targets, payload, strict=True):
         restored = torch.full(result.shape, 73, dtype=torch.uint8)
         restored[dest[valid].long(), gap:] = source[valid]
         assert torch.equal(result.cpu(), restored)
 
 
-@pytest.mark.parametrize("owners,dtype", [(8, torch.bfloat16), (4, torch.bfloat16), (8, torch.float16)])
-def test_restore_full_preserves_split_payload_bits_and_page_gaps(owners, dtype):
-    pages, widths = 5, (512, 64)
-    indices = torch.tensor([1, 3], dtype=torch.int64)
+@contextmanager
+def _check_split_restore(dest, pages, dtype, sk_widths):
+    """Supply independent sender bits and check every restored row, gap and guard."""
+    owners, rows = dest.shape
     rng = torch.Generator().manual_seed(941)
-    planes = []
-    for width in widths:
-        words = torch.randint(-32768, 32768, (owners, len(indices), 128, width), dtype=torch.int16, generator=rng)
+    raw = torch.randint(-32768, 32768, (owners, rows * 576), dtype=torch.int16, generator=rng)
+    planes = [x.view(owners, rows, -1) for x in raw.split((rows * 512, rows * 64), dim=1)]
+    for plane in planes:
         # Signed zeros, infinities in each format and NaNs with nonzero payloads.
-        words[..., :6] = torch.tensor([0, -32768, 0x7C00, 0x7F80, 0x7FC1, -63], dtype=torch.int16)
-        planes.append(words)
-    wire = torch.cat([x.flatten(1) for x in planes], dim=1).npu().view(dtype).view(owners * len(indices), -1)
-    fields = tuple(
-        wire.new_full((owners * pages * 128, width), 73, dtype=torch.int16).view(dtype).view(-1, 128, 1, width)
-        for width in widths
-    )
+        plane[..., :6] = torch.tensor([0, -32768, 0x7C00, 0x7F80, 0x7FC1, -63], dtype=torch.int16)
+    # Keep one guard row on either side of each destination, including before slot zero.
+    targets = [torch.full((owners * pages * 128 + 2, w), 73, device="npu", dtype=torch.int16) for w in (512, 64)]
+    fields = tuple(t[1:-1].view(dtype).view(-1, 128, 1, t.shape[-1]) for t in targets)
     transfer = demand.KVTransfer(fields, pages, demand.WireBufferPool(owners), torch.npu.current_stream())
-    plan = demand.FullPlan(indices.npu())
-    if owners == 8 and dtype == torch.bfloat16:
+    if sk_widths:
         assert enable_custom_op()
         op = torch.ops._C_ascend.npu_scatter_nd_update_sk
-        with patch.object(torch.ops._C_ascend, "npu_scatter_nd_update_sk", wraps=op) as scatter:
-            transfer._prepare_full(plan)
-            transfer._restore_full(fields, plan, wire)
-        assert [call.args[0].shape[1] for call in scatter.call_args_list] == [8192, 1024]
+        probe = patch.object(torch.ops._C_ascend, "npu_scatter_nd_update_sk", wraps=op)
     else:
-        with patch.object(demand, "_get_scatter_sk", side_effect=AssertionError("unexpected SK probe")):
-            transfer._prepare_full(plan)
-            assert plan.slots is not None
-            transfer._scatter(fields, plan.slots, wire.view(-1, 1, sum(widths)))
-    for field, plane in zip(fields, planes, strict=True):
-        # The first and last pages of every owner and the interior gap retain their guard words.
-        expected = torch.full((owners, pages, 128, plane.shape[-1]), 73, dtype=torch.int16)
-        expected[:, indices] = plane
-        assert torch.equal(field.view(torch.int16).cpu().view_as(expected), expected)
+        probe = patch.object(demand, "_get_scatter_sk", side_effect=AssertionError("unexpected SK probe"))
+    with probe as scatter:
+        yield transfer, fields, raw.npu().view(dtype)
+    assert [call.args[0].shape[1] for call in scatter.call_args_list] == sk_widths
+    valid = dest >= 0
+    for target, plane in zip(targets, planes, strict=True):
+        expected = torch.full_like(target, 73, device="cpu")
+        expected[dest[valid].long() + 1] = plane[valid]
+        assert torch.equal(target.cpu(), expected)
+
+
+@pytest.mark.parametrize("owners,dtype", [(8, torch.bfloat16), (4, torch.bfloat16), (8, torch.float16)])
+def test_restore_full_preserves_split_payload_bits_and_page_gaps(owners, dtype):
+    # Leave the first, last and middle page of every owner untouched.
+    pages = 5
+    indices = torch.tensor([1, 3], dtype=torch.int64)
+    dest = torch.arange(owners * pages * 128).view(owners, pages, 128)[:, indices].flatten(1)
+    sk_widths = [8192, 1024] if owners == 8 and dtype == torch.bfloat16 else []
+    with _check_split_restore(dest, pages, dtype, sk_widths) as (transfer, fields, wire):
+        ids = indices.npu()
+        plan = demand.FullPlan(ids=ids, indices=ids)
+        transfer._prepare_full(plan)
+        transfer._restore_full(fields, plan, wire.view(owners * len(indices), -1))
 
 
 def test_selected_sk_preserves_owner_padding_and_cache_holes():
-    assert enable_custom_op()
     owners, rows = 8, 14 * 1024
     length = rows + 128
     local = torch.arange(rows, dtype=torch.int64)
     local[rows // 2 :] += 128
     dest = torch.arange(owners, dtype=torch.int32)[:, None] * length + local.int()
     dest[2, -7:], dest[5] = -1, -1
-    # Independent sender bytes expose any accidental writes from the RoPE plane or padded rows.
-    rng = torch.Generator().manual_seed(941)
-    raw = torch.randint(256, (owners, rows * 576 * 2), dtype=torch.uint8, generator=rng)
-    wire = raw.npu().view(torch.bfloat16).view(-1, 1, 576)
-    targets = tuple(
-        torch.full((owners * length + 2, width), -7, device="npu", dtype=torch.bfloat16) for width in (512, 64)
-    )
-    # Keep one guard row on either side of each destination, including before slot zero.
-    fields = tuple(target[1:-1].view(-1, 128, 1, target.shape[-1]) for target in targets)
-    transfer = demand.KVTransfer(fields, length // 128, demand.WireBufferPool(owners), torch.npu.current_stream())
-    transfer.plan = demand.KVPlan(local.npu(), dest.flatten().npu(), rows)
-    with patch.object(
-        torch.ops._C_ascend, "npu_scatter_nd_update_sk", wraps=torch.ops._C_ascend.npu_scatter_nd_update_sk
-    ) as scatter:
+    with _check_split_restore(dest, length // 128, torch.bfloat16, [512, 64]) as (transfer, fields, wire):
+        transfer.plan = demand.KVPlan(local.npu(), dest.flatten().npu(), rows)
         transfer._prepare_sk()
-        transfer._scatter(fields, transfer.plan.dest, wire)
-    assert scatter.call_count == 2
-    valid = dest >= 0
-    for target, plane in zip(targets, raw.split([rows * 512 * 2, rows * 64 * 2], dim=1), strict=True):
-        expected = torch.full_like(target, -7, device="cpu").view(torch.uint8)
-        expected[dest[valid].long() + 1] = plane.reshape(owners, rows, -1)[valid]
-        assert torch.equal(target.view(torch.uint8).cpu(), expected)
+        transfer._restore_selected(fields, wire.view(-1, 1, 576))

@@ -18,7 +18,7 @@ from vllm_ascend.ops.triton.triton_utils import (
 )
 
 _sort = _resolve_triton_ascend_op("sort") if HAS_TRITON else None
-_SCAN_TILE = 2048
+SCAN_TILE = 2048
 _PAGE = 128
 
 # Bound the table preload and candidate vectors within A3's 192 KiB UB.
@@ -131,7 +131,7 @@ def mark_hits_into_scratch(
         or requests.shape != (topk.shape[0],)
         or visible.shape != requests.shape
         or scratch.ndim != 1
-        or block_size != 128
+        or block_size != _PAGE
         or not 0 < scratch.numel() - 1 <= torch.iinfo(torch.int32).max
         or (scratch.numel() - 1) % block_size
         or any(x.dtype != torch.int32 for x in (topk, requests, visible, table, scratch))
@@ -202,7 +202,7 @@ def _check_plan(mask: torch.Tensor, tile_ends: torch.Tensor) -> None:
     ):
         raise ValueError("Expected mask [D,L] with 2, 4 or 8 owners and whole pages of 128 rows")
     if (
-        tile_ends.shape != (mask.shape[0], triton.cdiv(mask.shape[1], _SCAN_TILE))
+        tile_ends.shape != (mask.shape[0], triton.cdiv(mask.shape[1], SCAN_TILE))
         or tile_ends.dtype != torch.int32
         or not tile_ends.is_contiguous()
     ):
@@ -219,18 +219,18 @@ def count_and_scan(
     _check_storage((tile_ends, owner_totals), mask)
     owners, rows = mask.shape
     hits = mask if binary else mask > 0
-    if rows <= _SCAN_TILE:
+    if rows <= SCAN_TILE:
         torch.sum(hits, dim=1, dtype=torch.int32, out=owner_totals)
         tile_ends[:, 0].copy_(owner_totals)
         return
     # Each group divides both a tile and the tail. This keeps the input
     # contiguous and needs no padding or second reduction for short tails.
-    width = math.gcd(rows, _SCAN_TILE)
+    width = math.gcd(rows, SCAN_TILE)
     counts = hits.view(owners, -1, width).sum(dim=-1, dtype=torch.int32)
-    if width == _SCAN_TILE:
+    if width == SCAN_TILE:
         torch.cumsum(counts, dim=1, dtype=torch.int32, out=tile_ends)
     else:
-        step = _SCAN_TILE // width
+        step = SCAN_TILE // width
         prefix = counts.cumsum(1, dtype=torch.int32)
         torch.cat((prefix[:, step - 1 :: step], prefix[:, -1:]), dim=1, out=tile_ends)
     owner_totals.copy_(tile_ends[:, -1])
@@ -340,7 +340,7 @@ def build_slots(
         rows,
         local.numel(),
         rank,
-        _SCAN_TILE,
+        SCAN_TILE,
         ids.dtype == torch.int64,
     )
 
@@ -525,7 +525,7 @@ def copy_kv(
         or not wire.is_contiguous()
         or any(
             x.ndim != 4
-            or x.shape[:3] != (fields[0].shape[0], 128, 1)
+            or x.shape[:3] != (fields[0].shape[0], _PAGE, 1)
             or not x.shape[0]
             or not 1 <= x.shape[-1] <= 1024
             or x.stride(-1) != 1

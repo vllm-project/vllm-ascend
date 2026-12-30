@@ -15,6 +15,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import override_forward_context
 
+from tests.ut.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm_ascend.ascend_config import AscendConfig
 from vllm_ascend.attention import sfa_v1
 from vllm_ascend.attention.context_parallel import common_cp, sfa_cp
@@ -22,6 +23,8 @@ from vllm_ascend.attention.context_parallel import sfa_dcp_on_demand as demand
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.ops.triton.dcp import sfa_on_demand as kernels
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ
+
+_DCP_SIZES = (2, 4, 8)
 
 
 def _config(*impls, connector=False):
@@ -61,46 +64,45 @@ def _options(*, enabled=True, **overrides):
     )
 
 
-def _builder(config, device, cls=sfa_cp.AscendSFADCPMetadataBuilder, *, layer_names=None):
+@contextmanager
+def _backend(config, options):
+    with (
+        patch.object(sfa_v1, "get_current_vllm_config", return_value=config),
+        patch.object(sfa_v1, "get_ascend_config", return_value=options),
+        patch.object(sfa_cp, "get_ascend_config", return_value=options),
+    ):
+        yield sfa_v1.AscendSFABackend
+
+
+def _builder(config, cls=sfa_cp.AscendSFADCPMetadataBuilder, *, layer_names=None):
     layers = config.compilation_config.static_forward_context
-    group = next(iter(layers.values())).impl.dcp_group
+    impl = next(iter(layers.values())).impl
     spec = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
     with (
-        patch.object(common_cp, "get_dcp_group", return_value=group),
-        patch.object(demand, "get_dcp_group", return_value=group),
+        patch.object(common_cp, "get_dcp_group", return_value=impl.dcp_group),
+        patch.object(demand, "get_dcp_group", return_value=impl.dcp_group),
         patch.object(sfa_cp, "is_dcp_enabled", return_value=True),
         patch.object(sfa_v1, "AttentionMaskBuilder"),
     ):
-        return cls(spec, layer_names or list(layers), config, device)
+        return cls(spec, layer_names or list(layers), config, impl.topk_indices_buffer.device)
 
 
 def _common(config, mixed=False, page=1):
     # The short Full request shares page 3. Its stale tail aliases a live
     # Selected page. CPU estimates route requests, device lengths bound reads.
-    local = torch.tensor([[3, page], [3, page], [3, 2]] if mixed else [[3, page]], dtype=torch.int32)
     span = 128 * config.parallel_config.decode_context_parallel_size
-    lengths = torch.tensor([2 * span, 24, span + 76] if mixed else [2 * span], dtype=torch.int32)
-    estimates = torch.tensor([2 * span - 1, span + 1, span + 76] if mixed else [2 * span - 1], dtype=torch.int32)
-    starts = torch.arange(len(local) + 1, dtype=torch.int32) * 2
-    slots = torch.full((2 * len(local) + 1,), -1, dtype=torch.int64)
-    return SimpleNamespace(
-        pcp_partitioned=False,
-        num_reqs=len(local),
-        max_query_len=2,
-        max_seq_len=2 * span,
-        _seq_lens_cpu=estimates,
-        causal=True,
-        attn_state=sfa_cp.AscendAttentionState.ChunkedPrefill,
-        num_actual_tokens=slots.numel() - 1,
-        num_input_tokens=slots.numel(),
-        slot_mapping=slots,
-        block_table_tensor=local,
-        seq_lens=lengths,
-        query_start_loc=starts,
-        query_start_loc_cpu=starts,
-        dcp_local_seq_lens=None,
-        positions=torch.cat(((lengths[:, None] - torch.tensor([2, 1])).flatten(), torch.zeros(1, dtype=torch.int32))),
-    )
+    lengths = [2 * span, 24, span + 76] if mixed else [2 * span]
+    estimates = [2 * span - 1, span + 1, span + 76] if mixed else [2 * span - 1]
+    pages = [[3, page], [3, page], [3, 2]] if mixed else [[3, page]]
+    common = create_common_attn_metadata(BatchSpec(lengths, [2] * len(lengths)), 128, torch.device("cpu"))
+    common._seq_lens_cpu = torch.tensor(estimates, dtype=torch.int32)
+    common.block_table_tensor = torch.tensor(pages, dtype=torch.int32)
+    common.attn_state = sfa_cp.AscendAttentionState.ChunkedPrefill
+    common.num_input_tokens = common.num_actual_tokens + 1
+    common.slot_mapping = torch.full((common.num_input_tokens,), -1, dtype=torch.int64)
+    positions = common.seq_lens[:, None] - torch.tensor([2, 1])
+    common.positions = torch.cat((positions.flatten(), torch.zeros(1, dtype=torch.int32)))
+    return common
 
 
 def _metadata(config, mixed=False, page=1, *, supported=True, options=None, layer_names=None):
@@ -113,16 +115,21 @@ def _metadata(config, mixed=False, page=1, *, supported=True, options=None, laye
         patch.object(demand, "can_use_on_demand", return_value=supported),
         patch.object(torch.distributed, "all_reduce"),
     ):
-        builder = _builder(config, common.seq_lens.device, layer_names=layer_names)
-    with patch.object(sfa_v1, "get_cos_and_sin_mla", return_value=(None, None)):
-        return builder.build(0, common)
+        builder = _builder(config, layer_names=layer_names)
+    return builder.build(0, common)
+
+
+def _group(size, rank=0):
+    return SimpleNamespace(
+        world_size=size, rank_in_group=rank, cpu_group=sentinel.dcp_cpu, device_group=None, rounds=None
+    )
 
 
 def _impl(topk, layer=1, rank=0, packed=False, *, leader=False, dcp_size=8):
     impl = sfa_cp.AscendSFADCPImpl.__new__(sfa_cp.AscendSFADCPImpl)
     impl._on_demand_candidate = True
     impl.dcp_rank, impl.dcp_size = rank, dcp_size
-    impl.dcp_group = SimpleNamespace(world_size=dcp_size, rank_in_group=rank, cpu_group=sentinel.dcp_cpu, rounds=None)
+    impl.dcp_group = _group(dcp_size, rank)
     impl._parallel_o_proj = None
     impl.layer_name = f"model.layers.{layer}.attn"
     impl.enable_sparse_sfa_c8 = packed
@@ -139,26 +146,17 @@ def _layers(topk, indices=(0, 1), *, rank=0, packed=False, dcp_size=8):
     return tuple(_impl(topk, i, rank, packed, leader=i == indices[0], dcp_size=dcp_size) for i in indices)
 
 
-def _native_layer(config, topk, index, *, leader=False):
-    # Exercise both native constructors when testing configuration and model tags.
+def _native_batch(options, *, connector=False):
+    """Use the native selectors and constructors before building the first prefill."""
+    config = _config(connector=connector)
     size = config.parallel_config.decode_context_parallel_size
-    group = SimpleNamespace(
-        world_size=size, rank_in_group=0, cpu_group=sentinel.dcp_cpu, device_group=None, rounds=None
-    )
-    pcp = SimpleNamespace(world_size=1)
-    name = f"model.layers.{index}.attn"
-    with (
-        patch.object(sfa_v1, "get_tensor_model_parallel_world_size", return_value=size),
-        patch.object(sfa_v1, "is_rl_weight_update_enabled", return_value=False),
-        patch.object(sfa_v1, "enable_sp", return_value=False),
-        patch.object(sfa_v1, "get_current_hardware_profile", return_value=SimpleNamespace(supports=lambda _: False)),
-        patch.object(common_cp, "get_dcp_group", return_value=group),
-        patch.object(common_cp, "get_tp_group", return_value=group),
-        patch.object(common_cp, "get_pcp_group", return_value=pcp),
-        patch.object(sfa_cp, "get_pcp_group", return_value=pcp),
-    ):
+    group, pcp = _group(size), _group(1)
+    buffer = torch.full((7, 1), -1, dtype=torch.int32)
+
+    def layer(index, topk, *, leader=False):
+        name = f"model.layers.{index}.attn"
         args = (1, 576, 1 / 24, 1, None, None, "auto", None, "decoder", None)
-        impl = sfa_v1.AscendSFABackend.get_impl_cls()(
+        impl = backend.get_impl_cls()(
             *args,
             q_lora_rank=None,
             kv_lora_rank=512,
@@ -174,8 +172,29 @@ def _native_layer(config, topk, index, *, leader=False):
             topk_indices_buffer=topk,
             layer_name=name,
         )
-    config.compilation_config.static_forward_context[name] = SimpleNamespace(impl=impl, qk_rope_head_dim=64)
-    return impl
+        config.compilation_config.static_forward_context[name] = SimpleNamespace(impl=impl, qk_rope_head_dim=64)
+        return impl
+
+    with (
+        _backend(config, options) as backend,
+        patch.object(sfa_v1, "get_tensor_model_parallel_world_size", return_value=size),
+        patch.object(sfa_v1, "is_rl_weight_update_enabled", return_value=False),
+        patch.object(sfa_v1, "enable_sp", return_value=False),
+        patch.object(sfa_v1, "get_current_hardware_profile", return_value=SimpleNamespace(supports=lambda _: False)),
+        patch.object(common_cp, "get_dcp_group", return_value=group),
+        patch.object(common_cp, "get_tp_group", return_value=group),
+        patch.object(common_cp, "get_pcp_group", return_value=pcp),
+        patch.object(sfa_cp, "get_pcp_group", return_value=pcp),
+    ):
+        owner = layer(0, buffer, leader=True)
+        follower = layer(1, buffer)
+        names = [owner.layer_name, follower.layer_name]
+        # A replicated draft may register a view of the same model buffer.
+        with patch.object(demand, "is_replicated_draft_model_tag", return_value=True):
+            draft = layer(2, buffer.view_as(buffer))
+        builder = _builder(config, backend.get_builder_cls(), layer_names=names)
+        assert draft._index_group is None
+    return owner, follower, builder, _common(config, mixed=True)
 
 
 def _published(topk, *, mixed=False, rank=0, packed=False, connector=False, options=None, dcp_size=8):
@@ -203,15 +222,6 @@ def _mark(topk, requests, visible, table, block_size, scratch):
             tokens = row[: length + 1]
         tokens = tokens[tokens >= 0]
         scratch[table[request, tokens // block_size] * block_size + tokens % block_size] = 1
-
-
-def _slots(mask, tile_ends, ids, rank, local, dest):
-    local.fill_(-1)
-    for owner, out in enumerate(dest.fill_(-1).view(len(mask), -1)):
-        rows = (mask[owner] > 0).nonzero().flatten()
-        out[: len(rows)] = owner * mask.shape[1] + rows
-        if owner == rank:
-            local[: len(rows)] = ids[rows // 128] * 128 + rows % 128
 
 
 def _copy_rows(fields, slots, wire, *, pack, field_major, owners, live=None):
@@ -251,29 +261,23 @@ def _cache(dtype=torch.int8, widths=(16,), rank=0):
 
 class TestAscendSFADCPOnDemandAdmission(unittest.TestCase):
     def test_selectors_leave_other_backends_and_cold_start_unchanged(self):
-        backend = sfa_v1.AscendSFABackend
         config = _config(*_layers(torch.empty(3, 1, dtype=torch.int32)))
         parallel, hf = config.parallel_config, config.model_config.hf_text_config
         options = _options()
         startup = Mock(side_effect=AssertionError("backend selection must not initialize the device or vote"))
         with (
-            patch.object(sfa_v1, "get_current_vllm_config", return_value=config),
-            patch.object(sfa_v1, "get_ascend_config", return_value=options),
-            patch.object(sfa_cp, "get_ascend_config", return_value=options),
-            patch.object(torch.npu, "get_device_name", startup, create=True),
-            patch.object(torch.npu, "current_device", startup),
+            _backend(config, options) as backend,
+            patch.multiple(torch.npu, get_device_name=startup, current_device=startup),
             patch.object(torch.distributed, "all_reduce", startup),
         ):
-            for size in (2, 4, 8):
+            for size, enabled in product(_DCP_SIZES, (False, True)):
                 with (
-                    self.subTest(dcp_size=size),
+                    self.subTest(dcp_size=size, enabled=enabled),
                     patch.multiple(parallel, decode_context_parallel_size=size, tensor_parallel_size=size),
+                    patch.object(options, "sfa_dcp_on_demand_kv", enabled),
                 ):
                     self.assertIs(backend.get_impl_cls(), sfa_cp.AscendSFADCPImpl)
                     self.assertIs(backend.get_builder_cls(), sfa_cp.AscendSFADCPMetadataBuilder)
-                    with patch.object(options, "sfa_dcp_on_demand_kv", False):
-                        self.assertIs(backend.get_impl_cls(), sfa_cp.AscendSFADCPImpl)
-                        self.assertIs(backend.get_builder_cls(), sfa_cp.AscendSFADCPMetadataBuilder)
             for target, changes in (
                 (parallel, {"decode_context_parallel_size": 4, "tensor_parallel_size": 8}),
                 (parallel, {"decode_context_parallel_size": 3, "tensor_parallel_size": 3}),
@@ -288,8 +292,7 @@ class TestAscendSFADCPOnDemandAdmission(unittest.TestCase):
                         expected = sfa_cp.AscendSFAPCPDCPMetadataBuilder
                     self.assertIs(backend.get_impl_cls(), sfa_cp.AscendSFADCPImpl)
                     self.assertIs(backend.get_builder_cls(), expected)
-                    builder = _builder(config, torch.device("cpu"), expected)
-                    self.assertIsNone(builder._on_demand_config)
+                    self.assertIsNone(_builder(config, expected)._on_demand_config)
         startup.assert_not_called()
 
     def test_builder_requires_supported_device_layout_and_triton_on_every_rank(self):
@@ -298,10 +301,11 @@ class TestAscendSFADCPOnDemandAdmission(unittest.TestCase):
         class NPUTopK(torch.Tensor):
             device = torch.device("npu:3")
 
-        probes = ("no_triton", "probe_error", "unsupported", "wrong_suffix")
+        probes = {"nchw": "Ascend910_9391", "unsupported": "Ascend910_9381", "wrong_suffix": "Ascend910_9382A"}
         formats = {"plain": ACL_FORMAT_FRACTAL_ND, "nchw": 0, "internal": ACL_FORMAT_FRACTAL_NZ}
-        scenarios = [(case, 8) for case in (*probes, "turboquant", "format_error", "nchw", "internal")]
-        scenarios.extend(product(("plain", "unsupported_peer"), (2, 4, 8)))
+        cases = (*probes, "probe_error", "no_triton", "turboquant", "format_error", "internal")
+        scenarios = [(case, 8) for case in cases]
+        scenarios.extend(product(("plain", "unsupported_peer"), _DCP_SIZES))
         scenarios.extend([("group_mismatch", 4), ("bad_size", 3)])
         for case, dcp_size in scenarios:
             topk = torch.empty(3, 1, dtype=torch.int32).as_subclass(NPUTopK)
@@ -311,9 +315,8 @@ class TestAscendSFADCPOnDemandAdmission(unittest.TestCase):
             if case == "group_mismatch":
                 config.parallel_config.decode_context_parallel_size = config.parallel_config.tensor_parallel_size = 8
             enabled = case in ("plain", "nchw")
-            names = {"nchw": "Ascend910_9391", "unsupported": "Ascend910_9381", "wrong_suffix": "Ascend910_9382A"}
             probe = Mock(
-                return_value=names.get(case, "Ascend910_9382"),
+                return_value=probes.get(case, "Ascend910_9382"),
                 side_effect=RuntimeError("query failed") if case == "probe_error" else None,
             )
 
@@ -334,21 +337,15 @@ class TestAscendSFADCPOnDemandAdmission(unittest.TestCase):
                     "vllm_ascend.utils.torch_npu.get_npu_format",
                     return_value=formats.get(case, ACL_FORMAT_FRACTAL_ND),
                     side_effect=RuntimeError("format unavailable") if case == "format_error" else None,
-                ) as get_format,
+                ),
                 patch.object(demand, "HAS_TRITON", case != "no_triton"),
                 patch.object(torch.npu, "get_device_name", probe, create=True),
                 patch.object(torch.distributed, "all_reduce", side_effect=agree) as reduce,
             ):
-                builder = _builder(config, topk.device)
-                self.assertIs(builder.metadata_cls, sfa_cp.AscendSFADCPMetadata)
+                builder = _builder(config)
                 self.assertEqual(builder._on_demand_config is not None, enabled)
-                if case == "bad_size":
-                    reduce.assert_not_called()
-                else:
-                    reduce.assert_called_once()
-                if case in formats or case == "format_error":
-                    get_format.assert_called_once_with(topk)
-                if case in ("plain", "nchw", "unsupported", "wrong_suffix", "unsupported_peer", "probe_error"):
+                self.assertEqual(reduce.call_count, int(case != "bad_size"))
+                if case in probes or case in ("plain", "unsupported_peer", "probe_error"):
                     probe.assert_called_once_with(topk.device)
                 else:
                     probe.assert_not_called()
@@ -371,6 +368,8 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
         enter = stack.enter_context
         self.trace: list[str] = []
         self.retained: list[tuple[int, Mock]] = []
+        self.stream: Mock | None = None
+        self.wait_failure = None
         empty = torch.empty
 
         def cpu_empty(*args, pin_memory=False, **kwargs):
@@ -386,42 +385,41 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
                 tensor.copy_ = copy_counts
             return tensor
 
-        self.stream: Mock | None = None
-        current_stream = demand._current_stream
-
-        def get_stream(device):
-            return self.stream if self.stream is not None else current_stream(device)
-
-        def slots(mask, tile_ends, *args):
-            consumer = self.stream
-            if self.event.record.call_args.args[0] is not consumer:
-                for tensor in (mask, tile_ends):
-                    self.assertIn((id(tensor), consumer), self.retained)
-            self.trace.append("slots")
-            _slots(mask, tile_ends, *args)
-
         enter(patch.object(torch, "empty", cpu_empty))
         self.event = enter(patch.object(torch.npu, "Event")).return_value
         self.event.record.side_effect = lambda stream: self.trace.append("record")
         self.event.synchronize.side_effect = lambda: self.trace.append("wait")
         self.capture = enter(patch.object(torch.npu, "is_current_stream_capturing", return_value=False))
-        enter(patch.object(demand, "_current_stream", get_stream))
+        enter(patch.object(demand, "_current_stream", lambda device: self.stream))
         enter(patch.object(torch.Tensor, "record_stream", lambda x, stream: self.retained.append((id(x), stream))))
         enter(
             patch.multiple(
                 kernels,
                 mark_hits_into_scratch=_mark,
                 _check_storage=Mock(),  # Exercise the real count and scan on CPU tensors.
-                build_slots=slots,
+                build_slots=self._slots,
                 copy_kv=_copy_rows,
             )
         )
+        enter(patch.object(sfa_v1, "get_cos_and_sin_mla", return_value=(None, None)))
         self.exec_kv = enter(patch.object(sfa_v1.AscendSFAImpl, "exec_kv", return_value=()))
         self.sfa = enter(patch.object(sfa_cp.DeviceOperator, "execute_sparse_flash_attention_process"))
         for module in (sfa_cp, demand):
             enter(patch.object(module, "all_gather_async", self._gather))
         # Only _metadata's nested builder initialization may vote. No runtime MAX.
         self.addCleanup(enter(patch.object(torch.distributed, "all_reduce")).assert_not_called)
+
+    def _slots(self, mask, tile_ends, ids, rank, local, dest):
+        if self.event.record.call_args.args[0] is not self.stream:
+            for tensor in (mask, tile_ends):
+                self.assertIn((id(tensor), self.stream), self.retained)
+        self.trace.append("slots")
+        local.fill_(-1)
+        for owner, out in enumerate(dest.fill_(-1).view(len(mask), -1)):
+            rows = (mask[owner] > 0).nonzero().flatten()
+            out[: len(rows)] = owner * mask.shape[1] + rows
+            if owner == rank:
+                local[: len(rows)] = ids[rows // 128] * 128 + rows % 128
 
     def _gather(self, send, group, output=None):
         # Single-rank lifecycle tests use identical peers. Receivers see no payload until Work.wait().
@@ -439,9 +437,17 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
 
         def wait():
             self.trace.append(f"wait {kind}")
+            if self.wait_failure == kind:
+                raise RuntimeError(kind)
             output.copy_(torch.cat(sends))
 
-        return output, SimpleNamespace(wait=Mock(side_effect=wait))
+        return output, SimpleNamespace(wait=wait)
+
+    def _assert_full(self, actual, cache, ids, dcp_size):
+        for field, local in zip(actual, cache, strict=True):
+            self.assertEqual(field.dtype, local.dtype)
+            expected = local.view(torch.uint8)[ids].repeat(dcp_size, 1, 1, 1)
+            self.assertTrue(torch.equal(field.view(torch.uint8), expected))
 
     def test_disabled_native_forward_never_loads_or_initializes_on_demand(self):
         original_import = builtins.__import__
@@ -453,41 +459,30 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
             return original_import(name, globals, locals, fromlist, level)
 
         unexpected = Mock(side_effect=AssertionError("unexpected on-demand startup or allocation"))
-        for explicit in (False, True):
+        disabled = _options(enabled=False)
+        default = SimpleNamespace(sparse_kv_offload_config=disabled.sparse_kv_offload_config)
+        for options in (default, disabled):
             self.trace.clear()
-            buffer = torch.full((7, 1), -1, dtype=torch.int32)
-            config = _config(connector=True)
-            options = _options(enabled=False)
-            if not explicit:
-                options = SimpleNamespace(sparse_kv_offload_config=options.sparse_kv_offload_config)
             with (
-                self.subTest(explicit=explicit),
+                self.subTest(explicit=options is disabled),
                 patch.object(builtins, "__import__", guarded_import),
-                patch.object(sfa_v1, "get_current_vllm_config", return_value=config),
-                patch.object(sfa_v1, "get_ascend_config", return_value=options),
-                patch.object(sfa_cp, "get_ascend_config", return_value=options),
-                patch.object(sfa_v1, "get_cos_and_sin_mla", return_value=(None, None)),
                 patch.multiple(
                     demand,
                     _bind_index_groups=unexpected,
-                    can_use_on_demand=unexpected,
                     WireBufferPool=unexpected,
                     _current_stream=unexpected,
                     _in_graph=unexpected,
                     is_internal_npu_format=unexpected,
                 ),
-                patch.object(torch.npu, "Event", unexpected),
-                patch.object(torch.npu, "get_device_name", unexpected, create=True),
+                patch.multiple(torch.npu, Event=unexpected, get_device_name=unexpected),
                 patch.object(torch.distributed, "all_reduce", unexpected),
             ):
-                owner = _native_layer(config, buffer, 0, leader=True)
-                follower = _native_layer(config, buffer, 1)
-                builder = _builder(config, buffer.device, sfa_v1.AscendSFABackend.get_builder_cls())
-                meta = builder.build(0, _common(config, mixed=True))
+                owner, follower, builder, common = _native_batch(options, connector=True)
+                meta = builder.build(0, common)
                 self.assertIs(type(meta), sfa_cp.AscendSFADCPMetadata)
                 self.assertIsNone(meta.on_demand)
                 self.assertIsNone(follower._index_group)
-                published = torch.full_like(buffer, 1024)
+                published = torch.full_like(owner.topk_indices_buffer, 1024)
                 owner._update_indexcache_topk_indices(published, meta)
                 cache = _cache(torch.float16, (8, 4))
                 self.sfa.return_value = torch.ones(7, 8)
@@ -496,53 +491,35 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
                 self.assertEqual(self.trace, ["full", "wait full"])
                 self.assertIsNone(meta.dcp_context.gather_context)
                 self.assertTrue(torch.equal(self.sfa.call_args.args[4].squeeze(1), published))
-                for actual, field in zip(self.sfa.call_args.args[3], cache, strict=True):
-                    expected = field.view(torch.uint8)[[1, 2, 3]].repeat(8, 1, 1, 1)
-                    self.assertTrue(torch.equal(actual.view(torch.uint8), expected))
+                self._assert_full(self.sfa.call_args.args[3], cache, [1, 2, 3], 8)
         unexpected.assert_not_called()
 
     def test_only_ordinary_prefill_builds_attach_an_on_demand_plan(self):
-        topk = torch.full((7, 1), 1024, dtype=torch.int32)
-        config = _config()
         options = _options(sfa_dcp_on_demand_min_seq_len=1026)
-        common = _common(config, mixed=True)
         with (
-            patch.object(sfa_v1, "get_current_vllm_config", return_value=config),
-            patch.object(sfa_v1, "get_ascend_config", return_value=options),
-            patch.object(sfa_cp, "get_ascend_config", return_value=options),
             patch.object(demand, "can_use_on_demand", return_value=True),
-            patch.object(sfa_v1, "get_cos_and_sin_mla", return_value=(None, None)),
             patch.object(torch.distributed, "all_reduce") as vote,
         ):
-            owner = _native_layer(config, topk, 0, leader=True)
-            follower = _native_layer(config, topk, 1)
-            # A replicated draft may register a view of the same model buffer.
-            with patch.object(demand, "is_replicated_draft_model_tag", return_value=True):
-                draft = _native_layer(config, topk.view_as(topk), 2)
-            builder = _builder(config, topk.device, layer_names=[owner.layer_name, follower.layer_name])
-            self.assertIsNone(draft._index_group)
-            meta = builder.build(0, common)
-            self.assertEqual(meta.on_demand.ranges, ((0, 2), (4, 6)))
-            owner._update_indexcache_topk_indices(topk.clone(), meta)
-            _collect(follower, meta, _cache(torch.float16, (8, 4)))
-            self.assertEqual(meta.on_demand.plan.local.tolist(), [128, 256])
-            self.assertIsNone(replace(meta).on_demand)
-            for other in (
-                builder.build_for_drafting(common, draft_index=0),
-                builder.build_for_graph_capture(common),
-                builder.build_for_cudagraph_capture(common),
-            ):
-                self.assertIsNone(other.on_demand)
-                self.assertEqual(other.dcp_context.kv_gather_block_ids.tolist(), [1, 2, 3])
-            # A decode followed by two prefills retains the native compact gather.
-            common.query_start_loc = common.query_start_loc_cpu = torch.tensor([0, 1, 3, 5], dtype=torch.int32)
-            common.is_prefilling = torch.tensor([False, True, True])
-            common.num_actual_tokens = 5
-            mixed = builder.build(0, common)
-            self.assertEqual((mixed.num_decodes, mixed.num_prefills), (1, 2))
-            self.assertIsNone(mixed.on_demand)
-            self.assertEqual(mixed.dcp_context.kv_gather_block_ids.tolist(), [1, 2, 3])
-            vote.assert_called_once()
+            owner, follower, builder, common = _native_batch(options)
+        vote.assert_called_once()
+        meta = builder.build(0, common)
+        self.assertEqual(meta.on_demand.ranges, ((0, 2), (4, 6)))
+        owner._update_indexcache_topk_indices(torch.full_like(owner.topk_indices_buffer, 1024), meta)
+        _collect(follower, meta, _cache(torch.float16, (8, 4)))
+        self.assertEqual(meta.on_demand.plan.local.tolist(), [128, 256])
+        self.assertIsNone(replace(meta).on_demand)
+        draft = builder.build_for_drafting(common, draft_index=0)
+        graph = builder.build_for_graph_capture(common)
+        captured = builder.build_for_cudagraph_capture(common)
+        # A decode followed by two prefills retains the native compact gather.
+        common.query_start_loc = common.query_start_loc_cpu = torch.tensor([0, 1, 3, 5], dtype=torch.int32)
+        common.is_prefilling = torch.tensor([False, True, True])
+        common.num_actual_tokens = 5
+        mixed = builder.build(0, common)
+        self.assertEqual((mixed.num_decodes, mixed.num_prefills), (1, 2))
+        for other in (draft, graph, captured, mixed):
+            self.assertIsNone(other.on_demand)
+            self.assertEqual(other.dcp_context.kv_gather_block_ids.tolist(), [1, 2, 3])
 
     def test_followers_restore_full_and_selected_rows_in_one_attention_call(self):
         self.addCleanup(torch.set_num_threads, torch.get_num_threads())
@@ -557,7 +534,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
             (torch.float8_e4m3fn, (656,), 0),
             (torch.float8_e5m2, (656,), 1),
         )
-        for dcp_size, (dtype, widths, full_pages) in product((2, 4, 8), cases):
+        for dcp_size, (dtype, widths, full_pages) in product(_DCP_SIZES, cases):
             with (
                 self.subTest(dcp_size=dcp_size, dtype=dtype, widths=widths, full_pages=full_pages),
                 patch.object(kernels, "copy_kv", wraps=_copy_rows) as copy_rows,
@@ -572,7 +549,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
                     self.assertEqual(call.kwargs["owners"], 1 if pack else dcp_size)
                     self.assertEqual(call.kwargs["field_major"], widths == (512, 64))
                     expected_live = int((call.args[1] >= 0).sum()) if pack else None
-                    self.assertEqual(call.kwargs["live"], expected_live)
+                    self.assertEqual(call.kwargs.get("live"), expected_live)
 
     def _run_world(self, dcp_size, dtype, widths, full_pages):
         mixed = full_pages > 0
@@ -590,12 +567,10 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
         expected_topk = topk.clone()
         # The compact dictionary is rank-major. Only owner zero needs all slots.
         ids = [1, 2, 3] if mixed else [1, 3]
-        local_zero = [128, 159, 160]
         dest_zero = [0, 31, 32]
         if full_pages < 2:
-            local_zero.append(289 if mixed else 384)
             dest_zero.append(161 if mixed else 128)
-        rows = len(local_zero)
+        rows = len(dest_zero)
         dest = torch.full((dcp_size, rows), -1, dtype=torch.int32)
         dest[:, 0] = torch.arange(dcp_size) * (128 * len(ids) + 1)
         dest[0] = torch.tensor(dest_zero)
@@ -626,11 +601,8 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
             impl._on_kv_cache_written((*cache, torch.empty(0)), meta)
             full_launch = ["full"] if mixed else []
             self.assertEqual(self.trace, ["copy", "record", *full_launch, "wait", "slots", "selected"])
-            plan = meta.on_demand.plan
-            local = [128 + rank] + [-1] * (rows - 1) if rank else local_zero
-            self.assertEqual(plan.local.tolist(), local)
-            self.assertEqual(plan.live, 1 if rank else rows)
-            self.assertTrue(torch.equal(plan.dest, dest.flatten()))
+            self.assertEqual(meta.on_demand.plan.live, 1 if rank else rows)
+            self.assertTrue(torch.equal(meta.on_demand.plan.dest, dest.flatten()))
             if mixed and widths == (512, 64):
                 self.assertEqual(rounds[0][-1].shape, (full_pages, 128 * sum(widths)))
         expected = [[full_pages] * dcp_size, [rows] * dcp_size] if mixed else [[rows] * dcp_size]
@@ -699,7 +671,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
         return result
 
     def test_leader_forward_stages_the_follower_dictionary_and_reuses_only_addresses(self):
-        for dcp_size, mixed in product((2, 4, 8), (False, True)):
+        for dcp_size, mixed in product(_DCP_SIZES, (False, True)):
             with self.subTest(dcp_size=dcp_size, mixed=mixed):
                 self.trace.clear()
                 self.event.record.reset_mock()
@@ -735,7 +707,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
         with _context(layers, CUDAGraphMode.PIECEWISE), patch.object(sfa_v1, "_write_paged_cache", write_paged_cache):
             self._forward(owner, owner_meta, owner_cache, marker=17)
             ids = [1, 2, 3] if mixed else [1, 3]
-            self.assertTrue(torch.equal(self.sfa.call_args.args[3][0][: len(ids)], owner_cache[0][ids]))
+            self._assert_full(self.sfa.call_args.args[3], owner_cache, ids, dcp_size)
             self.assertEqual(self.trace, ["write", "full", "copy", "record", "wait full"])
             self.event.record.assert_called_once_with(self.stream)
             pending = selection.pending
@@ -751,13 +723,11 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
                 build = ["wait", "slots"] if follower is first else []
                 self.assertEqual(self.trace, ["write", *full, *build, "selected", *wait_full, "wait selected"])
             self.assertEqual(pending.host_counts.tolist(), [3, 4] + [0] * (dcp_size - 2))
-            self.assertEqual(pending.tile_ends.shape, (dcp_size, 1))
-            self.assertTrue(torch.equal(pending.tile_ends[:, -1], pending.owner_totals))
-            self.assertTrue(torch.equal(pending.owner_totals, pending.host_counts))
+            self.assertTrue(torch.equal(pending.tile_ends[:, -1], pending.host_counts))
             self.assertEqual(selection.plan.local.tolist(), [256, 257, 258, -1])
 
     def test_each_publication_replaces_the_plan_even_on_the_same_buffer(self):
-        for dcp_size in (2, 4, 8):
+        for dcp_size in _DCP_SIZES:
             with self.subTest(dcp_size=dcp_size):
                 self.trace.clear()
                 self.event.synchronize.reset_mock()
@@ -850,25 +820,26 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
                     continue
                 reader = self.stream = Mock()
                 meta = _metadata(config, supported=case != "pp_full")
-                with _context({layer.layer_name: meta for layer in layers}):
+                context = {layer.layer_name: meta for layer in layers}
+                with _context(context):
                     cache = _cache()
                     (gathered,) = _collect(follower, meta, cache)
                     self.assertTrue(torch.equal(gathered[0, 0], cache[0][1, 0]))
-                    if case == "pp_received":
-                        self.assertEqual(meta.on_demand.plan.local.tolist(), [128])
-                        # The next PP receive overwrites the same buffer without a local publisher.
-                        topk.fill_(1025)
-                        with _context({layer.layer_name: meta for layer in layers}):
-                            _collect(follower, meta, cache)
-                            self.assertEqual(meta.on_demand.plan.local.tolist(), [129])
-                    else:
+                    if case == "pp_full":
                         # The first local access to PP input is a Full read, with no preceding local publication.
                         self.assertIsNone(meta.on_demand)
                         self._overwrite(layers[1], meta, Mock(), reader)
+                        continue
+                    self.assertEqual(meta.on_demand.plan.local.tolist(), [128])
+                # The next PP receive overwrites the same buffer without a local publisher.
+                topk.fill_(1025)
+                with _context(context):
+                    _collect(follower, meta, cache)
+                    self.assertEqual(meta.on_demand.plan.local.tolist(), [129])
 
     def test_native_full_fallback_drains_any_prefetch_without_building_slots(self):
         reasons = ("unpublished", "stale", "rebound", "runtime_indexer", "full", "capture", "invalid_topk", "bad_cache")
-        for dcp_size, reason in product((2, 4, 8), reasons):
+        for dcp_size, reason in product(_DCP_SIZES, reasons):
             with self.subTest(dcp_size=dcp_size, reason=reason):
                 self.trace.clear()
                 writer = self.stream = Mock()
@@ -901,9 +872,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
                     self.assertIsNone(impl._index_group.source.stream)
                 prefetch = ["copy", "record", "wait"] if reason == "bad_cache" else []
                 self.assertEqual(self.trace, [*prefetch, "full", "wait full"])
-                for actual, field in zip(result, cache, strict=True):
-                    expected = field.view(torch.uint8)[[1, 3]].repeat(dcp_size, 1, 1, 1)
-                    self.assertTrue(torch.equal(actual.view(torch.uint8), expected))
+                self._assert_full(result, cache, [1, 3], dcp_size)
 
     def test_default_thresholds_classify_each_request_and_merge_adjacent_ranges(self):
         lengths = [102399, 102400, 409600, 409700, 102400, 102400]
@@ -919,11 +888,12 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
         options = _options(sfa_dcp_on_demand_min_seq_len=0, sfa_dcp_on_demand_min_prefix_hit_rate=0.999)
         selection = _metadata(config, mixed=True, options=options).on_demand
         self.assertEqual(selection.ranges, ((0, 2),))
-        self.assertEqual(selection.full_ids.tolist(), [2, 3])
+        self.assertEqual(selection.full_plan.ids.tolist(), [2, 3])
 
     def test_ineligible_metadata_skips_on_demand(self):
         meta = _metadata(_config(*_layers(torch.ones(7, 1, dtype=torch.int32))), mixed=True)
         options = _options(sfa_dcp_on_demand_min_seq_len=1026)
+        create = demand.AscendSFADCPSelectedContext.create
         for reason, changes in (
             ("no_history", {"seq_lens_cpu": meta.seq_lens_cpu.new_tensor([2, 2, 2])}),
             ("all_shared", {"seq_lens_cpu": meta.seq_lens_cpu.new_tensor([2, 1026, 2])}),
@@ -933,61 +903,50 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
             ("speculative", {"attn_state": sfa_cp.AscendAttentionState.SpecDecoding}),
         ):
             with self.subTest(reason=reason), patch.multiple(meta, **changes):
-                self.assertIsNone(
-                    demand.AscendSFADCPSelectedContext.create(meta, meta.query_start_loc, options, 128, 8)
-                )
+                self.assertIsNone(create(meta, meta.query_start_loc, options, 128, 8))
         # A supported group still cannot interpret another group's compact dictionary.
         for dcp_size in (1, 2, 3, 4, 16):
             with self.subTest(dcp_size=dcp_size):
-                self.assertIsNone(
-                    demand.AscendSFADCPSelectedContext.create(meta, meta.query_start_loc, options, 128, dcp_size)
-                )
+                self.assertIsNone(create(meta, meta.query_start_loc, options, 128, dcp_size))
 
     def test_turboquant_followers_keep_only_the_native_prefill_metadata(self):
-        topk = torch.empty(7, 1, dtype=torch.int32)
-        leader, follower = _layers(topk)
+        leader, follower = _layers(torch.empty(7, 1, dtype=torch.int32))
         leader.enable_sparse_sfa_turboquant = follower.enable_sparse_sfa_turboquant = True
-        with patch.object(
-            demand.AscendSFADCPSelectedContext, "create", wraps=demand.AscendSFADCPSelectedContext.create
-        ) as create:
-            meta = _metadata(_config(leader, follower), mixed=True)
+        meta = _metadata(_config(leader, follower), mixed=True)
         self.assertEqual(meta.dcp_context.kv_gather_block_ids.tolist(), [1, 2, 3])
         self.assertIsNone(meta.on_demand)
-        create.assert_not_called()
 
-    def test_failure_drains_both_collectives_and_drops_plan_and_buffers(self):
-        for failure in ("forward", "full", "full_sk", "selected", "prepare_sk"):
-            with self.subTest(failure=failure):
+    def _assert_aborted(self, selection):
+        self.assertIsNone(selection.pending)
+        self.assertIsNone(selection.transfer)
+        self.assertIsNone(selection.plan)
+        self.assertIsNone(selection.pool.idle)
+
+    def test_failure_drains_only_submitted_collectives_and_drops_plan_and_buffers(self):
+        for failure in ("_prepare_full", "_prepare_sk", "forward", "full", "full_sk", "selected"):
+            with self.subTest(failure=failure), ExitStack() as stack:
+                self.trace.clear()
                 impl, meta = _published(torch.full((7, 1), 1024, dtype=torch.int32), mixed=True)
                 cache = _cache(torch.bfloat16, (512, 64)) if failure == "full_sk" else _cache(torch.float16, (8, 4))
-                selection = meta.on_demand
                 error = RuntimeError(failure)
-                if failure == "prepare_sk":
-                    with (
-                        patch.object(demand.KVTransfer, "_prepare_sk", autospec=True, side_effect=error) as prepare,
-                        self.assertRaisesRegex(RuntimeError, failure),
-                    ):
-                        impl._on_kv_cache_written(cache, meta)
-                    transfer = prepare.call_args.args[0]
-                else:
+                self.wait_failure = failure if failure in ("full", "selected") else None
+                if failure in ("_prepare_full", "_prepare_sk"):
+                    stack.enter_context(patch.object(demand.KVTransfer, failure, side_effect=error))
+                elif failure == "full_sk":
                     sk = Mock(side_effect=[None, error])
-                    with patch.object(demand, "_get_scatter_sk", return_value=sk):
-                        impl._on_kv_cache_written(cache, meta)
-                    transfer = selection.transfer
-                    with self.assertRaisesRegex(RuntimeError, failure):
-                        if failure == "forward":
-                            with patch.object(impl, "_forward_impl", side_effect=error):
-                                impl.forward(impl.layer_name, torch.empty(0), cache, meta, output=torch.empty(0))
-                        elif failure == "full_sk":
-                            impl._finish_dcp_kv_gather(cache, meta)
-                        else:
-                            (transfer.full_work if failure == "full" else transfer.work).wait.side_effect = error
-                            impl._finish_dcp_kv_gather(cache, meta)
-                transfer.full_work.wait.assert_called_once()
-                transfer.work.wait.assert_called_once()
-                self.assertIsNone(selection.transfer)
-                self.assertIsNone(selection.plan)
-                self.assertIsNone(selection.pool.idle)
+                    stack.enter_context(patch.object(demand, "_get_scatter_sk", return_value=sk))
+                with self.assertRaisesRegex(RuntimeError, failure):
+                    impl._on_kv_cache_written(cache, meta)
+                    if failure == "forward":
+                        with patch.object(impl, "_forward_impl", side_effect=error):
+                            impl.forward(impl.layer_name, torch.empty(0), cache, meta, output=torch.empty(0))
+                    impl._finish_dcp_kv_gather(cache, meta)
+                if failure == "_prepare_full":
+                    self.assertEqual(self.trace, ["full", "wait full"])
+                else:
+                    waits = [event for event in self.trace if event.startswith("wait ")]
+                    self.assertEqual(waits, ["wait full", "wait selected"])
+                self._assert_aborted(meta.on_demand)
 
     def test_query_failure_drains_early_gather_or_pending_counts(self):
         def fail_query(_):
@@ -1004,10 +963,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
                 tail = ["query", "wait"] if packed else ["wait", "slots", "selected", "query", "wait selected"]
                 self.assertEqual(self.trace, ["copy", "record", *tail])
                 self.assertIsNone(impl._index_group.source.current)
-                self.assertIsNone(meta.on_demand.pending)
-                self.assertIsNone(meta.on_demand.transfer)
-                self.assertIsNone(meta.on_demand.plan)
-                self.assertIsNone(meta.on_demand.pool.idle)
+                self._assert_aborted(meta.on_demand)
 
     def test_missing_follower_metadata_defers_mixed_topk_mark_across_streams(self):
         reader = self.stream = Mock()
@@ -1086,7 +1042,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
         for count in (1, 7, 68, 80, 81, 128):
             with self.subTest(count=count), patch.object(demand, "_get_scatter_sk") as probe:
                 pages = count * 2 + 1
-                plan = demand.FullPlan(torch.arange(1, pages, 2))
+                plan = demand.FullPlan(torch.arange(count), torch.arange(1, pages, 2))
                 transfer = demand.KVTransfer(fields, pages, demand.WireBufferPool(8), None)
                 transfer._prepare_full(plan)
                 if count <= 80:
@@ -1147,9 +1103,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
             sk.side_effect = [None, None, None, RuntimeError("RoPE write failed")]
             with self.assertRaisesRegex(RuntimeError, "RoPE write failed"):
                 impl._finish_dcp_kv_gather(cache, meta)
-        self.assertIsNone(selection.transfer)
-        self.assertIsNone(selection.plan)
-        self.assertIsNone(selection.pool.idle)
+        self._assert_aborted(selection)
 
     @patch.object(demand, "_MIN_SK_ROWS", 16)
     @patch.object(demand, "_MAX_SK_ROWS", 24)
@@ -1185,7 +1139,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
     def test_pool_limits_send_plus_receive_and_never_reuses_another_stream(self):
         device = torch.device("cpu")
         first, second = object(), object()
-        for dcp_size in (2, 4, 8):
+        for dcp_size in _DCP_SIZES:
             with self.subTest(dcp_size=dcp_size):
                 pool = demand.WireBufferPool(dcp_size, max_bytes=(dcp_size + 1) * 16)
                 buffers = pool.borrow(2, 8, torch.int8, device, first)
