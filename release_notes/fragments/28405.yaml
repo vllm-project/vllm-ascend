@@ -1,0 +1,8 @@
+pr: 28405
+entries:
+  - category: feature
+    text: >-
+      On Ascend 950, Qwen3.5/3.6 MoE users can try MXFP4 GQA with
+      `--quantization ascend --kv-cache-dtype mxfp4` and `mxfp4_gqa` set to
+      `plain`, `hadamard` or `hadamard_windows` in `--additional-config`.
+      The optional BF16 windows increase KV memory and transfer costs.
