@@ -714,6 +714,7 @@ def test_register_kv_caches_publishes_sfa_indexer_virtual_block_size(
     else:
         cache = torch.empty((2 * replication_size, 4 if kpool else 16, 1, 8), dtype=torch.float16)
         views = (cache,)
+    slab = cache
     config = KVCacheConfig(
         num_blocks=2,
         kv_cache_tensors=[

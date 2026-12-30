@@ -17,15 +17,14 @@ import torch
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
-from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     DEVICE_BUFFER_ALIGNMENT,
     BufferDescriptor,
     MemoryLocation,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import get_dcp_pool_storage_formats
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
 
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, LoadConfig, ModelConfig, VllmConfig

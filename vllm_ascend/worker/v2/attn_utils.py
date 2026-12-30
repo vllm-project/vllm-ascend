@@ -179,9 +179,6 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         configs[layer_name] = replace(config, is_draft=config.is_draft or attn_module.is_draft_layer)
 
         if isinstance(spec, MambaSpec):
-            # Keep Mamba groups after attention groups. Ascend graph parameter
-            # updates rely on this stable backend ordering.
-            mamba_specs[layer_name] = spec
             continue
 
         if isinstance(spec, AttentionSpec):

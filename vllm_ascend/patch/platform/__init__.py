@@ -31,23 +31,20 @@ else:
 
 # Set the KDA checkpoint alignment on the common Scheduler base before
 # BalanceScheduler replaces it, including for already imported AsyncScheduler.
-import vllm_ascend.patch.platform.patch_mamba_block_aligned_split  # noqa: F401,E402
-import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 import vllm_ascend.patch.platform.patch_balance_schedule  # noqa
 import vllm_ascend.patch.platform.patch_engine_core  # noqa
-import vllm_ascend.patch.platform.patch_kv_cache_owner_map  # noqa
-import vllm_ascend.patch.platform.patch_metrics_level  # noqa
-
-import vllm_ascend.patch.platform.patch_speculative_config  # noqa
-import vllm_ascend.patch.platform.patch_replayssm_config  # noqa
-
-import vllm_ascend.patch.platform.patch_eplb  # noqa
-import vllm_ascend.patch.platform.patch_fused_moe  # noqa
 
 # The Ascend Engram adapter requires `vllm.config.engram` (vLLM main/v0.31.0+).
 import vllm_ascend.patch.platform.patch_engram_config  # noqa
-
+import vllm_ascend.patch.platform.patch_eplb  # noqa
 import vllm_ascend.patch.platform.patch_example_connector  # noqa
+import vllm_ascend.patch.platform.patch_fused_moe  # noqa
+import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
+import vllm_ascend.patch.platform.patch_kv_cache_owner_map  # noqa
+import vllm_ascend.patch.platform.patch_mamba_block_aligned_split  # noqa: F401,E402
+import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402
+import vllm_ascend.patch.platform.patch_metrics_level  # noqa
+import vllm_ascend.patch.platform.patch_replayssm_config  # noqa
 
 # ** File: platform/patch_kv_cache_owner_map.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -117,7 +114,5 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 # pool. Uncapped allocation and full-attention managers retain upstream
 # behavior. Main uses upstream's recycling-aware admission calculation.
 # Upstream plan: remove this patch once v0.36.0 support ends.
-
 import vllm_ascend.patch.platform.patch_single_type_kv_cache_manager  # noqa: F401,E402
-
-import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402
+import vllm_ascend.patch.platform.patch_speculative_config  # noqa

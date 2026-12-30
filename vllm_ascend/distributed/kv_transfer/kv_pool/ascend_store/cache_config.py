@@ -10,17 +10,10 @@ from typing import Any
 
 from vllm.config import VllmConfig
 from vllm.logger import logger
-from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
 
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-    get_group_physical_specs,
-)
-from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
+from vllm_ascend.core.kv_cache_compat import get_group_physical_specs
 
 
 def _get_group_physical_specs(group: Any) -> tuple[Any, ...]:

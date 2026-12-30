@@ -8,7 +8,7 @@ from vllm.logger import logger
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
@@ -328,9 +328,11 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             self.use_block_key_layerwise and len(kv_cache_groups) > 1
         )
 
-    def _lookup_external_hit_tokens(self, request: Request, num_computed_tokens: int) -> StoreLookupResult | None:
+    def _lookup_external_hit_tokens(
+        self, request: Request, num_computed_tokens: int, reuse_limit: int | None = None
+    ) -> StoreLookupResult | None:
         num_prompt_tokens = len(request.prompt_token_ids)
-        prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
+        prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens, reuse_limit)
         if self.use_block_key_layerwise:
             if self.layerwise_offload and getattr(request, "skip_reading_external_kv", False):
                 return None

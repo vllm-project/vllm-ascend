@@ -65,12 +65,6 @@ def _validate_stacked_pcp_dcp_topology(vllm_config: VllmConfig, tp_size: int, pc
             )
 
 
-def read_memcache_local_settings(*keys: str, reject_duplicates: bool = True) -> dict[str, str]:
-    config_path = os.getenv("MMC_LOCAL_CONFIG_PATH")
-    if not config_path:
-        raise ValueError("The environment variable 'MMC_LOCAL_CONFIG_PATH' is not set.")
-
-
 def _read_memcache_settings_from_path(
     config_path: str,
     *keys: str,

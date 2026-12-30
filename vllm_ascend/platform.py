@@ -70,8 +70,6 @@ from vllm_ascend.utils import (
     COMPILATION_PASS_KEY,
     COMPRESSED_TENSORS_METHOD,
     FP8_METHOD,
-    dsv4_skips_indexer_topk,
-    get_dsv4_compress_ratio,
     bootstrap_custom_op_env,
     bootstrap_flashinfer_op_env,
     is_c8_mxfp_kv_quant,

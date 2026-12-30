@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import unittest
+from collections.abc import Mapping
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,6 +32,11 @@ class _MambaSpec:
     tp_replicated = False
     block_size = 32
     dcp_sharded = False
+
+
+class _UniformSpecs:
+    def __init__(self, spec: object):
+        self.kv_cache_specs = {"layer": spec}
 
 
 @dataclass
