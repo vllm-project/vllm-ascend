@@ -1492,6 +1492,8 @@ _UNIFIED_KV_CACHE_MODEL_TYPES = (
     "gemma4",
     "gemma4_mtp",
     "gemma4_text",
+    "gemma4_unified",
+    "gemma4_unified_text",
     "glm5_next",
     "glm5_next_mtp",
     "glm5_next_text",

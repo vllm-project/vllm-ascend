@@ -28,6 +28,8 @@ def _configure_gemma4(runtime, *, device, installed, model_type, head_size, spec
     runtime.config.quant_config = None
     runtime.config.attention_config = NS(hisparse_config=None)
     runtime.selector.head_size = head_size
+    runtime.selector.attn_type = "decoder"
+    runtime.selector.has_sliding_window = False
     runtime.selector.use_mm_prefix = False
 
 
@@ -46,7 +48,10 @@ def test_gemma4_device_and_head_size_routing(selection, device, head_size, expec
     assert ("flash_attention_v3" in selection.select()) is expected_fa3
 
 
-@pytest.mark.parametrize("model_type", ["gemma4", "gemma4_text", "gemma4_mtp"])
+@pytest.mark.parametrize(
+    "model_type",
+    ["gemma4", "gemma4_text", "gemma4_mtp", "gemma4_unified", "gemma4_unified_text"],
+)
 def test_gemma4_model_types_and_mtp_route_to_fa3(selection, model_type):
     spec_state = "mtp" if model_type == "gemma4_mtp" else "none"
     _configure_gemma4(
@@ -60,13 +65,29 @@ def test_gemma4_multimodal_text_config_and_mm_prefix_routing(selection):
     selection.config.model_config.hf_config = NS(architectures=["Gemma4ForConditionalGeneration"])
     assert "flash_attention_v3" in selection.select()
 
-    # SWA layers (head_size=256) stay on the default FIA backend, while 512-dim global layers
-    # still use FA3 even when is_mm_prefix_lm sets use_mm_prefix=True on Attention layers.
+    # SWA layers (head_size=256) stay on the default FIA backend, while 512-dim full layers
+    # still use FA3 even when is_mm_prefix_lm / Gemma4MTP sets use_mm_prefix=True.
     selection.selector.head_size = 256
     assert "flash_attention_v3" not in selection.select()
     selection.selector.head_size = 512
     selection.selector.use_mm_prefix = True
     assert "flash_attention_v3" in selection.select()
+
+    # A 512-dim sliding-window layer or non-decoder layer must not enter FA3 (and skip mm_prefix).
+    selection.selector.has_sliding_window = True
+    assert "flash_attention_v3" not in selection.select()
+    selection.selector.has_sliding_window = False
+    selection.selector.attn_type = "encoder_only"
+    assert "flash_attention_v3" not in selection.select()
+
+
+@pytest.mark.parametrize("arch", ["Gemma4ForSlotDecision", "DiffusionGemmaForConditionalGeneration"])
+@pytest.mark.parametrize("installed", [True, False])
+def test_gemma4_full_attn_bidirectional_variants_fail_fast(selection, arch, installed):
+    _configure_gemma4(selection, device="A3", installed=installed, model_type="gemma4_text", head_size=512)
+    selection.config.model_config.hf_config = NS(architectures=[arch])
+    with pytest.raises(ValueError, match="Gemma4ForSlotDecision/DiffusionGemma"):
+        selection.select()
 
 
 def test_gemma4_fa3_pipeline_parallel_non_spec_only(selection):

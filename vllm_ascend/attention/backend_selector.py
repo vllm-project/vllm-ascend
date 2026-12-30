@@ -238,13 +238,20 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     if config is None or config.model_config is None:
         return False
     if _uses_gemma4_fa3(config, selector):
+        architectures = getattr(getattr(config.model_config, "hf_config", None), "architectures", None) or ()
+        if {"Gemma4ForSlotDecision", "DiffusionGemmaForConditionalGeneration"}.intersection(architectures):
+            raise ValueError(
+                "A2/A3 Gemma 4 512-dim FA3 does not support full-attention bidirectional prefix "
+                "or document-segment masks required by Gemma4ForSlotDecision/DiffusionGemma."
+            )
         if util.find_spec("flash_attn_npu_3") is None:
             raise ValueError(
                 "A2/A3 Gemma 4 512-dim full attention requires flash_attn_npu_3 (FA3), "
                 "but flash_attn_npu_3 is not installed. Please install flash_attn_npu."
             )
-        # Gemma 4 only uses bidirectional mm_prefix masks on SWA layers, not 512-dim full attention,
-        # even when older vLLM releases propagate is_mm_prefix_lm onto every Attention layer.
+        # Standard Gemma 4 only uses bidirectional mm_prefix masks on SWA layers, not 512-dim
+        # full attention (even when older vLLM releases or Gemma4MTP leave use_mm_prefix=True
+        # on full-attention layers).
         if (
             config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
             and getattr(getattr(config, "attention_config", None), "hisparse_config", None) is None
@@ -302,13 +309,25 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
 
 
 def _uses_gemma4_fa3(config, selector) -> bool:
-    """Select FA3 for A2/A3 Gemma 4 512-dim global attention layers."""
+    """Select FA3 for A2/A3 Gemma 4 512-dim full-attention decoder layers."""
+    from vllm.v1.attention.backend import AttentionType
+
     if FlashAttentionNpu3Model.GEMMA4 not in get_current_hardware_profile().flash_attn_npu_3_models:
         return False
-    if getattr(selector, "head_size", None) != 512:
+    if (
+        getattr(selector, "head_size", None) != 512
+        or getattr(selector, "has_sliding_window", False)
+        or getattr(selector, "attn_type", AttentionType.DECODER) != AttentionType.DECODER
+    ):
         return False
     hf_text_config = getattr(config.model_config, "hf_text_config", None)
-    return getattr(hf_text_config, "model_type", None) in {"gemma4", "gemma4_text", "gemma4_mtp"}
+    return getattr(hf_text_config, "model_type", None) in {
+        "gemma4",
+        "gemma4_text",
+        "gemma4_mtp",
+        "gemma4_unified",
+        "gemma4_unified_text",
+    }
 
 
 def _uses_step5_fa3(config) -> bool:

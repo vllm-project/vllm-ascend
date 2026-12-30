@@ -276,7 +276,7 @@ def _make_fake_fa3_backend():
     return _FakeFA3Backend
 
 
-@pytest.mark.parametrize("model_type", ["gemma4", "gemma4_text", "gemma4_mtp"])
+@pytest.mark.parametrize("model_type", ["gemma4", "gemma4_text", "gemma4_mtp", "gemma4_unified", "gemma4_unified_text"])
 @pytest.mark.parametrize("layout_name", ["LBNHC", "LBHNC"])
 @pytest.mark.parametrize("full_backend_kind", ["fa3", "fia"])
 def test_gemma4_uses_unified_kv_cache_and_keeps_blocks_isolated(
@@ -433,3 +433,18 @@ def test_shared_dense_multi_group_budget_uses_per_layer_sum_for_block_outer_layo
     config.model_config.hf_text_config.model_type = model_type
     single_nonempty_groups = [groups[0], replace(groups[1], kv_cache_specs={})]
     assert builder._get_pool_bytes_per_block(config, single_nonempty_groups) is None
+
+    # Mixed host+device offload bypasses unified allocation even under compact LBNHC,
+    # so device groups must also use per-layer budgeting (and tolerate hf_text_config=None).
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class _HostOffloadSpec:
+        page_size_bytes: int
+        store_on_host: bool = True
+
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBNHC
+    config.model_config.hf_text_config = None
+    host_spec = _HostOffloadSpec(page_size_bytes=full_native.page_size_bytes)
+    host_group = replace(groups[0], kv_cache_specs={"host.0": host_spec}, host_resident=True)
+    assert builder._get_pool_bytes_per_block(config, [*groups, host_group]) == expected_sum
