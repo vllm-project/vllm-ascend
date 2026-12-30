@@ -418,6 +418,31 @@ def test_copy_exact_bytes(owners, dense, dtype, widths, field_major, rows):
         assert torch.equal(result.cpu(), restored)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_restore_full_preserves_split_payload_bits_and_page_gaps(dtype):
+    owners, pages, widths = 4, 5, (512, 64)
+    indices = torch.tensor([1, 3], dtype=torch.int64)
+    rng = torch.Generator().manual_seed(941)
+    planes = []
+    for width in widths:
+        words = torch.randint(-32768, 32768, (owners, len(indices), 128, width), dtype=torch.int16, generator=rng)
+        # Signed zeros, infinities in each format and NaNs with nonzero payloads.
+        words[..., :6] = torch.tensor([0, -32768, 0x7C00, 0x7F80, 0x7FC1, -63], dtype=torch.int16)
+        planes.append(words)
+    wire = torch.cat([x.flatten(1) for x in planes], dim=1).npu().view(dtype).view(owners * len(indices), -1)
+    fields = tuple(
+        wire.new_full((owners * pages * 128, width), 73, dtype=torch.int16).view(dtype).view(-1, 128, 1, width)
+        for width in widths
+    )
+    transfer = demand.KVTransfer(fields, pages, demand.WireBufferPool(owners), torch.npu.current_stream())
+    transfer._restore_full(fields, indices.npu(), wire)
+    for field, plane in zip(fields, planes, strict=True):
+        # The first and last pages of every owner and the interior gap retain their guard words.
+        expected = torch.full((owners, pages, 128, plane.shape[-1]), 73, dtype=torch.int16)
+        expected[:, indices] = plane
+        assert torch.equal(field.view(torch.int16).cpu().view_as(expected), expected)
+
+
 def test_selected_sk_preserves_owner_padding_and_cache_holes():
     assert enable_custom_op()
     owners, rows = 8, 14 * 1024
