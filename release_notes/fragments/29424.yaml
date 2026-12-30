@@ -1,0 +1,11 @@
+pr: 29424
+entries:
+  - category: bugfix
+    text: >-
+      DeepSeek-V4.1 (`deepseek_v41`) now rejects a global
+      `--kv-cache-dtype int8`/`fp8` at configuration time on devices without a
+      quantised V4.1 cache path, instead of aborting during warmup with
+      `Invalid_Argument_Tensor_Dtype(EZ0020)` from `aclnnSparseFlashMla`. The
+      error points at `--kv-cache-dtype int8_swa_bf16`, which keeps long KV in
+      INT8 and the sliding-window and draft caches in BF16. Devices with
+      native INT8 sparse or the A5 compressed cache are unaffected.

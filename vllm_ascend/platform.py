@@ -696,6 +696,7 @@ class NPUPlatform(Platform):
 
         # 3. Validate static feature and model constraints
         _validate_int8_swa_bf16(vllm_config)
+        _validate_v41_quant_kv_cache_dtype(vllm_config)
         validate_features(vllm_config, ascend_config)
         validate_model_constraints(vllm_config, ascend_config)
 
@@ -1243,6 +1244,48 @@ def _validate_int8_swa_bf16(vllm_config: VllmConfig) -> None:
         or vllm_config.kv_transfer_config is not None
     ):
         raise ValueError(f"{option} requires worker-local KV without PP, DCP or KV transfer.")
+
+
+_V41_UNSUPPORTED_QUANT_KV_CACHE_DTYPES = ("int8", "fp8")
+
+
+def _validate_v41_quant_kv_cache_dtype(vllm_config: VllmConfig) -> None:
+    """Reject quantised KV cache dtypes the V4.1 DSA path cannot serve.
+
+    ``--kv-cache-dtype int8`` is a global cache dtype, but the V4.1 DSA
+    implementation has no quant-aware dispatch for the sliding-window, NoPE and
+    draft planes: they keep calling ``aclnnSparseFlashMla``, whose ``ori_kv``
+    accepts DT_FLOAT16/DT_BFLOAT16 only. The mismatch survives config time and
+    aborts during warmup with Invalid_Argument_Tensor_Dtype(EZ0020), so reject
+    it here and name the route that does work.
+
+    ``--kv-cache-dtype int8_swa_bf16`` is that route: long KV in INT8 with one
+    FP32 scale per 64 channels, sliding-window and draft caches in BF16.
+
+    Devices that do provide a quantised V4.1 cache -- native INT8 sparse, or the
+    A5 compressed cache -- are left untouched; those paths own this decision.
+    """
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    if cache_dtype not in _V41_UNSUPPORTED_QUANT_KV_CACHE_DTYPES:
+        return
+    if not is_deepseek_v41(vllm_config.model_config.hf_config):
+        return
+
+    profile = get_current_hardware_profile()
+    if profile.supports(HardwareCapability.NATIVE_INT8_SPARSE) or profile.supports(
+        HardwareCapability.DSV4_COMPRESSED_CACHE
+    ):
+        return
+
+    raise ValueError(
+        f"DeepSeek-V4.1 (deepseek_v41) does not support --kv-cache-dtype {cache_dtype} on this "
+        "device. Its DSA path has no quant-aware attention dispatch for the sliding-window, NoPE "
+        "and draft planes: they still call aclnnSparseFlashMla, whose ori_kv accepts "
+        "DT_FLOAT16/DT_BFLOAT16 only, so a quantised cache aborts during warmup with "
+        "Invalid_Argument_Tensor_Dtype(EZ0020). Use --kv-cache-dtype int8_swa_bf16 to keep long KV "
+        "in INT8 with the sliding-window and draft caches in BF16, or --kv-cache-dtype auto for an "
+        "unquantised cache."
+    )
 
 
 def _setup_worker_and_scheduler(
