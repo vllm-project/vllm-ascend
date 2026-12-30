@@ -15,6 +15,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolSpec,
     AscendIndexerKPoolTailSpec,
 )
+from vllm_ascend.device import indexer_c4
 
 
 def is_glm5_next_cache_spec(spec: KVCacheSpec) -> bool:
@@ -82,8 +83,8 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
                 f"and {compress_ratio}."
             )
         self.head_dim = head_dim
-        if dtype not in (torch.bfloat16, torch.float8_e4m3fn, torch.int8):
-            raise ValueError(f"GLM KPool cache requires BF16, FP8 or INT8, got {dtype}.")
+        if dtype not in (torch.bfloat16, torch.float8_e4m3fn, torch.int8, torch.uint8):
+            raise ValueError(f"GLM KPool cache requires BF16, FP8, INT8 or packed HiF4, got {dtype}.")
         self.dtype = dtype
         self.cache_role = cache_role
         self.cache_config = cache_config
@@ -108,6 +109,20 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
         use_hisparse = is_hisparse_enabled(vllm_config)
         if use_hisparse and self.dtype not in (torch.float8_e4m3fn, torch.int8):
             raise ValueError("Pooled HiSparse requires an FP8 or INT8 indexer.")
+        if self.dtype == torch.uint8:
+            logical_head_dim = 2 * self.head_dim
+            return AscendIndexerKPoolSpec(
+                block_size=self.cache_config.block_size,
+                num_kv_heads=1,
+                head_size=self.head_dim,
+                dtype=torch.uint8,
+                scale_dim=indexer_c4.scale_dim(logical_head_dim, force_hif4=True),
+                scale_dtype=indexer_c4.scale_dtype(force_hif4=True),
+                cache_dtype_str=None,
+                model_version="glm5_next",
+                indexes_kv_by_block_stride=True,
+                tokens_per_state=self.compress_ratio,
+            )
         scale_dtype = {torch.float8_e4m3fn: torch.float32, torch.int8: torch.float16}.get(self.dtype, torch.int8)
         return AscendIndexerKPoolSpec(
             block_size=self.cache_config.block_size,

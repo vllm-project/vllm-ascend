@@ -59,6 +59,37 @@ def test_mxfp4_geometry_and_quant_mode(monkeypatch: MonkeyPatch) -> None:
     assert indexer_c4.scale_dtype() == torch.float8_e8m0fnu
 
 
+def test_glm_hif4_override_leaves_the_mxfp4_default_unchanged(monkeypatch: MonkeyPatch) -> None:
+    monkeypatch.setattr(indexer_c4, "hif4_enabled", lambda vllm_config=None: False)
+    calls: list[tuple[tuple[int, ...], int]] = []
+    monkeypatch.setitem(sys.modules, _QUANT_UTILS, SimpleNamespace(hif4_dynamic_quant=_fake_hif4_quant(calls)))
+    mx_quant = MagicMock()
+    monkeypatch.setattr(torch_npu, "npu_dynamic_mx_quant", mx_quant, raising=False)
+
+    values, scales = indexer_c4.quantize(torch.randn(2, HEAD_DIM), force_hif4=True)
+
+    assert calls == [((2, HEAD_DIM), -1)]
+    assert (values.dtype, values.shape) == (torch.uint8, (2, VALUES_PER_ROW))
+    assert (scales.dtype, scales.shape) == (torch.float32, (2, HEAD_DIM // indexer_c4.HIF4_BLOCK))
+    mx_quant.assert_not_called()
+    assert indexer_c4.cache_format(force_hif4=True) == "hif4"
+    assert indexer_c4.quant_mode(force_hif4=True) == 6
+    assert indexer_c4.scale_dim(HEAD_DIM, force_hif4=True) == 2
+    assert indexer_c4.scale_bytes(HEAD_DIM, force_hif4=True) == 8
+    assert indexer_c4.row_bytes(HEAD_DIM, force_hif4=True) == 72
+    assert indexer_c4.scale_dtype(force_hif4=True) == torch.float32
+    hif4_scales = torch.zeros(2, 1, 2, dtype=torch.float32)
+    assert indexer_c4.scale_view_for_cache(hif4_scales, force_hif4=True) is hif4_scales
+    assert indexer_c4.scale_view_for_op(hif4_scales, force_hif4=True) is hif4_scales
+
+    assert indexer_c4.cache_format() == "mxfp4"
+    assert indexer_c4.quant_mode() == 5
+    assert indexer_c4.scale_dim(HEAD_DIM) == 4
+    assert indexer_c4.scale_bytes(HEAD_DIM) == 4
+    assert indexer_c4.row_bytes(HEAD_DIM) == 68
+    assert indexer_c4.scale_dtype() == torch.float8_e8m0fnu
+
+
 def test_scatter_lands_on_the_slot_block_and_offset(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr(indexer_c4, "hif4_enabled", lambda vllm_config=None: True)
     cache = _paged(torch.uint8, VALUES_PER_ROW)

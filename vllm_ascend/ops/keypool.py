@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 from vllm import envs as vllm_envs
 
+from vllm_ascend.device import indexer_c4
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 # Ascend NPU / Triton-Ascend 16-bit launch grid (blockDim) limit.
@@ -230,6 +231,15 @@ class CANNKeyPoolOp(KeyPoolOp):
             pooled_key, pooled_scales = symmetric_int8(pooled_key)
         else:
             pooled_scales = None
+        hif4_values = hif4_scales = None
+        if indexer_cache.dtype == torch.uint8:
+            if pooled_key.shape[0]:
+                hif4_values, hif4_scales = indexer_c4.quantize(pooled_key, force_hif4=True)
+            else:
+                hif4_values = pooled_key.new_empty((0, self.head_dim // 2), dtype=torch.uint8)
+                hif4_scales = pooled_key.new_empty(
+                    (0, indexer_c4.scale_dim(self.head_dim, force_hif4=True)), dtype=torch.float32
+                )
         tail_key = tail_gate = None
         if tail_metadata.cann_inputs.retained_indices is not None:
             # Re-project the live MTP rollback window missing from CANN state.
@@ -246,6 +256,8 @@ class CANNKeyPoolOp(KeyPoolOp):
             state,
             scale_cache=indexer_scale_cache,
             pooled_scales=pooled_scales,
+            hif4_values=hif4_values,
+            hif4_scales=hif4_scales,
         )
 
 
@@ -278,7 +290,7 @@ class TritonFusedKeyPoolOp(KeyPoolOp):
         return (
             not vllm_envs.VLLM_BATCH_INVARIANT
             and pool_tile <= PURE_TRITON_KEYPOOL_MAX_TILE_ELEMENTS
-            and cache_dtype != torch.int8
+            and cache_dtype not in (torch.int8, torch.uint8)
             and (
                 offload_config is None
                 or (offload_config.uva.cpu_offload_gb == 0 and offload_config.prefetch.offload_group_size == 0)
@@ -340,6 +352,7 @@ class TritonFusedKeyPoolOp(KeyPoolOp):
         norm_weight, norm_bias = self.k_norm.weight, self.k_norm.bias
         fp8 = indexer_cache.dtype == torch.float8_e4m3fn
         int8 = indexer_cache.dtype == torch.int8
+        hif4 = indexer_cache.dtype == torch.uint8
         num_reqs, tail_width = inputs.write_indices.shape
         decode_query_bound = tail_metadata.decode_query_bound
         pools_per_request = (decode_query_bound + self.pool_size - 1) // self.pool_size
@@ -356,6 +369,7 @@ class TritonFusedKeyPoolOp(KeyPoolOp):
             and norm_bias is not None
             and indexer_metadata.pcp_hidden_restore_indices is None
             and not int8
+            and not hif4
             and (not fp8 or get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE))
             and inputs.page_rows * tail_cache.shape[-1] == tail_cache.stride(0)
             and tail_cache.stride(1) == tail_cache.shape[-1]

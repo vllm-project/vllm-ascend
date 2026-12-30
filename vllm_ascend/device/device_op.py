@@ -390,6 +390,23 @@ class BaseDeviceAdaptor:
         return None
 
     @staticmethod
+    def select_kpool_hif4_pools(
+        query: torch.Tensor,
+        query_scales: torch.Tensor,
+        weights: torch.Tensor,
+        key_values: torch.Tensor,
+        key_scales: torch.Tensor,
+        block_table: torch.Tensor,
+        query_ends: torch.Tensor,
+        pool_lens: torch.Tensor,
+        *,
+        head_dim: int,
+        topk: int,
+    ) -> torch.Tensor | None:
+        """Select completed KeyPool rows with the delivered packed-HiF4 scorer."""
+        return None
+
+    @staticmethod
     def apply_partial_rotary_inplace(x, cos, sin, *, start, end, inverse=False):
         """Adapt rank and inverse-RoPE arguments without copying the destination."""
         work = x.unsqueeze(-2) if x.ndim == 2 else x
@@ -1618,6 +1635,104 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def _load_cann_quant_lightning_indexer_ops():
         ops = import_module("cann_ops_transformer.ops")
         return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
+
+    @staticmethod
+    def select_kpool_hif4_pools(
+        query: torch.Tensor,
+        query_scales: torch.Tensor,
+        weights: torch.Tensor,
+        key_values: torch.Tensor,
+        key_scales: torch.Tensor,
+        block_table: torch.Tensor,
+        query_ends: torch.Tensor,
+        pool_lens: torch.Tensor,
+        *,
+        head_dim: int,
+        topk: int,
+    ) -> torch.Tensor | None:
+        """Admit the delivered mode-6 QLI as the completed-KeyPool scorer.
+
+        ``query`` is packed HiFloat4 (uint8) and ``query_scales`` carries one
+        FP32 scale per 64 values. KeyPool addresses completed pools, so
+        ``pool_lens`` counts pools, not tokens. Token expansion and insertion
+        of the separately maintained raw tail stay with the KeyPool caller.
+        """
+        if not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
+            return None
+        from vllm_ascend.device import indexer_c4
+
+        if head_dim <= 0 or head_dim % indexer_c4.HIF4_BLOCK or topk <= 0:
+            raise ValueError("packed-HiF4 QLI requires a positive 64-aligned head_dim and positive topk")
+        if query.ndim != 3 or query.shape[-1] != head_dim // 2:
+            raise ValueError("packed-HiF4 QLI query must be [tokens, heads, head_dim // 2]")
+        if weights.shape != query.shape[:2] or query_scales.shape != (*query.shape[:2], head_dim // 64):
+            raise ValueError(
+                "packed-HiF4 QLI requires [tokens, heads] weights and [tokens, heads, head_dim // 64] scales"
+            )
+        if query.dtype != torch.uint8 or query_scales.dtype != torch.float32:
+            raise ValueError("packed-HiF4 QLI query requires uint8 values and FP32 scales")
+        if key_values.ndim != 4 or tuple(key_values.shape[-2:]) != (1, head_dim // 2):
+            raise ValueError("packed-HiF4 QLI keys must be [blocks, rows, 1, head_dim // 2]")
+        if key_scales.shape != (*key_values.shape[:-1], head_dim // 64):
+            raise ValueError("packed-HiF4 QLI key scales must be FP32 [blocks, rows, 1, head_dim // 64]")
+        if key_values.dtype != torch.uint8 or key_scales.dtype != torch.float32:
+            raise ValueError("packed-HiF4 QLI keys require uint8 values and FP32 scales")
+        if (
+            query.device != query_scales.device
+            or query.device != weights.device
+            or query.device != key_values.device
+            or query.device != key_scales.device
+            or query_ends.device != query.device
+            or pool_lens.device != query.device
+            or block_table.device != query.device
+        ):
+            raise ValueError("packed-HiF4 QLI inputs must share a device")
+        if (
+            query_ends.ndim != 1
+            or pool_lens.shape != query_ends.shape
+            or block_table.ndim != 2
+            or block_table.shape[0] != query_ends.numel()
+        ):
+            raise ValueError("packed-HiF4 QLI requires one query end and pool length per block-table row")
+
+        metadata_op, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
+        from vllm_ascend.attention.indexer import QLIMetadataConfig, get_qli_metadata
+
+        inputs = get_qli_metadata(
+            None,
+            QLIMetadataConfig(query.shape[1], head_dim, indexer_c4.quant_mode(force_hif4=True), topk=topk),
+            query_ends.to(torch.int32).contiguous(),
+            pool_lens.to(torch.int32).contiguous(),
+            metadata_op,
+        )
+        indices, _ = quant_li_op(
+            query.contiguous(),
+            key_values,
+            weights.to(torch.float32).contiguous(),
+            query_scales.contiguous(),
+            key_scales,
+            topk=topk,
+            quant_mode=indexer_c4.quant_mode(force_hif4=True),
+            cu_seqlens_q=inputs.query_start_loc,
+            seqused_k=inputs.seq_lens,
+            block_table=block_table,
+            metadata=inputs.metadata,
+            max_seqlen_q=-1,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=3,
+            cmp_ratio=1,
+            return_value=0,
+        )
+        if (
+            indices.ndim != 2
+            or indices.shape[0] != query.shape[0]
+            or indices.shape[1] < topk
+            or indices.dtype != torch.int32
+            or indices.device != query.device
+        ):
+            raise RuntimeError("delivered packed-HiF4 QLI returned an unexpected pool-index layout")
+        return indices[:, :topk]
 
     @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"]:

@@ -30,6 +30,9 @@ from vllm.model_executor.models.deepseek_v2 import (
     yarn_get_mscale,
 )
 
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device import indexer_c4
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.glm5next.kv_cache import (
     Glm5NextIndexerCache,
     Glm5NextTailCache,
@@ -81,6 +84,15 @@ class Indexer(nn.Module):
         self.rope_dim = config.qk_rope_head_dim  # 64
         self.index_kpool = config.index_kpool
         self.q_lora_rank = q_lora_rank  # 1536
+        self.kpool_hif4 = bool(get_ascend_config().enable_indexer_cache_hif4)
+        if self.kpool_hif4:
+            if not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
+                raise ValueError("enable_indexer_cache_hif4 requires the delivered indexer quant+QLI platform")
+            if self.head_dim % indexer_c4.HIF4_BLOCK:
+                raise ValueError(
+                    f"GLM KPool packed-HiF4 requires head_dim divisible by {indexer_c4.HIF4_BLOCK}, "
+                    f"got {self.head_dim}."
+                )
 
         # kpool
         self.index_kpool_compress_ape = nn.Parameter(torch.zeros(self.index_kpool, self.head_dim, dtype=torch.float32))
@@ -111,10 +123,16 @@ class Indexer(nn.Module):
         self.scale_fmt = None
         self.quant_block_size = self.head_dim
         self.topk_indices_buffer = topk_indices_buffer
-        # Completed pools store BF16, FP8 with FP32 scales, or INT8 with FP16 scales.
+        # The existing HiF4 switch selects packed uint8 values and a separate
+        # FP32 block-scale plane. Otherwise pools keep BF16, FP8 or INT8 storage.
+        cache_dtype = {"fp8": torch.float8_e4m3fn, "int8": torch.int8}.get(indexer_kv_dtype, torch.bfloat16)
+        cache_head_dim = self.head_dim
+        if self.kpool_hif4:
+            cache_dtype = torch.uint8
+            cache_head_dim = self.head_dim // 2
         self.k_cache = Glm5NextIndexerCache(
-            head_dim=self.head_dim,
-            dtype={"fp8": torch.float8_e4m3fn, "int8": torch.int8}.get(indexer_kv_dtype, torch.bfloat16),
+            head_dim=cache_head_dim,
+            dtype=cache_dtype,
             cache_role="indexer",
             prefix=f"{prefix}.k_cache",
             cache_config=cache_config,
