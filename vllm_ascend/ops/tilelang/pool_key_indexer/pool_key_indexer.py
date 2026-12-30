@@ -80,9 +80,9 @@ class PoolKeyKernel(AscendTileLangJitKernel[PoolKeyCompileKey]):
             if scales is None:
                 continue
             keys.extend((PoolKeyCompileKey("factors"), _score_key(key, scales)))
-            # Larger batches have no idle vector workers to split a row.
-            for rows in range(1, VECTOR_CORES + 1):
-                select = _selector_key(key.shape[1], rows, capacity, pitch)
+            # Both core count and split counts are powers of two, so each plan covers a power-of-two row count.
+            for shift in range(VECTOR_CORES.bit_length()):
+                select = _selector_key(key.shape[1], 1 << shift, capacity, pitch)
                 keys.append(select)
                 if select.split:
                     keys.append(select._replace(stage="merge"))

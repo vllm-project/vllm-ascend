@@ -17,9 +17,8 @@ def make_pool_select(page, splits, use_histogram, pitch, *, merge=False):
     import tilelang.ascend.language as T
 
     pool, topk = POOL_SIZE, TOKEN_TOPK
-    take = topk // pool
+    run = topk // pool
     lanes = 64
-    run = max(lanes, 1 << (take - 1).bit_length())
     batch_width = 4 * run
     levels = run.bit_length() - 1
     shift = pool.bit_length() - 1
@@ -27,6 +26,10 @@ def make_pool_select(page, splits, use_histogram, pitch, *, merge=False):
     rows, capacity, tokens, requests, columns = [
         T.dynamic(name) for name in ("rows", "capacity", "tokens", "requests", "columns")
     ]
+
+    @T.macro
+    def alloc_pairs(size):
+        return T.alloc_shared((size,), "float32"), T.alloc_shared((size,), "int32")
 
     @T.macro
     def lane_step(value, index, lane_ids, sequence_ids, level, distance):
@@ -92,20 +95,9 @@ def make_pool_select(page, splits, use_histogram, pitch, *, merge=False):
 
     @T.macro
     def append_candidates(
-        raw,
-        raw_offset,
-        best,
-        pending,
-        pending_ids,
-        accepted,
-        available,
-        begin,
-        count,
-        buffered,
-        pivot,
-        attempt,
-        probe=False,
+        raw, raw_offset, best, candidates, available, begin, count, buffered, pivot, attempt, probe=False
     ):
+        pending, pending_ids, accepted = candidates
         with T.SimdVF():
             li = T.simd.vci(0, "int32")
             ones = T.simd.vdup(1, "int32")
@@ -113,7 +105,7 @@ def make_pool_select(page, splits, use_histogram, pitch, *, merge=False):
             last = T.simd.vdup(lanes - 1, "int32")
             base_dest = T.simd.alloc_local(1, "int32")
             base_dest[0] = T.simd.vdup(buffered, "int32")
-            cutoff = T.simd.vld(best[take - 1], "BRC_B32")
+            cutoff = T.simd.vld(best[run - 1], "BRC_B32")
             for block in T.serial(count // lanes):
                 base = block * lanes
                 ids = T.simd.vadds(li, begin + base)
@@ -195,12 +187,10 @@ def make_pool_select(page, splits, use_histogram, pitch, *, merge=False):
     @T.macro
     def scan_runs(Scores, r, part, available, best, best_ids):
         raw = T.alloc_shared((run,), "float32")
-        pending = T.alloc_shared((2 * run,), "float32")
-        pending_ids = T.alloc_shared((2 * run,), "int32")
+        pending, pending_ids = alloc_pairs(2 * run)
         accepted = T.alloc_shared((lanes,), "int32")
-        values = T.alloc_shared((run,), "float32")
-        indices = T.alloc_shared((run,), "int32")
-        # The scan only sees positive lengths. A remainder test breaks Ascend lowering for 128-pool runs.
+        values, indices = alloc_pairs(run)
+        candidates = (pending, pending_ids, accepted)
         total_runs = (available - 1) // run + 1
         runs = (total_runs + splits - 1 - part) // splits
         last_run = (runs - 1) * splits + part
@@ -228,18 +218,7 @@ def make_pool_select(page, splits, use_histogram, pitch, *, merge=False):
                                     T.simd.vsts(pending_ids[base], T.simd.vci(begin + base, "int32"))
                         else:
                             append_candidates(
-                                raw,
-                                0,
-                                best,
-                                pending,
-                                pending_ids,
-                                accepted,
-                                available,
-                                begin,
-                                count,
-                                buffered,
-                                pivot,
-                                attempt,
+                                raw, 0, best, candidates, available, begin, count, buffered, pivot, attempt
                             )
                             buffered = buffered + T.cast(accepted[0], "int32")
                             if buffered >= run:
@@ -251,7 +230,7 @@ def make_pool_select(page, splits, use_histogram, pitch, *, merge=False):
                         if p == 0:
                             seed_run(values, indices, best, best_ids)
                             if active > 4 * run:
-                                rank = T.min(take - 1, (3 * take * run // 2) // active + 3)
+                                rank = T.min(run - 1, (3 * run * run // 2) // active + 3)
                                 pivot = best[rank]
                         else:
                             merge_run(values, indices, best, best_ids)
@@ -262,7 +241,7 @@ def make_pool_select(page, splits, use_histogram, pitch, *, merge=False):
                                     base = block * lanes
                                     T.simd.vsts(pending[base], T.simd.vld(pending[run + base]))
                                     T.simd.vsts(pending_ids[base], T.simd.vld(pending_ids[run + base]))
-                retry = best[take - 1] < pivot
+                retry = best[run - 1] < pivot
 
     @T.macro
     def sort_boundary(raw, codes, aligned, bucket, sample):
@@ -295,20 +274,17 @@ def make_pool_select(page, splits, use_histogram, pitch, *, merge=False):
         codes = T.alloc_shared((histogram_capacity,), "uint8")
         cdf = T.alloc_shared((256,), "uint16")
         sample = T.alloc_shared((64,), "float32")
-        pending = T.alloc_shared((batch_width + run,), "float32")
-        pending_ids = T.alloc_shared((batch_width + run,), "int32")
-        values = T.alloc_shared((run,), "float32")
-        indices = T.alloc_shared((run,), "int32")
+        pending, pending_ids = alloc_pairs(batch_width + run)
+        values, indices = alloc_pairs(run)
         accepted = T.alloc_shared((lanes,), "int32")
+        candidates = (pending, pending_ids, accepted)
         aligned = T.ceildiv(available, lanes) * lanes
         T.copy(Scores[r, start : start + aligned], raw[:aligned])
         hits = T.alloc_var("int32", init=run + 1)
         # With at least twice as much history as this tile, the running cutoff
         # often leaves at most one run. Count every hit, storing only the first run.
         if start >= 2 * available:
-            append_candidates(
-                raw, 0, best, pending, pending_ids, accepted, start + available, start, aligned, 0, 0.0, 0, True
-            )
+            append_candidates(raw, 0, best, candidates, start + available, start, aligned, 0, 0.0, 0, True)
             hits = accepted[0]
         floor = T.alloc_var("float32", init=-T.infinity("float32"))
         if hits > run:
@@ -354,7 +330,7 @@ def make_pool_select(page, splits, use_histogram, pitch, *, merge=False):
                 T.simd.vsts(cdf[0], low[0])
                 T.simd.vsts(cdf[128], high[0])
             # Padding maps to bucket zero, so rank includes the final vector's padding.
-            rank = pairs * 256 - T.min(take, available) + 1
+            rank = pairs * 256 - T.min(run, available) + 1
             lo = T.alloc_var("int32", init=0)
             hi = T.alloc_var("int32", init=255)
             for iteration in T.serial(8):
@@ -388,18 +364,7 @@ def make_pool_select(page, splits, use_histogram, pitch, *, merge=False):
             count = T.min(batch_width, T.max(0, remaining - begin))
             if count > 0:
                 append_candidates(
-                    raw,
-                    begin,
-                    best,
-                    pending,
-                    pending_ids,
-                    accepted,
-                    start + available,
-                    start + begin,
-                    count,
-                    buffered,
-                    floor,
-                    0,
+                    raw, begin, best, candidates, start + available, start + begin, count, buffered, floor, 0
                 )
                 buffered = buffered + T.cast(accepted[0], "int32")
             last_batch = begin + batch_width >= remaining
@@ -423,7 +388,7 @@ def make_pool_select(page, splits, use_histogram, pitch, *, merge=False):
     @T.macro
     def pack_indices(Ends, Table, requests, columns, row, visible, full, available, pages, best, best_ids, out):
         req = T.alloc_var("int32", init=0)
-        if full > 0 and full <= take:
+        if full > 0 and full <= run:
             high = T.alloc_var("int32", init=requests - 1)
             while req < high:
                 mid = (req + high) // 2
@@ -431,8 +396,8 @@ def make_pool_select(page, splits, use_histogram, pitch, *, merge=False):
                     req = mid + 1
                 else:
                     high = mid
-        history = T.min(full, take) * pool
-        if full > take and available > 0:
+        history = T.min(full, run) * pool
+        if full > run and available > 0:
             with T.SimdVF():
                 li = T.simd.vci(0, "int32")
                 pool_lanes = T.simd.vshrs(li, shift)
@@ -456,7 +421,7 @@ def make_pool_select(page, splits, use_histogram, pitch, *, merge=False):
                 for c in T.Parallel(pitch):
                     value = T.alloc_var("int32", init=-1)
                     if c < history:
-                        if full <= take:
+                        if full <= run:
                             logical = (c // pool) // page
                             if logical < columns:
                                 phys = Table[req, logical]
@@ -470,6 +435,43 @@ def make_pool_select(page, splits, use_histogram, pitch, *, merge=False):
                         value = full * pool + c - history
                     out[c] = value
 
+    @T.macro
+    def select_rows(Scores, Pos, Ends, Table, Output, offset, pages, partials):
+        with T.Kernel(VECTOR_CORES) as core:
+            if merge:
+                PartialValues, PartialIds = partials
+                values, indices = alloc_pairs(run)
+            best, best_ids = alloc_pairs(run)
+            out = T.alloc_shared(((pitch + 63) // 64 * 64,), "int32")
+            for r in T.serial(core, rows, VECTOR_CORES):
+                row = offset + r
+                visible = T.alloc_var("int32", init=0)
+                if row < Ends[requests - 1] and Pos[row] >= 0 and Pos[row] < 2147483647:
+                    visible = T.cast(Pos[row] + 1, "int32")
+                full = visible // pool
+                available = T.if_then_else(pages > 0, T.min(full, T.min(columns * page, capacity)), 0)
+                if full > run and available > 0:
+                    if merge:
+                        if available <= SHORT_POOL_CAPACITY:
+                            histogram_select(Scores, r, 0, available, best, best_ids)
+                        else:
+                            used = T.min(splits, T.ceildiv(available, run))
+                            T.copy(PartialValues[r, 0, :], best[:])
+                            T.copy(PartialIds[r, 0, :], best_ids[:])
+                            for j in T.serial(1, used):
+                                T.copy(PartialValues[r, j, :], values[:])
+                                T.copy(PartialIds[r, j, :], indices[:])
+                                merge_run(values, indices, best, best_ids)
+                    elif use_histogram:
+                        # Each tile's local cutoff is a lower bound on the global top-k cutoff.
+                        for start in T.serial(0, available, histogram_capacity):
+                            size = T.min(histogram_capacity, available - start)
+                            histogram_select(Scores, r, start, size, best, best_ids)
+                    else:
+                        scan_runs(Scores, r, 0, available, best, best_ids)
+                pack_indices(Ends, Table, requests, columns, row, visible, full, available, pages, best, best_ids, out)
+                T.copy(out[:pitch], Output[r, :])
+
     if splits == 1:
 
         @T.prim_func
@@ -482,31 +484,27 @@ def make_pool_select(page, splits, use_histogram, pitch, *, merge=False):
             offset: T.int32,
             pages: T.int32,
         ):
-            with T.Kernel(VECTOR_CORES) as core:
-                best = T.alloc_shared((run,), "float32")
-                best_ids = T.alloc_shared((run,), "int32")
-                out = T.alloc_shared(((pitch + 63) // 64 * 64,), "int32")
-                for r in T.serial(core, rows, VECTOR_CORES):
-                    row = offset + r
-                    visible = T.alloc_var("int32", init=0)
-                    if row < Ends[requests - 1] and Pos[row] >= 0 and Pos[row] < 2147483647:
-                        visible = T.cast(Pos[row] + 1, "int32")
-                    full = visible // pool
-                    available = T.if_then_else(pages > 0, T.min(full, T.min(columns * page, capacity)), 0)
-                    if full > take and available > 0:
-                        if use_histogram:
-                            # Each tile's local cutoff is a lower bound on the global top-k cutoff.
-                            for start in T.serial(0, available, histogram_capacity):
-                                size = T.min(histogram_capacity, available - start)
-                                histogram_select(Scores, r, start, size, best, best_ids)
-                        else:
-                            scan_runs(Scores, r, 0, available, best, best_ids)
-                    pack_indices(
-                        Ends, Table, requests, columns, row, visible, full, available, pages, best, best_ids, out
-                    )
-                    T.copy(out[:pitch], Output[r, :])
+            select_rows(Scores, Pos, Ends, Table, Output, offset, pages, None)
 
         return pool_select
+
+    if merge:
+
+        @T.prim_func
+        def pool_merge(
+            Scores: T.Tensor((rows, capacity), "float32"),
+            PartialValues: T.Tensor((rows, splits, run), "float32"),
+            PartialIds: T.Tensor((rows, splits, run), "int32"),
+            Pos: T.Tensor((tokens,), "int64"),
+            Ends: T.Tensor((requests,), "int64"),
+            Table: T.Tensor((requests, columns), "int32"),
+            Output: T.Tensor((rows, pitch), "int32"),
+            offset: T.int32,
+            pages: T.int32,
+        ):
+            select_rows(Scores, Pos, Ends, Table, Output, offset, pages, (PartialValues, PartialIds))
+
+        return pool_merge
 
     @T.prim_func
     def pool_part(
@@ -519,8 +517,7 @@ def make_pool_select(page, splits, use_histogram, pitch, *, merge=False):
         logical_capacity: T.int32,
     ):
         with T.Kernel(VECTOR_CORES) as core:
-            best = T.alloc_shared((run,), "float32")
-            best_ids = T.alloc_shared((run,), "int32")
+            best, best_ids = alloc_pairs(run)
             for task in T.serial(core, rows * splits, VECTOR_CORES):
                 r = task // splits
                 part = task % splits
@@ -535,49 +532,7 @@ def make_pool_select(page, splits, use_histogram, pitch, *, merge=False):
                     T.copy(best[:], PartialValues[r, part, :])
                     T.copy(best_ids[:], PartialIds[r, part, :])
 
-    if not merge:
-        return pool_part
-
-    @T.prim_func
-    def pool_merge(
-        Scores: T.Tensor((rows, capacity), "float32"),
-        PartialValues: T.Tensor((rows, splits, run), "float32"),
-        PartialIds: T.Tensor((rows, splits, run), "int32"),
-        Pos: T.Tensor((tokens,), "int64"),
-        Ends: T.Tensor((requests,), "int64"),
-        Table: T.Tensor((requests, columns), "int32"),
-        Output: T.Tensor((rows, pitch), "int32"),
-        offset: T.int32,
-        pages: T.int32,
-    ):
-        with T.Kernel(VECTOR_CORES) as core:
-            values = T.alloc_shared((run,), "float32")
-            indices = T.alloc_shared((run,), "int32")
-            best = T.alloc_shared((run,), "float32")
-            best_ids = T.alloc_shared((run,), "int32")
-            out = T.alloc_shared(((pitch + 63) // 64 * 64,), "int32")
-            for r in T.serial(core, rows, VECTOR_CORES):
-                row = offset + r
-                visible = T.alloc_var("int32", init=0)
-                if row < Ends[requests - 1] and Pos[row] >= 0 and Pos[row] < 2147483647:
-                    visible = T.cast(Pos[row] + 1, "int32")
-                full = visible // pool
-                available = T.if_then_else(pages > 0, T.min(full, T.min(columns * page, capacity)), 0)
-                if full > take and available > 0:
-                    if available <= SHORT_POOL_CAPACITY:
-                        histogram_select(Scores, r, 0, available, best, best_ids)
-                    else:
-                        used = T.min(splits, T.ceildiv(available, run))
-                        T.copy(PartialValues[r, 0, :], best[:])
-                        T.copy(PartialIds[r, 0, :], best_ids[:])
-                        for j in T.serial(1, used):
-                            T.copy(PartialValues[r, j, :], values[:])
-                            T.copy(PartialIds[r, j, :], indices[:])
-                            merge_run(values, indices, best, best_ids)
-                pack_indices(Ends, Table, requests, columns, row, visible, full, available, pages, best, best_ids, out)
-                T.copy(out[:pitch], Output[r, :])
-
-    return pool_merge
+    return pool_part
 
 
 def make_pool_merge(page, splits, use_histogram, pitch):

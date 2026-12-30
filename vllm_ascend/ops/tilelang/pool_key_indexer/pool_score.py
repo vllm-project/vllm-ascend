@@ -84,31 +84,24 @@ def make_pool_scores(page, key_stride, scale_stride):
         return lo
 
     @T.macro
-    def score_tile(
-        K,
-        Scale,
-        Table,
-        Scores,
-        keys,
-        scales,
-        k_tile,
-        q_tile,
-        dot,
-        values,
-        visibility,
-        factors,
-        result,
-        req,
-        tile_rows,
-        rows_per_sid,
-        sid,
-        live_rows,
-        first_output,
-        offset,
-        tile,
-        stage,
-        version,
-    ):
+    def load_queries(q_rows, W, query, factors, start, end):
+        # Keep end - start inline so TileLang can prove the copy extents match.
+        nrows = end - start
+        T.copy(q_rows[start * heads : end * heads, :], query[: (end - start) * heads, :])
+        T.copy(W[start:end, :], factors[: end - start, :])
+        if nrows % 2 != 0:
+            T.copy(
+                q_rows[(end - 1) * heads : end * heads, :],
+                query[nrows * heads : (nrows + 1) * heads, :],
+            )
+            T.copy(W[end - 1, :], factors[nrows, :])
+
+    @T.macro
+    def score_tile(cache, buffers, query, output, tile, stage, version):
+        K, Scale, Table, req = cache
+        keys, scales, k_tile, values, result = buffers
+        q_tile, factors, visibility, tile_rows, rows_per_sid, sid = query
+        Scores, dot, live_rows, first_output, offset = output
         for part in T.unroll(width // page, explicit=False):
             logical = (tile * width) // page + part
             physical = T.alloc_var("int32", init=-1)
@@ -166,8 +159,7 @@ def make_pool_scores(page, key_stride, scale_stride):
                 T.copy(
                     result[:live_rows, :],
                     Scores[
-                        first_output - offset : first_output - offset + live_rows,
-                        tile * width : (tile + 1) * width,
+                        first_output - offset : first_output - offset + live_rows, tile * width : (tile + 1) * width
                     ],
                 )
 
@@ -190,12 +182,10 @@ def make_pool_scores(page, key_stride, scale_stride):
             keys = T.alloc_l1((width, dim), "float8_e4m3fn")
             q_tile = T.alloc_l0a((buffer_rows * heads, dim), "float8_e4m3fn")
             k_tile = T.alloc_l0b((width, dim), "float8_e4m3fn")
+            dot = T.alloc_l0c((2 if separate_single else 1, buffer_rows * heads, width), "float32")
             if separate_single:
-                # Sharing the two L0C slots keeps a separate single-tile branch within L0C capacity.
-                dot = T.alloc_l0c((2, buffer_rows * heads, width), "float32")
+                # Single tiles share the pipeline's two L0C slots.
                 T.annotate_manual_multi_buffer(dot)
-            else:
-                dot = T.alloc_l0c((1, buffer_rows * heads, width), "float32")
             values = T.alloc_shared((half * heads, width), "float32")
             factors = T.alloc_shared((buffer_rows, heads), "float32")
             scales = T.alloc_shared((width,), "float32")
@@ -317,77 +307,35 @@ def make_pool_scores(page, key_stride, scale_stride):
                             )
                             count = T.max(0, last_tile - first_tile)
                             if count > 0:
-                                # Keep end - start inline so TileLang can prove the copy extents match.
-                                nrows = end - start
-                                T.copy(q_rows[start * heads : end * heads, :], query[: (end - start) * heads, :])
-                                T.copy(W[start:end, :], factors[: end - start, :])
-                                if nrows % 2 != 0:
-                                    T.copy(
-                                        q_rows[(end - 1) * heads : end * heads, :],
-                                        query[nrows * heads : (nrows + 1) * heads, :],
-                                    )
-                                    T.copy(W[end - 1, :], factors[nrows, :])
+                                load_queries(q_rows, W, query, factors, start, end)
                                 # The L0A row stride must match the active GEMM height, including one row of
                                 # padding when the two vector subblocks split an odd number of queries.
                                 tile_rows = 2 * rows_per_sid * heads
                                 T.copy(query[:tile_rows, :], q_tile[:tile_rows, :])
                                 first_output = start + sid * rows_per_sid
                                 live_rows = T.min(rows_per_sid, T.max(0, end - first_output))
+                                cache = (K, Scale, Table, req)
+                                q_data = (q_tile, factors, visibility, tile_rows, rows_per_sid, sid)
+                                output = (Scores, dot, live_rows, first_output, offset)
                                 if separate_single and count == 1:
-                                    single_keys = T.alloc_l1((width, dim), "float8_e4m3fn")
-                                    single_scales = T.alloc_shared((width,), "float32")
-                                    single_k_tile = T.alloc_l0b((width, dim), "float8_e4m3fn")
-                                    single_values = T.alloc_shared((half * heads, width), "float32")
-                                    single_result = T.alloc_shared((half, width), "float32")
-                                    score_tile(
-                                        K,
-                                        Scale,
-                                        Table,
-                                        Scores,
-                                        single_keys,
-                                        single_scales,
-                                        single_k_tile,
-                                        q_tile,
-                                        dot,
-                                        single_values,
-                                        visibility,
-                                        factors,
-                                        single_result,
-                                        req,
-                                        tile_rows,
-                                        rows_per_sid,
-                                        sid,
-                                        live_rows,
-                                        first_output,
-                                        offset,
-                                        first_tile,
-                                        nullcontext,
-                                        0,
+                                    # Bypass the pipeline prologue and epilogue for a single tile.
+                                    single = (
+                                        T.alloc_l1((width, dim), "float8_e4m3fn"),
+                                        T.alloc_shared((width,), "float32"),
+                                        T.alloc_l0b((width, dim), "float8_e4m3fn"),
+                                        T.alloc_shared((half * heads, width), "float32"),
+                                        T.alloc_shared((half, width), "float32"),
                                     )
+                                    score_tile(cache, single, q_data, output, first_tile, nullcontext, 0)
                                 else:
+                                    buffers = (keys, scales, k_tile, values, result)
                                     for step in T.Pipelined(count, annotations={"enable_offset": True}):
                                         tile = first_tile + step
                                         score_tile(
-                                            K,
-                                            Scale,
-                                            Table,
-                                            Scores,
-                                            keys,
-                                            scales,
-                                            k_tile,
-                                            q_tile,
-                                            dot,
-                                            values,
-                                            visibility,
-                                            factors,
-                                            result,
-                                            req,
-                                            tile_rows,
-                                            rows_per_sid,
-                                            sid,
-                                            live_rows,
-                                            first_output,
-                                            offset,
+                                            cache,
+                                            buffers,
+                                            q_data,
+                                            output,
                                             tile,
                                             stage,
                                             step % 2 if separate_single else 0,

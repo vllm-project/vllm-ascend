@@ -11,6 +11,7 @@ import vllm_ascend.ops.tilelang.pool_key_indexer as package
 from tests.ut.model_executor.warmup.helpers import make_registry
 from vllm_ascend.ops.tilelang.pool_key_indexer import pool_key_indexer
 from vllm_ascend.ops.tilelang.pool_key_indexer.pool_cache_layout import (
+    VECTOR_CORES,
     pool_selection_plan,
     score_group_rows,
 )
@@ -110,6 +111,15 @@ def test_native_only_does_not_compile(pool, monkeypatch, pcp, dcp, warmup, produ
     assert _build(_inputs(1, 1), monkeypatch, pcp=pcp, dcp=dcp, warmup=warmup, producer=producer) is None
     for jit in pool.PoolKeyKernel._factories.values():
         jit.compile.assert_not_called()
+
+
+@pytest.mark.parametrize("capacity", [3968, 32768, 45056, 65536])
+def test_warmup_covers_all_selection_plans(pool, capacity):
+    cache = SimpleNamespace(kv_cache=_fp8_cache())
+    keys = pool.pool_key_kernel(torch.device("cpu")).get_warmup_keys(cache, 2176, capacity * 4)
+    plans = {pool_selection_plan(rows, capacity) for rows in range(1, VECTOR_CORES + 2)}
+    assert {key.params[1:3] for key in keys if key.stage == "select"} == plans
+    assert {key.params[1] for key in keys if key.stage == "merge"} == {splits for splits, _ in plans if splits > 1}
 
 
 def test_decode_reuses_kernels_across_target_draft_and_padding(pool, monkeypatch):
