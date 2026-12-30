@@ -1,0 +1,8 @@
+pr: 29442
+entries:
+  - category: performance
+    text: >-
+      HY4 Flash on Ascend 950DT reuses query buffers, native projection layouts
+      and MXFP8 activations during sliding-window attention in graph-mode decode.
+      This avoids redundant tensor copies and a second input quantization for
+      the gate projection in each eligible layer.
