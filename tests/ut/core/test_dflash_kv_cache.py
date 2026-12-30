@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
+from collections import namedtuple
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -14,6 +15,7 @@ from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, MambaSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.request import RequestStatus
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
@@ -303,6 +305,53 @@ def test_dspark_private_zeroing_ids_leave_tables_untouched(monkeypatch):
     assert all(i > 0 for i in ids) and min(ids) < base < max(ids)
     assert all(b.block_id >= 0 for group in blocks for b in group)
     assert not manager.take_new_block_ids()
+
+
+def test_private_admission_accounts_for_watermark_and_live_pulls(monkeypatch):
+    config, layers = _dspark_35b(monkeypatch)
+    _, manager, draft = _private_manager(config, layers, budget=16)
+    pool = draft.block_pool
+    # A two-block parked tail owns one page. Another prefill needs two.
+    request = namedtuple("Request", "request_id num_tokens status")
+    parked = request("parked", 240, RequestStatus.WAITING)
+    inflight = request("inflight", 240, RequestStatus.RUNNING)
+    new = request("new", 240, RequestStatus.WAITING)
+    held = pool.get_new_blocks(8)
+    draft.req_to_blocks["parked"] = held[:1]
+    assert draft.num_recyclable_hit_blocks(held[:1]) == 0
+    hits = SimpleNamespace(blocks=((), (), (), (), held[:1]))
+
+    def allocate(request, num_new_tokens, **kwargs):
+        # Both upstream admission and step prediction run within this call.
+        needed = draft.get_num_blocks_to_reserve(request.request_id, request.num_tokens)
+        return None if needed else draft._target_charge(2)
+
+    manager.allocate_slots = allocate
+    scheduler = SimpleNamespace(
+        kv_cache_manager=manager,
+        scheduler_config=SimpleNamespace(watermark=0.125),
+        _decode_step_tokens=8,
+        _parked_reservations={parked: 10},
+        _inflight_prefills={inflight},
+        max_model_len=262144,
+    )
+    draft.bind_admission(scheduler)
+    # Seven free blocks exactly cover the two-block request, two-block
+    # watermark and three outstanding private pages, regardless of target debt.
+    assert manager.allocate_slots(new, 0, delay_cache_blocks=True, reserved_blocks=10) == 0
+    assert manager.allocate_slots(new, 0, delay_cache_blocks=True, new_computed_blocks=hits) is None
+    assert (
+        manager.allocate_slots(new, 0, delay_cache_blocks=True, new_computed_blocks=hits, has_scheduled_reqs=False) == 0
+    )
+    held[0].ref_cnt += 1
+    assert manager.allocate_slots(new, 0, delay_cache_blocks=True) is None
+    scheduler._parked_reservations.clear()
+    assert manager.allocate_slots(new, 0, delay_cache_blocks=True) == 0
+    pool.get_new_blocks(4)
+    assert manager.allocate_slots(new, 2) is None
+    assert manager.allocate_slots(inflight, 2) == 0
+    assert pool.get_num_free_blocks() == 3
+    assert manager.block_pool.get_num_free_blocks() == 15
 
 
 def test_dspark_private_cow_cannot_reach_flat_copy_list(monkeypatch):

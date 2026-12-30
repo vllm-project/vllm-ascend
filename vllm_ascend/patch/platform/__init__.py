@@ -116,7 +116,10 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 # by that request; releasing shared blocks does not return capacity to the
 # pool. Uncapped allocation and full-attention managers retain upstream
 # behavior. Main uses upstream's recycling-aware admission calculation.
-# Upstream plan: remove this patch once v0.36.0 support ends.
+# Remove the sliding-window compatibility code once v0.36.0 support ends.
+# On both lanes, Scheduler.__init__ also binds the live prefill reservations
+# to a private DSpark manager only. Core exposes only target-block counts
+# to allocate_slots. Remove this bridge when admission is pool-aware (#29037).
 
 import vllm_ascend.patch.platform.patch_single_type_kv_cache_manager  # noqa: F401,E402
 
