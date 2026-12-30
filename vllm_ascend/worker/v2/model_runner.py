@@ -635,11 +635,7 @@ class NPUModelRunner(GPUModelRunner):
             self.model_state._offload_draft_attn_groups = (
                 [] if resident_draft_names else getattr(self.speculator, "attn_groups", [])
             )
-        if any(
-            issubclass(group.manager_cls, CircularBufferManager)
-            for group in self.kv_cache_config.kv_cache_groups
-            if group.kv_cache_specs
-        ):
+        if any(issubclass(group.manager_cls, CircularBufferManager) for group in self.kv_cache_config.kv_cache_groups):
             from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 
             for module in self.model.modules():
