@@ -287,6 +287,11 @@ a5:
       - name: kv-pool-qwen38-27b-w8a8-mxfp8-memcache-a5
         os: linux-a5-1
         tests: tests/SIT/cases/features/kv_pool/test_qwen38_27b_w8a8_mxfp8_memcache_a5.py
+      # A5 8-die KV-pool A/B watch for DeepSeek-V4.1-Flash DP8 x TP1 + DSpark5 (mooncake;
+      # gated A/B throughput plus a tier-3 SSD offload/read-back case).
+      - name: kv-pool-dsv4-flash-dp8-mooncake-a5
+        os: linux-a5-8
+        tests: tests/SIT/cases/features/kv_pool/test_dsv41_flash_dp8_mooncake_a5.py
       - name: Kimi-K3-W4A8-E256-A5-GSM8K-First100
         os: linux-a5-8
         config_file_path: Kimi-K3-W4A8-E256-A5.yaml

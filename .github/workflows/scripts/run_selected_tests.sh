@@ -121,6 +121,38 @@ ensure_a5_ubsio_runtime() {
   echo "Added ${link_dir} to LD_LIBRARY_PATH for UBSIO libcrypto.so"
 }
 
+ensure_a5_cannbot_ops() {
+  if [ "${npu_type}" != "a5" ] || [ "${mode}" != "with-device" ]; then
+    return
+  fi
+  if python -c "import ops.mixed_quant_sparse_flash_mla_metadata" >/dev/null 2>&1; then
+    echo "CannBot DSL ops already available"
+    return
+  fi
+  echo "Installing CannBot DSL ops for A5"
+  PIP_EXTRA_INDEX_URL="https://mirrors.huaweicloud.com/ascend/repos/pypi https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly" \
+    python -m pip install "cannbotdsl===0.8.2" "cannbot-arena-net-ops===0.3.0"
+  if ! python -c "import ops.mixed_quant_sparse_flash_mla_metadata" >/dev/null 2>&1; then
+    echo "::error::CannBot DSL ops installation did not provide ops.mixed_quant_sparse_flash_mla_metadata"
+    exit 1
+  fi
+}
+
+ensure_jit_cache_roots() {
+  # The A5 deep-build step lists a writable JIT cache root under RUNNER_TEMP
+  # ahead of the prebuilt read-only cache (DG_JIT_CACHE_DIR, EP_JIT_CACHE_DIR)
+  # but does not create that directory, and DeepGEMM stops with "failed to
+  # get cache root permissions" when the first root is missing. Create the
+  # first root of each list before any test starts.
+  local cache_paths first_root
+  for cache_paths in "${DG_JIT_CACHE_DIR:-}" "${EP_JIT_CACHE_DIR:-}"; do
+    first_root="${cache_paths%%:*}"
+    if [ -n "${first_root}" ]; then
+      mkdir -p "${first_root}"
+    fi
+  done
+}
+
 terminate_process_group() {
   local process_group="$1"
   if ! kill -0 -- "-${process_group}" 2>/dev/null; then
@@ -386,6 +418,8 @@ print_test_info
 setup_vllm_cache_root
 ensure_a5_hybm_kernel
 ensure_a5_ubsio_runtime
+ensure_a5_cannbot_ops
+ensure_jit_cache_roots
 
 # Operator cases are single-card tests. On a multi-card runner, split the files
 # across the visible NPUs and run one pytest process per card. Coverage runs
