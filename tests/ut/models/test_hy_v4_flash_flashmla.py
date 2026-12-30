@@ -561,12 +561,15 @@ class TestHY4FlashMLA(unittest.TestCase):
             layer.indexer = object()
             layer.decode_index_pages = None
             prepare(layer, meta, cache, 16, 1)
+            factors = update.call_args.kwargs["eager_tail"][1]
+            prepare(layer, meta, cache, 16, 1)
+            assert update.call_args.kwargs["eager_tail"][1] is factors
             meta.query_start_loc = (0, 1, 4)
             assert prepare(layer, meta, cache, 16, 1) is None
         assert torch.equal(visible, torch.tensor([[8, 9], [6, -1]]))
         assert torch.equal(ends, torch.tensor([10, 7]))
-        assert torch.equal(update.call_args.kwargs["history_len"], torch.tensor([8, 6]))
-        assert update.call_count == 1
+        assert torch.equal(update.call_args.kwargs["eager_tail"][0], torch.tensor([8, 6]))
+        assert update.call_count == 2
         assert again[2] is window
         write = Mock()
         query = torch.randn(5, 2, 8)

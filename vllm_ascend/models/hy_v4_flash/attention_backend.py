@@ -86,7 +86,7 @@ class FlashAttentionMetadata:
     # Completed prompt tokens are a guaranteed prefix, even after draft rejection.
     eager_prompt_tokens_cpu: tuple[int, ...] | None = None
     eager_query_rows: tuple[tuple[torch.Tensor, torch.Tensor], ...] = ()
-    eager_geometry: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    eager_geometry: tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict] | None = None
     eager_window: torch.Tensor | None = None
     eager_flags: torch.Tensor | None = None
 
@@ -1122,8 +1122,8 @@ def _eager_geometry(layer, meta, cache, block_size, position_ndim):
         visible.masked_fill_(meta.slot_mapping[: n * width].view(n, width) < 0, -1)
         ends = visible.amax(dim=1) + 1
         history = torch.minimum(lengths - width, ends)
-        meta.eager_geometry = visible, ends, history
-    visible, ends, history = meta.eager_geometry
+        meta.eager_geometry = visible, ends, history, {}
+    visible, ends, history, shared = meta.eager_geometry
     if layer.indexer is not None:
         tables = meta.block_table[:n]
         if layer.decode_index_pages is not None and any(meta.seed_history_reqs[:n]):
@@ -1143,7 +1143,9 @@ def _eager_geometry(layer, meta, cache, block_size, position_ndim):
                 layer.indexer.ratio,
                 scales=layer.decode_index_scales,
             )
-        _update_decode_pool_batched(layer, cache, tables, block_size, ends, width, position_ndim, history_len=history)
+        _update_decode_pool_batched(
+            layer, cache, tables, block_size, ends, width, position_ndim, eager_tail=(history, shared)
+        )
     if layer.indexer is None:
         window = min(layer.window, layer.max_model_len)
         if meta.eager_window is None or meta.eager_window.shape[-1] != window:
@@ -1845,15 +1847,24 @@ def _update_decode_pool_batched(
     position_ndim,
     *,
     decode_factor_cache=None,
-    history_len=None,
+    eager_tail=None,
 ):
     ratio = layer.indexer.ratio
-    first = (seq_lens - num_queries if history_len is None else history_len).clamp_min(0) // ratio
-    end = seq_lens // ratio
     groups_per_request = (num_queries + ratio - 1) // ratio
-    width = groups_per_request * ratio
-    history = first[:, None] * ratio + torch.arange(width, device=seq_lens.device)
-    history = history.masked_fill(history >= end[:, None] * ratio, 0)
+    # Eager layers share the same logical group boundaries within this step.
+    history_len, shared = eager_tail if eager_tail is not None else (None, None)
+    if shared is not None:
+        decode_factor_cache = (shared, "eager_tail")
+    if shared is not None and ratio in shared:
+        first, end, history = shared[ratio]
+    else:
+        first = (seq_lens - num_queries if history_len is None else history_len).clamp_min(0) // ratio
+        end = seq_lens // ratio
+        width = groups_per_request * ratio
+        history = first[:, None] * ratio + torch.arange(width, device=seq_lens.device)
+        history = history.masked_fill(history >= end[:, None] * ratio, 0)
+        if shared is not None:
+            shared[ratio] = first, end, history
     raw, key_pos = layer._read_index_rows(cache, tables, block_size, history, position_ndim)
     keys = layer.indexer.encode_keys(
         raw, key_pos, full_graph=history_len is None, decode_factor_cache=decode_factor_cache
