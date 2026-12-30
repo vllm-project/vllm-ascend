@@ -1,0 +1,4 @@
+pr: 25263
+entries:
+  - category: bugfix
+    text: Qwen4-Exp batch-invariant inference on Ascend avoids grouping-dependent rounding in the HyperConnection prefill path.
