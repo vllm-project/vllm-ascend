@@ -3,6 +3,7 @@ from itertools import accumulate
 
 import torch
 from torch import nn
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture, eager_break_during_capture
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
@@ -14,9 +15,11 @@ from vllm.models.mistral.mistral5.nvidia.gdp import (  # type: ignore[import-not
 )
 
 from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 
 from .gdp_metadata import NanoGDPBackend
+from .gdp_verify_fused import gdp_verify_fused
 from .ops import batch_causal_conv, gdp_decode, read_gdp_states, verify_gdp_window, write_decode_states
 from .sparse import NanoIndexer, NanoSparseAttention, NanoSparseBackend, sparse_mqa
 
@@ -160,6 +163,35 @@ class NanoGDP(MistralGDPAttention):
         source = slots.gather(1, (accepted - 1)[:, None]).flatten()
         history, state = read_gdp_states(conv_cache, state_cache, source, starts)
         n = mixed.size(0)
+        if (
+            n == rows * width
+            and n > 0
+            and 1 <= width <= 4
+            and mixed.dtype == torch.bfloat16
+            and history.is_contiguous()
+            and state.is_contiguous()
+            and state.dtype == torch.float32
+            and history.shape[1] == 3
+            and weight.shape[1] == 4
+            and state.shape[2:] == (64, 128)
+            and beta.size(-1) == 3
+            and mixed.size(-1) == state.size(1) * 704
+            and not envs.VLLM_BATCH_INVARIANT
+            and is_950()
+        ):
+            mixed_windows = mixed.reshape(rows, width, -1).contiguous()
+            snapshots = state.new_empty((n + 1, *state.shape[1:]))
+            output, _ = gdp_verify_fused(
+                history, mixed_windows, weight.T.contiguous(), decay.contiguous(), beta.contiguous(), state, snapshots
+            )
+            dest = slots.flatten().long()
+            offsets = torch.arange(n + 1, device=dest.device, dtype=torch.int32)
+            windows = torch.cat((history, mixed_windows), dim=1).unfold(1, 4, 1)
+            write_decode_states(
+                conv_cache, state_cache, windows[..., 1:].flatten(0, 1).contiguous(), snapshots[1:], dest, offsets
+            )
+            return output
+
         if n != rows * width:
             # A partial window can occur at the request's length limit.
             indices = starts[:-1, None].long() + torch.arange(width, device=mixed.device)
