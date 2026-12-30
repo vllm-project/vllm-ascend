@@ -1,5 +1,5 @@
 from collections.abc import Callable, Hashable
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, fields, replace
 from typing import Any
 
@@ -571,7 +571,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             ):
                 # Load the existing CANN entry before graph capture. It accepts
                 # separate page-strided K/scale views, unlike a packed epilogue.
-                self._fused_k_cache = ops_transformer.find_op("indexer_quant_cache")
+                with suppress(ops_transformer.CannOpsUnavailableError):
+                    self._fused_k_cache = ops_transformer.indexer_quant_cache
             elif (
                 HAS_TRITON
                 and get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)

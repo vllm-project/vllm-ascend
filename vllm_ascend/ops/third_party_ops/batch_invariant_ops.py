@@ -24,18 +24,8 @@ def get_module() -> ModuleType:
     return _library.import_module()
 
 
-def _get_op(name: str) -> Any:
-    """Return an operator exported by ``batch_invariant_ops``."""
-    return _library.get_op(name)
-
-
-def find_op(name: str) -> Any | None:
-    """Return the named operator, or ``None`` when it is unavailable."""
-    return _library.find_op(name)
-
-
 def get_reduce_sum() -> Any:
-    return _get_op("npu_reduce_sum_batch_invariant")
+    return _library.import_module().npu_reduce_sum_batch_invariant
 
 
 FIA_WORKSPACE_QUERY = "_npu_fused_infer_attention_score_batch_invariant_get_max_workspace"
@@ -50,7 +40,6 @@ def get_fia_workspace_query(module: ModuleType | None = None) -> Any:
 __all__ = [
     "PACKAGE",
     "ThirdPartyOpsUnavailableError",
-    "find_op",
     "get_fia_workspace_query",
     "get_module",
     "get_reduce_sum",

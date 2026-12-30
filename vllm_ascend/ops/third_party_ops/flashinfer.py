@@ -58,30 +58,6 @@ def bootstrap_env() -> None:
         )
 
 
-def _get_op(name: str, module_name: str | None = None) -> Any:
-    """Return a FlashInfer operator or attribute."""
-    module = _import_flashinfer() if module_name is None else _import_module(module_name)
-    if module is None:
-        raise ThirdPartyOpsUnavailableError(
-            f"{PACKAGE} is unavailable; install a matching FlashInfer package."
-        )
-    try:
-        return getattr(module, name)
-    except AttributeError as exc:
-        raise ThirdPartyOpsUnavailableError(
-            f"{module_name or PACKAGE} does not provide operator '{name}'."
-        ) from exc
-
-
-def find_op(name: str, module_name: str | None = None) -> Any | None:
-    """Return the named operator, or ``None`` when it is unavailable."""
-    try:
-        return _get_op(name, module_name)
-    except ThirdPartyOpsUnavailableError as exc:
-        logger.debug("FlashInfer operator '%s' is unavailable: %s", name, exc)
-        return None
-
-
 def _import_module(module_name: str) -> ModuleType:
     try:
         return import_module(module_name)
@@ -167,12 +143,22 @@ def get_glm_v5_op(name: str) -> Callable | None:
 
 def get_quant_flash_attn_metadata() -> Callable:
     """Return ``flashinfer.quant_flash_attn_metadata``."""
-    return _get_op("quant_flash_attn_metadata")
+    flashinfer = _import_flashinfer()
+    if flashinfer is None:
+        raise ThirdPartyOpsUnavailableError(
+            f"{PACKAGE} is unavailable; install a matching FlashInfer package."
+        )
+    return flashinfer.quant_flash_attn_metadata
 
 
 def get_quant_flash_attn() -> Callable:
     """Return ``flashinfer.quant_flash_attn``."""
-    return _get_op("quant_flash_attn")
+    flashinfer = _import_flashinfer()
+    if flashinfer is None:
+        raise ThirdPartyOpsUnavailableError(
+            f"{PACKAGE} is unavailable; install a matching FlashInfer package."
+        )
+    return flashinfer.quant_flash_attn
 
 
 # --- Qwen fused AddRmsNormMoe -------------------------------------------------

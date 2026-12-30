@@ -19,22 +19,12 @@ def is_available() -> bool:
     return _library.is_available()
 
 
-def _get_op(name: str) -> Any:
-    """Return an operator exported by ``deep_ep``."""
-    return _library.get_op(name)
-
-
-def find_op(name: str) -> Any | None:
-    """Return the named operator, or ``None`` when it is unavailable."""
-    return _library.find_op(name)
-
-
 def get_engram_buffer() -> Any:
-    return _get_op("EngramBuffer")
+    return _library.import_module().EngramBuffer
 
 
 def get_physical_domain_size(group: Any) -> tuple[int, int]:
-    return _get_op("get_physical_domain_size")(group)
+    return _library.import_module().get_physical_domain_size(group)
 
 
 def host_storage_supported() -> bool:
@@ -78,7 +68,6 @@ def host_storage_supported() -> bool:
 __all__ = [
     "PACKAGE",
     "ThirdPartyOpsUnavailableError",
-    "find_op",
     "get_engram_buffer",
     "get_physical_domain_size",
     "host_storage_supported",

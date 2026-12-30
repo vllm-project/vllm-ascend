@@ -22,22 +22,12 @@ def is_available() -> bool:
         return _library.is_available()
 
 
-def _get_op(name: str) -> Any:
-    """Return an operator exported by ``tile_kernels``."""
-    return _library.get_op(name)
-
-
-def find_op(name: str) -> Any | None:
-    """Return the named operator, or ``None`` when it is unavailable."""
-    return _library.find_op(name)
-
-
 def get_num_vec_cores() -> int:
-    return _get_op("get_num_vec_cores")()
+    return _library.import_module().get_num_vec_cores()
 
 
 def get_max_ub_per_vector_core(use_simt: bool = False) -> int:
-    return _get_op("get_max_ub_per_vector_core")(use_simt=use_simt)
+    return _library.import_module().get_max_ub_per_vector_core(use_simt=use_simt)
 
 
 def get_quant_op(name: str) -> Any:
@@ -77,7 +67,6 @@ def get_fused_weight() -> Any:
 __all__ = [
     "PACKAGE",
     "ThirdPartyOpsUnavailableError",
-    "find_op",
     "get_max_ub_per_vector_core",
     "get_num_vec_cores",
     "is_available",

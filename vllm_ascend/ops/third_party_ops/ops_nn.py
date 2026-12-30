@@ -4,8 +4,9 @@
 
 from __future__ import annotations
 
-from types import ModuleType
 from typing import Any
+
+import torch
 
 from ._base import LazyLibrary
 
@@ -19,49 +20,25 @@ def is_available() -> bool:
     return _library.is_available()
 
 
-def _get_op(name: str) -> Any:
-    """Return a top-level operator exported by ``cann_ops_nn``."""
-    return _library.get_op(name, PACKAGE)
-
-
-def find_op(name: str) -> Any | None:
-    """Return the named operator, or ``None`` when it is unavailable."""
-    return _library.find_op(name, PACKAGE)
-
-
-def _import_module(dotted_path: str) -> ModuleType:
-    """Import ``cann_ops_nn.<dotted_path>`` lazily."""
-    return _library.import_module(f"{PACKAGE}.{dotted_path}")
-
-
-def _get_torch_op(name: str) -> Any:
-    """Return ``torch.ops.cann_ops_nn.<name>`` after lazy registration."""
-    return _library.get_torch_op(name, namespace=PACKAGE, register_module=PACKAGE)
-
-
 def get_union_sparse_gen() -> Any:
-    return _get_op("union_sparse_gen")
+    return _library.import_module().union_sparse_gen
 
 
 def get_union_sparse_gen_launch() -> Any:
-    return _get_op("union_sparse_gen_launch")
-
-
-def find_union_sparse_gen_launch() -> Any | None:
-    return find_op("union_sparse_gen_launch")
+    return _library.import_module().union_sparse_gen_launch
 
 
 def has_union_sparse_gen_launch() -> bool:
     """Return whether the installed package exports ``union_sparse_gen_launch``."""
     try:
         return callable(get_union_sparse_gen_launch())
-    except (ImportError, OSError, RuntimeError):
+    except (ImportError, OSError, RuntimeError, AttributeError):
         return False
 
 
 def get_union_sparse_gen_builder() -> Any:
     """Return the builder used to validate the union sparse attention path."""
-    module = _import_module("ops.index.union_sparse_gen.union_sparse_gen")
+    module = _library.import_module(f"{PACKAGE}.ops.index.union_sparse_gen.union_sparse_gen")
     return module.union_sparse_gen_builder
 
 
@@ -79,13 +56,10 @@ def union_sparse_gen_ready() -> bool:
 
 
 def get_situ_mx_quant() -> Any:
-    return _get_op("situ_mx_quant")
+    return _library.import_module().situ_mx_quant
 
 
 def get_turbo_quant() -> Any:
     """Return ``torch.ops.cann_ops_nn.turbo_quant``."""
-    return _get_torch_op("turbo_quant")
-
-
-def find_turbo_quant() -> Any | None:
-    return _library.find_torch_op("turbo_quant", namespace=PACKAGE, register_module=PACKAGE)
+    _library.import_module()
+    return torch.ops.cann_ops_nn.turbo_quant

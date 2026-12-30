@@ -100,23 +100,6 @@ def load_deep_gemm_pod() -> ModuleType:
         raise
 
 
-def _get_op(name: str) -> Any:
-    """Return an operator exported by the loaded DeepGEMM runtime."""
-    module = load_deepgemm()
-    op = getattr(module, name, None)
-    if not callable(op):
-        raise RuntimeError(f"DeepGEMM-Ascend does not export operator '{name}'.")
-    return op
-
-
-def find_op(name: str) -> Any | None:
-    """Return the named operator, or ``None`` when it is unavailable."""
-    try:
-        return _get_op(name)
-    except (ImportError, OSError, RuntimeError):
-        return None
-
-
 def load_bf16_gemm_nt() -> Any | None:
     """Return ``deep_gemm.bf16_gemm_nt`` when the BF16 vocabulary GEMM is available."""
     try:
@@ -160,7 +143,6 @@ def load_deepgemm_for_flashmla() -> ModuleType:
 
 
 __all__ = [
-    "find_op",
     "is_available",
     "load_bf16_gemm_nt",
     "load_deep_gemm_pod",

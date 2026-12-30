@@ -27,51 +27,32 @@ def _import_module(dotted_path: str) -> ModuleType:
     return _library.import_module(f"{OPS_MODULE}.{dotted_path}")
 
 
-def _get_op(dotted_path: str, name: str) -> Any:
-    """Return an operator from an FLA ops submodule."""
-    module = _import_module(dotted_path)
-    try:
-        return getattr(module, name)
-    except AttributeError as exc:
-        raise ThirdPartyOpsUnavailableError(
-            f"{OPS_MODULE}.{dotted_path} does not provide operator '{name}'."
-        ) from exc
-
-
-def find_op(dotted_path: str, name: str) -> Any | None:
-    """Return the named operator, or ``None`` when it is unavailable."""
-    try:
-        return _get_op(dotted_path, name)
-    except ThirdPartyOpsUnavailableError:
-        return None
-
-
 def get_fused_recurrent_gated_delta_rule() -> Any:
-    return _get_op("fused_recurrent", "fused_recurrent_gated_delta_rule")
+    return _import_module("fused_recurrent").fused_recurrent_gated_delta_rule
 
 
 def get_l2norm_fwd() -> Any:
-    return _get_op("l2norm", "l2norm_fwd")
+    return _import_module("l2norm").l2norm_fwd
 
 
 def get_fused_rms_norm_gated() -> Any:
-    return _get_op("kda", "FusedRMSNormGated")
+    return _import_module("kda").FusedRMSNormGated
 
 
 def get_layernorm_fn() -> Any:
-    return _get_op("layernorm_guard", "layernorm_fn")
+    return _import_module("layernorm_guard").layernorm_fn
 
 
 def get_suppress_level() -> int:
-    return _get_op("utils", "SUPPRESS_LEVEL")
+    return _import_module("utils").SUPPRESS_LEVEL
 
 
 def get_prepare_lens() -> Any:
-    return _get_op("index", "prepare_lens")
+    return _import_module("index").prepare_lens
 
 
 def get_tensor_cache() -> Any:
-    return _get_op("utils", "tensor_cache")
+    return _import_module("utils").tensor_cache
 
 
 def lazy_tensor_cache(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -96,7 +77,6 @@ __all__ = [
     "OPS_MODULE",
     "PACKAGE",
     "ThirdPartyOpsUnavailableError",
-    "find_op",
     "get_fused_recurrent_gated_delta_rule",
     "get_fused_rms_norm_gated",
     "get_index_module",

@@ -24,28 +24,9 @@ def _import_module(dotted_path: str) -> ModuleType:
     return _library.import_module(f"{PACKAGE}.{dotted_path}")
 
 
-def _get_op(dotted_path: str, name: str) -> Any:
-    """Return an operator from an ``ops`` submodule."""
-    module = _import_module(dotted_path)
-    try:
-        return getattr(module, name)
-    except AttributeError as exc:
-        raise ThirdPartyOpsUnavailableError(
-            f"ops.{dotted_path} does not provide operator '{name}'."
-        ) from exc
-
-
-def find_op(dotted_path: str, name: str) -> Any | None:
-    """Return the named operator, or ``None`` when it is unavailable."""
-    try:
-        return _get_op(dotted_path, name)
-    except ThirdPartyOpsUnavailableError:
-        return None
-
-
 def get_indexer_prologue_qw() -> Any:
     """Return the fused DeepSeek V4.1 indexer prologue kernel."""
-    return _get_op("indexer_prologue_qw_vllm", "indexer_prologue_qw")
+    return _import_module("indexer_prologue_qw_vllm").indexer_prologue_qw
 
 
 def get_packaged_attention_ops(name: str) -> tuple[Any, Any]:
@@ -67,7 +48,6 @@ def get_packaged_attention_ops(name: str) -> tuple[Any, Any]:
 __all__ = [
     "PACKAGE",
     "ThirdPartyOpsUnavailableError",
-    "find_op",
     "get_indexer_prologue_qw",
     "get_packaged_attention_ops",
     "is_available",

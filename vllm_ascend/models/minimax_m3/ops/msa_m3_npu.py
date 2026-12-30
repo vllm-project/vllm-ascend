@@ -608,9 +608,7 @@ def _index_score_has_return_choice(*, use_v2: bool = False) -> bool:
     with ``TypeError`` instead of reaching the kernel.
     """
     try:
-        index_score = ops_transformer.find_op("msa_index_score_v2" if use_v2 else "msa_index_score")
-        if index_score is None:
-            return False
+        index_score = ops_transformer.msa_index_score_v2 if use_v2 else ops_transformer.msa_index_score
         return "return_choice" in signature(index_score).parameters
     except Exception:  # noqa: BLE001 -- optional toolchain, any failure -> no fusion
         return False

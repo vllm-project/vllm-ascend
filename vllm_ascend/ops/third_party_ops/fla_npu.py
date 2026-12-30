@@ -23,16 +23,6 @@ def is_available() -> bool:
     return _library.is_available()
 
 
-def _get_op(name: str) -> Any:
-    """Return an operator exported by ``fla_npu.ops.ascendc``."""
-    return _library.get_op(name, ASCENDC_MODULE)
-
-
-def find_op(name: str) -> Any | None:
-    """Return the named operator, or ``None`` when it is unavailable."""
-    return _library.find_op(name, ASCENDC_MODULE)
-
-
 def get_ascendc_module() -> ModuleType:
     """Import ``fla_npu.ops.ascendc`` lazily.
 
@@ -45,27 +35,27 @@ def get_ascendc_module() -> ModuleType:
 
 
 def get_causal_conv1d_fn() -> Any:
-    return _get_op("causal_conv1d_fn")
+    return _library.import_module().causal_conv1d_fn
 
 
 def get_causal_conv1d_update() -> Any:
-    return _get_op("causal_conv1d_update")
+    return _library.import_module().causal_conv1d_update
 
 
 def get_recurrent_gated_delta_rule() -> Any:
-    return _get_op("recurrent_gated_delta_rule")
+    return _library.import_module().recurrent_gated_delta_rule
 
 
 def get_chunk_kda_fwd() -> Any:
-    return _get_op("chunk_kda_fwd")
+    return _library.import_module().chunk_kda_fwd
 
 
 def get_recurrent_kda() -> Any:
-    return _get_op("recurrent_kda")
+    return _library.import_module().recurrent_kda
 
 
 def get_chunk_gated_delta_rule_fwd() -> Any:
-    return _get_op("chunk_gated_delta_rule_fwd")
+    return _library.import_module().chunk_gated_delta_rule_fwd
 
 
 def get_gdn_prefill_op(supports_chunk32: bool) -> Callable | None:
@@ -95,7 +85,6 @@ __all__ = [
     "ASCENDC_MODULE",
     "PACKAGE",
     "ThirdPartyOpsUnavailableError",
-    "find_op",
     "get_ascendc_module",
     "get_causal_conv1d_fn",
     "get_causal_conv1d_update",

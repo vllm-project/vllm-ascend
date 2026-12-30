@@ -144,8 +144,9 @@ def gather_from_sequence_parallel_region(
 @lru_cache(maxsize=1)
 def supports_cann_mega_moe_mixed_int_shared() -> bool:
     """Check that CANN can describe INT4 routed and INT8 shared weights independently."""
-    mega_moe = ops_transformer.find_op("mega_moe")
-    if mega_moe is None:
+    try:
+        mega_moe = ops_transformer.mega_moe
+    except ops_transformer.CannOpsUnavailableError:
         return False
     try:
         parameters = inspect.signature(mega_moe).parameters

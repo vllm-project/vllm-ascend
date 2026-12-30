@@ -94,7 +94,11 @@ def try_pcp_all_gather_matmul(layer, x: torch.Tensor, group: GroupCoordinator) -
 def is_agmm_v3_supported(layer) -> bool:
     """The caller checks MX fusion capability and the packed W8A8 MXFP8 scheme."""
     # The V3 kernel is optional and may be missing from the installed CANN package.
-    if ops_transformer.find_op("all_gather_quant_matmul") is None:
+    try:
+        op = ops_transformer.all_gather_quant_matmul
+    except ops_transformer.CannOpsUnavailableError:
+        return False
+    if not callable(op):
         return False
 
     # V3 supports only these TP group sizes.

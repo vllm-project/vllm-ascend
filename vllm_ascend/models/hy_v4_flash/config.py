@@ -23,7 +23,12 @@ if TYPE_CHECKING:
 
 @lru_cache
 def has_cann_prefill_operators(*names: str) -> bool:
-    return all(ops_transformer.find_op(name) is not None for name in names)
+    for name in names:
+        try:
+            getattr(ops_transformer, name)
+        except (AttributeError, ops_transformer.CannOpsUnavailableError):
+            return False
+    return True
 
 
 def uses_prefill_ops(vllm_config) -> bool:

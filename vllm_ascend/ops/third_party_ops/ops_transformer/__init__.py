@@ -13,8 +13,7 @@ module:
   ``ops_transformer.mla_prolog``), resolved lazily on access;
 * missing packages/operators raise :class:`CannOpsUnavailableError` with a
   consistent message, while failures inside an installed package stay visible;
-* callers that only probe availability use ``find_op``, which returns ``None``
-  instead of raising;
+* operator attributes are resolved directly on first access;
 * complex submodules with package-layout compatibility or warmup requirements
   have dedicated helpers under this package instead of exposing raw paths.
 """
@@ -91,7 +90,6 @@ _library = LazyLibrary(
     ops_module=CANN_OPS_MODULE,
     error_cls=CannOpsUnavailableError,
     importer=lambda name: import_module(name),
-    torch_provider=lambda: torch,
 )
 
 
@@ -100,32 +98,40 @@ def is_available() -> bool:
     return _library.is_available()
 
 
-def _get_op(name: str) -> Any:
-    """Return the operator ``name`` exported by ``cann_ops_transformer.ops``."""
-    return _library.get_op(name)
+def _resolve_op(name: str) -> Any:
+    module = _library.import_module()
+    try:
+        return getattr(module, name)
+    except AttributeError as exc:
+        raise CannOpsUnavailableError(f"{CANN_OPS_MODULE} does not provide operator '{name}'.") from exc
 
 
-def find_op(name: str) -> Any | None:
-    """Return the named operator, or ``None`` when it is unavailable."""
-    return _library.find_op(name)
-
-
-def _get_torch_op(name: str) -> Any:
-    """Return ``torch.ops.cann_ops_transformer.<name>`` after lazy registration."""
-    return _library.get_torch_op(name)
+def _resolve_torch_op(name: str) -> Any:
+    _library.import_module(CANN_OPS_PACKAGE)
+    torch_ops = getattr(torch.ops, CANN_OPS_PACKAGE, None)
+    if torch_ops is None:
+        raise CannOpsUnavailableError(
+            f"torch.ops.{CANN_OPS_PACKAGE} is unavailable; install a matching {CANN_OPS_PACKAGE} package."
+        )
+    try:
+        return getattr(torch_ops, name)
+    except AttributeError as exc:
+        raise CannOpsUnavailableError(
+            f"torch.ops.{CANN_OPS_PACKAGE} does not provide operator '{name}'."
+        ) from exc
 
 
 def __getattr__(name: str) -> Any:
     """Resolve a CANN operator lazily as a module attribute."""
     if name in _OPS_ONLY_OPERATORS:
-        return _get_op(name)
+        return _resolve_op(name)
     if name in _TORCH_ONLY_OPERATORS:
-        return _get_torch_op(name)
+        return _resolve_torch_op(name)
     if name in _DUAL_OPERATORS:
         try:
-            return _get_op(name)
+            return _resolve_op(name)
         except CannOpsUnavailableError:
-            return _get_torch_op(name)
+            return _resolve_torch_op(name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -178,4 +184,4 @@ def find_quant_mla_prolog() -> Any | None:
 def load_text_gated_residual() -> Any:
     """Register and return the text-gated residual torch operator."""
     _library.import_module(f"{CANN_OPS_MODULE}.mhc.text_gated_residual.text_gated_residual")
-    return _get_torch_op("text_gated_residual")
+    return _resolve_torch_op("text_gated_residual")

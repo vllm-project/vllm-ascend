@@ -470,7 +470,10 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
             and get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE)
             and ops_transformer.is_available()
         ):
-            self._fused_k_cache = ops_transformer.find_op("indexer_quant_cache")
+            try:
+                self._fused_k_cache = ops_transformer.indexer_quant_cache
+            except ops_transformer.CannOpsUnavailableError:
+                self._fused_k_cache = None
 
     def _select_execution_paths(
         self,
