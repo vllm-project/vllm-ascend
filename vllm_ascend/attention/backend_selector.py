@@ -389,11 +389,11 @@ def select_mla_decode_backend(
     model = config.model_config
     device = get_ascend_device_type()
     a3 = device == AscendDeviceType.A3
-    # Match the replicated draft scope used before the backend split.
     if a3:
-        if not is_replicated_draft_model_tag():
-            return None, None
-        if not is_k3_target(config) and getattr(model.hf_config, "model_type", None) != "kimi_k31":
+        if is_replicated_draft_model_tag():
+            if not is_k3_target(config) and getattr(model.hf_config, "model_type", None) != "kimi_k31":
+                return None, None
+        elif not is_k3_target(config) or model.runner_type == "draft" or backends.model_tag == "eagle_head":
             return None, None
     elif device != AscendDeviceType.A5:
         return None, None

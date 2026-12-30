@@ -180,6 +180,146 @@ def test_dflash_window_requires_compatible_provider(monkeypatch, version, eligib
     assert not supports_a3_mla(impl, is_draft=True, supports_pd_layout=lambda _: True)
 
 
+def k3_target_impl():
+    impl = selection_impl()
+    impl.use_dcp = impl.supports_split_query_dcp = True
+    impl.sliding_window = None
+    impl.vllm_config.model_config.hf_config.model_type = "kimi_linear"
+    impl.vllm_config.model_config.architecture = "KimiK3ForConditionalGeneration"
+    impl.vllm_config.speculative_config = SimpleNamespace(method="dspark")
+    return impl
+
+
+@pytest.mark.parametrize(
+    "architecture,method,is_draft,expected",
+    [
+        ("KimiK3ForConditionalGeneration", "dspark", False, True),
+        ("KimiK3ForConditionalGeneration", "dspark", True, True),
+        ("KimiK3ForConditionalGeneration", None, False, True),
+        ("KimiK3ForConditionalGeneration", "mtp", False, True),
+        ("KimiK31ForConditionalGeneration", "dspark", True, False),
+        ("DeepseekV2ForCausalLM", "dspark", False, False),
+    ],
+)
+def test_k3_target_decode_is_independent_of_speculation(monkeypatch, architecture, method, is_draft, expected):
+    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+    impl = k3_target_impl()
+    cfg = impl.vllm_config
+    cfg.model_config.architecture = architecture
+    cfg.speculative_config = SimpleNamespace(method=method) if method else None
+    assert supports_a3_mla(impl, is_draft=is_draft, supports_pd_layout=use_component_major_mla_pd_layout) is expected
+
+
+@pytest.mark.parametrize("dcp", [False, True])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_k3_target_automatic_block_size(monkeypatch, dcp, explicit):
+    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+    impl = k3_target_impl()
+    impl.use_dcp = dcp
+    cfg = impl.vllm_config
+    cfg.cache_config = SimpleNamespace(block_size=64, user_specified_block_size=explicit)
+    assert supports_a3_mla(impl, is_draft=False, supports_pd_layout=lambda _: True) is (not explicit)
+
+
+@pytest.mark.parametrize("pp,pcp", [(1, 2), (2, 1), (2, 2), (1, 1)])
+@pytest.mark.parametrize("dcp", [False, True])
+@pytest.mark.parametrize("draft", [False, True])
+def test_k3_dspark_parallel_decode(monkeypatch, pp, pcp, draft, dcp):
+    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+    impl = k3_target_impl()
+    impl.vllm_config.parallel_config.pipeline_parallel_size = pp
+    impl.vllm_config.parallel_config.prefill_context_parallel_size = pcp
+    impl.use_pcp = pcp > 1 and not draft
+    impl.use_dcp = dcp
+    assert supports_a3_mla(impl, is_draft=draft, supports_pd_layout=lambda _: True)
+    impl.vllm_config.speculative_config.method = "mtp"
+    assert supports_a3_mla(impl, is_draft=draft, supports_pd_layout=lambda _: True) is (not draft)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"supports_split_query_dcp": False},
+        {"num_kv_heads": 2},
+        {"kv_lora_rank": 256},
+        {"qk_rope_head_dim": 32},
+        {"sliding_window": 256},
+        {"fa_quant_layer": True},
+        {"dtype": torch.float32},
+    ],
+)
+@pytest.mark.parametrize("draft", [False, True])
+def test_dcp_rejects_unsupported_layouts(monkeypatch, override, draft):
+    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+    impl = k3_target_impl()
+    vars(impl).update(override)
+    assert not supports_a3_mla(impl, is_draft=draft, supports_pd_layout=use_component_major_mla_pd_layout)
+
+
+def test_dcp_requires_a3_split_query_provider_and_compatible_cache(monkeypatch):
+    impl = k3_target_impl()
+    kwargs = dict(is_draft=False, supports_pd_layout=use_component_major_mla_pd_layout)
+    monkeypatch.setattr(sink, "version", lambda _: "0.5.0")
+    assert not supports_a3_mla(impl, **kwargs)
+    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+    impl.vllm_config.cache_config.block_size = 192
+    assert not supports_a3_mla(impl, **kwargs)
+    impl.vllm_config.cache_config.block_size = 128
+    assert supports_a3_mla(impl, **kwargs)
+
+
+@pytest.mark.parametrize("pp", [1, 2])
+@pytest.mark.parametrize("dcp", [False, True])
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+@pytest.mark.parametrize("connector", ["MooncakeConnectorV2", "MooncakePullConnector"])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_k3_target_pd_selection(monkeypatch, pp, dcp, role, connector, wrapped):
+    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+    impl = k3_target_impl()
+    impl.use_dcp = dcp
+    cfg = impl.vllm_config
+    cfg.parallel_config.pipeline_parallel_size = pp
+    child = {"kv_connector": connector}
+    cfg.kv_transfer_config = SimpleNamespace(
+        kv_role=role,
+        **(
+            {"kv_connector": "MultiConnector", "kv_connector_extra_config": {"connectors": [child]}}
+            if wrapped
+            else child
+        ),
+    )
+    kwargs = dict(supports_pd_layout=lambda config: use_component_major_mla_pd_layout(config, impl=impl))
+    assert use_component_major_mla_pd_layout(cfg)
+    assert supports_a3_mla(impl, is_draft=False, **kwargs)
+    impl.use_pcp = True
+    cfg.parallel_config.prefill_context_parallel_size = 2
+    assert supports_a3_mla(impl, is_draft=False, **kwargs)
+    cfg.speculative_config.target_model_config = cfg.model_config
+    cfg.model_config = SimpleNamespace(architecture="K3DSparkModel")
+    impl.use_pcp = False  # The replicated draft has local queries.
+    assert use_component_major_mla_pd_layout(cfg, impl=impl) == use_component_major_mla_pd_layout(cfg)
+    assert use_component_major_mla_pd_layout(cfg) is (not wrapped)
+    assert supports_a3_mla(impl, is_draft=True, **kwargs) is (not wrapped)
+
+
+def test_k3_decode_reads_separate_pd_components(monkeypatch):
+    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+    impl = k3_target_impl()
+    cfg = impl.vllm_config
+    cfg.kv_transfer_config = SimpleNamespace(
+        kv_connector="MultiConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={
+            "connectors": [{"kv_connector": "MooncakeConnectorV2"}, {"kv_connector": "AscendStoreConnector"}]
+        },
+    )
+    assert not use_component_major_mla_pd_layout(cfg)
+    for draft in (False, True):
+        assert supports_a3_mla(impl, is_draft=draft, supports_pd_layout=use_component_major_mla_pd_layout) is (
+            not draft
+        )
+
+
 def k3_impl():
     impl = selection_impl()
     impl.use_dcp = impl.supports_split_query_dcp = True
@@ -197,7 +337,7 @@ def test_k3_dspark_selection(monkeypatch):
     cfg.cache_config = SimpleNamespace(block_size=64, user_specified_block_size=False)
     kwargs = dict(supports_pd_layout=use_component_major_mla_pd_layout)
     assert supports_a3_mla(impl, is_draft=True, **kwargs)
-    assert not supports_a3_mla(impl, is_draft=False, **kwargs)
+    assert supports_a3_mla(impl, is_draft=False, **kwargs)
     assert not supports_a3_mla(impl, is_draft=True, dflash_draft_window=True, **kwargs)
     for obj, key, value in (
         (cfg.cache_config, "user_specified_block_size", True),

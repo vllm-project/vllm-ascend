@@ -1,0 +1,7 @@
+pr: 29260
+entries:
+  - category: performance
+    text: >-
+      Kimi K3 can use FlashAttention 3 for MLA decode on Ascend A3.
+      With compatible DSpark drafts, the V2 runner also avoids a per-step
+      copy of token counts to the host and the wait for that copy.

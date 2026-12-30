@@ -116,20 +116,23 @@ def a3_mla_unsupported_reason(
     if impl.use_dcp and not getattr(impl, "supports_split_query_dcp", False):
         return "the DCP implementation cannot exchange split queries"
 
-    if not is_draft or impl.use_pcp:
-        return "A3 MLA requires a draft with replicated queries"
-    if not supports_pd_layout(cfg):
-        return "A3 draft KV transfer requires a compatible component-major layout"
-    if method == "dspark" and is_k3_target(cfg):
+    # Replicated drafts retain their transfer layout contract. The K3 target
+    # reads separate latent and RoPE views with either cache layout.
+    if is_draft and (impl.use_pcp or not supports_pd_layout(cfg)):
+        return "A3 drafts require replicated queries and a compatible KV transfer layout"
+    if is_k3_target(cfg):
+        if is_draft and method != "dspark":
+            return "K3 draft FA3 is enabled only for DSpark"
         if impl.sliding_window is not None or dflash_draft_window:
-            return "K3 DSpark requires full attention"
+            return "K3 FA3 requires full attention"
         if not supports_a3_mla_window():
             return "split Q/Qv requires flash-attn-npu >= 0.5.1.post1"
         # The cache manager resolves automatic sizing to 128-token kernel pages later.
         if getattr(cfg.cache_config, "user_specified_block_size", True) is False:
             return None
     elif (
-        getattr(cfg.model_config.hf_config, "model_type", None) != "kimi_k31"
+        not is_draft
+        or getattr(cfg.model_config.hf_config, "model_type", None) != "kimi_k31"
         or cfg.parallel_config.pipeline_parallel_size != 1
     ):
         return "outside the supported Kimi K3 and K3.1 draft scope"

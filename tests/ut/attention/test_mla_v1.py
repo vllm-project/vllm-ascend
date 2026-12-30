@@ -3891,8 +3891,10 @@ def test_flashmla_backend_binds_adapter_and_cache_layout(monkeypatch, dcp, devic
 @pytest.mark.parametrize(
     "device,architecture,tag,method,window,dcp,expected",
     [
-        (AscendDeviceType.A3, "KimiK3ForConditionalGeneration", "backbone", None, None, 8, False),
-        (AscendDeviceType.A3, "KimiK3ForConditionalGeneration", "backbone", "dspark", None, 8, False),
+        (AscendDeviceType.A3, "KimiK3ForConditionalGeneration", "backbone", None, None, 8, True),
+        (AscendDeviceType.A3, "KimiK3ForConditionalGeneration", "backbone", "dspark", None, 8, True),
+        (AscendDeviceType.A3, "KimiK3ForConditionalGeneration", "backbone", "dspark", None, 1, True),
+        (AscendDeviceType.A3, "KimiK3ForConditionalGeneration", "eagle_head", "dspark", None, 8, False),
         (AscendDeviceType.A3, "KimiK3ForConditionalGeneration", "dspark_head", "dspark", None, 8, True),
         (AscendDeviceType.A3, "KimiK3ForConditionalGeneration", "dspark_head", "dspark", 512, 1, False),
         (AscendDeviceType.A3, "KimiK3ForConditionalGeneration", "eagle_head", "eagle", None, 1, False),

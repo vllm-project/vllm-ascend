@@ -20,7 +20,6 @@ class AscendKimiModelState(AscendMambaHybridModelState):
         spec = runner.speculative_config
         if (
             spec is None
-            or runner.model_config.architecture != "KimiK31ForConditionalGeneration"
             or runner.parallel_config.pipeline_parallel_size != 1
             or runner.parallel_config.prefill_context_parallel_size != 1
             or runner.ascend_config.sparse_kv_offload_config.enabled
@@ -29,7 +28,11 @@ class AscendKimiModelState(AscendMambaHybridModelState):
             return
 
         uses_device_lengths = False
-        if spec.method == "dflash":
+        if runner.model_config.architecture == "KimiK3ForConditionalGeneration":
+            uses_device_lengths = spec.method == "dspark" and self._a3_dspark_uses_device_lengths(runner)
+        elif runner.model_config.architecture != "KimiK31ForConditionalGeneration":
+            return
+        elif spec.method == "dflash":
             uses_device_lengths = self._dflash2_uses_device_lengths(runner)
         elif spec.method == "dspark":
             uses_device_lengths = self._gqa_dspark_uses_device_lengths(runner) or self._a3_dspark_uses_device_lengths(
@@ -67,15 +70,7 @@ class AscendKimiModelState(AscendMambaHybridModelState):
         from vllm_ascend.models.kimi_k3.recoverssm_metadata import AscendKimiKDARecoverSSMMetadataBuilder
         from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBuilder
 
-        # SFA (including DCP), its indexer and KDA read exact lengths from the
-        # device. Other builders may require the rejection-corrected host snapshot.
-        supported = {
-            AscendSFAMetadataBuilder,
-            AscendSFADCPMetadataBuilder,
-            AscendSFAIndexerMetadataBuilder,
-            KimiKDAHostMetadataBuilder,
-            AscendKimiKDARecoverSSMMetadataBuilder,
-        }
+        kda = {KimiKDAHostMetadataBuilder, AscendKimiKDARecoverSSMMetadataBuilder}
         target_builders = {
             type(builder)
             for groups in runner.attn_groups
@@ -83,6 +78,23 @@ class AscendKimiModelState(AscendMambaHybridModelState):
             if any(name not in draft_layer_names for name in getattr(group, "layer_names", []) or [])
             for builder in getattr(group, "metadata_builders", []) or []
         }
+        if runner.model_config.architecture == "KimiK3ForConditionalGeneration":
+            from vllm_ascend.attention.flash_attention_v3_mla import (
+                AscendFlashAttnV3MLADCPMetadataBuilder,
+                AscendFlashAttnV3MLAMetadataBuilder,
+            )
+
+            # FA3 reads rejection-corrected lengths on device. In a mixed batch
+            # FIA prefill reads only prefill rows, which have no draft rejection.
+            mla = (
+                AscendFlashAttnV3MLADCPMetadataBuilder
+                if runner.parallel_config.decode_context_parallel_size > 1
+                else AscendFlashAttnV3MLAMetadataBuilder
+            )
+            return mla in target_builders and target_builders <= {mla, *kda}
+
+        # K3.1 SFA, its indexer and KDA also read corrected device lengths.
+        supported = {AscendSFAMetadataBuilder, AscendSFADCPMetadataBuilder, AscendSFAIndexerMetadataBuilder, *kda}
         if not target_builders or not target_builders <= supported:
             return False
         if not require_matching_sfa:
