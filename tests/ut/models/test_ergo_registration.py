@@ -9,6 +9,7 @@ import torch
 from vllm import ModelRegistry
 
 from vllm_ascend.models import register_model
+from vllm_ascend.utils import vllm_version_is
 
 
 def test_ergo_registration_and_decoder(monkeypatch):
@@ -57,6 +58,8 @@ def test_ergo_registration_and_decoder(monkeypatch):
         self.n_redundant_experts = 0
         self.partial_outputs = False
 
+    if not vllm_version_is("0.36.0"):
+        monkeypatch.setattr(upstream, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
     monkeypatch.setattr(ergo, "RMSNorm", make_norm)
     for name in ("VocabParallelEmbedding", "ParallelLMHead", "LogitsProcessor"):
         monkeypatch.setattr(ergo, name, lambda *args, **kwargs: torch.nn.Identity())
@@ -81,7 +84,11 @@ def test_ergo_registration_and_decoder(monkeypatch):
             is_checkpoint_mxfp8_serialized=True, kv_cache_quant_algo=None, exclude_modules=[]
         ),
         parallel_config=SimpleNamespace(
-            world_size_across_dp=1, enable_expert_parallel=False, enable_eplb=False, tensor_parallel_size=1
+            world_size_across_dp=1,
+            enable_expert_parallel=False,
+            enable_eplb=False,
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
         ),
         kernel_config=SimpleNamespace(moe_backend="auto"),
         cache_config=None,
@@ -114,6 +121,10 @@ def test_ergo_registration_and_decoder(monkeypatch):
     assert reduce.call_count == 4
     assert reduce.call_args.args[0].shape == (4, 4)
     torch.testing.assert_close(partial_output, output)
+
+    vllm_config.parallel_config.pipeline_parallel_size = 2
+    with pytest.raises(NotImplementedError, match="pipeline parallelism"):
+        model_cls(vllm_config=vllm_config)
 
 
 def test_ergo_attention_forward(monkeypatch):

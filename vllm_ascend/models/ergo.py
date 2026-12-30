@@ -183,6 +183,9 @@ class AscendErgoForCausalLM(ergo_model.ErgoForCausalLM):
         if not isinstance(vllm_config.quant_config, AscendModelOptMxFp8Config):
             raise NotImplementedError("Ascend Ergo requires the Ergo-mxfp8 checkpoint.")
         parallel = vllm_config.parallel_config
+        # The upstream forward supports PP, but Ascend still builds all layers on each rank.
+        if parallel.pipeline_parallel_size > 1:
+            raise NotImplementedError("Ascend Ergo does not support pipeline parallelism.")
         if parallel.world_size_across_dp > 1 and not parallel.enable_expert_parallel:
             raise ValueError("Use --enable-expert-parallel for multi-rank Ascend Ergo.")
         if parallel.enable_eplb:
