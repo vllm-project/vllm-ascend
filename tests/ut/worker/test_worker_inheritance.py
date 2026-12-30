@@ -333,7 +333,6 @@ def worker_constructor(monkeypatch):
     monkeypatch.setattr(linear, "WEIGHT_LOADER_V2_SUPPORTED", ["UnquantizedLinearMethod", "Other"])
     monkeypatch.setattr(vllm.ir, "set_default_torch_wrap", Mock())
     monkeypatch.setattr(gpu_worker.torch, "set_float32_matmul_precision", Mock())
-    monkeypatch.setattr(gpu_worker, "validate_worker_profiler_config", record("validate_profiler"))
     executor_module = ModuleType("vllm.distributed.elastic_ep.elastic_execute")
     executor_module.ElasticEPScalingExecutor = Mock()  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, executor_module.__name__, executor_module)
@@ -357,7 +356,7 @@ def worker_constructor(monkeypatch):
     )
 
 
-def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_encoder_only=False):
+def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_encoder_only=False, profiler="torch"):
     import torch
 
     config = SimpleNamespace(
@@ -376,7 +375,7 @@ def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_enco
         gpu_iteration_timing=False,
         kernel_config=SimpleNamespace(ir_op_priority=SimpleNamespace(set_default=Mock())),
         compilation_config=SimpleNamespace(ir_enable_torch_wrap=False, cudagraph_capture_sizes=[]),
-        profiler_config=SimpleNamespace(profiler="torch"),
+        profiler_config=SimpleNamespace(profiler=profiler),
         quant_config=object(),
     )
     for name in (
@@ -432,7 +431,6 @@ def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_enco
         "logging",
         "check_ascend_device_type",
         "parent",
-        "validate_profiler",
         "sleep_manager",
     ]
     return worker
@@ -461,10 +459,9 @@ def test_parent_constructor_failure_restores_triton_availability(worker_construc
     from vllm.v1.worker import gpu_worker
 
     monkeypatch.setattr(gpu_worker, "HAS_TRITON", False)
-    gpu_worker.validate_worker_profiler_config.side_effect = RuntimeError("parent initialization failed")
 
-    with pytest.raises(RuntimeError, match="parent initialization failed"):
-        construct_worker(worker_constructor)
+    with pytest.raises(ValueError, match="torch NPU profiler"):
+        construct_worker(worker_constructor, profiler="cuda")
 
     assert gpu_worker.HAS_TRITON is False
 
