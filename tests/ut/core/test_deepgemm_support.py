@@ -8,6 +8,8 @@ from unittest.mock import Mock
 import pytest
 
 from vllm_ascend import utils as ascend_utils
+from vllm_ascend.ops.third_party_ops import deep_gemm as deep_gemm_ops
+from vllm_ascend.ops.third_party_ops import tile_kernels as tile_kernels_ops
 
 MQA_OPS = (
     "get_paged_mqa_logits_metadata",
@@ -31,12 +33,10 @@ MQA_OPS = (
 )
 def test_deepgemm_mqa_support(monkeypatch, tilelang, tile_kernels, loader_error, missing_op, expected):
     monkeypatch.setitem(sys.modules, "vllm_ascend.ops.tilelang", SimpleNamespace(HAS_TILELANG=tilelang))
-    monkeypatch.setattr(
-        ascend_utils, "find_spec", lambda name: object() if name == "tile_kernels" and tile_kernels else None
-    )
+    monkeypatch.setattr(tile_kernels_ops, "is_available", lambda: tile_kernels)
     module = SimpleNamespace(**{op: Mock() for op in MQA_OPS if op != missing_op})
     loader = Mock(return_value=module, side_effect=loader_error)
-    monkeypatch.setitem(sys.modules, "vllm_ascend.third_party.deepgemm", SimpleNamespace(load_deepgemm=loader))
+    monkeypatch.setattr(deep_gemm_ops, "load_deepgemm", loader)
 
     assert ascend_utils._has_deepgemm_mqa() == expected
     assert loader.call_count == int(tilelang and tile_kernels)

@@ -74,9 +74,9 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_union import (
     prepare_union_gbsa_metadata,
     union_counts_match_indices,
 )
-from vllm_ascend.ops import cann_ops
 from vllm_ascend.ops.linear import AscendColumnParallelLinear
 from vllm_ascend.ops.linear_op import get_parallel_op
+from vllm_ascend.ops.third_party_ops import ops_nn, ops_transformer
 from vllm_ascend.ops.triton.msa.remap_index_slots import remap_index_slots
 from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths
 
@@ -138,10 +138,10 @@ def _cann_index_score_available() -> bool:
     This is a toolchain/dependency question, not a vLLM-version one: newer
     CANN wheels provide the op, older ones keep the Triton path.
     """
-    if not cann_ops.is_available():
+    if not ops_transformer.is_available():
         return False
     try:
-        _ = cann_ops.get_op("msa_index_score")
+        _ = ops_transformer.get_op("msa_index_score")
     except Exception:  # noqa: BLE001 -- optional toolchain, any failure -> Triton
         return False
     return True
@@ -207,21 +207,9 @@ def _can_use_union_attention(
         and block_size == _MSA_INDEX_BLOCK_SIZE
     ):
         return False
-    try:
-        from cann_ops_nn.ops.index.union_sparse_gen.union_sparse_gen import union_sparse_gen_builder
-
-        gbsa_builder_module = cann_ops.get_op_module(
-            "attention.generic_block_sparse_attention.generic_block_sparse_attention"
-        )
-        generic_block_sparse_attention_op_builder = gbsa_builder_module.generic_block_sparse_attention_op_builder
-
-        # Optional wrappers JIT-load their native backend before graph capture.
-        union_sparse_gen_builder.load()
-        generic_block_sparse_attention_op_builder.load()
-    except (ImportError, OSError, RuntimeError):
-        # An unavailable Union extension retains the existing native fallback.
-        return False
-    return True
+    # Optional wrappers JIT-load their native backend before graph capture.
+    # An unavailable Union extension retains the existing native fallback.
+    return ops_nn.union_sparse_gen_ready() and ops_transformer.generic_block_sparse_attention_ready()
 
 
 def _active_decode_num_reqs(

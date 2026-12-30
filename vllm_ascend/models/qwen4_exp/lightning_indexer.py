@@ -21,7 +21,7 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.qwen4_exp.capabilities import use_qsa_hotpath
-from vllm_ascend.ops import cann_ops
+from vllm_ascend.ops.third_party_ops import ops_transformer
 from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
 from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_mxfp4_indexer_keys
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs
@@ -229,8 +229,8 @@ def _select_paged_tokens_int8_per_row(
     query_codes, query_scales, weights = prepare_qli_query(query)
     block_topk = token_topk // compress_ratio
     max_seqlen_k = request_table.shape[1] * key.shape[1]
-    metadata_op = cann_ops.get_torch_op("quant_lightning_indexer_metadata")
-    indexer_op = cann_ops.get_torch_op("quant_lightning_indexer")
+    metadata_op = ops_transformer.get_torch_op("quant_lightning_indexer_metadata")
+    indexer_op = ops_transformer.get_torch_op("quant_lightning_indexer")
     cache_key = (
         _tensor_storage_signature(request_table),
         _tensor_storage_signature(token_to_req),
@@ -489,10 +489,10 @@ def qsa_select_paged_tokens_lightning_v2(
         decode_width=decode_width,
     )
     block_topk = token_topk // compress_ratio
-    metadata_op = cann_ops.get_torch_op(
+    metadata_op = ops_transformer.get_torch_op(
         "quant_lightning_indexer_metadata" if quant_mode else "lightning_indexer_metadata"
     )
-    indexer_op = cann_ops.get_torch_op("quant_lightning_indexer" if quant_mode else "lightning_indexer")
+    indexer_op = ops_transformer.get_torch_op("quant_lightning_indexer" if quant_mode else "lightning_indexer")
 
     metadata = getattr(attn_metadata, field, None)
     prepared_rows = (

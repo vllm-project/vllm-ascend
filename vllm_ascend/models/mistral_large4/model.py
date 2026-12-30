@@ -98,12 +98,12 @@ from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAInde
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter, sp_shard
-from vllm_ascend.ops import cann_ops
 from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention
 from vllm_ascend.ops.rotary_embedding import (
     gather_mla_rope,
     refresh_cos_and_sin_cache_interleaved,
 )
+from vllm_ascend.ops.third_party_ops import ops_transformer
 
 if TYPE_CHECKING:
     from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
@@ -468,9 +468,9 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
             and config.parallel_config.decode_context_parallel_size == 1
             and config.lora_config is None
             and get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE)
-            and cann_ops.is_available()
+            and ops_transformer.is_available()
         ):
-            self._fused_k_cache = cann_ops.find_op("indexer_quant_cache")
+            self._fused_k_cache = ops_transformer.find_op("indexer_quant_cache")
 
     def _select_execution_paths(
         self,

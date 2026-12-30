@@ -29,7 +29,7 @@ from vllm_ascend.attention.utils import (
     get_or_register_attention_buffer,
     get_quant_flashmla_ops,
 )
-from vllm_ascend.ops import cann_ops
+from vllm_ascend.ops.third_party_ops import ops_transformer as cann_ops
 
 NUM_REQS = 2
 # Distinct values so the selected source (CPU mirror vs NPU tensor) is identifiable.

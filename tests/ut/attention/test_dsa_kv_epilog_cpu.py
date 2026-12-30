@@ -13,16 +13,16 @@ import pytest
 import torch
 
 
-def _load_cann_ops_module():
-    source = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/cann_ops.py"
-    spec = importlib.util.spec_from_file_location("cann_ops_under_test", source)
+def _load_ops_transformer_module():
+    source = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/third_party_ops/ops_transformer.py"
+    spec = importlib.util.spec_from_file_location("ops_transformer_under_test", source)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-cann_ops = _load_cann_ops_module()
+ops_transformer = _load_ops_transformer_module()
 
 
 def _load_scatter(monkeypatch):
@@ -47,13 +47,13 @@ def _load_scatter(monkeypatch):
         ),
     )
     load = Mock()
-    monkeypatch.setattr(cann_ops, "import_module", load)
-    monkeypatch.setattr(cann_ops, "torch", torch_api)
+    monkeypatch.setattr(ops_transformer, "import_module", load)
+    monkeypatch.setattr(ops_transformer, "torch", torch_api)
     scope = {
         "torch": torch_api,
         "torch_npu": SimpleNamespace(npu_scatter_nd_update_=bf16_scatter),
         "lru_cache": lru_cache,
-        "cann_ops": cann_ops,
+        "ops_transformer": ops_transformer,
     }
     exec(compile(module, str(source), "exec"), scope)
     return scope["dsa_kv_compress_scatter"], load, namespace, native_scatter, bf16_scatter
@@ -105,7 +105,7 @@ def test_fp8_scatter_reports_missing_epilog_after_import(monkeypatch):
     scatter, load, _, _, _ = _load_scatter(monkeypatch)
     plan = SimpleNamespace(uses_sparse_flash_mla=False, uses_kv_compress_epilog=True)
 
-    with pytest.raises(cann_ops.CannOpsUnavailableError, match="kv_compress_epilog"):
+    with pytest.raises(ops_transformer.CannOpsUnavailableError, match="kv_compress_epilog"):
         scatter(plan, torch.zeros(1), torch.zeros(1, 512), torch.tensor([0]))
 
     load.assert_called_once_with("cann_ops_transformer")

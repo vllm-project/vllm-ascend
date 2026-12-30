@@ -6,7 +6,7 @@ from typing import NamedTuple
 import torch
 import torch_npu
 
-from vllm_ascend.ops import cann_ops
+from vllm_ascend.ops.third_party_ops import ops_transformer
 from vllm_ascend.ops.triton.msa.msa_m3_mxfp4_cache import scatter_mxfp4_cache
 
 _MXFP4_GROUP_SIZE = 32
@@ -114,7 +114,7 @@ def mxfp4_index_score(
 ) -> torch.Tensor:
     """Dispatch packed operands and E8M0 scales through the standard CANN API."""
     # Import the optional CANN binding only in a worker that uses MXFP4.
-    msa_index_score = cann_ops.get_op("msa_index_score")
+    msa_index_score = ops_transformer.get_op("msa_index_score")
     if isinstance(query, tuple):
         packed, query_scale = query
         if packed.dtype != torch.uint8 or query_scale.dtype != torch.uint8:

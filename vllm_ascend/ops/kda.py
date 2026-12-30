@@ -6,9 +6,13 @@ from collections.abc import Sequence
 
 import torch
 
+from vllm_ascend.ops.third_party_ops import fla_npu as _fla_npu
+from vllm_ascend.ops.third_party_ops._base import LazyCallable
+
 # KDA operators from the flashserve/flash-linear-attention-npu ecosystem repository.
 # https://github.com/flashserve/flash-linear-attention-npu
-from fla_npu.ops.ascendc import chunk_kda_fwd, recurrent_kda
+chunk_kda_fwd = LazyCallable(_fla_npu.get_chunk_kda_fwd)
+recurrent_kda = LazyCallable(_fla_npu.get_recurrent_kda)
 
 KDA_CHUNK_SIZE = 64
 
@@ -77,7 +81,9 @@ def run_chunk_kda(
     # during operator discovery, before the worker selects its device.
     # TODO: Restore the top-level import once supported vLLM FLA or Triton
     # Ascend versions make these queries safe before device selection.
-    from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
+    from vllm_ascend.ops.third_party_ops import flash_linear_attention
+
+    l2norm_fwd = flash_linear_attention.get_l2norm_fwd()
 
     if use_qk_l2norm_in_kernel:
         q = q.contiguous()

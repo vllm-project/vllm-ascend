@@ -17,6 +17,7 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.models.config import _MINIMAX_M3_ARCHITECTURES
+from vllm_ascend.ops.third_party_ops import flash_attn_npu
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
@@ -177,7 +178,7 @@ def _validate_fa3_common_constraints(config, selector) -> bool:
             )
         )
         and not getattr(config.speculative_config, "enable_adaptive_verification", False)
-        and util.find_spec("flash_attn_npu_3") is not None
+        and flash_attn_npu.is_available_3(util.find_spec)
     )
 
 
@@ -203,9 +204,6 @@ def _resolve_tree_fa3_backend(backend: str, selector) -> str:
     config = get_current_vllm_config_or_none()
     if config is None or not tree_spec_enabled(config) or selector.attn_type != AttentionType.DECODER:
         return backend
-    mask_error = "MegaTree requires a callable flash_attn_npu_3.custom_mask.fa3_custom_mask"
-    if util.find_spec("flash_attn_npu_3") is None:
-        raise ValueError(mask_error)
     dense_backends = (
         "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
         "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend",
@@ -218,12 +216,7 @@ def _resolve_tree_fa3_backend(backend: str, selector) -> str:
         or not _validate_fa3_global_constraints(config, allow_local_draft=False)
     ):
         raise ValueError(f"MegaTree requires a compatible dense FA3 decoder, got {backend} with {selector}")
-    try:
-        from flash_attn_npu_3.custom_mask import fa3_custom_mask
-    except ImportError as exc:
-        raise ValueError(mask_error) from exc
-    if not callable(fa3_custom_mask):
-        raise ValueError(mask_error)
+    flash_attn_npu.get_custom_mask(import_module_fn=import_module, find_spec_fn=util.find_spec)
     return "vllm_ascend.attention.tree_attention.fa3_tree.AscendTreeDraftFA3AttentionBackend"
 
 
@@ -336,18 +329,7 @@ def _validate_fa3_backend(key, _attn_selector_config):
         return False
     if key != (False, False):
         raise ValueError("FA3 backend does not support MLA and SFA.")
-    if util.find_spec("flash_attn_npu_v3") is None:
-        raise ValueError(
-            "flash_attn_npu_v3 is not installed but FA3 backend is requested. "
-            "Please install flash_attn_npu_v3 to enable FA3."
-        )
-    mod = import_module("flash_attn_npu_v3")
-    if not hasattr(mod, "flash_attn_with_kvcache"):
-        raise ValueError(
-            "flash_attn_npu_v3 is installed but does not provide "
-            "flash_attn_with_kvcache. Please check flash_attn_npu_v3 "
-            "whether it supports flash_attn_with_kvcache."
-        )
+    flash_attn_npu.validate_v3(import_module_fn=import_module, find_spec_fn=util.find_spec)
     logger.info(
         "In training-inference consistency scenario, FA3 will be enabled, which may cause performance degradation."
     )

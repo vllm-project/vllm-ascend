@@ -3,7 +3,6 @@
 """EDP-row-sharded Engram storage and lookup."""
 
 import ctypes
-import inspect
 import json
 from collections.abc import Sequence
 
@@ -69,38 +68,9 @@ def _engram_group_has_clos(group) -> bool:
 
 def deep_ep_host_storage_supported() -> bool:
     """Return whether the installed deep_ep wheel supports host Engram storage."""
-    try:
-        from deep_ep import EngramBuffer, get_physical_domain_size  # type: ignore[import-not-found]
-    except ImportError:
-        return False
-    if get_physical_domain_size is None:
-        return False
-    explicit = getattr(EngramBuffer, "SUPPORTS_CPU_RDMA_STORAGE", None)
-    if isinstance(explicit, bool):
-        return explicit
-    try:
-        sig = inspect.signature(EngramBuffer.__init__)
-    except (TypeError, ValueError):
-        return False
-    if "use_cpu_rdma_storage" not in sig.parameters:
-        return False
-    # Upstream DeepEP-Ascend v1.1 accepts use_cpu_rdma_storage but rejects True
-    # at the top of __init__. Probe with zero sizes so a compatible build fails
-    # argument validation without touching NPU or distributed state.
-    try:
-        EngramBuffer(
-            group=None,
-            num_gpu_bytes=0,
-            num_rdma_storage_bytes=0,
-            use_cpu_rdma_storage=True,
-            num_allocated_qps=0,
-            qp_depth=0,
-        )
-    except (NotImplementedError, TypeError):
-        return False
-    except Exception:
-        return True
-    return False
+    from vllm_ascend.ops.third_party_ops import deep_ep
+
+    return deep_ep.host_storage_supported()
 
 
 def should_use_deep_ep_host_offload(
@@ -144,9 +114,9 @@ def should_use_deep_ep_host_offload(
     if not _engram_group_has_clos(group):
         logger.warning_once("No layer 1 CLOS on the Engram group. Using native HostRegister UVA offload.")
         return False
-    from deep_ep import get_physical_domain_size
+    from vllm_ascend.ops.third_party_ops import deep_ep
 
-    scaleout, scaleup = get_physical_domain_size(group.device_group)
+    scaleout, scaleup = deep_ep.get_physical_domain_size(group.device_group)
     if scaleout != 1 or scaleup != group.world_size:
         logger.warning_once(
             "DeepEP host storage needs a single Engram scale-up domain. Using HostRegister UVA offload."
@@ -214,9 +184,12 @@ class EngramEpdBuffer:
         ):
             raise ValueError("EDP Engram tables must have a uniform head and row layout")
 
+        from vllm_ascend.ops.third_party_ops import deep_ep
+
         try:
-            from deep_ep import EngramBuffer, get_physical_domain_size  # type: ignore[import-not-found]
-        except ImportError as exc:
+            EngramBuffer = deep_ep.get_engram_buffer()
+            get_physical_domain_size = deep_ep.get_physical_domain_size
+        except (ImportError, RuntimeError) as exc:
             raise RuntimeError(
                 "Cross-DP Engram requires an external DeepEP-Ascend wheel "
                 "with EngramBuffer support for this image's Torch and CANN."

@@ -26,7 +26,6 @@ import os
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import lru_cache
-from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -259,11 +258,11 @@ def get_config_value(config: Any, name: str, default: Any = None) -> Any:
 @functools.cache
 def _supports_deepselect_outputs(index_topk: int, candidate_blocks: int) -> bool:
     try:
-        from deep_select import get_stride_requirement, topk  # type: ignore[import-not-found]
+        from vllm_ascend.ops.third_party_ops import deep_select
 
-        if not callable(topk) or not callable(get_stride_requirement):
+        if not callable(deep_select.get_topk()) or not callable(deep_select.get_stride_requirement()):
             return False
-        _, alignment = get_stride_requirement()
+        _, alignment = deep_select.get_stride_requirement()
     except (ImportError, OSError, RuntimeError) as exc:
         logger.warning("DeepSelect is unavailable. Using the QLI indexer. %s", exc)
         return False
@@ -274,14 +273,14 @@ def _supports_deepselect_outputs(index_topk: int, candidate_blocks: int) -> bool
 
 def _has_deepgemm_mqa() -> bool:
     """Check for the dependencies and paged MQA APIs used by the V4.1 indexer."""
+    from vllm_ascend.ops.third_party_ops import deep_gemm, tile_kernels
     from vllm_ascend.ops.tilelang import HAS_TILELANG
-    from vllm_ascend.third_party.deepgemm import load_deepgemm
 
-    if not HAS_TILELANG or find_spec("tile_kernels") is None:
+    if not HAS_TILELANG or not tile_kernels.is_available():
         return False
 
     try:
-        module = load_deepgemm()
+        module = deep_gemm.load_deepgemm()
     except (ImportError, OSError, RuntimeError):
         return False
 
@@ -690,22 +689,10 @@ def bootstrap_custom_op_env(*, include_vendor_lib: bool = False) -> None:
 
 @lru_cache(maxsize=1)
 def bootstrap_flashinfer_op_env() -> None:
-    """Import flashinfer before CANN snapshots ``ASCEND_CUSTOM_OPP_PATH``.
+    """Import flashinfer before CANN snapshots ``ASCEND_CUSTOM_OPP_PATH``."""
+    from vllm_ascend.ops.third_party_ops import flashinfer
 
-    The wheel registers its vendor directories at import time, but CANN
-    reads the variable once at the first NPU call -- the attention path's
-    lazy import is too late. No-op when the wheel is absent.
-    """
-    try:
-        if find_spec("flashinfer") is None:
-            return
-        import flashinfer  # noqa: F401
-    except Exception:
-        logger.warning(
-            "flashinfer package found but failed to import; "
-            "the INT8 KV cache (C8) path will not be available. "
-            "Fix or uninstall the flashinfer package if this is unexpected."
-        )
+    flashinfer.bootstrap_env()
 
 
 def _custom_pad(x, pad_dims):

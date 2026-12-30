@@ -14,27 +14,24 @@ without importing the DSL compiler.
 """
 
 from functools import cache
-from importlib import import_module
 
 import torch
 
-from vllm_ascend.ops import cann_ops
+from vllm_ascend.ops.third_party_ops import ops as _ops_pkg
+from vllm_ascend.ops.third_party_ops import ops_transformer
 
 
 @cache
 def _get_dsl_ops(name: str):
     """Load matching compute and metadata APIs from the operator package."""
-    suffix = "_dsl" if name == "quant_sparse_lightning_indexer" else ""
-    compute = import_module(f"ops.{name}{suffix}")
-    metadata = import_module(f"ops.{name}_metadata{suffix}")
-    return getattr(compute, name), getattr(metadata, f"{name}_metadata")
+    return _ops_pkg.get_packaged_attention_ops(name)
 
 
 @cache
 def _get_cann_qli_ops():
     return (
-        cann_ops.get_op("quant_lightning_indexer"),
-        cann_ops.get_op("quant_lightning_indexer_metadata"),
+        ops_transformer.get_op("quant_lightning_indexer"),
+        ops_transformer.get_op("quant_lightning_indexer_metadata"),
     )
 
 

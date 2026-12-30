@@ -25,7 +25,7 @@ from vllm_ascend.ascend_forward_context import use_cann_megamoe
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
-from vllm_ascend.ops import cann_ops
+from vllm_ascend.ops.third_party_ops import ops_transformer
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import is_prefill_batch
 
 from .attention_backend import get_flash_attention_metadata
@@ -305,7 +305,7 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
         return self.input_layernorm(hidden_states), post_gates, residual
 
     def _mega_mhc_boundary(self, hidden_states, residual, post_gates, params, pre, norm):
-        mega_mhc = cann_ops.get_op("mega_mhc")
+        mega_mhc = ops_transformer.get_op("mega_mhc")
         tokens = hidden_states.shape[0]
         identity = self._mega_mhc_identity
         if identity is None or tokens > identity.shape[0]:

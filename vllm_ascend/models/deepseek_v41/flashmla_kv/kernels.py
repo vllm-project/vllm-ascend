@@ -10,7 +10,7 @@ from types import ModuleType, SimpleNamespace
 
 import torch
 
-from vllm_ascend.third_party.flashmla._load import external_flashmla_root
+from vllm_ascend.ops.third_party_ops.flash_mla import external_flashmla_root
 
 _assets = external_flashmla_root()
 if _assets is None or not (_ROOT := _assets / "flashmla_kv").is_dir():

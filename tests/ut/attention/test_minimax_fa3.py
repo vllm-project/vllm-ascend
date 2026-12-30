@@ -139,6 +139,7 @@ def selection(monkeypatch, profiles):
         "FlashAttentionNpu3Model": profiles.FlashAttentionNpu3Model,
         "get_current_hardware_profile": lambda: profiles.get_hardware_profile(runtime.device),
         "util": NS(find_spec=lambda _: object() if runtime.installed else None),
+        "flash_attn_npu": NS(is_available_3=lambda find_spec_fn: find_spec_fn("flash_attn_npu_3") is not None),
         "_MINIMAX_M3_ARCHITECTURES": frozenset(
             {"MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration"}
         ),

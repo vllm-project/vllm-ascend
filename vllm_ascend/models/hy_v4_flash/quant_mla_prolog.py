@@ -6,7 +6,7 @@ import torch
 import torch_npu
 
 from vllm_ascend.logger import init_logger_ascend
-from vllm_ascend.ops import cann_ops
+from vllm_ascend.ops.third_party_ops import ops_transformer
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 
@@ -21,7 +21,7 @@ ACL_FORMAT_FRACTAL_NZ = 29
 
 def prepare(layer, previous=None):
     """Pack the verified A5 SWA layout only. Keep captured addresses on reload."""
-    prolog_module = cann_ops.find_op_module("attention.quant_mla_prolog.quant_mla_prolog")
+    prolog_module = ops_transformer.find_op_module("attention.quant_mla_prolog.quant_mla_prolog")
     if prolog_module is None:
         return None
     quant_mla_prolog = prolog_module.quant_mla_prolog

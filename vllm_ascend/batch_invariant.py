@@ -24,6 +24,9 @@ import vllm.envs as envs
 from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend.ops.third_party_ops import batch_invariant_ops as _bi_ops
+from vllm_ascend.ops.third_party_ops._base import ThirdPartyOpsUnavailableError
+
 # in case recursive call in reduce_sum.
 torch_sum = torch.sum
 
@@ -39,21 +42,17 @@ if HAS_TRITON:
     from vllm_ascend.ops.triton.batch_invariant.mean import mean_batch_invariant
     from vllm_ascend.ops.triton.batch_invariant.softmax import softmax_batch_invariant
 
-
 try:
-    import batch_invariant_ops  # type: ignore[import-not-found] # noqa
+    batch_invariant_ops = _bi_ops.get_module()
+except (ImportError, ThirdPartyOpsUnavailableError):
+    batch_invariant_ops = None
 
-    HAS_ASCENDC_BATCH_INVARIANT = True
-    # Workspace query of the batch-invariant FIA kernel. Resolved together with the
-    # package so that builds without it (older batch_invariant_ops) keep working.
-    _BI_FIA_MAX_WORKSPACE = getattr(
-        batch_invariant_ops,
-        "_npu_fused_infer_attention_score_batch_invariant_get_max_workspace",
-        None,
-    )
-except ImportError:
-    HAS_ASCENDC_BATCH_INVARIANT = False
-    _BI_FIA_MAX_WORKSPACE = None
+HAS_ASCENDC_BATCH_INVARIANT = batch_invariant_ops is not None
+# Workspace query of the batch-invariant FIA kernel. Resolved together with the
+# package so that builds without it (older batch_invariant_ops) keep working.
+_BI_FIA_MAX_WORKSPACE = (
+    _bi_ops.get_fia_workspace_query(batch_invariant_ops) if batch_invariant_ops is not None else None
+)
 
 
 def _missing_bi_fia_workspace_query(*args, **kwargs):

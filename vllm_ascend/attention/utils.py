@@ -34,7 +34,7 @@ from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_load_kv
-from vllm_ascend.ops import cann_ops
+from vllm_ascend.ops.third_party_ops import ops_transformer
 from vllm_ascend.ops.triton.attention_update import prepare_attention_update
 from vllm_ascend.utils import (
     _is_glm_model,
@@ -169,7 +169,7 @@ def supports_strided_mla_cache(
 @lru_cache(maxsize=1)
 def _has_flashmla_module() -> bool:
     """Whether the CANN ops-transformer distribution is discoverable."""
-    return cann_ops.is_available()
+    return ops_transformer.is_available()
 
 
 def get_flashmla_ops() -> tuple[Callable, Callable] | None:
@@ -182,8 +182,8 @@ def get_flashmla_ops() -> tuple[Callable, Callable] | None:
     if not _has_flashmla_module():
         return None
 
-    attention_op = cann_ops.find_op("flash_mla")
-    metadata_op = cann_ops.find_op("flash_mla_metadata")
+    attention_op = ops_transformer.find_op("flash_mla")
+    metadata_op = ops_transformer.find_op("flash_mla_metadata")
     if callable(attention_op) and callable(metadata_op):
         return attention_op, metadata_op
     return None
@@ -226,8 +226,8 @@ def get_quant_flashmla_ops() -> tuple[Callable, Callable] | None:
     if not _has_flashmla_module():
         return None
 
-    attention_op = cann_ops.find_op("quant_flash_mla")
-    metadata_op = cann_ops.find_op("quant_flash_mla_metadata")
+    attention_op = ops_transformer.find_op("quant_flash_mla")
+    metadata_op = ops_transformer.find_op("quant_flash_mla_metadata")
     if callable(attention_op) and callable(metadata_op):
         return attention_op, metadata_op
     return None

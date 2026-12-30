@@ -2,20 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """DeepGEMM MegaMHC for the DeepSeek V4.1 shifted-mix contract."""
 
-from functools import cache
 from types import ModuleType
 
 import torch
 from vllm.utils.math_utils import round_up
 
-from vllm_ascend.third_party.deepgemm import load_deepgemm
+from vllm_ascend.ops.third_party_ops import deep_gemm
 
 
-@cache
+def load_deepgemm() -> ModuleType:
+    return deep_gemm.load_deepgemm()
+
+
 def _load_deepgemm_pod() -> ModuleType:
-    import deep_gemm_pod  # type: ignore[import-not-found]
-
-    return deep_gemm_pod
+    return deep_gemm.load_deep_gemm_pod()
 
 
 @torch.library.custom_op("vllm_ascend::dsv41_deepgemm_mhc", mutates_args=())

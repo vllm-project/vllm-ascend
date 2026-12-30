@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from vllm_ascend.models.deepseek_v41 import mega_mhc as adapter
-from vllm_ascend.third_party import deepgemm
+from vllm_ascend.ops.third_party_ops import deep_gemm as deepgemm
 
 
 def inputs(device):

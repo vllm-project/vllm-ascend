@@ -39,16 +39,16 @@ def _is_same_view(candidate: torch.Tensor, target: torch.Tensor) -> bool:
 def load_deepgemm():
     """Load the shared November package only when the MegaMoE backend is selected."""
     try:
-        from vllm_ascend.third_party.deepgemm import load_deepgemm as load_deepgemm_runtime
+        from vllm_ascend.ops.third_party_ops.deep_gemm import load_deepgemm_mega_moe
     except ModuleNotFoundError as exc:
-        if exc.name not in ("vllm_ascend.third_party", "vllm_ascend.third_party.deepgemm"):
+        if exc.name not in (
+            "vllm_ascend.ops",
+            "vllm_ascend.ops.third_party_ops",
+            "vllm_ascend.ops.third_party_ops.deep_gemm",
+        ):
             raise
         raise RuntimeError("Install the November DeepGEMM-Ascend build for Ascend 950 to use MegaMoE.") from exc
-    runtime = load_deepgemm_runtime()
-    for name in ("mega_mhc", "bf16_mega_gate", "fp8_fp4_mega_moe"):
-        if not callable(getattr(runtime, name, None)):
-            raise RuntimeError(f"DeepGEMM-Ascend must export {name} to use the MegaMoE backend.")
-    return runtime
+    return load_deepgemm_mega_moe()
 
 
 def deepgemm_device_supported(group):
@@ -147,15 +147,9 @@ class DeepGemmExperts:
         deep_gemm = load_deepgemm()
         moe_runtime = deep_gemm
         if self.use_activation_4bit:
-            try:
-                import deep_gemm_pod  # type: ignore[import-not-found]
-            except ModuleNotFoundError as exc:
-                if exc.name != "deep_gemm_pod":
-                    raise
-                raise RuntimeError(
-                    f"{DEEPGEMM_MEGA_MOE_OPT_BACKEND} requires a compatible deep_gemm_pod wheel"
-                ) from exc
-            moe_runtime = deep_gemm_pod
+            from vllm_ascend.ops.third_party_ops import deep_gemm as _deep_gemm
+
+            moe_runtime = _deep_gemm.load_deep_gemm_pod()
         self.kernel = moe_runtime.fp8_fp4_mega_moe
         self.mega_gate = deep_gemm.bf16_mega_gate
         self.num_shared_experts = packed_weights.num_shared_experts

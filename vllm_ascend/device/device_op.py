@@ -31,7 +31,7 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.device.paged_mla_cache_read import try_load_strided_mla_cache
-from vllm_ascend.ops import cann_ops
+from vllm_ascend.ops.third_party_ops import ops_transformer
 from vllm_ascend.ops.triton.fla.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd_kernel
 from vllm_ascend.ops.triton.fla.solve_tril import solve_tril_16x16_kernel
 from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
@@ -1538,8 +1538,8 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     @lru_cache(maxsize=1)
     def _load_cann_quant_lightning_indexer_ops():
         return (
-            cann_ops.get_op("quant_lightning_indexer_metadata"),
-            cann_ops.get_op("quant_lightning_indexer"),
+            ops_transformer.get_op("quant_lightning_indexer_metadata"),
+            ops_transformer.get_op("quant_lightning_indexer"),
         )
 
     @staticmethod

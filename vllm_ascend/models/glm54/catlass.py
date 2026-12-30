@@ -4,12 +4,10 @@
 
 from collections.abc import Callable
 from functools import lru_cache
-from importlib import import_module
 from weakref import ReferenceType, ref
 
 import torch
 import torch.nn.functional as F
-from vllm.logger import logger
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view, map_c8_physical_indices
 from vllm_ascend.hisparse.cache_ops import HOST_PLAN_BITMAP_WORDS, gather_plan_width
@@ -23,25 +21,9 @@ _MAX_HOST_PAGES = 16385
 @lru_cache(maxsize=3)
 def load_op(name: str) -> Callable | None:
     """Resolve the optional wheel before selecting the refill path or capturing a graph."""
-    try:
-        from flashinfer import glm_v5
+    from vllm_ascend.ops.third_party_ops import flashinfer
 
-        # FlashInfer also exposes the Python entry without its optional DSL.
-        # Resolve both before a launch can advance HiSparse residency.
-        import_module("catlass.tla")
-        if name == "mixed_qsfa_gather":
-            # The generic dispatcher marks this op NOT_CAPTURABLE. Use the same
-            # exported launch as capture_full_miss_graph, without nesting graphs.
-            if import_module("flashinfer.config").jit_disabled():
-                return None
-            kernels = import_module("flashinfer.catlass_dsl.models.glm_v5.mixed_qsfa_gather.kernels")
-            return kernels.run_full_miss_fused
-        return getattr(glm_v5, name)
-    except (ImportError, AttributeError, OSError) as error:
-        logger.warning_once(
-            "FlashInfer Ascend glm_v5.%s unavailable (%s). Using native HiSparse attention.", name, error
-        )
-        return None
+    return flashinfer.get_glm_v5_op(name)
 
 
 def _supported_query(q, rope):

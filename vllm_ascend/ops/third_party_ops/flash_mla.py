@@ -4,6 +4,7 @@
 
 from importlib.util import find_spec
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -55,8 +56,22 @@ def is_flashmla_available() -> bool:
     return AVAILABLE
 
 
-def get_op(name: str):
+def get_op(name: str) -> Any:
     """Return the ``torch.ops.flash_mla`` op ``name``, or raise while the extension is unavailable."""
     if not AVAILABLE:
         raise RuntimeError(f"FlashMLA is unavailable: {UNAVAILABLE_REASON}")
+    if name not in OPERATOR_NAMES:
+        raise RuntimeError(f"FlashMLA does not provide operator '{name}'.")
     return getattr(torch.ops.flash_mla, name)
+
+
+__all__ = [
+    "AVAILABLE",
+    "LIBRARY_PATH",
+    "OPERATOR_NAMES",
+    "UNAVAILABLE_REASON",
+    "external_flashmla_root",
+    "get_op",
+    "is_flashmla_available",
+    "load_library",
+]

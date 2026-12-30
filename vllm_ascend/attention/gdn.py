@@ -15,17 +15,11 @@
 # limitations under the License.
 #
 
-from functools import lru_cache, partial, wraps
-from inspect import signature
+from functools import lru_cache, wraps
 
 import torch
 import torch_npu
 from einops import rearrange
-from fla_npu.ops.ascendc import (
-    causal_conv1d_fn,
-    causal_conv1d_update,
-    recurrent_gated_delta_rule,
-)
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import get_pcp_group
@@ -34,8 +28,6 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.model_executor.utils import replace_parameter
-from vllm.third_party.flash_linear_attention.ops.fused_recurrent import fused_recurrent_gated_delta_rule
-from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.triton_utils import triton
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # type: ignore
@@ -58,6 +50,9 @@ from vllm_ascend.ops.gdn_checkpoint import (
     project_checkpoint_output,
     run_gdn_checkpoint_prefill,
 )
+from vllm_ascend.ops.third_party_ops import fla_npu as _fla_npu
+from vllm_ascend.ops.third_party_ops import flash_linear_attention as _fla
+from vllm_ascend.ops.third_party_ops._base import LazyCallable
 from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fla_fused_gdn_prepare
@@ -69,6 +64,13 @@ from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
 from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import gdn_layer_norm_scatter_npu
 from vllm_ascend.utils import npu_stream_switch
+
+# Module-level proxies keep existing patch points while deferring fla_npu/FLA imports.
+causal_conv1d_fn = LazyCallable(_fla_npu.get_causal_conv1d_fn)
+causal_conv1d_update = LazyCallable(_fla_npu.get_causal_conv1d_update)
+recurrent_gated_delta_rule = LazyCallable(_fla_npu.get_recurrent_gated_delta_rule)
+fused_recurrent_gated_delta_rule = LazyCallable(_fla.get_fused_recurrent_gated_delta_rule)
+l2norm_fwd = LazyCallable(_fla.get_l2norm_fwd)
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _GDN_BA_STREAM: torch.npu.Stream | None = None
@@ -85,16 +87,9 @@ def _gdn_ba_stream() -> torch.npu.Stream:
 @lru_cache(maxsize=1)
 def _get_fla_gdn_prefill_op():
     # FLA availability is independent of chunk32 hardware support.
-    try:
-        from fla_npu.ops.ascendc import chunk_gated_delta_rule_fwd  # type: ignore[import-not-found]
-    except ImportError:
-        return None
-    if (
+    return _fla_npu.get_gdn_prefill_op(
         get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
-        and "output_beta_eff" in signature(chunk_gated_delta_rule_fwd).parameters
-    ):
-        return partial(chunk_gated_delta_rule_fwd, output_beta_eff=False)
-    return chunk_gated_delta_rule_fwd
+    )
 
 
 def _get_base_conv1d(layer: nn.Module) -> nn.Module:
@@ -283,15 +278,7 @@ def _supports_fused_recurrent_gdn() -> bool:
     required = {"use_qk_l2norm_in_kernel", "use_gate_in_kernel", "use_beta_sigmoid_in_kernel", "A_log", "dt_bias"}
     # Hybrid wheels retain the old public wrapper signature while dispatching
     # to the new stable backend. Inspect that selected backend once.
-    try:
-        from fla_npu.ops import ascendc
-
-        resolver = getattr(ascendc, "_get_direct_op", None)
-        op = resolver("npu_recurrent_gated_delta_rule") if resolver is not None else recurrent_gated_delta_rule
-        return callable(op) and required.issubset(signature(op).parameters)
-    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError):
-        # An unavailable or uninspectable optional API must not enable fusion.
-        return False
+    return _fla_npu.supports_recurrent_gated_delta_rule(required, recurrent_gated_delta_rule)
 
 
 def _flatten_recurrent_state_indices(

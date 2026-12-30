@@ -32,11 +32,14 @@ from vllm.model_executor.layers.mamba.linear.bailing_linear_attn import (
     linear_attention_prefill_and_mix,
 )
 from vllm.model_executor.models.bailing_moe_linear import BailingMoELinearAttention
-from vllm.third_party.flash_linear_attention.ops.layernorm_guard import layernorm_fn
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.linear_attn import LinearAttentionMetadata
 
+from vllm_ascend.ops.third_party_ops import flash_linear_attention as _fla
+from vllm_ascend.ops.third_party_ops._base import LazyCallable
 from vllm_ascend.ops.triton.mamba.lightning_attn import AscendLightningAttentionKernel
+
+layernorm_fn = LazyCallable(_fla.get_layernorm_fn)
 
 
 class AscendBailingMoELinearAttention(BailingMoELinearAttention):

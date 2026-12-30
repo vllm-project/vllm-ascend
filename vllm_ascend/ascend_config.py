@@ -162,9 +162,9 @@ def is_mega_moe_supported() -> bool:
     """
     global _MEGA_MOE_SUPPORTED
     if _MEGA_MOE_SUPPORTED is None:
-        from vllm_ascend.ops import cann_ops
+        from vllm_ascend.ops.third_party_ops import ops_transformer
 
-        _MEGA_MOE_SUPPORTED = cann_ops.is_available()
+        _MEGA_MOE_SUPPORTED = ops_transformer.is_available()
     return _MEGA_MOE_SUPPORTED
 
 
@@ -1044,9 +1044,9 @@ class AscendConfig:
             # =2: MegaMoe with the shared expert kept separate; =3: MegaMoe
             # with the shared expert fused into the operator.
             self.megamoe_shared_expert_fusion = self.enable_fused_mc2 == 3
-            from vllm_ascend.ops import cann_ops
+            from vllm_ascend.ops.third_party_ops import ops_transformer
 
-            self._megamoe_supported = cann_ops.is_available()
+            self._megamoe_supported = ops_transformer.is_available()
             self.enable_fused_mc2 = 1
         else:
             raise ValueError(

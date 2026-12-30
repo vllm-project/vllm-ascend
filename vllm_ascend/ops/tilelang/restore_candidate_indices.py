@@ -7,10 +7,11 @@
 
 from typing import Any
 
-import tile_kernels  # type: ignore[import-not-found]
 import tilelang
 import tilelang.ascend.language as T
 import torch
+
+from vllm_ascend.ops.third_party_ops import tile_kernels
 
 
 @tilelang.jit(target="ascend", pass_configs={tilelang.PassConfigKey.TIR_DISABLE_VECTORIZE: True})
@@ -21,6 +22,7 @@ def restore_candidate_indices_inplace_tl(topk_tokens: int, topk_blocks: int, blo
     index_stride = T.dynamic("index_stride")
     candidate_stride = T.dynamic("candidate_stride")
     num_cores = tile_kernels.get_num_vec_cores()
+
     block = min(2048, max(64, T.align_up(topk_tokens, 64)))
     candidate_width = T.align_up(topk_blocks, 64)
     tile_bytes = candidate_width * 4 + block * 8

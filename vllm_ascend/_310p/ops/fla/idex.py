@@ -16,13 +16,14 @@
 # from collections.abc import Iterable
 # mypy: ignore-errors
 import torch
-from vllm.third_party.flash_linear_attention.ops.index import prepare_lens
-from vllm.third_party.flash_linear_attention.ops.utils import tensor_cache
+
+from vllm_ascend.ops.third_party_ops import flash_linear_attention
+from vllm_ascend.ops.third_party_ops.flash_linear_attention import lazy_tensor_cache
 
 
-@tensor_cache
+@lazy_tensor_cache
 def prepare_chunk_indices_310(cu_seqlens: torch.Tensor, chunk_size: int) -> torch.Tensor:
-    seq_lens = prepare_lens(cu_seqlens)
+    seq_lens = flash_linear_attention.get_prepare_lens()(cu_seqlens)
     num_chunks = (seq_lens + chunk_size - 1) // chunk_size
 
     indices_list = []
@@ -33,9 +34,9 @@ def prepare_chunk_indices_310(cu_seqlens: torch.Tensor, chunk_size: int) -> torc
     return torch.stack([indices.eq(0).cumsum(0) - 1, indices], dim=1).to(cu_seqlens)
 
 
-@tensor_cache
+@lazy_tensor_cache
 def prepare_chunk_offsets_310(cu_seqlens: torch.Tensor, chunk_size: int) -> torch.Tensor:
-    seq_lens = prepare_lens(cu_seqlens)
+    seq_lens = flash_linear_attention.get_prepare_lens()(cu_seqlens)
 
     num_chunks = (seq_lens + chunk_size - 1) // chunk_size
 

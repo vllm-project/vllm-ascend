@@ -260,9 +260,9 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         cache = self._step_cache(attn_metadata)
         meta = cache.get("paged_metadata")
         if meta is None:
-            import flashinfer
+            from vllm_ascend.ops.third_party_ops import flashinfer
 
-            meta = flashinfer.quant_flash_attn_metadata(
+            meta = flashinfer.get_quant_flash_attn_metadata()(
                 self.num_heads,
                 self.num_kv_heads,
                 self.head_size,
@@ -413,7 +413,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             self.reshape_and_cache(query, key, value, kv_cache, attn_metadata, output, v_scale=v_scale)
 
         # Attention on the quantized cache.
-        import flashinfer
+        from vllm_ascend.ops.third_party_ops import flashinfer
 
         q_int8, q_descale = torch_npu.npu_dynamic_quant(query[:num_tokens], dst_type=torch.int8)
         q_descale_nt = q_descale.t().contiguous()  # NT: (Q_N, Q_T)
@@ -429,7 +429,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         with attention_transfer_window():
             options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
             paged_metadata = self._step_paged_metadata(attn_metadata, options)
-            attn_out, _ = flashinfer.quant_flash_attn(
+            attn_out, _ = flashinfer.get_quant_flash_attn()(
                 q_int8,
                 k_nz,
                 v_nz,

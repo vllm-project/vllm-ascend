@@ -12,6 +12,7 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[3]
 PACKAGE_DIR = ROOT / "vllm_ascend" / "third_party" / "flashmla"
+LOADER_PATH = ROOT / "vllm_ascend" / "ops" / "third_party_ops" / "flash_mla.py"
 PACKAGE_NAME = "flashmla_under_test"
 FORCED_REASON = "forced unavailable for the test"
 
@@ -52,22 +53,38 @@ def import_package(monkeypatch, available):
 
     Override the probe result so the wrappers can be tested without native FlashMLA.
     """
+    stub_names = ("vllm_ascend", "vllm_ascend.ops", "vllm_ascend.ops.third_party_ops")
+    for name in stub_names:
+        stub = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader=None, is_package=True))
+        stub.__path__ = []
+        sys.modules[name] = stub
+    loader_spec = importlib.util.spec_from_file_location(
+        f"{PACKAGE_NAME}._load", LOADER_PATH, submodule_search_locations=[]
+    )
+    assert loader_spec is not None and loader_spec.loader is not None
+    load = importlib.util.module_from_spec(loader_spec)
+    sys.modules[f"{PACKAGE_NAME}._load"] = load
+    sys.modules["vllm_ascend.ops.third_party_ops.flash_mla"] = load
+    loader_spec.loader.exec_module(load)
+    monkeypatch.setattr(load, "AVAILABLE", available)
+    monkeypatch.setattr(load, "UNAVAILABLE_REASON", None if available else FORCED_REASON)
+    monkeypatch.setattr(load, "is_flashmla_available", lambda: available)
+
     spec = importlib.util.spec_from_file_location(
         PACKAGE_NAME, PACKAGE_DIR / "__init__.py", submodule_search_locations=[str(PACKAGE_DIR)]
     )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    module._load = load
     sys.modules[PACKAGE_NAME] = module
     try:
-        load = importlib.import_module(f"{PACKAGE_NAME}._load")
-        monkeypatch.setattr(load, "AVAILABLE", available)
-        monkeypatch.setattr(load, "UNAVAILABLE_REASON", None if available else FORCED_REASON)
-        monkeypatch.setattr(load, "is_flashmla_available", lambda: available)
         spec.loader.exec_module(module)
         yield module
     finally:
         for name in [n for n in sys.modules if n == PACKAGE_NAME or n.startswith(f"{PACKAGE_NAME}.")]:
             del sys.modules[name]
+        for name in ("vllm_ascend.ops.third_party_ops.flash_mla", *reversed(stub_names)):
+            sys.modules.pop(name, None)
 
 
 @pytest.fixture

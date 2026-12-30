@@ -9,7 +9,7 @@ import torch_npu
 
 from vllm_ascend.models.deepseek_v41.input_projections import Q_A_WIDTH, SWA_KV_WIDTH, project_qkv
 from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc, mega_mhc_qkv
-from vllm_ascend.third_party.deepgemm import supports_deepgemm_mega_mhc
+from vllm_ascend.ops.third_party_ops.deep_gemm import supports_deepgemm_mega_mhc
 
 
 def test_bf16_mega_mhc_shifted_mix():

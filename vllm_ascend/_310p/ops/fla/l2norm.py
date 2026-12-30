@@ -21,10 +21,11 @@ import math
 
 import torch
 import torch_npu
-from vllm.third_party.flash_linear_attention.ops.utils import tensor_cache
+
+from vllm_ascend.ops.third_party_ops.flash_linear_attention import lazy_tensor_cache
 
 
-@tensor_cache
+@lazy_tensor_cache
 def _l2norm_unit_weight(dim: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
     # RMSNorm with weight 1/sqrt(dim) matches L2 norm: x / sqrt(sum(x^2)).
     return torch.full((dim,), 1.0 / math.sqrt(dim), dtype=dtype, device=device)

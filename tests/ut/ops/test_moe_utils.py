@@ -84,10 +84,10 @@ class TestMegaMoeLoading(unittest.TestCase):
         comm = SimpleNamespace(comm_context_op_builder=MagicMock())
         with (
             patch(
-                "vllm_ascend.ops.cann_ops.get_op",
+                "vllm_ascend.ops.third_party_ops.ops_transformer.get_op",
                 side_effect=[ops.get_symm_buffer_for_mega_moe, ops.mega_moe],
             ),
-            patch("vllm_ascend.ops.cann_ops.find_op_module", return_value=comm),
+            patch("vllm_ascend.ops.third_party_ops.ops_transformer.find_op_module", return_value=comm),
         ):
             self.assertEqual(load_cann_mega_moe_ops(), (ops.get_symm_buffer_for_mega_moe, ops.mega_moe))
         comm.comm_context_op_builder.load.assert_called_once_with()
@@ -97,11 +97,11 @@ class TestMegaMoeLoading(unittest.TestCase):
         comm = SimpleNamespace(CommContextManager=MagicMock())
         with (
             patch(
-                "vllm_ascend.ops.cann_ops.get_op",
+                "vllm_ascend.ops.third_party_ops.ops_transformer.get_op",
                 side_effect=[ops.get_symm_buffer_for_mega_moe, ops.mega_moe],
             ),
-            patch("vllm_ascend.ops.cann_ops.find_op_module", return_value=None),
-            patch("vllm_ascend.ops.cann_ops.get_op_module", return_value=comm),
+            patch("vllm_ascend.ops.third_party_ops.ops_transformer.find_op_module", return_value=None),
+            patch("vllm_ascend.ops.third_party_ops.ops_transformer.get_op_module", return_value=comm),
         ):
             load_cann_mega_moe_ops()
         comm.CommContextManager._ensure_loaded.assert_called_once_with()
@@ -116,7 +116,7 @@ class TestMegaMoeLoading(unittest.TestCase):
             raise missing
 
         with (
-            patch("vllm_ascend.ops.cann_ops.import_module", side_effect=load),
+            patch("vllm_ascend.ops.third_party_ops.ops_transformer.import_module", side_effect=load),
             self.assertRaises(ModuleNotFoundError) as result,
         ):
             load_cann_mega_moe_ops()

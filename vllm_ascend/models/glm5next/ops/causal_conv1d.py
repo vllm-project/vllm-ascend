@@ -3,11 +3,15 @@
 """AscendC short convolution for GLM prefill, decode and MTP verification."""
 
 import torch
-from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+from vllm_ascend.ops.third_party_ops import fla_npu as _fla_npu
+from vllm_ascend.ops.third_party_ops._base import LazyCallable
 from vllm_ascend.ops.triton.kda.conv_state import copy_conv_state
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen
+
+causal_conv1d_fn = LazyCallable(_fla_npu.get_causal_conv1d_fn)
+causal_conv1d_update = LazyCallable(_fla_npu.get_causal_conv1d_update)
 
 
 def causal_conv1d(
