@@ -137,9 +137,13 @@ def _register_megatree_warmup(worker: NPUWorker) -> int:
     vllm_config = worker.vllm_config
     tree = get_tree_spec_config(vllm_config)
     speculative = vllm_config.speculative_config
-    if tree_head is None or tree is None or tree.budget is None or speculative is None:
+    if tree_head is None or tree is None or speculative is None:
         return 0
     depth = int(speculative.num_speculative_tokens)
+    # ``tree_spec_config`` left as ``{}`` keeps budget unset; the docs and the
+    # speculator default it to the draft depth, so resolve that here instead
+    # of skipping registration entirely.
+    budget = int(tree.budget or depth)
 
     # The target-side GDN layers carry the tree state; read the allocated
     # cache pages so the warmup strides match the runtime layouts exactly.
@@ -156,7 +160,7 @@ def _register_megatree_warmup(worker: NPUWorker) -> int:
     conv_dim = conv_state.shape[1] if is_conv_state_dim_first() else conv_state.shape[2]
     columns = conv_state.shape[2] if is_conv_state_dim_first() else conv_state.shape[1]
     width = int(vllm_config.model_config.hf_text_config.linear_conv_kernel_dim)
-    slots = int(tree.budget) + 1
+    slots = budget + 1
 
     from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_triton import register_tree_recurrent_warmup
     from vllm_ascend.ops.triton.spec_decode.tree.mega_tree import register_mega_tree_warmup
@@ -171,7 +175,7 @@ def _register_megatree_warmup(worker: NPUWorker) -> int:
                 depth=depth,
                 candidates=tree_head.candidate_size,
                 rank=tree_head.predecessor_codebook.shape[1],
-                budget=int(tree.budget),
+                budget=budget,
             )
         )
         registered += int(

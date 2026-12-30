@@ -44,6 +44,10 @@ PROMPTS = (
     "final answer within \\boxed{}.",
 )
 
+# Greedy decoding makes these four outputs deterministic; with the baseline
+# run dropped, the boxed answers guard output correctness at zero extra cost.
+EXPECTED_BOXED_ANSWERS = ("18", "380", "240", "5")
+
 # Same shape as the online deployment on one A5 device, with the sequence
 # length and token budget bounded for CI.
 RUNNER_KWARGS = dict(
@@ -75,7 +79,9 @@ RUNNER_KWARGS = dict(
 def test_dflash_megatree_acceptance(monkeypatch: pytest.MonkeyPatch) -> None:
     """The tree acceptance length must stay above the serving recipe's floor."""
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-    prompts = [{"role": "user", "content": prompt} for prompt in PROMPTS]
+    # Each prompt is its own single-turn conversation: LLM.chat() treats a
+    # flat list[dict] as one multi-turn conversation instead of requests.
+    prompts = [[{"role": "user", "content": prompt}] for prompt in PROMPTS]
     sampling_params = SamplingParams(temperature=0, max_tokens=256)
     chat_kwargs = {"chat_template_kwargs": {"enable_thinking": False}}
 
@@ -90,8 +96,11 @@ def test_dflash_megatree_acceptance(monkeypatch: pytest.MonkeyPatch) -> None:
         additional_config={"tree_spec_config": {"budget": TREE_BUDGET, "candidate_size": 64}},
         **RUNNER_KWARGS,
     ) as runner:
-        runner.model.chat(prompts, sampling_params, **chat_kwargs)
+        outputs = runner.model.chat(prompts, sampling_params, **chat_kwargs)
         metrics = runner.model.get_metrics()
+
+    for output, expected in zip(outputs, EXPECTED_BOXED_ANSWERS):
+        assert f"\\boxed{{{expected}}}" in output.outputs[0].text
 
     num_drafts = 0
     num_accepted_tokens = 0

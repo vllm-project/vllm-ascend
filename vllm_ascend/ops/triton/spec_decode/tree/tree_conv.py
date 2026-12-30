@@ -65,8 +65,9 @@ def _supports_tensor_layout(
     query_start_loc: torch.Tensor,
     window_rows: torch.Tensor,
     prefix_src: torch.Tensor,
+    bias: torch.Tensor | None,
 ) -> bool:
-    """Check the dtypes and layouts used by the Tree convolution."""
+    """Check the dtypes, devices and layouts used by the Tree convolution."""
     if x.dim() != 2 or conv_state.dim() != 3:
         return False
     if x.dtype != conv_state.dtype or x.dtype not in _SUPPORTED_DTYPES:
@@ -78,6 +79,19 @@ def _supports_tensor_layout(
         return False
     width = window_rows.shape[1]
     if weight.shape != (conv_dim, width) or prefix_src.shape[1] != width - 1:
+        return False
+    if bias is not None and (
+        bias.dim() != 1
+        or bias.numel() != conv_dim
+        or bias.dtype != x.dtype
+        or not bias.is_contiguous()
+        or bias.device != x.device
+    ):
+        return False
+    if any(
+        t.device != x.device
+        for t in (weight, conv_state, cache_indices, query_start_loc, window_rows, prefix_src)
+    ):
         return False
     if not 1 <= width - 1 <= MAX_HISTORY_COLUMNS:
         return False
@@ -457,7 +471,7 @@ def tree_causal_conv1d_triton(
 ) -> torch.Tensor:
     """Compute Tree convolution and update the request's running state in place."""
     if x.device.type != "npu" or not _supports_tensor_layout(
-        x, weight, conv_state, cache_indices, query_start_loc, window_rows, prefix_src
+        x, weight, conv_state, cache_indices, query_start_loc, window_rows, prefix_src, bias
     ):
         raise ValueError("Unsupported GDN Tree convolution layout")
     tokens, conv_dim = x.shape
