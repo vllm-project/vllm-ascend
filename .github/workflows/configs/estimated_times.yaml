@@ -85,7 +85,7 @@ estimated_times:
   tests/e2e/pull_request/distributed/weight_transfer/consistency/test_fa3_mixed_batches.py: 50
   tests/e2e/pull_request/worker/v2/sample/test_trace_replay.py: 110
   tests/e2e/pull_request/worker/v2/model_states/test_completion_with_prompt_embeds.py: 230
-  tests/e2e/pull_request/kv_offload/test_cpu_offloading.py: 250
+  tests/e2e/pull_request/distributed/kv_transfer/kv_pool/kv_offload/test_cpu_offloading.py: 250
   tests/e2e/pull_request/distributed/ec_transfer/test_ec_cpu_offload.py: 280
   tests/e2e/pull_request/model_executor/offloader/test_cpu_weight_offload.py: 600
   tests/e2e/pull_request/compilation/test_routing_ids_graph_refresh.py: 40
@@ -137,7 +137,7 @@ estimated_times:
   tests/e2e/pull_request/worker/v2/spec_decode/test_spec_decode.py: 300
   tests/e2e/pull_request/worker/v2/spec_decode/test_spec_decode_heavy.py: 680
   tests/e2e/pull_request/distributed/test_data_parallel.py: 420
-  tests/e2e/pull_request/kv_offload/test_cpu_offloading_tp2.py: 130
+  tests/e2e/pull_request/distributed/kv_transfer/kv_pool/kv_offload/test_cpu_offloading_tp2.py: 130
   tests/e2e/pull_request/distributed/ec_transfer/test_disaggregated_encoder.py: 150
   tests/e2e/pull_request/distributed/ec_transfer/test_ec_mooncake_encoder_output.py: 250
   tests/e2e/pull_request/distributed/eplb/test_hixl_eplb_registration.py: 310

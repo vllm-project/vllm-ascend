@@ -40,7 +40,7 @@ from tests.e2e.common.rlhf.common import (
     sleep_metrics,
     wake,
 )
-from tests.e2e.pull_request.one_card.rlhf.state_transitions.c8_mxfp_camem_helper import (
+from tests.e2e.pull_request.distributed.weight_transfer.state_transitions.c8_mxfp_camem_helper import (
     run_in_spawned_process,
     run_partial_kv_wake_while_weights_unmapped,
 )

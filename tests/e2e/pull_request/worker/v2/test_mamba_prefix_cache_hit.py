@@ -26,7 +26,7 @@ These tests pin the resolved block size and the resulting hit structure.
 If they fail after a KV-cache PR, update the golden values AND document the
 prefix-cache hit-rate impact in your PR description.
 
-Run `pytest -sv tests/e2e/pull_request/two_card/model_runner_v2/test_mamba_prefix_cache_hit.py`.
+Run `pytest -sv tests/e2e/pull_request/worker/v2/test_mamba_prefix_cache_hit.py`.
 """
 
 import os

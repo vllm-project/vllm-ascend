@@ -23,7 +23,7 @@ from unittest.mock import patch
 import pytest
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
-from tests.e2e.pull_request.four_card.context_parallel.test_accuracy_v2 import (
+from tests.e2e.pull_request.attention.context_parallel.test_accuracy_v2 import (
     MAX_NUM_SEQS,
     InferenceCase,
 )

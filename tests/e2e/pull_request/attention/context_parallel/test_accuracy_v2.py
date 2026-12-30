@@ -16,7 +16,7 @@
 #
 """Model Runner V2 context-parallel accuracy and feature guards.
 
-Run `pytest tests/e2e/pull_request/four_card/context_parallel/test_accuracy_v2.py`.
+Run `pytest tests/e2e/pull_request/attention/context_parallel/test_accuracy_v2.py`.
 """
 
 import os

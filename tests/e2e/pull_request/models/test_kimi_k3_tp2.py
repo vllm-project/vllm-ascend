@@ -6,8 +6,8 @@ import pytest
 from vllm.v1.metrics.reader import Counter
 
 from tests.e2e.conftest import VllmRunner
-from tests.e2e.pull_request.four_card import test_kimi_k3 as k3
-from tests.e2e.pull_request.four_card.test_kimi_k3 import (
+from tests.e2e.pull_request.models import test_kimi_k3 as k3
+from tests.e2e.pull_request.models.test_kimi_k3 import (
     MAX_MODEL_LEN,
     OUTPUT_TOKENS,
     PREFIX_CACHE_MODEL_LEN,

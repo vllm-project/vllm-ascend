@@ -203,7 +203,7 @@ MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES = int(
 )
 # The A2 store legs need the same three transport knobs the repo's only
 # validated RoCE Store path uses
-# (tests/e2e/pull_request/four_card/test_ec_mooncake_cross_encoder_store.py):
+# (tests/e2e/pull_request/distributed/ec_transfer/test_ec_mooncake_cross_encoder_store.py):
 # pin the Store engine to device RoCE, disable the PCIe intra-server path and
 # select RoCE direct mode. Without the explicit descriptor HIXL derives its
 # endpoint list from the visible devices (AutoGenEndpointList) and reports

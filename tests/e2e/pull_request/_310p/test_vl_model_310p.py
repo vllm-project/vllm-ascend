@@ -15,16 +15,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
-import os
-import sys
-
 from tests.e2e.conftest import wait_until_npu_memory_free
-
-current_dir = os.path.dirname(os.path.abspath(__file__))
-full_dir = os.path.dirname(os.path.dirname(current_dir))
-sys.path.insert(0, full_dir)
-
-# ruff: noqa: E402
 from tests.e2e.pull_request.utils_310p import run_vl_model_test
 
 

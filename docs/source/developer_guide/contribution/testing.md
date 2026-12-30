@@ -5,7 +5,7 @@ Where a test lives decides when CI runs it and on which hardware. Put a new test
 | Kind | Directory | Runs on | Runs when |
 | --- | --- | --- | --- |
 | Unit test | `tests/ut/` | CPU | On every pull request. The recommended tests, or the whole suite when build inputs change. |
-| PR E2E test | `tests/e2e/pull_request/<cards>/` | NPU runners: A2, A3, A5, 310P | When the pull request has a test label, or when you comment `/ci e2e`. |
+| PR E2E test | `tests/e2e/pull_request/<module>/` | NPU runners: A2, A3, A5, 310P | When the pull request has a test label, or when you comment `/ci e2e`. |
 | Nightly test | `tests/e2e/nightly/` and `tests/SIT/` | NPU machines and multi-node clusters | Nightly and weekly schedules, or when you comment `/ci nightly`. |
 
 You cannot run an E2E test without an NPU. When you have no hardware, run the unit tests, state in the pull request which E2E tests should cover the change, and let CI produce the hardware evidence. A CPU mock does not establish NPU correctness.
@@ -64,11 +64,8 @@ The PR E2E tests are the files under `tests/e2e/pull_request/`. Run them with `p
 
     ```bash
     cd /vllm-workspace/vllm-ascend/
-    # Run all tests in a feature directory
-    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/attention/
-
     # Run a certain test script
-    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/worker/v2/test_qwen3_0_6B_basic.py
+    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/attention/test_mla_precision.py
 
     # Run a certain case in test script
     VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/worker/v2/test_qwen3_0_6B_basic.py::test_qwen3_dense_graph_mode
@@ -78,9 +75,6 @@ The PR E2E tests are the files under `tests/e2e/pull_request/`. Run them with `p
 
     ```bash
     cd /vllm-workspace/vllm-ascend/
-    # Run all tests in a feature directory
-    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/distributed/
-
     # Run a certain test script
     VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/distributed/eplb/test_qwen3_moe_eplb.py
 
@@ -88,7 +82,12 @@ The PR E2E tests are the files under `tests/e2e/pull_request/`. Run them with `p
     VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/distributed/eplb/test_qwen3_moe_eplb.py::test_qwen3_moe_w8a8_distributed_tp2_ep_eplb
     ```
 
-For an offline inference example, see [`test_qwen3_0_6B_basic.py`](https://github.com/vllm-project/vllm-ascend/blob/main/tests/e2e/pull_request/worker/v2/test_qwen3_0_6B_basic.py).
+A feature directory can mix single-card and multi-card tests: routing is per
+file, declared in `.github/workflows/configs/e2e_runners.yaml`. Running a whole
+directory on one host only works when every file in it matches that host's
+card count, so prefer explicit files or check the manifest first.
+
+For an offline inference example, see `tests/e2e/pull_request/worker/v2/test_qwen3_0_6B_basic.py`.
 
 PR CI does not schedule the operator tests under `tests/e2e/pull_request/ops/`. Run them manually on the required hardware.
 
@@ -118,11 +117,11 @@ and name it `test_*.py`. CI picks it up from the test tree.
 
 Then register it in the CI metadata, in the same pull request:
 
-- **Every new file under `tests/e2e/pull_request/`** needs a routing entry in
-  [`.github/workflows/scripts/e2e_runners.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/e2e_runners.yaml), mapping the
-  file path to a logical partition such as `a2-1`, `a3-2`, `a3-4`, `a5-1`,
-  `a5-2`, `a5-4`, `310p-1`, `310p-2` or `310p-4`. Without the entry the `select-tests` job fails its configuration check.
-- **Every new file under `tests/e2e/pull_request/`** also needs one line under `estimated_times:` (files under `unscheduled:` and the `a3-2-ops` partition are exempt) (files under `unscheduled:` and the `a3-2-ops` partition are exempt) in [`.github/workflows/configs/estimated_times.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/configs/estimated_times.yaml). The value is the run time in seconds. A rough estimate is enough: CI divides the tests of each runner into balanced groups by this value, and a daily workflow replaces it with the measured time. A PR E2E test file without an entry fails the configuration check in the `select-tests` job.
+- **Every new test file under `tests/e2e/pull_request/`** must be listed in the
+  matching partition block of `.github/workflows/configs/e2e_runners.yaml`,
+  such as `a2-1`, `a3-2`, `a3-2-gemma4`, `a3-2-ops`, `a3-4`, `a5-1`, `a5-2`,
+  `a5-4`, `310p-1`, `310p-2` or `310p-4`. Without an entry (or with the file listed in two blocks) the `select-tests` job fails its configuration check.
+- **Every new test file under `tests/e2e/pull_request/`** also needs one line under `estimated_times:` (the `a3-2-ops` operator partition is exempt) in [`.github/workflows/configs/estimated_times.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/configs/estimated_times.yaml). The value is the run time in seconds. A rough estimate is enough: CI divides the tests of each runner into balanced groups by this value, and a daily workflow replaces it with the measured time. A PR E2E test file without an entry fails the configuration check in the `select-tests` job.
 - **A test that runs only on A5 (Ascend 950)** declares the [A5 partition](./ci.md#which-runner-a-test-runs-on) matching its card count (`a5-1`, `a5-2` or `a5-4`) in the manifest. To also include it in the curated A5 suite, append its file path to `curated_tests.a5` in [`.github/workflows/configs/test_config.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/configs/test_config.yaml).
 - Do not add entries for files under `tests/ut/`. They run on CPU and are not divided by time.
 - Leave the entries of other test files alone. The daily workflow owns their measured values.
@@ -138,7 +137,7 @@ python3 .github/workflows/scripts/select_tests.py --all-tests
 ```
 
 The partition-to-runner mapping is listed in
-[Run E2E tests on a PR](./e2e_ci_test.md#test-path-reference).
+[Run E2E tests on a PR](./e2e_ci_test.md#runner-routing).
 
 ### Use a reduced-layer model
 

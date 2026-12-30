@@ -1,6 +1,7 @@
 # How to use this script: in vllm-ascend directory
 # python .github/workflows/scripts/coverage.py
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -28,7 +29,7 @@ with open(TEST_CONFIG) as f:
     meta = yaml.safe_load(f) or {}
 with open(ESTIMATED_TIMES) as f:
     _et_meta = yaml.safe_load(f) or {}
-with open(".github/workflows/scripts/e2e_runners.yaml") as f:
+with open(".github/workflows/configs/e2e_runners.yaml") as f:
     _rn_meta = yaml.safe_load(f) or {}
 
 
@@ -56,12 +57,21 @@ broken = sorted(p for p in _configured_paths if not Path(pytest_node_file_path(p
 # ============================================================
 _et = dict(_et_meta.get("estimated_times", {}) or {})
 _part = dict(meta.get("partition", {}) or {})
-_runners = {str(k).replace("\\", "/"): str(v) for k, v in (_rn_meta.get("e2e_runners", {}) or {}).items()}
+_runners: dict[str, str] = {}
+_duplicate_manifest: list[str] = []
+for _part_key, _paths in (_rn_meta.get("e2e_runners", {}) or {}).items():
+    for _p in _paths or []:
+        _key = str(_p).replace("\\", "/")
+        if _key in _runners:
+            _duplicate_manifest.append(_key)
+        _runners[_key] = str(_part_key)
 _unscheduled = {str(p).replace("\\", "/") for p in (_rn_meta.get("unscheduled", []) or [])}
 
 # Expand all E2E / UT test files in the repo (file-level). All UTs run on CPU.
 e2e_files = {f.as_posix() for f in Path("tests/e2e/pull_request").rglob("test_*.py")}
 cpu_ut_files = {f.as_posix() for f in Path("tests/ut").rglob("test_*.py")}
+npu_ut_files: set[str] = set()
+npu_ut_files: set[str] = set()
 
 # Estimate-exempt: manual-only files registered under ``unscheduled:`` (the
 # operator tree staged by upstream #28292) plus the packed a3-2-ops operator
@@ -111,6 +121,14 @@ for _key, _val in _part.items():
 
 for key in sorted(actual_runner_keys - _part.keys()):
     part_errors.append(f"Referenced partition {key!r}: missing configuration")
+
+with open(".github/workflows/configs/runner_label.json") as _f:
+    _runner_labels = json.load(_f)
+_cpu_labels = {lab for lab, info in _runner_labels.items() if info.get("chip") == "cpu"}
+for key in sorted(actual_runner_keys):
+    _cfg = _part.get(key)
+    if isinstance(_cfg, dict) and _cfg.get("runner_label") in _cpu_labels:
+        part_errors.append(f"Partition {key!r}: E2E tests must not route to a CPU runner")
 
 for key, val in sorted(_part.items()):
     if not isinstance(val, dict):
@@ -245,8 +263,7 @@ errors = [
         for p in cpu_ut_leaked
     ),
     *(
-        f"e2e_runners.yaml: {err}. "
-        "Fix: add or remove the manifest entry in .github/workflows/scripts/e2e_runners.yaml."
+        f"e2e_runners.yaml: {err}. Fix: add or remove the manifest entry in .github/workflows/configs/e2e_runners.yaml."
         for err in manifest_errors
     ),
     *(f"partition in {TEST_CONFIG}: {err}. Fix: update the partition key in {TEST_CONFIG}." for err in part_errors),

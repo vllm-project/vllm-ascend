@@ -21,7 +21,7 @@ It validates, on real Ascend hardware, that the ``destroy()`` path of
 
 The two ranks run in spawned processes, so the test needs two NPU devices::
 
-    pytest -sv tests/e2e/pull_request/two_card/test_group_coordinator_destroy_npu.py
+    pytest -sv tests/e2e/pull_request/distributed/test_group_coordinator_destroy_npu.py
 """
 
 from __future__ import annotations

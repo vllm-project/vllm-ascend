@@ -313,7 +313,7 @@ The PR integration test replays a graph across the 65,536-entry boundary.
 
 ```bash
 pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hisparse.py -k urma
-pytest -sv tests/e2e/pull_request/one_card/test_hisparse_integration.py -k urma_triton_descriptors
+pytest -sv tests/e2e/pull_request/hisparse/test_hisparse_integration.py -k urma_triton_descriptors
 ```
 
 The operator suite covers compact and masked refill, page gaps, padding, changing

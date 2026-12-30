@@ -23,7 +23,7 @@ import torch
 from vllm import SamplingParams
 
 from tests.e2e.conftest import VllmRunner
-from tests.e2e.pull_request.four_card.test_glm5_3_flash import (
+from tests.e2e.pull_request.models.test_glm5_3_flash import (
     LOADER,
     NUM_LAYERS,
     NUM_MTP_LAYERS,

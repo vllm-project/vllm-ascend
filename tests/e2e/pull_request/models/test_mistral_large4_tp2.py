@@ -12,7 +12,7 @@ import pytest
 from vllm.config import VllmConfig
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
-from tests.e2e.pull_request.one_card.test_mistral_large4 import (
+from tests.e2e.pull_request.models.test_mistral_large4 import (
     CONFIG,
     SHARING_LAYERS,
     MistralLarge4Worker,

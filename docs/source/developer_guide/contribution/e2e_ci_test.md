@@ -57,19 +57,24 @@ The PR author, or any user with triage permission or above (`triage`, `write`,
 repository, can post the `/ci e2e` command. Anyone else gets a bot error reply
 and must ask someone authorized to post it.
 
+## Runner routing
+
 The workflow routes each test file to the correct hardware runner via the
-per-file manifest
-`.github/workflows/scripts/e2e_runners.yaml`.
-Each entry maps a test file to a logical partition, which selects an exact
-runner label from `runner_label.json`:
+manifest
+`.github/workflows/configs/e2e_runners.yaml`.
+Each partition block lists the test files routed to it, and the partition
+selects an exact runner label from `runner_label.json`:
 
 | Partition | Hardware | Runner |
 |---|---|---|
 | `a3-2` | A3 NPU x2 (560T) | `linux-aarch64-a3-800i-2` |
 | `a3-4` | A3 NPU x4 (560T) | `linux-aarch64-a3-800i-4` |
-| `a3-2-ops` | A3 NPU x2 (generic pool, operator tests) | `linux-aarch64-a3-2` |
-| `a2-1` | A2 NPU x1 (B1/B3 mixed pool) | `linux-aarch64-a2b1b3-1-hk-001` |
-| `a5-4` | A5 NPU x4 | `linux-aarch64-a5-fed-4` |
+| `a3-2-gemma4` | A3 NPU x2 (560T, Gemma 4 isolation) | `linux-aarch64-a3-800i-2` |
+| `a3-2-ops` | A3 NPU x2 (generic pool, operator tests; also A5 x1 via `also: a5-1`) | `linux-aarch64-a3-2` |
+| `a2-1` | A2 NPU x1 | `linux-aarch64-a2-1` |
+| `a5-1` | A5 NPU x1 | `linux-a5-1` |
+| `a5-2` | A5 NPU x2 | `linux-a5-2` |
+| `a5-4` | A5 NPU x4 | `linux-a5-4` |
 | `310p-1` | Ascend 310P x1 | `linux-aarch64-310p-1` |
 | `310p-2` | Ascend 310P x2 | `linux-aarch64-310p-2` |
 | `310p-4` | Ascend 310P x4 | `linux-aarch64-310p-4` |
@@ -98,8 +103,8 @@ suffix; their runner is declared in the manifest like every other test:
 tests/e2e/pull_request/_310p/            # 310P tests (x1 / x2 / x4 per manifest)
 ```
 
-Which runner a given path runs on is declared in the per-file manifest
-`.github/workflows/scripts/e2e_runners.yaml`. The canonical routing table lives in
+Which runner a given path runs on is declared in the runner manifest
+`.github/workflows/configs/e2e_runners.yaml`. The canonical routing table lives in
 [Which runner a test runs on](./ci.md#which-runner-a-test-runs-on).
 
 ## Comparison with PR-Selected Tests
@@ -122,13 +127,13 @@ Run a single-card test:
 Run a two-card test:
 
 ```text
-/ci e2e tests/e2e/pull_request/distributed/test_data_parallel_tp2.py
+/ci e2e tests/e2e/pull_request/distributed/eplb/test_qwen3_moe_eplb.py
 ```
 
 Run tests across multiple hardware categories in one comment:
 
 ```text
-/ci e2e tests/e2e/pull_request/attention/test_mla_precision.py tests/e2e/pull_request/distributed/test_data_parallel_tp2.py
+/ci e2e tests/e2e/pull_request/distributed/eplb/test_qwen3_moe_eplb.py tests/e2e/pull_request/quantization/test_w8a16_fp8_moe_a5.py
 ```
 
 Re-trigger after fixing an issue: pushing a new commit does not start CI by itself.
@@ -147,8 +152,9 @@ latest commit.
 **Tests ran on the wrong hardware.**
 
 - Check that the path points to an existing test file under `tests/e2e/pull_request/`.
-  Every test file must have an entry in `.github/workflows/scripts/e2e_runners.yaml`;
-  files without a manifest entry are rejected. If no path remains after filtering,
+  Every `test_*.py` must have an entry in `.github/workflows/configs/e2e_runners.yaml`;
+  an unregistered `test_*.py` fails the configuration check at startup. Only non-test
+  paths are skipped with a warning; if no path remains after filtering,
   the run fails with `No valid test paths matched`.
 
 **The `parse-comment` job skipped with a permission error.**

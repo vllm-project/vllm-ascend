@@ -9,7 +9,7 @@ from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.selector import get_attn_backend
 
-from tests.e2e.pull_request.one_card.attention_utils import (
+from tests.e2e.pull_request.attention.attention_utils import (
     BatchSpec,
     create_and_prepopulate_kv_cache,
     create_common_attn_metadata,

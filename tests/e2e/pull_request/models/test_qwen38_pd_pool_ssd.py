@@ -22,7 +22,7 @@ READ-BACK instead of an armed-but-idle SSD tier:
 
 Platform caveat: the SSD medium read-back has a documented gap on some
 mooncake/driver stacks (forced eviction -> R2 reads 0 reused tokens; see the
-tier-sizing notes in ``one_card/kv_pool/kv_pool_helpers.py``). This case gates
+tier-sizing notes in ``distributed/kv_transfer/kv_pool/kv_pool_helpers.py``). This case gates
 on the installed mooncake exposing SSD offload AND ExistOptions prefetch and
 skips cleanly otherwise; on a supporting build it exercises the real
 write + read-back and surfaces the gap if it is present on this platform.

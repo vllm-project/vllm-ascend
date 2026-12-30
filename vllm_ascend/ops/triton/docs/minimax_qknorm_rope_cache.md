@@ -184,5 +184,8 @@ pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_minimax_union_pr
 pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_fp8.py
 ```
 
-The same FP8-query tests are exposed to A5 PR CI through
-`tests/e2e/pull_request/one_card/test_minimax_qknorm_rope_cache_fp8_a5.py`.
+The same FP8-query cases are listed in PR CI through
+`tests/e2e/pull_request/attention/test_minimax_qknorm_rope_cache.py`, but that
+file routes to the A2 `a2-1` partition, where the FP8 cases skip (they require
+A5); A5 FP8 coverage runs in the nightly
+`test_minimax_qknorm_rope_cache_fp8.py` suite.

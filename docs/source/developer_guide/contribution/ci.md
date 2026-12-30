@@ -60,7 +60,7 @@ Adding any other label — for example the `documentation` and `module:*` labels
 With `ready-precise` or no label, CI selects tests in two steps:
 
 1. The `lb-actions/precision-test` plugin recommends the tests that cover the changed lines, using the coverage mapping built from earlier runs. If a changed line has no mapping, it falls back to the enclosing function and then to the file.
-2. `select_tests.py` routes each recommended test to a runner by its path and splits the tests of each runner into balanced groups, using the estimated run time of each test.
+2. `select_tests.py` routes each recommended test to the runner declared by its block in `e2e_runners.yaml` and splits the tests of each runner into balanced groups, using the estimated run time of each test.
 
 The selected unit tests run in `unit-test`. The selected E2E tests run only when a label asks for them.
 
@@ -70,7 +70,7 @@ Test files that the pull request adds or changes are always selected, even befor
 
 ## Which runner a test runs on
 
-Each test file declares the runner it needs in the per-file manifest [`e2e_runners.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/e2e_runners.yaml). The manifest maps the test file path to a logical partition such as `a2-1`, `a3-2`, `a3-2-ops`, `a3-4`, `a5-1`, `a5-2`, `a5-4`, `310p-1`, `310p-2` or `310p-4`. `select_tests.py` rejects a PR E2E test file that has no manifest entry, and `coverage.py` flags entries for files that no longer exist.
+Each test file declares the runner it needs in the manifest `.github/workflows/configs/e2e_runners.yaml`. The manifest groups test files into partition blocks such as `a2-1`, `a3-2`, `a3-2-gemma4`, `a3-2-ops`, `a3-4`, `a5-1`, `a5-2`, `a5-4`, `310p-1`, `310p-2`, `310p-4`; a file's block is its logical partition. `select_tests.py` rejects a PR E2E test file that is missing from the manifest or listed in two blocks, and `coverage.py` flags entries for files that no longer exist.
 
 The `partition` section of [`test_config.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/configs/test_config.yaml) maps each partition to the exact runner label and says how many balanced groups it is split into.
 
@@ -78,6 +78,7 @@ The `partition` section of [`test_config.yaml`](https://github.com/vllm-project/
 | --- | --- |
 | `a2-1` | A2, one card |
 | `a3-2` | A3, two cards |
+| `a3-2-gemma4` | A3, two cards (Gemma 4 isolation) |
 | `a3-2-ops` | Generic A3, two cards (operator tests), plus `also: a5-1` |
 | `a3-4` | A3, four cards |
 | `a5-1` | A5, one card |
@@ -87,9 +88,7 @@ The `partition` section of [`test_config.yaml`](https://github.com/vllm-project/
 
 Unit tests do not go through this mapping: every file under `tests/ut/` is collected into one group that runs in the `unit-test` job on a CPU runner.
 
-`a3-2-ops` keeps single-card operator tests together in one group. For device runs without coverage, the runner distributes the selected tests across both cards and runs one pytest process per card. The `also: a5-1` entry of the `a3-2-ops` partition in `test_config.yaml` schedules the same selected files on the single-card A5 runner `linux-a5-1`, and they run there as one pytest batch. When partitioning by time, the selector uses the per-file value from `estimated_times.yaml` first (also for `::nodeid` selections) and falls back to 45 seconds for operator files without an estimate. New PR E2E files still need an estimated-time entry.
-
-`tests/e2e/pull_request/eight_card/` holds no test files and has no manifest entries. A test placed there is not selected. With `/ci e2e` it is skipped with a warning, and the run fails with `No valid test paths matched` when nothing else is left. Do not place a test there.
+`a3-2-ops` keeps single-card operator tests together in one group. For device runs without coverage, the runner distributes the selected tests across both cards and runs one pytest process per card. The `also: a5-1` entry of the `a3-2-ops` partition in `test_config.yaml` schedules the same selected files on the single-card A5 runner `linux-a5-1`, and they run there as one pytest batch. When partitioning by time, the selector uses the per-file value from `estimated_times.yaml` first (also for `::nodeid` selections) and falls back to 45 seconds for operator files without an estimate. New PR E2E files still need an estimated-time entry, except the `a3-2-ops` operator partition.
 
 To see where a test is routed without opening a pull request:
 

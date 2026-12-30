@@ -14,7 +14,6 @@ import json
 import os
 from contextlib import ExitStack, contextmanager
 from functools import partial
-from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -25,6 +24,7 @@ from vllm.model_executor.model_loader import register_model_loader
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.utils.network_utils import get_open_port
 
+from tests.e2e.assets import ASSETS_ROOT
 from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager
 from tests.e2e.conftest import VllmRunner
@@ -84,7 +84,7 @@ def _build_memcache_pool_config() -> MemcacheKVPoolConfig:
 
 
 def _write_model(destination):
-    assets = Path(__file__).with_name("glm53flash_assets")
+    assets = ASSETS_ROOT / "glm53flash"
     text_config = json.loads((assets / "config.json").read_text())
     text_config["num_nextn_predict_layers"] = NUM_MTP_LAYERS
     wrapper = json.loads((assets / "multimodal.json").read_text())

@@ -34,13 +34,14 @@ def test_a5_suite_uses_smallest_registered_runners(tmp_path, monkeypatch):
         for group in json.loads(written["test_groups"])
         for path in group["tests"].split()
     }
-    assert "tests/e2e/pull_request/one_card/aclgraph/test_qsa_v_scale_reload_a5.py" in routes
-    pool = "tests/e2e/pull_request/four_card_a5/pool/test_qwen38_27b_w8a8_mxfp8_pool.py"
-    assert routes.pop(pool) == ("linux-a5-1", "a5", 1)
-    cards = {"one_card": 1, "two_card": 2, "four_card": 4, "four_card_a5": 4}
-    for path, runner in routes.items():
-        count = cards[path.removeprefix("tests/e2e/pull_request/").split("/", 1)[0]]
-        assert runner == (f"linux-a5-{count}", "a5", count), path
+    assert "tests/e2e/pull_request/compilation/test_qsa_v_scale_reload_a5.py" in routes
+    pool = "tests/e2e/pull_request/distributed/kv_transfer/kv_pool/test_qwen38_27b_w8a8_mxfp8_pool.py"
+    assert routes[pool] == ("linux-a5-1", "a5", 1)
+    cards = {"a5-1": 1, "a5-2": 2, "a5-4": 4}
+    for group in json.loads(written["test_groups"]):
+        count = cards[group["partition_name"]]
+        for path in group["tests"].split():
+            assert routes[path] == (f"linux-a5-{count}", "a5", count), path
 
 
 class TestAssertOutputSafe:
@@ -124,7 +125,9 @@ def test_selected_ops_file_also_runs_on_a5_single_card():
     assert ops_target in by_partition["a3-2-ops"]["tests"].split()
     assert ops_target in by_partition["a5-1"]["tests"].split()
 
-    other = _selection_groups(["--explicit-e2e-tests", "tests/e2e/pull_request/one_card/test_linear_quantization.py"])
+    other = _selection_groups(
+        ["--explicit-e2e-tests", "tests/e2e/pull_request/quantization/test_linear_quantization.py"]
+    )
     assert all(group["partition_name"] != "a5-1" for group in other)
 
     overridden = _selection_groups(
@@ -145,7 +148,7 @@ class TestManifestCompletenessGuard:
     def _write_manifest(root, entries):
         manifest = root / ".github" / "workflows" / "configs" / "e2e_runners.yaml"
         manifest.parent.mkdir(parents=True, exist_ok=True)
-        lines = ["e2e_runners:"] + [f"  {e}: a2-1" for e in entries]
+        lines = ["e2e_runners:", "  a2-1:"] + [f"    - {e}" for e in entries]
         manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return manifest
 
@@ -192,3 +195,38 @@ class TestManifestCompletenessGuard:
         monkeypatch.setattr(select_tests, "_E2E_RUNNERS", {})
         select_tests._load_e2e_runners(manifest)
         select_tests._check_manifest_completeness(manifest)
+
+
+class TestLoadE2eRunners:
+    def test_expands_partition_blocks_into_path_lookup(self, tmp_path):
+        manifest = tmp_path / "e2e_runners.yaml"
+        manifest.write_text(
+            "e2e_runners:\n"
+            "  a2-1:\n"
+            "    - tests/e2e/pull_request/ops/test_a.py\n"
+            "  a3-4:\n"
+            "    - tests/e2e/pull_request/ops/test_b.py\n"
+            "    - tests/e2e/pull_request/ops/test_c.py\n",
+            encoding="utf-8",
+        )
+        select_tests._load_e2e_runners(manifest)
+        assert select_tests._E2E_RUNNERS == {
+            "tests/e2e/pull_request/ops/test_a.py": "a2-1",
+            "tests/e2e/pull_request/ops/test_b.py": "a3-4",
+            "tests/e2e/pull_request/ops/test_c.py": "a3-4",
+        }
+
+    def test_rejects_file_listed_in_two_blocks(self, tmp_path):
+        # A plain path->partition mapping silently overwrote duplicate YAML
+        # keys; the grouped format must reject a file routed twice instead.
+        manifest = tmp_path / "e2e_runners.yaml"
+        manifest.write_text(
+            "e2e_runners:\n"
+            "  a2-1:\n"
+            "    - tests/e2e/pull_request/ops/test_a.py\n"
+            "  a3-4:\n"
+            "    - tests/e2e/pull_request/ops/test_a.py\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="more than one partition block"):
+            select_tests._load_e2e_runners(manifest)

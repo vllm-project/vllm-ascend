@@ -104,7 +104,7 @@ precision-test plugin ──► recommended pytest targets
                                          │
                               select_tests.py --test-list-file
                                          │
-                            e2e_runners.yaml per-file routing
+                            e2e_runners.yaml partition routing
                                          │
                               logical partition
                                          │
@@ -122,15 +122,15 @@ precision-test plugin ──► recommended pytest targets
 | `lb-actions/precision-test` | Recommends tests from coverage data and the PR diff |
 | `.github/workflows/scripts/select_tests.py` | Routes test targets to runners and emits the matrix |
 | `.github/workflows/configs/test_config.yaml` | Routing metadata: curated suites, skip list, partitions |
-| `.github/workflows/scripts/e2e_runners.yaml` | Per-file e2e runner manifest (test path → logical partition) |
+| `.github/workflows/configs/e2e_runners.yaml` | E2E runner manifest (logical partition → test file list) |
 | `.github/workflows/configs/estimated_times.yaml` | Per-file estimated seconds for load-balanced partitioning |
 | `.github/workflows/configs/runner_label.json` | Defines runner labels, chip types, NPU count, and image tags |
 
-`e2e_runners.yaml` maps every e2e test file to a logical partition such as
+`e2e_runners.yaml` groups every e2e test file into partition blocks such as
 `a3-2` or `a3-4`. The e2e tree mirrors the `vllm_ascend/` source layout, so
-the runner (chip type + card count) is declared per file in the manifest
-instead of being derived from the path. An optional `also` field on a
-partition copies its selected files onto one or more extra partitions after
+the runner (chip type + card count) is declared by the block a file is
+listed in instead of being derived from the path. An optional `also` field on a
+`partition` entry in `test_config.yaml` copies its selected files onto one or more extra partitions after
 skip filtering and the global dedup pass, so the same files can run on a
 second runner. After selection, skip filtering, and containment-aware
 deduplication, each entry in `partition` selects an exact key from
@@ -169,11 +169,11 @@ branch's pinned `.github/vllm-main-verified.commit` for the static checks
 | `skip_tests` | Test files removed from any selection after scanning |
 | `partition` | Logical partition → runner label + load-balanced group count |
 
-`e2e_runners.yaml` holds the per-file e2e runner assignment and
+`e2e_runners.yaml` holds the e2e runner assignment grouped by partition and
 `estimated_times.yaml` holds per-file estimated seconds for load-balanced
 partitioning. The selector uses that estimate first, including for selected
-pytest node IDs, and falls back to 45 seconds for operator files under
-`two_card/ops/` without an estimate. New PR E2E files still need an entry.
+pytest node IDs, and falls back to 45 seconds for operator files in the
+`a3-2-ops` partition without an estimate. New PR E2E files still need an entry, except the `a3-2-ops` operator partition.
 They are separate files so routing- and timing-only PRs do not trigger the
 full suite; changes to `test_config.yaml` still do.
 
@@ -187,13 +187,14 @@ No decorator is needed. Every file under `tests/ut/` runs on the CPU runner: `te
 
 All E2E tests run on NPU. The e2e tree under `tests/e2e/pull_request/`
 mirrors the `vllm_ascend/` source layout; the runner for each test file is
-declared in `.github/workflows/scripts/e2e_runners.yaml`:
+declared in `.github/workflows/configs/e2e_runners.yaml`:
 
 | Partition | Runner |
 |-----------|--------|
 | `a2-1` | A2 NPU x1 |
 | `a3-2` | A3 NPU x2 |
-| `a3-2-ops` | Generic A3 NPU x2 (operator tests under `two_card/ops/`, one group), plus A5 NPU x1 (`also: a5-1`) |
+| `a3-2-gemma4` | A3 NPU x2 (560T, Gemma 4 isolation) |
+| `a3-2-ops` | Generic A3 NPU x2 (single-card operator tests, one group), plus A5 NPU x1 (`also: a5-1`) |
 | `a3-4` | A3 NPU x4 |
 | `a5-1` | A5 NPU x1 |
 | `a5-2` | A5 NPU x2 |
@@ -202,9 +203,9 @@ declared in `.github/workflows/scripts/e2e_runners.yaml`:
 | `310p-2` | 310P NPU x2 |
 | `310p-4` | 310P NPU x4 |
 
-Every file under `tests/e2e/pull_request/` needs a manifest entry; the
-`select-tests` job fails when a PR E2E test file has none, and `coverage.py`
-flags stale entries. The rendered documentation keeps the user-facing copy of
+Every test file under `tests/e2e/pull_request/` must appear in exactly one
+manifest partition block; the `select-tests` job fails when a PR E2E test
+file is unlisted or listed twice, and `coverage.py` flags stale entries. The rendered documentation keeps the user-facing copy of
 the routing rules in `docs/source/developer_guide/contribution/ci.md`.
 
 ## Adding a New UT Test
@@ -220,15 +221,17 @@ No configuration change is needed: the precision-testing recommendation and `--a
    `vllm_ascend/attention/`. 310P-specific tests keep the `_310p/` directory
    and the `_310p` filename suffix.
 
-2. Register the file in `.github/workflows/scripts/e2e_runners.yaml` with the
-   partition matching the runner it needs (chip type + card count), and add
-   one line for the file under `estimated_times:` in `estimated_times.yaml`.
+2. Append the file to the partition block matching the runner it needs
+   (chip type + card count) in `.github/workflows/configs/e2e_runners.yaml`,
+   and add one line for the file under `estimated_times:` in `estimated_times.yaml`.
    A rough estimate in seconds is enough. `select_tests.py` fails if a test
-   file has no manifest entry, and `coverage.py` flags stale entries.
+   file is missing from the manifest or listed in two blocks, and
+   `coverage.py` flags stale entries.
 
-3. For a test that runs only on A5, use the [A5 partition](../docs/source/developer_guide/contribution/ci.md#which-runner-a-test-runs-on)
-   matching its card count (`a5-1`, `a5-2` or `a5-4`) in the manifest, and
-   append the file to `curated_tests.a5` in `test_config.yaml`.
+3. For a test that runs only on A5, list it under the [A5 partition](../docs/source/developer_guide/contribution/ci.md#which-runner-a-test-runs-on)
+   block matching its card count (`a5-1`, `a5-2` or `a5-4`) in the manifest;
+   to also include it in the curated A5 suite, append the file to
+   `curated_tests.a5` in `test_config.yaml`.
 
 ## Adding a Curated Suite
 

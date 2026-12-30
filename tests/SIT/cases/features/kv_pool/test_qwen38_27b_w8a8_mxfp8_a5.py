@@ -43,7 +43,7 @@ from tests.e2e.pull_request.kv_pool_watch import (
     run_pool_hit_sequence,
     snapshot_metrics,
 )
-from tests.e2e.pull_request.one_card.model_runner_v2.utils import calculate_acceptance_per_pos
+from tests.e2e.pull_request.worker.v2.utils import calculate_acceptance_per_pos
 
 MODEL = "Eco-Tech/Qwen3.8-27B-w8a8-mxfp8"
 # The A5 TP1 checkpoint reports hash/LCM granularity 896; revalidate this

@@ -18,7 +18,7 @@
 #
 """Compare the short outputs of HF and vLLM when using greedy sampling.
 
-Run `pytest tests/e2e/pull_request/four_card/spec_decode/test_mtp_step3p5.py`.
+Run `pytest tests/e2e/pull_request/worker/v2/spec_decode/test_mtp_step3p5.py`.
 """
 
 import os
