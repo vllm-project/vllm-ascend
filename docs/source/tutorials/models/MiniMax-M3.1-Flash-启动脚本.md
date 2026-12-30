@@ -42,7 +42,7 @@ mkdir -p "$LOG_DIR"
 
 ## 2. P 服务
 
-在 P 节点执行。普通 case 的 `P_PP_MIN_TOKENS=0`。P-4K 设置为 `6144`。
+在 P 节点执行。
 
 ```bash
 export VLLM_HOST_IP="$P_IP"
@@ -56,9 +56,9 @@ export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_USE_FASTOKENS=1
 export VLLM_PP_LAYER_PARTITION=16,15,15,14
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-export P_PP_MIN_TOKENS=${P_PP_MIN_TOKENS:-0}
-export P_CHUNK=${P_CHUNK:-16384}
-export P_PARTITION=${P_PARTITION:-16,15,15,14}
+export P_PP_MIN_TOKENS=0
+export P_CHUNK=16384
+export P_PARTITION=16,15,15,14
 
 vllm serve "$MODEL_PATH" \
   --host "$P_IP" \
@@ -127,20 +127,11 @@ export VLLM_ASCEND_MSA_INDEX_A8C8=1
 export M31_DRAFT_KV=bfloat16
 export M31_INDEXER_CP=1
 export VLLM_USE_V2_MODEL_RUNNER=1
-export D_128K=${D_128K:-0}
-export D_SYNTHETIC=${D_SYNTHETIC:-0}
-
-if [[ "$D_128K" == 1 ]]; then
-  MAX_SEQS=16; MAX_BATCH=256; GPU_UTIL=0.97; CAPTURE=128
-else
-  MAX_SEQS=64; MAX_BATCH=1024; GPU_UTIL=0.94; CAPTURE=512
-fi
-
-if [[ "$D_SYNTHETIC" == 1 ]]; then
-  SPEC='{"method":"dspark","num_speculative_tokens":7,"kv_cache_dtype":"bfloat16","rejection_sample_method":"synthetic","synthetic_acceptance_length":4.67,"enforce_eager":false}'
-else
-  SPEC='{"method":"dspark","num_speculative_tokens":7,"kv_cache_dtype":"bfloat16","rejection_sample_method":"standard","enforce_eager":false}'
-fi
+MAX_SEQS=64
+MAX_BATCH=1024
+GPU_UTIL=0.94
+CAPTURE=512
+SPEC='{"method":"dspark","num_speculative_tokens":7,"kv_cache_dtype":"bfloat16","rejection_sample_method":"standard","enforce_eager":false}'
 
 EXTRA='{"eplb_config":{"mode":"dynamic","load_collection_phase":"all"},"enable_cpu_binding":true,"enable_shared_expert_dp":true,"weight_nz_mode":1,"enable_flashcomm1":true,"enable_fused_mc2":3,"multistream_overlap_shared_expert":false,"finegrained_tp_config":{"lmhead_tensor_parallel_size":4,"embedding_tensor_parallel_size":4}}'
 TOPOLOGY='{"use_ascend_direct":true,"use_layerwise":false,"prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"16,15,15,14"},"decode":{"dp_size":8,"tp_size":4,"pp_size":1}}'
@@ -225,10 +216,20 @@ http://$COORDINATOR_IP:19080
 
 ## 5. 特殊 case
 
-- P-4K：`P_PP_MIN_TOKENS=6144`，其他 P case 为 `0`。
-- D-128K：`D_128K=1`，使用 `max-num-seqs=16`、`max-num-batched-tokens=256`、显存利用率 `0.97`、图捕获上限 `128`。
-- 其他 D case：`max-num-seqs=64`、`max-num-batched-tokens=1024`、显存利用率 `0.94`、图捕获上限 `512`。
-- D 纯性能测量设置 `D_SYNTHETIC=1`，固定 7 个草稿和 `synthetic_acceptance_length=4.67`。完整 PD、业务验证和 Profiling 保持默认标准拒绝采样。
+启动前按下表替换对应脚本中的赋值。两台 D 节点使用相同配置。未列出的参数沿用默认值。
+
+| Case | 节点 | 替换内容 |
+|---|---|---|
+| P-4K | P | `export P_PP_MIN_TOKENS=6144` |
+| D-128K-30、D-128K-50 | D | `MAX_SEQS=16`、`MAX_BATCH=256`、`GPU_UTIL=0.97`、`CAPTURE=128` |
+
+所有纯 D 性能测试（含上述两个 128K case）还需将 D 脚本中的 `SPEC` 替换为以下配置，固定 7 个草稿和 4.67 的合成接受长度。
+
+```bash
+SPEC='{"method":"dspark","num_speculative_tokens":7,"kv_cache_dtype":"bfloat16","rejection_sample_method":"synthetic","synthetic_acceptance_length":4.67,"enforce_eager":false}'
+```
+
+PD 端到端测试、业务验证和 Profiling 使用第 3 节的默认标准拒绝采样配置。
 
 ## 6. TPS 目标
 

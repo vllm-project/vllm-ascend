@@ -36,7 +36,7 @@ warm90 使用相同的共享前缀和相同的 `cache_salt`。cold 使用新的 
 
 ### 2. 纯 D
 
-纯 D 也保持完整 P、D 和 Motor 在线。正式请求仍经 Motor 由 P 提供 KV，D 不使用本地前缀缓存。纯 D 性能测量将 D 的 `D_SYNTHETIC` 设为 `1`，固定 7 个草稿和合成采信长度 `4.67`。业务验证、PD 端到端和 Profiling 保持默认标准拒绝采样。
+纯 D 也保持完整 P、D 和 Motor 在线。正式请求仍经 Motor 由 P 提供 KV，D 不使用本地前缀缓存。纯 D 性能测量在 D 的 `--speculative-config` 中设置 `rejection_sample_method="synthetic"` 和 `synthetic_acceptance_length=4.67`，固定 7 个草稿和合成采信长度 `4.67`。业务验证、PD 端到端和 Profiling 保持默认标准拒绝采样。
 
 D 的并发必须先按实际 KV 容量计算，不能从 16 并发盲扫。
 
