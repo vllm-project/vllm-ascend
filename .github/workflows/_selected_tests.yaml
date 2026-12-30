@@ -195,6 +195,9 @@ jobs:
           # the base branch when it moved forward linearly: that is the "main
           # broke, main got fixed" case, where only the failed jobs re-execute
           # and the frozen base_sha would keep testing the broken snapshot.
+          # The matrix vllm input was resolved against the pinned snapshot, so
+          # keep that snapshot when the base changed the vLLM pin files: a
+          # newer base may require a different vLLM ref than the old input.
           # Cache keys embed a csrc source hash, not the base SHA, so a
           # refreshed rebase at worst costs a rebuild. If the csrc control
           # files themselves drifted, pairing would be unsafe, so demand a
@@ -210,15 +213,20 @@ jobs:
           elif [ "$RUN_ATTEMPT" != "1" ] && [ "$BASE_SHA" != "$FRESH_BASE_SHA" ]; then
             if git merge-base --is-ancestor "$BASE_SHA" "$FRESH_BASE_SHA"; then
               if ! git diff --quiet "$BASE_SHA" "$FRESH_BASE_SHA" -- \
+                .github/vllm-main-verified.commit \
+                .github/vllm-release-tag.commit; then
+                echo "::notice::rerun: vLLM pin files changed on $BASE_REF since the selection snapshot; keeping the pinned snapshot $BASE_SHA."
+              elif ! git diff --quiet "$BASE_SHA" "$FRESH_BASE_SHA" -- \
                 .github/workflows/_ensure_csrc_cache.yaml \
                 .github/workflows/_build_csrc_cache.yaml \
                 .github/workflows/configs/csrc_cache_targets.json \
                 .github/workflows/scripts/resolve_csrc_cache_targets.py; then
                 echo "::error::csrc cache control files changed on $BASE_REF since the first attempt; re-run all jobs or comment /run so selection and cache keys regenerate."
                 exit 1
+              else
+                echo "::notice::rerun: rebase target advanced $BASE_SHA -> $FRESH_BASE_SHA (latest $BASE_REF)."
+                BASE_SHA="$FRESH_BASE_SHA"
               fi
-              echo "::notice::rerun: rebase target advanced $BASE_SHA -> $FRESH_BASE_SHA (latest $BASE_REF)."
-              BASE_SHA="$FRESH_BASE_SHA"
             else
               echo "::warning::rerun: $BASE_REF diverged from the selection snapshot $BASE_SHA; keeping the pinned snapshot."
             fi
