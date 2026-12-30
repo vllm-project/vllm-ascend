@@ -345,6 +345,9 @@ class MooncakePushConnector(MooncakeBaseConnector):
 
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         super().bind_kv_cache_manager(kv_cache_manager)
+        if self.connector_scheduler is None:
+            return
+
         assert isinstance(self.connector_scheduler, MooncakePushConnectorScheduler)
         if hasattr(kv_cache_manager, "is_block_unmaterialized"):
             self.connector_scheduler.is_block_unmaterialized = kv_cache_manager.is_block_unmaterialized

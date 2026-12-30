@@ -188,6 +188,19 @@ def test_connector_selects_implementation_by_role(connector_cls, prefix, extra) 
     scheduler_cls.return_value.shutdown.assert_called_once_with()
 
 
+def test_push_worker_binding_skips_scheduler_setup() -> None:
+    config = MagicMock()
+    config.kv_transfer_config = KVTransferConfig(kv_connector="MooncakePushConnector", kv_role="kv_producer")
+    with patch.object(MooncakePushConnector, "_create_worker"):
+        connector = MooncakePushConnector(config, KVConnectorRole.WORKER, MagicMock())
+
+    manager = MagicMock()
+    connector.bind_kv_cache_manager(manager)
+
+    assert connector._kv_cache_manager is manager
+    assert connector.connector_scheduler is None
+
+
 @pytest.mark.parametrize("kv_role", ["kv_producer", "kv_consumer"])
 @pytest.mark.parametrize("connector_cls", [MooncakeConnectorV2, MooncakePullConnector])
 def test_memfabric_without_hisparse_uses_ordinary_pull(kv_role, connector_cls):
