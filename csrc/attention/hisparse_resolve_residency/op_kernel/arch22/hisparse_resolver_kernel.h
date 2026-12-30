@@ -6,8 +6,8 @@
 // Migrated from the former standalone csrc/hisparse directory: the kernels are
 // now compiled as standard aclnn ops (op_host + op_kernel). The entry points
 // live in the op_kernel .cpp files; this header only carries the shared
-// Resolver implementation. The adapter accumulates per-request counts
-// using INT64 tensor operations to preserve carry between counter words.
+// Resolver implementation. Block 0 accumulates the published row counts
+// in INT64 when the caller requests statistics.
 #pragma once
 
 #include "kernel_operator.h"
@@ -1371,9 +1371,8 @@ public:
     // block index as the row. Programs past the last group either publish a
     // padded row (valid_rows < rows) or exit, which keeps every owner inside
     // the first wave even when rows exceeds the vector core count.
-    __aicore__ inline bool SelectGroup(int32_t validRows)
+    __aicore__ inline bool SelectGroup(int32_t validRows, int32_t block)
     {
-        const int32_t block = GetBlockIdx();
         if (block >= validRows) {
             first = block;
             end = block + 1;
@@ -4560,15 +4559,82 @@ public:
         }
     }
 
+    __aicore__ inline void AccumulateStats()
+    {
+        if (!d.pointers[16]) return;
+        // A3 DMA atomics cannot carry across the two words of an INT64 counter.
+        // All blocks (including padding) finish publishing rows before block 0 reads them.
+        PipeBarrier<PIPE_ALL>();
+        SyncAll<true>();
+        if (GetBlockIdx() != 0) return;
+
+        GlobalTensor<int32_t> errors;
+        errors.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[17]));
+        int64_t hits = 0, cold = 0;
+        constexpr int32_t batch = 2 * kTile / 8;
+        for (int32_t base = 0; base < rows; base += batch) {
+            const int32_t n = rows - base < batch ? rows - base : batch;
+            DataCopy(io, errors[int64_t(base) * 8], n * 8);
+            Sync<HardEvent::MTE2_S>();
+            for (int32_t i = 0; i < n; ++i) {
+                hits += io.GetValue(i * 8 + 1);
+                cold += io.GetValue(i * 8 + 2);
+            }
+            Sync<HardEvent::S_MTE2>();
+        }
+        GlobalTensor<int64_t> stats;
+        stats.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(d.pointers[16]));
+        auto total = io.ReinterpretCast<int64_t>();
+        DataCopyPad(total, stats, DataCopyExtParams{1, 16, 0, 0, 0}, DataCopyPadExtParams<int64_t>{});
+        Sync<HardEvent::MTE2_S>();
+        total.SetValue(0, total.GetValue(0) + hits);
+        total.SetValue(1, total.GetValue(1) + cold);
+        Store(d.pointers[16], 0, total, 2);
+    }
+
     __aicore__ inline void ProcessLegacyEntry()
     {
+        const int32_t core = GetBlockIdx();
+        const int32_t cores = GetBlockNum();
         int32_t validRows = rows;
         if (d.pointers[18]) {
             validRows = Read<int32_t>(d.pointers[18]);
             validRows = validRows < 0 ? 0 : (validRows > rows ? rows : validRows);
         }
+        // With one resident wave, striding by rows pins six-row requests to
+        // just 8 of 48 cores. Distribute contiguous requests by group ordinal.
+        if (d.pointers[1] && rows > 2 * kTile && cores < rows) {
+            int32_t skip = core;
+            for (int32_t row = 0; row < validRows;) {
+                const int32_t start = row;
+                const int32_t req = Request(row++);
+                while (row < validRows && Request(row) == req) ++row;
+                if (skip-- != 0) continue;
+                skip = cores - 1;
+                ResetGroupState();
+                first = start;
+                end = row;
+                if (BindRow(first, validRows)) ProcessSingleGroup();
+                else Publish(false);
+            }
+            for (int32_t row = validRows + core; row < rows; row += cores) {
+                ResetGroupState();
+                first = row;
+                end = row + 1;
+                Publish(false);
+            }
+            return;
+        }
+        for (int32_t block = core; block < rows; block += cores) {
+            ResetGroupState();
+            ProcessLegacyBlock(block, validRows);
+        }
+    }
+
+    __aicore__ inline void ProcessLegacyBlock(int32_t block, int32_t validRows)
+    {
         const bool grouped = d.pointers[1] && rows <= 2 * kTile;
-        first = GetBlockIdx();
+        first = block;
         end = first + 1;
         bool valid = BindRow(first, validRows);
         if (!grouped) {
@@ -4576,7 +4642,7 @@ public:
             if (first < validRows && first && d.pointers[1] && Request(first - 1) == request) return;
             while (d.pointers[1] && end < validRows && Request(end) == request) ++end;
         } else {
-            if (!SelectGroup(validRows)) return;
+            if (!SelectGroup(validRows, block)) return;
             valid = BindRow(first, validRows);
             if (valid && PublishResident()) return;
         }

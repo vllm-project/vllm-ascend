@@ -26,6 +26,7 @@ constexpr size_t kAttentionOutput = 5;
 constexpr size_t kSwapHostOutput = 7;
 constexpr size_t kSwapDeviceOutput = 8;
 constexpr size_t kSwapCountsOutput = 9;
+constexpr size_t kStatsOutput = 11;
 constexpr size_t kMissMaskOutput = 10;
 
 constexpr size_t kHostRowsAttr = 0;
@@ -282,24 +283,14 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const int64_t p1ColsAligned = (srcCols + 7) & ~7LL;
     const int64_t resNullBlk = *attrs->GetInt(kResidentNullBlockAttr);
     const uint64_t valsBytes = resolver_arch22_values_bytes(static_cast<uint64_t>(hot), hashSize);
-    const uint64_t legacyOrdW = resolver_arch22_order_words(static_cast<uint64_t>(hot));
-    constexpr uint64_t kCoopMinOrderWords = 9ULL * 1024ULL;  // 9216 int32s: covers Step 1A/1B/2/3/4
-    const uint64_t coopOrdW = std::max<uint64_t>(legacyOrdW, kCoopMinOrderWords);
-    const uint64_t coopUsedB = resolver_arch22_align(hashSize * sizeof(int32_t)) + valsBytes +
-                               coopOrdW * sizeof(int32_t) + 2ULL * kResolverArch22Tile * sizeof(int32_t) +
-                               kResolverDescriptorBytes;
-    const uint64_t safeBudget = 196608ULL - kResolverArch22ReserveBytes;
-    const uint64_t coopExW = coopUsedB < safeBudget ? (((safeBudget - coopUsedB) & ~255ULL) / sizeof(int32_t)) : 0ULL;
-    const uint64_t minCoopExW = std::max<uint64_t>(
-        4224ULL, std::min<uint64_t>(static_cast<uint64_t>(hot), hashSize) / 2ULL);
+    const auto coopGroupStrideBytes = arch22 ? resolver_coop_stride(hot, hashSize, aivNum) : 0;
     const bool compactMode = (*attentionCapacity != 0);
     // The cooperative path walks rows in 512-wide tiles whose last tile may be partial. A partial tile is
     // moved and written back as a whole number of 32-byte blocks, so topk only has to be a multiple of 8.
-    const bool coopEligible = arch22 && aivNum >= 2 &&
+    const bool coopEligible = coopGroupStrideBytes != 0 &&
                               rows <= 2 * static_cast<int64_t>(kResolverArch22Tile) &&
-                              resolver_coop_topk(topk) && resolver_coop_hot(hot) &&
+                              resolver_coop_topk(topk) &&
                               *hostRows <= (1LL << 24) &&
-                              hashSize >= 8192 && hashSize <= 32768 &&
                               source != nullptr && resident != nullptr &&
                               srcCols > 0 && srcCols == resCols &&
                               srcCols <= static_cast<int64_t>(INT32_MAX) / 128 &&
@@ -310,27 +301,9 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
                               hasPhysical && hasResolved && hasErrors && hasAttention && hasSwapHost && !hasMissMask &&
                               *attentionStride >= topk &&
                               *attentionBlockStride >= 128 && *attentionBlockStride <= (1LL << 24) &&
-                              (!compactMode || (*attentionCapacity > 0 && *attentionCapacity <= (1LL << 30))) &&
-                              coopExW >= minCoopExW;
-    uint32_t coopEnabled = 0;
-    uint64_t coopGroupStrideBytes = 0;
+                              (!compactMode || (*attentionCapacity > 0 && *attentionCapacity <= (1LL << 30)));
     if (coopEligible) {
-        auto align64 = [](uint64_t x) -> uint64_t { return (x + 63ULL) & ~63ULL; };
-        constexpr uint64_t kSysWorkspaceBytes = 16ULL * 1024ULL * 1024ULL;
-        const uint64_t wsKeysBytes = align64(hashSize * sizeof(int32_t));
-        const uint64_t wsValuesBytes = align64(hashSize * sizeof(int16_t));
-        const uint64_t wsOrderedBytes = align64(hashSize * sizeof(int16_t));
-        const uint64_t wsBitmapBytes = align64(((static_cast<uint64_t>(hot) + 255ULL) / 256ULL) * 32ULL);
-        const uint64_t wsP2HitsBytes = align64(static_cast<uint64_t>(hot) * sizeof(int32_t));
-        const uint64_t wsP3EvictBytes = align64(static_cast<uint64_t>(hot) * sizeof(int16_t));
-        const uint64_t wsP3HitsBytes = align64(static_cast<uint64_t>(hot) * sizeof(int16_t));
-        const uint64_t wsMetaBytes = align64(256ULL + std::max<uint64_t>(static_cast<uint64_t>(aivNum), 64ULL) * 64ULL);
-        coopGroupStrideBytes = wsKeysBytes + wsValuesBytes + wsOrderedBytes + wsBitmapBytes +
-                               wsP2HitsBytes + wsP3EvictBytes + wsP3HitsBytes + wsMetaBytes;
-        const uint64_t maxCoopGroups = std::min<uint64_t>(static_cast<uint64_t>(rows),
-                                                          static_cast<uint64_t>(aivNum / 2));
-        coopEnabled = 1;
-        tiling.set_coopEnabled(coopEnabled);
+        tiling.set_coopEnabled(1);
         tiling.set_usedCoreNum(aivNum);
         tiling.set_coopGroupStrideBytes(coopGroupStrideBytes);
         tiling.SaveToBuffer(rawTiling->GetData(), rawTiling->GetCapacity());
@@ -340,18 +313,27 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
         OP_CHECK_IF(context->SetScheduleMode(1U) != ge::GRAPH_SUCCESS,
                     OP_LOGE(context->GetNodeName(), "SetScheduleMode(1) failed."),
                     return ge::GRAPH_FAILED);
-        workspace[0] = static_cast<size_t>(kSysWorkspaceBytes + maxCoopGroups * coopGroupStrideBytes);
+        workspace[0] = resolver_workspace_bytes(rows, aivNum, coopGroupStrideBytes);
         return ge::GRAPH_SUCCESS;
     }
 
     tiling.set_coopEnabled(0);
-    tiling.set_usedCoreNum(static_cast<uint32_t>(rows));
+    // SyncAll for arch22 statistics requires one resident wave of blocks.
+    uint32_t blocks = static_cast<uint32_t>(rows);
+    const bool reduceStats = arch22 && context->GetOutputShape(kStatsOutput) != nullptr;
+    if (reduceStats) {
+        blocks = std::min(blocks, aivNum);
+        OP_CHECK_IF(blocks == 0 || context->SetScheduleMode(1U) != ge::GRAPH_SUCCESS,
+                    OP_LOGE(context->GetNodeName(), "Cannot schedule resolver statistics."),
+                    return ge::GRAPH_FAILED);
+    }
+    tiling.set_usedCoreNum(blocks);
     tiling.set_coopGroupStrideBytes(0);
     tiling.SaveToBuffer(rawTiling->GetData(), rawTiling->GetCapacity());
     rawTiling->SetDataSize(tiling.GetDataSize());
 
-    context->SetTilingKey(emitPlan ? 2 : 0);
-    context->SetBlockDim(static_cast<uint32_t>(rows));
+    context->SetTilingKey((reduceStats || emitPlan) ? 2 : 0);
+    context->SetBlockDim(blocks);
     workspace[0] = 0;
     return ge::GRAPH_SUCCESS;
 }

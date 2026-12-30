@@ -162,4 +162,31 @@ HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_hash_capacity(uint64_t hot, uint
     return lower;
 }
 #undef HISPARSE_ARCH22_LAYOUT
+#if !defined(__CCE_AICORE__)
+// Keep ACLNN scratch planning and arch22 tiling in sync.
+inline constexpr uint64_t resolver_coop_stride(uint64_t hot, uint64_t hash_size, uint64_t aiv) {
+    if (aiv < 2 || !resolver_coop_hot(hot) || hash_size < 8192 || hash_size > 32768) return 0;
+    // Cooperative execution needs at least 9K order words plus extra vector scratch.
+    constexpr uint64_t min_order = 9 * 1024;
+    const auto order = resolver_arch22_order_words(hot);
+    const auto used = resolver_arch22_scratch_bytes(hot, hash_size) +
+                      (order < min_order ? min_order - order : 0) * sizeof(int32_t);
+    constexpr auto budget = resolver_arch22_ub_budget(192 * 1024);
+    const auto extra_words = used < budget ? ((budget - used) & ~255ULL) / sizeof(int32_t) : 0;
+    const auto half = (hot < hash_size ? hot : hash_size) / 2;
+    if (extra_words < 4224 || extra_words < half) return 0;
+
+    auto align64 = [](uint64_t x) { return (x + 63ULL) & ~63ULL; };
+    // Keys, values, ordered entries, bitmap, P2 hits, P3 evictions/hits and metadata.
+    return align64(hash_size * 4) + 2 * align64(hash_size * 2) +
+           align64(((hot + 255) / 256) * 32) + align64(hot * 4) + 2 * align64(hot * 2) +
+           align64(256 + (aiv > 64 ? aiv : 64) * 64);
+}
+
+inline constexpr uint64_t resolver_workspace_bytes(uint64_t rows, uint64_t aiv, uint64_t stride) {
+    if (stride == 0 || rows == 0) return 0;
+    constexpr uint64_t sys_workspace = 16ULL * 1024 * 1024;
+    return sys_workspace + (rows < aiv / 2 ? rows : aiv / 2) * stride;
+}
+#endif
 }  // namespace vllm_ascend::hisparse

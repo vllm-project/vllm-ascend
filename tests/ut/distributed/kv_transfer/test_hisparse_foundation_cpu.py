@@ -552,7 +552,7 @@ def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups
 ):
     # Loading a device extension is the only mocked boundary; the group-owned
     # tensors below are real CPU storage, not a replacement resolver algorithm.
-    native = NS(hisparse_resolver_validate_scratch=lambda hot, union: None)
+    native = NS(hisparse_resolver_workspace_size=lambda hot, union, rows: 512)
     monkeypatch.setattr(hisparse_ops, "_load_resolver", lambda: native)
     backend = AscendHiSparseBackend()
 
@@ -593,6 +593,8 @@ def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups
     assert follower.host_mapping is first.registered_host_pool._hisparse_registration
     assert second.cache_ops.workspace is not first.cache_ops.workspace
     first_workspace, second_workspace = first.cache_ops.workspace, second.cache_ops.workspace
+    assert first_workspace.aclnn_workspace.nbytes == 512
+    assert first_workspace.aclnn_workspace.data_ptr() != second_workspace.aclnn_workspace.data_ptr()
     assert first_workspace.first_refs.shape == (max_rows * union_rows,)
     assert second_workspace.first_refs.shape == (max_rows * (union_rows + hisparse_ops.HOST_PLAN_BITMAP_WORDS),)
     assert first_workspace.errors.shape == (max_rows, 8)
@@ -1108,6 +1110,41 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
 
 
 @pytest.mark.parametrize("prepare_workspaces", [True], indirect=True)
+def test_resolver_groups_share_copy_stream_per_device(monkeypatch, prepare_workspaces):
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+    from vllm_ascend.hisparse import backend
+
+    monkeypatch.setattr(backend, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
+    monkeypatch.setattr(backend, "_allocate_resolver_workspace", lambda runtime: object())
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False, raising=False)
+    streams = {}
+
+    def select(device, name, *, avoid_current=False):
+        return streams.setdefault((device, avoid_current), object())
+
+    monkeypatch.setattr(backend, "get_aux_stream", select)
+    device = Mock(type="npu")
+    leaders = []
+    for dev in (device, device, Mock(type="npu")):
+        group = NS(copy_stream=object(), followers=[])
+        group.leader = NS(index_group=group, device=dev, kv_dtype=torch.bfloat16)
+        leaders.append(group.leader)
+
+    prepare_workspaces(leaders)
+    first, second, other = (leader.index_group for leader in leaders)
+    assert first.copy_stream is second.copy_stream
+    assert first.copy_stream is not other.copy_stream
+    assert first._ascend_profiled_resolver is not second._ascend_profiled_resolver
+
+    before = first.copy_stream
+    backend.ensure_hisparse_prefetch_streams({str(i): NS(hisparse_cache=NS(runtime=r)) for i, r in enumerate(leaders)})
+    assert first.copy_stream is second.copy_stream
+    assert first.copy_stream is not before
+    assert first.copy_stream is not other.copy_stream
+
+
+@pytest.mark.parametrize("prepare_workspaces", [True], indirect=True)
 def test_c8_prefetch_shares_aux_stream_and_avoids_capture_alias(monkeypatch, prepare_workspaces):
     from vllm.utils import torch_utils
 
@@ -1169,7 +1206,7 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch, ga
     monkeypatch.setattr(torch.accelerator, "current_stream", lambda: compute)
     monkeypatch.setattr(torch, "Event", Mock)
     resolver = Mock()
-    native = NS(hisparse_resolver_validate_scratch=lambda hot, union: None, hisparse_resolve_residency=resolver)
+    native = NS(hisparse_resolver_workspace_size=lambda hot, union, rows: 0, hisparse_resolve_residency=resolver)
     monkeypatch.setattr(hisparse_ops, "_load_resolver", lambda: native)
     monkeypatch.setattr(hisparse_ops, "_check_packed_cache", lambda cache: None)
     monkeypatch.setattr(hisparse_ops.triton, "cdiv", lambda a, b: (a + b - 1) // b, raising=False)
@@ -1226,7 +1263,8 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch, ga
         assert counts.item() == 1
         hot[0, dst[0, 0]] = host[src[0, 0]]
 
-    def resolve(*args):
+    def resolve(*args, workspace):
+        assert workspace is None
         # A single miss per step. The resolver publishes both outputs in one call.
         logical, plan = args[0], args[10]
         src, dst, counts = args[14:17]
@@ -1429,7 +1467,7 @@ def test_c8_decode_lengths_follow_binding_geometry_and_survive_rebind(
     monkeypatch, pages, stride_rows, max_rows, width, prepare_workspaces, dtype
 ):
     monkeypatch.setattr(
-        hisparse_ops, "_load_resolver", lambda: NS(hisparse_resolver_validate_scratch=lambda hot, union: None)
+        hisparse_ops, "_load_resolver", lambda: NS(hisparse_resolver_workspace_size=lambda hot, union, rows: 0)
     )
     backend = AscendHiSparseBackend()
     group = NS(copy_stream=NS(device=torch.device("cpu")))

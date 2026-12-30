@@ -1340,6 +1340,9 @@ def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(query_rows
     positions = query_rows * topk
     union = min(positions, hot_size)
     torch.ops._C_ascend.hisparse_resolver_validate_scratch(hot_size, union)
+    size = torch.ops._C_ascend.hisparse_resolver_workspace_size(hot_size, union, query_rows)
+    assert (size > 0) == (union < 16384)
+    workspace = torch.empty(size, dtype=torch.uint8, device="npu") if size else None
     blocks = hot_size // block + 1
     indices = (torch.arange(positions, dtype=torch.int32) % union).view(query_rows, topk).npu()
     requests = torch.zeros(query_rows, dtype=torch.int32, device="npu")
@@ -1359,7 +1362,7 @@ def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(query_rows
     stream = torch.Stream(device="npu") if cross_stream else None
     ready = torch.Event() if cross_stream else None
 
-    def resolve_once():
+    def resolve_once(scratch=workspace):
         _resolve_op()(
             indices,
             table,
@@ -1388,7 +1391,14 @@ def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(query_rows
             block,
             union,
             blocks * block if compact else 0,
+            workspace=scratch,
         )
+
+    if compact and size:
+        with pytest.raises(RuntimeError, match="Insufficient workspace"):
+            resolve_once(workspace[:1])
+        with pytest.raises(RuntimeError, match="contiguous bytes"):
+            resolve_once(workspace[::2])
 
     def forward():
         if stream is None:
@@ -1455,6 +1465,39 @@ def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(query_rows
             graph.reset()
 
 
+@_arch22_only
+@pytest.mark.parametrize("lengths", [[3] * 80, [6] * 96, [1, 6, 3, 5] * 40])
+def test_hisparse_resolve_residency_legacy_request_groups(lengths):
+    """Each request owns its whole union, even across waves and graph padding."""
+    block, hot = 8, 64
+    states = torch.arange(len(lengths), dtype=torch.int32)
+    requests = states.repeat_interleave(torch.tensor(lengths))
+    valid = len(requests)
+    requests = torch.cat((requests, requests.new_full((7,), -1)))
+    logical = torch.arange(len(requests) * block, dtype=torch.int32).view(-1, block) % 48
+    table = torch.arange(1, 9, dtype=torch.int32).repeat(len(states), 1)
+    resident = torch.zeros_like(table)
+    dgi = torch.full((len(states), hot), -1, dtype=torch.int32)
+    dgi[:, 0] = block
+    lru = torch.arange(hot, dtype=torch.int16).repeat(len(states), 1)
+    expected = reference(logical, requests, states, table, resident, table, dgi, lru, block)
+    actual, _ = run_resolver(
+        logical,
+        table,
+        requests,
+        states,
+        table,
+        resident,
+        dgi,
+        lru,
+        block=block,
+        union_rows=48,
+        host_rows=72,
+        valid_rows_count=valid,
+    )
+    assert_matches_reference(actual, expected)
+
+
 @requires_npu_stream
 @_arch22_only
 @pytest.mark.parametrize(
@@ -1462,6 +1505,8 @@ def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(query_rows
     [
         (False, 4, (1 << 53) + 1),
         (True, 4, (1 << 53) + 1),
+        (False, 257, (1 << 32) - 1),
+        (True, 257, (1 << 32) - 1),
     ],
 )
 def test_hisparse_resolve_residency_int64_stats_carry(capture, request_count, initial):
