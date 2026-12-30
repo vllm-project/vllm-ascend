@@ -593,6 +593,38 @@ class TestAscendMultiHeadLatentAttention(TestBase):
             self.assertEqual(compiled(positions, hidden_states).shape, (2, self.hidden_size))
             self.assertEqual(mock_mla_attn.impl.forward.call_args.kwargs, {})
 
+            scaling = torch.tensor([[[1.0]], [[1.07]], [[1.11]]], dtype=torch.float32)
+            observed: list[torch.Tensor | None] = []
+            mock_mla_attn.impl.forward.side_effect = lambda *_a, **_kw: observed.append(
+                getattr(mock_mla_attn.impl, "_llama_4_scaling", None)
+            )
+            self.assertEqual(compiled(positions, hidden_states, scaling).shape, (2, self.hidden_size))
+            self.assertEqual(len(observed), 1)
+            self.assertIs(observed[0], scaling)
+            self.assertIsNone(mock_mla_attn.impl._llama_4_scaling)
+
+    def test_mla_forward_delivers_and_clears_llama_4_scaling(self):
+        observed: list[torch.Tensor | None] = []
+
+        class _RecordingImpl:
+            _llama_4_scaling: torch.Tensor | None = None
+
+            def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output):
+                observed.append(self._llama_4_scaling)
+                return output
+
+        impl = _RecordingImpl()
+        layer = SimpleNamespace(mla_attn=SimpleNamespace(layer_name="layer.0.attn", kv_cache=None, impl=impl))
+        context = ForwardContext(no_compile_layers={"layer.0": layer}, attn_metadata={}, slot_mapping={})
+        scaling = torch.tensor([[[1.0]], [[1.2]]], dtype=torch.float32)
+
+        with override_forward_context(context):
+            mla_forward(torch.zeros(2, 4), torch.zeros(2, 4), "layer.0", None, False, scaling)
+
+        self.assertEqual(len(observed), 1)
+        self.assertIs(observed[0], scaling)
+        self.assertIsNone(impl._llama_4_scaling)
+
     def test_skip_topk_property_forwards_to_impl(self):
         """The proposer's set_skip_topk must reach the impl that gates the indexer."""
         attn = AscendMultiHeadLatentAttention.__new__(AscendMultiHeadLatentAttention)

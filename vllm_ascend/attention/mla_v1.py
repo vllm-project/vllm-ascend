@@ -1269,6 +1269,7 @@ class AscendMLAImpl(MLAAttentionImpl):
     W_UK_T: torch.Tensor
     _dcp_current_kv_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
     model_rotary: ModelMLARotary | None = None
+    _llama_4_scaling: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -3795,6 +3796,11 @@ class AscendMLAImpl(MLAAttentionImpl):
             cos[:num_actual_prefill_tokens] if cos is not None else None,
             sin[:num_actual_prefill_tokens] if sin is not None else None,
         )
+        llama_4_scaling = getattr(self, "_llama_4_scaling", None)
+        if llama_4_scaling is not None:
+            prefill_scale = llama_4_scaling[num_decode_tokens:num_actual_tokens]
+            prefill_q_nope = prefill_q_nope * prefill_scale.to(dtype=prefill_q_nope.dtype)
+            prefill_q_pe = prefill_q_pe * prefill_scale.to(dtype=prefill_q_pe.dtype)
         if written_kv is None:
             prefill_k_pe, prefill_k_c_normed = self.exec_kv_prefill(
                 prefill_kv_no_split,
@@ -3833,6 +3839,11 @@ class AscendMLAImpl(MLAAttentionImpl):
             decode_q_pe,
         )
         decode_q_pe = self.rope_single(decode_q_pe, cos, sin)
+        llama_4_scaling = getattr(self, "_llama_4_scaling", None)
+        if llama_4_scaling is not None:
+            decode_scale = llama_4_scaling[:num_decode_tokens]
+            decode_ql_nope = decode_ql_nope * decode_scale.to(dtype=decode_ql_nope.dtype)
+            decode_q_pe = decode_q_pe * decode_scale.to(dtype=decode_q_pe.dtype)
         dequant_scale_q_nope = None
         if self.fa_quant_layer and self.support_fp8_attention:
             if self.use_quant_flashmla:
@@ -4151,8 +4162,10 @@ class AscendMLAImpl(MLAAttentionImpl):
         num_prefill_tokens = max(num_actual_tokens - num_decode_tokens, 0)
         # Decode-only prologs omit the prefill cache gather.
         idle_prefill = self.use_pcp and self.use_dcp and attn_metadata.pcp_idle_prefill
+        has_llama_4_scaling = getattr(self, "_llama_4_scaling", None) is not None
         use_prolog_v3_strided_cache = (
             self._cache_requires_prolog_v3_writer(kv_cache)
+            and not has_llama_4_scaling
             and not self.use_pcp
             and not self.is_pcp_decode_sharded
             and (not decode_requires_current_kv or self.use_dcp)
@@ -4180,7 +4193,8 @@ class AscendMLAImpl(MLAAttentionImpl):
         )
         quant_prolog_workspace = getattr(self, "_quant_flashmla_prolog_workspace", None)
         if (
-            quant_prolog_workspace is not None
+            not has_llama_4_scaling
+            and quant_prolog_workspace is not None
             and fused_mla_cache
             and attn_metadata.external_flashmla is not None
             and (not decode_requires_current_kv or self.use_dcp)
@@ -4193,9 +4207,11 @@ class AscendMLAImpl(MLAAttentionImpl):
                 hidden_states, kv_cache, attn_metadata, quant_prolog_workspace
             )
             prefill_preprocess_res = None
-        elif (pcp_workspace := getattr(self, "_pcp_decode_workspace", None)) is not None and getattr(
-            attn_metadata, "pcp_prolog_decode_rows", None
-        ) is not None:
+        elif (
+            not has_llama_4_scaling
+            and (pcp_workspace := getattr(self, "_pcp_decode_workspace", None)) is not None
+            and getattr(attn_metadata, "pcp_prolog_decode_rows", None) is not None
+        ):
             decode_preprocess_res, prefill_preprocess_res = self._pcp_preprocess_decode_prolog(
                 layer_name, hidden_states, kv_cache, attn_metadata, pcp_workspace
             )
@@ -4208,7 +4224,8 @@ class AscendMLAImpl(MLAAttentionImpl):
                 layer_name, hidden_states, kv_cache, attn_metadata
             )
         elif (
-            (self.fa_quant_layer or self.enable_mlapo)
+            not has_llama_4_scaling
+            and (self.fa_quant_layer or self.enable_mlapo)
             and not fused_mla_cache
             and (not decode_requires_current_kv or can_use_dcp_prolog)
             # The fused prolog writes only local KV, while sharded decode must gather it.
