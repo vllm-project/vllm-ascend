@@ -11,11 +11,10 @@ from importlib.metadata import PackageNotFoundError, distribution
 from importlib.util import find_spec
 from pathlib import Path
 from types import ModuleType
-from typing import Literal
 
+import torch
 from vllm.logger import logger
 
-from vllm_ascend.device.device_config import get_npu_cube_core_num
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 _OPERATOR_PACKAGE = "vllm_ascend_kernels"
@@ -60,38 +59,11 @@ def _get_deepgemm() -> ModuleType | None:
     return module
 
 
-@cache
-def _resolve_mega_mhc_backend(prefer_flashinfer: bool) -> Literal["flashinfer", "deepgemm"] | None:
-    if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MHC):
-        return None
-    cube_cores = get_npu_cube_core_num()
-    if cube_cores not in (28, 32, 36):
-        return None
-    from vllm_ascend.third_party.flashinfer import has_flashinfer_mega_mhc
-
-    if cube_cores == 28:
-        return "flashinfer" if has_flashinfer_mega_mhc() else None
-    if prefer_flashinfer:
-        if has_flashinfer_mega_mhc():
-            return "flashinfer"
-        return "deepgemm" if _get_deepgemm() is not None else None
-    if _get_deepgemm() is not None:
-        return "deepgemm"
-    return "flashinfer" if has_flashinfer_mega_mhc() else None
-
-
-def resolve_mega_mhc_backend() -> Literal["flashinfer", "deepgemm"] | None:
-    from vllm_ascend.ascend_config import is_deepep_mega_moe_requested
-
-    return _resolve_mega_mhc_backend(is_deepep_mega_moe_requested())
-
-
 def supports_deepgemm_mega_mhc() -> bool:
-    return resolve_mega_mhc_backend() is not None
-
-
-def use_flashinfer_mega_mhc() -> bool:
-    return resolve_mega_mhc_backend() == "flashinfer"
+    if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MHC):
+        return False
+    properties = torch.npu.get_device_properties(torch.npu.current_device())
+    return getattr(properties, "cube_core_num", None) in (32, 36) and _get_deepgemm() is not None
 
 
 def load_deepgemm() -> ModuleType:

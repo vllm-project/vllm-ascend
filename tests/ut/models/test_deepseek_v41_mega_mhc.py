@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from vllm_ascend.models.deepseek_v41 import mega_mhc as adapter
-from vllm_ascend.third_party import deepgemm, flashinfer
+from vllm_ascend.third_party import deepgemm
 
 
 def inputs(device, *, tokens=2, hidden=1024):
@@ -118,10 +118,10 @@ def clear_deepgemm_cache():
     caches = (
         deepgemm._deepgemm_module_name,
         deepgemm._get_deepgemm,
-        deepgemm._resolve_mega_mhc_backend,
         deepgemm.load_deepgemm_for_flashmla,
         deepgemm.load_deepgemm_mega_gate,
-        flashinfer._get_flashinfer_mega_mhc,
+        adapter._get_flashinfer_mega_mhc,
+        adapter._resolve_mega_mhc_backend,
     )
     for fn in caches:
         fn.cache_clear()
@@ -133,10 +133,12 @@ def clear_deepgemm_cache():
 @pytest.fixture
 def a5_npu():
     with (
-        patch.object(deepgemm, "get_current_hardware_profile") as profile,
+        patch.object(deepgemm, "get_current_hardware_profile") as dg_profile,
+        patch.object(adapter, "get_current_hardware_profile") as mhc_profile,
         patch.object(torch, "npu", create=True) as npu,
     ):
-        profile.return_value.supports.return_value = True
+        dg_profile.return_value.supports.return_value = True
+        mhc_profile.return_value.supports.return_value = True
         npu.current_device.return_value = 3
         npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=32)
         yield npu
@@ -146,10 +148,7 @@ def a5_npu():
 def test_external_megamhc_package_is_loaded_once(clear_deepgemm_cache, a5_npu, cube_core_num):
     a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=cube_core_num)
     module = SimpleNamespace(mega_mhc=MagicMock())
-    with (
-        patch("vllm_ascend.ascend_config.is_deepep_mega_moe_requested", return_value=False),
-        patch.object(deepgemm, "import_module", return_value=module) as load,
-    ):
+    with patch.object(deepgemm, "import_module", return_value=module) as load:
         assert deepgemm.supports_deepgemm_mega_mhc()
         assert deepgemm.load_deepgemm() is module
     load.assert_called_once_with("deep_gemm")
@@ -188,11 +187,7 @@ def test_megamhc_skips_incompatible_a5_before_import(clear_deepgemm_cache, a5_np
     ],
 )
 def test_megamhc_unavailable_when_package_import_fails(clear_deepgemm_cache, a5_npu, error):
-    with (
-        patch("vllm_ascend.ascend_config.is_deepep_mega_moe_requested", return_value=False),
-        patch.object(flashinfer, "has_flashinfer_mega_mhc", return_value=False),
-        patch.object(deepgemm, "import_module", side_effect=error) as load,
-    ):
+    with patch.object(deepgemm, "import_module", side_effect=error) as load:
         assert not deepgemm.supports_deepgemm_mega_mhc()
         with pytest.raises(RuntimeError, match="requires an installed DeepGEMM-Ascend package"):
             deepgemm.load_deepgemm()
@@ -200,11 +195,7 @@ def test_megamhc_unavailable_when_package_import_fails(clear_deepgemm_cache, a5_
 
 
 def test_megamhc_unavailable_when_package_lacks_kernel(clear_deepgemm_cache, a5_npu):
-    with (
-        patch("vllm_ascend.ascend_config.is_deepep_mega_moe_requested", return_value=False),
-        patch.object(flashinfer, "has_flashinfer_mega_mhc", return_value=False),
-        patch.object(deepgemm, "import_module", return_value=ModuleType("deep_gemm")),
-    ):
+    with patch.object(deepgemm, "import_module", return_value=ModuleType("deep_gemm")):
         assert not deepgemm.supports_deepgemm_mega_mhc()
 
 
@@ -224,38 +215,37 @@ def test_resolve_mega_mhc_backend_across_ascend950_variants(
     clear_deepgemm_cache, a5_npu, cores, deepep, has_fi, has_dg, expected
 ):
     a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=cores)
-    dg_mod = SimpleNamespace(mega_mhc=MagicMock()) if has_dg else None
     with (
-        patch("vllm_ascend.ascend_config.is_deepep_mega_moe_requested", return_value=deepep),
-        patch.object(flashinfer, "has_flashinfer_mega_mhc", return_value=has_fi),
-        patch.object(deepgemm, "_get_deepgemm", return_value=dg_mod),
+        patch.object(adapter, "is_deepep_mega_moe_requested", return_value=deepep),
+        patch.object(adapter, "has_flashinfer_mega_mhc", return_value=has_fi),
+        patch.object(adapter, "supports_deepgemm_mega_mhc", return_value=has_dg),
     ):
-        assert deepgemm.resolve_mega_mhc_backend() == expected
-        assert deepgemm.use_flashinfer_mega_mhc() is (expected == "flashinfer")
+        assert adapter.resolve_mega_mhc_backend() == expected
+        assert adapter.supports_mega_mhc() is (expected is not None)
+        assert adapter.use_flashinfer_mega_mhc() is (expected == "flashinfer")
 
 
 def test_resolve_mega_mhc_backend_tracks_deepep_config_changes(clear_deepgemm_cache, a5_npu):
     a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=32)
-    dg_mod = SimpleNamespace(mega_mhc=MagicMock())
     requested = [False]
     with (
-        patch("vllm_ascend.ascend_config.is_deepep_mega_moe_requested", side_effect=lambda: requested[0]),
-        patch.object(flashinfer, "has_flashinfer_mega_mhc", return_value=True),
-        patch.object(deepgemm, "_get_deepgemm", return_value=dg_mod),
+        patch.object(adapter, "is_deepep_mega_moe_requested", side_effect=lambda: requested[0]),
+        patch.object(adapter, "has_flashinfer_mega_mhc", return_value=True),
+        patch.object(adapter, "supports_deepgemm_mega_mhc", return_value=True),
     ):
-        assert deepgemm.resolve_mega_mhc_backend() == "deepgemm"
+        assert adapter.resolve_mega_mhc_backend() == "deepgemm"
         requested[0] = True
-        assert deepgemm.resolve_mega_mhc_backend() == "flashinfer"
+        assert adapter.resolve_mega_mhc_backend() == "flashinfer"
 
 
 def test_flashinfer_probe_skips_import_when_package_missing(clear_deepgemm_cache):
     with (
-        patch.object(flashinfer, "find_spec", return_value=None) as find_spec,
-        patch.object(flashinfer, "import_module") as load,
+        patch.object(adapter, "find_spec", return_value=None) as find_spec,
+        patch.object(adapter, "import_module") as load,
     ):
-        assert flashinfer.has_flashinfer_mega_mhc() is False
+        assert adapter.has_flashinfer_mega_mhc() is False
         with pytest.raises(RuntimeError, match="flashinfer.deepseek_v4_1.mega_mhc"):
-            flashinfer.load_flashinfer_mega_mhc()
+            adapter.load_flashinfer_mega_mhc()
     find_spec.assert_called_once_with("flashinfer")
     load.assert_not_called()
 

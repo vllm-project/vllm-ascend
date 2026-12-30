@@ -2,14 +2,76 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """DeepGEMM and FlashInfer MegaMHC for the DeepSeek V4.1 shifted-mix contract."""
 
+from collections.abc import Callable
 from functools import cache
+from importlib import import_module
+from importlib.util import find_spec
 from types import ModuleType
+from typing import Literal
 
 import torch
+from vllm.logger import logger
 from vllm.utils.math_utils import round_up
 
-from vllm_ascend.third_party.deepgemm import load_deepgemm, use_flashinfer_mega_mhc
-from vllm_ascend.third_party.flashinfer import load_flashinfer_mega_mhc
+from vllm_ascend.ascend_config import is_deepep_mega_moe_requested
+from vllm_ascend.device.device_config import get_npu_cube_core_num
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.third_party.deepgemm import load_deepgemm, supports_deepgemm_mega_mhc
+
+
+@cache
+def _get_flashinfer_mega_mhc() -> Callable | None:
+    if find_spec("flashinfer") is None:
+        return None
+    try:
+        module = import_module("flashinfer.deepseek_v4_1")
+    except (ImportError, OSError) as exc:
+        if not isinstance(exc, ModuleNotFoundError) or exc.name != "flashinfer.deepseek_v4_1":
+            logger.warning("Could not import flashinfer.deepseek_v4_1: %s", exc)
+        return None
+    mega_mhc_op = getattr(module, "mega_mhc", None)
+    return mega_mhc_op if callable(mega_mhc_op) else None
+
+
+def has_flashinfer_mega_mhc() -> bool:
+    return _get_flashinfer_mega_mhc() is not None
+
+
+def load_flashinfer_mega_mhc() -> Callable:
+    mega_mhc_op = _get_flashinfer_mega_mhc()
+    if mega_mhc_op is None:
+        raise RuntimeError("FlashInfer MegaMHC requires flashinfer.deepseek_v4_1.mega_mhc")
+    return mega_mhc_op
+
+
+@cache
+def _resolve_mega_mhc_backend(prefer_flashinfer: bool) -> Literal["flashinfer", "deepgemm"] | None:
+    if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MHC):
+        return None
+    cube_cores = get_npu_cube_core_num()
+    if cube_cores not in (28, 32, 36):
+        return None
+    if cube_cores == 28:
+        return "flashinfer" if has_flashinfer_mega_mhc() else None
+    if prefer_flashinfer:
+        if has_flashinfer_mega_mhc():
+            return "flashinfer"
+        return "deepgemm" if supports_deepgemm_mega_mhc() else None
+    if supports_deepgemm_mega_mhc():
+        return "deepgemm"
+    return "flashinfer" if has_flashinfer_mega_mhc() else None
+
+
+def resolve_mega_mhc_backend() -> Literal["flashinfer", "deepgemm"] | None:
+    return _resolve_mega_mhc_backend(is_deepep_mega_moe_requested())
+
+
+def supports_mega_mhc() -> bool:
+    return resolve_mega_mhc_backend() is not None
+
+
+def use_flashinfer_mega_mhc() -> bool:
+    return resolve_mega_mhc_backend() == "flashinfer"
 
 
 @cache

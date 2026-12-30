@@ -109,6 +109,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
+from vllm_ascend.models.deepseek_v41.mega_mhc import supports_mega_mhc
 from vllm_ascend.models.deepseek_v41.mega_mhc_moe import mega_mhc_moe
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
@@ -119,7 +120,6 @@ from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
-from vllm_ascend.third_party.deepgemm import supports_deepgemm_mega_mhc
 from vllm_ascend.utils import (
     get_rotation_path,
     normalize_deepseek_v41_config,
@@ -1257,7 +1257,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             config.hc_mult == 4
             and config.hidden_size % 1024 == 0
             and config.hc_sinkhorn_iters >= 1
-            and supports_deepgemm_mega_mhc()
+            and supports_mega_mhc()
             and not _uses_masked_mc2_graph(vllm_config, self.mlp.experts.moe_config, is_draft_layer)
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=self.norm_eps)
