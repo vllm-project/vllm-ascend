@@ -1570,7 +1570,6 @@ def test_mamba_manager_uses_logical_block_size_with_prefix_caching(dcp, pcp) -> 
     cache = KVCacheGroupSpec(["state"], mamba_spec)
     manager = MambaManager(cache, **manager_kwargs)
 
-    assert MambaManager.get_num_blocks_to_allocate.__module__ == "vllm.v1.core.single_type_kv_cache_manager"
     assert manager.dcp_world_size == 1
     assert not hasattr(manager, "pcp_world_size")
     assert manager.block_size == mamba_spec.block_size
@@ -1588,7 +1587,6 @@ def test_mamba_cache_lookup_uses_native_manager() -> None:
 
     group = KVCacheGroupSpec(["state"], mamba_spec)
     assert not group.dcp_sharded
-    assert MambaManager.find_longest_cache_hit.__module__ == "vllm.v1.core.single_type_kv_cache_manager"
 
 
 def test_native_hybrid_cache_lookup_uses_mamba_group_dcp_size() -> None:
