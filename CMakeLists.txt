@@ -56,6 +56,16 @@ set(VLLM_ASCEND_CUSTOM_OP
     ${KERNEL_FILES}
 )
 
+# A3 wheels can target a different 910_93 SKU than the worker. The binding
+# checks the runtime model before submitting the first SFA DCP kernel.
+if(SOC_VERSION MATCHES "ascend910_93.*")
+    set(SFA_DCP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/csrc/attention/sfa_dcp_on_demand)
+    list(APPEND VLLM_ASCEND_CUSTOM_OP
+        ${SFA_DCP_DIR}/mark_kernel.cpp
+        ${SFA_DCP_DIR}/compaction_kernel.cpp
+        ${SFA_DCP_DIR}/payload_kernel.cpp)
+endif()
+
 if(SOC_VERSION MATCHES "ascend950")
     message(STATUS "Hardware ${SOC_VERSION} detected: skip vllm_ascend_kernels compile")
 else()
@@ -114,6 +124,7 @@ set(
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
 if(SOC_VERSION MATCHES "ascend910_93.*")
+  target_sources(vllm_ascend_C PRIVATE ${SFA_DCP_DIR}/binding.cpp)
   target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD)
   target_link_libraries(vllm_ascend_C PRIVATE OpenMP::OpenMP_CXX)
 endif()

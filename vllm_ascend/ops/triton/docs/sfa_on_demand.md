@@ -1,0 +1,65 @@
+# On-demand SFA DCP hit marking and KV transport
+
+## Description
+
+- **Function** — [AscendSFADCPSelectedContext](../../../attention/context_parallel/sfa_dcp_on_demand.py) uses `mark_hits_into_scratch` for wide block tables or TopK views of NCHW storage and `copy_kv` for packed caches, nonstandard split widths and unaligned Selected sends. Both wrappers update caller-owned storage in place.
+- **Formula** — For a logical token `t` in request `q`, the compact slot is `128 * table[q, t // 128] + t % 128`. Each owner sends `R` rows. Within an owner, row-major field `i` starts at `row * sum(D) + sum(D[:i])`. Field-major field `i` starts at `R * sum(D[:i]) + row * D[i]`.
+- **Algorithm flow** — When the first follower's on-demand metadata is available, the leader starts planning at TopK publication for both Selected-only and mixed batches. Each rank marks the union of Selected hits locally and excludes the pages covered by Full requests. For each owner, Ascend C `CountAndScan` (`sfa_dcp_count_and_scan_`) counts hits in 2048-row tiles and writes the cumulative count through each tile to `tile_ends`. The device asynchronously copies the INT32 `owner_totals` to the pinned `host_counts` buffer. In mixed batches, the first follower launches the Full HCCL AllGather once its KV is ready, before waiting for the counts. The largest count determines the Selected transfer size. Ascend C `Slots` uses the mask and `tile_ends` to map hits to local physical slots and compact destinations. HCCL gathers Selected rows and both payloads are scattered into the same ordinary paged cache. The original TopK order, multiplicity and compact page table stay unchanged.
+- **Supported modes** — Eager prefill with a replicated indexer, PCP=1 and matching DCP and TP sizes of 2, 4 or 8 on Atlas A3 (Ascend910_9382 or Ascend910_9391). Eager attention in `PIECEWISE` mode can use on-demand KV. The caller retains the existing Full path in `FULL` mode, during stream capture and for unsupported configurations.
+
+## Parameters
+
+All tensors for each call must be on the same NPU. Both wrappers return `None`.
+
+| Parameter | Input/Output/Attribute | Description | Data type | Data format |
+| --- | --- | --- | --- | --- |
+| `topk` | Input | Logical token IDs, `[T,K]` or `[T,1,K]`, `1 <= K <= 4096` | INT32 | ND or ordinary NCHW, unit column stride |
+| `requests` | Input | Request ID per TopK row, `[T]` | INT32 | ND, contiguous |
+| `visible` | Input | Causal prefix length per row, `[T]` | INT32 | ND, contiguous |
+| `table` | Input | Compact page IDs, `[requests,columns]`, both dimensions positive | INT32 | ND, unit column stride |
+| `block_size` | Attribute | 128 rows per page | int | N/A |
+| `scratch` | Input/output | Binary membership for all compact slots and one trailing sentinel | INT32 | ND, flat, contiguous |
+| `fields` | Input on pack, output on scatter | One or two tensors `[pages,128,1,D[i]]` with common dtype and page count | BF16, FP16, INT8 or UINT8 | ND or ordinary NCHW, unit feature stride |
+| `slots` | Input | One physical slot per send row or one compact destination per receive row | INT64 on pack, INT32 on scatter | Contiguous, owner-major |
+| `wire` | Output on pack, input on scatter | `[owners * R,1,sum(D)]`, interpreted using `field_major` | Same as fields | ND, contiguous |
+| `pack` | Attribute | Gather into the wire when true, scatter into fields otherwise | bool | N/A |
+| `field_major` | Attribute | Place all main rows of each owner before its RoPE rows | bool | N/A |
+| `owners` | Attribute | 1 on pack, the DCP group size (2, 4 or 8) on scatter | int | N/A |
+
+## Constraints
+
+- Every rank must have the same request order, TopK, valid hit union and compact page mapping, including when a KV connector is configured. The runtime does not reduce hit masks or counts across ranks. The upstream loader must handle failures consistently across ranks. Disable on-demand gathering if it cannot guarantee consistency.
+- With `N` DCP ranks and `P` compact pages per rank, the hit mask has shape `[N, 128 * P]` and the scratch buffer contains `N * 128 * P + 1` entries. For a transfer of `R` rows per rank, the local slot vector contains `R` entries and the destination vector contains `N * R`. The output cache has `N * P` pages even when the Full transfer in a mixed batch covers only a subset of the pages.
+- The marker accumulates hits in the existing mask. Its length excluding the sentinel must be a positive multiple of 128 and fit in signed INT32. A nonnegative token in a column below `visible` can be read even when the token value exceeds the causal prefix. The partner at column `visible` is read only for an odd prefix and a token below `visible`. Invalid requests, out-of-range tokens or pages, masked columns and tile padding hit the sentinel.
+- Ascend C handles ND TopK with up to 6144 table columns. Triton preloads up to 8192 columns into UB and uses bounded direct lookups for wider rows. The kernel emits whole padded rows. Reordering windows spreads repeated hits across indexed additions. The three temporary INT32 vectors use at most 12 MiB below `2^22` padded entries and 48 MiB plus 16 KiB for larger batches. Clamping before a possible overflow and after the last batch preserves binary membership.
+- Each field has 1–1024 features. For 512+64 split caches, each owner sends all Main rows before all RoPE rows in each transfer, regardless of alignment. Ascend C restores both Selected rows and Full pages in mixed batches. Other layouts use the generic row-major path. Native Full gathering is unchanged. All DCP ranks must run the same version. The caller passes packed FP8 as UINT8. The 656-byte C8 payload includes RoPE and scale bytes.
+- The send and receive buffers must be disjoint from the slots and cache fields. Out-of-range slots, including `-1` padding, produce zero send rows and leave scatter targets untouched. Valid destinations must be unique. The caller clears the C8 output once before either scatter because quantized attention can read unselected rows. Split-cache rows outside both transfers are unspecified.
+- Cache offsets and owner bases use 64-bit addressing. The grid is bounded by the vector-core count. Power-of-two widths of at least 32 use 8- or 16-row tiles when the work per core and UB budget permit. Direct block copies require all slots to be consecutive within a page. Irregular tiles stage the wire side in UB. Per-owner tails, small workloads and other widths use single-row copies.
+- Compilation is lazy in eager mode. Candidate tile size, chunks per row, page shift and UB table tile specialize marking. Field widths, direction, wire layout, owner count and row tile specialize copying. Runtime dimensions and strides use `do_not_specialize`. Pointer alignment and storage types can still create variants. There is no graph warmup registration.
+
+## Origin and Differences
+
+- **Origin** — The [compact DCP mapping](../../../attention/context_parallel/sfa_dcp_utils.py) supplies the page dictionary. The marker uses the same bit-preserving UB lookup technique as [DSpark SWA](../dspark_swa_indices.py).
+- **Differences** — The copy kernel handles both communication layouts at the original compact addresses. The transport preserves every payload bit using integer views. The runtime can select Ascend C or Triton locally without changing collective shapes or field order.
+
+## Test Cases
+
+Run on an A3 build containing the runtime device query and the five SFA DCP Ascend C operators. The single-card tests check the device query against the runtime chip name and compare marker bits, cumulative tile counts, owner totals, slot indices and payload bytes exactly with CPU references. The `CountAndScan`, `Slots` and `Scatter` cases cover 2, 4 and 8 owners. A 1024-row case with 2048 candidates per row and 2056 table columns exercises the native bitmap filter across repeated batches, including new hits in later batches and two request mappings. Other cases cover strided inputs, invalid addresses, wide tables, per-owner padding and a receive size above 65535 rows.
+
+```bash
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_sfa_dcp_on_demand.py
+```
+
+Run the distributed test with 2, 4 and 8 A3 cards. The test publishes the same TopK on all ranks and compares two followers with distinct KV against native Full gathering. Each long request has 262144 history tokens (2048 pages split evenly among the ranks), four query tokens and 2048 candidates per query. The test checks uneven owner counts and compact destinations against a CPU reference. Mixed batches place a 1024-token Full request between two long requests sharing its prefix. In a separate BF16 case, all hits lie in a 2048-token shared Full prefix, leaving the Selected transfer with one padding row per owner.
+
+BF16 and FP16 each use one strided sender. The INT8 case builds each C8 row from 512 quantized values, 64 BF16 RoPE values and four positive FP32 dequantization scales. The test compares mode-3 SFA and INT8 QSFA against the Full path with `atol = rtol = 2^-6` for BF16 queries and `2^-9` for FP16 queries. Maximum absolute error is capped at 1 for BF16 and 0.1 for FP16. Both C8 cases compare raw bytes and sample cleared rows. A3 QSFA requires INT8 KV, so FP8 coverage checks transport only, including signed zeros and NaN payloads.
+
+```bash
+for n in 2 4 8
+do
+  torchrun --standalone --nproc-per-node="$n" -m pytest --noconftest -sv \
+    tests/e2e/nightly/single_node/ops/multicard_ops_a3/test_sfa_dcp.py -k on_demand || exit 1
+done
+```
+
+After the two accuracy iterations, the test reports the slowest rank's mean wall time over five consecutive followers for Full and for a reused Selected plan. Synchronization brackets each group of five. The measurement includes packing, HCCL and contiguous cache restoration. It excludes plan construction, model projections, SFA and validation. After both measurements, a CPU MAX reduction sends the slowest times to rank 0 for reporting. Report hardware, software versions and cold JIT costs separately when comparing runs.

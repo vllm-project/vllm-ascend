@@ -4,6 +4,9 @@
 import gc
 import math
 import os
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -16,6 +19,19 @@ from vllm.distributed.parallel_state import (  # noqa: E402
     init_distributed_environment,
     init_model_parallel_group,
 )
+from vllm.forward_context import ForwardContext, override_forward_context  # noqa: E402
+from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens  # noqa: E402
+
+from vllm_ascend.ascend_config import AscendConfig  # noqa: E402
+from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl, DCPContext  # noqa: E402
+from vllm_ascend.attention.context_parallel.sfa_dcp_on_demand import (  # noqa: E402
+    AscendSFADCPSelectedContext,
+    AscendSFADCPSelectedImpl,
+    AscendSFADCPSelectedMetadata,
+    _bind_index_groups,
+    can_use_on_demand,
+)
+from vllm_ascend.attention.context_parallel.sfa_dcp_utils import build_sfa_dcp_compact_kv_metadata  # noqa: E402
 
 # Importing the module registers torch.ops.vllm.dcp_a2a_fused.
 from vllm_ascend.ops.triton.dcp import dcp_a2a  # noqa: E402,F401
@@ -234,3 +250,246 @@ def test_exchange_tiled_resource_graph(context, tokens, local_heads, head_dim):
         expected = torch.full((tokens, local_heads, head_dim), (RANKS - 1) / 32 + step / 64, dtype=torch.bfloat16)
         assert torch.equal(result.cpu().view(torch.int16), expected.view(torch.int16))
     retained.append((graph, [(result, expected, 0)], (owner, lse)))
+
+
+def _on_demand_batch(rank, mixed, *, shared_only=False):
+    history, block, queries = 262144, 128, 4
+    requests = 3 if mixed else 1
+    starts = torch.arange(requests + 1, dtype=torch.int32) * queries
+    lengths = torch.full((requests,), history + queries, dtype=torch.int32)
+    # Reverse physical page order. S,F,S share a prefix and the two long
+    # histories use distinct final pages. The Full table has stale tail IDs.
+    # Each sender owns an equal share of the 2048 history pages. The query
+    # starts on a new page, so the two tails use physical IDs 0 and H+1.
+    history_pages = history // (block * RANKS)
+    local = torch.arange(history_pages, -1, -1, dtype=torch.int32).repeat(requests, 1)
+    if mixed:
+        lengths[1] = 2048 if shared_only else 1024
+        local[2, -1] = history_pages + 1
+    seq = lengths.npu()
+    local = local.npu()
+    columns = torch.arange(local.shape[1] * RANKS, dtype=torch.int32, device="npu")
+    ids, table = build_sfa_dcp_compact_kv_metadata(local, columns, RANKS, block, block, seq_lens=seq)
+    assert ids.numel() == history_pages + (2 if mixed else 1)
+    slots = torch.full((queries * requests,), -1, dtype=torch.int32, device="npu")
+    local_seq = get_dcp_local_seq_lens(seq, dcp_size=RANKS, dcp_rank=rank, cp_kv_cache_interleave_size=block)
+    dcp = DCPContext(slots, local, local_seq, ids, table)
+    metadata = AscendSFADCPSelectedMetadata(
+        num_actual_tokens=slots.numel(),
+        num_input_tokens=slots.numel(),
+        num_prefills=requests,
+        slot_mapping=slots,
+        seq_lens=seq,
+        seq_lens_cpu=lengths,
+        cum_query_lens=starts[1:].npu(),
+        block_table=table,
+        sin=None,
+        cos=None,
+        block_size=block,
+        dcp_context=dcp,
+    )
+    options = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False), sfa_dcp_on_demand_kv=True)
+    metadata.on_demand = AscendSFADCPSelectedContext.create(metadata, starts, options, block, RANKS)
+    assert metadata.on_demand is not None
+    topk = torch.full((requests, queries, 2048), -1, dtype=torch.int32)
+    selected = torch.zeros(RANKS, ids.numel(), block, dtype=torch.bool)
+    compact = table.cpu().long()
+    for request in range(requests):
+        for row in range(queries):
+            if request == 1:
+                visible = int(lengths[1]) - queries + row + 1
+                topk[request, row, :visible] = torch.arange(visible)
+                continue
+            # Every rank sees the same TopK. Moving the final hit to the
+            # current query makes owner 0 busier than the last owner.
+            if shared_only:
+                candidates = torch.arange(2048)
+            else:
+                candidates = torch.arange(0, history, block) + row + request * 32
+                candidates[-1] = history + row
+            topk[request, row] = candidates
+            slots = compact[request, candidates // block] * block + candidates % block
+            selected.view(-1)[slots] = True
+    full = torch.zeros_like(selected)
+    if mixed:
+        full.view(-1, block)[compact[1, : int(lengths[1]) // block]] = True
+        selected &= ~full
+    return metadata, topk.view(-1, 1, 2048).npu(), selected, full
+
+
+def _on_demand_cache(pages, rank, dtype, rng):
+    shape = (pages, 128, 1)
+    if dtype == torch.int8:
+        # A3 QSFA dequantizes four groups of 128 latent values per row.
+        latent = torch.randint(-32, 33, (*shape, 512), dtype=dtype, generator=rng)
+        rope = torch.randn(*shape, 64, dtype=torch.bfloat16, generator=rng)
+        scales = torch.rand(*shape, 4, dtype=torch.float32, generator=rng) * 0.04 + 0.03
+        return (torch.cat((latent, rope.view(dtype), scales.view(dtype)), dim=-1).npu(),)
+    if dtype == torch.float8_e4m3fn:
+        # A3 transports FP8 as bytes. Include signed zeros and NaN payloads.
+        raw = torch.randint(256, (*shape, 656), dtype=torch.uint8, generator=rng)
+        raw[..., :4] = torch.tensor([0, 128, 127, 255], dtype=torch.uint8)
+        return (raw.npu().view(dtype),)
+    # One sender needs the Triton packer. All senders must agree on the wire.
+    gap = int(rank == 1)
+    return tuple(
+        torch.randn(pages * 128, width + gap, dtype=dtype, generator=rng).npu()[:, gap:].view(*shape, width)
+        for width in (512, 64)
+    )
+
+
+def _on_demand_layers(rank, group, dtype, buffer):
+    # The native baseline has no on-demand hooks. Bind the real leader and
+    # followers in model order, including all five timed layers.
+    def layer(cls, index):
+        impl = cls.__new__(cls)
+        impl.layer_name = f"model.layers.{index}.attn"
+        impl.dcp_rank, impl.dcp_size, impl.dcp_group = rank, RANKS, group
+        impl.has_indexer, impl._is_mtp_layer = True, False
+        impl.enable_sparse_sfa_c8 = dtype.itemsize == 1
+        impl.enable_sparse_sfa_turboquant = impl.is_kimi_k31 = False
+        impl.use_glm_int8_qsfa = dtype == torch.int8
+        impl.qk_rope_head_dim, impl.scale = 64, 1 / 24
+        impl.topk_indices_buffer = buffer
+        impl.use_index_cache = True
+        impl.skip_topk = index > 0
+        return impl
+
+    layers = [layer(AscendSFADCPSelectedImpl, i) for i in range(8)]
+    context = {impl.layer_name: SimpleNamespace(impl=impl) for impl in layers}
+    _bind_index_groups(SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=context)))
+    return layer(AscendSFADCPImpl, 1), layers
+
+
+def _require_on_demand_support(group):
+    # All ranks must agree before any of them skips, fails or starts HCCL.
+    is_a3, error = True, None
+    try:
+        device = torch.npu.current_device()
+        is_a3 = torch.npu.get_device_name(device) in ("Ascend910_9382", "Ascend910_9391")
+        if is_a3:
+            parallel = SimpleNamespace(decode_context_parallel_size=RANKS)
+            builder = SimpleNamespace(
+                device=torch.device("npu", device),
+                dcp_size=RANKS,
+                vllm_config=SimpleNamespace(parallel_config=parallel),
+                kernel_block_size=128,
+                nope=False,
+            )
+            if not can_use_on_demand(builder):
+                error = f"missing or incompatible DCP{RANKS} on-demand operators"
+    except Exception as exc:
+        error = repr(exc)
+    reports: list[tuple[bool, str | None]] = [(False, None)] * RANKS
+    dist.all_gather_object(reports, (is_a3, error), group=group.cpu_group)
+    if not all(supported for supported, _ in reports):
+        pytest.skip("on-demand KV requires Atlas A3 on every rank")
+    failures = {rank: message for rank, (_, message) in enumerate(reports) if message}
+    if failures:
+        pytest.fail(f"on-demand KV probe failed by rank {failures}")
+
+
+@pytest.mark.parametrize(
+    "batch,dtype",
+    [
+        ("selected", torch.bfloat16),
+        ("mixed", torch.bfloat16),
+        ("shared", torch.bfloat16),
+        ("mixed", torch.float16),
+        ("mixed", torch.int8),
+        ("selected", torch.float8_e4m3fn),
+    ],
+)
+def test_on_demand_followers_against_full(context, batch, dtype):
+    rank, group, _ = context
+    _require_on_demand_support(group)
+    mixed = batch != "selected"
+    metadata, topk, selected, full = _on_demand_batch(rank, mixed, shared_only=batch == "shared")
+    buffer = torch.full_like(topk, -1)
+    native, layers = _on_demand_layers(rank, group, dtype, buffer)
+    by_layer = {impl.layer_name: metadata for impl in layers}
+    with (
+        override_forward_context(ForwardContext(no_compile_layers={}, attn_metadata=by_layer, slot_mapping={})),
+        patch.object(dist, "all_reduce", side_effect=AssertionError("unexpected runtime AllReduce")),
+    ):
+        layers[0]._update_indexcache_topk_indices(topk, metadata)
+        assert metadata.on_demand.pending is not None
+        elapsed = _compare_followers(native, layers[1:], metadata, topk, selected, full, dtype)
+        assert torch.equal(buffer.cpu(), topk.cpu())
+
+    # Reporting only. Reduce both CPU timings outside the measured intervals and the KV protocol.
+    dist.reduce(elapsed, dst=0, op=dist.ReduceOp.MAX, group=group.cpu_group)
+    if rank == 0:
+        for enabled, ms in zip((False, True), elapsed.tolist()):
+            print(f"DCP{RANKS} {batch=} {dtype=} {enabled=} slowest rank {ms:.3f} ms/follower")
+
+
+def _compare_followers(native, followers, metadata, topk, selected, full, dtype):
+    rank, group = native.dcp_rank, native.dcp_group
+    dcp, selection = metadata.dcp_context, metadata.on_demand
+    pages = dcp.kv_gather_block_ids.numel()
+    live = (selected | full).flatten().nonzero().flatten().int().npu()
+    rng = torch.Generator().manual_seed(941 + rank)
+
+    def gather(impl, cache, *, attend=False):
+        impl._on_kv_cache_written(cache, metadata)
+        if impl is native:
+            assert dcp.gather_context is not None and selection.transfer is None
+        else:
+            assert selection.transfer is not None and dcp.gather_context is None
+        if attend:
+            indices = topk if impl is native else impl._get_indexcache_topk_indices(len(topk))
+            return impl._execute_sparse_flash_attention_process(
+                query, rope, cache, indices, metadata, metadata.cum_query_lens, metadata.seq_lens
+            )
+        return tuple(x.contiguous() for x in impl._finish_dcp_kv_gather(cache, metadata))
+
+    query_dtype = torch.bfloat16 if native.enable_sparse_sfa_c8 else dtype
+    query, rope = [torch.randn(topk.shape[0], 64, width, dtype=query_dtype, generator=rng).npu() for width in (512, 64)]
+    for i, follower in enumerate(followers[:2]):
+        cache = _on_demand_cache(pages, rank, dtype, rng)
+        reference = gather(native, cache)
+        result = gather(follower, cache)
+        if i == 0:
+            plan = selection.plan
+            counts = selected.flatten(1).sum(1)
+            assert plan is not None and plan.live == counts[rank].item()
+            assert plan.local.numel() == max(1, counts.max().item())
+            actual = plan.dest.cpu().view(RANKS, plan.local.numel())
+            assert torch.equal((actual >= 0).sum(1), counts)
+            assert torch.equal(actual[actual >= 0], selected.flatten().nonzero().flatten().int())
+            rows = selected[rank].flatten().nonzero().flatten()
+            local = dcp.kv_gather_block_ids.cpu().long()[rows // 128] * 128 + rows % 128
+            assert torch.equal(plan.local[: plan.live].cpu(), local)
+            assert (plan.local[plan.live :].cpu() == -1).all()
+        else:
+            assert selection.plan is plan
+        assert len(result) == len(reference)
+        for field, expected in zip(result, reference):
+            got = field.view(torch.uint8).flatten(0, 1)
+            raw = expected.view(torch.uint8).flatten(0, 1)
+            assert torch.equal(got.index_select(0, live).cpu(), raw.index_select(0, live).cpu())
+            if native.enable_sparse_sfa_c8:
+                # Check clear-once semantics for unused rows in every C8 page.
+                holes = (~(selected | full)).flatten().nonzero().flatten()[::128].int().npu()
+                assert not got.index_select(0, holes).cpu().any()
+        if dtype != torch.float8_e4m3fn:
+            # Exercise the normal DCP consumer, including contiguous restoration.
+            tolerance = 2**-9 if query_dtype == torch.float16 else 2**-6
+            expected_output = gather(native, cache, attend=True).float()
+            output = gather(follower, cache, attend=True).float()
+            torch.testing.assert_close(output, expected_output, rtol=tolerance, atol=tolerance)
+            assert (output - expected_output).abs().max().item() <= (0.1 if query_dtype == torch.float16 else 1)
+
+    # Include contiguous restoration on both paths and exclude SFA and validation.
+    timed = followers[2:]
+    elapsed = []
+    for enabled in (False, True):
+        torch.npu.synchronize()
+        dist.barrier(group=group.cpu_group)
+        start = time.perf_counter()
+        for follower in timed:
+            gather(follower if enabled else native, cache)
+        torch.npu.synchronize()
+        elapsed.append((time.perf_counter() - start) * 1000 / len(timed))
+    return torch.tensor(elapsed, device="cpu")
