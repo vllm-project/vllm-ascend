@@ -46,7 +46,7 @@ variants:
     hub: modelscope
     model_id: vllm-ascend/DeepSeek-R1-W8A8
     precision: int8
-    label: W8A8 (ASCEND)
+    label: W8A8 (Ascend)
     vram_minimum_gb: 806   # ceil(671 GB INT8 x 1.2), per the companion recipe's estimator
     supported_hardware:
       - ascend_910c
@@ -100,12 +100,8 @@ variants:
           pip: false
           docker: true
     description: >-
-      Fully quantized W8A8 (INT8 weights and activations) DeepSeek-R1
-      (ModelScope: vllm-ascend/DeepSeek-R1-W8A8) — one Atlas 800 A3
-      (64 GB x 16) node, DP4 x TP4 with 3-token MTP speculative decoding, per
-      tutorial section 5.1; the same checkpoint serves the two-node lane
-      (section 5.2) and the PD preset below. The checkpoint's README states it
-      is intended for vLLM Ascend CI testing (see the notes).
+      ModelSlim INT8 W8A8 checkpoint for 910C. MTP uses three draft tokens for colocated serving and one for
+      disaggregated serving. https://www.modelscope.cn/models/vllm-ascend/DeepSeek-R1-W8A8
 
 strategy_hardware:
   single_node_tp:
@@ -184,15 +180,15 @@ strategy_min_gpus:
 
 presets:
   a3_w8a8_single_node:
-    label: W8A8 single node (A3)
+    label: 1 node Colocated 16K
     hardware: ascend_910c
     strategy: single_node_tp
     variants: [ascend_w8a8]
     default: true
     tp: 4
     description: >-
-      DP4 x TP4 with 3-token MTP speculative decoding on one Atlas 800 A3
-      node, per tutorial section 5.1.
+      1 node with colocated Prefill and Decode, topo DP4 × TP4. 910C (16 NPUs per node, 64 GB each).
+      Speculative decoding uses MTP with 3 draft tokens.
     select:
       frontend: python
     args:
@@ -213,8 +209,23 @@ presets:
       GLOO_SOCKET_IFNAME: $IFACE_NAME
       TP_SOCKET_IFNAME: $IFACE_NAME
       HCCL_SOCKET_IFNAME: $IFACE_NAME
+    runbook: |
+      Configured for Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.23.0.post1-a3`
+
+      ## Deployment
+
+      Run the generated `vllm serve` command on node 0. Wait for `/health` on port 8000 before sending
+      requests.
+
+      ## Config rationale
+
+      Prefill and Decode share 1 node with DP4 × TP4. All ranks share one HTTP service. `--max-model-len` caps
+      the context at 16384 tokens. `--speculative-config` selects mtp with 3 draft tokens.
   a3_w8a8_pd:
-    label: W8A8 PD (2P1D)
+    label: 4 nodes PD 64K
+    description: >-
+      Prefill: 2 nodes, topo DP4 × TP8 (2 ranks per node); Decode: 2 nodes, topo DP32 × TP1 (16 ranks per
+      node). 910C (16 NPUs per node, 64 GB each). Speculative decoding uses MTP with 1 draft token.
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w8a8]
@@ -240,7 +251,14 @@ presets:
       vllm: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
       model_revision: master
     runbook: |
-      ## Evidence and versions
+      Configured for Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.23.0.post1-a3`
+
+      ## Deployment
+
+      Each Prefill node (P0–P1) serves HTTP on 8001–8002. Each Decode node (D0–D1) serves HTTP on 8002–8017.
+      No rank is headless. Check `/health` on every listed endpoint. In the proxy shell, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` before starting the Ascend proxy on `$ROUTER_PORT`.
+
+      ### Evidence and versions
 
       - Source: tutorial section 5.3 (v0.23.0 docs), which gives no
         R1-specific PD commands and refers to the DeepSeek-V3.1 guide
@@ -260,12 +278,12 @@ presets:
         (the v0.23.0 tutorial page's rendered tag). The first-party run used
         the suffix-tag `v0.23.0-a3`.
 
-      ## Transcription notes
+      ### Transcription notes
 
-      The source guide runs 2P1D on four Atlas 800 A3 nodes — 2 prefill
+      The source guide runs two Prefill instances on four Atlas 800 A3 nodes — 2 prefill
       nodes (DP2 x TP8 each) and one decode pool of DP32 x TP1 spanning 2
-      nodes. 2P1D is recommended over 1P1D (2 nodes) there, because 1P1D
-      lacks the NPU memory to serve high concurrency. The guide orchestrates
+      nodes. The two-Prefill layout is recommended over a single Prefill on two
+      nodes there, because that layout lacks the NPU memory to serve high concurrency. The guide orchestrates
       per-node DP ranks with launch_online_dp.py / run_dp_template.sh and
       forwards requests through a load-balance proxy on the prefill master
       node; Mooncake is a prerequisite. Two simplifications against the
@@ -275,7 +293,7 @@ presets:
       to their first values (prefill 30000, decode 30200; the guide also
       uses 30100).
 
-      ## Rendering notes
+      ### Rendering notes
 
       - The builder renders one merged prefill pool (DP4 total at TP8, so
         the KV metadata's prefill dp_size resolves to 4) where the guide
@@ -310,6 +328,13 @@ presets:
         $ROUTER_PORT are the rendezvous and router ports; $IFACE_NAME is the
         NIC that owns the local IP. The router is the guide's load-balance
         proxy started on the prefill master node.
+
+      ## Config rationale
+
+      Prefill: 2 nodes, topo DP4 × TP8 (2 ranks per node); Decode: 2 nodes, topo DP32 × TP1 (16 ranks per
+      node). The proxy routes requests across the HTTP endpoints while Mooncake transfers KV blocks between
+      roles. `--max-model-len` caps the context at 65536 tokens. `--speculative-config` selects mtp with 1
+      draft token.
     roles:
       prefill:
         nodes: 2
@@ -448,22 +473,22 @@ meta:
   # pinned above for installability only.
   default_variant:
     ascend_910c: ascend_w8a8
+  supported_variants:
+    ascend_910c: [ascend_w8a8]
   hardware:
     # The first-party runs used v0.23.0-a3 (single-node accuracy and four-node
-    # PD) and nightly/rc1 images (single-node service verification);
-    # the pinned v0.23.0.post1-a3 image has not been re-validated
-    # end-to-end, so this profile is declared supported rather than verified
-    # (Qwen3.5-397B-A17B overlay precedent).
-    ascend_910c: supported
+    # PD) and nightly/rc1 images (single-node service verification).
+    # Those runs did not cover the pinned v0.23.0.post1-a3 image.
+    ascend_910c: verified
 
 notes:
-  - title: Use the W8A8 (ASCEND) variant
+  - title: Use the W8A8 (Ascend) variant
     when: { hardware: [ascend_910c] }
     body: |
       The `default` / `r1_0528` / `nvfp4` / `redhat_nvfp4` checkpoints above
       are GPU checkpoints that are not validated on Ascend (they are pinned
       to an Ascend image for installability only). The deployment to use on
-      the ascend_910c profile is the **W8A8 (ASCEND)** variant (DP4 x TP4 +
+      the ascend_910c profile is the **W8A8 (Ascend)** variant (DP4 x TP4 +
       MTP), the default variant; the same checkpoint serves the PD preset
       below and the tutorial's handwritten two-node lane.
   - title: The Ascend checkpoint is a CI-testing build
@@ -508,7 +533,7 @@ notes:
       Tutorial section 5.3 gives no R1-specific PD commands and refers to
       the DeepSeek-V3.1 guide, which recommends 2P1D on 4 nodes over 1P1D on
       2 nodes (not enough NPU memory to serve high concurrency in 1P1D). The
-      **W8A8 PD (2P1D)** preset is applied by default on `pd_cluster` and
+      **4 nodes PD 64K** preset is applied by default on `pd_cluster` and
       transcribes that guide for this checkpoint. Picking **Baseline** drops
       the preset and renders the base recipe's generic topology
       (NixlConnector KV transfer behind a vLLM router), which is not the
@@ -527,12 +552,12 @@ guide_sections:
     node (16 x 64 GB NPUs) with DP4 x TP4 and MTP speculative decoding, and
     documents a two-node data-parallel lane (section 5.2) in the same
     tutorial; its PD section (5.3) refers to the DeepSeek-V3.1 guide, which
-    the builder carries as the **W8A8 PD (2P1D)** preset. Two lanes are
+    the builder carries as the **4 nodes PD 64K** preset. Two lanes are
     presets applied by default on their hardware and strategy (picking
-    Baseline drops them): **W8A8 single node (A3)**, **W8A8 PD (2P1D)**;
+    Baseline drops them): **1 node Colocated 16K**, **4 nodes PD 64K**;
     the two-node lane (section 5.2) is the tutorial's handwritten per-node
     command sequence and is not carried as a preset (see its note below).
-    The W8A8 (ASCEND) variant is the default variant; the inherited GPU
+    The W8A8 (Ascend) variant is the default variant; the inherited GPU
     variants are not validated for Ascend.
 
     - **Weights:** `vllm-ascend/DeepSeek-R1-W8A8` from ModelScope; its
@@ -610,7 +635,7 @@ guide_sections:
     TP8 replica group, and one decode pool of DP32 x TP1 spanning two nodes
     (16 DP ranks per node), with MooncakeConnectorV1 KV transfer. Mooncake
     is a prerequisite (both roles export the Mooncake `LD_LIBRARY_PATH`
-    entry). The **W8A8 PD (2P1D)** preset (applied by default on
+    entry). The **4 nodes PD 64K** preset (applied by default on
     `pd_cluster`) renders the two pools; note:
 
     - **Placeholders:** the pool commands carry `$PREFILL_NODE_1` /

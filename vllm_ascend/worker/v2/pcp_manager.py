@@ -29,7 +29,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.pcp_manager import PCPManager, RankSegment
+from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
@@ -40,6 +40,23 @@ from vllm_ascend.utils import (
 )
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
+
+if TYPE_CHECKING or not vllm_version_is("0.36.0"):
+
+    @dataclass(frozen=True, slots=True)
+    class RankSegment:
+        """Global and rank-local row ranges consumed by DSA and Qwen4 PLE."""
+
+        global_batch_req_idx: int
+        global_batch_slice: slice
+        rank_local_batch_slice: slice
+
+        @property
+        def num_tokens(self) -> int:
+            return self.global_batch_slice.stop - self.global_batch_slice.start
+else:
+    from vllm.v1.worker.gpu.pcp_manager import RankSegment
+
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
@@ -230,23 +247,19 @@ class AscendPCPManager(PCPManager):
         # size is shared by all drafts and says nothing about their aux rows.
         self._is_draft_prefill_sharded = isinstance(speculator, TargetDependentARSpeculator)
 
-    # TODO(vllm-project/vllm#69512): Remove the local short-prefill
-    # classification, dispatch sizing, and PCP partitioning overrides
-    # once all supported vLLM versions provide equivalent behavior.
+    # TODO(vllm-project/vllm#69512): Remove the local classification and mask
+    # handoff once all supported versions use the same one-token rule for
+    # dispatch and partitioning with both sharded and replicated PCP decode.
     def prepare_pcp_batch_req_state(self, batch_state):
-        """Classify cached one-token prompt tails as PCP decode work.
+        """Run one-token prompt extensions with a computed prefix as PCP decode.
 
-        Request lifecycle state remains in ``is_prefilling_np``. The separate
-        mask controls graph dispatch and PCP partitioning for every attention
-        backend. Fresh prompts normally stay on the prefill path.
-        A PD consumer recomputes the last prompt token as decode, so DCP
-        must replicate that query before attention splits the local batch.
+        Keep the prefill lifecycle intact. PCP-only assigns each decode to one
+        rank, while PCP+DCP replicates it so every rank sees the full query.
+        A PD consumer can also recompute a single token without a cached prefix.
         """
         if batch_state is None or not batch_state.has_prefill:
             return batch_state
         pd_recompute = self.dcp_world_size > 1 and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
-        if not self.shard_decode_requests and not pd_recompute:
-            return batch_state
 
         num_new_tokens = batch_state.num_scheduled_tokens
         num_draft_tokens = getattr(batch_state, "num_draft_tokens_np", None)
@@ -351,9 +364,39 @@ class AscendPCPManager(PCPManager):
             and global_batch.num_draft_tokens == 0
         )
 
-    def _build_batch_layout(self, *args, **kwargs):
-        segments, counts = super()._build_batch_layout(*args, **kwargs)
-        self._segments_by_rank = segments
+    def _build_batch_layout(
+        self,
+        num_scheduled_tokens: np.ndarray,
+        num_computed_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        query_start_loc_np: np.ndarray,
+        padded_num_tokens: int | None = None,
+    ):
+        if not vllm_version_is("0.36.0"):
+            # Main sizes hidden_restore_idx from the last offset. Ascend graph
+            # padding extends the offsets beyond the requests being partitioned.
+            query_start_loc_np = query_start_loc_np[: len(num_scheduled_tokens) + 1]
+        segments, counts = super()._build_batch_layout(
+            num_scheduled_tokens, num_computed_tokens, is_prefilling, query_start_loc_np, padded_num_tokens
+        )
+        if vllm_version_is("0.36.0"):
+            self._segments_by_rank = segments
+        else:
+            # Main returns request-relative QuerySegments. Keep their exact order
+            # for upstream partition_batch, and expose absolute slices only to Ascend.
+            self._segments_by_rank = []
+            for rank_segments in segments:
+                local_start = 0
+                rows = []
+                for segment in rank_segments:
+                    req = segment.request_index
+                    start = int(query_start_loc_np[req]) + segment.offset
+                    length = segment.length
+                    rows.append(
+                        RankSegment(req, slice(start, start + length), slice(local_start, local_start + length))
+                    )
+                    local_start += length
+                self._segments_by_rank.append(rows)
         return segments, counts
 
     def partition_batch(

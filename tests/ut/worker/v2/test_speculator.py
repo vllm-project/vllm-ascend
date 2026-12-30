@@ -868,6 +868,8 @@ def test_set_attn_detects_architecture():
     ]
     for backend, expected in cases:
         speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+        model_state = SimpleNamespace()
+        speculator.idx_mapping = torch.zeros(2, dtype=torch.int64)
         speculator.vllm_config = SimpleNamespace()
         speculator.draft_vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(decode_context_parallel_size=1))
         speculator.attn_groups = object()
@@ -885,7 +887,8 @@ def test_set_attn_detects_architecture():
                 return_value=backend,
             ),
         ):
-            speculator.set_attn(object(), object(), object(), object(), object(), kernel_block_sizes=[128])
+            speculator.set_attn(model_state, object(), object(), object(), object(), kernel_block_sizes=[128])
+        assert model_state.draft_idx_mapping is speculator.idx_mapping
         assert speculator.attn_backend is backend
         assert speculator.attn_architecture == expected
 

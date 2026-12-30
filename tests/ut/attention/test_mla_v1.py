@@ -20,6 +20,7 @@ from tests.ut.base import TestBase
 from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.mla_v1 import (
+    AscendMLAAttention,
     AscendMLABackend,
     AscendMLAImpl,
     AscendMLAMetadata,
@@ -44,7 +45,7 @@ from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod, AscendW8A8LinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8fp8_dynamic import AscendW8A8FP8DynamicLinearMethod
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ, vllm_version_is
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
@@ -1137,6 +1138,89 @@ class TestAscendMLAMetadataBuilder(TestBase):
         self.assertEqual(output_seq_lens[-1], 100)
 
 
+def test_bailing_rotary_mixed_batch_and_mtp(monkeypatch):
+    if vllm_version_is("0.36.0"):
+        pytest.skip("Bailing VL requires vllm.models.bailing_v3")
+
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.rotary_embedding.bailing_mrope import BailingMRotaryEmbedding
+
+    from vllm_ascend.models.bailing_moe_v3 import AscendBailingMoeV3ModelState
+    from vllm_ascend.ops import rotary_embedding
+    from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
+
+    config = MagicMock(spec=VllmConfig)
+    config.compilation_config.custom_ops = ["all"]
+    with set_current_vllm_config(config):
+        rope = BailingMRotaryEmbedding(64, 64, 32, 6_000_000, False, torch.float32, [8, 12, 12])
+    layers = {
+        name: MagicMock(spec=AscendMLAAttention, impl=SimpleNamespace(rotary_emb=rope), is_draft_layer=name == "draft")
+        for name in ("target", "next_target", "draft")
+    }
+    config.compilation_config.static_forward_context = layers
+
+    def init_state(state, *_):
+        state.max_num_reqs = 8
+        state.prompt_embeds_state = None
+        state.rope_state = MagicMock()
+        state.rope_state.prefill_delta.gpu = torch.zeros(8, dtype=torch.int32)
+
+    monkeypatch.setattr(AscendMambaHybridModelState, "__init__", init_state)
+    monkeypatch.setattr(AscendMambaHybridModelState, "initialize_kv_cache", lambda *_: None)
+    state = AscendBailingMoeV3ModelState(config, None, None, torch.device("cpu"))
+    # The speculator shares its live mapping in set_attn(), before KV cache initialization.
+    target, next_target, draft = (layer.impl.model_rotary for layer in layers.values())
+    state.draft_idx_mapping = torch.full((8,), -1, dtype=torch.long)
+    state.initialize_kv_cache(None, None)
+    cos = torch.full((6, 1, 1, 64), torch.nan)
+    sin = cos.clone()
+    monkeypatch.setattr(rotary_embedding, "_cos_mla", cos)
+    monkeypatch.setattr(rotary_embedding, "_sin_mla", sin)
+
+    def check_rows(expected):
+        for actual, ref in zip((cos, sin), rope.select_cos_sin(expected)):
+            torch.testing.assert_close(actual[: len(ref), 0, 0], ref.repeat(1, 2))
+
+    # Two decode rows, three image rows and one padded row with stale coordinates.
+    expected = torch.tensor([[3, 5, 0, 0, 0, 0], [3, 5, -1, 0, 1, 0], [3, 5, 1, -1, 0, 0]])
+    positions = expected.clone()
+    positions[:, -1] = 99
+    state.rope_state.get_positions.side_effect = lambda n: positions[:, :n]
+    decode = SimpleNamespace(draft_index=0, cos=cos[:2], input_positions=torch.tensor([11, 5]))
+    metadata = SimpleNamespace(num_input_tokens=5, decode=decode)
+    with patch("vllm_ascend.models.bailing_moe_v3.get_forward_context") as context:
+        context.return_value.is_padding = torch.arange(6) >= 5
+        target.update(metadata)
+        with patch.object(rope, "select_cos_sin", side_effect=AssertionError("must reuse target coefficients")):
+            next_target.update(metadata)
+            draft.update(metadata)
+    check_rows(expected)
+    assert (positions[:, -1] == 99).all()
+    torch.testing.assert_close(decode.input_positions, torch.tensor([11, 5]))
+
+    delta_ptr = draft.delta.data_ptr()
+
+    def check_step(step, slots, raw, expected):
+        assert draft.delta.data_ptr() == delta_ptr  # Graph replay reads the original address.
+        state.draft_idx_mapping[:2] = torch.tensor(slots)
+        decode.draft_index = step
+        decode.cos = cos[:4]
+        decode.input_positions = torch.tensor([*raw, 999, 999])
+        draft.update(metadata)
+        check_rows(torch.tensor([*expected, 0, 0]))
+        torch.testing.assert_close(decode.input_positions, torch.tensor([*raw, 999, 999]))
+
+    state.rope_state.prefill_delta.gpu[5] = -8
+    state.apply_staged_writes()
+    check_step(1, [5, 2], [12, 12], [4, 12])
+    check_step(2, [5, 2], [13, 13], [5, 13])
+    check_step(1, [2, 5], [12, 12], [12, 4])  # Request order changes.
+    check_step(1, [2, 5], [12, 7], [12, -1])  # Unfinished image chunk.
+    state.rope_state.prefill_delta.gpu = torch.zeros(8, dtype=torch.int32)
+    state.apply_staged_writes()
+    check_step(1, [5, 2], [12, 12], [12, 12])  # Slot 5 now holds a text request.
+
+
 class TestAscendMLAMetadataBuilderBuild(TestBase):
     def setUp(self):
         dcp_patcher = patch("vllm_ascend.attention.mla_v1.is_dcp_enabled", return_value=False)
@@ -1177,6 +1261,7 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         self.mock_vllm_config.speculative_config = None
         static_forward_context = self.mock_vllm_config.compilation_config.static_forward_context
         static_forward_context.__getitem__.return_value.impl.rope_metadata_source = None
+        static_forward_context.__getitem__.return_value.impl.model_rotary = None
         self.mock_device = torch.device("cpu")
         # Avoid real ModelConfig: it inspects architectures via a subprocess
         # that requires NPU tooling on CPU CI.
@@ -1195,6 +1280,21 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
 
     def tearDown(self):
         self.parent_init_patcher.stop()
+
+    def test_model_rotary_splits_decode_and_prefill_views(self):
+        from vllm_ascend.attention.mla_v1 import ModelMLARotary
+
+        context = self.mock_vllm_config.compilation_config.static_forward_context
+        context["layer"].impl.model_rotary = ModelMLARotary()
+        builder = AscendMLAMetadataBuilder(self.kv_cache_spec, ["layer"], self.mock_vllm_config, self.mock_device)
+        builder.num_decode_tokens = 2
+        cos, sin = torch.empty(6, 1, 1, 64), torch.empty(6, 1, 1, 64)
+        with patch("vllm_ascend.attention.mla_v1.get_mla_rotary_buffers", return_value=(cos, sin)):
+            for kind, start, n in (("decode", 0, 2), ("prefill", 2, 4)):
+                views = builder._get_metadata_rope(torch.arange(n), kind=kind)
+                for view, buffer in zip(views, (cos, sin)):
+                    self.assertEqual(view.data_ptr(), buffer[start].data_ptr())
+                    self.assertEqual(len(view), n)
 
     def test_pcp_mode_is_initialized_from_config(self):
         builder = AscendMLAMetadataBuilder(
@@ -1323,6 +1423,7 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
             decode_token_per_req=torch.tensor([1, 1, 1]),
             positions=torch.tensor([10, 10]),
             attn_state=AscendAttentionState.DecodeOnly,
+            draft_index=2,
             num_computed_tokens_cpu=None,
             seq_lens=None,
             max_seq_len=6,
@@ -1346,6 +1447,7 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         metadata = builder.build(1, common_attn_metadata)
 
         self.assertIsInstance(metadata, AscendMLAMetadata)
+        self.assertEqual(metadata.decode.draft_index, 2)
         self.assertEqual(metadata.num_actual_tokens, base_inputs["num_actual_tokens"])
         self.assertTrue(torch.all(metadata.slot_mapping == base_inputs["slot_mapping"]))
         self.assertEqual(metadata.head_dim, self.kv_cache_spec.head_size)
@@ -2829,6 +2931,7 @@ class TestAscendMLAImpl(TestBase):
         self.impl.fa_quant_layer = False
         self.impl.enable_mlapo = True
         self.impl.use_mla_rope = True
+        self.impl.model_rotary = SimpleNamespace(update=events.append)
         self.impl.layerwise_kv_cache_hook = SimpleNamespace(wait_for_layer=lambda name: events.append(("wait", name)))
         result = SimpleNamespace(ql_nope=None, q_pe=None, k_nope=None, k_pe=None, dequant_scale_q_nope=None)
         self.impl.mla_preprocess_only_decode = MagicMock(
@@ -2851,7 +2954,7 @@ class TestAscendMLAImpl(TestBase):
         ):
             self.assertIs(self.impl.forward("layer", hidden, (torch.zeros(2, 1, 2),), metadata, output), output)
             self.assertTrue(torch.all(output == 1))
-            self.assertEqual(events, [("connector_wait", "layer"), ("wait", "layer"), "fused_cache"])
+            self.assertEqual(events, [metadata, ("connector_wait", "layer"), ("wait", "layer"), "fused_cache"])
             events.clear()
             self.impl.forward("layer", hidden, (), None, output)
         self.assertEqual(events, [])

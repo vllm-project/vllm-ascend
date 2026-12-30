@@ -130,7 +130,7 @@ def test_runner_parent_constructs_upstream_dspark_with_preserved_pcp_and_dcp(mon
         observed.append(draft_config.parallel_config)
         raise DraftBaseReached
 
-    monkeypatch.setattr(model_runner, "get_ascend_config", lambda: SimpleNamespace())
+    monkeypatch.setattr(model_runner, "get_ascend_config", lambda: SimpleNamespace(tree_spec_config=None))
     monkeypatch.setattr(model_runner, "resolve_spec_pp_support", lambda config: None)
     monkeypatch.setattr(model_runner, "torch_cuda_wrapper", nullcontext)
     monkeypatch.setattr(model_runner.GPUModelRunner, "__init__", construct_upstream_draft)

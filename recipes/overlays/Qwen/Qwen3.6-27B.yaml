@@ -74,8 +74,7 @@ variants:
     default_modes:
       spec_decoding: qwen3_5_mtp
     description: >-
-      ModelSlim INT8 W8A8 checkpoint. A2 and A3 serve the tutorial's TP2
-      shape with three-token MTP; the Table 2 presets below scale DP.
+      Quantized W8A8 checkpoint for 910C and 910B. https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-27B-w8a8
     extra_args: &a23_args
       - '--host'
       - 0.0.0.0
@@ -120,7 +119,7 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8
     precision: mxfp8
-    label: W8A8C8 MXFP8 (Ascend 950DT, FP8 KV)
+    label: W8A8C8 MXFP8 (Ascend)
     vram_minimum_gb: 33
     supported_hardware:
       - ascend_950dt
@@ -132,9 +131,8 @@ variants:
     default_modes:
       spec_decoding: qwen3_5_mtp
     description: >-
-      ModelSlim W8A8 with an MXFP8 KV cache, the 950DT long-sequence lane.
-      The TP1+DP1 baseline serves the 153600-token window; the Table 2
-      presets below scale to TP1+DP8.
+      Quantized W8A8C8 MXFP8 checkpoint for 950DT.
+      https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8
     extra_args:
       - '--host'
       - 0.0.0.0
@@ -182,11 +180,13 @@ presets:
     hardware: ascend_910b
     default: true
     select: { frontend: python }
+
   ascend_910c_python:
     label: A3 Python frontend
     hardware: ascend_910c
     default: true
     select: { frontend: python }
+
   ascend_950dt_python:
     label: 950DT Python frontend
     hardware: ascend_950dt
@@ -195,8 +195,11 @@ presets:
 
   # Section 9.1, Table 2: the recommended single-node shapes. Opt-in
   # presets; the baseline keeps the tutorial's single-instance launch.
+
   ascend_910c_tp2dp8:
-    label: A3 high throughput (TP2+DP8, 128k)
+    label: 1 node Colocated 130K (high throughput)
+    description: >-
+      One 910C host (64GB × 16 NPUs), colocated Prefill and Decode, topo TP2 × DP8.
     hardware: ascend_910c
     strategy: single_node_tp
     variants: [ascend_w8a8]
@@ -205,8 +208,20 @@ presets:
       label: Qwen3.5-27B & Qwen3.6-27B tutorial, section 9.1 Table 2
       href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.5-27B-Qwen3.6-27B.html#table-2-detailed-node-configuration
     args: ['--data-parallel-size', '8', '--async-scheduling']
+    runbook: |
+      ## Deployment
+
+      Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`.
+
+      Start the service on Atlas 800I A3 with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+
+      ## Config rationale
+
+      Prefill and decode share one node: TP2 x DP8. `--max-model-len` is 133120.
   ascend_910c_low_latency:
-    label: A3 low latency (TP2+DP8, 128k)
+    label: 1 node Colocated 130K (low latency)
+    description: >-
+      One 910C host (64GB × 16 NPUs), colocated Prefill and Decode, topo TP2 × DP8.
     hardware: ascend_910c
     strategy: single_node_tp
     variants: [ascend_w8a8]
@@ -220,8 +235,20 @@ presets:
       - '--max-num-batched-tokens'
       - '4096'
       - '--async-scheduling'
+    runbook: |
+      ## Deployment
+
+      Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`.
+
+      Start the service on Atlas 800I A3 with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+
+      ## Config rationale
+
+      Prefill and decode share one node: TP2 x DP8. `--max-model-len` is 133120.
   ascend_910c_tp8dp2:
-    label: A3 long context (TP8+DP2, 256k)
+    label: 1 node Colocated 256K
+    description: >-
+      One 910C host (64GB × 16 NPUs), colocated Prefill and Decode, topo TP8 × DP2.
     hardware: ascend_910c
     strategy: single_node_tp
     variants: [ascend_w8a8]
@@ -238,8 +265,20 @@ presets:
       - '--max-model-len'
       - '262144'
       - '--async-scheduling'
+    runbook: |
+      ## Deployment
+
+      Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`.
+
+      Start the service on Atlas 800I A3 with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+
+      ## Config rationale
+
+      Prefill and decode share one node: TP8. `--max-model-len` is 262144.
   ascend_950dt_tp1dp8_128k:
-    label: 950DT high throughput (TP1+DP8, 128k)
+    label: 1 node Colocated 130K
+    description: >-
+      One 950DT host (96GB × 8 NPUs), colocated Prefill and Decode, topo TP1 × DP8; mxfp8 KV cache.
     hardware: ascend_950dt
     strategy: single_node_tp
     variants: [ascend_w8a8_mxfp8]
@@ -251,8 +290,20 @@ presets:
       - '--max-model-len'
       - '133120'
       - '--async-scheduling'
+    runbook: |
+      ## Deployment
+
+      Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`.
+
+      Start the service on 950DT with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+
+      ## Config rationale
+
+      Prefill and decode share one node: TP1 x DP8. KV cache uses `--kv-cache-dtype mxfp8`. `--max-model-len` is 133120.
   ascend_950dt_tp1dp8_256k:
-    label: 950DT long context (TP1+DP8, 256k)
+    label: 1 node Colocated 256K
+    description: >-
+      One 950DT host (96GB × 8 NPUs), colocated Prefill and Decode, topo TP1 × DP8; mxfp8 KV cache.
     hardware: ascend_950dt
     strategy: single_node_tp
     variants: [ascend_w8a8_mxfp8]
@@ -264,6 +315,16 @@ presets:
       - '--max-model-len'
       - '262144'
       - '--async-scheduling'
+    runbook: |
+      ## Deployment
+
+      Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`.
+
+      Start the service on 950DT with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+
+      ## Config rationale
+
+      Prefill and decode share one node: TP1 x DP8. KV cache uses `--kv-cache-dtype mxfp8`. `--max-model-len` is 262144.
 
 guide_sections:
   ascend: |

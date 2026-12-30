@@ -1,0 +1,4 @@
+pr: 26997
+entries:
+  - category: performance
+    text: GLM-5.3 Flash prefill and decode on Ascend A3 now reuse query data across sparse attention tiles, reducing memory transfers for 64-head attention with INT8 KV and no RoPE.
