@@ -160,6 +160,19 @@ class LayerBatchBuilder:
                 [min(layer * caches_per_layer, self._block_len_np.shape[0]) for layer in range(num_layers + 1)],
                 dtype=np.int64,
             )
+        # Group layout is fixed for the life of this builder. A prefix sum
+        # gives each component's byte offset in the complete block object.
+        self._range_offsets_np = np.empty(self._block_len_np.size + 1, dtype=np.int64)
+        self._range_offsets_np[0] = 0
+        np.cumsum(self._block_len_np, dtype=np.int64, out=self._range_offsets_np[1:])
+        # The component layout is stable for this builder. Only synchronous
+        # read-only range consumers borrow these rows. Preserve the original
+        # malformed empty-row sentinel for the validator.
+        bounds = self._layer_cache_entry_offsets_np.tolist()
+        self._range_rows = [
+            (self._block_len_np[lo:hi].tolist(), self._range_offsets_np[lo : max(lo + 1, hi)].tolist())
+            for lo, hi in zip(bounds[:-1], bounds[1:], strict=True)
+        ]
         self._block_ids_buf: np.ndarray | None = None
         self._block_gvas_buf: np.ndarray | None = None
 
@@ -468,33 +481,32 @@ class LayerBatchBuilder:
         self,
         shared: SharedBlockData,
         layer_id: int,
+        *,
+        share_range_layout: bool = True,
     ) -> LayerBatchReqMeta | LayerRangeReqMeta:
-        """Compute per-layer addresses from pre-computed shared block data."""
+        """Build addresses. Only read-only, synchronous range consumers may share layout rows."""
         if shared.block_keys is not None:
             base_offset = int(self._layer_cache_entry_offsets_np[layer_id])
             end_offset = int(self._layer_cache_entry_offsets_np[layer_id + 1])
             layer_base_addrs = self._kv_caches_base_addr_np[base_offset:end_offset]
-            layer_block_len = self._block_len_np[base_offset:end_offset]
             layer_block_stride = self._block_stride_np[base_offset:end_offset]
-            layer_inner_offsets = np.concatenate(
-                (np.zeros(1, dtype=np.int64), np.cumsum(layer_block_len[:-1], dtype=np.int64))
-            )
-            layer_object_offset = int(self._block_len_np[:base_offset].sum())
-            offsets = (layer_object_offset + layer_inner_offsets).tolist()
-            sizes = layer_block_len.tolist()
+            sizes, offsets = self._range_rows[layer_id]
             # Build the whole layer's address table in one NumPy operation.
             # A prefix read may carry hundreds of block IDs in this hot path.
             all_buffers = (layer_base_addrs + shared.block_ids_arr[:, None] * layer_block_stride).tolist()
+            count = len(shared.block_ids_arr)
+            # Addresses remain distinct per block. Callers requiring a private
+            # copy can request independent ID, size and offset lists.
+            all_sizes = [sizes] * count if share_range_layout else [sizes.copy() for _ in range(count)]
+            all_offsets = [offsets] * count if share_range_layout else [offsets.copy() for _ in range(count)]
             return LayerRangeReqMeta(
                 req_ids=shared.req_ids,
                 layer_id=layer_id,
-                block_ids=shared.block_ids_arr.tolist(),
+                block_ids=shared.readonly_range_ids() if share_range_layout else shared.block_ids_arr.tolist(),
                 keys=shared.block_keys,
                 all_buffers=all_buffers,
-                # A layer has one read-only range layout. Only buffer addresses
-                # vary across blocks. Keep the row order aligned with the keys.
-                all_sizes=[sizes] * len(all_buffers),
-                all_offsets=[offsets] * len(all_buffers),
+                all_sizes=all_sizes,
+                all_offsets=all_offsets,
                 load_keys=shared.load_keys,
             )
 
@@ -662,13 +674,21 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
         if self._active_put_keys is None or layer_id == 0:
             self._active_put_keys = set(req_meta.keys)
         assert self._active_put_keys is not None
-        active_indices = [index for index, key in enumerate(req_meta.keys) if key in self._active_put_keys]
-        active_keys = [req_meta.keys[index] for index in active_indices]
+        # Check actual membership, including for reordered, repeated or
+        # different equal-length selections. A count comparison is unsafe.
+        if self._active_put_keys.issuperset(req_meta.keys):
+            active_keys = req_meta.keys
+            active_buffers = req_meta.all_buffers
+            active_sizes = req_meta.all_sizes
+            active_offsets = req_meta.all_offsets
+        else:
+            active_indices = [i for i, key in enumerate(req_meta.keys) if key in self._active_put_keys]
+            active_keys = [req_meta.keys[i] for i in active_indices]
+            active_buffers = [req_meta.all_buffers[i] for i in active_indices]
+            active_sizes = [req_meta.all_sizes[i] for i in active_indices]
+            active_offsets = [req_meta.all_offsets[i] for i in active_indices]
         if active_keys:
             self.sync_save_events[layer_id].synchronize()
-            active_buffers = [req_meta.all_buffers[index] for index in active_indices]
-            active_sizes = [req_meta.all_sizes[index] for index in active_indices]
-            active_offsets = [req_meta.all_offsets[index] for index in active_indices]
             buffers, sizes, offsets = self._normalize_transfer_ranges(
                 active_keys, active_buffers, active_sizes, active_offsets
             )
@@ -725,7 +745,7 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
                 if shared is None:
                     raise RuntimeError("Layerwise range save requires shared block metadata")
                 builder = self.group_builders[task.group_id] if self.group_builders else self.layer_batch_builder
-                req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
+                req_meta = builder.build_addrs(shared, task.layer_idx_in_group, share_range_layout=True)
                 if not isinstance(req_meta, LayerRangeReqMeta):
                     raise TypeError(f"Expected layerwise range metadata, got {type(req_meta).__name__}")
                 req_meta.layer_id = layer_id
@@ -1040,7 +1060,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 if shared is None:
                     raise RuntimeError("Layerwise range load requires shared block metadata")
                 builder = self.group_builders[task.group_id] if self.group_builders else self.layer_batch_builder
-                req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
+                req_meta = builder.build_addrs(shared, task.layer_idx_in_group, share_range_layout=True)
                 if not isinstance(req_meta, LayerRangeReqMeta):
                     raise TypeError(f"Expected layerwise range metadata, got {type(req_meta).__name__}")
                 if data.merged_layer_tasks:
