@@ -28,6 +28,7 @@ from vllm_ascend.ascend_config import (
     init_ascend_config,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
+    KVPageInfo,
     MooncakePCPTransferMetadata,
     MooncakePPTransferMetadata,
     MooncakeTPTransferMetadata,
@@ -251,6 +252,8 @@ class MooncakeMetadataThread(threading.Thread):
                             worker_metadata.block_size_scales[local_layer_index],
                             worker_metadata.indexer_replication_sizes[local_layer_index],
                             layer_name in worker_metadata.nhd_layers,
+                            worker_metadata.kv_transforms.get(layer_name),
+                            worker_metadata.kv_page_info.get(layer_name),
                         )
                         previous_signature = layer_signature_by_name.get(layer_name)
                         if previous_signature is not None and previous_signature != layer_signature:
@@ -265,6 +268,8 @@ class MooncakeMetadataThread(threading.Thread):
                                 "block_size_scales",
                                 "indexer_replication_sizes",
                                 "nhd_layers",
+                                "kv_transforms",
+                                "kv_page_info",
                             )
                             mismatched_layer_fields = [
                                 field_name
@@ -290,8 +295,14 @@ class MooncakeMetadataThread(threading.Thread):
             block_shapes: list[list[tuple[int, ...]]] = []
             block_size_scales: list[list[int]] = []
             indexer_replication_sizes: list[int] = []
+            kv_transforms: dict[str, str] = {}
+            kv_page_info: dict[str, KVPageInfo] = {}
             for layer_name in layer_names:
                 worker_metadata, local_layer_index = layer_source_by_name[layer_name]
+                if layer_name in worker_metadata.kv_page_info:
+                    kv_page_info[layer_name] = worker_metadata.kv_page_info[layer_name]
+                if layer_name in worker_metadata.kv_transforms:
+                    kv_transforms[layer_name] = worker_metadata.kv_transforms[layer_name]
                 layer_dcp_sizes.append(worker_metadata.layer_dcp_sizes[local_layer_index])
                 layer_block_sizes.append(worker_metadata.layer_block_sizes[local_layer_index])
                 group_indices.append(worker_metadata.group_indices[local_layer_index])
@@ -328,6 +339,8 @@ class MooncakeMetadataThread(threading.Thread):
             merged[pp_rank] = MooncakePPTransferMetadata(
                 hisparse_host_layers=reference.hisparse_host_layers,
                 nhd_layers=tuple(name for name in layer_names if name in layer_source_by_name[name][0].nhd_layers),
+                kv_transforms=kv_transforms,
+                kv_page_info=kv_page_info,
                 block_size=reference.block_size,
                 cp_kv_cache_interleave_size=reference.cp_kv_cache_interleave_size,
                 num_blocks=reference.num_blocks,

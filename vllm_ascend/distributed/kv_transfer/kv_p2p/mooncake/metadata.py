@@ -3,7 +3,7 @@
 """Metadata types for Mooncake KV transfer connectors."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any
 
@@ -12,6 +12,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
 )
+
+
+@dataclass(frozen=True)
+class KVPageInfo:
+    """Only semantics absent from the standard component descriptors."""
+
+    role: str
+    tokens_per_row: int
 
 
 def _validate_layer_dcp_sizes(layer_names: list[str], layer_dcp_sizes: list[int]) -> None:
@@ -52,6 +60,8 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     hisparse_host_layers: tuple[str, ...] = ()
     hisparse_shared_host: bool = False
     nhd_layers: tuple[str, ...] = ()
+    kv_transforms: dict[str, str] = field(default_factory=dict)
+    kv_page_info: dict[str, KVPageInfo] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
@@ -137,6 +147,8 @@ class MooncakePPTransferMetadata:
     indexer_replication_sizes: list[int]
     hisparse_host_layers: tuple[str, ...] = ()
     nhd_layers: tuple[str, ...] = ()
+    kv_transforms: dict[str, str] = field(default_factory=dict)
+    kv_page_info: dict[str, KVPageInfo] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
