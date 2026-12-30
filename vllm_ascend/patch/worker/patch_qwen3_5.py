@@ -37,7 +37,11 @@ except ImportError:
     IntermediateTensors = None
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
-from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
+from vllm_ascend.attention.gdn import (
+    AscendGatedDeltaNetAttention,
+    _mark_gdn_fused_in_proj_skip_nz,
+    initialize_packed_conv_weight,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
@@ -464,6 +468,9 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
             self.use_replayssm = False
         initialize_packed_conv_weight(self)
         initialize_gdn_checkpoints(self)
+        # Must precede linear post-load processing, which otherwise converts
+        # qkvz/ba weights to FRACTAL_NZ before the fusion hook can run.
+        _mark_gdn_fused_in_proj_skip_nz(self)
 
     _GDN_PATCH_TARGET.__init__ = _gdn_init_with_packed_weight
     _GDN_PATCH_TARGET.process_weights_after_loading = AscendGatedDeltaNetAttention.process_weights_after_loading

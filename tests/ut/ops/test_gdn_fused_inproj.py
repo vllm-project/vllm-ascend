@@ -10,6 +10,7 @@ from torch import nn
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
 import vllm_ascend.attention.gdn as gdn
+from vllm_ascend.attention.gdn import _mark_gdn_fused_in_proj_skip_nz
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import supports_gdn_prepare
 
 
@@ -70,6 +71,9 @@ def test_fuse_non_packed_qkvz_ba_weights():
     qkvz_before = attn.in_proj_qkvz.weight.detach().clone()
     ba_before = attn.in_proj_ba.weight.detach().clone()
 
+    _mark_gdn_fused_in_proj_skip_nz(attn)
+    assert attn.in_proj_qkvz.skip_weight_nz_conversion is True
+    assert attn.in_proj_ba.skip_weight_nz_conversion is True
     attn.process_weights_after_loading()
 
     fused = attn._gdn_fused_in_proj_weight
@@ -128,6 +132,18 @@ def test_upstream_unquantized_linear_method_is_eligible():
 )
 def test_ineligible_paths_keep_two_projections(overrides):
     attn = _make_attn(**overrides)
+    _mark_gdn_fused_in_proj_skip_nz(attn)
+    assert not getattr(attn.in_proj_qkvz, "skip_weight_nz_conversion", False)
+    assert not getattr(attn.in_proj_ba, "skip_weight_nz_conversion", False)
+    attn.process_weights_after_loading()
+    assert not hasattr(attn, "_gdn_fused_in_proj_weight")
+
+
+def test_nz_weight_skips_fusion(monkeypatch):
+    """If NZ conversion already happened, fall back to the two-GEMM path."""
+    attn = _make_attn()
+    # Simulate the is_internal_npu_format rejection on NPU weights.
+    monkeypatch.setattr(gdn, "_gdn_weight_is_nd_contiguous_bf16", lambda w: False)
     attn.process_weights_after_loading()
     assert not hasattr(attn, "_gdn_fused_in_proj_weight")
 

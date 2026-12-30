@@ -421,8 +421,14 @@ def _gdn_weight_is_nd_contiguous_bf16(weight: torch.Tensor) -> bool:
     return True
 
 
-def _gdn_fused_in_proj_eligible(attn: nn.Module) -> bool:
-    """Whether the non-packed Qwen3.5 qkvz/ba projections can share one GEMM."""
+def _gdn_fused_in_proj_structurally_eligible(attn: nn.Module) -> bool:
+    """Check init-time conditions for keeping qkvz/ba weights in ND.
+
+    Called from the patched GDN __init__ before upstream linear post-load
+    processing may convert weights to FRACTAL_NZ. Runtime-only conditions
+    (ND layout, contiguousness, materialized device) stay in
+    _gdn_fused_in_proj_eligible.
+    """
     if getattr(attn, "gqa_interleaved_layout", True) or hasattr(attn, "in_proj_qkv"):
         return False
     if getattr(attn, "use_packed_gdn", False) or getattr(attn, "disable_tp_for_ba_proj", False):
@@ -456,9 +462,32 @@ def _gdn_fused_in_proj_eligible(attn: nn.Module) -> bool:
     ba_weight = getattr(ba, "weight", None)
     if qkvz_weight is None or ba_weight is None:
         return False
+    return (
+        qkvz_weight.ndim == 2
+        and ba_weight.ndim == 2
+        and qkvz_weight.dtype == torch.bfloat16
+        and ba_weight.dtype == torch.bfloat16
+        and qkvz_weight.shape[1] == ba_weight.shape[1]
+    )
+
+
+def _mark_gdn_fused_in_proj_skip_nz(attn: nn.Module) -> None:
+    """Keep qkvz/ba ND at init so post-load NZ conversion cannot preempt fusion."""
+    if not _gdn_fused_in_proj_structurally_eligible(attn):
+        return
+    attn.in_proj_qkvz.skip_weight_nz_conversion = True
+    attn.in_proj_ba.skip_weight_nz_conversion = True
+
+
+def _gdn_fused_in_proj_eligible(attn: nn.Module) -> bool:
+    """Whether the non-packed Qwen3.5 qkvz/ba projections can share one GEMM."""
+    if not _gdn_fused_in_proj_structurally_eligible(attn):
+        return False
+    qkvz_weight = attn.in_proj_qkvz.weight
+    ba_weight = attn.in_proj_ba.weight
     if not (_gdn_weight_is_nd_contiguous_bf16(qkvz_weight) and _gdn_weight_is_nd_contiguous_bf16(ba_weight)):
         return False
-    return qkvz_weight.shape[1] == ba_weight.shape[1] and qkvz_weight.device == ba_weight.device
+    return qkvz_weight.device == ba_weight.device
 
 
 class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
