@@ -45,8 +45,7 @@ def test_loads_checkpoint_embedding_on_last_pp_stage(mtp, prefix):
     torch.testing.assert_close(mtp.model.embed_tokens.weight, embedding)
     local_embedding = mtp.model.embed_tokens
     target = SimpleNamespace(embed_tokens=PPMissingLayer())
-    with patch.object(eagle_utils, "get_pp_group", return_value=SimpleNamespace(world_size=2)):
-        eagle_utils.maybe_share_target_embed(mtp, mtp.model, target)
+    eagle_utils.maybe_share_target_embed(mtp, mtp.model, target)
     assert mtp.model.embed_tokens is local_embedding
 
 
@@ -54,8 +53,7 @@ def test_no_pp_reuses_equal_target_embedding(mtp):
     embedding = torch.arange(32, dtype=torch.float32).reshape(8, 4)
     mtp.load_weights([("model.embed_tokens.weight", embedding), _mtp_weight()])
     target = SimpleNamespace(embed_tokens=nn.Embedding.from_pretrained(embedding))
-    with patch.object(eagle_utils, "get_pp_group", return_value=SimpleNamespace(world_size=1)):
-        eagle_utils.maybe_share_target_embed(mtp, mtp.model, target)
+    eagle_utils.maybe_share_target_embed(mtp, mtp.model, target)
     assert mtp.model.embed_tokens is target.embed_tokens
 
 
@@ -63,10 +61,7 @@ def test_missing_checkpoint_embedding_is_rejected_without_target_copy(mtp):
     mtp.load_weights([_mtp_weight()])
     assert not mtp.has_own_embed_tokens
     target = SimpleNamespace(embed_tokens=PPMissingLayer())
-    with (
-        patch.object(eagle_utils, "get_pp_group", return_value=SimpleNamespace(world_size=2)),
-        pytest.raises(RuntimeError, match="needs the target input embedding"),
-    ):
+    with pytest.raises(RuntimeError, match="needs the target input embedding"):
         eagle_utils.maybe_share_target_embed(mtp, mtp.model, target)
 
 

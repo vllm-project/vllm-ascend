@@ -1,8 +1,10 @@
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import numpy as np
 import pytest
 import torch
+from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelState
@@ -48,6 +50,40 @@ def test_pcp_multimodal_embedding_keeps_unpadded_merge_inputs(actual_tokens, pad
     assert passed_mask.shape == (actual_tokens,)
     assert torch.equal(result, embeddings)
     state.model.set_embedding_num_tokens_padded.assert_called_once_with(padded_tokens)
+
+
+def test_empty_image_window_reaches_token_embedding():
+    state = AscendModelState.__new__(AscendModelState)
+    state.model = SimpleNamespace(set_embedding_num_tokens_padded=Mock())
+    state.supports_mm_inputs = True
+    state.execute_mm_encoder = Mock()
+
+    encoder = EncoderRunner.__new__(EncoderRunner)
+    encoder.is_realtime = False
+    image = MultiModalFeatureSpec(
+        data=None, modality="image", identifier="image", mm_position=PlaceholderRange(offset=8, length=10)
+    )
+    encoder.encoder_cache = SimpleNamespace(mm_features={"request": [image]})
+    encoder.get_inputs_embeds = Mock(return_value=torch.ones(1, 4))
+    state.encoder_runner = encoder
+    batch = SimpleNamespace(
+        req_ids=["request"],
+        input_ids=torch.tensor([0]),
+        num_tokens=0,
+        num_tokens_after_padding=1,
+        num_scheduled_tokens=np.array([0]),
+        query_start_loc_np=np.array([0, 0]),
+        prefill_len_np=np.array([18]),
+        num_computed_tokens_np=np.array([10]),
+    )
+
+    result = state.prepare_inputs_embeds({}, batch, req_states=None)
+
+    state.model.set_embedding_num_tokens_padded.assert_called_once_with(1)
+    ids, mm_embeds, mm_mask = encoder.get_inputs_embeds.call_args.args
+    assert ids.numel() == mm_mask.numel() == 0
+    assert mm_embeds == []
+    torch.testing.assert_close(result, torch.zeros(1, 4))
 
 
 @pytest.mark.parametrize("publish_span", [False, True])

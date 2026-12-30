@@ -67,9 +67,9 @@ def async_all_to_all(input_, output_split_sizes, input_split_sizes, group, event
     else:
         # Unequal split (all2all-v)
         a2a_out = input_.new_empty(
-            size=[sum(output_split_sizes)] + list(input_.size()[1:]),
+            size=[sum(output_split_sizes), *input_.shape[1:]],
             dtype=input_.dtype,
-            device=torch.npu.current_device(),
+            device=input_.device,
         )
 
     if event:
@@ -139,6 +139,31 @@ def gather_from_sequence_parallel_region(
 ):
     """Wrapper for autograd function: forward: AG, backward: RS <first dim>"""
     return _gather_along_first_dim(input_, group, output_split_sizes)
+
+
+@lru_cache(maxsize=1)
+def supports_cann_mega_moe_mixed_int_shared() -> bool:
+    """Check that CANN can describe INT4 routed and INT8 shared weights independently."""
+    try:
+        mega_moe = import_module("cann_ops_transformer.ops").mega_moe
+        parameters = inspect.signature(mega_moe).parameters
+    except (ImportError, AttributeError, TypeError, ValueError):
+        return False
+    required = {
+        "shared_l1_weights",
+        "shared_l2_weights",
+        "shared_l1_weights_sf",
+        "shared_l2_weights_sf",
+        "shared_expert_quant_out_dtype",
+        "shared_weight1_type",
+        "shared_weight2_type",
+    }
+    keyword_parameters = {
+        name
+        for name, parameter in parameters.items()
+        if parameter.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    return required <= keyword_parameters
 
 
 def load_cann_mega_moe_ops():
@@ -307,9 +332,14 @@ def get_moe_num_logical_experts(
     return int(num_experts - global_redundant_expert_num - num_shared_experts)
 
 
-def _custom_gmm_swiglu_enabled(fusion, dynamic_eplb, activation=None):
+def _custom_gmm_swiglu_enabled(fusion, use_expert_weight_list, activation=None):
     activation_name = getattr(activation, "value", activation)
-    return fusion and dynamic_eplb and activation_name not in ("situ", "swigluoai_uninterleave") and enable_custom_op()
+    return (
+        fusion
+        and use_expert_weight_list
+        and activation_name not in ("situ", "swigluoai_uninterleave")
+        and enable_custom_op()
+    )
 
 
 def cumsum_group_list(

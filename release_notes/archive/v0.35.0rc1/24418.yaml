@@ -1,0 +1,4 @@
+pr: 24418
+entries:
+  - category: bugfix
+    text: Fixed a Mooncake layerwise KV cache error that could interrupt an in-flight prefetch when a concurrent save failed.

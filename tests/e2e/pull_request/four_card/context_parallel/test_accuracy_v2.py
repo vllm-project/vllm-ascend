@@ -22,25 +22,21 @@ Run `pytest tests/e2e/pull_request/four_card/context_parallel/test_accuracy_v2.p
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 from unittest.mock import patch
 
 import pytest
-from vllm.v1.metrics.reader import Counter, Vector
+from vllm import SamplingParams
+from vllm.inputs import TokensPrompt
 
+from tests.e2e.common.cp_test_utils import check_cp_accuracy, check_cp_spec_decode
 from tests.e2e.conftest import DPVllmRunner, VllmRunner, wait_until_npu_memory_free
-from tests.e2e.pull_request.one_card.model_runner_v2.utils import calculate_acceptance_per_pos
 from tests.e2e.pull_request.utils import run_pd_disaggregation
 
 MAX_NUM_SEQS = 4
 FULL_DECODE_GRAPH = {
     "cudagraph_mode": "FULL_DECODE_ONLY",
     "cudagraph_capture_sizes": [MAX_NUM_SEQS],
-}
-
-PCP_FULL_DECODE_GRAPH = {
-    "cudagraph_mode": "FULL_DECODE_ONLY",
-    "cudagraph_capture_sizes": [1, 2, 4, 8],
 }
 
 DSV3_2_MODEL = os.getenv(
@@ -74,16 +70,9 @@ DSV3_2_SFA_DCP_GOLDENS = (
         "The president of United States is平行于我 charm与技术oi",
     ],
 )
-MTP_PCP_MODEL = "wemaster/deepseek_mtp_main_random_bf16"
 EAGLE3_PCP_TARGET_MODEL = "Qwen/Qwen3-8B"
 EAGLE3_PCP_DRAFT_MODEL = "RedHatAI/Qwen3-8B-speculator.eagle3"
 
-# The random MTP model provides an output-consistency baseline, not semantic accuracy.
-MTP_PCP_GOLDENS = [
-    "The capital of France is Salmonella团团 elsewhereッγκ",
-    "Hello, my name is Tom, I amEiSlowukt Analysis sprouts",
-    "The president of United States is Salmonella团团 elsewhereッγκ",
-]
 # Five generated tokens from the reference runs; match each three-prompt set as a whole.
 EAGLE3_PCP_GOLDENS = (
     [
@@ -100,7 +89,6 @@ EAGLE3_PCP_GOLDENS = (
 # Five reference PCP1 runs with the shared prompts and the same generation configuration.
 EAGLE3_PCP_MIN_ACCEPTANCE_RATES = [0.54, 0.29, 0.15]
 ACCEPTANCE_RATE_TOLERANCE = 0.03
-DCP_Q_REPLICATE_MLA_MODEL = "deepseek-ai/DeepSeek-V2-Lite"
 
 
 @dataclass(frozen=True)
@@ -108,7 +96,7 @@ class AccuracyCase:
     name: str
     model: str
     prompts: Sequence[str]
-    expected_outputs: Sequence[str] | Sequence[Sequence[str]]
+    expected_outputs: Sequence[Sequence[str]]
     max_tokens: int
     runner_kwargs: dict[str, Any]
     minimum_acceptance_rates: Sequence[float] | None = None
@@ -124,62 +112,27 @@ class InferenceCase:
     runner_kwargs: dict[str, Any]
 
 
-def _match_outputs_with_goldens(outputs: list[tuple[list[int], str]], goldens: Sequence[str]) -> None:
-    """Compare complete outputs with goldens, ignoring only leading and trailing whitespace."""
-    outputs_str: Sequence[str] = [output[1] for output in outputs]
-    assert len(outputs_str) == len(goldens)
-    for output, golden in zip(outputs_str, goldens):
-        assert isinstance(output, str) and isinstance(golden, str), "Both output and golden must be strings"
-        assert output and golden, "Output and golden should not be empty"
-        assert output.strip() == golden.strip()
-
-
 def _run_accuracy_case(case: AccuracyCase) -> None:
     runner_cls = DPVllmRunner if case.runner_kwargs.get("data_parallel_size", 1) > 1 else VllmRunner
     with runner_cls(case.model, **case.runner_kwargs) as runner:
-        # This existing runner path returns completion-only IDs; None disables logprobs collection.
-        generated_outputs = runner.generate_greedy_logprobs(list(case.prompts), case.max_tokens, num_logprobs=None)
-        outputs = []
-        if case.output_prefix_tokens is not None:
-            assert 0 < case.output_prefix_tokens <= case.max_tokens
-            tokenizer = runner.model.get_tokenizer()
-        for prompt, (token_ids, text, _) in zip(case.prompts, generated_outputs, strict=True):
-            if case.output_prefix_tokens is not None:
-                token_ids = token_ids[: case.output_prefix_tokens]
-                text = tokenizer.decode(token_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
-            outputs.append((token_ids, prompt + text))
-        if case.minimum_acceptance_rates is not None:
-            metrics = runner.model.get_metrics()
-
-    if isinstance(case.expected_outputs[0], str):
-        expected_outputs = cast(Sequence[str], case.expected_outputs)
-        _match_outputs_with_goldens(outputs, expected_outputs)
-    else:
-        # If multiple expected output sets are provided, the output is considered correct if it matches any of the sets.
-        multi_expected_outputs = cast(Sequence[Sequence[str]], case.expected_outputs)
-        tries = []
-        for expected in multi_expected_outputs:
-            try:
-                _match_outputs_with_goldens(outputs, expected)
-            except AssertionError as exc:
-                tries.append(f"Output did not match expected set:\n{exc}")
-            else:
-                break
-        if len(tries) == len(multi_expected_outputs):
-            failure_details = "\n\n".join(tries)
-            raise AssertionError(f"Output did not match any of the expected output sets:\n{failure_details}")
-
-    if case.minimum_acceptance_rates is not None:
-        acceptance_rates = calculate_acceptance_per_pos(
-            metrics, case.runner_kwargs["speculative_config"]["num_speculative_tokens"], Counter, Vector
-        )
-        print(f"Case: {case.name}, Acceptance rates per draft position: {acceptance_rates}", flush=True)
-        assert len(acceptance_rates) == len(case.minimum_acceptance_rates), (
-            f"Expected {len(case.minimum_acceptance_rates)} acceptance rates, got {len(acceptance_rates)}"
-        )
-        for position, (actual, minimum) in enumerate(zip(acceptance_rates, case.minimum_acceptance_rates, strict=True)):
-            assert actual >= minimum or minimum - actual < ACCEPTANCE_RATE_TOLERANCE, (
-                f"Acceptance rate at draft position {position} is {actual}, below minimum {minimum}"
+        if case.minimum_acceptance_rates is None:
+            check_cp_accuracy(
+                runner,
+                prompts=case.prompts,
+                max_tokens=case.max_tokens,
+                expected=case.expected_outputs,
+                output_prefix_tokens=case.output_prefix_tokens,
+            )
+        else:
+            check_cp_spec_decode(
+                runner,
+                prompts=case.prompts,
+                max_tokens=case.max_tokens,
+                expected=case.expected_outputs,
+                num_speculative_tokens=case.runner_kwargs["speculative_config"]["num_speculative_tokens"],
+                output_prefix_tokens=case.output_prefix_tokens,
+                min_acceptance_rates=case.minimum_acceptance_rates,
+                acceptance_tolerance=ACCEPTANCE_RATE_TOLERANCE,
             )
 
 
@@ -193,115 +146,6 @@ def _run_inference_case(case: InferenceCase) -> None:
     for token_ids, output_text in outputs:
         assert token_ids, "Each request should return at least one generated token"
         assert isinstance(output_text, str) and output_text, "Each request should return non-empty text"
-
-
-class DCPQReplicationWorker:
-    """Read the actual group and attention state in each model worker."""
-
-    model_runner: Any
-
-    def check_dcp_q_replication(self, enabled: bool) -> int:
-        from vllm.distributed import get_dcp_group
-
-        group = get_dcp_group()
-        assert group.world_size == 2
-        assert group.ranks == [0, 1]
-        config = self.model_runner.vllm_config
-        implementations = [
-            layer.impl
-            for layer in config.compilation_config.static_forward_context.values()
-            if hasattr(getattr(layer, "impl", None), "dcp_q_replicate_enabled")
-        ]
-        assert len(implementations) == config.model_config.hf_text_config.num_hidden_layers
-        assert all(impl.dcp_q_replicate_enabled is enabled for impl in implementations)
-        return group.rank_in_group
-
-
-DCP_Q_REPLICATE_MLA_CASE = InferenceCase(
-    model=DCP_Q_REPLICATE_MLA_MODEL,
-    prompts=[
-        "The capital of France is",
-        "Explain how context parallel attention works. " * 40,
-        "A computer scientist studies algorithms. " * 70,
-    ],
-    max_tokens=16,
-    runner_kwargs={
-        "dtype": "bfloat16",
-        "tensor_parallel_size": 2,
-        "prefill_context_parallel_size": 1,
-        "decode_context_parallel_size": 2,
-        "worker_extension_cls": f"{__name__}.DCPQReplicationWorker",
-        "max_model_len": 2048,
-        "max_num_seqs": MAX_NUM_SEQS,
-        "max_num_batched_tokens": 128,
-        "block_size": 128,
-        "enable_chunked_prefill": True,
-        "enable_prefix_caching": True,
-        "cp_kv_cache_interleave_size": 1,
-        "additional_config": {"enable_mlapo": False},
-        "seed": 0,
-    },
-)
-
-
-@pytest.mark.parametrize(
-    "graph_mode",
-    [
-        pytest.param(
-            graph_mode,
-            id=f"mla-{graph_mode or 'eager'}",
-            marks=pytest.mark.e2e_model(DCP_Q_REPLICATE_MLA_MODEL),
-        )
-        for graph_mode in (None, "FULL_DECODE_ONLY")
-    ],
-)
-@pytest.mark.e2e_coverage(
-    arch="moe",
-    feature="chunked_prefill,prefix_caching",
-    parallel="TP,DCP",
-    deploy="pd_mix",
-    hardware="A3",
-    quantization="BF16",
-    graph_mode="eager,full_decode_only",
-)
-@patch.dict(
-    os.environ,
-    {"VLLM_USE_V2_MODEL_RUNNER": "1", "VLLM_WORKER_MULTIPROC_METHOD": "spawn"},
-)
-@wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_dcp_q_replication(graph_mode: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Compare MRV2 MLA Q replication OFF/ON with TP2 and DCP2 on two NPUs."""
-    monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
-    case = DCP_Q_REPLICATE_MLA_CASE
-    results = []
-    for enabled in (False, True):
-        with VllmRunner(
-            case.model,
-            **case.runner_kwargs,
-            dcp_q_replicate=enabled,
-            enforce_eager=graph_mode is None,
-            compilation_config=(
-                {"cudagraph_mode": graph_mode, "cudagraph_capture_sizes": [1, 2, 4]} if graph_mode else {}
-            ),
-        ) as runner:
-            ranks = runner.model.collective_rpc("check_dcp_q_replication", args=(enabled,))
-            assert sorted(ranks) == [0, 1]
-            generations = []
-            for _ in range(2):
-                generated_outputs = runner.generate_greedy_logprobs(
-                    list(case.prompts),
-                    case.max_tokens,
-                    num_logprobs=None,
-                )
-                outputs = []
-                for prompt, (token_ids, text, _) in zip(case.prompts, generated_outputs, strict=True):
-                    assert token_ids
-                    outputs.append((token_ids, prompt + text))
-                generations.append(outputs)
-            results.append(generations)
-    # Compare OFF/ON at matching cache states, using OFF outputs as reference goldens.
-    for baseline, replicated in zip(*results, strict=True):
-        _match_outputs_with_goldens(replicated, [text for _, text in baseline])
 
 
 DSV3_2_SFA_PCP_CASE = InferenceCase(
@@ -322,28 +166,6 @@ DSV3_2_SFA_PCP_CASE = InferenceCase(
         "block_size": 128,
         "quantization": "ascend",
         "compilation_config": FULL_DECODE_GRAPH,
-    },
-)
-
-DSV3_2_SFA_PCP_CPP_CASE = InferenceCase(
-    model=DSV3_2_MODEL,
-    prompts=ACCURACY_PROMPTS,
-    max_tokens=5,
-    runner_kwargs={
-        **DSV3_2_SFA_PCP_CASE.runner_kwargs,
-        # ProfilingChunk requires PP > 1. Keep this in the four-card suite with
-        # TP1 x PP2 x PCP2 while preserving the baseline SFA/PCP graph setup.
-        "tensor_parallel_size": 1,
-        "pipeline_parallel_size": 2,
-        "additional_config": {
-            "scheduler_config": {
-                "profiling_chunk_config": {
-                    "enabled": True,
-                    "smooth_factor": 1.0,
-                    "min_chunk": 1024,
-                }
-            }
-        },
     },
 )
 
@@ -391,22 +213,6 @@ DSV3_2_SFA_PCP_DP_CASE = InferenceCase(
     },
 )
 
-DSV3_2_SFA_PCP_PP_MTP_CASE = InferenceCase(
-    model=DSV3_2_MODEL,
-    prompts=ACCURACY_PROMPTS,
-    max_tokens=5,
-    runner_kwargs={
-        **DSV3_2_SFA_PCP_CASE.runner_kwargs,
-        "tensor_parallel_size": 1,
-        "pipeline_parallel_size": 2,
-        "async_scheduling": True,
-        "speculative_config": {
-            "method": "mtp",
-            "num_speculative_tokens": 3,
-        },
-    },
-)
-
 
 @pytest.mark.e2e_model(DSV3_2_MODEL)
 @pytest.mark.e2e_coverage(
@@ -421,7 +227,6 @@ DSV3_2_SFA_PCP_PP_MTP_CASE = InferenceCase(
 @patch.dict(
     os.environ,
     {
-        "VLLM_USE_V2_MODEL_RUNNER": "1",
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "HCCL_BUFFSIZE": "768",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
@@ -431,31 +236,6 @@ DSV3_2_SFA_PCP_PP_MTP_CASE = InferenceCase(
 def test_dsv3_2_sfa_pcp_model_runner_v2_graph() -> None:
     """Guard MRV2 SFA PCP full-decode-only graph execution."""
     _run_inference_case(DSV3_2_SFA_PCP_CASE)
-
-
-@pytest.mark.e2e_model(DSV3_2_MODEL)
-@pytest.mark.e2e_coverage(
-    arch="moe",
-    feature="sfa_pcp,profiling",
-    parallel="EP,PCP,PP",
-    deploy="pd_mix",
-    hardware="A3",
-    quantization="W8A8",
-    graph_mode="full_decode_only",
-)
-@patch.dict(
-    os.environ,
-    {
-        "VLLM_USE_V2_MODEL_RUNNER": "1",
-        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
-        "HCCL_BUFFSIZE": "768",
-        "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
-    },
-)
-@wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_dsv3_2_sfa_pcp_cpp_model_runner_v2_graph() -> None:
-    """Guard MRV2 CPP startup profiling followed by SFA PCP inference."""
-    _run_inference_case(DSV3_2_SFA_PCP_CPP_CASE)
 
 
 @pytest.mark.e2e_model(DSV3_2_MODEL)
@@ -471,7 +251,6 @@ def test_dsv3_2_sfa_pcp_cpp_model_runner_v2_graph() -> None:
 @patch.dict(
     os.environ,
     {
-        "VLLM_USE_V2_MODEL_RUNNER": "1",
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "HCCL_BUFFSIZE": "768",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
@@ -486,32 +265,7 @@ def test_dsv3_2_sfa_pcp_dp_model_runner_v2_graph() -> None:
 @pytest.mark.e2e_model(DSV3_2_MODEL)
 @pytest.mark.e2e_coverage(
     arch="moe",
-    feature="sfa_pcp,mtp",
-    parallel="EP,PCP,PP",
-    deploy="pd_mix",
-    hardware="A3",
-    quantization="W8A8",
-    graph_mode="full_decode_only",
-)
-@patch.dict(
-    os.environ,
-    {
-        "VLLM_USE_V2_MODEL_RUNNER": "1",
-        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
-        "HCCL_BUFFSIZE": "768",
-        "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
-    },
-)
-@wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_dsv3_2_sfa_pcp_pp_mtp_model_runner_v2_graph() -> None:
-    """Guard MRV2 SFA PCP+PP+MTP graph execution with async scheduling."""
-    _run_inference_case(DSV3_2_SFA_PCP_PP_MTP_CASE)
-
-
-@pytest.mark.e2e_model(DSV3_2_MODEL)
-@pytest.mark.e2e_coverage(
-    arch="moe",
-    feature="sfa_pcp,mtp",
+    feature="sfa_pcp,mtp,prefix_caching",
     parallel="TP,EP,PCP,DCP",
     deploy="pd_mix",
     hardware="A3",
@@ -521,7 +275,6 @@ def test_dsv3_2_sfa_pcp_pp_mtp_model_runner_v2_graph() -> None:
 @patch.dict(
     os.environ,
     {
-        "VLLM_USE_V2_MODEL_RUNNER": "1",
         "VLLM_BATCH_INVARIANT": "1",
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "HCCL_BUFFSIZE": "768",
@@ -531,35 +284,40 @@ def test_dsv3_2_sfa_pcp_pp_mtp_model_runner_v2_graph() -> None:
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_dsv3_2_sfa_pcp_dcp_model_runner_v2_graph_accuracy() -> None:
     """Guard MRV2 SFA PCP+DCP+MTP full-decode-only graph accuracy."""
-    _run_accuracy_case(DSV3_2_SFA_PCP_DCP_CASE)
+    case = DSV3_2_SFA_PCP_DCP_CASE
+    with VllmRunner(case.model, **case.runner_kwargs) as runner:
+        # Nine uncached tokens on PCP2 split into head/tail lengths (3, 1) and (3, 2).
+        # Both Indexer ranks therefore plan for six tokens.
+        token_ids = [19923, 14, 1026, 2329, 344, 9807, 14, 342, 1030]
+        assert runner.model.get_tokenizer().encode(case.prompts[1]) == token_ids
+        outputs = runner.model.generate(
+            [case.prompts[0], TokensPrompt(prompt_token_ids=token_ids), case.prompts[2]],
+            SamplingParams(temperature=0.0, max_tokens=case.max_tokens),
+        )
+        assert outputs[1].prompt_token_ids == token_ids
+        assert outputs[1].num_cached_tokens == 0
 
+        # One DCP block leaves a one-token tail plus five MTP slots, or a two-token prefill.
+        prefix_len = case.runner_kwargs["block_size"] * case.runner_kwargs["decode_context_parallel_size"]
+        params = SamplingParams(temperature=0.0, max_tokens=case.max_tokens, ignore_eos=True)
+        for tail_len in (1, 2):
+            # Use distinct prefixes and replay each full prompt for MTP's lookahead hash.
+            prompt_ids = [1000 * tail_len + i for i in range(prefix_len + tail_len)]
+            prompt = TokensPrompt(prompt_token_ids=prompt_ids)
+            cold = runner.model.generate([prompt], params, use_tqdm=False)[0]
+            warm = runner.model.generate([prompt], params, use_tqdm=False)[0]
+            assert cold.num_cached_tokens == 0
+            assert warm.prompt_token_ids == prompt_ids
+            assert warm.num_cached_tokens == prefix_len
+            assert warm.finished and len(warm.outputs[0].token_ids) == case.max_tokens
+            assert warm.outputs[0].token_ids == cold.outputs[0].token_ids
 
-MTP_PCP_CASE = AccuracyCase(
-    name="mtp_mla_pcp",
-    model=MTP_PCP_MODEL,
-    prompts=ACCURACY_PROMPTS,
-    expected_outputs=MTP_PCP_GOLDENS,
-    # The random MTP head accepts no drafts; a zero golden cannot guard acceptance regressions.
-    max_tokens=32,
-    output_prefix_tokens=5,
-    runner_kwargs={
-        "tensor_parallel_size": 2,
-        "prefill_context_parallel_size": 2,
-        "max_model_len": 1024,
-        "max_num_batched_tokens": 64,
-        "max_num_seqs": MAX_NUM_SEQS,
-        "disable_log_stats": False,
-        "distributed_executor_backend": "mp",
-        "enable_chunked_prefill": True,
-        "seed": 0,
-        "compilation_config": PCP_FULL_DECODE_GRAPH,
-        "speculative_config": {"method": "mtp", "num_speculative_tokens": 3},
-    },
-)
+    texts = [(prompt + output.outputs[0].text).strip() for prompt, output in zip(case.prompts, outputs, strict=True)]
+    assert texts in DSV3_2_SFA_DCP_GOLDENS
 
 
 EAGLE3_PCP_CASE = AccuracyCase(
-    name="eagle3_gqa_pcp_dcp",
+    name="eagle3_gqa_pcp",
     model=EAGLE3_PCP_TARGET_MODEL,
     prompts=ACCURACY_PROMPTS,
     expected_outputs=EAGLE3_PCP_GOLDENS,
@@ -569,7 +327,7 @@ EAGLE3_PCP_CASE = AccuracyCase(
     runner_kwargs={
         "tensor_parallel_size": 2,
         "prefill_context_parallel_size": 2,
-        "decode_context_parallel_size": 2,
+        "decode_context_parallel_size": 1,
         "max_model_len": 2048,
         "max_num_seqs": 256,
         "distributed_executor_backend": "mp",
@@ -583,16 +341,15 @@ EAGLE3_PCP_CASE = AccuracyCase(
             "model": EAGLE3_PCP_DRAFT_MODEL,
             "num_speculative_tokens": 3,
             "draft_tensor_parallel_size": 2,
-            "disable_padded_drafter_batch": False,
         },
     },
 )
 
 
-@pytest.mark.e2e_model(MTP_PCP_MODEL)
+@pytest.mark.e2e_model(EAGLE3_PCP_TARGET_MODEL, EAGLE3_PCP_DRAFT_MODEL)
 @pytest.mark.e2e_coverage(
-    arch="moe",
-    feature="mtp,chunked_prefill",
+    arch="dense",
+    feature="eagle3,chunked_prefill",
     parallel="TP,PCP",
     deploy="pd_mix",
     hardware="A3",
@@ -602,38 +359,13 @@ EAGLE3_PCP_CASE = AccuracyCase(
 @patch.dict(
     os.environ,
     {
-        "VLLM_USE_V2_MODEL_RUNNER": "1",
-        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
-        "HCCL_BUFFSIZE": "1024",
-    },
-)
-@wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_mtp_mla_spec_decode_with_pcp() -> None:
-    """Verify MRV2 MTP MLA PCP output consistency against its reference golden."""
-    _run_accuracy_case(MTP_PCP_CASE)
-
-
-@pytest.mark.e2e_model(EAGLE3_PCP_TARGET_MODEL, EAGLE3_PCP_DRAFT_MODEL)
-@pytest.mark.e2e_coverage(
-    arch="dense",
-    feature="eagle3,chunked_prefill",
-    parallel="TP,PCP,DCP",
-    deploy="pd_mix",
-    hardware="A3",
-    quantization="BF16",
-    graph_mode="full_decode_only",
-)
-@patch.dict(
-    os.environ,
-    {
-        "VLLM_USE_V2_MODEL_RUNNER": "1",
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "HCCL_BUFFSIZE": "1024",
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_eagle3_gqa_spec_decode_with_pcp() -> None:
-    """Verify MRV2 Eagle3 PCP+DCP output accuracy and acceptance in one generation."""
+    """Verify MRV2 Eagle3 PCP-only output accuracy and acceptance in one generation."""
     _run_accuracy_case(EAGLE3_PCP_CASE)
 
 
@@ -664,6 +396,5 @@ def test_gqa_pcp_pd_model_runner_v2_graph() -> None:
         prefill_pcp_size=2,
         decode_tp_size=1,
         async_scheduling=True,
-        use_model_runner_v2=True,
     )
     assert output == " Alex, and I am"

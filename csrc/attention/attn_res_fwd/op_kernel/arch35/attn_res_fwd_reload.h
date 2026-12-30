@@ -22,6 +22,7 @@
 #include "../attn_res_fwd_tiling_data.h"
 #include "reduce_common.h"
 #include "attn_res_fwd_regbase_common.h"
+#include "attn_res_fwd_cooperative_regbase.h"
 
 namespace AttnResFwd {
 
@@ -44,8 +45,14 @@ struct AttnResFwdInitParams {
     GM_ADDR materialized{nullptr};
 };
 
-template <typename D_IN, bool FUSED_PREFIX = false, bool PREFILL_CACHE = false>
-class AttnResFwdReload {
+// Kernel variants can provide a compile-time prefix loader.
+struct DefaultPrefixLoader {
+    static constexpr bool kEnabled = false;
+};
+
+template <typename D_IN, bool FUSED_PREFIX = false, bool PREFILL_CACHE = false,
+          typename PrefixLoader = DefaultPrefixLoader>
+class AttnResFwdReload : private PrefixLoader {
 public:
     __aicore__ inline AttnResFwdReload(TPipe *pipe, const AttnResFwdTilingData *tilingData)
     {
@@ -63,7 +70,7 @@ public:
         hiddenSizeAlignFp32_ = (hiddenSize_ + ELEM_PER_BLK_FP32 - 1U) / ELEM_PER_BLK_FP32 * ELEM_PER_BLK_FP32;
     }
 
-    __aicore__ inline void Init(const AttnResFwdInitParams &params)
+    __aicore__ inline void Init(const AttnResFwdInitParams &params, GM_ADDR prefixOperand = nullptr)
     {
         blockIdx_ = GetBlockIdx();
         blockNum_ = GetBlockNum();
@@ -90,6 +97,9 @@ public:
         if (fuseAdd_) {
             addendGm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN *>(params.addend));
             prefixOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN *>(params.prefixOut));
+        }
+        if constexpr (PrefixLoader::kEnabled) {
+            this->InitPrefixLoader(prefixOperand);
         }
         if (tiling_->fusedChain != 0) {
             prefixOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN *>(params.prefixOut));
@@ -140,7 +150,9 @@ private:
         pipe_->InitBuffer(outFp32Buf_, hiddenSizeAlignFp32_ * sizeof(float));
         // 与 arch22 一致：meta 按 32B block（8 fp32）对齐
         metaAlign_ = (blockCount_ + ELEM_PER_BLK_FP32 - 1U) / ELEM_PER_BLK_FP32 * ELEM_PER_BLK_FP32;
-        pipe_->InitBuffer(vecMetaBuf_, metaAlign_ * sizeof(float));
+        const uint32_t scoreElems = blockCount_ > 2U * RegBase::kVlFp32 ?
+            (metaAlign_ + RegBase::kVlFp32 - 1U) / RegBase::kVlFp32 * RegBase::kVlFp32 : metaAlign_;
+        pipe_->InitBuffer(vecMetaBuf_, scoreElems * sizeof(float));
         pipe_->InitBuffer(metaSoftmaxBuf_, metaAlign_ * sizeof(float));
         // Softmax 期间作 fold/Brcb scratch；Softmax 后 Brcb 成 metaBrc[n*8] 供 Weighted
         pipe_->InitBuffer(metaBrcBuf_, metaAlign_ * ELEM_PER_BLK_FP32 * sizeof(float));
@@ -274,13 +286,12 @@ private:
     {
         if (blockCount_ <= RegBase::kVlFp32) {
             RegBase::SoftmaxOneRegister(vecMeta_, blockCount_);
-        } else {
+        } else if (blockCount_ <= 2U * RegBase::kVlFp32) {
             RegBase::SoftmaxSmallRegBase(vecMeta_, blockCount_, metaAlign_, scalarLocal_, metaSoftmax_, metaBrc_);
+        } else {
+            CooperativeRegBase::Softmax(vecMeta_, scalarLocal_, blockCount_);
         }
-        const uint8_t brcRepeat =
-            static_cast<uint8_t>((blockCount_ + ELEM_PER_BLK_FP32 - 1U) / ELEM_PER_BLK_FP32);
-        Brcb(metaBrc_, vecMeta_, brcRepeat, {1, MOV_8});
-        PipeBarrier<PIPE_V>();
+        CooperativeRegBase::BroadcastScores(metaBrc_, vecMeta_, metaAlign_);
     }
 
     /*! Softmax 后：每 token 一次搬出 B 个 probs（Que 同步） */
@@ -376,14 +387,18 @@ private:
             return;
         }
         const uint64_t offset = static_cast<uint64_t>(tokenIdx) * hiddenSize_;
-        LocalTensor<D_IN> row = CopyInRowSync(prefixSumGm_, offset);
-        CopyB16Row(fusedPrefix_, row);
-        FreeInRow(row);
-        if (fuseAdd_) {
-            row = CopyInRowSync(addendGm_, offset);
-            RegBase::AddB16(fusedPrefix_, row, hiddenSize_);
-            PipeBarrier<PIPE_V>();
+        if constexpr (PrefixLoader::kEnabled) {
+            this->LoadPrefix(inQue_, prefixSumGm_, addendGm_, offset, hiddenSize_, fusedPrefix_);
+        } else {
+            LocalTensor<D_IN> row = CopyInRowSync(prefixSumGm_, offset);
+            CopyB16Row(fusedPrefix_, row);
             FreeInRow(row);
+            if (fuseAdd_) {
+                row = CopyInRowSync(addendGm_, offset);
+                RegBase::AddB16(fusedPrefix_, row, hiddenSize_);
+                PipeBarrier<PIPE_V>();
+                FreeInRow(row);
+            }
         }
         if (!fuseAdd_ && tiling_->blockWriteIdx < 0) {
             return;

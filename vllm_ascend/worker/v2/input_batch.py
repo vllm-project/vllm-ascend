@@ -16,14 +16,30 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+from collections.abc import Sequence
 from dataclasses import dataclass, fields
+from typing import TypedDict
 
 import numpy as np
 import torch
+from vllm.model_executor.layers.mamba.checkpoint import align_mamba_prefill_checkpoints
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
+from vllm_ascend.utils import vllm_version_is
+
+
+class _MambaPrefillCheckpointFields(TypedDict, total=False):
+    mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None
+
+
+def mamba_prefill_checkpoint_fields(
+    scheduler_output: SchedulerOutput, req_ids: Sequence[str]
+) -> _MambaPrefillCheckpointFields:
+    checkpoints = align_mamba_prefill_checkpoints(scheduler_output.mamba_prefill_checkpoints, req_ids)
+    return {"mamba_prefill_checkpoints": checkpoints}
 
 
 class AscendInputBuffers(InputBuffers):
@@ -34,21 +50,27 @@ class AscendInputBuffers(InputBuffers):
         max_num_reqs: int,
         max_num_tokens: int,
         device: torch.device,
+        use_upstream_inputs: bool = False,
     ):
         super().__init__(
             max_num_reqs,
             max_num_tokens,
             device,
         )
-        del self.query_start_loc
+        # Input preparation must use the layout selected at allocation time.
+        self.use_upstream_inputs = use_upstream_inputs
+        # TODO(vllm-project/vllm#71940): [PATCH] Drop this field when InputBuffers owns spec_tree_chain.
+        self.spec_tree_chain: torch.Tensor | None = None
+        if not use_upstream_inputs:
+            del self.query_start_loc
 
-        # NOTE: For FULL mode we change +1 to +2 to reserve extra space for padding.
-        # See _pad_query_start_loc_for_fia.
-        self.query_start_loc: torch.Tensor = torch.zeros(
-            max_num_reqs + 2,
-            dtype=torch.int32,
-            device=device,
-        )
+            # NOTE: For FULL mode we change +1 to +2 to reserve extra space for padding.
+            # See _pad_query_start_loc_for_fia.
+            self.query_start_loc: torch.Tensor = torch.zeros(
+                max_num_reqs + 2,
+                dtype=torch.int32,
+                device=device,
+            )
 
         # Create seq_lens_cpu and seq_lens_np.
         # npu's attention backend still needs seq_lens on CPU side.
@@ -61,12 +83,9 @@ class AscendInputBuffers(InputBuffers):
         # define seq_lens_np for easier calculation with numpy.
         self.seq_lens_np: np.ndarray = self.seq_lens_cpu.numpy()
 
-        # Logical query token count, scoped to _dummy_run before graph padding.
+        # Logical (request count, token count), scoped to PIECEWISE dummy execution.
         # None keeps the default layout for other dummy/capture paths.
-        self.dummy_num_tokens: int | None = None
-        # CPP latency profiling must model one real prefill request. The generic
-        # MRV2 dummy path otherwise describes every dummy batch as decode-only.
-        self.profile_cpp: bool = False
+        self.dummy_batch_shape: tuple[int, int] | None = None
 
 
 @dataclass
@@ -81,55 +100,32 @@ class AscendInputBatch(InputBatch):
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
-    is_cpp_profile: bool = False
-
-    @staticmethod
-    def _prepare_cpp_profile_dummy(
-        input_batch: InputBatch,
-        input_buffers: AscendInputBuffers,
-        num_tokens: int,
-    ) -> None:
-        """Configure a generic dummy as one fresh CPP prefill request."""
-        # CPP predicts prefill latency, so its synthetic request must carry
-        # the same metadata as a fresh prompt. In particular, PCP uses
-        # is_prefilling_np to decide whether and how to shard the sequence.
-        input_batch.is_prefilling_np[:] = True
-        input_batch.has_prefill = True
-        input_batch.prefill_len_np[:] = input_batch.num_scheduled_tokens
-        input_batch.num_computed_tokens_np[:] = 0
-        input_batch.num_computed_prefill_tokens_np[:] = 0
-        input_buffers.is_padding[:num_tokens].fill_(False)
-        for start, end in zip(
-            input_batch.query_start_loc_np[:-1],
-            input_batch.query_start_loc_np[1:],
-        ):
-            input_buffers.positions[start:end].copy_(
-                torch.arange(
-                    end - start,
-                    dtype=input_buffers.positions.dtype,
-                    device=input_buffers.device,
-                )
-            )
+    # TODO(vllm-project/vllm#71940): [PATCH] Inherit both tree fields from InputBatch once available.
+    spec_tree_parents: torch.Tensor | None = None
+    spec_tree_path: torch.Tensor | None = None
 
     @classmethod
     def make_dummy(
         cls,
         num_reqs: int,
         num_tokens: int,
-        input_buffers: AscendInputBuffers,
+        input_buffers: InputBuffers,
         max_query_len: int | None = None,
         is_padding: bool = True,
+        uniform_token_count: int | None = None,
+        is_prefill: bool = False,
+        num_reqs_after_padding: int | None = None,
     ) -> "AscendInputBatch":
         """Override the make_dummy method to calculate seq_lens_np."""
         # The incoming count includes graph padding. Save it for the model input
-        # views below, while building query metadata from the original scheduled
-        # count used for DP synchronization. Only _dummy_run supplies that override.
+        # views below, while building query metadata from the scheduled
+        # shape used for DP synchronization. execute_model scopes it to dummy forwards.
         # TODO: Remove this workaround once upstream dummy-batch preparation
         # preserves logical query lengths separately from graph padding.
         num_tokens_after_padding = num_tokens
-        if input_buffers.dummy_num_tokens is not None:
+        if isinstance(input_buffers, AscendInputBuffers) and input_buffers.dummy_batch_shape is not None:
             # PIECEWISE pads model inputs without adding scheduled queries.
-            num_tokens = input_buffers.dummy_num_tokens
+            num_reqs, num_tokens = input_buffers.dummy_batch_shape
             assert num_tokens <= num_tokens_after_padding
         input_batch = InputBatch.make_dummy(
             num_reqs,
@@ -137,6 +133,15 @@ class AscendInputBatch(InputBatch):
             input_buffers,
             max_query_len=max_query_len,
             is_padding=is_padding,
+            **(
+                {"uniform_token_count": uniform_token_count}
+                if vllm_version_is("0.36.0")
+                else {
+                    "uniform_token_count": uniform_token_count,
+                    "is_prefill": is_prefill,
+                    "num_reqs_after_padding": num_reqs_after_padding,
+                }
+            ),
         )
         if num_tokens_after_padding != num_tokens:
             input_batch.num_tokens_after_padding = num_tokens_after_padding
@@ -146,21 +151,30 @@ class AscendInputBatch(InputBatch):
             input_batch.input_ids = input_buffers.input_ids[:num_tokens_after_padding]
             input_batch.positions = input_buffers.positions[:num_tokens_after_padding]
             input_batch.is_padding = input_buffers.is_padding[:num_tokens_after_padding]
-        base_tokens = num_tokens // num_reqs
-        num_extra = num_tokens % num_reqs
-        input_buffers.seq_lens_np[: num_reqs - num_extra] = base_tokens
-        input_buffers.seq_lens_np[num_reqs - num_extra : num_reqs] = base_tokens + 1
-        input_buffers.seq_lens_np[num_reqs:] = 0
-        seq_lens_np = input_buffers.seq_lens_np[:num_reqs]
-        is_cpp_profile = input_buffers.profile_cpp
-        if is_cpp_profile:
-            cls._prepare_cpp_profile_dummy(input_batch, input_buffers, num_tokens)
+        # Keep a view of Core's CPU lengths so set_dummy_context() updates
+        # the batch in place. Ascend buffers retain the scheduled lengths.
+        seq_lens_np = input_batch.seq_lens_cpu_upper_bound.numpy()
+        if isinstance(input_buffers, AscendInputBuffers):
+            input_buffers.seq_lens_np[: input_batch.num_reqs_after_padding] = seq_lens_np
+            input_buffers.seq_lens_np[input_batch.num_reqs_after_padding :] = 0
         update_cos_sin(input_batch.positions)
+        if vllm_version_is("0.36.0") and is_prefill:
+            # v0.36.0's upstream make_dummy has no ``is_prefill`` kwarg and leaves
+            # the prefill bookkeeping at its decode defaults; restore the
+            # main-lane fields here.
+            input_batch.prefill_len_np = input_batch.num_scheduled_tokens.copy()
+            input_batch.is_prefilling_np = np.ones(input_batch.num_reqs, dtype=np.bool_)
+            input_batch.has_prefill = True
+            input_batch.decode_graph_eligible = False
+        # Capture bypasses the runner's prepare_attn hook.
+        # TODO(vllm-project/vllm#71940): [PATCH] Drop this lookup once make_dummy sets spec_tree_parents.
+        chain = getattr(input_buffers, "spec_tree_chain", None)
         base_fields = {field.name: getattr(input_batch, field.name) for field in fields(InputBatch)}
         return cls(
             **base_fields,
             seq_lens_np=seq_lens_np,
-            attn_state=(AscendAttentionState.PrefillNoCache if is_cpp_profile else AscendAttentionState.DecodeOnly),
+            attn_state=AscendAttentionState.PrefillNoCache if is_prefill else AscendAttentionState.DecodeOnly,
             is_dummy=True,
-            is_cpp_profile=is_cpp_profile,
+            # TODO(vllm-project/vllm#71940): [PATCH] Remove before base_fields supplies this same keyword.
+            spec_tree_parents=chain[: input_batch.num_reqs_after_padding] if chain is not None else None,
         )

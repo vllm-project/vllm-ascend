@@ -17,6 +17,7 @@
 
 from enum import IntEnum
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 import torch_npu  # noqa: F401
@@ -26,14 +27,78 @@ from vllm.logger import logger
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
+    enable_custom_op,
     enable_sfa,
 )
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.quantization import QuantizationConfig
+
+
+# HiFloat4 dtypes are provided by the CANN 9.3.0 torch_npu stack. The scale is
+# a plain float32 tagged `hifloat4_scale` (vs MXFP4's uint8 e8m0). Resolve them
+# on use: A5 builds do not expose these attributes, and importing this module
+# must not fail there.
+# TODO: Remove these lazy accessors and the lazy HiF4 parser mapping once the
+# torch_npu versions are unified and A5 builds also expose these dtypes.
+def get_hif4_x2_dtype() -> torch.dtype:
+    """Return the packed HiFloat4 dtype; resolved only on a HiF4 path."""
+    return torch_npu.hifloat4_x2
+
+
+def get_hif4_scale_dtype() -> torch.dtype:
+    """Return the HiFloat4 scale dtype; resolved only on a HiF4 path."""
+    return torch_npu.hifloat4_scale
+
 
 # TODO(zzzzzz198): Currently three formats(float8_e8m0fnu, float4_e2m1fn_x2, hifloat8) have to be
 # specified for some operators like GMM in Ascend950, while float8_e4m3fn does not. Remove these
 # filterations when operators allow to pass data with these three dtypes directly.
 QUANT_DTYPES = (torch_npu.float4_e2m1fn_x2, torch_npu.hifloat8)
 SCALE_DTYPES = (torch_npu.float8_e8m0fnu,)
+
+# HiFloat4 activation quantization uses the delivered ``cann_ops_nn`` ops instead
+# of the ``torch_npu`` wrappers, whose prototypes do not match the CANN 9.3.0
+# aclnn interface. The package is imported on use so that a tree without it can
+# still import this module.
+
+
+def hif4_dynamic_quant(hidden_states: torch.Tensor, axis: int = -1) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize activations to HiFloat4.
+
+    Returns the packed activation (``uint8``, two HiFloat4 codes per byte) and the
+    per-token ``float32`` scale carrying the trailing block dim, ready for the
+    matmul calls that label them ``hifloat4_x2`` / ``hifloat4_scale``.
+    """
+    import cann_ops_nn  # noqa: F401
+
+    return torch.ops.cann_ops_nn.dynamic_hi_f4_quant(hidden_states, axis=axis)
+
+
+def hif4_swiglu_quant(
+    hidden_states: torch.Tensor,
+    *,
+    activate_dim: int = -1,
+    activate_left: bool = True,
+    swiglu_mode: int = 0,
+    clamp_limit: float,
+    glu_alpha: float = 1.702,
+    glu_bias: float = 1.0,
+    axis: int = -1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """SwiGLU fused with the HiFloat4 requant, returning (packed activation, scale)."""
+    import cann_ops_nn  # noqa: F401
+
+    return torch.ops.cann_ops_nn.swiglu_hi_f4_quant(
+        hidden_states,
+        activate_dim=activate_dim,
+        activate_left=activate_left,
+        swiglu_mode=swiglu_mode,
+        clamp_limit=clamp_limit,
+        glu_alpha=glu_alpha,
+        glu_bias=glu_bias,
+        axis=axis,
+    )
 
 
 def is_fused_moe_layer(layer: torch.nn.Module) -> bool:
@@ -45,43 +110,54 @@ def is_fused_moe_layer(layer: torch.nn.Module) -> bool:
 class DynamicMXQuantScaleAlg(IntEnum):
     MAX_EXPONENT = 0
     CEIL = 1
+    FP4_CEIL = 2
 
 
-def get_dynamic_mx_quant_scale_alg(vllm_config=None) -> int:
+def get_dynamic_mx_quant_scale_alg(vllm_config=None, dst_type=None) -> int:
     """Select the MX scale algorithm used by DynamicMxQuantV3.
 
     ``scale_alg=0`` derives a shared exponent directly from the block's
-    maximum absolute value. ``scale_alg=1`` first maps that maximum to the
-    destination FP8 range, then rounds the E8M0 scale exponent up to avoid
-    quantization overflow. MiniMax M3 checkpoints require the latter.
+    maximum absolute value. ``scale_alg=1`` (``CEIL``) rounds the E8M0 scale
+    exponent up to keep activations in FP8 range. Models can declare their
+    preferred algorithm. For packed MXFP4, ``CEIL`` maps to ``FP4_CEIL=2``.
     """
     if not get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE):
         return DynamicMXQuantScaleAlg.MAX_EXPONENT
 
+    scale_alg: int | None = None
     if vllm_config is None:
         from vllm.forward_context import get_forward_context, is_forward_context_available
 
         if is_forward_context_available():
             scale_alg = get_forward_context().additional_kwargs.get("dynamic_mx_quant_scale_alg")
-            if scale_alg is not None:
-                return scale_alg
 
-        from vllm.config import get_current_vllm_config
+    if scale_alg is None:
+        if vllm_config is None:
+            from vllm.config import get_current_vllm_config
 
-        vllm_config = get_current_vllm_config()
+            vllm_config = get_current_vllm_config()
 
-    model_config = vllm_config.model_config
-    architectures = getattr(model_config, "architectures", None) or ()
-    if isinstance(architectures, str):
-        architectures = (architectures,)
-    hf_text_config = getattr(model_config, "hf_text_config", None)
-    model_type = getattr(hf_text_config, "model_type", None)
+        model_config = vllm_config.model_config
+        architectures = getattr(model_config, "architectures", None) or ()
+        if isinstance(architectures, str):
+            architectures = (architectures,)
+        hf_text_config = getattr(model_config, "hf_text_config", None)
+        model_type = getattr(hf_text_config, "model_type", None)
+        if (
+            any(isinstance(arch, str) and arch.startswith("MiniMaxM3") for arch in architectures)
+            or model_type == "minimax_m3"
+        ):
+            scale_alg = DynamicMXQuantScaleAlg.CEIL
+        else:
+            scale_alg = getattr(model_config, "dynamic_mx_quant_scale_alg", DynamicMXQuantScaleAlg.MAX_EXPONENT)
+
     if (
-        any(isinstance(architecture, str) and architecture.startswith("MiniMaxM3") for architecture in architectures)
-        or model_type == "minimax_m3"
+        dst_type is not None
+        and scale_alg == DynamicMXQuantScaleAlg.CEIL
+        and dst_type in (torch_npu.float4_e2m1fn_x2, torch.float4_e2m1fn_x2)
     ):
-        return DynamicMXQuantScaleAlg.CEIL
-    return DynamicMXQuantScaleAlg.MAX_EXPONENT
+        return DynamicMXQuantScaleAlg.FP4_CEIL
+    return int(scale_alg)
 
 
 def get_model_file(
@@ -255,26 +331,72 @@ def maybe_auto_detect_quantization(vllm_config) -> None:
     vllm_config.quant_config = _VllmConfig._get_quantization_config(model_config, vllm_config.load_config)
 
 
-def enable_fa_quant(vllm_config, layer_name=None) -> bool:
+def enable_fa_quant(vllm_config, layer_name=None, *, draft_quant_config: "QuantizationConfig | None" = None) -> bool:
     model_config = getattr(vllm_config, "model_config", None)
+    quant_config = getattr(vllm_config, "quant_config", None)
+    speculative_config = getattr(vllm_config, "speculative_config", None)
+    is_dspark_draft = False
+    if speculative_config is not None and speculative_config.method == "dspark":
+        # V2 keeps the target VllmConfig while constructing a DSpark model.
+        # Resolve the live loader tag before applying target-only SFA gates,
+        # and use the draft checkpoint's own FA scales/quant recipe.
+        from vllm.compilation import backends
+
+        is_dspark_draft = backends.model_tag == "dspark_head"
+        if is_dspark_draft:
+            from vllm.model_executor.models.utils import get_draft_quant_config
+
+            model_config = speculative_config.draft_model_config
+            quant_config = draft_quant_config if draft_quant_config is not None else get_draft_quant_config(vllm_config)
     if model_config is None or not model_config.use_mla:
         return False
-    if enable_sfa(vllm_config):
+    if not is_dspark_draft and enable_sfa(vllm_config):
         return False
+    has_fa_recipe = quant_config is not None and getattr(quant_config, "enable_fa_quant", False)
+    if is_dspark_draft:
+        draft_model_type = getattr(getattr(model_config, "hf_config", None), "model_type", None)
+        has_no_weight_quant = quant_config is None and getattr(model_config, "quantization", None) is None
+        keep_floating_kv = has_no_weight_quant
+        if draft_model_type == "k3_dspark":
+            # Kimi DSpark can keep floating KV when it inherits the target cache dtype,
+            # including with projection quantization. Explicit FP8 or a missing recipe
+            # for declared weight quantization still needs validation.
+            keep_floating_kv = (
+                getattr(speculative_config, "kv_cache_dtype", None) is None
+                and not has_fa_recipe
+                and (quant_config is not None or has_no_weight_quant)
+            )
+        if keep_floating_kv:
+            return False
     cache_config = getattr(vllm_config, "cache_config", None)
     if cache_config is None or cache_config.cache_dtype not in ["fp8", "int8"]:
         return False
     is_kv_consumer = vllm_config.kv_transfer_config is not None and vllm_config.kv_transfer_config.is_kv_consumer
     if not is_kv_consumer and not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
         return False
-    if vllm_config.quant_config is not None and getattr(vllm_config.quant_config, "enable_fa_quant", False):
+    if quant_config is not None and has_fa_recipe:
         if layer_name is not None:
             # Determine whether quantization is enabled at each layer.
-            return vllm_config.quant_config.enabling_fa_quant(vllm_config, layer_name)
+            return quant_config.enabling_fa_quant(vllm_config, layer_name)
         else:
             return True
     raise ValueError(
-        "The current MLA‑related models adopt static quantization. "
-        "KV quantization is configured via `--kv‑cache‑dtype` upon service startup, "
+        "The current MLA-related models adopt static quantization. "
+        "KV quantization is configured via `--kv-cache-dtype` upon service startup, "
         "and the corresponding quantized weights are required."
+    )
+
+
+# SwiGLU halves the combined gate+up width N, and MX scales are stored in pairs of 32-element groups.
+# Align N and logical K (2 * packed_k for FP4) to 128.
+_GMM_SWIGLU_OAI_NK_ALIGNMENT = 128
+
+
+def can_use_gmm_swiglu_oai_mx_quant(vllm_config, *, n: int, k: int) -> bool:
+    return (
+        vllm_config.lora_config is None
+        and get_dynamic_mx_quant_scale_alg(vllm_config) == DynamicMXQuantScaleAlg.CEIL
+        and enable_custom_op()
+        and n % _GMM_SWIGLU_OAI_NK_ALIGNMENT == 0
+        and k % _GMM_SWIGLU_OAI_NK_ALIGNMENT == 0
     )

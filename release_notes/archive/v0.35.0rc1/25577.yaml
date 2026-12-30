@@ -1,0 +1,7 @@
+pr: 25577
+entries:
+  - category: bugfix
+    text: >-
+      Mooncake V2 can transfer sliding-window KV cache between prefill and decode
+      workers with different logical page sizes when their physical block sizes
+      match. Both default pull and layerwise push support this layout.

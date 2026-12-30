@@ -1,0 +1,11 @@
+pr: 24499
+entries:
+  - category: performance
+    text: >-
+      Reduced decode-side overhead on Ascend 950 for MegaMoe models that fuse the shared
+      expert into the operator (`enable_fused_mc2=3`): the routed scaling factor is now
+      applied inside the MoE gating kernel instead of a separate multiply on the topk
+      weights for every MoE layer, and the runner-padding MC2 mask is no longer computed
+      on the path that discards it. In a 1P2D decode profile of MiniMax-M3.1-Flash W4A4
+      the removed work is estimated at about 0.4% of a decode step. No configuration
+      change is needed.

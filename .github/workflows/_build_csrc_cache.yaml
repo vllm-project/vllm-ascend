@@ -68,7 +68,7 @@ defaults:
     shell: bash -el {0}
 
 env:
-  UV_EXTRA_INDEX_URL: "https://mirrors.huaweicloud.com/ascend/repos/pypi https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly https://download.pytorch.org/whl/cpu"
+  UV_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly https://download.pytorch.org/whl/cpu"
   UV_INDEX_STRATEGY: unsafe-best-match
   UV_HTTP_TIMEOUT: 120
   UV_NO_CACHE: 1
@@ -88,6 +88,9 @@ env:
   AWS_REGION: ap-southeast-1
   RUNS_ON_RUNNER_NAME: ""
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: build-${{ fromJSON(inputs.target).id }}-cache
@@ -104,6 +107,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.source_ref }}
           fetch-depth: 0
@@ -244,4 +248,4 @@ jobs:
             vllm_ascend/*.so
             vllm_ascend/lib
             vllm_ascend/include
-          key: vllm-ascend-build-v2-${{ fromJSON(inputs.target).cache_arch }}-${{ fromJSON(inputs.target).image_tag }}-${{ inputs.csrc_hash }}
+          key: ${{ fromJSON(inputs.target).cache_key }}

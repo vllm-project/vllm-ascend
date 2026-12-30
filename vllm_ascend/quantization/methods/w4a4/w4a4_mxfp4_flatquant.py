@@ -22,8 +22,11 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.linear import RowParallelLinear
+from vllm.model_executor.utils import replace_parameter
 
-from ..base import AscendLinearScheme, PreparedLinearInput
+from vllm_ascend.device.hardware_profile import WeightFormat
+
+from ..base import AscendLinearScheme, PreparedLinearInput, require_mx_weight_format
 from ..registry import register_scheme
 from .w4a4_flatquant import solve_kronecker_decompose
 
@@ -58,6 +61,7 @@ class AscendW4A4MXFP4FlatQuantDynamicLinearMethod(AscendLinearScheme):
     """Linear method for Ascend W4A4_MXFP4_FLATQUANT_DYNAMIC."""
 
     def __init__(self):
+        require_mx_weight_format(WeightFormat.MXFP4)
         vllm_config = get_current_vllm_config()
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
         self.max_supported_tp = vllm_config.quant_config.quant_description.get("max_supported_tp", 4)
@@ -192,7 +196,6 @@ class AscendW4A4MXFP4FlatQuantDynamicLinearMethod(AscendLinearScheme):
         layer.weight.data = layer.weight.data.transpose(0, 1)
         layer.weight_scale.data = layer.weight_scale.data.transpose(0, 1)
 
-        layer.left_trans = torch.nn.Parameter(layer.left_trans.data.t().contiguous())
-        layer.right_trans = torch.nn.Parameter(layer.right_trans.data)
-        layer.clip_ratio = torch.nn.Parameter(layer.clip_ratio.data.to(torch.float32))
+        replace_parameter(layer, "left_trans", layer.left_trans.data.t().contiguous())
+        replace_parameter(layer, "clip_ratio", layer.clip_ratio.data.to(torch.float32))
         layer.aclnn_clip_ratio = layer.clip_ratio.item()

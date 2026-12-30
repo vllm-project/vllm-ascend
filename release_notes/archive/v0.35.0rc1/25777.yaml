@@ -1,0 +1,7 @@
+pr: 25777
+entries:
+  - category: feature
+    text: >-
+      Users can now set a target ratio of peak to mean expert-parallel rank load for MoE performance tests with
+      force_eplb_peak_to_mean and enable_force_eplb in additional_config. The default target of 1.0 keeps
+      round-robin routing.

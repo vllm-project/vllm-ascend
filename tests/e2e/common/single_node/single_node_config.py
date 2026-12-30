@@ -9,7 +9,7 @@ from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.common.kv_pool.config import KVPoolConfig, parse_kv_pool_config
 
-CONFIG_BASE_PATH = os.getenv("CONFIG_BASE_PATH") or "tests/e2e/cases/models/configs/Kimi"
+CONFIG_BASE_PATH = os.getenv("CONFIG_BASE_PATH") or "tests/SIT/cases/models/configs/Kimi"
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +114,7 @@ class SingleNodeConfig:
 class SingleNodeConfigLoader:
     """Load SingleNodeConfig from yaml file."""
 
-    DEFAULT_CONFIG_NAME = "Kimi-K2-Thinking.yaml"
+    DEFAULT_CONFIG_NAME = "Kimi-K3-W4A8-E256-A5.yaml"
     STANDARD_CASE_FIELDS = {
         "name",
         "model",
@@ -181,6 +181,14 @@ class SingleNodeConfigLoader:
             if not isinstance(case["name"], str) or not case["name"].strip():
                 raise ValueError("test case field 'name' must be a non-empty string")
 
+            if "prefix_cache_pair" in (case.get("test_content") or []):
+                if mode != "openai" or case.get("kv_pool"):
+                    raise ValueError("prefix_cache_pair requires a single OpenAI service with local cache only")
+                if case["test_content"] != ["prefix_cache_pair"] or case.get("benchmarks"):
+                    raise ValueError("prefix_cache_pair uses a dedicated paired case")
+            elif "apc_performance_args" in case:
+                raise ValueError("apc_performance_args requires prefix_cache_pair")
+
             if mode == "pd":
                 cmds = case["pd_server_cmds"]
                 if not isinstance(cmds, list) or not cmds:
@@ -197,6 +205,14 @@ class SingleNodeConfigLoader:
                         f"pd_server_envs has {len(per_instance_envs)} entries "
                         f"pd_server_envs has {len(per_instance_envs)} entries but pd_server_cmds has {len(cmds)}"
                     )
+
+            test_content = case.get("test_content") or []
+            if "prefix_cache" in test_content and mode != "openai":
+                raise ValueError("prefix_cache test requires service_mode='openai'")
+            if "prefix_cache_args" in case:
+                from tests.e2e.common.prefix_cache import validate_prefix_cache_args
+
+                validate_prefix_cache_args(case["prefix_cache_args"])
 
     @classmethod
     def _parse_test_cases(cls, cases: list[dict[str, Any]]) -> list[SingleNodeConfig]:

@@ -21,7 +21,25 @@ from vllm_ascend.ops.triton.kda.kda import rms_norm_gated
 class AscendFusedRMSNormGated(FusedRMSNormGated):
     """Use Ascend's fused kernel at the upstream FLA CustomOp boundary."""
 
-    def forward_oot(self, x, g, residual=None, prenorm=False, residual_in_fp32=False, out=None):
+    supports_token_indices: bool = False
+
+    def dispatch_forward(self, compile_native: bool):
+        # CustomOp selects its implementation once during initialization. Record
+        # the indexed-output contract through that hook, without inspecting its
+        # private dispatch storage. Native and other backends cannot select rows.
+        forward = super().dispatch_forward(compile_native=compile_native)
+        self.supports_token_indices = forward == self.forward_oot
+        return forward
+
+    def forward_oot(self, x, g, residual=None, prenorm=False, residual_in_fp32=False, out=None, *, token_indices=None):
+        """Keep FLA's positional arguments and add indexed output for PCP.
+
+        Callers must check supports_token_indices before passing token_indices.
+        """
+        # TODO(https://github.com/vllm-project/vllm/issues/75821): Once the
+        # minimum supported vLLM version provides indexed output for both
+        # native and OOT dispatch, adopt its API and remove this class's
+        # dispatch_forward override and the supports_token_indices check in KDA.
         return rms_norm_gated(
             x,
             g,
@@ -33,4 +51,5 @@ class AscendFusedRMSNormGated(FusedRMSNormGated):
             prenorm=prenorm,
             residual_in_fp32=residual_in_fp32,
             out=out,
+            token_indices=token_indices,
         )

@@ -1,0 +1,8 @@
+pr: 23618
+entries:
+  - category: feature
+    text: >-
+      Kimi K3 prefill workers can now reuse device buffers across MLA and KDA
+      layers with the Memcache backend. To enable reuse, set `use_layerwise` to
+      `true` and specify `layerwise_num_shared_buffers` in the AscendStoreConnector
+      configuration. Draft layers keep their own buffers.

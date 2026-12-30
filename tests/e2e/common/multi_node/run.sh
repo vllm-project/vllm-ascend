@@ -17,6 +17,11 @@ NC="\033[0m" # No Color
 MULTI_NODE_TEST_PATH="${MULTI_NODE_TEST_PATH:-tests/e2e/common/multi_node/test_multi_node.py}"
 
 # Configuration
+# Never read or write the pip HTTP cache. It lives on the shared /root/.cache
+# volume, where a stale index page cached by another lane hides newly published
+# nightly pins. Pod-wide for the whole script, including build-isolation
+# subprocesses, and pip will not create /root/.cache/pip.
+export PIP_NO_CACHE_DIR=1
 export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages:$LD_LIBRARY_PATH
 export LD_LIBRARY_PATH=/usr/local/lib:$LD_LIBRARY_PATH
 # cann and atb environment setup
@@ -135,12 +140,90 @@ check_npu_info() {
     cat "/usr/local/Ascend/ascend-toolkit/latest/$(uname -i)-linux/ascend_toolkit_install.info"
 }
 
+# Git endpoints are tried in order: in-cluster git-cdn, ghfast.top, direct
+# GitHub. Each proxy tier can be disabled by setting its variable to an empty
+# string, e.g. GIT_CDN_BASE_URL="" GHFAST_BASE_URL="" for a direct connection.
+GIT_CDN_DEFAULT_BASE_URL="http://git-cdn-service.git-cdn.svc.cluster.local:8000/"
+GHFAST_DEFAULT_BASE_URL="https://ghfast.top/https://github.com/"
+GIT_PROBE_REPO="vllm-project/vllm-ascend.git"
+GIT_PROBE_TIMEOUT_S="${GIT_PROBE_TIMEOUT_S:-15}"
+
+# Drop insteadOf rewrites this script owns (value == https://github.com/). Runs
+# may share a HOME on bare metal, and git would otherwise apply stale entries
+# from earlier runs while keeping unrelated rewrites intact.
+reset_github_rewrite() {
+    local key value
+    while read -r key value; do
+        if [ -n "$key" ] && [ "$value" = "https://github.com/" ]; then
+            git config --global --unset-all "$key" 2>/dev/null || true
+        fi
+    done < <(git config --global --get-regexp '^url\..*\.insteadof$' 2>/dev/null || true)
+}
+
+# base="" means direct GitHub: no rewrite at all.
+apply_git_rewrite() {
+    local base="${1%/}"
+    reset_github_rewrite
+    if [ -z "$base" ]; then
+        echo "====> git proxy: direct https://github.com (no rewrite)"
+        return 0
+    fi
+    git config --global url."${base}/".insteadOf "https://github.com/"
+    echo "====> git proxy: https://github.com/ -> ${base}/"
+}
+
+# A bare TCP connect is not enough: the proxy may accept the socket and then
+# return 5xx, serve a stale cache, or reject refs. ls-remote checks DNS + TCP +
+# HTTP + repo lookup and is cheap.
+git_endpoint_reachable() {
+    local base="${1%/}" url
+    if [ -z "$base" ]; then
+        url="https://github.com/${GIT_PROBE_REPO}"
+    else
+        url="${base}/${GIT_PROBE_REPO}"
+    fi
+    timeout "${GIT_PROBE_TIMEOUT_S}" \
+        git ls-remote --exit-code "$url" HEAD >/dev/null 2>&1
+}
+
+select_git_endpoint() {
+    local cdn="${GIT_CDN_BASE_URL-$GIT_CDN_DEFAULT_BASE_URL}"
+    local ghfast="${GHFAST_BASE_URL-$GHFAST_DEFAULT_BASE_URL}"
+    local candidates=() candidate
+
+    if [ -n "$cdn" ]; then
+        candidates+=("$cdn")
+    fi
+    if [ -n "$ghfast" ]; then
+        candidates+=("$ghfast")
+    fi
+    candidates+=("")
+
+    for candidate in "${candidates[@]}"; do
+        if git_endpoint_reachable "$candidate"; then
+            apply_git_rewrite "$candidate"
+            return 0
+        fi
+        echo "WARNING: git endpoint '${candidate:-direct GitHub}' is unreachable; trying next" >&2
+    done
+
+    # Keep the direct path so the real clone reports a normal error instead of
+    # hanging on a dead proxy.
+    echo "WARNING: no git endpoint passed the probe; using direct GitHub" >&2
+    apply_git_rewrite ""
+}
+
 check_and_config() {
     echo "====> Configure mirrors and git proxy"
-    git config --global url."https://ghfast.top/https://github.com/".insteadOf "https://github.com/"
+    select_git_endpoint
+    # Abort stalled transfers instead of hanging: <1 KB/s for 30 s.
+    git config --global http.lowSpeedLimit 1000
+    git config --global http.lowSpeedTime 30
     pip config set global.index-url https://mirrors.huaweicloud.com/repository/pypi/simple/
     pip config set global.trusted-host mirrors.huaweicloud.com
-    export PIP_EXTRA_INDEX_URL="https://mirrors.huaweicloud.com/ascend/repos/pypi"
+    export PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi \
+        https://repo.huaweicloud.com/ascend/repos/pypi/nightly \
+        https://download.pytorch.org/whl/cpu/"
     pip config set global.timeout 120
 }
 
@@ -184,14 +267,14 @@ checkout_and_install_vllm() {
     # "git fetch origin <tag>" only fetches the commit object and leaves
     # no local tag ref, so vllm's setuptools_scm falls back to a wrong
     # 0.1.dev1+g<sha> version instead of the release version.
-    if ! git fetch --depth 1 origin "+refs/tags/${VLLM_REF}:refs/tags/${VLLM_REF}" 2>/dev/null; then
-        if ! git fetch --depth 1 origin "$VLLM_REF"; then
-            git fetch --depth 1 origin "refs/heads/$VLLM_REF" || \
+    if ! run_download git fetch --depth 1 origin "+refs/tags/${VLLM_REF}:refs/tags/${VLLM_REF}" 2>/dev/null; then
+        if ! run_download git fetch --depth 1 origin "$VLLM_REF"; then
+            run_download git fetch --depth 1 origin "refs/heads/$VLLM_REF" || \
                 { echo "ERROR: cannot fetch vllm ref '$VLLM_REF' (use a full commit SHA, tag, or branch name)"; return 1; }
         fi
     fi
     git checkout -f FETCH_HEAD
-    VLLM_TARGET_DEVICE=empty pip install -e . --no-input --disable-pip-version-check
+    VLLM_TARGET_DEVICE=empty run_download pip install -e . --no-input --disable-pip-version-check
     # setuptools_scm falls back to 0.1.dev1+g<sha> when the ref carries no tag
     # information (bare SHA / branch); surface it instead of silently
     # misrouting every vllm_version_is() check in vllm-ascend.
@@ -201,33 +284,51 @@ checkout_and_install_vllm() {
         echo "WARNING: vllm version fell back to '$installed_vllm_version': ref '$VLLM_REF' carries no tag info. Version-gated code paths in vllm-ascend may misbehave; prefer a release tag for reliable results."
     fi
 }
+
+clone_vllm_ascend() {
+    # A failed recursive clone can leave a checkout with incomplete submodules.
+    rm -rf "${WORKSPACE:?}/vllm-ascend" || return 1
+    git clone --depth 1 --recurse-submodules "$VLLM_ASCEND_REMOTE_URL" "$WORKSPACE/vllm-ascend"
+}
+
+list_pr_refs() {
+    # Truncate any partial response from the first attempt.
+    git ls-remote origin 'refs/pull/*/head' > "$1"
+}
+
 checkout_src() {
     echo "====> Checkout source code"
     mkdir -p "$WORKSPACE"
     cd "$WORKSPACE"
     pip uninstall -y vllm-ascend || true
     cp -r "$WORKSPACE/vllm-ascend/benchmark" /tmp/aisbench-backup || true
-    rm -rf "$WORKSPACE/vllm-ascend"
+    echo "Cloning vllm-ascend from $VLLM_ASCEND_REMOTE_URL"
+    run_download clone_vllm_ascend
+    cd "$WORKSPACE/vllm-ascend"
 
-    if [ ! -d "$WORKSPACE/vllm-ascend" ]; then
-        echo "Cloning vllm-ascend from $VLLM_ASCEND_REMOTE_URL"
-        git clone --depth 1 --recurse-submodules "$VLLM_ASCEND_REMOTE_URL" "$WORKSPACE/vllm-ascend"
-        cd "$WORKSPACE/vllm-ascend"
-        PR_REF=$(git ls-remote origin 'refs/pull/*/head' | grep "^${VLLM_ASCEND_REF}" | awk '{print $2}' | head -1)
-        if [ -n "$PR_REF" ]; then
-            git fetch --depth 1 origin "$PR_REF"
-            git checkout FETCH_HEAD
-        else
-            git fetch origin '+refs/pull/*/head:refs/remotes/pull/*' 2>/dev/null || true
-            git checkout "$VLLM_ASCEND_REF"
-        fi
-        git submodule update --init --recursive
+    # Keep the retry decision in this shell, even when looking up a PR ref.
+    local refs pr_ref
+    refs=$(mktemp)
+    run_download list_pr_refs "$refs" || true
+    pr_ref=$(grep "^${VLLM_ASCEND_REF}" "$refs" | awk '{print $2}' | head -1 || true)
+    rm -f "$refs"
+    if [ -n "$pr_ref" ]; then
+        run_download git fetch --depth 1 origin "$pr_ref"
+        git checkout FETCH_HEAD
+    elif [[ "$VLLM_ASCEND_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+        # A historical commit may be absent from the shallow clone.
+        run_download git fetch --depth 1 origin "$VLLM_ASCEND_REF"
+        git checkout --detach "$VLLM_ASCEND_REF"
+    else
+        run_download git fetch origin '+refs/pull/*/head:refs/remotes/pull/*' 2>/dev/null || true
+        git checkout "$VLLM_ASCEND_REF"
     fi
+    run_download git submodule update --init --recursive
 }
 
 install_vllm_ascend() {
     echo "====> Install vllm-ascend"
-    pip install -r "$WORKSPACE/vllm-ascend/requirements-nightly.txt"
+    run_download pip install -r "$WORKSPACE/vllm-ascend/requirements-nightly.txt"
     # Keep the daily-built packages shipped by the image (torch/torch-npu/
     # torchvision/torchaudio, triton-ascend, memfabric/memcache) while still
     # installing the other runtime dependencies declared by requirements.txt.
@@ -235,8 +336,8 @@ install_vllm_ascend() {
     # this script runs with `set -euo pipefail`.
     grep -vE '^(torch|torch-npu|torchvision|torchaudio|triton-ascend|memfabric_hybrid|memcache_hybrid)[=<>!]' \
         "$WORKSPACE/vllm-ascend/requirements.txt" > /tmp/requirements-runtime.txt || true
-    pip install -r /tmp/requirements-runtime.txt
-    pip install -e "$WORKSPACE/vllm-ascend" --no-deps
+    run_download pip install -r /tmp/requirements-runtime.txt
+    run_download pip install -e "$WORKSPACE/vllm-ascend" --no-deps
 }
 
 install_aisbench() {
@@ -247,12 +348,103 @@ install_aisbench() {
     cp -r /tmp/aisbench-backup "$BENCH_DIR"
 
     cd "$BENCH_DIR"
-    pip install -e . \
+    run_download pip install -e . \
         -r requirements/api.txt \
         -r requirements/extra.txt
 
-    python3 -m pip cache purge || echo "WARNING: pip cache purge failed, but proceeding..."
+}
 
+# Scope overrides to one invocation so the caller's exact environment is available on retry.
+with_setup_network() {
+    if [[ "$squid_active" == true ]]; then
+        local -x HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" http_proxy="$proxy" https_proxy="$proxy"
+        # Always keep the in-cluster Git CDN and loopback off the proxy.
+        local bypass="${SQUID_NO_PROXY:-0.0.0.0,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.buildkitd,api.github.com}"
+        local -x NO_PROXY="$bypass,localhost,127.0.0.1,.svc.cluster.local,.cluster.local"
+        local -x no_proxy="$NO_PROXY"
+        local -x SSL_CERT_FILE="$bundle" CURL_CA_BUNDLE="$bundle" REQUESTS_CA_BUNDLE="$bundle"
+        local -x GIT_SSL_CAINFO="$bundle" PIP_CERT="$bundle" NODE_EXTRA_CA_CERTS="$squid_ca"
+    fi
+    "$@"
+}
+
+is_network_error() {
+    local errors='ProxyError|Tunnel connection failed|CONNECT tunnel failed|Could not resolve (host|proxy)'
+    errors+='|Failed to (connect|establish a new connection)|Network is unreachable|Name or service not known'
+    errors+='|Connection (reset|refused|broken|timed out|aborted)|Read timed out|ReadTimeout|ConnectTimeout'
+    errors+='|Temporary failure in name resolution|RemoteDisconnected|incomplete-download|IncompleteRead'
+    errors+='|curl (5|6|7|18|28|35|52|55|56|92) |certificate verify failed|SSL certificate problem'
+    errors+='|HTTP (code )?50[0234]|returned error: 50[0234]|50[0234] Server Error|early EOF|unexpected disconnect|operation timed out'
+    # pip can report only retries followed by "no matching distribution" on an unreachable index.
+    # A recovered retry warning alone should not cause an unrelated build failure to be replayed.
+    if grep -Ei "$errors" "$1" | grep -Eiv 'WARNING: (Retrying|Attempting to resume)' >/dev/null; then
+        return 0
+    fi
+    grep -Eiq 'No matching distribution found|Could not find a version that satisfies' "$1" &&
+        grep -Eiq "WARNING: Retrying.*($errors)" "$1"
+}
+
+run_download() {
+    if [[ "$squid_active" != true ]]; then
+        "$@"
+        return
+    fi
+
+    # Stream diagnostics even during a long install. Inspect only this command's stderr.
+    local log rc=0
+    log=$(mktemp) || return 1
+    { with_setup_network "$@" 2>&1 >&3 | tee "$log" >&2; } 3>&1 || rc=$?
+    # Git uses 128 for fatal fetch errors. Never retry a terminated process.
+    if (( rc == 0 || rc > 128 )) || ! is_network_error "$log"; then
+        rm -f "$log"
+        return "$rc"
+    fi
+    rm -f "$log"
+    # Stay on the original network for the rest of this Pod's setup.
+    squid_active=false
+    # Some speculative git fetches silence stderr. Always report a change of network on stdout.
+    echo "WARNING: Squid network error. Retrying once with the original network settings."
+    "$@"
+}
+
+prepare_dependencies() {
+    if [[ "$IS_PR_TEST" != "true" && -z "${VLLM_REF:-}" ]]; then
+        check_and_config
+        return
+    fi
+
+    local squid_active=false
+    local proxy=http://squid-cache.squid.svc.cluster.local:3128
+    local squid_ca=/etc/squid-ca/squid-ca.pem
+    local bundle=/etc/ca-bundle/squid-bundle.pem
+    if [[ "${SQUID_ENABLED:-false}" == true ]]; then
+        local system_ca
+        for system_ca in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
+            if [[ -s "$system_ca" ]]; then
+                break
+            fi
+        done
+        # A namespace may have the CA even when the proxy is unavailable.
+        if [[ -s "$squid_ca" && -s "$system_ca" ]] &&
+            { cat "$system_ca" && printf '\n' && cat "$squid_ca"; } > "$bundle" &&
+            curl -fsSI --max-time 8 --proxy "$proxy" --noproxy "" --cacert "$bundle" \
+                https://mirrors.huaweicloud.com/repository/pypi/simple/pip/ >/dev/null; then
+            squid_active=true
+            echo "====> Squid enabled for dependency setup"
+        else
+            echo "WARNING: Squid CA or proxy unavailable, keeping the existing network settings" >&2
+        fi
+    fi
+
+    with_setup_network check_and_config
+    if [ -n "${VLLM_REF:-}" ]; then
+        checkout_and_install_vllm
+    fi
+    if [[ "$IS_PR_TEST" == "true" ]]; then
+        checkout_src
+        install_vllm_ascend
+        install_aisbench
+    fi
 }
 
 show_triton_ascend_info() {
@@ -599,6 +791,9 @@ backup_ascend_logs() {
 
 finish_run() {
     local rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo -e "${RED}${FAIL_TAG:-test_failed} ✗ ERROR: run.sh exited with code ${rc}${NC}"
+    fi
     backup_ascend_logs || true
     if [ "${AOP_MULTI_ENABLED:-}" = "true" ] && [ "${LWS_WORKER_INDEX:-}" = "0" ]; then
         echo "AOP_RUN_FINISHED:${LOG_PREFIX}:${rc}"
@@ -609,6 +804,9 @@ finish_run() {
 
 finish_without_aop() {
     local rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo -e "${RED}${FAIL_TAG:-test_failed} ✗ ERROR: run.sh exited with code ${rc}${NC}"
+    fi
     backup_ascend_logs || true
     backup_requested_directory || true
     return "$rc"
@@ -625,18 +823,18 @@ main() {
     fi
     check_npu_info
     clear_logs
-    check_and_config
-    if [ -n "${VLLM_REF:-}" ]; then
-        checkout_and_install_vllm
-    fi
-    if [[ "$IS_PR_TEST" == "true" ]]; then
-        checkout_src
-        install_vllm_ascend
-        install_aisbench
-    fi
+    prepare_dependencies
     show_vllm_info
     show_triton_ascend_info
     cd "$WORKSPACE/vllm-ascend"
+    if [[ "${CONFIG_BASE_PATH:-}" == "${LOG_PREFIX}/recipe" ]]; then
+        # Use the same Recipe launcher revision in both Pods, including reused images.
+        echo "Multi-node launch path: Recipe (hardware=$BISECT_SOC, node=${LWS_WORKER_INDEX:-?}, config=${CONFIG_YAML_PATH:-})"
+        cp "$CONFIG_BASE_PATH"/external_dp/{external_dp_config,runtime}.py \
+            tests/e2e/common/multi_node/external_dp/
+    else
+        echo "Multi-node launch path: SIT (hardware=$BISECT_SOC, node=${LWS_WORKER_INDEX:-?}, config=${CONFIG_YAML_PATH:-})"
+    fi
     run_tests_with_log
 }
 

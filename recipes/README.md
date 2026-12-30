@@ -11,6 +11,14 @@ The [recipes renderer](https://github.com/vllm-project/recipes) owns the site,
 command builder, JSON API, schema, and shared vocabulary. Adding this
 directory does not register a website source or change published pages.
 
+## Overlay templates
+
+Start with the [English template](recipe-overlay-template.yaml) or the
+[Chinese template](recipe-overlay-template.zh-CN.yaml). Both use the same
+example IDs. Copy the active A01 example into the overlay for your model,
+replace the placeholders, and merge only the sections you need. The renderer
+skips these templates when it assembles published recipes.
+
 ## Layout and ownership
 
 ```text
@@ -67,6 +75,15 @@ Keep shared metadata in the base recipe and schema/command-builder changes
 in the renderer. Link to [model tutorials](../docs/source/tutorials/models)
 for deployment details and record actual hardware validation for new settings.
 
+Use `meta.supported_variants` to limit an exact hardware profile to the
+checkpoints it supports. List variant keys from the base recipe or overlay.
+A single entry becomes the default. For multiple entries, set
+`meta.default_variant` for that profile to one of the listed keys. Keep
+each preset's `variants` within the list. Baseline and presets without
+`variants` follow the same limits. Explicit links to excluded combinations
+return HTTP 422 in the dynamic JSON and Markdown APIs. Profiles without a
+list keep their existing selection rules.
+
 The `Recipes` PR check calls the renderer's reusable
 `validate-recipes.yml@main` workflow with `source: vllm-ascend` and
 `path: recipes`. It uses the workflow's default `renderer-ref: main`, so
@@ -92,6 +109,11 @@ node scripts/validate-source.mjs --source vllm-ascend --dir /path/to/vllm-ascend
 Use a disposable checkout because the validator writes and removes
 `.content/validate`. Clear inherited `RECIPES_*` overrides when reproducing CI.
 Static validation does not establish NPU correctness or performance.
+
+The subsequent `Ascend configuration` job checks effective NPU installation and
+serving settings against the PR target branch through the local
+`_recipes_validate_ascend.yaml` reusable workflow. See the [checker guide](tools/README.md)
+for its rules, baseline policy, local commands and coverage limits.
 
 ## Pull request previews
 
