@@ -43,10 +43,11 @@ _WATCHED_TEST_DIRS = ("tests/e2e/pull_request/",)
 # Manual-only files (upstream #28292 staged operator tree) are registered in
 # the manifest but not collected for PR CI; routed ops tests still collect.
 _MANIFEST = Path(__file__).resolve().parent.parent / "configs" / "e2e_runners.yaml"
-_UNSCHEDULED = {
-    str(p).replace("\\", "/")
-    for p in ((yaml.safe_load(_MANIFEST.read_text()) or {}).get("unscheduled", []) or [])
-} if _MANIFEST.is_file() else set()
+_UNSCHEDULED = (
+    {str(p).replace("\\", "/") for p in ((yaml.safe_load(_MANIFEST.read_text()) or {}).get("unscheduled", []) or [])}
+    if _MANIFEST.is_file()
+    else set()
+)
 
 NameStatus = list[tuple[str, str, str]]
 

@@ -95,14 +95,14 @@ class TestWriteOutput:
         assert written["has_ut"] == "true"
 
 
-def _selection_groups(args: list[str]) -> list[dict]:
+def _selection_groups(args: list[str], cwd: Path | None = None) -> list[dict]:
     script = Path(__file__).resolve().parents[1] / "select_tests.py"
     repo = Path(__file__).resolve().parents[4]
     env = os.environ.copy()
     env.pop("GITHUB_OUTPUT", None)
     proc = subprocess.run(
         [sys.executable, str(script), *args],
-        cwd=repo,
+        cwd=cwd or repo,
         env=env,
         check=True,
         capture_output=True,
@@ -113,7 +113,7 @@ def _selection_groups(args: list[str]) -> list[dict]:
 
 
 def test_selected_ops_file_also_runs_on_a5_single_card():
-    groups = _selection_groups(["--explicit-e2e-tests", "tests/e2e/pull_request/two_card/ops/test_bgmv_expand.py"])
+    groups = _selection_groups(["--explicit-e2e-tests", "tests/e2e/pull_request/lora/test_bgmv_expand.py"])
     by_partition = {group["partition_name"]: group for group in groups}
     assert "a3-2-ops" in by_partition
     assert "a5-1" in by_partition
@@ -121,7 +121,7 @@ def test_selected_ops_file_also_runs_on_a5_single_card():
     assert by_partition["a5-1"]["runner"] == "linux-a5-1"
     assert by_partition["a5-1"]["num_npus"] == 1
     assert by_partition["a5-1"]["npu_type"] == "a5"
-    ops_target = "tests/e2e/pull_request/two_card/ops/test_bgmv_expand.py"
+    ops_target = "tests/e2e/pull_request/lora/test_bgmv_expand.py"
     assert ops_target in by_partition["a3-2-ops"]["tests"].split()
     assert ops_target in by_partition["a5-1"]["tests"].split()
 
@@ -133,7 +133,7 @@ def test_selected_ops_file_also_runs_on_a5_single_card():
     overridden = _selection_groups(
         [
             "--explicit-e2e-tests",
-            "tests/e2e/pull_request/two_card/ops/test_bgmv_expand.py",
+            "tests/e2e/pull_request/lora/test_bgmv_expand.py",
             "--runner-label-override",
             "linux-a5-4",
         ]
@@ -159,9 +159,9 @@ class TestManifestCompletenessGuard:
         test_file.write_text("def test_placeholder():\n    pass\n", encoding="utf-8")
 
     def test_base_manifest_skips_pr_tree_cwd(self, tmp_path, monkeypatch):
-        # /e2e command lane: base script + base manifest, CWD is the PR tree
-        # checked out as data. The base tree has no tests, so the guard must
-        # not fail on the PR tree's unregistered files.
+        # Guard fallback: a manifest whose own tree has no tests (e.g. a base
+        # checkout sparse in tests) must not fail on unregistered files found
+        # in the process CWD, which may be a different tree checked out as data.
         base = tmp_path / "base"
         manifest = self._write_manifest(base, ["tests/e2e/pull_request/ops/test_a.py"])
         pr_tree = tmp_path / "pr-tree"
@@ -230,3 +230,75 @@ class TestLoadE2eRunners:
         )
         with pytest.raises(ValueError, match="more than one partition block"):
             select_tests._load_e2e_runners(manifest)
+
+
+class TestLookupEstimatedTime:
+    @pytest.mark.parametrize(
+        ("test_name", "estimates", "expected"),
+        [
+            # Operator fallback follows partition membership, not the path.
+            ("tests/e2e/pull_request/ops/triton/test_x.py", {}, 45.0),
+            ("tests/e2e/pull_request/ops/triton/test_x.py::test_case", {}, 45.0),
+            # An explicit estimate wins over the operator fallback.
+            ("tests/e2e/pull_request/ops/triton/test_x.py", {"tests/e2e/pull_request/ops/triton/test_x.py": 90}, 90.0),
+            # Multi-card tests sharing the ops/ tree keep the regular default.
+            ("tests/e2e/pull_request/ops/fused_moe/test_y.py", {}, 600.0),
+            ("tests/e2e/pull_request/models/test_z.py", {}, 600.0),
+        ],
+    )
+    def test_operator_fallback_uses_partition_membership(self, test_name, estimates, expected, monkeypatch):
+        monkeypatch.setattr(
+            select_tests,
+            "_E2E_RUNNERS",
+            {
+                "tests/e2e/pull_request/ops/triton/test_x.py": "a3-2-ops",
+                "tests/e2e/pull_request/ops/fused_moe/test_y.py": "a3-2",
+            },
+        )
+        assert select_tests._lookup_estimated_time(test_name, estimates) == expected
+
+
+def test_pr_tree_manifest_routes_pr_added_file(tmp_path):
+    # /ci e2e lane wiring: base script + base partitions, PR-tree manifest and
+    # CWD. A PR-added file absent from the base manifest must be selectable
+    # when the PR manifest is passed (as pr_e2e_command.yml does), and skipped
+    # when it is not.
+    new_rel = "tests/e2e/pull_request/ops/test_new.py"
+    base_cfg = tmp_path / "base" / ".github" / "workflows" / "configs" / "test_config.yaml"
+    base_cfg.parent.mkdir(parents=True, exist_ok=True)
+    base_cfg.write_text("partition:\n  a2-1:\n    runner_label: linux-aarch64-a2-1\n    count: 1\n", encoding="utf-8")
+    pr_tree = tmp_path / "pr-tree"
+    pr_manifest = pr_tree / ".github" / "workflows" / "configs" / "e2e_runners.yaml"
+    pr_manifest.parent.mkdir(parents=True, exist_ok=True)
+    pr_manifest.write_text(f"e2e_runners:\n  a2-1:\n    - {new_rel}\n", encoding="utf-8")
+    test_file = pr_tree / new_rel
+    test_file.parent.mkdir(parents=True, exist_ok=True)
+    test_file.write_text("def test_placeholder():\n    pass\n", encoding="utf-8")
+
+    routed = _selection_groups(
+        ["--explicit-e2e-tests", new_rel, "--config", str(base_cfg), "--e2e-runners", str(pr_manifest)],
+        cwd=pr_tree,
+    )
+    assert [g["partition_name"] for g in routed] == ["a2-1"]
+    assert new_rel in routed[0]["tests"].split()
+
+    skipped = _selection_groups(["--explicit-e2e-tests", new_rel, "--config", str(base_cfg)], cwd=pr_tree)
+    assert skipped == []
+
+
+def test_ci_e2e_lane_passes_pr_manifest_and_base_partitions():
+    # The lane must feed the PR manifest but keep partitions/also base-owned,
+    # and fall back to the legacy invocation on bases without the manifest.
+    wf = (Path(__file__).resolve().parents[2] / "pr_e2e_command.yml").read_text(encoding="utf-8")
+    assert '--e2e-runners "$GITHUB_WORKSPACE/pr-tree/.github/workflows/configs/e2e_runners.yaml"' in wf
+    assert '--config "$GITHUB_WORKSPACE/.github/workflows/configs/test_config.yaml"' in wf
+    assert 'if [ -f "$GITHUB_WORKSPACE/.github/workflows/configs/e2e_runners.yaml" ]; then' in wf
+
+
+def test_e2e_manifest_rejects_cpu_partition(monkeypatch):
+    runners = select_tests._load_runners()
+    meta = select_tests.yaml.safe_load(select_tests._CONFIG_PATH.read_text())
+    partition_config = select_tests._load_partition_config(meta)
+    monkeypatch.setattr(select_tests, "_E2E_RUNNERS", {"tests/e2e/pull_request/ops/test_a.py": "cpu-0"})
+    with pytest.raises(ValueError, match="CPU"):
+        select_tests._validate_runner_config(runners, partition_config)

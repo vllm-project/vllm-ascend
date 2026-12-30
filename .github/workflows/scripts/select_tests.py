@@ -40,9 +40,8 @@ Pipeline (all modes):
   1. Collect    -- gather test paths (always resolved to individual files).
   2. Skip       -- remove configured ``skip_tests`` entries.
   3. Route      -- map tests to logical partitions via e2e_runners.yaml.
-  4. Pin        -- move configured files to dedicated logical partitions.
-  5. Partition  -- select exact runner labels and split groups by estimated time.
-  6. Output     -- write test_groups / has_tests / matched_modules.
+  4. Partition  -- select exact runner labels and split groups by estimated time.
+  5. Output     -- write test_groups / has_tests / matched_modules.
 
 Routing is driven by ``e2e_runners.yaml``: a manifest grouping every test
 under ``tests/e2e/pull_request/`` into partition blocks (partition key ->
@@ -71,7 +70,6 @@ _SCRIPT_DIR = Path(__file__).parent
 _CONFIG_PATH = _SCRIPT_DIR.parent / "configs" / "test_config.yaml"
 _RUNNER_LABEL_PATH = _SCRIPT_DIR.parent / "configs" / "runner_label.json"
 _ACTIONLINT_PATH = _SCRIPT_DIR.parents[1] / "actionlint.yaml"
-_E2E_RUNNERS_PATH = _SCRIPT_DIR.parent / "configs" / "e2e_runners.yaml"
 
 
 class NpuType(str, Enum):
@@ -134,7 +132,6 @@ _A3_560T_LABEL_MAP = {
 # Operator tests stay on the generic A3 2-card pool. They do not need the
 # 560T machines used by accuracy runs, and a full-suite run must not move them.
 _A3_OPS_PARTITION = "a3-2-ops"
-_OPS_TEST_PREFIX = "tests/e2e/pull_request/two_card/ops/"
 # Used only if the operator partition is given more than one group. The
 # configured count is 1, so scheduling does not split these files. The run
 # script places one pytest process on each card of that runner.
@@ -196,9 +193,10 @@ def _check_manifest_completeness(e2e_runners_path: Path) -> None:
 
     An unregistered test would silently never run (coverage.py checks the
     reverse: stale entries for deleted files). The tree is resolved from the
-    manifest location, not the process CWD: the /e2e command lane runs the
-    base script and base manifest with the PR tree checked out separately as
-    data, so the base tree has no tests to validate and the check is skipped.
+    manifest location, not the process CWD: a caller may pass a manifest whose
+    own tree is sparse in (or entirely without) tests while the CWD is a
+    different tree checked out as data, so a manifest tree without tests skips
+    the check instead of failing on the CWD's unregistered files.
     """
     resolved = e2e_runners_path.resolve()
     # The manifest sits three directories below the repo root
@@ -571,6 +569,16 @@ def _validate_runner_config(
             "Routing configuration references undefined logical partition(s): " + ", ".join(unknown_partitions)
         )
 
+    # E2E tests need NPUs; a manifest must not route them onto the CPU pool
+    # (cpu-0 is reserved for tests/ut). Reject even though the label is valid.
+    cpu_partitions = sorted(
+        key
+        for key in referenced_partitions
+        if key in partition_config and runners[partition_config[key].runner_label].npu_type == NpuType.CPU
+    )
+    if cpu_partitions:
+        raise ValueError("E2E tests must not route to CPU partition(s): " + ", ".join(cpu_partitions))
+
 
 def _has_accuracy_tests(
     all_groups: dict[PartitionKey, list[str]],
@@ -647,14 +655,16 @@ def _lookup_estimated_time(
     """Look up the estimated time for *test_name*, falling back to defaults.
 
     Strip any ``::nodeid`` suffix and look up the file-level estimate first.
-    If no estimate exists, use the shorter operator fallback for files under
-    ``two_card/ops`` and *default* for all other files.
+    If no estimate exists, use the shorter operator fallback for files in the
+    ``a3-2-ops`` partition and *default* for all other files. Membership comes
+    from the runner manifest, not the path: the ops/ tree also holds
+    multi-card tests routed to other partitions.
     """
     base = _pytest_node_file_path(test_name)
     val = estimated_times.get(base)
     if val is not None:
         return val
-    if _as_posix_path(base).startswith(_OPS_TEST_PREFIX):
+    if _E2E_RUNNERS.get(_as_posix_path(base)) == _A3_OPS_PARTITION:
         return _OPS_ESTIMATED_SECONDS
     return default
 
@@ -912,7 +922,7 @@ def main():
         "--e2e-runners",
         type=Path,
         default=None,
-        help="Path to e2e_runners.yaml (defaults to the repository manifest)",
+        help="Path to e2e_runners.yaml (defaults to a sibling of --config)",
     )
     parser.add_argument(
         "--runner-label-override",
@@ -944,7 +954,7 @@ def main():
     partition_config = _load_partition_config(meta)
     estimated_times_path = args.estimated_times or args.config.parent / "estimated_times.yaml"
     estimated_times = _load_estimated_times(estimated_times_path)
-    e2e_runners_path = args.e2e_runners or _E2E_RUNNERS_PATH
+    e2e_runners_path = args.e2e_runners or args.config.parent / "e2e_runners.yaml"
     _load_e2e_runners(e2e_runners_path)
     _check_manifest_completeness(e2e_runners_path)
     accuracy_tests = _load_accuracy_tests(meta)

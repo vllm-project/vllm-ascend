@@ -40,6 +40,7 @@ e2e_runners:
     - tests/e2e/pull_request/distributed/ec_transfer/test_ec_cpu_offload.py
     - tests/e2e/pull_request/distributed/eplb/test_eplb_map_to_physical_npu.py
     - tests/e2e/pull_request/distributed/kv_transfer/kv_p2p/test_p2p_offloading_cache_reset.py
+    - tests/e2e/pull_request/distributed/kv_transfer/kv_pool/kv_offload/test_cpu_offloading.py
     - tests/e2e/pull_request/distributed/kv_transfer/kv_pool/test_glm5next_pooled_cache_write.py
     - tests/e2e/pull_request/distributed/kv_transfer/kv_pool/test_qwen38_mooncake_bulk_tier2_a2.py
     - tests/e2e/pull_request/distributed/kv_transfer/kv_pool/test_qwen38_mooncake_layerwise_tier3_a2.py
@@ -54,7 +55,6 @@ e2e_runners:
     - tests/e2e/pull_request/distributed/weight_transfer/test_packed_clone_order.py
     - tests/e2e/pull_request/hisparse/test_hisparse_int8.py
     - tests/e2e/pull_request/hisparse/test_hisparse_int8_prolog.py
-    - tests/e2e/pull_request/kv_offload/test_cpu_offloading.py
     - tests/e2e/pull_request/lora/test_ilama_lora.py
     - tests/e2e/pull_request/lora/test_llama32_lora.py
     - tests/e2e/pull_request/lora/test_lora_with_spec_decode.py
@@ -117,6 +117,7 @@ e2e_runners:
     - tests/e2e/pull_request/distributed/eplb/test_eplb_placement_export.py
     - tests/e2e/pull_request/distributed/eplb/test_hixl_eplb_registration.py
     - tests/e2e/pull_request/distributed/eplb/test_qwen3_moe_eplb.py
+    - tests/e2e/pull_request/distributed/kv_transfer/kv_pool/kv_offload/test_cpu_offloading_tp2.py
     - tests/e2e/pull_request/distributed/kv_transfer/kv_pool/test_kv_pool_accuracy.py
     - tests/e2e/pull_request/distributed/kv_transfer/kv_pool/test_prefix_caching.py
     - tests/e2e/pull_request/distributed/kv_transfer/sparse_kv_offload/test_sparse_kv_offload_lifecycle.py
@@ -137,7 +138,6 @@ e2e_runners:
     - tests/e2e/pull_request/distributed/weight_transfer/ipc/target/test_qwen_ipc.py
     - tests/e2e/pull_request/distributed/weight_transfer/state_transitions/test_pause_device_idle.py
     - tests/e2e/pull_request/distributed/weight_transfer/state_transitions/test_weight_checker.py
-    - tests/e2e/pull_request/kv_offload/test_cpu_offloading_tp2.py
     - tests/e2e/pull_request/lora/test_ilama_lora_tp2.py
     - tests/e2e/pull_request/lora/test_llama32_lora_tp2.py
     - tests/e2e/pull_request/lora/test_qwen35_4b_multi_lora_mtp_aclgraph.py
@@ -172,44 +172,44 @@ e2e_runners:
   a3-2-gemma4:
     - tests/e2e/pull_request/models/test_gemma4.py
   a3-2-ops:
+    - tests/e2e/pull_request/lora/test_bgmv_expand.py
+    - tests/e2e/pull_request/lora/test_bgmv_shrink.py
+    - tests/e2e/pull_request/ops/fused_moe/test_moe_gating_top_k_hash.py
     - tests/e2e/pull_request/ops/test_activation.py
-    - tests/e2e/pull_request/two_card/ops/test_attn_res_fwd.py
-    - tests/e2e/pull_request/two_card/ops/test_bgmv_expand.py
-    - tests/e2e/pull_request/two_card/ops/test_bgmv_shrink.py
-    - tests/e2e/pull_request/two_card/ops/test_chunk_gated_delta_rule_fwd_h_vllm.py
-    - tests/e2e/pull_request/two_card/ops/test_dequant_swiglu_quant.py
-    - tests/e2e/pull_request/two_card/ops/test_inplace_partial_rotary_mul.py
-    - tests/e2e/pull_request/two_card/ops/test_moe_gating_top_k_hash.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_bad_words.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_batch_memcpy.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_bincount.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_chunk_gated_delta_rule.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_clear_ssm_states.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_compressor_triton.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_compute_slot_mapping.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_compute_token_logprobs.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_compute_topk_logprobs.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_dflash_candidate_sampler.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_fused_gdn_gating.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_gdn_prepare.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_glm5next_output_writeback.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_glm5next_state_gather_npu.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_kda_state_copy_triton.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_l2norm.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_log_softmax.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_lora_linear.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_mamba_state_index.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_min_p.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_mrope_vit_setup.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_muls_add.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_mxfp_k_scale_scatter.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_penality.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_qsa_rmsnorm_mrope.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_qwen4_exp_qsa.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_rejection_sample_v2.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_resample.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_rms_norm.py
-    - tests/e2e/pull_request/two_card/ops/triton/test_temperature.py
+    - tests/e2e/pull_request/ops/test_attn_res_fwd.py
+    - tests/e2e/pull_request/ops/test_dequant_swiglu_quant.py
+    - tests/e2e/pull_request/ops/test_inplace_partial_rotary_mul.py
+    - tests/e2e/pull_request/ops/triton/fla/test_chunk_gated_delta_rule_fwd_h_vllm.py
+    - tests/e2e/pull_request/ops/triton/test_bad_words.py
+    - tests/e2e/pull_request/ops/triton/test_batch_memcpy.py
+    - tests/e2e/pull_request/ops/triton/test_bincount.py
+    - tests/e2e/pull_request/ops/triton/test_chunk_gated_delta_rule.py
+    - tests/e2e/pull_request/ops/triton/test_clear_ssm_states.py
+    - tests/e2e/pull_request/ops/triton/test_compressor_triton.py
+    - tests/e2e/pull_request/ops/triton/test_compute_slot_mapping.py
+    - tests/e2e/pull_request/ops/triton/test_compute_token_logprobs.py
+    - tests/e2e/pull_request/ops/triton/test_compute_topk_logprobs.py
+    - tests/e2e/pull_request/ops/triton/test_dflash_candidate_sampler.py
+    - tests/e2e/pull_request/ops/triton/test_fused_gdn_gating.py
+    - tests/e2e/pull_request/ops/triton/test_gdn_prepare.py
+    - tests/e2e/pull_request/ops/triton/test_glm5next_output_writeback.py
+    - tests/e2e/pull_request/ops/triton/test_glm5next_state_gather_npu.py
+    - tests/e2e/pull_request/ops/triton/test_kda_state_copy_triton.py
+    - tests/e2e/pull_request/ops/triton/test_l2norm.py
+    - tests/e2e/pull_request/ops/triton/test_log_softmax.py
+    - tests/e2e/pull_request/ops/triton/test_lora_linear.py
+    - tests/e2e/pull_request/ops/triton/test_mamba_state_index.py
+    - tests/e2e/pull_request/ops/triton/test_min_p.py
+    - tests/e2e/pull_request/ops/triton/test_mrope_vit_setup.py
+    - tests/e2e/pull_request/ops/triton/test_muls_add.py
+    - tests/e2e/pull_request/ops/triton/test_mxfp_k_scale_scatter.py
+    - tests/e2e/pull_request/ops/triton/test_penality.py
+    - tests/e2e/pull_request/ops/triton/test_qsa_rmsnorm_mrope.py
+    - tests/e2e/pull_request/ops/triton/test_qwen4_exp_qsa.py
+    - tests/e2e/pull_request/ops/triton/test_rejection_sample_v2.py
+    - tests/e2e/pull_request/ops/triton/test_resample.py
+    - tests/e2e/pull_request/ops/triton/test_rms_norm.py
+    - tests/e2e/pull_request/ops/triton/test_temperature.py
   a3-4:
     - tests/e2e/pull_request/attention/context_parallel/test_accuracy_v2.py
     - tests/e2e/pull_request/attention/context_parallel/test_deepseek_v4.py

@@ -96,6 +96,8 @@ for p in sorted(_registered - e2e_files):
     manifest_errors.append(f"Manifest entry {p!r}: file does not exist (stale)")
 for p in sorted(_runners.keys() & _unscheduled):
     manifest_errors.append(f"Manifest entry {p!r}: listed both as routed and unscheduled")
+for p in sorted(set(_duplicate_manifest)):
+    manifest_errors.append(f"Manifest entry {p!r}: listed in more than one partition block")
 
 # ============================================================
 # 4. partition validity
