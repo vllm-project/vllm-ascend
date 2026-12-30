@@ -7,12 +7,13 @@ from collections import defaultdict
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import replace
 from itertools import groupby
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 import torch
 from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core import kv_cache_planning
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.hisparse.layout import (
     HISPARSE_DEVICE_SUFFIX,
     HISPARSE_HOT_SUFFIX,
@@ -32,14 +33,19 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
-from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse.dspark import select_hisparse_groups_for_dspark
 from vllm_ascend.hisparse.utils import CANN_KPOOL_MAX_POOLED_ROWS, is_pooled_hisparse_indexer
+from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig
 
 HISPARSE_PAGE_TYPES = (HiSparsePageSpec,)
 
 _HISPARSE_PAGE_SUFFIXES = (HISPARSE_DEVICE_SUFFIX, HISPARSE_HOT_SUFFIX)
+
+
+def get_hisparse_prefix_alignment(groups: Sequence[KVCacheGroup], dcp_size: int) -> int:
+    sizes = (g.block_size * (dcp_size if g.dcp_sharded else 1) for g in groups if g.prefix_cacheable)
+    return math.lcm(*sizes)
 
 
 def _split_recurrent_bucket(names: Sequence[str], page_bytes: int, target_bytes: int) -> Iterator[list[str]]:
@@ -56,9 +62,15 @@ class HiSparseLayout:
     _align_c8_to_qsfa_tile = False
     _strip_mamba_padding = False
 
+    def __init__(self, configs: Mapping[str, KVCacheLayerConfig] | None = None):
+        self.configs = configs or {}
+
     @classmethod
-    def matches(cls, specs: Collection[KVCacheSpec]) -> bool:
+    def matches(cls, specs: Collection[KVCacheSpec], configs: Mapping[str, KVCacheLayerConfig] | None = None) -> bool:
         return True
+
+    def adapt_groups(self, vllm_config, groups):
+        return groups
 
     def make_groups(
         self,
@@ -69,7 +81,7 @@ class HiSparseLayout:
     ) -> list[KVCacheGroup]:
         """Build KV cache groups for this layout."""
         core_groups = kv_cache_planning.DefaultKVCacheConfigBuilder().get_kv_cache_groups(vllm_config, layers)
-        groups = restore_c8_indexer_pages(core_groups, layers)
+        groups = self.adapt_groups(vllm_config, core_groups)
         speculative = getattr(vllm_config, "speculative_config", None)
         if speculative is not None and speculative.method == "dspark":
             groups = select_hisparse_groups_for_dspark(vllm_config, layers, groups, builder=builder)
@@ -135,6 +147,108 @@ class HiSparseLayout:
         return specs
 
 
+class Glm54HiSparseLayout(HiSparseLayout):
+    """Plan GLM-5.4 window groups and retain the history needed by PD consumers."""
+
+    @classmethod
+    def matches(cls, specs: Collection[KVCacheSpec], configs: Mapping[str, KVCacheLayerConfig] | None = None) -> bool:
+        return any(isinstance(config, Glm54WindowLayerConfig) for config in (configs or {}).values())
+
+    def _is_window_layer(self, name: str) -> bool:
+        return isinstance(self.configs.get(name), Glm54WindowLayerConfig)
+
+    def finalize_specs(self, vllm_config, aligned_specs):
+        # Core excludes the Indexer when sizing its spread-pages candidate.
+        # Keep the whole C8 page constraint on the packed window in that pool,
+        # without inflating Resident/Hot strides for models without windows.
+        page_alignment = math.lcm(
+            *(
+                spec.page_size_bytes
+                for spec in aligned_specs.values()
+                if isinstance(spec, AscendSFAIndexerCacheSpec) and spec.cache_sparse_li_c8
+            )
+        )
+        if page_alignment == 1:
+            return aligned_specs
+        result = aligned_specs.copy()
+        for name, spec in aligned_specs.items():
+            if (
+                self._is_window_layer(name)
+                and isinstance(spec, AscendMLAAttentionSpec)
+                and spec.uses_packed_sfa_main_cache
+            ):
+                alignment = math.lcm(spec.get_block_stride_alignment(), page_alignment)
+                result[name] = replace(cast(KVCacheSpec, spec), block_stride_alignment=alignment)
+        return result
+
+    def adapt_groups(self, vllm_config, groups):
+        def is_window(group):
+            return issubclass(group.manager_cls, SlidingWindowManager) and all(
+                self._is_window_layer(name) for name in group.layer_names
+            )
+
+        device_bytes = max(
+            group.page_size_bytes for group in groups if not group.host_resident and not is_window(group)
+        )
+        result = []
+        window_group_ids = []
+        for group in groups:
+            if not is_window(group):
+                result.append(group)
+                continue
+            page_bytes = next(iter(group.kv_cache_specs.values())).page_size_bytes
+            size = max(device_bytes // page_bytes, 1)
+            for start in range(0, len(group.layer_names), size):
+                names = group.layer_names[start : start + size]
+                window_group_ids.append(len(result))
+                result.append(replace(group, kv_cache_specs={name: group.kv_cache_specs[name] for name in names}))
+        return self.adapt_window_retention(vllm_config, result, window_group_ids)
+
+    @staticmethod
+    def get_pd_window_alignment(vllm_config: VllmConfig, groups: list[KVCacheGroup]) -> int:
+        """Return the prefix alignment for MemFabric Push and Pull consumers."""
+        from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
+
+        # A colocated HiSparseConnector also reports is_kv_consumer for kv_both.
+        transfer = vllm_config.kv_transfer_config
+        if not (
+            transfer is not None
+            and transfer.is_kv_consumer
+            and uses_memfabric_pd(transfer)
+            and vllm_config.cache_config.enable_prefix_caching
+            and any(group.role is KVCacheGroupRole.HISPARSE_INDEXER for group in groups)
+        ):
+            return 0
+        dcp = vllm_config.parallel_config.decode_context_parallel_size
+        return get_hisparse_prefix_alignment(groups, dcp)
+
+    def adapt_window_retention(
+        self, vllm_config: VllmConfig, groups: list[KVCacheGroup], window_group_ids: list[int]
+    ) -> list[KVCacheGroup]:
+        """Extend retention for builder-selected windows across HiSparse's coarse prefix alignment."""
+        from vllm_ascend.core.single_type_kv_cache_manager import HiSparsePushWindowManager
+
+        alignment = self.get_pd_window_alignment(vllm_config, groups) if window_group_ids else 0
+        if not alignment:
+            return groups
+        lookahead = max(0, vllm_config.num_hash_lookahead_tokens - 1)
+        result = groups.copy()
+        for group_id in window_group_ids:
+            group = groups[group_id]
+            if alignment <= group.block_size:
+                continue
+            # Keep the last reusable Window across the possible distance to the
+            # coarse boundary, including Core's existing lookahead allowance.
+            params = group.manager_config.params
+            manager_config = replace(
+                group.manager_config,
+                manager_cls=HiSparsePushWindowManager,
+                params=replace(params, extra_retained_tokens=alignment + max(params.extra_retained_tokens, lookahead)),
+            )
+            result[group_id] = replace(group, manager_config=manager_config)
+        return result
+
+
 class HybridSFAHiSparseLayout(HiSparseLayout):
     """Share the device pool across Indexer, Resident, Hot and recurrent groups.
 
@@ -153,7 +267,7 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
         return isinstance(spec, MLAAttentionSpec) and spec.cache_role is SparseCacheRole.SPARSE
 
     @classmethod
-    def matches(cls, specs: Collection[KVCacheSpec]) -> bool:
+    def matches(cls, specs: Collection[KVCacheSpec], configs: Mapping[str, KVCacheLayerConfig] | None = None) -> bool:
         return (
             any(cls._is_native_indexer(spec) for spec in specs)
             and any(isinstance(spec, MambaSpec) for spec in specs)
@@ -267,7 +381,7 @@ class PooledSFAHiSparseLayout(HiSparseLayout):
     _strip_mamba_padding = True
 
     @classmethod
-    def matches(cls, specs: Collection[KVCacheSpec]) -> bool:
+    def matches(cls, specs: Collection[KVCacheSpec], configs: Mapping[str, KVCacheLayerConfig] | None = None) -> bool:
         return any(is_pooled_hisparse_indexer(spec) for spec in specs)
 
     def make_groups(
@@ -352,10 +466,12 @@ class PooledSFAHiSparseLayout(HiSparseLayout):
         return result
 
 
-def get_hisparse_layout(specs: Collection[KVCacheSpec]) -> HiSparseLayout:
-    for layout_cls in (PooledSFAHiSparseLayout, HybridSFAHiSparseLayout):
-        if layout_cls.matches(specs):
-            return layout_cls()
+def get_hisparse_layout(
+    specs: Collection[KVCacheSpec], configs: Mapping[str, KVCacheLayerConfig] | None = None
+) -> HiSparseLayout:
+    for layout_cls in (PooledSFAHiSparseLayout, HybridSFAHiSparseLayout, Glm54HiSparseLayout):
+        if layout_cls.matches(specs, configs):
+            return layout_cls(configs)
     return HiSparseLayout()
 
 

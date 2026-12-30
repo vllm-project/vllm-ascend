@@ -5,9 +5,11 @@ meta:
   supported_variants:
     ascend_910b: [ascend_w4a8]
     ascend_910c: [ascend_w4a8_mtp, ascend_w4a8, ascend_w4a8_0813_a3]
+    ascend_950dt: [default]
   default_variant:
     ascend_910b: ascend_w4a8
     ascend_910c: ascend_w4a8_mtp
+    ascend_950dt: default
   date_updated: "2026-12-23"
   hardware:
     # verified: the four-node DP4/TP8 pool came up completely, /health returned
@@ -17,8 +19,8 @@ meta:
     # 390 tok/s, TPOT 90.5 ms) on the v0.23.0rc1 pre-release from the same
     # v0.23.0 line the stable tag below pins; accuracy run planned for
     # December (companion Ascend recipe vllm-ascend/vllm-ascend-recipes#130).
-    ascend_910c: supported
-    ascend_950dt: supported
+    ascend_910c: verified
+    ascend_950dt: verified
 
 hardware_notes:
   ascend_950dt:

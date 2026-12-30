@@ -855,7 +855,7 @@ vLLM Ascend image at `/vllm-workspace/vllm-ascend`. On a separate proxy
 host, run them inside a vLLM Ascend container. For a source installation,
 replace that prefix with the actual checkout directory.
 
-Select the hardware tab below for the prefill and decode topology. Prefill and decode run on separate node groups and exchange KV cache through Mooncake.
+Select the hardware tab below for the Prefill and Decode topology. Prefill and Decode run on separate node groups and exchange KV cache through Mooncake.
 
 The ordinary PD examples use Mooncake for KV transfer between Prefill and
 Decode. KV pooling is configured separately in [Section 5.1.4](#514-memcache-kv-cache-pool-deployment): all three
@@ -1404,7 +1404,7 @@ layerwise setting and topology.
             8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P0_IP="<P0_IP>"
@@ -2003,7 +2003,7 @@ layerwise setting and topology.
             8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P0_IP="<P0_IP>"
@@ -2421,7 +2421,7 @@ layerwise setting and topology.
         10010 10011 10012 10013 10010 10011 10012 10013
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P0_IP="<PREFILL_NODE0_IP>"
@@ -3207,7 +3207,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     PROXY_IP="<REACHABLE_PROXY_IP>"
@@ -4312,7 +4312,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             10010 10011 10012 10013 10010 10011 10012 10013
         ```
 
-        Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+        Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
         ```shell
         P0_IP="<PREFILL_NODE0_IP>"
@@ -4896,7 +4896,7 @@ Select the tab that matches your deployment hardware.
         --decoder-ports 8000 8000
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P0_IP="<P0_IP>"
@@ -5955,7 +5955,7 @@ Select the tab that matches your deployment hardware.
         --decoder-ports 8000 8001 8000 8001
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P0_IP="<P0_IP>"

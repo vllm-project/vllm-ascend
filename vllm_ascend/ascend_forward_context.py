@@ -1,4 +1,5 @@
 import math
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import Enum
@@ -7,7 +8,12 @@ from typing import Any
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none, set_current_vllm_config
 from vllm.distributed import get_dp_group, get_ep_group, get_tensor_model_parallel_world_size
-from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
+from vllm.forward_context import (
+    BatchDescriptor,
+    get_forward_context,
+    is_forward_context_available,
+    set_forward_context,
+)
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import (
@@ -675,6 +681,7 @@ class _ExtraForwardContextProxy:
         "num_accept_tokens",
         "in_profile_run",
         "padded_num_tokens",
+        "loop_pass",
     )
 
     def check_extra_attr(self, name: str):
@@ -707,3 +714,24 @@ class _ExtraForwardContextProxy:
 
 # usage: from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 _EXTRA_CTX = _ExtraForwardContextProxy()
+
+
+@contextmanager
+def loop_pass(index: int) -> Iterator[None]:
+    """Expose the current replay to EPLB within this forward only."""
+    if not is_forward_context_available():
+        yield
+        return
+    previous = _EXTRA_CTX.loop_pass
+    _EXTRA_CTX.loop_pass = index
+    try:
+        yield
+    finally:
+        _EXTRA_CTX.loop_pass = previous
+
+
+def current_loop_pass() -> int | None:
+    """Return the loop replay in progress, or ``None`` outside a loop block."""
+    if not is_forward_context_available():
+        return None
+    return _EXTRA_CTX.loop_pass

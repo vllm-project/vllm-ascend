@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_ascend.attention import gdn
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops import gdn_checkpoint
@@ -195,28 +196,33 @@ def test_initialize_gdn_checkpoints(monkeypatch, producer):
     assert layer._checkpoint_exporter.state_len == 3
 
 
-def test_initialize_gdn_checkpoints_skips_nonstandard_adaptor(monkeypatch):
+@pytest.mark.parametrize("tp_size", [1, 2])
+@pytest.mark.parametrize("available", [True, False])
+def test_chunk32_checkpoint_requires_fla_on_producer(monkeypatch, available, tp_size):
     config = SimpleNamespace(gdn_internal_prefill_checkpoints=True)
     monkeypatch.setattr(gdn_checkpoint, "get_ascend_config", lambda: config)
     monkeypatch.setattr(
-        gdn_checkpoint,
-        "get_current_hardware_profile",
-        lambda: get_hardware_profile(AscendDeviceType.A5),
+        gdn_checkpoint, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
     )
+    monkeypatch.setattr(gdn, "_get_fla_gdn_prefill_op", lambda: Mock() if available else None)
     layer = torch.nn.Module()
-    layer.vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(enable_prefix_caching=True),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, use_ubatching=False),
-        model_config=SimpleNamespace(dtype=torch.bfloat16),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=4096),
-        kv_transfer_config=None,
-    )
+    layer.vllm_config = producer_config()
+    layer.tp_size = tp_size
     layer.head_k_dim = layer.head_v_dim = 128
     layer.conv_kernel_size = 4
-
     gdn_checkpoint.initialize_gdn_checkpoints(layer)
+    assert getattr(layer, "_ascend_checkpoint_chunk32", False) is available
+    assert getattr(layer, "_ascend_internal_checkpoint_enabled", False) is available
 
-    assert not getattr(layer, "_ascend_internal_checkpoint_enabled", False)
+
+@pytest.mark.parametrize(
+    "offsets,decodes,sizes", [([64], 0, [64, 11]), ([0], 0, [75]), ([64], 1, [75]), ([0, 64], 0, [75])]
+)
+def test_chunk32_projection_preserves_single_prefill_boundary(offsets, decodes, sizes):
+    metadata = SimpleNamespace(checkpoint=SimpleNamespace(offsets=offsets), num_decodes=decodes, num_spec_decodes=0)
+    x = torch.arange(75).view(-1, 1)
+    result = gdn_checkpoint.project_checkpoint_output(lambda t: (t + len(t), None), x, metadata)
+    torch.testing.assert_close(result, torch.cat([part + size for part, size in zip(x.split(sizes), sizes)]))
 
 
 @pytest.mark.parametrize("offsets", [[64], [64, 0, 128]])

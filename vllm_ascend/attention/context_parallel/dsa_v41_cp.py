@@ -30,7 +30,6 @@ from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
     is_pcp_enabled,
 )
-from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
@@ -383,7 +382,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             cache_seq_lens=self._cache_seq_lens[:num_reqs].zero_(),
             slot_mapping=slots[:num_tokens].fill_(-1),
             flat_slot_mapping=self._flat_slot_mapping[:num_tokens].fill_(-1),
-            compress_ratio=get_kv_cache_compression_ratio(self.kv_cache_spec),
+            compress_ratio=int(self.kv_cache_spec.tokens_per_state),
             storage_block_size=self.kv_cache_spec.num_states,
             logical_block_size=self.kv_cache_spec.block_size,
             is_compressor_state=is_state,
@@ -553,6 +552,15 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 local_common = local_common.replace(query_start_loc=offsets[0], query_start_loc_cpu=offsets[1])
 
         kwargs["common_v41_batch_metadata"] = shared
+        if "v41_group_slots" in kwargs:
+            # Replicated decode normally masks one row at a time. The first
+            # batched conversion reads every group, including later rows.
+            if not needs_global_metadata and pcp_context.global_batch.is_dummy and "swa_slots_masked" not in shared:
+                pcp_context.global_slot_mappings.fill_(-1)
+                shared["swa_slots_masked"] = True
+            owner = self._pcp_context_owner
+            kwargs["v41_group_slots"] = (pcp_context.global_slot_mappings, pcp_cache_group_idx)
+            kwargs["v41_swa_slot_owner"] = owner._global_builder if needs_global_metadata else owner
         if needs_global_metadata:
             global_kwargs = dict(kwargs)
             global_kwargs.update(

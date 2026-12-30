@@ -112,7 +112,7 @@ esac
 # ===== Install FLA =====
 ARG FLA_VERSION="26.11.0.dev20261210"
 ARG FLA_PACKAGE="flash-linear-attention-npu-a5"
-ARG FLASHINFER_ASCEND_VERSION="0.1.0"
+ARG FLASHINFER_ASCEND_VERSION="0.1.0.dev20261223"
 ARG FLASH_ATTN_NPU_VERSION="0.6.0.post2"
 RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
@@ -143,7 +143,7 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
         "numpy==$(python3 -c 'from importlib.metadata import version; print(version("numpy"))')" && \
     python3 -m pip cache purge
 
-# ===== Install deep-build wheels & precompiled JIT cache (Ascend 950 aarch64) =====
+# ===== Install deep-build wheels & precompiled JIT cache (Ascend 950) =====
 # Install deep-build wheels and deep-gemm-pod from the Ascend PyPI repository.
 ARG DEEP_GEMM_ASCEND_VERSION="0.1.6+gfd5d22d.p4.cann9.3.0.20261222201300"
 ARG DEEP_GEMM_POD_VERSION="0.1.6+gb2b3853.p3.cann9.3.0.20261222201300"
@@ -153,7 +153,7 @@ ARG FLASH_MLA_ASCEND_VERSION="0.1.0+gbfba1fd.p4.cann9.3.0.20261222201300"
 ARG TILE_KERNELS_VERSION="2.2.0+g370fc7f.p4.cann9.3.0.20261222201300"
 ARG DEEP_JIT_CACHE_A5_VERSION="26.12.0+p4.cann9.3.0.20261222201300.tl0115"
 RUN case "$(uname -m)" in \
-  aarch64) \
+  aarch64|x86_64) \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" \
     python3 -m pip install --no-cache-dir --no-deps --force-reinstall --only-binary=:all: \
