@@ -1,0 +1,7 @@
+pr: 28271
+entries:
+  - category: bugfix
+    text: >-
+      Fixed missing lookahead token IDs in AscendStore KV cache events when
+      prefill and decode use different tensor parallel sizes and prefix hashes
+      include tokens beyond the block boundary.
