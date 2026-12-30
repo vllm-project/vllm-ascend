@@ -51,8 +51,14 @@ def test_best_first_tree_matches_heap_reference(budget, sorted_candidates):
     )
 
     # Slice the innermost (ranked children) axis to match the device call.
-    sliced_scores = [[col[:child_count] for col in depth_rows] for depth_rows in scores]
-    sliced_slots = [[col[:child_count] for col in depth_rows] for depth_rows in slots]
+    sliced_scores = [
+        [[row[:child_count] for row in depth_rows] for depth_rows in request_rows]
+        for request_rows in scores
+    ]
+    sliced_slots = [
+        [[row[:child_count] for row in depth_rows] for depth_rows in request_rows]
+        for request_rows in slots
+    ]
     for row in range(len(ids)):
         expected = reference_tree(ids[row], sliced_scores[row], sliced_slots[row], budget, child_count)
         assert_tree_row(tokens, parents, row, expected)

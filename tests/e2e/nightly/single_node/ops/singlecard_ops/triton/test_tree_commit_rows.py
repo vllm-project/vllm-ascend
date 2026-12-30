@@ -12,9 +12,9 @@ from vllm_ascend.worker.v2.spec_decode.tree_utils.commit import _commit_rows
 def test_commit_rows_moves_accepted_kv_rows():
     """Each accepted depth moves its node's KV row into the depth slot; nodes
     already at their depth stay put."""
-    rows, width, block, pages, features = 2, 5, 2, 8, 6
+    rows, width, block, pages, features = 2, 5, 2, 12, 6
     cache = torch.arange(pages * block * features, dtype=torch.float32).view(pages, block, features).clone()
-    starts = torch.tensor([0, 4], dtype=torch.int32)
+    starts = torch.tensor([0, 6], dtype=torch.int32)
     # Row 0's accepted path holds nodes 1, 2, 4 and 5 (moves at depths 3 and 4);
     # row 1's path moves node 2 into depth 1 and keeps the rest in place.
     path = torch.tensor(
@@ -25,15 +25,18 @@ def test_commit_rows_moves_accepted_kv_rows():
         dtype=torch.int32,
     )
     # Flat per-token page ids: slot start+node names the node's page.
-    slots = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7], dtype=torch.int32)
+    slots = torch.arange(pages * block, dtype=torch.int32)
 
     expected = cache.clone()
     cache_npu = cache.npu()
+    device_slots = slots.npu()
+    device_starts = starts.npu()
+    device_path = path.npu()
     _commit_rows[(rows, triton.cdiv(cache.stride(1), 256))](
         cache_npu,
-        slots.npu(),
-        starts.npu(),
-        path.npu(),
+        device_slots,
+        device_starts,
+        device_path,
         cache.stride(0),
         cache.shape[1],
         cache.stride(1),

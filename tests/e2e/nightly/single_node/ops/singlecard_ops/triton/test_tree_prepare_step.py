@@ -29,25 +29,30 @@ def test_prepare_step_builds_topology_for_decode_rows():
     history = torch.tensor([[4, 3, 2, 1], [8, 7, 6, 5]], dtype=torch.int32)
 
     groups = 2
-    columns = torch.full((groups, slots), -3, dtype=torch.int32)
-    windows = torch.full((8, width), -4, dtype=torch.int32)
-    prefix = torch.full((groups, width - 1), -5, dtype=torch.int32)
+    columns = torch.full((groups, slots), -3, dtype=torch.int32, device="npu")
+    windows = torch.full((8, width), -4, dtype=torch.int32, device="npu")
+    prefix = torch.full((groups, width - 1), -5, dtype=torch.int32, device="npu")
+    device_parents = parents.npu()
+    device_mapping = mapping.npu()
+    device_qsl = qsl.npu()
+    device_packed = packed.npu()
+    device_history = history.npu()
     _prepare_step_kernel[(rows, int(np.diff(qsl.tolist()).max()))](
-        parents.npu(),
-        mapping.npu(),
-        qsl.npu(),
-        packed.npu(),
-        history.npu(),
-        columns.npu(),
-        windows.npu(),
-        prefix.npu(),
+        device_parents,
+        device_mapping,
+        device_qsl,
+        device_packed,
+        device_history,
+        columns,
+        windows,
+        prefix,
         slots,
         width,
     )
 
-    expected_columns = columns.clone()
-    expected_windows = windows.clone()
-    expected_prefix = prefix.clone()
+    expected_columns = torch.full((groups, slots), -3, dtype=torch.int32)
+    expected_windows = torch.full((8, width), -4, dtype=torch.int32)
+    expected_prefix = torch.full((groups, width - 1), -5, dtype=torch.int32)
     packed_np = packed.numpy().tolist()
     parents_np = parents.tolist()
     qsl_np = qsl.tolist()

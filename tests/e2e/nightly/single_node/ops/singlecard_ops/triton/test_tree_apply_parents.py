@@ -30,17 +30,20 @@ def test_apply_parents_scatters_rows_and_depths(counts, mapping):
     )
     qsl = torch.tensor([0, 5, 9, 14], dtype=torch.int32)
     cu = torch.tensor([0, *torch.tensor(counts).cumsum(0).tolist()], dtype=torch.int32)
-    tokens = int(cu[-1])
-    positions = torch.arange(0, 2 * tokens, 2, dtype=torch.int32)
+    positions = torch.arange(0, 2 * int(qsl[-1]), 2, dtype=torch.int32)
 
-    dst = torch.full((rows, slots), -2, dtype=torch.int32)
+    dst = torch.full((rows, slots), -2, dtype=torch.int32, device="npu")
     positions_device = positions.clone().npu()
+    device_parents = parents_by_req.npu()
+    device_mapping = torch.tensor(mapping, dtype=torch.int32).npu()
+    device_qsl = qsl.npu()
+    device_cu = cu.npu()
     _apply_parents[(rows,)](
-        parents_by_req.npu(),
+        device_parents,
         dst,
-        torch.tensor(mapping, dtype=torch.int32).npu(),
-        qsl.npu(),
-        cu.npu(),
+        device_mapping,
+        device_qsl,
+        device_cu,
         positions_device,
         slots,
         triton.next_power_of_2(slots),

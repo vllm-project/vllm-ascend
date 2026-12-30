@@ -45,7 +45,10 @@ def test_dflash2_transition_scores_and_expansion(budget, unary_dtype):
         right = succ[ids[row].long()].float()
         correction = torch.einsum("dpr,dcr->dpc", left, right).bfloat16().float()
         scores = (unary[row, :, None, :].float() + correction).log_softmax(-1)
-        values, slots = scores.sort(descending=True)
+        # Rank on the device with the kernel's own topk: BF16-rounded scores
+        # tie often, and the NPU and stable-sort tie orders disagree.
+        values, slots = torch.topk(scores.npu(), width, dim=-1, sorted=True)
+        values, slots = values.cpu(), slots.cpu()
         expected = reference_tree(
             ids[row].tolist(),
             values[..., :width].tolist(),

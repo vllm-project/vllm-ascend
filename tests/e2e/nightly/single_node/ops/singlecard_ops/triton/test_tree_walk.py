@@ -53,17 +53,20 @@ def test_walk_follows_matching_children(active, stop_reason):
         targets[0] = torch.full((6,), 7, dtype=torch.int32)
     cu = torch.tensor([0, 6, 12, 18], dtype=torch.int32)
 
-    path = torch.full((rows, width), -1, dtype=torch.int32)
-    sampled = torch.zeros((rows, width), dtype=torch.int64)
-    sizes = torch.zeros(rows, dtype=torch.int32)
-    flat_tokens = tokens.reshape(-1)
-    flat_targets = targets.reshape(-1)
+    path = torch.full((rows, width), -1, dtype=torch.int32, device="npu")
+    sampled = torch.zeros((rows, width), dtype=torch.int64, device="npu")
+    sizes = torch.zeros(rows, dtype=torch.int32, device="npu")
+    device_parents = parents.npu()
+    device_tokens = tokens.reshape(-1).npu()
+    device_targets = targets.reshape(-1).npu()
+    device_cu = cu.npu()
+    device_active = torch.tensor(active, dtype=torch.bool).npu()
     _walk[(rows,)](
-        parents.npu(),
-        flat_tokens.npu(),
-        flat_targets.npu(),
-        cu.npu(),
-        torch.tensor(active, dtype=torch.bool).npu(),
+        device_parents,
+        device_tokens,
+        device_targets,
+        device_cu,
+        device_active,
         path,
         sampled,
         sizes,
