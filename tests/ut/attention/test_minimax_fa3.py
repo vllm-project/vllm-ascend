@@ -1064,6 +1064,18 @@ def test_qwen3_dense_without_spec_fa3_routing(selection, device, installed, expe
     assert ("flash_attention_v3" in r.select()) is expected
 
 
+def test_qwen3_dense_without_spec_fa3_with_dflash_profile(selection):
+    r = selection
+    r.device = r.profiles.AscendDeviceType.A3
+    models = r.profiles.get_hardware_profile(r.device).flash_attn_npu_3_models
+    assert r.profiles.FlashAttentionNpu3Model.QWEN3 in models
+    assert r.profiles.FlashAttentionNpu3Model.DFLASH in models
+    r.config.model_config = NS(hf_config=NS(architectures=["Qwen3ForCausalLM"]))
+    r.config.speculative_config = None
+    r.selector.use_pcp = False
+    assert "flash_attention_v3" in r.select()
+
+
 def test_qwen3_dense_without_spec_fa3_respects_constraints(selection):
     r = selection
     r.device = r.profiles.AscendDeviceType.A3

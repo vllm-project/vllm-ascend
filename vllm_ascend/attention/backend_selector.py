@@ -268,13 +268,14 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     if (spec is None or spec.draft_model_config is None) and not qwen3_dense:
         return False
 
-    draft_architectures = getattr(spec.draft_model_config, "architectures", None) or ()
-    if (
-        spec.method == "dflash"
-        and FlashAttentionNpu3Model.DFLASH in profile.flash_attn_npu_3_models
-        and "DFlashDraftModel" in draft_architectures
-    ):
-        return _validate_fa3_common_constraints(config, selector)
+    if spec is not None and spec.draft_model_config is not None:
+        draft_architectures = getattr(spec.draft_model_config, "architectures", None) or ()
+        if (
+            spec.method == "dflash"
+            and FlashAttentionNpu3Model.DFLASH in profile.flash_attn_npu_3_models
+            and "DFlashDraftModel" in draft_architectures
+        ):
+            return _validate_fa3_common_constraints(config, selector)
 
     from vllm.compilation import backends
 
