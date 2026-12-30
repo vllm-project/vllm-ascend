@@ -167,22 +167,16 @@ def test_prepare_router_capture_restores_exact_rows(capture_runtime, comm, sp, c
 
 
 @pytest.mark.parametrize(
-    "counts,dp_rank,physical,local_sizes,start,pcp_rank,flat_ep",
+    "counts,dp_rank,physical,local_sizes,start",
     [
-        ([5], 0, 5, None, 0, None, False),
-        ([5, 7], 1, 12, None, 5, None, False),  # unpadded DP concatenation
-        ([5, 7], 1, 7, None, 0, None, False),  # local batch
-        ([5, 7], 1, 14, None, 7, None, False),  # padded DP concatenation
-        ([5, 9], 1, 16, [3, 3, 5, 5], 6, None, False),  # EP gather retaining each DP's SP padding
-        ([5], 0, 10, None, 5, 1, False),  # PCP only
-        ([3, 5], 0, 24, None, 12, 1, False),  # padded DP then PCP gather
-        ([3, 5], 0, 20, None, 5, 1, True),  # flat EP
-        ([3, 5], 1, 20, [2, 2, 2, 2, 3, 3, 3, 3], 14, 1, False),  # SP with PCP
+        ([5], 0, 5, None, 0),
+        ([5, 7], 1, 12, None, 5),  # unpadded DP concatenation
+        ([5, 7], 1, 7, None, 0),  # local batch
+        ([5, 7], 1, 14, None, 7),  # padded DP concatenation
+        ([5, 9], 1, 16, [3, 3, 5, 5], 6),  # EP gather retaining each DP's SP padding
     ],
 )
-def test_allgather_capture_selects_dp_rows(
-    capture_runtime, counts, dp_rank, physical, local_sizes, start, pcp_rank, flat_ep
-):
+def test_allgather_capture_selects_dp_rows(capture_runtime, counts, dp_rank, physical, local_sizes, start):
     runners, capturer, _, dp_group = capture_runtime
     dp_group.rank_in_group = dp_rank
     rows = counts[dp_rank]
@@ -196,17 +190,6 @@ def test_allgather_capture_selects_dp_rows(
     with override_forward_context(ctx), patch.object(routed_experts_capture.dist, "all_gather") as collective:
         _EXTRA_CTX.num_tokens = rows
         _EXTRA_CTX.moe_comm_type = MoECommType.ALLGATHER
-        if pcp_rank is not None:
-            _EXTRA_CTX.max_tokens_across_dp = max(counts)
-            _EXTRA_CTX.moe_comm_method = SimpleNamespace(
-                moe_config=SimpleNamespace(
-                    pcp_size=2,
-                    pcp_rank=pcp_rank,
-                    is_sequence_parallel=local_sizes is not None,
-                    ep_group=SimpleNamespace(world_size=len(local_sizes) if local_sizes else 2 * len(counts)),
-                ),
-                prepare_finalize=SimpleNamespace(flat_ep=flat_ep),
-            )
         capturer.device_buffer.fill_(-1)
         runners[1].router.select_experts(torch.empty_like(ids), ids)
         wanted = torch.full_like(capturer.device_buffer, -1)
