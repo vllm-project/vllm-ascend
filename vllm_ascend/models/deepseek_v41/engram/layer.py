@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """[Role] Project Engram rows and inject gated values into residual streams.
 [Invariants] Rotated checkpoints compute the gate in the original hidden basis.
-[Timeouts & Locks] Current-stream tensor work; no host waits or locks.
-[Side-Effect Policy] Gate results are returned in a separate output tensor.
+[Timeouts & Locks] Wait for this layer on the device before exchanging rows.
+[Side-Effect Policy] Each layer owns its staging buffer and completion event.
 """
 
 import torch
 from torch import nn
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.model_executor.layers.linear import ReplicatedLinear
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -43,7 +44,7 @@ def _fake_hbm_engram_gate(hidden, kv, weight, blocked, eps):
 
 
 class AscendEngram(nn.Module):
-    """Consume rows prepared by the v1 runner in the checkpoint residual basis."""
+    """Stage table rows before the decoder and exchange them at first use."""
 
     def __init__(self, config, quant_config, prefix: str) -> None:
         super().__init__()
@@ -60,6 +61,37 @@ class AscendEngram(nn.Module):
         )
         self.q_weight = nn.Parameter(torch.empty(self.hc_mult, self.dim, dtype=torch.bfloat16))
         self.k_weight = nn.Parameter(torch.empty(self.hc_mult, self.dim, dtype=torch.bfloat16))
+
+    def init_staging(self, max_tokens: int, device, stream) -> None:
+        table = self.embed_tokens
+        self.staged_rows = torch.empty(
+            max_tokens * table.dp_size, table.part_n_hash_cols, table.dim, dtype=torch.bfloat16, device=device
+        )
+        self._prefetch_stream = stream
+        self._prefetch_done = torch.npu.Event() if stream is not None else None
+
+    def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
+        rows = self.staged_rows[: hash_ids.shape[0]]
+        if rows.shape[0] != hash_ids.shape[0]:
+            raise ValueError("Engram token count exceeds the staging buffer capacity")
+        if self._prefetch_stream is None:
+            self.embed_tokens.lookup(hash_ids, rows)
+        else:
+            self._start_prefetch(hash_ids, rows)
+
+    @eager_break_during_capture
+    def _start_prefetch(self, hash_ids: torch.Tensor, rows: torch.Tensor) -> None:
+        stream = self._prefetch_stream
+        stream.wait_stream(torch.npu.current_stream())
+        hash_ids.record_stream(stream)
+        with torch.npu.stream(stream):
+            self.embed_tokens.lookup(hash_ids, rows, background=True)
+            self._prefetch_done.record(stream)
+
+    def embed(self, num_tokens: int, gathered_tokens: int) -> torch.Tensor:
+        if self._prefetch_done is not None:
+            self.embed_tokens.wait_lookup(self._prefetch_done)
+        return self.embed_tokens.gather_rows(self.staged_rows[:gathered_tokens], num_tokens).flatten(1)
 
     def supports_packed_lookup(self) -> bool:
         from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod

@@ -10,7 +10,8 @@ from vllm.triton_utils import tl, triton
 def _gather_lookback_kernel(
     lookback_ptr,
     idx_mapping_ptr,
-    num_computed_tokens_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
     all_token_ids_ptr,
     all_token_ids_stride,
     num_reqs,
@@ -21,11 +22,10 @@ def _gather_lookback_kernel(
     batch_idx = tl.program_id(0)
     in_batch = batch_idx < num_reqs
     req_state_idx = tl.load(idx_mapping_ptr + batch_idx, mask=in_batch, other=0)
-    num_computed = tl.load(
-        num_computed_tokens_ptr + req_state_idx,
-        mask=in_batch,
-        other=0,
-    )
+    begin = tl.load(query_start_loc_ptr + batch_idx, mask=in_batch, other=0)
+    end = tl.load(query_start_loc_ptr + batch_idx + 1, mask=in_batch, other=0)
+    in_batch = in_batch & (end > begin)
+    num_computed = tl.load(positions_ptr + tl.where(in_batch, begin, 0), mask=in_batch, other=0)
 
     offs = tl.arange(0, BLOCK_DEPTH)
     pos = num_computed - 1 - offs
@@ -35,7 +35,7 @@ def _gather_lookback_kernel(
     # positions before pointer arithmetic; the mask still yields -1 padding.
     safe_pos = tl.maximum(pos, 0)
     ids = tl.load(
-        all_token_ids_ptr + req_state_idx * all_token_ids_stride + safe_pos,
+        all_token_ids_ptr + req_state_idx.to(tl.int64) * all_token_ids_stride + safe_pos,
         mask=valid,
         other=-1,
     )

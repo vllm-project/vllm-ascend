@@ -159,6 +159,7 @@ def test_target_exports_residual_entering_selected_layers(monkeypatch, num_layer
 
     model = DeepseekV41Model.__new__(DeepseekV41Model)
     torch.nn.Module.__init__(model)
+    model.has_engram = False
     model.config = SimpleNamespace(vision_n_layers=1)
     model.hc_mult = 4
     model.use_sequence_parallel = sequence_parallel
@@ -185,8 +186,6 @@ def test_target_exports_residual_entering_selected_layers(monkeypatch, num_layer
         torch.arange(4),
         None,
         inputs_embeds=hidden,
-        engram_lookups={},
-        engram_mask=torch.empty(0, dtype=torch.bool),
     )
     prepare_image_mask.assert_called_once()
     assert len(layer_masks) == num_layers

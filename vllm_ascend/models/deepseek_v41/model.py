@@ -10,10 +10,9 @@ from __future__ import annotations
 
 import typing
 from collections.abc import Callable, Iterable
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack
 from copy import copy
 from dataclasses import dataclass
-from functools import partial
 from itertools import islice
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -22,11 +21,10 @@ import torch
 import vllm.envs as envs
 from torch import nn
 from transformers import PretrainedConfig
-from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
-    get_engram_dp_size,
     get_ep_group,
+    get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -67,12 +65,13 @@ from vllm.model_executor.models.utils import (
 )
 
 # Upstream #56741 normalized the V4.1 model package name.
-from vllm.models.deepseek_v41.common.engram import DEAD_ID, EngramLayout
+from vllm.models.deepseek_v41.common.engram import EngramLayout
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from vllm_ascend.ascend_config import (
     EngramOffloadConfig,
@@ -142,13 +141,11 @@ from .cache_config import (
 from .compressor import DeepseekV41Compressor
 from .decoder_replay_layers import make_decoder_replay
 from .engram import (
-    create_engram_hash_state,
     engram_cpu_offload,
-    engram_dead_mask,
     engram_enabled,
 )
 from .engram.common import load_engram_rotation_block
-from .engram.edp_buffer import EngramEpdBuffer, allocate_mxfp8_lookup, should_use_deep_ep_host_offload
+from .engram.edp_buffer import EngramEpdBuffer, should_use_deep_ep_host_offload
 from .engram.embedding import (
     AscendParallelEngramEmbedding,
     EngramSharedLoadError,
@@ -156,6 +153,7 @@ from .engram.embedding import (
     preflight_engram_checkpoint,
 )
 from .engram.hash_state import AscendNgramHashState
+from .engram.hixl import HixlEngram
 from .engram.layer import AscendEngram
 from .engram.local_shared_vmm import (
     EngramSharedInitError,
@@ -1749,14 +1747,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     embed.bind_checkpoint(self.engram_weight_root, f"layers.{layer_id}.engram.embed.weight")
                     self.layers[layer_id].engram.embed_tokens = embed
             self.engram_hash = None
-            self._engram_input_buffers = None
-            # ExternalEvent pairs for FULL graph capture. V1 keys by the forward
-            # context's batch descriptor; V2 preparation runs outside any forward
-            # context, so it keys by the padded token count (the FULL graph bucket).
-            self._engram_graph_events = {}
-            self._engram_prepare_stream = None
-            self._engram_capture_stream = None
-            self._engram_capture_events = None
+            self.hixl_engram = None
+            self.engram_swa_prefix = None
             additional_config = vllm_config.additional_config or {}
             self._engram_overlap_explicit = "multistream_engram_overlap" in additional_config
             self._engram_overlap_enabled = get_ascend_config().multistream_engram_overlap
@@ -1774,18 +1766,29 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                             self.engram_root, config.hidden_size, rotation_path
                         )
                     engram_rotation = engram_rotation.to(device=self.device)
-                # Upstream owns the n-gram history; the adapter only hands it the
-                # Ascend SWA slot metadata (see engram/hash_state.py).
                 local_layer_ids = self.local_engram_layer_ids
                 first_layer = self.layers[local_layer_ids[0]]
                 swa_cache_layer = first_layer.self_attn.dsa_attn.swa_cache_layer
-                self.engram_hash = create_engram_hash_state(
-                    vllm_config,
-                    config,
-                    swa_cache_layer,
-                    row_sharded=getattr(first_layer.engram.embed_tokens, "edp_row_sharded", False),
+                self.engram_swa_prefix = swa_cache_layer.prefix
+                row_sharded = first_layer.engram.embed_tokens.edp_row_sharded
+                self.engram_hash = AscendNgramHashState(vllm_config, self.engram_layout, swa_cache_layer)
+                self.engram_hash.register_hash_warmup(
+                    row_sharded=row_sharded,
                     layer_first=len(local_layer_ids) == len(config.engram_layer_ids),
                 )
+                if remote_reader is not None:
+                    self.hixl_engram = HixlEngram(
+                        remote_reader,
+                        {i: self.layers[i].engram.embed_tokens for i in local_layer_ids},
+                        self.engram_hash,
+                        self._engram_max_tokens,
+                        self.device,
+                        self._engram_overlap_enabled,
+                    )
+                elif not row_sharded:
+                    stream = torch.npu.Stream(device=self.device) if self._engram_overlap_enabled else None
+                    for i in local_layer_ids:
+                        self.layers[i].engram.init_staging(self._engram_max_tokens, self.device, stream)
             self.register_buffer("engram_rotation", engram_rotation, persistent=False)
 
             self.decoder_replay_start = self.end_layer
@@ -1831,8 +1834,11 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     gate.register_buffer(
                         "hbm_gate_weight", fused_weight(gate.q_weight, gate.k_weight), persistent=False
                     )
-            if not self._engram_overlap_explicit:
-                self._engram_overlap_enabled = False
+            self._engram_edp_buffer.init_staging(
+                self.device,
+                packed=self._engram_use_packed_wkv,
+                overlap=self._engram_overlap_explicit and self._engram_overlap_enabled,
+            )
         except BaseException:
             if self._engram_edp_buffer is not None:
                 self._engram_edp_buffer.close()
@@ -1901,563 +1907,69 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
     def embed_input_ids(self, input_ids):
         return self.embed_tokens(input_ids)
 
-    def prepare_engram(
-        self,
-        input_ids,
-        positions,
-        lookback_token_ids=None,
-        query_start_loc=None,
-        slot_mapping=None,
-        block_table=None,
-        *,
-        token_indices=None,
-        force_dummy=False,
-        output_buffers=None,
-        ready_events=None,
-        output_tokens=None,
-        mask_output_buffer=None,
-        mask_ready_event=None,
-        valid_token_count=None,
-        direct_packed=False,
-    ):
-        """Hash on device with upstream NgramHashState, then look up head shards.
-
-        Calls without the device metadata (dummy runs) participate with empty
-        hashes. History is the current chunk, then the runner's prompt
-        lookback window, then the slot cache the hash state fills itself.
-        """
-        config = self.config
-        if not self.has_engram:
-            return {}, torch.empty(0, dtype=torch.bool, device=positions.device)
-        device = positions.device
-        hash_state = self.engram_hash
-        edp_buffer = self._engram_edp_buffer
-        row_sharded = edp_buffer is not None
-        hashing = (
-            not force_dummy
-            and hash_state is not None
-            and hash_state.ensure_cache()
-            and query_start_loc is not None
-            # A DP dummy batch (worker.execute_dummy_batch -> _dummy_run) has
-            # one token and no requests: the runner hands over a single-element
-            # query_start_loc and a zero-row block table. Hashing with that
-            # metadata makes the request search clamp to -1, and the hash
-            # kernel then indexes one row before the block table -- an address
-            # the device faults on ("GM address ... exceeds 48 bits", seen when
-            # a FULL decode graph replays on an idle rank). No request rows
-            # means no hash rows: fall back to the dummy-hash path below, which
-            # is what an idle replica does in every other graph mode.
-            and query_start_loc.numel() > 1
-            # V2 hashing is slotless and needs no block table; V1 addresses
-            # the slot cache through physical block-table rows.
-            and (not hash_state.use_slot_cache or (block_table is not None and block_table.shape[0] > 0))
-        )
-        # A DP-sharded lookup is collective, so a replica that skips the hash
-        # still has to reach it: it participates with no valid rows and no
-        # history update (upstream's dummy_hashes branch). Shared host tables
-        # and one-sided DeepEP row-sharded fetches have no per-step collectives.
-        participates = hashing or (
-            self.engram_hash is not None
-            and not row_sharded
-            and not self.engram_dp_shared_memory
-            and get_engram_dp_size() > 1
-        )
-        # An idle DP rank can still execute a compiled gate on padded hidden
-        # rows. Publish neutral packed rows and a blocked mask for that carrier.
-        if direct_packed and not participates:
-            output_buffers, mask_output_buffer = self._get_engram_input_buffers()
-        hashes = None
-        hashes_layer_first = False
-        mask = torch.empty(0, dtype=torch.bool, device=device)
-        layer_ids = self.local_engram_layer_ids
-
-        def publish_mask():
-            if mask_output_buffer is not None:
-                mask_output_buffer[: mask.numel()].copy_(mask)
-                mask_output_buffer[mask.numel() : output_tokens].fill_(self._engram_use_packed_wkv)
-            if mask_ready_event is not None:
-                mask_ready_event.record(torch.npu.current_stream())
-
-        if hashing:
-            assert hash_state is not None
-            image_token_id = config.image_token_id
-            image_pad_token_id = getattr(config, "image_pad_token_id", image_token_id + 1)
-            if lookback_token_ids is None:
-                if not hash_state.use_slot_cache:
-                    raise RuntimeError("MRV2 Engram requires device lookback_token_ids")
-                lookback_token_ids = input_ids.new_full((query_start_loc.numel() - 1, hash_state.lookback_depth), -1)
-            if row_sharded and isinstance(hash_state, AscendNgramHashState) and token_indices is None:
-                # The TileKernels gate masks blocked tokens; the other gates mask active tokens.
-                hashes_layer_first = len(layer_ids) == len(config.engram_layer_ids)
-                mask = (
-                    mask_output_buffer[: input_ids.shape[0]]
-                    if mask_output_buffer is not None
-                    else torch.empty(input_ids.shape[0], dtype=torch.bool, device=device)
-                )
-                hashes = hash_state(
-                    input_ids,
-                    positions,
-                    query_start_loc,
-                    None,
-                    lookback_token_ids,
-                    None,
-                    slot_mapping,
-                    block_table,
-                    image_token_id=image_token_id,
-                    image_pad_token_id=image_pad_token_id,
-                    valid_token_count=valid_token_count,
-                    mask_out=mask,
-                    blocked_mask=self._engram_use_packed_wkv,
-                    layer_first=hashes_layer_first,
-                )
-                if mask_output_buffer is not None and output_tokens is not None and output_tokens > mask.numel():
-                    mask_output_buffer[mask.numel() : output_tokens].fill_(self._engram_use_packed_wkv)
-                if mask_ready_event is not None:
-                    mask_ready_event.record(torch.npu.current_stream())
-            else:
-                dead = engram_dead_mask(input_ids, image_token_id, image_pad_token_id)
-                if valid_token_count is not None:
-                    # FULL replay has a static token bucket. Request padding and
-                    # idle DP steps must not read real table entries. This device
-                    # count changes on replay; never specialize on capture dummy.
-                    dead = dead | (torch.arange(input_ids.shape[0], device=device) >= valid_token_count)
-                mask = dead if self._engram_use_packed_wkv else ~dead
-                if token_indices is not None:
-                    # PCP pads the fixed-size local selection with -1 on replay.
-                    padding = token_indices < 0
-                    token_indices = token_indices.clamp_min(0)
-                    mask = mask.index_select(0, token_indices).masked_fill_(padding, self._engram_use_packed_wkv)
-                publish_mask()
-                hashes = hash_state(
-                    input_ids,
-                    positions,
-                    query_start_loc,
-                    dead,
-                    lookback_token_ids,
-                    engram_dead_mask(lookback_token_ids, image_token_id, image_pad_token_id),
-                    slot_mapping,
-                    block_table,
-                )
-                if token_indices is not None:
-                    hashes = hashes.index_select(0, token_indices).masked_fill_(padding[:, None, None], DEAD_ID)
-        elif participates:
-            assert hash_state is not None
-            # PCP participates in DP collectives with the local token bucket.
-            local_ids = input_ids if token_indices is None else input_ids[: token_indices.numel()]
-            hashes, mask = hash_state.dummy_hashes(local_ids)
-            if self._engram_use_packed_wkv:
-                mask = ~mask
-            publish_mask()
-        else:
-            publish_mask()
-        lookups = {}
-        tables = [self.layers[layer_id].engram.embed_tokens for layer_id in layer_ids]
-        if participates:
-            assert hashes is not None
-            # Row-sharded EDP tables fetch remote rows directly from DeepEP;
-            # the ordinary head-sharded path still gathers hashes once for all
-            # local layers.
-            gathered = (
-                hashes if row_sharded else gather_engram_hashes(hashes, dp_shared_memory=self.engram_dp_shared_memory)
-            )
-            if len(layer_ids) != len(config.engram_layer_ids):
-                # Hash slots remain global; the reader batches only this stage's tables.
-                slots = [config.engram_layer_ids.index(layer_id) for layer_id in layer_ids]
-                # Avoid constructing a host index tensor during PP graph capture.
-                axis = 0 if hashes_layer_first else 1
-                gathered = torch.stack([gathered.select(axis, slot) for slot in slots], dim=axis)
-            if edp_buffer is not None:
-                indices = gathered if hashes_layer_first else gathered.permute(1, 0, 2).contiguous()
-                if self._engram_use_packed_wkv:
-                    count = indices.shape[1] if output_tokens is None else output_tokens
-                    if direct_packed and output_buffers is None and count == indices.shape[1]:
-                        fetched_packed = edp_buffer.fetch(indices, direct_packed=True)
-                        lookups = dict(zip(layer_ids, fetched_packed, strict=True))
-                        if ready_events is not None:
-                            for i in layer_ids:
-                                ready_events[i].record(torch.npu.current_stream())
-                        return lookups, mask if mask_output_buffer is None else mask_output_buffer
-                    if output_buffers is None:
-                        output_buffers = {
-                            i: allocate_mxfp8_lookup(count, table.n_hash_cols, table.dim, device)
-                            for i, table in zip(layer_ids, tables, strict=True)
-                        }
-                    edp_buffer.fetch(
-                        indices, packed_outputs=[output_buffers[i] for i in layer_ids], output_tokens=count
-                    )
-                    if ready_events is not None:
-                        for i in layer_ids:
-                            ready_events[i].record(torch.npu.current_stream())
-                    return output_buffers, mask if mask_output_buffer is None else mask_output_buffer
-                fetched_layers = edp_buffer.fetch(indices)
-                for layer_id, values in zip(layer_ids, fetched_layers, strict=True):
-                    values = values.flatten(1)
-                    if output_buffers is None:
-                        lookups[layer_id] = values
-                    else:
-                        output_buffers[layer_id][: values.shape[0]].copy_(values)
-                        output_buffers[layer_id][values.shape[0] : output_tokens].zero_()
-                        lookups[layer_id] = output_buffers[layer_id]
-                    if ready_events is not None:
-                        ready_events[layer_id].record(torch.npu.current_stream())
-                return lookups, mask if mask_output_buffer is None else mask_output_buffer
-            cpu_hashes = None
-            batch_values = None
-            reader = getattr(self, "_engram_remote_reader", None)
-            if reader is not None:
-                layout = (tables[0].head_start, tables[0].part_n_hash_cols)
-                if any(
-                    getattr(table, "_remote_reader", None) is not reader
-                    or (table.head_start, table.part_n_hash_cols) != layout
-                    for table in tables
-                ):
-                    raise ValueError("Shared remote Engram layers require one uniform reader/head layout")
-                cpu_hashes = reader.copy_hashes(gathered, *layout)
-                direct = output_buffers is not None and tables[0].dp_size == 1 and tables[0].tp_size == 1
-                if not direct:
-                    batch_values = reader.lookup_layers(tables, gathered, cpu_hashes)
-            for slot, (layer_id, table) in enumerate(zip(layer_ids, tables)):
-                lookup_options = {} if cpu_hashes is None else {"cpu_ids": cpu_hashes[:, slot]}
-                direct = output_buffers is not None and table.dp_size == 1 and table.tp_size == 1
-                if direct:
-                    target = output_buffers[layer_id]
-                    count = hashes.shape[0]
-                    table.lookup(
-                        gathered[:, slot].contiguous(),
-                        target[:count].view(count, table.n_hash_cols, table.dim),
-                        **lookup_options,
-                    )
-                    target[count:output_tokens].zero_()
-                    lookups[layer_id] = target
-                else:
-                    if batch_values is not None:
-                        lookup_options["local_values"] = batch_values[slot]
-                    values = table.embed_gathered(gathered[:, slot], hashes.shape[0], **lookup_options).flatten(1)
-                    if output_buffers is None:
-                        lookups[layer_id] = values
-                    else:
-                        output_buffers[layer_id][: values.shape[0]].copy_(values)
-                        output_buffers[layer_id][values.shape[0] : output_tokens].zero_()
-                        lookups[layer_id] = output_buffers[layer_id]
-                if ready_events is not None:
-                    # Rows include DP AllToAll, TP head gather and padding.
-                    ready_events[layer_id].record(torch.npu.current_stream())
-        else:
-            for layer_id, table in zip(layer_ids, tables):
-                if self._engram_use_packed_wkv:
-                    if output_buffers is None:
-                        lookups[layer_id] = allocate_mxfp8_lookup(0, table.n_hash_cols, table.dim, device)
-                    else:
-                        data, scales = output_buffers[layer_id]
-                        data[:output_tokens].view(torch.uint8).zero_()
-                        scales[:output_tokens].fill_(127)
-                        lookups[layer_id] = output_buffers[layer_id]
-                elif output_buffers is None:
-                    lookups[layer_id] = torch.empty(
-                        (0, table.n_hash_cols * table.dim),
-                        dtype=torch.bfloat16,
-                        device=device,
-                    )
-                else:
-                    output_buffers[layer_id][:output_tokens].zero_()
-                    lookups[layer_id] = output_buffers[layer_id]
-                if ready_events is not None:
-                    ready_events[layer_id].record(torch.npu.current_stream())
-        return lookups, mask if mask_output_buffer is None else mask_output_buffer
-
-    def _can_overlap_engram_preparation(self) -> bool:
-        """Preparation runs outside capture; consumers support eager and FULL."""
-        if not self.has_engram or not self._engram_overlap_enabled:
-            return False
-        if not is_forward_context_available():
-            return True
+    def _prepare_engram(self, input_ids, positions, lookback_token_ids):
+        """Hash the local token stream once, before sequence parallel sharding."""
         context = get_forward_context()
-        return getattr(context, "cudagraph_runtime_mode", CUDAGraphMode.NONE) in (
-            CUDAGraphMode.NONE,
-            CUDAGraphMode.FULL,
-        )
+        metadata = context.attn_metadata
+        if isinstance(metadata, list):
+            metadata = metadata[dbo_current_ubatch_id()]
+        query = None
+        if isinstance(metadata, dict) and self.engram_hash.ensure_cache():
+            query = metadata[self.engram_swa_prefix].query_start_loc
+        batch = self._engram_edp_buffer
+        # SWA shares the runner's FULL query buffer. A synthetic padding
+        # request has no history. Use the replayed token mask for validity.
+        padding = context.is_padding
+        if padding is not None and padding.numel() > input_ids.shape[0]:
+            # Without EP, MoE receives all PCP ranks in rank-major order.
+            padding = padding.view(-1, input_ids.shape[0])[get_pcp_group().rank_in_group]
 
-    @contextmanager
-    def forward_engram(self, input_ids, positions, lookback_token_ids, query_start_loc, valid_token_count, pcp=None):
-        """Run the MRV2 producer under the same forward context as the decoder."""
-        num_tokens = positions.shape[0]
-        if num_tokens > self._engram_max_tokens:
-            raise ValueError("Engram token count exceeds the output buffer capacity")
-        token_indices = None
-        if pcp is not None:
-            input_ids, positions, token_indices = pcp
-
-        if not self._engram_overlap_enabled and self._engram_use_packed_wkv:
-            # Single-stream DeepEP can feed its receive views directly to the gate.
-            lookups, mask = self.prepare_engram(
+        if query is None or query.numel() <= 1:
+            # Profile and idle ranks still participate in DP collectives.
+            hashes, mask = self.engram_hash.dummy_hashes(input_ids)
+            if self._engram_use_packed_wkv:
+                # Direct DeepEP receive views require non-negative IDs.
+                hashes.zero_()
+                mask = ~mask
+            layer_first = False
+        elif lookback_token_ids is None:
+            raise RuntimeError("Engram requires lookback_token_ids from the model runner")
+        elif batch is not None:
+            # The row-sharded kernel writes the gate mask alongside the hashes.
+            layer_first = len(batch.tables) == len(self.config.engram_layer_ids)
+            mask = torch.empty_like(input_ids, dtype=torch.bool)
+            hashes = self.engram_hash(
                 input_ids,
                 positions,
+                query,
+                None,
                 lookback_token_ids,
-                query_start_loc,
-                token_indices=token_indices,
-                output_tokens=num_tokens,
-                valid_token_count=valid_token_count,
-                direct_packed=True,
+                None,
+                is_padding=padding,
+                mask_out=mask,
+                blocked_mask=self._engram_use_packed_wkv,
+                layer_first=layer_first,
             )
-            yield {"engram_lookups": lookups, "engram_mask": mask}
-            return
-
-        buffers, mask_buffer = self._get_engram_input_buffers()
-        inputs: dict[str, Any] = {"engram_lookups": buffers, "engram_mask": mask_buffer}
-        if self._engram_overlap_enabled:
-            if self._engram_capture_stream is None:
-                self._engram_capture_stream = torch.npu.Stream(device=positions.device)
-                self._engram_capture_events = (
-                    torch.npu.Event(),
-                    {layer: torch.npu.Event() for layer in self.local_engram_layer_ids},
-                )
-            assert self._engram_capture_events is not None
-            mask_ready, events = self._engram_capture_events
-            inputs.update(engram_pending=events, engram_mask_ready_event=mask_ready)
-        try:
-            self._start_engram(
-                input_ids, positions, lookback_token_ids, query_start_loc, valid_token_count, token_indices, num_tokens
-            )
-            yield inputs
-        finally:
-            if self._engram_capture_stream is not None:
-                self._join_engram_stream(self._engram_capture_stream)
-
-    @eager_break_during_capture
-    def _start_engram(
-        self,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        lookback_token_ids: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        valid_token_count: torch.Tensor,
-        token_indices: torch.Tensor | None,
-        num_tokens: int,
-    ) -> None:
-        # PIECEWISE runs this producer once per replay. FULL captures it along
-        # with the waits at the mask and layer consumers.
-        buffers, mask_buffer = self._get_engram_input_buffers()
-        stream = self._engram_capture_stream
-        mask_ready, events = self._engram_capture_events or (None, None)
-        if stream is not None:
-            stream.wait_stream(torch.npu.current_stream())
-        with torch.npu.stream(stream) if stream is not None else nullcontext():
-            self.prepare_engram(
-                input_ids,
-                positions,
-                lookback_token_ids,
-                query_start_loc,
-                token_indices=token_indices,
-                output_buffers=buffers,
-                ready_events=events,
-                output_tokens=num_tokens,
-                mask_output_buffer=mask_buffer,
-                mask_ready_event=mask_ready,
-                valid_token_count=valid_token_count,
-            )
-
-    @staticmethod
-    @eager_break_during_capture
-    def _join_engram_stream(stream: torch.npu.Stream) -> None:
-        torch.npu.current_stream().wait_stream(stream)
-
-    def retire_engram_lookups(self, *, reset_events=False):
-        """Join preparation before input reuse, including skipped consumers."""
-        if self.has_engram:
-            main = torch.npu.current_stream()
-            if self._engram_prepare_stream is not None:
-                main.wait_stream(self._engram_prepare_stream)
-            if reset_events:
-                # A failed forward may skip a captured wait/reset. Clear old
-                # records after joining, before the next producer reuses them.
-                for mask_ready, events in self._engram_graph_events.values():
-                    for event in (mask_ready, *events.values()):
-                        event.reset(main)
-
-    def _get_engram_input_buffers(self):
-        """Persistent capacity-sized lookup/mask buffers shared by all runs."""
-        if self._engram_input_buffers is None:
-            capacity = self._engram_max_tokens
-            device = self.engram_rotation.device
-            buffers = {}
-            for layer in self.local_engram_layer_ids:
-                table = self.layers[layer].engram.embed_tokens
-                if self._engram_use_packed_wkv:
-                    buffers[layer] = allocate_mxfp8_lookup(capacity, table.n_hash_cols, table.dim, device)
-                else:
-                    buffers[layer] = torch.zeros(
-                        (capacity, table.n_hash_cols * table.dim), dtype=torch.bfloat16, device=device
-                    )
-            self._engram_input_buffers = buffers, torch.zeros(capacity, dtype=torch.bool, device=device)
-        return self._engram_input_buffers
-
-    def _get_engram_external_events(self, key, *, prime):
-        """ExternalEvent pair for one FULL graph capture, keyed per graph.
-
-        V1 keys by the forward context's batch descriptor; V2 preparation runs
-        outside any forward context and keys by the padded token count (the
-        FULL graph bucket). Both consume the same registry.
-        """
-        events = self._engram_graph_events.get(key)
-        if events is None:
-            events = (
-                torch.npu.ExternalEvent(),
-                {layer: torch.npu.ExternalEvent() for layer in self.local_engram_layer_ids},
-            )
-            self._engram_graph_events[key] = events
-        if prime:
-            # Capture/warmup has no producer. Seed every wait/reset pair; real
-            # steps record after writing the same buffers.
-            for event in (events[0], *events[1].values()):
-                event.record(torch.npu.current_stream())
-        return events
-
-    def prime_engram_v2_graph_inputs(self, padded_tokens):
-        """Capture-time binding for the V2 runner (outside any forward context).
-
-        The runtime graph mode is unknown at dummy preparation, so FULL buckets
-        get primed ExternalEvents; non-FULL consumers rely on the forward's
-        guard to skip captured waits. The returned buffers keep fixed addresses
-        across capture and replay.
-        """
-        if not self.has_engram:
-            return {}
-        buffers, mask_buffer = self._get_engram_input_buffers()
-        result: dict[str, Any] = {"engram_lookups": buffers, "engram_mask": mask_buffer}
-        if self._engram_overlap_enabled:
-            mask_ready, events = self._get_engram_external_events(padded_tokens, prime=True)
-            result.update(engram_pending=events, engram_mask_ready_event=mask_ready, engram_graph_events=True)
-        return result
-
-    def prepare_engram_inputs(
-        self,
-        input_ids,
-        positions,
-        padded_tokens=None,
-        lookback_token_ids=None,
-        query_start_loc=None,
-        slot_mapping=None,
-        block_table=None,
-        *,
-        token_indices=None,
-        force_dummy=False,
-        cg_mode=None,
-    ):
-        """Prepare fixed rows on main or publish them from one auxiliary stream.
-
-        V1 uses the forward context. MRV2 calls this only for HIXL, before
-        forward, and passes the runtime mode explicitly. FULL reuses the
-        capture bucket's external events, eager gets fresh events, and
-        PIECEWISE writes the buffers on the current stream.
-        """
-        if not self.has_engram:
-            return {"engram_lookups": {}, "engram_mask": self.engram_rotation.new_empty(0, dtype=torch.bool)}
-        num_tokens = positions.shape[0] if token_indices is None else token_indices.numel()
-        output_tokens = num_tokens if padded_tokens is None else padded_tokens
-        if not num_tokens <= output_tokens <= self._engram_max_tokens:
-            raise ValueError("Engram token count exceeds the output buffer capacity")
-        if cg_mode is None and is_forward_context_available():
-            # V1: the context decided above (capture registered ExternalEvents
-            # under the batch descriptor).
-            overlap = self._can_overlap_engram_preparation()
         else:
-            # MRV2 HIXL uses the padded token count as the FULL event key.
-            overlap = cg_mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL) and self._engram_overlap_enabled
-        if (
-            not overlap
-            and cg_mode == CUDAGraphMode.NONE
-            and self._engram_edp_buffer is not None
-            and self._engram_use_packed_wkv
-            and num_tokens == output_tokens
-        ):
-            lookups, mask = self.prepare_engram(
+            hashes, mask = self.engram_hash.hash_tokens(
                 input_ids,
                 positions,
+                query,
                 lookback_token_ids,
-                query_start_loc,
-                slot_mapping,
-                block_table,
-                token_indices=token_indices,
-                force_dummy=force_dummy,
-                output_tokens=output_tokens,
-                direct_packed=True,
+                padding,
             )
-            return {"engram_lookups": lookups, "engram_mask": mask}
-        graph_inputs = self.prepare_engram_graph_inputs(padded_tokens, prime=False)
-        if not graph_inputs["engram_lookups"]:
-            return graph_inputs
-        if overlap and cg_mode == CUDAGraphMode.FULL:
-            mask_ready, events = self._get_engram_external_events(output_tokens, prime=False)
-            graph_inputs.update(engram_pending=events, engram_mask_ready_event=mask_ready, engram_graph_events=True)
-        if overlap and "engram_pending" not in graph_inputs:
-            graph_inputs.update(
-                engram_pending={layer: torch.npu.Event() for layer in self.local_engram_layer_ids},
-                engram_mask_ready_event=torch.npu.Event(),
-            )
-        prepare = partial(
-            self.prepare_engram,
-            input_ids,
-            positions,
-            lookback_token_ids,
-            query_start_loc,
-            slot_mapping,
-            block_table,
-            token_indices=token_indices,
-            force_dummy=force_dummy,
-            output_buffers=graph_inputs["engram_lookups"],
-            ready_events=graph_inputs.get("engram_pending"),
-            output_tokens=output_tokens,
-            mask_output_buffer=graph_inputs["engram_mask"],
-            mask_ready_event=graph_inputs.get("engram_mask_ready_event"),
-        )
-        if not overlap:
-            prepare()
-            return graph_inputs
 
-        main = torch.npu.current_stream()
-        if self._engram_prepare_stream is None:
-            self._engram_prepare_stream = torch.npu.Stream(device=positions.device)
-        stream = self._engram_prepare_stream
-        # Input updates and the previous forward's buffer reads precede reuse.
-        # Keep the hash, lookup and existing DP/TP collectives on one producer.
-        stream.wait_stream(main)
-        try:
-            for tensor in (
-                input_ids,
-                positions,
-                lookback_token_ids,
-                query_start_loc,
-                slot_mapping,
-                block_table,
-                token_indices,
-            ):
-                if isinstance(tensor, torch.Tensor) and tensor.device.type == "npu":
-                    tensor.record_stream(stream)
-            for lookup in graph_inputs["engram_lookups"].values():
-                for tensor in lookup if isinstance(lookup, tuple) else (lookup,):
-                    tensor.record_stream(stream)
-            graph_inputs["engram_mask"].record_stream(stream)
-            with torch.npu.stream(stream):
-                prepare()
-        except Exception:
-            self.retire_engram_lookups(reset_events=True)
-            raise
-        return graph_inputs
+        if batch is not None:
+            if not layer_first:
+                hashes = torch.stack([hashes[:, table.layer_hash_index] for table in batch.tables])
+            batch.prepare_embeddings(hashes)
+            return mask, input_ids.shape[0]
 
-    def prepare_engram_graph_inputs(self, padded_tokens=None, *, prime=True):
-        """Capture fixed-address buffers without CPU history or routing work."""
-        if not self.has_engram:
-            return {"engram_lookups": {}, "engram_mask": self.engram_rotation.new_empty(0, dtype=torch.bool)}
-        if padded_tokens is not None and not padded_tokens <= self._engram_max_tokens:
-            raise ValueError("Engram token count exceeds the output buffer capacity")
-        buffers, mask_buffer = self._get_engram_input_buffers()
-        result = {"engram_lookups": buffers, "engram_mask": mask_buffer}
-        if self._can_overlap_engram_preparation() and is_forward_context_available():
-            context = get_forward_context()
-            if context.cudagraph_runtime_mode == CUDAGraphMode.FULL:
-                mask_ready, events = self._get_engram_external_events(context.batch_descriptor, prime=prime)
-                result.update(engram_pending=events, engram_mask_ready_event=mask_ready, engram_graph_events=True)
-        return result
+        gathered = gather_engram_hashes(hashes, dp_shared_memory=self.engram_dp_shared_memory)
+        for layer_id in self.local_engram_layer_ids:
+            engram = self.layers[layer_id].engram
+            engram.prepare_embeddings(gathered[:, engram.embed_tokens.layer_hash_index])
+        return mask, gathered.shape[0]
 
     def forward(
         self,
@@ -2465,12 +1977,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         positions,
         intermediate_tensors,
         inputs_embeds=None,
-        engram_lookups=None,
-        engram_mask=None,
-        engram_pending=None,
-        engram_graph_events=False,
         lookback_token_ids=None,
-        engram_mask_ready_event=None,
     ):
         use_sequence_parallel = getattr(self, "use_sequence_parallel", False)
         pp_group = get_pp_group()
@@ -2482,30 +1989,16 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
             pre_mix = intermediate_tensors["pre_mix"]
-        if engram_lookups is None:
-            lookups, token_mask = self.prepare_engram(input_ids, positions, lookback_token_ids=lookback_token_ids)
-        else:
-            lookups, token_mask = engram_lookups, engram_mask
+        token_mask = None
+        if self.has_engram and self.hixl_engram is not None:
+            token_mask = self.hixl_engram.mask[:full_num_tokens]
+        elif self.has_engram and input_ids is not None and is_forward_context_available():
+            token_mask, gathered_tokens = self._prepare_engram(input_ids, positions, lookback_token_ids)
         self.shared_attention_state.reset()
         cache_transport = getattr(self, "pp_cache_transport", None)
         if cache_transport is not None:
             cache_transport.receive(intermediate_tensors, full_num_tokens)
-        # V2 hands fixed-address ExternalEvents over before the forward context
-        # exists; piecewise and eager tracking streams must not trace stream
-        # control ops, so only a FULL runtime consumes the captured waits.
-        if engram_graph_events and not (
-            is_forward_context_available() and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
-        ):
-            engram_pending = None
-            engram_graph_events = False
-            engram_mask_ready_event = None
-        if use_sequence_parallel and engram_mask_ready_event is not None:
-            AscendParallelEngramEmbedding.wait_lookup(engram_mask_ready_event, external=engram_graph_events)
-            engram_mask_ready_event = None
-        # Slice capacity-sized graph buffers before SP splits the token axis.
-        token_mask = token_mask[:full_num_tokens]
         if use_sequence_parallel:
-            lookups = {layer_idx: lookup[:full_num_tokens] for layer_idx, lookup in lookups.items()}
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
                 forward_context = get_forward_context()
                 forward_context.is_padding = sp_padding_mask(
@@ -2517,7 +2010,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 pre_mix = sp_shard(pre_mix)
             if input_ids is not None:
                 input_ids = sp_shard(input_ids)
-            token_mask = sp_shard(token_mask)
+            if token_mask is not None:
+                token_mask = sp_shard(token_mask)
         if pp_group.is_first_rank:
             hidden_states = hidden_states.unsqueeze(1).repeat(1, self.hc_mult, 1)
             pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
@@ -2553,35 +2047,22 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 if use_sequence_parallel:
                     aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
                 aux_hidden_states.append(aux_hidden_state)
-            if layer.engram is not None and token_mask.numel():
-                # Without SP the earlier mask slices are views. Delay the wait
-                # until the first actual consumer so early layers can overlap
-                # hash/lookup production, rather than blocking at graph entry.
-                if engram_mask_ready_event is not None:
-                    AscendParallelEngramEmbedding.wait_lookup(engram_mask_ready_event, external=engram_graph_events)
-                    engram_mask_ready_event = None
-                if engram_pending is not None and layer.layer_idx in engram_pending:
-                    AscendParallelEngramEmbedding.wait_lookup(
-                        engram_pending[layer.layer_idx],
-                        external=engram_graph_events,
-                    )
-                n = hidden_states.shape[0]
-                # Graph captures keep lookup buffers at static capacity; the
-                # model's actual token dimension remains scheduler-dynamic.
-                # SP can copy rows, so shard only after this table is ready.
-                lookup = lookups[layer.layer_idx]
-                if use_sequence_parallel:
-                    lookup = sp_shard(lookup)
-                active_mask = token_mask[:n]
-                if isinstance(lookup, tuple):
-                    hidden_states = layer.engram(hidden_states, (lookup[0][:n], lookup[1][:n]), active_mask, None)
+            if layer.engram is not None and token_mask is not None:
+                if self.hixl_engram is not None:
+                    rows = self.hixl_engram.embed(layer.layer_idx, full_num_tokens)
+                elif self._engram_edp_buffer is not None:
+                    rows = self._engram_edp_buffer.embed(layer.engram.embed_tokens.layer_hash_index, full_num_tokens)
                 else:
-                    hidden_states[:n] = layer.engram(
-                        hidden_states[:n],
-                        lookup[:n],
-                        active_mask,
-                        self.engram_rotation if self.engram_rotated else None,
-                    )
+                    rows = layer.engram.embed(full_num_tokens, gathered_tokens)
+                # SP can copy rows. Shard only after this layer's lookup and exchange.
+                if use_sequence_parallel:
+                    rows = sp_shard(rows)
+                hidden_states = layer.engram(
+                    hidden_states,
+                    rows,
+                    token_mask,
+                    self.engram_rotation if self.engram_rotated else None,
+                )
             next_idx = layer.layer_idx + 1
             next_layer = self.layers[next_idx] if next_idx < fusion_end else None
             hidden_states, pre_mix = layer(
@@ -2744,42 +2225,6 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
     _DEFERRED_WEIGHT_MARKERS: tuple[str, ...] = ()
     _DEFERRED_WEIGHT_PREFIXES = ("aligner.", "vision.", "image_", "mtp.")
 
-    def prepare_engram_inputs(
-        self,
-        input_ids,
-        positions,
-        padded_tokens=None,
-        lookback_token_ids=None,
-        query_start_loc=None,
-        slot_mapping=None,
-        block_table=None,
-        *,
-        token_indices=None,
-        force_dummy=False,
-        cg_mode=None,
-    ):
-        return self.model.prepare_engram_inputs(
-            input_ids,
-            positions,
-            padded_tokens,
-            lookback_token_ids,
-            query_start_loc,
-            slot_mapping,
-            block_table,
-            token_indices=token_indices,
-            force_dummy=force_dummy,
-            cg_mode=cg_mode,
-        )
-
-    def prepare_engram_graph_inputs(self, padded_tokens=None):
-        return self.model.prepare_engram_graph_inputs(padded_tokens)
-
-    def prime_engram_v2_graph_inputs(self, padded_tokens):
-        return self.model.prime_engram_v2_graph_inputs(padded_tokens)
-
-    def retire_engram_lookups(self, *, reset_events=False):
-        self.model.retire_engram_lookups(reset_events=reset_events)
-
     def get_model_state_cls(self):
         """V2 runner states read token_lookback_depth and drive engram inputs."""
         from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
@@ -2787,8 +2232,8 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         return EngramModelState
 
     @property
-    def uses_hixl_engram(self) -> bool:
-        return self.model._engram_remote_reader is not None
+    def hixl_engram(self) -> HixlEngram | None:
+        return self.model.hixl_engram
 
     def forward(
         self,
@@ -2796,41 +2241,16 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         positions,
         intermediate_tensors=None,
         inputs_embeds=None,
-        engram_lookups=None,
-        engram_mask=None,
-        engram_pending=None,
-        engram_graph_events=False,
         lookback_token_ids=None,
-        engram_mask_ready_event=None,
-        engram_query_start_loc=None,
-        engram_valid_token_count=None,
-        engram_pcp=None,
     ):
         if self.use_flashmla:
             self.model.shared_attention_state.begin_flashmla_forward()
-        if engram_query_start_loc is not None:
-            with self.model.forward_engram(
-                input_ids, positions, lookback_token_ids, engram_query_start_loc, engram_valid_token_count, engram_pcp
-            ) as engram_inputs:
-                return self.model(
-                    input_ids,
-                    positions,
-                    intermediate_tensors,
-                    inputs_embeds,
-                    lookback_token_ids=lookback_token_ids,
-                    **engram_inputs,
-                )
         return self.model(
             input_ids,
             positions,
             intermediate_tensors,
             inputs_embeds,
-            engram_lookups=engram_lookups,
-            engram_mask=engram_mask,
-            engram_pending=engram_pending,
-            engram_graph_events=engram_graph_events,
             lookback_token_ids=lookback_token_ids,
-            engram_mask_ready_event=engram_mask_ready_event,
         )
 
     @property
@@ -3154,10 +2574,3 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
 
             prepare_flashmla_input_projections(self.model.layers)
         return loaded_params
-
-    @property
-    def engram_cache_layer_name(self) -> str | None:
-        if not self.model.has_engram:
-            return None
-        layer_id = self.model.local_engram_layer_ids[0]
-        return self.model.layers[layer_id].self_attn.dsa_attn.swa_cache_layer.prefix

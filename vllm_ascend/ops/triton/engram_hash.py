@@ -16,6 +16,7 @@ def _engram_req_index_kernel(
 ):
     """Map each token to the request row whose chunk contains it.
 
+    TODO(#29391): Fold the search back into the hash once bishengir can compile both.
     Split out of ``_hash_ids_kernel``: the Ascend bishengir backend aborts on
     the per-token search when it shares a kernel with the hash body
     ("LLVM ERROR: The buffer memory has been released"), while both halves
@@ -36,43 +37,26 @@ def _engram_req_index_kernel(
     tl.store(req_ids + token, tl.minimum(lo, num_query_rows - 1), mask=valid)
 
 
-@triton.jit(
-    do_not_specialize=[
-        "num_tokens",
-        "num_slots",
-        "num_table_rows",
-        "max_blocks",
-        "image_token_id",
-        "image_pad_token_id",
-    ]
-)
+@triton.jit(do_not_specialize=["num_tokens"])
 def _hash_ids_kernel(
     input_ids,
     token_map,
     dead_mask,
     positions,
-    block_table,
     query_start_loc,
     req_ids,
     multipliers,
     primes,
     offsets,
-    cache,
     lookback_token_ids,
     lookback_dead_mask,
     output,
     num_tokens,
-    num_slots,
     pad_id,
     input_stride,
     mask_stride,
     position_stride,
-    table_stride,
-    table_col_stride,
     query_stride,
-    num_table_rows,
-    max_blocks,
-    cache_block_size,
     MAX_NGRAM: tl.constexpr,
     num_heads,
     BLOCK_T: tl.constexpr,
@@ -83,12 +67,11 @@ def _hash_ids_kernel(
     lookback_col_stride,
     lookback_mask_row_stride,
     lookback_mask_col_stride,
-    valid_token_count_ptr=None,
+    is_padding_ptr=None,
     mask_out=None,
-    image_token_id=-1,
-    image_pad_token_id=-1,
+    IMAGE_TOKEN_ID: tl.constexpr = -1,
     FUSED_DEAD_MASK: tl.constexpr = False,
-    HAS_VALID_COUNT: tl.constexpr = False,
+    HAS_PADDING: tl.constexpr = False,
     WRITE_MASK: tl.constexpr = False,
     BLOCKED_MASK: tl.constexpr = False,
     LAYER_FIRST: tl.constexpr = False,
@@ -97,9 +80,8 @@ def _hash_ids_kernel(
     layer = tl.program_id(1)
     num_layers = tl.num_programs(1)
     valid = token < num_tokens
-    if HAS_VALID_COUNT:
-        valid_count = tl.load(valid_token_count_ptr)
-        token_valid = valid & (token < valid_count)
+    if HAS_PADDING:
+        token_valid = valid & ~tl.load(is_padding_ptr + token, valid, other=True)
     else:
         token_valid = valid
     # The request search lives in _engram_req_index_kernel (see its docstring).
@@ -109,7 +91,7 @@ def _hash_ids_kernel(
     chunk_start = tl.load(positions + chunk_idx * position_stride)
     position = tl.load(positions + token * position_stride, valid, other=0).to(tl.int64)
     head = tl.arange(0, BLOCK_H)
-    blocked = ~token_valid if HAS_VALID_COUNT else tl.full((BLOCK_T,), False, tl.int1)
+    blocked = ~token_valid
     rolling = tl.full((BLOCK_T,), 0, tl.int64)
     for shift in tl.static_range(MAX_NGRAM):
         lookback = position - shift
@@ -117,12 +99,11 @@ def _hash_ids_kernel(
         batch_idx = tl.maximum(token - shift, 0)
         batch_token = tl.load(input_ids + batch_idx * input_stride, token_valid & in_batch, other=0)
         if FUSED_DEAD_MASK:
-            batch_dead = (batch_token == image_token_id) | (batch_token == image_pad_token_id)
-            batch_source = tl.load(token_map + batch_token, token_valid & in_batch & ~batch_dead, other=dead_id)
+            batch_dead = batch_token == IMAGE_TOKEN_ID
         else:
-            batch_source = tl.load(token_map + batch_token, valid & in_batch, other=0)
             batch_dead = tl.load(dead_mask + batch_idx * mask_stride, valid & in_batch, other=False)
-        batch_source = tl.where(batch_dead, dead_id, batch_source)
+        live = token_valid & in_batch & ~batch_dead
+        batch_source = tl.load(token_map + tl.where(live, batch_token, 0), live, other=dead_id)
         if WRITE_MASK and shift == 0:
             if layer == 0:
                 active = token_valid & ~batch_dead
@@ -138,34 +119,17 @@ def _hash_ids_kernel(
         )
         known = in_window & (window_token >= 0)
         if FUSED_DEAD_MASK:
-            window_dead = (window_token == image_token_id) | (window_token == image_pad_token_id)
-            window_source = tl.load(token_map + window_token, known & ~window_dead, other=dead_id)
+            window_dead = window_token == IMAGE_TOKEN_ID
         else:
-            window_source = tl.load(token_map + window_token, known, other=0)
             window_dead = tl.load(
                 lookback_dead_mask + req * lookback_mask_row_stride + col * lookback_mask_col_stride,
                 known,
                 other=False,
             )
-        window_source = tl.where(window_dead, dead_id, window_source)
+        live = known & ~window_dead
+        window_source = tl.load(token_map + tl.where(live, window_token, 0), live, other=dead_id)
 
-        if cache is not None:
-            clamped = tl.minimum(tl.maximum(lookback, 0), max_blocks * cache_block_size - 1)
-            block_row = tl.minimum(req, num_table_rows - 1)
-            needs_cache = token_valid & ~in_batch & ~known
-            block = tl.load(
-                block_table + block_row * table_stride + (clamped // cache_block_size) * table_col_stride,
-                needs_cache,
-                other=0,
-            ).to(tl.int64)
-            slot = tl.minimum(
-                tl.maximum(block * cache_block_size + clamped % cache_block_size, 0),
-                num_slots - 1,
-            )
-            fallback = tl.load(cache + slot, needs_cache, other=0)
-        else:
-            fallback = tl.full((BLOCK_T,), pad_id, tl.int32)
-        source = tl.where(in_batch, batch_source, tl.where(known, window_source, fallback)).to(tl.int64)
+        source = tl.where(in_batch, batch_source, tl.where(known, window_source, pad_id)).to(tl.int64)
         blocked |= (lookback < 0) | (source == dead_id)
         value = tl.where(blocked, pad_id, source)
         multiplier = tl.load(multipliers + layer * MAX_NGRAM + shift)

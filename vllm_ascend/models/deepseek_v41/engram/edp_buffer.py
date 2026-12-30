@@ -9,6 +9,7 @@ from collections.abc import Sequence
 
 import torch
 import torch.distributed as dist
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed.parallel_state import get_engram_dp_group, in_the_same_node_as
 from vllm.logger import logger
 
@@ -340,6 +341,51 @@ class EngramEpdBuffer:
             dist.all_gather_into_tensor(all_scales, local, group=self.group.device_group)
             packed_scales.append(all_scales.view(torch.int16).contiguous())
         return packed_scales
+
+    def init_staging(self, device, *, packed: bool, overlap: bool) -> None:
+        self.packed = packed
+        self.slots = {table.layer_hash_index: i for i, table in enumerate(self.tables)}
+        self.stream = torch.npu.Stream(device=device) if overlap else None
+        if overlap:
+            self.done = torch.npu.Event()
+            self.rows = [
+                allocate_mxfp8_lookup(self.max_tokens, self.num_heads, self.hidden, device)
+                if packed
+                else torch.empty(self.max_tokens, self.num_heads, self.hidden, dtype=torch.bfloat16, device=device)
+                for _ in self.tables
+            ]
+
+    def prepare_embeddings(self, indices: torch.Tensor) -> None:
+        if self.stream is None:
+            # The consumer reads the DeepEP receive views on the same stream.
+            self.rows = self.fetch(indices, direct_packed=self.packed)
+        else:
+            self._start_prefetch(indices)
+
+    @eager_break_during_capture
+    def _start_prefetch(self, indices: torch.Tensor) -> None:
+        self.stream.wait_stream(torch.npu.current_stream())
+        indices.record_stream(self.stream)
+        with torch.npu.stream(self.stream):
+            n = indices.shape[1]
+            if self.packed:
+                self.fetch(indices, packed_outputs=self.rows, output_tokens=n)
+            else:
+                for dest, src in zip(self.rows, self.fetch(indices), strict=True):
+                    dest[:n].copy_(src)
+            self.done.record(self.stream)
+
+    @eager_break_during_capture
+    def _finish_prefetch(self) -> None:
+        torch.npu.current_stream().wait_event(self.done)
+
+    def embed(self, layer_hash_index: int, num_tokens: int):
+        if self.stream is not None:
+            self._finish_prefetch()
+        rows = self.rows[self.slots[layer_hash_index]]
+        if self.packed:
+            return rows[0][:num_tokens], rows[1][:num_tokens]
+        return rows[:num_tokens].flatten(1)
 
     def fetch(self, indices: torch.Tensor, *, packed_outputs=None, output_tokens=None, direct_packed: bool = False):
         """Fetch both tables, publishing native FP8 rows when their WKV accepts this format."""

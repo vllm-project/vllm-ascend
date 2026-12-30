@@ -419,42 +419,6 @@ class AscendModelState(DefaultModelState):
         if self._offload_request_states is not None:
             self._offload_request_states.remove_request(req_id)
 
-    def _get_engram_device_inputs(self, input_batch: AscendInputBatch) -> dict[str, torch.Tensor]:
-        """Device request coordinates for upstream NgramHashState."""
-        layer_name = getattr(self.model, "engram_cache_layer_name", None)
-        kv_cache_config = getattr(self, "kv_cache_config", None)
-        if layer_name is None or kv_cache_config is None:
-            return {}
-        if getattr(input_batch, "is_dummy", False) or self.kvpp_is_dummy_run:
-            return {}
-        group_id = next(
-            (
-                group_id
-                for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
-                if layer_name in group.layer_names
-            ),
-            None,
-        )
-        if group_id is None:
-            return {}
-        block_tables: tuple[torch.Tensor, ...] | None
-        slot_mappings: torch.Tensor | None
-        if self.pcp_context is not None:
-            batch = self.pcp_context.global_batch
-            block_tables = self.pcp_context.global_block_tables
-            slot_mappings = self.pcp_context.global_slot_mappings
-        else:
-            batch = input_batch
-            block_tables = getattr(self, "block_tables", None)
-            slot_mappings = getattr(self, "slot_mappings", None)
-        if block_tables is None or slot_mappings is None or group_id >= len(block_tables):
-            return {}
-        return {
-            "query_start_loc": batch.query_start_loc,
-            "slot_mapping": slot_mappings[group_id],
-            "block_table": block_tables[group_id][: batch.num_reqs],
-        }
-
     def dummy_inputs_embeds(self, num_tokens: int, input_ids: torch.Tensor | None = None) -> torch.Tensor:
         if input_ids is not None:
             return super().dummy_inputs_embeds(num_tokens, input_ids)
@@ -515,35 +479,6 @@ class AscendModelState(DefaultModelState):
         super().preprocess_state(input_batch, block_tables, kv_cache_config, num_computed_tokens)
         # Real-batch row order and padding are final before eager/full replay.
         expert_offload.prepare_inputs(self.model, input_batch)
-
-    def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
-        model_inputs = super().prepare_inputs(input_batch, req_states)
-        model_inputs.update(self.prepare_engram_inputs(input_batch, req_states))
-        return model_inputs
-
-    def prepare_engram_inputs(self, input_batch, req_states) -> dict[str, Any]:
-        """Model-specific history providers override this single preparation hook."""
-        prepare_engram_inputs = getattr(self.model, "prepare_engram_inputs", None)
-        if prepare_engram_inputs is None:
-            return {}
-        num_tokens = input_batch.num_tokens_after_padding
-        return prepare_engram_inputs(
-            input_batch.input_ids[:num_tokens],
-            input_batch.positions[:num_tokens],
-            num_tokens,
-            **self._get_engram_device_inputs(input_batch),
-        )
-
-    def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
-        model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
-        model_inputs.update(self.prepare_engram_dummy_inputs(num_reqs, num_tokens))
-        return model_inputs
-
-    def prepare_engram_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
-        prepare_engram_graph_inputs = getattr(self.model, "prepare_engram_graph_inputs", None)
-        if prepare_engram_graph_inputs is not None:
-            return prepare_engram_graph_inputs(num_tokens)
-        return {}
 
     def with_idle_dp_attn_metadata(
         self, metadata: ModelSpecificAttnMetadata | None = None
@@ -733,7 +668,6 @@ class AscendModelState(DefaultModelState):
         # Retain this forward's inputs for UpdatableGraph task resolution.
         self.block_tables = block_tables
         self.slot_mappings = slot_mappings
-        self.kv_cache_config = kv_cache_config
         self.pcp_context = pcp_context
         build_metadata: Callable[..., Any] = build_attn_metadata
         if self.device_metadata is not None:

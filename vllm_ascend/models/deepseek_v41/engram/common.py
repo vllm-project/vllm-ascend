@@ -106,15 +106,6 @@ def engram_enabled(text_config) -> bool:
     return bool(getattr(text_config, "engram_layer_ids", None))
 
 
-def valid_engram_token_mask(
-    input_ids: torch.Tensor,
-    image_token_id: int,
-    image_pad_token_id: int,
-) -> torch.Tensor:
-    """Exclude the complete V4.1 image region from n-gram history."""
-    return (input_ids != image_token_id) & (input_ids != image_pad_token_id)
-
-
 def engram_gate(
     hidden: torch.Tensor,
     key: torch.Tensor,

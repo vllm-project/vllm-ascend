@@ -1,6 +1,7 @@
 # ruff: noqa: E402
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -32,7 +33,6 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 
 from vllm_ascend.models.deepseek_v41.engram.common import (
     engram_enabled,
-    valid_engram_token_mask,
 )
 from vllm_ascend.models.deepseek_v41.model import (
     AscendDeepseekV41LLMForCausalLM,
@@ -124,17 +124,15 @@ def test_v41_processor_emits_types_without_v4_perm():
     assert "perm" not in result
 
 
-def test_v41_image_and_alignment_pad_are_dead_to_engram():
-    # vLLM main (#56554) removed the alignment pad; only the image sentinel
-    # is dead to engram.
-    token_ids = torch.tensor([17, IMAGE_SENTINEL_BASE_ID, 18])
-    expected = torch.tensor([True, False, True])
+def test_v41_image_is_dead_to_engram():
+    from vllm_ascend.models.deepseek_v41.engram.hash_state import AscendNgramHashState
 
-    torch.testing.assert_close(image_sentinel_mask(token_ids), ~expected)
-    torch.testing.assert_close(
-        valid_engram_token_mask(token_ids, IMAGE_SENTINEL_BASE_ID, IMAGE_SENTINEL_BASE_ID + 1),
-        expected,
-    )
+    token_ids = torch.tensor([17, IMAGE_SENTINEL_BASE_ID, IMAGE_SENTINEL_BASE_ID + 1])
+    history = token_ids.view(1, -1)
+    state = Mock()
+    _, keep = AscendNgramHashState.hash_tokens(state, token_ids, torch.arange(3), torch.tensor([0, 3]), history)
+    torch.testing.assert_close(keep, ~image_sentinel_mask(token_ids))
+    torch.testing.assert_close(state.call_args.args[5], image_sentinel_mask(history))
 
 
 def test_v41_engram_checkpoint_contract_is_unchanged():

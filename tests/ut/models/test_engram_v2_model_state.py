@@ -11,10 +11,14 @@ import torch
 from vllm.compilation import breakable_cudagraph
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.config import CUDAGraphMode
+from vllm.models.deepseek_v41.common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 
 from vllm_ascend import ascend_config
 from vllm_ascend.models.deepseek_v41 import model as model_mod
+from vllm_ascend.models.deepseek_v41.engram import hixl
 from vllm_ascend.models.deepseek_v41.engram import model_state as state_mod
+from vllm_ascend.models.deepseek_v41.engram.hash_state import AscendNgramHashState
+from vllm_ascend.models.deepseek_v41.engram.layer import AscendEngram
 from vllm_ascend.ops.triton import engram_lookback
 
 
@@ -60,6 +64,9 @@ def runtime(monkeypatch):
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, stream: calls.append(("retain", stream.name)))
     monkeypatch.setattr(model_mod, "is_forward_context_available", lambda: context_available[0])
     monkeypatch.setattr(model_mod, "get_forward_context", lambda: context)
+    monkeypatch.setattr(hixl, "get_forward_context", lambda: context)
+    context.attn_metadata = {"swa": SimpleNamespace(query_start_loc=torch.tensor([0, 2, 4]))}
+    context.is_padding = torch.zeros(4, dtype=torch.bool)
     monkeypatch.setattr(
         model_mod, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True, world_size=1)
     )
@@ -70,20 +77,51 @@ def make_model():
     model = object.__new__(model_mod.DeepseekV41Model)
     torch.nn.Module.__init__(model)
     model.has_engram, model.engram_dp_shared_memory = True, True
-    model._engram_overlap_enabled = True
-    model._engram_input_buffers, model._engram_prepare_stream = None, None
-    model._engram_edp_buffer, model._engram_use_packed_wkv = None, False
-    model._engram_capture_stream, model._engram_capture_events = None, None
-    model._engram_graph_events = {}
-    model._engram_max_tokens = 8
+    model.engram_swa_prefix = "swa"
+    model.hixl_engram = None
     model._mtp_hidden_buffer = None
     model.decoder_replay_layers = None
     model.engram_rotation = torch.eye(32)
     model.config = SimpleNamespace(engram_layer_ids=(1, 2), image_token_id=999)
     model.layers = [
-        SimpleNamespace(engram=SimpleNamespace(embed_tokens=SimpleNamespace(n_hash_cols=4, dim=2))) for _ in range(3)
+        SimpleNamespace(engram=Mock(embed_tokens=SimpleNamespace(layer_hash_index=i - 1))) for i in range(3)
     ]
     return model
+
+
+def make_hixl():
+    reader = Mock()
+    reader.copy_hashes.side_effect = lambda ids, *_: ids.numpy()
+    tables = {
+        i: SimpleNamespace(
+            _remote_reader=reader,
+            layer_hash_index=i - 1,
+            n_hash_cols=4,
+            part_n_hash_cols=4,
+            head_start=0,
+            dim=2,
+            tp_size=1,
+            dp_size=1,
+            lookup=Mock(side_effect=lambda ids, rows, **kw: rows.fill_(1)),
+        )
+        for i in (1, 2)
+    }
+    state = Mock()
+    state.hash_tokens.return_value = torch.ones(2, 2, 4, dtype=torch.int32), torch.ones(2, dtype=torch.bool)
+    return hixl.HixlEngram(reader, tables, state, 8, "cpu", True)
+
+
+def make_batch():
+    return SimpleNamespace(
+        num_tokens=2,
+        num_tokens_after_padding=4,
+        input_ids=torch.arange(4),
+        positions=torch.arange(4),
+        num_reqs=1,
+        query_start_loc=torch.tensor([0, 2, 4]),
+        idx_mapping=torch.tensor([0]),
+        is_dummy=False,
+    )
 
 
 @pytest.mark.parametrize("mode", ["supported", "not_implemented", "legacy_host", "legacy_hbm"])
@@ -190,203 +228,91 @@ def test_hbm_engram_rejects_weight_reload_before_consuming_weights(is_checkpoint
 @pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.NONE])
 def test_overlapped_modes_publish_events_on_the_aux_stream(runtime, mode):
     calls, _, aux, _ = runtime
-    model = make_model()
-    model.prepare_engram = Mock()
-
-    def prepare(tokens, positions, lookback, query, slots, blocks, **kwargs):
-        assert torch.npu.current_stream().name == "aux"
-        assert kwargs["output_tokens"] == 4
-        assert slots is None and blocks is None
-
-    model.prepare_engram.side_effect = prepare
-    first = model.prepare_engram_inputs(
-        torch.ones(4, dtype=torch.int32),
-        torch.arange(4),
-        4,
-        torch.full((2, 2), -1, dtype=torch.int32),
-        torch.tensor([0, 4]),
-        cg_mode=mode,
-    )
-    assert model._engram_prepare_stream is aux
-    assert calls.count(("reuse", "main")) == 1
-    assert first["engram_pending"] is not None and first["engram_mask_ready_event"] is not None
-    external = mode == CUDAGraphMode.FULL
-    assert first.get("engram_graph_events", False) is external
-
-    second = model.prepare_engram_inputs(
-        torch.ones(4, dtype=torch.int32),
-        torch.arange(4),
-        4,
-        torch.full((2, 2), -1, dtype=torch.int32),
-        torch.tensor([0, 4]),
-        cg_mode=mode,
-    )
-    assert (first["engram_pending"] is second["engram_pending"]) == external
-    assert (first["engram_mask_ready_event"] is second["engram_mask_ready_event"]) == external
-    assert first["engram_lookups"] is second["engram_lookups"]
+    backend = make_hixl()
+    backend.prepare(make_batch(), None, mode, dummy=False)
+    events = backend.graph_events[4] if mode == CUDAGraphMode.FULL else backend.eager_events
+    assert backend.stream is aux
+    assert ("reuse", "main") in calls and ("retain", "aux") in calls
+    assert [call for call in calls if call[0] == "record"] == [("record", event, "aux") for event in events.values()]
+    assert backend.mask[:4].tolist() == [True, True, False, False]
+    for rows in backend.rows.values():
+        assert rows[:2].all() and not rows[2:4].any()
 
 
 @pytest.mark.parametrize("mode", [CUDAGraphMode.PIECEWISE, None])
 def test_non_overlappable_modes_stay_synchronous(runtime, mode):
-    calls, _, _, _ = runtime
-    model = make_model()
-    model.prepare_engram = Mock(return_value=None)
-
-    def prepare(tokens, positions, lookback, query, slots, blocks, **kwargs):
-        assert torch.npu.current_stream().name == "main"
-        assert kwargs["ready_events"] is None and kwargs["mask_ready_event"] is None
-
-    model.prepare_engram.side_effect = prepare
-    result = model.prepare_engram_inputs(
-        torch.ones(4, dtype=torch.int32),
-        torch.arange(4),
-        4,
-        torch.full((2, 2), -1, dtype=torch.int32),
-        torch.tensor([0, 4]),
-        cg_mode=mode,
-    )
-    assert model._engram_prepare_stream is None
-    assert "engram_pending" not in result and "engram_mask_ready_event" not in result
-    assert "engram_graph_events" not in result
+    backend = make_hixl()
+    backend.prepare(make_batch(), None, mode, dummy=False)
+    assert runtime[0] == []
+    assert backend.rows[1][:2].all()
 
 
 def test_dummy_steps_zero_buffers_and_skip_hashing(runtime):
-    calls, _, _, _ = runtime
-    model = make_model()
-    model.engram_hash = Mock()
-    model.engram_hash.use_slot_cache = False
-    model.engram_hash.ensure_cache.return_value = True
-    binding = model.prime_engram_v2_graph_inputs(4)
-    for tensor in (*binding["engram_lookups"].values(), binding["engram_mask"]):
-        tensor.fill_(7)
-    calls.clear()
-    result = model.prepare_engram_inputs(
-        torch.ones(4, dtype=torch.int32),
-        torch.arange(4),
-        4,
-        torch.full((2, 2), -1, dtype=torch.int32),
-        torch.tensor([0, 4]),
-        cg_mode=CUDAGraphMode.FULL,
-        force_dummy=True,
-    )
-    model.engram_hash.assert_not_called()
-    for tensor in (*result["engram_lookups"].values(), result["engram_mask"]):
-        assert not tensor[:4].any()
-    # publish_mask records the mask first, then each layer's rows land.
-    assert calls == [("reuse", "main")] + [("retain", "aux")] * 3 + [
-        ("record", result["engram_mask_ready_event"], "aux"),
-    ] + [("record", event, "aux") for event in result["engram_pending"].values()]
+    backend = make_hixl()
+    backend.mask.fill_(True)
+    backend.rows[1].fill_(9)
+    backend.prepare(make_batch(), None, CUDAGraphMode.FULL, dummy=True)
+    backend.hash_state.hash_tokens.assert_not_called()
+    backend.reader.copy_hashes.assert_not_called()
+    assert not backend.mask[:4].any() and backend.mask[4:].all()
+    assert not backend.rows[1][:4].any() and backend.rows[1][4:].eq(9).all()
 
 
 def test_capacity_is_checked_before_submission(runtime):
-    calls, _, _, _ = runtime
-    model = make_model()
-    model.prepare_engram = Mock()
+    backend = make_hixl()
+    batch = make_batch()
+    batch.num_tokens_after_padding = 9
     with pytest.raises(ValueError, match="capacity"):
-        model.prepare_engram_inputs(
-            torch.arange(9),
-            torch.arange(9),
-            9,
-            torch.full((2, 2), -1, dtype=torch.int32),
-            torch.tensor([0, 9]),
-            cg_mode=CUDAGraphMode.FULL,
-        )
-    model.prepare_engram.assert_not_called()
+        backend.prepare(batch, None, CUDAGraphMode.FULL, dummy=False)
+    assert runtime[0] == []
 
 
 def test_failed_producer_resets_primed_bucket_events(runtime):
-    calls, _, _, _ = runtime
-    model = make_model()
-    binding = model.prime_engram_v2_graph_inputs(4)
-    calls.clear()
-    model.prepare_engram = Mock(side_effect=RuntimeError("lookup failed"))
-    with pytest.raises(RuntimeError, match="lookup failed"):
-        model.prepare_engram_inputs(
-            torch.ones(4, dtype=torch.int32),
-            torch.arange(4),
-            4,
-            torch.full((2, 2), -1, dtype=torch.int32),
-            torch.tensor([0, 4]),
-            cg_mode=CUDAGraphMode.FULL,
-        )
-    join = calls.index(("join", "aux"))
-    assert calls[join + 1 :] == [
-        ("reset", event, "main") for event in (binding["engram_mask_ready_event"], *binding["engram_pending"].values())
-    ]
+    calls = runtime[0]
+    backend = make_hixl()
+    backend.prime(4)
+    backend.tables[2].lookup.side_effect = RuntimeError("producer")
+    with pytest.raises(RuntimeError, match="producer"):
+        backend.prepare(make_batch(), None, CUDAGraphMode.FULL, dummy=False)
+    assert calls[-3:] == [("join", "aux"), *(("reset", event, "main") for event in backend.graph_events[4].values())]
 
 
-def test_prime_registers_and_seeds_one_event_pair_per_bucket(runtime):
-    calls, _, _, _ = runtime
-    model = make_model()
-    first = model.prime_engram_v2_graph_inputs(4)
-    seeded = len(calls)
-    replay = model.prime_engram_v2_graph_inputs(4)
-    assert len(calls) == seeded * 2
-    other = model.prime_engram_v2_graph_inputs(8)
-    assert first["engram_pending"] is replay["engram_pending"]
-    assert first["engram_mask_ready_event"] is replay["engram_mask_ready_event"]
-    assert other["engram_mask_ready_event"] is not first["engram_mask_ready_event"]
-    assert first["engram_lookups"] is other["engram_lookups"]
+def test_prime_registers_and_seeds_one_event_per_layer_and_bucket(runtime):
+    calls = runtime[0]
+    backend = make_hixl()
+    backend.prime(4)
+    events = backend.graph_events[4]
+    assert calls == [("record", event, "main") for event in events.values()]
+    backend.prime(4)
+    backend.prime(8)
+    assert backend.graph_events[4] is events
+    assert events[1] is not backend.graph_events[8][1]
 
 
 def test_retire_resets_all_captured_events(runtime):
-    calls, context, aux, context_available = runtime
-    model = make_model()
-    model._engram_prepare_stream = aux
-    context.cudagraph_runtime_mode = CUDAGraphMode.FULL
-    context_available[0] = True
-    v1 = model.prepare_engram_graph_inputs(4)
-    context_available[0] = False
-    v2 = model.prime_engram_v2_graph_inputs(4)
+    calls = runtime[0]
+    backend = make_hixl()
+    backend.prime(4)
+    backend.prime(8)
     calls.clear()
-    model.retire_engram_lookups(reset_events=True)
-    expected = [
-        event
-        for binding in (v1, v2)
-        for event in (binding["engram_mask_ready_event"], *binding["engram_pending"].values())
+    backend.finish(failed=False)
+    assert calls == [("join", "aux")]
+    backend.finish(failed=True)
+    assert calls[2:] == [
+        ("reset", event, "main") for bucket in backend.graph_events.values() for event in bucket.values()
     ]
-    assert calls == [("join", "aux")] + [("reset", event, "main") for event in expected]
 
 
-@pytest.mark.parametrize("mode,waits", [(CUDAGraphMode.FULL, True), (CUDAGraphMode.NONE, False)])
-def test_forward_only_waits_external_events_on_full_runs(runtime, monkeypatch, mode, waits):
-    calls, context, _, context_available = runtime
+@pytest.mark.parametrize("mode,waits", [(CUDAGraphMode.FULL, True), (CUDAGraphMode.PIECEWISE, False)])
+def test_forward_only_waits_external_events_on_full_runs(runtime, mode, waits):
+    calls, context, _, _ = runtime
+    backend = make_hixl()
+    backend.prime(4)
     context.cudagraph_runtime_mode = mode
-    context_available[0] = True
-    model = make_model()
-    model.use_sequence_parallel, model.engram_rotated = False, False
-    model.hc_mult, model.aux_hidden_state_layers = 1, ()
-    model.shared_attention_state = SimpleNamespace(reset=lambda: None)
-    model.norm = lambda values: values
-    binding = model.prime_engram_v2_graph_inputs(4)
-    events = {layer: torch.npu.Event() for layer in (1, 2)}
-
-    class Layer:
-        def __init__(self, layer):
-            self.layer_idx = layer
-            self.engram = lambda hidden, *args: hidden
-
-        def __call__(self, positions, hidden, pre_mix, *args, **kwargs):
-            return hidden, pre_mix
-
-        def hc_collapse(self, hidden, pre_mix):
-            return hidden[:, 0]
-
-    model.layers = [Layer(1), Layer(2)]
-    model.start_layer, model.end_layer = 0, len(model.layers)
-    model.forward(
-        torch.arange(4),
-        torch.arange(4),
-        None,
-        inputs_embeds=torch.ones(4, 8),
-        engram_lookups=binding["engram_lookups"],
-        engram_mask=binding["engram_mask"],
-        engram_pending=events,
-        engram_graph_events=True,
-        engram_mask_ready_event=binding["engram_mask_ready_event"],
-    )
-    wait_names = [call for call in calls if call[0] in ("wait", "wait_event")]
-    assert bool(wait_names) is waits
+    calls.clear()
+    backend.embed(1, 4)
+    event = backend.graph_events[4][1]
+    assert calls == ([("wait", event, "main"), ("reset", event, "main")] if waits else [])
 
 
 def make_state(model, monkeypatch):
@@ -408,233 +334,82 @@ def make_state(model, monkeypatch):
 
 
 def test_state_gathers_lookback_before_hixl_lookup(runtime, monkeypatch):
-    calls, _, _, _ = runtime
     model = make_model()
+    model.hixl_engram = make_hixl()
     state = make_state(model, monkeypatch)
-    window = state.lookback_token_ids
-    window.fill_(-5)
+    step = make_batch()
+    reqs = SimpleNamespace(all_token_ids=SimpleNamespace(gpu=torch.arange(32).view(4, 8)))
 
-    def gather(lookback, idx_mapping, num_computed, all_token_ids, stride, num_reqs, **kwargs):
+    def gather(window, mapping, query, positions, *args, **kwargs):
         assert torch.npu.current_stream().name == "main"
-        lookback.fill_(3)
-        assert num_reqs == 2
+        assert query is step.query_start_loc and positions is step.positions
+        window.fill_(3)
 
-    engram_lookback._gather_lookback_kernel.__getitem__.side_effect = lambda grid: gather
-    input_batch = SimpleNamespace(
-        input_ids=torch.ones(4, dtype=torch.int32),
-        positions=torch.arange(4),
-        num_tokens=4,
-        num_reqs=2,
-        num_tokens_after_padding=4,
-        idx_mapping=torch.tensor([0, 1], dtype=torch.int32),
-        query_start_loc=torch.tensor([0, 2, 4]),
-        is_dummy=False,
-    )
-    req_states = SimpleNamespace(
-        all_token_ids=SimpleNamespace(gpu=torch.zeros(4, 8, dtype=torch.int32)),
-        num_computed_tokens=SimpleNamespace(gpu=torch.tensor([2, 4, 0, 0], dtype=torch.int32)),
-    )
-    model.prepare_engram_inputs = Mock(return_value={"engram_lookups": {"l": "buf"}})
-    result = state.prepare_inputs(input_batch, req_states)
-    assert result["engram_lookups"] == {"l": "buf"}
-    model.prepare_engram_inputs.assert_called_once()
-    assert window[0].tolist() == [3, 3]
-    assert result["lookback_token_ids"] is window
-    _, kwargs = model.prepare_engram_inputs.call_args
-    assert kwargs["input_ids"].tolist() == input_batch.input_ids.tolist()
-    assert kwargs["padded_tokens"] == 4 and kwargs["lookback_token_ids"] is window
-    assert kwargs["query_start_loc"].tolist() == input_batch.query_start_loc.tolist()
-    assert kwargs["cg_mode"] == CUDAGraphMode.FULL and kwargs["force_dummy"] is False
-    assert kwargs["token_indices"] is None
+    engram_lookback._gather_lookback_kernel.__getitem__.return_value = gather
+    assert state.prepare_inputs(step, reqs) == {}
+    args = model.hixl_engram.hash_state.hash_tokens.call_args.args
+    assert args[3] is state.lookback_token_ids and args[3].eq(3).all()
+    assert args[2].tolist() == [0, 2]
+    assert model.hixl_engram.mask[:4].tolist() == [True, True, False, False]
 
 
 def test_state_dummy_capture_primes_and_refills_window(runtime, monkeypatch):
     model = make_model()
+    model.hixl_engram = make_hixl()
     state = make_state(model, monkeypatch)
-    model.prime_engram_v2_graph_inputs = Mock(return_value={"engram_lookups": {}, "engram_mask": "mask"})
-    model.prepare_engram_graph_inputs = Mock(side_effect=AssertionError("duplicate parent preparation"))
-    state.lookback_token_ids.fill_(3)
-    result = state.prepare_dummy_inputs(2, 4)
-    assert (state.lookback_token_ids == -1).all()
-    assert result["lookback_token_ids"] is state.lookback_token_ids
-    model.prime_engram_v2_graph_inputs.assert_called_once_with(4)
-    assert result["engram_mask"] == "mask"
+    state.lookback_token_ids.fill_(42)
+    assert state.prepare_dummy_inputs(2, 4) == {}
+    assert 4 in model.hixl_engram.graph_events
+    assert state.lookback_token_ids.eq(-1).all()
 
 
 def test_state_without_engram_window_is_passthrough(runtime, monkeypatch):
-    model = make_model()
-    state = make_state(model, monkeypatch)
+    state = make_state(make_model(), monkeypatch)
     state.lookback_token_ids = None
-    assert state.prepare_inputs(SimpleNamespace(), SimpleNamespace()) == {}
-    assert state.prepare_dummy_inputs(1, 1) == {}
+    assert state.prepare_inputs(None, None) == {}
+    assert state.prepare_dummy_inputs(1, 2) == {}
 
 
 @pytest.mark.parametrize("dummy", [False, True])
 @pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
-def test_graph_producer_stages_fixed_coordinates_without_external_submission(runtime, monkeypatch, dummy, mode):
-    model = make_model()
-    state = make_state(model, monkeypatch)
+def test_graph_producer_reuses_only_history(runtime, monkeypatch, dummy, mode):
+    state = make_state(make_model(), monkeypatch)
     state._cg_mode = mode
-    query = torch.full((5,), -99, dtype=torch.int32)
-    valid = torch.tensor([-99], dtype=torch.int32)
-    state._engram_graph_inputs = dict(engram_query_start_loc=query, engram_valid_token_count=valid)
-    model.prepare_engram_inputs = Mock(side_effect=AssertionError("graph-external producer"))
-    model.prime_engram_v2_graph_inputs = Mock(side_effect=AssertionError("external event"))
-    batch = SimpleNamespace(
-        input_ids=torch.arange(4),
-        positions=torch.arange(4),
-        idx_mapping=torch.tensor([2, 0]),
-        num_reqs=2,
-        num_tokens=3,
-        num_tokens_after_padding=4,
-        is_dummy=dummy,
-        query_start_loc=torch.tensor([0, 2, 3, 4]),  # final entry is FIA padding
-    )
-    req_states = SimpleNamespace(
-        all_token_ids=SimpleNamespace(gpu=torch.zeros(4, 8)), num_computed_tokens=SimpleNamespace(gpu=torch.zeros(4))
-    )
-    result = state.prepare_engram_inputs(batch, req_states)
-    assert result["engram_query_start_loc"] is query
-    assert query.tolist() == ([0] * 5 if dummy else [0, 2, 3, 3, 3])
-    assert valid.tolist() == ([0] if dummy else [3])
-    captured = state.prepare_engram_dummy_inputs(4, 8)
-    assert captured["engram_query_start_loc"] is query
-    assert captured["engram_valid_token_count"] is valid
-    assert query.tolist() == [0] * 5 and valid.tolist() == [0]
-    assert (state.lookback_token_ids == -1).all()
+    captured = state.prepare_dummy_inputs(2, 4)
+    step = make_batch()
+    step.is_dummy = dummy
+    reqs = SimpleNamespace(all_token_ids=SimpleNamespace(gpu=torch.arange(32).view(4, 8)))
+    inputs = state.prepare_inputs(step, reqs)
+    assert set(inputs) == {"lookback_token_ids"}
+    assert inputs["lookback_token_ids"] is captured["lookback_token_ids"]
+    assert not runtime[0]
 
 
-def test_eager_state_passes_coordinates_to_model_forward(runtime, monkeypatch):
-    model = make_model()
-    state = make_state(model, monkeypatch)
-    state._engram_graph_inputs = {
-        "engram_query_start_loc": torch.zeros(5, dtype=torch.int32),
-        "engram_valid_token_count": torch.zeros(1, dtype=torch.int32),
-    }
-    state._cg_mode = CUDAGraphMode.NONE
-    model.prepare_engram_inputs = Mock(return_value={"legacy": True})
-    batch = SimpleNamespace(
-        input_ids=torch.arange(2),
-        positions=torch.arange(2),
-        idx_mapping=torch.tensor([0]),
-        num_tokens=2,
-        num_reqs=1,
-        num_tokens_after_padding=2,
-        query_start_loc=torch.tensor([0, 2]),
-        is_dummy=False,
-    )
-    req_states = SimpleNamespace(
-        all_token_ids=SimpleNamespace(gpu=torch.zeros(4, 8)), num_computed_tokens=SimpleNamespace(gpu=torch.zeros(4))
-    )
-    result = state.prepare_engram_inputs(batch, req_states)
-    assert result["engram_query_start_loc"].tolist() == [0, 2, 2, 2, 2]
-    assert result["engram_valid_token_count"].item() == 2
-    model.prepare_engram_inputs.assert_not_called()
-
-
-@pytest.mark.parametrize("overlap", [False, True])
 @pytest.mark.parametrize("indices", [[0, 1, 8, 9], []])
-def test_pcp_global_history_feeds_local_padded_lookup_buffers(runtime, monkeypatch, overlap, indices):
-    calls, _, _, context_available = runtime
-    model = make_model()
-    model._engram_overlap_enabled = overlap
-    model.engram_hash = Mock(use_slot_cache=False, lookback_depth=2)
-    model.engram_hash.ensure_cache.return_value = True
-    model._engram_max_tokens = 8
-    state = make_state(model, monkeypatch)
-    state._cg_mode = CUDAGraphMode.NONE
-    history = torch.arange(32, dtype=torch.int32).reshape(4, 8)
-    req_states = SimpleNamespace(
-        all_token_ids=SimpleNamespace(gpu=history),
-        num_computed_tokens=SimpleNamespace(gpu=torch.tensor([3, 0, 5, 0])),
-    )
-    global_batch = SimpleNamespace(
-        input_ids=torch.tensor([10, 999, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]),
-        positions=torch.tensor([5, 6, 7, 8, 9, 10, 11, 12, 3, 4, 5, 6]),
-        idx_mapping=torch.tensor([2, 0]),
-        query_start_loc=torch.tensor([0, 8, 12]),
-        num_tokens=12,
-        num_reqs=2,
-    )
-    token_indices = torch.tensor(indices, dtype=torch.int64)
-    state.pcp_context = SimpleNamespace(global_batch=global_batch, local_token_indices=token_indices)
-    state._engram_graph_inputs = {
-        "engram_query_start_loc": torch.zeros(5, dtype=torch.int32),
-        "engram_valid_token_count": torch.zeros(1, dtype=torch.int32),
-    }
-    state.pcp_manager = SimpleNamespace(
-        pcp_world_size=2,
-        global_input_buffers=SimpleNamespace(
-            input_ids=global_batch.input_ids, positions=global_batch.positions, max_num_tokens=12
-        ),
-    )
-    local_batch = SimpleNamespace(
-        num_tokens_after_padding=6,
-        is_dummy=False,
-    )
-
-    def gather(window, mapping, computed, tokens, stride, num_reqs, **kwargs):
-        assert num_reqs == 2
-        window.fill_(-1)
-        for row, req in enumerate(mapping):
-            cursor = int(computed[req])
-            window[row].copy_(tokens[req, cursor - 2 : cursor].flip(0))
-
-    engram_lookback._gather_lookback_kernel.__getitem__.side_effect = lambda grid: gather
-    hashes = torch.arange(12 * 2 * 4).reshape(12, 2, 4)
-
-    def hash_ids(tokens, positions, query, dead, lookback, *args):
-        torch.testing.assert_close(tokens, global_batch.input_ids)
-        torch.testing.assert_close(query[:3], global_batch.query_start_loc.to(torch.int32))
-        torch.testing.assert_close(lookback[:2], torch.tensor([[20, 19], [2, 1]], dtype=torch.int32))
-        calls.append(("global_hash",))
-        return hashes
-
-    model.engram_hash.side_effect = hash_ids
-    monkeypatch.setattr(model_mod, "gather_engram_hashes", lambda ids, **kwargs: ids)
-    for slot, layer in enumerate((1, 2)):
-        table = model.layers[layer].engram.embed_tokens
-        table.dp_size, table.tp_size = 1, 1
-        table.lookup = lambda ids, output: output.copy_(ids.clamp_min(0)[:, :, None].expand(-1, -1, 2))
-
-    def forward():
-        inputs = state.prepare_engram_inputs(local_batch, req_states)
-        context_available[0] = True
-        with model.forward_engram(
-            torch.zeros(6, dtype=torch.int32),
-            torch.arange(6),
-            inputs["lookback_token_ids"],
-            inputs["engram_query_start_loc"],
-            inputs["engram_valid_token_count"],
-            inputs["engram_pcp"],
-        ) as result:
-            return result
-
-    result = forward()
-    expected_hashes = hashes.index_select(0, token_indices)
-    for slot, layer in enumerate((1, 2)):
-        rows = result["engram_lookups"][layer]
-        expected = expected_hashes[:, slot, :, None].expand(-1, -1, 2).flatten(1).bfloat16()
-        torch.testing.assert_close(rows[: len(indices)], expected)
-        assert not rows[len(indices) : 6].any()
-    expected_mask = (global_batch.input_ids != 999).index_select(0, token_indices)
-    torch.testing.assert_close(result["engram_mask"][: len(indices)], expected_mask)
-    assert not result["engram_mask"][len(indices) : 6].any()
-    assert calls.count(("global_hash",)) == 1
-    pointers = [tensor.data_ptr() for tensor in result["engram_lookups"].values()]
-    # Verification may roll the device cursor back; the next step must reread it.
-    req_states.num_computed_tokens.gpu[2] = 3
-    model.engram_hash.side_effect = lambda *args: hashes
-    state.finish_execution(failed=False)
-    context_available[0] = False
-    replay = forward()
-    assert state.lookback_token_ids[0].tolist() == [18, 17]
-    assert [tensor.data_ptr() for tensor in replay["engram_lookups"].values()] == pointers
+def test_pcp_history_uses_local_segment_positions(runtime, monkeypatch, indices):
+    state = make_state(make_model(), monkeypatch)
+    step = make_batch()
+    step.num_tokens = len(indices)
+    step.positions = torch.tensor(indices)
+    step.query_start_loc = torch.tensor([0, 2, 4])
+    step.num_reqs = 2
+    step.idx_mapping = torch.tensor([1, 1])
+    reqs = SimpleNamespace(all_token_ids=SimpleNamespace(gpu=torch.arange(32).view(2, 16)))
+    inputs = state.prepare_inputs(step, reqs)
+    launch = engram_lookback._gather_lookback_kernel.__getitem__.return_value
+    if indices:
+        args = launch.call_args.args
+        assert args[1] is step.idx_mapping and args[2] is step.query_start_loc
+        assert args[3][args[2][:-1]].tolist() == [0, 8]
+        assert args[4] is reqs.all_token_ids.gpu
+    else:
+        launch.assert_not_called()
+        assert inputs["lookback_token_ids"].eq(-1).all()
 
 
 @pytest.mark.parametrize("failure", [None, "producer", "consumer"])
 @pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
-def test_graph_producer_waits_and_joins_in_the_correct_segment(runtime, monkeypatch, failure, mode):
+def test_layer_prefetch_and_wait_run_in_the_correct_segment(runtime, monkeypatch, failure, mode):
     calls, context, aux, _ = runtime
     context.cudagraph_runtime_mode = mode
     # CPU graph doubles exercise stream ordering with super-kernel optimization disabled.
@@ -655,45 +430,37 @@ def test_graph_producer_waits_and_joins_in_the_correct_segment(runtime, monkeypa
         "CUDAGraph",
         lambda: SimpleNamespace(capture_begin=lambda: None, capture_end=lambda: None, replay=lambda: None),
     )
-    model = make_model()
-    valid = torch.tensor([0], dtype=torch.int32)
-    input_ids, positions, lookback, query = torch.arange(4), torch.arange(4), torch.full((4, 2), -1), torch.zeros(5)
     capture = BreakableCUDAGraphCapture()
-    phases: list[tuple[str, bool]] = []
+    phases = []
     main = torch.npu.current_stream()
-    original_join = main.wait_stream
-    original_wait = main.wait_event
 
-    def join(stream):
-        phases.append(("join", capture._capturing))
-        original_join(stream)
-
-    def wait(event):
-        phases.append(("wait", capture._capturing))
-        original_wait(event)
-
-    monkeypatch.setattr(main, "wait_stream", join)
-    monkeypatch.setattr(main, "wait_event", wait)
-
-    def produce(*args, **kwargs):
+    def lookup(ids, rows, *, background):
         phases.append(("producer", capture._capturing))
-        assert torch.npu.current_stream() is aux
+        assert torch.npu.current_stream() is aux and background
         if failure == "producer":
             raise RuntimeError("producer")
-        kwargs["mask_output_buffer"].copy_(torch.arange(8) < kwargs["valid_token_count"])
-        kwargs["mask_ready_event"].record(aux)
-        for event in kwargs["ready_events"].values():
-            event.record(aux)
+        rows.copy_(ids.unsqueeze(-1))
 
-    model.prepare_engram = Mock(side_effect=produce)
+    layer = AscendEngram.__new__(AscendEngram)
+    torch.nn.Module.__init__(layer)
+    layer.embed_tokens = SimpleNamespace(
+        dp_size=1,
+        part_n_hash_cols=2,
+        dim=1,
+        lookup=lookup,
+        wait_lookup=model_mod.AscendParallelEngramEmbedding.wait_lookup,
+        gather_rows=lambda rows, count: rows[:count],
+    )
+    layer.init_staging(4, "cpu", aux)
+    monkeypatch.setattr(main, "wait_event", lambda event: phases.append(("wait", capture._capturing)))
+    ids = torch.ones(4, 2, dtype=torch.int32)
 
     def run():
-        with capture, model.forward_engram(input_ids, positions, lookback, query, valid) as inputs:
-            model_mod.AscendParallelEngramEmbedding.wait_lookup(inputs["engram_mask_ready_event"])
-            model_mod.AscendParallelEngramEmbedding.wait_lookup(inputs["engram_pending"][1])
+        with capture:
+            layer.prepare_embeddings(ids)
+            layer.embed(4, 4)
             if failure == "consumer":
                 raise RuntimeError("consumer")
-            model_mod.AscendParallelEngramEmbedding.wait_lookup(inputs["engram_pending"][2])
 
     if failure:
         with pytest.raises(RuntimeError, match=failure):
@@ -701,55 +468,42 @@ def test_graph_producer_waits_and_joins_in_the_correct_segment(runtime, monkeypa
     else:
         run()
     in_graph = mode == CUDAGraphMode.FULL
-    waits = 0 if failure == "producer" else 2 if failure == "consumer" else 3
-    assert phases == [("producer", in_graph)] + [("wait", in_graph)] * waits + [("join", in_graph)]
-    assert calls[0] == ("reuse", "main") and calls[-1] == ("join", "aux")
+    assert phases == [("producer", in_graph)] + ([("wait", in_graph)] if failure != "producer" else [])
+    assert calls[0] == ("reuse", "main")
     if failure is None and not in_graph:
-        valid.fill_(3)
+        ids.fill_(3)
         phases.clear()
         capture.replay()
-        assert phases == [("producer", False), *[("wait", False)] * 3, ("join", False)]
-        _, mask = model._get_engram_input_buffers()
-        assert mask.tolist() == [True, True, True, False, False, False, False, False]
+        assert phases == [("producer", False), ("wait", False)]
+        assert layer.staged_rows.eq(3).all()
 
 
 @pytest.mark.parametrize(
     "valid_count,expected", [(0, [False] * 4), (2, [True, False, False, False]), (4, [True, False, True, True])]
 )
-def test_graph_producer_device_count_masks_padding_and_idle_ranks(runtime, monkeypatch, valid_count, expected):
+def test_graph_producer_masks_padding_and_idle_ranks(runtime, monkeypatch, valid_count, expected):
     model = make_model()
-    state = Mock(use_slot_cache=False, lookback_depth=2)
-    state.ensure_cache.return_value = True
-    state.return_value = torch.zeros(4, 2, 4, dtype=torch.int64)
+    state = Mock()
+    state.hash_tokens = AscendNgramHashState.hash_tokens.__get__(state)
+    state.return_value = torch.zeros(4, 2, 4, dtype=torch.int32)
     model.engram_hash = state
-    for layer in model.layers:
-        table = layer.engram.embed_tokens
-        table.dp_size = table.tp_size = 1
-        table.lookup = lambda indices, out: out.zero_()
-    monkeypatch.setattr(model_mod, "gather_engram_hashes", lambda hashes, **kwargs: hashes)
-    buffers, mask = model._get_engram_input_buffers()
-    model.prepare_engram(
-        torch.tensor([12, 999, 13, 14]),
-        torch.arange(4),
-        torch.full((4, 2), -1),
-        torch.tensor([0, 2, 4, 4, 4]),
-        output_buffers=buffers,
-        mask_output_buffer=mask,
-        output_tokens=4,
-        valid_token_count=torch.tensor([valid_count]),
+    context = runtime[1]
+    context.is_padding = torch.arange(4) >= valid_count
+    monkeypatch.setattr(model_mod, "gather_engram_hashes", lambda ids, **kwargs: ids)
+    mask, _ = model._prepare_engram(
+        torch.tensor([1, IMAGE_SENTINEL_BASE_ID, 2, 3]), torch.arange(4), torch.full((2, 2), -1)
     )
-    assert mask[:4].tolist() == expected
-    assert state.call_args.args[3].tolist() == [not value for value in expected]
+    assert mask.tolist() == expected
+    assert state.call_args.args[3].tolist() == [not keep for keep in expected]
 
 
 def test_only_hixl_uses_external_lookup():
     wrapper = model_mod.AscendDeepseekV41LLMForCausalLM.__new__(model_mod.AscendDeepseekV41LLMForCausalLM)
     torch.nn.Module.__init__(wrapper)
     wrapper.model = make_model()
-    wrapper.model._engram_remote_reader = None
-    assert not wrapper.uses_hixl_engram
-    wrapper.model._engram_remote_reader = object()
-    assert wrapper.uses_hixl_engram
+    assert wrapper.hixl_engram is None
+    wrapper.model.hixl_engram = object()
+    assert wrapper.hixl_engram is wrapper.model.hixl_engram
 
 
 def test_single_stream_hbm_engram_direct_packed_and_fused_hash(runtime, monkeypatch):
@@ -775,8 +529,7 @@ def test_single_stream_hbm_engram_direct_packed_and_fused_hash(runtime, monkeypa
     # 2) Single-stream in-graph capture runs on main stream, fused layer-first hash, zero staging buffers.
     state = object.__new__(hash_state.AscendNgramHashState)
     torch.nn.Module.__init__(state)
-    state.use_slot_cache, state.lookback_depth, state.pad_id = False, 2, 2
-    state.swa_cache_module = SimpleNamespace(block_size=128)
+    state.lookback_depth, state.pad_id = 2, 2
     state.multipliers = torch.ones((2, 4), dtype=torch.int64)
     state.primes = torch.ones((2, 3, 2), dtype=torch.int64)
     state.offsets = torch.zeros((2, 3, 2), dtype=torch.int64)
@@ -786,70 +539,53 @@ def test_single_stream_hbm_engram_direct_packed_and_fused_hash(runtime, monkeypa
     hash_launch = Mock()
     monkeypatch.setattr(hash_state, "_REQUEST_INDEX", Mock())
     monkeypatch.setattr(hash_state, "_HASH_IDS", hash_launch)
-    monkeypatch.setattr(model_mod, "engram_dead_mask", Mock(side_effect=AssertionError("eager mask")))
-
+    monkeypatch.setattr(hash_state, "image_sentinel_mask", Mock(side_effect=AssertionError("eager mask")))
     model = make_model()
-    model._engram_overlap_enabled, model._engram_use_packed_wkv = False, True
+    model._engram_use_packed_wkv = True
     model.engram_hash = state
-    model._engram_edp_buffer = Mock(fetch=Mock(return_value=fetched))
-    valid = torch.tensor([3], dtype=torch.int32)
-    with model.forward_engram(
-        torch.arange(4, dtype=torch.int32),
-        torch.arange(4),
-        torch.full((2, 2), -1, dtype=torch.int32),
-        torch.tensor([0, 3, 3], dtype=torch.int32),
-        valid,
-    ) as inputs:
-        assert set(inputs) == {"engram_lookups", "engram_mask"}
+    buf.tables = tuple(SimpleNamespace(layer_hash_index=i) for i in range(2))
+    buf.init_staging("cpu", packed=True, overlap=False)
+    buf.fetch = Mock(return_value=fetched)
+    model._engram_edp_buffer = buf
+    runtime[1].is_padding[3] = True
+    model._prepare_engram(
+        torch.arange(4, dtype=torch.int32), torch.arange(4), torch.full((2, 2), -1, dtype=torch.int32)
+    )
     hkw, _ = hash_launch.call_args.args
-    assert hkw["FUSED_DEAD_MASK"] and hkw["HAS_VALID_COUNT"] and hkw["WRITE_MASK"] and hkw["LAYER_FIRST"]
+    assert hkw["FUSED_DEAD_MASK"] and hkw["HAS_PADDING"] and hkw["WRITE_MASK"] and hkw["LAYER_FIRST"]
+    assert hkw["is_padding_ptr"] is runtime[1].is_padding
     assert hkw["BLOCKED_MASK"]
-    assert tuple(model._engram_edp_buffer.fetch.call_args.args[0].shape) == (2, 4, 6)
-    assert model._engram_edp_buffer.fetch.call_args.kwargs["direct_packed"] is True
-    assert model._engram_capture_stream is None and model._engram_input_buffers is None and calls == []
+    assert tuple(buf.fetch.call_args.args[0].shape) == (2, 4, 6)
+    assert buf.fetch.call_args.kwargs["direct_packed"] is True
+    assert buf.embed(1, 4)[0].data_ptr() == raw_v[1].data_ptr()
+    assert calls == []
 
 
 @pytest.mark.parametrize("dummy,ends", [(True, [0, 4]), (False, [0])])
 def test_noncollective_idle_rank_publishes_padded_hbm_gate_inputs(runtime, dummy, ends):
     model = make_model()
-    model.engram_hash = Mock(use_slot_cache=False)
-    model._engram_overlap_enabled = False
-    model._engram_edp_buffer = Mock()
+    model.engram_hash = Mock()
+    model.engram_hash.ensure_cache.return_value = not dummy
+    model.engram_hash.dummy_hashes.return_value = torch.full((4, 2, 2), -1), torch.zeros(4, dtype=torch.bool)
+    model._engram_edp_buffer = Mock(tables=[SimpleNamespace(layer_hash_index=i) for i in range(2)])
     model._engram_use_packed_wkv = True
-    for layer in model.layers:
-        layer.engram.embed_tokens.dim = 64
-    buffers, mask = model._get_engram_input_buffers()
-    mask.zero_()
-    for values, scales in buffers.values():
-        values.view(torch.uint8).fill_(13)
-        scales.fill_(99)
-
-    result = model.prepare_engram_inputs(
-        torch.arange(4),
-        torch.arange(4),
-        4,
-        query_start_loc=torch.tensor(ends),
-        cg_mode=CUDAGraphMode.NONE,
-        force_dummy=dummy,
-    )
-
-    model._engram_edp_buffer.fetch.assert_not_called()
-    assert result["engram_mask"][:4].all() and not result["engram_mask"][4:].any()
-    for values, scales in result["engram_lookups"].values():
-        assert values.shape[0] >= 4 and scales.shape[0] >= 4
-        assert (values[:4].view(torch.uint8) == 0).all() and (scales[:4] == 127).all()
-        assert (values[4:].view(torch.uint8) == 13).all() and (scales[4:] == 99).all()
+    runtime[1].attn_metadata["swa"].query_start_loc = torch.tensor(ends)
+    mask, _ = model._prepare_engram(torch.arange(4), torch.arange(4), None)
+    assert mask.all()
+    assert model._engram_edp_buffer.prepare_embeddings.call_args.args[0].eq(0).all()
+    model.engram_hash.assert_not_called()
 
 
-def test_mask_wait_is_delayed_past_early_layer_compute(runtime):
-    calls, _, _, _ = runtime
+def test_lookup_wait_is_delayed_past_early_layer_compute(runtime):
+    calls, context, _, _ = runtime
     model = make_model()
     model.use_sequence_parallel, model.engram_rotated = False, False
     model.hc_mult, model.aux_hidden_state_layers = 1, ()
     model.shared_attention_state = SimpleNamespace(reset=lambda: None)
     model.norm = lambda values: values
-    buffers, mask = model._get_engram_input_buffers()
-    mask_event = torch.npu.Event()
+    model.hixl_engram = make_hixl()
+    model.hixl_engram.prepare(make_batch(), None, context.cudagraph_runtime_mode, dummy=False)
+    event = model.hixl_engram.eager_events[1]
 
     class Layer:
         def __init__(self, index):
@@ -870,22 +606,21 @@ def test_mask_wait_is_delayed_past_early_layer_compute(runtime):
         torch.arange(4),
         None,
         inputs_embeds=torch.ones(4, 8),
-        engram_lookups=buffers,
-        engram_mask=mask,
-        engram_mask_ready_event=mask_event,
     )
-    assert calls.index(("layer", 0)) < calls.index(("wait_event", mask_event)) < calls.index(("layer", 1))
-    assert calls.count(("wait_event", mask_event)) == 1
+    assert calls.index(("layer", 0)) < calls.index(("wait_event", event)) < calls.index(("layer", 1))
+    assert calls.count(("wait_event", event)) == 1
 
 
 def test_v2_full_lookup_uses_capture_bucket_events_inside_forward_context(runtime):
     calls, context, _, available = runtime
-    model = make_model()
-    binding = model.prime_engram_v2_graph_inputs(4)
+    backend = make_hixl()
+    backend.prime(4)
+    event = backend.graph_events[4][1]
+    calls.clear()
+    backend.prepare(make_batch(), None, CUDAGraphMode.FULL, dummy=False)
     available[0] = True
     context.cudagraph_runtime_mode = CUDAGraphMode.FULL
-    model.prepare_engram = Mock(return_value=({}, torch.zeros(2, dtype=torch.bool)))
-    result = model.prepare_engram_inputs(torch.arange(2), torch.arange(2), 4, cg_mode=CUDAGraphMode.FULL)
-    assert result["engram_pending"] is binding["engram_pending"]
-    assert result["engram_mask_ready_event"] is binding["engram_mask_ready_event"]
-    assert model.prepare_engram.call_args.kwargs["ready_events"] is binding["engram_pending"]
+    rows = backend.embed(1, 4)
+    assert rows.data_ptr() == backend.rows[1].data_ptr()
+    assert calls.index(("record", event, "aux")) < calls.index(("wait", event, "main"))
+    assert calls[-1] == ("reset", event, "main")

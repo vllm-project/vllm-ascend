@@ -69,9 +69,6 @@ def _pad_v2_replayed_slots_kernel(
 class EngramModelState(AscendModelState):
     """Stage token history for model forward and fetch HIXL rows before replay."""
 
-    _engram_graph_inputs: dict[str, torch.Tensor] | None = None
-    _pcp_token_indices: torch.Tensor | None = None
-
     def _initialize_decoder_replay(self) -> None:
         # Engram uses the model-specific replay state instead of preparing
         # a second replay batch in AscendModelState.
@@ -81,7 +78,7 @@ class EngramModelState(AscendModelState):
         super().__init__(vllm_config, model, encoder_cache, device)
         self._replay_start_np: npt.NDArray[np.int32] = np.zeros(self.max_num_reqs, dtype=np.int32)
         # PCP represents each prefill's front/back chunks as separate local
-        # requests. Only the gathered replay metadata uses that local layout.
+        # requests. Both replay and lookback use that local layout.
         max_num_local_reqs = self.max_num_reqs
         if vllm_config.parallel_config.prefill_context_parallel_size > 1:
             max_num_local_reqs *= 2
@@ -95,14 +92,7 @@ class EngramModelState(AscendModelState):
         self._cg_mode: CUDAGraphMode | None = None
         if depth > 0:
             # Persistent so a captured graph can read it on replay.
-            self.lookback_token_ids = torch.full((self.max_num_reqs, depth), -1, dtype=torch.int32, device=device)
-            if not model.uses_hixl_engram:
-                self._engram_graph_inputs = {
-                    # Separate from FIA's max_reqs+2 query buffer: its padding
-                    # row must not become a real Engram request/history row.
-                    "engram_query_start_loc": torch.zeros(self.max_num_reqs + 1, dtype=torch.int32, device=device),
-                    "engram_valid_token_count": torch.zeros(1, dtype=torch.int32, device=device),
-                }
+            self.lookback_token_ids = torch.full((max_num_local_reqs, depth), -1, dtype=torch.int32, device=device)
 
     def add_request(self, req_index: int, new_req_data) -> None:
         super().add_request(req_index, new_req_data)
@@ -117,12 +107,11 @@ class EngramModelState(AscendModelState):
             self.decoder_replay_state.has_mm_req[req_index] = bool(getattr(new_req_data, "mm_features", None))
 
     def finish_execution(self, *, failed: bool) -> None:
-        # Engram owns its lookup buffers and events. Keep their retirement
-        # beside the input preparation instead of exposing them to the runner.
         try:
             if self.decoder_replay_state is not None:
                 self.decoder_replay_state.wait_for_metadata()
-            self.model.retire_engram_lookups(reset_events=failed)
+            if self.model.hixl_engram is not None:
+                self.model.hixl_engram.finish(failed=failed)
         finally:
             super().finish_execution(failed=failed)
 
@@ -251,95 +240,43 @@ class EngramModelState(AscendModelState):
             )
         return attn_metadata
 
-    def prepare_engram_inputs(self, input_batch: AscendInputBatch, req_states) -> dict[str, Any]:
-        model_inputs: dict[str, Any] = {}
+    def prepare_inputs(self, input_batch: AscendInputBatch, req_states) -> dict[str, Any]:
+        inputs = super().prepare_inputs(input_batch, req_states)
         window = self.lookback_token_ids
         if window is None:
-            return model_inputs
-        dummy = input_batch.is_dummy or self.kvpp_is_dummy_run
-        batch = input_batch
-        token_indices = None
-        if self.pcp_context is not None and not dummy:
-            # Hash contiguous requests; select local rows only after hashing.
-            batch = self.pcp_context.global_batch
-            token_indices = self.pcp_context.local_token_indices
+            return inputs
+        dummy = input_batch.is_dummy or self.kvpp_is_dummy_run or not input_batch.num_tokens
         if dummy:
-            # Idle ranks still participate in lookup, but have no history.
             window.fill_(-1)
         else:
-            all_token_ids = req_states.all_token_ids.gpu
-            depth = window.shape[1]
             from vllm_ascend.ops.triton.engram_lookback import _gather_lookback_kernel
 
+            # Each PCP segment starts at its own absolute position.
+            all_token_ids = req_states.all_token_ids.gpu
+            depth = window.shape[1]
             _gather_lookback_kernel[(window.shape[0],)](
                 window,
-                batch.idx_mapping,
-                req_states.num_computed_tokens.gpu,
+                input_batch.idx_mapping,
+                input_batch.query_start_loc,
+                input_batch.positions,
                 all_token_ids,
                 all_token_ids.stride(0),
-                batch.num_reqs,
+                input_batch.num_reqs,
                 DEPTH=depth,
                 BLOCK_DEPTH=triton.next_power_of_2(depth),
             )
-        model_inputs["lookback_token_ids"] = window
-        if self._engram_graph_inputs is not None:
-            graph_inputs = self._engram_graph_inputs
-            query = graph_inputs["engram_query_start_loc"]
-            valid_tokens = 0 if dummy else batch.num_tokens
-            query.fill_(valid_tokens)
-            if not dummy:
-                query[: batch.num_reqs + 1].copy_(batch.query_start_loc[: batch.num_reqs + 1])
-            graph_inputs["engram_valid_token_count"].fill_(valid_tokens)
-            model_inputs.update(graph_inputs)
-            if self.pcp_manager is not None:
-                model_inputs["engram_pcp"] = self._pcp_inputs(input_batch.num_tokens_after_padding, token_indices)
-            return model_inputs
+        if self.model.hixl_engram is not None:
+            self.model.hixl_engram.prepare(input_batch, window, self._cg_mode, dummy=dummy)
+        else:
+            inputs["lookback_token_ids"] = window
+        return inputs
 
-        # HIXL sends the IDs to a host owner. Its shared table skips the
-        # DP exchange, so the reader can run before set_forward_context.
-        model_inputs.update(
-            self.model.prepare_engram_inputs(
-                input_ids=batch.input_ids[: batch.num_tokens],
-                positions=batch.positions[: batch.num_tokens],
-                padded_tokens=input_batch.num_tokens_after_padding,
-                lookback_token_ids=window,
-                query_start_loc=None if dummy else batch.query_start_loc[: batch.num_reqs + 1],
-                cg_mode=self._cg_mode,
-                force_dummy=dummy,
-                token_indices=token_indices,
-            )
-        )
-        return model_inputs
-
-    def _pcp_inputs(self, num_tokens: int, token_indices: torch.Tensor | None):
-        """Hash the contiguous global batch before selecting rank-local rows."""
-        assert self.pcp_manager is not None
-        buffers = self.pcp_manager.global_input_buffers
-        assert buffers is not None
-        # The bucket covers the largest local partition. Global inputs have
-        # stable storage across replays, but the rank-local gather indices do not.
-        extent = min(num_tokens * self.pcp_manager.pcp_world_size, buffers.max_num_tokens)
-        if self._pcp_token_indices is None:
-            self._pcp_token_indices = torch.empty(buffers.max_num_tokens, dtype=torch.int64, device=self.device)
-        indices = self._pcp_token_indices[:num_tokens]
-        indices.fill_(-1)
-        if token_indices is not None:
-            indices[: token_indices.numel()].copy_(token_indices)
-        return buffers.input_ids[:extent], buffers.positions[:extent], indices
-
-    def prepare_engram_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
-        model_inputs: dict[str, Any] = {}
-        window = self.lookback_token_ids
-        if window is not None:
-            # The captured graph reads this buffer; replays refill it in place.
-            window.fill_(-1)
-            model_inputs["lookback_token_ids"] = window
-            if self._engram_graph_inputs is not None:
-                for buffer in self._engram_graph_inputs.values():
-                    buffer.zero_()
-                model_inputs.update(self._engram_graph_inputs)
-                if self.pcp_manager is not None:
-                    model_inputs["engram_pcp"] = self._pcp_inputs(num_tokens, None)
+    def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
+        inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
+        if self.lookback_token_ids is not None:
+            self.lookback_token_ids.fill_(-1)
+            if self.model.hixl_engram is not None:
+                self.model.hixl_engram.prime(num_tokens)
             else:
-                model_inputs.update(self.model.prime_engram_v2_graph_inputs(num_tokens))
-        return model_inputs
+                inputs["lookback_token_ids"] = self.lookback_token_ids
+        return inputs

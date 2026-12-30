@@ -13,8 +13,6 @@ from vllm_ascend.models.deepseek_v41.engram import hash_state
 def test_engram_warmup_matches_slotless_forward():
     state = hash_state.AscendNgramHashState.__new__(hash_state.AscendNgramHashState)
     torch.nn.Module.__init__(state)
-    state.swa_cache_module = torch.nn.Identity()
-    state.swa_cache_module.block_size = 128
     state.lookback_depth = 3
     state.pad_id = 0
     state.token_map = torch.empty(16, dtype=torch.int32)
@@ -26,11 +24,11 @@ def test_engram_warmup_matches_slotless_forward():
     positions = torch.empty(32, dtype=torch.int64)
     query = torch.tensor([0, 32], dtype=torch.int32)
     lookback = torch.empty((1, 3), dtype=torch.int32)
-    valid_count = torch.tensor([32], dtype=torch.int32)
+    is_padding = torch.zeros(32, dtype=torch.bool)
     mask = torch.empty(32, dtype=torch.bool)
 
     with registry.activate():
-        state.register_hash_warmup(image_token_id=42, image_pad_token_id=43, row_sharded=True, layer_first=True)
+        state.register_hash_warmup(row_sharded=True, layer_first=True)
 
     # Compare the actual forward launch against the registry's compile-only
     # arguments. Token and request counts are dynamic; both signatures must
@@ -65,9 +63,7 @@ def test_engram_warmup_matches_slotless_forward():
             None,
             lookback,
             None,
-            image_token_id=42,
-            image_pad_token_id=43,
-            valid_token_count=valid_count,
+            is_padding=is_padding,
             mask_out=mask,
             blocked_mask=True,
             layer_first=True,
