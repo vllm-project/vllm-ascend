@@ -3,7 +3,10 @@
 """Unit tests for hugepage HostUvaBuffer and SharedUvaBuffer backing."""
 
 import ctypes
+import errno
+import io
 import logging
+import mmap
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -16,200 +19,169 @@ import torch
 from vllm_ascend.models.deepseek_v41.engram import npu
 
 
-def _fake_host_lib(*, register_rc: int = 0, devptr_rc: int = 0, unregister_rc: int = 0):
-    calls: list[tuple[str, int, int]] = []
-
-    def register(pointer, size, flags):
-        calls.append(("register", pointer.value, size))
-        return register_rc
-
+@pytest.fixture
+def host_lib(monkeypatch):
     def devptr(pointer, output, flags):
-        calls.append(("devptr", pointer.value, 0))
         output._obj.value = pointer.value
-        return devptr_rc
-
-    def unregister(pointer):
-        calls.append(("unregister", pointer.value, 0))
-        return unregister_rc
+        return 0
 
     lib = SimpleNamespace(
         aclrtMallocHost=Mock(return_value=1),
         aclrtFreeHost=Mock(return_value=0),
-        aclrtHostRegisterV2=Mock(side_effect=register),
+        aclrtHostRegisterV2=Mock(return_value=0),
         aclrtHostGetDevicePointer=Mock(side_effect=devptr),
-        aclrtHostUnregister=Mock(side_effect=unregister),
+        aclrtHostUnregister=Mock(return_value=0),
     )
-    return lib, calls
+    monkeypatch.setattr(npu, "_host_library", lambda: lib)
+    monkeypatch.setattr(npu.DeviceOperator, "host_register_flags", lambda: 0)
+    return lib
 
 
-def _read_vmflags_for_addr(addr: int) -> set[str]:
+def _read_vmflags(addr: int) -> set[str]:
     with open("/proc/self/smaps", encoding="utf-8") as f:
         in_vma = False
         for line in f:
             head = line.split(maxsplit=1)[0]
-            if "-" in head:
-                start_s, end_s = head.split("-", 1)
-                try:
-                    start, end = int(start_s, 16), int(end_s, 16)
-                except ValueError:
-                    in_vma = False
-                    continue
+            if "-" in head and not head.endswith(":"):
+                start, end = (int(x, 16) for x in head.split("-", 1))
                 in_vma = start <= addr < end
             elif in_vma and line.startswith("VmFlags:"):
                 return set(line.split()[1:])
     return set()
 
 
-@pytest.mark.parametrize("disable_1g", [False, True])
-def test_host_uva_hugepage_fallback_order(monkeypatch, disable_1g):
-    attempts: list[int | None] = []
-    if disable_1g:
-        monkeypatch.setenv("VLLM_ASCEND_ENGRAM_DISABLE_HUGE1G", "1")
+@pytest.fixture
+def single_rank_group(monkeypatch):
+    monkeypatch.setattr(npu.dist, "get_global_rank", lambda group, rank: rank)
+    monkeypatch.setattr(npu.dist, "broadcast_object_list", lambda *a, **kw: None)
+    monkeypatch.setattr(npu.dist, "barrier", lambda **kw: None)
+    monkeypatch.setattr(npu.dist, "all_gather_object", lambda errors, error, **kw: errors.__setitem__(0, error))
+    return SimpleNamespace(cpu_group=None, rank_in_group=0, world_size=1)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize(
+    ("size", "disable_1g", "expected_hugetlb"),
+    [
+        ((2 << 20) - 64, False, []),
+        (2 << 20, False, [npu._HUGE_2M]),
+        (1 << 30, False, [npu._HUGE_1G, npu._HUGE_2M]),
+        (1 << 30, True, [npu._HUGE_2M]),
+    ],
+)
+def test_uva_fallback_order(host_lib, single_rank_group, monkeypatch, shared, size, disable_1g, expected_hugetlb):
+    monkeypatch.setenv("VLLM_ASCEND_ENGRAM_DISABLE_HUGE1G", "1" if disable_1g else "0")
+    tried: list[int] = []
+
+    if shared:
+        monkeypatch.setattr(npu, "_try_create_hugetlb_memfd", lambda page_size, sz: tried.append(page_size) and None)
+        monkeypatch.setattr(npu, "_populate_thp", Mock(side_effect=OSError(errno.ENOMEM, "oom")))
+        monkeypatch.setattr(npu.shared_memory, "SharedMemory", Mock(side_effect=RuntimeError("legacy-shm")))
+        with pytest.raises(RuntimeError, match="legacy-shm"):
+            npu.SharedUvaBuffer((size,), torch.int8, "cpu", single_rank_group, "_codes_uva", torch.nn.Module())
     else:
-        monkeypatch.delenv("VLLM_ASCEND_ENGRAM_DISABLE_HUGE1G", raising=False)
+        def fake_alloc(sz, hugepage_size=None):
+            tried.append(hugepage_size)
+            raise RuntimeError("no hugetlb")
 
-    def fake_alloc(nbytes, hugepage_size=None):
-        attempts.append(hugepage_size)
-        raise RuntimeError("no hugepages")
+        monkeypatch.setattr(npu, "alloc_host_buffer", fake_alloc)
+        monkeypatch.setattr(npu, "_populate_thp", Mock(side_effect=OSError(errno.EFAULT, "efault")))
+        host_lib.aclrtMallocHost.side_effect = RuntimeError("legacy-malloc")
+        with pytest.raises(RuntimeError, match="legacy-malloc"):
+            npu.HostUvaBuffer((size,), torch.int8, "cpu", "_codes_uva", torch.nn.Module())
 
-    monkeypatch.setattr(npu, "alloc_host_buffer", fake_alloc)
-    monkeypatch.setattr(npu, "_mmap_aligned", Mock(side_effect=OSError("no mmap")))
-    lib, _ = _fake_host_lib()
-    monkeypatch.setattr(npu, "_host_library", lambda: lib)
-    monkeypatch.setattr(npu.DeviceOperator, "host_register_flags", lambda: 0)
-
-    # 1 GiB logical size triggers 1 GiB -> 2 MiB -> THP -> aclrtMallocHost fallback.
-    buf = object.__new__(npu.HostUvaBuffer)
-    buf._backing_tensor = None
-    buf._mmap_ptr = 0
-    buf._mmap_size = 0
-    buf.pointer = ctypes.c_void_p()
-    buf.tensor = None
-    registered_size, kind = buf._allocate_hugepage_backing((1 << 30,), torch.int8, 1 << 30)
-    assert kind == ""
-    assert registered_size == (1 << 30)
-    expected = [npu._HUGE_2M] if disable_1g else [npu._HUGE_1G, npu._HUGE_2M]
-    assert attempts == expected
+    assert tried == expected_hugetlb
 
 
-@pytest.mark.parametrize("dtype", [torch.int8, torch.bfloat16, torch.float8_e4m3fn])
-def test_host_uva_hugetlb_reuses_alloc_host_buffer_and_retry_cleanup(monkeypatch, dtype):
-    elem_size = torch.empty((), dtype=dtype).element_size()
-    # 3 MiB logical payload backed by a 4 MiB HugeTLB buffer (non-page-multiple payload).
-    logical_bytes = 3 << 20
-    mapped_bytes = 4 << 20
+def test_populate_thp_propagates_resource_errors():
+    fake_mm = SimpleNamespace(madvise=Mock(side_effect=OSError(errno.ENOMEM, "oom")))
+    with pytest.raises(OSError) as caught:
+        npu._populate_thp(fake_mm, 0, npu._HUGE_2M)
+    assert caught.value.errno == errno.ENOMEM
+
+
+def test_host_hugetlb_registration(host_lib, monkeypatch):
+    logical_bytes, mapped_bytes = 3 << 20, 4 << 20
     backing = torch.zeros(mapped_bytes, dtype=torch.int8)
-    lib, calls = _fake_host_lib()
-    monkeypatch.setattr(npu, "_host_library", lambda: lib)
-    monkeypatch.setattr(npu.DeviceOperator, "host_register_flags", lambda: 0)
     monkeypatch.setattr(npu, "alloc_host_buffer", Mock(return_value=backing))
-    monkeypatch.setattr(npu, "_check_host_pages", Mock())
 
-    owner = torch.nn.Module()
-    shape = (logical_bytes // elem_size // 64, 64)
-    buf = npu.HostUvaBuffer(shape, dtype, "cpu", "_codes_uva", owner)
-    assert buf.tensor is not None
-    assert buf.tensor.shape == shape
-    assert buf.tensor.dtype == dtype
+    shape = (logical_bytes // 2 // 64, 64)
+    buf = npu.HostUvaBuffer(shape, torch.bfloat16, "cpu", "_codes_uva", torch.nn.Module())
+    assert buf.tensor is not None and buf.tensor.shape == shape and buf.tensor.dtype == torch.bfloat16
     assert buf.tensor.data_ptr() == backing.data_ptr()
-    # Registered length must be the full aligned backing size, not unaligned logical size.
-    assert calls[0] == ("register", backing.data_ptr(), mapped_bytes)
-    lib.aclrtMallocHost.assert_not_called()
+    assert host_lib.aclrtHostRegisterV2.call_args.args[:2] == (buf.pointer, mapped_bytes)
+    host_lib.aclrtMallocHost.assert_not_called()
 
-    # Unregister failure keeps backing alive so close() stays retryable.
-    lib.aclrtHostUnregister.side_effect = [1, 0]
+    host_lib.aclrtHostUnregister.side_effect = [1, 0]
     with pytest.raises(RuntimeError, match="aclrtHostUnregister failed"):
         buf.close()
-    assert buf._backing_tensor is backing and buf.pointer.value == backing.data_ptr()
+    assert buf.tensor is not None and buf.pointer.value == backing.data_ptr()
     buf.close()
     buf.close()
-    assert buf._backing_tensor is None and not buf.pointer.value
-    lib.aclrtFreeHost.assert_not_called()
+    assert buf.tensor is None and not buf.pointer.value
+    host_lib.aclrtFreeHost.assert_not_called()
 
 
-def test_host_uva_real_thp2m_mapping_vmflags_and_pre_pin_collapse(monkeypatch):
+def test_memfd_hugetlb_reservation(monkeypatch):
+    events, closed_fds = [], []
+    real_fd = os.memfd_create("fake-huge", os.MFD_CLOEXEC)
+    os.ftruncate(real_fd, 4 << 20)
+    real_close, real_mmap = os.close, mmap.mmap
+    monkeypatch.setattr(npu.os, "memfd_create", Mock(side_effect=[101, real_fd]))
+    monkeypatch.setattr(npu.os, "close", lambda fd: closed_fds.append(fd) if fd == 101 else real_close(fd))
+    monkeypatch.setattr(
+        npu,
+        "_libc",
+        lambda: SimpleNamespace(
+            fallocate=lambda fd, mode, off, ln: (events.append(("fallocate", ln)), -1 if fd == 101 else 0)[1]
+        ),
+    )
+    monkeypatch.setattr(
+        npu.mmap,
+        "mmap",
+        lambda fd, ln, **kw: (events.append(("mmap", ln)), real_mmap(fd, ln, flags=mmap.MAP_SHARED))[1],
+    )
+
+    assert npu._try_create_hugetlb_memfd(npu._HUGE_2M, 3 << 20) is None
+    assert closed_fds == [101] and events == [("fallocate", 4 << 20)]
+
+    res = npu._try_create_hugetlb_memfd(npu._HUGE_2M, 3 << 20)
+    assert res is not None
+    fd, mm = res
+    assert events == [("fallocate", 4 << 20), ("fallocate", 4 << 20), ("mmap", 4 << 20)]
+    mm.close()
+    real_close(fd)
+
+
+def test_host_thp_registration(host_lib, monkeypatch):
     events: list[str] = []
     orig_collapse = npu._collapse_thp
-
-    def tracked_collapse(ptr, size):
-        events.append("collapse")
-        return orig_collapse(ptr, size)
-
-    lib, calls = _fake_host_lib()
-    orig_register = lib.aclrtHostRegisterV2.side_effect
-
-    def tracked_register(ptr, size, flags):
-        events.append("register")
-        return orig_register(ptr, size, flags)
-
-    lib.aclrtHostRegisterV2.side_effect = tracked_register
-    monkeypatch.setattr(npu, "_host_library", lambda: lib)
-    monkeypatch.setattr(npu.DeviceOperator, "host_register_flags", lambda: 0)
     monkeypatch.setattr(npu, "alloc_host_buffer", Mock(side_effect=RuntimeError("no hugetlb")))
-    monkeypatch.setattr(npu, "_collapse_thp", tracked_collapse)
+    monkeypatch.setattr(
+        npu, "_collapse_thp", lambda mm, off, sz: (events.append("collapse"), orig_collapse(mm, off, sz))
+    )
+    host_lib.aclrtHostRegisterV2.side_effect = lambda ptr, sz, flags: (events.append("register"), 0)[1]
 
-    owner = torch.nn.Module()
-    buf = npu.HostUvaBuffer((1024, 2048), torch.int8, "cpu", "_codes_uva", owner)
+    buf = npu.HostUvaBuffer((3 << 10, 1024), torch.int8, "cpu", "_codes_uva", torch.nn.Module())
     try:
         assert buf.pointer.value % npu._HUGE_2M == 0
-        assert calls[0] == ("register", buf.pointer.value, npu._HUGE_2M)
+        assert host_lib.aclrtHostRegisterV2.call_args.args[1] == 4 << 20
         assert events == ["collapse", "register"]
-        vmflags = _read_vmflags_for_addr(buf.pointer.value)
-        assert {"dc", "dd", "hg"}.issubset(vmflags), f"unexpected VmFlags: {vmflags}"
+        assert {"dc", "dd", "hg"}.issubset(_read_vmflags(buf.pointer.value))
         buf.tensor[0, 0] = 42
         assert int(buf.tensor[0, 0].item()) == 42
     finally:
         buf.close()
-        buf.close()
-    assert buf._mmap_ptr == 0 and not buf.pointer.value
 
 
-@pytest.mark.parametrize("disable_1g", [False, True])
-def test_shared_memfd_fallback_order(monkeypatch, disable_1g):
-    if disable_1g:
-        monkeypatch.setenv("VLLM_ASCEND_ENGRAM_DISABLE_HUGE1G", "1")
-    else:
-        monkeypatch.delenv("VLLM_ASCEND_ENGRAM_DISABLE_HUGE1G", raising=False)
+def test_shared_memfd_mapping(host_lib, monkeypatch):
+    payload_ready, attached = threading.Event(), threading.Barrier(2)
+    broadcast_values, pop_calls, col_calls = [], [], []
+    orig_pop, orig_col = npu._populate_thp, npu._collapse_thp
 
-    tried: list[int] = []
-
-    def fake_try_hugetlb(name, huge_flag, aligned_size):
-        tried.append(huge_flag)
-        return None
-
-    monkeypatch.setattr(npu, "_try_create_hugetlb_memfd", fake_try_hugetlb)
-    monkeypatch.setattr(npu.os, "memfd_create", Mock(side_effect=OSError("no memfd")))
-
-    result = npu._create_shared_memfd_backing(1 << 30)
-    assert result is None
-    expected = [npu._MFD_HUGE_2MB] if disable_1g else [npu._MFD_HUGE_1GB, npu._MFD_HUGE_2MB]
-    assert tried == expected
-
-
-def test_shared_uva_real_memfd_multi_rank_leader_only_populate(monkeypatch):
-    payload_ready = threading.Event()
-    attached = threading.Barrier(2)
-    broadcast_values: list[str] = []
-    populate_calls: list[int] = []
-    collapse_calls: list[int] = []
-
-    orig_populate = npu._populate_mapping
-    orig_collapse = npu._collapse_thp
-
-    def tracked_populate(ptr, size):
-        populate_calls.append(size)
-        return orig_populate(ptr, size)
-
-    def tracked_collapse(ptr, size):
-        collapse_calls.append(size)
-        return orig_collapse(ptr, size)
-
-    lib, _ = _fake_host_lib()
-    monkeypatch.setattr(npu, "_host_library", lambda: lib)
-    monkeypatch.setattr(npu.DeviceOperator, "host_register_flags", lambda: 0)
-    monkeypatch.setattr(npu, "_try_create_hugetlb_memfd", lambda *args, **kwargs: None)
-    monkeypatch.setattr(npu, "_populate_mapping", tracked_populate)
-    monkeypatch.setattr(npu, "_collapse_thp", tracked_collapse)
+    monkeypatch.setattr(npu, "_try_create_hugetlb_memfd", lambda *a: None)
+    monkeypatch.setattr(npu, "_populate_thp", lambda mm, off, sz: (pop_calls.append(sz), orig_pop(mm, off, sz)))
+    monkeypatch.setattr(npu, "_collapse_thp", lambda mm, off, sz: (col_calls.append(sz), orig_col(mm, off, sz)))
     monkeypatch.setattr(npu.dist, "get_global_rank", lambda group, rank: rank)
     monkeypatch.setattr(npu.dist, "barrier", lambda group: attached.wait(timeout=10))
     monkeypatch.setattr(npu.dist, "all_gather_object", lambda errors, error, group: None)
@@ -226,127 +198,99 @@ def test_shared_uva_real_memfd_multi_rank_leader_only_populate(monkeypatch):
 
     def create(rank):
         group = SimpleNamespace(cpu_group=None, rank_in_group=rank, world_size=2)
-        return npu.SharedUvaBuffer((1024, 2048), torch.int8, "cpu", group, "_codes_uva", torch.nn.Module())
+        return npu.SharedUvaBuffer((3 << 10, 1024), torch.int8, "cpu", group, "_codes_uva", torch.nn.Module())
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         leader, follower = list(pool.map(create, (0, 1)))
     try:
-        # Only rank 0 populates & collapses; follower never duplicates faulting.
-        assert populate_calls == [npu._HUGE_2M]
-        assert collapse_calls == [npu._HUGE_2M]
-        assert leader.shm is not None and leader.shm.name.startswith("memfd:thp2m:")
+        assert pop_calls == [4 << 20] and col_calls == [4 << 20]
+        assert leader.shm is not None and leader.shm.name.startswith("memfd:thp2m:4194304:")
         assert follower.shm is not None and follower.shm.name == leader.shm.name
-        assert leader.pointer.value % npu._HUGE_2M == 0
-        assert follower.pointer.value % npu._HUGE_2M == 0
-        # Leader closed its creator fd after barrier.
-        proc_fd_path = broadcast_values[0].split(":", 3)[3]
-        assert not os.path.exists(proc_fd_path)
+        assert [c.args[1] for c in host_lib.aclrtHostRegisterV2.call_args_list] == [4 << 20, 4 << 20]
+        assert not os.path.exists(broadcast_values[0].split(":", 3)[3])
         for buf in (leader, follower):
-            vmflags = _read_vmflags_for_addr(buf.pointer.value)
-            assert {"dc", "dd", "hg"}.issubset(vmflags), f"unexpected VmFlags: {vmflags}"
-        # Both ranks observe the same shared pages.
-        leader.tensor[0, 0] = 99
-        leader.tensor[-1, -1] = 77
-        assert int(follower.tensor[0, 0].item()) == 99
-        assert int(follower.tensor[-1, -1].item()) == 77
+            assert buf.pointer.value % npu._HUGE_2M == 0
+            assert {"dc", "dd", "hg"}.issubset(_read_vmflags(buf.pointer.value))
+        leader.tensor[0, 0], leader.tensor[-1, -1] = 99, 77
+        assert int(follower.tensor[0, 0].item()) == 99 and int(follower.tensor[-1, -1].item()) == 77
     finally:
         leader.close()
         follower.close()
-        leader.close()
-        follower.close()
 
 
-def test_shared_uva_memfd_failed_unregister_retains_mapping_for_retry(monkeypatch):
-    lib, _ = _fake_host_lib(devptr_rc=1, unregister_rc=1)
-    monkeypatch.setattr(npu, "_host_library", lambda: lib)
-    monkeypatch.setattr(npu.DeviceOperator, "host_register_flags", lambda: 0)
-    monkeypatch.setattr(npu, "_try_create_hugetlb_memfd", lambda *args, **kwargs: None)
-    monkeypatch.setattr(npu.dist, "get_global_rank", lambda group, rank: rank)
-    monkeypatch.setattr(npu.dist, "broadcast_object_list", lambda *a, **kw: None)
-    monkeypatch.setattr(npu.dist, "barrier", lambda **kw: None)
-    monkeypatch.setattr(npu.dist, "all_gather_object", lambda errors, error, **kw: errors.__setitem__(0, error))
+def test_memfd_cleanup_retry(host_lib, single_rank_group, monkeypatch):
+    host_lib.aclrtHostGetDevicePointer.side_effect = lambda *a: 1
+    host_lib.aclrtHostUnregister.side_effect = [1, 0]
+    monkeypatch.setattr(npu, "_try_create_hugetlb_memfd", lambda *a: None)
 
-    group = SimpleNamespace(cpu_group=None, rank_in_group=0, world_size=1)
     with pytest.raises(npu.HostUvaBufferCleanupError, match="cleanup failed") as caught:
-        npu.SharedUvaBuffer((1024, 2048), torch.int8, "cpu", group, "_codes_uva", torch.nn.Module())
+        npu.SharedUvaBuffer((3 << 10, 1024), torch.int8, "cpu", single_rank_group, "_codes_uva", torch.nn.Module())
 
     owner = caught.value.host_buffer
     assert owner.pointer.value and owner.shm is not None
-    # Creator fd was unlinked (closed) immediately on rollback.
-    assert owner.shm._fd == -1
-
-    lib.aclrtHostUnregister.side_effect = lambda ptr: 0
+    assert not os.path.exists(owner.shm.name.split(":", 3)[3])
     owner.close()
     owner.close()
     assert owner.shm is None and not owner.pointer.value
 
 
-@pytest.mark.parametrize(
-    ("arch", "expected_syscalls"),
-    [("x86_64", (237, 239, 238)), ("aarch64", (235, 236, 237))],
-)
-def test_interleave_mempolicy_saves_and_restores_per_arch(monkeypatch, arch, expected_syscalls):
-    _, sys_get, sys_set = expected_syscalls
-    seen_calls: list[tuple[int, int]] = []
+@pytest.mark.parametrize(("arch", "syscalls"), [("x86_64", (239, 238)), ("aarch64", (236, 237))])
+@pytest.mark.parametrize(("orig_mode", "orig_mask_bits", "restore_rc"), [(2, 0b01, 0), (0, 0, -1)])
+def test_interleave_mempolicy(monkeypatch, caplog, arch, syscalls, orig_mode, orig_mask_bits, restore_rc):
+    sys_get, sys_set = syscalls
+    seen: list[tuple[int, int, int]] = []
 
     def fake_syscall(nr, *args):
         nr_val = nr.value
         if nr_val == sys_get:
             flags = args[4].value
+            mask = ctypes.cast(args[1], ctypes.POINTER(ctypes.c_ulong))
             if flags == npu._MPOL_F_MEMS_ALLOWED:
-                mask = ctypes.cast(args[1], ctypes.POINTER(ctypes.c_ulong))
                 mask[0] = 0b11
             else:
-                mode = ctypes.cast(args[0], ctypes.POINTER(ctypes.c_int))
-                mask = ctypes.cast(args[1], ctypes.POINTER(ctypes.c_ulong))
-                mode[0] = 2  # MPOL_BIND
-                mask[0] = 0b01
-            seen_calls.append((nr_val, flags))
+                ctypes.cast(args[0], ctypes.POINTER(ctypes.c_int))[0] = orig_mode
+                mask[0] = orig_mask_bits
+            seen.append((nr_val, flags, mask[0]))
             return 0
-        if nr_val == sys_set:
-            seen_calls.append((nr_val, args[0].value))
-            return 0
-        raise AssertionError(f"unexpected syscall {nr_val}")
+        assert nr_val == sys_set
+        mode_val = args[0].value
+        mask_val = (
+            0 if isinstance(args[1], ctypes.c_void_p) else ctypes.cast(args[1], ctypes.POINTER(ctypes.c_ulong))[0]
+        )
+        seen.append((nr_val, mode_val, mask_val))
+        return restore_rc if len(seen) == 4 else 0
 
     monkeypatch.setattr(npu.platform, "machine", lambda: arch)
     monkeypatch.setattr(npu, "_libc", lambda: SimpleNamespace(syscall=fake_syscall))
+    caplog.set_level(logging.WARNING, logger=npu.logger.name)
 
     with pytest.raises(RuntimeError, match="boom"), npu._interleave_mempolicy():
         raise RuntimeError("boom")
 
-    assert seen_calls == [
-        (sys_get, 0),
-        (sys_get, npu._MPOL_F_MEMS_ALLOWED),
-        (sys_set, npu._MPOL_INTERLEAVE),
-        (sys_set, 2),
+    assert seen == [
+        (sys_get, 0, orig_mask_bits),
+        (sys_get, npu._MPOL_F_MEMS_ALLOWED, 0b11),
+        (sys_set, npu._MPOL_INTERLEAVE, 0b11),
+        (sys_set, orig_mode, orig_mask_bits),
     ]
+    assert any("Failed to restore NUMA mempolicy" in r.message for r in caplog.records) is (restore_rc != 0)
 
 
-def test_check_host_pages_warns_on_low_hugepage_coverage(monkeypatch, tmp_path, caplog):
-    smaps = tmp_path / "smaps"
-    smaps.write_text(
-        "7f0000000000-7f0000400000 rw-s 00000000 00:01 123 /memfd:engram-thp\n"
-        "Size:               4096 kB\n"
-        "KernelPageSize:        4 kB\n"
-        "ShmemPmdMapped:        0 kB\n",
-        encoding="utf-8",
-    )
-    numa_maps = tmp_path / "numa_maps"
-    numa_maps.write_text("7f0000000000 interleave:0-1 file=/memfd:engram-thp N0=512 N1=512\n", encoding="utf-8")
+@pytest.mark.parametrize(
+    ("shared", "smaps_text", "expect_warn"),
+    [
+        (True, "7f0000000000-7f0000400000 rw-s 0 0:1 1 /m\nShmemPmdMapped: 0 kB\n", True),
+        (False, "7f0000000000-7f0000400000 rw-p 0 0:0 0\nAnonHugePages: 4096 kB\n", False),
+        (False, None, False),
+    ],
+)
+def test_hugepage_coverage_warning(monkeypatch, caplog, shared, smaps_text, expect_warn):
+    def fake_open(*args, **kwargs):
+        if smaps_text is None:
+            raise OSError("unreadable")
+        return io.StringIO(smaps_text)
 
-    real_open = open
-
-    def fake_open(path, *args, **kwargs):
-        if path == "/proc/self/smaps":
-            return real_open(smaps, *args, **kwargs)
-        if path == "/proc/self/numa_maps":
-            return real_open(numa_maps, *args, **kwargs)
-        return real_open(path, *args, **kwargs)
-
-    monkeypatch.setattr("builtins.open", fake_open)
-    caplog.set_level(logging.INFO, logger=npu.logger.name)
-
-    npu._check_host_pages(0x7F0000000000, 4 << 20, 4 << 20, "thp2m", shared=True)
-
-    assert any("hugepage_coverage=0.0%" in rec.message and "N" not in rec.message for rec in caplog.records)
-    assert any(rec.levelno == logging.WARNING and "only got 0.0% hugepages" in rec.message for rec in caplog.records)
+    monkeypatch.setattr(npu, "open", fake_open, raising=False)
+    caplog.set_level(logging.WARNING, logger=npu.logger.name)
+    npu._check_thp_coverage(0x7F0000000000, 4 << 20, shared=shared)
+    assert any(r.levelno == logging.WARNING for r in caplog.records) is expect_warn

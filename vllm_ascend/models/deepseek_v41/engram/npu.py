@@ -16,8 +16,6 @@ import logging
 import mmap
 import os
 import platform
-import re
-from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 from multiprocessing import shared_memory
 from time import monotonic
@@ -28,6 +26,7 @@ import torch
 import torch.distributed as dist
 from vllm.logger import logger
 from vllm.utils.host_memory import exclude_from_core_dump
+from vllm.utils.math_utils import round_up
 from vllm.v1.simple_kv_offload.host_buffer import alloc_host_buffer
 
 from vllm_ascend.device.device_op import DeviceOperator
@@ -40,45 +39,35 @@ CHUNK_ROWS = 1 << 22
 
 _HUGE_1G = 1 << 30
 _HUGE_2M = 2 << 20
-_HUGEPAGE_MIN_BYTES = _HUGE_2M
-_PROT_RW = mmap.PROT_READ | mmap.PROT_WRITE
-_MAP_SHARED = mmap.MAP_SHARED
-_MAP_PRIVATE = mmap.MAP_PRIVATE
-_MAP_ANONYMOUS = mmap.MAP_ANONYMOUS
 _MAP_FIXED = 0x10
 _MAP_POPULATE = 0x08000
 _MADV_DONTFORK = getattr(mmap, "MADV_DONTFORK", 10)
 _MADV_HUGEPAGE = getattr(mmap, "MADV_HUGEPAGE", 14)
-_MADV_DONTDUMP = getattr(mmap, "MADV_DONTDUMP", 16)
 _MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
 _MADV_COLLAPSE = 25
-_POPULATE_CHUNK = 1 << 30
-_POPULATE_MAX_WORKERS = 16
 _MFD_CLOEXEC = getattr(os, "MFD_CLOEXEC", 0x0001)
 _MFD_HUGETLB = getattr(os, "MFD_HUGETLB", 0x0004)
 _MFD_HUGE_2MB = getattr(os, "MFD_HUGE_2MB", 21 << 26)
 _MFD_HUGE_1GB = getattr(os, "MFD_HUGE_1GB", 30 << 26)
-_MMAP_FAILED = ctypes.c_void_p(-1).value
 _MPOL_DEFAULT = 0
 _MPOL_INTERLEAVE = 3
 _MPOL_F_MEMS_ALLOWED = 1 << 2
 _MAX_NUMA_NODES = 1024
-# (SYS_mbind, SYS_get_mempolicy, SYS_set_mempolicy)
+_NUMA_MASK_TYPE = ctypes.c_ulong * (_MAX_NUMA_NODES // (ctypes.sizeof(ctypes.c_ulong) * 8))
+# (SYS_get_mempolicy, SYS_set_mempolicy)
 _SYS_MEMPOLICY_BY_ARCH = {
-    "x86_64": (237, 239, 238),
-    "AMD64": (237, 239, 238),
-    "aarch64": (235, 236, 237),
-    "arm64": (235, 236, 237),
+    "x86_64": (239, 238),
+    "AMD64": (239, 238),
+    "aarch64": (236, 237),
+    "arm64": (236, 237),
 }
-_MEMFD_PAYLOAD_PREFIX = "MEMFD:"
+_MEMFD_PREFIX = "memfd:"
 
 
-def _align_up(size: int, alignment: int) -> int:
-    return (size + alignment - 1) & ~(alignment - 1)
-
-
-def _allow_huge1g() -> bool:
-    return os.environ.get("VLLM_ASCEND_ENGRAM_DISABLE_HUGE1G", "0") != "1"
+def _hugetlb_sizes(size: int) -> tuple[int, ...]:
+    if os.environ.get("VLLM_ASCEND_ENGRAM_DISABLE_HUGE1G", "0") != "1" and size >= _HUGE_1G:
+        return (_HUGE_1G, _HUGE_2M)
+    return (_HUGE_2M,)
 
 
 @cache
@@ -86,283 +75,155 @@ def _libc() -> ctypes.CDLL:
     lib = ctypes.CDLL(None, use_errno=True)
     lib.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
     lib.mmap.restype = ctypes.c_void_p
-    lib.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-    lib.munmap.restype = ctypes.c_int
-    lib.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
-    lib.madvise.restype = ctypes.c_int
     lib.fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long]
     lib.fallocate.restype = ctypes.c_int
-    lib.memset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
-    lib.memset.restype = ctypes.c_void_p
     lib.syscall.restype = ctypes.c_long
     return lib
 
 
-def _numa_mask_type():
-    return ctypes.c_ulong * (_MAX_NUMA_NODES // (ctypes.sizeof(ctypes.c_ulong) * 8))
-
-
-def _query_allowed_numa_mask(lib: ctypes.CDLL, sys_get: int):
-    mask = _numa_mask_type()()
-    rc = lib.syscall(
-        ctypes.c_long(sys_get),
-        ctypes.c_void_p(0),
-        ctypes.byref(mask),
-        ctypes.c_ulong(_MAX_NUMA_NODES),
-        ctypes.c_void_p(0),
-        ctypes.c_ulong(_MPOL_F_MEMS_ALLOWED),
-    )
-    return mask if rc == 0 and any(mask) else None
-
-
 @contextlib.contextmanager
 def _interleave_mempolicy():
-    """Temporarily interleave NUMA allocation across MPOL_F_MEMS_ALLOWED nodes.
-
-    Restores the caller's original mempolicy on exit so worker NUMA pinning is
-    not perturbed while balanced 1 GiB / 2 MiB hugepage pools stay fully usable.
-    """
+    """Temporarily interleave NUMA allocation across MPOL_F_MEMS_ALLOWED nodes."""
     syscalls = _SYS_MEMPOLICY_BY_ARCH.get(platform.machine())
     if syscalls is None:
         yield
         return
-    _, sys_get, sys_set = syscalls
-    lib = _libc()
-    orig_mode = ctypes.c_int(0)
-    orig_mask = _numa_mask_type()()
-    switched = False
-    try:
-        rc_orig = lib.syscall(
-            ctypes.c_long(sys_get),
-            ctypes.byref(orig_mode),
-            ctypes.byref(orig_mask),
-            ctypes.c_ulong(_MAX_NUMA_NODES),
-            ctypes.c_void_p(0),
-            ctypes.c_ulong(0),
-        )
-        allowed_mask = _query_allowed_numa_mask(lib, sys_get) if rc_orig == 0 else None
-        if allowed_mask is not None:
-            rc_set = lib.syscall(
-                ctypes.c_long(sys_set),
-                ctypes.c_int(_MPOL_INTERLEAVE),
-                ctypes.byref(allowed_mask),
-                ctypes.c_ulong(_MAX_NUMA_NODES),
-            )
-            switched = rc_set == 0
-    except OSError:
-        switched = False
+    sys_get, sys_set = syscalls
+    c_int, c_long, c_ulong, c_void_p, byref = (
+        ctypes.c_int,
+        ctypes.c_long,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.byref,
+    )
+    syscall = _libc().syscall
+    orig_mode, orig_mask, allowed = c_int(0), _NUMA_MASK_TYPE(), _NUMA_MASK_TYPE()
+    max_nodes = c_ulong(_MAX_NUMA_NODES)
+    switched = (
+        syscall(c_long(sys_get), byref(orig_mode), byref(orig_mask), max_nodes, c_void_p(0), c_ulong(0)) == 0
+        and syscall(c_long(sys_get), c_void_p(0), byref(allowed), max_nodes, c_void_p(0), c_ulong(_MPOL_F_MEMS_ALLOWED))
+        == 0
+        and any(allowed)
+        and syscall(c_long(sys_set), c_int(_MPOL_INTERLEAVE), byref(allowed), max_nodes) == 0
+    )
     try:
         yield
     finally:
         if switched:
             if orig_mode.value == _MPOL_DEFAULT:
-                lib.syscall(ctypes.c_long(sys_set), ctypes.c_int(_MPOL_DEFAULT), ctypes.c_void_p(0), ctypes.c_ulong(0))
+                rc = syscall(c_long(sys_set), c_int(_MPOL_DEFAULT), c_void_p(0), c_ulong(0))
             else:
-                lib.syscall(
-                    ctypes.c_long(sys_set),
-                    ctypes.c_int(orig_mode.value),
-                    ctypes.byref(orig_mask),
-                    ctypes.c_ulong(_MAX_NUMA_NODES),
+                rc = syscall(c_long(sys_set), c_int(orig_mode.value), byref(orig_mask), max_nodes)
+            if rc != 0:
+                logger.warning(
+                    "Failed to restore NUMA mempolicy mode=%d (errno=%d)", orig_mode.value, ctypes.get_errno()
                 )
 
 
-def _protect_mapping(ptr: int, size: int) -> None:
+def _protect_mmap(mm: mmap.mmap) -> None:
     """Keep pinned host mappings out of fork() COW and core dumps."""
-    lib = _libc()
-    for advice in (_MADV_DONTFORK, _MADV_DONTDUMP):
-        lib.madvise(ctypes.c_void_p(ptr), size, advice)
+    with contextlib.suppress(OSError):
+        mm.madvise(_MADV_DONTFORK)
+    exclude_from_core_dump(mm)
 
 
-def _mbind_interleave(ptr: int, size: int) -> None:
-    """Best-effort VMA-level MPOL_INTERLEAVE across allowed NUMA nodes."""
-    syscalls = _SYS_MEMPOLICY_BY_ARCH.get(platform.machine())
-    if syscalls is None:
-        return
-    sys_mbind, sys_get, _ = syscalls
-    lib = _libc()
+def _populate_thp(mm: mmap.mmap, offset: int, size: int) -> None:
+    """Pre-fault ``[offset, offset + size)``; propagate resource errors instead of touching."""
     try:
-        allowed_mask = _query_allowed_numa_mask(lib, sys_get)
-        if allowed_mask is not None:
-            lib.syscall(
-                ctypes.c_long(sys_mbind),
-                ctypes.c_void_p(ptr),
-                ctypes.c_ulong(size),
-                ctypes.c_int(_MPOL_INTERLEAVE),
-                ctypes.byref(allowed_mask),
-                ctypes.c_ulong(_MAX_NUMA_NODES),
-                ctypes.c_uint(0),
-            )
-    except OSError:
-        pass
+        mm.madvise(_MADV_POPULATE_WRITE, offset, size)
+    except OSError as exc:
+        if exc.errno != errno.EINVAL:
+            raise
+        # Kernel < 5.14: touch one byte per base page without copying.
+        torch.frombuffer(mm, dtype=torch.uint8, count=size, offset=offset)[:: mmap.PAGESIZE].zero_()
 
 
-def _mmap_aligned(
-    fd: int,
-    size: int,
-    alignment: int,
-    *,
-    shared: bool,
-    hugepage_advise: bool = False,
-) -> int:
-    """Map ``fd`` (or anonymous memory if ``fd < 0``) aligned to ``alignment``."""
-    lib = _libc()
-    raw_size = size + alignment
-    raw = lib.mmap(None, raw_size, 0, _MAP_PRIVATE | _MAP_ANONYMOUS, -1, 0)
-    if raw in (None, _MMAP_FAILED):
-        err = ctypes.get_errno()
-        raise OSError(err, f"anonymous mmap reserve failed size={raw_size}: {os.strerror(err)}")
-    aligned = _align_up(int(raw), alignment)
-    flags = (_MAP_SHARED if shared else (_MAP_PRIVATE | _MAP_ANONYMOUS)) | _MAP_FIXED
-    ptr = lib.mmap(ctypes.c_void_p(aligned), size, _PROT_RW, flags, fd, 0)
-    if ptr != aligned:
-        err = ctypes.get_errno()
-        lib.munmap(ctypes.c_void_p(raw), raw_size)
-        raise OSError(err, f"MAP_FIXED mmap failed size={size}: {os.strerror(err)}")
-    if aligned > raw:
-        lib.munmap(ctypes.c_void_p(raw), aligned - raw)
-    tail = aligned + size
-    raw_end = raw + raw_size
-    if tail < raw_end:
-        lib.munmap(ctypes.c_void_p(tail), raw_end - tail)
-    _protect_mapping(aligned, size)
-    if hugepage_advise:
-        lib.madvise(ctypes.c_void_p(aligned), size, _MADV_HUGEPAGE)
-    return aligned
-
-
-def _populate_mapping(ptr: int, size: int) -> None:
-    """Populate backing pages once on the owner using parallel 1 GiB chunks."""
-    if size <= 0:
-        return
-    lib = _libc()
-    use_madvise = lib.madvise(ctypes.c_void_p(ptr), min(size, mmap.PAGESIZE), _MADV_POPULATE_WRITE) == 0
-
-    def _touch_chunk(span: tuple[int, int]) -> None:
-        start, length = span
-        if use_madvise and lib.madvise(ctypes.c_void_p(ptr + start), length, _MADV_POPULATE_WRITE) == 0:
-            return
-        lib.memset(ctypes.c_void_p(ptr + start), 0, length)
-
-    chunks = [(off, min(_POPULATE_CHUNK, size - off)) for off in range(0, size, _POPULATE_CHUNK)]
-    if len(chunks) <= 1:
-        _touch_chunk(chunks[0])
-        return
-    workers = min(_POPULATE_MAX_WORKERS, len(chunks), max(1, os.cpu_count() or 8))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(_touch_chunk, chunks))
-
-
-def _collapse_thp(ptr: int, size: int) -> None:
+def _collapse_thp(mm: mmap.mmap, offset: int, size: int) -> None:
     """Best-effort synchronous 2 MiB THP collapse before CANN pins the range (Linux 6.1+)."""
-    if size < _HUGE_2M:
-        return
-    lib = _libc()
-    for off in range(0, size, _POPULATE_CHUNK):
-        length = min(_POPULATE_CHUNK, size - off)
-        for _ in range(2):
-            if lib.madvise(ctypes.c_void_p(ptr + off), length, _MADV_COLLAPSE) == 0:
-                break
-            err = ctypes.get_errno()
-            if err in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
-                return
-            if err != errno.EAGAIN:
-                break
+    with contextlib.suppress(OSError):
+        mm.madvise(_MADV_COLLAPSE, offset, size)
 
 
-def _check_host_pages(ptr: int, mapped_size: int, requested_size: int, backing: str, *, shared: bool) -> None:
-    """Inspect /proc/self/smaps and numa_maps and warn on low hugepage coverage."""
-    end = ptr + mapped_size
+def _map_aligned_thp(size: int, fd: int = -1, *, populate: bool = True) -> tuple[mmap.mmap, int, int]:
+    """Map ``size`` bytes (2 MiB multiple) aligned to a 2 MiB VA boundary with THP advice."""
+    mm = mmap.mmap(-1, size + _HUGE_2M, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    try:
+        base = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+        aligned = round_up(base, _HUGE_2M)
+        offset = aligned - base
+        if fd >= 0:
+            ptr = _libc().mmap(
+                ctypes.c_void_p(aligned),
+                size,
+                mmap.PROT_READ | mmap.PROT_WRITE,
+                mmap.MAP_SHARED | _MAP_FIXED,
+                fd,
+                0,
+            )
+            if ptr != aligned:
+                err = ctypes.get_errno()
+                raise OSError(err, f"MAP_FIXED mmap failed size={size}: {os.strerror(err)}")
+        _protect_mmap(mm)
+        with contextlib.suppress(OSError):
+            mm.madvise(_MADV_HUGEPAGE, offset, size)
+        if populate:
+            _populate_thp(mm, offset, size)
+            _collapse_thp(mm, offset, size)
+    except BaseException:
+        with contextlib.suppress(BufferError):
+            mm.close()
+        raise
+    return mm, offset, aligned
+
+
+def _check_thp_coverage(ptr: int, size: int, *, shared: bool) -> None:
+    """Warn if a THP-backed mapping achieved less than 90% hugepage coverage."""
+    end = ptr + size
+    field = "ShmemPmdMapped:" if shared else "AnonHugePages:"
     huge_bytes = 0
-    numa_pages: dict[str, int] = {}
     try:
         mine = False
-        vma_size = 0
-        vma_hugetlb = False
         with open("/proc/self/smaps", encoding="utf-8") as f:
             for line in f:
                 head = line.split(maxsplit=1)[0]
-                if "-" in head:
+                if "-" in head and not head.endswith(":"):
                     try:
-                        start = int(head.split("-", 1)[0], 16)
+                        vma_start, vma_end = (int(x, 16) for x in head.split("-", 1))
                     except ValueError:
                         mine = False
                         continue
-                    mine = ptr <= start < end
-                    vma_size = 0
-                    vma_hugetlb = False
-                elif mine:
-                    if line.startswith("Size:"):
-                        vma_size = int(line.split()[1]) << 10
-                    elif line.startswith("KernelPageSize:"):
-                        if (int(line.split()[1]) << 10) >= _HUGE_2M:
-                            vma_hugetlb = True
-                            huge_bytes += vma_size
-                    elif not vma_hugetlb and line.startswith(
-                        ("AnonHugePages:", "ShmemPmdMapped:", "Shared_Hugetlb:", "Private_Hugetlb:")
-                    ):
-                        huge_bytes += int(line.split()[1]) << 10
-    except OSError:
-        huge_bytes = -1
-    try:
-        with open("/proc/self/numa_maps", encoding="utf-8") as f:
-            for line in f:
-                try:
-                    start = int(line.split(maxsplit=1)[0], 16)
-                except ValueError:
-                    continue
-                if ptr <= start < end:
-                    for node, count in re.findall(r" N(\d+)=(\d+)", line):
-                        numa_pages[node] = numa_pages.get(node, 0) + int(count)
-    except OSError:
-        pass
-
-    kind = "Shared" if shared else "Private"
-    if huge_bytes >= 0 and mapped_size > 0:
-        ratio = min(1.0, huge_bytes / mapped_size)
-        logger.info(
-            "%s Engram host buffer ready: backing=%s bytes=%d (requested=%d) hugepage_coverage=%.1f%% numa=%s",
+                    if vma_start >= end:
+                        break
+                    mine = vma_end > ptr
+                elif mine and line.startswith(field):
+                    huge_bytes += int(line.split()[1]) << 10
+    except (OSError, ValueError):
+        return
+    ratio = min(1.0, huge_bytes / size)
+    if ratio < 0.90:
+        kind = "Shared" if shared else "Private"
+        logger.warning(
+            "%s Engram THP host buffer only got %.1f%% hugepages (%.2f GiB). "
+            "Small 4 KiB pages slow aclrtHostRegisterV2; check transparent_hugepage "
+            "settings or provision 2 MiB/1 GiB HugeTLB pages.",
             kind,
-            backing,
-            mapped_size,
-            requested_size,
             ratio * 100.0,
-            numa_pages or "unknown",
-        )
-        if mapped_size >= _HUGE_2M and ratio < 0.90:
-            logger.warning(
-                "%s Engram host buffer only got %.1f%% hugepages (backing=%s, %.2f GiB). "
-                "Small 4 KiB pages severely slow aclrtHostRegisterV2 on x86_64; check "
-                "transparent_hugepage settings or provision 2 MiB/1 GiB HugeTLB pages.",
-                kind,
-                ratio * 100.0,
-                backing,
-                mapped_size / (1 << 30),
-            )
-    else:
-        logger.info(
-            "%s Engram host buffer ready: backing=%s bytes=%d (requested=%d)",
-            kind,
-            backing,
-            mapped_size,
-            requested_size,
+            size / _HUGE_1G,
         )
 
 
-def _try_create_hugetlb_memfd(name: str, huge_flag: int, aligned_size: int) -> tuple[int, int] | None:
-    """Create, synchronously reserve via fallocate, and populate a HugeTLB memfd."""
-    lib = _libc()
+def _try_create_hugetlb_memfd(page_size: int, size: int) -> tuple[int, mmap.mmap] | None:
+    """Create, fallocate-check, and map a HugeTLB memfd (avoids SIGBUS on shortfall)."""
+    huge_flag = _MFD_HUGE_1GB if page_size == _HUGE_1G else _MFD_HUGE_2MB
+    aligned_size = round_up(size, page_size)
     fd = -1
     try:
-        fd = os.memfd_create(name, _MFD_CLOEXEC | _MFD_HUGETLB | huge_flag)
-        if lib.fallocate(fd, 0, 0, aligned_size) != 0:
-            os.close(fd)
-            return None
-        ptr = lib.mmap(None, aligned_size, _PROT_RW, _MAP_SHARED | _MAP_POPULATE, fd, 0)
-        if ptr in (None, _MMAP_FAILED):
-            os.close(fd)
-            return None
-        _protect_mapping(int(ptr), aligned_size)
-        return fd, int(ptr)
+        fd = os.memfd_create("engram-huge-", _MFD_CLOEXEC | _MFD_HUGETLB | huge_flag)
+        if _libc().fallocate(fd, 0, 0, aligned_size) != 0:
+            raise OSError(ctypes.get_errno(), "hugetlb fallocate failed")
+        mm = mmap.mmap(fd, aligned_size, flags=mmap.MAP_SHARED | _MAP_POPULATE)
+        _protect_mmap(mm)
+        return fd, mm
     except OSError:
         if fd >= 0:
             with contextlib.suppress(OSError):
@@ -371,114 +232,83 @@ def _try_create_hugetlb_memfd(name: str, huge_flag: int, aligned_size: int) -> t
 
 
 class _MemfdSharedBacking:
-    """SharedMemory-compatible handle for a memfd-backed mapping."""
+    """SharedMemory-compatible wrapper around a memfd-backed mmap."""
 
-    def __init__(self, *, name: str, ptr: int, mapped_size: int, backing: str, fd: int = -1) -> None:
+    def __init__(self, *, name: str, mm: mmap.mmap, offset: int, size: int, fd: int = -1) -> None:
         self.name = name
-        self.ptr = ptr
-        self.mapped_size = mapped_size
-        self.size = mapped_size
-        self.backing = backing
+        self.buf: memoryview | None = memoryview(mm)[offset : offset + size]
+        self.size = size
+        self._mm: mmap.mmap | None = mm
         self._fd = fd
 
     def unlink(self) -> None:
         if self._fd >= 0:
-            fd = self._fd
-            self._fd = -1
+            fd, self._fd = self._fd, -1
             os.close(fd)
 
     def close(self) -> None:
-        if self.ptr:
-            ptr = self.ptr
-            mapped_size = self.mapped_size
-            self.ptr = 0
-            self.mapped_size = 0
-            _libc().munmap(ctypes.c_void_p(ptr), mapped_size)
+        if self.buf is not None:
+            self.buf.release()
+            self.buf = None
+        if self._mm is not None:
+            self._mm.close()
+            self._mm = None
         if self._fd >= 0:
             with contextlib.suppress(OSError):
                 self.unlink()
 
 
-def _create_shared_memfd_backing(size: int) -> tuple[_MemfdSharedBacking, str] | None:
+def _create_shared_memfd_backing(size: int) -> _MemfdSharedBacking | None:
     """Create leader-owned memfd backing: 1 GiB HugeTLB -> 2 MiB HugeTLB -> 2 MiB THP."""
     if not hasattr(os, "memfd_create"):
         return None
-    fd = -1
-    ptr = 0
-    mapped_size = 0
-    backing = ""
     with _interleave_mempolicy():
-        if _allow_huge1g() and size >= _HUGE_1G:
-            sz_1g = _align_up(size, _HUGE_1G)
-            res = _try_create_hugetlb_memfd("engram-1g-", _MFD_HUGE_1GB, sz_1g)
+        for page_size in _hugetlb_sizes(size):
+            res = _try_create_hugetlb_memfd(page_size, size)
             if res is not None:
-                fd, ptr = res
-                mapped_size = sz_1g
-                backing = "huge1g"
-        if not backing:
-            sz_2m = _align_up(size, _HUGE_2M)
-            res = _try_create_hugetlb_memfd("engram-2m-", _MFD_HUGE_2MB, sz_2m)
-            if res is not None:
-                fd, ptr = res
-                mapped_size = sz_2m
-                backing = "huge2m"
-        if not backing:
-            sz_thp = _align_up(size, _HUGE_2M)
-            try:
-                fd = os.memfd_create("engram-thp-", _MFD_CLOEXEC)
-                os.ftruncate(fd, sz_thp)
-                ptr = _mmap_aligned(fd, sz_thp, _HUGE_2M, shared=True, hugepage_advise=True)
-                _mbind_interleave(ptr, sz_thp)
-                _populate_mapping(ptr, sz_thp)
-                _collapse_thp(ptr, sz_thp)
-                mapped_size = sz_thp
-                backing = "thp2m"
-            except OSError:
-                if ptr:
-                    _libc().munmap(ctypes.c_void_p(ptr), sz_thp)
-                if fd >= 0:
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
-                return None
-    path = f"/proc/{os.getpid()}/fd/{fd}"
-    handle = _MemfdSharedBacking(
-        name=f"memfd:{backing}:{path}",
-        ptr=ptr,
-        mapped_size=mapped_size,
-        backing=backing,
-        fd=fd,
-    )
-    return handle, f"{_MEMFD_PAYLOAD_PREFIX}{backing}:{mapped_size}:{path}"
+                fd, mm = res
+                backing = "huge1g" if page_size == _HUGE_1G else "huge2m"
+                name = f"{_MEMFD_PREFIX}{backing}:{len(mm)}:/proc/{os.getpid()}/fd/{fd}"
+                return _MemfdSharedBacking(name=name, mm=mm, offset=0, size=len(mm), fd=fd)
+
+        sz_thp = round_up(size, _HUGE_2M)
+        fd = -1
+        try:
+            fd = os.memfd_create("engram-thp-", _MFD_CLOEXEC)
+            os.ftruncate(fd, sz_thp)
+            mm, offset, aligned = _map_aligned_thp(sz_thp, fd=fd, populate=True)
+        except OSError:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            return None
+    _check_thp_coverage(aligned, sz_thp, shared=True)
+    name = f"{_MEMFD_PREFIX}thp2m:{sz_thp}:/proc/{os.getpid()}/fd/{fd}"
+    return _MemfdSharedBacking(name=name, mm=mm, offset=offset, size=sz_thp, fd=fd)
 
 
-def _attach_shared_memfd_backing(payload: str) -> _MemfdSharedBacking:
+def _attach_shared_memfd_backing(spec: str) -> _MemfdSharedBacking:
     """Attach a follower rank to the leader's pre-populated memfd."""
-    spec = payload.removeprefix(_MEMFD_PAYLOAD_PREFIX)
-    backing, mapped_size_str, path = spec.split(":", 2)
+    backing, mapped_size_str, path = spec.removeprefix(_MEMFD_PREFIX).split(":", 2)
     mapped_size = int(mapped_size_str)
     fd = os.open(path, os.O_RDWR)
     try:
         if backing == "thp2m":
-            ptr = _mmap_aligned(fd, mapped_size, _HUGE_2M, shared=True, hugepage_advise=True)
+            mm, offset, _ = _map_aligned_thp(mapped_size, fd=fd, populate=False)
         else:
-            raw = _libc().mmap(None, mapped_size, _PROT_RW, _MAP_SHARED, fd, 0)
-            if raw in (None, _MMAP_FAILED):
-                err = ctypes.get_errno()
-                raise OSError(err, f"shared memfd mmap failed ({backing}, size={mapped_size}): {os.strerror(err)}")
-            ptr = int(raw)
-            _protect_mapping(ptr, mapped_size)
+            mm = mmap.mmap(fd, mapped_size, flags=mmap.MAP_SHARED)
+            _protect_mmap(mm)
+            offset = 0
     finally:
         os.close(fd)
-    return _MemfdSharedBacking(name=f"memfd:{backing}:{path}", ptr=ptr, mapped_size=mapped_size, backing=backing)
+    return _MemfdSharedBacking(name=spec, mm=mm, offset=offset, size=mapped_size)
 
 
 def _madvise_hugepage(shm: shared_memory.SharedMemory, size: int) -> None:
     """Ask the kernel to back a shared Engram mapping with shmem THPs."""
     try:
         mapping = cast(mmap.mmap, shm.buf.obj)
-        with contextlib.suppress(OSError):
-            mapping.madvise(_MADV_DONTFORK, 0, size)
-        exclude_from_core_dump(mapping)
+        _protect_mmap(mapping)
         mapping.madvise(mmap.MADV_HUGEPAGE, 0, size)
     except (AttributeError, OSError) as exc:
         logger.warning("madvise(MADV_HUGEPAGE) failed for shared Engram: %s", exc)
@@ -665,22 +495,16 @@ class HostUvaBuffer:
         self.ptrs = None
         self.tensor = None
         self.buffer = None
-        self._backing_tensor = None
-        self._mmap_ptr = 0
-        self._mmap_size = 0
+        self._mmap: mmap.mmap | None = None
         self._allocation_pointer = ctypes.c_void_p()
         self.pointer = ctypes.c_void_p()
         rows = int(shape[0])
         row_elements = int(torch.Size(shape[1:]).numel())
         self.row_bytes = row_elements * torch.empty((), dtype=dtype).element_size()
         size = rows * self.row_bytes
-        registered_size = size
-        backing_kind = ""
+        registered_size = self._allocate_hugepage_backing(shape, dtype, size) if size >= _HUGE_2M else None
 
-        if size >= _HUGEPAGE_MIN_BYTES:
-            registered_size, backing_kind = self._allocate_hugepage_backing(shape, dtype, size)
-
-        if not backing_kind:
+        if registered_size is None:
             # Align the payload to avoid incorrect device reads observed on A3/CANN 9.2;
             # retain the original allocation for free.
             alignment = 64 * 1024
@@ -716,8 +540,6 @@ class HostUvaBuffer:
             # the gather kernel then dereferences garbage.  Registering here
             # rather than at the call site keeps every construction covered.
             module.register_buffer(f"{buffer_name}_ptrs", self.ptrs, persistent=False)
-            if backing_kind:
-                _check_host_pages(self.pointer.value, registered_size, size, backing_kind, shared=False)
         except Exception as initialization_error:
             try:
                 self.close()
@@ -728,38 +550,34 @@ class HostUvaBuffer:
                 raise HostUvaBufferCleanupError(self, initialization_error, cleanup_error) from cleanup_error
             raise
 
-    def _allocate_hugepage_backing(self, shape, dtype, size: int) -> tuple[int, str]:
+    def _allocate_hugepage_backing(self, shape, dtype, size: int) -> int | None:
         """Try 1 GiB HugeTLB -> 2 MiB HugeTLB -> 2 MiB THP anonymous mmap."""
         with _interleave_mempolicy():
-            hugetlb_tiers: list[tuple[int, str]] = []
-            if _allow_huge1g() and size >= _HUGE_1G:
-                hugetlb_tiers.append((_HUGE_1G, "huge1g"))
-            hugetlb_tiers.append((_HUGE_2M, "huge2m"))
-            for page_size, kind in hugetlb_tiers:
+            for page_size in _hugetlb_sizes(size):
                 try:
                     backing = alloc_host_buffer(size, hugepage_size=page_size)
                 except (RuntimeError, OSError):
                     continue
-                self._backing_tensor = backing
                 self.pointer = ctypes.c_void_p(backing.data_ptr())
                 self.tensor = backing[:size].view(dtype).reshape(shape)
-                return backing.nbytes, kind
+                return backing.nbytes
 
-            sz_thp = _align_up(size, _HUGE_2M)
-            ptr = 0
+            sz_thp = round_up(size, _HUGE_2M)
             try:
-                ptr = _mmap_aligned(-1, sz_thp, _HUGE_2M, shared=False, hugepage_advise=True)
-                _mbind_interleave(ptr, sz_thp)
-                _populate_mapping(ptr, sz_thp)
-                _collapse_thp(ptr, sz_thp)
+                mm, offset, aligned = _map_aligned_thp(sz_thp)
             except OSError:
-                if ptr:
-                    _libc().munmap(ctypes.c_void_p(ptr), sz_thp)
-                return size, ""
-            self._mmap_ptr = ptr
-            self._mmap_size = sz_thp
-            self.pointer = ctypes.c_void_p(ptr)
-            return sz_thp, "thp2m"
+                return None
+        _check_thp_coverage(aligned, sz_thp, shared=False)
+        try:
+            self.tensor = torch.frombuffer(
+                mm, dtype=dtype, count=int(torch.Size(shape).numel()), offset=offset
+            ).reshape(shape)
+        except BaseException:
+            mm.close()
+            raise
+        self._mmap = mm
+        self.pointer = ctypes.c_void_p(aligned)
+        return sz_thp
 
     def close(self):
         """Unregister and release the host range; safe to call more than once.
@@ -784,14 +602,12 @@ class HostUvaBuffer:
             if rc:
                 raise RuntimeError(f"aclrtFreeHost failed: rc={rc}")
             self._allocation_pointer = ctypes.c_void_p()
-        mmap_ptr = getattr(self, "_mmap_ptr", 0)
+        mm = getattr(self, "_mmap", None)
         self.tensor = None
         self.buffer = None
-        self._backing_tensor = None
-        if mmap_ptr:
-            _libc().munmap(ctypes.c_void_p(mmap_ptr), self._mmap_size)
-            self._mmap_ptr = 0
-            self._mmap_size = 0
+        if mm is not None:
+            mm.close()
+            self._mmap = None
         self.ptrs = None
         self.pointer = ctypes.c_void_p()
 
@@ -871,7 +687,6 @@ class SharedUvaBuffer:
         self.row_bytes = row_elements * torch.empty((), dtype=dtype).element_size()
         size = rows * self.row_bytes
         self.shm: shared_memory.SharedMemory | _MemfdSharedBacking | None = None
-        self._buffer_view = None
         self.tensor = None
         self.ptrs = None
         self.pointer = ctypes.c_void_p()
@@ -881,13 +696,10 @@ class SharedUvaBuffer:
         payload: list[str | None] = [None]
         if group.rank_in_group == 0:
             try:
-                created = _create_shared_memfd_backing(size) if size >= _HUGEPAGE_MIN_BYTES else None
-                if created is not None:
-                    self.shm, payload_spec = created
-                    payload = [payload_spec]
-                else:
+                self.shm = _create_shared_memfd_backing(size) if size >= _HUGE_2M else None
+                if self.shm is None:
                     self.shm = shared_memory.SharedMemory(create=True, size=size)
-                    payload = [self.shm.name]
+                payload = [self.shm.name]
             except Exception as exc:  # noqa: BLE001 - reported to the group
                 if self.shm is not None:
                     self.shm.unlink()
@@ -906,23 +718,19 @@ class SharedUvaBuffer:
         error = None
         try:
             if self.shm is None:
-                if name.startswith(_MEMFD_PAYLOAD_PREFIX):
+                if name.startswith(_MEMFD_PREFIX):
                     self.shm = _attach_shared_memfd_backing(name)
                 else:
                     # Python 3.12 tracks attachments as owners. Match vLLM's
                     # SharedMemory attach path so only the creator unlinks it.
                     with patch("multiprocessing.resource_tracker.register", lambda *args, **kwargs: None):
                         self.shm = shared_memory.SharedMemory(name=name)
-            assert self.shm.size >= size
-            if isinstance(self.shm, _MemfdSharedBacking):
-                address_of_mapping = ctypes.c_void_p(self.shm.ptr)
-                registered_size = self.shm.mapped_size
-                log_name = self.shm.name
-            else:
-                address_of_mapping = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(self.shm.buf)))
-                registered_size = size
-                log_name = name
-                _madvise_hugepage(self.shm, size)
+            assert self.shm.size >= size and self.shm.buf is not None
+            is_memfd = isinstance(self.shm, _MemfdSharedBacking)
+            address_of_mapping = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(self.shm.buf)))
+            registered_size = self.shm.size if is_memfd else size
+            if not is_memfd:
+                _madvise_hugepage(cast(shared_memory.SharedMemory, self.shm), size)
             flags = DeviceOperator.host_register_flags()
             reporting_error = ""
             log_registration = checkpoint_layer_id is not None and logger.isEnabledFor(logging.INFO)
@@ -930,7 +738,7 @@ class SharedUvaBuffer:
                 rank = dist.get_global_rank(cpu_group, group.rank_in_group)
                 table = buffer_name.removeprefix("_").removesuffix("_uva")
                 registration = (
-                    f"rank={rank} layer={checkpoint_layer_id} table={table} bytes={registered_size} shm={log_name}"
+                    f"rank={rank} layer={checkpoint_layer_id} table={table} bytes={registered_size} shm={name}"
                 )
                 logger.info("Shared Engram registration start %s", registration)
                 started = monotonic()
@@ -952,13 +760,7 @@ class SharedUvaBuffer:
             rc = self.lib.aclrtHostGetDevicePointer(self.pointer, ctypes.byref(address), 0)
             if rc:
                 raise RuntimeError(f"aclrtHostGetDevicePointer failed: rc={rc}")
-            if isinstance(self.shm, _MemfdSharedBacking):
-                self._buffer_view = (ctypes.c_char * size).from_address(self.shm.ptr)
-                self.tensor = torch.frombuffer(self._buffer_view, dtype=dtype, count=rows * row_elements).reshape(shape)
-                if group.rank_in_group == 0:
-                    _check_host_pages(self.shm.ptr, registered_size, size, self.shm.backing, shared=True)
-            else:
-                self.tensor = torch.frombuffer(self.shm.buf, dtype=dtype, count=rows * row_elements).reshape(shape)
+            self.tensor = torch.frombuffer(self.shm.buf, dtype=dtype, count=rows * row_elements).reshape(shape)
             self.ptrs = torch.tensor(
                 [address.value + start * self.row_bytes for start in range(0, rows, CHUNK_ROWS)],
                 dtype=torch.int64,
@@ -1029,7 +831,6 @@ class SharedUvaBuffer:
                 raise RuntimeError(f"aclrtHostUnregister failed for shared Engram: rc={rc}")
         self.pointer = ctypes.c_void_p()
         self.tensor = None
-        self._buffer_view = None
         self.ptrs = None
         if self.shm is not None:
             self.shm.close()
