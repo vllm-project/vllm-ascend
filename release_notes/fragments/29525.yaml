@@ -1,0 +1,5 @@
+pr: 29525
+entries:
+  - category: feature
+    text: Users on 28-Cube-core Ascend 950 devices can now run DeepGEMM MegaMHC and DeepGEMM MegaMoE (`deep_gemm_mega_moe` / `deep_gemm_mega_moe_opt`) when compatible DeepGEMM packages are installed, with the `deep_gemm_mega_moe_opt` launch grid aligned to 28 SMs on 28-Cube hardware.
+    hardware: [A5]
