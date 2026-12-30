@@ -739,6 +739,12 @@ normal operation and shutdown; it does not allocate staging or issue a native PU
 Skipped publications leave the model response and P2P delivery intact, but later
 requests may need to encode those images again.
 
+Store GET and encoder-output staging share the registered NPU pool. Blocking
+space requests are served in FIFO order; nonblocking requests fail immediately
+while earlier requests are waiting. A large request at the head can leave smaller
+free regions idle until enough space is released. Shared PUTs retain existing
+staged regions without making another space request.
+
 The inherited Prometheus exporter also reports Ascend sends: push bytes,
 data-plane write time, and push duration/size histograms are recorded after
 successful writes and completion notifications. These describe E-to-PD delivery,

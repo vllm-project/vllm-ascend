@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import threading
+from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
@@ -113,6 +114,7 @@ class AscendProducerMemoryPool(ProducerMemoryPool):
         # Hold the condition across inherited release and waiter notification.
         self._lock = threading.RLock()
         self._space_available = threading.Condition(self._lock)
+        self._allocation_waiters: deque[object] = deque()
 
     @property
     def capacity(self) -> int:
@@ -144,7 +146,7 @@ class AscendProducerMemoryPool(ProducerMemoryPool):
         *,
         wait: bool,
     ) -> list[tuple[int, int]] | None:
-        """Allocate all regions atomically, optionally waiting for free space."""
+        """Allocate atomically in FIFO order; immediate requests cannot bypass waiters."""
         if self._poisoned:
             raise RuntimeError("Ascend producer staging pool is poisoned")
         self._allocator.prepare(device, self._transfer)
@@ -153,21 +155,40 @@ class AscendProducerMemoryPool(ProducerMemoryPool):
         required = sum(round_up(size, self._allocator.alignment) for size in sizes)
         if required > self.capacity:
             return None
-        while True:
-            regions: list[tuple[int, int]] = []
-            for size in sizes:
-                region = self._allocator.allocate(size)
-                if region is None:
+        if not sizes:
+            return []
+        if not wait and self._allocation_waiters:
+            return None
+        ticket = object()
+        if wait:
+            self._allocation_waiters.append(ticket)
+        try:
+            while True:
+                if self._poisoned:
+                    raise RuntimeError("Ascend producer staging pool is poisoned")
+                if wait and self._allocation_waiters[0] is not ticket:
+                    self._space_available.wait()
+                    continue
+                regions: list[tuple[int, int]] = []
+                try:
+                    for size in sizes:
+                        region = self._allocator.allocate(size)
+                        if region is None:
+                            break
+                        regions.append(region)
+                    else:
+                        return regions
+                except BaseException:
                     self._free_regions(regions)
-                    break
-                regions.append(region)
-            else:
-                return regions
-            if not wait:
-                return None
-            self._space_available.wait()
-            if self._poisoned:
-                raise RuntimeError("Ascend producer staging pool is poisoned")
+                    raise
+                self._free_regions(regions)
+                if not wait:
+                    return None
+                self._space_available.wait()
+        finally:
+            if wait:
+                self._allocation_waiters.remove(ticket)
+                self._space_available.notify_all()
 
     def reserve_bytes(
         self,
