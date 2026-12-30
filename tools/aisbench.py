@@ -169,6 +169,7 @@ class AisbenchRunner:
         self.no_pred = aisbench_config.get("no_pred")
         self.thinking = aisbench_config.get("thinking")
         self.reasoning_effort = aisbench_config.get("reasoning_effort")
+        self.cache_salt = aisbench_config.get("cache_salt")
         self.input_throughput_threshold = aisbench_config.get("input_throughput_threshold")
         self.tpot_threshold = aisbench_config.get("tpot_threshold")
         self.spec_decode_baseline = aisbench_config.get("baseline", [])
@@ -381,6 +382,12 @@ class AisbenchRunner:
             content = re.sub(r"request_rate.*", f"request_rate={self.request_rate},", content)
             content = re.sub(r"temperature.*", "temperature=0,", content)
             content = re.sub(r"ignore_eos.*", "ignore_eos=True,", content)
+            # A local prefix reset does not clear an external KV pool between benchmarks.
+            if self.cache_salt is not None:
+                marker = "generation_kwargs=dict("
+                if content.count(marker) != 1:
+                    raise ValueError("Expected one generation_kwargs dict for cache_salt")
+                content = content.replace(marker, f"{marker}\n            cache_salt={self.cache_salt!r},")
         if self.task_type in ("accuracy", "spec_decode"):
             content = re.sub(r"temperature.*", "temperature=0.6,", content)
         if self.temperature is not None:

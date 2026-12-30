@@ -307,6 +307,12 @@ class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
 
     def start(self) -> None:
         super().start()
+        # Decode can use its host memory for HiSparse while Prefill supplies the pool.
+        if (
+            self.pool_config.get("standalone_on_prefill_only")
+            and self.current_node_index in self.config.routing.groups["decoder"]
+        ):
+            return
         if self.standalone_config_path is not None:
             self._provider_stack.enter_context(
                 utils.run_standalone_memcache(self.standalone_config_path, KV_POOL_READY_TIMEOUT_SECONDS)

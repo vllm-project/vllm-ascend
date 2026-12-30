@@ -120,7 +120,7 @@ spec:
 {% if soc in ["a2","a3"] %}
             resources:
               limits:
-                memory: 512Gi
+                memory: {{ pod_memory | default("512Gi") }}
                 ephemeral-storage: 100Gi
                 huawei.com/ascend-1980: {{ npu_per_node | default("16") }}
               requests:
@@ -131,7 +131,7 @@ spec:
             resources:
               limits:
                 {{ npu_resource_name | default("huawei.com/ascend-1980") }}: {{ npu_per_node | default("16") }}
-                memory: 512Gi
+                memory: {{ pod_memory | default("512Gi") }}
                 ephemeral-storage: 100Gi
               requests:
                 {{ npu_resource_name | default("huawei.com/ascend-1980") }}: {{ npu_per_node | default("16") }}
@@ -183,7 +183,7 @@ spec:
         - name: dshm
           emptyDir:
             medium: Memory
-            sizeLimit: 512Gi
+            sizeLimit: {{ pod_memory | default("512Gi") }}
 {% if shared_volume_path %}
         - name: shared-volume
           hostPath:
@@ -317,7 +317,7 @@ spec:
 {% if soc in ["a2","a3"] %}
             resources:
               limits:
-                memory: 512Gi
+                memory: {{ pod_memory | default("512Gi") }}
                 ephemeral-storage: 100Gi
                 huawei.com/ascend-1980: {{ npu_per_node | default("16") }}
               requests:
@@ -328,7 +328,7 @@ spec:
             resources:
               limits:
                 {{ npu_resource_name | default("huawei.com/ascend-1980") }}: {{ npu_per_node | default("16") }}
-                memory: 512Gi
+                memory: {{ pod_memory | default("512Gi") }}
                 ephemeral-storage: 100Gi
               requests:
                 {{ npu_resource_name | default("huawei.com/ascend-1980") }}: {{ npu_per_node | default("16") }}
@@ -358,7 +358,7 @@ spec:
         - name: dshm
           emptyDir:
             medium: Memory
-            sizeLimit: 512Gi
+            sizeLimit: {{ pod_memory | default("512Gi") }}
 {% if shared_volume_path %}
         - name: shared-volume
           hostPath:

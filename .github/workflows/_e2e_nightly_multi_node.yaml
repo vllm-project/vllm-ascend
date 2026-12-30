@@ -52,6 +52,11 @@ on:
         default: "1"
         type: string
         description: replicas of the k8s cluster
+      high_memory:
+        required: false
+        type: boolean
+        default: false
+        description: Raise pod memory and shared memory limits for large host KV pools
       size:
         required: false
         default: "2"
@@ -441,6 +446,7 @@ jobs:
             -D download_spec="$DOWNLOAD_SPEC" \
             -D default_download_paths="$DEFAULT_DOWNLOAD_PATHS" \
             -D size="$size" \
+            -D pod_memory="${{ inputs.high_memory && '1280Gi' || '512Gi' }}" \
             -D replicas="$replicas" \
             -D image="$image" \
             -D config_file_path="$config_file_path" \
