@@ -62,6 +62,11 @@ class CpuTile:
     reshape = staticmethod(torch.reshape)
     trans = staticmethod(torch.t)
 
+    @staticmethod
+    def split(tensor):
+        assert tensor.size(-1) == 2
+        return tensor.unbind(-1)
+
     def program_id(self, axis):
         return torch.tensor((self.program, self.column)[axis], dtype=torch.int32)
 
@@ -118,6 +123,11 @@ def test_hc_prefill_combine_with_and_without_norm(hidden):
     assert torch.equal(standalone, expected)
     assert torch.equal(combined, expected)
     assert torch.equal(normalized, ((expected.float() * inv_rms) * (1.0 + gamma)).bfloat16())
+    scales = torch.empty(streams, dtype=torch.float32)
+    combined.fill_(torch.nan)
+    combine(*inputs, Pointer(combined), None, Pointer(scales), streams, hidden, 1e-6)
+    assert torch.equal(combined, expected)
+    assert torch.equal(scales, inv_rms.flatten())
 
 
 @pytest.mark.parametrize("recompute", [False, True])
