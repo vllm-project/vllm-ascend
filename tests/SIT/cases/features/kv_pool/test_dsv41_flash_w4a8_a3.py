@@ -75,19 +75,20 @@ PD_MOONCAKE_ENVS = {
     "ASCEND_GLOBAL_RESOURCE_CONFIG": '{"fabric_memory.max_capacity": "1"}',
 }
 
-# 1 GiB per prefill rank (16 GiB total); ~0.19 GiB per 72K prompt. Hit/perf stay
-# on DRAM; 96 post-perf pressure prompts overflow the segment for the SSD check.
+# 1GB per prefill rank (16GB total); the 0.10 watermark makes the 8-wave perf
+# working set (~2.8GB) spill to SSD during the timed stage.
 PD_SSD_DRAM_TIER = "1GB"
 PD_SSD_OFFLOAD_ROOT = "/tmp/kv_pool_dsv41_pd_mooncake_ssd"
 PD_SSD_SETTLE_SECONDS = 30.0
 PD_SSD_WRITE_TIMEOUT_SECONDS = 120.0
-PD_SSD_PRESSURE_PROMPTS = 96
+PD_SSD_PRESSURE_PROMPTS = 16
 PD_SSD_PRESSURE_PROMPT_TOKENS = PD_PERF_PROMPT_TOKENS
 PD_MOONCAKE_MASTER_EXTRA_ARGS = (
     "--enable_offload=true",
     "--offload_on_evict=true",
     "--offload_force_evict=false",
     "--client_ttl=120",
+    "--eviction_high_watermark_ratio=0.10",
 )
 PD_MOONCAKE_OFFLOAD_ENVS = {
     "MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES": str(1024**3),
@@ -305,32 +306,6 @@ def _pd_config_mapping() -> dict[str, Any]:
 
 
 def _run_pd_case(case_name: str) -> None:
-    prefill_cmd, decode_cmd = _pd_commands()
-    print(
-        f"[kv_pool_dsv41] case={case_name} backend=mooncake pool={json.dumps(_pd_kv_pool(), sort_keys=True)}",
-        flush=True,
-    )
-    print(
-        f"[kv_pool_dsv41] case={case_name} ssd_dram_tier={PD_SSD_DRAM_TIER} "
-        f"offload_envs={json.dumps(PD_MOONCAKE_OFFLOAD_ENVS, sort_keys=True)} "
-        f"pressure_prompts={PD_SSD_PRESSURE_PROMPTS} "
-        f"pressure_prompt_tokens={PD_SSD_PRESSURE_PROMPT_TOKENS} "
-        f"settle_seconds={PD_SSD_SETTLE_SECONDS}",
-        flush=True,
-    )
-    for role, command in (("prefill", prefill_cmd), ("decode", decode_cmd)):
-        kv_transfer_config = command[command.index("--kv-transfer-config") + 1]
-        print(
-            f"[kv_pool_dsv41] case={case_name} role={role} kv_transfer_config={kv_transfer_config}",
-            flush=True,
-        )
-    print(
-        f"[kv_pool_dsv41] case={case_name} prompt_tokens={PD_ACCURACY_TOKENS} "
-        f"perf_prompt_tokens={PD_PERF_PROMPT_TOKENS} perf_shared_tokens={PD_PERF_SHARED_TOKENS} "
-        f"lcm_block_size={PD_LCM_BLOCK_SIZE} block_size={PD_BLOCK_SIZE} "
-        f"max_model_len={PD_MAX_MODEL_LEN} accuracy_max_tokens={SECRET_ACC_MAX_TOKENS}",
-        flush=True,
-    )
     config = ExternalDPConfigLoader.from_mapping(_pd_config_mapping())
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(PD_MODEL), trust_remote_code=True)
     prefix = build_pool_accuracy_prompt(tokenizer, PD_ACCURACY_TOKENS, PD_MAX_MODEL_LEN, secret=POOL_SECRET)
@@ -339,9 +314,19 @@ def _run_pd_case(case_name: str) -> None:
         if runner.storage_tier is None:
             raise WatchSetupError(
                 f"[{case_name}] tier-3 check needs a mooncake pool with enable_ssd_offload on the pool leg"
-            )
+        )
         evidence = StorageTierEvidence(runner.storage_tier)
-        before_pressure = evidence.snapshot()
+        after_perf = evidence.wait_for_write(
+            runner.storage_tier.baseline,
+            timeout=PD_SSD_WRITE_TIMEOUT_SECONDS,
+        )
+        evidence.check_write(
+            before=runner.storage_tier.baseline,
+            after=after_perf,
+            tag=case_name,
+            write_phase="perf stage",
+        )
+        before_pressure = after_perf
         pressure_prompts = [
             build_pool_accuracy_prompt(
                 tokenizer,

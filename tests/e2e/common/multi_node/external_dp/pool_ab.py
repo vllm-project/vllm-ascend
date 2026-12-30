@@ -168,11 +168,6 @@ def _wait_pool_mounts(case_name: str, rank_processes: list[RankProcess], *, time
             print(f"[kv_pool_pd] leg={case_name} pool segments not mounted after {int(elapsed)}s: {labels}", flush=True)
             return
         time.sleep(POOL_MOUNT_POLL_SECONDS)
-    print(
-        f"[kv_pool_pd] leg={case_name} pool segments mounted on all "
-        f"{len(rank_processes)} store-connector local rank(s)",
-        flush=True,
-    )
 
 
 def _wait_pool_mounts_if_needed(config: ExternalDPConfig, case_name: str, rank_processes: list[RankProcess]) -> None:
@@ -181,10 +176,6 @@ def _wait_pool_mounts_if_needed(config: ExternalDPConfig, case_name: str, rank_p
         return
     mount_ranks = [item for item in rank_processes if _template_uses_store_connector(config, item[1].node_index)]
     if not mount_ranks:
-        print(
-            f"[kv_pool_pd] leg={case_name} no local rank uses AscendStoreConnector; skip pool mount wait",
-            flush=True,
-        )
         return
     _wait_pool_mounts(case_name, mount_ranks, timeout=POOL_MOUNT_TIMEOUT_SECONDS)
 
@@ -253,8 +244,6 @@ class PoolABCase:
     # storage tier serves the spilled pages back. 0 keeps the plain two-tier
     # sequence; the prompts are built on the driver from distinct secrets.
     pressure_prompts: int = 0
-    # Length of each pressure prompt; None keeps the accuracy prompt length.
-    pressure_prompt_tokens: int | None = None
     # Settle window after the pressure prompts for asynchronously offloading
     # backends (mooncake queues its SSD writes off the put path); 0 keeps the
     # sequence tight for synchronous tiers.
@@ -356,21 +345,6 @@ def _leg_config(base: ExternalDPConfig, *, use_pool: bool) -> ExternalDPConfig:
                 ]
         templates.append(NodeTemplate(envs=dict(template.envs), server_cmd_template=arguments))
     return replace(base, launch_templates=templates, kv_pool=base.kv_pool if use_pool else None)
-
-
-def _log_leg_config(config: ExternalDPConfig, *, case_name: str, node_index: int) -> None:
-    """Print the effective connector config of each launch template for CI logs."""
-    pool_type = config.kv_pool.type if config.kv_pool is not None else "none"
-    for index, template in enumerate(config.launch_templates):
-        arguments = template.server_cmd_template
-        kv_transfer_config = "none"
-        if "--kv-transfer-config" in arguments:
-            kv_transfer_config = arguments[arguments.index("--kv-transfer-config") + 1]
-        print(
-            f"[kv_pool_pd] leg={case_name} node={node_index} template={index} "
-            f"pool={pool_type} kv_transfer_config={kv_transfer_config}",
-            flush=True,
-        )
 
 
 # --- leg control channel ----------------------------------------------------
@@ -679,7 +653,6 @@ def _driver_leg(
 ):
     """Start every node and the proxy for one leg, yield the watch client, then tear down."""
     config = _leg_config(base, use_pool=use_pool)
-    _log_leg_config(config, case_name=case_name, node_index=node_index)
     log_root = LOG_ROOT / case_name
     pool_manager = create_kv_pool_manager(
         config=config,
@@ -781,7 +754,6 @@ def _run_follower_legs(
                 use_pool = bool(message.get("use_pool"))
                 leg = str(message["leg"])
                 config = _leg_config(base, use_pool=use_pool)
-                _log_leg_config(config, case_name=leg, node_index=node_index)
                 log_root = LOG_ROOT / leg
                 try:
                     with (
@@ -991,12 +963,7 @@ class StorageTierEvidence:
         self.marks: dict[str, dict[str, float]] = {}
 
     def mark(self, phase: str) -> None:
-        try:
-            self.marks[phase] = self._probe.snapshot()
-        except requests.RequestException as exc:
-            raise WatchObservationError(
-                f"cannot read the mooncake master metrics at {self._probe.metrics_url}: {exc}"
-            ) from exc
+        self.marks[phase] = self.snapshot()
 
     def snapshot(self) -> dict[str, float]:
         """Read the current master counters, mapping endpoint failures to an environment error."""
@@ -1112,6 +1079,31 @@ class StorageTierEvidence:
             flush=True,
         )
 
+    def check_write(
+        self,
+        *,
+        before: dict[str, float],
+        after: dict[str, float],
+        tag: str,
+        write_phase: str,
+    ) -> None:
+        """Print and gate a storage-tier write window."""
+        print(
+            f"[kv_pool_ssd] {tag} {write_phase}: {self._window_text(before, after, write_phase)}",
+            flush=True,
+        )
+        self._require_write(written=_counter_growth(after, before), tag=tag, write_phase=write_phase)
+
+    def _require_write(self, *, written: dict[str, float], tag: str, write_phase: str) -> None:
+        if written.get("offload_completed", 0.0) <= 0 and written.get("offload_dir_bytes", 0.0) <= 0:
+            raise WatchSetupError(
+                f"[{tag}] nothing reached the storage tier {write_phase} "
+                f"(offload_completed={_growth_text(written.get('offload_completed'))}, offload directory "
+                f"+{written.get('offload_dir_bytes', 0.0) / MIB:.1f} MiB): the working set did not cross "
+                "the eviction watermark. Resize the DRAM segment, the pressure prompts or their count "
+                "so that the working set crosses the watermark."
+            )
+
     def _check_storage_io(
         self,
         *,
@@ -1128,14 +1120,7 @@ class StorageTierEvidence:
                 f"{sorted(STORAGE_TIER_READ_METRICS)}, so the storage-tier read-back during {read_phase} "
                 "cannot be verified; upgrade Mooncake or give the master its metrics port"
             )
-        if written.get("offload_completed", 0.0) <= 0 and written.get("offload_dir_bytes", 0.0) <= 0:
-            raise WatchSetupError(
-                f"[{tag}] nothing reached the storage tier {write_phase} "
-                f"(offload_completed={_growth_text(written.get('offload_completed'))}, offload directory "
-                f"+{written.get('offload_dir_bytes', 0.0) / MIB:.1f} MiB): the pressure prompts did not cross "
-                f"the eviction watermark and {read_phase} was served from DRAM. Resize the DRAM segment, the "
-                "pressure prompts or their count so that the working set crosses the watermark."
-            )
+        self._require_write(written=written, tag=tag, write_phase=write_phase)
         if not any(read[key] > 0 for key in STORAGE_TIER_READ_METRICS if key in read):
             offloads = written.get("offload_completed")
             spill_text = (
@@ -1170,7 +1155,6 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
     max_model_len = _max_model_len(config)
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(config.model), trust_remote_code=True)
     prefix = build_pool_accuracy_prompt(tokenizer, case.prompt_tokens, max_model_len, secret=case.secret)
-    pressure_prompt_tokens = case.pressure_prompt_tokens or case.prompt_tokens
     # Tier-3 pressure prompts (PR #24542's pattern): distinct cold payloads of
     # the same shape as the shared prefix. The secret fact sentence repeats
     # throughout build_pool_accuracy_prompt, so a different secret changes the
@@ -1183,7 +1167,7 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
     pressure_secrets = [str(PRESSURE_SECRET_BASE + index) for index in range(max(0, case.pressure_prompts))]
     assert case.secret not in pressure_secrets, "a pressure prompt must not carry the shared prefix's secret"
     pressure_ids = [
-        build_pool_accuracy_prompt(tokenizer, pressure_prompt_tokens, max_model_len, secret=secret)
+        build_pool_accuracy_prompt(tokenizer, case.prompt_tokens, max_model_len, secret=secret)
         for secret in pressure_secrets
     ]
     prefill_ranks = _http_prefill_ranks(ranks)
@@ -1191,31 +1175,16 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
     print(
         f"[kv_pool_pd] prompt_tokens={len(prefix)} "
         f"max_model_len={max_model_len} lcm={case.lcm_block_size} "
-        f"pressure_prompts={len(pressure_ids)} pressure_prompt_tokens={pressure_prompt_tokens} "
         f"prefill_ranks={len(prefill_ranks)} decode_ranks={len(decode_ranks)}",
         flush=True,
     )
 
     def accuracy(runner: Any) -> list[float]:
         outputs = runner.generate_greedy([prefix], max_tokens=case.accuracy_max_tokens)
-        token_ids, text = outputs[0]
-        completion_ids = token_ids[len(prefix) :] if len(token_ids) > len(prefix) else token_ids
-        try:
-            answer = extract_pool_answer(text)
-        except AssertionError as exc:
-            print(
-                f"[kv_pool_acc] case={case.case_name} answer extraction failed: {exc} "
-                f"text={text!r} completion_ids={list(completion_ids)[:64]!r} total_tokens={len(token_ids)}",
-                flush=True,
-            )
-            raise
+        answer = extract_pool_answer(outputs[0][1])
         if answer != case.secret:
             raise AssertionError("KV pool answer does not match the planted secret")
-        print(
-            f"[kv_pool_acc] case={case.case_name} answer_len={len(answer)} "
-            f"completion_ids={list(completion_ids)[:64]!r} total_tokens={len(token_ids)}",
-            flush=True,
-        )
+        print(f"[kv_pool_acc] secret answer_len={len(answer)}", flush=True)
         return [1.0]
 
     def hit(runner: Any) -> dict[str, Any]:
@@ -1250,7 +1219,6 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
                 check_output=case.check_output,
                 pressure_prompts=pressure_ids or None,
                 pressure_settle_seconds=case.pressure_settle_seconds,
-                pressure_session_id=_session_id(prefix) if pressure_ids else None,
                 # Tier-3 evidence: difference the storage-tier counters across
                 # the hit sequence and fail a leg that the storage tier did
                 # not take part in.
