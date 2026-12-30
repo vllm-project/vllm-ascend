@@ -457,9 +457,10 @@ def test_fused_forward_skips_materialized_prepare_and_insert():
         o_proj=Mock(side_effect=lambda x: (x, None)),
     )
     with patch.object(torch.ops.vllm, "minimax_m3_fused_sparse_forward") as fused:
+        fused.return_value = hidden.new_empty((len(positions), layer.q_size))
         output = MiniMaxM3SparseAttention.forward(layer, positions, hidden)
     layer.qkv_proj.assert_called_once_with(hidden)
-    fused.assert_called_once_with(qkv, positions, output, layer.layer_name, None)
+    fused.assert_called_once_with(qkv, positions, layer.q_size, layer.layer_name, None)
     assert output.shape == (4, 1024) and output.dtype == hidden.dtype
     layer._sparse_prepare.assert_not_called()
 
@@ -503,8 +504,9 @@ def test_separate_index_projection_uses_fusion_without_concatenation():
         patch("torch.cat", side_effect=AssertionError("projections must not be concatenated")),
     ):
         output = MiniMaxM3SparseAttention.forward(layer, positions, hidden)
+    assert output is fused.return_value
     layer.indexer_proj.assert_called_once_with(hidden)
-    fused.assert_called_once_with(qkv, positions, output, layer.layer_name, index_qk)
+    fused.assert_called_once_with(qkv, positions, layer.q_size, layer.layer_name, index_qk)
 
     guard_layer = make_layer()
     guard_layer.indexer_proj = layer.indexer_proj
@@ -514,22 +516,23 @@ def test_separate_index_projection_uses_fusion_without_concatenation():
 
 
 def test_fused_op_dummy_does_not_touch_cache():
-    output = torch.ones(4, 1024)
     context = SimpleNamespace(attn_metadata=None, no_compile_layers={})
     with patch("vllm_ascend.models.minimax_m3.msa_m3.get_forward_context", return_value=context):
-        minimax_m3_fused_sparse_forward(torch.empty(4, 1536), torch.arange(4), output, "missing")
+        output = minimax_m3_fused_sparse_forward(torch.empty(4, 1536), torch.arange(4), 1024, "missing")
     assert torch.count_nonzero(output) == 0
 
 
-def test_fused_op_routes_to_layer_and_fake_has_no_side_effects():
-    layer = SimpleNamespace(_run_fused_sparse_attention=Mock())
-    context = SimpleNamespace(attn_metadata={}, no_compile_layers={"layer": layer})
-    qkv, positions, output = torch.empty(4, 1536), torch.arange(4), torch.ones(4, 1024)
+@pytest.mark.parametrize("decodes,prefills", [(4, 0), (3, 0), (3, 1), (0, 1)])
+def test_fused_op_reuses_only_complete_decode(decodes, prefills):
+    qkv, positions = torch.empty(4, 12), torch.arange(4)
+    decoded = torch.randn(4, 8)
+    md = SimpleNamespace(num_decodes=decodes, num_decode_tokens=decodes, num_prefills=prefills)
+    layer = SimpleNamespace(_run_fused_sparse_attention=lambda q, p, out, idx: decoded if out is None else out)
+    context = SimpleNamespace(attn_metadata={"layer": md}, no_compile_layers={"layer": layer})
     with patch("vllm_ascend.models.minimax_m3.msa_m3.get_forward_context", return_value=context):
-        minimax_m3_fused_sparse_forward(qkv, positions, output, "layer")
-        minimax_m3_fused_sparse_forward_fake(qkv, positions, output, "layer")
-    layer._run_fused_sparse_attention.assert_called_once_with(qkv, positions, output, None)
-    assert torch.all(output == 1)
+        result = minimax_m3_fused_sparse_forward(qkv, positions, 8, "layer")
+    assert (result is decoded) == (decodes == len(qkv))
+    assert result.shape == minimax_m3_fused_sparse_forward_fake(qkv, positions, 8, "layer").shape
 
 
 @pytest.mark.parametrize(

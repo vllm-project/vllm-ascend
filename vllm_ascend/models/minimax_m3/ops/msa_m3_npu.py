@@ -942,7 +942,6 @@ def minimax_m3_sparse_attn_decode(
     seq_lens: torch.Tensor,
     num_kv_heads: int,
     sm_scale: float,
-    output: torch.Tensor,
     decode_query_len: int,
     block_size: int = 128,
     *,
@@ -954,8 +953,8 @@ def minimax_m3_sparse_attn_decode(
     int8_p_scale: torch.Tensor | None = None,
     gbsa_metadata_cache: dict[tuple[Any, ...], torch.Tensor] | None = None,
     indices_are_sorted: bool = False,
-) -> None:
-    """Run sparse decode through CANN Ops generic block sparse attention."""
+) -> torch.Tensor:
+    """Return the GBSA output for the decode rows."""
     if q.shape[0] != seq_lens.shape[0] * decode_query_len:
         raise ValueError("Decode query tokens must equal request count times decode_query_len")
 
@@ -971,7 +970,7 @@ def minimax_m3_sparse_attn_decode(
     if select_num_idx is None:
         select_num_idx = _select_num_idx_from_topk(topk_idx)
 
-    out = _run_generic_block_sparse_attention(
+    return _run_generic_block_sparse_attention(
         q,
         key,
         value,
@@ -991,4 +990,3 @@ def minimax_m3_sparse_attn_decode(
         gbsa_metadata_cache=gbsa_metadata_cache,
         indices_are_sorted=indices_are_sorted,
     )
-    output.copy_(out)

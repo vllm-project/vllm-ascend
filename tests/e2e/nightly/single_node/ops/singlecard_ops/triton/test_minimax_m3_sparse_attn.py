@@ -232,7 +232,6 @@ def test_decode_gbsa_prepared_metadata_replay(query_len, kv_dtype, capture, monk
     builder = _make_prepared_gbsa_builder(kv_dtype)
     schedule = builder.decode_gbsa_metadata_buffers[(heads, kv_heads, dim, topk, query_len)]
     cache = None
-    outputs = [torch.empty_like(query) for _ in range(3)]
     calls = []
     native_metadata = cann_ops.generic_block_sparse_attention_metadata
 
@@ -243,7 +242,7 @@ def test_decode_gbsa_prepared_metadata_replay(query_len, kv_dtype, capture, monk
     monkeypatch.setattr(cann_ops, "generic_block_sparse_attention_metadata", record_metadata)
 
     def run_layers(reuse):
-        for output in outputs:
+        return [
             minimax_m3_sparse_attn_decode_npu(
                 query,
                 kv,
@@ -252,13 +251,14 @@ def test_decode_gbsa_prepared_metadata_replay(query_len, kv_dtype, capture, monk
                 seq_lens,
                 kv_heads,
                 dim**-0.5,
-                output,
                 query_len,
                 select_num_idx=counts,
                 cu_seqlens_q=prefix,
                 gbsa_metadata_cache=cache if reuse else None,
                 indices_are_sorted=reuse,
             )
+            for _ in range(3)
+        ]
 
     graph = None
     for lengths in ([128, 2048, 8193, 65537], [129, 2049, 8194, 0], [257, 2050, 8195, 65538]):
@@ -271,8 +271,7 @@ def test_decode_gbsa_prepared_metadata_replay(query_len, kv_dtype, capture, monk
         seq_lens.copy_(lengths_cpu)
         counts.copy_(valid_counts)
         indices.copy_(torch.where(selected < valid_counts.unsqueeze(-1), selected, -1))
-        run_layers(False)
-        expected = [output.clone() for output in outputs]
+        expected = run_layers(False)
         calls.clear()
         metadata = _build_prepared_gbsa_decode(builder, seq_lens, lengths_cpu, query_len, table)
         assert metadata.gbsa_metadata_prepared
@@ -295,12 +294,12 @@ def test_decode_gbsa_prepared_metadata_replay(query_len, kv_dtype, capture, monk
             torch.npu.synchronize()
             graph = torch.npu.NPUGraph()
             with torch.npu.graph(graph, stream=stream):
-                run_layers(True)
+                outputs = run_layers(True)
         if capture:
             assert graph is not None
             graph.replay()
         else:
-            run_layers(True)
+            outputs = run_layers(True)
         torch.npu.synchronize()
         assert calls == [expected_mode], "Layers must consume the prepared schedule without generating metadata"
         active = lengths_cpu.repeat_interleave(query_len) > 0
@@ -448,12 +447,12 @@ def _run_decode_sparse_attention(
     seq_lens: torch.Tensor,
     num_kv_heads: int,
     sm_scale: float,
-    output: torch.Tensor,
     decode_query_len: int,
     active_batch: int,
-) -> None:
+) -> torch.Tensor:
     del kv_cache_fused, active_batch
     if backend == "triton":
+        output = torch.full_like(q, float("nan"))
         minimax_m3_sparse_attn_decode_triton(
             q,
             kv_cache,
@@ -465,9 +464,9 @@ def _run_decode_sparse_attention(
             output,
             decode_query_len,
         )
-        return
+        return output
 
-    minimax_m3_sparse_attn_decode_npu(
+    return minimax_m3_sparse_attn_decode_npu(
         q,
         kv_cache,
         topk_idx,
@@ -475,7 +474,6 @@ def _run_decode_sparse_attention(
         seq_lens,
         num_kv_heads,
         sm_scale,
-        output,
         decode_query_len,
         block_size=BLOCK_SIZE,
     )
@@ -1431,9 +1429,8 @@ def test_decode_sparse_attention_correctness(
     kv_cache_fused = _allocate_main_kv_cache_fused(num_pages)
     kv_cache = _main_kv_cache_for_kernel(kv_cache_fused)
 
-    actual = torch.empty_like(q)
     active_batch = len(seq_lens_list)
-    _run_decode_sparse_attention(
+    actual = _run_decode_sparse_attention(
         msa_m3_sparse_backend,
         q=q,
         kv_cache=kv_cache,
@@ -1443,7 +1440,6 @@ def test_decode_sparse_attention_correctness(
         seq_lens=seq_lens,
         num_kv_heads=NUM_KV_HEADS,
         sm_scale=SM_SCALE,
-        output=actual,
         decode_query_len=decode_query_len,
         active_batch=active_batch,
     )
@@ -1501,9 +1497,8 @@ def test_decode_sparse_attention_production_shape(
     kv_cache_fused = _allocate_main_kv_cache_fused(num_pages, num_kv_heads=num_kv_heads, head_dim=head_dim)
     kv_cache = _main_kv_cache_for_kernel(kv_cache_fused)
 
-    actual = torch.empty_like(q)
     active_batch = len(seq_lens_list)
-    _run_decode_sparse_attention(
+    actual = _run_decode_sparse_attention(
         msa_m3_sparse_backend,
         q=q,
         kv_cache=kv_cache,
@@ -1513,7 +1508,6 @@ def test_decode_sparse_attention_production_shape(
         seq_lens=seq_lens,
         num_kv_heads=num_kv_heads,
         sm_scale=sm_scale,
-        output=actual,
         decode_query_len=decode_query_len,
         active_batch=active_batch,
     )
@@ -2246,16 +2240,14 @@ def test_decode_sparse_attention_invalid_kv_tail(
     cache = torch.stack((key_cpu, value_cpu), dim=1).to(DEVICE)
     topk, table = topk_cpu.to(DEVICE), table_cpu.to(DEVICE)
     seq_lens = torch.tensor(_SEQ_LENS, dtype=torch.int32, device=DEVICE)
-    output = torch.empty_like(q)
 
     def invoke(candidate: torch.Tensor) -> torch.Tensor:
         candidate_device = candidate.to(DEVICE)
         value.copy_(candidate_device)
         cache[:, 1].copy_(candidate_device)
-        output.fill_(float("nan"))
         # 保留已有 fixture 的后端可用性检测，缺少实际算子时明确 skip。
         # 同一公共 helper 会调用当前分支实际实现，不替换为其他后端冒充通过。
-        _run_decode_sparse_attention(
+        output = _run_decode_sparse_attention(
             msa_m3_sparse_backend,
             q=q,
             kv_cache=(key, value),
@@ -2265,7 +2257,6 @@ def test_decode_sparse_attention_invalid_kv_tail(
             seq_lens=seq_lens,
             num_kv_heads=_NUM_KV_HEADS,
             sm_scale=_HEAD_DIM**-0.5,
-            output=output,
             decode_query_len=1,
             active_batch=len(_SEQ_LENS),
         )
@@ -2298,3 +2289,30 @@ def test_decode_sparse_attention_invalid_kv_tail(
         torch.testing.assert_close(actual, expected, rtol=0, atol=_REFERENCE_ATOL, msg=label)
         # 同一 selected 排列下只修改无效 V，不应改变任一请求的任何输出位。
         torch.testing.assert_close(actual, baseline, rtol=0, atol=0, msg=f"Tail invariance: {label}")
+
+
+@pytest.mark.skipif(not NPU_AVAILABLE, reason="Requires Ascend graph replay")
+def test_registered_fused_sparse_decode_replay(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_ascend.models.minimax_m3 import msa_m3
+
+    # Keep the opaque op and a downstream view in the graph. The layer
+    # stand-in produces a fresh result from the changing graph input.
+    md = SimpleNamespace(num_decodes=4, num_prefills=0, num_decode_tokens=4)
+    layer = SimpleNamespace(_run_fused_sparse_attention=lambda q, p, out, idx: q[:, :8].contiguous() + 1)
+    ctx = SimpleNamespace(attn_metadata={"layer": md}, no_compile_layers={"layer": layer})
+    monkeypatch.setattr(msa_m3, "get_forward_context", lambda: ctx)
+    qkv = torch.zeros(4, 16, dtype=torch.bfloat16, device="npu")
+    positions = torch.arange(4, device="npu")
+    op = torch.ops.vllm.minimax_m3_fused_sparse_forward
+    op(qkv, positions, 8, "layer")
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        result = op(qkv, positions, 8, "layer")
+        consumed = result.view(4, 2, 4) * 2
+    assert result.is_contiguous() and result.dtype == qkv.dtype
+    for value in (3, 9):
+        qkv.fill_(value)
+        graph.replay()
+        torch.testing.assert_close(consumed.cpu(), torch.full((4, 2, 4), 2 * (value + 1), dtype=qkv.dtype))
