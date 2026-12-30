@@ -100,7 +100,7 @@ def load_deep_gemm_pod() -> ModuleType:
         raise
 
 
-def get_op(name: str) -> Any:
+def _get_op(name: str) -> Any:
     """Return an operator exported by the loaded DeepGEMM runtime."""
     module = load_deepgemm()
     op = getattr(module, name, None)
@@ -110,9 +110,9 @@ def get_op(name: str) -> Any:
 
 
 def find_op(name: str) -> Any | None:
-    """Like :func:`get_op`, but return ``None`` when the operator is unavailable."""
+    """Return the named operator, or ``None`` when it is unavailable."""
     try:
-        return get_op(name)
+        return _get_op(name)
     except (ImportError, OSError, RuntimeError):
         return None
 
@@ -161,7 +161,6 @@ def load_deepgemm_for_flashmla() -> ModuleType:
 
 __all__ = [
     "find_op",
-    "get_op",
     "is_available",
     "load_bf16_gemm_nt",
     "load_deep_gemm_pod",

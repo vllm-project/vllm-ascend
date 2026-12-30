@@ -9,7 +9,7 @@ scale factors packed two per int16 for DeepGEMM.
 
 import torch
 
-from vllm_ascend.ops.third_party_ops.flash_mla import get_op
+from vllm_ascend.ops.third_party_ops import flash_mla
 
 
 def prefill(
@@ -80,7 +80,7 @@ def prefill(
         If a q token does not attend to any k token, then max_logits is -inf, lse is +inf, out is
         all zeros.
     """
-    out_fp8, out_sf, max_logits, lse = get_op("fused_norm_rope_attn_rope_cast_fwd")(
+    out_fp8, out_sf, max_logits, lse = flash_mla.fused_norm_rope_attn_rope_cast_fwd(
         q=q,
         kv=kv,
         indices=indices,
@@ -172,7 +172,7 @@ def decode(
           stored in the per-32 scaled format (num_per_channels is always 32)
         - lse: [s_q, h_q], float
     """
-    out_fp8, out_sf, lse = get_op("fused_norm_rope_attn_rope_cast_decode")(
+    out_fp8, out_sf, lse = flash_mla.fused_norm_rope_attn_rope_cast_decode(
         q=q,
         kv=k_cache,
         indices=indices_in_kvcache,

@@ -18,29 +18,28 @@ def is_available() -> bool:
     return _library.is_available()
 
 
-def get_op(name: str) -> Any:
+def _get_op(name: str) -> Any:
     """Return an operator exported by ``deep_select``."""
     return _library.get_op(name)
 
 
 def find_op(name: str) -> Any | None:
-    """Like :func:`get_op`, but return ``None`` when the operator is unavailable."""
+    """Return the named operator, or ``None`` when it is unavailable."""
     return _library.find_op(name)
 
 
 def get_topk() -> Any:
-    return get_op("topk")
+    return _get_op("topk")
 
 
 def get_stride_requirement() -> Any:
-    return get_op("get_stride_requirement")
+    return _get_op("get_stride_requirement")
 
 
 __all__ = [
     "PACKAGE",
     "ThirdPartyOpsUnavailableError",
     "find_op",
-    "get_op",
     "get_stride_requirement",
     "get_topk",
     "is_available",

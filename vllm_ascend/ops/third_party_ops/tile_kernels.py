@@ -22,27 +22,27 @@ def is_available() -> bool:
         return _library.is_available()
 
 
-def get_op(name: str) -> Any:
+def _get_op(name: str) -> Any:
     """Return an operator exported by ``tile_kernels``."""
     return _library.get_op(name)
 
 
 def find_op(name: str) -> Any | None:
-    """Like :func:`get_op`, but return ``None`` when the operator is unavailable."""
+    """Return the named operator, or ``None`` when it is unavailable."""
     return _library.find_op(name)
 
 
 def get_num_vec_cores() -> int:
-    return get_op("get_num_vec_cores")()
+    return _get_op("get_num_vec_cores")()
 
 
 def get_max_ub_per_vector_core(use_simt: bool = False) -> int:
-    return get_op("get_max_ub_per_vector_core")(use_simt=use_simt)
+    return _get_op("get_max_ub_per_vector_core")(use_simt=use_simt)
 
 
 def get_quant_op(name: str) -> Any:
     """Return an operator from ``tile_kernels.quant``."""
-    module = _library.get_op_module("quant")
+    module = _library.import_module(f"{PACKAGE}.quant")
     try:
         return getattr(module, name)
     except AttributeError as exc:
@@ -59,7 +59,7 @@ def get_norm_forward_and_per_token_cast() -> Any:
 
 def get_engram_op(name: str) -> Any:
     """Return an operator from ``tile_kernels.engram``."""
-    module = _library.get_op_module("engram")
+    module = _library.import_module(f"{PACKAGE}.engram")
     try:
         return getattr(module, name)
     except AttributeError as exc:
@@ -80,6 +80,5 @@ __all__ = [
     "find_op",
     "get_max_ub_per_vector_core",
     "get_num_vec_cores",
-    "get_op",
     "is_available",
 ]

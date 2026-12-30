@@ -23,13 +23,13 @@ def is_available() -> bool:
     return _library.is_available()
 
 
-def get_op(name: str) -> Any:
+def _get_op(name: str) -> Any:
     """Return an operator exported by ``fla_npu.ops.ascendc``."""
     return _library.get_op(name, ASCENDC_MODULE)
 
 
 def find_op(name: str) -> Any | None:
-    """Like :func:`get_op`, but return ``None`` when the operator is unavailable."""
+    """Return the named operator, or ``None`` when it is unavailable."""
     return _library.find_op(name, ASCENDC_MODULE)
 
 
@@ -45,27 +45,27 @@ def get_ascendc_module() -> ModuleType:
 
 
 def get_causal_conv1d_fn() -> Any:
-    return get_op("causal_conv1d_fn")
+    return _get_op("causal_conv1d_fn")
 
 
 def get_causal_conv1d_update() -> Any:
-    return get_op("causal_conv1d_update")
+    return _get_op("causal_conv1d_update")
 
 
 def get_recurrent_gated_delta_rule() -> Any:
-    return get_op("recurrent_gated_delta_rule")
+    return _get_op("recurrent_gated_delta_rule")
 
 
 def get_chunk_kda_fwd() -> Any:
-    return get_op("chunk_kda_fwd")
+    return _get_op("chunk_kda_fwd")
 
 
 def get_recurrent_kda() -> Any:
-    return get_op("recurrent_kda")
+    return _get_op("recurrent_kda")
 
 
 def get_chunk_gated_delta_rule_fwd() -> Any:
-    return get_op("chunk_gated_delta_rule_fwd")
+    return _get_op("chunk_gated_delta_rule_fwd")
 
 
 def get_gdn_prefill_op(supports_chunk32: bool) -> Callable | None:
@@ -102,7 +102,6 @@ __all__ = [
     "get_chunk_gated_delta_rule_fwd",
     "get_chunk_kda_fwd",
     "get_gdn_prefill_op",
-    "get_op",
     "get_recurrent_gated_delta_rule",
     "get_recurrent_kda",
     "is_available",

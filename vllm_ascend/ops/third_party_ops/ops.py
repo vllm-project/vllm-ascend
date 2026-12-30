@@ -19,14 +19,14 @@ def is_available() -> bool:
     return _library.is_available()
 
 
-def get_op_module(dotted_path: str) -> ModuleType:
+def _import_module(dotted_path: str) -> ModuleType:
     """Import ``ops.<dotted_path>`` lazily."""
-    return _library.get_op_module(dotted_path, base=PACKAGE)
+    return _library.import_module(f"{PACKAGE}.{dotted_path}")
 
 
-def get_op(dotted_path: str, name: str) -> Any:
+def _get_op(dotted_path: str, name: str) -> Any:
     """Return an operator from an ``ops`` submodule."""
-    module = get_op_module(dotted_path)
+    module = _import_module(dotted_path)
     try:
         return getattr(module, name)
     except AttributeError as exc:
@@ -36,24 +36,24 @@ def get_op(dotted_path: str, name: str) -> Any:
 
 
 def find_op(dotted_path: str, name: str) -> Any | None:
-    """Like :func:`get_op`, but return ``None`` when the operator is unavailable."""
+    """Return the named operator, or ``None`` when it is unavailable."""
     try:
-        return get_op(dotted_path, name)
+        return _get_op(dotted_path, name)
     except ThirdPartyOpsUnavailableError:
         return None
 
 
 def get_indexer_prologue_qw() -> Any:
     """Return the fused DeepSeek V4.1 indexer prologue kernel."""
-    return get_op("indexer_prologue_qw_vllm", "indexer_prologue_qw")
+    return _get_op("indexer_prologue_qw_vllm", "indexer_prologue_qw")
 
 
 def get_packaged_attention_ops(name: str) -> tuple[Any, Any]:
     """Resolve the compute and metadata entry points for a packaged attention op."""
     # The quantized sparse lightning indexer ships a DSL-only package layout.
     suffix = "_dsl" if name == "quant_sparse_lightning_indexer" else ""
-    compute = get_op_module(f"{name}{suffix}")
-    metadata = get_op_module(f"{name}_metadata{suffix}")
+    compute = _import_module(f"{name}{suffix}")
+    metadata = _import_module(f"{name}_metadata{suffix}")
     try:
         compute_op = getattr(compute, name)
         metadata_op = getattr(metadata, f"{name}_metadata")
@@ -69,8 +69,6 @@ __all__ = [
     "ThirdPartyOpsUnavailableError",
     "find_op",
     "get_indexer_prologue_qw",
-    "get_op",
-    "get_op_module",
     "get_packaged_attention_ops",
     "is_available",
 ]

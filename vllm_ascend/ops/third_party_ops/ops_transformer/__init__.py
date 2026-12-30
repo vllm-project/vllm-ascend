@@ -13,8 +13,8 @@ module:
   ``ops_transformer.mla_prolog``), resolved lazily on access;
 * missing packages/operators raise :class:`CannOpsUnavailableError` with a
   consistent message, while failures inside an installed package stay visible;
-* callers that only probe availability use the ``find_*`` helpers, which
-  return ``None`` instead of raising;
+* callers that only probe availability use ``find_op``, which returns ``None``
+  instead of raising;
 * complex submodules with package-layout compatibility or warmup requirements
   have dedicated helpers under this package instead of exposing raw paths.
 """
@@ -100,37 +100,32 @@ def is_available() -> bool:
     return _library.is_available()
 
 
-def get_op(name: str) -> Any:
+def _get_op(name: str) -> Any:
     """Return the operator ``name`` exported by ``cann_ops_transformer.ops``."""
     return _library.get_op(name)
 
 
 def find_op(name: str) -> Any | None:
-    """Like :func:`get_op`, but return ``None`` when the operator is unavailable."""
+    """Return the named operator, or ``None`` when it is unavailable."""
     return _library.find_op(name)
 
 
-def get_torch_op(name: str) -> Any:
+def _get_torch_op(name: str) -> Any:
     """Return ``torch.ops.cann_ops_transformer.<name>`` after lazy registration."""
     return _library.get_torch_op(name)
-
-
-def find_torch_op(name: str) -> Any | None:
-    """Like :func:`get_torch_op`, but return ``None`` when it is unavailable."""
-    return _library.find_torch_op(name)
 
 
 def __getattr__(name: str) -> Any:
     """Resolve a CANN operator lazily as a module attribute."""
     if name in _OPS_ONLY_OPERATORS:
-        return get_op(name)
+        return _get_op(name)
     if name in _TORCH_ONLY_OPERATORS:
-        return get_torch_op(name)
+        return _get_torch_op(name)
     if name in _DUAL_OPERATORS:
         try:
-            return get_op(name)
+            return _get_op(name)
         except CannOpsUnavailableError:
-            return get_torch_op(name)
+            return _get_torch_op(name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -183,4 +178,4 @@ def find_quant_mla_prolog() -> Any | None:
 def load_text_gated_residual() -> Any:
     """Register and return the text-gated residual torch operator."""
     _library.import_module(f"{CANN_OPS_MODULE}.mhc.text_gated_residual.text_gated_residual")
-    return get_torch_op("text_gated_residual")
+    return _get_torch_op("text_gated_residual")

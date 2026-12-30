@@ -56,7 +56,7 @@ def is_flashmla_available() -> bool:
     return AVAILABLE
 
 
-def get_op(name: str) -> Any:
+def _get_op(name: str) -> Any:
     """Return the ``torch.ops.flash_mla`` op ``name``, or raise while the extension is unavailable."""
     if not AVAILABLE:
         raise RuntimeError(f"FlashMLA is unavailable: {UNAVAILABLE_REASON}")
@@ -65,13 +65,19 @@ def get_op(name: str) -> Any:
     return getattr(torch.ops.flash_mla, name)
 
 
+def __getattr__(name: str) -> Any:
+    """Resolve a FlashMLA operator lazily as a module attribute."""
+    if name in OPERATOR_NAMES:
+        return _get_op(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "AVAILABLE",
     "LIBRARY_PATH",
     "OPERATOR_NAMES",
     "UNAVAILABLE_REASON",
     "external_flashmla_root",
-    "get_op",
     "is_flashmla_available",
     "load_library",
 ]

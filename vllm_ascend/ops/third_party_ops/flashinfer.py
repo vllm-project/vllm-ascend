@@ -58,7 +58,7 @@ def bootstrap_env() -> None:
         )
 
 
-def get_op(name: str, module_name: str | None = None) -> Any:
+def _get_op(name: str, module_name: str | None = None) -> Any:
     """Return a FlashInfer operator or attribute."""
     module = _import_flashinfer() if module_name is None else _import_module(module_name)
     if module is None:
@@ -74,9 +74,9 @@ def get_op(name: str, module_name: str | None = None) -> Any:
 
 
 def find_op(name: str, module_name: str | None = None) -> Any | None:
-    """Like :func:`get_op`, but return ``None`` when the operator is unavailable."""
+    """Return the named operator, or ``None`` when it is unavailable."""
     try:
-        return get_op(name, module_name)
+        return _get_op(name, module_name)
     except ThirdPartyOpsUnavailableError as exc:
         logger.debug("FlashInfer operator '%s' is unavailable: %s", name, exc)
         return None
@@ -91,21 +91,6 @@ def _import_module(module_name: str) -> ModuleType:
                 f"{module_name} is unavailable; install a matching FlashInfer package."
             ) from exc
         raise
-
-
-def get_op_module(dotted_path: str) -> ModuleType:
-    """Import ``flashinfer.<dotted_path>`` lazily."""
-    module_name = f"{PACKAGE}.{dotted_path}" if dotted_path else PACKAGE
-    return _import_module(module_name)
-
-
-def find_op_module(dotted_path: str) -> ModuleType | None:
-    """Like :func:`get_op_module`, but return ``None`` when it is unavailable."""
-    try:
-        return get_op_module(dotted_path)
-    except ThirdPartyOpsUnavailableError as exc:
-        logger.debug("FlashInfer module '%s' is unavailable: %s", dotted_path, exc)
-        return None
 
 
 # --- HY4 KeyPool / indexer ----------------------------------------------------
@@ -182,12 +167,12 @@ def get_glm_v5_op(name: str) -> Callable | None:
 
 def get_quant_flash_attn_metadata() -> Callable:
     """Return ``flashinfer.quant_flash_attn_metadata``."""
-    return get_op("quant_flash_attn_metadata")
+    return _get_op("quant_flash_attn_metadata")
 
 
 def get_quant_flash_attn() -> Callable:
     """Return ``flashinfer.quant_flash_attn``."""
-    return get_op("quant_flash_attn")
+    return _get_op("quant_flash_attn")
 
 
 # --- Qwen fused AddRmsNormMoe -------------------------------------------------

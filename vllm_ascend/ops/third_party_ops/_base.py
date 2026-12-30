@@ -112,20 +112,6 @@ class LazyLibrary:
             logger.debug("Third-party operator '%s' is unavailable: %s", name, exc)
             return None
 
-    def get_op_module(self, dotted_path: str = "", *, base: str | None = None) -> ModuleType:
-        """Import a submodule lazily, e.g. ``<ops_module>.<dotted_path>``."""
-        root = base or self.ops_module
-        target = f"{root}.{dotted_path}" if dotted_path else root
-        return self.import_module(target)
-
-    def find_op_module(self, dotted_path: str = "", *, base: str | None = None) -> ModuleType | None:
-        """Like :meth:`get_op_module`, but return ``None`` when it is unavailable."""
-        try:
-            return self.get_op_module(dotted_path, base=base)
-        except self.error_cls as exc:
-            logger.debug("Third-party module '%s' is unavailable: %s", dotted_path, exc)
-            return None
-
     def get_torch_op(
         self,
         name: str,
