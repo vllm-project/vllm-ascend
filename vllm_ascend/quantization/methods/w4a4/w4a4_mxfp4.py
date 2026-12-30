@@ -355,13 +355,17 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         # The NPU scale layout packs two adjacent MX scales together. Append
         # one neutral entry when a valid local shard contains an odd count.
         if k_size % 2 != 0:
-            layer.w13_weight_scale.data = F.pad(layer.w13_weight_scale.data, (0, 1), mode="constant", value=0)
+            replace_parameter(
+                layer, "w13_weight_scale", F.pad(layer.w13_weight_scale.data, (0, 1), mode="constant", value=0)
+            )
             k_size += 1
         layer.w13_weight_scale.data = layer.w13_weight_scale.data.reshape(g_num, n_size, k_size // 2, 2)
         g_num, n_size, k_size = layer.w2_weight_scale.shape
         # Apply the same pair-alignment rule independently to the down weight.
         if k_size % 2 != 0:
-            layer.w2_weight_scale.data = F.pad(layer.w2_weight_scale.data, (0, 1), mode="constant", value=0)
+            replace_parameter(
+                layer, "w2_weight_scale", F.pad(layer.w2_weight_scale.data, (0, 1), mode="constant", value=0)
+            )
             k_size += 1
         layer.w2_weight_scale.data = layer.w2_weight_scale.data.reshape(g_num, n_size, k_size // 2, 2)
         # MegaMoe (FUSED_MC2 on A5) expects the weights in their original
