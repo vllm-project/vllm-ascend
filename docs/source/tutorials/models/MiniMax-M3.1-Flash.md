@@ -1963,14 +1963,17 @@ On both platforms, `MultiConnector` combines two connectors. `MooncakeConnectorV
 
 === "950DT products"
 
-    Save `memcache_env.sh` beside `mmc-local.conf` on each host. On P, also place `mmc-meta.conf` in this directory. The MetaService and role scripts source `memcache_env.sh` to use the same Python hash seed and Device UB settings.
+    Save `memcache_env.sh` next to `mmc-local.conf` on each host. On P, also put `mmc-meta.conf` in that directory. MetaService, Prefill and Decode source `memcache_env.sh` to share the Python hash seed and Device UB settings. If `PY_LIB` is unset or empty, the script finds the package directory for the active `python3`. To use a different local configuration file, export `MMC_LOCAL_CONFIG_PATH` before starting the scripts on that host.
 
     ```bash
     #!/usr/bin/env bash
     MMC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    PY_LIB="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
-    export LD_LIBRARY_PATH="$PY_LIB/memfabric_hybrid/lib:$PY_LIB/memcache_hybrid/lib:${LD_LIBRARY_PATH:-}"
-    export MMC_LOCAL_CONFIG_PATH="$MMC_DIR/mmc-local.conf"
+    if [ -z "${PY_LIB:-}" ]; then
+        PY_LIB="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+        export PY_LIB
+    fi
+    export LD_LIBRARY_PATH="$PY_LIB/memfabric_hybrid/lib:$PY_LIB/memcache_hybrid/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export MMC_LOCAL_CONFIG_PATH="${MMC_LOCAL_CONFIG_PATH:-$MMC_DIR/mmc-local.conf}"
     export PYTHONHASHSEED=0
     export ASCEND_LOCAL_COMM_RES_PATH=/etc/hixlep/
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -2441,13 +2444,15 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
 
     **1. Start one Memcache MetaService on P.**
 
-    Save `start_meta.sh` beside `mmc-meta.conf` and `memcache_env.sh` on P.
+    Save `start_meta.sh` next to `mmc-meta.conf` and `memcache_env.sh` on P. To use a different metadata configuration file, export `MMC_META_CONFIG_PATH` on P before starting MetaService.
 
     ```bash
     #!/usr/bin/env bash
-    set -e
+    set -eu
     source "$(dirname "${BASH_SOURCE[0]}")/memcache_env.sh"
-    export MMC_META_CONFIG_PATH="$MMC_DIR/mmc-meta.conf"
+    export MMC_META_CONFIG_PATH="${MMC_META_CONFIG_PATH:-$MMC_DIR/mmc-meta.conf}"
+    test -r "$MMC_LOCAL_CONFIG_PATH" || { echo "Cannot read $MMC_LOCAL_CONFIG_PATH" >&2; exit 1; }
+    test -r "$MMC_META_CONFIG_PATH" || { echo "Cannot read $MMC_META_CONFIG_PATH" >&2; exit 1; }
     python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
     ```
 
@@ -2459,7 +2464,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
 
     **2. Start the pooled services on P, D1 and D2.**
 
-    Run the corresponding command once on each host. Start all three hosts within a few seconds of each other.
+    Run the corresponding command **once per host**. Start P, D1 and D2 within a few seconds of each other. On each Decode host, `--data-parallel-multi-port-external-lb` and `--data-parallel-size-local 2` let the vLLM DP supervisor start two TP4 API servers on ports `31060` and `31061`. D1 serves ranks 0 and 1, and D2 serves ranks 2 and 3.
 
     ```bash
     # P
