@@ -28,6 +28,10 @@ PAGE_SIZE = 100
 FILE_LIST_LIMIT = 3000
 WAIVABLE_GITHUB_PATHS = frozenset(
     {
+        ".github/workflows/_selected_tests.yaml",
+        ".github/workflows/_selected_tests_upstream.yaml",
+        ".github/workflows/schedule_e2e_upstream_test.yaml",
+        ".github/workflows/schedule_main2main.yaml",
         ".github/workflows/configs/daily_config.yaml",
         ".github/workflows/configs/nightly_config.yaml",
         ".github/workflows/configs/weekly_config.yaml",
@@ -80,16 +84,13 @@ def label_actor_has_write_access(repo_url: str, token: str, event: dict) -> bool
 
 
 def is_protected_github_path(path: str) -> bool:
-    """Return True only for .github/ paths that carry pipeline logic.
-
-    Pure-runtime data files listed in WAIVABLE_GITHUB_PATHS are not protected.
-    """
+    """Protect .github changes outside the exact revert waiver allowlist."""
     normalized = path.casefold()
     return (normalized == ".github" or normalized.startswith(".github/")) and normalized not in WAIVABLE_GITHUB_PATHS
 
 
 def inspect_pr_paths(pr_url: str, token: str, pr: dict) -> tuple[dict, bool]:
-    """Return the current PR and whether its verified diff touches protected .github logic."""
+    """Return the current PR and whether its verified diff touches a protected .github path."""
     changed_files = pr["changed_files"]
     if not 0 < changed_files < FILE_LIST_LIMIT:
         raise ValueError("The complete PR file list is unavailable.")

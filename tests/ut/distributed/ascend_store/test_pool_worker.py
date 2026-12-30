@@ -313,6 +313,7 @@ def make_worker(
     config.parallel_config.tensor_parallel_size = tp_size
     config.parallel_config.prefill_context_parallel_size = pcp_size
     config.parallel_config.decode_context_parallel_size = dcp_size
+    config.parallel_config.max_dcp_size = dcp_size
     if pp_partition is not None:
         pcp_stride = tp_size * pcp_size
         config.parallel_config.pipeline_parallel_size = len(pp_partition)

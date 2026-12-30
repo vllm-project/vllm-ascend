@@ -106,5 +106,5 @@ wrap-around (`capacity = 16`, positions beyond capacity), skipped rows
 (`slot = -1`, `base = -1`), an empty batch, and the real proxy width 256.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_step5_summary_update.py -k decode
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_step5_summary_update.py -k decode
 ```

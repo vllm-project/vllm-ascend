@@ -64,9 +64,9 @@ Each applicable `out`, `mean` and `rstd` must be finite. At least 99% of element
 | bf16 | 2^-6 | 2^-6 | 1 |
 | fp32 | 2^-10 | 2^-16 | 0.01 |
 
-Statistics always use fp32 tolerances. CPU tests check dispatch boundaries, resource estimates, wrapper launch arguments and gate semantics. The single-card suite tests the accuracy assertion directly. It checks HOIST execution at M20449/N128 on eligible A2/A3/A5 devices and runs the broader numerical matrix on A2/A3.
+Statistics always use fp32 tolerances. CPU tests check dispatch boundaries, resource estimates, wrapper launch arguments and gate semantics. Run the single-card suite manually on supported hardware. Its module fixture requires an NPU even for the accuracy assertion boundary test. It checks HOIST execution at M20449/N128 on eligible A2/A3/A5 devices and runs the broader numerical matrix on A2/A3.
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -m unittest discover -s tests/ut/ops -p 'test_layernorm_gated.py' -v
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_layernorm_gated.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_layernorm_gated.py
 ```
