@@ -1,8 +1,0 @@
-pr: 27946
-entries:
-  - category: performance
-    text: >-
-      MiniMax-M3.1-Flash with Indexer CP now prepares decode metadata in a single
-      operation. On 16 A3 NPUs with DP4 and TP4, output throughput increased by
-      3.8% in a decode-only comparison with 16 concurrent requests, 128K cached
-      tokens per request, 1,024 output tokens and fixed speculative acceptance.
