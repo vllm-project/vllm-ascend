@@ -120,6 +120,7 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
         enforce_eager=True,
         attention_backend=None,
         kv_cache_dtype="auto",
+        draft_tensor_parallel_size=None,
         apply_draft_eplb_overrides=lambda config: config,
     )
     # Keep the real loader's config cloning, causality and model-tag scopes.
@@ -129,7 +130,9 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
         attention_config=AttentionConfig(),
         cache_config=CacheConfig(cache_dtype="fp8"),
         load_config=object(),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=1, decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1, pipeline_parallel_size=1, decode_context_parallel_size=1
+        ),
         quant_config=None,
     )
     draft_model = SimpleNamespace(model=object(), config=draft_config.hf_config)
@@ -249,12 +252,14 @@ def test_dflash2_bf16_draft_shares_fp16_target_head(monkeypatch):
         draft_model_config=draft_config,
         attention_backend=None,
         kv_cache_dtype=None,
+        draft_tensor_parallel_size=None,
         apply_draft_eplb_overrides=lambda config: config,
     )
     config = _loader_config(
         model_config=target_config,
         speculative_config=spec,
         attention_config=AttentionConfig(),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
         cache_config=None,
         load_config=None,
     )
@@ -586,6 +591,7 @@ def test_lilicorr_draft_loading_with_lora_embedding(monkeypatch, context_only):
         attention_backend=None,
         draft_load_config=None,
         kv_cache_dtype=None,
+        draft_tensor_parallel_size=None,
         apply_draft_eplb_overrides=lambda cfg: cfg,
     )
     proposer = AscendLiLiCorrSpeculator.__new__(AscendLiLiCorrSpeculator)
@@ -593,6 +599,7 @@ def test_lilicorr_draft_loading_with_lora_embedding(monkeypatch, context_only):
     proposer.vllm_config = _loader_config(
         speculative_config=spec,
         attention_config=AttentionConfig(),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
         cache_config=None,
         load_config=LoadConfig(),
         model_config=SimpleNamespace(dtype=base.weight.dtype),
