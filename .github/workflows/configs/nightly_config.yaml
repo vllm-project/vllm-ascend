@@ -17,6 +17,12 @@ a2:
       - name: engram-same-pod-rdma
         os: linux-aarch64-a2b3-2
         tests: tests/e2e/nightly/single_node/test_engram_hixl_read.py
+      - name: kvtc-ops-a2
+        os: linux-aarch64-a2b3-1
+        tests: tests/e2e/pull_request/ops/singlecard_ops/test_kvtc_ops.py
+      - name: kvtc-codec-a2
+        os: linux-aarch64-a2b3-1
+        tests: tests/e2e/pull_request/ops/singlecard_ops/triton/test_kvtc_codec.py
       # YAML-driven tests
       - name: qwen3-vl-32b-instruct-w8a8
         os: linux-aarch64-a2b3-2
