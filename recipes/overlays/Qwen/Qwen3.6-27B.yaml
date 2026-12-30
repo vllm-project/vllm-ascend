@@ -308,3 +308,4 @@ guide_sections:
     The Ascend images ship no `vllm-rs` binary, so the Rust frontend aborts
     at startup; every Ascend variant and preset above pins the Python
     frontend.
+# ci recipe preview e2e test
