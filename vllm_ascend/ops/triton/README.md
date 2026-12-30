@@ -149,6 +149,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [hisparse.py](hisparse.py) | HiSparse mapped-Host refill, URMA descriptor generation, Resident gather, KV packing and invalidation; see [operator documentation](docs/hisparse.md). |
 | [layernorm_gated.py](layernorm_gated.py) | Model/attention primitive or shared utility |
 | [linearnorm/fused_eh_norm.py](linearnorm/fused_eh_norm.py) | Normalization/rotary fusion |
+| [linearnorm/fused_pre_fc_norms.py](linearnorm/fused_pre_fc_norms.py) | [Qwen4Exp MTP pre-FC Gemma RMSNorms](docs/fused_pre_fc_norms.md) |
 | [linearnorm/qsa_rmsnorm_mrope.py](linearnorm/qsa_rmsnorm_mrope.py) | Model/attention primitive or shared utility |
 | [linearnorm/split_qkv_rmsnorm_mrope.py](linearnorm/split_qkv_rmsnorm_mrope.py) | Normalization/rotary fusion; [interface and modes](docs/split_qkv_rmsnorm_mrope.md) |
 | [linearnorm/split_qkv_rmsnorm_rope.py](linearnorm/split_qkv_rmsnorm_rope.py) | Normalization/rotary fusion |
