@@ -1,0 +1,5 @@
+pr: 29526
+entries:
+  - category: feature
+    text: Users running DeepSeek V4.1 Engram CPU offload on single-domain L0 mesh topologies (such as Atlas 850 / 650E without a layer-1 CLOS) can now use `deep_ep.EngramBuffer` when the installed `deep_ep` package advertises `SUPPORTS_L0_MESH = True`.
+    hardware: [A5]
