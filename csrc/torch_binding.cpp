@@ -38,7 +38,7 @@
 #include "attention/mega_post_sfa_gate/mega_post_sfa_gate_torch_adpt.h"
 #include "mc2/dispatch_ffn_combine/dispatch_ffn_combine_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h"
-#include "gmm/grouped_matmul_swiglu_quant_v2/grouped_matmul_swiglu_quant_v2_torch_adpt.h"
+#include "gmm/grouped_matmul_swiglu_quant_v2_vllm/grouped_matmul_swiglu_quant_v2_vllm_torch_adpt.h"
 #include "gmm/gmm_swiglu_oai_mx_quant/gmm_swiglu_oai_mx_quant_torch_adpt.h"
 #include "attention/sparse_flash_attention_vllm/sparse_flash_attention_vllm_torch_adpt.h"
 #include "attention/sparse_flash_mla_vllm/sparse_flash_mla_vllm_torch_adpt.h"
@@ -3235,6 +3235,22 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                                                  (Tensor output, Tensor output_scale)"
     );
     ops.impl("grouped_matmul_swiglu_quant_v2", torch::kPrivateUse1, &vllm_ascend::grouped_matmul_swiglu_quant_v2);
+
+    ops.def("is_cann_weight_nz_v2_available() -> bool");
+    ops.impl("is_cann_weight_nz_v2_available", c10::DispatchKey::CompositeExplicitAutograd,
+             &vllm_ascend::is_cann_weight_nz_v2_available);
+
+    ops.def(
+        "grouped_matmul_swiglu_quant_weight_nz_v2_cann("
+        "Tensor x, Tensor[] weight, Tensor[] weight_scale, "
+        "Tensor[]? weight_assist_matrix, Tensor? bias, Tensor x_scale, "
+        "Tensor? smooth_scale, Tensor group_list, "
+        "int? dequant_mode=0, int? dequant_dtype=0, int? quant_mode=0, "
+        "int? quant_dtype=0, int group_list_type=1, "
+        "int[]? tuning_config=None) -> (Tensor, Tensor)"
+    );
+    ops.impl("grouped_matmul_swiglu_quant_weight_nz_v2_cann", torch::kPrivateUse1,
+             &vllm_ascend::grouped_matmul_swiglu_quant_weight_nz_v2_cann);
 
     // fused_quant_lightning_indexer_manage (nanovllm fused_li_manage_mtp port, quantized C8 variant)
     ops.def(
