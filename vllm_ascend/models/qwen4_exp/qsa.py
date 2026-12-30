@@ -2632,7 +2632,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             gated_output, _ = self.attend_gated(positions, hidden_states)
             return self.o_proj(gated_output)[0]
         if not self.fuse_indexer_projection and (
-            layer_kv_format(self) not in (QSAKVCacheFormat.BF16, QSAKVCacheFormat.INT8_C8)
+            not self.attn_output_gate
+            or layer_kv_format(self) not in (QSAKVCacheFormat.BF16, QSAKVCacheFormat.INT8_C8)
             or getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16)
             not in (QSAIndexerFormat.BF16, QSAIndexerFormat.INT8_DYNAMIC)
             or self.hisparse_cache is not None
