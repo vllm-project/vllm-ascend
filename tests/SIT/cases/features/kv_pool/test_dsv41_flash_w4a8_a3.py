@@ -405,13 +405,8 @@ def _run_mooncake_pd_case(case_name: str) -> None:
             )
             for index in range(PD_SSD_PRESSURE_PROMPTS)
         ]
-        for index, pressure_ids in enumerate(pressure_prompts):
+        for pressure_ids in pressure_prompts:
             runner.generate_greedy([pressure_ids], 1)
-            if (index + 1) % 4 == 0 or index + 1 == len(pressure_prompts):
-                print(
-                    f"[kv_pool_pressure] {case_name} {index + 1}/{len(pressure_prompts)} tokens={len(pressure_ids)}",
-                    flush=True,
-                )
         time.sleep(PD_SSD_SETTLE_SECONDS)
         after_pressure = evidence.wait_for_write(before_pressure, timeout=PD_SSD_WRITE_TIMEOUT_SECONDS)
         hits, answer = _tier3_readback(runner=runner, prompt_ids=prefix, case_name=case_name)

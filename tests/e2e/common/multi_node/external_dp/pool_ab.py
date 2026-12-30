@@ -41,7 +41,6 @@ from tests.e2e.common.multi_node.external_dp.runtime import (
     RankProcess,
     build_proxy_server_cmd,
     create_kv_pool_manager,
-    rank_label,
     wait_ranks_ready,
 )
 from tests.e2e.common.multi_node.external_dp.utils import read_log_tail, start_logged_process
@@ -149,35 +148,33 @@ def _template_uses_store_connector(config: ExternalDPConfig, node_index: int) ->
     return any(connector.get("kv_connector") == "AscendStoreConnector" for connector in connectors)
 
 
-def _wait_pool_mounts(case_name: str, rank_processes: list[RankProcess], *, timeout: float) -> None:
+def _wait_pool_mounts(rank_processes: list[RankProcess], *, timeout: float) -> None:
     """Block until every local rank with a store connector has mounted its pool segment."""
     if not rank_processes:
         return
-    pending = {log_file: rank_label(rank) for _process, rank, log_file in rank_processes}
+    pending = {log_file for _process, _rank, log_file in rank_processes}
     started = time.monotonic()
     while pending:
         for log_file in list(pending):
             with contextlib.suppress(OSError):
                 if POOL_MOUNT_MARKER in log_file.read_bytes():
-                    pending.pop(log_file)
+                    pending.discard(log_file)
         if not pending:
             break
         elapsed = time.monotonic() - started
         if elapsed >= timeout:
-            labels = ", ".join(sorted(pending.values()))
-            print(f"[kv_pool_pd] leg={case_name} pool segments not mounted after {int(elapsed)}s: {labels}", flush=True)
             return
         time.sleep(POOL_MOUNT_POLL_SECONDS)
 
 
-def _wait_pool_mounts_if_needed(config: ExternalDPConfig, case_name: str, rank_processes: list[RankProcess]) -> None:
+def _wait_pool_mounts_if_needed(config: ExternalDPConfig, rank_processes: list[RankProcess]) -> None:
     """Wait for this node's store-connector ranks to mount their pool segments."""
     if config.kv_pool is None or config.kv_pool.type != "mooncake":
         return
     mount_ranks = [item for item in rank_processes if _template_uses_store_connector(config, item[1].node_index)]
     if not mount_ranks:
         return
-    _wait_pool_mounts(case_name, mount_ranks, timeout=POOL_MOUNT_TIMEOUT_SECONDS)
+    _wait_pool_mounts(mount_ranks, timeout=POOL_MOUNT_TIMEOUT_SECONDS)
 
 
 def _dump_leg_logs(case_name: str, node_index: int) -> None:
@@ -685,7 +682,7 @@ def _driver_leg(
                     proxy.wait_ready(timeout=PROXY_READY_TIMEOUT_SECONDS)
                     # Let the pool backend finish mounting before the first request.
                     if use_pool:
-                        _wait_pool_mounts_if_needed(config, case_name, manager.rank_processes)
+                        _wait_pool_mounts_if_needed(config, manager.rank_processes)
                     settle_seconds = float(os.environ.get("KV_POOL_PD_LEG_SETTLE_S", "60"))
                     if settle_seconds > 0:
                         time.sleep(settle_seconds)
@@ -782,7 +779,7 @@ def _run_follower_legs(
                         )
                         # Report ready only after this node's pool segments are mounted.
                         if use_pool:
-                            _wait_pool_mounts_if_needed(config, leg, manager.rank_processes)
+                            _wait_pool_mounts_if_needed(config, manager.rank_processes)
                         channel.send({"event": "ready"})
                         stop = channel.recv()
                         if stop.get("cmd") != "stop":
