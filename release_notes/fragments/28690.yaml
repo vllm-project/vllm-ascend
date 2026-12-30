@@ -1,0 +1,13 @@
+pr: 28690
+entries:
+  - category: performance
+    text: >-
+      KDA RecoverSSM speculative decoding on Ascend 950 (A5) now folds the
+      accepted-token state update into the TileLang verify kernel for
+      speculative windows of 2-4 tokens when a step has at least 192 batch x
+      head tasks, instead of launching a separate commit kernel for every
+      step. Operator-level benchmarks on Kimi and GLM head counts measured
+      8-25% less verify plus commit kernel time per step. A request that
+      resumes a prefilled turn keeps its deferred state. No configuration
+      change is required.
+    hardware: [A5]
