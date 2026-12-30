@@ -849,8 +849,17 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         for call, original in zip(nz_weights.call_args_list, originals[:2]):
             torch.testing.assert_close(call.args[0].float(), original.float(), rtol=0, atol=0)
         self.assertIs(layer.cann_mega_moe_w13_weight_list, weights.w1)
-        self.assertIs(weight_views[0], weights.w1)
-        self.assertIs(weight_views[2], weights.w1_scale)
+        self._check_eplb_weight_views(weight_views, weights)
+
+    def _check_eplb_weight_views(self, views, weights):
+        for view, experts in zip(views[:2], (weights.w1, weights.w2), strict=True):
+            for tensor, expert in zip(view, experts, strict=True):
+                self.assertIs(tensor, expert)
+            # Gloo allocates receive buffers from the registered byte views.
+            buffer = torch.empty_like(view.view(torch.uint8))
+            self.assertEqual(buffer.nz_cast_spec.cast_kwargs(), {"customize_dtype": torch.float8_e4m3fn})
+        self.assertIs(views[2], weights.w1_scale)
+        self.assertIs(views[3], weights.w2_scale)
 
     def test_per_expert_nz_weights_casts_each_npu_expert(self):
         npu_clone = Mock()
@@ -948,10 +957,7 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         weight_views = self.scheme.get_eplb_weight_views(layer)
         fused_weights = self.scheme.get_fused_mc2_weights(layer)
         self.assertTrue(self.scheme.supports_eplb)
-        self.assertIs(weight_views[0], layer.w13_weight_list)
-        self.assertIs(weight_views[1], layer.w2_weight_list)
-        self.assertIs(weight_views[2], layer.w13_weight_scale_list)
-        self.assertIs(weight_views[3], layer.w2_weight_scale_list)
+        self._check_eplb_weight_views(weight_views, fused_weights)
         self.assertIs(fused_weights.w1, layer.w13_weight_list)
         self.assertIs(fused_weights.w2, layer.w2_weight_list)
         self.assertIs(fused_weights.w1_scale, layer.w13_weight_scale_list)
@@ -1108,10 +1114,15 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         )
 
     def test_swiglu_oai_fusion_prepares_ready_flag_and_routes_above_threshold(self):
-        self.scheme.use_expert_weight_list = False
+        for eplb in (False, True):
+            with self.subTest(eplb=eplb):
+                self._check_swiglu_oai_fusion(eplb)
+
+    def _check_swiglu_oai_fusion(self, eplb):
+        self.scheme.use_expert_weight_list = eplb
         self.scheme._dynamic_mx_quant_scale_alg = DynamicMXQuantScaleAlg.CEIL
         config = create_mock_vllm_config()
-        config.parallel_config.enable_eplb = False
+        config.parallel_config.enable_eplb = eplb
         config.lora_config = None
         layer = create_mxfp_moe_layer(num_experts=2, hidden_size=128, intermediate_size=64)
         with (
@@ -1152,8 +1163,8 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         self.assertIs(out_scale, expected_scale)
         fused_op.assert_called_once_with(
             quant_hidden,
-            [layer.w13_weight],
-            [layer.w13_weight_scale],
+            layer.w13_weight_list if eplb else [layer.w13_weight],
+            layer.w13_weight_scale_list if eplb else [layer.w13_weight_scale],
             pertoken_scale,
             mlp_compute_input.group_list,
             1,
@@ -1183,11 +1194,10 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         self.assertTrue(self.scheme._swiglu_oai_weight_ready)
 
     def test_swiglu_oai_fusion_falls_back_when_unready_invalid_attrs_or_below_threshold(self):
-        self.scheme.use_expert_weight_list = False
         self.scheme._dynamic_mx_quant_scale_alg = DynamicMXQuantScaleAlg.CEIL
         fallback_cases = (
             ("lora", False, DynamicMXQuantScaleAlg.CEIL, True),
-            ("eplb", True, DynamicMXQuantScaleAlg.CEIL, True),
+            ("eplb_nd_weight", True, DynamicMXQuantScaleAlg.CEIL, False),
             ("non_ceil", False, DynamicMXQuantScaleAlg.MAX_EXPONENT, True),
             ("nd_weight", False, DynamicMXQuantScaleAlg.CEIL, False),
         )
@@ -1195,6 +1205,7 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
             with self.subTest(case=name):
                 config = create_mock_vllm_config()
                 config.parallel_config.enable_eplb = enable_eplb
+                self.scheme.use_expert_weight_list = enable_eplb
                 config.lora_config = Mock() if name == "lora" else None
                 layer = create_mxfp_moe_layer(num_experts=2, hidden_size=128, intermediate_size=128)
                 with (
@@ -1220,6 +1231,7 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         cases = (
             ("unprepared_layer", False, 2 * 513, 7.0),
             ("below_threshold", True, 2 * 513 - 1, 7.0),
+            ("eplb_below_threshold", True, 2 * 513 - 1, 7.0),
             ("zero_limit", True, 2 * 513, 0.0),
         )
         for name, ready, num_tokens, swiglu_limit in cases:
@@ -1229,6 +1241,10 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
                     num_experts=2,
                     swiglu_limit=swiglu_limit,
                 )
+                self.scheme.use_expert_weight_list = name == "eplb_below_threshold"
+                if self.scheme.use_expert_weight_list:
+                    # EPLB releases the batch. The group list still describes both local experts.
+                    mlp_compute_input.layer.w13_weight = nn.Parameter(torch.empty(0), requires_grad=False)
                 self.scheme._swiglu_oai_weight_ready = ready
                 gmm1_out = torch.empty((num_tokens, 128), dtype=torch.bfloat16)
                 fallback_out = torch.empty((num_tokens, 64), dtype=torch.float8_e4m3fn)

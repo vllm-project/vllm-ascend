@@ -353,7 +353,7 @@ jobs:
           uv pip install -r requirements-dev.txt
           uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
           # Reinstall triton-ascend last so its files win over upstream triton in the shared triton/ dir.
-          uv pip install --force-reinstall --no-deps 'triton-ascend===3.6.0+dev20261215'
+          uv pip install --force-reinstall --no-deps 'triton-ascend==3.6.0.post4'
           # Preserve CI availability during the transition by compiling on the
           # NPU only when the new CPU-produced cache is unavailable.
           if [ "$CSRC_CACHE_HIT" = "true" ]; then
@@ -378,6 +378,16 @@ jobs:
         env:
           NPU_TYPE: ${{ matrix.group.npu_type }}
         run: uv pip install --no-deps "flashinfer-ascend-${NPU_TYPE}===0.1.0b4"
+
+      - name: Install FlashAttention NPU for A2 and A3 Gemma 4 selected tests
+        if: ${{ (matrix.group.npu_type == 'a2' || matrix.group.npu_type == 'a3') && contains(matrix.group.tests, 'test_gemma4') }}
+        run: |
+          set -euo pipefail
+          # Pin the exact +npu910 wheel so uv neither builds the PyPI source distribution
+          # nor selects +npu950/+npuall by PEP 440 ordering.
+          uv pip install --no-deps --only-binary=flash-attn-npu \
+            "flash-attn-npu===0.6.0.post2+npu910cann93torch213torchnpu2130post1apiallabitrue"
+          python3 -c "import flash_attn_npu_3"
 
       - name: Install FlashInfer Ascend for A5 selected tests
         if: ${{ matrix.group.npu_type == 'a5' }}
@@ -407,20 +417,21 @@ jobs:
         timeout-minutes: 10
         run: |
           set -eo pipefail
-          if [[ "$(uname -m)" != "aarch64" ]]; then
-            echo "Skipping deep-build on $(uname -m)"
+          arch="$(uname -m)"
+          if [[ "$arch" != "aarch64" && "$arch" != "x86_64" ]]; then
+            echo "Skipping deep-build on $arch"
             exit 0
           fi
           source /usr/local/Ascend/ascend-toolkit/set_env.sh
           PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly" \
           python3 -m pip install --no-cache-dir --no-deps --force-reinstall --only-binary=:all: \
-            "deep-gemm-ascend===0.1.6+gfd5d22d.p3.cann9.3.0.20261222201300" \
+            "deep-gemm-ascend===0.1.6+gfd5d22d.p4.cann9.3.0.20261222201300" \
             "deep-gemm-pod===0.1.6+gb2b3853.p3.cann9.3.0.20261222201300" \
-            "deep-ep-ascend===1.1.0+ga161447.p3.cann9.3.0.20261222201300" \
-            "deep-select-ascend===1.0.0+gbfa4507.p3.cann9.3.0.20261222201300" \
-            "flash-mla-ascend===0.1.0+gbfba1fd.p3.cann9.3.0.20261222201300" \
-            "tile-kernels===2.2.0+g370fc7f.p3.cann9.3.0.20261222201300" \
-            "deep-jit-cache-a5===26.12.0+p3.cann9.3.0.20261222201300.tl0115"
+            "deep-ep-ascend===1.1.0+ga161447.p4.cann9.3.0.20261222201300" \
+            "deep-select-ascend===1.0.0+gbfa4507.p4.cann9.3.0.20261222201300" \
+            "flash-mla-ascend===0.1.0+gbfba1fd.p4.cann9.3.0.20261222201300" \
+            "tile-kernels===2.2.0+g370fc7f.p4.cann9.3.0.20261222201300" \
+            "deep-jit-cache-a5===26.12.0+p4.cann9.3.0.20261222201300.tl0115"
           cache_dir="$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_DIR)')"
           TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c \
             "import deep_gemm, deep_gemm_pod, deep_ep, deep_select, flash_mla_ascend, tile_kernels, deep_jit_cache_a5"
@@ -785,7 +796,7 @@ jobs:
             } >> "${GITHUB_ENV}"
 
         - name: Build test case map
-          uses: lb-actions/precision-test@v1.1.7
+          uses: lb-actions/precision-test@v1.1.8
           with:
             repo-root: ${{ github.workspace }}
             repo: vllm_ascend

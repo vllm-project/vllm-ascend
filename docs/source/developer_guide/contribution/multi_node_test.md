@@ -134,8 +134,8 @@ benchmarks:
       double_node:
         test_config:
           # A pytest-driven case skips the YAML config entirely:
-          - name: glm53-flash-pd-mooncake-128k
-            tests: tests/SIT/cases/features/kv_pool/test_glm53_flash_w8a8_a3.py::test_glm53_flash_pd_mooncake_128k
+          - name: glm53-flash-pd-mooncake-128k-ssd
+            tests: tests/SIT/cases/features/kv_pool/test_glm53_flash_w8a8_a3.py::test_glm53_flash_pd_mooncake_128k_ssd
             size: 2
     ```
 

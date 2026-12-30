@@ -9,7 +9,7 @@ meta:
     - multimodal
   default_hardware: ascend_910c
   hardware:
-    ascend_910c: supported
+    ascend_910c: verified
 model:
   model_id: OpenGVLab/InternVL3_5-241B-A28B
   architecture: moe

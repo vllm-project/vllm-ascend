@@ -128,7 +128,6 @@ def _make_impl(layer_index=0) -> AscendMLAImpl:
     impl.use_mla_rope = True
     impl.qk_rope_head_dim = ROPE_DIM
     impl.dtype = torch.bfloat16
-    impl.enable_kv_nz = False
     impl.fa_quant_layer = False
     impl.support_fp8_attention = False
     impl.num_kv_heads = 1
@@ -184,7 +183,6 @@ def _construct_impl(pcp_size: int, dcp_size: int) -> AscendMLAImpl:
             "get_current_hardware_profile",
             return_value=SimpleNamespace(supports=lambda _capability: False),
         ),
-        patch.object(mla_v1, "get_ascend_config", return_value=SimpleNamespace(enable_kv_nz=False)),
         patch.object(mla_v1, "enabling_mlapo", return_value=False),
         patch.object(mla_v1, "enable_fa_quant", return_value=False),
     ):
@@ -445,7 +443,6 @@ def test_post_load_offloader_keeps_prolog_weights_lazy(monkeypatch, offloader_ty
         "fp16",
         "no_rope",
         "pcp",
-        "nz",
         "indexer",
         "sparse_offload",
         "compress",
@@ -466,8 +463,6 @@ def test_post_load_skips_unused_prolog_weights(monkeypatch, excluded_path):
         impl.use_mla_rope = False
     elif excluded_path == "pcp":
         impl.use_pcp = True
-    elif excluded_path == "nz":
-        impl.enable_kv_nz = True
     elif excluded_path == "indexer":
         owner.indexer = nn.Identity()
     elif excluded_path == "sparse_offload":
@@ -782,9 +777,11 @@ def test_mla_without_q_lora_keeps_legacy_writer():
 
 
 def test_prolog_v3_writer_requires_rope_and_operator(monkeypatch):
-    impl = _make_impl()
+    impl = _make_writer_impl(is_hybrid=True)
     nope, rope = _component_major_cache()
 
+    impl._prepare_strided_kv_workspace()
+    assert impl._strided_kv_workspace is None
     assert impl.supports_prolog_v3_writer()
     assert impl._cache_requires_prolog_v3_writer((nope, rope))
 
@@ -796,6 +793,8 @@ def test_prolog_v3_writer_requires_rope_and_operator(monkeypatch):
     monkeypatch.delattr(torch_npu, "npu_mla_prolog_v3")
     assert not impl.supports_prolog_v3_writer()
     assert not impl._cache_requires_prolog_v3_writer((nope, rope))
+    impl._prepare_strided_kv_workspace()
+    assert impl.supports_strided_mla_writer()
 
 
 def test_prolog_v3_writer_excludes_native_fp16():
@@ -855,7 +854,6 @@ def test_dcp_post_load_allocates_only_consumed_workspaces(use_dcp, use_pcp, deco
     impl.enable_mlapo = True
     impl.fa_quant_layer = False
     impl.use_mla_rope = use_rope
-    impl.enable_kv_nz = False
     impl.num_kv_heads = 1
     impl.kv_lora_rank = NOPE_DIM
     impl.qk_rope_head_dim = ROPE_DIM
@@ -1505,15 +1503,14 @@ def test_mla_preprocess_prolog_v3_keeps_prefill_query_unquantized_for_fa_quant()
     assert torch.equal(decode_kwargs["quant_scale_ckv"], impl.fak_descale_reciprocal)
 
 
-def _make_wide_draft_impl():
+def _make_writer_impl(*, is_hybrid=False):
     impl = _make_impl()
-    impl.fused_qkv_a_proj = SimpleNamespace(input_size=14336, weight=torch.empty(1))
-    impl.support_fp8_attention = True
-    impl.is_draft_model = True
+    impl.is_draft_model = False
     impl.use_pcp = False
     impl.use_dcp = False
     impl.is_pcp_decode_sharded = False
     impl.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(is_hybrid=is_hybrid),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=257),
         compilation_config=SimpleNamespace(cudagraph_capture_sizes=[128, 384]),
         cache_config=SimpleNamespace(block_size=BLOCK_SIZE),
@@ -1523,6 +1520,44 @@ def _make_wide_draft_impl():
     return impl
 
 
+def _make_wide_draft_impl():
+    impl = _make_writer_impl()
+    impl.fused_qkv_a_proj = SimpleNamespace(input_size=14336, weight=torch.empty(1))
+    impl.support_fp8_attention = impl.is_draft_model = True
+    return impl
+
+
+def _make_direct_q_impl(*, is_hybrid=True):
+    # Ling 3.0 projects Q and KV separately.
+    impl = _make_writer_impl(is_hybrid=is_hybrid)
+    impl.q_lora_rank = impl.fused_qkv_a_proj = impl.q_a_layernorm = None
+    return impl
+
+
+@pytest.mark.parametrize(
+    "attribute,value",
+    [("is_hybrid", False), ("use_pcp", True), ("use_dcp", True), ("dtype", torch.float16), ("use_mla_rope", False)],
+)
+def test_hybrid_workspace_exclusions(attribute, value):
+    impl = _make_direct_q_impl()
+    target = impl.vllm_config.model_config if attribute == "is_hybrid" else impl
+    setattr(target, attribute, value)
+    impl._prepare_strided_kv_workspace()
+    assert impl._strided_kv_workspace is None
+
+
+def test_mistral_dspark_workspace_preserves_flashmla_writer_checks():
+    impl = _make_direct_q_impl(is_hybrid=False)
+    impl._flashmla_strided_kv_writer = True
+    impl.W_UV = torch.empty(1, dtype=impl.dtype)
+    impl._prepare_strided_kv_workspace()
+    assert not impl.supports_strided_mla_writer()
+    cache = torch.empty(2, BLOCK_SIZE, 1, FUSED_DIM, dtype=impl.dtype).split([NOPE_DIM, ROPE_DIM], dim=-1)
+    slots = torch.arange(2)
+    assert impl._should_use_strided_kv_writer(cache, slots, 2)
+    assert not impl._should_use_strided_kv_writer(cache, slots, 2, allow_flashmla=False)
+
+
 @pytest.mark.parametrize("input_size", [7168, 8192, 14336, None])
 def test_prolog_writer_checks_projection_input_instead_of_model_hidden_size(input_size):
     impl = _make_wide_draft_impl()
@@ -1530,7 +1565,7 @@ def test_prolog_writer_checks_projection_input_instead_of_model_hidden_size(inpu
     assert impl.supports_prolog_v3_writer() is (input_size in (7168, 8192))
 
 
-@pytest.mark.parametrize("excluded", ["use_pcp", "use_dcp", "enable_kv_nz", "fa_quant_layer"])
+@pytest.mark.parametrize("excluded", ["use_pcp", "use_dcp", "fa_quant_layer"])
 def test_wide_draft_adapter_preserves_existing_exclusions(excluded):
     impl = _make_wide_draft_impl()
     setattr(impl, excluded, True)
@@ -1565,8 +1600,9 @@ def test_wide_draft_workspace_is_bounded_prepared_and_stable_across_reload():
     assert impl._strided_kv_workspace is workspace
 
 
-def test_wide_draft_weight_loading_prepares_workspace_without_prolog_weights():
-    impl = _make_wide_draft_impl()
+@pytest.mark.parametrize("make_impl", [_make_wide_draft_impl, _make_direct_q_impl])
+def test_weight_loading_prepares_workspace_without_prolog_weights(make_impl):
+    impl = make_impl()
     impl.enable_mlapo = False
     impl._prolog_v3_weights = None
     impl.kv_b_proj = SimpleNamespace(
@@ -1587,10 +1623,17 @@ def test_wide_draft_weight_loading_prepares_workspace_without_prolog_weights():
     assert impl._prolog_v3_weights is None
 
 
-@pytest.mark.parametrize("cache_factory", [_component_major_cache, _token_fused_cache])
+@pytest.mark.parametrize(
+    "make_impl,cache_factory",
+    [
+        (_make_wide_draft_impl, _component_major_cache),
+        (_make_wide_draft_impl, _token_fused_cache),
+        (_make_direct_q_impl, _component_major_cache),
+    ],
+)
 @pytest.mark.parametrize("prefill", [False, True])
-def test_wide_draft_adapter_writes_original_storage_and_skips_padding(cache_factory, prefill):
-    impl = _make_wide_draft_impl()
+def test_strided_adapter_writes_original_storage_and_skips_padding(cache_factory, prefill, make_impl):
+    impl = make_impl()
     impl._prepare_strided_kv_workspace()
     cache = cache_factory()
     base = torch.empty(0, dtype=cache[0].dtype).set_(
@@ -1613,6 +1656,7 @@ def test_wide_draft_adapter_writes_original_storage_and_skips_padding(cache_fact
                 target[slot // BLOCK_SIZE, slot % BLOCK_SIZE] = values[token]
 
     def normalize_into_temporary(_kv, _gamma, _cos, _sin, indices, rope, nope, **kwargs):
+        torch.testing.assert_close((_kv.view_as(kv), _cos, _sin), (kv, cos, sin))
         assert rope.is_contiguous() and nope.is_contiguous()
         assert rope.untyped_storage() is not cache[0].untyped_storage()
         assert nope.untyped_storage() is not cache[0].untyped_storage()

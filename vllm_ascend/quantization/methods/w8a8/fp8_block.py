@@ -474,6 +474,8 @@ class AscendFp8BlockFusedMoEMethod(_BlockWiseFp8MoEScheme):
     """
 
     quant_type: QuantType = QuantType.NONE
+    # The checkpoint is converted to MXFP8 before EPLB registers weight views.
+    supports_eplb = True
 
     def __init__(self, weight_block_size: tuple[int, int], moe_config):
         super().__init__(weight_block_size, moe_config)
@@ -499,7 +501,13 @@ class AscendFp8BlockFusedMoEMethod(_BlockWiseFp8MoEScheme):
         self.use_mxfp8 = all(
             _supports_mx_regroup(getattr(layer, name).shape[-1], self.mxfp8_method.group_size) for name in weight_names
         )
+        if self.use_mxfp8 and self.mxfp8_method.use_expert_weight_list:
+            # The runtime scale layout packs pairs of E8M0 groups per expert.
+            if any((getattr(layer, name).shape[-1] // self.mxfp8_method.group_size) % 2 for name in weight_names):
+                raise ValueError("Block-FP8 EPLB requires an even number of MX groups per expert reduction axis")
         if not self.use_mxfp8:
+            if self.mxfp8_method.use_expert_weight_list:
+                raise ValueError("Block-FP8 EPLB requires MXFP8-aligned expert weights. BF16 fallback is unsupported.")
             logger.warning_once(
                 "Expert reduction dims of %s are not all multiples of the MXFP8 group size %d; "
                 "serving this layer in %s instead of MXFP8.",
@@ -563,9 +571,9 @@ class AscendFp8BlockFusedMoEMethod(_BlockWiseFp8MoEScheme):
             )
         return mx_scale
 
-    def get_eplb_weight_views(self, layer: torch.nn.Module) -> list[torch.Tensor]:
-        active = self.mxfp8_method if self.use_mxfp8 else self.bf16_method
-        return active.get_eplb_weight_views(layer)
+    def get_eplb_weight_views(self, layer: torch.nn.Module) -> list:
+        assert self.use_mxfp8, "Block-FP8 EPLB requires MXFP8-aligned expert weights"
+        return self.mxfp8_method.get_eplb_weight_views(layer)
 
     def apply(
         self,

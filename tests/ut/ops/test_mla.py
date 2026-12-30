@@ -6,7 +6,7 @@ import vllm.lora.utils as lora_utils
 from torch import nn
 from transformers import PretrainedConfig
 from vllm.config import CacheConfig, CompilationConfig, LoRAConfig, VllmConfig
-from vllm.forward_context import ForwardContext
+from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.lora.layers import LoRAMapping
 from vllm.lora.lora_model import LoRAModel
 from vllm.lora.lora_weights import LoRALayerWeights
@@ -16,6 +16,7 @@ from vllm.model_executor.layers.mla import MLAModules
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from tests.ut.base import TestBase
+from vllm_ascend.ascend_config import AscendConfig
 from vllm_ascend.attention.indexer import (
     AscendSFAIndexerBackend,
     AscendSFAIndexerMetadata,
@@ -28,7 +29,9 @@ from vllm_ascend.lora.utils import (
     finalize_mla_lora,
     refresh_all_lora_classes,
 )
-from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention, IndexerWrapper
+from vllm_ascend.models.glm54.config import GlmLoopTextConfig
+from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention, IndexerWrapper, mla_forward
+from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 
 
 class TestAscendSFAIndexerBackend(TestBase):
@@ -133,6 +136,46 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer = AscendSFAIndexerBackend(self._make_vllm_indexer(), qk_rope_head_dim=64)
         self.assertEqual(indexer.c8_k_cache_dtype, torch.int8)
         self.assertEqual(indexer.c8_k_scale_cache_dtype, torch.float16)
+
+    @patch("vllm_ascend.attention.indexer.get_current_vllm_config")
+    @patch("vllm_ascend.attention.indexer.get_ascend_config")
+    def test_glm54_coda_indexer_uses_checkpoint_layer_for_c8(self, mock_get_ascend_config, mock_get_vllm_config):
+        config = mock_get_vllm_config.return_value
+        config.model_config.hf_text_config = GlmLoopTextConfig(
+            num_hidden_layers=106,
+            loop_physical_num_hidden_layers=78,
+            loop_prelude_layers=26,
+            loop_layers=28,
+            loop_cycles=2,
+        )
+        config.model_config.hf_config.model_type = "glm_loop"
+        config.model_config.dtype = torch.bfloat16
+        config.parallel_config.prefill_context_parallel_size = 1
+        config.parallel_config.decode_context_parallel_size = 1
+        quantization = mock_get_ascend_config.return_value
+        quantization.is_sparse_li_c4_layer.return_value = False
+        quant = AscendModelSlimConfig({"model.language_model.layers.74.self_attn.indexer.quant_type": "INT8_DYNAMIC"})
+        quant.maybe_update_config("unused", config.model_config.hf_text_config)
+        ids, names = AscendConfig._parse_sparse_li_layers_from_quant_config(quant, ("INT8_DYNAMIC",))
+        quantization.is_sparse_li_c8_layer.side_effect = lambda name: AscendConfig._is_sparse_li_layer(
+            name, True, True, names, ids
+        )
+
+        from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+
+        prefix = "language_model.model.layers.102.self_attn.indexer.k_cache"
+        _, backend_cls = config.model_config.hf_text_config.get_ascend_mla_backends()
+        for dtype, torch_dtype in (("fp8", torch.float8_e4m3fn), ("int8", torch.int8)):
+            with self.subTest(dtype=dtype), patch.dict(STR_DTYPE_TO_TORCH_DTYPE, {dtype: torch_dtype}):
+                config.cache_config.cache_dtype = config.attention_config.indexer_kv_dtype = dtype
+                indexer = self._make_vllm_indexer()
+                indexer.k_cache.prefix = prefix
+                backend = IndexerWrapper(indexer, 64, backend_cls).impl
+                self.assertFalse(backend.is_rope_neox_style)
+                self.assertTrue(backend.use_torch_npu_lightning_indexer)
+                self.assertTrue(backend.enable_sparse_li_c8)
+                self.assertEqual(backend._use_fused_cache_store, dtype == "int8")
+                self.assertEqual(backend.k_cache.prefix, prefix)
 
     def test_num_cache_tensors(self):
         indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
@@ -499,20 +542,9 @@ class TestAscendMultiHeadLatentAttention(TestBase):
                 self.assertEqual(q_proj._fused_preprocess_managed, should_mark)
 
     @patch("vllm_ascend.ops.mla.IndexerWrapper")
-    @patch("vllm_ascend.ops.mla.torch.ops.vllm.mla_forward")
     @patch("vllm_ascend.ops.mla.get_current_vllm_config")
     @patch("vllm_ascend.ops.mla.get_tensor_model_parallel_world_size")
-    @patch("vllm_ascend.ops.mla.get_forward_context")
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    def test_forward(
-        self,
-        mock_get_forward_context_2,
-        mock_get_forward_context,
-        mock_tp_size,
-        mock_get_vllm_config,
-        mock_mla_forward,
-        mock_indexer_cls,
-    ):
+    def test_forward(self, mock_tp_size, mock_get_vllm_config, mock_indexer_cls):
         mock_tp_size.return_value = 1
         mock_vllm_config = MagicMock(spec=VllmConfig)
         mock_vllm_config.model_config.hf_text_config = MagicMock(num_hidden_layers=32, first_k_dense_replace=False)
@@ -528,7 +560,7 @@ class TestAscendMultiHeadLatentAttention(TestBase):
         with patch("vllm_ascend.ops.mla.AscendMLAAttention", return_value=mock_mla_attn):
             attn = AscendMultiHeadLatentAttention(
                 hidden_size=self.hidden_size,
-                num_heads=self.num_heads,
+                num_heads=8,
                 scale=self.scale,
                 qk_nope_head_dim=self.qk_nope_head_dim,
                 qk_rope_head_dim=self.qk_rope_head_dim,
@@ -543,15 +575,23 @@ class TestAscendMultiHeadLatentAttention(TestBase):
         positions = torch.tensor([0, 1, 2])
         hidden_states = torch.randn(3, self.hidden_size)
 
-        mock_forward_context = MagicMock(spec=ForwardContext)
-        mock_get_forward_context.return_value = mock_forward_context
-        mock_get_forward_context_2.return_value = mock_forward_context
+        # Exercise the registered op (and its fake implementation during tracing).
+        context = ForwardContext(
+            no_compile_layers=mock_vllm_config.compilation_config.static_forward_context,
+            attn_metadata={},
+            slot_mapping={},
+        )
+        cpu_impl = torch.library.Library("vllm", "IMPL", "CPU")
+        cpu_impl.impl("mla_forward", mla_forward)
+        with override_forward_context(context):
+            self.assertEqual(attn.forward(positions, hidden_states).shape, (3, self.hidden_size))
 
-        mock_mla_forward.return_value = (3, self.hidden_size)
-
-        output = attn.forward(positions, hidden_states)
-
-        self.assertEqual(output.shape, (3, self.hidden_size))
+            attn.output_token_shard_size = 2
+            compiled = torch.compile(attn.forward, backend="eager", fullgraph=True)
+            self.assertEqual(compiled(positions, hidden_states, skip_o_proj=True).shape, (3, 8 * self.v_head_dim))
+            self.assertEqual(mock_mla_attn.impl.forward.call_args.kwargs, {"skip_o_proj": True})
+            self.assertEqual(compiled(positions, hidden_states).shape, (2, self.hidden_size))
+            self.assertEqual(mock_mla_attn.impl.forward.call_args.kwargs, {})
 
     def test_skip_topk_property_forwards_to_impl(self):
         """The proposer's set_skip_topk must reach the impl that gates the indexer."""

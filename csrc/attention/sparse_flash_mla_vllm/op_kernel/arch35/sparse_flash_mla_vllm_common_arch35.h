@@ -21,6 +21,7 @@
 #include "common/static_buffer.h"
 #endif
 
+constexpr uint32_t SMLA_A5_WIDE_G_MAX = 72U;
 constexpr uint64_t BLOCK_BYTE = 32;
 constexpr uint32_t NEGATIVE_MIN_VAULE_FP32 = 0xFF7FFFFF;
 
@@ -132,7 +133,8 @@ __aicore__ constexpr uint64_t Align64Func(uint64_t data)
     X(TEMPLATE_MODE, SMLATemplateMode, SMLATemplateMode::CSA_TEMPLATE_MODE) \
     X(IS_SPLIT_G, bool, false) \
     X(IS_BATCH_CONSISTENCY, bool, false) \
-    X(IS_VEC_S2PHYADDR, bool, false)
+    X(IS_VEC_S2PHYADDR, bool, false) \
+    X(IS_WIDE_G, bool, false)
 
 /* 1. 生成带默认值的模版Template */
 #define GEN_TYPE_PARAM(name) typename name,
