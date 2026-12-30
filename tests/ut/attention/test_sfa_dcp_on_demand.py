@@ -390,7 +390,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
         self.event.record.side_effect = lambda stream: self.trace.append("record")
         self.event.synchronize.side_effect = lambda: self.trace.append("wait")
         self.capture = enter(patch.object(torch.npu, "is_current_stream_capturing", return_value=False))
-        enter(patch.object(demand, "_current_stream", lambda device: self.stream))
+        enter(patch.object(demand, "_current_stream", side_effect=lambda device: self.stream))
         enter(patch.object(torch.Tensor, "record_stream", lambda x, stream: self.retained.append((id(x), stream))))
         enter(
             patch.multiple(
