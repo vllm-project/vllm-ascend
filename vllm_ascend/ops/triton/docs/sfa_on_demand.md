@@ -61,11 +61,15 @@ All tensors for each call must be on the same NPU and use ordinary ND or NCHW st
 
 Run on a supported A3 with Triton. Single-card tests compare marker bits, cumulative tile counts, owner totals, slot indices and payload bytes exactly with CPU references. The scan, slot and scatter cases cover 2, 4 and 8 owners. Cases include repeated hits, invalid and aliased pages, partial pages of candidates, strided cache rows, signed page IDs, compact offsets above `2^24`, per-owner padding, a one-row empty union and a receive size above 65535 rows.
 
+The single-card BF16 Selected test verifies two calls to the SK operator and checks that cache holes and guard rows at both ends of each output plane remain unchanged.
+
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_sfa_dcp_on_demand.py
 ```
 
-Run the distributed test with 2, 4 and 8 A3 cards. The test publishes the same TopK on all ranks and compares two followers with distinct KV against native Full gathering. Each long request has 262144 history tokens (2048 pages split evenly among the ranks), four query tokens and 2048 candidates per query. The test checks uneven owner counts and compact destinations against a CPU reference. Mixed batches place a 1024-token Full request between two long requests sharing its prefix. In a separate BF16 case, all hits lie in a 2048-token shared Full prefix, leaving the Selected transfer with one padding row per owner.
+Run the distributed test with 2, 4 and 8 A3 cards. The test publishes the same TopK on all ranks and compares two followers with distinct KV against native Full gathering. Each long request has 262144 history tokens (2048 pages split evenly among the ranks) and 2048 candidates per query. The test checks uneven owner counts and compact destinations against a CPU reference. Mixed batches place a 1024-token Full request between two long requests sharing its prefix. In a separate BF16 case, all hits lie in a 2048-token shared Full prefix, leaving the Selected transfer with one padding row per owner.
+
+The DCP8 BF16 cases `selected_sk` and `mixed_sk` use 56 query tokens per long request. The largest owner contributes 14392 Selected rows in `selected_sk` and 28672 in `mixed_sk` after excluding Full pages. Both cases verify that each follower calls the SK operator once for Main (512 features) and once for RoPE (64 features) during attention. All other cases use four query tokens per long request.
 
 BF16 and FP16 each use one strided sender. The INT8 case builds each C8 row from 512 quantized values, 64 BF16 RoPE values and four positive FP32 dequantization scales. The test compares mode-3 SFA and INT8 QSFA against the Full path with `atol = rtol = 2^-6` for BF16 queries and `2^-9` for FP16 queries. Maximum absolute error is capped at 1 for BF16 and 0.1 for FP16. Both C8 cases compare raw bytes and sample cleared rows. A3 QSFA requires INT8 KV, so FP8 coverage checks transport only, including signed zeros and NaN payloads.
 
