@@ -1,5 +1,7 @@
 # Expert Parallelism Load Balancer (EPLB)
 
+This document introduces the Expert Parallelism Load Balancer (EPLB) feature for MoE models in LLM serving, covering when and when not to enable EPLB, how many redundant experts to configure, the EPLB parameters and constraints, and the performance ceiling analysis, and is intended for users deploying MoE models with expert parallelism on Ascend NPUs.
+
 ## Feature Introduction
 
 Expert balancing for MoE (Mixture of Experts) models in LLM (Large Language Model) serving is essential for optimal performance.
@@ -33,7 +35,7 @@ Leave EPLB disabled in the following scenarios, where balancing tokens cannot re
 - **HBM-constrained long-context workloads**: reserving redundant expert slots consumes extra HBM across all MoE layers; if that reduces KV-cache capacity enough to cap concurrency (`B_loc`), keep `num_redundant_experts = 0` or leave EPLB disabled.
 - **Nearly balanced workloads (`rho_0` close to `1.0`)**: when rank-level routing skew is negligible, there is little straggler latency left to recover.
 
-#### Estimating the Break-Even Threshold (`B_loc,crit`)
+#### Estimating the Break-Even Threshold (B_loc,crit)
 
 Define `B_loc` as the **effective tokens entering MoE per die per step**:
 
@@ -65,7 +67,7 @@ Treat `B_loc,crit` as an approximate break-even boundary rather than a sharp cut
 | **950DT Products** | ~70 | ~139 | ~148 | ~74 | ~143 | ~136 |
 | **950PR Products** | ~170 | ~339 | ~384 | ~180 | ~349 | ~325 |
 
-#### Choosing the Number of Redundant Experts (`num_redundant_experts`)
+#### Choosing the Number of Redundant Experts (num_redundant_experts)
 
 `(E + num_redundant_experts)` must be divisible by `EP`. In a standard MoE deployment where `E` is divisible by `EP`, set `num_redundant_experts = r * EP` to add `r` redundant physical expert slots to every die (adding `r / E_loc` extra routed-MoE weight memory and per-step HBM weight-read traffic per die). Choose `r` according to your hardware, workload headroom, and routing skew:
 
@@ -242,10 +244,13 @@ above deviate from them, and when to do the same:
   hot-expert reserve that keeps `(num_experts + num_redundant_experts)`
   divisible by the expert-parallel size — for example `16` for
   Qwen3-30B-A3B with EP 16, which gives every rank one spare expert slot.
-- `window_size` / `step_interval`: keep the `1000` / `3000` defaults in
-  production. The `200` / `200` values in the validation example exist only
-  to shorten the feedback loop of short benchmark or accuracy runs; they
-  increase rearrangement frequency and trade stability for faster response.
+- `window_size` / `step_interval`: the upstream defaults (`1000` / `3000`) are
+  suited only for PD-colocated deployments. For PD-disaggregated deployments,
+  tune both parameters according to
+  [Load Window and Rearrangement Interval](#load-window-and-rearrangement-interval).
+  The `200` / `200` values in the validation example exist only to shorten the
+  feedback loop of short benchmark or accuracy runs; they increase
+  rearrangement frequency and trade stability for faster response.
 
 These fields may also be passed together as JSON through `--eplb-config`.
 Keep upstream fields in `--eplb-config`; Ascend EPLB fields under
@@ -365,8 +370,8 @@ Pipeline parallelism and speculative MoE drafts with EPLB enabled are supported;
 vLLM Ascend supports asynchronous EPLB only and normalizes `use_async=false` to
 asynchronous movement. It rejects:
 
-- elastic expert parallelism,
-- communicators other than Gloo and HIXL,
+- elastic expert parallelism.
+- communicators other than Gloo and HIXL.
 - weight offload and prefetch: enabling EPLB with `cpu_offload_gb > 0` or
   `offload_group_size > 0` raises a configuration error.
 
@@ -424,6 +429,47 @@ graph mode. Compare throughput, TTFT, and TPOT against the `1.0` baseline.
     Use this mode only for performance testing.
 
 ## Tuning Suggestions
+
+### Load Window and Rearrangement Interval
+
+The upstream defaults (`window_size = 1000`, `step_interval = 3000`) apply only
+to **PD-colocated** deployments. In **PD-disaggregated** deployments, prefill
+and decode nodes have very different step latencies and batch characteristics,
+so tune `window_size` and `step_interval` separately using the following
+guidelines:
+
+- **Set `window_size` to an integer multiple of STAIR's `load_window_bins`
+  (default `64`)**: STAIR compresses the `window_size` chronological samples
+  into `load_window_bins` time bins via integer division when computing
+  per-expert means, variances, and pairwise covariances. Choosing a multiple of
+  `load_window_bins` gives every bin the exact same number of steps (equal
+  sample weight), avoiding uneven bin weights and boundary-rounding bias in
+  STAIR's risk estimation.
+- **Keep `step_interval > window_size + 2 * num_moe_layers`**: asynchronous
+  EPLB commits at most one rearranged MoE layer per forward step, and
+  committing a new placement invalidates load samples recorded under the
+  previous mapping. Reserving more than `2 * num_moe_layers` steps above
+  `window_size` covers per-layer weight transfer, per-step layer commits, and
+  scheduling jitter across all MoE layers, ensuring the previous rearrangement
+  cycle completes and a full, clean `window_size` of post-rearrangement samples
+  is collected before the next rearrangement triggers.
+- **Prefill (P) nodes in PD-disaggregated deployments**: set `window_size` to
+  `128–320` (`2×–5×` the default `64` bins) and `step_interval` to `256–640`
+  (still keeping `step_interval > window_size + 2 * num_moe_layers` for deeper
+  models). Each prefill step takes much longer than a decode step and processes
+  large uncached token batches across mostly fresh requests (low step-to-step
+  autocorrelation), so expert-load statistics converge in fewer steps; keeping
+  the `1000` / `3000` colocated defaults stretches each cycle over many minutes
+  and slows adaptation to traffic shifts.
+- **Decode (D) nodes in PD-disaggregated deployments**: set `window_size` to
+  `512–1024` (`8×–16×` the default `64` bins) and `step_interval` to
+  `1024–2048`. Decode steps are much shorter and strongly autocorrelated across
+  consecutive steps (serving the same active requests), so a longer window is
+  needed to smooth transient request fluctuations while still keeping
+  rearrangements responsive enough to track traffic drift without overlapping
+  cycles.
+
+### Advanced STAIR Parameters
 
 The default STAIR policy already covers general workloads; change the
 advanced parameters below only after measuring a specific need. They live
@@ -483,7 +529,9 @@ rebalances a layer only when the hysteresis gates above fire, so lowering
 ## Critical Considerations
 
 1. Parameter Tuning:
-    - Tune `window_size` and `step_interval` against the target workload.
+    - Tune `window_size` and `step_interval` against the deployment mode and
+      target workload (see
+      [Load Window and Rearrangement Interval](#load-window-and-rearrangement-interval)).
     - `num_redundant_experts` must make `(num_experts +
       num_redundant_experts)` divisible by the expert-parallel size.
 

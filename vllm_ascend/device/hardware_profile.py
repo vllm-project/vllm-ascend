@@ -293,6 +293,7 @@ class FlashAttentionNpu3Model(Enum):
     QWEN = auto()
     QWEN3 = auto()
     DFLASH = auto()
+    GEMMA4 = auto()
 
 
 class CPUBindingMode(Enum):
@@ -479,7 +480,9 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         AscendDeviceType.A2: HardwareProfile(
             _device_type=AscendDeviceType.A2,
             hixl_reader_requires_device_roce=True,
-            flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN}),
+            flash_attn_npu_3_models=frozenset(
+                {FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.GEMMA4}
+            ),
             w4a8_gmm2_tuning_min_rows=6145,
             moe_allgather_microbatch_min_tokens=2048,
             attention_backend_family=AttentionBackendFamily.STANDARD,
@@ -522,6 +525,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     FlashAttentionNpu3Model.QWEN,
                     FlashAttentionNpu3Model.QWEN3,
                     FlashAttentionNpu3Model.DFLASH,
+                    FlashAttentionNpu3Model.GEMMA4,
                 }
             ),
             attention_backend_family=AttentionBackendFamily.STANDARD,
