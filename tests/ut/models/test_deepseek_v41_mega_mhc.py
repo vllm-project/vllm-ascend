@@ -118,7 +118,7 @@ def clear_deepgemm_cache():
     caches = (
         deepgemm._deepgemm_module_name,
         deepgemm._get_deepgemm,
-        deepgemm.resolve_mega_mhc_backend,
+        deepgemm._resolve_mega_mhc_backend,
         deepgemm.load_deepgemm_for_flashmla,
         deepgemm.load_deepgemm_mega_gate,
         flashinfer._get_flashinfer_mega_mhc,
@@ -232,6 +232,20 @@ def test_resolve_mega_mhc_backend_across_ascend950_variants(
     ):
         assert deepgemm.resolve_mega_mhc_backend() == expected
         assert deepgemm.use_flashinfer_mega_mhc() is (expected == "flashinfer")
+
+
+def test_resolve_mega_mhc_backend_tracks_deepep_config_changes(clear_deepgemm_cache, a5_npu):
+    a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=32)
+    dg_mod = SimpleNamespace(mega_mhc=MagicMock())
+    requested = [False]
+    with (
+        patch("vllm_ascend.ascend_config.is_deepep_mega_moe_requested", side_effect=lambda: requested[0]),
+        patch.object(flashinfer, "has_flashinfer_mega_mhc", return_value=True),
+        patch.object(deepgemm, "_get_deepgemm", return_value=dg_mod),
+    ):
+        assert deepgemm.resolve_mega_mhc_backend() == "deepgemm"
+        requested[0] = True
+        assert deepgemm.resolve_mega_mhc_backend() == "flashinfer"
 
 
 def test_flashinfer_probe_skips_import_when_package_missing(clear_deepgemm_cache):

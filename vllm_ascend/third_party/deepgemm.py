@@ -61,7 +61,7 @@ def _get_deepgemm() -> ModuleType | None:
 
 
 @cache
-def resolve_mega_mhc_backend() -> Literal["flashinfer", "deepgemm"] | None:
+def _resolve_mega_mhc_backend(prefer_flashinfer: bool) -> Literal["flashinfer", "deepgemm"] | None:
     if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MHC):
         return None
     cube_cores = get_npu_cube_core_num()
@@ -71,15 +71,19 @@ def resolve_mega_mhc_backend() -> Literal["flashinfer", "deepgemm"] | None:
 
     if cube_cores == 28:
         return "flashinfer" if has_flashinfer_mega_mhc() else None
-    from vllm_ascend.ascend_config import is_deepep_mega_moe_requested
-
-    if is_deepep_mega_moe_requested():
+    if prefer_flashinfer:
         if has_flashinfer_mega_mhc():
             return "flashinfer"
         return "deepgemm" if _get_deepgemm() is not None else None
     if _get_deepgemm() is not None:
         return "deepgemm"
     return "flashinfer" if has_flashinfer_mega_mhc() else None
+
+
+def resolve_mega_mhc_backend() -> Literal["flashinfer", "deepgemm"] | None:
+    from vllm_ascend.ascend_config import is_deepep_mega_moe_requested
+
+    return _resolve_mega_mhc_backend(is_deepep_mega_moe_requested())
 
 
 def supports_deepgemm_mega_mhc() -> bool:

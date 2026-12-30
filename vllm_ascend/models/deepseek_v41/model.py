@@ -77,7 +77,7 @@ from vllm_ascend.ascend_config import (
     EngramOffloadConfig,
     SharedEngramConfig,
     get_ascend_config,
-    is_deepgemm_mega_moe_requested,
+    is_fused_mega_moe_requested,
 )
 from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
@@ -290,7 +290,7 @@ class DeepseekV41MoE(nn.Module):
         ascend_config = get_ascend_config()
         self.enable_eplb = parallel_config.enable_eplb
         self.n_redundant_experts = parallel_config.eplb_config.num_redundant_experts
-        if is_draft_layer and is_deepgemm_mega_moe_requested() and ascend_config.eplb_config.mode == "dynamic":
+        if is_draft_layer and is_fused_mega_moe_requested() and ascend_config.eplb_config.mode == "dynamic":
             # The DeepGEMM draft keeps its checkpoint placement during target migration.
             self.enable_eplb = False
             self.n_redundant_experts = 0
@@ -391,7 +391,7 @@ class DeepseekV41MoE(nn.Module):
         if self.tp_size != 1 or self.is_sequence_parallel:
             return None
         config = get_ascend_config()
-        if not is_deepgemm_mega_moe_requested() or config.ascend_compilation_config.enable_super_kernel:
+        if not is_fused_mega_moe_requested() or config.ascend_compilation_config.enable_super_kernel:
             return None
         runner = self.experts
         routed = getattr(runner, "routed_experts", None)
@@ -1164,7 +1164,7 @@ class DecoderMHCState:
 
 
 def prepare_mega_gate_image_mask(input_ids: torch.Tensor | None, config) -> torch.Tensor | None:
-    if input_ids is None or not getattr(config, "vision_n_layers", 0) or not is_deepgemm_mega_moe_requested():
+    if input_ids is None or not getattr(config, "vision_n_layers", 0) or not is_fused_mega_moe_requested():
         return None
     base = getattr(config, "image_sentinel_base_id", DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID)
     return deepseek_v4_image_token_mask(input_ids.reshape(-1), base)

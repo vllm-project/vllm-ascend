@@ -18,6 +18,7 @@ from vllm_ascend.ascend_config import (
     is_activation_4bit_mega_moe_requested,
     is_deepep_mega_moe_requested,
     is_deepgemm_mega_moe_requested,
+    is_fused_mega_moe_requested,
     is_optimized_deepgemm_mega_moe_requested,
 )
 from vllm_ascend.ops.fused_moe import deepep_mega_moe, mega_moe_base, moe_comm_method
@@ -158,21 +159,23 @@ def _deepep_env(*, moe_backend=DEEPEP_MEGA_MOE_BACKEND, uses_ll=False, call_back
 
 def test_platform_registers_deepep_backends_and_config_predicates():
     backends = NPUPlatform.get_moe_backends()
+    assert backends[DEEPGEMM_MEGA_MOE_BACKEND] is DeepGemmExperts
     assert backends[DEEPGEMM_MEGA_MOE_OPT_BACKEND] is DeepGemmExperts
     assert backends[DEEPEP_MEGA_MOE_BACKEND] is DeepEpMegaMoEExperts
     assert backends[DEEPEP_MEGA_MOE_OPT_BACKEND] is DeepEpMegaMoEExperts
 
     cases = [
-        (DEEPEP_MEGA_MOE_BACKEND, True, True, False, False),
-        (DEEPEP_MEGA_MOE_OPT_BACKEND, True, True, True, False),
-        (DEEPGEMM_MEGA_MOE_BACKEND, True, False, False, False),
-        (DEEPGEMM_MEGA_MOE_OPT_BACKEND, True, False, True, True),
-        ("auto", False, False, False, False),
+        (DEEPEP_MEGA_MOE_BACKEND, True, False, True, False, False),
+        (DEEPEP_MEGA_MOE_OPT_BACKEND, True, False, True, True, False),
+        (DEEPGEMM_MEGA_MOE_BACKEND, True, True, False, False, False),
+        (DEEPGEMM_MEGA_MOE_OPT_BACKEND, True, True, False, True, True),
+        ("auto", False, False, False, False, False),
     ]
     with patch("vllm.platforms.current_platform", NPUPlatform):
-        for name, fused, is_deepep, is_a4, is_opt_dg in cases:
+        for name, fused, is_deepgemm, is_deepep, is_a4, is_opt_dg in cases:
             cfg = SimpleNamespace(kernel_config=SimpleNamespace(moe_backend=name))
-            assert is_deepgemm_mega_moe_requested(cfg) is fused
+            assert is_fused_mega_moe_requested(cfg) is fused
+            assert is_deepgemm_mega_moe_requested(cfg) is is_deepgemm
             assert is_deepep_mega_moe_requested(cfg) is is_deepep
             assert is_activation_4bit_mega_moe_requested(cfg) is is_a4
             assert is_optimized_deepgemm_mega_moe_requested(cfg) is is_opt_dg

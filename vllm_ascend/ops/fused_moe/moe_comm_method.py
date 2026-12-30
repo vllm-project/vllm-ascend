@@ -92,6 +92,10 @@ def _resolve_mega_moe_experts_cls(
         return None
     if is_deepep_mega_moe_requested():
         if packed_weights.mma_type != "fp8xfp4":
+            logger.warning_once(
+                "Disabling DeepEP MegaMoE for mma_type=%s: only fp8xfp4 weights are supported.",
+                packed_weights.mma_type,
+            )
             return None
         from vllm_ascend.ops.fused_moe.deepep_mega_moe import DeepEpMegaMoEExperts
 

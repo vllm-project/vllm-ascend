@@ -858,7 +858,7 @@ def test_mega_mhc_fp8_handoff_follows_backend(selected, monkeypatch):
     layer = SimpleNamespace(tp_size=1, is_sequence_parallel=False, experts=runner)
     combined = MagicMock()
     monkeypatch.setattr(model, "get_ascend_config", lambda: config)
-    monkeypatch.setattr(model, "is_deepgemm_mega_moe_requested", lambda: selected)
+    monkeypatch.setattr(model, "is_fused_mega_moe_requested", lambda: selected)
     monkeypatch.setattr(model, "mega_mhc_moe", combined)
 
     x = torch.empty((2, 64), dtype=torch.bfloat16)

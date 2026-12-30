@@ -12,7 +12,7 @@ from vllm.logger import logger
 
 from vllm_ascend.ascend_config import (
     get_ascend_config,
-    is_deepgemm_mega_moe_requested,
+    is_fused_mega_moe_requested,
     is_mega_moe_supported,
 )
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
@@ -114,7 +114,7 @@ def record_deepgemm_moe_layer(layer_name: str, enabled: bool) -> None:
     model_config = getattr(config, "model_config", None)
     if model_config is None:
         return
-    if not enabled and not is_deepgemm_mega_moe_requested(config):
+    if not enabled and not is_fused_mega_moe_requested(config):
         return
     layers = model_config.__dict__.setdefault("deepgemm_moe_layers", {})
     layers[layer_name] = enabled
