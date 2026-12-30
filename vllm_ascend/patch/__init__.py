@@ -244,54 +244,23 @@
 #       available in the supported vLLM version. Retain only the NPU backend,
 #       operator, communicator, load normalization, and weight views.
 #
-# Main2main November 12: vLLM #66859 replaces routed-scale booleans with
-# RoutedScaleMode. Translate Ascend model callers before router construction
-# and forward native modes to both runners. Remove the boolean bridge when
-# the matched release also uses the enum.
 # ** 8. File: platform/patch_fused_moe.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.model_executor.layers.fused_moe.FusedMoEFactory`
+#   1. `vllm.model_executor.layers.fused_moe.config.FusedMoEConfig.__post_init__`
 #    Why:
-#       vllm's MoE factory function (formerly FusedMoE, now FusedMoEFactory on main).
-#       deepseek_v2 and other models do
-#       `from vllm.model_executor.layers.fused_moe import FusedMoEFactory`
-#       and call it directly, so on Ascend we must redirect it to AscendMoERunner
-#       before any model is imported.
-#    How：
-#       Patch the FusedMoEFactory binding in both the package `__init__` and the layer
-#       module so model imports pick up the Ascend runner. `worker/patch_fused_moe.py`
-#       reuses this platform patch to avoid double-wrapping the factory during
-#       worker initialization.
-#       The existing Ascend EPLB mapping hook reads the router's fixed fusion
-#       choice to avoid remapping physical IDs, preserving upstream
-#       BaseRouter._select_experts. Remove this check when upstream exposes
-#       a routing-result contract for IDs already mapped by the backend.
-#       Only v0.36.0 needs the Ascend config for non-gated ReLU-squared experts.
-#       Remove that override when the release supports the platform hook in vLLM #78471.
-#    Related PR (if no, explain why):
-#       No, vllm-ascend-specific MoE runner integration.
-#    Future Plan:
-#       Remove this patch once upstream exposes a backend dispatch / plugin hook
-#       for selecting the MoE runner implementation. Register warmup from the
-#       selected Ascend router initialization when that hook is available.
-#       Until then the factory registers EPLB map variants during model construction.
-#
-#   2. `vllm.model_executor.layers.fused_moe.FusedMoEFactory`
-#    Why:
-#       DeepSeek-V4 vision routing supplies `bias_vl` and
-#       `image_sentinel_lo` through the upstream MoE factory. The Ascend
-#       replacement factory must preserve those arguments so image tokens use
-#       the checkpoint's vision-specific expert-routing bias.
+#       v0.36.0 rejects non-gated activations (`is_act_and_mul=False`) on OOT
+#       platforms before Ascend can select its supported ReLU-squared
+#       (`relu2_no_mul`) experts. MoE routers, experts, and runners themselves
+#       use PluggableLayer OOT registration without patching FusedMoEFactory.
 #    How:
-#       Accept the two DeepSeek-V4 vision arguments in `_ascend_FusedMoE` and
-#       pass them to the Ascend router while leaving every other model's
-#       defaults unchanged.
+#       Gate the patch on `vllm_version_is("0.36.0")`: vLLM main uses
+#       `NPUPlatform.supports_non_gated_moe()` (vllm-project/vllm#78471) without
+#       patching, while v0.36.0 wraps `FusedMoEConfig.__post_init__` to allow
+#       `MoEActivation.RELU2_NO_MUL` on NPU and preserve all other errors.
 #    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/pull/54566
+#       https://github.com/vllm-project/vllm/pull/78471
 #    Future Plan:
-#       Remove this DeepSeek-V4-specific argument bridge once upstream exposes
-#       a backend-neutral router configuration object or MoE factory extension
-#       hook that carries vision routing metadata into the Ascend runner.
+#       Remove this patch once v0.36.0 support ends.
 #
 # ** 9. File: platform/patch_kv_cache_coordinator.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -526,23 +495,6 @@
 #    Future Plan:
 #       Remove this patch once upstream exposes process-group reuse and teardown
 #       hooks.
-#
-# ** 6. File: worker/patch_fused_moe.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.model_executor.layers.fused_moe.FusedMoEFactory`
-#    Why:
-#       The worker process re-imports the MoE factory after the platform
-#       patch has already redirected it to AscendMoERunner. Re-applying the
-#       monkey-patch directly would wrap an already-patched factory.
-#    How：
-#       Reuse the platform patch (`platform/patch_fused_moe.py`) so the monkey
-#       patch lives in a single module and is applied idempotently during worker
-#       initialization.
-#    Related PR (if no, explain why):
-#       No, see platform/patch_fused_moe.py.
-#    Future Plan:
-#       Remove this module together with platform/patch_fused_moe.py once upstream
-#       exposes a backend dispatch / plugin hook for selecting the MoE runner.
 #
 # ** 7. File: worker/patch_idex_310.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
