@@ -16,11 +16,11 @@ LoRA applies to both dense models and mixture-of-experts (MoE) models. The base 
 
 | MoE mode | Tensor parallel (AllGather) | Expert parallelism (AlltoAllV or AllGather) |
 | --- | --- | --- |
-| Non-quantized | Supported with DP size 1 | Supported with DP size 1 or the [fixed-adapter configuration](#cross-dp-expert-lora-with-a-fixed-adapter) |
+| Non-quantized | Supported with DP size 1, or cross-DP BF16 ([non-EP configuration](#cross-dp-expert-lora)) | Supported with DP size 1 or the [cross-DP EP configuration](#cross-dp-expert-lora) |
 | W8A8 dynamic quantization | Supported with DP size 1 | Supported with DP size 1 |
 | W4A8 dynamic quantization (per-channel) | Supported with DP size 1 (Atlas A3) | Supported with DP size 1 (Atlas A3) |
 
-Without EP, MoE gathers hidden states across DP ranks but uses a local LoRA mapping. This can apply the wrong adapter to remote tokens. For routed expert LoRA, use `--data-parallel-size 1` or enable EP for the supported BF16 configuration below.
+For routed expert LoRA across multiple DP ranks (`--data-parallel-size > 1`), use an unquantized model and follow the [cross-DP configuration](#cross-dp-expert-lora) below (BF16 base and BF16/`auto` LoRA weights are required for non-EP AllGather and EP full-graph replay; EP AlltoAllV keeps its existing unquantized behavior). Leave `--fully-sharded-loras` off whenever the effective MoE tensor-parallel size is greater than 1 (including flattened TP across DP).
 
 Other MoE quantization methods, Fused MC2, and EPLB are not supported with LoRA.
 
@@ -36,29 +36,38 @@ For full-graph expert LoRA, use the following settings.
 - Leave `--fully-sharded-loras` off.
 - For a single data parallel (DP) rank, use e.g. `--tensor-parallel-size 2 --data-parallel-size 1 --enable-expert-parallel` for two EP ranks.
 
-### Cross-DP expert LoRA with a fixed adapter
+### Cross-DP expert LoRA
 
-For cross-DP EP decode graph replay, use `FULL_DECODE_ONLY` with an unquantized BF16 model, internal DP load balancing and one fixed adapter. Leave runtime LoRA updates disabled. For an eager comparison, replace the compilation option with `--enforce-eager` and keep the same adapter and deployment settings.
+Cross-DP routed expert LoRA rejects quantized models and quantized experts in every execution mode. Unquantized deployments follow three paths:
+
+- **Without EP (flattened TP AllGather)**: Requires an unquantized BF16 model, BF16 (or `auto`) LoRA weights, `--enforce-eager`, `FULL_DECODE_ONLY`, or `PIECEWISE`, internal DP load balancing with runtime LoRA updates disabled (`VLLM_ALLOW_RUNTIME_LORA_UPDATING=0`), MoE sequence parallelism disabled, `prefill_context_parallel_size=1`, `mix_placement` disabled, and `--fully-sharded-loras` off. On vLLM main, the upstream static DP manager coordinates one or more preloaded adapters (`--max-cpu-loras == --max-loras`). On vLLM v0.35.0, use `--max-loras 1` with one fixed adapter preloaded on every rank.
+- **With EP full-graph replay (`FULL_DECODE_ONLY`, AllGather)**: Requires an unquantized BF16 model, `FULL_DECODE_ONLY`, `--max-loras 1`, internal DP load balancing, `VLLM_ALLOW_RUNTIME_LORA_UPDATING=0`, and one fixed adapter (static DP coordination on main, or frontend-preloaded single adapter on v0.35.0).
+- **With EP without full-graph replay (eager, `NONE`, `PIECEWISE`, AlltoAllV)**: Retains the existing unquantized AlltoAllV behavior and upstream restrictions; the additional AllGather BF16 and fixed-adapter checks do not apply to this path.
 
 ```bash
+# Cross-DP non-EP (supports --enforce-eager, FULL_DECODE_ONLY, or PIECEWISE)
+VLLM_ALLOW_RUNTIME_LORA_UPDATING=0 vllm serve "$MODEL" \
+  --dtype bfloat16 --data-parallel-size 2 \
+  --enable-lora --max-loras 2 --lora-modules "A=$ADAPTER_A" "B=$ADAPTER_B" \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+
+# Cross-DP EP decode graph replay (single fixed adapter)
 VLLM_ALLOW_RUNTIME_LORA_UPDATING=0 vllm serve "$MODEL" \
   --dtype bfloat16 --data-parallel-size 2 --enable-expert-parallel \
   --enable-lora --max-loras 1 --lora-modules "A=$ADAPTER" \
   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
 ```
 
-To verify the deployment, check that `GET /v1/models` lists both the base model and `A`. Send two concurrent requests to `POST /v1/completions` with the same prompt, one using the base model ID and the other using `"model": "A"`. Both should return HTTP 200 and generated text.
+To verify the deployment, check that `GET /v1/models` lists both the base model and the registered adapters. Send concurrent requests to `POST /v1/completions` with the same prompt using the base model ID and each adapter name. All requests should return HTTP 200 and expected generated text.
 
-If startup fails with a `ValueError`, check that `--enable-expert-parallel` is set. For full graph replay, the error identifies the unmet requirement, such as `FULL_DECODE_ONLY`, an unquantized BF16 model, `--max-loras 1` or static DP coordination on main.
+If startup fails with a `ValueError`, the message identifies the unmet requirement, such as a supported execution/graph mode, an unquantized BF16 model and BF16/`auto` LoRA dtype, `--fully-sharded-loras` off for effective TP > 1, `--max-loras 1` (for EP graph replay or v0.35.0), or static DP coordination on main.
 
-- On vLLM main, the upstream static DP manager coordinates adapter loading. Keep `--max-cpu-loras` equal to `--max-loras` (the default).
-- On vLLM v0.35.0, use `vllm serve` with exactly one adapter in `--lora-modules`. The serving frontend preloads it on all internal DP ranks. The worker cannot inspect the frontend adapter list or verify checkpoint contents. Ensure the same immutable checkpoint is accessible on every worker before serving. Starting without a preload or loading an adapter on only some ranks is unsupported and can produce incorrect outputs.
+- For cross-DP AllGather configurations on vLLM main, the upstream static DP manager coordinates adapter loading. Keep `--max-cpu-loras` equal to `--max-loras` (the default).
+- For cross-DP AllGather configurations on vLLM v0.35.0, use `vllm serve` with `--max-loras 1` and one adapter in `--lora-modules`. The serving frontend preloads it on all internal DP ranks. The worker cannot inspect the frontend adapter list or verify checkpoint contents. Ensure the same immutable checkpoint is accessible on every worker before serving. Starting without a preload or loading an adapter on only some ranks is unsupported and can produce incorrect outputs.
 
-Base and adapter requests can run together. During graph replay, expert owners gather the token slots in the same order as the hidden states. Even an idle owner can receive a peer's LoRA tokens, so slot 0 must keep the same weights throughout serving. External or hybrid load balancing, changing adapters at runtime and using multiple adapters are unsupported for this configuration.
+Base and adapter requests can run together. During AllGather execution (non-EP in all supported modes and EP during `FULL_DECODE_ONLY` decode replay), ranks gather token adapter slots in the same order as hidden states so remote tokens apply the right adapter even on idle or base-only ranks. External or hybrid load balancing and runtime adapter updates are unsupported for these cross-DP AllGather configurations.
 
-Cross-DP expert LoRA with EP rejects quantized models and quantized experts in every execution mode, including eager prefill. With W8A8, a rank serving only base requests can receive LoRA tokens from a peer. The ranks can then disagree on whether to exchange quantization scales or apply the LoRA delta. Use `--data-parallel-size 1` for W8A8 expert LoRA with or without EP.
-
-For unquantized models, eager, `NONE` and `PIECEWISE` retain their existing AllToAllV behavior and upstream restrictions. The additional AllGather checks apply only to modes with full graph replay.
+Cross-DP expert LoRA rejects quantized models and quantized experts in every execution mode (with or without EP). With W8A8, a rank serving only base requests can receive LoRA tokens from a peer, causing ranks to disagree on quantization scale exchange or LoRA delta application. Use `--data-parallel-size 1` for W8A8 expert LoRA with or without EP.
 
 ## LoRA Parameters
 
@@ -88,13 +97,13 @@ For a fused PEFT MoE adapter, set `is_3d_lora_weight` to `true`. The expert LoRA
 
 ### --fully-sharded-loras
 
-Without this flag, tensor parallelism shards only part of the LoRA computation. `--fully-sharded-loras` shards the rest as well. Use it when the sequence is long, the rank is high, or the tensor-parallel size is large. It does not change the request `model` name. The checked launches in this page leave it off.
+Without this flag, tensor parallelism shards only part of the LoRA computation. `--fully-sharded-loras` shards the rest as well. Use it on dense models (or MoE models with effective MoE TP size 1) when the sequence is long, the rank is high, or the tensor-parallel size is large. Ascend MoE LoRA rejects `--fully-sharded-loras` whenever the effective MoE tensor-parallel size is greater than 1 (including flattened TP across DP). It does not change the request `model` name. The checked launches in this page leave it off.
 
 ## Performance
 
 **Single-slot fast path.** On Atlas A2 and Atlas A3, `--max-loras 1`, `--fully-sharded-loras` left off, BF16 weights, a rank in {8, 16, 32, 64}, and at most 128 tokens select two kernels. Shrink splits the long input dimension (split-K) so more compute units work on a small token count. Expand is fused: it reduces those partials, applies the adapter mask and scale, multiplies by B, and adds the delta into the base output in one launch. More than one active adapter, `--fully-sharded-loras`, or a rank outside that set stays on the general SGMV/BGMV path.
 
-**Fully sharded LoRA.** Add `--fully-sharded-loras` when partial sharding is the limiter. This path does not use the fused single-slot kernels above.
+**Fully sharded LoRA.** Add `--fully-sharded-loras` on supported dense or effective-TP-1 launches when partial sharding is the limiter (not supported for MoE LoRA when effective MoE TP > 1). This path does not use the fused single-slot kernels above.
 
 ## Usage Example
 

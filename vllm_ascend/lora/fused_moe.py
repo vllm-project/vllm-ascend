@@ -36,12 +36,13 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import nn
 from vllm import envs
-from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
+from vllm.config import CUDAGraphMode, LoRAConfig, ParallelConfig, VllmConfig, get_current_vllm_config_or_none
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.lora.layers.fused_moe import FusedMoE3DWithLoRA, FusedMoEWithLoRA
 from vllm.lora.layers.utils import _get_lora_device
+from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRAContext
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -87,6 +88,8 @@ def reset_lora_indices(lora_context) -> None:
     for field in _MOE_LORA_INDEX_FIELDS:
         if hasattr(lora_context, field):
             delattr(lora_context, field)
+    if hasattr(lora_context, "skip_lora"):
+        lora_context.skip_lora = False
 
 
 def prepare_lora_indices(
@@ -222,11 +225,24 @@ def _check_cross_dp_ep_lora(config: VllmConfig | None, quant_type: QuantType = Q
     if lora.max_loras != 1:
         raise ValueError("Cross-DP EP LoRA AllGather requires --max-loras 1.")
 
+    _check_static_dp_lora_coordination(lora, parallel, require_single_adapter_on_035=False)
+
+
+def _check_static_dp_lora_coordination(
+    lora: LoRAConfig,
+    parallel_config: ParallelConfig,
+    *,
+    require_single_adapter_on_035: bool = True,
+    context_label: str = "Cross-DP EP LoRA",
+) -> None:
+    """Ensure a gathered slot identifies the same adapter on every DP rank."""
     if vllm_version_is("0.35.0"):
-        # Only the frontend sees --lora-modules. It must preload the same
-        # fixed adapter on all internal DP engines before accepting traffic.
-        if parallel.local_engines_only or envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING or lora.default_mm_loras:
-            raise ValueError("Cross-DP EP LoRA requires internal DP balancing and one fixed adapter with updates off.")
+        # TODO: Remove this fixed-adapter fallback when vLLM 0.35.0 is no
+        # longer supported. Only its frontend can coordinate --lora-modules.
+        if require_single_adapter_on_035 and lora.max_loras != 1:
+            raise ValueError(f"{context_label} requires --max-loras 1 on vLLM 0.35.0.")
+        if parallel_config.local_engines_only or envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING or lora.default_mm_loras:
+            raise ValueError(f"{context_label} requires internal DP balancing and one fixed adapter with updates off.")
         return
 
     # AsyncLLM coordinates loading on main. Fail closed on versions without that API.
@@ -234,8 +250,50 @@ def _check_cross_dp_ep_lora(config: VllmConfig | None, quant_type: QuantType = Q
         resolve = import_module("vllm.lora.dp_manager").resolve_dp_lora_mode
     except (ImportError, AttributeError) as exc:
         raise ValueError("This vLLM version lacks static DP LoRA coordination.") from exc
-    if resolve(lora, parallel) != "static":
-        raise ValueError("Cross-DP EP LoRA requires upstream static DP coordination.")
+    if resolve(lora, parallel_config) != "static":
+        raise ValueError(f"{context_label} requires upstream static DP coordination.")
+
+
+def _check_cross_dp_non_ep_lora(
+    config: VllmConfig | None, moe_config: FusedMoEConfig | None, quant_type: QuantType
+) -> None:
+    """Validate AllGather for experts tensor-parallelized across DP ranks."""
+    if config is None or config.lora_config is None:
+        raise ValueError("Cross-DP non-EP LoRA requires a LoRA configuration.")
+
+    model = config.model_config
+    # Quantized dispatch needs agreement on LoRA activation even on base-only peers.
+    if model.quantization is not None or quant_type != QuantType.NONE:
+        raise ValueError("Cross-DP non-EP LoRA does not support quantized models or quantized experts.")
+
+    parallel = config.parallel_config
+    moe_parallel = getattr(moe_config, "moe_parallel_config", None)
+    # The effective MoE layout drives prepare(), even when the global SP flag is gated on EP.
+    if (
+        getattr(moe_config, "is_sequence_parallel", False)
+        or getattr(moe_parallel, "is_sequence_parallel", False)
+        or getattr(parallel, "use_sequence_parallel_moe", False)
+    ):
+        raise ValueError("Cross-DP non-EP LoRA does not support sequence parallelism.")
+    # PCP adds another gather dimension beyond the supported DP token layout.
+    if getattr(moe_parallel, "pcp_size", 1) > 1 or getattr(parallel, "prefill_context_parallel_size", 1) > 1:
+        raise ValueError("Cross-DP non-EP LoRA does not support prefill context parallelism (PCP).")
+
+    # Flattened TP uses AllGather even for prefill. Keep full-graph
+    # prefill out of the supported set until its mixed batches are validated.
+    if not model.enforce_eager and config.compilation_config.cudagraph_mode not in (
+        CUDAGraphMode.FULL_DECODE_ONLY,
+        CUDAGraphMode.PIECEWISE,
+    ):
+        raise ValueError("Cross-DP non-EP LoRA requires --enforce-eager, FULL_DECODE_ONLY or PIECEWISE.")
+    if model.dtype != torch.bfloat16:
+        raise ValueError("Cross-DP non-EP LoRA requires an unquantized BF16 model.")
+    lora_dtype = getattr(config.lora_config, "lora_dtype", "auto")
+    if lora_dtype not in (None, "auto", "bfloat16", torch.bfloat16):
+        raise ValueError("Cross-DP non-EP LoRA requires BF16 or auto LoRA weights.")
+    if getattr(get_ascend_config(), "mix_placement", False):
+        raise ValueError("Cross-DP non-EP LoRA does not support mix_placement.")
+    _check_static_dp_lora_coordination(config.lora_config, parallel, context_label="Cross-DP non-EP LoRA")
 
 
 def get_moe_lora_unsupported_reason(
@@ -306,11 +364,22 @@ def _assert_ascend_moe_lora_supported(base_layer: nn.Module) -> None:
             "Set additional_config.enable_fused_mc2 to 0."
         )
     parallel = getattr(moe_config, "moe_parallel_config", None)
+    # Punica reshapes B using the full LoRA rank. A TP-sharded rank would
+    # silently mix expert weights, including when DP is folded into MoE TP.
+    if (
+        parallel is not None
+        and getattr(parallel, "tp_size", 1) > 1
+        and vllm_config is not None
+        and vllm_config.lora_config is not None
+        and getattr(vllm_config.lora_config, "fully_sharded_loras", False)
+    ):
+        raise ValueError("Ascend MoE LoRA does not support fully_sharded_loras with TP > 1, including flattened TP.")
     if parallel is not None and parallel.dp_size > 1:
-        # Flattened TP gathers remote activations but only has a local token-to-slot mapping.
-        if not parallel.use_ep:
-            raise ValueError("Cross-DP MoE expert LoRA requires --enable-expert-parallel or --data-parallel-size 1.")
-        _check_cross_dp_ep_lora(vllm_config, getattr(base_layer, "quant_type", QuantType.NONE))
+        quant_type = getattr(base_layer, "quant_type", QuantType.NONE)
+        if parallel.use_ep:
+            _check_cross_dp_ep_lora(vllm_config, quant_type)
+        else:
+            _check_cross_dp_non_ep_lora(vllm_config, moe_config, quant_type)
     if getattr(base_layer, "_shared_experts", None) is not None:
         logger.warning_once(
             "Ascend MoE LoRA: shared_experts detected. Routed-expert LoRA "
@@ -373,14 +442,25 @@ def _recover_moe_lora_routing_allgather(lora_context, expanded_row_idx, topk_ids
         return _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids)
 
     top_k = lora_context.top_k
+    if expanded_row_idx.ndim != 1:
+        expanded_row_idx = expanded_row_idx.reshape(-1)
     expanded = torch.abs(expanded_row_idx).to(torch.float32)
     inv_perm = torch.argsort(expanded)
     expert_per_row = topk_ids.reshape(-1)[inv_perm].to(torch.long)
 
+    orig_token = inv_perm // top_k
+    if getattr(lora_context, "dp_size", 1) > 1:
+        num_tokens = topk_ids.shape[0]
+        # Global token positions cannot index a rank-local adapter table.
+        token_lora_indices = getattr(lora_context, "gathered_lora_indices", None)
+        if token_lora_indices is None or token_lora_indices.numel() != num_tokens:
+            raise ValueError("AllGather MoE LoRA requires one cross-DP adapter slot per gathered token.")
+        token_lora_indices = token_lora_indices.reshape(-1).to(torch.long)
+        return expert_per_row, token_lora_indices[orig_token]
+
     # token_lora_indices is a 1D LongTensor sized to max_num_batched_tokens
     # (host-known constant). Clamping defensively to the last index is a no-op
     # in normal operation but keeps the gather graph-safe.
-    orig_token = inv_perm // top_k
     token_lora_indices = lora_context.punica_wrapper.token_lora_indices
     orig_token = orig_token.clamp_(max=token_lora_indices.numel() - 1)
     lora_per_row = token_lora_indices[orig_token]
@@ -487,6 +567,7 @@ class AscendMoELoRAContext(MoELoRAContext):
     exchanged_lora_indices: torch.Tensor | None = None
     ep_rank: int = 0
     dp_size: int = 1
+    skip_lora: bool = False
 
 
 class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):

@@ -469,6 +469,31 @@ class TestPrepareAndFinalize(unittest.TestCase):
                 self.assertEqual(mock_pcp_group.all_gather.call_count, 3 if pcp_size > 1 else 0)
                 self.assertEqual(mock_pcp_group.reduce_scatter.call_count, 1 if pcp_size > 1 else 0)
 
+    def test_non_ep_allgather_clears_slots_when_layout_changes(self):
+        self.moe_config.dp_size = 2
+        self.moe_config.is_sequence_parallel = False
+        self.moe_config.dp_group.all_gather.side_effect = lambda tensor, dim: torch.cat([tensor, tensor], dim=dim)
+        layer = PrepareAndFinalizeWithAllGather(self.moe_config)
+        ctx = SimpleNamespace(use_ep=False, punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor([1])))
+        layer.set_lora_context(ctx)
+        hidden = torch.ones(1, 4)
+        logits = torch.ones(1, 2)
+        with (
+            patch.object(pf, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=2)),
+            patch("torch.ops.vllm.maybe_all_gather_and_maybe_unpad", side_effect=lambda tensor: tensor),
+        ):
+            for dp_size, sequence_parallel in ((1, False), (2, True)):
+                with self.subTest(dp_size=dp_size, sequence_parallel=sequence_parallel):
+                    self.moe_config.dp_size = 2
+                    self.moe_config.is_sequence_parallel = False
+                    layer.prepare(hidden, logits)
+                    self.assertEqual(ctx.gathered_lora_indices.tolist(), [1, -1, 1, -1])
+
+                    self.moe_config.dp_size = dp_size
+                    self.moe_config.is_sequence_parallel = sequence_parallel
+                    layer.prepare(hidden, logits)
+                    self.assertIsNone(ctx.gathered_lora_indices)
+
 
 @pytest.mark.parametrize("local_rows,stride", [(4, 4), (2, 4), (0, 4)])
 def test_flat_ep_uses_single_ep_collective(monkeypatch, local_rows, stride):

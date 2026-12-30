@@ -41,7 +41,7 @@ from vllm_ascend.ascend_forward_context import (
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import expert_offload_weights
-from vllm_ascend.lora.fused_moe import sync_lora_context
+from vllm_ascend.lora.fused_moe import reset_lora_indices, sync_lora_context
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import RoutedMoEMilestones
@@ -297,7 +297,9 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         # the comm method provided routing metadata in lora_context.
         self._lora_routing = None
         lora_context = mlp_compute_input.lora_context
-        if lora_context is not None:  # LoRA applied
+        # prepare() has already accounted for remote DP tokens. Leaving
+        # _lora_routing unset also skips the matching w2 projection.
+        if lora_context is not None and not getattr(lora_context, "skip_lora", False):
             from vllm_ascend.lora.fused_moe import (
                 _recover_moe_lora_routing_all2all,
                 _recover_moe_lora_routing_allgather,
@@ -774,124 +776,128 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         if lora_context is not None:
             sync_lora_context(self.quant_method, lora_context)
 
-        num_source_tokens = hidden_states.shape[0]
-        prepare_quant_type = self.quant_type
-        if (
-            prepare_quant_type in (QuantType.W8A8, QuantType.W8A8MXFP)
-            and isinstance(moe_comm_method, AllGatherCommImpl)
-            and self.moe_config.pcp_size > 1
-            and not self.moe_config.is_sequence_parallel
-            and (
-                self.apply_router_weight_on_input
-                # Subclasses can override expert selection and read activation values.
-                or type(self.router) not in _ASCEND_BUILTIN_ROUTERS
-            )
-        ):
-            prepare_quant_type = QuantType.NONE
-        if self.router is None:
-            raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
-        topk_done = None
-        if (
-            mega_gate is None
-            and topk_after is None
-            and self._can_route_on_owner(moe_comm_method, enable_force_load_balance)
-        ):
-            assert isinstance(self.router, AscendFusedTopKRouter)
-            assert isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
-            padding = _EXTRA_CTX.max_tokens_across_dp - hidden_states.shape[0]
-            local_logits = torch.nn.functional.pad(router_logits, (0, 0, 0, padding)) if padding else router_logits
-            local_ids = (
-                torch.nn.functional.pad(input_ids, (0, padding)) if padding and input_ids is not None else input_ids
-            )
-            weights, ids = self.router._compute_native_routing(
-                hidden_states, local_logits, torch.int32, input_ids=local_ids, input_ids_are_local=True
-            )
-            hidden_states, topk_weights, topk_ids, pertoken_scale = (
-                moe_comm_method.prepare_finalize.prepare_owner_routes(hidden_states, weights, ids)
-            )
-            # Ordinary hash layers in this segment still consume the shared IDs.
-            if self.router.is_routing_input_ids_producer and self.router.routing_input_ids_buffer is not None:
-                assert input_ids is not None
-                self.router._prepare_routing_input_ids(input_ids, hidden_states.shape[0])
-            mc2_mask = None
-            padded_hidden_states_shape = None
-        else:
-            prepare_output = moe_comm_method.prepare(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                # The SP model wrapper already shards and gathers the MoE sequence.
-                replace_allreduce=self.moe_config.is_sequence_parallel,
-                quant_type=prepare_quant_type,
-            )
-            if prepare_output.hidden_states is not hidden_states:
-                # A changed token order or padded shape needs its own quantization.
-                prequantized_mx = None
-                if mega_gate is not None and image_token_mask is not None:
-                    deepgemm_comm = cast(DeepGemmFusedMC2CommImpl, moe_comm_method)
-                    image_token_mask = deepgemm_comm.pad_and_split_input_ids(image_token_mask)
-            hidden_states = prepare_output.hidden_states
-            router_logits = prepare_output.router_logits
-            mc2_mask = prepare_output.mc2_mask
-            padded_hidden_states_shape = prepare_output.padded_hidden_states_shape
-            pertoken_scale = prepare_output.pertoken_scale
-            if mega_gate is not None:
-                topk_weights = topk_ids = None
-            elif topk_after is None:
-                topk_weights, topk_ids = self._select_experts(
+        try:
+            num_source_tokens = hidden_states.shape[0]
+            prepare_quant_type = self.quant_type
+            if (
+                prepare_quant_type in (QuantType.W8A8, QuantType.W8A8MXFP)
+                and isinstance(moe_comm_method, AllGatherCommImpl)
+                and self.moe_config.pcp_size > 1
+                and not self.moe_config.is_sequence_parallel
+                and (
+                    self.apply_router_weight_on_input
+                    # Subclasses can override expert selection and read activation values.
+                    or type(self.router) not in _ASCEND_BUILTIN_ROUTERS
+                )
+            ):
+                prepare_quant_type = QuantType.NONE
+            if self.router is None:
+                raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
+            topk_done = None
+            if (
+                mega_gate is None
+                and topk_after is None
+                and self._can_route_on_owner(moe_comm_method, enable_force_load_balance)
+            ):
+                assert isinstance(self.router, AscendFusedTopKRouter)
+                assert isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
+                padding = _EXTRA_CTX.max_tokens_across_dp - hidden_states.shape[0]
+                local_logits = torch.nn.functional.pad(router_logits, (0, 0, 0, padding)) if padding else router_logits
+                local_ids = (
+                    torch.nn.functional.pad(input_ids, (0, padding)) if padding and input_ids is not None else input_ids
+                )
+                weights, ids = self.router._compute_native_routing(
+                    hidden_states, local_logits, torch.int32, input_ids=local_ids, input_ids_are_local=True
+                )
+                hidden_states, topk_weights, topk_ids, pertoken_scale = (
+                    moe_comm_method.prepare_finalize.prepare_owner_routes(hidden_states, weights, ids)
+                )
+                # Ordinary hash layers in this segment still consume the shared IDs.
+                if self.router.is_routing_input_ids_producer and self.router.routing_input_ids_buffer is not None:
+                    assert input_ids is not None
+                    self.router._prepare_routing_input_ids(input_ids, hidden_states.shape[0])
+                mc2_mask = None
+                padded_hidden_states_shape = None
+            else:
+                prepare_output = moe_comm_method.prepare(
                     hidden_states=hidden_states,
                     router_logits=router_logits,
-                    enable_force_load_balance=enable_force_load_balance,
-                    input_ids=input_ids,
+                    # The SP model wrapper already shards and gathers the MoE sequence.
+                    replace_allreduce=self.moe_config.is_sequence_parallel,
+                    quant_type=prepare_quant_type,
                 )
-            else:
-                assert input_ids is None
-                topk_weights, topk_ids, topk_done = self._select_experts_with_overlap(
-                    hidden_states, router_logits, enable_force_load_balance, topk_after
-                )
-        fused_experts_results = self.apply_routed_experts(
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            pertoken_scale=pertoken_scale,
-            mc2_mask=mc2_mask,
-            mega_gate=mega_gate,
-            prequantized_mx=prequantized_mx,
-            image_token_mask=image_token_mask,
-        )
-
-        eplb_state = self.router.eplb_state
-        if eplb_state is not None:
-            # eplb_state imports vllm_ascend.ops.fused_moe at module scope, so a
-            # top-level import here would close an import cycle.
-            from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
-
-            assert isinstance(eplb_state, AscendEplbLayerState)
-            all_gather_mask = None
-            if use_allgather_eplb():
-                assert isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
-                all_gather_mask = moe_comm_method.prepare_finalize.all_gather_eplb_mask
-            if mega_gate is not None:
-                topk_ids = self._deepgemm_mega_moe.topk_ids[: hidden_states.shape[0]]
-            assert topk_ids is not None
-            eplb_state.record_load(
-                fused_experts_results.expert_tokens,
-                fused_experts_results.group_list_type,
-                topk_ids=topk_ids,
-                num_source_tokens=num_source_tokens,
-                is_sequence_parallel=self.moe_config.is_sequence_parallel,
-                all_gather_mask=all_gather_mask,
+                if prepare_output.hidden_states is not hidden_states:
+                    # A changed token order or padded shape needs its own quantization.
+                    prequantized_mx = None
+                    if mega_gate is not None and image_token_mask is not None:
+                        deepgemm_comm = cast(DeepGemmFusedMC2CommImpl, moe_comm_method)
+                        image_token_mask = deepgemm_comm.pad_and_split_input_ids(image_token_mask)
+                hidden_states = prepare_output.hidden_states
+                router_logits = prepare_output.router_logits
+                mc2_mask = prepare_output.mc2_mask
+                padded_hidden_states_shape = prepare_output.padded_hidden_states_shape
+                pertoken_scale = prepare_output.pertoken_scale
+                if mega_gate is not None:
+                    topk_weights = topk_ids = None
+                elif topk_after is None:
+                    topk_weights, topk_ids = self._select_experts(
+                        hidden_states=hidden_states,
+                        router_logits=router_logits,
+                        enable_force_load_balance=enable_force_load_balance,
+                        input_ids=input_ids,
+                    )
+                else:
+                    assert input_ids is None
+                    topk_weights, topk_ids, topk_done = self._select_experts_with_overlap(
+                        hidden_states, router_logits, enable_force_load_balance, topk_after
+                    )
+            fused_experts_results = self.apply_routed_experts(
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                pertoken_scale=pertoken_scale,
+                mc2_mask=mc2_mask,
+                mega_gate=mega_gate,
+                prequantized_mx=prequantized_mx,
+                image_token_mask=image_token_mask,
             )
 
-        assert _EXTRA_CTX.moe_comm_method is not None
-        routed_out = _EXTRA_CTX.moe_comm_method.finalize(
-            hidden_states=fused_experts_results.routed_out,
-            reduce_results=isinstance(_EXTRA_CTX.moe_comm_method, AllGatherCommImpl),
-            padded_hidden_states_shape=padded_hidden_states_shape,
-        )
+            eplb_state = self.router.eplb_state
+            if eplb_state is not None:
+                # eplb_state imports vllm_ascend.ops.fused_moe at module scope, so a
+                # top-level import here would close an import cycle.
+                from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 
-        # Clear per-forward LoRA state from long-lived singletons.
-        if lora_context is not None:
-            sync_lora_context(self.quant_method, None)
+                assert isinstance(eplb_state, AscendEplbLayerState)
+                all_gather_mask = None
+                if use_allgather_eplb():
+                    assert isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
+                    all_gather_mask = moe_comm_method.prepare_finalize.all_gather_eplb_mask
+                if mega_gate is not None:
+                    topk_ids = self._deepgemm_mega_moe.topk_ids[: hidden_states.shape[0]]
+                assert topk_ids is not None
+                eplb_state.record_load(
+                    fused_experts_results.expert_tokens,
+                    fused_experts_results.group_list_type,
+                    topk_ids=topk_ids,
+                    num_source_tokens=num_source_tokens,
+                    is_sequence_parallel=self.moe_config.is_sequence_parallel,
+                    all_gather_mask=all_gather_mask,
+                )
+
+            assert _EXTRA_CTX.moe_comm_method is not None
+            routed_out = _EXTRA_CTX.moe_comm_method.finalize(
+                hidden_states=fused_experts_results.routed_out,
+                reduce_results=isinstance(_EXTRA_CTX.moe_comm_method, AllGatherCommImpl),
+                padded_hidden_states_shape=padded_hidden_states_shape,
+            )
+        finally:
+            # Clear per-forward LoRA state from long-lived singletons even on failure.
+            if lora_context is not None:
+                reset_lora_indices(lora_context)
+                if hasattr(self.quant_method, "_lora_routing"):
+                    self.quant_method._lora_routing = None
+                sync_lora_context(self.quant_method, None)
 
         if self.return_with_event:
             return routed_out, RoutedMoEMilestones(

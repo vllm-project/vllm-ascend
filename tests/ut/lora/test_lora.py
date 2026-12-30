@@ -228,19 +228,33 @@ def test_moe_lora_apply_skips_empty_ep_rank() -> None:
     punica_wrapper.add_lora_fused_moe.assert_not_called()
 
 
-def test_allgather_routing_preserves_multi_adapter_and_base_mapping() -> None:
+@pytest.mark.parametrize("row_shape", [(6,), (3, 2)])
+def test_allgather_routing_preserves_multi_adapter_and_base_mapping(row_shape: tuple[int, ...]) -> None:
     context = SimpleNamespace(
         top_k=2,
         punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor([0, -1, 1])),
     )
     topk_ids = torch.tensor([[1, 0], [0, 1], [1, 1]])
     # Original flat rows [0..5] land at these expert-sorted positions.
-    expanded_row_idx = torch.tensor([2, 0, 1, 3, 4, 5])
+    expanded_row_idx = torch.tensor([2, 0, 1, 3, 4, 5]).reshape(row_shape)
 
     expert_ids, lora_slots = _recover_moe_lora_routing_allgather(context, expanded_row_idx, topk_ids)
 
     assert torch.equal(expert_ids, torch.tensor([0, 0, 1, 1, 1, 1]))
     assert torch.equal(lora_slots, torch.tensor([0, -1, 0, -1, 1, 1]))
+
+
+def test_allgather_non_ep_dp1_preserves_local_clamp_and_cross_dp_requires_gathered_slots() -> None:
+    ctx = SimpleNamespace(top_k=1, dp_size=1, punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor([1])))
+    rows = torch.tensor([1, 0])
+    routes = torch.tensor([[1], [0]])
+    with patch("vllm_ascend.lora.fused_moe.local_token_slots", side_effect=AssertionError("unexpected call")):
+        _, slots = _recover_moe_lora_routing_allgather(ctx, rows, routes)
+    assert slots.tolist() == [1, 1]
+
+    ctx.dp_size = 2
+    with pytest.raises(ValueError, match="one cross-DP adapter slot per gathered token"):
+        _recover_moe_lora_routing_allgather(ctx, rows, routes)
 
 
 def test_allgather_ep_replay_masks_stale_slots() -> None:

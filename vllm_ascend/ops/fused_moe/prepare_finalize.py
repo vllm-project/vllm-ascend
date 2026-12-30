@@ -21,6 +21,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch_npu
 from vllm import envs as vllm_envs
+from vllm.config import CUDAGraphMode
 from vllm.distributed.parallel_state import (
     get_dp_group,
     get_ep_group,
@@ -33,11 +34,17 @@ from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
+try:
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+except ImportError:
+    BreakableCUDAGraphCapture = None  # type: ignore[assignment,misc]
+
 # Registers torch.ops.vllm.ascend_sp_padding_mask_impl.
 import vllm_ascend.models.common.ops.sequence_parallel  # noqa: F401
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, get_mrv2_draft_routing_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.fused_moe import AscendMoELoRAContext, local_token_slots, prepare_lora_indices
+from vllm_ascend.lora.lora_ops import _lora_is_capturing
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_and_split_tokens, _pad_tokens_with_cat
 from vllm_ascend.quantization.quant_type import QuantType
@@ -45,6 +52,7 @@ from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_m
 
 # ForwardContext.additional_kwargs key for the per-forward MC2 mask cache.
 _MC2_RUNNER_PADDING_MASK_KEY = "ascend_mc2_runner_padding_mask"
+_DP_LORA_SLOTS_KEY = "ascend_dp_lora_slots"
 
 
 class PrepareAndFinalize(ABC):
@@ -576,17 +584,85 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         Returns:
             MoEPrepareOutput with global tensors.
         """
+        ctx = self.lora_context
         if self._use_ep_sequence_parallel():
+            if ctx is not None:
+                ctx.gathered_lora_indices = None
+                ctx.skip_lora = False
             return self._prepare_with_ep_group(hidden_states, router_logits, quant_type)
 
         output = self._prepare_with_dp_group(hidden_states, router_logits, replace_allreduce, quant_type)
-        ctx = self.lora_context
-        if ctx is not None and ctx.use_ep and self.moe_config.dp_size > 1:
-            # The fixed adapter occupies slot 0 on every expert owner. Match
-            # hidden-state padding and DP rank order, including base-only peers.
-            slots = local_token_slots(ctx, hidden_states.shape[0])
-            ctx.gathered_lora_indices = self._all_gather_token_metadata(slots, padding_value=-1)
+        if ctx is not None:
+            if self.moe_config.dp_size > 1:
+                ctx.gathered_lora_indices = self._gather_lora_slots(ctx, hidden_states.shape[0])
+                ctx.skip_lora = ctx.gathered_lora_indices is None
+            else:
+                ctx.gathered_lora_indices = None
+                ctx.skip_lora = (
+                    getattr(ctx.punica_wrapper, "no_lora", False)
+                    and not ctx.use_ep
+                    and not torch.compiler.is_compiling()
+                    and not _lora_is_capturing()
+                )
         return output
+
+    def _gather_lora_slots(self, ctx: AscendMoELoRAContext, num_tokens: int) -> torch.Tensor | None:
+        """Share slots across non-EP layers. Only a global base-only vote can return None."""
+        capturing = _lora_is_capturing()
+        # A draft loop may change the mapping several times inside one forward
+        # context. Separate piecewise or breakable subgraphs must not share an
+        # internal graph-pool buffer across subgraph boundaries.
+        if (
+            ctx.use_ep
+            or torch.compiler.is_compiling()
+            or not is_forward_context_available()
+            or _EXTRA_CTX.is_draft_model
+            or get_mrv2_draft_routing_config() is not None
+            or self.flat_ep
+            or self.moe_config.pcp_size != 1
+        ):
+            return self._all_gather_token_metadata(local_token_slots(ctx, num_tokens), padding_value=-1)
+
+        forward = get_forward_context()
+        if getattr(forward, "is_draft_model", False):
+            return self._all_gather_token_metadata(local_token_slots(ctx, num_tokens), padding_value=-1)
+
+        if capturing and (
+            getattr(forward, "cudagraph_runtime_mode", None) != CUDAGraphMode.FULL
+            or (BreakableCUDAGraphCapture is not None and BreakableCUDAGraphCapture.is_active())
+        ):
+            return self._all_gather_token_metadata(local_token_slots(ctx, num_tokens), padding_value=-1)
+
+        group = self.moe_config.dp_group
+        cache = forward.additional_kwargs.setdefault(_DP_LORA_SLOTS_KEY, {})
+        key = (
+            capturing,
+            dbo_current_ubatch_id(),
+            id(ctx.punica_wrapper),
+            id(group),
+            id(forward.is_padding),
+            self.flat_ep,
+            self.moe_config.pcp_size,
+            num_tokens,
+            _EXTRA_CTX.max_tokens_across_dp,
+        )
+        if key not in cache:
+            # Punica tracks the local mapping on the host. A base-only rank
+            # still processes remote LoRA tokens after the hidden-state gather.
+            # Never vote or skip during graph capture.
+            if not capturing:
+                cpu_group = getattr(group, "cpu_group", None)
+                if cpu_group is not None:
+                    active = torch.tensor([not ctx.punica_wrapper.no_lora], dtype=torch.int32, device="cpu")
+                    dist.all_reduce(active, op=dist.ReduceOp.MAX, group=cpu_group)
+                    if not active.item():
+                        cache[key] = None
+                        return None
+            # Without a CPU group (or during monolithic FULL capture), retain
+            # the full LoRA path on every rank while sharing one gather.
+            slots = local_token_slots(ctx, num_tokens)
+            cache[key] = self._all_gather_token_metadata(slots, padding_value=-1)
+        return cache[key]
 
     def _prepare_with_ep_group(
         self, hidden_states: torch.Tensor, router_logits: torch.Tensor, quant_type=QuantType.NONE
