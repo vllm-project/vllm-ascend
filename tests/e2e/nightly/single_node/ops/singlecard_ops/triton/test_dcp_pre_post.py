@@ -105,13 +105,14 @@ def test_local_lengths_reuses_kernel_across_search_depths():
     rows = torch.arange(64, dtype=torch.int32)
     seq, ends = rows * 4 + 8, rows + 1
     ends[0] = 0  # At 64 requests, finding the first nonempty request needs the seventh step.
-    with assert_same_kernel(_local_lengths, launches=2):
-        for n in (63, 64):
+    # An empty visible slice uses the general search even for one request (one step).
+    with assert_same_kernel(_local_lengths, launches=3):
+        for n, num_rows in ((1, 0), (63, 63), (64, 64)):
             keys = torch.empty(n, dtype=torch.int32, device="npu")
-            visible = torch.empty_like(keys)
+            visible = torch.empty_like(keys)[:num_rows]
             build_local_lengths(seq[:n].npu(), ends[:n].npu(), keys, visible, 2, 1, 1)
-            requests = torch.searchsorted(ends[:n], rows[:n], right=True)
-            expected = query_visible_lengths(seq[:n], ends[:n], rows[:n], requests)
+            requests = torch.searchsorted(ends[:n], rows[:num_rows], right=True)
+            expected = query_visible_lengths(seq[:n], ends[:n], rows[:num_rows], requests)
             assert torch.equal(keys.cpu(), local_visible_lengths(seq[:n], 2, 1, 1))
             assert torch.equal(visible.cpu(), local_visible_lengths(expected, 2, 1, 1))
 

@@ -767,7 +767,7 @@ def _local_lengths_small_batch(
     tl.store(visible_lengths + row, local, row < ROWS)
 
 
-@triton.jit(do_not_specialize=["REQUESTS", "ROWS"])
+@triton.jit(do_not_specialize=["REQUESTS", "ROWS", "steps"])
 def _local_lengths(
     seq_lens,
     query_ends,

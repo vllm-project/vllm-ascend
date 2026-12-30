@@ -29,7 +29,7 @@
 - `x` and `y` must be 2D with matching `K` (`x.shape[1] == y.shape[1]`, asserted).
 - `M == 0 or N == 0` is legal (empty output; wrapper picks fixed `128/256/256` blocks).
 - Accumulation is fp32; the output dtype equals the input dtype; the output is zero-initialized by the wrapper.
-- The host passes the row block count `num_blocks_m` at runtime. Tile sizes, `NUM_BLOCKS_N` and `GRID_SIZE` remain compile-time constants.
+- The host passes `num_blocks_m` at runtime. `do_not_specialize` lets a single row block and multiple row blocks share the same kernel when the tile sizes, `NUM_BLOCKS_N`, `GRID_SIZE` and other specialization keys match.
 - Only for inference on NPU with batch-invariant mode enabled.
 
 ## Origin and Differences
@@ -41,7 +41,7 @@
 
 ## Test Cases
 
-The test guards the 1:1 wrapper against an fp32 CPU golden across fp16/bf16/fp32 and shapes exercising the small, medium, and large-`M` heuristic regimes (`(m, k, n) = (7, 63, 129)`, `(257, 257, 131)`, `(1025, 65, 257)`), with unified tolerances (`rtol=2e-3, atol=2e-2` for fp16; `2e-2, 5e-2` for bf16; `1e-4, 1e-4` for fp32). The sibling `test_linear_batch_invariant_nd_precision` covers the convenience wrapper on 2D/3D/4D activations.
+The test guards the 1:1 wrapper against an fp32 CPU golden across fp16/bf16/fp32 and shapes exercising the small, medium, and large-`M` heuristic regimes (`(m, k, n) = (7, 63, 129)`, `(257, 257, 131)`, `(1025, 65, 257)`), with unified tolerances (`rtol=2e-3, atol=2e-2` for fp16; `2e-2, 5e-2` for bf16; `1e-4, 1e-4` for fp32). `test_linear_persistent_reuses_kernel_across_row_blocks` checks results and the compiled artifact hash across one, eight and nine row blocks at fixed tile sizes. The sibling `test_linear_batch_invariant_nd_precision` covers the convenience wrapper on 2D/3D/4D activations.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_batch_invariant_ops.py -k linear_persistent

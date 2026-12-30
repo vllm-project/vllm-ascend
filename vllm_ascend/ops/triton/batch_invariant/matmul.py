@@ -175,7 +175,7 @@ def matmul_persistent(x, y, bias=None):
     return output
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_blocks_m"])
 def linear_persistent_kernel(
     a_ptr,  # Pointer to tensor a, shape [M, K]
     b_ptr,  # Pointer to tensor b, shape [N, K]

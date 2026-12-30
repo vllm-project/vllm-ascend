@@ -22,7 +22,7 @@ from vllm_ascend.ops.triton.batch_invariant.matmul import (
 from vllm_ascend.ops.triton.batch_invariant.mean import mean_batch_invariant
 from vllm_ascend.ops.triton.batch_invariant.rmsnorm import rms_norm
 from vllm_ascend.ops.triton.batch_invariant.softmax import softmax_batch_invariant
-from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 SEED = 42
 DEVICE = "npu"
@@ -111,13 +111,14 @@ def test_linear_persistent_kernel_precision(dtype, m, k, n):
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
 )
 def test_linear_persistent_reuses_kernel_across_row_blocks():
-    # Both shapes use 128 x 256 tiles. Only the second needs a partial ninth row block.
+    # N >= 128 * grid_size keeps the 128 x 256 tile even for a single row block.
+    n = max(4096, 128 * (get_vectorcore_num() // 2))
     torch.manual_seed(SEED)
     x = (torch.randn(1040, 65) * 0.2).bfloat16()
-    weight = (torch.randn(1152, 65) * 0.2).bfloat16()
+    weight = (torch.randn(n, 65) * 0.2).bfloat16()
     device_x, device_weight = x.npu(), weight.npu()
-    with assert_same_kernel(linear_persistent_kernel, launches=2):
-        for m in (1024, 1040):
+    with assert_same_kernel(linear_persistent_kernel, launches=3):
+        for m in (128, 1024, 1040):
             actual = linear_persistent(device_x[:m], device_weight)
             assert_kernel_close(actual, (x[:m].float() @ weight.float().T).bfloat16())
 
