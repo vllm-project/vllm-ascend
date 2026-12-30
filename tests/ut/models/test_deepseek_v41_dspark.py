@@ -38,16 +38,19 @@ from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalL
 
 
 @pytest.mark.parametrize(
-    ("deepgemm", "mode", "is_draft", "replicas"),
+    ("deepgemm", "mode", "is_draft", "configured", "enabled", "n_group", "expected_groups"),
     [
-        (False, "static", True, 16),
-        (False, "dynamic", True, 16),
-        (True, "static", True, 16),
-        (True, "dynamic", True, 0),
-        (True, "dynamic", False, 16),
+        (False, "static", True, 16, True, None, 1),
+        (False, "dynamic", True, 16, True, 8, 8),
+        (False, "dynamic", True, 0, True, 0, 1),
+        (True, "static", True, 16, True, 8, 8),
+        (True, "dynamic", True, 16, False, None, 1),
+        (True, "dynamic", False, 16, True, 8, 8),
     ],
 )
-def test_v41_draft_keeps_static_eplb_placement(monkeypatch, deepgemm, mode, is_draft, replicas):
+def test_v41_draft_keeps_static_eplb_placement(
+    monkeypatch, deepgemm, mode, is_draft, configured, enabled, n_group, expected_groups
+):
     from vllm_ascend.distributed.eplb.placement import slice_static_role_rows
 
     module = deepseek_v41_module
@@ -62,6 +65,7 @@ def test_v41_draft_keeps_static_eplb_placement(monkeypatch, deepgemm, mode, is_d
     monkeypatch.setattr(module, "FusedMoEFactory", make_experts)
     config = SimpleNamespace(
         n_routed_experts=384,
+        n_group=n_group,
         n_shared_experts=None,
         num_hash_layers=0,
         hidden_size=16,
@@ -72,14 +76,15 @@ def test_v41_draft_keeps_static_eplb_placement(monkeypatch, deepgemm, mode, is_d
     parallel = SimpleNamespace(
         use_sequence_parallel_moe=False,
         enable_eplb=True,
-        eplb_config=SimpleNamespace(num_redundant_experts=16),
+        eplb_config=SimpleNamespace(num_redundant_experts=configured),
     )
 
     layer = module.DeepseekV41MoE(config, parallel, prefix="mtp.0.mlp", is_draft_layer=is_draft)
 
-    assert layer.enable_eplb is bool(replicas)
+    replicas = configured if enabled else 0
+    assert layer.enable_eplb is enabled
     assert layer.n_physical_experts == 384 + replicas
-    assert make_experts.call_args.kwargs["enable_eplb"] is bool(replicas)
+    assert make_experts.call_args.kwargs["enable_eplb"] is enabled
     assert make_experts.call_args.kwargs["num_redundant_experts"] == replicas
     if is_draft:
         from vllm.model_executor.models.interfaces import get_mixture_of_experts_model
@@ -90,20 +95,16 @@ def test_v41_draft_keeps_static_eplb_placement(monkeypatch, deepgemm, mode, is_d
         draft.model = SimpleNamespace(layers={"40": SimpleNamespace(mlp=layer)})
         draft.set_moe_parameters()
         assert draft.num_moe_layers == 1
+        assert draft.num_expert_groups == expected_groups
         assert get_mixture_of_experts_model(draft) is draft
         assert draft.num_redundant_experts == replicas
-    if mode == "static":
+    if mode == "static" and is_draft:
         row = list(range(384)) + list(range(16))
         snapshot = {
             "ep_size": 16,
             "draft": {"num_logical_experts": 384, "num_redundant_experts": 16, "physical_to_logical_map": [row]},
         }
-        moe_model = SimpleNamespace(
-            moe_layers=[layer],
-            num_logical_experts=layer.n_logical_experts,
-            num_redundant_experts=layer.n_redundant_experts,
-        )
-        assert slice_static_role_rows(snapshot, "draft", moe_model, group) == [row]
+        assert slice_static_role_rows(snapshot, "draft", draft, group) == [row]
 
 
 def test_draft_cache_uses_v41_backend_and_explicit_deepseek_v41_spec(monkeypatch):

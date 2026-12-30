@@ -483,7 +483,7 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
 
     def set_moe_parameters(self) -> None:
         self.expert_weights: typing.MutableSequence[typing.Sequence[torch.Tensor]] = []
-        self.num_expert_groups = getattr(self.config, "n_group", 1)
+        self.num_expert_groups = getattr(self.config, "n_group", None) or 1
         self.moe_layers: list[nn.Module] = []
         self.moe_mlp_layers: list[DeepseekV41MoE] = []
         example_moe = None

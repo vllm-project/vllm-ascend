@@ -95,17 +95,26 @@ class TestAscendEPLBController(unittest.TestCase):
         self.assertFalse(controller._load_collection_phase_matched)
 
     def test_draft_eplb_controls_registration_without_disabling_target(self):
-        for enabled in (True, False):
-            with self.subTest(draft_eplb=enabled):
+        for configured, layers, enabled in (
+            (True, None, True),
+            (False, None, False),
+            (True, (), True),
+            (True, (False, False, False), False),
+            (True, (True, True, True), True),
+            (True, (False, True), True),
+        ):
+            with self.subTest(draft_eplb=configured, layers=layers):
                 controller = self._make_controller()
                 controller.parallel_config.enable_elastic_ep = False
                 controller._has_registered_models = False
                 controller.state = MagicMock()
                 speculator = SimpleNamespace(
-                    vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(enable_eplb=enabled)),
+                    vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(enable_eplb=configured)),
                     model=nn.Linear(2, 2),
                     set_eplb_state=MagicMock(),
                 )
+                if layers is not None:
+                    speculator.model.moe_mlp_layers = [SimpleNamespace(enable_eplb=flag) for flag in layers]
                 draft_config = SimpleNamespace(model="draft", is_moe=True)
                 speculative_config = SimpleNamespace(draft_model_config=draft_config)
                 from vllm.v1.worker.gpu.spec_decode.eagle.config import EagleSpeculatorConfig
