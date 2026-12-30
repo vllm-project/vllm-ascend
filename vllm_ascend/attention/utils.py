@@ -28,13 +28,13 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
+from vllm_ascend.attention.a3_mla_sink import is_k3_target
 from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowMLASpec,
 )
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio, supports_component_major_mla_pd
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_load_kv
 from vllm_ascend.ops.triton.attention_update import prepare_attention_update
 from vllm_ascend.utils import (
@@ -113,13 +113,15 @@ def use_component_major_mla_pd_layout(vllm_config: VllmConfig, *, impl: Any = No
     use_pcp = getattr(impl, "use_pcp", None)
     if use_pcp is None:
         use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
+    spec = vllm_config.speculative_config
+    if use_pcp or spec is None or spec.method != "dspark" or get_ascend_device_type() != AscendDeviceType.A3:
+        return False
+    if is_k3_target(vllm_config):
+        # Replicated drafts must agree with the runner's MultiConnector cache layout.
+        return vllm_config.parallel_config.prefill_context_parallel_size == 1
     return (
         vllm_config.model_config.hf_config.model_type == "kimi_k31"
-        and vllm_config.speculative_config is not None
-        and vllm_config.speculative_config.method == "dspark"
         and vllm_config.parallel_config.pipeline_parallel_size == 1
-        and not use_pcp
-        and get_ascend_device_type() == AscendDeviceType.A3
     )
 
 
@@ -377,17 +379,12 @@ def ascend_chunked_prefill_workspace_size(vllm_config: VllmConfig) -> int:
     return MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size(vllm_config)
 
 
-def using_paged_attention(runtime_shape: int | None, vllm_config: VllmConfig, head_size: int | None = None) -> bool:
+def using_paged_attention(runtime_shape: int | None, vllm_config: VllmConfig) -> bool:
     """Check any configured PA shape for KV allocation when runtime_shape is None."""
     if vllm_config.speculative_config is not None:
         return False
     if not get_current_hardware_profile().supports(HardwareCapability.PAGED_ATTENTION):
         return False
-    # TODO: Remove this fallback when A2/A3 FIA TND supports Gemma4's
-    # 512-dim global attention heads. Decode can use PA directly; prefill is
-    # handled by the device adaptor.
-    if head_size == FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE:
-        return True
     from vllm.config.compilation import CUDAGraphMode
 
     cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
@@ -409,7 +406,7 @@ def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: Attent
         and impl.sliding_window is None
         and getattr(vllm_config.model_config, "runner_type", None) != "pooling"
         and spec.page_size_bytes == spec.real_page_size_bytes
-        and using_paged_attention(None, vllm_config, spec.head_size)
+        and using_paged_attention(None, vllm_config)
     )
 
 
@@ -512,6 +509,8 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # into its per-group tensors. ``None`` when the step is not PCP-partitioned.
     pcp_context: "AscendPCPAttentionContext | None" = None
     pcp_cache_group_idx: int | None = None
+    # TODO(vllm-project/vllm#71940): [PATCH] Inherit spec_tree_parents when CommonAttentionMetadata provides it.
+    spec_tree_parents: torch.Tensor | None = None
 
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0

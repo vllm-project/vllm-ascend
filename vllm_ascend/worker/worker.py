@@ -48,7 +48,8 @@ from vllm.distributed.kv_transfer import (
     has_kv_transfer_group,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
-from vllm.distributed.parallel_state import get_pp_group, get_tp_group, get_world_group
+from vllm.distributed.parallel_state import Handle, get_pp_group, get_tp_group, get_world_group
+from vllm.distributed.pp_transport import AsyncIntermediateTensors
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -111,7 +112,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
-from vllm_ascend.distributed.pp_transport import create_pp_transport
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -120,6 +120,7 @@ from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
+    enable_sp,
     register_ascend_customop,
     register_ascend_fla_customop,
     register_device_print,
@@ -131,7 +132,6 @@ from vllm_ascend.utils import (
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
 
 if TYPE_CHECKING:
-    from vllm.distributed.pp_transport import PPTransport
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
 
 
@@ -275,12 +275,14 @@ class NPUWorker(GPUWorker):
             )
         vllm_config.parallel_config.enable_fault_tolerance = ft_enabled
 
+        # Ascend's worker still owns the HCCL pipeline sends and their handles.
+        self._pp_send_work: list[Handle] = []
+
         if self.cache_config.cache_dtype == "auto":
             self.cache_dtype = self.model_config.dtype
         else:
             self.cache_dtype = STR_DTYPE_TO_TORCH_DTYPE[self.cache_config.cache_dtype]
 
-        self._pp_transport: PPTransport | None = None
         self.npugraph_memory_bytes = 0
         # Set once the RL extra cleanup has torn down HCCL groups and ACL graphs,
         # cleared when the KV cache wakes and the graphs are recaptured.
@@ -850,8 +852,11 @@ class NPUWorker(GPUWorker):
         if self.vllm_config.attention_config.hisparse_config is not None:
             # The combined worker allocates one shared slab with alignment
             # headroom after Core plans the number of blocks.
-            transfer = self.vllm_config.kv_transfer_config
-            if transfer is not None and transfer.has_connector("AscendStoreConnector"):
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
+                uses_hisparse_store_views,
+            )
+
+            if uses_hisparse_store_views(self.vllm_config.kv_transfer_config):
                 return max(0, available_memory - (DEVICE_BUFFER_ALIGNMENT - 1))
         return available_memory
 
@@ -877,14 +882,27 @@ class NPUWorker(GPUWorker):
         if get_ascend_config().msmonitor_use_daemon:
             dp.step()
 
-        if self._pp_transport is not None:
-            self._pp_transport.wait_sends()
+        if self._pp_send_work:
+            for handle in self._pp_send_work:
+                handle.wait()
+            self._pp_send_work = []
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
         if forward_pass and not get_pp_group().is_first_rank:
-            assert self._pp_transport is not None
-            intermediate_tensors = self._pp_transport.recv(get_pp_group())
+            if enable_sp(self.vllm_config):
+                all_gather_group = None
+            else:
+                all_gather_group = get_tp_group()
+            tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(
+                all_gather_group=all_gather_group
+            )
+            assert tensor_dict is not None
+            intermediate_tensors = AsyncIntermediateTensors(
+                tensor_dict,
+                comm_handles=comm_handles,
+                comm_postprocess=comm_postprocess,
+            )
 
         if (profiler := self.profiler) is not None:  # type: ignore[has-type]
             profiler.step()
@@ -898,8 +916,14 @@ class NPUWorker(GPUWorker):
         assert isinstance(output, IntermediateTensors)
         parallel_config = self.vllm_config.parallel_config
         assert parallel_config.distributed_executor_backend != ("external_launcher") and not get_pp_group().is_last_rank
-        assert self._pp_transport is not None
-        self._pp_transport.send(output.tensors, get_pp_group())
+        if enable_sp(self.vllm_config):
+            all_gather_group = None
+        else:
+            all_gather_group = get_tp_group()
+        self._pp_send_work = get_pp_group().isend_tensor_dict(
+            output.tensors,
+            all_gather_group=all_gather_group,
+        )
 
         # Model Runner V2 has no kv_connector_output to propagate from
         # non-last PP ranks.
@@ -943,14 +967,6 @@ class NPUWorker(GPUWorker):
             else:
                 with context:
                     self.model_runner.load_model()
-
-        # Model loading establishes the receive buffers and their sequence-parallel layout.
-        if self._pp_transport is None:
-            self._pp_transport = create_pp_transport(
-                self.vllm_config,
-                self.model_runner.intermediate_tensors,
-                self.model_runner.pp_handler,
-            )
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
@@ -1387,6 +1403,10 @@ class NPUWorker(GPUWorker):
         from vllm_ascend.worker.v2.kv_connector import maybe_wrap_c8_v_scale_connector
 
         maybe_wrap_c8_v_scale_connector(self.model_runner, kv_cache_config, self.vllm_config.kv_transfer_config)
+
+    def _validate_profiler_config(self) -> None:
+        if self.profiler_config is not None and self.profiler_config.profiler not in (None, "torch"):
+            raise ValueError("Ascend supports only the torch NPU profiler.")
 
     def profile(
         self,

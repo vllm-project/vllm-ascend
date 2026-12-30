@@ -12,6 +12,8 @@ from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.fp8_block import resolve_block_scales
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 
+GLM54_MTP_PREFIX = "mtp"
+
 
 class Glm54MXFP8IndexerProjection(DequantLinearMethod):
     """Decode the Indexer wk scale before Core dequantizes the weight on device."""
@@ -58,3 +60,14 @@ class Glm54QuantConfigMapper(WeightsMapper):
             if runtime_name is not None:
                 mapped[runtime_name] = value
         return mapped
+
+
+def get_mtp_weights_mapper() -> WeightsMapper:
+    """Keep physical layer numbers, including the predictor layers beyond the backbone."""
+    return WeightsMapper(
+        orig_to_new_prefix={
+            prefix: f"{GLM54_MTP_PREFIX}.model."
+            for prefix in ("model.language_model.", "language_model.model.", "model.")
+        },
+        orig_to_new_substr={".self_attn.indexers_proj.": ".self_attn.indexer.weights_proj."},
+    )

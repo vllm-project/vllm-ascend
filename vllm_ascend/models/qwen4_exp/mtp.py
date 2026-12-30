@@ -29,9 +29,9 @@ from vllm.transformers_utils.config import iter_rope_parameters
 
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter, sp_shard
 
-# Import the target wrapper first so the upstream decoder resolves Ascend QSA
-# and HyperConnection components before the MTP module is initialized.
+from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
 from .model import filter_skipped_qsa_scales
+from .modelslim_moe import with_qwen_moe_quantization
 from .qsa import AscendQwen4ExpQSAAttention
 from .recoverssm_config import QWEN4_MTP_ARCHITECTURES
 
@@ -161,7 +161,7 @@ def _make_draft_vllm_config(
         mtp_start_layer_idx,
         num_mtp_layers,
     )
-    return draft_vllm_config
+    return with_qwen_moe_quantization(draft_vllm_config)
 
 
 upstream_mtp._make_draft_vllm_config = _make_draft_vllm_config
@@ -171,6 +171,10 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
     """Qwen4Exp predictor adapted to Ascend's local PP drafter layout."""
 
     _prefill_rows: torch.Tensor | None = None
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        AscendTextGatedResidual.adapt_mtp_mixer(self.hyper_connection_mixer)
 
     def set_prefill_rows(self, rows: torch.Tensor) -> None:
         """Bind the V2 speculator's device buffer, updated in place for each batch."""
@@ -331,8 +335,6 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
         return super().load_weights(weights)
 
     def process_weights_after_loading(self) -> None:
-        from .hc_fused import prepare_model_textgr_weights
-
         parent_hook = getattr(super(), "process_weights_after_loading", None)
         if parent_hook is not None:
             parent_hook()

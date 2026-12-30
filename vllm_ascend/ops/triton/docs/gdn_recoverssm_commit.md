@@ -94,7 +94,7 @@ layer count. The wrapper returns `None` after scheduling the in-place update.
 
 ### Reference implementations
 
-- [cpu_reference](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/gdn_recoverssm_test_utils.py#L119) builds replay records and expected checkpoints with a forward
+- [cpu_reference](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/gdn_recoverssm_test_utils.py#L119) builds replay records and expected checkpoints with a forward
   FP64 recurrence. The direct commit tests supply those records as FP32.
 - The small-norm tests also compare the accepted checkpoints against the
   one-token AscendC recurrence using the same pre-normalized BF16 Q/K.
@@ -103,7 +103,7 @@ layer count. The wrapper returns `None` after scheduling the in-place update.
 
 ### Accuracy criteria
 
-[check_accuracy](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/gdn_recoverssm_test_utils.py#L31) checks shape and finiteness, then computes error on
+[check_accuracy](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/gdn_recoverssm_test_utils.py#L31) checks shape and finiteness, then computes error on
 CPU in FP64. Tolerances use the actual output's storage dtype.
 
 | Output dtype | rtol | atol | Fixed floor for the maximum absolute error limit |
@@ -123,16 +123,16 @@ The checker records per-comparison metrics as `accuracy/<label>` JUnit propertie
 
 | Test function | Cases | Verification performed |
 | --- | ---: | --- |
-| [test_commit_preserves_head_padding](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L60) | 1 | Padded head strides, strided source indices, and exact checks on replay and untouched checkpoint storage. |
-| [test_commit_ragged_tiles_and_small_norms](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L90) | 6 | Ragged K/V tiles and accepted prefixes of one step and the full window. |
-| [test_commit_small_norms_against_ascendc](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L117) | 4 | Accepted prefixes of 1, 3, and 5 steps across four input magnitudes. |
-| [test_commit_null_rows](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L131) | 2 | Page IDs 0 and -1 leave the cache backing unchanged. |
-| [test_commit_wrapper_writes_boundary_and_final_states](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L143) | 2 | Explicit align plan with distinct or coincident final and boundary pages. |
-| [test_commit_configured_window_dispatch](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L174) | 6 | Windows 1/2/4/5/9, FP32 and BF16 checkpoints, ordinary/grouped dispatch, grid and UB sizing, eager or graph commit. |
+| [test_commit_preserves_head_padding](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L60) | 1 | Padded head strides, strided source indices, and exact checks on replay and untouched checkpoint storage. |
+| [test_commit_ragged_tiles_and_small_norms](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L90) | 6 | Ragged K/V tiles and accepted prefixes of one step and the full window. |
+| [test_commit_small_norms_against_ascendc](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L117) | 4 | Accepted prefixes of 1, 3, and 5 steps across four input magnitudes. |
+| [test_commit_null_rows](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L131) | 2 | Page IDs 0 and -1 leave the cache backing unchanged. |
+| [test_commit_wrapper_writes_boundary_and_final_states](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L143) | 2 | Explicit align plan with distinct or coincident final and boundary pages. |
+| [test_commit_configured_window_dispatch](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L174) | 6 | Windows 1/2/4/5/9, FP32 and BF16 checkpoints, ordinary/grouped dispatch, grid and UB sizing, eager or graph commit. |
 
 The 21 parameterized cases include Qwen3.6-35B-A3B TP4 (`HK/HV=4/8`, `Q=5`)
 and Qwen3.8-27B TP2 (`HK/HV=8/24`, `Q=9`), both with `K=V=128`.
-The separate [framework tests](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/test_gdn_recoverssm_context_npu.py)
+The separate [framework tests](../../../../tests/e2e/pull_request/ops/singlecard_ops/test_gdn_recoverssm_context_npu.py)
 cover multiple layers, cache binding, sampler mapping, plan generation,
 convolution compaction, and verify followed by commit.
 
@@ -142,7 +142,7 @@ Run from the repository root with the Ascend NPU test stack.
 
 ```bash
 pytest -sv -o junit_family=xunit1 \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py \
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py \
   --junitxml=gdn_recoverssm_commit.xml
 ```
 
@@ -150,7 +150,7 @@ pytest -sv -o junit_family=xunit1 \
 
 These combined-suite reports predate the verify/commit test split. The 39 cases included four
 convolution-compaction cases now maintained in
-[`test_compact_conv_state_npu.py`](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compact_conv_state_npu.py).
+[`test_compact_conv_state_npu.py`](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_compact_conv_state_npu.py).
 The standalone planner cases were added after that run.
 
 The JUnit report recorded **6 passed**, **0 failed**, **0 errors**, and **0 skipped** in
