@@ -264,7 +264,11 @@ def _validate_qwen3_5_mtp_checkpoint(speculative_config: SpeculativeConfig) -> N
     if getattr(draft_hf_config, "model_type", None) != "qwen3_5_mtp" and method != "qwen3_5_mtp":
         return
     # Dummy loading skips checkpoint tensors on disk.
-    if getattr(draft_model_config, "load_format", None) == "dummy":
+    # SpeculativeConfig keeps draft_load_config separate from draft_model_config
+    # (ModelConfig has no load_format field). Target-level vllm_config.load_config
+    # is created after create_speculative_config(), so it is not available here.
+    draft_load_config = getattr(speculative_config, "draft_load_config", None)
+    if getattr(draft_load_config, "load_format", None) == "dummy":
         return
 
     # TODO(vllm-ascend#15201): Remove this preflight once upstream vLLM

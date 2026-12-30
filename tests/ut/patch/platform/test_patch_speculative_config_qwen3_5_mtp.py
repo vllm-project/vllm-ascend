@@ -9,6 +9,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from safetensors.torch import save_file
+from vllm.config import LoadConfig
 from vllm.config.speculative import SpeculativeConfig
 
 from vllm_ascend.patch.platform import patch_speculative_config
@@ -32,7 +33,7 @@ def _make_speculative_config(
     *,
     method="mtp",
     model_type="qwen3_5_mtp",
-    load_format="auto",
+    draft_load_config=None,
 ):
     return SimpleNamespace(
         method=method,
@@ -40,8 +41,8 @@ def _make_speculative_config(
         draft_model_config=SimpleNamespace(
             model=model_path if model_path is None else str(model_path),
             hf_config=SimpleNamespace(model_type=model_type),
-            load_format=load_format,
         ),
+        draft_load_config=draft_load_config,
     )
 
 
@@ -115,25 +116,28 @@ def test_checkpoint_preflight_skips_remote_or_empty_model_path(model_path):
 
 
 @pytest.mark.parametrize(
-    "method,model_type,load_format,should_raise",
+    "method,model_type,draft_load_config,should_raise",
     [
         # Upstream vLLM v0.36.0 and main normalize method="qwen3_5_mtp" to "mtp".
-        ("mtp", "qwen3_5_mtp", "auto", True),
+        ("mtp", "qwen3_5_mtp", None, True),
+        ("mtp", "qwen3_5_mtp", LoadConfig(load_format="auto"), True),
         # Older vLLM / direct callers may still keep method="qwen3_5_mtp".
-        ("qwen3_5_mtp", "qwen3_5_text", "auto", True),
-        ("mtp", "qwen3_5_mtp", "dummy", False),
-        ("mtp", "deepseek_mtp", "auto", False),
-        ("dspark", "qwen3_5_mtp", "auto", False),
-        ("draft_model", "qwen3_5_mtp", "auto", False),
+        ("qwen3_5_mtp", "qwen3_5_text", None, True),
+        ("mtp", "qwen3_5_mtp", LoadConfig(load_format="dummy"), False),
+        ("mtp", "deepseek_mtp", None, False),
+        ("dspark", "qwen3_5_mtp", None, False),
+        ("draft_model", "qwen3_5_mtp", None, False),
     ],
 )
-def test_validate_qwen3_5_mtp_checkpoint_filters_by_config(tmp_path, method, model_type, load_format, should_raise):
+def test_validate_qwen3_5_mtp_checkpoint_filters_by_config(
+    tmp_path, method, model_type, draft_load_config, should_raise
+):
     _write_index(tmp_path, ["model.layers.0.mlp.down_proj.weight"])
     config = _make_speculative_config(
         tmp_path,
         method=method,
         model_type=model_type,
-        load_format=load_format,
+        draft_load_config=draft_load_config,
     )
 
     if should_raise:
