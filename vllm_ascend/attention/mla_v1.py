@@ -90,6 +90,7 @@ from vllm_ascend.device.paged_mla_cache_read import load_mla_cache_context_rows,
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     uses_sfa_dspark_kv_transfer,
 )
+from vllm_ascend.ops import cann_ops
 from vllm_ascend.ops.rotary_embedding import gather_mla_rope, get_cos_and_sin_mla
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.quantization.methods import (
@@ -3587,8 +3588,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         return self._v_up_proj(latent)
 
     def mla_preprocess_only_decode(self, hidden_states, kv_cache, attn_metadata):
-        from cann_ops_transformer import mla_prolog  # type: ignore[import-not-found,import-untyped]  # noqa: PLC0415
-
+        mla_prolog = cann_ops.get_op("mla_prolog")
         bsz = attn_metadata.num_decode_tokens
         history_slots = attn_metadata.slot_mapping[:bsz]
         return_current_kv = self._decode_requires_current_kv(attn_metadata)

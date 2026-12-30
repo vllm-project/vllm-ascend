@@ -15,6 +15,7 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+from vllm_ascend.ops import cann_ops
 from vllm_ascend.ops.triton.hy_v4_flash import c8_sparse_attention as c8_ops
 from vllm_ascend.ops.triton.hy_v4_flash import encode_indexpool_fp8 as encode_indexpool_fp8_ops
 from vllm_ascend.ops.triton.hy_v4_flash import indexpool_cache as indexpool_cache_ops
@@ -142,11 +143,10 @@ def native_indexpool_rope(nope, even, odd, cos, sin, dtype, *, fuse_layout=True)
 
 def prepare_indexpool_selection(visible, query_rows, pool_rows, *, paged=False):
     """Prepare layer-independent selection metadata once per request/forward."""
-    import cann_ops_transformer  # noqa: F401 - registers the CANN 9.3 operators
-
     ratio, budget = _SELECTION_RATIO, _SELECTION_BUDGET
     used, residual, cutoff, offsets = _indexpool_selection_geometry(visible)
-    metadata = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
+    metadata_op = cann_ops.get_torch_op("lightning_indexer_metadata")
+    metadata = metadata_op(
         16,
         1,
         128,
@@ -192,7 +192,8 @@ def native_indexpool_select(
     # identical; paged keys remove only the full-history materialization.
     key = pool if paged else pool.to(torch.bfloat16).view(1, -1, 1, 128)
     page_options = {"block_table": block_table.reshape(1, -1).contiguous()} if paged else {}
-    groups, _ = torch.ops.cann_ops_transformer.lightning_indexer(
+    indexer_op = cann_ops.get_torch_op("lightning_indexer")
+    groups, _ = indexer_op(
         query.to(torch.bfloat16).unsqueeze(0),
         key,
         weights.unsqueeze(0),
@@ -836,8 +837,8 @@ def attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, 
     ):
         return None
 
-    from cann_ops_transformer.ops import flash_attn, flash_attn_metadata
-
+    flash_attn = cann_ops.get_op("flash_attn")
+    flash_attn_metadata = cann_ops.get_op("flash_attn_metadata")
     stream = torch.npu.current_stream(q_nope.device)
     plan_key = (stream.npu_stream, block_size)
     cached = meta.expanded_window_plan

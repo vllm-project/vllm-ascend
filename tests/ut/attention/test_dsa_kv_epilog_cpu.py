@@ -3,6 +3,7 @@
 """Check KV writer dependency loading without importing the NPU model stack."""
 
 import ast
+import importlib.util
 from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +13,19 @@ import pytest
 import torch
 
 
-def _load_scatter():
+def _load_cann_ops_module():
+    source = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/cann_ops.py"
+    spec = importlib.util.spec_from_file_location("cann_ops_under_test", source)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+cann_ops = _load_cann_ops_module()
+
+
+def _load_scatter(monkeypatch):
     source = Path(__file__).resolve().parents[3] / "vllm_ascend/attention/dsa_attn_kv_plan.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
     functions = [
@@ -34,18 +47,20 @@ def _load_scatter():
         ),
     )
     load = Mock()
+    monkeypatch.setattr(cann_ops, "import_module", load)
+    monkeypatch.setattr(cann_ops, "torch", torch_api)
     scope = {
         "torch": torch_api,
         "torch_npu": SimpleNamespace(npu_scatter_nd_update_=bf16_scatter),
         "lru_cache": lru_cache,
-        "import_module": load,
+        "cann_ops": cann_ops,
     }
     exec(compile(module, str(source), "exec"), scope)
     return scope["dsa_kv_compress_scatter"], load, namespace, native_scatter, bf16_scatter
 
 
-def test_fp8_scatter_loads_epilog_without_query_metadata():
-    scatter, load, namespace, _, _ = _load_scatter()
+def test_fp8_scatter_loads_epilog_without_query_metadata(monkeypatch):
+    scatter, load, namespace, _, _ = _load_scatter(monkeypatch)
     plan = SimpleNamespace(uses_sparse_flash_mla=False, uses_kv_compress_epilog=True)
     cache = torch.zeros(2, 32, 1, 608, dtype=torch.uint8)
     updates = torch.ones(3, 1, 512, dtype=torch.bfloat16)
@@ -75,8 +90,8 @@ def test_fp8_scatter_loads_epilog_without_query_metadata():
 
 
 @pytest.mark.parametrize("failure", [ImportError("missing package"), RuntimeError("package initialization failed")])
-def test_fp8_scatter_preserves_import_errors(failure):
-    scatter, load, _, _, _ = _load_scatter()
+def test_fp8_scatter_preserves_import_errors(monkeypatch, failure):
+    scatter, load, _, _, _ = _load_scatter(monkeypatch)
     plan = SimpleNamespace(uses_sparse_flash_mla=False, uses_kv_compress_epilog=True)
     load.side_effect = failure
 
@@ -86,11 +101,11 @@ def test_fp8_scatter_preserves_import_errors(failure):
     assert raised.value is failure
 
 
-def test_fp8_scatter_reports_missing_epilog_after_import():
-    scatter, load, _, _, _ = _load_scatter()
+def test_fp8_scatter_reports_missing_epilog_after_import(monkeypatch):
+    scatter, load, _, _, _ = _load_scatter(monkeypatch)
     plan = SimpleNamespace(uses_sparse_flash_mla=False, uses_kv_compress_epilog=True)
 
-    with pytest.raises(AttributeError, match="kv_compress_epilog"):
+    with pytest.raises(cann_ops.CannOpsUnavailableError, match="kv_compress_epilog"):
         scatter(plan, torch.zeros(1), torch.zeros(1, 512), torch.tensor([0]))
 
     load.assert_called_once_with("cann_ops_transformer")
@@ -99,8 +114,8 @@ def test_fp8_scatter_reports_missing_epilog_after_import():
 @pytest.mark.parametrize(
     "uses_sparse_flash_mla,uses_kv_compress_epilog", [(True, False), (False, False), (False, True)]
 )
-def test_scatter_loads_no_package_for_none_updates(uses_sparse_flash_mla, uses_kv_compress_epilog):
-    scatter, load, _, native, bf16 = _load_scatter()
+def test_scatter_loads_no_package_for_none_updates(monkeypatch, uses_sparse_flash_mla, uses_kv_compress_epilog):
+    scatter, load, _, native, bf16 = _load_scatter(monkeypatch)
     plan = SimpleNamespace(
         uses_sparse_flash_mla=uses_sparse_flash_mla,
         uses_kv_compress_epilog=uses_kv_compress_epilog,
@@ -114,8 +129,8 @@ def test_scatter_loads_no_package_for_none_updates(uses_sparse_flash_mla, uses_k
 
 
 @pytest.mark.parametrize("uses_sparse_flash_mla", [False, True])
-def test_other_scatter_plans_do_not_load_cann(uses_sparse_flash_mla):
-    scatter, load, _, native, bf16 = _load_scatter()
+def test_other_scatter_plans_do_not_load_cann(monkeypatch, uses_sparse_flash_mla):
+    scatter, load, _, native, bf16 = _load_scatter(monkeypatch)
     plan = SimpleNamespace(uses_sparse_flash_mla=uses_sparse_flash_mla, uses_kv_compress_epilog=False)
     cache = torch.zeros(2, 32, 1, 512, dtype=torch.bfloat16)
     updates = torch.ones(1, 1, 512, dtype=torch.bfloat16)

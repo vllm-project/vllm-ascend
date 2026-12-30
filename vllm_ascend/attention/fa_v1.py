@@ -22,6 +22,7 @@ from vllm_ascend.attention.attention_v1 import (
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
 from vllm_ascend.attention.utils import KVCacheRuntimeShapes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
+from vllm_ascend.ops import cann_ops
 
 
 def _flash_attn_seq_len_view(buffer: torch.Tensor, length: int) -> torch.Tensor:
@@ -72,8 +73,7 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
 
         self.plan_buffer: torch.Tensor | None = None
         if vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs():
-            from cann_ops_transformer.ops import flash_attn_metadata
-
+            flash_attn_metadata = cann_ops.get_op("flash_attn_metadata")
             max_reqs = get_cp_max_num_reqs(vllm_config)
             self.cu_seqlens_q = torch.empty(max_reqs + 1, dtype=torch.int32, device=device)
             self.seqused_kv = torch.empty(max_reqs, dtype=torch.int32, device=device)
@@ -91,8 +91,7 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
             self.plan_buffer = torch.empty_like(plan_meta, device=device)
 
     def _get_flash_attn_plan(self, metadata: AscendFlashAttentionMetadata) -> tuple[torch.Tensor, dict]:
-        from cann_ops_transformer.ops import flash_attn_metadata
-
+        flash_attn_metadata = cann_ops.get_op("flash_attn_metadata")
         num_reqs = metadata.block_tables.shape[0]
         boundaries = metadata.query_start_loc_gpu[: num_reqs + 1].int()
         # Dummy requests may have repeated or negative query boundaries.
@@ -238,8 +237,7 @@ class AscendFlashAttentionImpl(AscendAttentionBackendImpl):
         return super().do_kv_cache_update(layer, self._pad_head(key), self._pad_head(value), kv_cache, slot_mapping)
 
     def forward_impl(self, query, key, value, kv_cache, attn_metadata, output):
-        from cann_ops_transformer.ops import flash_attn
-
+        flash_attn = cann_ops.get_op("flash_attn")
         # Retain the model's original scale and output width after zero padding.
         output_head_size = query.shape[-1]
         query = self._pad_head(query)

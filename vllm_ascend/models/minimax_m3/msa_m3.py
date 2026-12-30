@@ -6,8 +6,6 @@ from __future__ import annotations
 import typing
 from dataclasses import dataclass
 from functools import lru_cache
-from importlib import import_module
-from importlib.util import find_spec
 from typing import Any, ClassVar, cast
 
 import torch
@@ -76,6 +74,7 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_union import (
     prepare_union_gbsa_metadata,
     union_counts_match_indices,
 )
+from vllm_ascend.ops import cann_ops
 from vllm_ascend.ops.linear import AscendColumnParallelLinear
 from vllm_ascend.ops.linear_op import get_parallel_op
 from vllm_ascend.ops.triton.msa.remap_index_slots import remap_index_slots
@@ -139,10 +138,10 @@ def _cann_index_score_available() -> bool:
     This is a toolchain/dependency question, not a vLLM-version one: newer
     CANN wheels provide the op, older ones keep the Triton path.
     """
-    if find_spec("cann_ops_transformer") is None:
+    if not cann_ops.is_available():
         return False
     try:
-        _ = import_module("cann_ops_transformer.ops").msa_index_score
+        _ = cann_ops.get_op("msa_index_score")
     except Exception:  # noqa: BLE001 -- optional toolchain, any failure -> Triton
         return False
     return True
@@ -210,9 +209,11 @@ def _can_use_union_attention(
         return False
     try:
         from cann_ops_nn.ops.index.union_sparse_gen.union_sparse_gen import union_sparse_gen_builder
-        from cann_ops_transformer.ops.attention.generic_block_sparse_attention.generic_block_sparse_attention import (
-            generic_block_sparse_attention_op_builder,
+
+        gbsa_builder_module = cann_ops.get_op_module(
+            "attention.generic_block_sparse_attention.generic_block_sparse_attention"
         )
+        generic_block_sparse_attention_op_builder = gbsa_builder_module.generic_block_sparse_attention_op_builder
 
         # Optional wrappers JIT-load their native backend before graph capture.
         union_sparse_gen_builder.load()

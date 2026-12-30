@@ -72,6 +72,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     OFFLOAD_V_CACHE_NPU_INDEX,
 )
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.ops import cann_ops
 from vllm_ascend.ops.linear import AscendRowParallelLinear
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.rotary_embedding import apply_mla_rope, get_cos_and_sin_mla
@@ -1403,9 +1404,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         if not self.use_rope:
             # Resolve in the model worker before graph capture. CANN's V4
             # entry disables RoPE while preserving the learned tail dimension.
-            from cann_ops_transformer import mla_prolog
-
-            self._prolog_v3_op = mla_prolog
+            self._prolog_v3_op = cann_ops.get_op("mla_prolog")
 
         qt = self._quant_type
 

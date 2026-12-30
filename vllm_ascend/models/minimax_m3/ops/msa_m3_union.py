@@ -8,6 +8,7 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import (
     _split_main_kv_cache,
     _to_fp8_e4m3,
 )
+from vllm_ascend.ops import cann_ops
 
 # UnionSparseGen merges eight adjacent query rows, restarting at each request.
 UNION_SIZE = 8
@@ -72,8 +73,7 @@ def prepare_union_gbsa_metadata(
     kv_dtype: torch.dtype,
 ) -> torch.Tensor:
     """Prepare one capacity schedule for all layers with the same geometry."""
-    from cann_ops_transformer import generic_block_sparse_attention_metadata
-
+    generic_block_sparse_attention_metadata = cann_ops.get_op("generic_block_sparse_attention_metadata")
     capacity = min(UNION_SIZE * topk, max_kv_blocks)
     # One sparse-pattern head is shared by all query heads in MiniMax-M3.
     counts = torch.full((1, num_union_groups), capacity, dtype=torch.int32, device=seq_lens.device)
@@ -132,8 +132,8 @@ def minimax_m3_sparse_attn_union(
     A whole-batch prefill can consume the allocated BF16 result directly.
     """
     from cann_ops_nn import union_sparse_gen_launch
-    from cann_ops_transformer import generic_block_sparse_attention
 
+    generic_block_sparse_attention = cann_ops.get_op("generic_block_sparse_attention")
     key, value = _split_main_kv_cache(kv_cache)
     quantized = torch.float8_e4m3fn == key.dtype
     # Reduce directly to the operator's int32 counts, avoiding an int64 result Cast.

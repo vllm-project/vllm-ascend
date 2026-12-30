@@ -45,6 +45,7 @@ from functools import lru_cache
 
 import torch
 
+from vllm_ascend.ops import cann_ops
 from vllm_ascend.ops.triton.step5.summary_update import append_current_region
 
 _SPARSE_PATTERN_PER_GROUP_PER_TOKEN = 4
@@ -113,10 +114,7 @@ def gbsa_sparse_attention_metadata(
     Must be called with the same layout / mask / quant attributes as the
     subsequent ``gbsa_sparse_attention`` calls that consume the result.
     """
-    from cann_ops_transformer.ops.attention.generic_block_sparse_attention import (
-        generic_block_sparse_attention_metadata,
-    )
-
+    generic_block_sparse_attention_metadata = cann_ops.get_op("generic_block_sparse_attention_metadata")
     groups, tokens = counts.shape
     idx_shape = torch.zeros((groups, tokens, topk + 1), dtype=torch.int32, device=counts.device)
     return generic_block_sparse_attention_metadata(
@@ -183,8 +181,7 @@ def gbsa_sparse_attention(
         ``out`` shaped ``[total_q, num_heads, head_dim]``, same dtype as
         ``query``.
     """
-    from cann_ops_transformer.ops.attention.generic_block_sparse_attention import generic_block_sparse_attention
-
+    generic_block_sparse_attention = cann_ops.get_op("generic_block_sparse_attention")
     idx, counts = append_current_region(ids, positions, groups=num_kv_groups, region_size=region_size)
     common = dict(
         cu_seqlens_q=cu_seqlens_q.to(torch.int64),
@@ -279,10 +276,7 @@ def gbsa_prefill_metadata(
         )
         return GBSAPrefillMetadata(schedule)
 
-    from cann_ops_transformer.ops.attention.generic_block_sparse_attention import (
-        generic_block_sparse_attention_metadata,
-    )
-
+    generic_block_sparse_attention_metadata = cann_ops.get_op("generic_block_sparse_attention_metadata")
     geometry = _union_step_geometry(
         seq_lens_host,
         context_lens_host,
@@ -380,8 +374,7 @@ def gbsa_prefill_attention(
             f"(UnionSparseGen block/union granularity), got {region_size}."
         )
     from cann_ops_nn import union_sparse_gen_launch
-    from cann_ops_transformer.ops.attention.generic_block_sparse_attention import generic_block_sparse_attention
-
+    generic_block_sparse_attention = cann_ops.get_op("generic_block_sparse_attention")
     idx, counts = append_current_region(ids, positions, groups=num_kv_groups, region_size=region_size)
 
     cu_seqlens_q_i64 = cu_seqlens_q.to(torch.int64)

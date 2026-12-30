@@ -45,6 +45,7 @@ from vllm_ascend.models.hy_v4_flash.config import (
     uses_prefill_ops,
 )
 from vllm_ascend.models.hy_v4_flash.hy4_keypool import keypool_enabled, pool_complete_groups, supports_decode_keypool
+from vllm_ascend.ops import cann_ops
 from vllm_ascend.ops.triton.hy_v4_flash import attention_geometry as indexpool_geometry_ops
 from vllm_ascend.ops.triton.hy_v4_flash import attention_ops as triton_ops
 from vllm_ascend.ops.triton.hy_v4_flash import build_indexpool_candidates as build_indexpool_candidates_ops
@@ -554,14 +555,13 @@ def eligible(query, weights, pool, visible_len, chunk, ratio, budget):
 
 @lru_cache(maxsize=2048)
 def metadata_for_shape(device, stream_handle, query_rows, used_k, remainder):
-    import cann_ops_transformer  # noqa: F401 - registers the paired ACLNN V2 operators
-
     # Fill on the current stream so a cache miss does not synchronize it
     # to copy two host scalars before the metadata launch.
     lens = torch.full((1,), used_k, dtype=torch.int32, device=device)
     residual = torch.full_like(lens, remainder)
     offsets = offsets_for_stream(device, stream_handle)
-    metadata = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
+    metadata_op = cann_ops.get_torch_op("lightning_indexer_metadata")
+    metadata = metadata_op(
         HEADS,
         1,
         INDEX_DIM,
@@ -607,7 +607,8 @@ def _score_chunk(query_bf16, weights, pool_bf16, visible_len, stream):
     lens, residual, metadata, offsets = metadata_for_shape(
         query_bf16.device, stream.npu_stream, query_rows, used_k, remainder
     )
-    group_ids, _ = torch.ops.cann_ops_transformer.lightning_indexer(
+    indexer_op = cann_ops.get_torch_op("lightning_indexer")
+    group_ids, _ = indexer_op(
         query_bf16.unsqueeze(0),
         pool_bf16[:used_k].view(1, used_k, 1, INDEX_DIM),
         weights.contiguous().unsqueeze(0),
@@ -692,8 +693,7 @@ def pack_c8_li_rows(rows):
 
 @lru_cache(maxsize=2048)
 def c8_li_metadata(device, stream_handle, rows, used_k, residual, num_heads, head_dim, ratio, budget):
-    from cann_ops_transformer.ops import quant_lightning_indexer_metadata
-
+    quant_lightning_indexer_metadata = cann_ops.get_op("quant_lightning_indexer_metadata")
     lens = torch.full((1,), used_k, dtype=torch.int32, device=device)
     remainder = torch.full_like(lens, residual) if ratio != 1 else None
     plan = quant_lightning_indexer_metadata(
@@ -716,8 +716,7 @@ def c8_li_metadata(device, stream_handle, rows, used_k, residual, num_heads, hea
 
 
 def _score_c8_chunk(query, weights, packed_pool, visible, stream, ratio, budget):
-    from cann_ops_transformer.ops import quant_lightning_indexer
-
+    quant_lightning_indexer = cann_ops.get_op("quant_lightning_indexer")
     rows = query.shape[0]
     num_heads, head_dim = query.shape[-2:]
     used_k, residual = divmod(visible - 1, ratio)

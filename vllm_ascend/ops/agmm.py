@@ -11,13 +11,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8Dynam
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.models.common.ops.fused_norm_quant import get_ascend_input_quant_key
+from vllm_ascend.ops import cann_ops
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, AscendDeviceType, get_ascend_device_type
-
-try:
-    from cann_ops_transformer import all_gather_quant_matmul
-    from cann_ops_transformer.ops.mc2.common import CommChannelBuilderManager
-except ImportError:
-    all_gather_quant_matmul = None
 
 _ACL_FLOAT8_E8M0 = 293
 _ACL_BF16 = 15
@@ -99,7 +94,7 @@ def try_pcp_all_gather_matmul(layer, x: torch.Tensor, group: GroupCoordinator) -
 def is_agmm_v3_supported(layer) -> bool:
     """The caller checks MX fusion capability and the packed W8A8 MXFP8 scheme."""
     # The V3 kernel is optional and may be missing from the installed CANN package.
-    if all_gather_quant_matmul is None:
+    if cann_ops.find_op("all_gather_quant_matmul") is None:
         return False
 
     # V3 supports only these TP group sizes.
@@ -139,7 +134,8 @@ def init_agmm_v3_context(k: int, min_rows: int) -> int | None:
     group = get_tp_group()
     backend = group.device_group._get_backend(torch.device("npu"))
     hcom = backend.get_hccl_comm_name(group.rank_in_group)
-    builder = CommChannelBuilderManager(hcom)
+    comm_channel_builder_manager = cann_ops.get_op_module("mc2.common").CommChannelBuilderManager
+    builder = comm_channel_builder_manager(hcom)
     buffer_bytes = builder.get_hccl_buffer_size()
     # K is 64-aligned. Each group of 32 FP8 values adds one E8M0 scale byte.
     row_bytes = group.world_size * (k + k // _MX_GROUP_SIZE)
@@ -188,6 +184,7 @@ def all_gather_matmul_v3(
     x: torch.Tensor, weight: torch.Tensor, x_scale: torch.Tensor, weight_scale: torch.Tensor
 ) -> torch.Tensor:
     """Gather MXFP8 shards and project with the ND weight using AGMM V3."""
+    all_gather_quant_matmul = cann_ops.get_op("all_gather_quant_matmul")
     output, _, _ = all_gather_quant_matmul(
         x,
         weight,

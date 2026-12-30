@@ -6,6 +6,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.ops import cann_ops
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     _SELECTION_BUDGET,
     _SELECTION_RATIO,
@@ -29,8 +30,6 @@ def prepare_paged_indexpool_selection(
     fuse_postprocess=False,
     use_pki=False,
 ):
-    from cann_ops_transformer import ops
-
     batch, queries = visible.shape
     if use_pki:
         from flashinfer import hy_v4
@@ -58,7 +57,9 @@ def prepare_paged_indexpool_selection(
         right_edge = (visible + offsets).masked_fill(visible < 0, 0).amax(dim=1)
         lengths = (right_edge // ratio).to(torch.int32).clamp_min(budget + 1)
         residual = (right_edge % ratio).to(torch.int32) if ratio != 1 else None
-    metadata_op = ops.quant_lightning_indexer_metadata if quantized else ops.lightning_indexer_metadata
+    metadata_op = cann_ops.get_op(
+        "quant_lightning_indexer_metadata" if quantized else "lightning_indexer_metadata"
+    )
     metadata = metadata_op(
         num_heads,
         1,
@@ -99,8 +100,6 @@ def select_pages(
     CANN QLI V2 ranks BF16-rounded scores on the quantized path. Near-cutoff
     ties can therefore select different groups from the FP32-score LI path.
     """
-    from cann_ops_transformer import ops
-
     batch, queries = visible.shape
     num_heads, head_dim = query.shape[-2:]
     fuse_postprocess = fuse_postprocess and scales is None and (ratio, budget) == (RATIO, BUDGET)
@@ -155,7 +154,8 @@ def select_pages(
             # PKI metadata encodes lengths, not the individual padded query rows.
             # Mask in place so a bound DFly snapshot sees the same IDs as paged QSFA.
             return indices.masked_fill_(visible[..., None] < 0, -1)
-        groups, _ = ops.quant_lightning_indexer(
+        indexer_op = cann_ops.get_op("quant_lightning_indexer")
+        groups, _ = indexer_op(
             encoded,
             pages,
             weights,
@@ -167,7 +167,8 @@ def select_pages(
         )
         return _expand_paged_c8_candidates(groups.reshape(-1, budget), visible, max_groups, ratio, budget)
     else:
-        groups, _ = ops.lightning_indexer(
+        indexer_op = cann_ops.get_op("lightning_indexer")
+        groups, _ = indexer_op(
             query.to(torch.bfloat16).reshape(batch, queries, num_heads, head_dim), pages, weights, budget, **args
         )
     groups = groups.view(batch, queries, budget)

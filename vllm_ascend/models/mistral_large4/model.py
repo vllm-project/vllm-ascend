@@ -44,7 +44,6 @@ vLLM-Ascend already ships. Backend selection needs no patch: a config with
 
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
-from importlib.util import find_spec
 from itertools import islice
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
@@ -99,6 +98,7 @@ from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAInde
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter, sp_shard
+from vllm_ascend.ops import cann_ops
 from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention
 from vllm_ascend.ops.rotary_embedding import (
     gather_mla_rope,
@@ -468,11 +468,9 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
             and config.parallel_config.decode_context_parallel_size == 1
             and config.lora_config is None
             and get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE)
-            and find_spec("cann_ops_transformer") is not None
+            and cann_ops.is_available()
         ):
-            from cann_ops_transformer import ops
-
-            self._fused_k_cache = getattr(ops, "indexer_quant_cache", None)
+            self._fused_k_cache = cann_ops.find_op("indexer_quant_cache")
 
     def _select_execution_paths(
         self,

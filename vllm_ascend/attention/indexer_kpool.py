@@ -58,6 +58,7 @@ from vllm_ascend.core.kv_cache_interface import (
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse.utils import CANN_KPOOL_MAX_POOLED_ROWS, is_hisparse_enabled
+from vllm_ascend.ops import cann_ops
 from vllm_ascend.ops.keypool import KeyPoolOp, build_keypool_op, symmetric_int8
 from vllm_ascend.utils import is_pd_decode_recompute_scheduler_enabled
 
@@ -1293,21 +1294,20 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
 
     def _init_cann_ops(self) -> None:
         try:
-            import_module("cann_ops_transformer")
             adapters = import_module("vllm_ascend.ops.cann_keypool")
             fused = import_module("vllm_ascend.ops.triton.glm5_next_cann_keypool")
             self._pack_keypool_indices = fused.pack_keypool_indices
             self._pool_key_indexer = adapters.pool_key_indexer_nonempty
-            self._cann_pool_key_indexer = torch.ops.cann_ops_transformer.pool_key_indexer
+            self._cann_pool_key_indexer = cann_ops.get_torch_op("pool_key_indexer")
             if self._keypool_op is not None:
                 self._keypool_op.bind_ops(
                     prepare_keypool_state=adapters.prepare_keypool_state,
-                    key_pool=torch.ops.cann_ops_transformer.key_pool,
+                    key_pool=cann_ops.get_torch_op("key_pool"),
                     gather_retained_hidden=adapters.gather_retained_hidden,
                     write_keypool_caches=fused.write_keypool_caches,
                     fused_keypool_and_write_caches=fused.fused_keypool_and_write_caches,
                 )
-        except (ImportError, AttributeError) as exc:
+        except (ImportError, AttributeError, cann_ops.CannOpsUnavailableError) as exc:
             raise RuntimeError(
                 "GLM-5.3-Flash KPool requires cann_ops_transformer with key_pool and pool_key_indexer, "
                 "the matching CANN ops-transformer operator package and Triton cache/index adapters."

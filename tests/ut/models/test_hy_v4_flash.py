@@ -749,6 +749,7 @@ def test_paged_selection_metadata_preserves_padded_query_window(monkeypatch, bat
     name = "quant_lightning_indexer_metadata" if quantized else "lightning_indexer_metadata"
     setattr(ops, name, metadata)
     monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace(ops=ops))
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", ops)
     lengths, residual, _ = prepare_paged_indexpool_selection(visible, 65536, quantized=quantized)
     expected_lengths = torch.full((batch,), 1023, dtype=torch.int32)
     expected_residual = torch.full((batch,), 3, dtype=torch.int32)

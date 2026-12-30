@@ -3,20 +3,22 @@
 
 from collections.abc import Callable
 from functools import lru_cache
-from importlib import import_module
 from typing import Any
 
 import torch
+
+from vllm_ascend.ops import cann_ops
 
 
 @lru_cache
 def _get_sparse_flash_mla_ops() -> tuple[Callable, Callable]:
     """Load SparseFlashMla operators without importing vllm_ascend.ops."""
     try:
-        import_module("cann_ops_transformer")
-        namespace = torch.ops.cann_ops_transformer
-        return namespace.sparse_flash_mla, namespace.sparse_flash_mla_metadata
-    except (ImportError, AttributeError) as exc:
+        return (
+            cann_ops.get_torch_op("sparse_flash_mla"),
+            cann_ops.get_torch_op("sparse_flash_mla_metadata"),
+        )
+    except (ImportError, AttributeError, cann_ops.CannOpsUnavailableError) as exc:
         raise RuntimeError(
             "DeepSeek-V4 BF16 KV on Ascend A5 requires SparseFlashMla from a matching CANN 9.2 toolkit."
         ) from exc
@@ -153,10 +155,11 @@ SMLA_QUANT_METADATA_SIZE = 2048
 def _get_quant_sparse_flash_mla_ops() -> tuple[Callable, Callable]:
     """Load the QuantSparseFlashMla operators without importing vllm_ascend.ops."""
     try:
-        import_module("cann_ops_transformer")
-        namespace = torch.ops.cann_ops_transformer
-        return namespace.quant_sparse_flash_mla, namespace.quant_sparse_flash_mla_metadata
-    except (ImportError, AttributeError) as exc:
+        return (
+            cann_ops.get_torch_op("quant_sparse_flash_mla"),
+            cann_ops.get_torch_op("quant_sparse_flash_mla_metadata"),
+        )
+    except (ImportError, AttributeError, cann_ops.CannOpsUnavailableError) as exc:
         raise RuntimeError(
             "HIF8 C8 sparse MLA on Ascend 950PR/950DT requires QuantSparseFlashMla from a matching CANN toolkit."
         ) from exc

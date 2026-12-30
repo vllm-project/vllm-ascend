@@ -1434,7 +1434,7 @@ class TestAscendSFAImpl(TestBase):
         cann = MagicMock()
         self.impl.is_kimi_k31 = True
         with (
-            patch.dict(sys.modules, {"cann_ops_transformer": cann}),
+            patch.dict(sys.modules, {"cann_ops_transformer": cann, "cann_ops_transformer.ops": cann}),
             patch("torch_npu.npu_mla_prolog_v3", create=True) as standard,
         ):
             for use_rope in (False, True):

@@ -1,7 +1,6 @@
 from collections.abc import Callable, Hashable
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, replace
-from importlib.util import find_spec
 from typing import Any
 
 import numpy as np
@@ -58,6 +57,7 @@ from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.ops import cann_ops
 from vllm_ascend.ops.rotary_embedding import apply_indexer_rope, get_cos_and_sin_mla
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
@@ -567,13 +567,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             if (
                 get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE)
                 and self.c8_k_cache_dtype == torch.float8_e4m3fn
-                and find_spec("cann_ops_transformer") is not None
+                and cann_ops.is_available()
             ):
                 # Load the existing CANN entry before graph capture. It accepts
                 # separate page-strided K/scale views, unlike a packed epilogue.
-                from cann_ops_transformer import ops
-
-                self._fused_k_cache = getattr(ops, "indexer_quant_cache", None)
+                self._fused_k_cache = cann_ops.find_op("indexer_quant_cache")
             elif (
                 HAS_TRITON
                 and get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)

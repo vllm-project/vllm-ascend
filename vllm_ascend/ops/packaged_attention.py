@@ -18,6 +18,8 @@ from importlib import import_module
 
 import torch
 
+from vllm_ascend.ops import cann_ops
+
 
 @cache
 def _get_dsl_ops(name: str):
@@ -30,8 +32,10 @@ def _get_dsl_ops(name: str):
 
 @cache
 def _get_cann_qli_ops():
-    cann_ops = import_module("cann_ops_transformer.ops")
-    return cann_ops.quant_lightning_indexer, cann_ops.quant_lightning_indexer_metadata
+    return (
+        cann_ops.get_op("quant_lightning_indexer"),
+        cann_ops.get_op("quant_lightning_indexer_metadata"),
+    )
 
 
 torch.library.define(

@@ -15,6 +15,7 @@ from vllm_ascend.attention import utils as flashmla
 from vllm_ascend.attention.flashmla import FlashMLAConfig, prepare_flashmla_batch_req_state, split_flashmla_requests
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl
 from vllm_ascend.device.hardware_profile import HardwareCapability
+from vllm_ascend.ops import cann_ops
 
 
 def _selector_impl(**attrs):
@@ -30,10 +31,10 @@ def test_flashmla_api_detection_distinguishes_absence_from_broken_import(monkeyp
     def missing_package(_name):
         raise ModuleNotFoundError("No module named 'cann_ops_transformer'", name="cann_ops_transformer")
 
-    monkeypatch.setattr(flashmla, "import_module", missing_package)
+    monkeypatch.setattr(cann_ops, "import_module", missing_package)
     assert flashmla.get_flashmla_ops() is None
 
-    monkeypatch.setattr(flashmla, "import_module", lambda _name: SimpleNamespace(flash_mla=lambda: None))
+    monkeypatch.setattr(cann_ops, "import_module", lambda _name: SimpleNamespace(flash_mla=lambda: None))
     assert flashmla.get_flashmla_ops() is None
 
     def attention_op():
@@ -43,7 +44,7 @@ def test_flashmla_api_detection_distinguishes_absence_from_broken_import(monkeyp
         return None
 
     monkeypatch.setattr(
-        flashmla,
+        cann_ops,
         "import_module",
         lambda _name: SimpleNamespace(
             flash_mla=attention_op,
@@ -55,15 +56,15 @@ def test_flashmla_api_detection_distinguishes_absence_from_broken_import(monkeyp
     def broken_dependency(_name):
         raise ModuleNotFoundError("No module named 'installed_package_dependency'", name="installed_package_dependency")
 
-    monkeypatch.setattr(flashmla, "import_module", broken_dependency)
+    monkeypatch.setattr(cann_ops, "import_module", broken_dependency)
     with pytest.raises(ModuleNotFoundError, match="installed_package_dependency"):
         flashmla.get_flashmla_ops()
 
 
 def test_flashmla_module_precheck_skips_absent_cann_import(monkeypatch):
     flashmla._has_flashmla_module.cache_clear()
-    monkeypatch.setattr(flashmla, "find_spec", lambda _name: None)
-    monkeypatch.setattr(flashmla, "import_module", lambda _name: pytest.fail("absent package must not be imported"))
+    monkeypatch.setattr(cann_ops.importlib.util, "find_spec", lambda _name: None)
+    monkeypatch.setattr(cann_ops, "import_module", lambda _name: pytest.fail("absent package must not be imported"))
     try:
         assert flashmla.get_flashmla_ops() is None
     finally:

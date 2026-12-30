@@ -14,6 +14,7 @@ from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.ops import cann_ops
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM
 
 if TYPE_CHECKING:
@@ -22,11 +23,7 @@ if TYPE_CHECKING:
 
 @lru_cache
 def has_cann_prefill_operators(*names: str) -> bool:
-    try:
-        from cann_ops_transformer import ops
-    except ImportError:
-        return False
-    return all(hasattr(ops, name) for name in names)
+    return all(cann_ops.find_op(name) is not None for name in names)
 
 
 def uses_prefill_ops(vllm_config) -> bool:
