@@ -83,6 +83,34 @@ setup_vllm_cache_root() {
   echo "Using Torch extensions directory: ${TORCH_EXTENSIONS_DIR}"
 }
 
+ensure_ascendc_batch_invariant_ops() {
+  # The optional extension is outside the csrc cache. Install it once even
+  # when several pytest node IDs from the same file were selected.
+  if [ "${CI:-}" != "true" ] || [ "${mode}" != "with-device" ]; then
+    return
+  fi
+  local target soc pkg
+  local suite="tests/e2e/pull_request/one_card/rlhf/consistency/test_ascendc_batch_invariant_ops.py"
+  local install_log="${pytest_log_dir}/batch_invariant_install.log"
+  for target in "${targets[@]}"; do
+    [ "${target%%::*}" = "${suite}" ] || continue
+    case "${npu_type}" in
+      a3) soc=ascend910_93 ;;
+      a5) soc=ascend950dt_9582 ;;
+      *) echo "::error::Unsupported device for ${suite}: ${npu_type}"; return 1 ;;
+    esac
+    bash "${project_root}/csrc/build_batch_invariant_ops.sh" "${soc}" | tee "${install_log}"
+    # The installer can report a download or build failure with exit code 0.
+    for pkg in run whl; do
+      if ! grep -Fxq "[install_batch_invariant] batch_invariant ${pkg} package installed successfully" "${install_log}"; then
+        echo "::error::Failed to install batch_invariant ${pkg} package for ${soc}"
+        return 1
+      fi
+    done
+    return
+  done
+}
+
 ensure_a5_hybm_kernel() {
   if [ "${npu_type}" != "a5" ] || [ "${mode}" != "with-device" ]; then
     return
@@ -386,6 +414,7 @@ print_test_info
 setup_vllm_cache_root
 ensure_a5_hybm_kernel
 ensure_a5_ubsio_runtime
+ensure_ascendc_batch_invariant_ops
 
 # Operator cases are single-card tests. On a multi-card runner, split the files
 # across the visible NPUs and run one pytest process per card. Coverage runs

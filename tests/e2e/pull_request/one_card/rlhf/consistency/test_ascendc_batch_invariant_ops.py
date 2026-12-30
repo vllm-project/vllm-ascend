@@ -16,7 +16,7 @@ from vllm_ascend.ops.triton.batch_invariant.softmax import softmax_batch_invaria
 
 
 def _require_ascendc_ops():
-    assert bi.HAS_ASCENDC_BATCH_INVARIANT, "The nightly image must provide batch_invariant_ops"
+    assert bi.HAS_ASCENDC_BATCH_INVARIANT, "These AscendC tests require batch_invariant_ops"
 
 
 def _assert_exact(actual: torch.Tensor, expected: torch.Tensor, *, context: str = ""):

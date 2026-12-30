@@ -35,10 +35,9 @@
 #
 # A3 scheduling policy: accuracy and model E2E tests run on the dedicated 560T
 # labels (``linux-aarch64-a3-800i-N``). The generic ``linux-aarch64-a3-2``
-# pool is reserved for ``tests/e2e/pull_request/two_card/ops``, whose cases
-# are single-card operator tests. One runner keeps the whole set, and the run
-# script starts one pytest process per card on that machine. The bucket is not
-# split by estimated time.
+# pool runs single-card operator tests. The run script distributes files in
+# ``two_card/ops`` across the two cards and runs the RLHF consistency test
+# separately. The bucket is not split by estimated time.
 # ``select_tests.py`` keeps that partition on ``linux-aarch64-a3-2`` when a
 # full-suite or accuracy run remaps other A3 labels onto 800i.
 # The ``also: a5-1`` entry copies the same selected operator files onto
@@ -224,6 +223,10 @@ runner_mapping:
     default: a5-1
   tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8\.py$:
     default: a5-4
+  # Exercise the same AscendC batch-invariant kernels on A3 and A5.
+  tests/e2e/pull_request/one_card/rlhf/consistency/test_ascendc_batch_invariant_ops\.py$:
+    default: a3-2-ops
+    also: a5-1
   tests/e2e/pull_request/one_card:
     default: a2-1
     310p: 310p-1
