@@ -689,6 +689,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         image_token_mask: torch.Tensor | None = None,
     ):
         routes = getattr(_EXTRA_CTX, "draft_moe_comm_types", None)
+        extra_kwargs = {"pre_quantized_w8a8": pre_quantized_w8a8} if pre_quantized_w8a8 is not None else {}
         if routes and self.layer_name in routes:
             with bind_draft_moe_layer(self.layer_name):
                 return self._forward_with_preselected_comm(
@@ -698,8 +699,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                     topk_after,
                     mega_gate=mega_gate,
                     prequantized_mx=prequantized_mx,
-                    pre_quantized_w8a8=pre_quantized_w8a8,
                     image_token_mask=image_token_mask,
+                    **extra_kwargs,
                 )
         return self._forward_with_preselected_comm(
             hidden_states,
@@ -708,8 +709,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             topk_after,
             mega_gate=mega_gate,
             prequantized_mx=prequantized_mx,
-            pre_quantized_w8a8=pre_quantized_w8a8,
             image_token_mask=image_token_mask,
+            **extra_kwargs,
         )
 
     def _forward_with_preselected_comm(

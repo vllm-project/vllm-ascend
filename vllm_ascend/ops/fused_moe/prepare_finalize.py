@@ -561,12 +561,14 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             MoEPrepareOutput with global tensors.
         """
         if self._use_ep_sequence_parallel():
-            return self._prepare_with_ep_group(
-                hidden_states,
-                router_logits,
-                quant_type,
-                pre_quantized_w8a8=pre_quantized_w8a8,
-            )
+            if pre_quantized_w8a8 is not None:
+                return self._prepare_with_ep_group(
+                    hidden_states,
+                    router_logits,
+                    quant_type,
+                    pre_quantized_w8a8=pre_quantized_w8a8,
+                )
+            return self._prepare_with_ep_group(hidden_states, router_logits, quant_type)
 
         output = self._prepare_with_dp_group(hidden_states, router_logits, replace_allreduce, quant_type)
         ctx = self.lora_context
