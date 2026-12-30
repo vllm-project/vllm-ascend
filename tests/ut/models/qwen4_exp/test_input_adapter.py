@@ -246,6 +246,14 @@ def test_full_graph_metadata_uses_padded_geometry_and_fixed_address(monkeypatch)
         return {layer.layer_name: main, "raw": raw, "compressed": compressed}, main, compressed
 
     metadata, main, compressed = make_metadata([4, 8])
+    geometry = []
+    original = input_adapter.generic_block_sparse_attention_metadata
+
+    def capture_geometry(indices, *args, **kwargs):
+        geometry.append((indices, kwargs["cu_seqlens_q"]))
+        return original(indices, *args, **kwargs)
+
+    monkeypatch.setattr(input_adapter, "generic_block_sparse_attention_metadata", capture_geometry)
     adapter.prepare_attention_metadata(metadata, full_graph=True)
     li_ptr = compressed.qsa_lightning_v2_metadata.data_ptr()
     gbsa_ptr = main.qsa_gbsa_metadata.data_ptr()
@@ -266,6 +274,99 @@ def test_full_graph_metadata_uses_padded_geometry_and_fixed_address(monkeypatch)
     assert compressed.qsa_lightning_v2_metadata[0].item() == 2
     assert main.qsa_gbsa_metadata[0].item() == 4
     assert calls == {"li": 2, "gbsa": ["PA_BBND"] * 2}
+    assert all(first is second for first, second in zip(*geometry))
+
+
+@pytest.fixture
+def gbsa_geometry(monkeypatch):
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    adapter = adapter_cls([layer])
+    seen = []
+    original = input_adapter.generic_block_sparse_attention_metadata
+
+    def capture(indices, *args, **kwargs):
+        seen.append((indices, kwargs["cu_seqlens_q"]))
+        return original(indices, *args, **kwargs)
+
+    monkeypatch.setattr(input_adapter, "generic_block_sparse_attention_metadata", capture)
+
+    def run(rows=8, groups=16, heads=2, *, split=None, full_graph=True):
+        layer.indexer.token_topk = groups * layer.indexer.compress_ratio
+        layer.num_kv_heads = heads
+        layer.kv_cache = torch.empty(2, 1, 128, heads, layer.head_dim, device="meta").unbind()
+        # Nonuniform widths exercise the dynamic offsets path, not fixed-width graph slots.
+        boundary = rows // 2 if split is None else split
+        raw = SimpleNamespace(
+            token_to_req=(torch.arange(rows) >= boundary).int(),
+            logical_positions=torch.cat([torch.arange(boundary), torch.arange(rows - boundary)]).int(),
+            seq_lens=torch.tensor([64, 64], dtype=torch.int32),
+        )
+        main = SimpleNamespace(
+            num_actual_tokens=rows,
+            max_query_len=max(boundary, rows - boundary),
+            block_table=torch.zeros((2, 8), dtype=torch.int32),
+            qsa_graph_query_offsets=None if split is None else torch.tensor([0, split, rows], dtype=torch.int32),
+        )
+        adapter._prepare_gbsa(layer, main, raw, full_graph=full_graph, prepared_this_step={})
+        assert len(seen) == 1
+        indices, offsets = seen.pop()
+        assert indices.shape == (heads, rows, groups)
+        # Check before a later step can overwrite the persistent request offsets in place.
+        expected = torch.arange(rows + 1) if split is None else torch.tensor([0, split, rows])
+        torch.testing.assert_close(offsets, expected)
+        return indices, offsets
+
+    return run, adapter._small_gbsa_geometry
+
+
+@pytest.mark.parametrize(
+    "rows,groups,heads,eligible",
+    [(64, 512, 4, True), (65, 512, 4, False), (64, 513, 4, False), (64, 512, 5, False)],
+)
+def test_gbsa_geometry_cache_limits_and_bypass(gbsa_geometry, rows, groups, heads, eligible):
+    run, cache = gbsa_geometry
+    first_idx, first_q = run(rows, groups, heads)
+    assert len(cache) == int(eligible)
+    second_idx, second_q = run(rows, groups, heads)
+    if not eligible:
+        assert not cache
+        assert second_idx is not first_idx
+        assert second_q is not first_q
+        return
+
+    assert second_idx is first_idx
+    assert second_q is first_q
+    (key,) = cache
+    entry = cache[key]
+    eager_idx, eager_q = run(rows, groups, heads, full_graph=False)
+    assert eager_idx is not first_idx
+    assert eager_q is not first_q
+    assert len(cache) == 1 and cache[key] is entry
+    again_idx, again_q = run(rows, groups, heads)
+    assert again_idx is first_idx
+    assert again_q is first_q
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"rows": 9}, {"groups": 17}, {"heads": 1}, {"split": 3}],
+    ids=["rows", "max_groups", "num_kv_heads", "request_layout"],
+)
+def test_gbsa_geometry_cache_key_isolation(gbsa_geometry, change):
+    run, cache = gbsa_geometry
+    first_idx, first_q = run()
+    other_idx, _ = run(**change)
+    assert other_idx is not first_idx
+    again_idx, again_q = run()
+    assert again_idx is first_idx
+    assert again_q is first_q
+    assert len(cache) == 2
+    if "split" in change:
+        # Reuse the explicit layout's indices, but refresh [0, 3, 8] to [0, 5, 8].
+        refreshed_idx, _ = run(split=5)
+        assert refreshed_idx is other_idx
+        assert len(cache) == 2
 
 
 def test_full_graph_negative_padding_request_uses_last_sequence(monkeypatch):
