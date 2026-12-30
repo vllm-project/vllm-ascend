@@ -521,6 +521,7 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
         self._input_splits_staging: torch.Tensor | None = None
         self._output_splits_staging: torch.Tensor | None = None
         self._splits_copy_done: torch.npu.Event | None = None
+        self.is_sequence_parallel = kwargs.get("is_sequence_parallel", False)
 
         assert self.num_local_experts > 0, "Expected at least one expert"
         if self.num_local_experts > 1:
@@ -543,6 +544,53 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
         local_rank = torch.distributed.get_rank(group=self.ep_group)
         backend = self.ep_group._get_backend(torch.device("npu"))
         self.moe_all_to_all_group_name = backend.get_hccl_comm_name(local_rank)
+
+    def _use_indexed_prefill_dispatch(self, value: MoETokenDispatchInput) -> bool:
+        if not get_ascend_config().enable_indexed_prefill_dispatch:
+            return False
+        from vllm.forward_context import get_forward_context
+
+        from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+        from vllm_ascend.device.device_config import get_ascend_device_type
+        from vllm_ascend.device.hardware import AscendDeviceType
+        from vllm_ascend.ops.fused_moe.indexed_prefill import has_exact_prefill_rows, supports_topology
+
+        config = get_current_vllm_config()
+        if not supports_topology(config.parallel_config, self.is_sequence_parallel, self.ep_size):
+            return False
+        if (
+            config.speculative_config is not None
+            or config.quant_config is not None
+            or config.lora_config is not None
+            or self.lora_context is not None
+            or value.quant.is_quant
+            or value.quant.dispatch_with_quant
+            or value.routing.apply_router_weight_on_input
+            or value.routing.global_redundant_expert_num != 0
+            or value.post_gemm2_hook is not None
+            or _EXTRA_CTX.in_profile_run
+            or _EXTRA_CTX.is_draft_model
+            or torch.npu.is_current_stream_capturing()
+            or get_ascend_device_type() is not AscendDeviceType.A3
+        ):
+            return False
+        x, ids, weights = value.hidden_states, value.topk_ids, value.topk_weights
+        rows = x.shape[0] * self.ep_size
+        if not (
+            x.ndim == 2
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and 0 < rows < 2**24
+            and ids.shape == weights.shape == (x.shape[0], self.top_k)
+            and ids.dtype in (torch.int32, torch.int64)
+            and ids.is_contiguous()
+            and weights.dtype == torch.float32
+            and self.num_experts == self.num_local_experts * self.ep_size
+        ):
+            return False
+        # With DP=PCP=DCP=PP=1, all TP/EP ranks receive the same scheduler
+        # metadata. Require exact SP coverage so each all_gather has equal rows.
+        return has_exact_prefill_rows(get_forward_context().attn_metadata, rows)
 
     def _get_split_copy_state(self, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor, torch.npu.Event]:
         if (
@@ -575,6 +623,10 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
         self,
         token_dispatch_input: MoETokenDispatchInput,
     ):
+        if self._use_indexed_prefill_dispatch(token_dispatch_input):
+            from vllm_ascend.ops.fused_moe.indexed_prefill import dispatch_indexed_prefill
+
+            return dispatch_indexed_prefill(self, token_dispatch_input)
         use_mxfp_quant = token_dispatch_input.quant.is_mxfp
         with_quant = token_dispatch_input.quant.dispatch_with_quant
         if has_lora(self.lora_context) and token_dispatch_input.quant.is_quant:
@@ -676,7 +728,7 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
 
         return output
 
-    def _dispatch_preprocess(self, hidden_states, topk_ids):
+    def _dispatch_preprocess(self, hidden_states, topk_ids, *, metadata=None):
         hidden_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_states.size(-1))
         (
@@ -686,7 +738,7 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
             num_global_tokens_per_local_expert,
             splits_copy_done,
             num_out_tokens,
-        ) = self._preprocess(topk_ids)
+        ) = self._preprocess(topk_ids) if metadata is None else metadata
         hidden_shape_before_permute = hidden_states.shape
 
         # The first permute only depends on host-known shapes. Enqueue it
