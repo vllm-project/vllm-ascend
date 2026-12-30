@@ -26,6 +26,7 @@ from vllm.v1.core.kv_cache_planning import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
@@ -461,16 +462,26 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
                 needs_per_layer_sum = not get_310p_shared_cache_slots(device_groups, layout)
             else:
-                model_type = vllm_config.model_config.hf_text_config.model_type
-                if model_type in _PER_LAYER_MULTI_GROUP_MODEL_TYPES:
-                    needs_per_layer_sum = True
-                elif model_type == "gemma4_text":
-                    from vllm_ascend.worker.v2.attn_utils import can_share_full_and_sliding_kv_cache
-
-                    per_layer_specs = [
-                        spec for group in device_groups for spec in get_group_layer_layouts(group).values()
-                    ]
-                    needs_per_layer_sum = not can_share_full_and_sliding_kv_cache(vllm_config, per_layer_specs)
+                model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
+                needs_per_layer_sum = model_type in _PER_LAYER_MULTI_GROUP_MODEL_TYPES
+                if not needs_per_layer_sum:
+                    get_layout = getattr(
+                        getattr(vllm_config, "cache_config", None), "get_resolved_kv_cache_layout", None
+                    )
+                    layout = get_layout() if get_layout is not None else None
+                    has_host_offload = any(
+                        getattr(spec, "store_on_host", False)
+                        for group in native_groups
+                        for spec in get_group_layer_layouts(group).values()
+                    )
+                    if has_host_offload or (
+                        layout is not None and not (layout.is_layer_compact and layout.is_block_compact)
+                    ):
+                        specs = [spec for group in device_groups for spec in get_group_layer_layouts(group).values()]
+                        if sum(bool(group.layer_names) for group in device_groups) > 1 and all(
+                            isinstance(spec, AttentionSpec) and not isinstance(spec, MLAAttentionSpec) for spec in specs
+                        ):
+                            needs_per_layer_sum = True
             if needs_per_layer_sum:
                 return sum(
                     spec.page_size_bytes for group in device_groups for spec in get_group_layer_layouts(group).values()
