@@ -17,6 +17,7 @@ def _configure_gemma4(runtime, *, device, installed, model_type, head_size, spec
     runtime.device = getattr(runtime.profiles.AscendDeviceType, device)
     runtime.installed = installed
     runtime.config.model_config = NS(
+        architecture="Gemma4ForCausalLM",
         hf_config=NS(architectures=["Gemma4ForCausalLM"]),
         hf_text_config=NS(model_type=model_type),
     )
@@ -30,6 +31,7 @@ def _configure_gemma4(runtime, *, device, installed, model_type, head_size, spec
     runtime.selector.head_size = head_size
     runtime.selector.attn_type = "decoder"
     runtime.selector.has_sliding_window = False
+    runtime.selector.use_non_causal = False
     runtime.selector.use_mm_prefix = False
 
 
@@ -62,7 +64,7 @@ def test_gemma4_model_types_and_mtp_route_to_fa3(selection, model_type):
 
 def test_gemma4_multimodal_text_config_and_mm_prefix_routing(selection):
     _configure_gemma4(selection, device="A3", installed=True, model_type="gemma4_text", head_size=512)
-    selection.config.model_config.hf_config = NS(architectures=["Gemma4ForConditionalGeneration"])
+    selection.config.model_config.architecture = "Gemma4ForConditionalGeneration"
     assert "flash_attention_v3" in selection.select()
 
     # SWA layers (head_size=256) stay on the default FIA backend, while 512-dim full layers
@@ -81,13 +83,25 @@ def test_gemma4_multimodal_text_config_and_mm_prefix_routing(selection):
     assert "flash_attention_v3" not in selection.select()
 
 
-@pytest.mark.parametrize("arch", ["Gemma4ForSlotDecision", "DiffusionGemmaForConditionalGeneration"])
 @pytest.mark.parametrize("installed", [True, False])
-def test_gemma4_full_attn_bidirectional_variants_fail_fast(selection, arch, installed):
+def test_gemma4_slot_decision_rejects_inner_language_model(selection, installed):
     _configure_gemma4(selection, device="A3", installed=installed, model_type="gemma4_text", head_size=512)
-    selection.config.model_config.hf_config = NS(architectures=[arch])
-    with pytest.raises(ValueError, match="Gemma4ForSlotDecision/DiffusionGemma"):
+    # with_hf_config replaces hf_config.architectures with ["Gemma4ForCausalLM"].
+    # SlotDecision sets the full layers' prefix flags only after constructing them.
+    selection.config.model_config.architecture = "Gemma4ForSlotDecision"
+    with pytest.raises(ValueError, match="Gemma4ForSlotDecision"):
         selection.select()
+
+
+def test_diffusion_gemma_bypasses_gemma4_fa3_guards(selection):
+    # Reusing Gemma4Model does not change DiffusionGemma's text model type.
+    _configure_gemma4(selection, device="A3", installed=False, model_type="diffusion_gemma_text", head_size=512)
+    model_config = selection.config.model_config
+    model_config.architecture = "DiffusionGemmaForBlockDiffusion"
+    model_config.hf_config.architectures = [model_config.architecture]
+    selection.selector.use_mm_prefix = True
+    selection.selector.use_non_causal = True
+    assert "flash_attention_v3" not in selection.select()
 
 
 def test_gemma4_fa3_pipeline_parallel_non_spec_only(selection):
@@ -111,6 +125,7 @@ def test_gemma4_fa3_pipeline_parallel_non_spec_only(selection):
         "c8",
         "has_sink",
         "use_dcp",
+        "use_non_causal",
         "use_rswa",
         "use_batch_invariant",
         "use_per_head_quant_scales",
@@ -140,6 +155,9 @@ def test_gemma4_fa3_guards_fail_fast(selection, fault):
     else:
         setattr(selection.selector, fault, True)
 
-    expected_match = "is not installed" if fault == "not_installed" else "supported attention/parallelism settings"
+    expected_match = {
+        "not_installed": "is not installed",
+        "use_non_causal": "requires causal full attention",
+    }.get(fault, "supported attention/parallelism settings")
     with pytest.raises(ValueError, match=expected_match):
         selection.select()

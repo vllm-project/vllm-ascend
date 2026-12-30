@@ -154,6 +154,7 @@ def selection(monkeypatch, profiles):
             "_validate_fa3_common_constraints",
             "_validate_fa3_global_constraints",
             "_uses_gemma4_fa3",
+            "_require_gemma4_fa3",
             "_uses_minimax_fa3",
             "_uses_step5_fa3",
             "_uses_qwen_fa3",

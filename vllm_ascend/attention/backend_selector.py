@@ -238,35 +238,8 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     if config is None or config.model_config is None:
         return False
     if _uses_gemma4_fa3(config, selector):
-        architectures = getattr(getattr(config.model_config, "hf_config", None), "architectures", None) or ()
-        if {"Gemma4ForSlotDecision", "DiffusionGemmaForConditionalGeneration"}.intersection(architectures):
-            raise ValueError(
-                "A2/A3 Gemma 4 512-dim FA3 does not support full-attention bidirectional prefix "
-                "or document-segment masks required by Gemma4ForSlotDecision/DiffusionGemma."
-            )
-        if util.find_spec("flash_attn_npu_3") is None:
-            raise ValueError(
-                "A2/A3 Gemma 4 512-dim full attention requires flash_attn_npu_3 (FA3), "
-                "but flash_attn_npu_3 is not installed. Please install flash_attn_npu."
-            )
-        # Standard Gemma 4 only uses bidirectional mm_prefix masks on SWA layers, not 512-dim
-        # full attention (even when older vLLM releases or Gemma4MTP leave use_mm_prefix=True
-        # on full-attention layers).
-        if (
-            config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
-            and getattr(getattr(config, "attention_config", None), "hisparse_config", None) is None
-            and _validate_fa3_common_constraints(config, selector, allow_mm_prefix=True)
-            and _validate_fa3_global_constraints(
-                config,
-                allow_local_draft=False,
-                allow_pipeline_parallel=config.speculative_config is None,
-            )
-        ):
-            return True
-        raise ValueError(
-            "A2/A3 Gemma 4 512-dim full attention requires flash_attn_npu_3 (FA3) with FP16/BF16 KV cache "
-            "and supported attention/parallelism settings."
-        )
+        _require_gemma4_fa3(config, selector)
+        return True
     spec = config.speculative_config
     if spec is None or spec.draft_model_config is None:
         return False
@@ -328,6 +301,38 @@ def _uses_gemma4_fa3(config, selector) -> bool:
         "gemma4_unified",
         "gemma4_unified_text",
     }
+
+
+def _require_gemma4_fa3(config, selector) -> None:
+    """Reject unsupported full-attention layers before binding the required FA3 backend."""
+    # The inner HF config names Gemma4ForCausalLM. The resolved architecture
+    # preserves SlotDecision even before it sets the document ranges on its layers.
+    # TODO: Allow SlotDecision once FA3 consumes block-bidirectional document ranges.
+    if getattr(config.model_config, "architecture", None) == "Gemma4ForSlotDecision":
+        raise ValueError("A2/A3 Gemma 4 FA3 does not support the document masks required by Gemma4ForSlotDecision.")
+    if getattr(selector, "use_non_causal", False):
+        raise ValueError("A2/A3 Gemma 4 FA3 requires causal full attention (use_non_causal=False).")
+    if util.find_spec("flash_attn_npu_3") is None:
+        raise ValueError(
+            "A2/A3 Gemma 4 512-dim full attention requires flash_attn_npu_3 (FA3), "
+            "but flash_attn_npu_3 is not installed. Please install flash_attn_npu."
+        )
+    # Standard Gemma 4 applies the bidirectional vision mask only to sliding layers.
+    # A query-only MTP layer may still inherit use_mm_prefix on a causal full layer.
+    if not (
+        config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
+        and getattr(getattr(config, "attention_config", None), "hisparse_config", None) is None
+        and _validate_fa3_common_constraints(config, selector, allow_mm_prefix=True)
+        and _validate_fa3_global_constraints(
+            config,
+            allow_local_draft=False,
+            allow_pipeline_parallel=config.speculative_config is None,
+        )
+    ):
+        raise ValueError(
+            "A2/A3 Gemma 4 512-dim full attention requires flash_attn_npu_3 (FA3) with FP16/BF16 KV cache "
+            "and supported attention/parallelism settings."
+        )
 
 
 def _uses_step5_fa3(config) -> bool:
