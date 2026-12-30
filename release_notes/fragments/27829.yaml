@@ -1,0 +1,7 @@
+pr: 27829
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect Engram outputs for later tokens in a long prefill.
+      For example, this could affect a single batch of 83,900 tokens
+      with a hidden size of 5,120 and four branches.
