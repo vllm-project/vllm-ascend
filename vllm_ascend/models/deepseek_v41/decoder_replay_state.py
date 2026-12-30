@@ -361,16 +361,7 @@ class DecoderReplayState:
         )
 
     def prepare(self, inputs: DecoderReplayInputs, mode: CUDAGraphMode, *, for_capture: bool = False) -> None:
-        # Default to the original batch so no replay state leaks across steps.
-        self.layers.rows = None
-        self.layers.skip_decoder = False
-        self.layers.context_factory = None
-        self.layers.num_padded_rows = None
-        self.layers.run_graph = None
-        self.replay_pcp_context = None
-        self.dp_tokens = None
-        self.metadata = {}
-        self._has_floor_metadata = False
+        self._reset_replay_state()
 
         # Initialize before early exits: capture and profile may also need warmup.
         if self.slots is None:
@@ -380,10 +371,8 @@ class DecoderReplayState:
         # the compacted width. Such a graph needs the compacted batch prepared
         # here, exactly as an eager step does; other graph modes keep the whole
         # batch and must not prepare one.
-        breaks_out = (
-            mode == CUDAGraphMode.PIECEWISE
-            and self.layers.trim_threshold is not None
-            and inputs.batch.num_tokens_after_padding >= self.layers.trim_threshold
+        breaks_out = mode == CUDAGraphMode.PIECEWISE and self.layers.graph_uses_replay_batch(
+            inputs.batch.num_tokens_after_padding
         )
         if for_capture or (mode != CUDAGraphMode.NONE and not breaks_out) or get_mrv2_in_profile_run():
             return
@@ -462,6 +451,18 @@ class DecoderReplayState:
         # that need not provide token ownership indices.
         self.layers.context_factory = self.forward_context
 
+    def _reset_replay_state(self) -> None:
+        # Default to the original batch so no replay state leaks across steps.
+        self.layers.rows = None
+        self.layers.skip_decoder = False
+        self.layers.context_factory = None
+        self.layers.num_padded_rows = None
+        self.layers.run_graph = None
+        self.replay_pcp_context = None
+        self.dp_tokens = None
+        self.metadata = {}
+        self._has_floor_metadata = False
+
     def _record_replay_graph(self, mode: CUDAGraphMode, bucket: int | None, *, graph_eligible: bool = True) -> None:
         """Count which replay path a prepared batch takes.
 
@@ -518,32 +519,14 @@ class DecoderReplayState:
         `inputs` is a dummy batch of `bucket` tokens; the graph reads its inputs
         from the bucket's static buffers, so the metadata is built at that width.
         """
-        self.layers.rows = None
-        self.layers.skip_decoder = False
-        self.layers.context_factory = None
-        self.layers.num_padded_rows = None
-        self.layers.run_graph = None
-        self.replay_pcp_context = None
-        self.dp_tokens = None
-        self.metadata = {}
-        self._has_floor_metadata = False
+        self._reset_replay_state()
         if self.slots is None:
             self._initialize(inputs)
         plan = self._build_replay_plan(inputs)
         self.num_actual_tokens = int(plan.kept_lens.sum())
         self.num_tokens = bucket
-        batch = inputs.batch
-        num_reqs = batch.num_reqs
-        offsets = np.zeros(num_reqs + 1, dtype=np.int32)
-        np.cumsum(plan.kept_lens, out=offsets[1:])
-        self.dropped_before.np[: num_reqs + 1] = batch.query_start_loc_np[: num_reqs + 1] - offsets
-        self.dropped_before.copy_to_gpu(num_reqs + 1)
-        self._gather(inputs)
-        self.metadata = self._build_metadata(inputs, offsets)
-        self.layers.rows = self.rows[: self.num_actual_tokens]
-        self.layers.num_actual_rows = self.num_actual_tokens
         self.layers.num_padded_rows = bucket
-        self.layers.context_factory = partial(self.forward_context, cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE)
+        self._prepare_compact_replay(inputs, plan, capture=True)
 
     def _build_replay_plan(self, inputs: DecoderReplayInputs) -> _DecoderReplayPlan:
         batch = inputs.batch
@@ -637,7 +620,9 @@ class DecoderReplayState:
         )
         return any_compacts, skip_all_global
 
-    def _prepare_compact_replay(self, inputs: DecoderReplayInputs, plan: _DecoderReplayPlan) -> None:
+    def _prepare_compact_replay(
+        self, inputs: DecoderReplayInputs, plan: _DecoderReplayPlan, *, capture: bool = False
+    ) -> None:
         batch = inputs.batch
         num_reqs = batch.num_reqs
         # Convert retained lengths to query boundaries: [1, 6, 2] becomes [0, 1, 7, 9].
@@ -672,13 +657,13 @@ class DecoderReplayState:
         else:
             self._submit_compact_metadata(plan.replay_inputs, offsets, producer)
         # PCP selects valid rows and pads downstream; other paths may include padding row indices.
-        if plan.uses_pcp_replay or self.layers.run_graph is not None:
+        if capture or plan.uses_pcp_replay or self.layers.run_graph is not None:
             num_selected_rows = self.num_actual_tokens
         else:
             num_selected_rows = plan.num_tokens
         self.layers.rows = self.rows[:num_selected_rows]
         self.layers.num_actual_rows = self.num_actual_tokens
-        if self.layers.run_graph is not None:
+        if capture or self.layers.run_graph is not None:
             # The graph replay is dispatched by its batch descriptor's token
             # count, so the replay context carries the bucket width and mode.
             self.layers.context_factory = partial(self.forward_context, cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE)

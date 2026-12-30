@@ -13,8 +13,8 @@ import vllm_ascend.ascend_config as ascend_config
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.models.deepseek_v41 import decoder_replay_layers as replay_mod
 from vllm_ascend.models.deepseek_v41 import model as model_mod
+from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
 from vllm_ascend.models.deepseek_v41.model import DeepseekV41Model, MHCMixes
-from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
 def _pool_transfer(role="kv_producer", pool_layerwise=True):
@@ -590,7 +590,7 @@ def test_trim_threshold_gate_basic_exclusions(mutate, expected):
     layers = SimpleNamespace(window=128, trim_threshold=None)
     mutate(state, layers)
 
-    AscendModelState._initialize_replay_trim_threshold(state, layers)
+    EngramModelState._initialize_replay_trim_threshold(state, layers)
 
     assert layers.trim_threshold == expected
 
@@ -627,7 +627,7 @@ def test_trim_threshold_gate_expert_parallel_checks_selected_comm_method(
         state.vllm_config.scheduler_config.max_num_batched_tokens = max(512, max(replay_sizes))
     layers = SimpleNamespace(window=128, trim_threshold=None)
 
-    AscendModelState._initialize_replay_trim_threshold(state, layers)
+    EngramModelState._initialize_replay_trim_threshold(state, layers)
 
     assert layers.trim_threshold == expected
     assert seen_widths == ([] if captured_width is None else [captured_width])
@@ -651,7 +651,7 @@ def test_trim_threshold_gate_uses_prefill_capture_range_for_expert_parallel(monk
     state.vllm_config.parallel_config.enable_expert_parallel = True
     layers = SimpleNamespace(window=128, trim_threshold=None)
 
-    AscendModelState._initialize_replay_trim_threshold(state, layers)
+    EngramModelState._initialize_replay_trim_threshold(state, layers)
 
     # The old gate used the 2048 FULL capture width and would pick AlltoAllV;
     # the prefill width is 1024, which is graph-safe and above the threshold.
@@ -666,7 +666,7 @@ def test_trim_threshold_gate_allows_uncapturable_engram_lookups():
     state = _gate_state(model=SimpleNamespace(model=inner, requires_raw_input_tokens=True))
     layers = SimpleNamespace(window=128, trim_threshold=None)
 
-    AscendModelState._initialize_replay_trim_threshold(state, layers)
+    EngramModelState._initialize_replay_trim_threshold(state, layers)
 
     assert layers.trim_threshold == 768
 
@@ -690,7 +690,7 @@ def test_skip_decoder_writes_cut_kv_and_zeros_late_aux(monkeypatch, num_late_aux
 @pytest.mark.parametrize(
     "state",
     [
-        pytest.param(SimpleNamespace(), id="no-replay-state"),
+        pytest.param(SimpleNamespace(decoder_replay_state=None), id="no-replay-state"),
         pytest.param(SimpleNamespace(decoder_replay_state=SimpleNamespace(layers=None)), id="no-layers"),
         pytest.param(
             SimpleNamespace(decoder_replay_state=SimpleNamespace(layers=SimpleNamespace(trim_threshold=None))),
@@ -699,7 +699,7 @@ def test_skip_decoder_writes_cut_kv_and_zeros_late_aux(monkeypatch, num_late_aux
     ],
 )
 def test_capture_inner_cudagraphs_skips_without_a_replay_batch(state):
-    assert AscendModelState.capture_inner_cudagraphs(state, None, None, None, None, None) is None
+    assert EngramModelState.capture_inner_cudagraphs(state, None, None, None, None, None) is None
 
 
 def test_trim_threshold_must_exceed_the_replay_window():
@@ -708,7 +708,7 @@ def test_trim_threshold_must_exceed_the_replay_window():
     layers = SimpleNamespace(window=128, trim_threshold=None)
 
     with pytest.raises(ValueError, match="must exceed the replay window"):
-        AscendModelState._initialize_replay_trim_threshold(state, layers)
+        EngramModelState._initialize_replay_trim_threshold(state, layers)
 
 
 def test_replay_graph_is_not_used_without_input_ids():
@@ -787,12 +787,13 @@ def test_capture_inner_cudagraphs_uses_the_prefill_capture_range(
         ),
     )
     manager_class = Mock()
+    manager_class.return_value.sizes = [128, 256, 512]
     monkeypatch.setattr(
         "vllm_ascend.models.deepseek_v41.decoder_replay_aclgraph.DecoderReplayAclGraphManager",
         manager_class,
     )
 
-    AscendModelState.capture_inner_cudagraphs(
+    EngramModelState.capture_inner_cudagraphs(
         state,
         SimpleNamespace(input_ids=torch.zeros(1, dtype=torch.int32)),
         None,

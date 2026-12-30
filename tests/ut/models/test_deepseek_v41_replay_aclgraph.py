@@ -6,7 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-import vllm.distributed.parallel_state as parallel_state
+from vllm.config import CompilationConfig, CUDAGraphMode
+from vllm.v1.worker.gpu import cudagraph_utils
 
 import vllm_ascend.compilation.breakable_aclgraph as breakable_mod
 from vllm_ascend.models.deepseek_v41 import decoder_replay_aclgraph as acl_mod
@@ -15,6 +16,16 @@ from vllm_ascend.models.deepseek_v41.decoder_replay_aclgraph import (
     replay_bucket,
     replay_capture_sizes,
 )
+
+
+@pytest.fixture(autouse=True)
+def _graph_manager_env(monkeypatch):
+    monkeypatch.setattr(
+        cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(cudagraph_utils.current_platform, "get_global_graph_pool", lambda: None)
 
 
 def _sizes(**overrides):
@@ -91,14 +102,12 @@ def test_gather_copies_the_selected_rows_into_the_bucket():
     input_ids = torch.arange(100, 105, dtype=torch.int32)
     rows = torch.tensor([3, 1])
 
-    views = buffers.gather(rows, hidden, pre_mix, positions, input_ids)
+    buffers.gather(rows, hidden, pre_mix, positions, input_ids)
 
-    torch.testing.assert_close(views[0], hidden[rows])
-    torch.testing.assert_close(views[1], pre_mix[rows])
-    torch.testing.assert_close(views[2], positions[rows])
-    torch.testing.assert_close(views[3], input_ids[rows])
-    # The views alias the persistent buffers: the graph reads those addresses.
-    assert views[0].data_ptr() == buffers.hidden_states.data_ptr()
+    torch.testing.assert_close(buffers.hidden_states[:2], hidden[rows])
+    torch.testing.assert_close(buffers.pre_mix[:2], pre_mix[rows])
+    torch.testing.assert_close(buffers.positions[:2], positions[rows])
+    torch.testing.assert_close(buffers.input_ids[:2], input_ids[rows])
 
     # A later step with fewer rows leaves the previous tail behind; clearing it
     # keeps the graph from reading a previous step's padding rows.
@@ -125,7 +134,15 @@ def _manager_config(dtype=None):
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(hc_mult=2, hidden_size=3),
             dtype=dtype or torch.float32,
-        )
+            max_model_len=8192,
+        ),
+        compilation_config=CompilationConfig(
+            cudagraph_mode=CUDAGraphMode.PIECEWISE,
+            use_breakable_cudagraph=True,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=16),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        attention_config=SimpleNamespace(hisparse_config=None),
     )
 
 
@@ -141,26 +158,79 @@ def test_graph_manager_capture_prepares_and_records_each_bucket(monkeypatch):
 
     @contextlib.contextmanager
     def fake_graph_capture(device, stream=None):
-        yield SimpleNamespace(stream=None)
+        yield SimpleNamespace(stream=stream or object())
 
     monkeypatch.setattr(breakable_mod, "BreakableACLGraphWrapper", FakeWrapper)
-    monkeypatch.setattr(parallel_state, "graph_capture", fake_graph_capture)
-    layers = SimpleNamespace(window=2, run_layers=lambda *states: states)
-    manager = acl_mod.DecoderReplayAclGraphManager(
-        _manager_config(), torch.device("cpu"), layers, [4, 8], ids_dtype=torch.int32
+    monkeypatch.setattr(cudagraph_utils, "graph_capture", fake_graph_capture)
+    monkeypatch.setattr(cudagraph_utils, "descs_to_warm", lambda descs, *_: {descs[0]})
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.aclgraph_utils.get_ascend_config",
+        lambda: SimpleNamespace(
+            ascend_compilation_config=SimpleNamespace(enable_static_kernel=False, enable_npugraph_ex=False)
+        ),
     )
-    prepared = []
+    layers = SimpleNamespace(window=2, run_layers=lambda *states: states, has_early_aux=lambda: True)
+    config = _manager_config()
+    config.model_config.max_model_len = 8
+    config.scheduler_config.max_num_seqs = 1
+    compilation = config.compilation_config
+    compilation.cudagraph_capture_sizes = [2]
+    compilation.max_cudagraph_capture_size = 2
+    compilation.prefill_cudagraph_capture_token_sizes = [2]
+    manager = acl_mod.DecoderReplayAclGraphManager(
+        config, torch.device("cpu"), layers, [4, 8, 16], ids_dtype=torch.int32
+    )
 
-    @contextlib.contextmanager
+    # CudaGraphManager drops 16 (> 1 * 8) in _init_candidates. Buffers and
+    # runtime bucket selection use only the descriptors that will be captured.
+    assert manager.sizes == [4, 8]
+    assert set(manager.buffers) == set(manager.sizes)
+    assert manager.largest_buffer.bucket == max(manager.sizes)
+    assert manager.vllm_config.compilation_config is not compilation
+    assert compilation.cudagraph_capture_sizes == [2]
+    assert compilation.max_cudagraph_capture_size == 2
+    assert compilation.prefill_cudagraph_capture_token_sizes == [2]
+
+    prepared = []
+    contexts = []
+
     def prepare(bucket):
         prepared.append(bucket)
-        yield
 
-    manager.capture(prepare)
+        @contextlib.contextmanager
+        def context(mode):
+            contexts.append((bucket, mode))
+            yield
 
-    # Capture widest first, matching the outer graph manager's order.
-    assert prepared == [8, 4]
-    assert calls == [[8, 8, 8, 8], [4, 4, 4, 4]]
+        return context
+
+    outer_stream = object()
+    manager.capture_replay_graphs(prepare, outer_stream)
+
+    # The graph manager prepares the widest bucket for warmup, rebuilds its
+    # metadata for capture, and captures widest first. Early auxiliary outputs
+    # keep the inner graphs off the outer graph's stream.
+    assert prepared == [8, 8, 4]
+    assert contexts == [(8, CUDAGraphMode.NONE), (8, CUDAGraphMode.PIECEWISE), (4, CUDAGraphMode.PIECEWISE)]
+    assert calls == [[8, 8, 8, 8], [8, 8, 8, 8], [4, 4, 4, 4]]
+    assert manager.capture_stream is not outer_stream
+
+    # No valid bucket leaves nothing to capture or select at runtime.
+    no_valid_config = _manager_config()
+    no_valid_config.model_config.max_model_len = 8
+    no_valid_config.scheduler_config.max_num_seqs = 1
+    no_valid = acl_mod.DecoderReplayAclGraphManager(
+        no_valid_config, torch.device("cpu"), layers, [16], ids_dtype=torch.int32
+    )
+    assert no_valid.sizes == []
+    assert no_valid.buffers == {}
+    prepared.clear()
+    contexts.clear()
+    calls.clear()
+    no_valid.capture_replay_graphs(prepare)
+    assert prepared == []
+    assert contexts == []
+    assert calls == []
 
 
 def test_slices_share_the_largest_buffers_storage():
@@ -173,8 +243,7 @@ def test_slices_share_the_largest_buffers_storage():
     assert small.positions.data_ptr() == large.positions.data_ptr()
 
     hidden = torch.ones(4, 2, 4)
-    views = small.gather(torch.arange(4), hidden, torch.ones(4, 2), torch.arange(4, dtype=torch.int64), None)
-    assert views[0].shape[0] == 4
+    small.gather(torch.arange(4), hidden, torch.ones(4, 2), torch.arange(4, dtype=torch.int64), None)
     torch.testing.assert_close(large.hidden_states[:4], hidden)
 
     with pytest.raises(ValueError, match="exceeds the shared"):

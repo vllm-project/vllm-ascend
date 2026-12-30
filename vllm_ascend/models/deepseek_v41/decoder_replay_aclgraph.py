@@ -9,8 +9,13 @@ per bucket, and gather the step's rows into that bucket's static inputs.
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager
+from copy import copy
 
 import torch
+from vllm.config import CUDAGraphMode
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGraphManager
+
+from vllm_ascend.worker.v2.aclgraph_utils import AscendGraphManagerMixin
 
 
 def replay_capture_sizes(
@@ -104,8 +109,8 @@ class ReplayInputBuffers:
         pre_mix: torch.Tensor,
         positions: torch.Tensor,
         input_ids: torch.Tensor | None,
-    ) -> list[torch.Tensor | None]:
-        """Copy `rows` of each input into this bucket, and return the views."""
+    ) -> None:
+        """Copy `rows` of each input into this bucket."""
         num_rows = rows.shape[0]
         if num_rows > self.bucket:
             raise ValueError(f"replay batch of {num_rows} rows exceeds its {self.bucket}-row graph bucket")
@@ -114,12 +119,6 @@ class ReplayInputBuffers:
         torch.index_select(positions, 0, rows, out=self.positions[:num_rows])
         if input_ids is not None:
             torch.index_select(input_ids, 0, rows, out=self.input_ids[:num_rows])
-        return [
-            self.hidden_states[:num_rows],
-            self.pre_mix[:num_rows],
-            self.positions[:num_rows],
-            None if input_ids is None else self.input_ids[:num_rows],
-        ]
 
     def clear_padding(self, num_rows: int) -> None:
         """Drop the rows a previous step left past `num_rows`."""
@@ -149,12 +148,12 @@ class ReplayInputBuffers:
         return instance
 
 
-class DecoderReplayAclGraphManager:
+class DecoderReplayAclGraphManager(AscendGraphManagerMixin, CudaGraphManager):
     """Captured ACL graphs of the replay layers, keyed by their bucket size.
 
-    One breakable graph per bucket. `capture` records them on the model graphs'
-    stream after the model state has prepared a replay batch per bucket; `run`
-    gathers a step's rows into the bucket's static inputs and replays its graph.
+    One breakable PIECEWISE graph per bucket, captured through the graph
+    manager's warmup path. `run` gathers a step's rows into the bucket's static
+    inputs and replays its graph.
     """
 
     def __init__(
@@ -166,8 +165,22 @@ class DecoderReplayAclGraphManager:
         *,
         ids_dtype: torch.dtype,
     ) -> None:
-        self.vllm_config = vllm_config
-        self.device = device
+        compilation = copy(vllm_config.compilation_config)
+        if sizes:
+            compilation.cudagraph_capture_sizes = sizes
+            compilation.max_cudagraph_capture_size = max(sizes)
+            compilation.prefill_cudagraph_capture_token_sizes = sizes
+        replay_config = copy(vllm_config)
+        replay_config.compilation_config = compilation
+        super().__init__(
+            replay_config,
+            device,
+            CUDAGraphMode.PIECEWISE,
+            {1: vllm_config.scheduler_config.max_num_seqs},
+        )
+        # _init_candidates may drop sizes above max_num_seqs * max_model_len.
+        # Use its descriptors so buffers and runtime buckets match what is captured.
+        sizes = sorted({desc.num_tokens for descs in self._capture_descs.values() for desc in descs})
         self.layers = layers
         self.sizes = sizes
         hf = vllm_config.model_config.hf_config
@@ -186,17 +199,18 @@ class DecoderReplayAclGraphManager:
         self.buffers = {size: ReplayInputBuffers.slices_of(self.largest_buffer, size) for size in sizes}
         from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 
-        self.breakable = BreakableACLGraphWrapper(layers.run_layers, vllm_config)
-        self.capture_stream = None
+        self.breakable_cg_runner = BreakableACLGraphWrapper(layers.run_layers, replay_config)
 
-    def capture(self, prepare: Callable[[int], AbstractContextManager[None]], stream=None) -> None:
-        """Capture one graph per bucket.
+    def capture_replay_graphs(
+        self,
+        prepare: Callable[[int], Callable[[CUDAGraphMode], AbstractContextManager[None]]],
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        """Capture one graph per bucket through CudaGraphManager.capture().
 
-        `prepare(bucket)` readies the replay state for a bucket and returns the
-        forward context the graph is recorded under.
+        `prepare(bucket)` readies the replay state for a bucket and returns a
+        factory for the mode-specific forward context.
         """
-        from vllm.distributed.parallel_state import graph_capture
-
         has_early_aux = getattr(self.layers, "has_early_aux", None)
         if has_early_aux is not None and has_early_aux():
             # Early auxiliary outputs are still live in the outer graph's pool
@@ -204,20 +218,25 @@ class DecoderReplayAclGraphManager:
             # (graph pool) so inner capture cannot overwrite those outputs.
             stream = None
 
-        with graph_capture(self.device, stream) as context:
-            self.capture_stream = context.stream
-            # Match the outer graph manager's widest-first capture order so
-            # graph-pool reuse does not fragment as the buckets are recorded.
-            for bucket in reversed(self.sizes):
-                buffers = self.buffers[bucket]
-                inputs = [
-                    buffers.hidden_states,
-                    buffers.pre_mix,
-                    buffers.positions,
-                    buffers.input_ids,
-                ]
-                with prepare(bucket):
-                    self.breakable(*inputs)
+        def create_forward_fn(desc: BatchExecutionDescriptor) -> Callable[[CUDAGraphMode], None]:
+            bucket = desc.num_tokens
+            buffers = self.buffers[bucket]
+            inputs = [
+                buffers.hidden_states,
+                buffers.pre_mix,
+                buffers.positions,
+                buffers.input_ids,
+            ]
+            context_factory = prepare(bucket)
+
+            def forward_fn(cg_mode: CUDAGraphMode) -> None:
+                with context_factory(cg_mode):
+                    assert self.breakable_cg_runner is not None
+                    self.breakable_cg_runner(*inputs)
+
+            return forward_fn
+
+        self.capture(create_forward_fn, "Capturing decoder replay ACL graphs", stream)
 
     def run(
         self,
@@ -240,7 +259,8 @@ class DecoderReplayAclGraphManager:
         if input_ids is None:
             buffers.input_ids.zero_()
         buffers.clear_padding(num_rows)
-        outputs = self.breakable(
+        assert self.breakable_cg_runner is not None
+        outputs = self.breakable_cg_runner(
             buffers.hidden_states,
             buffers.pre_mix,
             buffers.positions,

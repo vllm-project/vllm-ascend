@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.config import CUDAGraphMode
+from vllm.config import CompilationConfig, CUDAGraphMode
 from vllm.forward_context import BatchDescriptor
 
 from vllm_ascend.models.deepseek_v41 import decoder_replay_aclgraph as acl_mod
@@ -58,8 +58,14 @@ def _graph_capture(device, stream=None):
 def _config():
     hf = SimpleNamespace(hc_mult=HC, hidden_size=HIDDEN)
     return SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=hf, dtype=torch.float32),
-        compilation_config=SimpleNamespace(),
+        model_config=SimpleNamespace(hf_config=hf, dtype=torch.float32, max_model_len=8192),
+        compilation_config=CompilationConfig(
+            cudagraph_mode=CUDAGraphMode.PIECEWISE,
+            use_breakable_cudagraph=True,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=16),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        attention_config=SimpleNamespace(hisparse_config=None),
         use_cumem_cudagraph_pool=False,
     )
 
@@ -104,10 +110,11 @@ def _wrap_cuda_to_npu(monkeypatch):
 
 def _mock_breakable(monkeypatch, forward_context):
     import vllm.compilation.breakable_cudagraph as breakable_mod
-    import vllm.distributed.parallel_state as parallel_state
+    import vllm.v1.worker.gpu.cudagraph_utils as cudagraph_utils
 
     import vllm_ascend.compilation.breakable_aclgraph as acl_breakable
     import vllm_ascend.models.deepseek_v41.decoder_replay_layers as replay_mod
+    import vllm_ascend.worker.v2.aclgraph_utils as aclgraph_utils
 
     monkeypatch.setattr(breakable_mod, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(breakable_mod, "get_forward_context", lambda: forward_context)
@@ -117,9 +124,21 @@ def _mock_breakable(monkeypatch, forward_context):
     monkeypatch.setattr(
         acl_breakable,
         "get_ascend_config",
-        lambda: SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_super_kernel=False)),
+        lambda: SimpleNamespace(
+            ascend_compilation_config=SimpleNamespace(
+                enable_super_kernel=False,
+                enable_static_kernel=False,
+                enable_npugraph_ex=False,
+            )
+        ),
     )
-    monkeypatch.setattr(parallel_state, "graph_capture", _graph_capture)
+    monkeypatch.setattr(aclgraph_utils, "get_ascend_config", acl_breakable.get_ascend_config)
+    monkeypatch.setattr(cudagraph_utils, "graph_capture", _graph_capture)
+    monkeypatch.setattr(
+        cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
 
 
 def test_bucket_graphs_on_real_npu(monkeypatch):
@@ -148,7 +167,17 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
 
         def prepare(bucket):
             forward_context.batch_descriptor = BatchDescriptor(num_tokens=bucket)
-            return contextlib.nullcontext()
+
+            @contextlib.contextmanager
+            def context(mode):
+                previous = forward_context.cudagraph_runtime_mode
+                forward_context.cudagraph_runtime_mode = mode
+                try:
+                    yield
+                finally:
+                    forward_context.cudagraph_runtime_mode = previous
+
+            return context
 
         # Capture phase: the outer model graph first, then the inner graphs,
         # as at engine startup; every graph is captured before any replay.
@@ -182,7 +211,7 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
             outer(outer_hidden, outer_pre_mix, outer_positions, outer_input_ids)
         torch.npu.synchronize()
 
-        manager.capture(prepare, outer_stream)
+        manager.capture_replay_graphs(prepare, outer_stream)
         assert manager.capture_stream is not outer_stream
         layers.context_factory = replay_context
         graph_calls = []
@@ -225,7 +254,7 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
             torch.testing.assert_close(out_pre_mix, trimmed_pre_mix * 3.0)
 
         outer.clear_graphs()
-        manager.breakable.clear_graphs()
+        manager.breakable_cg_runner.clear_graphs()
         torch.npu.synchronize()
     finally:
         BreakableCUDAGraphCapture._tls.active = None
