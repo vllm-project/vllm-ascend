@@ -80,5 +80,5 @@ It checks exact agreement and verifies both Triton launches.
 The arithmetic accuracy criterion is relative L2 error below 0.5% against a PyTorch FP32 reference. Tokens masked as base-only must remain bit-exact (`rtol=0`, `atol=0`) relative to their original y values.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_lora_linear.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_lora_linear.py
 ```

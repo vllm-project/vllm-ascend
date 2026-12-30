@@ -86,6 +86,6 @@ standalone Expand with a 64-row decode and a 257-row segmented projection.
 For general floating-point inputs, apply the [per-dtype tolerances and maximum error limits](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md#reference-accuracy-criteria).
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_lora_expand.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_lora_expand.py
 pytest -q tests/ut/lora/test_punica_npu.py
 ```

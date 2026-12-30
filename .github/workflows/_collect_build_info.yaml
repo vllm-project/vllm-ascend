@@ -53,6 +53,11 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows/scripts/collect_build_info.py
+          sparse-checkout-cone-mode: false
       - name: Download previous complete report bundle
         if: ${{ github.run_attempt > 1 }}
         continue-on-error: true

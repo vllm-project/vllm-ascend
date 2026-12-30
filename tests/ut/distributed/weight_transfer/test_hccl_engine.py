@@ -203,7 +203,7 @@ def test_trainer_init_preserves_caller_pause(engine_cls, paused):
     client = MagicMock()
     client.is_paused.return_value = paused
     with patch("vllm_ascend.distributed.weight_transfer.hccl_common.trainer_init") as init:
-        if engine_cls is SparseHCCLTrainerWeightTransferEngine and not vllm_version_is("0.35.0"):
+        if engine_cls is SparseHCCLTrainerWeightTransferEngine and not vllm_version_is("0.36.0"):
             plan_info = replace(info, use_load_plan=True)
             with pytest.raises(ValueError, match="requires metadata"):
                 engine_cls.trainer_init(plan_info, client=client)
@@ -215,14 +215,14 @@ def test_trainer_init_preserves_caller_pause(engine_cls, paused):
         engine = engine_cls.trainer_init(info, client=client, source=source)
     assert engine.model_update_group is init.return_value
     expected = [call.init_weight_transfer_engine(ANY)]
-    if not vllm_version_is("0.35.0"):
+    if not vllm_version_is("0.36.0"):
         if not paused:
             expected = [call.pause_generation(mode="keep", clear_cache=False), *expected, call.resume_generation()]
         expected.insert(0, call.is_paused())
     assert client.method_calls == expected
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Trainer-managed pauses were added in vLLM #69034")
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="Trainer-managed pauses were added in vLLM #69034")
 @pytest.mark.parametrize("engine_cls", [HCCLTrainerWeightTransferEngine, SparseHCCLTrainerWeightTransferEngine])
 @pytest.mark.parametrize("failure", ["init_weight_transfer_engine", "resume_generation"])
 def test_trainer_init_closes_group_on_failure(engine_cls, failure):
@@ -366,7 +366,7 @@ def test_send_reuses_real_upstream_round_trip(sender):
     sync.assert_called_once_with()
     if sender:
         expected = ["start_weight_update", "update_weights", "finish_weight_update"]
-        if not vllm_version_is("0.35.0"):
+        if not vllm_version_is("0.36.0"):
             expected = ["is_paused", "pause_generation", *expected, "resume_generation"]
         assert [call[0] for call in engine.client.method_calls] == expected
     else:

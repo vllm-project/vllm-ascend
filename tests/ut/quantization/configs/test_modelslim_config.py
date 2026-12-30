@@ -17,6 +17,7 @@ from vllm.model_executor.model_loader.reload import layerwise
 from vllm.model_executor.models.utils import WeightsMapper
 
 from tests.ut.base import TestBase
+from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.configs.modelslim_config import (
     MODELSLIM_CONFIG_FILENAME,
@@ -24,7 +25,7 @@ from vllm_ascend.quantization.configs.modelslim_config import (
     _make_modelslim_moe_weight_loader,
     get_quant_type_for_layer,
 )
-from vllm_ascend.utils import get_rotation_path
+from vllm_ascend.utils import get_rotation_path, vllm_version_is
 
 
 class TestAscendModelSlimConfig(TestBase):
@@ -540,11 +541,36 @@ class TestAscendModelSlimConfig(TestBase):
         config._update_packed_modules_mapping("qwen3")
         self.assertNotIn("experts", config.packed_modules_mapping)
 
+    @patch("vllm_ascend.quantization.configs.modelslim_config.get_current_vllm_config")
+    def test_bailing_text_uses_mapped_attention_names(self, current):
+        from vllm.model_executor.model_loader.utils import configure_quant_config
+
+        from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod
+
+        if vllm_version_is("0.36.0"):
+            from vllm.model_executor.models import bailing_moe_v3 as bailing_v3  # type: ignore[import-not-found]
+        else:
+            from vllm.models import bailing_v3
+
+        current.return_value.model_config.hf_config.model_type = "bailing_hybrid"
+        layer = MagicMock(spec=LinearBase)
+        prefix = "model.layers.0.self_attn.o_proj"
+        v3 = AscendModelSlimConfig({"model.layers.0.attention.o_proj.weight": "W8A8_DYNAMIC"})
+        configure_quant_config(v3, bailing_v3.BailingMoeV3ForCausalLM)
+        legacy = AscendModelSlimConfig({"model.layers.0.attention.dense.weight": "W8A8_DYNAMIC"})
+        self.assertIsInstance(v3.get_quant_method(layer, prefix).quant_method, AscendW8A8DynamicLinearMethod)
+        self.assertNotIn("o_proj", v3.packed_modules_mapping)
+        self.assertIsInstance(legacy.get_quant_method(layer, prefix).quant_method, AscendW8A8DynamicLinearMethod)
+
     def test_update_packed_modules_mapping_applies_updated_entries(self):
         """_update_packed_modules_mapping merges UPDATED_PACKED_MODULES_MAPPING entries."""
         config = AscendModelSlimConfig()
         config._update_packed_modules_mapping("qwen3_vl_moe")
         self.assertEqual(config.packed_modules_mapping["gate_up_proj"], ["gate_proj", "up_proj"])
+
+        config = AscendModelSlimConfig()
+        config._update_packed_modules_mapping("bailing_moe_v3_vl")
+        self.assertEqual(config.packed_modules_mapping["fused_qkv_a_proj"], ["q_a_proj", "kv_a_proj_with_mqa"])
 
     def test_init_with_default_config(self):
         config = AscendModelSlimConfig()
@@ -1225,26 +1251,32 @@ class TestQuantPrefixMapper(TestBase):
 
 
 class TestGetKvQuantDtype(TestBase):
-    def test_enable_fa_quant(self):
+    @patch("vllm_ascend.quantization.configs.modelslim_config.get_current_hardware_profile")
+    def test_enable_fa_quant(self, mock_get_profile):
         config = AscendModelSlimConfig(
             {
                 "fa_quant_type": "C8",
                 "layers.1.fa_k.scale": "C8",
             }
         )
-        mock_model_config = MagicMock()
-        mock_model_config.dtype = torch.float16
-        # test mla
-        mock_model_config.use_mla = True
-        k_dtype, v_dtype = config.get_kv_quant_dtype("layers.1.attn", torch.float16, mock_model_config)
-        self.assertEqual(k_dtype, torch.int8)
-        self.assertEqual(v_dtype, torch.float16)
+        model_config = MagicMock(dtype=torch.float16)
+        supports = mock_get_profile.return_value.supports
 
-        # test gqa
-        mock_model_config.use_mla = False
-        k_dtype, v_dtype = config.get_kv_quant_dtype("layers.1.attn", torch.float16, mock_model_config)
-        self.assertEqual(k_dtype, torch.int8)
-        self.assertEqual(v_dtype, torch.int8)
+        for fp8_supported, expected_dtype in [(False, torch.int8), (True, torch.float8_e4m3fn)]:
+            with self.subTest(fp8_supported=fp8_supported):
+                supports.return_value = fp8_supported
+                model_config.use_mla = True
+                self.assertEqual(
+                    config.get_kv_quant_dtype("layers.1.attn", torch.float16, model_config),
+                    (expected_dtype, torch.float16),
+                )
+
+                model_config.use_mla = False
+                self.assertEqual(
+                    config.get_kv_quant_dtype("layers.1.attn", torch.float16, model_config),
+                    (expected_dtype, expected_dtype),
+                )
+                supports.assert_called_with(HardwareCapability.FP8_ATTENTION)
 
     def test_enable_fa_quant_false(self):
         config = AscendModelSlimConfig({})

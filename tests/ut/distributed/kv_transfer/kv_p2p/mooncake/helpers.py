@@ -6,7 +6,8 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import torch
-from vllm.v1.kv_cache_interface import KVCacheTensor, MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, KVCacheSpec, KVCacheTensor, MambaSpec, ManagerConfig
 
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, LegacyMambaSpec, SlidingWindowSpec
 from vllm_ascend.core.kv_cache_interface import (
@@ -37,6 +38,19 @@ def make_kv_cache_tensor(
     *, size: int, layers: list[str], layer_stride: int, block_stride: int, offset: int = 0
 ) -> KVCacheTensor:
     return KVCacheTensor(size=size, layers=layers, layer_stride=layer_stride, block_stride=block_stride, offset=offset)
+
+
+def make_group(spec: KVCacheSpec, policy: ManagerConfig | None = None) -> KVCacheGroup:
+    return KVCacheGroup(
+        kv_cache_specs={"layer.0": spec},
+        manager_config=policy or FullAttentionManager.config(),
+        block_size=spec.block_size,
+        dcp_sharded=spec.dcp_sharded,
+    )
+
+
+def make_attention_spec(block_size: int = 16) -> AttentionSpec:
+    return AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16, dcp_sharded=False)
 
 
 def make_full_spec(block_size: int = 16, num_kv_heads: int = 1) -> FullAttentionSpec:
@@ -109,6 +123,7 @@ def make_transfer_metadata(
     te_rpc_port: int = 9000,
     local_ip: str = "10.0.0.1",
     handshake_port: int = 5000,
+    cp_kv_cache_interleave_size: int = 16,
     layer_names: list[str] | None = None,
     layer_dcp_sizes: list[int] | None = None,
     group_indices: list[int] | None = None,
@@ -118,6 +133,7 @@ def make_transfer_metadata(
     block_lens: list[list[int]] | None = None,
     block_shapes: list[list[tuple[int, ...]]] | None = None,
     block_size_scales: list[list[int]] | None = None,
+    indexer_replication_sizes: list[int] | None = None,
     dcp_sharded: list[bool] | None = None,
 ) -> MooncakeTransferMetadata:
     layer_names = layer_names or ["model.layers.0.self_attn"]
@@ -126,7 +142,7 @@ def make_transfer_metadata(
         engine_id=engine_id,
         te_rpc_port=te_rpc_port,
         block_size=16,
-        cp_kv_cache_interleave_size=16,
+        cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
         num_blocks=32,
         layer_names=layer_names,
         layer_dcp_sizes=layer_dcp_sizes if layer_dcp_sizes is not None else [1] * num_layers,
@@ -137,7 +153,9 @@ def make_transfer_metadata(
         block_lens=block_lens or [[128] for _ in range(num_layers)],
         block_shapes=block_shapes or [[(1, 16, 4)] for _ in range(num_layers)],
         block_size_scales=block_size_scales or [[1] for _ in range(num_layers)],
-        indexer_replication_sizes=[0] * num_layers,
+        indexer_replication_sizes=(
+            indexer_replication_sizes if indexer_replication_sizes is not None else [0] * num_layers
+        ),
         dcp_sharded=dcp_sharded if dcp_sharded is not None else [True] * num_layers,
         local_ip=local_ip,
         handshake_port=handshake_port,
@@ -149,11 +167,13 @@ def make_pp_metadata(
     layer_names: list[str] | None = None,
     layer_dcp_sizes: list[int] | None = None,
     layer_block_sizes: list[int] | None = None,
+    group_indices: list[int] | None = None,
     block_shapes: list[list[tuple[int, ...]]] | None = None,
     block_strides: list[list[int]] | None = None,
     block_lens: list[list[int]] | None = None,
     block_size_scales: list[list[int]] | None = None,
     dcp_sharded: list[bool] | None = None,
+    hisparse_host_layers: tuple[str, ...] = (),
     tp_base_addrs: dict[int, list[list[int]]] | None = None,
     pcp_tp_base_addrs: dict[int, dict[int, list[list[int]]]] | None = None,
     tp_layer_indices: dict[int, list[int]] | None = None,
@@ -171,13 +191,14 @@ def make_pp_metadata(
         layer_names=layer_names,
         layer_dcp_sizes=layer_dcp_sizes if layer_dcp_sizes is not None else [1] * num_layers,
         layer_block_sizes=layer_block_sizes or [16] * num_layers,
-        group_indices=[0] * num_layers,
+        group_indices=group_indices if group_indices is not None else [0] * num_layers,
         block_strides=block_strides or [[128] for _ in range(num_layers)],
         block_lens=block_lens or [[128] for _ in range(num_layers)],
         block_shapes=block_shapes or [[(1, 16, 4)] for _ in range(num_layers)],
         block_size_scales=block_size_scales or [[1] for _ in range(num_layers)],
         indexer_replication_sizes=[0] * num_layers,
         dcp_sharded=dcp_sharded if dcp_sharded is not None else [True] * num_layers,
+        hisparse_host_layers=hisparse_host_layers,
         metadata_by_pcp_rank={
             pcp_rank: MooncakePCPTransferMetadata(
                 metadata_by_tp_rank={

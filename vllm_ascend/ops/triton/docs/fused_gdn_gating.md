@@ -53,5 +53,5 @@
 The tests compare the gate and default sigmoid output against the independent PyTorch reference. The raw-beta test checks that the gate still matches the reference and that the second output exactly matches `b` with a leading singleton dimension. Both outputs are contiguous in token-major order.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_fused_gdn_gating.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_fused_gdn_gating.py
 ```

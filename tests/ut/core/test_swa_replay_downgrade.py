@@ -13,7 +13,7 @@
 # limitations under the License.
 """SWA bounded replay: where this backend has to turn the switch off.
 
-Upstream implements the rewind inside ``Scheduler.schedule()``. Four Ascend
+Upstream implements the rewind inside ``Scheduler.schedule()``. Some Ascend
 scheduling modes replace that method with a pinned copy of an older upstream
 body, so they neither rewind nor realize that the chunk they scheduled is a
 replay. Activating one of them therefore has to turn the switch off -- and only

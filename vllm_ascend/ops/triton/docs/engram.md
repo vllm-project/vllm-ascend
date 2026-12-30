@@ -16,13 +16,21 @@ table layout or arithmetic.
 | `engram_hash.py` | Map tokens to requests, read preceding tokens from the current chunk, lookback window or slot cache, then calculate per-layer n-gram hashes. Image/dead tokens stop valid history. Empty requests must not steal another request's tokens. |
 | `engram_lookback.py` | Gather the tokens preceding each request's chunk from device token history. Respect request-state reordering and fill missing history and padded requests with `-1`. |
 | `engram_gate.py` | Fuse the FP32 normalization, key/query weighting, gate and residual addition used by native A5 Engram checkpoints. Retain the unfused operation order rather than contracting the residual into an FMA. |
+| `engram_gate_a3.py` | Apply a separate inverse-rotation MatMul (BF16 for BF16 hidden states, FP32 otherwise) followed by a chunked fused gate for shared 2D rotation blocks on A2/A3 while preserving the residual basis. |
 
 ## Current hardware usage
 
 Hash generation and lookback gathering are shared model paths, including A3.
 Lookup also serves A3 BF16/INT8 tables; its MXFP8 path is selected by
 `ENGRAM_MXFP8`, currently an A5 capability. The fused `engram_gate.py` path is
-selected by `ENGRAM_UNROTATED_GATE`, also currently an A5 capability. Moving
+selected by `ENGRAM_UNROTATED_GATE`, also currently an A5 capability. For
+rotated checkpoints with a shared 2D rotation block, `engram_gate_a3.py` is
+selected by `ENGRAM_ROTATED_GATE` on both A2 and A3, running the
+inverse-rotation MatMul in BF16 for BF16 hidden states (FP32 otherwise) before
+FP32 gate reductions. The rotated fused gate requires a shared `[32, 32]`
+rotation block and contiguous hidden and KV channels (token rows may be
+strided); per-block 3D rotation tables and non-contiguous channels fall back to
+the unfused PyTorch gate. Moving
 these kernels into `ops/triton` does not change their hardware routing. These
 call-path descriptions do not establish A3 runtime validation or CI coverage.
 
@@ -118,7 +126,7 @@ TileKernels device caches and the Engram Triton kernel cache used by the framewo
 
 The hash layout, mask polarity and dispatch are covered by
 `tests/ut/models/test_engram_v2_model_state.py`. Run
-`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_engram_gate.py`
+`tests/e2e/pull_request/ops/singlecard_ops/triton/test_engram_gate.py`
 on Ascend 950 for numerical comparisons with the unfused gate and exact
 comparisons for staging and replay padding.
 
@@ -177,7 +185,7 @@ and INT8 results exactly against a PyTorch reference. It does not validate
 host registration or MemFabric. Run it on a supported Ascend device with:
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_engram_host_lookup.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_engram_host_lookup.py
 ```
 
 Output has shape `[tokens * pad_heads, width]`. Only `local_heads` rows per token
@@ -206,7 +214,7 @@ Run the mapped-kernel accuracy and graph-replay tests on an NPU:
 
 ```bash
 python -m pytest -q \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mapped_engram_lookup.py
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_mapped_engram_lookup.py
 ```
 
 The NPU tests compare against PyTorch gather/dequantization with exact BF16
@@ -220,7 +228,15 @@ Run the native encode/decode accuracy test on an NPU:
 
 ```bash
 python -m pytest -q \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_engram_offload_lookup.py
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_engram_offload_lookup.py
+```
+
+Run the post-wkv Engram gate accuracy, dispatch, graph-replay, and latency tests
+on an NPU (or set `TRITON_INTERPRET=1` for CPU arithmetic coverage):
+
+```bash
+python -m pytest -q \
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_engram_gate.py
 ```
 
 It executes the production native lookup with synthetic owner slots, checks
@@ -365,7 +381,7 @@ remain distinct formats. Wrapper guards retain safe tensor lookup for
 unsupported layouts. Model Runner graph capture is outside this PR's scope.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_engram_*.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_engram_*.py
 ```
 
 ### Grouped RMSNorm adapter

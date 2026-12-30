@@ -10,6 +10,7 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, Glm5NextKPoolIndexerBackend
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.glm5next.attention import Indexer
+from vllm_ascend.ops.keypool import symmetric_int8
 from vllm_ascend.worker.v2.attn_utils import create_kv_cache_runtime_views
 
 
@@ -77,7 +78,7 @@ def test_int8_quantization_zero_and_nonzero_rows(rows):
     values = torch.randn(rows, 128, dtype=torch.bfloat16)
     if rows:
         values[0].zero_()
-    keys, scales = Glm5NextKPoolIndexerBackend._symmetric_int8(values)
+    keys, scales = symmetric_int8(values)
     assert keys.dtype == torch.int8 and scales.dtype == torch.float16
     assert scales.shape == (rows,)
     assert torch.isfinite(scales).all() and (scales > 0).all()
