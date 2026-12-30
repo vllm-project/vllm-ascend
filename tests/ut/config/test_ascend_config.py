@@ -2923,9 +2923,11 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         self.assertFalse(config.is_sparse_li_c8_layer("model.layers.4.self_attn.indexer.k_cache"))
 
     @staticmethod
-    def _init_sparse_li_config(quant_description, *, indexer_kv_dtype="int8", native_int8_sparse=True, use_sparse=True):
+    def _init_sparse_li_config(
+        quant_description, *, indexer_kv_dtype="int8", device=AscendDeviceType.A3, use_sparse=True
+    ):
         """Derive a real AscendConfig from a delivered quant description."""
-        profile = get_hardware_profile(AscendDeviceType.A3 if native_int8_sparse else AscendDeviceType.A5)
+        profile = get_hardware_profile(device)
         vc = VllmConfig()
         vc.quant_config = SimpleNamespace(quant_description=quant_description)
         vc.attention_config.indexer_kv_dtype = indexer_kv_dtype
@@ -2942,15 +2944,31 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         # Without the INT8 Indexer cache capability (e.g. A5) a bare W8A8
         # projection must not select the C8 cache; an explicit indexer
         # quant_type still does.
-        config = self._init_sparse_li_config(description, native_int8_sparse=False)
+        config = self._init_sparse_li_config(description, device=AscendDeviceType.A5)
         self.assertFalse(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
         config = self._init_sparse_li_config(
-            {"model.layers.3.self_attn.indexer.quant_type": "INT8_DYNAMIC"}, native_int8_sparse=False
+            {"model.layers.3.self_attn.indexer.quant_type": "INT8_DYNAMIC"}, device=AscendDeviceType.A5
         )
         self.assertTrue(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
         # On A3 the projection alone selects the layer for an INT8 request.
         config = self._init_sparse_li_config(description)
         self.assertTrue(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
+
+    @_clean_up
+    def test_a2_mixed_indexer_cache_respects_int8_request_and_float_override(self):
+        dynamic = "model.layers.3.self_attn.indexer"
+        overridden = "model.layers.7.self_attn.indexer"
+        description = {
+            f"{dynamic}.wq_b.weight": "W8A8_DYNAMIC",
+            f"{overridden}.wq_b.weight": "W8A8_DYNAMIC",
+            f"{overridden}.quant_type": "FLOAT",
+        }
+        for dtype, enabled in (("int8", True), ("auto", False)):
+            with self.subTest(indexer_kv_dtype=dtype):
+                config = self._init_sparse_li_config(description, indexer_kv_dtype=dtype, device=AscendDeviceType.A2)
+                self.assertEqual(config.enable_sparse_li_c8, enabled)
+                self.assertEqual(config.is_sparse_li_c8_layer(f"{dynamic}.k_cache"), enabled)
+                self.assertFalse(config.is_sparse_li_c8_layer(f"{overridden}.k_cache"))
 
     @_clean_up
     def test_delivered_int8_checkpoint_selects_all_dynamic_indexers(self):
