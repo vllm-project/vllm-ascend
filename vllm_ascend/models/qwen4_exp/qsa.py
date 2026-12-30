@@ -2732,6 +2732,13 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         return AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
 
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        if torch.compiler.is_compiling():
+            # Profiling has no attention metadata. Keep the complete QSA
+            # transaction opaque so that branch is evaluated for each request,
+            # rather than compiling the profiling zero-output path permanently.
+            return torch.ops.vllm.qwen4_exp_ascend_qsa_forward(
+                hidden_states, positions, _encode_layer_name(self.layer_name)
+            )
         # A merged C8 layer no longer owns an independent index_qk_proj.
         # Keep the original fallback for all unmerged quantized layouts except INT8 C8.
         if not self.fuse_indexer_projection and (
@@ -3340,6 +3347,23 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             # The destination can overlap the compact prefix used by GBSA.
             self.topk_indices_buffer.index_copy_(0, select_rows, selected.clone())
         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
+
+
+def _qsa_forward(hidden_states: torch.Tensor, positions: torch.Tensor, layer_name: LayerNameType) -> torch.Tensor:
+    layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    return layer.forward(positions, hidden_states)
+
+
+def _qsa_forward_fake(hidden_states: torch.Tensor, positions: torch.Tensor, layer_name: LayerNameType) -> torch.Tensor:
+    return torch.empty_like(hidden_states)
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_ascend_qsa_forward",
+    op_func=_qsa_forward,
+    fake_impl=_qsa_forward_fake,
+    mutates_args=[],
+)
 
 
 def _qsa_shared_dynamic_quant_with_output(
