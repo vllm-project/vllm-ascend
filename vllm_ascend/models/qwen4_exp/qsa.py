@@ -1213,7 +1213,19 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         if kv_format is QSAKVCacheFormat.INT8_C8:
             if len(kv_cache) != 3:
                 raise ValueError("QSA INT8 C8 cache requires K, V and K scales")
-            store_qsa_c8_kv_rows(key_cache, value_cache, kv_cache[2], slot_mapping, key, value, layer.fa_v.scale)
+            if source_row_map is None:
+                store_qsa_c8_kv_rows(key_cache, value_cache, kv_cache[2], slot_mapping, key, value, layer.fa_v.scale)
+            else:
+                store_qsa_c8_kv_rows(
+                    key_cache,
+                    value_cache,
+                    kv_cache[2],
+                    slot_mapping,
+                    key,
+                    value,
+                    layer.fa_v.scale,
+                    source_row_map=source_row_map,
+                )
             return
         is_hnd = resolve_qsa_kv_layout(key_cache)[1] == "PA_BNBD"
         if kv_format is QSAKVCacheFormat.MXFP4_C4:
@@ -1375,7 +1387,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         if kv_format is QSAKVCacheFormat.INT8_C8:
             if len(kv_cache) != 3:
                 raise ValueError("QSA INT8 C8 cache requires K, V and K scales")
-            return qsa_int8_c8_attention(
+            result = qsa_int8_c8_attention(
                 query[:num_tokens],
                 key_cache,
                 value_cache,
@@ -1392,6 +1404,9 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 layer=layer,
                 attn_metadata=attn_metadata,
             )
+            if getattr(attn_metadata, "pcp_full_graph", False):
+                result.masked_fill_(logical_positions[:num_tokens, None, None] < 0, 0)
+            return result
         query = query[:num_tokens]
         metadata: dict[str, Any] = {}
         if kv_format.is_mx:
@@ -1818,7 +1833,12 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                 if fits_dense_page_budget(n, metadata.num_actual_tokens, total_bound):
                     metadata.qsa_dense_page_layouts = {}
         else:
-            if has_prefill and isinstance(self.kv_cache_spec, QSAInt8C8Spec) and metadata.block_table.shape[0] == 1:
+            if (
+                has_prefill
+                and pcp_context is None
+                and isinstance(self.kv_cache_spec, QSAInt8C8Spec)
+                and metadata.block_table.shape[0] == 1
+            ):
                 single_plan = build_qsa_request_plan(
                     common_attn_metadata.query_start_loc_cpu,
                     common_attn_metadata.num_actual_tokens,
@@ -2387,8 +2407,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             raise NotImplementedError("QSA HiSparse requires PCP=1")
         if hisparse and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
             raise NotImplementedError("QSA HiSparse requires BF16 KV and does not support INT8 C8")
-        if use_pcp and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
-            raise NotImplementedError("Qwen4Exp QSA INT8 C8 requires prefill context parallel size 1")
 
         construction_config = copy(vllm_config) if kv_format.is_mx or use_pcp else vllm_config
         if use_pcp:
@@ -2996,7 +3014,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 pcp_context,
                 main_metadata.slot_mapping.shape[0],
                 allow_source_row_map=(
-                    layer_kv_format(self) is QSAKVCacheFormat.BF16 and _allow_qsa_source_row_map(self.indexer.skip_topk)
+                    layer_kv_format(self) in (QSAKVCacheFormat.BF16, QSAKVCacheFormat.INT8_C8)
+                    and _allow_qsa_source_row_map(self.indexer.skip_topk)
                 ),
             )
             write_key, write_value = gathered_main_kv.unbind(dim=1)

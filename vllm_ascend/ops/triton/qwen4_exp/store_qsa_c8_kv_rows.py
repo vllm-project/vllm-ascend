@@ -31,7 +31,9 @@ _INT8_VALUE_MIN = -128.0
         "ks_page_stride",
         "ks_token_stride",
         "ks_head_stride",
+        "source_row_map_stride",
         "num_rows",
+        "num_source_rows",
         "capacity",
     )
 )
@@ -39,11 +41,13 @@ def _store_c8_kv_rows(
     keys,
     values,
     slots,
+    source_row_map,
     key_codes,
     value_codes,
     key_scales,
     v_scale,
     slot_stride,
+    source_row_map_stride,
     k_row_stride,
     k_head_stride,
     k_dim_stride,
@@ -60,6 +64,7 @@ def _store_c8_kv_rows(
     ks_token_stride,
     ks_head_stride,
     num_rows,
+    num_source_rows,
     capacity,
     PAGE: tl.constexpr,
     HEADS: tl.constexpr,
@@ -69,6 +74,7 @@ def _store_c8_kv_rows(
     QUANT_MAX: tl.constexpr,
     VALUE_MIN: tl.constexpr,
     SCALE_MIN: tl.constexpr,
+    USE_SOURCE_ROW_MAP: tl.constexpr = False,
 ):
     dim = tl.arange(0, BLOCK)
     dmask = dim < DIM
@@ -79,11 +85,14 @@ def _store_c8_kv_rows(
         head = idx % HEADS
         row = idx // HEADS
         slot = tl.load(slots + row.to(tl.int64) * slot_stride).to(tl.int64)
-        if (slot >= 0) & (slot < capacity):
+        src_row = row.to(tl.int64)
+        if USE_SOURCE_ROW_MAP:
+            src_row = tl.load(source_row_map + row.to(tl.int64) * source_row_map_stride).to(tl.int64)
+        if (slot >= 0) & (slot < capacity) & (src_row >= 0) & (src_row < num_source_rows):
             page = slot // PAGE
             token = slot % PAGE
-            k_src = row.to(tl.int64) * k_row_stride + head * k_head_stride
-            v_src = row.to(tl.int64) * v_row_stride + head * v_head_stride
+            k_src = src_row * k_row_stride + head * k_head_stride
+            v_src = src_row * v_row_stride + head * v_head_stride
             kc_dst = page * kc_page_stride + token * kc_token_stride + head * kc_head_stride
             vc_dst = page * vc_page_stride + token * vc_token_stride + head * vc_head_stride
             if EVEN_DIM:
@@ -126,11 +135,24 @@ def store_qsa_c8_kv_rows(
     keys: torch.Tensor,
     values: torch.Tensor,
     v_scale: torch.Tensor,
+    source_row_map: torch.Tensor | None = None,
 ) -> None:
     """Fuse dynamic INT8 K (with FP32 scale) and static per-channel INT8 V cache writes."""
+    if source_row_map is not None:
+        if source_row_map.ndim != 1:
+            raise ValueError("QSA INT8 C8 source_row_map must be one-dimensional")
+        if source_row_map.dtype not in (torch.int32, torch.int64):
+            raise ValueError("QSA INT8 C8 source_row_map must have int32 or int64 dtype")
+        if source_row_map.device != key_cache.device:
+            raise ValueError("QSA INT8 C8 source_row_map must reside on the cache device")
     slots = slots.reshape(-1)
-    updates = min(slots.shape[0], keys.shape[0])
-    if not updates:
+    num_source_rows = min(keys.shape[0], values.shape[0])
+    updates = (
+        min(slots.shape[0], num_source_rows)
+        if source_row_map is None
+        else min(slots.shape[0], source_row_map.shape[0])
+    )
+    if not updates or not num_source_rows:
         return
     if key_scales.ndim == 4 and key_scales.shape[-1] == 1:
         key_scales = key_scales.squeeze(-1)
@@ -142,21 +164,26 @@ def store_qsa_c8_kv_rows(
     dim = key_cache.shape[-1]
     block = triton.next_power_of_2(dim)
     cores = min(updates * keys.shape[1], get_vectorcore_num())
+    source_row_map_arg = slots if source_row_map is None else source_row_map
+    source_row_map_stride = 1 if source_row_map is None else source_row_map.stride(0)
     _store_c8_kv_rows[(cores,)](
         keys,
         values,
         slots,
+        source_row_map_arg,
         key_cache,
         value_cache,
         scales_view,
         v_scale,
         slots.stride(0),
+        source_row_map_stride,
         *keys.stride(),
         *values.stride(),
         *key_cache.stride()[:3],
         *value_cache.stride()[:3],
         *scales_view.stride(),
         updates,
+        num_source_rows,
         key_cache.shape[0] * key_cache.shape[1],
         PAGE=key_cache.shape[1],
         HEADS=key_cache.shape[2],
@@ -166,5 +193,6 @@ def store_qsa_c8_kv_rows(
         QUANT_MAX=float(INT8_C8_QUANT_MAX),
         VALUE_MIN=_INT8_VALUE_MIN,
         SCALE_MIN=INT8_C8_SCALE_MIN,
+        USE_SOURCE_ROW_MAP=source_row_map is not None,
         num_warps=4,
     )
