@@ -1,0 +1,4 @@
+pr: 24777
+entries:
+  - category: bugfix
+    text: Qwen4 sparse attention now reports which GBSA binding failed to load during initialization and preserves the underlying error.
