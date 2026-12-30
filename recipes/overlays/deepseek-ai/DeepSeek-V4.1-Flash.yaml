@@ -42,6 +42,7 @@ strategy_hardware:
     npu: unsupported
   single_node_tep:
     npu: unsupported
+    ascend_910b: supported
   single_node_dep:
     npu: unsupported
     ascend_910c: supported
@@ -191,6 +192,9 @@ variants:
       VLLM_USE_V2_MODEL_RUNNER: '1'
     hardware_overrides:
       ascend_910b:
+        # The full checkpoint includes CPU-resident Engram tables. Use the
+        # tested 8 x 64 GB node budget for the 1214 A2 fit check only.
+        vram_minimum_gb: 512
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_ipc: host
         docker_volumes: [/etc/hccn.conf]
@@ -338,6 +342,49 @@ presets:
       This example uses two Atlas 800I A2 servers in a colocated deployment.
       The deployment runs two DP ranks with TP8 (DP2 × TP8), one DP rank per
       server, so each DP rank uses all 8 logical devices on its server.
+  ascend_a2_1214_single_node:
+    label: W4A8 1214 TP8 + EP
+    hardware: ascend_910b
+    strategy: single_node_tep
+    default: true
+    variants: [ascend_w4a8_1214]
+    description: Serve the 1214 checkpoint on one Atlas 800I A2 with eight 64 GB NPUs and Engram tables in host memory.
+    select:
+      frontend: python
+      kv_offload: 'off'
+      features: *colocated_features
+    args:
+      - '--port'
+      - '8000'
+      - '--data-parallel-size'
+      - '1'
+      - '--max-num-batched-tokens'
+      - '4096'
+      - '--max-num-seqs'
+      - '32'
+      - '--gpu-memory-utilization'
+      - '0.9'
+      - '--enable-prefix-caching'
+      - '--enable-prompt-tokens-details'
+      - '--compilation-config'
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - '--additional-config'
+      - '{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":false,"enable_static_kernel":false}}'
+    json_args:
+      '--engram-config':
+        dp_shared_memory: false
+      '--speculative-config':
+        enforce_eager: true
+    remove_args: ['--seed']
+    remove_env: [HCCL_CONNECT_TIMEOUT, HCCL_INTRA_ROCE_ENABLE, NCCL_SOCKET_IFNAME]
+    env:
+      ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
+      VLLM_ENGINE_READY_TIMEOUT_S: '3600'
+    runbook: >-
+      Select W4A8 1214 and single-node TP + EP. Keep Engram CPU offload enabled.
+      The tested host used eight 64 GB Ascend 910B4-1 NPUs, a 768 GiB container
+      memory limit and unlimited memlock. Check /health on port 8000 before
+      sending requests to dsv41.
   ascend_a3_w4a8_colocated:
     label: DP4 × TP4
     hardware: ascend_910c
@@ -1892,7 +1939,8 @@ guide_sections:
     or [1214 MXFP](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
     on 950DT. The W4A8 and 1214 W4A8 commands and KV budgets are specific to those weights.
 
-    - **Colocated** uses two eight-device A2 hosts, one sixteen-device A3
+    - **Colocated** uses one eight-device A2 host with Engram CPU offload
+      (W4A8 1214 only), two eight-device A2 hosts, one sixteen-device A3
       host or one eight-device 950DT host. Send requests for `dsv41` to
       port 8900 on A3 and 8000 on A2 or 950DT.
     - **Direct PD** uses separate Prefill and Decode servers. Set the node addresses,
