@@ -11,6 +11,8 @@ import torch
 from vllm.compilation import breakable_cudagraph
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu import cudagraph_utils
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import TargetDependentARSpeculator
 
 from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.compilation import breakable_aclgraph
@@ -48,6 +50,37 @@ def _graph_config(pcp_size: int = 1) -> SimpleNamespace:
 
 def _query_shape(query_len):
     return {"decode_query_lens": {query_len: 8}}
+
+
+@pytest.mark.parametrize("case", ["shared", "no_pcp", "dflash", "no_graphs"])
+def test_target_capture_orders_pcp_input_reuse(case):
+    manager = aclgraph_utils.ModelAclGraphManager.__new__(aclgraph_utils.ModelAclGraphManager)
+    manager.capture_stream = None
+    capture_stream = object()
+    pcp_manager = None if case == "no_pcp" else object()
+    if case == "dflash":
+        speculator = MagicMock(spec=DFlashSpeculator)
+    else:
+        speculator = MagicMock(spec=TargetDependentARSpeculator)
+        speculator.prefill_cudagraph_manager = MagicMock(spec=SpeculatorCudaGraphManager)
+        speculator.prefill_cudagraph_manager.needs_capture.return_value = case != "no_graphs"
+    manager.model_runner = SimpleNamespace(speculator=speculator)
+
+    def capture(*args, **kwargs):
+        manager.capture_stream = capture_stream
+
+    with (
+        patch.object(aclgraph_utils.ModelCudaGraphManager, "capture", side_effect=capture),
+        patch.object(aclgraph_utils, "communicator_switch", return_value=nullcontext()),
+        patch.object(torch, "npu", create=True) as npu,
+    ):
+        manager.capture(torch.nn.Identity(), SimpleNamespace(), None, None, None, [], None, pcp_manager=pcp_manager)
+
+    wait_stream = npu.current_stream.return_value.wait_stream
+    if case == "shared":
+        wait_stream.assert_called_once_with(capture_stream)
+    else:
+        wait_stream.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -214,6 +247,7 @@ def test_init_draft_decode_graph():
     assert manager.is_draft_model_prefill is False
 
 
+@pytest.mark.parametrize("enable_lora", [False, True])
 @pytest.mark.parametrize(
     ("is_prefill", "query_len", "request_sizes", "draft_quant_type", "full_tokens"),
     [
@@ -225,9 +259,13 @@ def test_init_draft_decode_graph():
     ],
 )
 def test_a5_draft_full_graph_uses_descriptor_tokens(
-    monkeypatch, is_prefill, query_len, request_sizes, draft_quant_type, full_tokens
+    monkeypatch, is_prefill, query_len, request_sizes, draft_quant_type, full_tokens, enable_lora
 ):
     config = _graph_config()
+    if enable_lora:
+        config.lora_config = SimpleNamespace()
+        # All FULL descriptors can use AllGather, including mixed-quantization drafts.
+        full_tokens = {size * query_len for size in request_sizes}
     config.parallel_config.enable_expert_parallel = True
     config.parallel_config.tensor_parallel_size = 1
     config.parallel_config.world_size_across_dp = 8
@@ -273,6 +311,41 @@ def test_a5_draft_full_graph_uses_descriptor_tokens(
         desc = manager.dispatch(reqs, tokens, uniform_token_count=query_len, num_active_loras=0)
         assert desc.cg_mode == (CUDAGraphMode.FULL if tokens in full_tokens else CUDAGraphMode.NONE)
         assert (desc.num_reqs, desc.num_tokens) == (reqs, tokens)
+
+
+def test_fused_decode_capture_and_replay_delegate_to_upstream():
+    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.speculator = SimpleNamespace(
+        supports_decode_metadata_update=True,
+        speculative_config=SimpleNamespace(uses_dynamic_speculative_decoding=lambda: True),
+        draft_graph_replay_metadata=None,
+    )
+    manager.is_draft_model_prefill = False
+    args = tuple(object() for _ in range(6))
+    with (
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.communicator_switch",
+            return_value=nullcontext(),
+        ),
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.model_capture_wrapper",
+            return_value=nullcontext(),
+        ),
+        patch.object(SpeculatorCudaGraphManager, "capture", autospec=True) as capture,
+    ):
+        manager.capture(*args)
+    capture.assert_called_once_with(
+        manager,
+        *args,
+        progress_bar_desc="Capturing CUDA graphs",
+        specialize_spec_tokens=True,
+    )
+    manager.update_stream = None
+    desc = MagicMock()
+    with patch.object(SpeculatorCudaGraphManager, "run_fullgraph", autospec=True, return_value="result") as replay:
+        assert manager.run_fullgraph(desc) == "result"
+    replay.assert_called_once_with(manager, desc)
+    assert manager.speculator.draft_graph_replay_metadata is None
 
 
 @pytest.mark.parametrize("warmup", [False, True])
@@ -346,7 +419,7 @@ def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup, veri
 def test_capture_draft_decode_prepares_inputs_and_runs_forward():
     """Verify draft decode capture prepares inputs and invokes the forward path."""
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
-    manager.speculator = SimpleNamespace(num_speculative_steps=3)
+    manager.speculator = SimpleNamespace(num_speculative_steps=3, supports_decode_metadata_update=False)
     manager.is_draft_model_prefill = False
     manager.max_num_reqs = 3
     # vLLM #53934 turned `dp_size` into a read-only property backed by
@@ -427,7 +500,7 @@ def test_updatable_graph_replay_uses_param_source(use_dcp, architecture, is_pref
     resolved_tasks = object()
     graph.resolve_tasks.return_value = resolved_tasks
     manager.graphs = {desc: graph}
-    steps = [{"draft": object()} for _ in range(1 if is_prefill else 2)]
+    metadata = {"draft": object()}
     source = object()
     manager.speculator = SimpleNamespace(
         use_dcp=use_dcp,
@@ -451,9 +524,9 @@ def test_updatable_graph_replay_uses_param_source(use_dcp, architecture, is_pref
             return_value="result",
         ) as parent_replay,
     ):
-        result = manager._updatable_graph_replay(desc, steps)
+        result = manager._updatable_graph_replay(desc, metadata)
 
-    manager.speculator.build_param_source.assert_called_once_with(2, steps[0], is_prefill, num_tokens=desc.num_tokens)
+    manager.speculator.build_param_source.assert_called_once_with(2, metadata, is_prefill, num_tokens=desc.num_tokens)
     assert result == "result"
     graph.resolve_tasks.assert_called_once_with(source)
     manager.update_stream.wait_stream.assert_called_once_with(current_stream)
@@ -498,3 +571,30 @@ def test_multi_module_param_source_keeps_fia_parameters():
     assert isinstance(source, SharedSource)
     assert source.params is params
     speculator.build_fia_params.assert_called_once_with(2, metadata, False, num_tokens=4)
+
+
+@pytest.mark.parametrize("has_tasks,has_metadata", [(True, True), (True, False), (False, False)])
+def test_full_replay_requires_cached_metadata_only_for_host_tasks(has_tasks, has_metadata):
+    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.is_draft_model_prefill = False
+    metadata = {"draft": object()} if has_metadata else None
+    manager.speculator = SimpleNamespace(supports_decode_metadata_update=False, draft_graph_replay_metadata=metadata)
+    desc = object()
+    manager.graphs = {desc: SimpleNamespace(tasks=[object()] if has_tasks else [])}
+    with (
+        patch.object(manager, "_updatable_graph_replay", return_value="updated") as update,
+        patch.object(SpeculatorCudaGraphManager, "run_fullgraph", return_value="plain") as parent,
+    ):
+        if has_tasks and not has_metadata:
+            with pytest.raises(AssertionError, match="requires attention metadata"):
+                manager.run_fullgraph(desc)
+            parent.assert_not_called()
+            update.assert_not_called()
+        elif has_tasks:
+            assert manager.run_fullgraph(desc) == "updated"
+            update.assert_called_once_with(desc, metadata)
+            parent.assert_not_called()
+        else:
+            assert manager.run_fullgraph(desc) == "plain"
+            parent.assert_called_once_with(desc)
+            update.assert_not_called()

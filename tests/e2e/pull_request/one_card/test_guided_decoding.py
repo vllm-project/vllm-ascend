@@ -36,26 +36,37 @@ REGEX_COMPILATION_TIMEOUT_ENV = {"VLLM_REGEX_COMPILATION_TIMEOUT_S": "30"}
 
 @pytest.fixture(scope="module")
 def sample_json_schema():
+    # Bound array/string sizes so small models (Qwen3-0.6B) under greedy
+    # decoding with compact separators=(",", ":") cannot loop on repeated
+    # items until max_tokens and emit truncated JSON.
     return {
         "type": "object",
         "properties": {
-            "name": {"type": "string"},
-            "age": {"type": "integer"},
-            "skills": {"type": "array", "items": {"type": "string", "maxLength": 10}, "minItems": 3},
+            "name": {"type": "string", "maxLength": 20},
+            "age": {"type": "integer", "minimum": 0, "maximum": 120},
+            "skills": {
+                "type": "array",
+                "items": {"type": "string", "maxLength": 10},
+                "minItems": 3,
+                "maxItems": 5,
+            },
             "work_history": {
                 "type": "array",
                 "items": {
                     "type": "object",
                     "properties": {
-                        "company": {"type": "string"},
-                        "duration": {"type": "number"},
-                        "position": {"type": "string"},
+                        "company": {"type": "string", "maxLength": 20},
+                        "duration": {"type": "number", "minimum": 0, "maximum": 100},
+                        "position": {"type": "string", "maxLength": 20},
                     },
                     "required": ["company", "position"],
+                    "additionalProperties": False,
                 },
+                "maxItems": 3,
             },
         },
         "required": ["name", "age", "skills", "work_history"],
+        "additionalProperties": False,
     }
 
 

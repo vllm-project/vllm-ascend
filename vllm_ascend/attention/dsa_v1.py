@@ -63,7 +63,7 @@ from vllm_ascend.models.deepseek_v4.grouped_wo_a import grouped_wo_a_projection
 from vllm_ascend.models.deepseek_v4.indexer import AscendIndexerMetadata, IndexerOverlapPlan
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
-from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa
+from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_dspark_rope_views, get_full_cos_and_sin_dsa
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.methods.kv_cache.turboquant import is_turboquant
 from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQuantLatent
@@ -302,8 +302,7 @@ class AscendDSABackend(AttentionBackend):
 
     @staticmethod
     def get_builder_cls():
-        use_pcp = is_pcp_enabled()
-        if use_pcp:
+        if is_pcp_enabled():
             from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSAPCPMetadataBuilder
 
             return AscendDSAPCPMetadataBuilder
@@ -349,8 +348,7 @@ class AscendDSABackend(AttentionBackend):
 
     @staticmethod
     def get_impl_cls() -> type[AttentionImplBase[Any]]:
-        use_pcp = is_pcp_enabled()
-        if use_pcp:
+        if is_pcp_enabled():
             from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSAPCPImpl
 
             return AscendDSAPCPImpl
@@ -504,6 +502,11 @@ class AscendDSAReqMetadata:
     ori_win_right: int | None = None
     dspark_swa_indices: torch.Tensor | None = None
     vision_swa_indices: torch.Tensor | None = None
+    # Only the group that staged the shared RoPE refreshes it during replay.
+    rope_positions: torch.Tensor | None = None
+    raw_slot_mapping: torch.Tensor | None = None
+    max_seqlen_q: int = 1
+    reuses_sas_output: bool = False
 
 
 @dataclass
@@ -745,12 +748,16 @@ def build_vision_bidirectional_swa_indices(
                 ),
                 start_positions,
             )
+            # A chunk boundary (chunked prefill or a prefix-cache hit) can
+            # fall inside this span. Positions after the last token written
+            # by this step are not in the KV cache yet, so never expose them.
+            span_end_in_chunk = torch.minimum(
+                end_positions.new_full((), span_end),
+                (seq_lens[req_idx] - 1).to(end_positions.dtype),
+            )
             end_positions = torch.where(
                 in_span,
-                torch.maximum(
-                    end_positions,
-                    end_positions.new_full((), span_end),
-                ),
+                torch.maximum(end_positions, span_end_in_chunk),
                 end_positions,
             )
 
@@ -814,7 +821,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         _TRITON_Q_RMS_KERNEL.register_warmup(vllm_config)
         self.device = device
         self._sas_variant_buffers: dict = {}
-        # DSpark target and draft builders must not overwrite module-global RoPE.
+        # Keep target RoPE at builder-owned addresses when DSpark is enabled.
         self._step_rope_buffers: dict = {}
         self.logical_block_size = kv_cache_spec.block_size
         self.storage_block_size = kv_cache_spec.num_states
@@ -842,8 +849,10 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.slot_mapping_shape = (
             (max_num_batched_tokens, 2) if kv_plan.requires_block_offset_slots else (max_num_batched_tokens,)
         )
-        if self.speculative_config:
-            spec_token_num = self.speculative_config.num_speculative_tokens
+        spec = self.speculative_config
+        # Draft graphs can still run when the target skips verification.
+        spec_token_num = spec.speculator_config.num_scheduled_spec_tokens if spec is not None else 0
+        if spec_token_num:
             self.spec_slot_mapping = [
                 torch.zeros(self.slot_mapping_shape, dtype=torch.int32, device=self.device)
                 for _ in range(spec_token_num)
@@ -864,7 +873,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             )
             max_dspark_rows = max(
                 scheduler_config.max_num_batched_tokens,
-                scheduler_config.max_num_seqs * (self.speculative_config.num_speculative_tokens + 1),
+                scheduler_config.max_num_seqs * (spec_token_num + 1),
             )
             self.dspark_swa_indices_buffer = torch.zeros(
                 (max_dspark_rows, 1, _dspark_index_width),
@@ -892,6 +901,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         if not layer_names:
             raise ValueError("DSV4 compressor metadata builder requires at least one layer name")
         self.layer_names = list(layer_names)
+        self._uses_dspark_rope = self._check_dspark_rope()
         # vLLM assigns the builder result to every layer in an attention group.
         self.cache_group_key = layer_names[0]
         self.hadamard = None
@@ -1070,32 +1080,86 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
     def _build_sas_metadata(
         self,
         metadata_cache: dict,
-        layer_name: str,
-        query_start_loc: torch.Tensor,
-        seq_lens: torch.Tensor,
+        req: AscendDSAReqMetadata,
         max_seqlen_q: int | torch.Tensor,
         max_seqlen_kv: int | torch.Tensor,
         cu_seqlens_ori_kv: torch.Tensor | None,
-        cu_seqlens_cmp_kv: torch.Tensor | None,
-        ori_win_left: int,
-        ori_win_right: int,
-        dspark_swa: bool,
     ) -> torch.Tensor:
-        """Compatibility entry for generic and drafting metadata consumers."""
-        return AscendDSAAttentionMetadataBuilder._build_sas_metadata(
-            self,
-            metadata_cache=metadata_cache,
-            layer_name=layer_name,
-            query_start_loc=query_start_loc,
-            seq_lens=seq_lens,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_kv=max_seqlen_kv,
-            cu_seqlens_ori_kv=cu_seqlens_ori_kv,
-            cu_seqlens_cmp_kv=cu_seqlens_cmp_kv,
-            ori_win_left=ori_win_left,
-            ori_win_right=ori_win_right,
-            dspark_swa=dspark_swa,
-        )
+        # DSpark widens the SWA window to include the whole draft block.
+        # Metadata and execution must use the same window so split-G cores
+        # agree on the number of KV iterations and synchronization events.
+        # These values change attention semantics even for the same ratio.
+        layer_name = f"c{self.compressor_ratio}"
+        ori_win_left, ori_win_right = req.ori_win_left, req.ori_win_right
+        dspark_swa = req.dspark_swa_indices is not None
+        key = ("sas", layer_name, ori_win_left, ori_win_right, dspark_swa)
+        use_specialized_metadata = self._use_specialized_metadata()
+        output_key = ("sas_output", key)
+        if use_specialized_metadata and output_key in metadata_cache:
+            # The group that populated this output also refreshes it on replay.
+            req.reuses_sas_output = True
+            return metadata_cache[output_key]
+        sas_metadata = metadata_cache.get(key)
+        if sas_metadata is None:
+            tp_size = get_tensor_model_parallel_world_size()
+            n_local_heads = self.model_config.hf_config.num_attention_heads // tp_size
+            index_topk = self.model_config.hf_config.index_topk
+            cmp_ratio = (
+                _dsa_swa_only_cmp_ratio(self.compressor_ratio, self.vllm_config)
+                if self.compressor_ratio <= 1
+                else 4
+                if self.compressor_ratio == 4
+                else 128
+            )
+            kv_plan = get_dsa_attn_kv_plan(self.vllm_config, self.compressor_ratio)
+            metadata_op = kv_plan.get_dsa_sparse_attn_metadata_op()
+            metadata_kwargs = kv_plan.get_dsa_sparse_attn_metadata_kwargs(self.seqused_q.device)
+            # Explicit DSpark indices give every query in a draft block the
+            # same visible KV set. Plan it as non-causal attention over that
+            # set, including when a short context crosses an S2 tile boundary.
+            query_start_loc, seq_lens = req.query_start_loc, req.seq_lens
+            sas_seq_lens = seq_lens
+            if dspark_swa:
+                query_lens = query_start_loc[1:] - query_start_loc[:-1]
+                sas_seq_lens = torch.minimum(seq_lens, query_lens + self.model_config.hf_config.sliding_window)
+            sas_metadata = metadata_op(
+                **metadata_kwargs,
+                num_heads_q=n_local_heads,
+                num_heads_kv=1,
+                head_dim=self.model_config.get_head_size(),
+                cu_seqlens_q=query_start_loc,
+                cu_seqlens_ori_kv=cu_seqlens_ori_kv,
+                cu_seqlens_cmp_kv=req.cu_cmp_seqlen_list,
+                seqused_q=self.seqused_q,
+                seqused_kv=sas_seq_lens,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_kv=max_seqlen_kv,
+                batch_size=len(seq_lens),
+                cmp_topk=index_topk if self.compressor_ratio == 4 else 0,
+                cmp_ratio=cmp_ratio,
+                ori_mask_mode=0 if dspark_swa else 4,
+                cmp_mask_mode=3,  # 3:causal
+                ori_win_left=ori_win_left,
+                ori_win_right=ori_win_right,
+                layout_q="TND",
+                layout_kv=_dsa_layout_kv(self.vllm_config),
+                has_ori_kv=True,
+                has_cmp_kv=self.compressor_ratio > 1,
+            )
+            metadata_cache[key] = sas_metadata
+
+        output_buffer = req.sas_metadata
+        output = self.sas_metadata_buffer if output_buffer is None else output_buffer
+        if use_specialized_metadata and output_buffer is None:
+            # A single builder can encounter both causal and DSpark groups.
+            # Each variant needs its own capture-stable output address.
+            if key not in self._sas_variant_buffers:
+                self._sas_variant_buffers[key] = torch.empty_like(output)
+            output = self._sas_variant_buffers[key]
+        output[: self.sas_metadata_buffer_size] = sas_metadata
+        if use_specialized_metadata:
+            metadata_cache[output_key] = output
+        return output
 
     def _build_qli_metadata(
         self,
@@ -1201,40 +1265,34 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             num_decode_reqs <= self.max_num_reqs_for_dspark()
         )
 
-    def _build_dspark_swa_indices_eager(
-        self, dspark_swa_args: tuple, buffer: torch.Tensor | None = None
+    def _build_dspark_swa_indices(
+        self,
+        block_table: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        seq_lens: torch.Tensor,
+        num_decode_tokens: int,
+        buffer: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Eager (non-device-metadata) DSpark indices build, triton fast path first.
-
-        The eager path has no captured graph to protect, so the triton kernel
-        runs with the plain active-row allocation (no max_num_reqs capacity
-        grid) and falls back to the reference torch chain when the kernel is
-        unavailable or the shape is unsupported. ``buffer`` keeps the
-        stable-address contract of the previous eager call sites.
-        """
-        block_table, num_speculative_tokens, window_size, block_size, query_start_loc, seq_lens, num_decode_tokens = (
-            dspark_swa_args
+        """Build physical slots for the eager batch or the fixed draft graph shape."""
+        assert self.speculative_config is not None
+        args = (
+            block_table,
+            self.speculative_config.num_speculative_tokens,
+            self.model_config.hf_config.sliding_window,
+            self.storage_block_size,
+            query_start_loc,
+            seq_lens,
         )
         if self._dspark_swa_indices_fast_path_eligible(query_start_loc.shape[0] - 1):
             return build_dspark_swa_slot_indices_triton(
-                block_table,
-                num_speculative_tokens,
-                window_size,
-                block_size,
-                query_start_loc,
-                seq_lens,
+                *args,
                 num_decode_tokens=num_decode_tokens,
                 index_width=self._dspark_index_width,
                 indices_output=buffer,
                 num_query_per_req=self.dspark_num_query_per_req(),
             )
         return build_dspark_swa_indices(
-            block_table,
-            num_speculative_tokens,
-            window_size,
-            block_size,
-            query_start_loc,
-            seq_lens,
+            *args,
             num_decode_tokens=num_decode_tokens,
             buffer=buffer,
             num_query_per_req=self.dspark_num_query_per_req(),
@@ -1303,6 +1361,19 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             sin=sin,
         )
 
+    def _check_dspark_rope(self) -> bool:
+        static_ctx = self.vllm_config.compilation_config.static_forward_context
+        if not static_ctx:
+            return False
+        for layer_name in self.layer_names:
+            attn_name = (
+                f"{layer_name.removesuffix('.swa_cache')}.attn" if layer_name.endswith(".swa_cache") else layer_name
+            )
+            layer = static_ctx.get(attn_name)
+            if not getattr(layer, "uses_dspark_rope", False):
+                return False
+        return True
+
     def _prepare_rope(
         self,
         common_attn_metadata: AscendCommonAttentionMetadata,
@@ -1312,20 +1383,27 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
     ) -> None:
         if req.cos is not None:
             return
+        if self._uses_dspark_rope:
+            req.cos, req.sin = get_dspark_rope_views(self.layer_names, common_attn_metadata.num_input_tokens)
+            return
         cache = self.common_ratio_to_sas_metadata
         assert cache is not None
         if "cos" not in cache:
             num_position_tokens = (
                 common_attn_metadata.num_input_tokens if full_graph_mode else common_attn_metadata.num_actual_tokens
             )
-            input_positions = common_attn_metadata.positions[:num_position_tokens].long()
+            positions = common_attn_metadata.positions[:num_position_tokens]
             is_dspark = (
                 self._use_specialized_metadata()
                 and self.speculative_config is not None
                 and self.speculative_config.method == "dspark"
             )
+            if not is_dspark:
+                # SWA-only MTP draft layers share the same RoPE configuration and default group.
+                # Refreshing the first builder's layers updates the runtime buffers for all of them.
+                req.rope_positions = positions
             cos, sin = get_cos_and_sin_dsa(
-                input_positions,
+                positions.long(),
                 use_cache=can_use_rope_cache and self.num_prefills == 0 and not is_dspark,
             )
             if (
@@ -1384,6 +1462,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             )
             metadata_cache["req_preamble"] = preamble
         max_seqlen_q, max_seqlen_kv = preamble
+        req.max_seqlen_q = max_seqlen_q
         return max_seqlen_q, max_seqlen_kv
 
     def _build_start_positions(self, req: AscendDSAReqMetadata) -> torch.Tensor:
@@ -1488,17 +1567,18 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         ori_win_right = 0
         if not common_attn_metadata.causal:
             assert self.speculative_config is not None
+            assert self.num_actual_tokens is not None
             num_query_per_req = self.dspark_num_query_per_req()
-            dspark_swa_args = (
-                self.block_table[:num_reqs],
-                self.speculative_config.num_speculative_tokens,
-                self.model_config.hf_config.sliding_window,
-                self.storage_block_size,
-                query_start_loc,
-                seq_lens,
-                self.num_actual_tokens,
-            )
             if self._device_metadata_enabled and not has_prefill:
+                dspark_swa_args = (
+                    self.block_table[:num_reqs],
+                    self.speculative_config.num_speculative_tokens,
+                    self.model_config.hf_config.sliding_window,
+                    self.storage_block_size,
+                    query_start_loc,
+                    seq_lens,
+                    self.num_actual_tokens,
+                )
                 if self.dspark_swa_indices_buffer is None:
                     raise RuntimeError(
                         "DSpark device metadata buffers must be initialized before building draft attention metadata"
@@ -1515,45 +1595,38 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                 # buffer so the pad-row cleanup ([T_active, T_padded)) fires
                 # and a captured graph never replays stale rows. The kernel
                 # emits physical slot ids, so the sparse (logical-index) draft
-                # path must take the buffer + lambda route below.
+                # path must take the sliced-buffer route below.
+                buffer = self.dspark_swa_indices_buffer
+                dspark_swa_indices = buffer[: self.num_actual_tokens]
                 if self._dspark_swa_indices_fast_path_eligible(num_reqs):
-                    num_actual_tokens = self.num_actual_tokens
                     max_num_reqs = self.max_num_reqs_for_dspark()
-                    buffer = self.dspark_swa_indices_buffer
                     lens_scratch = self.dspark_lens_scratch
-                    window = self.model_config.hf_config.sliding_window
 
-                    def build_dspark_swa_triton():
-                        slots, _ = build_dspark_swa_slot_indices_triton(
-                            dspark_swa_args[0],
-                            dspark_swa_args[1],
-                            window,
-                            dspark_swa_args[3],
-                            dspark_swa_args[4],
-                            dspark_swa_args[5],
-                            num_decode_tokens=num_actual_tokens,
+                    def build_dspark_swa():
+                        build_dspark_swa_slot_indices_triton(
+                            *dspark_swa_args,
                             index_width=self._dspark_index_width,
                             indices_output=buffer,
                             lens_output=lens_scratch,
                             max_num_reqs=max_num_reqs,
                             num_query_per_req=num_query_per_req,
                         )
-                        return slots
-
-                    build_dspark_swa = build_dspark_swa_triton
-                    dspark_swa_indices = buffer[: self.num_actual_tokens]
                 else:
-                    dspark_swa_indices = self.dspark_swa_indices_buffer[: self.num_actual_tokens]
-                    build_dspark_swa = lambda: build_dspark_swa_indices(
-                        *dspark_swa_args,
-                        indices_output=dspark_swa_indices,
-                        num_query_per_req=num_query_per_req,
-                    )
+
+                    def build_dspark_swa():
+                        build_dspark_swa_indices(
+                            *dspark_swa_args,
+                            indices_output=dspark_swa_indices,
+                            num_query_per_req=num_query_per_req,
+                        )
             else:
-                dspark_swa_indices, _ = self._build_dspark_swa_indices_eager(
-                    dspark_swa_args, buffer=self.dspark_swa_indices_buffer
+                dspark_swa_indices, _ = self._build_dspark_swa_indices(
+                    self.block_table[:num_reqs],
+                    query_start_loc,
+                    seq_lens,
+                    self.num_actual_tokens,
+                    self.dspark_swa_indices_buffer,
                 )
-                dspark_swa_indices = dspark_swa_indices[: self.num_actual_tokens]
             ori_win_left += num_query_per_req
 
         cu_seqlens_ori_kv = (
@@ -1700,89 +1773,6 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
     Each concrete builder assembles its own request metadata below.
     """
 
-    def _build_sas_metadata(
-        self,
-        metadata_cache: dict,
-        layer_name: str,
-        query_start_loc: torch.Tensor,
-        seq_lens: torch.Tensor,
-        max_seqlen_q: int | torch.Tensor,
-        max_seqlen_kv: int | torch.Tensor,
-        cu_seqlens_ori_kv: torch.Tensor | None,
-        cu_seqlens_cmp_kv: torch.Tensor | None,
-        ori_win_left: int,
-        ori_win_right: int,
-        dspark_swa: bool,
-    ) -> torch.Tensor:
-        # DSpark widens the SWA window to include the whole draft block.
-        # Metadata and execution must use the same window so split-G cores
-        # agree on the number of KV iterations and synchronization events.
-        # These values change attention semantics even for the same ratio.
-        key = ("sas", layer_name, ori_win_left, ori_win_right, dspark_swa)
-        use_specialized_metadata = self._use_specialized_metadata()
-        output_key = ("sas_output", key)
-        if use_specialized_metadata and output_key in metadata_cache:
-            return metadata_cache[output_key]
-        sas_metadata = metadata_cache.get(key)
-        if sas_metadata is None:
-            tp_size = get_tensor_model_parallel_world_size()
-            n_local_heads = self.model_config.hf_config.num_attention_heads // tp_size
-            index_topk = self.model_config.hf_config.index_topk
-            cmp_ratio = (
-                _dsa_swa_only_cmp_ratio(self.compressor_ratio, self.vllm_config)
-                if self.compressor_ratio <= 1
-                else 4
-                if self.compressor_ratio == 4
-                else 128
-            )
-            kv_plan = get_dsa_attn_kv_plan(self.vllm_config, self.compressor_ratio)
-            metadata_op = kv_plan.get_dsa_sparse_attn_metadata_op()
-            metadata_kwargs = kv_plan.get_dsa_sparse_attn_metadata_kwargs(self.seqused_q.device)
-            # Explicit DSpark indices give every query in a draft block the
-            # same visible KV set. Plan it as non-causal attention over that
-            # set, including when a short context crosses an S2 tile boundary.
-            sas_seq_lens = seq_lens
-            if dspark_swa:
-                query_lens = query_start_loc[1:] - query_start_loc[:-1]
-                sas_seq_lens = torch.minimum(seq_lens, query_lens + self.model_config.hf_config.sliding_window)
-            sas_metadata = metadata_op(
-                **metadata_kwargs,
-                num_heads_q=n_local_heads,
-                num_heads_kv=1,
-                head_dim=self.model_config.get_head_size(),
-                cu_seqlens_q=query_start_loc,
-                cu_seqlens_ori_kv=cu_seqlens_ori_kv,
-                cu_seqlens_cmp_kv=cu_seqlens_cmp_kv,
-                seqused_q=self.seqused_q,
-                seqused_kv=sas_seq_lens,
-                max_seqlen_q=max_seqlen_q,
-                max_seqlen_kv=max_seqlen_kv,
-                batch_size=len(seq_lens),
-                cmp_topk=index_topk if self.compressor_ratio == 4 else 0,
-                cmp_ratio=cmp_ratio,
-                ori_mask_mode=0 if dspark_swa else 4,
-                cmp_mask_mode=3,  # 3:causal
-                ori_win_left=ori_win_left,
-                ori_win_right=ori_win_right,
-                layout_q="TND",
-                layout_kv=_dsa_layout_kv(self.vllm_config),
-                has_ori_kv=True,
-                has_cmp_kv=self.compressor_ratio > 1,
-            )
-            metadata_cache[key] = sas_metadata
-
-        output = self.sas_metadata_buffer
-        if use_specialized_metadata:
-            # A single builder can encounter both causal and DSpark groups.
-            # Each variant needs its own capture-stable output address.
-            if key not in self._sas_variant_buffers:
-                self._sas_variant_buffers[key] = torch.empty_like(output)
-            output = self._sas_variant_buffers[key]
-        output[: self.sas_metadata_buffer_size] = sas_metadata
-        if use_specialized_metadata:
-            metadata_cache[output_key] = output
-        return output
-
     def build_req_metadata(
         self,
         common_attn_metadata: AscendCommonAttentionMetadata,
@@ -1821,7 +1811,6 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
         query_start_loc, seq_lens = req.query_start_loc, req.seq_lens
         max_seqlen_q, max_seqlen_kv = limits
         has_prefill = self.num_prefills > 0
-        layer_name = f"c{self.compressor_ratio}"
         cu_seqlens_ori_kv = None
         cu_seqlens_cmp_kv = None
         dspark_swa_indices = None
@@ -1837,18 +1826,8 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
             # Not gated on the SAS metadata cache: the indices depend on the
             # current step's block table / sequence lengths, so they must be
             # rebuilt whenever a DSpark draft step runs.
-            assert self.speculative_config is not None
-            dspark_swa_indices, _ = self._build_dspark_swa_indices_eager(
-                (
-                    self.block_table[: self.num_decodes],
-                    self.speculative_config.num_speculative_tokens,
-                    self.model_config.hf_config.sliding_window,
-                    self.storage_block_size,
-                    query_start_loc[: self.num_decodes + 1],
-                    self.seq_lens[: self.num_decodes],
-                    self.num_decode_tokens,
-                ),
-                buffer=self.dspark_swa_indices_buffer,
+            dspark_swa_indices, _ = self._build_dspark_swa_indices(
+                req.block_table, query_start_loc, seq_lens, self.num_decode_tokens, self.dspark_swa_indices_buffer
             )
             ori_win_left += self.dspark_num_query_per_req()
         # Text-only requests and lightweight metadata fixtures do not carry
@@ -1892,20 +1871,17 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
             cu_seqlens_cmp_kv = DeviceOperator.get_dsa_decode_cu_seqlens_cmp_kv(self.cu_seqlens_cmp_kv)
         elif has_prefill:
             cu_seqlens_ori_kv = query_start_loc
+        req.cu_cmp_seqlen_list = cu_seqlens_cmp_kv
+        req.ori_win_left, req.ori_win_right = ori_win_left, ori_win_right
+        req.dspark_swa_indices = dspark_swa_indices
 
         def build_sas_metadata() -> torch.Tensor:
             return self._build_sas_metadata(
                 metadata_cache=metadata_cache,
-                layer_name=layer_name,
-                query_start_loc=query_start_loc,
-                seq_lens=seq_lens,
+                req=req,
                 max_seqlen_q=max_seqlen_q,
                 max_seqlen_kv=max_seqlen_kv,
                 cu_seqlens_ori_kv=cu_seqlens_ori_kv,
-                cu_seqlens_cmp_kv=cu_seqlens_cmp_kv,
-                ori_win_left=ori_win_left,
-                ori_win_right=ori_win_right,
-                dspark_swa=dspark_swa_indices is not None,
             )
 
         if self._device_metadata_enabled:
@@ -1915,9 +1891,6 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
             req.sas_metadata = self.sas_metadata_buffer
         else:
             req.sas_metadata = build_sas_metadata()
-        req.cu_cmp_seqlen_list = cu_seqlens_cmp_kv
-        req.ori_win_left, req.ori_win_right = ori_win_left, ori_win_right
-        req.dspark_swa_indices = dspark_swa_indices
         req.vision_swa_indices = vision_swa_indices
 
     def _build_compressed_cache(
@@ -1960,6 +1933,54 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
 class AscendDSASWAMetadataBuilder(AscendDSAAttentionMetadataBuilder):
     """SWA: SAS queries and uncompressed KV writes at raw-token slots."""
 
+    supports_draft_decode_metadata_update = True
+
+    def update_draft_decode_metadata(self, metadata: AscendDSAMetadata) -> None:
+        """Refresh native SWA inputs inside the draft graph.
+
+        MTP and DSpark drafts use only SWA layers. Compressed draft layers
+        would also need in-place updates to compressor metadata and, where
+        applicable, indexer metadata.
+        """
+        assert metadata.num_prefills == 0
+        if metadata.num_decode_tokens == 0:
+            return
+        req = _require_req_metadata(metadata)
+        assert req.raw_slot_mapping is not None
+        assert req.slot_mapping is not None
+        assert req.sas_metadata is not None
+
+        dspark_swa = req.dspark_swa_indices is not None
+        if req.rope_positions is not None:
+            get_cos_and_sin_dsa(req.rope_positions.long(), use_cache=True, layer_names=self.layer_names)
+
+        if dspark_swa:
+            self._build_dspark_swa_indices(
+                req.block_table, req.query_start_loc, req.seq_lens, metadata.num_decode_tokens, req.dspark_swa_indices
+            )
+
+        formatted_slots = get_dsa_attn_kv_plan(self.vllm_config).format_dsa_slot_mapping(
+            req.raw_slot_mapping, self.storage_block_size
+        )
+        req.slot_mapping.copy_(formatted_slots[: req.slot_mapping.shape[0]])
+
+        if req.reuses_sas_output:
+            return
+
+        # A fresh cache emits length and tiling kernels for every captured
+        # substep rather than reusing build()'s result for the dummy batch.
+        cache: dict = {}
+        cu_seqlens_ori_kv = DeviceOperator.get_dsa_decode_cu_seqlens_ori_kv(
+            cache, "cu_seqlens_ori_kv", req.seq_lens, req.seq_lens.shape[0], self._zero_i32, self.cu_seqlens_ori_kv
+        )
+        self._build_sas_metadata(
+            metadata_cache=cache,
+            req=req,
+            max_seqlen_q=req.max_seqlen_q,
+            max_seqlen_kv=self.model_config.max_model_len,
+            cu_seqlens_ori_kv=cu_seqlens_ori_kv,
+        )
+
     def build_req_metadata(
         self,
         common_attn_metadata: AscendCommonAttentionMetadata,
@@ -1993,9 +2014,10 @@ class AscendDSASWAMetadataBuilder(AscendDSAAttentionMetadataBuilder):
     ) -> None:
         # Only SWA writes use the common metadata's raw-token slots.
         num_input_tokens = common.num_input_tokens
+        req.raw_slot_mapping = common.slot_mapping[:num_input_tokens]
         if formatted_slot_mapping is None:
             formatted_slot_mapping = get_dsa_attn_kv_plan(self.vllm_config).format_dsa_slot_mapping(
-                common.slot_mapping[:num_input_tokens], self.storage_block_size
+                req.raw_slot_mapping, self.storage_block_size
             )
         self.slot_mapping[:num_input_tokens].copy_(formatted_slot_mapping[:num_input_tokens])
         req.num_compressed_tokens = self.num_actual_tokens

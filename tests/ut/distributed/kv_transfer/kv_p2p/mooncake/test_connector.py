@@ -68,7 +68,7 @@ def test_loaded_group_ids_returns_transfer_groups() -> None:
 
 
 def test_required_layout_is_hnd_for_regular_attention_and_none_for_mla() -> None:
-    config = SimpleNamespace(model_config=SimpleNamespace(use_mla=False))
+    config = SimpleNamespace(model_config=SimpleNamespace(use_mla=False), kv_transfer_config=None)
     assert MooncakeBaseConnector.get_required_kvcache_layout(config) == "HND"  # type: ignore[arg-type]
 
     config.model_config.use_mla = True
@@ -76,6 +76,30 @@ def test_required_layout_is_hnd_for_regular_attention_and_none_for_mla() -> None
 
     config.model_config = None
     assert MooncakeBaseConnector.get_required_kvcache_layout(config) is None  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "local_tp,prefill_tp,decode_tp,expected",
+    [
+        (1, 1, 1, None),
+        (1, 1, 2, "HND"),
+        (1, 2, 1, "HND"),
+        (2, 2, 2, "HND"),
+        (1, None, None, "HND"),
+    ],
+)
+def test_required_layout_keeps_backend_default_only_for_declared_tp1_peers(local_tp, prefill_tp, decode_tp, expected):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(use_mla=False),
+        parallel_config=SimpleNamespace(tensor_parallel_size=local_tp),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector_extra_config={
+                "prefill": {"tp_size": prefill_tp},
+                "decode": {"tp_size": decode_tp},
+            }
+        ),
+    )
+    assert MooncakeBaseConnector.get_required_kvcache_layout(config) == expected
 
 
 def test_facade_delegates_scheduler_methods() -> None:
@@ -194,7 +218,8 @@ def test_memfabric_without_hisparse_uses_ordinary_pull(kv_role, connector_cls):
         memfabric_worker.assert_not_called()
 
 
-def test_multi_connector_uses_public_stats_key_for_hisparse(monkeypatch):
+@pytest.mark.parametrize("layerwise", [False, True], ids=["pull", "push"])
+def test_multi_connector_uses_public_stats_key_for_hisparse(monkeypatch, layerwise):
     monkeypatch.setattr(KVConnectorFactory, "_registry", {})
     register_connector()
     monkeypatch.setitem(KVConnectorFactory._registry, "HiSparseConnector", lambda: MooncakeBaseConnector)
@@ -215,7 +240,7 @@ def test_multi_connector_uses_public_stats_key_for_hisparse(monkeypatch):
                     {
                         "kv_connector": "MooncakeConnectorV2",
                         "kv_role": "kv_consumer",
-                        "kv_connector_extra_config": {"transfer_backend": "memfabric"},
+                        "kv_connector_extra_config": {"transfer_backend": "memfabric", "use_layerwise": layerwise},
                     },
                     {
                         "kv_connector": "MooncakeConnectorV2",
@@ -228,11 +253,12 @@ def test_multi_connector_uses_public_stats_key_for_hisparse(monkeypatch):
     )
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa import connector as compatible
 
+    pd_cls = hisparse_pd._HiSparseMooncakePushConnector if layerwise else hisparse_pd._HiSparseMooncakePullConnector
     children = AscendMultiConnector._get_connector_classes_and_configs(config)  # type: ignore[arg-type]
     assert [connector_cls for connector_cls, _ in children] == [
         MooncakeBaseConnector,
         compatible.MooncakeSFACompatibleConnector,
-        hisparse_pd._HiSparseMooncakePullConnector,
+        pd_cls,
         MooncakePushConnector,
     ]
     config_without_hisparse = SimpleNamespace(
@@ -248,21 +274,22 @@ def test_multi_connector_uses_public_stats_key_for_hisparse(monkeypatch):
     children_without_hisparse = AscendMultiConnector._get_connector_classes_and_configs(config_without_hisparse)  # type: ignore[arg-type]
     assert [connector_cls for connector_cls, _ in children_without_hisparse] == [
         compatible.MooncakeSFACompatibleConnector,
-        MooncakePullConnector,
+        MooncakePushConnector if layerwise else MooncakePullConnector,
         MooncakePushConnector,
     ]
 
     selected_cls, child_config = children[2]
-    cache = MagicMock(hisparse_host_num_blocks=None)
-    with (
-        patch.object(MooncakeBaseConnector, "__init__", return_value=None),
-        pytest.raises(ValueError, match="requires HiSparse Host Source"),
-    ):
-        selected_cls(child_config, KVConnectorRole.WORKER, cache)
+    if not layerwise:
+        cache = MagicMock(hisparse_host_num_blocks=None)
+        with (
+            patch.object(MooncakeBaseConnector, "__init__", return_value=None),
+            pytest.raises(ValueError, match="requires HiSparse Host Source"),
+        ):
+            selected_cls(child_config, KVConnectorRole.WORKER, cache)
 
     transfer_stats = MooncakeKVConnectorStats()
     transfer_stats.record_transfer(0.012, 1024)
-    child = object.__new__(hisparse_pd._HiSparseMooncakePullConnector)
+    child = object.__new__(pd_cls)
     child.connector_worker = MagicMock()
     child.connector_worker.get_kv_connector_stats.return_value = transfer_stats
     multi = object.__new__(AscendMultiConnector)
@@ -278,7 +305,7 @@ def test_multi_connector_uses_public_stats_key_for_hisparse(monkeypatch):
     recorder = MagicMock()
     with (
         patch.object(MooncakeBaseConnector, "build_prom_metrics", return_value=None),
-        patch.object(hisparse_pd._HiSparseMooncakePullConnector, "build_prom_metrics", return_value=recorder),
+        patch.object(pd_cls, "build_prom_metrics", return_value=recorder),
     ):
         metrics = AscendMultiConnector.build_prom_metrics(
             config,  # type: ignore[arg-type]

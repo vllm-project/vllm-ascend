@@ -19,6 +19,7 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu as cpu_npu_mod
 import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu as npu_mod
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture
@@ -54,6 +55,7 @@ def test_registers_real_mmap_ranges_without_copy(pin_ops, slot_only):
         rank=2,
         kv_bytes_per_chunk=4 * page_size,
         cpu_page_size=page_size,
+        **({} if vllm_version_is("0.36.0") else {"unlink_owner": False}),
     )
     worker = _worker(region)
     use_slots = slot_only and hasattr(region, "iter_worker_slot_ranges")
@@ -163,7 +165,7 @@ def test_partial_registration_rolls_back_in_reverse_order(pin_ops, failure_index
 
 @pytest.mark.parametrize("failure", ["synchronize", "unregister"])
 def test_shutdown_retains_mapping_until_unpin_can_succeed(pin_ops, failure):
-    region = SimpleNamespace(base_tensor=torch.empty(8, dtype=torch.int8), cleanup=Mock())
+    region = SimpleNamespace(base_tensor=torch.empty(8, dtype=torch.int8), cleanup=Mock(), _created_for_peers=False)
     worker = _worker(region)
     worker._store_handler = SimpleNamespace(shutdown=Mock())
     worker._load_handler = SimpleNamespace(shutdown=Mock())
@@ -190,6 +192,7 @@ def test_worker_constructor_and_shutdown_release_in_order(monkeypatch, pin_ops, 
         base_tensor=torch.empty(8, dtype=torch.int8),
         create_next_worker_view=lambda size: torch.empty((2, size), dtype=torch.int8),
         cleanup=lambda: events.append("cleanup"),
+        _created_for_peers=False,
     )
     pin_ops.register_pinned_host_mmap.side_effect = lambda tensor: events.append("pin")
     pin_ops.unregister_pinned_host_mmap.side_effect = lambda tensor: events.append("unpin")
@@ -218,7 +221,7 @@ def test_worker_constructor_and_shutdown_release_in_order(monkeypatch, pin_ops, 
     else:
         worker = cpu_npu_mod.NPUOffloadingWorker(**kwargs)
         worker.shutdown()
-        assert events == pin_events + ["handler", "handler"] + unpin_events + ["cleanup"]
+        assert events == pin_events + ["handler", "handler", "handler"] + unpin_events + ["cleanup"]
 
 
 @pytest.mark.parametrize("replicated", [False, True])
@@ -257,18 +260,20 @@ def test_tiering_chooses_pinning_scope_from_layout(monkeypatch, replicated, extr
     assert kwargs["mmap_region"] is region
 
 
-@pytest.mark.parametrize("direction", ["store", "load"])
+@pytest.mark.parametrize("direction", ["store", "load", "expedited_load"])
 def test_handler_shutdown_failure_still_unpins_and_closes_mapping(pin_ops, direction):
-    region = SimpleNamespace(base_tensor=torch.empty(8, dtype=torch.int8), cleanup=Mock())
+    region = SimpleNamespace(base_tensor=torch.empty(8, dtype=torch.int8), cleanup=Mock(), _created_for_peers=False)
     worker = _worker(region)
     worker._store_handler = SimpleNamespace(shutdown=Mock())
     worker._load_handler = SimpleNamespace(shutdown=Mock())
+    worker._expedited_load_handler = SimpleNamespace(shutdown=Mock())
     worker._pin_shared_region(True, False)
     getattr(worker, f"_{direction}_handler").shutdown.side_effect = RuntimeError("handler shutdown")
     with pytest.raises(RuntimeError, match="handler shutdown"):
         worker.shutdown()
     worker._store_handler.shutdown.assert_called_once()
     worker._load_handler.shutdown.assert_called_once()
+    worker._expedited_load_handler.shutdown.assert_called_once()
     pin_ops.unregister_pinned_host_mmap.assert_called_once()
     region.cleanup.assert_called_once()
     assert not worker._pinned_tensors
@@ -292,6 +297,29 @@ def test_unpin_retry_does_not_unregister_released_ranges_twice(pin_ops):
     worker._unpin_shared_region()
     assert [c.args[0].data_ptr() for c in pin_ops.unregister_pinned_host_mmap.call_args_list] == pointers[1::-1]
     assert not worker._mmap_pinned
+
+
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="vLLM #53073 introduced generation-aware region cleanup")
+def test_worker_cleanup_preserves_replacement_region():
+    page_size = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    region = SharedOffloadRegion(
+        engine_id=f"pin-replace-ut-{uuid4().hex}",
+        num_chunks=1,
+        rank=0,
+        kv_bytes_per_chunk=page_size,
+        cpu_page_size=page_size,
+        unlink_owner=False,
+    )
+    path = Path(region.mmap_path)
+    try:
+        path.unlink()
+        path.write_bytes(b"replacement")
+        cpu_npu_mod._unlink_created_region_files(region)
+        region.cleanup()
+        assert path.read_bytes() == b"replacement"
+    finally:
+        region.cleanup()
+        path.unlink(missing_ok=True)
 
 
 @pytest.mark.parametrize("construction_failure", ["registration", "handler"])
@@ -350,6 +378,7 @@ def test_failed_constructor_keeps_registered_mapping_alive(monkeypatch, pin_ops,
             rank=0,
             kv_bytes_per_chunk=2 * page_size,
             cpu_page_size=page_size,
+            **({} if vllm_version_is("0.36.0") else {"unlink_owner": False}),
         )
         region_ref = weakref.ref(region)
         mapping_ref = weakref.ref(region.mmap_obj)
@@ -385,7 +414,7 @@ def test_failed_constructor_keeps_registered_mapping_alive(monkeypatch, pin_ops,
         assert len(unregister_attempts) == (expected_attempts if release_failure == "unregister" else 0)
         assert region_ref() is not None
         assert not Path(path).exists()
-        assert not region_ref()._creator
+        assert not (region_ref()._creator if vllm_version_is("0.36.0") else region_ref()._created_for_peers)
         mapping = mapping_ref()
         assert mapping is not None and not mapping.closed
         mapping[0] = 73
@@ -430,6 +459,8 @@ def test_failed_worker_process_unlinks_only_creator_files(monkeypatch, pin_ops, 
     if hasattr(region_mod, "_MIN_SEGMENT_BYTES"):
         monkeypatch.setattr(region_mod, "_MIN_SEGMENT_BYTES", page_size)
         kwargs["num_segments"] = 4
+    if not vllm_version_is("0.36.0"):
+        kwargs["unlink_owner"] = False
     engine_id = f"pin-exit-ut-{uuid4().hex}"
     original_creator = None if creator else SharedOffloadRegion(engine_id=engine_id, **kwargs)
     registered: set[int] = set()
@@ -457,7 +488,7 @@ def test_failed_worker_process_unlinks_only_creator_files(monkeypatch, pin_ops, 
     def fail_in_child():
         receive.close()
         region = SharedOffloadRegion(engine_id=engine_id, **kwargs)
-        assert region._creator is creator
+        assert (region._creator if vllm_version_is("0.36.0") else region._created_for_peers) is creator
         paths = [entry[0] for entry in getattr(region, "_segments", [(region.mmap_path, 0, 0)])]
         caches = SimpleNamespace(
             tensors=[SimpleNamespace(tensor=torch.empty((4, 4), dtype=torch.int8), page_size_bytes=4)],
@@ -516,6 +547,7 @@ def test_failed_shutdown_unlinks_creator_files_without_unmapping(pin_ops, failur
         rank=0,
         kv_bytes_per_chunk=page_size,
         cpu_page_size=page_size,
+        **({} if vllm_version_is("0.36.0") else {"unlink_owner": False}),
     )
     worker = _worker(region)
     worker._store_handler = SimpleNamespace(shutdown=Mock())
@@ -527,7 +559,7 @@ def test_failed_shutdown_unlinks_creator_files_without_unmapping(pin_ops, failur
         with pytest.raises(RuntimeError, match="release failed"):
             worker.shutdown()
         assert not Path(region.mmap_path).exists()
-        assert not region._creator
+        assert not (region._creator if vllm_version_is("0.36.0") else region._created_for_peers)
         assert not region.mmap_obj.closed
         assert worker._pinned_tensors
         region.mmap_obj[0] = 91

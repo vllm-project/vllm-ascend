@@ -123,6 +123,7 @@ def make_worker():
     worker._region = FakeRegion()
     worker._buf_pool = DescriptorBufferPool()
     worker._event_pool = []
+    worker._sync_event_pool = []
     worker._mmap_pinned = True
     return worker
 
@@ -227,10 +228,13 @@ def test_acquire_event_uses_npu_event_and_recycles(monkeypatch):
 
     created = worker._acquire_event()
     worker._event_pool.append(created)
-    recycled = worker._acquire_event()
-
-    assert recycled is created
     assert npu.enable_timing == [True]
+
+    sync = worker._acquire_event(enable_timing=False)
+    worker._sync_event_pool.append(sync)
+    assert worker._acquire_event() is created
+    assert worker._acquire_event(enable_timing=False) is sync
+    assert npu.enable_timing == [True, False]
 
 
 @pytest.mark.parametrize(
@@ -271,9 +275,9 @@ def test_submit_failure_propagates_without_releasing_descriptors(monkeypatch):
     assert worker._buf_pool._pool == []
 
 
-def test_upstream_completion_recycles_npu_transfer_resources():
-    worker = make_worker()
-    worker._stream_pool = []
+def test_upstream_completion_recycles_npu_transfer_resources(monkeypatch):
+    patch_init_dependencies(monkeypatch)
+    worker = AscendECCPUWorker(SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16)))
     bufs = worker._buf_pool.acquire(1)
     stream = FakeStream()
     start_event = FakeEvent()
@@ -291,9 +295,12 @@ def test_upstream_completion_recycles_npu_transfer_resources():
         ]
     )
 
-    completed = worker._collect_finished(inflight, "save")
+    worker._inflight_saves = inflight
+    metadata = worker.build_connector_worker_meta()
 
-    assert completed == ["hash"]
+    assert metadata is not None
+    assert metadata.completed_saves == ["hash"]
+    assert metadata.completed_loads == []
     assert inflight == deque()
     assert worker._buf_pool._pool == [bufs]
     assert worker._stream_pool == [stream]

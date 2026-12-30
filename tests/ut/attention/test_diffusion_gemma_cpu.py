@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import ast
-from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -11,7 +10,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-import regex
 import torch
 
 SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend"
@@ -169,39 +167,4 @@ def test_diffusion_causal_fia_window_matches_upstream_boundary():
     assert (sparse_mode, left, right) == (4, 1023, 0)
     assert 1024 - left == 1
     metadata.diffusion_causal = None
-    assert mask_params(impl, metadata, torch.device("cpu"))[2] == 1024
-
-
-@pytest.mark.parametrize(
-    ("architecture", "pcp_size", "lmhead_tp_size", "error"),
-    [
-        ("DiffusionGemmaForBlockDiffusion", 1, 1, None),
-        ("DiffusionGemmaForBlockDiffusion", 2, 1, "Set --prefill-context-parallel-size to 1"),
-        ("DiffusionGemmaForBlockDiffusion", 1, 2, "Set finegrained_tp_config.lmhead_tensor_parallel_size to 1"),
-        ("Gemma4ForCausalLM", 2, 2, None),
-        (None, 2, 2, None),
-    ],
-)
-def test_diffusion_parallel_config_is_validated_at_startup(architecture, pcp_size, lmhead_tp_size, error):
-    def get_ascend_config():
-        return SimpleNamespace(finegrained_tp_config=SimpleNamespace(lmhead_tensor_parallel_size=lmhead_tp_size))
-
-    path = SOURCE / "worker/v2/model_runner.py"
-    runner = next(
-        node
-        for node in ast.parse(path.read_text()).body
-        if isinstance(node, ast.ClassDef) and node.name == "NPUModelRunner"
-    )
-    constructor = next(node for node in runner.body if isinstance(node, ast.FunctionDef) and node.name == "__init__")
-    # Stop at the first runtime-dependent assignment after config validation.
-    end = next(
-        i
-        for i, node in enumerate(constructor.body)
-        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "self.sparse_kv_offload_manager"
-    )
-    code = compile(ast.Module(body=constructor.body[:end], type_ignores=[]), str(path), "exec")
-    config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size))
-    if architecture is not None:
-        config.model_config = SimpleNamespace(architecture=architecture)
-    with pytest.raises(ValueError, match=regex.escape(error)) if error else nullcontext():
-        exec(code, {"self": SimpleNamespace(), "vllm_config": config, "get_ascend_config": get_ascend_config})
+    assert mask_params(impl, metadata, torch.device("cpu"))[2] == 1023

@@ -209,7 +209,6 @@ def test_fp8_cache_dispatch_preserves_bytes(monkeypatch, family, dtype, layout):
 @pytest.mark.parametrize("fast_available", [False, True])
 def test_native_main_c8_cache_packs_all_rows_and_preserves_padding(monkeypatch, tokens, fast_available):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
-    impl.pcp_enabled = False
     impl.sfa_qsfa_packed_kv_head_dim = 656
     packed = (torch.arange(4 * 656).reshape(4, 656) % 251 - 125).to(torch.int8)
     k_nope, k_pe, scale = packed.split([512, 128, 16], dim=-1)

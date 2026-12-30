@@ -46,6 +46,12 @@ test_cases:
       - "0"
       - "--safetensors-load-strategy"
       - "lazy"
+    test_content:
+      - completion
+      - spec_decode_acceptance
+    acceptance_rate:
+      benchmark: acc_aime2025
+      baseline: [0.928623, 0.831877, 0.730759, 0.632262, 0.541499]
     benchmarks:
       acc_aime2025:
         case_type: accuracy
