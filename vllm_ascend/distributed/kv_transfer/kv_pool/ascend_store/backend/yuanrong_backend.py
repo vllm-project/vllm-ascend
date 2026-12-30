@@ -124,12 +124,11 @@ class YuanrongBackend(Backend):
             return self.store.batch_is_exist(keys)
         except Exception as exc:
             logger.error(
-                "Failed to check keys. keys_count=%d, type=%s, error=%s. Check network and yuanrong service.",
+                "Failed to check keys. keys_count=%d, type=%s. Check network and yuanrong service.",
                 len(keys),
                 type(exc).__name__,
-                exc,
             )
-            return [0] * len(keys)
+            raise
 
     def exists_for_save(self, keys: list[str]) -> list[int]:
         assert self.store is not None
