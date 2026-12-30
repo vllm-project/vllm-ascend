@@ -173,13 +173,7 @@ def load_cann_mega_moe_ops():
     mega_moe = ops_transformer.mega_moe
     # A5's communication extension is lazy-loaded by SymmBuffer. Compile it
     # during initialization, before TorchDynamo / ACL graph capture starts.
-    comm_context = ops_transformer.find_op_module("mc2.common.comm_context")
-    if comm_context is None:
-        # Older CANN packages keep the communication extension at this path.
-        comm_context = ops_transformer.get_op_module("comm_context")
-        comm_context.CommContextManager._ensure_loaded()
-    else:
-        comm_context.comm_context_op_builder.load()
+    ops_transformer.ensure_comm_context_loaded()
     return get_symm_buffer_for_mega_moe, mega_moe
 
 

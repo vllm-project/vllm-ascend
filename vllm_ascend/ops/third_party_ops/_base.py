@@ -60,10 +60,14 @@ class LazyLibrary:
         *,
         ops_module: str | None = None,
         error_cls: type[ThirdPartyOpsUnavailableError] = ThirdPartyOpsUnavailableError,
+        importer: Callable[[str], ModuleType] | None = None,
+        torch_provider: Callable[[], Any] | None = None,
     ) -> None:
         self.package = package
         self.ops_module = ops_module or package
         self.error_cls = error_cls
+        self._importer = importer
+        self._torch_provider = torch_provider
 
     def _is_own_module(self, name: str | None) -> bool:
         return name == self.package or (name is not None and name.startswith(f"{self.package}."))
@@ -80,8 +84,9 @@ class LazyLibrary:
         package and other import failures propagate unchanged.
         """
         target = module_name or self.ops_module
+        loader = self._importer or import_module
         try:
-            return import_module(target)
+            return loader(target)
         except ModuleNotFoundError as exc:
             if self._is_own_module(exc.name):
                 raise self.error_cls(
@@ -129,7 +134,10 @@ class LazyLibrary:
         register_module: str | None = None,
     ) -> Any:
         """Return ``torch.ops.<namespace>.<name>`` after lazy registration."""
-        import torch
+        if self._torch_provider is not None:
+            torch = self._torch_provider()
+        else:
+            import torch
 
         ns = namespace or self.package
         self.import_module(register_module or self.package)

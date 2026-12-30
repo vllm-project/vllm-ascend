@@ -4,9 +4,10 @@
 
 import ast
 import importlib.util
+import sys
 from functools import lru_cache
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -14,10 +15,28 @@ import torch
 
 
 def _load_ops_transformer_module():
-    source = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/third_party_ops/ops_transformer.py"
-    spec = importlib.util.spec_from_file_location("ops_transformer_under_test", source)
+    third_party_dir = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/third_party_ops"
+    package_dir = third_party_dir / "ops_transformer"
+    parent_name = "_vllm_ascend_ut_third_party_ops"
+    parent_package = ModuleType(parent_name)
+    parent_package.__path__ = [str(third_party_dir)]
+    sys.modules[parent_name] = parent_package
+
+    base_spec = importlib.util.spec_from_file_location(f"{parent_name}._base", third_party_dir / "_base.py")
+    assert base_spec is not None and base_spec.loader is not None
+    base_module = importlib.util.module_from_spec(base_spec)
+    sys.modules[f"{parent_name}._base"] = base_module
+    base_spec.loader.exec_module(base_module)
+
+    package_name = f"{parent_name}.ops_transformer"
+    spec = importlib.util.spec_from_file_location(
+        package_name,
+        package_dir / "__init__.py",
+        submodule_search_locations=[str(package_dir)],
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    sys.modules[package_name] = module
     spec.loader.exec_module(module)
     return module
 

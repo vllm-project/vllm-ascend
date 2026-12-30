@@ -21,10 +21,9 @@ ACL_FORMAT_FRACTAL_NZ = 29
 
 def prepare(layer, previous=None):
     """Pack the verified A5 SWA layout only. Keep captured addresses on reload."""
-    prolog_module = ops_transformer.find_op_module("attention.quant_mla_prolog.quant_mla_prolog")
-    if prolog_module is None:
+    quant_mla_prolog = ops_transformer.find_quant_mla_prolog()
+    if quant_mla_prolog is None:
         return None
-    quant_mla_prolog = prolog_module.quant_mla_prolog
     if (layer.local_heads, layer.nope_dim, layer.latent_dim, layer.rope_dim) != (64, 192, 512, 64):
         return None
     if layer.q_a_layernorm.weight.numel() != 1024 or layer.indexer is not None:

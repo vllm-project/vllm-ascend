@@ -82,27 +82,32 @@ class TestMegaMoeLoading(unittest.TestCase):
     def test_preloads_current_comm_extension(self):
         ops = SimpleNamespace(get_symm_buffer_for_mega_moe=object(), mega_moe=object())
         comm = SimpleNamespace(comm_context_op_builder=MagicMock())
-        with (
-            patch(
-                "vllm_ascend.ops.third_party_ops.ops_transformer.get_op",
-                side_effect=[ops.get_symm_buffer_for_mega_moe, ops.mega_moe],
-            ),
-            patch("vllm_ascend.ops.third_party_ops.ops_transformer.find_op_module", return_value=comm),
-        ):
+
+        def load(name):
+            if name == "cann_ops_transformer.ops":
+                return ops
+            if name == "cann_ops_transformer.ops.mc2.common.comm_context":
+                return comm
+            raise AssertionError(name)
+
+        with patch("vllm_ascend.ops.third_party_ops.ops_transformer.import_module", side_effect=load):
             self.assertEqual(load_cann_mega_moe_ops(), (ops.get_symm_buffer_for_mega_moe, ops.mega_moe))
         comm.comm_context_op_builder.load.assert_called_once_with()
 
     def test_preloads_legacy_comm_extension(self):
         ops = SimpleNamespace(get_symm_buffer_for_mega_moe=object(), mega_moe=object())
         comm = SimpleNamespace(CommContextManager=MagicMock())
-        with (
-            patch(
-                "vllm_ascend.ops.third_party_ops.ops_transformer.get_op",
-                side_effect=[ops.get_symm_buffer_for_mega_moe, ops.mega_moe],
-            ),
-            patch("vllm_ascend.ops.third_party_ops.ops_transformer.find_op_module", return_value=None),
-            patch("vllm_ascend.ops.third_party_ops.ops_transformer.get_op_module", return_value=comm),
-        ):
+
+        def load(name):
+            if name == "cann_ops_transformer.ops":
+                return ops
+            if name == "cann_ops_transformer.ops.mc2.common.comm_context":
+                raise ModuleNotFoundError(name=name)
+            if name == "cann_ops_transformer.ops.comm_context":
+                return comm
+            raise AssertionError(name)
+
+        with patch("vllm_ascend.ops.third_party_ops.ops_transformer.import_module", side_effect=load):
             load_cann_mega_moe_ops()
         comm.CommContextManager._ensure_loaded.assert_called_once_with()
 
