@@ -27,7 +27,12 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_planning import _approximate_gcd
 from vllm.v1.kv_cache_interface import KVCacheSpec, KVCacheTensor, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, SlidingWindowMLASpec, UniformTypeKVCacheSpecs
+from vllm_ascend.core.kv_cache_compat import (
+    KVCacheGroupSpec,
+    SlidingWindowMLASpec,
+    UniformTypeKVCacheSpecs,
+    get_group_layer_layouts,
+)
 from vllm_ascend.models.deepseek_v41.cache_config import is_deepseek_v41_cache
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
@@ -208,13 +213,27 @@ def _get_kv_cache_groups_uniform_groups(
     return [full_mla_group, full_mla_c128_group, *swa_mla_groups]
 
 
+def deepseek_v4_page_sizes(groups: list[KVCacheGroupSpec]) -> list[int]:
+    """Keep C128 pages dense even when they are smaller than all C4 pages."""
+    sizes = set()
+    for index, group in enumerate(groups):
+        # A projected worker may have no local layers in a canonical group.
+        uniform = group.kv_cache_spec
+        specs = (
+            uniform.kv_cache_specs if isinstance(uniform, UniformTypeKVCacheSpecs) else get_group_layer_layouts(group)
+        )
+        for spec in specs.values():
+            if index == 0 or (isinstance(spec, MLAAttentionSpec) and spec.tokens_per_state == 128):
+                sizes.add(spec.page_size_bytes)
+    return sorted(sizes)
+
+
 def get_deepseek_v4_cache_layout(
     kv_cache_groups: list[KVCacheGroupSpec],
 ) -> DeepseekV4CacheLayout:
     """Return the geometry shared by DSV4 planning and memory accounting.
 
-    Precondition: kv_cache_groups[0] is the full-MLA group; its page sizes
-    define the canonical bucket set. Non-full-MLA groups must have been
+    The first full-MLA group and C128 define the buckets. SWA groups must have been
     page_size-padded upstream (see ``_get_kv_cache_groups_uniform_groups``)
     so every active layer's page size matches one of the full-MLA bucket
     sizes. This also applies after worker projection. A worker may have
@@ -223,9 +242,7 @@ def get_deepseek_v4_cache_layout(
     For each group, bucket its layers by page_size_bytes and place each layer
     at tuple_idx = position-within-bucket.
     """
-    full_mla_spec = kv_cache_groups[0].kv_cache_spec
-    assert isinstance(full_mla_spec, UniformTypeKVCacheSpecs)
-    sorted_page_sizes = sorted(_page_sizes(full_mla_spec))
+    sorted_page_sizes = deepseek_v4_page_sizes(kv_cache_groups)
 
     # Pre-bucket each group's layers by page_size (registration order within
     # bucket). bucketed[g_idx][page_size] = [layer_name, ...].
