@@ -346,128 +346,123 @@ def test_hc_prefill_supported(monkeypatch, case):
     assert hc._hc_prefill_supported() is (case == "supported")
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        "dense",
-        "width",
-        "streams",
-        "rank",
-        "partial",
-        "compiled",
-        "final_mixer",
-        "missing_gate",
-        "unexpected_gate",
-        "sharded_residual",
-        "unaligned_residual",
-        "compiled_unsupported_cols",
-        "decode",
-        *(
-            (kind, family)
-            for family in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5)
-            for kind in ("minimum", "short")
-        ),
-        "mixed",
-        "long",
-        "overflow",
-        "rank_overflow",
-        "no_weight",
-        "unpacked",
-        "gamma",
-        "fp16",
-        "offset",
-        "strided",
-        "nz_block",
-        "nz_residual",
-        "nz_injection",
-        "nz_weight",
-        "device",
-        "unsupported",
-    ],
-)
-def test_hc_mix_prefill_dispatch(monkeypatch, case):
-    # Check the raw pointer contract without importing a device compiler on CPU.
-    device = SimpleNamespace(type="npu", index=0)
+# Use one valid decoder layout and vary one condition per dispatch case.
+_ROWS, _HIDDEN, _STREAMS, _RANK, _GATE_COLS = 4096, 2048, 4, 256, 16
+_WIDTH = _STREAMS * _HIDDEN
 
-    def tensor(*shape, dtype=torch.bfloat16):
-        return SimpleNamespace(
-            shape=shape,
-            ndim=len(shape),
-            dtype=dtype,
-            device=device,
-            is_contiguous=lambda: True,
-            storage_offset=lambda: 0,
-        )
 
-    case, device_type = case if isinstance(case, tuple) else (case, AscendDeviceType.A2)
-    profile = get_hardware_profile(device_type)
+def _mix_tensor(*shape, dtype=torch.bfloat16, index=0, offset=0, contiguous=True):
+    # Only dispatch metadata is needed, even for shapes that overflow int32.
+    return SimpleNamespace(
+        shape=shape,
+        ndim=len(shape),
+        dtype=dtype,
+        device=SimpleNamespace(type="npu", index=index),
+        is_contiguous=lambda: contiguous,
+        storage_offset=lambda: offset,
+    )
+
+
+def _mix_inputs(
+    monkeypatch, rows=_ROWS, hidden=_HIDDEN, family=AscendDeviceType.A2, supported=True, rank=_RANK, **overrides
+):
+    profile = get_hardware_profile(family)
     monkeypatch.setattr(hc, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr(hc_prefill, "get_current_hardware_profile", lambda: profile)
-    min_rows = profile.qwen4exp_hc_prefill_mix_min_rows
-    rows = {
-        "short": min_rows - 1,
-        "compiled": 512,
-        "compiled_unsupported_cols": 512,
-        "decode": 32,
-        "minimum": min_rows,
-        "mixed": 3076,
-        "long": 6144,
-        "overflow": 300_000,
-        "rank_overflow": (1 << 31) // 512 + 1,
-    }.get(case, 4096)
-    hidden = 2560 if case == "compiled_unsupported_cols" else 2048
-    if case == "rank_overflow":
-        hidden = 64
-    width = 4096 if case == "width" else 4 * hidden
-    x = tensor(rows, width)
-    block = tensor(rows - int(case == "partial"), hidden)
-    weights = None if case == "no_weight" else tensor(rows, 2 if case == "streams" else 4)
-    gamma = tensor(4 * hidden, dtype=torch.bfloat16 if case == "gamma" else torch.float32)
-    down = tensor(260 if case == "unpacked" else 272, 4 * hidden)
-    up = tensor(4 * hidden, 128 if case == "rank" else 256, dtype=torch.float16 if case == "fp16" else torch.bfloat16)
-    if case == "rank_overflow":
-        up, down = tensor(width, 512), tensor(528, width)
-    if case in ("final_mixer", "missing_gate"):
-        down = tensor(256, width)
-    if case in ("sharded_residual", "unaligned_residual"):
-        x.storage_offset = lambda: rows * width + int(case == "unaligned_residual")
-    if case == "offset":
-        down.storage_offset = lambda: 16
-    if case == "strided":
-        block.is_contiguous = lambda: False
-    if case == "device":
-        up.device = SimpleNamespace(type="npu", index=1)
-    monkeypatch.setattr(hc, "_hc_prefill_supported", lambda: case != "unsupported")
-    blocked = {"nz_block": block, "nz_residual": x, "nz_injection": weights, "nz_weight": down}.get(case)
-    monkeypatch.setattr(hc, "is_internal_npu_format", lambda t: t is blocked)
+    monkeypatch.setattr(hc, "_hc_prefill_supported", lambda: supported)
+    monkeypatch.setattr(hc, "is_internal_npu_format", lambda _: False)
+    monkeypatch.setattr(hc_prefill, "_launch_mix", lambda *args: args)
+    width = _STREAMS * hidden
     cast = Mock()
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_format_cast=cast))
-    monkeypatch.setattr(hc_prefill, "_launch_mix", lambda *args: args)
-    inputs = (x, block, weights, gamma, down, up)
-    if case in ("compiled", "compiled_unsupported_cols"):
-        # Tracing a shorter batch must keep dynamic runtime dispatch only for valid column shapes.
-        op = Mock()
-        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-        monkeypatch.setattr(hc, "is_internal_npu_format", Mock(side_effect=AssertionError("physical query in trace")))
-        monkeypatch.setattr(torch.ops.vllm, "qwen4_exp_ascend_hc_combine_mix", op, raising=False)
-        res = hc.try_hc_combine_mix(*inputs, eps=1e-5)
-        if case == "compiled":
-            assert res is op.return_value
-            op.assert_called_once_with(*inputs, 1e-5)
-        else:
-            assert res is None
-            op.assert_not_called()
-        return
-    out = hc.try_hc_combine_mix(*inputs, eps=1e-6, use_combine=case not in ("final_mixer", "unexpected_gate"))
-    if case == "final_mixer":
-        assert out == (x, block, None)
-        return
-    if blocked is not None and blocked is not down:
-        cast.assert_called_once_with(blocked, hc.ACL_FORMAT_FRACTAL_ND)
-        assert out == (*tuple(cast.return_value if t is blocked else t for t in inputs), 1e-6)
-    else:
+    inputs = dict(
+        residual=_mix_tensor(rows, width),
+        block_output=_mix_tensor(rows, hidden),
+        injection=_mix_tensor(rows, _STREAMS),
+        gamma=_mix_tensor(width, dtype=torch.float32),
+        down=_mix_tensor(rank + _GATE_COLS, width),
+        up=_mix_tensor(width, rank),
+    )
+    return inputs | overrides, cast
+
+
+def _mix_row_boundaries():
+    for family in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5):
+        minimum = get_hardware_profile(family).qwen4exp_hc_prefill_mix_min_rows
+        yield pytest.param(dict(family=family, rows=minimum - 1), False, id=f"{family.name}-short")
+        yield pytest.param(dict(family=family, rows=minimum), True, id=f"{family.name}-minimum")
+
+
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        pytest.param({}, True, id="dense"),
+        pytest.param(dict(supported=False), False, id="unsupported"),
+        pytest.param(dict(rows=32), False, id="decode"),
+        pytest.param(dict(rows=3076), True, id="mixed"),
+        pytest.param(dict(rows=6144), True, id="long"),
+        pytest.param(dict(rows=300_000), False, id="overflow"),
+        pytest.param(dict(rows=(1 << 31) // 512 + 1, hidden=64, rank=512), False, id="rank_overflow"),
+        pytest.param(dict(residual=_mix_tensor(_ROWS, _WIDTH // 2)), False, id="width"),
+        pytest.param(dict(injection=_mix_tensor(_ROWS, _STREAMS // 2)), False, id="streams"),
+        pytest.param(dict(up=_mix_tensor(_WIDTH, _RANK // 2)), False, id="rank"),
+        pytest.param(dict(block_output=_mix_tensor(_ROWS - 1, _HIDDEN)), False, id="partial"),
+        pytest.param(dict(injection=None), False, id="no_weight"),
+        pytest.param(dict(down=_mix_tensor(_RANK, _WIDTH)), False, id="missing_gate"),
+        pytest.param(dict(down=_mix_tensor(_RANK, _WIDTH), use_combine=False), True, id="final_mixer"),
+        pytest.param(dict(use_combine=False), False, id="unexpected_gate"),
+        pytest.param(dict(down=_mix_tensor(_RANK + _STREAMS, _WIDTH)), False, id="unpacked"),
+        pytest.param(dict(gamma=_mix_tensor(_WIDTH)), False, id="gamma"),
+        pytest.param(dict(up=_mix_tensor(_WIDTH, _RANK, dtype=torch.float16)), False, id="fp16"),
+        pytest.param(dict(up=_mix_tensor(_WIDTH, _RANK, index=1)), False, id="device"),
+        pytest.param(dict(block_output=_mix_tensor(_ROWS, _HIDDEN, contiguous=False)), False, id="strided"),
+        pytest.param(dict(down=_mix_tensor(_RANK + _GATE_COLS, _WIDTH, offset=16)), False, id="offset"),
+        pytest.param(dict(residual=_mix_tensor(_ROWS, _WIDTH, offset=_ROWS * _WIDTH)), True, id="sharded_residual"),
+        pytest.param(
+            dict(residual=_mix_tensor(_ROWS, _WIDTH, offset=_ROWS * _WIDTH + 1)), False, id="unaligned_residual"
+        ),
+        *_mix_row_boundaries(),
+    ],
+)
+def test_hc_mix_prefill_dispatch(monkeypatch, options, expected):
+    inputs, cast = _mix_inputs(monkeypatch, **options)
+    use_combine = inputs.pop("use_combine", True)
+    out = hc.try_hc_combine_mix(**inputs, eps=1e-6, use_combine=use_combine)
+    cast.assert_not_called()
+    result = (*inputs.values(), 1e-6) if use_combine else (inputs["residual"], inputs["block_output"], None)
+    assert out == (result if expected else None)
+
+
+@pytest.mark.parametrize("blocked", ["block_output", "residual", "injection", "down"])
+def test_hc_mix_nz_dispatch(monkeypatch, blocked):
+    inputs, cast = _mix_inputs(monkeypatch)
+    x = inputs[blocked]
+    monkeypatch.setattr(hc, "is_internal_npu_format", lambda t: t is x)
+    out = hc.try_hc_combine_mix(**inputs)
+    if blocked == "down":
         cast.assert_not_called()
-        assert out == ((*inputs, 1e-6) if case in ("dense", "minimum", "mixed", "long", "sharded_residual") else None)
+        assert out is None
+    else:
+        cast.assert_called_once_with(x, hc.ACL_FORMAT_FRACTAL_ND)
+        inputs[blocked] = cast.return_value
+        assert out == (*inputs.values(), 1e-6)
+
+
+@pytest.mark.parametrize("hidden", [_HIDDEN, 2560])
+def test_hc_mix_trace(monkeypatch, hidden):
+    inputs, cast = _mix_inputs(monkeypatch, rows=512, hidden=hidden)
+    op = Mock()
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    monkeypatch.setattr(hc, "is_internal_npu_format", Mock(side_effect=AssertionError("physical query in trace")))
+    monkeypatch.setattr(torch.ops.vllm, "qwen4_exp_ascend_hc_combine_mix", op, raising=False)
+    out = hc.try_hc_combine_mix(**inputs, eps=1e-5)
+    cast.assert_not_called()
+    if hidden == _HIDDEN:
+        assert out is op.return_value
+        op.assert_called_once_with(*inputs.values(), 1e-5)
+    else:
+        assert out is None
+        op.assert_not_called()
 
 
 def test_empty_final_combine_skips_launch(monkeypatch):

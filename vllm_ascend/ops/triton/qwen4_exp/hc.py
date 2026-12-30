@@ -676,9 +676,11 @@ def _hc_prefill_supported() -> bool:
     )
 
 
-def _valid_hc_residual_offset(residual: torch.Tensor) -> bool:
+def _has_prefill_layout(residual: torch.Tensor, *others: torch.Tensor) -> bool:
     # HC SP can leave a whole-row ND view on nonzero TP ranks. Its data pointer
     # already includes the offset. Reject partial rows and blocked views.
+    if not residual.is_contiguous() or any(not t.is_contiguous() or t.storage_offset() != 0 for t in others):
+        return False
     offset = residual.storage_offset()
     return offset == 0 or (offset % residual.shape[1] == 0 and not is_internal_npu_format(residual))
 
@@ -692,21 +694,13 @@ def _can_prepare_hc_prefill_mix(
     up: torch.Tensor,
 ) -> bool:
     """Check metadata only. Dynamo cannot query physical NPU formats on FakeTensors."""
-    if gamma.ndim != 1 or any(t.ndim != 2 for t in (residual, block_output, injection, down, up)):
+    if gamma.ndim != 1 or gamma.dtype != torch.float32 or gamma.device != residual.device:
         return False
-    if gamma.dtype != torch.float32 or any(
-        t.dtype != torch.bfloat16 for t in (residual, block_output, injection, down, up)
-    ):
-        return False
-    if any(t.device != residual.device for t in (block_output, injection, down, up, gamma)):
+    matrices = (residual, block_output, injection, down, up)
+    if any(t.ndim != 2 or t.dtype != torch.bfloat16 or t.device != residual.device for t in matrices):
         return False
     return hc_prefill.supports_mix_columns(
-        residual.shape[1],
-        block_output.shape[1],
-        injection.shape[1],
-        gamma.shape[0],
-        (down.shape[0], down.shape[1]),
-        (up.shape[0], up.shape[1]),
+        residual.shape[1], block_output.shape[1], injection.shape[1], gamma.shape[0], down.shape, up.shape
     )
 
 
@@ -727,14 +721,14 @@ def try_hc_combine_mix(
     # A rank-only down weight is valid exclusively for a final mixer.
     if down.ndim != 2 or up.ndim != 2 or (down.shape[0] > up.shape[1]) != use_combine:
         return None
+    inputs = (residual, block_output, injection, gamma, down, up)
     if torch.compiler.is_compiling():
-        if not _can_prepare_hc_prefill_mix(residual, block_output, injection, gamma, down, up):
+        if not _can_prepare_hc_prefill_mix(*inputs):
             return None
-        result = torch.ops.vllm.qwen4_exp_ascend_hc_combine_mix(
-            residual, block_output, injection, gamma, down, up, float(eps)
-        )
+        dispatch = torch.ops.vllm.qwen4_exp_ascend_hc_combine_mix
     else:
-        result = _try_hc_prefill(residual, block_output, injection, gamma, down, up, float(eps))
+        dispatch = _try_hc_prefill
+    result = dispatch(*inputs, float(eps))
     if result is None or use_combine:
         return result
     return result[0], result[1], None
@@ -757,9 +751,7 @@ def _try_hc_prefill(
         or not _can_prepare_hc_prefill_mix(residual, block_output, injection, gamma, down, up)
         or block_output.shape[0] != rows
         or injection.shape[0] != rows
-        or any(not t.is_contiguous() for t in (residual, block_output, injection, down, up, gamma))
-        or not _valid_hc_residual_offset(residual)
-        or any(t.storage_offset() != 0 for t in (block_output, injection, down, up, gamma))
+        or not _has_prefill_layout(residual, block_output, injection, down, up, gamma)
         or any(is_internal_npu_format(t) for t in (down, up, gamma))
     ):
         return None
@@ -795,9 +787,7 @@ def _hc_combine_final(
         and _hc_prefill_supported()
         and hc_prefill.supports_combine_shape(rows, hc_count, group_dim)
         and residual.dtype == block_output.dtype == injection.dtype == torch.bfloat16
-        and residual.is_contiguous()
-        and _valid_hc_residual_offset(residual)
-        and all(t.is_contiguous() and t.storage_offset() == 0 for t in (block_output, injection))
+        and _has_prefill_layout(residual, block_output, injection)
     ):
         return hc_prefill._launch_combine(residual, block_output, injection)
     if (
