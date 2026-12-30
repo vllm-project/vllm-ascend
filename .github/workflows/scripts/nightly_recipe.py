@@ -7,6 +7,7 @@ import shlex
 import socket
 import sys
 from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -87,9 +88,39 @@ def expand_env_references(env: dict[str, str]) -> dict[str, str]:
     }
 
 
-def recipe_envs(recipe_env: dict[str, str]) -> dict[str, str]:
+def _single_node_value(value: str, resolve_ip: Callable[[], str], *, env_key: str | None = None) -> str | None:
+    # SIT launches without a shell. Only resolve standalone Recipe network references.
+    for match in ENV_REFERENCE_PATTERN.finditer(value):
+        name = match.group(1) or match.group(2)
+        if name in {"NODE_IP", "LOCAL_IP", "LOCAL_SERVICE_IP", "HOST_IP"}:
+            resolved = resolve_ip()
+        elif name in {"IFACE_NAME", "SERVICE_NIC", "NIC_NAME"}:
+            resolved = _resolve_single_node_nic()
+            if not resolved and env_key and match.group() == value:
+                # Let the backend select its interface when the runner has no NIC configured.
+                return None
+        else:
+            continue
+        if match.group() != value or not resolved or "$" in resolved:
+            raise ValueError(f"Cannot resolve {match.group()} in single-node Recipe {env_key or 'argument'}")
+        return resolved
+    return value
+
+
+def recipe_envs(recipe_env: dict[str, str], resolve_ip: Callable[[], str] | None = None) -> dict[str, str]:
+    resolve_ip = resolve_ip or cache(_resolve_single_node_ip)
+    envs = expand_env_references(recipe_env)
+    for key, value in recipe_env.items():
+        if key in ENV_REFERENCE_KEYS:
+            continue
+        resolved = _single_node_value(value, resolve_ip, env_key=key)
+        if resolved is None:
+            del envs[key]
+        else:
+            envs[key] = resolved
     # SIT replaces this placeholder with a free port at runtime.
-    return {**expand_env_references(recipe_env), "SERVER_PORT": "DEFAULT_PORT"}
+    envs["SERVER_PORT"] = "DEFAULT_PORT"
+    return envs
 
 
 def serve_launch(render: dict[str, Any]) -> tuple[list[str], dict[str, str]]:
@@ -122,6 +153,10 @@ def render_single_node(config: dict[str, Any], render: dict[str, Any]) -> dict[s
         raise ValueError("Recipe selection differs from the requested single-node configuration")
 
     argv, env = serve_launch(render)
+    # Probe the host IP only if needed, once for all arguments and cases.
+    resolve_ip = cache(_resolve_single_node_ip)
+    envs = recipe_envs(env, resolve_ip)
+    args = [_single_node_value(arg, resolve_ip) for arg in sit_server_args(argv[3:])]
     cases = []
     for case in config["test_cases"]:
         if case.get("service_mode", "openai") != "openai" or case["model"] != argv[2]:
@@ -131,8 +166,8 @@ def render_single_node(config: dict[str, Any], render: dict[str, Any]) -> dict[s
         cases.append(
             {
                 **case,
-                "envs": recipe_envs(env),
-                "server_cmd": sit_server_args(argv[3:]),
+                "envs": envs.copy(),
+                "server_cmd": args.copy(),
             }
         )
     if not cases:
