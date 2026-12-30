@@ -52,6 +52,7 @@ _MEGA_MOE_TOKENS_PER_RANK_LIMIT = 16384
 _DISPATCH_FFN_COMBINE_TOKENS_PER_RANK_LIMIT = 512
 _MC2_TOKENS_PER_RANK_LIMIT = 512
 _SINGLE_NODE_ALLGATHER_MAX_EP_SIZE = 8
+_SINGLE_NODE_LORA_ALLGATHER_MAX_TOKENS = 4096
 
 
 def _is_decode_only_node(vllm_config: VllmConfig) -> bool:
@@ -783,7 +784,15 @@ def select_moe_comm_method(
             cudagraph_runtime_mode == CUDAGraphMode.NONE and torch.npu.is_current_stream_capturing()
         )
         # MC2 and FusedMC2 lack the routed expert LoRA hooks.
-        moe_comm_type = MoECommType.ALLGATHER if full_graph else MoECommType.ALLTOALL
+        # On single-node non-SP Atlas A3 (DP=1, PCP=1, TP=EP<=8), eager batches
+        # within the AllGather HBM token bound also use AllGather to avoid
+        # AlltoAllV's per-layer host synchronization.
+        eager_allgather = (
+            cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
+            and (num_tokens is None or num_tokens <= _SINGLE_NODE_LORA_ALLGATHER_MAX_TOKENS)
+            and _should_use_single_node_allgather(vllm_config)
+        )
+        moe_comm_type = MoECommType.ALLGATHER if (full_graph or eager_allgather) else MoECommType.ALLTOALL
     elif moe_comm_policy is MoECommPolicy.ALLGATHER or requires_per_route_post_gemm2(vllm_config, is_draft_model):
         # Per-route finalization uses the all-gather routing metadata.
         moe_comm_type = MoECommType.ALLGATHER

@@ -1176,3 +1176,25 @@ def test_prefill_mc2_capacity_keeps_per_rank_operator_limit(monkeypatch, fused, 
     config.speculative_config = None
     afc.set_mc2_tokens_capacity(config, 500, 1)
     assert afc.get_mc2_tokens_capacity() == expected
+
+
+@pytest.mark.parametrize(
+    ("mode", "num_tokens", "expected"),
+    [
+        (CUDAGraphMode.NONE, 1, MoECommType.ALLGATHER),
+        (CUDAGraphMode.NONE, 4096, MoECommType.ALLGATHER),
+        (CUDAGraphMode.NONE, 4097, MoECommType.ALLTOALL),
+        (CUDAGraphMode.FULL, 8192, MoECommType.ALLGATHER),
+        (CUDAGraphMode.PIECEWISE, 1, MoECommType.ALLTOALL),
+    ],
+)
+def test_single_node_dp1_lora_uses_allgather_within_token_bound(monkeypatch, mode, num_tokens, expected):
+    monkeypatch.setattr(afc, "is_moe_model", lambda _cfg: True)
+    monkeypatch.setattr(afc, "_should_use_single_node_allgather", lambda _cfg: True)
+    monkeypatch.setattr(afc, "requires_per_route_post_gemm2", lambda *_a, **_kw: False)
+    monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=8))
+    monkeypatch.setattr(afc.torch.npu, "is_current_stream_capturing", lambda: False, raising=False)
+    config = _make_vllm_config(tensor_parallel_size=8)
+    config.parallel_config.enable_expert_parallel = True
+    config.lora_config = SimpleNamespace(max_loras=1)
+    assert afc.select_moe_comm_method(num_tokens, config, cudagraph_runtime_mode=mode) == expected
