@@ -10,9 +10,9 @@ import pytest
 import torch
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import KVConnectorBlockState
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import coordinator, metadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
@@ -33,7 +33,7 @@ def groups():
             ["attention"], FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
         ),
         KVCacheGroupSpec(
-            ["mamba"], MambaSpec(block_size=16, shapes=((2,),), dtypes=(torch.float32,), mamba_cache_mode="align")
+            ["mamba"], LegacyMambaSpec(block_size=16, shapes=((2,),), dtypes=(torch.float32,), mamba_cache_mode="align")
         ),
     ]
 
@@ -44,6 +44,14 @@ def test_same_group_hits_as_upstream(eagle):
     hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(32)]
     # Start with a shared prefix, then leave different holes in each group.
     exists = {(g, bytes(h)) for g in range(2) for i, h in enumerate(hashes) if i not in (12 + g, 21 + g)}
+    cache_groups = groups()
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    cache_groups = [
+        KVCacheGroup(group.kv_cache_specs, group.manager_config, group.block_size) for group in cache_groups
+    ]
+    lookahead_tokens = 4 if eagle else 0
+    policy = {"num_hash_lookahead_tokens": lookahead_tokens}
     results = []
     for module, cls in [
         (coordinator, coordinator.AscendStoreCoordinator),
@@ -54,8 +62,11 @@ def test_same_group_hits_as_upstream(eagle):
             if cls is coordinator.AscendStoreCoordinator
             else {}
         )
-        coord = cls(groups(), 16, 4, use_eagle=eagle, enable_partial_hash_hits=True, **geometry)
+        coord = cls(cache_groups, 16, 4, enable_partial_hash_hits=True, **policy, **geometry)
         pool = module.ExternalCachedBlockPool(4, exists)
+        # Both native coordinators pass the hash lookahead through the
+        # block pool to the allocation managers.
+        pool.num_hash_lookahead_tokens = lookahead_tokens
         results.append([coord.find_longest_cache_hit(hashes, end, pool)[1] for end in range(4, 129, 4)])
     assert results[0] == results[1]
 
@@ -78,6 +89,42 @@ def test_partial_full_hit_falls_back_to_recoverable_hbm_boundary():
     assert coord.find_partial_hit_tokens(hashes, 28, pool, hbm_hit_tokens=16) == 16
 
 
+@pytest.mark.parametrize(("prompt_len", "expected_hit"), [(30, 28), (29, 16)])
+@pytest.mark.parametrize("kv_role", ["kv_producer", "kv_both"])
+def test_partial_lookup_reserves_all_mtp_lookahead_tokens(prompt_len, expected_hit, kv_role):
+    coord = coordinator.AscendStoreCoordinator(
+        groups(),
+        16,
+        4,
+        group_block_sizes=[16, 16],
+        group_cache_families=["default", "default"],
+        use_eagle=True,
+        enable_partial_hash_hits=True,
+        num_hash_lookahead_tokens=2,
+    )
+    hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(7)]
+    db = metadata.ChunkedTokenDatabase(
+        [metadata.KeyMetadata("model", 0, 0, 0, g) for g in range(2)], [16, 16], None, hash_block_size=4
+    )
+    store = ByteStore()
+    for group in range(2):
+        store.values[db._get_key_prefix(group) + metadata.block_hash_to_str(hashes[-1])] = b"checkpoint"
+    worker = bare_worker(coord, db, store, kv_role)
+    scheduler = object.__new__(KVPoolScheduler)
+    scheduler._failed_external_load_req_ids = set()
+    scheduler.enable_partial_hash_hits = True
+    scheduler.num_hash_lookahead_tokens = 2
+    scheduler.cacheable_group_ids = scheduler.kv_cache_group_ids = [0, 1]
+    scheduler.original_block_size = [16, 16]
+    scheduler.cache_transfer_granularity = 16
+    scheduler.client = Mock(closed=False, lookup=worker.lookup_scheduler)
+    request = SimpleNamespace(request_id="replay", prompt_token_ids=list(range(prompt_len)), block_hashes=hashes)
+
+    # The checkpoint at 28 can be reused once the prompt has both proof tokens.
+    result = scheduler._lookup_external_hit_tokens(request, num_computed_tokens=16)
+    assert result is not None and result.hit_length == expected_hit
+
+
 class ByteStore:
     requires_exists_before_put = True
 
@@ -87,18 +134,52 @@ class ByteStore:
     def exists(self, keys):
         return [int(key in self.values) for key in keys]
 
-    def put(self, keys, addresses, sizes):
+    def put(self, keys, addresses, sizes, session_ids=None):
         for key, ptrs, lengths in zip(keys, addresses, sizes, strict=True):
             self.values[key] = b"".join(ctypes.string_at(p, n) for p, n in zip(ptrs, lengths, strict=True))
         return [True] * len(keys)
 
 
-def bare_worker(coord, db, store):
+def bare_worker(coord, db, store, kv_role="kv_both"):
     worker = object.__new__(KVPoolWorker)
     worker.cache_coordinator, worker.token_database, worker.m_store = coord, db, store
     worker.num_kv_cache_groups, worker.hash_block_size = 2, 4
+    worker.max_model_len = 32
+    worker.kv_role = kv_role
     worker._expand_lookup_key_variants = lambda key, group, all_ranks: [key]
     return worker
+
+
+@pytest.mark.parametrize(("prompt_len", "local", "expected_hit"), [(29, 0, 28), (29, 16, 28), (17, 16, 16)])
+def test_partial_lookup_queries_only_nonlocal_hashes(prompt_len, local, expected_hit):
+    coord = coordinator.AscendStoreCoordinator(
+        groups(), 16, 4, group_block_sizes=[16, 16], group_cache_families=["default"] * 2, enable_partial_hash_hits=True
+    )
+    hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(prompt_len // 4)]
+    db = metadata.ChunkedTokenDatabase(
+        [metadata.KeyMetadata("model", 0, 0, 0, g) for g in range(2)], [16, 16], None, hash_block_size=4
+    )
+    store = ByteStore()
+    # The first page can be absent from the store when it is already local.
+    for group in range(2):
+        for end in [16, 28] if not local else [28]:
+            if end <= prompt_len:
+                store.values[db._get_key_prefix(group) + metadata.block_hash_to_str(hashes[end // 4 - 1])] = b"kv"
+    worker = bare_worker(coord, db, store)
+    with patch.object(store, "exists", wraps=store.exists) as exists:
+        result = worker._lookup_with_coordinator(prompt_len, hashes, [0, 1], True, hbm_hit_tokens=local)
+
+    assert result is not None and result.hit_length == expected_hit
+    assert result.tail_key_boundaries == (((0, 28), (1, 28)) if expected_hit > local else ())
+    expected_keys = [
+        db._get_key_prefix(group) + metadata.block_hash_to_str(value)
+        for group in range(2)
+        for value in hashes[local // 4 :]
+    ]
+    if expected_keys:
+        exists.assert_called_once_with(expected_keys)
+    else:
+        exists.assert_not_called()
 
 
 @pytest.mark.parametrize("store_job_id", [None, 99])
@@ -178,27 +259,30 @@ def test_partial_chunks_do_not_fold_hashes_into_page_keys(tail_key_boundary, tai
 
 
 @pytest.mark.parametrize(
-    "completed, mamba_tails, publish, expected",
+    "completed, mamba_tails, publish, release_puts, main_puts",
     [
-        (40, [40], False, []),
-        (75, [68], True, [(0, 17, 68), (0, 18, 72)]),
-        (75, [40, 68], True, [(0, 17, 68), (0, 18, 72)]),
-        (75, [68, 68], False, [(0, 17, 68), (0, 18, 72)]),
-        (68, [68], False, []),
-        (75, [], True, [(0, 17, 68), (0, 18, 72)]),
-        (75, [], False, []),
+        (40, [40], False, [], []),
+        (75, [68], True, [(0, 17, 68), (0, 18, 72)], [(0, 17, 68)]),
+        (75, [40, 68], True, [(0, 17, 68), (0, 18, 72)], [(0, 17, 68)]),
+        (75, [68, 68], False, [(0, 17, 68), (0, 18, 72)], [(0, 17, 68)]),
+        (68, [68], False, [], [(0, 17, 68)]),
+        (75, [], True, [(0, 17, 68), (0, 18, 72)], [(0, 17, 68)]),
+        (75, [], False, [], []),
     ],
 )
-def test_partial_tail_non_mamba_puts_follow_upstream_prompt_checkpoint(completed, mamba_tails, publish, expected):
-    # Match upstream's shared-prefix junction cases: a 75-token prompt has an
-    # EAGLE checkpoint at 68, with attention proof through token 72.
+def test_partial_tail_non_mamba_puts_follow_upstream_prompt_checkpoint(
+    completed, mamba_tails, publish, release_puts, main_puts
+):
+    # Both pins checkpoint at token 68. The release needs attention KV through
+    # token 72, while the main pin encodes lookahead proof in the hash.
     scheduler = object.__new__(KVPoolScheduler)
     scheduler.cache_coordinator = SimpleNamespace(
         mamba_group_ids=[1],
         hash_block_size=4,
         lcm_block_size=16,
-        use_eagle=True,
-        eagle_proof_margin_by_group={0: 4},
+        use_eagle=False,
+        num_hash_lookahead_tokens=7,
+        eagle_proof_margin_by_group={},
     )
     scheduler.grouped_block_size = [4, 16]
     scheduler.cacheable_group_ids = [0, 1]
@@ -212,7 +296,7 @@ def test_partial_tail_non_mamba_puts_follow_upstream_prompt_checkpoint(completed
         boundary_puts=[metadata.BoundaryPut(1, 60 + i, n) for i, n in enumerate(mamba_tails)],
         publish_partial_tail=publish,
     )
-    assert scheduler._partial_tail_non_mamba_puts(req_meta) == expected
+    assert scheduler._partial_tail_non_mamba_puts(req_meta) == main_puts
 
 
 @pytest.mark.parametrize("blocks, expected", [([1, 2, 0], []), ([1, 2], []), ([1, 2, 3], [(0, 3, 44)])])
@@ -224,7 +308,8 @@ def test_partial_tail_non_mamba_puts_follow_upstream_eagle_drop(blocks, expected
         mamba_group_ids=[1],
         hash_block_size=4,
         lcm_block_size=16,
-        use_eagle=True,
+        use_eagle=False,
+        num_hash_lookahead_tokens=5,
         eagle_proof_margin_by_group={},
     )
     scheduler.grouped_block_size = [16, 16]
@@ -250,7 +335,8 @@ def finishing_tail():
         mamba_group_ids=[1],
         hash_block_size=4,
         lcm_block_size=16,
-        use_eagle=True,
+        use_eagle=False,
+        num_hash_lookahead_tokens=5,
         eagle_proof_margin_by_group={},
     )
     scheduler.grouped_block_size = [16, 16]
@@ -459,11 +545,30 @@ def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exi
     )
     assert send._store_boundary_puts(req) is True
     if expected_keys:
-        actual_keys, addrs, sizes = send.m_store.put.call_args.args
+        actual_keys, addrs, sizes, session_ids = send.m_store.put.call_args.args
         assert actual_keys == expected_keys
         assert addrs == ([[200]] if requires_exists else [[100], [200]])
         assert sizes == [[16]] * len(expected_keys)
+        # No session id on this meta: affinity falls back to the request id.
+        assert session_ids == ["boundary"] * len(expected_keys)
     else:
         send.m_store.put.assert_not_called()
     if not requires_exists:
         send.m_store.exists.assert_not_called()
+
+
+def test_boundary_put_keeps_session_affinity():
+    send = object.__new__(KVCacheStoreSendingThread)
+    send.token_database = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-")
+    send.m_store = SimpleNamespace(requires_exists_before_put=False, put=Mock(return_value=True))
+    send._get_block_size = Mock(return_value=16)
+    send._prepare_value = Mock(side_effect=lambda *args, block_id, **kwargs: ([block_id * 100], [16], block_id))
+    req = metadata.ReqMeta(
+        "turn-2",
+        session_id="conversation-A",
+        block_hashes=[BlockHash(bytes([1]) * 8), BlockHash(bytes([2]) * 8)],
+        boundary_puts=[metadata.BoundaryPut(0, 1, 4), metadata.BoundaryPut(1, 2, 8)],
+    )
+    assert send._store_boundary_puts(req) is True
+    _, _, _, session_ids = send.m_store.put.call_args.args
+    assert session_ids == ["conversation-A", "conversation-A"]

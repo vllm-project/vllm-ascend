@@ -78,7 +78,7 @@ class AscendModelOptMxFp8Config(ModelOptMxFp8Config):
 
         if is_fused_moe_layer(layer):
             return AscendFusedMoEMethod(
-                AscendW8A8MXFP8DynamicFusedMoEMethod(),
+                AscendW8A8MXFP8DynamicFusedMoEMethod(w13_num_shards=layer.moe_config.w13_num_shards),
                 layer.moe_config,
             )
 

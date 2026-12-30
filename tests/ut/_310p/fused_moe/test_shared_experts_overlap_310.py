@@ -7,12 +7,15 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 import torch.nn.functional as F
+from torch import nn
 
+from vllm_ascend._310p.fused_moe.fused_moe import AscendMoERunner310
 from vllm_ascend._310p.fused_moe.shared_experts import (
     SubmittedSharedExpertWork310,
     configure_shared_experts_310,
 )
-from vllm_ascend.ops.fused_moe.dataclass.shared_experts import RoutedMoEMilestones
+from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExpertInput, RoutedMoEMilestones
+from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 from vllm_ascend.ops.fused_moe.shared_experts import (
     AscendSharedExperts,
     PreparedSharedExpertExecution,
@@ -58,6 +61,7 @@ def test_early_work_matches_serial_and_preserves_join(batch, with_gate):
         executor.layer.expert_gate = gate
         submitted = executor.enqueue_gate_up_after_router(prepared, router)
         assert isinstance(submitted, SubmittedSharedExpertWork310)
+        assert submitted.routed_output is None
         activation.assert_called_once()
         if gate is not None:
             gate.assert_called_once_with(x)
@@ -107,3 +111,46 @@ def test_configuration_preserves_executor_and_does_not_change_common_class():
     assert executor._select_mlp_path() is SharedExpertMLPPath.LINEAR_WRAPPER
     assert executor.layer.process_weights_after_loading is hook
     assert AscendSharedExperts._select_mlp_path is original_selector
+
+
+def test_runner_preserves_routed_output_with_310_shared_finish(monkeypatch):
+    """The 310P finish hook gates shared output but never adds routed values."""
+    executor = build_executor()
+    executor._megamoe_shared_weights_disposed = False
+    x = torch.ones(1, 8)
+    executor.layer.down_proj = lambda value: (torch.full_like(value, 4.0), None)
+    executor.layer.expert_gate = lambda value: (torch.zeros(value.shape[0], 1), None)
+    executor.moe_config = SimpleNamespace(tp_group=SimpleNamespace(world_size=1))
+    routed = torch.full_like(x, 3.0)
+    runner = AscendMoERunner310.__new__(AscendMoERunner310)
+    nn.Module.__init__(runner)
+    runner.ascend_shared_experts = executor
+    runner.routed_input_transform = runner.routed_output_transform = None
+    runner.routed_experts = SimpleNamespace(forward_impl=lambda **kwargs: (routed, RoutedMoEMilestones()))
+    runner.moe_config = SimpleNamespace(
+        hidden_dim=8, hidden_dim_unpadded=8, tp_group=SimpleNamespace(world_size=1), is_sequence_parallel=False
+    )
+    runner._plain_tail_add = True
+    runner._explicit_muls_add = False
+    runner.routed_scaling_factor = 1
+    runner.divide_shared_output_in_fp16 = False
+    runner._router_routed_scaling_factor = None
+    runner._sequence_parallel_context = lambda: nullcontext()
+    runner._can_overlap_sp_shared_with = lambda transform: False
+    executor.prepare_input_before_routed = lambda hidden: PreparedSharedExpertInput(hidden)
+    monkeypatch.setattr(AscendMoERunner, "_megamoe_shared_expert_fused", property(lambda self: False))
+    stream = SimpleNamespace(record_event=lambda: object())
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: stream)
+    with ExitStack() as stack:
+        for module in ("vllm_ascend.ops.fused_moe.shared_experts", "vllm_ascend._310p.fused_moe.shared_experts"):
+            stack.enter_context(patch(module + ".npu_stream_switch", side_effect=lambda *args, **kwargs: nullcontext()))
+            stack.enter_context(patch(module + ".shared_experts_calculation_stream", return_value=stream))
+        stack.enter_context(patch.object(executor, "_wait_for_milestone"))
+        stack.enter_context(patch.object(executor, "_wait_for_routed_stage"))
+        stack.enter_context(patch.object(executor, "wait_for_output"))
+        submitted = executor.enqueue_gate_up_after_router(PreparedSharedExpertExecution(x, x, None), None)
+        runner._prepare_router_and_milestones = lambda *args: (args[-1], None, None, submitted)
+        shared_out, routed_out = runner._forward_impl(x, torch.ones(1, 2), x)
+        actual = runner._maybe_fused_muls_add(shared_out, routed_out)
+    # sigmoid(0) * Down(4) + routed(3), including the real 310P finish hook.
+    torch.testing.assert_close(actual, torch.full_like(x, 5.0), rtol=0, atol=0)

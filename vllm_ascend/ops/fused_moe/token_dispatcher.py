@@ -27,9 +27,11 @@ import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed.parallel_state import get_ep_group
+from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity
+from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity, get_standard_mc2_capacity
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
@@ -55,6 +57,7 @@ from vllm_ascend.utils import requires_lmhead_dp_sync, should_skip_allreduce_acr
 
 EXPERT_TOKEN_NUMS_TYPE_CUMSUM = 0
 EXPERT_TOKEN_NUMS_TYPE_COUNT = 1
+_MIN_MXFP4_ROUTING_ELEMENTS = 4 * 1024 * 1024
 
 
 def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> int:
@@ -108,7 +111,7 @@ class MoETokenDispatcher(ABC, Generic[TMoECombineMetadata]):
 
 
 class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
-    def __init__(self, **kwargs):
+    def __init__(self, *, fused_mc2: bool = False, **kwargs):
         super().__init__(**kwargs)
         device_group = get_mc2_group().device_group
         # TODO: Try local_rank = ep_group.rank_in_group
@@ -130,7 +133,7 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         vllm_config = get_current_vllm_config()
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
         tp_size = vllm_config.parallel_config.tensor_parallel_size
-        mc2_tokens_capacity = get_mc2_tokens_capacity()
+        mc2_tokens_capacity = get_mc2_tokens_capacity() if fused_mc2 else get_standard_mc2_capacity(tp_size)
         num_tokens_per_tp_rank = mc2_tokens_capacity // tp_size
         # Surface the per-rank capacity for CANN MegaMoe's get_symm_buffer
         # sizing (used by FusedMC2CommImpl._get_cann_symm_buffer). Without
@@ -148,6 +151,11 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         # should_skip_allreduce_across_dp_group in a future refactor.
         skip_dp_sync = should_skip_allreduce_across_dp_group(vllm_config) and not requires_lmhead_dp_sync(vllm_config)
         self.global_bs = _max_global_bs if skip_dp_sync else 0
+
+        # Fault tolerance: the dead-rank mask is passed to the MC2 operators
+        # as an explicit elastic_info tensor on every call; dead ranks are
+        # excluded purely via elastic_info.
+        self.fault_tolerance_enabled = vllm_config.parallel_config.enable_fault_tolerance
 
     def refresh_hccl_group(self) -> None:
         """Refresh MC2 communicator metadata after HCCL groups are recreated."""
@@ -188,6 +196,8 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
             "global_bs": self.global_bs,
             "expert_token_nums_type": expert_token_nums_type,
         }
+        if self.fault_tolerance_enabled:
+            kwargs_mc2["elastic_info"] = get_ep_all2all_manager().get_elastic_info()
         if self.global_bs == 0:
             kwargs_mc2["x_active_mask"] = token_dispatch_input.routing.mc2_mask
 
@@ -315,6 +325,10 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
             "moe_expert_num": self.moe_expert_num,
             "global_bs": self.global_bs,
         }
+        if self.fault_tolerance_enabled:
+            # The combine's alltoallv spans the same EP group and must
+            # exclude dead ranks with the identical elastic_info tensor.
+            kwargs_mc2["elastic_info"] = get_ep_all2all_manager().get_elastic_info()
         if self.global_bs == 0:
             kwargs_mc2["x_active_mask"] = combine_metadata.mc2_mask
 
@@ -370,10 +384,7 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         quant_type = token_dispatch_input.quant.quant_type
         dynamic_scale = token_dispatch_input.routing.pertoken_scale
         unquantized_mxfp4_dispatch = quant_type == QuantType.W4A4MXFP and dynamic_scale is None
-        # Without prepare-stage scales, MXFP4 stays unquantized in dispatch and
-        # is quantized again inside the MLP path.
         with_quant = token_dispatch_input.quant.dispatch_with_quant and quant_type != QuantType.W8A8FP
-        with_quant = with_quant and not unquantized_mxfp4_dispatch
         if has_lora(self.lora_context) and token_dispatch_input.quant.is_quant:
             validate_quant_moe_lora_activation_input(
                 quant_type=quant_type,
@@ -386,6 +397,7 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         topk_weights = token_dispatch_input.topk_weights
         topk_ids = token_dispatch_input.topk_ids
         expert_map = token_dispatch_input.routing.expert_map
+        post_gemm2_hook = token_dispatch_input.post_gemm2_hook
         act_quant_type = (
             token_dispatch_input.quant.mxfp.act_quant_type
             if token_dispatch_input.quant.mxfp is not None and not unquantized_mxfp4_dispatch
@@ -395,6 +407,8 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         restore_shape = hidden_states.shape
         num_tokens = hidden_states.shape[:-1].numel()
         apply_router_weight_on_input = token_dispatch_input.routing.apply_router_weight_on_input
+        if post_gemm2_hook is not None:
+            assert not apply_router_weight_on_input
         if apply_router_weight_on_input:
             assert topk_weights.dim() == 2, "`topk_weights` should be in shape (num_tokens, topk)"
             _, topk = topk_weights.shape
@@ -414,7 +428,14 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         # dispatch_with_quant is on but got a None dynamic_scale.
         if with_quant and dynamic_scale is None:
             if quant_type == QuantType.W4A4MXFP:
-                quant_mode = 9
+                # Packed FP4 makes GMM2 return BF16. Mode 9 only supports MAX_EXPONENT.
+                with_quant = (
+                    expert_map is None
+                    and hidden_states.dtype == torch.bfloat16
+                    and hidden_states.numel() * self.top_k >= _MIN_MXFP4_ROUTING_ELEMENTS
+                    and get_dynamic_mx_quant_scale_alg() == DynamicMXQuantScaleAlg.MAX_EXPONENT
+                )
+                quant_mode = 9 if with_quant else -1
             else:
                 quant_mode = 3 if is_mxfp else 1
         else:
@@ -422,8 +443,10 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
 
         if expert_map is not None:
             global_num_experts = len(expert_map) + global_redundant_expert_num
-            mask = expert_map[topk_ids] != -1
-            topk_weights = topk_weights * mask
+            # The hook handles remote experts using the original routing weights.
+            if post_gemm2_hook is None:
+                mask = expert_map[topk_ids] != -1
+                topk_weights = topk_weights * mask
             first_expert_idx = get_ep_group().rank_in_group * self.num_experts_local
             last_expert_idx = first_expert_idx + self.num_experts_local
         else:
@@ -454,15 +477,30 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
                 topk_weights=topk_weights,
                 expanded_row_idx=expanded_row_idx,
                 restore_shape=restore_shape,
+                topk_ids=topk_ids if post_gemm2_hook is not None else None,
+                post_gemm2_hook=post_gemm2_hook,
             ),
         )
 
     def token_combine(self, hidden_states, combine_metadata, bias=None):
-        final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
-            permuted_tokens=hidden_states,
-            sorted_indices=combine_metadata.expanded_row_idx,
-            probs=combine_metadata.topk_weights.to(hidden_states.dtype),
-        )
+        if combine_metadata.post_gemm2_hook is not None:
+            topk_weights = combine_metadata.topk_weights
+            final_hidden_states = hidden_states.new_empty((topk_weights.size(0), hidden_states.size(-1)))
+            combine_metadata.post_gemm2_hook(
+                UnfinalizedMoEOutput(
+                    gemm2_permuted=hidden_states,
+                    expert_weights=topk_weights,
+                    expanded_idx_to_permuted_idx=combine_metadata.expanded_row_idx.view_as(topk_weights),
+                    topk_ids=combine_metadata.topk_ids,
+                ),
+                final_hidden_states,
+            )
+        else:
+            final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
+                permuted_tokens=hidden_states,
+                sorted_indices=combine_metadata.expanded_row_idx,
+                probs=combine_metadata.topk_weights.to(hidden_states.dtype),
+            )
         if len(combine_metadata.restore_shape) == 3:
             final_hidden_states = final_hidden_states.view(combine_metadata.restore_shape)
 
@@ -558,27 +596,35 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
             permutated_local_input_tokens,
             reversed_local_input_permutation_mapping,
             tokens_per_expert,
+            num_global_tokens_per_local_expert,
             input_splits,
             output_splits,
-            global_input_tokens_local_experts_indices,
+            dynamic_scale,
             hidden_shape,
             hidden_shape_before_permute,
-        ) = self._dispatch_preprocess(hidden_states, topk_ids)
+        ) = self._prepare_dispatch_inputs(hidden_states, topk_ids, with_quant, dst_type, use_mxfp_quant)
 
+        # Enqueue both async AllToAllV collectives and expert-index repeat
+        # construction before waiting so host dispatch stays ahead of HCCL.
         dynamic_scale_after_all2all = None
+        permute2_ep_all_to_all_handle = None
         if with_quant:
-            permutated_local_input_tokens, dynamic_scale = DeviceOperator.npu_dynamic_quant(
-                permutated_local_input_tokens, act_quant_type=dst_type, use_mxfp_quant=use_mxfp_quant
-            )
             _, dynamic_scale_after_all2all, permute2_ep_all_to_all_handle = async_all_to_all(
                 dynamic_scale, output_splits, input_splits, self.ep_group
             )
-            permute2_ep_all_to_all_handle.wait()
-            dynamic_scale.untyped_storage().resize_(0)
 
         _, global_input_tokens, permute1_ep_all_to_all_handle = async_all_to_all(
             permutated_local_input_tokens, output_splits, input_splits, self.ep_group
         )
+
+        global_input_tokens_local_experts_indices = self._build_local_expert_indices(
+            num_global_tokens_per_local_expert, output_splits
+        )
+
+        if permute2_ep_all_to_all_handle is not None:
+            permute2_ep_all_to_all_handle.wait()
+            dynamic_scale.untyped_storage().resize_(0)
+
         permute1_ep_all_to_all_handle.wait()
         permutated_local_input_tokens.untyped_storage().resize_(0)
 
@@ -638,7 +684,8 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
 
         return output
 
-    def _dispatch_preprocess(self, hidden_states, topk_ids):
+    def _prepare_dispatch_inputs(self, hidden_states, topk_ids, with_quant, dst_type, use_mxfp_quant):
+        """Return per-dispatch split lists that survive reuse of the pinned buffers."""
         hidden_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_states.size(-1))
         (
@@ -666,31 +713,41 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
                 reversed_permutation_mapping=reversed_local_input_permutation_mapping,
             )
 
-        splits_copy_done.synchronize()
-        # The staging buffers are reused by the next dispatch. Copy the small
-        # split arrays so this dispatch retains ownership of its metadata.
-        input_splits = input_splits_cpu.numpy().copy()
-        output_splits = output_splits_cpu.numpy().copy()
-
-        global_input_tokens_local_experts_indices = None
-        if self.num_local_experts > 1:
-            # An explicit host-side output_size prevents repeat_interleave from
-            # reading the device-side repeats to infer its output length.
-            global_input_tokens_local_experts_indices = torch.repeat_interleave(
-                self.expert_ids_per_ep_rank,
-                num_global_tokens_per_local_expert.ravel(),
-                output_size=int(output_splits.sum()),
+        dynamic_scale = None
+        if with_quant:
+            # Dynamic quant only depends on host-known permute shapes; enqueue
+            # it before waiting on split D2H copies to overlap on device.
+            permutated_local_input_tokens, dynamic_scale = DeviceOperator.npu_dynamic_quant(
+                permutated_local_input_tokens, act_quant_type=dst_type, use_mxfp_quant=use_mxfp_quant
             )
+
+        splits_copy_done.synchronize()
+        # Convert small pinned split buffers directly to Python lists, skipping
+        # intermediate numpy arrays while isolating metadata from buffer reuse.
+        input_splits = input_splits_cpu.tolist()
+        output_splits = output_splits_cpu.tolist()
 
         return (
             permutated_local_input_tokens,
             reversed_local_input_permutation_mapping,
             tokens_per_expert,
+            num_global_tokens_per_local_expert,
             input_splits,
             output_splits,
-            global_input_tokens_local_experts_indices,
+            dynamic_scale,
             hidden_shape,
             hidden_shape_before_permute,
+        )
+
+    def _build_local_expert_indices(self, num_global_tokens_per_local_expert, output_splits):
+        if self.num_local_experts <= 1:
+            return None
+        # An explicit host-side output_size prevents repeat_interleave from
+        # reading the device-side repeats to infer its output length.
+        return torch.repeat_interleave(
+            self.expert_ids_per_ep_rank,
+            num_global_tokens_per_local_expert.ravel(),
+            output_size=int(sum(output_splits)),
         )
 
     def _preprocess(self, topk_ids: torch.Tensor):

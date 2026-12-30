@@ -521,6 +521,9 @@ public:
 
             LocalTensor<int32_t> tmpUbF32ActI32 = tmpUbF32Act.ReinterpretCast<int32_t>();
             Cast(tmpUbF32ActI32, tmpUbF32Act, RoundMode::CAST_RINT, tilingData_->ubFactorDimy * proDimsx);
+            // In ProcessDSQ(), the rounding vector Cast writes INT32 values into tmpUbF32ActI32.
+            // The next vector Cast reads tmpUbF32ActI32 and writes the FP16 result into tmpUbF32Gate16.
+            PipeBarrier<PIPE_V>();
             SetDeqScale((half)1.000000e+00f);
 
             LocalTensor<half> tmpUbF32Gate16 = tmpUbF32Gate.template ReinterpretCast<half>();

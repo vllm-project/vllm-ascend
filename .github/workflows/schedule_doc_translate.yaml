@@ -42,9 +42,12 @@ concurrency:
   group: translation-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   translate:
-    runs-on: linux-amd64-cpu-4-hk
+    runs-on: linux-cpu-4
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     permissions:
       contents: read

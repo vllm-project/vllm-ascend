@@ -66,5 +66,5 @@ and repeated ring updates. Foriv reported 9 passes on A3 at commit `5c0b6728`;
 this is prior operator evidence, not a current-head or model-accuracy result.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_compress_groups_with_ratio.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_qsa_compress_groups_with_ratio.py
 ```
