@@ -84,13 +84,21 @@ def test_tree_conv_root_only_continues_accepted_branch(width, dim_first, monkeyp
         signal.append(root)
         expected = torch.tensor(signal[-width:]) @ taps
         torch.testing.assert_close(out.cpu(), expected.expand(1, channels), rtol=0, atol=0)
-        torch.testing.assert_close(saved[0, : width - 1, 0].cpu(), torch.tensor(signal[1:]), rtol=0, atol=0)
+        # The page keeps the newest width-1 columns of the signal.
+        torch.testing.assert_close(
+            saved[0, : width - 1, 0].cpu(),
+            torch.tensor(signal[-(width - 1) :]),
+            rtol=0,
+            atol=0,
+        )
         # The next root-only step resumes from the columns just committed.
         prefix = list(range(width - 1))
 
 
 @pytest.mark.parametrize("budget", [1, 3, 16, 32, 128])
-def test_tree_conv_follows_each_nodes_ancestors(budget):
+@pytest.mark.parametrize("dim_first", [False, True])
+def test_tree_conv_follows_each_nodes_ancestors(budget, dim_first, monkeypatch):
+    monkeypatch.setattr(tree_conv, "is_conv_state_dim_first", lambda: dim_first)
     width, conv_dim = 5, 128
     slots = budget + 1
     # Nodes 1 and 2 are siblings. Node 3 descends from node 1, skipping node 2.
@@ -115,9 +123,9 @@ def test_tree_conv_follows_each_nodes_ancestors(budget):
     tap_weights = torch.tensor([1.0, -1.0, 4.0, 2.0, 3.0])
     x = activations[:, None].repeat(1, conv_dim).npu()
     weight = tap_weights.repeat(conv_dim, 1).npu()
-    state_columns = torch.zeros((1, width - 1 + slots, conv_dim), device="npu")
-    state_columns[0, : width - 1] = history.npu()[:, None]
-    conv_state = state_columns.transpose(1, 2) if tree_conv.is_conv_state_dim_first() else state_columns
+    raw_columns = torch.zeros((1, width - 1 + slots, conv_dim), device="npu")
+    raw_columns[0, : width - 1] = history.npu()[:, None]
+    conv_state = raw_columns.transpose(1, 2) if dim_first else raw_columns
     out = tree_conv.tree_causal_conv1d_triton(
         x,
         weight,
@@ -134,4 +142,37 @@ def test_tree_conv_follows_each_nodes_ancestors(budget):
     windows = torch.stack([torch.cat((history, activations[path]))[-width:] for path in paths])
     expected = (windows * tap_weights).sum(dim=1)
     torch.testing.assert_close(out.cpu(), expected[:, None].expand_as(x), rtol=0, atol=0)
-    torch.testing.assert_close(state_columns[0, width - 2 : width - 2 + slots], x, rtol=0, atol=0)
+    saved_columns = conv_state.transpose(1, 2) if dim_first else conv_state
+    torch.testing.assert_close(saved_columns[0, width - 2 : width - 2 + slots], x, rtol=0, atol=0)
+
+
+def test_tree_conv_bias_and_silu_match_reference():
+    """Bias and SiLU accumulate in FP32; sigmoid ULPs allow a small tolerance."""
+    width, conv_dim = 4, 128
+    history = torch.tensor([2.0, 3.0, 5.0], dtype=torch.float32)
+    activations = torch.tensor([11.0, 13.0], dtype=torch.float32)
+    tap_weights = torch.tensor([1.0, -1.0, 4.0, 2.0], dtype=torch.float32)
+    bias = torch.linspace(-0.5, 0.5, conv_dim, dtype=torch.float32)
+    x = activations.unsqueeze(1).repeat(1, conv_dim).npu()
+    weight = tap_weights.repeat(conv_dim, 1).npu()
+
+    nodes = activations.numel()
+    conv_state = torch.zeros((1, width - 1 + nodes, conv_dim), device="npu")
+    conv_state[0, : width - 1, :] = history.unsqueeze(1).npu()
+    window_rows = (torch.arange(nodes).unsqueeze(1) + torch.arange(width) - (width - 1)).int().npu()
+    out = tree_conv.tree_causal_conv1d_triton(
+        x,
+        weight,
+        conv_state,
+        cache_indices=torch.zeros((1, nodes), dtype=torch.int32, device="npu"),
+        query_start_loc=torch.tensor([0, nodes], dtype=torch.int32, device="npu"),
+        window_rows=window_rows,
+        prefix_src=torch.arange(width - 1, dtype=torch.int32, device="npu").unsqueeze(0),
+        bias=bias.npu(),
+        activation=True,
+    )
+
+    signal = torch.cat((history, activations)).unfold(0, width, 1)
+    pre = (signal * tap_weights).sum(dim=1)[:, None] + bias[None, :]
+    expected = pre * torch.sigmoid(pre)
+    torch.testing.assert_close(out.cpu(), expected, rtol=1e-5, atol=1e-6)

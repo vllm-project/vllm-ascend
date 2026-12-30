@@ -5,7 +5,7 @@
 - **Function**: [`tree_causal_conv1d_triton`](../spec_decode/tree/tree_conv.py) applies depthwise convolution to each node's ancestor window and updates the request's convolution cache in place.
 - **Formula**: For token `t` and channel `c`, compute `y[t,c] = bias[c] + sum_j(window[t,j,c] * weight[c,j])` in FP32. Optional SiLU returns `y * sigmoid(y)`.
 - **Algorithm flow**: Load every prefix source before any store. Write the anchored history, gather the specified history or activation at each tap, and save each live node's original activation after the history columns.
-- **Supported modes**: Ascend NPU, eager and ACL graph verification with channel-first or column-first state pages.
+- **Supported modes**: Atlas A2, Atlas A3, and 950PR&950DT Products; eager and ACL graph verification with channel-first or column-first state pages.
 
 ## Parameters
 

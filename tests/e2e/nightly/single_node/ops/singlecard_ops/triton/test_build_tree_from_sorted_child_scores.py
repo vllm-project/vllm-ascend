@@ -15,22 +15,33 @@ from vllm_ascend.ops.triton.spec_decode.tree.mega_tree import build_tree_from_so
 
 @pytest.fixture(scope="module")
 def sorted_candidates():
-    depth, candidates = 15, 64
-    ids = torch.arange(depth * candidates, dtype=torch.int32).view(1, depth, candidates)
+    requests, depth, candidates = 2, 15, 64
+    ids = torch.arange(requests * depth * candidates, dtype=torch.int32).view(requests, depth, candidates)
     ranks = torch.arange(candidates).view(1, 1, 1, candidates)
-    parent_slots = torch.arange(candidates).view(1, 1, candidates, 1)
+    # Distinct parent-slot offsets per request keep the two rows' rankings
+    # from tying, so the smallest-parent tie rule is exercised by the walk.
+    parent_slots = torch.arange(candidates).view(1, 1, candidates, 1) + torch.tensor(
+        [0, 7]
+    ).view(2, 1, 1, 1)
     levels = torch.arange(depth).view(1, depth, 1, 1)
     # Sorted negative edge scores keep cumulative scores exact in FP32.
-    scores = (-1024 * (ranks + 1) - 8 * parent_slots - levels).float()
-    slots = (candidates - 1 - ranks).expand_as(scores).int().contiguous()
-    return ids.tolist()[0], scores.tolist()[0], slots.tolist()[0], ids.npu(), scores.npu(), slots.npu()
+    scores = (-1024 * (ranks + 1) - 8 * parent_slots - levels).float().expand(requests, depth, candidates, candidates)
+    slots = (candidates - 1 - ranks).expand(requests, depth, candidates, candidates).int().contiguous()
+    return (
+        ids.tolist(),
+        scores.tolist(),
+        slots.tolist(),
+        ids.npu(),
+        scores.npu(),
+        slots.npu(),
+    )
 
 
 @pytest.mark.parametrize("budget", range(1, 129))
 def test_best_first_tree_matches_heap_reference(budget, sorted_candidates):
     ids, scores, slots, device_ids, device_scores, device_slots = sorted_candidates
     child_count = 32 if budget <= 32 else 64
-    tokens, parents = empty_layout(1, budget)
+    tokens, parents = empty_layout(len(ids), budget)
     build_tree_from_sorted_child_scores(
         device_ids,
         device_scores[..., :child_count].contiguous(),
@@ -39,7 +50,9 @@ def test_best_first_tree_matches_heap_reference(budget, sorted_candidates):
         parents,
     )
 
-    sliced_scores = [row[:child_count] for row in scores]
-    sliced_slots = [row[:child_count] for row in slots]
-    expected = reference_tree(ids, sliced_scores, sliced_slots, budget, child_count)
-    assert_tree_row(tokens, parents, 0, expected)
+    # Slice the innermost (ranked children) axis to match the device call.
+    sliced_scores = [[col[:child_count] for col in depth_rows] for depth_rows in scores]
+    sliced_slots = [[col[:child_count] for col in depth_rows] for depth_rows in slots]
+    for row in range(len(ids)):
+        expected = reference_tree(ids[row], sliced_scores[row], sliced_slots[row], budget, child_count)
+        assert_tree_row(tokens, parents, row, expected)

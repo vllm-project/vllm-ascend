@@ -31,8 +31,8 @@ def reference_tree(ids, values, slots, budget: int, width: int):
     (tokens, parents) for draft nodes 1..budget.
     """
     depth, candidates = len(ids), len(ids[0])
-    flat_values = [value for row in values for value in row]
-    flat_slots = [slot for row in slots for slot in row]
+    flat_values = [value for depth_rows in values for row in depth_rows for value in row]
+    flat_slots = [slot for depth_rows in slots for row in depth_rows for slot in row]
 
     def add_edge(prefix, edge):
         # FP32 arithmetic matches the kernel's accumulator exactly.

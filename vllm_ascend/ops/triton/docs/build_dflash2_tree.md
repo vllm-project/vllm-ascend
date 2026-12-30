@@ -5,7 +5,7 @@
 - **Function**: [`build_dflash2_tree`](../spec_decode/tree/mega_tree.py) scores DFlash2 candidate transitions from the projected hidden state and fills the proposal for each request.
 - **Formula**: For parent ID `p`, candidate ID `c` and projection `h`, compute `bias = dot(BF16(pred[p] * h), succ[c])`. Add the BF16 bias to the unary logit in FP32 and apply log-softmax over candidates.
 - **Algorithm flow**: Gather the sampled root or the previous level's candidates. Pack groups of 16 operands for batched matrix multiplication. Rank each row and pass the best scores to [best-first expansion](build_tree_from_sorted_child_scores.md).
-- **Supported modes**: Ascend NPU, BF16 [DFlash2 MegaTree](../../../../docs/source/user_guide/configuration/additional_config.md#dflash2-megatree) draft inference in eager execution and ACL graphs.
+- **Supported modes**: Atlas A2, Atlas A3, and 950PR&950DT Products; BF16 [DFlash2 MegaTree](../../../../docs/source/user_guide/feature_guide/speculative_decoding.md#dflash2-megatree) draft inference in eager execution and ACL graphs.
 
 ## Parameters
 
@@ -24,6 +24,7 @@
 ## Constraints
 
 - Use `1 <= B <= 128`. Node 0 is the root; its column in `parents` stays untouched. Draft node `i` occupies column `i-1` in `tokens` and column `i` in `parents`.
+- `candidates` must be a multiple of 16 (the scoring kernel packs 16 operand rows per program) and `rank` a power of two (`tl.arange(0, R)`).
 - Use contiguous inputs on one NPU. Each parent ID must address the predecessor codebook and each candidate must address the successor codebook. The caller projects hidden states before this call.
 - Reuse the captured buffers for graph replay. The `tokens` output can have a padded leading stride. All other arguments must be dense.
 

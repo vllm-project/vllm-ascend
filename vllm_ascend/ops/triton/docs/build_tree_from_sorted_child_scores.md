@@ -5,7 +5,7 @@
 - **Function**: [`build_tree_from_sorted_child_scores`](../spec_decode/tree/mega_tree.py) constructs a tree from ranked transitions and writes the proposal buffers in place.
 - **Formula**: The score of a child is `score(parent) + log_probability(child given parent)`. The root score is zero. The smallest parent ID wins a tie, then the earliest rank in that row.
 - **Algorithm flow**: Keep one pending edge per parent. Select the highest score, advance that parent's cursor and open the new node's child row. Record the selected token and its parent.
-- **Supported modes**: Ascend NPU, best-first expansion in eager and captured draft execution.
+- **Supported modes**: Atlas A2, Atlas A3, and 950PR&950DT Products; best-first expansion in eager and captured draft execution.
 
 ## Parameters
 
