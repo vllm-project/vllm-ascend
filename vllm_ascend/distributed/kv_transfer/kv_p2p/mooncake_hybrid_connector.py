@@ -67,7 +67,7 @@ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     get_transfer_timeout_value,
     inject_qos,
-    remote_prefix_tokens,
+    match_remote_prefix,
     tensor_storage_key,
     truncate_block_hashes_fallback,
     validate_register_region_count,
@@ -1662,14 +1662,7 @@ class MooncakeConnectorScheduler:
         if params is not None and params.get("do_remote_prefill"):
             # Remote prefill: get all prompt blocks from remote.
             actual = self._state_prefill_token_count(len(request.prompt_token_ids or []))
-            count = remote_prefix_tokens(
-                request,
-                actual,
-                num_computed_tokens,
-                self.kv_cache_config.hash_block_size,
-                self.vllm_config.num_hash_lookahead_tokens,
-            )
-            return count, count > 0
+            return match_remote_prefix(request, actual, num_computed_tokens, self.kv_cache_config, self.vllm_config)
 
         # No remote prefill for this request.
         return 0, False

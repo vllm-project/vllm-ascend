@@ -68,7 +68,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
-    remote_prefix_tokens,
+    match_remote_prefix,
     validate_register_region_count,
 )
 from vllm_ascend.utils import enable_sfa_dcp_replicated_indexer, refresh_block_size
@@ -2270,13 +2270,7 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             # prefix hit before that message is built and sent.
             params["num_computed_tokens"] = num_computed_tokens
             actual = self._state_prefill_token_count(len(request.prompt_token_ids or []))
-            count = remote_prefix_tokens(
-                request,
-                actual,
-                num_computed_tokens,
-                self.kv_cache_config.hash_block_size,
-                self.vllm_config.num_hash_lookahead_tokens,
-            )
+            count, _ = match_remote_prefix(request, actual, num_computed_tokens, self.kv_cache_config, self.vllm_config)
             # A delayed retry must not turn a release-only pull into a hit.
             # A previously staged suffix cannot fill a newly evicted prefix.
             # P may have released its source blocks already, so replay locally.

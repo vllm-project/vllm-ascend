@@ -42,7 +42,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     truncate_request_for_prefill,
     zmq_ctx,
 )
-from vllm_ascend.distributed.kv_transfer.utils.utils import remote_prefix_tokens
+from vllm_ascend.distributed.kv_transfer.utils.utils import match_remote_prefix
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -589,14 +589,7 @@ class MooncakeBaseConnectorScheduler:
                 # Virtual prefill imports no draft KV and has no producer proof.
                 count = max(actual - num_computed_tokens, 0)
                 return count, count > 0
-            count = remote_prefix_tokens(
-                request,
-                actual,
-                num_computed_tokens,
-                self.kv_cache_config.hash_block_size,
-                self.vllm_config.num_hash_lookahead_tokens,
-            )
-            return count, count > 0
+            return match_remote_prefix(request, actual, num_computed_tokens, self.kv_cache_config, self.vllm_config)
 
         return 0, False
 

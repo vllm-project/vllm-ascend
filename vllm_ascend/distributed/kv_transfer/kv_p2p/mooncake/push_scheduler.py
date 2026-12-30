@@ -32,6 +32,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import MooncakeMe
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_backing_bytes,
 )
+from vllm_ascend.distributed.kv_transfer.utils.utils import no_transfer_message
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -234,12 +235,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                     self.metaserver_client.submit(
                         request.request_id,
                         params["metaserver"],
-                        dict(
-                            request_id=request.request_id[:-9],
-                            do_remote_decode=False,
-                            do_remote_prefill=False,
-                            remote_num_external_tokens=0,
-                        ),
+                        no_transfer_message(request.request_id[:-9]),
                     )
                 return
             assert self.metaserver_client is not None

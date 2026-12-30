@@ -15,6 +15,8 @@ from vllm.logger import logger
 from vllm_ascend.distributed.parallel_state import get_p_tp_group
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
 
@@ -24,6 +26,20 @@ REGISTER_MERGE_GAP_BYTES = 4096
 QOS_KEY = "comm_resource_config.qos"
 QOS_MAX = 7
 QOS_WARNING_THRESHOLD = 4
+
+
+def no_transfer_message(external_id: str) -> dict[str, Any]:
+    """Complete a proxy batch child without requesting any KV transfer."""
+    return dict(request_id=external_id, do_remote_prefill=False, do_remote_decode=False, remote_num_external_tokens=0)
+
+
+def match_remote_prefix(
+    request: "Request", prefill_tokens: int, local_tokens: int, cache: "KVCacheConfig", config: "VllmConfig"
+) -> tuple[int, bool]:
+    count = remote_prefix_tokens(
+        request, prefill_tokens, local_tokens, cache.hash_block_size, config.num_hash_lookahead_tokens
+    )
+    return count, count > 0
 
 
 def remote_prefix_tokens(

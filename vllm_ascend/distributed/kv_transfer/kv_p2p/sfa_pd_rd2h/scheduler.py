@@ -43,7 +43,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots i
     copy_sfa_pool_capacity,
     copy_sfa_prefill_dest_geometry,
 )
-from vllm_ascend.distributed.kv_transfer.utils.utils import remote_prefix_tokens
+from vllm_ascend.distributed.kv_transfer.utils.utils import match_remote_prefix, no_transfer_message
 from vllm_ascend.worker.dspark_utils import get_dspark_aux_layer_ids
 
 if TYPE_CHECKING:
@@ -355,14 +355,8 @@ class SFAPDRD2HScheduler:
                 # allocation/rendezvous until an existing owner finishes.
                 return None, False
             assert num_computed_tokens % min(self.block_size) == 0
-            count = remote_prefix_tokens(
-                request,
-                len(request.prompt_token_ids),
-                num_computed_tokens,
-                self.kv_cache_config.hash_block_size,
-                self.vllm_config.num_hash_lookahead_tokens,
-            )
-            return count, count > 0
+            actual = len(request.prompt_token_ids)
+            return match_remote_prefix(request, actual, num_computed_tokens, self.kv_cache_config, self.vllm_config)
         return 0, False
 
     def get_loaded_kv_cache_group_ids(self, request: Request) -> tuple[int, ...]:
@@ -400,12 +394,7 @@ class SFAPDRD2HScheduler:
                 self._submit_metaserver_request(
                     request_id=request.request_id,
                     url=params["metaserver"],
-                    message=dict(
-                        request_id=get_external_request_id(request.request_id),
-                        do_remote_prefill=False,
-                        do_remote_decode=False,
-                        remote_num_external_tokens=0,
-                    ),
+                    message=no_transfer_message(get_external_request_id(request.request_id)),
                 )
             return
         block_ids_by_group = SFAPDRD2HProducerScheduler._normalize_block_ids(blocks.get_block_ids())

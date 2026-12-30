@@ -49,25 +49,22 @@ def _release_request(request: Request, lookahead: int, hash_size: int) -> Reques
 
 
 class _ReleaseGuard(upstream.KVCacheCoordinator):
+    def _release_view(self, request: Request) -> Request:
+        pool = self.block_pool
+        return _release_request(request, pool.num_hash_lookahead_tokens, pool.hash_block_size)
+
     # v0.36.0 publishes retained Mamba states on free. Core main also
     # publishes them before connector save while the request still owns the blocks.
     if hasattr(upstream.KVCacheCoordinator, "cache_retained_blocks"):
 
         def cache_retained_blocks(self, request: Request) -> None:
-            pool = self.block_pool
-            super().cache_retained_blocks(
-                _release_request(request, pool.num_hash_lookahead_tokens, pool.hash_block_size)
-            )
+            super().cache_retained_blocks(self._release_view(request))
 
     def free(self, request: Request) -> None:
-        pool = self.block_pool
-        super().free(_release_request(request, pool.num_hash_lookahead_tokens, pool.hash_block_size))
+        super().free(self._release_view(request))
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
-        pool = self.block_pool
-        return super().pop_blocks_for_free(
-            _release_request(request, pool.num_hash_lookahead_tokens, pool.hash_block_size)
-        )
+        return super().pop_blocks_for_free(self._release_view(request))
 
 
 class _AscendUnitaryKVCacheCoordinator(_ReleaseGuard, upstream.UnitaryKVCacheCoordinator):

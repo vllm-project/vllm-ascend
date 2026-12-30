@@ -75,8 +75,9 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     get_transfer_timeout_value,
     inject_qos,
     kv_alltoall_and_rearrange,
+    match_remote_prefix,
+    no_transfer_message,
     parallel_info,
-    remote_prefix_tokens,
     validate_register_region_count,
 )
 from vllm_ascend.utils import (
@@ -1001,14 +1002,8 @@ class MooncakeLayerwiseConnectorScheduler:
         if params is not None and params.get("do_remote_prefill"):
             # Remote prefill: get all prompt blocks from remote.
             assert num_computed_tokens % min(self.block_size) == 0
-            count = remote_prefix_tokens(
-                request,
-                self._hybrid_prefill_token_count(len(request.prompt_token_ids or [])),
-                num_computed_tokens,
-                self.kv_cache_config.hash_block_size,
-                self.vllm_config.num_hash_lookahead_tokens,
-            )
-            return count, count > 0
+            actual = self._hybrid_prefill_token_count(len(request.prompt_token_ids or []))
+            return match_remote_prefix(request, actual, num_computed_tokens, self.kv_cache_config, self.vllm_config)
 
         if params is not None and params.get("do_remote_decode"):
             self.on_new_request(request)
@@ -1031,12 +1026,7 @@ class MooncakeLayerwiseConnectorScheduler:
                     self.executor.submit(
                         self._access_metaserver,
                         url=params["metaserver"],
-                        message=dict(
-                            request_id=get_external_request_id(request.request_id),
-                            do_remote_prefill=False,
-                            do_remote_decode=False,
-                            remote_num_external_tokens=0,
-                        ),
+                        message=no_transfer_message(get_external_request_id(request.request_id)),
                     )
                 return
             do_virtual = params.get("do_virtual", False)
