@@ -3136,13 +3136,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         return result
 
     def _qsa_projection_widths(self) -> tuple[int, int]:
-        main_w = 2 * getattr(self, "q_size", self.num_heads * self.head_dim) + 2 * getattr(
-            self, "kv_size", self.num_kv_heads * self.head_dim
-        )
-        idx_w = (getattr(self.indexer, "index_n_heads", 0) + getattr(self.indexer, "index_kv_heads", 0)) * getattr(
-            self.indexer, "index_head_dim", 0
-        )
-        return main_w, idx_w
+        idx = self.indexer
+        return 2 * (self.q_size + self.kv_size), (idx.index_n_heads + idx.index_kv_heads) * idx.index_head_dim
 
     def _has_native_qsa_impl(self) -> bool:
         impl_d = getattr(self.impl, "__dict__", {})
@@ -3153,46 +3148,32 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         projection: torch.Tensor,
         index_projection: torch.Tensor | None,
         positions: torch.Tensor,
-        main_metadata: Any,
         side_metadata: Any,
+        plan: QSARequestPlan | None,
         num_tokens: int,
-        select_rows: torch.Tensor | None,
-        *,
-        metadata: dict[str, Any] | None = None,
+        metadata: dict[str, Any],
     ) -> bool:
-        """Check model-topology eligibility for fused INT8 C8 / A5 MXFP8 main QSA preparation."""
+        """Check eligibility for fused INT8 C8 / A5 MXFP8 main QSA preparation."""
         kv_kind = layer_kv_format(self)
         fp8 = kv_kind is QSAKVCacheFormat.MXFP8_C8
         if (
             kv_kind not in (QSAKVCacheFormat.INT8_C8, QSAKVCacheFormat.MXFP8_C8)
-            or projection.device.type != "npu"
             or not use_qsa_hotpath()
             or not (0 < num_tokens <= projection.shape[0])
             or self.head_dim != 256
-            or select_rows is not None
-            or getattr(self, "hisparse_cache", None) is not None
             or getattr(self, "q_rot", None) is not None
-            or getattr(main_metadata, "qsa_dcp_batches", None) is not None
-            or getattr(side_metadata, "pcp_context", None) is not None
             or not self._fused_prepare_rope_eligible(positions)
         ):
             return False
         if fp8:
-            plan = getattr(main_metadata, "qsa_request_plan", None)
-            comp_prefix = getattr(getattr(self.indexer, "compressed_key_cache", None), "prefix", None)
-            comp_meta = metadata.get(comp_prefix) if (metadata is not None and comp_prefix is not None) else None
-            can_fuse_fp8_idx = getattr(self.indexer, "_can_fuse_indexer_prepare", None)
+            comp_meta = metadata.get(self.indexer.compressed_key_cache.prefix)
             if (
                 not self._has_native_qsa_impl()
-                or getattr(self, "is_mtp_qsa", False)
-                or not getattr(self.indexer, "supports_fused_fp8_raw_qk", False)
                 or plan is None
-                # decode_spans is a tuple tested for truthiness. Mypy infers a bool default from the surrounding or.
-                or getattr(plan, "decode_spans", ())  # type: ignore[arg-type]
-                or getattr(plan, "covered_rows", -1) != num_tokens
+                or bool(plan.decode_spans)
+                or plan.covered_rows != num_tokens
                 or comp_meta is None
-                or not callable(can_fuse_fp8_idx)
-                or not can_fuse_fp8_idx(positions, side_metadata, comp_meta, allow_fp8=True)
+                or not self.indexer._can_fuse_indexer_prepare(positions, side_metadata, comp_meta, allow_fp8=True)
             ):
                 return False
         main_w, idx_w = self._qsa_projection_widths()
@@ -3207,6 +3188,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         positions: torch.Tensor,
         gate: torch.Tensor,
         main_metadata: Any,
+        plan: QSARequestPlan | None,
         num_tokens: int,
     ) -> tuple[
         torch.Tensor,
@@ -3223,14 +3205,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             if index_projection is not None
             else (projection[:, main_w : main_w + idx_w] if projection.shape[-1] == main_w + idx_w else None)
         )
-        store_kv = (
-            layer_kv_format(self) is QSAKVCacheFormat.INT8_C8
-            and self._has_native_qsa_impl()
-            and self.kv_cache is not None
-            and len(self.kv_cache) == 3
-            and getattr(self, "fa_v", None) is not None
-        )
-        fuse_q = getattr(main_metadata, "qsa_request_plan", None) is None and store_kv
+        store_kv = layer_kv_format(self) is QSAKVCacheFormat.INT8_C8 and self._has_native_qsa_impl()
+        fuse_q = plan is None and store_kv
         q_out, kv_out, c8_q_out = qsa_c8_main_prepare(
             projection,
             positions=positions,
@@ -3304,11 +3280,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if side_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
 
-        # Newer vLLM revisions call the owner with the packed projection when
-        # ``use_fused_qsa_prepare`` is enabled. The upstream indexer consumes
-        # that projection itself; Ascend materializes Q/K/V and gate through
-        # the inherited projection before its separate indexer preparation
-        # and the existing cache/update transaction.
+        pcp_context = getattr(side_metadata, "pcp_context", None)
+        plan = getattr(main_metadata, "qsa_request_plan", None)
+        use_dcp = getattr(main_metadata, "qsa_dcp_batches", None) is not None
         indexer_pcp_payload = None
         main_kv_payload = None
         c8_main_kv_stored = False
@@ -3319,26 +3293,21 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             if gate is None:
                 raise RuntimeError("Fused QSA preparation requires an output gate")
             idx_proj = index_projection if fused_projection is not None else None
-            if self._can_fuse_c8_main_prepare(
-                packed_proj,
-                idx_proj,
-                positions,
-                main_metadata,
-                side_metadata,
-                num_tokens,
-                select_rows,
-                metadata=metadata,
+            if (
+                not hisparse
+                and not use_dcp
+                and pcp_context is None
+                and self._can_fuse_c8_main_prepare(
+                    packed_proj, idx_proj, positions, side_metadata, plan, num_tokens, metadata
+                )
             ):
                 query, key, value, raw_index_qk, prequantized_c8_query, c8_main_kv_stored = (
-                    self._run_fused_c8_main_prepare(packed_proj, idx_proj, positions, gate, main_metadata, num_tokens)
-                )
-                if raw_index_qk is not None and getattr(self.indexer, "supports_fused_raw_qk", False):
-                    indexer_raw_kwargs["raw_index_qk"] = raw_index_qk
-                elif raw_index_qk is not None:
-                    idx_rows = min(num_tokens, raw_index_qk.shape[0])
-                    projected_index_query, projected_index_key = self.indexer.prepare_projected_qk(
-                        raw_index_qk[:idx_rows], positions[..., :idx_rows]
+                    self._run_fused_c8_main_prepare(
+                        packed_proj, idx_proj, positions, gate, main_metadata, plan, num_tokens
                     )
+                )
+                if raw_index_qk is not None:
+                    indexer_raw_kwargs["raw_index_qk"] = raw_index_qk
             elif fused_projection is not None:
                 q, main_kv_payload, projected_index_query, projected_index_key, indexer_pcp_payload = (
                     self._project_qkv_indexer_gate(fused_projection, positions, gate, index_projection)
@@ -3358,8 +3327,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
 
         # The indexer consumes hidden states, not the OSCAR-rotated Q/K/V.
-        pcp_context = getattr(side_metadata, "pcp_context", None)
-        plan = getattr(main_metadata, "qsa_request_plan", None)
         rotated = None
         if (
             getattr(self, "_overlap_prefill_oscar", False)
@@ -3382,7 +3349,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             # PCP must gather the rotated K/V, not the original projection.
             main_kv_payload = None
         # DCP gathers read the main cache before the deferred indexer can store it.
-        use_dcp = getattr(main_metadata, "qsa_dcp_batches", None) is not None
         if hisparse or use_dcp:
             main_key_cache = main_value_cache = None
         else:
