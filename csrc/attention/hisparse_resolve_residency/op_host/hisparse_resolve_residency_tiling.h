@@ -37,6 +37,7 @@ TILING_DATA_FIELD_DEF(uint64_t, maxUnionRows);
 TILING_DATA_FIELD_DEF(uint64_t, hashSize);
 TILING_DATA_FIELD_DEF(uint64_t, attentionCapacity);
 TILING_DATA_FIELD_DEF(uint64_t, byteMissMask);
+TILING_DATA_FIELD_DEF(uint64_t, emitGatherPlan);
 TILING_DATA_FIELD_DEF(uint32_t, ubBytes);
 TILING_DATA_FIELD_DEF(uint32_t, coopEnabled);
 TILING_DATA_FIELD_DEF(uint32_t, usedCoreNum);

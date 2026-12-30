@@ -33,11 +33,18 @@ from vllm.platforms import Platform, PlatformEnum
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
 from vllm_ascend.ascend_config import AscendLogConfig, get_ascend_config, init_ascend_config
-from vllm_ascend.attention.backend_selector import _select_attn_backend_cls
+from vllm_ascend.attention.backend_selector import _resolve_tree_fa3_backend, _select_attn_backend_cls
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     _validate_initial_dcp_kv_interleave,
     prepare_producer_dcp_pool_identity,
 )
+from vllm_ascend.attention.tree_attention.common_tree import (
+    enforce_tree_scheduler,
+    get_tree_spec_config,
+    max_decode_width,
+)
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
     HardwareCapability,
@@ -66,6 +73,7 @@ from vllm_ascend.utils import (
     bootstrap_flashinfer_op_env,
     is_c8_mxfp_kv_quant,
     is_decoder_append_prefill_scheduler,
+    is_deepseek_v41,
     is_moe_model,
     model_uses_kpool_indexer,
     pad_num_tokens,
@@ -76,6 +84,9 @@ from vllm_ascend.utils import (
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+    from vllm.inputs import EngineInput
+    from vllm.pooling_params import PoolingParams
+    from vllm.sampling_params import SamplingParams
     from vllm.utils import FlexibleArgumentParser
     from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
     from vllm.v1.attention.backends.mla.prefill.selector import MLAPrefillSelectorConfig
@@ -333,9 +344,24 @@ class NPUPlatform(Platform):
         _, total_memory = torch.npu.mem_get_info(device_id)
         return total_memory
 
+    # TODO(vllm-project/vllm#71940): [PATCH] Drop this hook when InputProcessor covers all MegaTree sampling limits.
+    @classmethod
+    def validate_request(cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams) -> None:
+        super().validate_request(processed_inputs, params)
+        tree = get_tree_spec_config()
+        if tree is not None:
+            # SamplingParams imports vllm.config, which resolves the platform during startup.
+            from vllm.sampling_params import SamplingParams
+
+            if isinstance(params, SamplingParams):
+                tree.validate_sampling_params(params)
+
     @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
         backend = _select_attn_backend_cls(attn_selector_config)
+        # TODO(vllm-project/vllm#71940): [PATCH] Keep FA3 routing when adopting check_spec_tree_support.
+        backend = _resolve_tree_fa3_backend(backend, attn_selector_config)
+
         # Upstream rejects a dtype the selected backend cannot store from
         # get_valid_backends, which get_attn_backend_cls calls
         # (vllm/platforms/rocm.py:594). Ascend selects its backend with a lookup
@@ -538,6 +564,10 @@ class NPUPlatform(Platform):
             HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
             return
 
+        # TODO(vllm-project/vllm): [PATCH] Drop this copy once hybrid block sizing includes the full tree width.
+        tree = get_tree_spec_config(vllm_config)
+        if tree is not None:
+            vllm_config = tree.target_config(vllm_config)
         super()._align_hybrid_block_size(vllm_config, backend_cls)
 
         if vllm_config.model_config.use_mla and vllm_config.model_config.hf_config.model_type == "kimi_k31":
@@ -636,6 +666,7 @@ class NPUPlatform(Platform):
         ascend_config = init_ascend_config(vllm_config)
 
         # 3. Validate static feature and model constraints
+        _validate_int8_swa_bf16(vllm_config)
         validate_features(vllm_config, ascend_config)
         validate_model_constraints(vllm_config, ascend_config)
 
@@ -660,8 +691,10 @@ class NPUPlatform(Platform):
                 vllm_config.kv_transfer_config.engine_id = f"{vllm_config.kv_transfer_config.engine_id}-{uuid4().hex}"
                 vllm_config.kv_transfer_config._engine_id_patched = True
 
+            from vllm_ascend.hisparse.config import reconcile_hisparse_auto_host_mem_config
             from vllm_ascend.models import configure_kv_transfer
 
+            reconcile_hisparse_auto_host_mem_config(vllm_config)
             configure_kv_transfer(vllm_config)
 
         # Capture the pool identity after quantization detection and before worker startup.
@@ -712,7 +745,7 @@ class NPUPlatform(Platform):
             get_mrv2_draft_routing_config,
             get_mrv2_in_profile_run,
             select_draft_moe_comm_routes,
-            select_moe_comm_method,
+            select_target_moe_comm_routes,
             should_run_megamoe_for_batch,
         )
         from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
@@ -767,13 +800,12 @@ class NPUPlatform(Platform):
         # NOTE: Must use max_tokens_across_dp instead of num_tokens for MoE comm method selection
         # to ensure consistent communication method across all DP ranks
         draft_routing_config = get_mrv2_draft_routing_config()
-        draft_moe_comm_types = None
         if draft_routing_config is None:
-            moe_comm_type = select_moe_comm_method(
+            moe_comm_type, layer_routes = select_target_moe_comm_routes(
                 max_tokens_across_dp, vllm_config, cudagraph_runtime_mode=cudagraph_runtime_mode
             )
         else:
-            moe_comm_type, draft_moe_comm_types = select_draft_moe_comm_routes(
+            moe_comm_type, layer_routes = select_draft_moe_comm_routes(
                 max_tokens_across_dp, draft_routing_config, cudagraph_runtime_mode=cudagraph_runtime_mode
             )
         moe_comm_method = get_moe_comm_method(moe_comm_type)
@@ -807,8 +839,8 @@ class NPUPlatform(Platform):
             "padded_num_tokens": padded_num_tokens,
             "dynamic_mx_quant_scale_alg": dynamic_mx_quant_scale_alg,
         }
-        if draft_moe_comm_types:
-            extras["draft_moe_comm_types"] = draft_moe_comm_types
+        if layer_routes:
+            extras["draft_moe_comm_types"] = layer_routes
         return extras
 
 
@@ -1158,10 +1190,32 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
         )
 
 
+def _validate_int8_swa_bf16(vllm_config: VllmConfig) -> None:
+    from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
+
+    if vllm_config.cache_config.cache_dtype != INT8_SWA_BF16:
+        return
+
+    option = f"--kv-cache-dtype {INT8_SWA_BF16}"
+    if not is_deepseek_v41(vllm_config.model_config.hf_config):
+        raise ValueError(f"{option} requires a DeepSeek V4.1 model.")
+    if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
+        raise ValueError(f"{option} requires an Ascend A2 or A3 device.")
+    parallel = vllm_config.parallel_config
+    if (
+        parallel.pipeline_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or vllm_config.kv_transfer_config is not None
+    ):
+        raise ValueError(f"{option} requires worker-local KV without PP, DCP or KV transfer.")
+
+
 def _setup_worker_and_scheduler(
     vllm_config: VllmConfig,
     ascend_config,
 ) -> None:
+    from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
+
     # Select worker class and refresh block size.
     parallel_config = vllm_config.parallel_config
     if parallel_config and parallel_config.worker_cls == "auto":
@@ -1175,6 +1229,14 @@ def _setup_worker_and_scheduler(
             parallel_config.worker_cls = hardware_profile.default_worker_cls
 
     refresh_block_size(vllm_config)
+    cache_config = vllm_config.cache_config
+    if cache_config.cache_dtype == INT8_SWA_BF16 and cache_config.block_size not in (32, 64, 96, 128):
+        # C2 halves the rows per page. Sparse attention and QLI require 16-row alignment.
+        # Above 128 tokens, BF16 SWA pages exceed the 128 KiB C2 ring page.
+        raise ValueError(
+            f"--kv-cache-dtype {INT8_SWA_BF16} requires --block-size to be 32, 64, 96 or 128, "
+            f"got {cache_config.block_size}."
+        )
 
     # Select specialized scheduler class
     scheduler_config = ascend_config.scheduler_config
@@ -1427,6 +1489,17 @@ def _configure_scheduler(vllm_config: VllmConfig, ascend_config) -> None:
                 decoder_append_prefill=decoder_append,
             )
             vllm_config.scheduler_config = recompute_scheduler_config
+
+    # These policies replace the scheduler later in _setup_worker_and_scheduler or patch schedule() directly.
+    enforce_tree_scheduler(
+        vllm_config,
+        has_scheduler_override=(
+            scheduler_extension_config.enable_balance_scheduling
+            or scheduler_extension_config.batch_job_sched_config.enabled
+            or dyntra_lb_config.enabled
+            or decoder_append
+        ),
+    )
 
 
 def _validate_decoder_append_prefill_policies(vllm_config, config) -> None:
@@ -1735,6 +1808,7 @@ def _setup_compile_backend(
         compilation_config.splitting_ops.extend(
             [
                 "vllm::mla_forward",
+                "vllm::ascend_qsa_shared_dynamic_quant",
                 "vllm::minimax_m3_sparse_forward",
                 "vllm::minimax_m3_fused_sparse_forward",
                 "vllm::qwen_gdn_attention_core_norm_with_output",
@@ -1865,9 +1939,5 @@ def _get_reduced_cg_cap(vllm_config: VllmConfig) -> int | None:
     if max_num_seqs is None:
         return None
 
-    decode_query_len = 1
-    speculative_config = getattr(vllm_config, "speculative_config", None)
-    if speculative_config and speculative_config.num_speculative_tokens:
-        decode_query_len += speculative_config.num_speculative_tokens
-
+    decode_query_len = max_decode_width(vllm_config)
     return min(max_num_seqs * decode_query_len, 512)

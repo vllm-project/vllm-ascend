@@ -40,6 +40,7 @@ class QSAUnionPreparedBatch:
     fixed_q_length: int | None
     fixed_kv_length: int | None
     sparse_counts: torch.Tensor
+    candidate_slots: int
     gbsa_metadata: torch.Tensor | None = None
 
 
@@ -200,6 +201,7 @@ def prepare_qsa_union_batches(
         prepared.append(
             QSAUnionPreparedBatch(
                 sparse_counts=sparse_counts,
+                candidate_slots=candidate_slots,
                 gbsa_metadata=metadata,
                 fixed_q_length=fixed_q_length,
                 fixed_kv_length=fixed_kv_length,
