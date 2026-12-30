@@ -240,12 +240,14 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
 
 
 def _validate_hisparse_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    from vllm_ascend.hisparse.config import validate_hisparse_auto_host_mem_config
     from vllm_ascend.hisparse.utils import is_hisparse_enabled
 
     if not is_hisparse_enabled(vllm_config):
         return
     if ascend_config.sparse_kv_offload_config.enabled:
         raise ValueError("Sparse KV offload cannot be combined with HiSparse")
+    validate_hisparse_auto_host_mem_config(vllm_config)
     text_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
     pool_size = getattr(text_config, "index_kpool", None)
     if not isinstance(pool_size, int) or pool_size <= 1:

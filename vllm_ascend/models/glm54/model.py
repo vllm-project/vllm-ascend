@@ -12,6 +12,7 @@ from vllm.model_executor.models.interfaces import SupportsMRoPE
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder, get_sparse_mla_index_group_max_rows
 
+from vllm_ascend.ascend_forward_context import loop_pass
 from vllm_ascend.hisparse.utils import is_hisparse_enabled
 from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
 from vllm_ascend.models.glm54.attention import use_loop_indices
@@ -173,7 +174,10 @@ class Glm54Model(DeepseekV2Model):
             for pass_idx, gate in enumerate(self.damp_gates):
                 inputs = hidden_states
                 offset = pass_idx * layout.loop_layers
-                candidate, residual = self._run_layers(positions, inputs.clone(), None, start + offset, end + offset)
+                with loop_pass(pass_idx):
+                    candidate, residual = self._run_layers(
+                        positions, inputs.clone(), None, start + offset, end + offset
+                    )
                 candidate = self._finish_region(candidate, residual, num_tokens)
                 hidden_states = gate(inputs, candidate)
             hidden_states, residual = self._run_layers(

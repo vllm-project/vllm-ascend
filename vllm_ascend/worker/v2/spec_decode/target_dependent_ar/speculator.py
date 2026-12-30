@@ -417,6 +417,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 target_attn_groups,
                 kernel_block_sizes=kernel_block_sizes,
             )
+            # Share the stable buffer updated in place for each proposal, including graph padding.
+            model_state.draft_idx_mapping = self.idx_mapping
 
             # Use the first executable draft attention layer as the architecture
             # discriminator and cache it for ACL graph parameter updates.

@@ -32,6 +32,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_re
 # Import the target wrapper first so the upstream decoder resolves Ascend QSA
 # and HyperConnection components before the MTP module is initialized.
 from .model import filter_skipped_qsa_scales
+from .modelslim_moe import with_qwen_moe_quantization
 from .qsa import AscendQwen4ExpQSAAttention
 from .recoverssm_config import QWEN4_MTP_ARCHITECTURES
 
@@ -161,7 +162,7 @@ def _make_draft_vllm_config(
         mtp_start_layer_idx,
         num_mtp_layers,
     )
-    return draft_vllm_config
+    return with_qwen_moe_quantization(draft_vllm_config)
 
 
 upstream_mtp._make_draft_vllm_config = _make_draft_vllm_config

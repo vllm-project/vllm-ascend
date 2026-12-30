@@ -12,9 +12,9 @@ meta:
     ascend_950dt: [ascend_w8a8_mxfp8]
   hardware:
     ascend_950pr_8x: verified
-    ascend_950dt: supported
-    ascend_910b: supported
-    ascend_910c: supported
+    ascend_950dt: verified
+    ascend_910b: verified
+    ascend_910c: verified
 hardware_notes:
   ascend_950pr_8x:
     title: vLLM Ascend A5 image required
@@ -32,8 +32,10 @@ hardware_notes:
     title: A3 W8A8 with INT8 KV cache
     body: >-
       Use TP16 on one 16-NPU host or separate PCP16 Prefill and DP16 Decode hosts.
-      Direct PD uses MTP5 with ReplaySSM. The MemCache example uses MTP3.
-    link: *tutorial
+      Both direct PD and PD with MemCache use MTP5 with ReplaySSM.
+    link:
+      label: GLM-5.3-Flash A3 deployment guide
+      href: https://github.com/vllm-project/vllm-ascend/blob/415d75fcfa97cd5bf16d27c8465660feb2188e92/docs/source/tutorials/models/GLM5.3-Flash.md
   ascend_950dt:
     title: 950DT W8A8 MXFP8 with FP8 KV and indexer caches
     body: >-
@@ -677,8 +679,8 @@ presets:
     image: *image_a3
     source:
       label: GLM-5.3-Flash §5.3 · A3
-      href: https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.3-Flash.md#L810-L1070
-      revision: *tutorial_revision
+      href: https://github.com/vllm-project/vllm-ascend/blob/415d75fcfa97cd5bf16d27c8465660feb2188e92/docs/source/tutorials/models/GLM5.3-Flash.md#L827-L1116
+      revision: &a3_pd_revision 415d75fcfa97cd5bf16d27c8465660feb2188e92
     description: >-
       Prefill: 1 host, topo PCP16 × TP1; Decode: 1 host, topo DP16 × TP1 (16 instances). 910C hosts (64GB × 16 NPUs
       each); int8 KV cache, BF16 SSM state and MTP5 with ReplaySSM.
@@ -689,7 +691,8 @@ presets:
       pd_connector: mooncake_ascend
       kv_offload: 'off'
       features: {tool_calling: true, reasoning: true, spec_decoding: mtp}
-    remove_args: [--no-disable-hybrid-kv-cache-manager]
+    remove_args: &a3_pd_remove [--no-disable-hybrid-kv-cache-manager, --trust-remote-code]
+    remove_env: &a3_pd_remove_env [VLLM_SSM_CONV_STATE_LAYOUT, VLLM_KV_CACHE_LAYOUT]
     env: &a3_pd_env
       <<: *a3_env
       ASCEND_GLOBAL_RESOURCE_CONFIG: '{"comm_resource_config.protocol_desc":["hccs:device"]}'
@@ -712,7 +715,6 @@ presets:
       - '0.92'
       - --kv-cache-dtype
       - int8
-      - --enable-prefix-caching
       - --mamba-ssm-cache-dtype
       - bfloat16
     roles:
@@ -721,10 +723,8 @@ presets:
         parallelism: dep
         tp: 1
         pcp: 16
-        instances: [{engine_id: '0'}]
         env:
           HCCL_IF_IP: $PREFILL_NODE_1
-          VLLM_HOST_IP: $PREFILL_NODE_1
           ASCEND_RT_VISIBLE_DEVICES: &a3_all_devices '0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15'
         remove_args: [--compilation-config]
         args:
@@ -734,7 +734,7 @@ presets:
           - '1'
           - --enable-eplb
           - --eplb-config
-          - '{"window_size":300,"step_interval":300,"num_redundant_experts":0,"use_async":true,"policy":"stair","communicator":"hixl"}'
+          - &a3_eplb '{"window_size":300,"step_interval":300,"num_redundant_experts":0,"use_async":true,"policy":"stair","communicator":"hixl"}'
           - --max-num-seqs
           - '64'
           - --max-num-batched-tokens
@@ -747,19 +747,21 @@ presets:
         json_args:
           --kv-transfer-config:
             kv_port: '36680'
+            kv_connector_extra_config: &a3_live
+              prefill: {pp_size: null, pcp_size: 16}
+              decode: {pp_size: null, pcp_size: 1}
       decode:
         nodes: 1
         parallelism: dep
         data_parallel_lb: external
         tp: 1
-        instances: [{engine_id: '1'}]
         env:
           HCCL_IF_IP: $DECODE_NODE_1
-          VLLM_HOST_IP: $DECODE_NODE_1
           ASCEND_RT_VISIBLE_DEVICES: *a3_all_devices
         args:
           - --port
           - '9900'
+          - --enable-prefix-caching
           - --max-num-seqs
           - '40'
           - --max-num-batched-tokens
@@ -767,12 +769,13 @@ presets:
           - --compilation-config
           - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
           - --additional-config
-          - '{"multistream_overlap_shared_expert":false,"scheduler_config":{"recompute_scheduler_enable":true},"enable_fused_mc2":2,"finegrained_tp_config":{"qkv_iproj_tensor_parallel_size":8,"lmhead_tensor_parallel_size":4,"oproj_tensor_parallel_size":1},"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
+          - &a3_d_additional '{"multistream_overlap_shared_expert":false,"scheduler_config":{"recompute_scheduler_enable":true},"enable_fused_mc2":2,"finegrained_tp_config":{"qkv_iproj_tensor_parallel_size":8,"lmhead_tensor_parallel_size":4,"oproj_tensor_parallel_size":1},"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
         json_args:
           --kv-transfer-config:
             kv_port: '36580'
+            kv_connector_extra_config: *a3_live
     runbook: |
-      Measured on 2 x Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
+      Use two Atlas 800I A3 hosts with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
 
       ## Deployment
 
@@ -792,12 +795,12 @@ presets:
     image: *image_a3
     source:
       label: GLM-5.3-Flash §5.4 · A3
-      href: &a3_pool_url https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.3-Flash.md#L1563-L1865
-      revision: *tutorial_revision
+      href: &a3_pool_url https://github.com/vllm-project/vllm-ascend/blob/415d75fcfa97cd5bf16d27c8465660feb2188e92/docs/source/tutorials/models/GLM5.3-Flash.md#L1658-L1917
+      revision: *a3_pd_revision
     description: >-
       Prefill: 1 host, topo PCP16 × TP1; Decode: 1 host, topo DP16 × TP1 (16 instances). 910C hosts (64GB × 16 NPUs
-      each) with MemCache; KV is offloaded to the MemCache pool. Both roles use MTP3 without ReplaySSM and accept at
-      most one image per prompt.
+      each) with MemCache; KV is offloaded to the MemCache pool. Both roles use MTP5 with ReplaySSM and
+      prefix caching.
     router_port: 8081
     select:
       <<: *a3_pd_select
@@ -810,7 +813,7 @@ presets:
       hosts: [p, d]
       proxy: {host: p, mode: layerwise, bind: $HOST_P}
       unset_env: [http_proxy, https_proxy, HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, all_proxy,
-                    VLLM_SSM_CONV_STATE_LAYOUT, VLLM_KV_CACHE_LAYOUT, UCX_NET_DEVICES, VLLM_ENGINE_READY_TIMEOUT_S]
+                    UCX_NET_DEVICES]
       stages:
         - start: [d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11, d12, d13, d14, d15]
           wait: http_ready
@@ -911,12 +914,10 @@ presets:
     env:
       <<: *a3_pd_env
       HCCL_IF_IP: $HOST_IP
-      ASCEND_ENABLE_USE_FABRIC_MEM: '1'
       MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
       LD_LIBRARY_PATH: '${MEMCACHE_PACKAGE_DIR}/lib:${PYTHON_LIB_DIR}:${LD_LIBRARY_PATH:-}'
-    remove_args: [--use-replayssm, --no-disable-hybrid-kv-cache-manager]
-    json_args:
-      --speculative-config: {num_speculative_tokens: 3}
+    remove_args: *a3_pd_remove
+    remove_env: *a3_pd_remove_env
     args:
       - --host
       - 0.0.0.0
@@ -927,7 +928,7 @@ presets:
       - --max-model-len
       - '1048576'
       - --limit-mm-per-prompt
-      - '{"image":1}'
+      - '{"image":7,"video":0}'
       - --gpu-memory-utilization
       - '0.92'
       - --kv-cache-dtype
@@ -948,14 +949,15 @@ presets:
             dp_start: 0
             local_dp: 1
             http_port: 9081
-            lookup_id: 37000
         remove_args: [--compilation-config]
         args:
           - --data-parallel-size
           - '1'
+          - --api-server-count
+          - '1'
           - --enable-eplb
           - --eplb-config
-          - '{"window_size":3000,"step_interval":3000,"num_redundant_experts":0,"use_async":true,"policy":"stair","communicator":"hixl"}'
+          - *a3_eplb
           - --max-num-seqs
           - '64'
           - --max-num-batched-tokens
@@ -969,7 +971,7 @@ presets:
           --kv-transfer-config:
             kv_connector: MultiConnector
             kv_role: kv_producer
-            engine_id: '0'
+            kv_load_failure_policy: fail
             kv_port: null
             kv_connector_extra_config:
               prefill: null
@@ -977,38 +979,33 @@ presets:
               connectors:
                 - kv_connector: MooncakeConnectorV2
                   kv_role: kv_producer
-                  kv_port: '30000'
-                  kv_connector_extra_config: &a3_pool_transfer
-                    transfer_backend: memfabric
-                    memfabric_transfer_protocol: device_rdma
-                    prefill: {dp_size: 1, tp_size: 1, pcp_size: 16}
-                    decode: {dp_size: 16, tp_size: 1, pcp_size: 1}
-                    use_layerwise: true
+                  kv_port: '23147'
+                  kv_connector_extra_config: &a3_pool_transfer {use_layerwise: true}
                 - kv_connector: AscendStoreConnector
                   kv_role: kv_producer
-                  kv_connector_extra_config: {backend: memcache, use_layerwise: true}
+                  kv_connector_extra_config: {backend: memcache, use_layerwise: true, lookup_rpc_port: '0'}
       decode:
         nodes: 1
         parallelism: dep
         tp: 1
         rank_arg: rank
         processes:
-          - {id: d0, host: d, devices: [0], dp_start: 0, local_dp: 1, http_port: 9900, lookup_id: 37100}
-          - {id: d1, host: d, devices: [1], dp_start: 1, local_dp: 1, http_port: 9901, lookup_id: 37101}
-          - {id: d2, host: d, devices: [2], dp_start: 2, local_dp: 1, http_port: 9902, lookup_id: 37102}
-          - {id: d3, host: d, devices: [3], dp_start: 3, local_dp: 1, http_port: 9903, lookup_id: 37103}
-          - {id: d4, host: d, devices: [4], dp_start: 4, local_dp: 1, http_port: 9904, lookup_id: 37104}
-          - {id: d5, host: d, devices: [5], dp_start: 5, local_dp: 1, http_port: 9905, lookup_id: 37105}
-          - {id: d6, host: d, devices: [6], dp_start: 6, local_dp: 1, http_port: 9906, lookup_id: 37106}
-          - {id: d7, host: d, devices: [7], dp_start: 7, local_dp: 1, http_port: 9907, lookup_id: 37107}
-          - {id: d8, host: d, devices: [8], dp_start: 8, local_dp: 1, http_port: 9908, lookup_id: 37108}
-          - {id: d9, host: d, devices: [9], dp_start: 9, local_dp: 1, http_port: 9909, lookup_id: 37109}
-          - {id: d10, host: d, devices: [10], dp_start: 10, local_dp: 1, http_port: 9910, lookup_id: 37110}
-          - {id: d11, host: d, devices: [11], dp_start: 11, local_dp: 1, http_port: 9911, lookup_id: 37111}
-          - {id: d12, host: d, devices: [12], dp_start: 12, local_dp: 1, http_port: 9912, lookup_id: 37112}
-          - {id: d13, host: d, devices: [13], dp_start: 13, local_dp: 1, http_port: 9913, lookup_id: 37113}
-          - {id: d14, host: d, devices: [14], dp_start: 14, local_dp: 1, http_port: 9914, lookup_id: 37114}
-          - {id: d15, host: d, devices: [15], dp_start: 15, local_dp: 1, http_port: 9915, lookup_id: 37115}
+          - {id: d0, host: d, devices: [0], dp_start: 0, local_dp: 1, http_port: 9900}
+          - {id: d1, host: d, devices: [1], dp_start: 1, local_dp: 1, http_port: 9901}
+          - {id: d2, host: d, devices: [2], dp_start: 2, local_dp: 1, http_port: 9902}
+          - {id: d3, host: d, devices: [3], dp_start: 3, local_dp: 1, http_port: 9903}
+          - {id: d4, host: d, devices: [4], dp_start: 4, local_dp: 1, http_port: 9904}
+          - {id: d5, host: d, devices: [5], dp_start: 5, local_dp: 1, http_port: 9905}
+          - {id: d6, host: d, devices: [6], dp_start: 6, local_dp: 1, http_port: 9906}
+          - {id: d7, host: d, devices: [7], dp_start: 7, local_dp: 1, http_port: 9907}
+          - {id: d8, host: d, devices: [8], dp_start: 8, local_dp: 1, http_port: 9908}
+          - {id: d9, host: d, devices: [9], dp_start: 9, local_dp: 1, http_port: 9909}
+          - {id: d10, host: d, devices: [10], dp_start: 10, local_dp: 1, http_port: 9910}
+          - {id: d11, host: d, devices: [11], dp_start: 11, local_dp: 1, http_port: 9911}
+          - {id: d12, host: d, devices: [12], dp_start: 12, local_dp: 1, http_port: 9912}
+          - {id: d13, host: d, devices: [13], dp_start: 13, local_dp: 1, http_port: 9913}
+          - {id: d14, host: d, devices: [14], dp_start: 14, local_dp: 1, http_port: 9914}
+          - {id: d15, host: d, devices: [15], dp_start: 15, local_dp: 1, http_port: 9915}
         args:
           - --max-num-seqs
           - '40'
@@ -1017,12 +1014,12 @@ presets:
           - --compilation-config
           - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
           - --additional-config
-          - '{"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true}}'
+          - *a3_d_additional
         json_args:
           --kv-transfer-config:
             kv_connector: MultiConnector
             kv_role: kv_consumer
-            engine_id: '1'
+            kv_load_failure_policy: fail
             kv_port: null
             kv_connector_extra_config:
               prefill: null
@@ -1030,23 +1027,28 @@ presets:
               connectors:
                 - kv_connector: MooncakeConnectorV2
                   kv_role: kv_consumer
-                  kv_port: '36580'
+                  kv_port: '23147'
                   kv_connector_extra_config: *a3_pool_transfer
                 - kv_connector: AscendStoreConnector
                   kv_role: kv_consumer
-                  kv_connector_extra_config: {backend: memcache, use_layerwise: false, enable_lookup: false}
+                  kv_connector_extra_config: {backend: memcache, use_layerwise: false, lookup_rpc_port: '0'}
     runbook: |
-      Measured on 2 x Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
+      Use two Atlas 800I A3 hosts with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
 
       ## Deployment
 
       Two 910C hosts: P0 runs one PCP16 Prefill engine and serves the API on port 9081; D0 runs sixteen TP1 Decode ranks on ports 9900-9915 (no headless instances). Prepare the MemCache pool on P0 and D0 before launch: `mmc-meta.conf` on P0 (`tcp://<HOST_P>:5000`, config store `:6000`, metrics `:8000`) and `mmc-local.conf` on both hosts (`device_sdma`, zero DRAM - vLLM clients only), plus one standalone provider `mmc-local-standalone.conf` per host (320GB DRAM each) started after MetaService; export `MMC_META_CONFIG_PATH` / `MMC_LOCAL_CONFIG_PATH` before launch. Wait for P0:9081 and all 16 Decode endpoints, then run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` before starting the layerwise proxy on P0 at port 8081.
 
-      In each container set NIC_NAME to the communication interface, MEMCACHE_PACKAGE_DIR to the memcache_hybrid subdirectory under the Location from `pip show memcache_hybrid` and PYTHON_LIB_DIR to the output of `python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'`. Reserve DRAM for vLLM and the OS before sizing the two providers. Keep vLLM client capacity at 0 GB. Start MetaService, both providers, all 16 Decode ranks, then Prefill. Wait for Prefill port 9081 and Decode ports 9900–9915. In a separate shell on the Prefill host, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy` before starting the layerwise proxy on port 8081. Set HOST_P to a Prefill IPv4 address reachable from Decode. For a four-worker proxy, allow callbacks from Decode on ports 8082–8085. Mooncake pushes KV cache layer by layer over MemFabric on both roles. Only Prefill uses layerwise Memcache access. Decode keeps Store lookup disabled. Keep chunked prefill, prefix caching and the hybrid KV cache manager enabled for aligned SSM state. Repeat a long prefix through port 8081 and check that `vllm:external_prefix_cache_hits_total` increases at the Prefill `/metrics` endpoint. Check the Prefill log for positive `kvpool hit tokens` and `need to load` values and confirm the request completes.
+      In each container set NIC_NAME to the communication interface, MEMCACHE_PACKAGE_DIR to the memcache_hybrid subdirectory under the Location from `pip show memcache_hybrid` and PYTHON_LIB_DIR to the output of `python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'`. Reserve DRAM for vLLM and the OS before sizing the two providers. Keep vLLM client capacity at 0 GB. Start MetaService, both providers, all 16 Decode ranks, then Prefill. Wait for Prefill port 9081 and Decode ports 9900–9915. In a separate shell on the Prefill host, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy` before starting the layerwise proxy on port 8081. Set HOST_P to a Prefill IPv4 address reachable from Decode. For a four-worker proxy, allow callbacks from Decode on ports 8082–8085. Mooncake transfers KV cache layer by layer on base port 23147. Only Prefill uses layerwise Memcache access. Keep chunked prefill, prefix caching and the hybrid KV cache manager enabled for aligned SSM state. Repeat a long prefix through port 8081 and check that `vllm:external_prefix_cache_hits_total` increases at the Prefill `/metrics` endpoint. Check the Prefill log for positive `kvpool hit tokens` and `need to load` values and confirm the request completes.
+
+      The generated pool uses DRAM only. For an optional SSD tier, read the
+      [A3 SSD setup and disk initialization warning](https://github.com/vllm-project/vllm-ascend/blob/415d75fcfa97cd5bf16d27c8465660feb2188e92/docs/source/tutorials/models/GLM5.3-Flash.md#L1728-L1746)
+      before starting the providers. **Setting `force_new_disk` to `true` can erase the device on every startup.**
+      Use a dedicated, empty, unmounted device on each host. Update only the providers' `mmc-local-standalone.conf` files.
 
       ## Config rationale
 
-      `kv_offload` is set to `ascend_store_memcache`. Prefill: 1 host (P0), topo PCP16 × TP1 (one instance with EPLB); Decode: 1 host (D0), topo DP16 × TP1 (16 instances, one per NPU). Both roles use `--kv-cache-dtype int8` with `--mamba-ssm-cache-dtype bfloat16`. The engine hosts are client-only (0GB local capacity) and each host runs a 320GB standalone DRAM provider, so KV goes through the MemFabric pool while Mooncake pushes KV layer by layer to Decode; `--max-model-len` is 1048576; both roles use MTP3 without ReplaySSM (`--use-replayssm` is in `remove_args`) and `--limit-mm-per-prompt {"image":1}` caps one image per prompt.
+      `kv_offload` is set to `ascend_store_memcache`. Prefill: 1 host (P0), topo PCP16 × TP1 (one instance with EPLB); Decode: 1 host (D0), topo DP16 × TP1 (16 instances, one per NPU). Both roles use `--kv-cache-dtype int8` with `--mamba-ssm-cache-dtype bfloat16`. The engine hosts are client-only (0GB local capacity) and each host runs a 320GB standalone DRAM provider, so KV goes through the MemFabric pool while Mooncake pushes KV layer by layer to Decode; `--max-model-len` is 1048576; both roles use MTP5 with ReplaySSM and accept up to seven images per prompt with video disabled.
 
   ascend_a5_w8a8_mxfp8_single:
     label: 1 node Colocated 130K
@@ -1138,10 +1140,12 @@ presets:
       - '{"image":7,"video":0}'
       - --gpu-memory-utilization
       - '0.95'
-    env: &dt_pd_env
-      HCCL_SOCKET_IFNAME: $IFACE_NAME
-      GLOO_SOCKET_IFNAME: $IFACE_NAME
-      TP_SOCKET_IFNAME: $IFACE_NAME
+    env:
+      <<: &dt_pd_env
+        HCCL_SOCKET_IFNAME: $IFACE_NAME
+        GLOO_SOCKET_IFNAME: $IFACE_NAME
+        TP_SOCKET_IFNAME: $IFACE_NAME
+      VLLM_USE_FASTOKENS: '1'
     roles:
       prefill:
         nodes: 1
@@ -1240,7 +1244,7 @@ presets:
       proxy: {host: router}
       model_path: ${MODEL_PATH}
       memcache_storage: dram
-      unset_env: [VLLM_SSM_CONV_STATE_LAYOUT, VLLM_KV_CACHE_LAYOUT, UCX_NET_DEVICES, VLLM_ENGINE_READY_TIMEOUT_S]
+      unset_env: [VLLM_USE_FASTOKENS, VLLM_SSM_CONV_STATE_LAYOUT, VLLM_KV_CACHE_LAYOUT, UCX_NET_DEVICES, VLLM_ENGINE_READY_TIMEOUT_S]
       container:
         name: glm53-flash-950dt
         shm_size: 1g
@@ -1378,24 +1382,50 @@ presets:
 
 guide_sections:
   ascend: |
-    ### GLM-5.3-Flash on Ascend
+    ## Ascend deployment
 
-    The [deployment guide](https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.3-Flash.md#L104-L211)
-    lists the container settings for each platform. These presets use the RC1 images for A2, A3 and 950DT
-    with Model Runner V2 and the Python frontend. The separate 950PR native FP8 example retains its original image.
+    ### 1. Choose a preset
 
-    Download [W8A8 for A2 and A3](https://modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8)
-    or [W8A8 MXFP8 for 950DT](https://modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8).
-    Use the same checkpoint on all engine hosts. For local weights mount the host directory at
-    `/models` and pass `/models` to `vllm serve`. Send requests to the service or proxy with model `glm`.
+    Select your hardware, then choose a **Preset**. The preset sets the variant and strategy. Colocated deployments run Prefill and Decode on one host. Disaggregated deployments (PD) run them on separate hosts behind a router.
 
-    The generated A2 and A3 Docker commands mount `/etc/hccn.conf` read-only.
-    On A2 they also mount `/usr/local/Ascend/firmware` and `/usr/local/sbin` read-only.
+    | Hardware | Checkpoint | Preset | Image tag |
+    | --- | --- | --- | --- |
+    | A2 (`ascend_910b`) | [W8A8](https://modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) | 4 nodes PD 1024K · 4 nodes PD Memcache 1024K | `v0.34.0rc1` |
+    | A3 (`ascend_910c`) | [W8A8](https://modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) | 1 node Colocated 1024K · 2 nodes PD 1024K · 2 nodes PD Memcache 1024K | `v0.34.0rc1-a3` |
+    | 950DT (`ascend_950dt`) | [W8A8 MXFP8](https://modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8) | 1 node Colocated 130K · 2 nodes PD 1024K · 2 nodes PD Memcache 1024K | `v0.34.0rc1-a5` |
 
-    For multi-host deployments, run `route -n` and `ifconfig -a` from `net-tools`
-    in each container. Use the peer route's `Iface` for `NIC_NAME` on A3 or
-    `IFACE_NAME` on A2 and 950DT. Use that interface's peer-reachable IPv4
-    address for the local node so `HCCL_IF_IP` and `VLLM_HOST_IP` agree.
+    The node count covers NPU hosts. Both 950DT PD presets require a separate router host. Use the same checkpoint on all NPU hosts and the listed tag from `quay.io/ascend/vllm-ascend`.
 
-    The presets follow the MTP examples in section 5. The optional A3 DFlash2 configuration
-    requires a separate draft checkpoint and is outside these presets.
+    **950PR** has a separate native FP8 example. For `ascend_950pr_8x`, choose `default` and `single_node_tp` (TP8). Follow the hardware note for the `nightly-main-a5` image and required patches. The steps below cover the eight presets in the table.
+
+    ### 2. Configure the hosts
+
+    Open **Env** to edit **Cluster env**. For PD, use IP addresses that other hosts can reach. Set the matching network interface on each host (`NIC_NAME` on A3, `IFACE_NAME` on A2 and 950DT).
+
+    - **Direct PD** — Set `PREFILL_NODE_1` and `DECODE_NODE_1`. On A2, also set `PREFILL_NODE_2` and `DECODE_NODE_2`.
+    - **PD with MemCache** — Enter the host addresses and absolute paths for `MODEL_PATH` and `MEMCACHE_CONFIG_DIR` on each NPU host. Select **Apply**.
+
+    Export any unresolved variables in the shell that runs the command. Check the client host and port before sending requests.
+
+    ### 3. Start the selected deployment
+
+    Review [Installation](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.3-Flash.html#4-installation) and the preset's **Deployment** instructions for mounts and dependencies. For colocated and direct PD deployments, the generated Docker commands create the containers and start the workers in one step.
+
+    - **Colocated** — Run the server command once on the A3 or 950DT host. Wait for `/health` on port `8000` to return HTTP 200.
+    - **Direct PD** — Run **Prefill** and **Decode** on their assigned hosts. Start **Ascend Router** after all worker HTTP endpoints are ready.
+    - **PD with MemCache** — The preset enables MemCache. Follow the numbered tabs in order.
+
+    #### MemCache startup
+
+    1. In **Container**, choose **Use existing pool** (default) or **Prepare new pool**. Run the container command on each NPU host.
+    2. Follow **Pool Config** and **Pool Service** for your selection.
+       - **Use existing pool** — Check the configuration files and service endpoints.
+       - **Prepare new pool** — Create the files and start MetaService. On A3, start one capacity provider per NPU host once MetaService is ready.
+    3. Start every process listed for each host. On A3, start all 16 Decode processes and wait for their HTTP endpoints before starting Prefill. On A2 and 950DT, start Prefill and Decode together.
+    4. Wait for all worker HTTP endpoints, then start **Ascend Router** on the designated host.
+
+    ### 4. Verify the deployment
+
+    Send a [test request](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.3-Flash.html#6-functional-verification) with model `glm` to the colocated server or the PD router.
+
+    For MemCache, send two requests with a shared prefix longer than one cache block. Check the Prefill logs for a successful load from the pool. A local prefix hit alone does not confirm pool reuse. On A3, also check that the [external cache hit counter](https://github.com/vllm-project/vllm-ascend/blob/415d75fcfa97cd5bf16d27c8465660feb2188e92/docs/source/tutorials/models/GLM5.3-Flash.md#L1902-L1917) increases.

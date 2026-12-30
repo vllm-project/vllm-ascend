@@ -69,6 +69,7 @@ curated_tests:
     - tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/mxfp/test_qwen_hccl_mxfp8.py
     - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/mxfp/test_qwen_ipc_mxfp8.py
     - tests/e2e/pull_request/one_card/test_expert_offload_a5.py
+    - tests/e2e/pull_request/one_card/test_w8a16_fp8_moe_a5.py
     - tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple.py
     - tests/e2e/pull_request/four_card/test_data_parallel_tp2.py
     - tests/e2e/pull_request/four_card/test_engram_registration_performance.py
@@ -179,6 +180,9 @@ runner_mapping:
     default: a5-1
   tests/e2e/pull_request/one_card/test_expert_offload_a5\.py$:
     default: a5-1
+  # FP8 weight-only MoE execution requires Ascend 950.
+  tests/e2e/pull_request/one_card/test_w8a16_fp8_moe_a5\.py$:
+    default: a5-1
   tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple\.py$:
     default: a5-1
   # Mistral Large 4 targets Ascend 950 for both single-device and TP2 inference.
@@ -229,6 +233,11 @@ runner_mapping:
   tests/e2e/pull_request/two_card/ops:
     default: a3-2-ops
     also: a5-1
+  # Gemma 4 full attention requires flash_attn_npu_3; isolate it in its own
+  # partition so installing flash-attn-npu does not affect co-located A3 tests
+  # (e.g. DFlash/DSpark).
+  tests/e2e/pull_request/two_card/test_gemma4\.py$:
+    default: a3-2-gemma4
   tests/e2e/pull_request/two_card:
     default: a3-2
     310p: 310p-2
@@ -274,6 +283,10 @@ partition:
   a3-2:
     runner_label: linux-aarch64-a3-800i-2
     count: 5
+  # Dedicated A3 2-card partition for Gemma 4 so flash-attn-npu stays isolated.
+  a3-2-gemma4:
+    runner_label: linux-aarch64-a3-800i-2
+    count: 1
   # One A3 2-card runner. The run script pins one pytest process to each card.
   a3-2-ops:
     runner_label: linux-aarch64-a3-2
