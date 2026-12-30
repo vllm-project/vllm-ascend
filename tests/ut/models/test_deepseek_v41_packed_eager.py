@@ -9,18 +9,12 @@ import torch
 from torch import nn
 from vllm.models.deepseek_v41.common.mm_preprocess import IMAGE, image_token_types
 
-from vllm_ascend.models.deepseek_v41.vision import DeepseekV41Aligner, DeepseekV41ViT
+from vllm_ascend.models.deepseek_v41.vision import (
+    DeepseekV41Aligner,
+    DeepseekV41PatchEmbed,
+    DeepseekV41ViT,
+)
 from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
-
-
-class PatchEmbed(nn.Module):
-    def __init__(self, dtype):
-        super().__init__()
-        self.input_norm = SimpleNamespace(input_dtype=None)
-        self.proj = nn.Linear(3, 8).to(dtype)
-
-    def forward(self, x):
-        return self.proj(x.flatten(1))
 
 
 class IsolatedBlock(nn.Module):
@@ -45,12 +39,12 @@ def make_model(dtype=torch.float32):
     torch.manual_seed(12)
     model = AscendDeepseekV41ForCausalLM.__new__(AscendDeepseekV41ForCausalLM)
     nn.Module.__init__(model)
-    model.config = SimpleNamespace(vision_downsample_ratio=2, vision_dim=8, hidden_size=6)
+    model.config = SimpleNamespace(vision_downsample_ratio=2, vision_patch_size=1, vision_dim=8, hidden_size=6)
     model.vision = DeepseekV41ViT.__new__(DeepseekV41ViT)
     nn.Module.__init__(model.vision)
     model.vision.rope_dim = 4
     model.vision.rope_theta = 10000.0
-    model.vision.patch_embed = PatchEmbed(dtype)
+    model.vision.patch_embed = DeepseekV41PatchEmbed(model.config).to(dtype)
     model.vision.blocks = nn.ModuleList([IsolatedBlock()])
     model.vision.norm = nn.Identity()
     model.aligner = DeepseekV41Aligner(model.config).to(dtype)
