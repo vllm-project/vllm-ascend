@@ -882,6 +882,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         slot_mapping: torch.Tensor,
         *,
         attn_metadata: M | None = None,
+        use_indexer: bool = True,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -898,6 +899,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             sin=sin,
             slot_mapping=slot_mapping,
             attn_metadata=attn_metadata,
+            use_indexer=use_indexer,
         )
 
     def exec_kv(

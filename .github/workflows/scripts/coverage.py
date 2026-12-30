@@ -75,12 +75,16 @@ for p in ut_files:
     else:
         cpu_ut_files.add(p)
 
-# Operator files share one scheduling group on a single runner, so
-# per-file time estimates are optional.
-_OPS_ET_PREFIX = "tests/e2e/pull_request/two_card/ops/"
+# Tests under two_card/ops/ stay together in each runner partition.
+# Tests under ops/ are not scheduled by PR CI.
+# Neither directory requires per-file time estimates.
+_OPS_ET_PREFIX = (
+    "tests/e2e/pull_request/two_card/ops/",
+    "tests/e2e/pull_request/ops/",
+)
 ops_files = {p for p in e2e_files if p.replace("\\", "/").startswith(_OPS_ET_PREFIX)}
 
-# Need estimated_times: E2E + NPU UT (file-level), except the packed operator set.
+# Require time estimates for E2E and NPU UT files except exempt operator tests.
 need_et_files = (e2e_files | npu_ut_files) - ops_files
 existing_et_keys = set(_et.keys())
 missing_et = sorted(need_et_files - existing_et_keys)
@@ -101,6 +105,13 @@ for pattern_str, runner_config in sorted(_rm.items()):
     if "default" not in runner_config:
         rm_errors.append(f"Pattern {pattern_str!r}: missing 'default' key")
         continue
+    also = runner_config.get("also")
+    if also is not None and not (
+        (isinstance(also, str) and also)
+        or (isinstance(also, list) and also and all(isinstance(item, str) and item for item in also))
+    ):
+        rm_errors.append(f"Pattern {pattern_str!r}: invalid 'also' value")
+        continue
     matched = [p for p in all_expanded_files if pat.search(p)]
     if not matched:
         rm_errors.append(f"Pattern {pattern_str!r}: matches 0 tests (unused)")
@@ -116,7 +127,13 @@ actual_runner_keys: set[str] = set()
 for p in all_expanded_files:
     for pat_str, rc in _rm.items():
         if re.compile(pat_str).search(p):
-            for rk in rc.values():
+            for key, rk in rc.items():
+                if key == "also":
+                    if isinstance(rk, str) and rk:
+                        actual_runner_keys.add(rk)
+                    elif isinstance(rk, list):
+                        actual_runner_keys.update(item for item in rk if isinstance(item, str) and item)
+                    continue
                 actual_runner_keys.add(rk)
             break
 
@@ -189,7 +206,7 @@ print("\n[2] estimated_times coverage (file-level):")
 e2e_need = e2e_files - ops_files
 print(f"    E2E: {len([p for p in e2e_need if p in existing_et_keys])}/{len(e2e_need)} covered")
 print(f"    NPU UT: {len([p for p in npu_ut_files if p in existing_et_keys])}/{len(npu_ut_files)} covered")
-print(f"    Operator tests (one runner): {len(ops_files)} exempt from the estimate requirement")
+print(f"    Operator tests: {len(ops_files)} exempt from the estimate requirement")
 print(f"    CPU UT (should be 0): {len(cpu_ut_leaked)} leaked")
 if missing_et:
     for p in missing_et:
