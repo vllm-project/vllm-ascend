@@ -4,8 +4,10 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec
 
-from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
+from vllm_ascend.attention.dsa_v41 import DeepseekV41AttentionBackend, DeepseekV41CacheLayer
 from vllm_ascend.patch.worker import patch_bind_kv_cache
 
 
@@ -87,7 +89,12 @@ def test_bind_kv_cache_to_layers_dispatches_unpacking_layers(monkeypatch) -> Non
         compilation_config=SimpleNamespace(static_forward_context={}),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
-    unpacking_layer = DeepseekV41CacheLayer(vllm_config, "model.layers.0.self_attn", object())
+    layer_config = FullAttentionManager.layer_config(
+        AttentionSpec(block_size=16, num_kv_heads=1, head_size=4, dtype=torch.float32)
+    )
+    unpacking_layer = DeepseekV41CacheLayer(
+        vllm_config, "model.layers.0.self_attn", layer_config, DeepseekV41AttentionBackend
+    )
     recorded: list[object] = []
     monkeypatch.setattr(unpacking_layer, "bind_kv_cache", recorded.append)
     plain_layer = _TensorOnlyAttentionLayer()

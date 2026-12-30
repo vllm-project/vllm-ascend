@@ -29,7 +29,12 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     max_decode_query_len,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -46,14 +51,8 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
-from vllm_ascend.core.kv_cache_interface import (
-    AscendCircularBufferSpec,
-    AscendMLAAttentionSpec,
-    AscendSlidingWindowMLASpec,
-    get_kv_cache_compression_ratio,
-)
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import (
     DSV41_INT8_CACHE_DTYPE,
@@ -1049,6 +1048,16 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
     def batch_swa_slot_mapping(self) -> bool:
         return False
 
+    def _resolve_cache_layer(self) -> "DeepseekV41CacheLayer | None":
+        if not self.layer_names:
+            return None
+        context = self.vllm_config.compilation_config.static_forward_context
+        for name in self.layer_names:
+            layer = context.get(name)
+            if isinstance(layer, DeepseekV41CacheLayer):
+                return layer
+        return None
+
     @classmethod
     def get_varlen_cudagraph_max_query_len(cls, vllm_config: VllmConfig, kv_cache_spec) -> int | None:
         # Every proposed row is written to the C2 ring before rejection. Keep
@@ -1084,9 +1093,10 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         # Allocate both decode and prefill owners before graph capture.
         self._build_query_metadata = build_query_metadata
         self._build_compressor_metadata = build_compressor_metadata
-        if isinstance(kv_cache_spec, CircularBufferSpec):
+        layer = self._resolve_cache_layer()
+        if layer is not None and issubclass(layer.layer_config.manager_cls, CircularBufferManager):
             self._cache_kind = "compressor_state"
-        elif isinstance(kv_cache_spec, AscendSlidingWindowMLASpec):
+        elif layer is not None and issubclass(layer.layer_config.manager_cls, SlidingWindowManager):
             self._cache_kind = "swa"
         elif isinstance(kv_cache_spec, AscendMLAAttentionSpec):
             # make_folded_index_cache_spec packs eight index rows into one:
@@ -1097,6 +1107,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 self._cache_kind = "index_k_folded"
             else:
                 self._cache_kind = "index_k" if kv_cache_spec.scale_dim else "long_kv"
+        elif isinstance(kv_cache_spec, AttentionSpec):
+            self._cache_kind = "compressor_state"
         else:
             raise TypeError(f"Unsupported V4.1 cache spec: {type(kv_cache_spec).__name__}")
         self._device_backend = DeviceOperator.get_dsv41_packed_cache_ops()
@@ -1106,13 +1118,15 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._window_size = window_size
         spec = getattr(vllm_config, "speculative_config", None)
         self._dspark_num_query_per_req = get_dspark_num_query_per_req(spec) if spec is not None else None
-        if self._cache_kind == "swa":
-            # Replay padding and query masking must use the same fixed window.
-            spec_window = int(kv_cache_spec.sliding_window)
-            assert spec_window == window_size, (
-                "SWA bounded replay pads the spec's sliding_window "
-                f"({spec_window}) while the mask floors on the text config's ({window_size})."
-            )
+        if self._cache_kind == "swa" and layer is not None:
+            params = layer.layer_config.manager_config.params
+            if isinstance(params, SlidingWindowManager.Params):
+                # Replay padding and query masking must use the same fixed window.
+                spec_window = int(params.sliding_window)
+                assert spec_window == window_size, (
+                    "SWA bounded replay pads the layer's sliding_window "
+                    f"({spec_window}) while the mask floors on the text config's ({window_size})."
+                )
         query_metadata_size = V41_METADATA_BUFFER_SIZE if build_query_metadata else 0
         compressor_tokens = max_tokens if build_compressor_metadata else 0
         compressor_reqs = max_reqs if build_compressor_metadata else 0
@@ -1316,7 +1330,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 else self._empty_slot_mapping
             ),
             flat_slot_mapping=None,
-            compress_ratio=get_kv_cache_compression_ratio(self.kv_cache_spec),
+            compress_ratio=int(self.kv_cache_spec.tokens_per_state),
             storage_block_size=self.kv_cache_spec.num_states,
             logical_block_size=self.kv_cache_spec.block_size,
             is_compressor_state=is_state,
@@ -2289,13 +2303,24 @@ class DeepseekV41FoldedIndexBackend(_DeepseekV41RoleBackend):
 class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
     supports_dcp = False
 
-    def __init__(self, vllm_config, prefix, spec):
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        prefix: str,
+        layer_config: KVCacheLayerConfig,
+        backend: type[AttentionBackend],
+    ):
         super().__init__()
         self.prefix = prefix
+        spec = layer_config.spec
         if is_dcp_enabled(vllm_config):
-            self.supports_dcp = isinstance(spec, AscendMLAAttentionSpec)
-            spec = replace(spec, dcp_sharded=self.supports_dcp)
-        self.spec = spec
+            self.supports_dcp = isinstance(spec, AscendMLAAttentionSpec) and issubclass(
+                layer_config.manager_cls, FullAttentionManager
+            )
+            layer_config = replace(layer_config, spec=replace(spec, dcp_sharded=self.supports_dcp))
+        self.layer_config = layer_config
+        self.spec = layer_config.spec
+        self._attn_backend = backend
         self.kv_cache: torch.Tensor | tuple[torch.Tensor, ...] = torch.empty(0)
         context = vllm_config.compilation_config.static_forward_context
         context[prefix] = self
@@ -2306,49 +2331,9 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
             kv_cache = kv_cache[0]
         self.kv_cache = kv_cache
 
-    def get_kv_cache_spec(self, vllm_config):
-        return self.spec
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        del vllm_config
+        return self.layer_config
 
-    def get_kv_cache_config(self, vllm_config):
-        """Translate the existing V4.1 spec to the manager-config API."""
-        from vllm.v1.core.single_type_kv_cache_manager import (
-            CircularBufferManager,
-            FullAttentionManager,
-            SlidingWindowManager,
-        )
-
-        from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
-
-        spec = self.get_kv_cache_spec(vllm_config)
-        if isinstance(spec, CircularBufferSpec):
-            manager = (
-                AscendCircularBufferManager if isinstance(spec, AscendCircularBufferSpec) else CircularBufferManager
-            )
-            return manager.layer_config(spec)
-        if isinstance(spec, AscendSlidingWindowMLASpec):
-            return SlidingWindowManager.layer_config(
-                spec,
-                sliding_window=spec.sliding_window,
-                extra_retained_tokens=spec.extra_retained_tokens,
-                bounded_replay=spec.bounded_replay,
-            )
-        if isinstance(spec, AscendMLAAttentionSpec):
-            return FullAttentionManager.layer_config(spec)
-        raise TypeError(f"Unsupported V4.1 cache spec: {type(spec).__name__}")
-
-    def get_attn_backend(self):
-        spec = self.spec
-
-        if isinstance(spec, CircularBufferSpec):
-            return DeepseekV41StateBackend
-
-        if isinstance(spec, AscendSlidingWindowMLASpec):
-            return DeepseekV41SWABackend
-
-        if isinstance(spec, AscendMLAAttentionSpec):
-            if spec.tokens_per_state == 8 and spec.head_size == 544:
-                return DeepseekV41FoldedIndexBackend
-            if spec.scale_dim:
-                return DeepseekV41IndexerBackend
-            return DeepseekV41AttentionBackend
-        raise TypeError(f"Unsupported V4.1 cache spec: {type(spec).__name__}")
+    def get_attn_backend(self) -> type[AttentionBackend]:
+        return self._attn_backend
