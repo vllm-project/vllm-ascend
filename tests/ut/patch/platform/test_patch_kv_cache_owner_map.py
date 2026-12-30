@@ -16,7 +16,7 @@ class TestPatchKVCacheOwnerMap(unittest.TestCase):
 
     def test_planner_returns_worker_configs_untouched(self):
         configs = [SimpleNamespace(kv_cache_groups=[])]
-        vllm_config = SimpleNamespace(additional_config={}, parallel_config=SimpleNamespace(pipeline_parallel_size=2))
+        vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=2))
         wrapper, original_name = self._planner_wrapper()
         original_return = (SimpleNamespace(), configs)
         with patch.object(patch_kv_cache_owner_map, original_name, return_value=original_return) as original:
@@ -75,7 +75,7 @@ class TestSchedulerAnnotationForwarding(unittest.TestCase):
             dspark_context_group_ids=(1,),
         )
         scheduler = SimpleNamespace()
-        vllm_config = SimpleNamespace(additional_config={}, parallel_config=SimpleNamespace(pipeline_parallel_size=1))
+        vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=1))
 
         with patch.object(
             patch_kv_cache_owner_map,

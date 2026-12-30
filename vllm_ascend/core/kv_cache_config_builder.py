@@ -36,7 +36,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
-from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.ascend_config import KVPPConfig, use_dspark_independent_block_pool
 from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.core.dflash_kv_cache import compact_dflash_pages, get_dflash_pools, resize_dspark_window
 from vllm_ascend.core.dspark_block_pool import DSparkWindowManager
@@ -185,6 +185,11 @@ def plan_dspark_decode_pools(
     config: VllmConfig, available_memory: list[int], groups: list[KVCacheGroup]
 ) -> list[KVCacheGroup]:
     """Plan once before vLLM projects global groups into worker views."""
+    # This hook also runs for non-Ascend planners. Only a private window
+    # with paired target groups needs Ascend configuration or pool sizing.
+    draft = next((g for g in groups if isinstance(g, _DSparkKVCacheGroup) and g.paired_targets), None)
+    if draft is None or not use_dspark_independent_block_pool(config):
+        return groups
     transfer = config.kv_transfer_config
     if (
         transfer is None
@@ -192,9 +197,6 @@ def plan_dspark_decode_pools(
         or config.parallel_config.pipeline_parallel_size != 1
         or config.cache_config.num_gpu_blocks_override is not None
     ):
-        return groups
-    draft = next((g for g in groups if g.manager_cls is DSparkWindowManager), None)
-    if not isinstance(draft, _DSparkKVCacheGroup) or not draft.paired_targets:
         return groups
     params = draft.manager_config.params
     scheduler = config.scheduler_config

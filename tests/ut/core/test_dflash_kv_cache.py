@@ -768,6 +768,9 @@ def test_dspark_adaptive_capacity(monkeypatch, memory):
 
 def test_dspark_adaptive_fallback(monkeypatch):
     config, _, groups, planner = _adaptive_fixture(monkeypatch, 38)
+    # The global planner hook must not read plugin settings for target-only groups.
+    target_only = groups[:-1]
+    assert planner(SimpleNamespace(), [], target_only) is target_only
     assert planner(config, [42_709_811_200], groups)[-1].draft_pool_percent == 100
     config.scheduler_config.max_num_seqs = 128
     assert planner(config, [1024], groups)[-1].draft_pool_percent == 100

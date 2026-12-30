@@ -53,7 +53,10 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 #       Upstream builds the scheduler config from scratch, so it lacks the
 #       Ascend annotations the worker cache config carries (the transfer config
 #       and the DSpark context/draft-only group ids).
+#       The builder also lacks worker memory budgets when it forms the groups.
 #    How:
+#       Size eligible private DSpark decode pools before stage projection so
+#       the worker views and scheduler agree on the number of draft pages.
 #       Carry those annotations from the first worker config onto the scheduler
 #       config. The builder's own ``scheduler_metadata_fields`` names the
 #       forwarded fields; an explicit list is the fallback for configs built
@@ -63,8 +66,9 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 #    Related PR (if no, explain why):
 #       vLLM #71176 exposes the stage plan to both halves of Mooncake.
 #    Future Plan:
-#       Remove this patch once upstream keeps Ascend's scheduler annotations or
-#       the workers stop stamping them.
+#       Move sizing into the builder once it receives profiled memory before
+#       projection. Drop annotation forwarding once upstream preserves those
+#       fields or the workers stop stamping them.
 #       Track removal in https://github.com/vllm-project/vllm-ascend/issues/25940
 #
 # ** File: platform/patch_example_connector.py **
