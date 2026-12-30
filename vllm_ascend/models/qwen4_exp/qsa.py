@@ -2228,6 +2228,7 @@ qsa_indexer.build_qsa_metadata = _build_qsa_indexer_metadata
 class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
     # Like the main QSA builder, rebuild draft metadata through the Ascend dispatcher.
     supports_draft_decode_metadata_update = False
+    k_work_metadata_buffer: torch.Tensor
 
     @property
     def _build_k_work(self) -> bool:
