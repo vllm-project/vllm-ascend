@@ -1,5 +1,7 @@
 # Context Parallel Guide
 
+This guide describes Context Parallel (CP) for long-context requests, covering Prefill Context Parallel (PCP) and Decode Context Parallel (DCP) supported scenarios, usage, and constraints. It applies to users deploying long-context serving with vLLM Ascend.
+
 ## Overview
 
 Context Parallel (CP) serves long-context requests by splitting work or KV-cache storage along the sequence dimension:
@@ -107,7 +109,7 @@ model runs with the configured PCP topology, while the draft model is replicated
 and runs with a logical PCP size of `1`. Configure PCP only for the target
 model. DFlash and DFlash2 also use a replicated draft with logical PCP size `1`.
 DFlash2 candidate selection merges the target LM head's vocabulary shards across
-both PCP and TP before computing the global candidate TopK.
+both PCP and TP before computing the global candidate Top-K.
 For replicated DFlash/DFlash2 with `TP=1` and `DP=1`, keep EPLB disabled.
 
 For general speculative decoding configuration and model requirements, see [Speculative Decoding](speculative_decoding.md).
@@ -179,14 +181,14 @@ Standalone DCP reuses only the TP ranks and does not increase the world size.
 - For a sparse SFA model with DCP enabled (`decode_context_parallel_size>1`):
     - `decode_context_parallel_size == tensor_parallel_size`
 - For GQA/MQA models:
-    - Decode Context Parallelism (DCP) is not supported. GQA/MQA models must keep `decode_context_parallel_size=1`.
+    - Decode Context Parallel (DCP) is not supported. GQA/MQA models must keep `decode_context_parallel_size=1`.
 
 #### Combining PCP and DCP { #combining-pcp-and-dcp }
 
 When both PCP and DCP are enabled (`prefill_context_parallel_size>1` and `decode_context_parallel_size>1`), their supported sizes depend on the attention backend. The standalone DCP constraints above do not apply to this topology. Here, `PCP_SIZE` is `prefill_context_parallel_size`, `DCP_SIZE` is `decode_context_parallel_size`, and `TP_SIZE` is `tensor_parallel_size`:
 
 - **MLA and SFA**: Support `DCP_SIZE = PCP_SIZE` and `DCP_SIZE = PCP_SIZE * TP_SIZE`.
-- **GQA**: Decode Context Parallelism (DCP) is not supported for GQA models.
+- **GQA**: Decode Context Parallel (DCP) is not supported for GQA models.
 
 DCP reuses the ranks introduced by PCP and TP, so stacking DCP does not add ranks beyond the PCP world size. For example, `TP2 + PCP2 + DCP4` is a supported MLA/SFA topology.
 
@@ -198,7 +200,7 @@ These settings apply to standalone DCP and PCP+DCP with KV pooling or P/D disagg
 
 - **Automatic.** Omit `--cp-kv-cache-interleave-size` and the legacy `--dcp-kv-cache-interleave-size`. vLLM Ascend uses the final KV cache block size.
 
-    ```shell
+    ```bash
     vllm serve deepseek-ai/DeepSeek-V2-Lite \
         --tensor-parallel-size 2 \
         --decode-context-parallel-size 2 \

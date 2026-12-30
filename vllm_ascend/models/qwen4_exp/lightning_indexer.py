@@ -25,7 +25,11 @@ from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_li
 from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_mxfp4_indexer_keys
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query
-from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu, quantize_qsa_indexer_rows
+from vllm_ascend.ops.triton.qwen4_exp.qsa import (
+    pack_qsa_group_indices_npu,
+    qsa_store_kv_rows,
+    quantize_qsa_indexer_rows,
+)
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import INDEXER_MXFP4_KEY_BYTES, INDEXER_MXFP4_SCALE_BYTES
 
 from .c8_formats import QSAIndexerFormat, qsa_int8_c8_indexer_cache_views
@@ -209,6 +213,8 @@ def _select_paged_tokens_int8_per_row(
     token_topk: int,
     compress_ratio: int,
     out: torch.Tensor,
+    *,
+    union_only: bool,
 ) -> torch.Tensor:
     """Fallback per-row TND INT8 QuantLightningIndexerV2 (`mask_mode=0`) when the
     request-batched decode path is unavailable."""
@@ -283,15 +289,11 @@ def _select_paged_tokens_int8_per_row(
         return_value=0,
         **common,
     )
-    pack_qsa_group_indices_npu(
-        groups.squeeze(1),
-        positions,
-        lengths,
-        token_to_req,
-        compress_ratio,
-        token_topk,
-        out[:rows, : block_topk + compress_ratio - 1],
-    )
+    groups = groups.squeeze(1)
+    if union_only:
+        return groups
+    pack_args = (groups, positions, lengths, token_to_req, compress_ratio, token_topk)
+    pack_qsa_group_indices_npu(*pack_args, out[:rows, : block_topk + compress_ratio - 1])
     return out
 
 
@@ -410,6 +412,7 @@ def qsa_select_paged_tokens_lightning_v2(
     main_value_cache: torch.Tensor | None = None,
     main_slot_mapping: torch.Tensor | None = None,
     main_source_row_map: torch.Tensor | None = None,
+    union_only: bool = False,
 ) -> torch.Tensor:
     """Select QSA groups with native request-batched LightningIndexerV2.
 
@@ -426,6 +429,8 @@ def qsa_select_paged_tokens_lightning_v2(
     requests have zero query length when the caller trims the query tensor.
     Generate the Liv2 schedule from the same boundaries used by the kernel.
 
+    Union-only prefill reuses LI output, including its -1 padding, and leaves
+    the packed buffer untouched. Store main K/V directly when supplied.
     A3 uses a compact INT32 output buffer. Other profiles preserve the
     established wide layout and clear unused columns before packing. Later MTP
     steps continue to reuse the buffer without invoking selection. DCP can
@@ -453,7 +458,7 @@ def qsa_select_paged_tokens_lightning_v2(
     if int8_quantized and not decode_width:
         assert isinstance(compressed_key_cache, torch.Tensor)
         return _select_paged_tokens_int8_per_row(
-            query, compressed_key_cache, attn_metadata, token_topk, compress_ratio, out
+            query, compressed_key_cache, attn_metadata, token_topk, compress_ratio, out, union_only=union_only
         )
 
     # Register CANN Torch operators lazily in the executing worker.
@@ -524,8 +529,17 @@ def qsa_select_paged_tokens_lightning_v2(
         return_value=0,
         **common,
     )
+    groups = groups.squeeze(1)
+    if union_only:
+        if main_key is not None:
+            assert main_value is not None and main_slot_mapping is not None
+            assert main_key_cache is not None and main_value_cache is not None
+            assert main_source_row_map is None
+            qsa_store_kv_rows(main_key_cache, main_value_cache, main_slot_mapping, main_key, main_value)
+        return groups
+
     pack_args = (
-        groups.squeeze(1),
+        groups,
         attn_metadata.logical_positions[:rows],
         lengths,
         attn_metadata.token_to_req[:rows],
