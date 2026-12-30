@@ -15,6 +15,7 @@ from vllm.models.deepseek_v41.common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 
 from tests.ut.models.test_engram_multistream import make_model, mock_engram_runtime, remote_backend
 from vllm_ascend import ascend_config
+from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.models.deepseek_v41 import model as model_mod
 from vllm_ascend.models.deepseek_v41.engram import hash_state, hixl
 from vllm_ascend.models.deepseek_v41.engram import model_state as state_mod
@@ -26,15 +27,24 @@ from vllm_ascend.ops.triton import engram_lookback
 def runtime(monkeypatch):
     calls, context, aux = mock_engram_runtime(monkeypatch)
     monkeypatch.setattr(hixl, "get_forward_context", lambda: context)
+    context.graph = SimpleNamespace(capture_resources={})
+    monkeypatch.setattr(
+        hixl,
+        "get_capture_resource",
+        lambda key, factory: UpdatableGraph.get_capture_resource(context.graph, key, factory),
+    )
     context.attn_metadata["swa"].query_start_loc = torch.tensor([0, 2, 4])
     context.is_padding = torch.zeros(4, dtype=torch.bool)
     return calls, context, aux
 
 
-def make_hixl():
+def make_hixl(*, dispatched=False):
     model = make_model()
     model.engram_hash.hash_tokens.return_value = torch.ones(2, 2, 4, dtype=torch.int32), torch.ones(2, dtype=torch.bool)
-    return remote_backend(model, overlap=True)
+    backend = remote_backend(model, overlap=True)
+    if dispatched:
+        backend.graph_events = hixl.get_capture_resource(backend, backend._new_graph_events)
+    return backend
 
 
 def make_batch():
@@ -154,9 +164,9 @@ def test_hbm_engram_rejects_weight_reload_before_consuming_weights(is_checkpoint
 @pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.NONE])
 def test_overlapped_modes_publish_events_on_the_aux_stream(runtime, mode):
     calls, _, aux = runtime
-    backend = make_hixl()
+    backend = make_hixl(dispatched=mode == CUDAGraphMode.FULL)
     backend.prepare(make_batch(), None, mode, dummy=False)
-    events = backend.graph_events[4] if mode == CUDAGraphMode.FULL else backend.eager_events
+    events = backend.graph_events if mode == CUDAGraphMode.FULL else backend.eager_events
     assert backend.stream is aux
     assert ("reuse", "main") in calls and ("retain", "aux") in calls
     assert [call for call in calls if call[0] == "record"] == [("record", event, "aux") for event in events.values()]
@@ -174,7 +184,7 @@ def test_non_overlappable_modes_stay_synchronous(runtime, mode):
 
 
 def test_dummy_steps_zero_buffers_and_skip_hashing(runtime):
-    backend = make_hixl()
+    backend = make_hixl(dispatched=True)
     backend.mask.fill_(True)
     backend.rows[1].fill_(9)
     backend.prepare(make_batch(), None, CUDAGraphMode.FULL, dummy=True)
@@ -195,37 +205,39 @@ def test_capacity_is_checked_before_submission(runtime):
 
 def test_failed_producer_drains_only_published_events(runtime):
     calls = runtime[0]
-    backend = make_hixl()
+    backend = make_hixl(dispatched=True)
+    event = backend.graph_events[1]
     backend.tables[2].lookup.side_effect = RuntimeError("producer")
     with pytest.raises(RuntimeError, match="producer"):
         backend.prepare(make_batch(), None, CUDAGraphMode.FULL, dummy=False)
     backend.finish(failed=True)
-    event = backend.graph_events[4][1]
     assert calls[-3:] == [("join", "aux"), ("wait", event, "main"), ("reset", event, "main")]
 
 
-def test_capture_creates_unsignaled_events_per_layer_and_bucket(runtime):
+def test_capture_creates_unsignaled_events_per_layer_and_graph(runtime):
     calls, context, _ = runtime
     backend = make_hixl()
     context.cudagraph_runtime_mode = CUDAGraphMode.FULL
     backend.embed(1, 4)
-    events = backend.graph_events[4]
+    events = context.graph.capture_resources[backend]
     backend.embed(2, 4)
-    backend.embed(1, 8)
+    context.graph = SimpleNamespace(capture_resources={})
+    backend.embed(1, 4)
+    next_events = context.graph.capture_resources[backend]
     assert not any(call[0] == "record" for call in calls)
-    assert backend.graph_events[4] is events
-    assert events[1] is not backend.graph_events[8][1]
+    assert [call[1] for call in calls if call[0] == "wait"] == [events[1], events[2], next_events[1]]
+    assert events[1] is not next_events[1]
 
 
 def test_failed_execution_drains_only_unconsumed_events(runtime):
     calls, context, _ = runtime
-    backend = make_hixl()
+    backend = make_hixl(dispatched=True)
+    event = backend.graph_events[2]
     context.cudagraph_runtime_mode = CUDAGraphMode.FULL
     backend.prepare(make_batch(), None, CUDAGraphMode.FULL, dummy=False)
     backend.embed(1, 4)
     calls.clear()
     backend.finish(failed=True)
-    event = backend.graph_events[4][2]
     assert calls == [("join", "aux"), ("wait", event, "main"), ("reset", event, "main")]
 
 
@@ -237,10 +249,10 @@ def test_forward_only_waits_external_events_on_full_runs(runtime, mode, waits):
     calls.clear()
     backend.embed(1, 4)
     if waits:
-        event = backend.graph_events[4][1]
+        event = context.graph.capture_resources[backend][1]
         assert calls == [("wait", event, "main"), ("reset", event, "main")]
     else:
-        assert not backend.graph_events and not calls
+        assert not context.graph.capture_resources and not calls
 
 
 def make_state(monkeypatch, backend=None):
@@ -257,7 +269,7 @@ def make_state(monkeypatch, backend=None):
 
 
 def test_state_gathers_lookback_before_hixl_lookup(runtime, monkeypatch):
-    backend = make_hixl()
+    backend = make_hixl(dispatched=True)
     state = make_state(monkeypatch, backend)
     step = make_batch()
     reqs = SimpleNamespace(all_token_ids=SimpleNamespace(gpu=torch.arange(32).view(4, 8)))
@@ -515,15 +527,16 @@ def test_lookup_wait_is_delayed_past_early_layer_compute(runtime):
     assert calls.count(("wait_event", event)) == 1
 
 
-def test_v2_full_lookup_uses_capture_bucket_events_inside_forward_context(runtime):
+def test_v2_full_lookup_uses_selected_graph_events(runtime, monkeypatch):
     calls, context, _ = runtime
     backend = make_hixl()
     context.cudagraph_runtime_mode = CUDAGraphMode.FULL
-    backend.embed(1, 4)
-    event = backend.graph_events[4][1]
-    calls.clear()
-    backend.prepare(make_batch(), None, CUDAGraphMode.FULL, dummy=False)
     rows = backend.embed(1, 4)
+    event = context.graph.capture_resources[backend][1]
+    assert calls == [("wait", event, "main"), ("reset", event, "main")]
+    calls.clear()
+    state = make_state(monkeypatch, backend)
+    state.select_full_graph(context.graph)
+    backend.prepare(make_batch(), None, CUDAGraphMode.FULL, dummy=False)
     assert rows.data_ptr() == backend.rows[1].data_ptr()
-    assert calls.index(("record", event, "aux")) < calls.index(("wait", event, "main"))
-    assert calls[-1] == ("reset", event, "main")
+    assert ("record", event, "aux") in calls

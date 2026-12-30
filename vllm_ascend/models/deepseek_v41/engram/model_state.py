@@ -247,6 +247,11 @@ class EngramModelState(AscendModelState):
             )
         return attn_metadata
 
+    def select_full_graph(self, graph) -> None:
+        hixl = self.engram_model.hixl_engram
+        if hixl is not None and hixl.stream is not None:
+            hixl.graph_events = graph.capture_resources[hixl]
+
     def prepare_inputs(self, input_batch: AscendInputBatch, req_states) -> dict[str, Any]:
         inputs = super().prepare_inputs(input_batch, req_states)
         window = self.lookback_token_ids

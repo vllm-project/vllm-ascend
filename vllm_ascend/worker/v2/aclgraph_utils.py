@@ -131,6 +131,15 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         if metadata is not None:
             metadata.wait_for_pending_metadata()
 
+    def dispatch(self, *args, **kwargs) -> BatchExecutionDescriptor:
+        desc = super().dispatch(*args, **kwargs)
+        if desc.cg_mode == CUDAGraphMode.FULL:
+            # DP coordination may dispatch again before prepare_inputs.
+            select_graph = getattr(self.model_runner.model_state, "select_full_graph", None)
+            if select_graph is not None:
+                select_graph(self.graphs[desc])
+        return desc
+
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         try:
             return super().run_pw_graph(model, model_inputs)

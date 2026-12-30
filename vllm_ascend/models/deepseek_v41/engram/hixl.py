@@ -10,6 +10,8 @@ import torch
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 
+from vllm_ascend.compilation.updatable_graph import get_capture_resource
+
 from .embedding import AscendParallelEngramEmbedding
 
 
@@ -28,7 +30,7 @@ class HixlEngram:
             for layer, table in tables.items()
         }
         self.stream = torch.npu.Stream(device=device) if overlap else None
-        self.graph_events = {}
+        self.graph_events: dict[int, torch.npu.ExternalEvent] | None = None
         # A FULL replay consumes its signals on device, without running embed
         # in Python. Only error recovery needs to read these flags back.
         if overlap:
@@ -37,22 +39,17 @@ class HixlEngram:
         self._recorded = []
         self.eager_events = {layer: torch.npu.Event() for layer in tables} if overlap else {}
 
-    def _events(self, count, mode):
-        if self.stream is None:
-            return {}
-        if mode == CUDAGraphMode.NONE:
-            return self.eager_events
-        if mode != CUDAGraphMode.FULL:
-            return {}
-        if count not in self.graph_events:
-            self.graph_events[count] = {layer: torch.npu.ExternalEvent() for layer in self.tables}
-        return self.graph_events[count]
+    def _new_graph_events(self):
+        return {layer: torch.npu.ExternalEvent() for layer in self.tables}
 
     def prepare(self, batch, lookback, mode, *, dummy):
         count = batch.num_tokens_after_padding
         if not batch.num_tokens <= count <= self.mask.numel():
             raise ValueError("Engram token count exceeds the HIXL buffer capacity")
-        events = self._events(count, mode)
+        events = self.eager_events if mode == CUDAGraphMode.NONE else {}
+        if mode == CUDAGraphMode.FULL and self.stream is not None:
+            assert self.graph_events is not None
+            events = self.graph_events
         self.mask[:count].zero_()
         hashes = None
         if not dummy and batch.num_reqs and self.hash_state.ensure_cache():
@@ -112,17 +109,20 @@ class HixlEngram:
     def embed(self, layer, count):
         if self.stream is not None:
             mode = get_forward_context().cudagraph_runtime_mode
-            events = self._events(count, mode)
-            if events:
-                external = mode == CUDAGraphMode.FULL
-                AscendParallelEngramEmbedding.wait_lookup(events[layer], external=external)
-                if external:
-                    self._consumed[self._slots[layer]].fill_(True)
+            if mode == CUDAGraphMode.FULL:
+                # Different graphs can have identical token counts. Each captured
+                # wait needs its own event, including on recapture.
+                events = get_capture_resource(self, self._new_graph_events)
+                AscendParallelEngramEmbedding.wait_lookup(events[layer], external=True)
+                self._consumed[self._slots[layer]].fill_(True)
+            elif mode == CUDAGraphMode.NONE:
+                AscendParallelEngramEmbedding.wait_lookup(self.eager_events[layer])
         return self.rows[layer][:count]
 
     def finish(self, *, failed):
         if self.stream is None:
             return
+        self.graph_events = None
         main = torch.npu.current_stream()
         main.wait_stream(self.stream)
         recorded, self._recorded = self._recorded, []
