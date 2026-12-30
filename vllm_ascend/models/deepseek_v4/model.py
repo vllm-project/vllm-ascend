@@ -1037,8 +1037,9 @@ class DeepseekV2MixtureOfExperts(MixtureOfExperts):
     """
 
     def extract_moe_parameters(self, example_moe: DeepseekV4MoE | None):
+        # EPLB indexes the expert weights registered on this PP stage.
+        self.num_moe_layers = len(self.moe_layers)
         if example_moe is None:
-            self.num_moe_layers = 0
             self.num_expert_groups = 0
             self.num_logical_experts = 0
             self.num_physical_experts = 0
@@ -1140,8 +1141,6 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
                 self.moe_mlp_layers.append(layer.mlp)
                 self.moe_layers.append(layer.mlp.experts)
 
-        # EPLB indexes the expert weights registered on this PP stage.
-        self.num_moe_layers = len(self.moe_layers)
         self.extract_moe_parameters(example_moe)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:

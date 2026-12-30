@@ -13,12 +13,82 @@ from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
 from vllm.model_executor.layers.fused_moe.router.router_factory import (
     create_fused_moe_router,
 )
+from vllm.model_executor.models.interfaces import is_mixture_of_experts
+from vllm.model_executor.models.utils import PPMissingLayer
 
 from vllm_ascend.models.deepseek_v4 import model as deepseek_v4_module
-from vllm_ascend.models.deepseek_v41.model import DeepseekV41MoE
+from vllm_ascend.models.deepseek_v41.dspark import DeepseekV41DSparkDecoderLayer, DSparkDeepseekV41ForCausalLM
+from vllm_ascend.models.deepseek_v41.model import (
+    AscendDeepseekV41LLMForCausalLM,
+    DeepseekV41DecoderLayer,
+    DeepseekV41MoE,
+)
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
     select_deepseek_v4_vision_experts,
 )
+
+
+def _empty_module(cls):
+    # Bypass weight allocation and distributed initialization.
+    module = cls.__new__(cls)
+    nn.Module.__init__(module)
+    return module
+
+
+def _make_moe_layer(decoder_cls, moe_cls):
+    layer = _empty_module(decoder_cls)
+    moe = _empty_module(moe_cls)
+    moe.n_logical_experts = moe.n_physical_experts = moe.n_routed_experts = 4
+    moe.n_local_physical_experts = 2
+    moe.n_shared_experts = moe.n_redundant_experts = 0
+    moe.experts = MagicMock()
+    moe.experts.get_expert_weights.return_value = [torch.empty(2, 1)]
+    layer.mlp = moe
+    return layer
+
+
+def _check_eplb_registration(model, local_count):
+    model.set_moe_parameters()
+    assert model.num_moe_layers == len(model.moe_layers) == local_count
+    assert is_mixture_of_experts(model) is (local_count > 0)
+    if local_count:
+        model.set_eplb_state(torch.zeros(local_count, 4), torch.zeros(local_count, 4, 1), torch.ones(local_count, 4))
+        assert len(model.expert_weights) == local_count
+        for idx, layer in enumerate(model.moe_layers):
+            assert layer.set_eplb_state.call_args.kwargs["moe_layer_idx"] == idx
+
+
+@pytest.mark.parametrize(
+    ("model_cls", "decoder_cls", "moe_cls"),
+    [
+        (
+            deepseek_v4_module.AscendDeepseekV4ForCausalLM,
+            deepseek_v4_module.DeepseekV4DecoderLayer,
+            deepseek_v4_module.DeepseekV4MoE,
+        ),
+        (AscendDeepseekV41LLMForCausalLM, DeepseekV41DecoderLayer, DeepseekV41MoE),
+    ],
+)
+@pytest.mark.parametrize(("start", "end"), [(0, 4), (0, 2), (2, 4), (0, 1), (1, 4), (1, 3), (0, 0)])
+def test_eplb_rows_match_local_expert_weights(model_cls, decoder_cls, moe_cls, start, end):
+    model = _empty_module(model_cls)
+    model.config = SimpleNamespace(num_hidden_layers=4)
+    # Start with the global count used by the original constructors.
+    model.num_moe_layers = model.config.num_hidden_layers
+    layers = [_make_moe_layer(decoder_cls, moe_cls) if start <= i < end else PPMissingLayer() for i in range(4)]
+    model.model = SimpleNamespace(layers=layers)
+    _check_eplb_registration(model, end - start)
+
+
+@pytest.mark.parametrize("local_count", [0, 2])
+def test_v41_dspark_eplb_registration(local_count):
+    draft = _empty_module(DSparkDeepseekV41ForCausalLM)
+    draft.config = SimpleNamespace(num_hidden_layers=40)
+    layers = nn.ModuleDict({"missing": PPMissingLayer()})
+    for i in range(local_count):
+        layers[str(draft.config.num_hidden_layers + i)] = _make_moe_layer(DeepseekV41DSparkDecoderLayer, DeepseekV41MoE)
+    draft.model = SimpleNamespace(layers=layers)
+    _check_eplb_registration(draft, local_count)
 
 
 class _FakeGate(nn.Module):

@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 from torch import nn
 
@@ -11,6 +10,9 @@ from vllm_ascend.models.deepseek_v4 import mtp as mtp_module
 
 def test_mtp_eplb_layer_count_follows_local_pp_layers(monkeypatch):
     class FakeMoE:
+        n_logical_experts = n_physical_experts = n_routed_experts = 4
+        n_local_physical_experts = 2
+        n_shared_experts = n_redundant_experts = 0
         experts = object()
 
     class FakeDecoder:
@@ -26,7 +28,6 @@ def test_mtp_eplb_layer_count_follows_local_pp_layers(monkeypatch):
     nn.Module.__init__(model)
     model.config = SimpleNamespace(num_nextn_predict_layers=4)
     model.model = SimpleNamespace(layers={"0": FakePredictorLayer(), "1": FakePredictorLayer()})
-    model.extract_moe_parameters = MagicMock()
 
     model.set_moe_parameters()
 
