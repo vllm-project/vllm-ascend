@@ -6,7 +6,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.config import VllmConfig
@@ -18,7 +18,9 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MLAAttentionSpec,
     SparseCacheRole,
+    create_kv_cache_views,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_interface import (
     AlignedKVCacheTensor,
@@ -26,8 +28,12 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
 )
+from vllm_ascend.hisparse.indexer_pool import IndexerManager
 from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, get_hisparse_layout
 from vllm_ascend.hisparse.utils import is_pooled_hisparse_indexer
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheViews
 
 # Ascend PA_BSND requires block_size >= 16 and divisible by 16.
 PA_BLOCK_ALIGNMENT = 16
@@ -121,9 +127,25 @@ def prepare_hisparse_cache_views(
     prepared_caches = kv_caches.copy()
     reserved = _align_hisparse_slab_views(kv_cache_config, prepared_caches)
     _bind_dspark_views(kv_cache_config, prepared_caches, forward_context)
+    packed_pages = {}
+    for group in kv_cache_config.kv_cache_groups:
+        params = group.manager_config.params
+        if isinstance(params, IndexerManager.Params):
+            for name, spec in group.kv_cache_specs.items():
+                packed_pages[name] = (spec, params.blocks_per_slab)
+    # vLLM 0.36.0 returns a plain dict without per-layer spans.
+    cache_views: KVCacheViews | None = None
+    if packed_pages and hasattr(kv_caches, "memory"):
+        cache_views = kv_caches
+    layer_spans = cache_views.memory.layer_spans.copy() if cache_views is not None else None
+    if packed_pages:
+        _split_packed_pages(kv_cache_config, prepared_caches, packed_pages, layer_spans)
     _bind_indexer_views(prepared_caches, _get_indexer_view_specs(kv_cache_config), forward_context)
     _bind_packed_window_views(kv_cache_config, prepared_caches, forward_context)
     kv_caches.update(prepared_caches)
+    if cache_views is not None:
+        # The manager and kernel already use the same native block size.
+        cache_views.memory = replace(cache_views.memory, layer_spans=layer_spans)
     for tensor in reserved:
         tensor.size = tensor.logical_size
 
@@ -279,6 +301,49 @@ def _validate_indexer_spec(spec: AscendSFAIndexerCacheSpec) -> None:
             raise ValueError("HiSparse quantized indexer requires supported K128 scales and whole 128-token pages.")
     elif spec.scale_dim:
         raise ValueError("HiSparse indexer scales require an explicit supported quantization format.")
+
+
+def _split_packed_pages(
+    config: KVCacheConfig,
+    caches: dict[str, Any],
+    packed_pages: Mapping[str, tuple[KVCacheSpec, int]],
+    layer_spans: dict | None,
+) -> None:
+    """Expose each slab as consecutive native pages addressed by the group block table.
+
+    Each logical block ID indexes one kernel page. Packing changes the byte
+    stride between pages and leaves the token count per table entry unchanged.
+    """
+    layout = KVCacheLayout[config.kv_cache_layout or "BLHNC"]
+    for tensor in config.kv_cache_tensors:
+        first_layer = tensor.layers[0]
+        if first_layer not in packed_pages:
+            continue
+        spec, blocks_per_slab = packed_pages[first_layer]
+        page_stride, remainder = divmod(tensor.block_stride, blocks_per_slab)
+        if (
+            remainder
+            or tensor.block_stride % spec.get_block_stride_alignment()
+            or page_stride < len(tensor.layers) * spec.page_size_bytes
+        ):
+            raise ValueError("Invalid packed HiSparse block stride.")
+        # The first layer already includes the pool's storage offset and the
+        # tensor offset. Only the relative layer and page strides change.
+        descriptor = replace(tensor, offset=0, layer_stride=spec.page_size_bytes, block_stride=page_stride)
+        views = create_kv_cache_views(
+            caches[first_layer].view(torch.int8), spec, config.num_blocks * blocks_per_slab, layout, descriptor
+        )
+        for i, (name, view) in enumerate(zip(tensor.layers, views, strict=True)):
+            caches[name] = view
+            if layer_spans is not None:
+                if len(layer_spans.get(name, ())) != 1:
+                    raise ValueError(f"Packed HiSparse requires one contiguous memory span for {name}.")
+                (span,) = layer_spans[name]
+                start = tensor.offset + i * descriptor.layer_stride
+                layer_spans[name] = tuple(
+                    span._replace(offset=start + j * page_stride, length=spec.page_size_bytes)
+                    for j in range(blocks_per_slab)
+                )
 
 
 def _quantized_indexer_views(cache: torch.Tensor, spec: AscendSFAIndexerCacheSpec | AscendMLAAttentionSpec):
