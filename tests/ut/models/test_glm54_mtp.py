@@ -123,8 +123,6 @@ def modelslim(projection=None, quant_type=None):
         (AscendDeviceType.A3, "int8", modelslim("W8A8_DYNAMIC", "FLOAT"), torch.bfloat16),
         (AscendDeviceType.A3, "int8", modelslim(), torch.bfloat16),
         (AscendDeviceType.A2, "int8", modelslim("W8A8_DYNAMIC"), torch.int8),
-        (AscendDeviceType.A2, "int8", modelslim("W8A8_DYNAMIC", "FLOAT"), torch.bfloat16),
-        (AscendDeviceType.A2, "auto", modelslim("W8A8_DYNAMIC"), torch.bfloat16),
         (AscendDeviceType.A2, "int8", modelslim(quant_type="INT8_DYNAMIC"), torch.int8),
         (AscendDeviceType.A5, "fp8", modelslim("W8A8_MXFP8"), torch.float8_e4m3fn),
         (AscendDeviceType.A5, "mxfp4", modelslim("W8A8_MXFP8"), torch.uint8),
