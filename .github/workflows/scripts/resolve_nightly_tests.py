@@ -6,6 +6,7 @@ import string
 from pathlib import Path
 
 import yaml
+from runner_labels import runner_pool_labels
 
 
 def _collect_names(node, names):
@@ -83,8 +84,6 @@ def _values_are_safe(node):
 # .github/actionlint.yaml (`self-hosted-runner.labels`). A trusted
 # base-checkout matrix resolves its own checkout's copy; a PR-derived
 # ./pr/... matrix resolves the base-checkout copy and never trusts the PR's.
-_ACTIONLINT_SECTION = "self-hosted-runner"
-_ACTIONLINT_LABELS_KEY = "labels"
 _PR_CHECKOUT_PREFIX = "./pr/"
 _DISPATCH_BOX_SUFFIX = "-0"
 _CPU_RUNNER_LABEL_PART = "cpu"
@@ -98,27 +97,6 @@ def _find_actionlint_config(matrix_file):
         if candidate.is_file():
             return candidate
     raise SystemExit(f"Cannot find .github/actionlint.yaml for allowlist lookup from {matrix_file}")
-
-
-def _load_actionlint_labels(config_path):
-    """Load the self-hosted runner labels from actionlint.yaml."""
-    try:
-        with open(config_path) as f:
-            data = yaml.safe_load(f) or {}
-    except OSError as exc:
-        raise SystemExit(f"Cannot read actionlint config {config_path}: {exc}") from exc
-    section = data.get(_ACTIONLINT_SECTION) if isinstance(data, dict) else None
-    raw = section.get(_ACTIONLINT_LABELS_KEY) if isinstance(section, dict) else None
-    if not isinstance(raw, list) or not raw:
-        raise SystemExit(
-            f"{config_path} must define {_ACTIONLINT_SECTION}.{_ACTIONLINT_LABELS_KEY} as a non-empty list"
-        )
-    allowed = set()
-    for item in raw:
-        if not isinstance(item, str) or not item or item.strip() != item:
-            raise SystemExit(f"Invalid runner label {item!r} in {config_path}")
-        allowed.add(item)
-    return allowed
 
 
 def _resolve_trusted_matrix_file(matrix_file):
@@ -161,6 +139,8 @@ def _validate_entries(entries, allowed_runners, actionlint_path, *, pr_derived=F
     for entry in entries:
         if not isinstance(entry, dict):
             continue
+        # Only the trusted resolver can supply the labels consumed by runs-on.
+        entry.pop("runs_on", None)
         labels = set()
         _collect_runner_labels(entry, labels)
         unknown = sorted(label for label in labels if label not in allowed_runners)
@@ -268,7 +248,10 @@ def cmd_matrix(_args):
 
     trusted_file = _resolve_trusted_matrix_file(matrix_file)
     actionlint_path = _find_actionlint_config(trusted_file or matrix_file)
-    allowed_runners = _load_actionlint_labels(actionlint_path)
+    try:
+        allowed_runners = runner_pool_labels(yaml.safe_load(actionlint_path.read_text()), actionlint_path)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Cannot load runner pools: {exc}") from exc
     pr_derived = bool(trusted_file)
 
     with open(os.environ["GITHUB_OUTPUT"], "a") as f:

@@ -6,6 +6,7 @@ import json
 
 import pytest
 import resolve_nightly_tests
+from runner_labels import label_matrices
 
 PR_MATRIX_FILE = "./pr/.github/workflows/configs/nightly_config.yaml"
 BASE_MATRIX_FILE = ".github/workflows/configs/nightly_config.yaml"
@@ -43,11 +44,12 @@ def _run_matrix(monkeypatch, matrix_file, outputs, github_output):
     monkeypatch.setenv("MATRIX_OUTPUTS", json.dumps(outputs))
     monkeypatch.setenv("GITHUB_OUTPUT", str(github_output))
     resolve_nightly_tests.cmd_matrix(None)
-    return {
-        line.split("=", 1)[0]: json.loads(line.split("=", 1)[1])
-        for line in github_output.read_text(encoding="utf-8").splitlines()
-        if "=" in line
-    }
+    result = {}
+    with github_output.open(encoding="utf-8") as lines:
+        for line in label_matrices(lines, outputs):
+            key, value = line.split("=", 1)
+            result[key] = json.loads(value)
+    return result
 
 
 def test_pr_entry_uses_base_actionlint_labels(tmp_path, monkeypatch):
@@ -59,6 +61,39 @@ def test_pr_entry_uses_base_actionlint_labels(tmp_path, monkeypatch):
     )
     out = _run_matrix(monkeypatch, PR_MATRIX_FILE, OUTPUTS, tmp_path / "github_output")
     assert [entry["name"] for entry in out["nightly_matrix"]] == ["existing"]
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [
+        "linux-aarch64-a2b3-4",
+        "linux-aarch64-a3-800i-16",
+        "linux-a5-wlcb-8",
+        "linux-aarch64-310p-1",
+        "linux-aarch64-310p-2",
+        "linux-aarch64-310p-4",
+        "linux-aarch64-310p-8",
+    ],
+)
+def test_runs_on_comes_from_the_validated_pool(tmp_path, monkeypatch, runner):
+    _setup_repo(
+        tmp_path,
+        monkeypatch,
+        base_labels=[runner],
+        pr_entries=f"      - name: sample\n        os: {runner}\n        runs_on: [other, prior=10]\n",
+    )
+    out = _run_matrix(monkeypatch, PR_MATRIX_FILE, OUTPUTS, tmp_path / "github_output")
+    assert out["nightly_matrix"] == [{"name": "sample", "os": runner, "runs_on": [runner, "prior=5"]}]
+
+
+def test_multi_node_priority_applies_to_the_controller(tmp_path, monkeypatch):
+    _setup_repo(tmp_path, monkeypatch, base_labels=["linux-aarch64-a2b3-0", "linux-cpu-8"])
+    _write(
+        tmp_path / BASE_MATRIX_FILE,
+        "a2:\n  multi_node:\n    test_config:\n      - name: cpu\n      - name: recipe\n        run-on-recipe: true\n",
+    )
+    out = _run_matrix(monkeypatch, BASE_MATRIX_FILE, {"multi": "a2.multi_node.test_config"}, tmp_path / "github_output")
+    assert [entry["runs_on"] for entry in out["multi"]] == [["linux-cpu-8"], ["linux-aarch64-a2b3-0", "prior=5"]]
 
 
 def test_pr_matrix_ignores_pr_actionlint_copy(tmp_path, monkeypatch):
@@ -119,12 +154,13 @@ def test_base_entry_may_use_dispatch_box(tmp_path, monkeypatch):
     assert [entry["name"] for entry in out["nightly_matrix"]] == ["dispatch"]
 
 
-def test_base_config_missing_from_actionlint_fails(tmp_path, monkeypatch):
+@pytest.mark.parametrize("label", ["linux-aarch64-a3-800i-8", "prior=5"])
+def test_base_config_requires_a_runner_pool_label(tmp_path, monkeypatch, label):
     _setup_repo(
         tmp_path,
         monkeypatch,
-        base_labels=["linux-aarch64-a3-800i-2"],
-        base_entries=("\n      - name: missing\n        os: linux-aarch64-a3-800i-8\n"),
+        base_labels=["linux-aarch64-a3-800i-2", "prior=5"],
+        base_entries=f"\n      - name: invalid\n        os: {label}\n",
     )
     with pytest.raises(SystemExit, match="actionlint.yaml"):
         _run_matrix(monkeypatch, BASE_MATRIX_FILE, OUTPUTS, tmp_path / "github_output")

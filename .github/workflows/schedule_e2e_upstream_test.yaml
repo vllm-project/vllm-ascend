@@ -80,7 +80,7 @@ jobs:
           target_ids: '["a2-arm64-ubuntu"]'
 
     e2e-upstream_singlecard:
-        runs-on: linux-aarch64-a2b3-1
+        runs-on: [linux-aarch64-a2b3-1, "prior=5"]
         needs: [resolve-tag, ensure-csrc-cache]
         strategy:
           fail-fast: false
@@ -210,7 +210,7 @@ jobs:
                 --continue-on-error
 
     e2e-upstream_multicard:
-        runs-on: linux-aarch64-a2b3-${{ matrix.num_npus }}
+        runs-on: ["linux-aarch64-a2b3-${{ matrix.num_npus }}", "prior=5"]
         needs: [resolve-tag, ensure-csrc-cache]
         strategy:
           fail-fast: false
@@ -324,7 +324,7 @@ jobs:
                 --continue-on-error
               
     e2e-upstream_online:
-        runs-on: linux-aarch64-a2b3-${{ matrix.num_npus }}
+        runs-on: ["linux-aarch64-a2b3-${{ matrix.num_npus }}", "prior=5"]
         needs: [resolve-tag, ensure-csrc-cache]
         strategy:
           fail-fast: false

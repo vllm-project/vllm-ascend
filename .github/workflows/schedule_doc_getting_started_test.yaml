@@ -144,7 +144,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.quickstart) }}
     # Runner routing belongs here; the helper supplies device, OS, and image.
-    runs-on: ${{ matrix.device == 'a2' && 'linux-aarch64-a2b3-1' || 'linux-aarch64-310p-1' }}
+    runs-on: ["${{ matrix.device == 'a2' && 'linux-aarch64-a2b3-1' || 'linux-aarch64-310p-1' }}", "prior=5"]
     timeout-minutes: 40
     container:
       image: ${{ matrix.image }}
@@ -184,7 +184,7 @@ jobs:
       max-parallel: 3
       matrix: ${{ fromJSON(needs.plan.outputs.installation) }}
     # All installation methods and operating systems are currently tested on A2.
-    runs-on: linux-aarch64-a2b3-1
+    runs-on: [linux-aarch64-a2b3-1, "prior=5"]
     timeout-minutes: 75
     container:
       image: ${{ matrix.image }}

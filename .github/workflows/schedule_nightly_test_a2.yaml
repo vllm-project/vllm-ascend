@@ -123,7 +123,7 @@ jobs:
     name: Parse trigger and determine test scope
     if: >-
       github.event_name == 'workflow_dispatch'
-    runs-on: linux-aarch64-a2b3-0
+    runs-on: [linux-aarch64-a2b3-0, "prior=5"]
     outputs:
       run: ${{ steps.parse.outputs.run }}
       filter: ${{ steps.parse.outputs.filter }}
@@ -158,7 +158,7 @@ jobs:
   setup-vars:
     name: Export global env vars as job outputs
     needs: parse-trigger
-    runs-on: linux-aarch64-a2b3-0
+    runs-on: [linux-aarch64-a2b3-0, "prior=5"]
     container:
       image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
@@ -258,17 +258,20 @@ jobs:
             "https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/.github/workflows/configs/nightly_config.yaml?ref=${PR_REF}" \
             -o ./pr/.github/workflows/configs/nightly_config.yaml
 
-      - name: Checkout profiling tools
+      - name: Checkout workflow tools for profiling and runner selection
         uses: actions/checkout@v7
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
-          path: profile-source
-          sparse-checkout: tools/profiling
+          path: workflow-src
+          sparse-checkout: |
+            tools/profiling
+            .github/workflows/scripts
+            .github/workflows/configs
 
       - name: Normalize profiling options
         id: profile-options
-        working-directory: profile-source
+        working-directory: workflow-src
         env:
           PROFILE_OPTIONS_JSON: ${{ inputs.profile_options_json || '{}' }}
         run: |
@@ -281,7 +284,8 @@ jobs:
           MATRIX_FILE: ${{ github.event_name == 'workflow_dispatch' && inputs.vllm_ascend_ref != '' && './pr/.github/workflows/configs/nightly_config.yaml' || '.github/workflows/configs/nightly_config.yaml' }}
           MATRIX_OUTPUTS: '{"single_node":"a2.single_node.test_config","multi_node":"a2.multi_node.test_config"}'
         run: |
-          python3 .github/workflows/scripts/resolve_nightly_tests.py --mode=matrix
+          GITHUB_OUTPUT="$GITHUB_OUTPUT.matrix" python3 .github/workflows/scripts/resolve_nightly_tests.py --mode=matrix
+          python3 workflow-src/.github/workflows/scripts/runner_labels.py --matrix "$GITHUB_OUTPUT.matrix" >> "$GITHUB_OUTPUT"
 
   build-image:
     name: Build nightly-a2 image
@@ -318,7 +322,7 @@ jobs:
     uses: ./.github/workflows/_e2e_nightly_multi_node.yaml
     with:
       soc_version: a2
-      runner: ${{ matrix.test_config['run-on-recipe'] == true && 'linux-aarch64-a2b3-0' || 'linux-cpu-8' }}
+      runs_on: ${{ toJSON(matrix.test_config.runs_on) }}
       run_on_recipe: ${{ matrix.test_config['run-on-recipe'] == true }}
       recipe_config_sha: ${{ needs.setup-vars.outputs.matrix_sha }}
       image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a2${{ inputs.image_tag_suffix }}"
@@ -377,7 +381,7 @@ jobs:
         test_config: ${{ fromJson(needs.setup-vars.outputs.single_node) }}
     uses: ./.github/workflows/_e2e_nightly_single_node.yaml
     with:
-      runner: ${{ matrix.test_config.os }}
+      runs_on: ${{ toJSON(matrix.test_config.runs_on) }}
       soc_version: a2
       image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a2${{ inputs.image_tag_suffix }}"
       tests: ${{ matrix.test_config.tests }}
@@ -476,7 +480,7 @@ jobs:
         needs.parse-trigger.outputs.filter == 'all' ||
         contains(needs.parse-trigger.outputs.filter, 'accuracy-group')
       )
-    runs-on: linux-aarch64-a2b3-0
+    runs-on: [linux-aarch64-a2b3-0, "prior=5"]
     container:
       image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
@@ -518,7 +522,8 @@ jobs:
           # labels fail the run, entries with shell metacharacters are dropped).
           # Base-checkout entries are validated against the base actionlint.yaml.
         run: |
-          python3 .github/workflows/scripts/resolve_nightly_tests.py --mode=matrix
+          GITHUB_OUTPUT="$GITHUB_OUTPUT.matrix" python3 .github/workflows/scripts/resolve_nightly_tests.py --mode=matrix
+          python3 .github/workflows/scripts/runner_labels.py --matrix "$GITHUB_OUTPUT.matrix" >> "$GITHUB_OUTPUT"
 
   single-node-accuracy-tests:
     needs: [setup-vars, parse-trigger, build-image, generate-accuracy-matrix]
@@ -534,7 +539,7 @@ jobs:
         test_config: ${{ fromJson(needs.generate-accuracy-matrix.outputs.nightly_matrix) }}
     uses: ./.github/workflows/_e2e_nightly_single_node_models.yaml
     with:
-      runner: ${{ matrix.test_config.os }}
+      runs_on: ${{ toJSON(matrix.test_config.runs_on) }}
       soc_version: a2
       model_list: ${{ toJson(matrix.test_config.model_list) }}
       model_filter: ${{ needs.parse-trigger.outputs.filter }}
@@ -569,7 +574,7 @@ jobs:
         test_config: ${{ fromJson(needs.generate-accuracy-matrix.outputs.pr_only_matrix) }}
     uses: ./.github/workflows/_e2e_nightly_single_node_models.yaml
     with:
-      runner: ${{ matrix.test_config.os }}
+      runs_on: ${{ toJSON(matrix.test_config.runs_on) }}
       soc_version: a2
       model_list: ${{ toJson(matrix.test_config.model_list) }}
       model_filter: ${{ needs.parse-trigger.outputs.filter }}
@@ -590,7 +595,7 @@ jobs:
 
   clear-pre-logs:
     needs: [parse-trigger, multi-node-tests]
-    runs-on: linux-aarch64-a2b3-0
+    runs-on: [linux-aarch64-a2b3-0, "prior=5"]
     if: needs.multi-node-tests.result != 'skipped'
     steps:
       - name: Clear pre-logs on pvc
@@ -614,7 +619,7 @@ jobs:
       always() &&
       github.event_name == 'workflow_dispatch' &&
       needs.parse-trigger.result == 'success'
-    runs-on: linux-aarch64-a2b3-0
+    runs-on: [linux-aarch64-a2b3-0, "prior=5"]
     steps:
       - name: Merge all benchmark result artifacts
         continue-on-error: true

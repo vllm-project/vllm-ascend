@@ -20,9 +20,10 @@ name: 'e2e nightly test 560t'
 on:
   workflow_call:
     inputs:
-      runner:
+      runs_on:
         required: true
         type: string
+        description: JSON array with the runner pool first, followed by scheduling labels
       image:
         required: false
         type: string
@@ -176,12 +177,13 @@ permissions:
 jobs:
   e2e-nightly:
     name: ${{ inputs.name || inputs.config_file_path || inputs.tests }}
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
     if: ${{ inputs.should_run }}
     timeout-minutes: ${{ inputs.request_id != '' && (inputs.aop_single_enabled && 1440 || 240) || fromJSON(inputs.testcase_timeout) }}
     container:
       image: ${{ inputs.image }}
     env:
+      VLLM_CI_RUNNER: ${{ fromJSON(inputs.runs_on)[0] }}
       HF_HUB_OFFLINE: 1
       TEST_FREQUENCY: ${{ inputs.test_frequency }}
       VLLM_USE_MODELSCOPE: True
@@ -275,7 +277,7 @@ jobs:
 
       - name: Set MAX_JOBS based on runner
         run: |
-          CARDS=$(echo "${{ inputs.runner }}" | grep -oE '[0-9]+$')
+          CARDS="${VLLM_CI_RUNNER##*-}"
           echo "MAX_JOBS=$((CARDS * 23))" >> $GITHUB_ENV
 
       - name: Install vllm-project/vllm-ascend
@@ -395,7 +397,6 @@ jobs:
         env:
           VLLM_WORKER_MULTIPROC_METHOD: spawn
           VLLM_USE_MODELSCOPE: True
-          VLLM_CI_RUNNER: ${{ inputs.runner }}
         working-directory: /vllm-workspace/vllm-ascend
         run: |
           export LD_LIBRARY_PATH=/usr/local/lib:$LD_LIBRARY_PATH
@@ -427,7 +428,6 @@ jobs:
         env:
           VLLM_WORKER_MULTIPROC_METHOD: spawn
           VLLM_USE_MODELSCOPE: True
-          VLLM_CI_RUNNER: ${{ inputs.runner }}
           CONFIG_YAML_PATH: ${{ inputs.config_file_path }}
           CONFIG_BASE_PATH: ${{ inputs.config_base_path }}
           BENCHMARK_JOB_NAME: ${{ inputs.vllm_ascend_branch }}-${{ inputs.name }}
@@ -639,7 +639,7 @@ jobs:
           bash tests/e2e/nightly/scripts/aop_process.sh \
             "${{ steps.classify.outputs.failure_type }}" \
             "${{ steps.commit-age.outputs.commit_age_days }}" \
-            "${{ inputs.runner }}" \
+            "$VLLM_CI_RUNNER" \
             "${{ inputs.tests }}" \
             "${{ inputs.config_file_path }}" \
             "${{ steps.test-result.outputs.pytest_summary }}" \

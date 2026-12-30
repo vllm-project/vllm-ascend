@@ -110,7 +110,12 @@ jobs:
       fail-fast: false
       matrix:
         group: ${{ fromJSON(inputs.test_groups) }}
-    runs-on: ${{ matrix.group.runner }}
+    # Release-branch selectors and main2main_flow also supply groups without runs_on.
+    # TODO: Remove the legacy expression once both producers emit runner labels.
+    runs-on: >-
+      ${{ matrix.group.runs_on ||
+          (matrix.group.npu_type == 'cpu' && matrix.group.runner) ||
+          fromJSON(format('[{0}, "prior=5"]', toJSON(matrix.group.runner))) }}
     env:
       RUNS_ON_S3_BUCKET_CACHE: ascend-ci-cache-hk
       RUNS_ON_S3_BUCKET_ENDPOINT: https://obs.ap-southeast-1.myhuaweicloud.com
