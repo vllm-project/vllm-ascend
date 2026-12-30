@@ -1,0 +1,8 @@
+pr: 29371
+entries:
+  - category: feature
+    text: >-
+      GLM-5.4 prefill workers can now reuse a local HBM prefix together with
+      Mooncake layerwise KV blocks for sharded full attention and replicated
+      sliding windows. Set `use_layerwise` to `true` in `AscendStoreConnector`
+      and leave `layerwise_num_shared_buffers` unset to keep layers resident.
