@@ -44,10 +44,12 @@ def _use_tilelang(window: int) -> bool:
 def uses_tilelang_gdn_recovery(config: Any) -> bool:
     """Check the target model's ReplaySSM configuration before registering TileLang warmup."""
     spec = getattr(config, "speculative_config", None)
-    if spec is None or not is_qwen4_exp_gdn_model(config):
-        return False
     num_spec = getattr(spec, "num_speculative_tokens", 0) or 0
-    return _use_tilelang(num_spec + 1) and bool(getattr(getattr(config, "cache_config", None), "use_replayssm", False))
+    return (
+        _use_tilelang(num_spec + 1)
+        and is_qwen4_exp_gdn_model(config)
+        and bool(getattr(getattr(config, "cache_config", None), "use_replayssm", False))
+    )
 
 
 def _gdn_checkpoint_dtype(config: Any) -> torch.dtype:
@@ -187,10 +189,10 @@ def _triton_recurrent_verify(A_log, a, b, dt_bias, q, k, v, **kwargs):
         return tensor.clone(memory_format=torch.contiguous_format)
 
     return _triton_verify(
-        A_log.contiguous(),
-        a if a.stride(-1) == 1 else a.contiguous(),
-        b if b.stride(-1) == 1 else b.contiguous(),
-        dt_bias.contiguous(),
+        A_log,
+        a,
+        b,
+        dt_bias,
         dense_heads(q),
         dense_heads(k),
         dense_heads(v),
@@ -218,26 +220,19 @@ def gdn_recoverssm_verify(
     use_qk_l2norm_in_kernel: bool = True,
     use_tilelang: bool,
     out: torch.Tensor | None = None,
+    sigmoid_norm: tuple[torch.Tensor, torch.Tensor, float] | None = None,
 ) -> torch.Tensor:
-    """Verify strided Q/K/V, reusing a compatible optional output buffer."""
-    kernels = _resolve_ops(checkpoint_state, q.shape[2], spec_query_len) if use_tilelang else None
-    if out is not None and (out.shape != v.shape or out.dtype != v.dtype or not out.is_contiguous()):
+    """Prefer eligible TileLang kernels, otherwise let Triton select the Verify schedule."""
+    kernels = (
+        _resolve_ops(checkpoint_state, q.shape[2], spec_query_len) if use_tilelang and sigmoid_norm is None else None
+    )
+    if (
+        sigmoid_norm is None
+        and out is not None
+        and (out.shape != v.shape or out.dtype != v.dtype or not out.is_contiguous())
+    ):
         out = None
-    if kernels is not None and kernels.can_use_chunked_verify(q, k, checkpoint_state, spec_query_len):
-        verify = kernels.verify
-    else:
-        verify = _triton_recurrent_verify
-        if out is None and kernels is not None:
-            # Match the zero padding of a newly allocated Chunked output.
-            out = torch.zeros_like(v, memory_format=torch.contiguous_format)
-    return verify(
-        A_log,
-        a,
-        b,
-        dt_bias,
-        q,
-        k,
-        v,
+    options: dict[str, Any] = dict(
         checkpoint_state=checkpoint_state,
         replay_cache=replay_cache,
         query_start_loc=query_start_loc,
@@ -247,8 +242,13 @@ def gdn_recoverssm_verify(
         softplus_beta=softplus_beta,
         softplus_threshold=softplus_threshold,
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-        out=out,
     )
+    if kernels is not None and kernels.can_use_chunked_verify(q, k, checkpoint_state, spec_query_len):
+        return kernels.verify(A_log, a, b, dt_bias, q, k, v, out=out, **options)
+    if out is None and kernels is not None:
+        # Match the zero padding of a newly allocated Chunked output.
+        out = torch.zeros_like(v, memory_format=torch.contiguous_format)
+    return _triton_recurrent_verify(A_log, a, b, dt_bias, q, k, v, out=out, sigmoid_norm=sigmoid_norm, **options)
 
 
 def prepare_gdn_commit(context: GDNRecoverSSMCommitContext, config: Any) -> CommitDescriptors | None:

@@ -123,6 +123,14 @@ class HardwareCapability(Enum):
     FLA_GDN_PREFILL = auto()
     # FLA recurrentGDN V2 can fuse Q/K L2 norm, gate and beta sigmoid.
     FLA_GDN_RECURRENT_FUSION = auto()
+    # Short-window GDN MIX verification, unrolled commit and in-place conv skip.
+    # TODO(Nothing-98): Replace with the MegaGDN operator and remove this
+    # capability along with the corresponding RecoverSSM kernels.
+    GDN_RECOVERSSM_SHORT_WINDOW = auto()
+    # Larger Verify and Commit tiles, grouped heads and 2-D history gathers.
+    # TODO(Nothing-98): Replace with the MegaGDN operator and remove this
+    # capability along with the corresponding RecoverSSM kernels.
+    GDN_RECOVERSSM_WIDE_TILES = auto()
     # Hardware eligibility for A5 chunk32.
     FLA_GDN_PREFILL_CHUNK32 = auto()
     # Enable the FP8/C8 attention KV-cache ABI and matching attention preprocess paths.
@@ -459,6 +467,7 @@ _STANDARD_CAPABILITIES = frozenset(
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.GMM1_SITU_QUANT_MSD,
+    HardwareCapability.GDN_RECOVERSSM_SHORT_WINDOW,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
     HardwareCapability.KDA_CHUNKED_VERIFY,
@@ -623,6 +632,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
                     HardwareCapability.FLA_GDN_PREFILL,
                     HardwareCapability.FLA_GDN_RECURRENT_FUSION,
+                    HardwareCapability.GDN_RECOVERSSM_WIDE_TILES,
                     HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.HISPARSE_C8_OVERLAP,
