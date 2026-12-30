@@ -9,29 +9,23 @@ allocation using two page-size classes: main MLA/KDA pages and
 compressed-indexer/tail pages.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import lcm
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.torch_utils import get_dtype_size
-
-# Both supported versions expose planning helpers in kv_cache_planning.
+from vllm.v1.core.kv_cache_planning import can_share_block_table
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroup,
+    KVCacheLayerConfig,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
 )
 
-from vllm_ascend.core.kv_cache_compat import (
-    KVCacheGroupSpec,
-    UniformTypeKVCacheSpecs,
-)
-from vllm_ascend.core.kv_cache_compat import (
-    create_legacy_cache_groups as create_kv_cache_group_specs,
-)
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
@@ -39,12 +33,30 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 
 
+@dataclass
+class _Glm5NextKVCacheGroup(KVCacheGroup):
+    """KVCacheGroup retaining unprojected specs across PP ``for_layers`` projection."""
+
+    unprojected_specs: tuple[KVCacheSpec, ...] = field(default=(), compare=False)
+
+
+def _make_glm5_next_group(layer_configs: dict[str, KVCacheLayerConfig]) -> KVCacheGroup:
+    distinct = tuple(dict.fromkeys(lc.spec for lc in layer_configs.values()))
+    return _Glm5NextKVCacheGroup.from_layers(layer_configs, unprojected_specs=distinct)
+
+
+def _group_distinct_specs(group: KVCacheGroup) -> tuple[KVCacheSpec, ...]:
+    if group.kv_cache_specs:
+        return tuple(dict.fromkeys(group.kv_cache_specs.values()))
+    return getattr(group, "unprojected_specs", ())
+
+
 @dataclass(frozen=True)
 class _Glm5NextCacheLayout:
-    full_group: KVCacheGroupSpec
-    tail_group: KVCacheGroupSpec
-    mamba_groups: tuple[KVCacheGroupSpec, ...]
-    draft_groups: tuple[KVCacheGroupSpec, ...]
+    full_group: KVCacheGroup
+    tail_group: KVCacheGroup
+    mamba_groups: tuple[KVCacheGroup, ...]
+    draft_groups: tuple[KVCacheGroup, ...]
     mla_names: tuple[str, ...]
     indexer_names: tuple[str, ...]
     tail_names: tuple[str, ...]
@@ -98,13 +110,15 @@ def _is_glm5_next_tail_spec(spec: KVCacheSpec) -> bool:
     )
 
 
-def _align_glm5_next_cache_specs(kv_cache_spec: dict[str, KVCacheSpec]) -> dict[str, KVCacheSpec]:
-    """Return a copy of GLM-Next specs aligned to two physical page-size classes."""
+def _align_glm5_next_cache_specs(
+    kv_cache_spec: dict[str, KVCacheLayerConfig],
+) -> dict[str, KVCacheLayerConfig]:
+    """Return a copy of GLM-Next layer configs aligned to two physical page-size classes."""
 
-    main_specs = [spec for spec in kv_cache_spec.values() if _is_glm5_next_main_spec(spec)]
-    indexer_specs = [spec for spec in kv_cache_spec.values() if _is_glm5_next_indexer_spec(spec)]
-    tail_specs = [spec for spec in kv_cache_spec.values() if _is_glm5_next_tail_spec(spec)]
-    mamba_specs = [spec for spec in kv_cache_spec.values() if isinstance(spec, MambaSpec)]
+    main_specs = [lc.spec for lc in kv_cache_spec.values() if _is_glm5_next_main_spec(lc.spec)]
+    indexer_specs = [lc.spec for lc in kv_cache_spec.values() if _is_glm5_next_indexer_spec(lc.spec)]
+    tail_specs = [lc.spec for lc in kv_cache_spec.values() if _is_glm5_next_tail_spec(lc.spec)]
+    mamba_specs = [lc.spec for lc in kv_cache_spec.values() if isinstance(lc.spec, MambaSpec)]
 
     if not main_specs and not indexer_specs and not tail_specs:
         return dict(kv_cache_spec)
@@ -153,32 +167,36 @@ def _align_glm5_next_cache_specs(kv_cache_spec: dict[str, KVCacheSpec]) -> dict[
         )
         small_page_size = (small_page_size + small_page_alignment - 1) // small_page_alignment * small_page_alignment
 
-    aligned: dict[str, KVCacheSpec] = {}
-    for name, spec in kv_cache_spec.items():
+    aligned: dict[str, KVCacheLayerConfig] = {}
+    for name, lc in kv_cache_spec.items():
+        spec = lc.spec
         if _is_glm5_next_main_spec(spec) or isinstance(spec, MambaSpec):
             is_ascend_mla = isinstance(spec, AscendMLAAttentionSpec)
             if is_ascend_mla:
                 # NoPE shares slots with KDA and advances by the physical page stride.
-                aligned[name] = replace(spec, page_size_padded=main_page_size, contiguous_cache_components=False)
+                new_spec: KVCacheSpec = replace(
+                    spec, page_size_padded=main_page_size, contiguous_cache_components=False
+                )
             else:
-                aligned[name] = replace(spec, page_size_padded=main_page_size)
+                new_spec = replace(spec, page_size_padded=main_page_size)
+            aligned[name] = replace(lc, spec=new_spec)
         elif _is_glm5_next_indexer_spec(spec) or _is_glm5_next_tail_spec(spec):
-            aligned[name] = replace(spec, page_size_padded=small_page_size)
+            aligned[name] = replace(lc, spec=replace(spec, page_size_padded=small_page_size))
         else:
-            aligned[name] = spec
+            aligned[name] = lc
     return aligned
 
 
 def _create_glm5_next_attention_groups(
-    kv_cache_spec: dict[str, KVCacheSpec],
-) -> list[KVCacheGroupSpec]:
+    kv_cache_spec: dict[str, KVCacheLayerConfig],
+) -> list[KVCacheGroup]:
     """Create the shared full-history group and separate tail group."""
 
-    main_names = _sorted_layer_names([name for name, spec in kv_cache_spec.items() if _is_glm5_next_main_spec(spec)])
+    main_names = _sorted_layer_names([name for name, lc in kv_cache_spec.items() if _is_glm5_next_main_spec(lc.spec)])
     indexer_names = _sorted_layer_names(
-        [name for name, spec in kv_cache_spec.items() if _is_glm5_next_indexer_spec(spec)]
+        [name for name, lc in kv_cache_spec.items() if _is_glm5_next_indexer_spec(lc.spec)]
     )
-    tail_names = _sorted_layer_names([name for name, spec in kv_cache_spec.items() if _is_glm5_next_tail_spec(spec)])
+    tail_names = _sorted_layer_names([name for name, lc in kv_cache_spec.items() if _is_glm5_next_tail_spec(lc.spec)])
 
     classified_names = {*main_names, *indexer_names, *tail_names}
     draft_names = _sorted_layer_names([name for name in set(kv_cache_spec) - classified_names])
@@ -193,14 +211,14 @@ def _create_glm5_next_attention_groups(
     ):
         raise ValueError("GLM-Next MLA, indexer, and tail cache layer indices do not match.")
 
-    full_block_sizes = {kv_cache_spec[name].block_size for name in (*main_names, *indexer_names)}
+    full_block_sizes = {kv_cache_spec[name].spec.block_size for name in (*main_names, *indexer_names)}
     if len(full_block_sizes) != 1:
         raise ValueError("GLM-Next main MLA and compressed indexer caches must use one logical block size.")
 
     for main_name, indexer_name, tail_name in zip(main_names, indexer_names, tail_names):
-        main_spec = kv_cache_spec[main_name]
-        indexer_spec = kv_cache_spec[indexer_name]
-        tail_spec = kv_cache_spec[tail_name]
+        main_spec = kv_cache_spec[main_name].spec
+        indexer_spec = kv_cache_spec[indexer_name].spec
+        tail_spec = kv_cache_spec[tail_name].spec
         assert isinstance(main_spec, MLAAttentionSpec)
         assert isinstance(indexer_spec, MLAAttentionSpec)
         assert isinstance(tail_spec, AscendIndexerKPoolTailSpec)
@@ -218,67 +236,55 @@ def _create_glm5_next_attention_groups(
             )
 
     # Main and indexer caches deliberately share scheduler block IDs. Keep a
-    # main spec first because the scheduler unwraps the first nested spec and
-    # must select FullAttentionManager for this combined group.
+    # main layer first so representative-spec lookups land on main MLA.
     full_names = [
         name for main_name, indexer_name in zip(main_names, indexer_names) for name in (main_name, indexer_name)
     ]
-    full_specs = {name: kv_cache_spec[name] for name in full_names}
-    full_uniform_spec = UniformTypeKVCacheSpecs.from_specs(full_specs)
-    if full_uniform_spec is None:
+    full_layers = {name: kv_cache_spec[name] for name in full_names}
+    if not can_share_block_table(full_layers):
         raise ValueError(
             "GLM-Next main MLA and compressed indexer caches must have uniform full-attention block-table semantics."
         )
 
-    tail_specs = {name: kv_cache_spec[name] for name in tail_names}
-    tail_uniform_spec = UniformTypeKVCacheSpecs.from_specs(tail_specs)
-    if tail_uniform_spec is None:
+    tail_layers = {name: kv_cache_spec[name] for name in tail_names}
+    if not can_share_block_table(tail_layers):
         raise ValueError("GLM-Next compressor-tail caches must have uniform fixed-block circular semantics.")
 
-    draft_groups = [KVCacheGroupSpec([name], kv_cache_spec[name]) for name in draft_names]
+    draft_groups = [_make_glm5_next_group({name: kv_cache_spec[name]}) for name in draft_names]
     return [
-        KVCacheGroupSpec(full_names, full_uniform_spec),
-        KVCacheGroupSpec(list(tail_names), tail_uniform_spec),
+        _make_glm5_next_group(full_layers),
+        _make_glm5_next_group(tail_layers),
         *draft_groups,
     ]
 
 
 def _get_glm5_next_cache_layout(
-    kv_cache_groups: list[KVCacheGroupSpec],
+    kv_cache_groups: list[KVCacheGroup],
 ) -> _Glm5NextCacheLayout | None:
     """Recognize validated GLM-Next groups and derive physical slot counts."""
 
     if not kv_cache_groups:
         return None
 
-    full_groups: list[KVCacheGroupSpec] = []
-    tail_groups: list[KVCacheGroupSpec] = []
-    mamba_groups: list[KVCacheGroupSpec] = []
-    draft_groups: list[KVCacheGroupSpec] = []
+    full_groups: list[KVCacheGroup] = []
+    tail_groups: list[KVCacheGroup] = []
+    mamba_groups: list[KVCacheGroup] = []
+    draft_groups: list[KVCacheGroup] = []
     for group in kv_cache_groups:
-        group_spec = group.kv_cache_spec
-        if isinstance(group_spec, MambaSpec):
+        distinct = _group_distinct_specs(group)
+        if not distinct:
+            continue
+        if all(isinstance(spec, MambaSpec) for spec in distinct):
             mamba_groups.append(group)
-            continue
-        if not isinstance(group_spec, UniformTypeKVCacheSpecs):
-            # The native group view can represent identical tail layers with one spec.
-            if _is_glm5_next_tail_spec(group_spec):
-                tail_groups.append(group)
-            elif not _is_glm5_next_spec(group_spec):
-                draft_groups.append(group)
-            continue
-
-        values = list(group_spec.kv_cache_specs.values())
-        if (
-            values
-            and all(isinstance(spec, MLAAttentionSpec) and _is_glm5_next_spec(spec) for spec in values)
-            and any(_is_glm5_next_main_spec(spec) for spec in values)
-            and any(_is_glm5_next_indexer_spec(spec) for spec in values)
+        elif (
+            all(isinstance(spec, MLAAttentionSpec) and _is_glm5_next_spec(spec) for spec in distinct)
+            and any(_is_glm5_next_main_spec(spec) for spec in distinct)
+            and any(_is_glm5_next_indexer_spec(spec) for spec in distinct)
         ):
             full_groups.append(group)
-        elif values and all(_is_glm5_next_tail_spec(spec) for spec in values):
+        elif all(_is_glm5_next_tail_spec(spec) for spec in distinct):
             tail_groups.append(group)
-        elif values and all(not _is_glm5_next_spec(spec) for spec in values):
+        elif all(not _is_glm5_next_spec(spec) for spec in distinct):
             draft_groups.append(group)
 
     has_glm5_next_group = bool(full_groups or tail_groups)
@@ -293,16 +299,9 @@ def _get_glm5_next_cache_layout(
 
     full_group = full_groups[0]
     tail_group = tail_groups[0]
-    assert isinstance(full_group.kv_cache_spec, UniformTypeKVCacheSpecs)
-    full_specs = full_group.kv_cache_spec.kv_cache_specs
-    tail_spec = tail_group.kv_cache_spec
-    tail_layouts = tail_spec.kv_cache_specs.values() if isinstance(tail_spec, UniformTypeKVCacheSpecs) else (tail_spec,)
-    mla_names = _sorted_layer_names(
-        [name for name in full_group.layer_names if _is_glm5_next_main_spec(full_specs[name])]
-    )
-    indexer_names = _sorted_layer_names(
-        [name for name in full_group.layer_names if _is_glm5_next_indexer_spec(full_specs[name])]
-    )
+    full_specs = full_group.kv_cache_specs
+    mla_names = _sorted_layer_names([name for name, spec in full_specs.items() if _is_glm5_next_main_spec(spec)])
+    indexer_names = _sorted_layer_names([name for name, spec in full_specs.items() if _is_glm5_next_indexer_spec(spec)])
     tail_names = _sorted_layer_names(tail_group.layer_names)
     if not (len(mla_names) == len(indexer_names) == len(tail_names)):
         raise ValueError("Every GLM-Next MLA layer must own one compressed indexer and one compressor-tail cache.")
@@ -312,14 +311,15 @@ def _get_glm5_next_cache_layout(
     ):
         raise ValueError("GLM-Next MLA, indexer, and tail cache layer indices do not match.")
 
-    # Pipeline-parallel projection keeps empty groups with their global spec.
+    # Pipeline-parallel projection keeps empty groups with their global distinct specs.
     # Derive the two canonical page classes from the retained specs, while the
     # slot counts below use only this worker's projected layer names.
-    main_page_sizes = {spec.page_size_bytes for spec in full_specs.values() if _is_glm5_next_main_spec(spec)} | {
-        group.kv_cache_spec.page_size_bytes for group in mamba_groups
+    full_distinct = _group_distinct_specs(full_group)
+    main_page_sizes = {spec.page_size_bytes for spec in full_distinct if _is_glm5_next_main_spec(spec)} | {
+        spec.page_size_bytes for group in mamba_groups for spec in _group_distinct_specs(group)
     }
-    small_page_sizes = {spec.page_size_bytes for spec in full_specs.values() if _is_glm5_next_indexer_spec(spec)} | {
-        spec.page_size_bytes for spec in tail_layouts
+    small_page_sizes = {spec.page_size_bytes for spec in full_distinct if _is_glm5_next_indexer_spec(spec)} | {
+        spec.page_size_bytes for spec in _group_distinct_specs(tail_group)
     }
     if len(main_page_sizes) != 1 or len(small_page_sizes) != 1:
         raise ValueError("GLM-Next cache specs were not aligned to two physical page sizes.")
@@ -346,15 +346,15 @@ def _get_glm5_next_cache_layout(
 
 
 def _group_glm5_next_mamba_layer_names(
-    kv_cache_spec: dict[str, KVCacheSpec],
-    mamba_specs: dict[str, MambaSpec],
+    kv_cache_spec: dict[str, KVCacheLayerConfig],
+    mamba_configs: dict[str, KVCacheLayerConfig],
 ) -> list[list[str]]:
     """Recover recurrent runs without depending on spec insertion order."""
 
     layer_is_mamba: dict[int, bool] = {}
     mamba_name_by_index: dict[int, str] = {}
-    for name, spec in kv_cache_spec.items():
-        if name not in mamba_specs and not _is_glm5_next_spec(spec):
+    for name, lc in kv_cache_spec.items():
+        if name not in mamba_configs and not _is_glm5_next_spec(lc.spec):
             continue
         try:
             layer_idx = extract_layer_index(name)
@@ -363,7 +363,7 @@ def _group_glm5_next_mamba_layer_names(
                 f"GLM-Next Mamba grouping requires layer names with numeric indices, got {name!r}."
             ) from exc
 
-        is_mamba = name in mamba_specs
+        is_mamba = name in mamba_configs
         previous_kind = layer_is_mamba.setdefault(layer_idx, is_mamba)
         if previous_kind != is_mamba:
             raise ValueError(
@@ -396,47 +396,53 @@ def _group_glm5_next_mamba_layer_names(
 
 
 def _create_mamba_groups(
-    mamba_specs: dict[str, MambaSpec],
+    mamba_configs: dict[str, KVCacheLayerConfig],
     grouped_layer_names: list[list[str]],
-) -> list[KVCacheGroupSpec]:
-    sorted_groups = [list(_sorted_layer_names(layer_names)) for layer_names in grouped_layer_names]
-    return create_kv_cache_group_specs(mamba_specs, sorted_groups)
+) -> list[KVCacheGroup]:
+    groups = []
+    for layer_names in grouped_layer_names:
+        sorted_names = _sorted_layer_names(layer_names)
+        layer_group = {name: mamba_configs[name] for name in sorted_names}
+        if not can_share_block_table(layer_group):
+            raise ValueError("GLM-Next Mamba layers in a group must share block-table semantics.")
+        groups.append(_make_glm5_next_group(layer_group))
+    return groups
 
 
 def get_glm5_next_kv_cache_groups(
     vllm_config: VllmConfig,
-    kv_cache_spec: dict[str, KVCacheSpec],
-) -> list[KVCacheGroupSpec]:
+    kv_cache_spec: dict[str, KVCacheLayerConfig],
+) -> list[KVCacheGroup]:
     """Build GLM-Next scheduler groups and align their physical page sizes."""
 
-    if not any(_is_glm5_next_spec(spec) for spec in kv_cache_spec.values()):
+    if not any(_is_glm5_next_spec(lc.spec) for lc in kv_cache_spec.values()):
         raise ValueError("Expected GLM-Next cache specs.")
 
     scheduler_config = getattr(vllm_config, "scheduler_config", None)
     if getattr(scheduler_config, "disable_hybrid_kv_cache_manager", False):
         raise ValueError("GLM-Next's paired MLA/indexer and fixed tail layout requires the hybrid KV cache manager.")
 
-    aligned_specs = _align_glm5_next_cache_specs(kv_cache_spec)
-    mamba_specs = {name: spec for name, spec in aligned_specs.items() if isinstance(spec, MambaSpec)}
-    attention_specs = {name: spec for name, spec in aligned_specs.items() if not isinstance(spec, MambaSpec)}
-    groups = _create_glm5_next_attention_groups(attention_specs)
-    if not mamba_specs:
+    aligned_configs = _align_glm5_next_cache_specs(kv_cache_spec)
+    mamba_configs = {name: lc for name, lc in aligned_configs.items() if isinstance(lc.spec, MambaSpec)}
+    attention_configs = {name: lc for name, lc in aligned_configs.items() if not isinstance(lc.spec, MambaSpec)}
+    groups = _create_glm5_next_attention_groups(attention_configs)
+    if not mamba_configs:
         # The standalone MTP runner has the same attention/tail pairing but
         # no recurrent groups.
         return groups
 
-    grouped_names = _group_glm5_next_mamba_layer_names(aligned_specs, mamba_specs)
-    groups.extend(_create_mamba_groups(mamba_specs, grouped_names))
+    grouped_names = _group_glm5_next_mamba_layer_names(aligned_configs, mamba_configs)
+    groups.extend(_create_mamba_groups(mamba_configs, grouped_names))
     return groups
 
 
-def get_glm5_next_pool_bytes_per_block(groups: list[KVCacheGroupSpec]) -> int:
+def get_glm5_next_pool_bytes_per_block(groups: list[KVCacheGroup]) -> int:
     """Return physical bytes represented by one global block ID."""
 
     layout = _get_glm5_next_cache_layout(groups)
     if layout is None:
         raise ValueError("Expected GLM-Next cache groups.")
-    draft_bytes = sum(group.kv_cache_spec.page_size_bytes * len(group.layer_names) for group in layout.draft_groups)
+    draft_bytes = sum(group.page_size_bytes for group in layout.draft_groups)
     return (
         layout.main_slot_count * layout.main_page_size + layout.small_slot_count * layout.small_page_size + draft_bytes
     )
@@ -444,7 +450,7 @@ def get_glm5_next_pool_bytes_per_block(groups: list[KVCacheGroupSpec]) -> int:
 
 def get_glm5_next_kv_cache_config(
     vllm_config: VllmConfig,
-    groups: list[KVCacheGroupSpec],
+    groups: list[KVCacheGroup],
     num_blocks: int,
 ) -> KVCacheConfig:
     """Describe physical cache slots within one shared backing allocation."""
@@ -488,7 +494,10 @@ def get_glm5_next_kv_cache_config(
     for group in layout.draft_groups:
         if not group.layer_names:
             continue
-        page_size = group.kv_cache_spec.page_size_bytes
+        page_sizes = {spec.page_size_bytes for spec in group.kv_cache_specs.values()}
+        if len(page_sizes) != 1:
+            raise ValueError("GLM-Next draft groups require a uniform physical page size per group.")
+        page_size = next(iter(page_sizes))
         layer_stride = page_size * num_blocks
         tensors.append(
             KVCacheTensor(

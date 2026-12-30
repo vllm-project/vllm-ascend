@@ -25,7 +25,6 @@ def test_actual_ascend_spec_builder_preserves_module_ownership(monkeypatch, kind
             num_kv_heads=1,
             head_size=256,
             dtype=torch.float32,
-            sliding_window=4,
             compress_ratio=4,
             ring_capacity=5,
         )

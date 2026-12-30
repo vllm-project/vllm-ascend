@@ -42,6 +42,7 @@ from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheLayerConfig,
     KVCacheSpec,
 )
 
@@ -385,13 +386,9 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
 
-    def get_kv_cache_config(self, vllm_config: VllmConfig):
-        spec = self.get_kv_cache_spec(vllm_config)
-        return FullAttentionManager.layer_config(spec)
-
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         shards = get_indexer_cp_size(vllm_config)
-        return AscendSFAIndexerCacheSpec(
+        spec = AscendSFAIndexerCacheSpec(
             block_size=vllm_config.cache_config.block_size * shards,
             indexer_cp_size=shards,
             max_tp_shards=shards,
@@ -407,6 +404,7 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
             else torch.int8,
             cache_sparse_li_c4=self.kv_cache_dtype == "mxfp4",
         )
+        return FullAttentionManager.layer_config(spec)
 
     def forward(self) -> None: ...
 

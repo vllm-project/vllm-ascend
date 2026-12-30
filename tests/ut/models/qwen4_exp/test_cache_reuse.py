@@ -8,18 +8,16 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import KVTransferConfig
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     HiddenStateCacheSpec,
+    KVCacheGroup,
+    MambaSpec,
     MLAAttentionSpec,
 )
 
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    LegacyMambaSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm_ascend.core.kv_cache_interface import with_draft_layers
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     LayerwiseCachePlanner,
     get_cache_reuse_policy,
@@ -31,6 +29,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_cache_views,
     get_layerwise_kv_cache_specs,
 )
+from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec, QSAMXFP8Spec
 from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_pool_bytes_per_block,
@@ -39,16 +38,21 @@ from vllm_ascend.models.qwen4_exp.cache_reuse import QWEN4_EXP_CACHE_REUSE_POLIC
 from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 
+def _group(layer_names, spec, manager_cls=FullAttentionManager, **manager_params) -> KVCacheGroup:
+    return KVCacheGroup.from_layers({name: manager_cls.layer_config(spec, **manager_params) for name in layer_names})
+
+
 def _groups(*, padded: bool = False):
     sources = [f"model.layers.{layer}.self_attn" for layer in range(3, 48, 4)]
     page_size_padded = 65536 if padded else None
-    main = FullAttentionSpec(block_size=256, num_kv_heads=1, head_size=64, head_size_v=64, dtype=torch.bfloat16)
-    raw = CircularBufferSpec(
+    main = AttentionSpec(block_size=256, num_kv_heads=1, head_size=64, head_size_v=64, dtype=torch.bfloat16)
+    raw = AttentionSpec(
         block_size=4,
         num_kv_heads=1,
         head_size=32,
         head_size_v=0,
         dtype=torch.bfloat16,
+        dcp_sharded=False,
         page_size_padded=page_size_padded,
     )
     compressed = MLAAttentionSpec(
@@ -59,28 +63,32 @@ def _groups(*, padded: bool = False):
         tokens_per_state=4,
         page_size_padded=page_size_padded,
     )
-    state = LegacyMambaSpec(
+    state = MambaSpec(
         block_size=256,
         shapes=((3, 64), (8, 32, 32)),
         dtypes=(torch.bfloat16, torch.float32),
-        mamba_cache_mode="align",
         page_size_padded=page_size_padded,
     )
-    ple = LegacyMambaSpec(
-        block_size=256, shapes=((3, 64),), dtypes=(torch.bfloat16,), mamba_cache_mode="align", tp_replicated=True
+    ple = MambaSpec(block_size=256, shapes=((3, 64),), dtypes=(torch.bfloat16,), tp_replicated=True)
+    composite = {f"{source}.attn": FullAttentionManager.layer_config(main) for source in sources}
+    composite.update(
+        {f"{source}.indexer.compressed_key_cache": FullAttentionManager.layer_config(compressed) for source in sources}
     )
-    composite = {f"{source}.attn": main for source in sources}
-    composite.update({f"{source}.indexer.compressed_key_cache": compressed for source in sources})
     return [
-        KVCacheGroupSpec([f"{source}.indexer.raw_key_cache" for source in sources], raw),
-        KVCacheGroupSpec(list(composite), UniformTypeKVCacheSpecs.from_specs(composite)),
+        _group([f"{source}.indexer.raw_key_cache" for source in sources], raw, CircularBufferManager),
+        KVCacheGroup.from_layers(composite),
         *[
-            KVCacheGroupSpec([f"model.layers.{layer}.linear_attn" for layer in layers], state)
+            _group(
+                [f"model.layers.{layer}.linear_attn" for layer in layers],
+                state,
+                MambaManager,
+                enable_prefix_caching=True,
+            )
             for layers in (
                 tuple(layer for layer in range(start, start + 16) if layer % 4 != 3) for start in (0, 16, 32)
             )
         ],
-        KVCacheGroupSpec(["model.layers.1.ple"], ple),
+        _group(["model.layers.1.ple"], ple, MambaManager, enable_prefix_caching=True),
     ]
 
 
@@ -115,6 +123,10 @@ def test_model_policy_resolves_through_common_registry(model_type):
 
 
 def test_rules_keep_ple_raw_and_hidden_resident():
+    # TODO(#26398): Remove Stage-C bridged FullAttentionSpec check once Stage D
+    # deletes kv_cache_compat.bridge_attention_layout().
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+
     groups = _groups()
     config = get_qwen4_exp_kv_cache_config(_runtime(), groups, get_qwen4_exp_pool_bytes_per_block(groups))
     specs = get_layerwise_kv_cache_specs(config)
@@ -123,9 +135,15 @@ def test_rules_keep_ple_raw_and_hidden_resident():
         expected = name.endswith((".attn", ".compressed_key_cache", ".linear_attn"))
         assert LayerwiseCachePlanner.can_reuse_spec(spec, rules) == expected
     hidden = HiddenStateCacheSpec(block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+    mx = QSAMXFP8Spec(block_size=256, num_kv_heads=1, head_size=64, head_size_v=64, dtype=torch.float8_e4m3fn)
+    int8_c8 = QSAInt8C8Spec(block_size=256, num_kv_heads=1, head_size=64, head_size_v=64, dtype=torch.int8)
+    bridged_main = FullAttentionSpec(block_size=256, num_kv_heads=1, head_size=64, head_size_v=64, dtype=torch.bfloat16)
     assert not LayerwiseCachePlanner.can_reuse_spec(hidden, rules)
+    assert not LayerwiseCachePlanner.can_reuse_spec(mx, rules)
+    assert not LayerwiseCachePlanner.can_reuse_spec(int8_c8, rules)
+    assert LayerwiseCachePlanner.can_reuse_spec(bridged_main, rules)
     with pytest.raises(TypeError):
-        rules[FullAttentionSpec] = False
+        rules[AttentionSpec] = False
 
 
 @pytest.mark.parametrize("buffers", [2, 4, 8])
@@ -221,11 +239,11 @@ def test_qwen_policy_selects_shared_buffer_backends(backend, model_type):
         } <= layout.reused_cache_names
 
 
-@pytest.mark.parametrize("unsupported", [{"mamba_cache_mode": "all"}, {"num_prefill_checkpoint_blocks": 1}])
+@pytest.mark.parametrize("unsupported", [{"enable_prefix_caching": False}, {"num_prefill_checkpoint_blocks": 1}])
 def test_common_planner_rejects_unsupported_qwen_state(unsupported):
     groups = _groups()
     runtime = _runtime()
-    groups[2] = replace(groups[2], kv_cache_spec=replace(groups[2].kv_cache_spec, **unsupported))
+    groups[2] = replace(groups[2], manager_config=groups[2].manager_config.replace_params(**unsupported))
     config = get_qwen4_exp_kv_cache_config(runtime, groups, 3 * get_qwen4_exp_pool_bytes_per_block(groups))
     with pytest.raises(NotImplementedError, match="unsupported state semantics"):
         plan_layerwise_cache_reuse(config, runtime)
@@ -233,15 +251,24 @@ def test_common_planner_rejects_unsupported_qwen_state(unsupported):
 
 def test_draft_state_stays_resident():
     groups = _groups()
-    draft_name = "model.mtp.0.linear_attn"
-    groups.append(KVCacheGroupSpec([draft_name], groups[2].kv_cache_spec))
+    mtp_draft_name = "model.mtp.0.linear_attn"
+    low_index_draft_name = "draft.model.layers.0.linear_attn"
+    state_spec = next(iter(groups[2].kv_cache_specs.values()))
+    groups.append(_group([mtp_draft_name], state_spec, MambaManager, enable_prefix_caching=True))
+    groups.append(
+        with_draft_layers(
+            _group([low_index_draft_name], state_spec, MambaManager, enable_prefix_caching=True),
+            (low_index_draft_name,),
+        )
+    )
     runtime = _runtime()
     cost = get_qwen4_exp_pool_bytes_per_block(groups)
     config = get_qwen4_exp_kv_cache_config(runtime, groups, 3 * cost)
     layout = plan_layerwise_cache_reuse(config, runtime)
     assert layout is not None
-    assert draft_name not in layout.reused_cache_names
-    assert layout.draft_entry_names == {draft_name}
+    assert mtp_draft_name not in layout.reused_cache_names
+    assert low_index_draft_name not in layout.reused_cache_names
+    assert layout.draft_entry_names == {mtp_draft_name, low_index_draft_name}
 
 
 def test_unregistered_model_keeps_native_placement():
@@ -271,9 +298,9 @@ def test_qwen4_layerwise_reuse_allocates_through_unified_path(monkeypatch):
     specs = get_layerwise_kv_cache_specs(worker_config)
     layers = {}
     for name, spec in specs.items():
-        if isinstance(spec, LegacyMambaSpec):
+        if isinstance(spec, MambaSpec):
             backend = PleShortConvAttentionBackend if spec.tp_replicated else AscendGDNAttentionBackend
-        elif isinstance(spec, (CircularBufferSpec, MLAAttentionSpec)):
+        elif isinstance(spec, MLAAttentionSpec) or spec.head_size_v == 0:
             backend = AscendQSAIndexerBackend
         else:
             backend = AscendQSABackend
@@ -284,8 +311,7 @@ def test_qwen4_layerwise_reuse_allocates_through_unified_path(monkeypatch):
     monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
 
     block_sizes = [
-        128 if isinstance(g.kv_cache_spec, (FullAttentionSpec, UniformTypeKVCacheSpecs)) else g.kv_cache_spec.block_size
-        for g in worker_config.kv_cache_groups
+        128 if g.manager_cls is FullAttentionManager else g.block_size for g in worker_config.kv_cache_groups
     ]
     caches = attn_utils_v2.allocate_kv_cache_main(
         worker_config,

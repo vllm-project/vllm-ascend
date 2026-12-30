@@ -356,7 +356,7 @@ def test_indexer_cache_uses_sfa_indexer_spec(mock_get_vllm_config: MagicMock) ->
         head_dim=128,
         prefix="layer0.attn.index_cache",
     )
-    spec = index_cache.get_kv_cache_spec(vllm_config)
+    spec = index_cache.get_kv_cache_config(vllm_config).spec
     old_full_spec = FullAttentionSpec(
         block_size=128,
         num_kv_heads=1,
@@ -451,7 +451,7 @@ def test_m3_indexer_cache_spec_follows_resolved_fp8_dtype(mock_get_vllm_config: 
         kv_cache_torch_dtype=torch.float8_e4m3fn,
     )
 
-    spec = index_cache.get_kv_cache_spec(vllm_config)
+    spec = index_cache.get_kv_cache_config(vllm_config).spec
 
     assert spec.dtype == torch.float8_e4m3fn
     assert spec.cache_dtype_str == "fp8"

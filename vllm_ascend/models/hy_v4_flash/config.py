@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from functools import lru_cache
 from math import gcd
 from typing import TYPE_CHECKING
@@ -12,7 +11,6 @@ from typing import TYPE_CHECKING
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM
 
@@ -59,11 +57,6 @@ def uses_eager_prefill_fusions(vllm_config) -> bool:
 
 
 PACKED_CACHE_FORMAT = "hy4_packed"
-
-
-@dataclass(frozen=True, kw_only=True)
-class PackedSlidingWindowSpec(MLAAttentionSpec, SlidingWindowSpec):
-    """Keep native MLA storage and the window tags read by legacy PD consumers."""
 
 
 def is_hy4_packed_cache(spec: KVCacheSpec) -> bool:
