@@ -1,0 +1,7 @@
+pr: 29368
+entries:
+  - category: bugfix
+    text: >-
+      Fixed the Runtime Guard `logits_finite` detector missing NaN/Inf logits, and
+      sometimes reporting the wrong request, when `--enable-batch-sharded-sampling`
+      is used.
