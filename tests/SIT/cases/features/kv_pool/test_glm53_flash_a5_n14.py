@@ -84,6 +84,10 @@ MTP_CONFIG = {
     "num_speculative_tokens": MTP_NUM_SPECULATIVE_TOKENS,
     "enforce_eager": True,
 }
+# MTP masks the trailing speculative Mamba blocks when the pool saves a
+# checkpoint, so the pool probe legitimately hits fewer blocks than the local
+# probe; allow that bounded difference in the A/B hit comparison.
+PERF_HIT_TOLERANCE_TOKENS = MTP_NUM_SPECULATIVE_TOKENS * CACHE_ALIGNMENT_TOKENS
 ACCEPTANCE_AB_RATIO = 0.65
 CASE_NAME = "a5_glm53_flash_tp8_memcache_tier3_130k"
 # Each of the 8 TP workers runs a LocalService; 2GB each gives the unified
@@ -544,6 +548,7 @@ def test_glm53_flash_a5_memcache_ssd_130k(tmp_path: Path) -> None:
             perf_reset_local=True,
             perf_seed_concurrency=True,
             perf_assert_equal_hits=True,
+            perf_hit_tolerance_tokens=PERF_HIT_TOLERANCE_TOKENS,
             throughput_ratio=TIER3_THROUGHPUT_LIMIT,
             acceptance_ratio=ACCEPTANCE_AB_RATIO,
             after_perf=verify_tier3,

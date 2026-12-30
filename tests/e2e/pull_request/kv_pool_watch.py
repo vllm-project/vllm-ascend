@@ -901,6 +901,10 @@ def run_pool_ab(
     reset_control_local: bool = False,
     perf_seed_concurrency: bool = False,
     perf_assert_equal_hits: bool = False,
+    # Hybrid Mamba spec-decode masks its trailing speculative blocks when
+    # saving to the pool, so the pool leg's probe hits fewer tokens than the
+    # local leg by a known, bounded amount. 0 keeps the exact match.
+    perf_hit_tolerance_tokens: int = 0,
     throughput_ratio: float = AB_THROUGHPUT_LIMIT,
     gate: bool = True,
     pool_first: bool = False,
@@ -1008,16 +1012,19 @@ def run_pool_ab(
     token_diff = (
         token_identity and a.result is not None and b.result is not None and a_result.outputs != b_result.outputs
     )
-    perf_invalid = (
-        perf_assert_equal_hits
-        and "hits" in perf_probe.get("a", {})
-        and "hits" in perf_probe.get("b", {})
-        and perf_probe["a"]["hits"] != perf_probe["b"]["hits"]
-    )
+    a_probe_hits = perf_probe.get("a", {}).get("hits")
+    b_probe_hits = perf_probe.get("b", {}).get("hits")
+    probes_present = a_probe_hits is not None and b_probe_hits is not None
+    probes_comparable = False
+    if a_probe_hits is not None and b_probe_hits is not None:
+        probes_comparable = (
+            a_probe_hits > 0 and b_probe_hits > 0 and abs(a_probe_hits - b_probe_hits) <= perf_hit_tolerance_tokens
+        )
+    perf_invalid = perf_assert_equal_hits and probes_present and not probes_comparable
     if perf_invalid:
         print(
-            f"[kv_pool_perf] hit mismatch A={perf_probe['a']['hits']} "
-            f"B={perf_probe['b']['hits']}; the A/B throughput is not comparable",
+            f"[kv_pool_perf] hit mismatch A={a_probe_hits} B={b_probe_hits} "
+            f"tolerance={perf_hit_tolerance_tokens}; the A/B throughput is not comparable",
             flush=True,
         )
     perf_bad = (not perf_invalid) and (
@@ -1048,7 +1055,7 @@ def run_pool_ab(
         if perf_invalid and label == "TEST_DEFECT":
             raise AssertionError(
                 f"[{case_name}] TEST_DEFECT: perf hit mismatch "
-                f"A={perf_probe['a']['hits']} B={perf_probe['b']['hits']}; "
+                f"A={a_probe_hits} B={b_probe_hits} tolerance={perf_hit_tolerance_tokens}; "
                 "the A/B throughput is not comparable"
             )
         a_text = "skipped" if a.phase == "skipped" else (a.error or "ok")
