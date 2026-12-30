@@ -1101,6 +1101,12 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             raise TypeError(f"Unsupported V4.1 cache spec: {type(kv_cache_spec).__name__}")
         self._device_backend = DeviceOperator.get_dsv41_packed_cache_ops()
         self._uses_a5_packed_cache = self._device_backend is not None
+        # The cache spec is fixed after construction; resolve these once so
+        # every cache group avoids re-reading them on each metadata build.
+        self._compress_ratio = get_kv_cache_compression_ratio(self.kv_cache_spec)
+        self._storage_block_size = self.kv_cache_spec.num_states
+        self._logical_block_size = self.kv_cache_spec.block_size
+        self._block_table_view: tuple[tuple, torch.Tensor] | None = None
         text_config = vllm_config.model_config.hf_text_config
         window_size = int(get_config_value(text_config, "sliding_window", 0))
         self._window_size = window_size
@@ -1306,7 +1312,26 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         values["cache_seq_lens"] = values["seq_lens"]
         block_table = common.block_table_tensor
         if block_table.shape[0] != num_reqs:
-            block_table = block_table[:num_reqs]
+            # Trimming the persistent block table issues an NPU slice op on
+            # every step of every cache group. Reuse the trimmed view while
+            # the source tensor, its layout and num_reqs stay unchanged; the
+            # view shares storage, so in-place block table updates remain
+            # visible, and holding it keeps the allocator from reusing the
+            # address for a different tensor.
+            view_key = (
+                block_table.data_ptr(),
+                block_table.shape,
+                block_table.stride(),
+                block_table.dtype,
+                block_table.device,
+                num_reqs,
+            )
+            cached = self._block_table_view
+            if cached is not None and cached[0] == view_key:
+                block_table = cached[1]
+            else:
+                block_table = block_table[:num_reqs]
+                self._block_table_view = (view_key, block_table)
 
         return AscendDSAV41Metadata(
             block_table=block_table,
@@ -1316,9 +1341,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 else self._empty_slot_mapping
             ),
             flat_slot_mapping=None,
-            compress_ratio=get_kv_cache_compression_ratio(self.kv_cache_spec),
-            storage_block_size=self.kv_cache_spec.num_states,
-            logical_block_size=self.kv_cache_spec.block_size,
+            compress_ratio=self._compress_ratio,
+            storage_block_size=self._storage_block_size,
+            logical_block_size=self._logical_block_size,
             is_compressor_state=is_state,
             cache_kind=self._cache_kind,
             num_actual_tokens=common.num_actual_tokens,

@@ -642,3 +642,90 @@ def test_indexer_select_projected_forwards_max_model_len(monkeypatch):
     args, kwargs = prepare.call_args
     assert res is out and args[0].shape == (2, 4) and args[1] is pos and args[2] == 2
     assert kwargs == {"indices_output": out, "lengths_output": lens, "max_model_len": 131072}
+
+
+def _make_req_metadata_builder(block_table):
+    builder = dsa_v41.AscendDSAV41MetadataBuilder.__new__(dsa_v41.AscendDSAV41MetadataBuilder)
+    builder._cache_kind = "long_kv"
+    builder._compress_ratio = 2
+    builder._storage_block_size = 16
+    builder._logical_block_size = 32
+    builder._block_table_view = None
+    builder._empty_slot_mapping = torch.empty(0, dtype=torch.int64)
+    builder._request_counts_metadata = {
+        "num_decodes": 2,
+        "num_decode_tokens": 2,
+        "num_prefills": 0,
+        "num_prefill_tokens": 0,
+    }
+    seq_lens = torch.full((2,), 8, dtype=torch.int32)
+    query_start_loc = torch.tensor([0, 1, 2], dtype=torch.int32)
+    builder.common_v41_batch_metadata = {
+        "batch": {
+            "query_start_loc": query_start_loc,
+            "query_start_loc_cpu": query_start_loc,
+            "seq_lens": seq_lens,
+            "seq_lens_cpu": seq_lens,
+            "positions": torch.arange(2),
+            "max_cache_seq_len": 8,
+        }
+    }
+    common = SimpleNamespace(
+        num_reqs=2,
+        num_input_tokens=2,
+        num_actual_tokens=2,
+        max_query_len=1,
+        max_seq_len=8,
+        block_table_tensor=block_table,
+    )
+    return builder, common
+
+
+def test_req_metadata_reuses_trimmed_block_table_view():
+    table = torch.arange(20, dtype=torch.int32).reshape(5, 4)
+    builder, common = _make_req_metadata_builder(table)
+
+    first = builder._new_req_metadata(common, 2)
+    assert first.block_table.shape == (2, 4)
+    assert torch.equal(first.block_table, table[:2])
+
+    second = builder._new_req_metadata(common, 2)
+    assert second.block_table is first.block_table
+
+    # The cached view shares storage, so in-place updates stay visible.
+    table[0, 0] = 999
+    assert second.block_table[0, 0].item() == 999
+
+    common.num_reqs = 3
+    third = builder._new_req_metadata(common, 3)
+    assert third.block_table is not first.block_table
+    assert torch.equal(third.block_table, table[:3])
+
+
+def test_req_metadata_view_cache_invalidates_on_layout_change():
+    base = torch.arange(48, dtype=torch.int32).reshape(12, 4)
+    builder, common = _make_req_metadata_builder(base[:6])
+    first = builder._new_req_metadata(common, 2)
+    assert torch.equal(first.block_table, base[:2])
+
+    # Same storage address and shape but a different stride must miss.
+    strided = base.view(6, 8)[:, :4]
+    assert strided.data_ptr() == base.data_ptr()
+    common.block_table_tensor = strided
+    second = builder._new_req_metadata(common, 2)
+    assert second.block_table is not first.block_table
+    assert torch.equal(second.block_table, strided[:2])
+
+    # A different block table tensor must miss as well.
+    replacement = torch.arange(20, dtype=torch.int32).reshape(5, 4) + 100
+    common.block_table_tensor = replacement
+    third = builder._new_req_metadata(common, 2)
+    assert torch.equal(third.block_table, replacement[:2])
+
+
+def test_req_metadata_untrimmed_table_and_spec_constants():
+    table = torch.arange(8, dtype=torch.int32).reshape(2, 4)
+    builder, common = _make_req_metadata_builder(table)
+    meta = builder._new_req_metadata(common, 2)
+    assert meta.block_table is table
+    assert (meta.compress_ratio, meta.storage_block_size, meta.logical_block_size) == (2, 16, 32)
