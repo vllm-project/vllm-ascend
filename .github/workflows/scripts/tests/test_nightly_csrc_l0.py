@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import nightly_csrc_l0 as l0
 import pytest
+import yaml
 from csrc_hash import tracked_csrc_hash
 
 ENGINE = Path(__file__).resolve().parents[4] / "csrc/scripts/build_cache.py"
@@ -146,3 +147,54 @@ def test_partial_install_rolls_back(checkouts, monkeypatch):
         l0.restore(image, source, l0.identity(source, "a3"))
     assert not list((source / "vllm_ascend").rglob("*.so"))
     assert (source / "vllm_ascend/_cann_ops_custom/.gitkeep").is_file()
+
+
+def run_installer_step(name, workspace, prelude):
+    action = Path(__file__).resolve().parents[3] / "actions/install-nightly-source/action.yaml"
+    steps = yaml.safe_load(action.read_text())["runs"]["steps"]
+    script = next(step["run"] for step in steps if step.get("name") == name)
+    script = script.replace("/vllm-workspace/vllm-ascend", '"$IMAGE_DIR"')
+    return subprocess.run(["bash", "-ec", prelude + "\n" + script], cwd=workspace, capture_output=True, text=True)
+
+
+def test_runtime_requirements_keep_nested_paths(tmp_path):
+    (tmp_path / "requirements.txt").write_text("torch==1\n-r extra.txt\n")
+    (tmp_path / "extra.txt").touch()
+    prelude = """
+        pip() { :; }
+        uv() {
+          [[ "$4" == requirements-nightly.txt ]] && return 0
+          [[ "$(cat "$4")" == "-r extra.txt" && -f "$(dirname "$4")/extra.txt" ]]
+        }
+    """
+    result = run_installer_step("Install nightly dependencies", tmp_path, prelude)
+    assert result.returncode == 0, result.stderr
+    assert not list(tmp_path.glob(".requirements-runtime.*"))
+    (tmp_path / "requirements.txt").unlink()
+    assert run_installer_step("Install nightly dependencies", tmp_path, prelude).returncode != 0
+
+
+@pytest.mark.parametrize("hit", ["true", "false"])
+def test_checkout_replacement(tmp_path, hit):
+    dest = tmp_path / "image"
+    dest.mkdir()
+    inode = dest.stat().st_ino
+    (dest / ".stale").touch()
+    src = tmp_path / "temp-vllm-ascend"
+    src.mkdir()
+    (src / "setup.py").touch()
+    (src / ".git").mkdir()
+    prelude = """
+        pip() { :; }
+        git() { :; }
+        uv() { echo "${COMPILE_CUSTOM_KERNELS-unset}"; }
+        unset COMPILE_CUSTOM_KERNELS
+    """
+    step = "Install the requested checkout"
+    rejected = run_installer_step(step, tmp_path, prelude + "IMAGE_DIR=$PWD")
+    assert rejected.returncode != 0 and (src / "setup.py").is_file()
+    result = run_installer_step(step, tmp_path, prelude + f"IMAGE_DIR=$PWD/image L0_HIT={hit}")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == ("0" if hit == "true" else "unset")
+    assert dest.stat().st_ino == inode
+    assert sorted(p.name for p in dest.iterdir()) == [".git", "setup.py"]

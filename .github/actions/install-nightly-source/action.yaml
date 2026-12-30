@@ -44,11 +44,12 @@ runs:
         # Keep the packages shipped by the image (torch/torch-npu/
         # torchvision/torchaudio, triton-ascend, memfabric/memcache) while still
         # installing the other runtime dependencies declared by requirements.txt.
-        # `|| true` matters: grep returns 1 when every line is filtered out while
-        # GitHub's bash runs with `-e -o pipefail`.
-        grep -vE '^(torch|torch-npu|torchvision|torchaudio|triton-ascend|memfabric_hybrid|memcache_hybrid)[=<>!]' \
-          requirements.txt > /tmp/requirements-runtime.txt || true
-        uv pip install -r /tmp/requirements-runtime.txt
+        # Resolve nested -r and -c paths relative to the original file.
+        runtime=$(mktemp ./.requirements-runtime.XXXXXX)
+        trap 'rm -f -- "$runtime"' EXIT
+        sed -E '/^(torch|torch-npu|torchvision|torchaudio|triton-ascend|memfabric_hybrid|memcache_hybrid)[=<>!]/d' \
+          requirements.txt > "$runtime"
+        uv pip install -r "$runtime"
 
     - name: Download run-local native outputs
       id: download
@@ -92,13 +93,25 @@ runs:
         L0_HIT: ${{ steps.l0.outputs.hit }}
         PIP_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi https://triton-ascend.osinfra.cn/pypi/simple https://download.pytorch.org/whl/cpu/"
       run: |
+        src=$(realpath -e temp-vllm-ascend)
+        dest=/vllm-workspace/vllm-ascend
+        # Never clear the runner workspace or follow a redirected image path.
+        if [[ ! -f "$src/setup.py" || "$(realpath -m "$dest")" != "$dest" ||
+              "$src/" == "$dest/"* || "$dest/" == "$src/"* || "$PWD" -ef "$dest" ]]; then
+          echo "::error::Expected separate PR and nightly image checkouts"
+          exit 1
+        fi
         pip uninstall -y vllm-ascend || true
         if [[ "$BACKUP" == true ]]; then
-          cp -r /vllm-workspace/vllm-ascend/benchmark /tmp/aisbench-backup || true
+          cp -r "$dest/benchmark" /tmp/aisbench-backup || true
         fi
-        rm -rf /vllm-workspace/vllm-ascend
-        mv temp-vllm-ascend /vllm-workspace/vllm-ascend
-        cd /vllm-workspace/vllm-ascend
+        # Keep the directory itself in place, including on a mount point.
+        mkdir -p "$dest"
+        shopt -s dotglob nullglob
+        rm -rf -- "$dest"/*
+        mv -- "$src"/* "$dest"/
+        rmdir "$src"
+        cd "$dest"
         git config --global --add safe.directory "$PWD"
         if [[ "$L0_HIT" == true ]]; then
           export COMPILE_CUSTOM_KERNELS=0
