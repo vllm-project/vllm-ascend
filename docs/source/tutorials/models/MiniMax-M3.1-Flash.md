@@ -3711,6 +3711,17 @@ On 950DT, keep `--kv-cache-dtype fp8` for the target model and `"kv_cache_dtype"
 
 Change one parameter at a time and retain the command and benchmark result for each run. For general methods, refer to [Optimization and Tuning](../../developer_guide/performance_and_debug/optimization_and_tuning.md). For feature descriptions and configuration constraints, refer to the [Feature Matrix](../../user_guide/support_matrix/feature_matrix.md) and [Speculative Decoding Guide](../../user_guide/feature_guide/speculative_decoding.md#dspark).
 
+!!! tip "Decode Batch Size Tuning with Fine-Grained Embedding TP"
+    For decode-only instances with fine-grained Embedding TP enabled (`finegrained_tp_config.embedding_tensor_parallel_size > 1`), set `MAX_NUM_SEQS` close to the expected number of concurrent requests per DP rank. Leave some headroom for traffic spikes and uneven load across ranks.
+
+    At low concurrency, setting `MAX_NUM_SEQS` much higher than the actual concurrency per DP rank may increase decode latency.
+
+    If you use speculative decoding, set `NUM_SPECULATIVE_TOKENS` to the value of `num_speculative_tokens` in `--speculative-config`. Use the following formula as a starting point for `MAX_BATCHED_TOKENS`.
+
+    ```bash
+    MAX_BATCHED_TOKENS=$((MAX_NUM_SEQS * (1 + NUM_SPECULATIVE_TOKENS)))
+    ```
+
 #### 9.2.3 Tool-Assisted Tuning with msModeling
 
 The msModeling tool (MindStudio-Modeling) optimizes serving and benchmark parameters together, combining measured results with knowledge-base experience to determine a better parameter set in one run and push performance toward the hardware limit.
