@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Exact single-card checks of SFA DCP planning, packing and restoration."""
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
@@ -9,6 +11,7 @@ torch_npu = pytest.importorskip("torch_npu")
 
 from vllm.triton_utils import HAS_TRITON  # noqa: E402
 
+from vllm_ascend.attention.context_parallel import sfa_dcp_on_demand as demand  # noqa: E402
 from vllm_ascend.ops.triton.dcp import sfa_dcp_mark  # noqa: E402
 from vllm_ascend.ops.triton.dcp.sfa_on_demand import (  # noqa: E402
     build_slots,
@@ -17,7 +20,7 @@ from vllm_ascend.ops.triton.dcp.sfa_on_demand import (  # noqa: E402
     mark_hits_into_scratch,
 )
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton  # noqa: E402
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ  # noqa: E402
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, enable_custom_op  # noqa: E402
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -367,3 +370,34 @@ def test_copy_exact_bytes(owners, dense, dtype, widths, field_major, rows):
         restored = torch.full(result.shape, 73, dtype=torch.uint8)
         restored[dest[valid].long(), gap:] = source[valid]
         assert torch.equal(result.cpu(), restored)
+
+
+def test_selected_sk_preserves_owner_padding_and_cache_holes():
+    assert enable_custom_op()
+    owners, rows = 8, 14 * 1024
+    length = rows + 128
+    local = torch.arange(rows, dtype=torch.int64)
+    local[rows // 2 :] += 128
+    dest = torch.arange(owners, dtype=torch.int32)[:, None] * length + local.int()
+    dest[2, -7:], dest[5] = -1, -1
+    # Independent sender bytes expose any accidental writes from the RoPE plane or padded rows.
+    rng = torch.Generator().manual_seed(941)
+    raw = torch.randint(256, (owners, rows * 576 * 2), dtype=torch.uint8, generator=rng)
+    wire = raw.npu().view(torch.bfloat16).view(-1, 1, 576)
+    fields = tuple(
+        torch.full((owners * length, width), -7, device="npu", dtype=torch.bfloat16).view(-1, 128, 1, width)
+        for width in (512, 64)
+    )
+    transfer = demand.KVTransfer(fields, length // 128, demand.WireBufferPool(owners), torch.npu.current_stream())
+    transfer.plan = demand.KVPlan(local.npu(), dest.flatten().npu(), rows)
+    with patch.object(
+        torch.ops._C_ascend, "npu_scatter_nd_update_sk", wraps=torch.ops._C_ascend.npu_scatter_nd_update_sk
+    ) as scatter:
+        transfer._prepare_sk()
+        transfer._scatter(fields, transfer.plan.dest, wire)
+    assert scatter.call_count == 2
+    valid = dest >= 0
+    for field, plane in zip(fields, raw.split([rows * 512 * 2, rows * 64 * 2], dim=1), strict=True):
+        expected = torch.full_like(field.flatten(0, 2), -7, device="cpu").view(torch.uint8)
+        expected[dest[valid].long()] = plane.reshape(owners, rows, -1)[valid]
+        assert torch.equal(field.flatten(0, 2).view(torch.uint8).cpu(), expected)

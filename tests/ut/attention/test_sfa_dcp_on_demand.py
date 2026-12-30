@@ -1074,6 +1074,70 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
         self.assertIsNone(selection.pool.idle)
         self._overwrite(impl._index_group.leader, meta, launch, consumer)
 
+    @patch.object(demand, "_MIN_SK_ROWS", 8)
+    def test_selected_sk_reuses_padded_slots_across_streams_and_propagates_write_failure(self):
+        def scatter(field, indices, updates):
+            self.trace.append(f"sk {updates.shape[1]}")
+            slots = indices[:, 0]
+            valid = slots >= 0
+            field.index_copy_(0, slots[valid].long(), updates[valid])
+
+        producer = self.stream = Mock()
+        topk = torch.full((7, 8), 7, dtype=torch.int32)
+        topk[0] = 1024 + torch.arange(8)
+        topk[1, :3] = 1280 + torch.arange(3)
+        impl, meta = _published(topk, mixed=True)
+        cache = _cache(torch.bfloat16, (512, 64))
+        selection = meta.on_demand
+        sk = Mock(side_effect=scatter)
+        with patch.object(demand, "_get_scatter_sk", return_value=sk):
+            result = _collect(impl, meta, cache)
+            self.assertEqual(self.trace[-4:], ["wait full", "wait selected", "sk 512", "sk 64"])
+            for field, local in zip(result, cache, strict=True):
+                # The mock peers send identical bytes. Owner 2 has only three hits and page 3 is Full.
+                actual, expected = field.view(torch.uint8), local.view(torch.uint8)
+                for page, source, count in ((0, 1, 8), (6, 1, 3), (2, 3, 128)):
+                    self.assertTrue(torch.equal(actual[page, :count], expected[source, :count]))
+
+            padded = selection.plan.main_dest
+            self.stream = Mock()
+            impl._on_kv_cache_written(cache, meta)
+            self.stream.wait_stream.assert_called_once_with(producer)
+            self.assertIs(selection.plan.main_dest, padded)
+            self.assertIn((id(padded), self.stream), self.retained)
+            sk.side_effect = [None, RuntimeError("RoPE write failed")]
+            with self.assertRaisesRegex(RuntimeError, "RoPE write failed"):
+                impl._finish_dcp_kv_gather(cache, meta)
+        self.assertIsNone(selection.transfer)
+        self.assertIsNone(selection.plan)
+        self.assertIsNone(selection.pool.idle)
+
+    @patch.object(demand, "_MIN_SK_ROWS", 16)
+    @patch.object(demand, "_MAX_SK_ROWS", 24)
+    def test_selected_sk_falls_back_for_unsupported_transfers_and_missing_operator(self):
+        cases = (
+            (4, 16, torch.bfloat16, 512, True),
+            (8, 8, torch.bfloat16, 512, True),
+            (8, 17, torch.bfloat16, 512, True),
+            (8, 32, torch.bfloat16, 512, True),
+            (8, 16, torch.float16, 512, True),
+            (8, 16, torch.bfloat16, 384, True),
+            (8, 16, torch.bfloat16, 512, False),
+        )
+        for owners, rows, dtype, width, available in cases:
+            sk = Mock(side_effect=AssertionError("unexpected SK write")) if available else None
+            with (
+                self.subTest(owners=owners, rows=rows, dtype=dtype, width=width, available=available),
+                patch.object(demand, "_get_scatter_sk", return_value=sk),
+            ):
+                topk = (128 * owners + torch.arange(rows, dtype=torch.int32)).repeat(3, 1)
+                impl, meta = _published(topk, dcp_size=owners)
+                cache = _cache(dtype, (width, 64))
+                result = _collect(impl, meta, cache)
+                self.assertIsNone(meta.on_demand.plan.main_dest)
+                for field, local in zip(result, cache, strict=True):
+                    self.assertTrue(torch.equal(field[0, :rows].view(torch.uint8), local[1, :rows].view(torch.uint8)))
+
     def test_large_gathers_round_up_to_whole_pages(self):
         for hits, rows in ((16383, 16383), (16384, 16384), (16385, 16512)):
             with self.subTest(hits=hits):
