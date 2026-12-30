@@ -215,9 +215,11 @@ def kernel_warmup(worker: NPUWorker) -> None:
         # Cache-dependent keys are unavailable during model construction.
         from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
         from vllm_ascend.ops.triton.paged_mqa_rows import register_paged_mqa_rows_warmup
+        from vllm_ascend.ops.triton.sample.categorical_sample import register_fused_greedy_categorical_warmup
 
         with registry.activate():
             register_paged_mqa_rows_warmup(worker.model_runner)
+            register_fused_greedy_categorical_warmup(worker.vllm_config)
 
             for layer in worker.vllm_config.compilation_config.static_forward_context.values():
                 indexer = getattr(getattr(layer, "impl", None), "indexer", None)
