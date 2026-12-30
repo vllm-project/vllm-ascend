@@ -22,8 +22,10 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import Request
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
+from vllm_ascend.distributed.kv_transfer.utils.utils import remote_prefix_tokens
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
+    _release_request,
     _verified_prefix,
     get_kv_cache_coordinator,
 )
@@ -162,14 +164,9 @@ def _kv_transfer_config(*, is_kv_producer: bool, is_kv_consumer: bool):
     )
 
 
-@pytest.mark.parametrize(("lookahead", "pages"), [(1, 2), (2, 1)])
-def test_full_prompt_import_does_not_publish_unproven_draft_after_decode(lookahead, pages):
-    from vllm_ascend.distributed.kv_transfer.utils.utils import remote_prefix_tokens
-
+def _lookahead_coordinator(config, lookahead, factory=get_kv_cache_coordinator):
     init_none_hash(sha256)
-    config = _hybrid_config()
-    config.kv_cache_groups = config.kv_cache_groups[:1]
-    coordinator = get_kv_cache_coordinator(
+    return factory(
         config,
         max_model_len=1024,
         max_in_flight_tokens=1024,
@@ -180,14 +177,25 @@ def test_full_prompt_import_does_not_publish_unproven_draft_after_decode(lookahe
         hash_block_size=HASH_BLOCK_SIZE,
         num_hash_lookahead_tokens=lookahead,
     )
-    length = 2 * HASH_BLOCK_SIZE
-    request = Request(
-        request_id="full-prompt",
+
+
+def _lookahead_request(request_id, length, lookahead, *, max_tokens):
+    return Request(
+        request_id=request_id,
         prompt_token_ids=list(range(length)),
-        sampling_params=SamplingParams(max_tokens=4),
+        sampling_params=SamplingParams(max_tokens=max_tokens),
         pooling_params=None,
         block_hasher=get_request_block_hasher(HASH_BLOCK_SIZE, sha256, lookahead),
     )
+
+
+@pytest.mark.parametrize(("lookahead", "pages"), [(1, 2), (2, 1)])
+def test_full_prompt_import_does_not_publish_unproven_draft_after_decode(lookahead, pages):
+    config = _hybrid_config()
+    config.kv_cache_groups = config.kv_cache_groups[:1]
+    coordinator = _lookahead_coordinator(config, lookahead)
+    length = 2 * HASH_BLOCK_SIZE
+    request = _lookahead_request("full-prompt", length, lookahead, max_tokens=4)
     request.kv_transfer_params = {"do_remote_prefill": True}
     assert remote_prefix_tokens(request, length, 0, HASH_BLOCK_SIZE, lookahead) == length
     # D overwrites only the last draft position. With two-token lookahead,
@@ -200,8 +208,6 @@ def test_full_prompt_import_does_not_publish_unproven_draft_after_decode(lookahe
 
 
 def test_missing_handoff_metadata_cannot_authorize_a_draft_import():
-    from vllm_ascend.distributed.kv_transfer.utils.utils import remote_prefix_tokens
-
     request = SimpleNamespace(kv_transfer_params=None, prompt_token_ids=list(range(129)))
     assert remote_prefix_tokens(request, 128, 0, 128, 1) == 0
     request.kv_transfer_params = {"_ascend_mtp_cache_limit": None}
@@ -240,29 +246,12 @@ def test_hash_limit_is_not_a_partial_state_checkpoint(replay):
     [(1, "verified", 1), (5, "verified", 1), (1, "replay", 1), (1, "replay", 2), (2, "private", 1)],
 )
 def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages, tail, lookahead):
-    init_none_hash(sha256)
     config = _hybrid_config(retention_interval=None if tail == "private" else 0)
     config.num_blocks = 16
     config.kv_transfer_config = _kv_transfer_config(is_kv_producer=True, is_kv_consumer=True)
-    coordinator = AscendHybridKVCacheCoordinator(
-        config,
-        max_model_len=1024,
-        max_in_flight_tokens=1024,
-        enable_caching=True,
-        enable_kv_cache_events=False,
-        dcp_world_size=1,
-        scheduler_block_size=HASH_BLOCK_SIZE,
-        hash_block_size=HASH_BLOCK_SIZE,
-        num_hash_lookahead_tokens=lookahead,
-    )
+    coordinator = _lookahead_coordinator(config, lookahead, factory=AscendHybridKVCacheCoordinator)
     prefix_len = num_pages * HASH_BLOCK_SIZE
-    request = Request(
-        request_id="warm",
-        prompt_token_ids=list(range(prefix_len + 2)),
-        sampling_params=SamplingParams(max_tokens=1),
-        pooling_params=None,
-        block_hasher=get_request_block_hasher(HASH_BLOCK_SIZE, sha256, lookahead),
-    )
+    request = _lookahead_request("warm", prefix_len + 2, lookahead, max_tokens=1)
     if tail == "private":
         # An aligned Mamba allocation only keeps the last state. Finish a
         # first chunk before allocating the second to create a real checkpoint.
@@ -693,31 +682,12 @@ def test_hybrid_coordinator_truncates_every_full_attention_group() -> None:
 @pytest.mark.parametrize("release_method", ["free", "pop_blocks_for_free"])
 @pytest.mark.parametrize("hybrid", [True, False])
 def test_private_decode_release(retention, sample, release_method, hybrid):
-    from vllm_ascend.distributed.kv_transfer.utils.utils import remote_prefix_tokens
-
-    init_none_hash(sha256)
     config = _hybrid_config(retention_interval=retention)
     if not hybrid:
         config.kv_cache_groups = config.kv_cache_groups[1:]
     config.kv_transfer_config = _kv_transfer_config(is_kv_producer=True, is_kv_consumer=True)
-    coordinator = get_kv_cache_coordinator(
-        config,
-        max_model_len=1024,
-        max_in_flight_tokens=1024,
-        enable_caching=True,
-        enable_kv_cache_events=False,
-        dcp_world_size=1,
-        scheduler_block_size=HASH_BLOCK_SIZE,
-        hash_block_size=HASH_BLOCK_SIZE,
-        num_hash_lookahead_tokens=1,
-    )
-    request = Request(
-        request_id="probe",
-        prompt_token_ids=list(range(254)),
-        sampling_params=SamplingParams(max_tokens=8),
-        pooling_params=None,
-        block_hasher=get_request_block_hasher(128, sha256, 1),
-    )
+    coordinator = _lookahead_coordinator(config, 1)
+    request = _lookahead_request("probe", 254, 1, max_tokens=8)
     request.kv_transfer_params = {"do_remote_prefill": True, "last_token_id": sample, "remote_hash_lookahead": 1}
     assert remote_prefix_tokens(request, 253, 0, 128, 1) == 253
     verified = sample == request.prompt_token_ids[253]
@@ -749,9 +719,6 @@ def test_private_decode_release(retention, sample, release_method, hybrid):
 
 
 def test_retried_import_keeps_private_tail_through_release():
-    from vllm_ascend.distributed.kv_transfer.utils.utils import remote_prefix_tokens
-    from vllm_ascend.patch.platform.patch_kv_cache_coordinator import _release_request
-
     request = SimpleNamespace(
         prompt_token_ids=list(range(130)),
         block_hashes=[b"a", b"b"],

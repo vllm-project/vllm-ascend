@@ -70,19 +70,28 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
         thread.request_task_counts_lock = threading.Lock()
         return thread
 
-    def test_group_transfer_and_completion(self):
+    def _make_receiver(self):
         thread = self._make_thread()
         self.addCleanup(thread.executor.shutdown, wait=True)
         thread.use_hybrid = True
-        thread.tp_rank = 0
-        thread._prefill_pp_size = 1
-        thread.hma_group_size = 2
-        thread.kv_cache_specs = [MagicMock(), MagicMock(spec=MambaSpec)]
         thread.task_tracker = KVCacheTaskTracker()
         thread.request_queue = queue.Queue()
         thread.proc_not_transfer_request = {}
         thread.proc_not_transfer_request_lock = threading.Lock()
         thread.side_channel_port = thread.local_handshake_port = 32000
+        thread._send_done_recv_signal = MagicMock()
+        worker = object.__new__(MooncakeConnectorWorker)
+        worker.kv_role = "kv_consumer"
+        worker.tp_rank = 0
+        worker.kv_recv_thread = thread
+        return thread, worker
+
+    def test_group_transfer_and_completion(self):
+        thread, worker = self._make_receiver()
+        thread.tp_rank = 0
+        thread._prefill_pp_size = 1
+        thread.hma_group_size = 2
+        thread.kv_cache_specs = [MagicMock(), MagicMock(spec=MambaSpec)]
         thread.local_engine_id = "decode"
         thread.remote_metadata_lock = threading.Lock()
         thread.kv_caches_base_addr = {
@@ -97,7 +106,6 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
         thread.block_len_per_addr = [16, 8, 32]
         thread.block_stride_per_addr = [32, 16, 64]
         thread.engine = MagicMock()
-        thread._send_done_recv_signal = MagicMock()
 
         for outcome in ("success", "empty", "failure", "geometry"):
             with self.subTest(outcome=outcome):
@@ -138,10 +146,6 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
                         [16, 16, 8, 8, 32],
                     )
                 thread._send_done_recv_signal.assert_called_once_with(remote_request_id, "192.0.2.1", 31002, {})
-                worker = object.__new__(MooncakeConnectorWorker)
-                worker.kv_role = "kv_consumer"
-                worker.tp_rank = 0
-                worker.kv_recv_thread = thread
                 facade = object.__new__(MooncakeConnector)
                 facade.connector_worker = worker
                 result = facade.get_transfer_results(set())
@@ -156,19 +160,7 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
                 self.assertEqual(thread.request_queue.unfinished_tasks, 0)
 
     def test_pp_receive_failure_is_reported_once_after_all_shards(self):
-        thread = self._make_thread()
-        self.addCleanup(thread.executor.shutdown, wait=True)
-        thread.use_hybrid = True
-        thread.task_tracker = KVCacheTaskTracker()
-        thread.request_queue = queue.Queue()
-        thread.proc_not_transfer_request = {}
-        thread.proc_not_transfer_request_lock = threading.Lock()
-        thread.side_channel_port = thread.local_handshake_port = 32000
-        thread._send_done_recv_signal = MagicMock()
-        worker = object.__new__(MooncakeConnectorWorker)
-        worker.kv_role = "kv_consumer"
-        worker.kv_recv_thread = thread
-        worker.tp_rank = 0
+        thread, worker = self._make_receiver()
         for failed_port in (10, 11):
             for order in ((10, 11), (11, 10)):
                 rid = f"{failed_port}-{order}"

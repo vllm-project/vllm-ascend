@@ -347,6 +347,16 @@ def test_shared_local_request_has_no_remote_tokens(params):
     assert scheduler.get_num_new_matched_tokens(make_request(kv_transfer_params=params), 0) == (0, False)
 
 
+def _remote_prefill(length, lookahead, *, truncate=True, **metadata):
+    scheduler = object.__new__(MooncakeBaseConnectorScheduler)
+    scheduler.need_truncate = truncate
+    scheduler.kv_cache_config = SimpleNamespace(hash_block_size=16)
+    scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=lookahead)
+    params = {"do_remote_prefill": True, **metadata}
+    request = make_request(prompt_token_ids=list(range(length)), num_prompt_tokens=length, kv_transfer_params=params)
+    return scheduler, request, params
+
+
 @pytest.mark.parametrize(
     ("length", "lookahead", "sample", "computed", "expected", "replay"),
     [
@@ -364,12 +374,7 @@ def test_shared_local_request_has_no_remote_tokens(params):
     ],
 )
 def test_truncated_remote_draft_proof(length, lookahead, sample, computed, expected, replay):
-    scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
-    scheduler.need_truncate = True
-    scheduler.kv_cache_config = SimpleNamespace(hash_block_size=16)
-    scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=lookahead)
-    params = {"do_remote_prefill": True, "last_token_id": sample}
-    request = make_request(prompt_token_ids=list(range(length)), num_prompt_tokens=length, kv_transfer_params=params)
+    scheduler, request, params = _remote_prefill(length, lookahead, last_token_id=sample)
 
     assert scheduler.get_num_new_matched_tokens(request, computed) == (expected, expected > 0)
     assert params.get("_ascend_defer_mtp_tail_cache", False) is replay
@@ -377,12 +382,7 @@ def test_truncated_remote_draft_proof(length, lookahead, sample, computed, expec
 
 @pytest.mark.parametrize(("virtual", "expected"), [(False, 0), (True, 16)])
 def test_missing_proof_only_defers_real_prefill(virtual, expected):
-    scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
-    scheduler.need_truncate = True
-    scheduler.kv_cache_config = SimpleNamespace(hash_block_size=16)
-    scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=1)
-    params = {"do_remote_prefill": True, "do_virtual": virtual}
-    request = make_request(prompt_token_ids=list(range(33)), num_prompt_tokens=33, kv_transfer_params=params)
+    scheduler, request, params = _remote_prefill(33, 1, do_virtual=virtual)
 
     assert scheduler.get_num_new_matched_tokens(request, 16) == (expected, expected > 0)
     assert params["num_computed_tokens"] == 16
@@ -391,12 +391,7 @@ def test_missing_proof_only_defers_real_prefill(virtual, expected):
 
 @pytest.mark.parametrize(("producer", "consumer"), [(0, 1), (1, 0), (2, 1), (True, 1)])
 def test_remote_lookahead_mismatch_replays_locally(producer, consumer):
-    scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
-    scheduler.need_truncate = False
-    scheduler.kv_cache_config = SimpleNamespace(hash_block_size=16)
-    scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=consumer)
-    params = {"do_remote_prefill": True, "remote_hash_lookahead": producer}
-    request = make_request(prompt_token_ids=list(range(34)), num_prompt_tokens=34, kv_transfer_params=params)
+    scheduler, request, params = _remote_prefill(34, consumer, truncate=False, remote_hash_lookahead=producer)
 
     assert scheduler.get_num_new_matched_tokens(request, 16) == (0, False)
     assert params["_ascend_defer_mtp_tail_cache"]
@@ -404,12 +399,7 @@ def test_remote_lookahead_mismatch_replays_locally(producer, consumer):
 
 @pytest.mark.parametrize(("lookahead", "sample", "limit"), [(0, 99, None), (1, 31, None), (1, 99, 16), (2, 31, 16)])
 def test_remote_final_draft_cannot_be_published_by_later_decode(lookahead, sample, limit):
-    scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
-    scheduler.need_truncate = True
-    scheduler.kv_cache_config = SimpleNamespace(hash_block_size=16)
-    scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=lookahead)
-    params = {"do_remote_prefill": True, "last_token_id": sample}
-    request = make_request(prompt_token_ids=list(range(32)), num_prompt_tokens=32, kv_transfer_params=params)
+    scheduler, request, params = _remote_prefill(32, lookahead, last_token_id=sample)
 
     assert scheduler.get_num_new_matched_tokens(request, 16) == (15, True)
     assert params.get("_ascend_mtp_cache_limit") == limit

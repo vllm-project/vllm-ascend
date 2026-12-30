@@ -252,17 +252,21 @@ def test_mtp_handoff_transfers_draft_history_without_changing_target_keys(monkey
     hashes = [b"h2", b"h4", b"h6", b"h8"][: (cache_end - lookahead) // 2]
     prompt_tokens = cache_end + 1
     suffixes = draft_key_suffixes(request(list(range(prompt_tokens))), 2, max(1, lookahead), cache_end)
-    source = PoolPDRequest(
-        "p",
-        prompt_tokens,
-        "prompt",
-        [[1, 2]],
-        hashes,
-        cache_tokens=cache_end,
-        handoff_id="test-handoff",
-        draft_key_suffixes=suffixes,
-        hash_lookahead=lookahead,
-    )
+
+    def handoff(request_id):
+        return PoolPDRequest(
+            request_id,
+            prompt_tokens,
+            "prompt",
+            [[1, 2]],
+            hashes,
+            cache_tokens=cache_end,
+            handoff_id="test-handoff",
+            draft_key_suffixes=suffixes,
+            hash_lookahead=lookahead,
+        )
+
+    source = handoff("p")
     full = ReqMeta(
         "p",
         block_ids_by_group=[[1, 2]],
@@ -285,17 +289,7 @@ def test_mtp_handoff_transfers_draft_history_without_changing_target_keys(monkey
         producer.finish()
     common, actual = transfer(backend, 2, 0, False, False, mtp=True)
     _, expected = transfer(MemoryBackend(), 2, 0, False, True, mtp=True)
-    receive = PoolPDRequest(
-        "d",
-        prompt_tokens,
-        "prompt",
-        [[1, 2]],
-        hashes,
-        cache_tokens=cache_end,
-        handoff_id="test-handoff",
-        draft_key_suffixes=suffixes,
-        hash_lookahead=lookahead,
-    )
+    receive = handoff("d")
     consumer = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
     consumer.start_load(PoolPDMetadata(step(), receives=[receive]))
     assert consumer.take_results().finished_recving == {"d"}

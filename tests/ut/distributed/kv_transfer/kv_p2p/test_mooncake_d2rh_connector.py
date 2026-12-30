@@ -518,6 +518,21 @@ class TestKVCacheRecvingThreadHop2:
         assert list(manager.free_queue) == [1, 2, 3]
 
 
+def _lookahead_scheduler(block_size=2, dcp=1, *, cacheable=(True,), sharded=(True,)):
+    scheduler = object.__new__(d2rh.MooncakeConnectorScheduler)
+    scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=1)
+    scheduler.kv_cache_config = SimpleNamespace(hash_block_size=block_size)
+    scheduler.need_truncate = True
+    scheduler.pcp_size = 1
+    scheduler.dcp_size = dcp
+    scheduler.kv_cache_groups = [SimpleNamespace(prefix_cacheable=value) for value in cacheable]
+    scheduler.group_transfer_info = [
+        SimpleNamespace(is_state_group=False, tokens_per_block=block_size, blocks_per_window=0, dcp_sharded=flag)
+        for flag in sharded
+    ]
+    return scheduler
+
+
 class TestPrefixFingerprint:
     @staticmethod
     def _scheduler(hash_block_size: int | None = 2):
@@ -534,15 +549,7 @@ class TestPrefixFingerprint:
         return SimpleNamespace(block_hashes=block_hashes, prompt_token_ids=token_ids)
 
     def test_lookahead_host_cache_uses_only_proven_producer_hashes(self):
-        scheduler = self._scheduler()
-        scheduler.vllm_config.num_hash_lookahead_tokens = 1
-        scheduler.kv_cache_config = SimpleNamespace(hash_block_size=2)
-        scheduler.need_truncate = True
-        scheduler.pcp_size = scheduler.dcp_size = 1
-        scheduler.kv_cache_groups = [SimpleNamespace(prefix_cacheable=True)]
-        scheduler.group_transfer_info = [
-            SimpleNamespace(is_state_group=False, tokens_per_block=2, blocks_per_window=0, dcp_sharded=True)
-        ]
+        scheduler = _lookahead_scheduler()
         ids = ([7, 8],)
         producer = self._request([b"proof-a"], [1, 2, 3, 4])
         consumer = self._request([b"proof-a", b"unproven"], [1, 2, 3, 4, 5])
@@ -928,16 +935,9 @@ class TestRegisterKvCaches:
 @pytest.mark.parametrize(("producer_k", "local_hit"), [(1, 0), (2, 0), (2, 4)])
 @pytest.mark.parametrize("source", ["decode", "prefill"])
 def test_window_checked_before_host_staging(producer_k, local_hit, source):
-    s = object.__new__(d2rh.MooncakeConnectorScheduler)
-    s.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=1)
-    s.kv_cache_config = SimpleNamespace(hash_block_size=2)
-    s.pcp_size = s.dcp_size = s._decode_tp_size = 1
-    s.need_truncate = True
+    s = _lookahead_scheduler()
+    s._decode_tp_size = 1
     s.host_cache_hash_source = source
-    s.kv_cache_groups = [SimpleNamespace(prefix_cacheable=True)]
-    s.group_transfer_info = [
-        SimpleNamespace(is_state_group=False, tokens_per_block=2, blocks_per_window=0, dcp_sharded=True)
-    ]
     s.all_requests = set()
     s.listeningthread = SimpleNamespace(ready_lock=threading.Lock(), ready_request=set(), failed_requests=set())
     s._build_start_pull_params = lambda rid, params, rank: params.copy()
@@ -1004,16 +1004,7 @@ def test_release_only_pull_acknowledges_each_producer_without_copy():
 
 
 def test_lookahead_host_keys_exclude_private_state_and_respect_replicated_dcp():
-    scheduler = object.__new__(d2rh.MooncakeConnectorScheduler)
-    scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=1)
-    scheduler.kv_cache_config = SimpleNamespace(hash_block_size=128)
-    scheduler.pcp_size = 1
-    scheduler.dcp_size = 2
-    scheduler.kv_cache_groups = [SimpleNamespace(prefix_cacheable=value) for value in (False, True, True)]
-    scheduler.group_transfer_info = [
-        SimpleNamespace(is_state_group=False, blocks_per_window=0, tokens_per_block=128, dcp_sharded=flag)
-        for flag in (False, False, True)
-    ]
+    scheduler = _lookahead_scheduler(128, dcp=2, cacheable=(False, True, True), sharded=(False, False, True))
     keys = scheduler._d2rh_lookahead_hashes(SimpleNamespace(block_hashes=[b"h"]), ([1], [2], [3]), 129)
     assert keys[0] == [None]
     assert keys[1][0] is not None
