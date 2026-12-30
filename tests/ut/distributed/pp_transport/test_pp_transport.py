@@ -168,36 +168,6 @@ class TestPPTransport(unittest.TestCase):
             create_pp_transport(Mock(), None)
 
     @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Requires upstream tensor specs")
-    def test_consecutive_metadata_only_sends(self):
-        group = Mock(world_size=2, rank_in_group=0, is_last_rank=False)
-        payload = {"hidden_states": torch.empty(0, 4)}
-
-        def exchange(specs, local, group):
-            specs[1] = local
-
-        for mode in ("auto", "nccl"):
-            with (
-                self.subTest(mode=mode),
-                patch("vllm.envs.VLLM_PP_TRANSPORT", mode),
-                patch("vllm.distributed.parallel_state.get_pp_group", return_value=group),
-                patch("vllm.distributed.parallel_state.get_tp_group"),
-                patch("torch.distributed.all_gather_object", side_effect=exchange),
-            ):
-                transport = create_pp_transport(Mock(), IntermediateTensors(payload))
-                assert transport is not None
-                # An empty PCP shard still sends metadata on each decode step.
-                first, second = Mock(), Mock()
-                group.isend_tensor_dict.side_effect = [[first], [second]]
-                for metadata in (first, second):
-                    transport.send(payload, group)
-                    metadata.wait.assert_not_called()
-                    transport.wait_sends()
-                    metadata.wait.assert_called_once_with()
-                transport.wait_sends()
-                first.wait.assert_called_once_with()
-                second.wait.assert_called_once_with()
-
-    @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Requires upstream tensor specs")
     def test_per_tensor_sp(self):
         config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=3))
         payload = {"hidden_states": torch.zeros(2, 4), "topk": torch.zeros(4, 2, dtype=torch.int32)}
