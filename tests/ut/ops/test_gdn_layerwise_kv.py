@@ -282,7 +282,6 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(
         builder = SimpleNamespace(
             pcp_size=2,
             pcp_rank=pcp_rank,
-            head_parallel_size=2 * tp_size,
             _pcp_restore_idx=torch.zeros(8, dtype=torch.long),
             _pcp_restore_mask=torch.zeros(8, dtype=torch.bool),
             _pcp_local_idx=torch.zeros(4, dtype=torch.long),

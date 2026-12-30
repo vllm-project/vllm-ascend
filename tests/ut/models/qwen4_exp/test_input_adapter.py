@@ -687,6 +687,7 @@ def test_int8_pcp_qli_reuses_prepared_schedule_on_idle_graph_rank(monkeypatch):
         meta.max_query_len = live_rows // 2
         meta.qsa_cu_seqlens_q.clamp_max_(live_rows)
         adapter._prepare_lightning(layer, meta, full_graph=full_graph, prepared_this_step={})
+        assert len(adapter._metadata_buffers) == int(full_graph)
         li.qsa_select_paged_tokens_lightning_v2(query, cache, meta, 2048, 4)
         kwargs = select.call_args.kwargs
         assert (kwargs["mask_mode"], kwargs["max_seqlen_q"]) == (3, 2)

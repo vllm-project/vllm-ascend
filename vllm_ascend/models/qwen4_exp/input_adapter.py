@@ -427,7 +427,7 @@ class Qwen4ExpPreparedInputAdapter:
             mask_mode=3,
             cmp_ratio=GBSA_COMPRESS_RATIO,
         )
-        prepared = self._persistent_metadata(buf_key if full_graph else signature, generated)
+        prepared = self._persistent_metadata(buf_key, generated) if full_graph else generated
         setattr(metadata, field, prepared)
         prepared_this_step[signature] = prepared
 
@@ -671,8 +671,10 @@ class Qwen4ExpPreparedInputAdapter:
                 int(main.block_table.shape[1]),
             )
             prepared = self._persistent_metadata(buf_key, generated)
-        else:
+        elif full_graph:
             prepared = self._persistent_metadata(signature, generated)
+        else:
+            prepared = generated
         setattr(main, field, prepared)
         if is_int8:
             main.qsa_c8_gbsa_rows = rows

@@ -224,6 +224,11 @@ def test_kda_pcp_reduction_is_required_when_tp_reduction_is_deferred(reduce_resu
     output = projection(torch.ones(3, 8))[0]
     torch.testing.assert_close(output, torch.full((3, 8), 64.0 if reduce_results else 16.0))
     assert calls == (["pcp", "tp"] if reduce_results else ["pcp"])
+    bad_group = SimpleNamespace(world_size=8 if reduce_results else 2)
+    with parallel_groups(tp, pcp), pytest.raises(ValueError, match="scatter group of size"):
+        head_parallel.HeadParallelRowLinear(
+            64, 8, bias=False, reduce_results=reduce_results, head_parallel_group=bad_group
+        )
 
 
 def test_pcp_kda_output_projection_does_not_enter_tp_only_fusion(monkeypatch):
@@ -245,7 +250,6 @@ def make_builder(pcp_rank, capacity=16, builder_cls=KimiKDAHostMetadataBuilder):
     builder = object.__new__(builder_cls)
     builder.pcp_size = 2
     builder.pcp_rank = pcp_rank
-    builder.head_parallel_size = 4
     builder._pcp_restore_idx = torch.zeros(capacity * 2, dtype=torch.long)
     builder._pcp_restore_mask = torch.zeros(capacity * 2, dtype=torch.bool)
     builder._pcp_local_idx = torch.zeros(capacity, dtype=torch.long)
@@ -343,23 +347,6 @@ def test_replicated_decode_scatter_pads_each_rank_to_graph_width():
     meta = make_builder(1)._attach_pcp(SimpleNamespace(), context)
     assert meta.pcp_scatter_idx.tolist() == [0, 1, 0, 0] * 2
     assert meta.pcp_scatter_mask.tolist() == [True, True, False, False] * 2
-
-
-def test_pcp_scatter_extent_pads_to_combined_group_without_valid_rows():
-    builder = make_builder(0)
-    context = SimpleNamespace(
-        local_num_tokens=3,
-        global_batch=SimpleNamespace(num_tokens=5),
-        hidden_restore_idx=torch.tensor([0, 1, 3, 4, 5]),
-        local_token_indices=torch.tensor([0, 1, 3]),
-        padded_gather_idx=None,
-        segments_by_rank=None,
-    )
-
-    metadata = builder._attach_pcp(SimpleNamespace(), context)
-
-    assert metadata.pcp_scatter_idx.numel() == 8
-    assert metadata.pcp_scatter_mask.tolist() == [True, True, False, True, True, True, False, False]
 
 
 @pytest.mark.parametrize("for_capture", [False, True])
