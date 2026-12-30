@@ -266,6 +266,8 @@ The following `sparse_kv_offload_config` options are supported:
 
 | Parameter | Description |
 | :--- | :--- |
+| `offload_shared_indexer_only` | Supported on both the fused Copy-SFA path (the default) and `use_fused_overlap=true`. Keep the KV cache of full (indexer-owner) layers resident in NPU paged caches and offload only the shared-indexer layers (the MTP draft layer stays device-resident as well). See the [shared-indexer-only tutorial](../../tutorials/features/sparse_kv_offload_shared_indexer_only.md) for details. |
+| `miss_onboard_mode` | Requires `offload_shared_indexer_only=true`. `"inline"` (default) resolves misses inside the fused attention kernel; `"side_stream"` pre-copies the group's landed prefix misses on a side stream during the owner's forward (via the `npu_lim_copy_descriptors` / `npu_lim_copy_descriptors_linear` operators), encoding them as hits so the fused operators never re-copy — the speculative suffix stays inline. Falls back to `inline` when the operators are unavailable. |
 | `topk_buffer_size` | NPU hot-buffer capacity in tokens. The default `-1` resolves to `(1 + num_speculative_tokens) * 2048` (2048 with speculative decoding disabled). The resolved capacity must meet the model's `index_topk`. For the default Copy-SFA path, use a multiple of 256 from `(1 + num_speculative_tokens) * 2048` through 32512. |
 | `dram_size_per_dp_GB` | Host memory budget in GiB per DP group. The default is `110`. TP ranks within a DP group share a pool that must hold the full main KV cache. The total budget in GiB is approximately `dram_size_per_dp_GB * data_parallel_size`. |
 | `keep_device_kv_cache` | Defaults to `false`. Enable for debugging to retain the full KV cache in NPU memory. |
