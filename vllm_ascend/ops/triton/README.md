@@ -192,10 +192,10 @@ calls shared normalization, activation and attention-gate operators directly.
 | [qwen4_exp/qsa.py](qwen4_exp/qsa.py) | [Compressed-key preparation](docs/qsa_compress_groups_with_ratio.md) and [FP8 indexer and MXFP8 cache writes](docs/qsa.md) |
 | [qwen4_exp/qsa_c8_idx_k_compress.py](qwen4_exp/qsa_c8_idx_k_compress.py) | [A2/A3/A5 INT8 C8 and FP8 QSA Indexer K 4:1 group compression and ring-tail commit](docs/qsa_c8_indexer_prepare.md) |
 | [qwen4_exp/qsa_hisparse.py](qwen4_exp/qsa_hisparse.py) | [QSA HiSparse index expansion](docs/qsa_hisparse.md) |
+| [qwen4_exp/qsa_metadata.py](qwen4_exp/qsa_metadata.py) | [QSA, GBSA and PLE step metadata](docs/qwen4_exp_step_metadata.md) |
 | [qwen4_exp/quantize_qsa_query.py](qwen4_exp/quantize_qsa_query.py) | [A2/A3 INT8 GBSA query quantization](docs/qwen4_exp_c8.md) |
 | [qwen4_exp/store_qsa_c8_kv_rows.py](qwen4_exp/store_qsa_c8_kv_rows.py) | [A2/A3 INT8 GBSA strided KV cache writes](docs/qwen4_exp_c8.md) |
 | [qwen4_exp/store_qsa_c8_rows.py](qwen4_exp/store_qsa_c8_rows.py) | [A2/A3 INT8 QLI-v2 strided compressed-key cache writes](docs/qwen4_exp_c8.md) |
-| [qwen4_exp/union_cache.py](qwen4_exp/union_cache.py) | [QSA Union page selection, restoration and current-token overlay](docs/union_cache.md) |
 | [rms_norm.py](rms_norm.py) | Model/attention primitive or shared utility |
 | [rope.py](rope.py) | Model/attention primitive or shared utility |
 | [sfa_indexer_store.py](sfa_indexer_store.py) | Indexer cache publication; see [operator documentation](docs/sfa_indexer_store.md). |

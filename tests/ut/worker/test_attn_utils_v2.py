@@ -500,7 +500,7 @@ def test_padded_full_attention_allocation_preserves_backend_behavior(monkeypatch
         impl=impl,
     )
     _configure_pa_allocation_check(monkeypatch, vllm_config, pa_enabled=True)
-    assert attention_utils.using_paged_attention(None, vllm_config, spec.head_size)
+    assert attention_utils.using_paged_attention(None, vllm_config)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: {name: layer})
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda *_args: False)
