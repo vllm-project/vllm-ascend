@@ -6,10 +6,12 @@ from dataclasses import make_dataclass
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
 from vllm_ascend.models.qwen4_exp import mtp, qsa
+from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
 def test_mtp_binds_live_rows_only_on_a_supported_producer(monkeypatch):
@@ -42,7 +44,8 @@ def test_mtp_binds_live_rows_only_on_a_supported_producer(monkeypatch):
     for attr in vars(parallel):
         with monkeypatch.context() as patch:
             patch.setattr(parallel, attr, 4 if attr == "tensor_parallel_size" else 2)
-            assert bind("kv_producer") is None, attr
+            expected = rows if attr == "prefill_context_parallel_size" else None
+            assert bind("kv_producer") is expected, attr
 
 
 def test_mtp_prefill_uses_live_rows_only_outside_graphs(monkeypatch):
@@ -54,9 +57,11 @@ def test_mtp_prefill_uses_live_rows_only_outside_graphs(monkeypatch):
     monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
     select = qsa.AscendQwen4ExpQSAAttention.mtp_prefill_rows
     rows = torch.tensor([2, 6, -999], dtype=torch.int32)
-    assert select(owner, rows, 7).tolist() == [2, 6]
+    selected, valid = select(owner, rows, 7)
+    assert selected.tolist() == [2, 6] and valid == 2
     rows[0] = 1
-    assert select(owner, rows, 7).tolist() == [1, 6]
+    selected, valid = select(owner, rows, 7)
+    assert selected.tolist() == [1, 6] and valid == 2
     assert select(owner, rows[:1], 7) is None
     assert select(owner, rows, 8) is None
     owner.indexer.skip_topk = True
@@ -65,6 +70,39 @@ def test_mtp_prefill_uses_live_rows_only_outside_graphs(monkeypatch):
     ctx.cudagraph_runtime_mode = qsa.CUDAGraphMode.FULL
     assert select(owner, rows, 7) is None
     ctx.cudagraph_runtime_mode = qsa.CUDAGraphMode.NONE
+    segs = [
+        [
+            SimpleNamespace(
+                global_batch_req_idx=0, global_batch_slice=slice(0, 2), rank_local_batch_slice=slice(0, 2), num_tokens=2
+            ),
+            SimpleNamespace(
+                global_batch_req_idx=0, global_batch_slice=slice(6, 8), rank_local_batch_slice=slice(2, 4), num_tokens=2
+            ),
+        ],
+        [
+            SimpleNamespace(
+                global_batch_req_idx=0, global_batch_slice=slice(2, 6), rank_local_batch_slice=slice(0, 4), num_tokens=4
+            )
+        ],
+    ]
+    pcp_ctx = AscendPCPAttentionContext(
+        global_batch=SimpleNamespace(
+            num_reqs=1, num_tokens=8, is_prefilling_np=np.array([True]), query_start_loc_np=np.array([0, 8])
+        ),
+        global_block_tables=(),
+        global_slot_mappings=torch.zeros(1, 8),
+        hidden_restore_idx=torch.arange(8),
+        local_num_tokens=4,
+        segments_by_rank=segs,
+    )
+    for rank, expected in ((0, ([3], 1)), (1, ([0], 0))):
+        monkeypatch.setattr(qsa, "get_pcp_group", lambda r=rank: SimpleNamespace(world_size=2, rank_in_group=r))
+        main.mtp_pcp_prefill_rows = qsa._build_pcp_mtp_prefill_rows(pcp_ctx)
+        main.num_actual_tokens = 4
+        selected, valid = select(owner, rows[:1], 4)
+        assert (selected.tolist(), valid) == expected
+    del main.mtp_pcp_prefill_rows
+    main.num_actual_tokens = 7
     del main.mtp_prefill_reqs
     assert select(owner, rows, 7) is None
     del ctx.attn_metadata["main"]
@@ -76,25 +114,28 @@ def test_mtp_prefill_writes_full_cache_and_selects_request_tails(monkeypatch):
         # Match dataclasses.replace(): per-batch plans are not copied into the tail view.
         return make_dataclass("Metadata", list(fields))(**fields)
 
-    rows = torch.tensor([1, 4])
+    rows = torch.tensor([2, 4])
     x = torch.arange(1, 6, dtype=torch.float32).view(5, 1)
-    positions = torch.tensor([6, 7, 40, 41, 42])
+    positions = torch.tensor([0, 6, 7, 41, 42])
     slots = torch.arange(4, -1, -1)
-    main = metadata(num_actual_tokens=5, max_query_len=3, slot_mapping=slots)
+    main = metadata(
+        num_actual_tokens=5, max_query_len=2, slot_mapping=slots, block_table=torch.tensor([[9], [10], [20]])
+    )
     main.qsa_request_plan = object()
     side = metadata(
         num_actual_tokens=5,
-        num_prefills=2,
+        num_prefills=3,
         num_prefill_tokens=5,
         num_decodes=0,
         num_decode_tokens=0,
-        max_query_len=3,
+        max_query_len=2,
         decode_query_len=0,
-        token_to_req=torch.tensor([0, 0, 1, 1, 1]),
+        block_table=torch.tensor([[8], [11], [21]]),
+        token_to_req=torch.tensor([0, 1, 1, 2, 2]),
         logical_positions=positions,
         visible_blocks=positions // 4,
-        query_start_loc=torch.tensor([0, 2, 5]),
-        seq_lens=torch.tensor([8, 43]),
+        query_start_loc=torch.tensor([0, 1, 3, 5]),
+        seq_lens=torch.tensor([1, 8, 43]),
     )
     side.qsa_c8_qli_inputs = object()
     ctx = SimpleNamespace(attn_metadata={"main": main, "raw": side, "compressed": side})
@@ -106,6 +147,8 @@ def test_mtp_prefill_writes_full_cache_and_selects_request_tails(monkeypatch):
     def select(query, meta, out):
         assert meta.query_start_loc.tolist() == [0, 1, 2]
         assert meta.token_to_req.tolist() == [0, 1]
+        assert meta.block_table.tolist() == [[11], [21]]
+        assert meta.seq_lens.tolist() == [8, 43]
         assert meta.logical_positions.tolist() == [7, 42]
         assert meta.visible_blocks.tolist() == [1, 10]
         assert not hasattr(meta, "qsa_c8_qli_inputs")
@@ -117,6 +160,7 @@ def test_mtp_prefill_writes_full_cache_and_selects_request_tails(monkeypatch):
     def attend(layer, query, cache, meta, output, **kwargs):
         assert not hasattr(meta, "qsa_request_plan")
         assert meta.num_actual_tokens == 2 and meta.max_query_len == 1
+        assert meta.block_table.tolist() == [[10], [20]]
         assert kwargs["seq_lens"].tolist() == [8, 43]
         output.copy_(query)
 
@@ -139,7 +183,7 @@ def test_mtp_prefill_writes_full_cache_and_selects_request_tails(monkeypatch):
     torch.testing.assert_close(cache[slots], torch.cat((x, -x), 1))
     torch.testing.assert_close(output, x[rows])
     torch.testing.assert_close(owner.topk_indices_buffer[rows], x[rows].int())
-    assert side.query_start_loc.tolist() == [0, 2, 5] and main.num_actual_tokens == 5
+    assert side.query_start_loc.tolist() == [0, 1, 3, 5] and main.num_actual_tokens == 5
 
 
 @pytest.mark.parametrize("rank", [None, 0, 1])
@@ -183,12 +227,19 @@ def test_mtp_prefill_selects_residual_and_injection_before_moe(monkeypatch, rank
         use_hc_sequence_parallel=sp,
         hyper_connection_mixer=SimpleNamespace(combine_and_mix=lambda h, b, i: (h + b, i[:, :1], None)),
     )
-    sample, multi = mtp.AscendQwen4ExpMultiTokenPredictor._forward_prefill_rows(model, x, torch.arange(5), rows)
+    sample, multi = mtp.AscendQwen4ExpMultiTokenPredictor._forward_prefill_rows(
+        model, x, torch.arange(5), rows, rows.shape[0]
+    )
     assert layer.mlp.call_args.kwargs.get("already_sequence_parallel", False) is sp
     torch.testing.assert_close(layer.mlp.call_args.args[0], shard(3 * tails + 1))
     torch.testing.assert_close(sample[rows], x[rows, :1] + 1)
     torch.testing.assert_close(multi[rows], 4 * x[rows] + 11)
     assert not sample[[1, 3]].any() and not multi[[1, 3]].any()
+    if not sp:
+        zero_s, zero_m = mtp.AscendQwen4ExpMultiTokenPredictor._forward_prefill_rows(
+            model, x, torch.arange(5), rows[:1], 0
+        )
+        assert not zero_s.any() and not zero_m.any()
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -520,54 +571,116 @@ def test_joint_store_view_leaves_hnd_on_fallback(monkeypatch, heads):
     assert not qsa.AscendQwen4ExpQSAAttention._can_fuse_main_kv_store(rows, rows, key_cache, 4, False)
 
 
-def test_idle_pcp_rank_writes_gathered_global_kv(monkeypatch):
+def test_qsa_store_kv_rows_remaps_source_rows_beyond_update_count(monkeypatch):
+    def fake_kernel(k_cache, v_cache, slots, k_rows, v_rows, src_map, *strides, **meta):
+        num_rows, num_source_rows, _ = strides[-3:]
+        page = meta["PAGE_SIZE"]
+        assert k_rows.shape[0] == v_rows.shape[0] == num_source_rows
+        for row in range(num_rows):
+            src = int(src_map[row]) if meta["USE_SOURCE_ROW_MAP"] else row
+            slot = int(slots[row])
+            k_cache[slot // page, slot % page, 0] = k_rows[src]
+            v_cache[slot // page, slot % page, 0] = v_rows[src]
+
+    monkeypatch.setattr(qsa._qsa_kernels, "_store_qsa_key_position_rows_kernel", {(3,): fake_kernel})
+    key_cache = torch.zeros(1, 128, 1, 4, dtype=torch.bfloat16)
+    value_cache = torch.zeros_like(key_cache)
+    slots = torch.tensor([3, 7, 11], dtype=torch.int64)
+    keys = torch.arange(16, dtype=torch.bfloat16).view(4, 1, 4) + 1
+    values = keys + 100
+    source_row_map = torch.tensor([3, 0, 2], dtype=torch.int64)
+    qsa._qsa_kernels.qsa_store_kv_rows(key_cache, value_cache, slots, keys, values, source_row_map=source_row_map)
+    torch.testing.assert_close(key_cache[0, slots, 0], keys[source_row_map, 0])
+    torch.testing.assert_close(value_cache[0, slots, 0], values[source_row_map, 0])
+
+
+@pytest.mark.parametrize(
+    ("local_tokens", "kv_format"),
+    [
+        (0, qsa.QSAKVCacheFormat.BF16),
+        (2, qsa.QSAKVCacheFormat.BF16),
+        (2, qsa.QSAKVCacheFormat.INT8_C8),
+    ],
+)
+def test_pcp_run_qsa_writes_global_kv_and_reuses_union_blocks(monkeypatch, local_tokens, kv_format):
+    is_bf16 = kv_format is qsa.QSAKVCacheFormat.BF16
     monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
-    monkeypatch.setattr(qsa, "_allow_qsa_source_row_map", lambda _: False)
-    slots = torch.tensor([3, 7])
-    context = SimpleNamespace(local_num_tokens=0, hidden_restore_idx=torch.arange(2))
-    main = SimpleNamespace(num_actual_tokens=0, slot_mapping=slots)
+    monkeypatch.setattr(qsa, "_allow_qsa_source_row_map", lambda _: local_tokens > 0)
+    slots = torch.tensor([1, 5, 9], dtype=torch.int64)
+    restore = torch.tensor([2, 0, 3], dtype=torch.int64)
+    plan = qsa.build_qsa_request_plan(torch.tensor([0, 2]), 2, torch.tensor([True])) if local_tokens else None
+    main = SimpleNamespace(num_actual_tokens=local_tokens, slot_mapping=slots, qsa_request_plan=plan)
     raw = SimpleNamespace(
-        num_actual_tokens=0,
-        pcp_context=context,
-        token_to_req=torch.empty(0, dtype=torch.int32),
-        logical_positions=torch.empty(0, dtype=torch.int64),
-        seq_lens=torch.tensor([2]),
+        num_actual_tokens=local_tokens,
+        pcp_context=SimpleNamespace(local_num_tokens=local_tokens, hidden_restore_idx=restore),
+        token_to_req=torch.zeros(local_tokens, dtype=torch.int32),
+        logical_positions=torch.arange(local_tokens),
+        seq_lens=torch.tensor([4]),
     )
     monkeypatch.setattr(qsa, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"main": main, "raw": raw}))
-    gathered = torch.arange(8, dtype=torch.float32).view(2, 2, 1, 2) + 1
+    gathered = torch.arange(16, dtype=torch.bfloat16).view(4, 2, 1, 2) + 1
     monkeypatch.setattr(qsa, "get_pcp_group", lambda: object())
     monkeypatch.setattr(qsa, "all_gather_async", lambda *_a, **_kw: (gathered, None))
     monkeypatch.setattr(qsa, "wait_for_kv_layer_from_connector", lambda _: None)
     monkeypatch.setattr(qsa, "maybe_save_kv_layer_to_connector", lambda *_: None)
-    caches = (torch.zeros(1, 128, 1, 2), torch.zeros(1, 128, 1, 2))
 
-    def store(cache, mapping, rows):
-        cache[0, mapping] = rows
-
-    monkeypatch.setattr(qsa, "qsa_store_cache_rows_fused", store)
-    indexer = Mock(return_value=(torch.empty(0, 4, dtype=torch.int32), None))
+    blocks = torch.full((local_tokens, 8 if local_tokens else 11), 4, dtype=torch.int32)
+    indexer = Mock(return_value=(blocks, None))
     indexer.raw_key_cache = SimpleNamespace(prefix="raw")
-    indexer.output_width, indexer.skip_topk = 4, False
+    indexer.token_topk, indexer.compress_ratio, indexer.output_width, indexer.skip_topk = 32, 4, 11, False
+    dtype = torch.bfloat16 if is_bf16 else torch.int8
+    cache = torch.zeros(1, 128, 1, 2, dtype=dtype)
+    caches = (cache, cache.clone()) if is_bf16 else (cache, cache.clone(), torch.ones(1, 1, 128, 1))
+    if not local_tokens:
+        monkeypatch.setattr(qsa, "qsa_store_cache_rows_fused", lambda c, m, r: c[0].index_copy_(0, m, r))
+    impl = (
+        qsa.AscendQSAImpl(1, 2, 1, 1, "auto")
+        if not local_tokens
+        else SimpleNamespace(do_kv_cache_update=Mock(), forward=Mock())
+    )
     owner = SimpleNamespace(
         layer_name="main",
+        qsa_kv_format=kv_format,
+        is_mtp_qsa=False,
         hisparse_cache=None,
         indexer=indexer,
         kv_cache=caches,
-        topk_indices_buffer=torch.empty(0, 4, dtype=torch.int32),
+        topk_indices_buffer=torch.full((local_tokens, 11), 99, dtype=torch.int32),
         _can_fuse_main_kv_store=qsa.AscendQwen4ExpQSAAttention._can_fuse_main_kv_store,
-        impl=qsa.AscendQSAImpl(1, 2, 1, 1, "auto"),
+        impl=impl,
     )
-    empty = torch.empty(0, 1, 2)
-    qsa.AscendQwen4ExpQSAAttention._run_qsa(owner, empty, torch.empty(0), empty, empty, empty, empty)
-    for i, cache in enumerate(caches):
-        torch.testing.assert_close(cache[0, slots], gathered[:, i])
-        assert torch.count_nonzero(cache) == 4
-    assert indexer.call_args.kwargs["main_key"] is None
+    sample = torch.ones(local_tokens, 1, 2, dtype=torch.bfloat16)
+    qsa.AscendQwen4ExpQSAAttention._run_qsa(
+        owner, sample, torch.arange(local_tokens), sample, sample, sample, sample.clone()
+    )
+
+    kwargs = indexer.call_args.kwargs
+    if not local_tokens:
+        assert kwargs["main_key"] is None
+        for idx, c in enumerate(caches):
+            torch.testing.assert_close(c[0, slots], gathered[restore, idx])
+    else:
+        assert kwargs["union_only"] is True and (owner.topk_indices_buffer == 99).all()
+        assert impl.forward.call_args.kwargs["union_blocks"] is blocks
+        if is_bf16:
+            assert torch.equal(kwargs["main_source_row_map"], restore) and kwargs["main_key"].shape == (4, 2)
+            impl.do_kv_cache_update.assert_not_called()
+        else:
+            assert kwargs["main_key"] is None
+            torch.testing.assert_close(impl.do_kv_cache_update.call_args.args[1], gathered[restore, 0])
 
 
-@pytest.mark.parametrize("position_dims", [1, 2])
-@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.int8])
-def test_standalone_compression_retains_existing_fused_store(monkeypatch, position_dims, cache_dtype):
+@pytest.mark.parametrize(
+    ("position_dims", "cache_dtype", "pcp"),
+    [
+        (1, torch.bfloat16, False),
+        (2, torch.bfloat16, False),
+        (1, torch.int8, False),
+        (2, torch.int8, False),
+        (1, torch.int8, True),
+    ],
+)
+def test_standalone_compression_retains_existing_fused_store(monkeypatch, position_dims, cache_dtype, pcp):
     layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
     torch.nn.Module.__init__(layer)
     layer.compress_ratio, layer.index_head_dim = 4, 128
@@ -594,7 +707,7 @@ def test_standalone_compression_retains_existing_fused_store(monkeypatch, positi
         slot_mapping=torch.tensor([-1, -1, -1, 0]),
     )
     events = []
-    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: False)
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: pcp)
     monkeypatch.setattr(
         qsa,
         "try_qsa_compress_groups_norm_rope_store",
@@ -602,13 +715,23 @@ def test_standalone_compression_retains_existing_fused_store(monkeypatch, positi
     )
     fused = Mock(side_effect=lambda *_a, **_kw: events.append("fused"))
     monkeypatch.setattr(qsa, "qsa_compress_groups_with_ratio_fused", fused)
-    monkeypatch.setattr(qsa, "_store_qsa_cache_rows", lambda *_a: events.append("ring"))
+    monkeypatch.setattr(qsa, "_store_qsa_cache_rows", lambda *_a, **_kw: events.append("ring"))
     layer.normalize_compressed_keys = Mock(side_effect=AssertionError("unnecessary decomposition"))
-    positions = torch.arange(4)
+    if pcp:
+        layer.skip_topk = False
+        layer.raw_key_cache.rope_position_cache = None
+        context = SimpleNamespace(local_num_tokens=2, hidden_restore_idx=torch.tensor([2, 0, 3, 1]))
+        metadata = SimpleNamespace(pcp_context=context, write_metadata=metadata)
+        monkeypatch.setattr(qsa, "get_pcp_group", lambda: object())
+        monkeypatch.setattr(qsa, "all_gather_async", lambda x, *_a, **_kw: (torch.cat((x, x)), None))
+    rows = 2 if pcp else 4
+    positions = torch.arange(rows)
     if position_dims == 2:
         positions = positions.repeat(3, 1)
-    layer._update_and_compress(torch.zeros(4, 1, 128, dtype=torch.bfloat16), positions, metadata, metadata)
-    assert events == ["fused", "ring", "ring"]
+    layer._update_and_compress(torch.zeros(rows, 1, 128, dtype=torch.bfloat16), positions, metadata, metadata)
+    if pcp:
+        torch.testing.assert_close(fused.call_args.kwargs["source_row_map"], context.hidden_restore_idx)
+    assert events == (["fused", "ring"] if pcp else ["fused", "ring", "ring"])
     assert fused.call_args.kwargs["compressed_cache"] is compressed
     layer.normalize_compressed_keys.assert_not_called()
 

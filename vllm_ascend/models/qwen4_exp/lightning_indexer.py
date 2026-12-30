@@ -184,26 +184,60 @@ def _remap_bf16_indexer_pages(
     return dense, remapped
 
 
-def request_batched_decode_width(metadata: QSAIndexerMetadataProtocol, rows: int) -> int:
+def resolve_batched_qli_lengths(
+    metadata: QSAIndexerMetadataProtocol,
+    rows: int,
+    compress_ratio: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reuse step-prepared QLI length buffers when compatible with `rows`."""
+    requests = int(metadata.seq_lens.shape[0])
+    compressed_lengths = getattr(metadata, "qsa_compressed_lengths", None)
+    residual_lengths = getattr(metadata, "qsa_residual_lengths", None)
+    cu_query = getattr(metadata, "qsa_cu_seqlens_q", None)
+    live_rows = int(getattr(metadata, "qsa_num_live_tokens", metadata.num_actual_tokens))
+    if (
+        compressed_lengths is not None
+        and residual_lengths is not None
+        and cu_query is not None
+        and 0 <= live_rows <= rows <= int(metadata.num_actual_tokens)
+    ):
+        return (
+            cu_query[: requests + 1],
+            compressed_lengths[:requests],
+            residual_lengths[:requests],
+        )
+    lengths = metadata.seq_lens[:requests]
+    return (
+        metadata.query_start_loc[: requests + 1].clamp_max(min(rows, max(live_rows, 0))),
+        lengths.floor_divide(compress_ratio),
+        lengths.remainder(compress_ratio),
+    )
+
+
+def request_batched_qli_max_seqlen_q(metadata: QSAIndexerMetadataProtocol, rows: int) -> int:
     """Return max_seqlen_q for A2/A3 request-batched INT8 QLI (mask_mode=3), or 0 for per-row TND."""
     profile = get_current_hardware_profile()
     # A2/A3 both expose the INT8 sparse-attention stack; A2 reaches the batched
-    # QLI kernel through the custom_transformer ops package.
-    if (
-        not (0 < rows <= metadata.num_actual_tokens)
-        or getattr(metadata, "pcp_context", None) is not None
-        or not (
-            profile.supports(HardwareCapability.NATIVE_INT8_SPARSE)
-            or profile.supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION)
-        )
+    # QLI kernel through the custom_transformer ops package. PCP partitions each
+    # rank's local ZigZag chunks into contiguous causal suffix segments whose
+    # seq_lens equal segment_end + 1, preserving the mask_mode=3 suffix contract.
+    if not (0 < rows <= metadata.num_actual_tokens) or not (
+        profile.supports(HardwareCapability.NATIVE_INT8_SPARSE)
+        or profile.supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION)
     ):
         return 0
     if getattr(metadata, "num_prefills", None) == 0:
         width = int(getattr(metadata, "decode_query_len", 0) or 0)
         if width >= 1:
-            return width
+            return min(width, rows)
     max_query_len = int(getattr(metadata, "max_query_len", 0) or 0)
-    return min(max_query_len, rows) if max_query_len >= 1 else 0
+    if max_query_len >= 1:
+        return min(max_query_len, rows)
+    if getattr(metadata, "pcp_full_graph", False):
+        requests = int(metadata.seq_lens.shape[0])
+        if requests > 0 and rows % requests == 0:
+            return rows // requests
+    return 0
 
 
 def _select_paged_tokens_int8_per_row(
@@ -308,7 +342,7 @@ def _prepare_request_batched_lightning_v2(
     compress_ratio: int,
     *,
     quant_mode: int,
-    decode_width: int,
+    max_seqlen_q: int,
     prequantized_qli_query: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[
     torch.Tensor,
@@ -328,21 +362,17 @@ def _prepare_request_batched_lightning_v2(
         query_codes, query_scale, weights = (
             prequantized_qli_query if prequantized_qli_query is not None else prepare_qli_query(query)
         )
-        prepared_inputs = (
-            getattr(attn_metadata, "qsa_c8_qli_inputs", None) if rows == attn_metadata.num_actual_tokens else None
+        cu_query, compressed_lengths, residual_lengths = resolve_batched_qli_lengths(
+            attn_metadata,
+            rows,
+            compress_ratio,
         )
-        if prepared_inputs is not None:
-            cu_query, compressed_lengths, residual_lengths = prepared_inputs
-        else:
-            cu_query = attn_metadata.query_start_loc[: requests + 1].clamp_max(rows)
-            compressed_lengths = lengths.floor_divide(compress_ratio)
-            residual_lengths = lengths.remainder(compress_ratio)
         max_seqlen_k = attn_metadata.block_table.shape[1] * key_view.shape[1]
         quant_args: tuple[torch.Tensor, ...] = (query_scale, key_scale)
-        quant_kwargs: dict[str, Any] = {"quant_mode": quant_mode, "max_seqlen_q": decode_width}
+        quant_kwargs: dict[str, Any] = {"quant_mode": quant_mode, "max_seqlen_q": max_seqlen_q}
         meta_kwargs: dict[str, Any] = {
             "quant_mode": quant_mode,
-            "max_seqlen_q": decode_width,
+            "max_seqlen_q": max_seqlen_q,
             "max_seqlen_k": max_seqlen_k,
         }
         query, compressed_key_cache = query_codes, key_view
@@ -464,8 +494,8 @@ def qsa_select_paged_tokens_lightning_v2(
     if indexer_format is not None and indexer_format.quant_mode not in (0, quant_mode):
         raise ValueError(f"QSA {indexer_format.value} indexer format does not match the compressed key cache")
     int8_quantized = quant_mode == QSAIndexerFormat.INT8_DYNAMIC.quant_mode
-    decode_width = request_batched_decode_width(attn_metadata, rows) if int8_quantized else 0
-    if int8_quantized and not decode_width:
+    max_seqlen_q = request_batched_qli_max_seqlen_q(attn_metadata, rows) if int8_quantized else 0
+    if int8_quantized and not max_seqlen_q:
         assert isinstance(compressed_key_cache, torch.Tensor)
         return _select_paged_tokens_int8_per_row(
             query,
@@ -506,7 +536,7 @@ def qsa_select_paged_tokens_lightning_v2(
         lengths,
         compress_ratio,
         quant_mode=quant_mode,
-        decode_width=decode_width,
+        max_seqlen_q=max_seqlen_q,
         prequantized_qli_query=prequantized_qli_query,
     )
     block_topk = token_topk // compress_ratio
@@ -516,7 +546,7 @@ def qsa_select_paged_tokens_lightning_v2(
 
     metadata = getattr(attn_metadata, field, None)
     prepared_rows = (
-        attn_metadata.num_actual_tokens
+        int(attn_metadata.num_actual_tokens)
         if int8_quantized
         else int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
     )
@@ -552,8 +582,14 @@ def qsa_select_paged_tokens_lightning_v2(
         if main_key is not None:
             assert main_value is not None and main_slot_mapping is not None
             assert main_key_cache is not None and main_value_cache is not None
-            assert main_source_row_map is None
-            qsa_store_kv_rows(main_key_cache, main_value_cache, main_slot_mapping, main_key, main_value)
+            qsa_store_kv_rows(
+                main_key_cache,
+                main_value_cache,
+                main_slot_mapping,
+                main_key,
+                main_value,
+                source_row_map=main_source_row_map,
+            )
         return groups
 
     pack_args = (

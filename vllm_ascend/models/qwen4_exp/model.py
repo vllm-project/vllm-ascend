@@ -32,8 +32,7 @@ from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
-from vllm_ascend.device.device_config import get_ascend_device_type
-from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_reduce_scatter,
@@ -89,12 +88,15 @@ from .qsa import AscendQwen4ExpQSAAttention  # noqa: E402
 upstream_model.sp_all_gather = sp_all_gather
 
 
-_GDN_COMBINED_SCATTER_DEVICES = (AscendDeviceType.A2, AscendDeviceType.A3)
+def _supports_gdn_combined_scatter() -> bool:
+    # Combined GDN norm-scatter + HCCL reduce-scatter requires the standard
+    # Triton/Mamba runtime stack (A2/A3/A5), excluding the 310P compatibility path.
+    return get_current_hardware_profile().supports(HardwareCapability.STANDARD_MAMBA_PATCH)
 
 
 def _qwen4_exp_sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
     """Skip the decoder TP scatter when GDN already reduced TP x PCP."""
-    if get_ascend_device_type() in _GDN_COMBINED_SCATTER_DEVICES and get_pcp_group().world_size > 1:
+    if _supports_gdn_combined_scatter() and get_pcp_group().world_size > 1:
         metadata = get_forward_context().attn_metadata
         if not isinstance(metadata, dict):
             return sp_reduce_scatter(x)
@@ -307,12 +309,12 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 raise ValueError("Qwen4Exp GDN key and value heads must be divisible by TP * PCP")
             # Every PP stage uses the full layer list and creates groups before
             # constructing its own layers, including stages with no GDN.
-            if (
-                get_ascend_device_type() in _GDN_COMBINED_SCATTER_DEVICES
-                and upstream_model.is_hc_sequence_parallel_enabled(vllm_config)
-                and "linear_attention" in text_config.layer_types
-            ):
-                head_parallel_group = create_head_parallel_group()
+            if _supports_gdn_combined_scatter() and "linear_attention" in text_config.layer_types:
+                head_parallel_group = (
+                    create_head_parallel_group()
+                    if upstream_model.is_hc_sequence_parallel_enabled(vllm_config)
+                    else get_pcp_group()
+                )
         # PCP has separate cache and graph paths. Keep its scratch buffers private.
         self._share_qsa_topk_buffers = not use_pcp and not parallel.use_ubatching
         with share_target_topk_buffers(self._share_qsa_topk_buffers):

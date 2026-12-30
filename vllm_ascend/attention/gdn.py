@@ -592,19 +592,24 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         2. Core attention (custom op)
         3. Output projection
         """
-        pcp_group = getattr(self.out_proj, "pcp_group", None)
-        metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
-        # Qwen4Exp sets reduce_results=False when the decoder expects HC sequence shards.
-        use_combined_scatter = (
-            pcp_group is not None
-            and metadata is not None
-            and not self.out_proj.reduce_results
-            and metadata.pcp_local_idx.numel() % self.out_proj.tp_group.world_size == 0
-            and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
-        )
+        out_proj = self.out_proj
+        pcp_group = getattr(out_proj, "pcp_group", None)
         if pcp_group is not None:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
         num_tokens = hidden_states.size(0)
+        metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
+        scatter_idx = metadata.pcp_scatter_idx[:num_tokens] if metadata is not None and pcp_group is not None else None
+        scatter_mask = (
+            metadata.pcp_scatter_mask[:num_tokens] if metadata is not None and pcp_group is not None else None
+        )
+        # HC SP scatters across TP x PCP (requiring TP-aligned local tokens);
+        # otherwise scatter across PCP first and all-reduce the local rows over TP.
+        use_combined_scatter = (
+            metadata is not None
+            and scatter_idx is not None
+            and (out_proj.reduce_results or metadata.pcp_local_idx.numel() % out_proj.tp_group.world_size == 0)
+            and out_proj.can_reduce_scatter_rows(scatter_idx.numel())
+        )
         core_attn_out = None
         input_is_scatter_ordered = False
         packed_qkvz = None
@@ -687,10 +692,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 device=hidden_states.device,
             )
             if use_combined_scatter:
-                assert metadata is not None
+                assert scatter_idx is not None and scatter_mask is not None
                 scattered_core_attn_out = torch.empty(
                     (
-                        metadata.pcp_scatter_idx.numel(),
+                        scatter_idx.numel(),
                         self.num_v_heads // self.tp_size,
                         self.head_v_dim,
                     ),
@@ -702,8 +707,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     packed_ba,
                     core_attn_out,
                     scattered_core_attn_out,
-                    metadata.pcp_scatter_idx,
-                    metadata.pcp_scatter_mask,
+                    scatter_idx,
+                    scatter_mask,
                     self.prefix,
                     False,
                 )
@@ -746,11 +751,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if input_is_scatter_ordered:
             out, _ = self.out_proj(core_attn_out, input_is_scatter_ordered=True)
         elif use_combined_scatter:
-            assert metadata is not None
             out, _ = self.out_proj(
                 core_attn_out,
-                scatter_idx=metadata.pcp_scatter_idx,
-                scatter_mask=metadata.pcp_scatter_mask,
+                scatter_idx=scatter_idx,
+                scatter_mask=scatter_mask,
             )
         elif getattr(self, "_ascend_checkpoint_chunk32", False) and self._exports_checkpoints:
             out = project_checkpoint_output(self.out_proj, core_attn_out, metadata)

@@ -22,7 +22,11 @@ from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import qli_padded_query_
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
-from .lightning_indexer import can_pair_mxfp4_indexer_pages, request_batched_decode_width
+from .lightning_indexer import (
+    can_pair_mxfp4_indexer_pages,
+    request_batched_qli_max_seqlen_q,
+    resolve_batched_qli_lengths,
+)
 from .qsa_quantization import INDEXER_HEAD_DIM, INDEXER_METADATA_FIELDS, indexer_quant_mode
 
 _QLI_READ64_MANAGER_TOKENS = 1792
@@ -346,19 +350,20 @@ class Qwen4ExpPreparedInputAdapter:
         full_graph: bool,
         prepared_this_step: dict[tuple[object, ...], Any],
     ) -> None:
-        live_rows = int(getattr(metadata, "num_actual_tokens", 0) or 0)
+        query_rows = int(metadata.num_actual_tokens)
+        live_rows = min(query_rows, int(getattr(metadata, "qsa_num_live_tokens", query_rows)))
         token_to_req = getattr(metadata, "token_to_req", None)
         graph_rows = (
             int(token_to_req.shape[0])
             if full_graph and isinstance(token_to_req, torch.Tensor) and token_to_req.ndim >= 1
-            else live_rows
+            else query_rows
         )
         head_dim = int(layer.indexer.index_head_dim)
         if head_dim != 128:
             raise ValueError("QSA INT8 prepared metadata requires head_dim 128")
         if int(layer.indexer.compress_ratio) != GBSA_COMPRESS_RATIO:
             raise ValueError("QSA prepared metadata requires compression ratio 4")
-        width = request_batched_decode_width(metadata, live_rows)
+        width = request_batched_qli_max_seqlen_q(metadata, query_rows)
         block_table = getattr(metadata, "block_table", None)
         if width < 1 or not isinstance(block_table, torch.Tensor) or block_table.ndim != 2 or not block_table.shape[1]:
             return
@@ -383,27 +388,28 @@ class Qwen4ExpPreparedInputAdapter:
             head_dim,
             block_topk,
             requests,
-            live_rows,
             graph_rows,
             width,
             max_seqlen_k,
         )
         signature = (
             *buf_key,
+            live_rows,
             _tensor_storage_signature(lengths),
             _tensor_storage_signature(query_start_loc),
         )
         prepared = prepared_this_step.get(signature)
         if prepared is not None:
             setattr(metadata, field, prepared)
-            metadata.qsa_c8_qli_inputs = prepared_this_step.get(("qli_inputs", *signature))
             return
 
         import cann_ops_transformer  # noqa: F401
 
-        cu_q_clamped = query_start_loc.clamp_max(live_rows)
-        compressed_lengths = lengths.floor_divide(GBSA_COMPRESS_RATIO)
-        residual_lengths = lengths.remainder(GBSA_COMPRESS_RATIO)
+        cu_q_clamped, compressed_lengths, residual_lengths = resolve_batched_qli_lengths(
+            metadata,
+            query_rows,
+            GBSA_COMPRESS_RATIO,
+        )
         generated = torch.ops.cann_ops_transformer.quant_lightning_indexer_metadata(
             num_heads_q,
             1,
@@ -421,20 +427,9 @@ class Qwen4ExpPreparedInputAdapter:
             mask_mode=3,
             cmp_ratio=GBSA_COMPRESS_RATIO,
         )
-        if full_graph:
-            prepared = self._persistent_metadata(buf_key, generated)
-            qli_inputs = (
-                self._persistent_metadata(("qli_cu_q", graph_rows, requests), cu_q_clamped),
-                self._persistent_metadata(("qli_seq_k", graph_rows, requests), compressed_lengths),
-                self._persistent_metadata(("qli_res_k", graph_rows, requests), residual_lengths),
-            )
-        else:
-            prepared = self._persistent_metadata(signature, generated)
-            qli_inputs = (cu_q_clamped, compressed_lengths, residual_lengths)
+        prepared = self._persistent_metadata(buf_key, generated) if full_graph else generated
         setattr(metadata, field, prepared)
-        metadata.qsa_c8_qli_inputs = qli_inputs
         prepared_this_step[signature] = prepared
-        prepared_this_step[("qli_inputs", *signature)] = qli_inputs
 
     def _prepare_lightning(
         self,
@@ -676,8 +671,10 @@ class Qwen4ExpPreparedInputAdapter:
                 int(main.block_table.shape[1]),
             )
             prepared = self._persistent_metadata(buf_key, generated)
-        else:
+        elif full_graph:
             prepared = self._persistent_metadata(signature, generated)
+        else:
+            prepared = generated
         setattr(main, field, prepared)
         if is_int8:
             main.qsa_c8_gbsa_rows = rows

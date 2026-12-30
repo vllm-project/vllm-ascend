@@ -24,6 +24,7 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     qwen_gdn_attention_core,
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.utils import CpuGpuBuffer
 
 from vllm_ascend.attention.gdn import (
     AscendGatedDeltaNetAttention,
@@ -38,6 +39,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     _build_non_spec_chunked_prefill_metadata,
 )
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops import recurrent_pcp
 from vllm_ascend.ops.head_parallel import HeadParallelRowLinear
 
@@ -179,7 +181,7 @@ def test_a2_qwen4_decoder_scatters_without_layer_metadata(monkeypatch, metadata)
 
     hidden = torch.ones(4, 2)
     scatter = Mock(return_value=hidden[:2])
-    monkeypatch.setattr(qwen4, "get_ascend_device_type", lambda: AscendDeviceType.A2)
+    monkeypatch.setattr(qwen4, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A2))
     monkeypatch.setattr(qwen4, "get_pcp_group", lambda: SimpleNamespace(world_size=2))
     monkeypatch.setattr(qwen4, "sp_reduce_scatter", scatter)
 
@@ -194,9 +196,12 @@ def test_a2_qwen4_decoder_scatters_without_layer_metadata(monkeypatch, metadata)
 def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
     model = _GDNForwardWrapper()
     model.out_proj.pcp_group = SimpleNamespace(world_size=2)
-    model.out_proj.reduce_results = True  # The decoder has HC sequence parallelism disabled.
-    model.out_proj.can_reduce_scatter_rows = Mock(return_value=True)
-    metadata = SimpleNamespace(pcp_scatter_idx=torch.arange(4), pcp_scatter_mask=torch.ones(4, dtype=torch.bool))
+    model.out_proj.reduce_results = True
+    model.out_proj.can_reduce_scatter_rows = Mock(return_value=False)  # No scatter group configured (e.g. 310P).
+    metadata = SimpleNamespace(
+        pcp_scatter_idx=torch.arange(4),
+        pcp_scatter_mask=torch.ones(4, dtype=torch.bool),
+    )
     global_hidden = torch.arange(8, dtype=torch.float32).view(4, 2)
     local_hidden = global_hidden[[0, 3]]
     gather = Mock(return_value=global_hidden)
@@ -222,26 +227,27 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
         result = model(local_hidden, output)
 
     gather.assert_called_once_with(local_hidden, 2, model.prefix)
-    model.out_proj.can_reduce_scatter_rows.assert_not_called()
     torch.testing.assert_close(result, local_hidden + 1)
     torch.testing.assert_close(output, result)
 
 
 @pytest.mark.parametrize(
-    ("local_tokens", "pcp_padding"),
+    ("local_tokens", "pcp_padding", "hc_sp", "tp_size", "device"),
     [
-        pytest.param(3, 0, id="three-real-tokens-per-pcp-rank"),
-        pytest.param(3, 1, id="three-slots-with-pcp-padding"),
-        pytest.param(4, 1, id="four-aligned-slots"),
+        (3, 0, True, 2, AscendDeviceType.A2),
+        (3, 1, True, 2, AscendDeviceType.A3),
+        (4, 1, True, 2, AscendDeviceType.A5),
+        (3, 1, False, 1, AscendDeviceType.A3),
+        (3, 1, False, 2, AscendDeviceType.A3),
     ],
 )
-@pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3])
-def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, pcp_padding, device, monkeypatch):
+def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(
+    local_tokens, pcp_padding, hc_sp, tp_size, device, monkeypatch
+):
     from vllm_ascend.models.common.ops import sequence_parallel
     from vllm_ascend.models.qwen4_exp import model as qwen4
 
-    # Alternate logical token ownership between the PCP ranks. The combined
-    # extent is divisible by four even for three local tokens.
+    # Alternate logical token ownership between the PCP ranks.
     tokens = 2 * local_tokens - pcp_padding
     owners = (torch.arange(0, tokens, 2), torch.arange(1, tokens, 2))
     restore = torch.empty(tokens, dtype=torch.long)
@@ -265,9 +271,9 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
     monkeypatch.setattr(torch.ops.vllm, "pcp_gather_tokens", recurrent_pcp.pcp_gather_tokens)
     monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_with_output", packed_core)
     monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_scatter_with_output", packed_norm_scatter)
-    monkeypatch.setattr(qwen4, "get_ascend_device_type", lambda: device)
+    monkeypatch.setattr(qwen4, "get_current_hardware_profile", lambda: get_hardware_profile(device))
     monkeypatch.setattr(qwen4.upstream_model, "sp_reduce_scatter", qwen4._qwen4_exp_sp_reduce_scatter)
-    monkeypatch.setattr(sequence_parallel, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(sequence_parallel, "get_tensor_model_parallel_world_size", lambda: tp_size)
     monkeypatch.setattr(
         torch.ops.vllm, "ascend_sp_reduce_scatter_impl", sequence_parallel._ascend_sp_reduce_scatter_impl
     )
@@ -276,7 +282,6 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
         builder = SimpleNamespace(
             pcp_size=2,
             pcp_rank=pcp_rank,
-            head_parallel_size=4,
             _pcp_restore_idx=torch.zeros(8, dtype=torch.long),
             _pcp_restore_mask=torch.zeros(8, dtype=torch.bool),
             _pcp_local_idx=torch.zeros(4, dtype=torch.long),
@@ -284,6 +289,7 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
             _pcp_scatter_idx=torch.zeros(8, dtype=torch.long),
             _pcp_scatter_mask=torch.zeros(8, dtype=torch.bool),
             _pcp_logical_idx=torch.arange(8),
+            _pcp_rank_counts=CpuGpuBuffer(2, dtype=torch.long, device="cpu", pin_memory=False),
         )
         metadata = recurrent_pcp.PCPRecurrentMetadataBuilderMixin._attach_pcp(
             builder,
@@ -293,18 +299,23 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
                 global_batch=SimpleNamespace(num_tokens=tokens),
                 hidden_restore_idx=restore,
                 local_token_indices=indices,
+                padded_gather_idx=torch.cat([torch.nn.functional.pad(o, (0, local_tokens - len(o))) for o in owners]),
+                segments_by_rank=[[SimpleNamespace(rank_local_batch_slice=slice(0, len(o)))] for o in owners],
             ),
         )
         expected_local = torch.zeros(2 * shard_size, 2)
-        expected_local[: indices.numel()] = (4 * (indices.float() + 1))[:, None]
-        for tp_rank in range(2):
+        expected_local[: indices.numel()] = (2 * tp_size * (indices.float() + 1))[:, None]
+        for tp_rank in range(tp_size):
             group_rank = pcp_rank * 2 + tp_rank
             pcp = SimpleNamespace(
                 world_size=2,
                 all_gather=Mock(return_value=gathered),
                 all_reduce=Mock(side_effect=lambda value: value * 2),
+                reduce_scatter=Mock(side_effect=lambda x, dim, rank=pcp_rank: x.chunk(2, dim)[rank] * 2),
             )
-            tp = SimpleNamespace(world_size=2, device_communicator=None)
+            tp = SimpleNamespace(
+                world_size=tp_size, device_communicator=None, all_reduce=Mock(side_effect=lambda x: x * tp_size)
+            )
             local_hidden = gathered[pcp_rank * local_tokens : (pcp_rank + 1) * local_tokens]
             monkeypatch.setattr(qwen4.upstream_model, "sp_all_gather", Mock(return_value=local_hidden))
             monkeypatch.setattr(qwen4, "get_pcp_group", Mock(return_value=pcp))
@@ -328,18 +339,23 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
             communication = Mock()
             communication.attach_mock(pcp.all_gather, "pcp_all_gather")
             communication.attach_mock(pcp.all_reduce, "pcp_all_reduce")
+            communication.attach_mock(pcp.reduce_scatter, "pcp_reduce_scatter")
+            communication.attach_mock(tp.all_reduce, "tp_all_reduce")
             communication.attach_mock(pcp_select, "pcp_select")
             communication.attach_mock(tp_scatter, "decoder_tp_scatter")
             communication.attach_mock(combined_scatter, "combined_reduce_scatter")
             projection = HeadParallelRowLinear.__new__(HeadParallelRowLinear)
             nn.Module.__init__(projection)
             projection.input_is_parallel = projection.return_bias = True
-            projection.reduce_results = projection.skip_bias_add = False
+            projection.reduce_results = not hc_sp
+            projection.skip_bias_add = False
             projection.bias = None
             projection.tp_rank = tp_rank * 2 + pcp_rank
             projection.pcp_group = pcp
             projection.tp_group = tp
-            projection.head_parallel_group = SimpleNamespace(world_size=4, reduce_scatter=combined_scatter)
+            projection.head_parallel_group = (
+                SimpleNamespace(world_size=4, reduce_scatter=combined_scatter) if hc_sp else pcp
+            )
             projection.quant_method = SimpleNamespace(apply=lambda _layer, value, _bias: value)
 
             attention = _GDNForwardWrapper()
@@ -350,8 +366,8 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
             attention.out_proj = projection
             decoder = SimpleNamespace(
                 ple=None,
-                use_hc_sequence_parallel=True,
-                use_sequence_parallel=True,
+                use_hc_sequence_parallel=hc_sp,
+                use_sequence_parallel=hc_sp,
                 layer_type="linear_attention",
                 linear_attn=attention,
                 attn_hyper_connection=SimpleNamespace(mix=lambda value: (value, value, None)),
@@ -362,7 +378,7 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
             with override_forward_context(context):
                 _, output, _ = qwen4.upstream_model.Qwen4ExpDecoderLayer.forward(
                     decoder,
-                    torch.zeros(shard_size, 8),
+                    torch.zeros(shard_size, 8) if hc_sp else local_hidden,
                     None,
                     None,
                     torch.arange(local_tokens),
@@ -371,8 +387,14 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
                     ngram_context=None,
                 )
 
-            torch.testing.assert_close(output, expected_local[tp_rank * shard_size : (tp_rank + 1) * shard_size])
-            if local_tokens == 3:
+            expected = expected_local.chunk(2)[tp_rank] if hc_sp else expected_local[:local_tokens]
+            torch.testing.assert_close(output, expected)
+            if not hc_sp:
+                expected_calls = ["pcp_all_gather", "pcp_reduce_scatter"]
+                if tp_size > 1:
+                    expected_calls.append("tp_all_reduce")
+                    assert tp.all_reduce.call_args.args[0].shape == output.shape
+            elif local_tokens == 3:
                 expected_calls = ["pcp_all_gather", "pcp_all_reduce", "pcp_select", "decoder_tp_scatter"]
             else:
                 expected_calls = ["pcp_all_gather", "combined_reduce_scatter"]

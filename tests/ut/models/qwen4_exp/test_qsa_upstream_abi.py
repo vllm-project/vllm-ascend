@@ -1059,7 +1059,9 @@ def test_target_topk_sharing_respects_parallel_modes(
         lora_config=object(),  # Isolate Top-K lifetime from projection fusion.
         parallel_config=parallel_config,
         cache_config=SimpleNamespace(cache_dtype="auto", kv_cache_dtype_skip_layers=[]),
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(linear_num_key_heads=4, linear_num_value_heads=4)),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(layer_types=[], linear_num_key_heads=4, linear_num_value_heads=4)
+        ),
     )
 
     def init_attention(self, *, vllm_config, **kwargs):

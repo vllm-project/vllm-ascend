@@ -80,30 +80,46 @@ def test_c4_skip_layer_bypasses_checkpoint_requirements():
     assert resolve_qsa_indexer_format(None, prefix, main_format=fmt, cache_config=cache) is QSAIndexerFormat.BF16
 
 
-def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1, dcp_size=1, compress_ratio=4):
+def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1, dcp_size=1, pcp_size=None, compress_ratio=4):
     prefix = "model.mtp.layers.48.self_attn" if draft else "model.layers.0.self_attn"
-    mxfp = "MXFP4" if cache_dtype == "mxfp4" else "MXFP8"
+    format_name = {"mxfp4": "MXFP4", "int8_c8": "INT8"}.get(cache_dtype, "MXFP8")
+    index_type = "FP8" if format_name == "MXFP8" else format_name
     quant = SimpleNamespace(
         quant_description={
-            f"{prefix}.quant_type": f"QK_{mxfp}_DYNAMIC_V_{mxfp}_PER_CHANNEL",
-            f"{prefix}.indexer.quant_type": "QK_MXFP4_DYNAMIC" if cache_dtype == "mxfp4" else "QK_FP8_DYNAMIC",
+            f"{prefix}.quant_type": f"QK_{format_name}_DYNAMIC_V_{format_name}_PER_CHANNEL",
+            f"{prefix}.indexer.quant_type": f"QK_{index_type}_DYNAMIC",
         }
     )
+    if cache_dtype == "int8_c8":
+        cache_dtype = "auto"
+        monkeypatch.setattr(qsa, "get_tensor_model_parallel_world_size", lambda: 1)
+        monkeypatch.setattr(qsa, "get_tensor_model_parallel_rank", lambda: 0)
     config = SimpleNamespace(
         cache_config=SimpleNamespace(
             cache_dtype=cache_dtype, block_size=256, kv_cache_dtype_skip_layers=["48"] if draft else []
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=dcp_size, decode_context_parallel_size=dcp_size),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=pcp_size or dcp_size, decode_context_parallel_size=dcp_size
+        ),
         model_config=SimpleNamespace(dtype=torch.bfloat16),
+        compilation_config=SimpleNamespace(static_forward_context={}),
     )
 
     def init_indexer(self, **kwargs):
         torch.nn.Module.__init__(self)
         self.index_head_dim = 128
+        self.index_n_heads = 4
         self.compress_ratio = compress_ratio
-        self.raw_key_cache = SimpleNamespace()
-        self.compressed_key_cache = SimpleNamespace(dtype=torch.bfloat16, head_size=128)
+        args = dict(
+            vllm_config=config,
+            cache_config=config.cache_config,
+            dtype=torch.bfloat16,
+            head_size=128,
+            compress_ratio=compress_ratio,
+        )
+        self.raw_key_cache = qsa.QSARawKeyCache(**args, prefix="raw", cache_rope_positions=False)
+        self.compressed_key_cache = qsa.qsa_indexer.QSACompressedKeyCache(**args, prefix="compressed")
 
     def init_attention(self, *, prefix, quant_config, **kwargs):
         torch.nn.Module.__init__(self)
@@ -143,9 +159,16 @@ def test_oscar_checkpoint_rotations():
     torch.testing.assert_close(vr, v)
 
 
-@pytest.mark.parametrize("cache_dtype", ["mxfp4", "mxfp8"])
-def test_dcp_rejects_separate_mx_scale_caches(monkeypatch, cache_dtype):
-    with pytest.raises(NotImplementedError, match=f"separate {cache_dtype.upper()} K/V scale caches"):
+@pytest.mark.parametrize(
+    "cache_dtype,expected",
+    [
+        ("mxfp4", "separate MXFP4 K/V scale caches"),
+        ("mxfp8", "separate MXFP8 K/V scale caches"),
+        ("int8_c8", "INT8 C8 scale caches"),
+    ],
+)
+def test_dcp_rejects_separate_scale_caches(monkeypatch, cache_dtype, expected):
+    with pytest.raises(NotImplementedError, match=expected):
         _make_qsa(monkeypatch, cache_dtype=cache_dtype, dcp_size=4)
 
 
@@ -587,22 +610,30 @@ def test_sparse_union_marks_all_candidate_slots(monkeypatch, width):
     assert layout.current_destinations.tolist() == [512, 513]
 
 
-def test_idle_c8_attention_initializes_output_without_quantizing(monkeypatch):
+@pytest.mark.parametrize("kv_format", [QSAKVCacheFormat.MXFP8_C8, QSAKVCacheFormat.INT8_C8])
+def test_idle_c8_attention_initializes_output_without_quantizing(monkeypatch, kv_format):
+    from vllm_ascend.models.qwen4_exp import gbsa as qsa_gbsa
+
+    is_int8 = kv_format is QSAKVCacheFormat.INT8_C8
     layer = SimpleNamespace(
-        qsa_kv_format=QSAKVCacheFormat.MXFP8_C8,
+        qsa_kv_format=kv_format,
         indexer=SimpleNamespace(token_topk=32, compress_ratio=4),
         topk_indices_buffer=torch.zeros(2, 11, dtype=torch.int32),
+        fa_v=SimpleNamespace(scale=torch.ones(1, 256)),
+        c8_p_scale=torch.ones(2),
     )
     metadata = SimpleNamespace(num_actual_tokens=2, qsa_request_plan=None, qsa_idle_eager=True)
-    impl = qsa.AscendQSAImpl(2, 256, 0.0625, 1, "mxfp8")
+    impl = qsa.AscendQSAImpl(2, 256, 0.0625, 1, "auto" if is_int8 else "mxfp8")
     quantize = Mock(side_effect=AssertionError("idle attention must not quantize dummy inputs"))
     monkeypatch.setattr(qsa.torch_npu, "npu_dynamic_mx_quant", quantize)
-    cache = torch.empty(1, 128, 1, 256, dtype=torch.float8_e4m3fn)
+    monkeypatch.setattr(qsa_gbsa, "quantize_qsa_query", quantize)
+    cache = torch.empty(1, 128, 1, 256, dtype=torch.int8 if is_int8 else torch.float8_e4m3fn)
+    caches = (cache, cache, torch.ones(1, 1, 128, 1)) if is_int8 else (cache, cache)
     output = torch.full((4, 2, 256), float("nan"))
     result = impl._dispatch_qsa(
         layer,
         torch.empty(2, 2, 256),
-        (cache, cache),
+        caches,
         metadata,
         output,
         torch.zeros(2, dtype=torch.int32),
@@ -612,6 +643,40 @@ def test_idle_c8_attention_initializes_output_without_quantizing(monkeypatch):
     assert result is output
     assert torch.equal(output, torch.zeros_like(output))
     quantize.assert_not_called()
+
+
+@pytest.mark.parametrize("role", [None, "kv_producer"], ids=["colocated", "producer"])
+def test_int8_c8_pcp_prefill_uses_local_queries_and_global_slots(monkeypatch, role):
+    from tests.ut.attention.utils import BatchSpec, create_common_attn_metadata
+    from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+
+    layer, config = _make_qsa(monkeypatch, cache_dtype="int8_c8", pcp_size=2)
+    cache = layer.indexer.compressed_key_cache
+    assert (cache.dtype, cache.head_size) == (torch.int8, 132)
+    config.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role=role) if role else None
+    builder = qsa.AscendQSAMetadataBuilder(layer.get_kv_cache_spec(config), ["main"], config, torch.device("cpu"))
+    common = create_common_attn_metadata(BatchSpec([512], [512]), qsa.GBSA_PAGE_SIZE, torch.device("cpu"))
+    common.is_prefilling = torch.tensor([True])
+    common.graph_pad_size = -1
+    common.seq_lens_cpu_upper_bound = torch.tensor([512])
+    slots = torch.arange(1024)
+    common.pcp_cache_group_idx = 0
+    common.pcp_context = AscendPCPAttentionContext(
+        global_batch=SimpleNamespace(num_tokens=1024),
+        global_block_tables=(common.block_table_tensor,),
+        global_slot_mappings=slots.unsqueeze(0),
+        hidden_restore_idx=torch.arange(1024),
+        local_token_indices=torch.arange(512),
+    )
+    meta = builder.build(0, common)
+    assert meta.num_actual_tokens == 512
+    torch.testing.assert_close(meta.slot_mapping, slots)
+    if role == "kv_producer":
+        assert meta.qsa_request_plan.union_batches[0].query_starts == (0, 512)
+    else:
+        assert meta.qsa_request_plan is None
+        assert getattr(meta, "c8_prefill_kv_length", None) is None
+        assert getattr(meta, "qsa_request_cu_q", None) is None
 
 
 @pytest.mark.parametrize("hnd", [False, True])

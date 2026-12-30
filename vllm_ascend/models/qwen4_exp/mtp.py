@@ -186,7 +186,11 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
             self._prefill_rows = rows
 
     def _forward_prefill_rows(
-        self, hidden_states: torch.Tensor, positions: torch.Tensor, rows: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        rows: torch.Tensor,
+        valid_rows: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Keep full cache inputs, then run the rest of the single draft layer on request tails."""
         logger.info_once("Qwen4 MTP prefill is running QSA and MoE on request tails.", scope="process")
@@ -217,10 +221,13 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
             multi, sample = packed.split((multi.shape[-1], self.hidden_size), dim=-1)
         # The speculator gathers these outputs with the original packed row indices.
         n = hidden_states.shape[0]
-        return (
-            sample.new_zeros((n, self.hidden_size)).index_copy_(0, rows, sample),
-            multi.new_zeros(hidden_states.shape).index_copy_(0, rows, multi),
-        )
+        sample_out = sample.new_zeros((n, self.hidden_size))
+        multi_out = multi.new_zeros(hidden_states.shape)
+        if valid_rows > 0:
+            valid = rows[:valid_rows]
+            sample_out.index_copy_(0, valid, sample[:valid_rows])
+            multi_out.index_copy_(0, valid, multi[:valid_rows])
+        return sample_out, multi_out
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))
@@ -271,9 +278,10 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
             and spec_step_idx == 0
             and intermediate_tensors is None
         ):
-            rows = layer.self_attn.mtp_prefill_rows(self._prefill_rows, hidden_states.shape[0])
-            if rows is not None:
-                return self._forward_prefill_rows(hidden_states, positions, rows)
+            prefill_rows = layer.self_attn.mtp_prefill_rows(self._prefill_rows, hidden_states.shape[0])
+            if prefill_rows is not None:
+                rows, valid_rows = prefill_rows
+                return self._forward_prefill_rows(hidden_states, positions, rows, valid_rows)
         # Match the upstream transport contract: the drafter boundary is
         # full-token, and HC SP owns the local shard independently of MoE SP.
         if self.use_hc_sequence_parallel:

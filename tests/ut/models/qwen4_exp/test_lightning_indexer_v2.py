@@ -87,8 +87,7 @@ def _inputs():
     )
 
 
-@pytest.mark.parametrize("rows", [6, 10])
-@pytest.mark.parametrize("joint", [False, True])
+@pytest.mark.parametrize(("rows", "joint"), [(6, "none"), (10, "direct"), (10, "mapped")])
 def test_union_only_reuses_groups(selector, rows, joint):
     module, bindings, packing, _ = selector
     inputs = _inputs()
@@ -106,22 +105,29 @@ def test_union_only_reuses_groups(selector, rows, joint):
     bindings.lightning_indexer_v2.side_effect = None
     bindings.lightning_indexer_v2.return_value = (groups, None)
 
-    if joint:
-        key, value = (torch.empty(rows, 256, dtype=torch.bfloat16) for _ in range(2))
+    source_row_map = None
+    if joint != "none":
+        source_rows = rows + 2 if joint == "mapped" else rows
+        key, value = (torch.empty(source_rows, 256, dtype=torch.bfloat16) for _ in range(2))
         key_cache, value_cache = (torch.empty(1, 128, 1, 256, dtype=torch.bfloat16) for _ in range(2))
         slots = torch.arange(rows)
+        if joint == "mapped":
+            source_row_map = torch.arange(source_rows - 1, 1, -1, dtype=torch.int64)
         inputs.update(
             main_key=key,
             main_value=value,
             main_key_cache=key_cache,
             main_value_cache=value_cache,
             main_slot_mapping=slots,
+            main_source_row_map=source_row_map,
         )
 
     result = module.qsa_select_paged_tokens_lightning_v2(**inputs, union_only=True)
 
-    if joint:
-        packing.qsa_store_kv_rows.assert_called_once_with(key_cache, value_cache, slots, key, value)
+    if joint != "none":
+        packing.qsa_store_kv_rows.assert_called_once_with(
+            key_cache, value_cache, slots, key, value, source_row_map=source_row_map
+        )
     else:
         packing.qsa_store_kv_rows.assert_not_called()
 

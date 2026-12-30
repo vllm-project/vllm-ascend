@@ -1116,7 +1116,6 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             not fused
             and not packed
             and packed_rows is None
-            and source_row_map is None
             and self._fused_norm_rope_eligible(raw_rows, positions, compressed_cache)
         ):
             # Keep main's existing fusion when the optional cache extension is absent.
@@ -1127,6 +1126,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 rotary_cache=rotary_cache,
                 compressed_cache=compressed_cache,
                 norm_eps=self.k_layernorm.variance_epsilon,
+                **compression_kwargs,
             )
             fused = True
         if not fused:
@@ -1572,6 +1572,13 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 return output[:num_tokens]
             return result
 
+        if (kv_format.is_mx or kv_format is QSAKVCacheFormat.INT8_C8) and getattr(
+            attn_metadata, "qsa_idle_eager", False
+        ):
+            # Idle ranks need the downstream MoE collectives, but consume no
+            # attention result. Never specialize a reusable graph to dummy data.
+            output.zero_()
+            return output
         if kv_format is QSAKVCacheFormat.INT8_C8:
             if len(kv_cache) != 3:
                 raise ValueError("QSA INT8 C8 cache requires K, V and K scales")
@@ -1597,11 +1604,6 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         query = query[:num_tokens]
         metadata: dict[str, Any] = {}
         if kv_format.is_mx:
-            # Idle ranks need the downstream MoE collectives, but consume no
-            # attention result. Never specialize a reusable graph to dummy data.
-            if getattr(attn_metadata, "qsa_idle_eager", False):
-                output.zero_()
-                return output
             if kv_format is QSAKVCacheFormat.MXFP4_C4:
                 query, q_scale = quantize_qsa_mxfp4(query)
             else:
@@ -1705,6 +1707,38 @@ def _resolve_union_config(
     if gbsa_metadata_config is None:
         return None
     return candidate_slots, gbsa_metadata_config
+
+
+def _build_pcp_mtp_prefill_rows(pcp_context: "AscendPCPAttentionContext") -> tuple[tuple[int, ...], int] | None:
+    """Resolve rank-local request-tail row indices for eager PCP MTP prefill."""
+    segments_by_rank = pcp_context.segments_by_rank
+    local_padded = pcp_context.local_num_tokens
+    if segments_by_rank is None or local_padded is None or local_padded <= 0:
+        return None
+    batch = pcp_context.global_batch
+    global_reqs = int(batch.num_reqs)
+    global_tokens = int(batch.num_tokens)
+    if not (0 < global_reqs < global_tokens) or not bool(batch.is_prefilling_np[:global_reqs].all()):
+        return None
+    pcp_group = get_pcp_group()
+    if len(segments_by_rank) != pcp_group.world_size:
+        return None
+    ends = batch.query_start_loc_np
+    tails_by_rank: list[tuple[int, ...]] = []
+    total_tails = 0
+    for segs in segments_by_rank:
+        if not any(seg.num_tokens > 0 for seg in segs):
+            return None
+        rank_tails = tuple(
+            seg.rank_local_batch_slice.stop - 1
+            for seg in segs
+            if seg.num_tokens > 0 and seg.global_batch_slice.stop == int(ends[seg.global_batch_req_idx + 1])
+        )
+        total_tails += len(rank_tails)
+        tails_by_rank.append(rank_tails)
+    if total_tails != global_reqs:
+        return None
+    return tails_by_rank[pcp_group.rank_in_group], int(local_padded)
 
 
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
@@ -1921,11 +1955,11 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             batch = pcp_context.global_batch
             num_write_tokens = batch.num_tokens_after_padding if full_pcp_graph else batch.num_tokens
             metadata.slot_mapping = pcp_context.global_slot_mappings[group].narrow(0, 0, num_write_tokens)
-        elif isinstance(self.kv_cache_spec, QSAMXSpec):
+        elif self.uses_quantized_cache():
             # The projection and slot buffer may have different amounts of graph padding.
             # PCP above uses the global write count instead of the rank-local query count.
             if metadata.slot_mapping.numel() < metadata.num_actual_tokens:
-                raise ValueError("QSA MX slot mapping is shorter than the live token count")
+                raise ValueError("QSA quantized slot mapping is shorter than the live token count")
             metadata.slot_mapping = metadata.slot_mapping[: metadata.num_actual_tokens]
         if use_dcp:
             metadata.qsa_dcp_batches = qsa_gather_batches(
@@ -1972,8 +2006,13 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         has_prefill = any(phase_flags)
         # Reject mixed verification batches: their last accepted row can precede
         # the end of the scheduled suffix. Never use padded request capacity.
-        if has_prefill and not full_graph_mode and all(phase_flags):
-            metadata.mtp_prefill_reqs = common_attn_metadata.num_reqs
+        if not full_graph_mode:
+            if pcp_context is not None:
+                mtp_rows = _build_pcp_mtp_prefill_rows(pcp_context)
+                if mtp_rows is not None and all(phase_flags):
+                    metadata.mtp_pcp_prefill_rows = mtp_rows
+            elif has_prefill and all(phase_flags):
+                metadata.mtp_prefill_reqs = common_attn_metadata.num_reqs
         metadata.qsa_qli_decode = not has_prefill
         quantized = self.uses_quantized_cache()
         if has_prefill and (not quantized or self.uses_prefill_union()):
@@ -2020,7 +2059,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                     metadata.qsa_single_seq_len_bound = total_bound
                 if fits_dense_page_budget(n, metadata.num_actual_tokens, total_bound):
                     metadata.qsa_dense_page_layouts = {}
-        else:
+        elif pcp_context is None:
             if has_prefill and isinstance(self.kv_cache_spec, QSAInt8C8Spec) and metadata.block_table.shape[0] == 1:
                 single_plan = build_qsa_request_plan(
                     common_attn_metadata.query_start_loc_cpu,
@@ -2038,7 +2077,6 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             if (
                 getattr(metadata, "c8_prefill_kv_length", None) is None
                 and not full_graph_mode
-                and pcp_context is None
                 and getattr(common_attn_metadata, "graph_pad_size", -1) < 0
             ):
                 n = common_attn_metadata.num_reqs
@@ -2440,6 +2478,7 @@ class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
                 _token_to_req_indices_cache=None,
             )
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        metadata.pcp_full_graph = full_pcp_graph
         write_common = common_attn_metadata
         write = metadata
         if context is not None and (full_pcp_graph or context.local_token_indices is not None):
@@ -2586,12 +2625,12 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             raise NotImplementedError(
                 f"QSA DCP gather does not support the separate {effective_cache_dtype.upper()} K/V scale caches"
             )
+        if use_dcp and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
+            raise NotImplementedError("QSA DCP gather does not support INT8 C8 scale caches")
         if hisparse and use_pcp:
             raise NotImplementedError("QSA HiSparse requires PCP=1")
         if hisparse and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
             raise NotImplementedError("QSA HiSparse requires BF16 KV and does not support INT8 C8")
-        if use_pcp and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
-            raise NotImplementedError("Qwen4Exp QSA INT8 C8 requires prefill context parallel size 1")
 
         construction_config = copy(vllm_config) if kv_format.is_mx or use_pcp else vllm_config
         if use_pcp:
@@ -3056,25 +3095,37 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             and self.vllm_config.attention_config.hisparse_config is None
             and parallel.tensor_parallel_size in (1, 2)
             and parallel.data_parallel_size == 1
-            and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+            and parallel.prefill_context_parallel_size >= 1
+            and parallel.decode_context_parallel_size == 1
             and layer_kv_format(self) in (QSAKVCacheFormat.INT8_C8, QSAKVCacheFormat.BF16)
         )
 
-    def mtp_prefill_rows(self, rows: torch.Tensor, num_tokens: int) -> torch.Tensor | None:
+    def mtp_prefill_rows(self, rows: torch.Tensor, num_tokens: int) -> tuple[torch.Tensor, int] | None:
         if self.indexer.skip_topk or not is_forward_context_available():
             return None
         ctx = get_forward_context()
         if ctx.cudagraph_runtime_mode != CUDAGraphMode.NONE or not isinstance(ctx.attn_metadata, dict):
             return None
         main = ctx.attn_metadata.get(self.layer_name)
-        if main is None:
+        if main is None or torch.npu.is_current_stream_capturing():
             return None
+        pcp_rows = getattr(main, "mtp_pcp_prefill_rows", None)
+        if pcp_rows is not None:
+            local_tails, padded_tokens = pcp_rows
+            if num_tokens != padded_tokens or main.num_actual_tokens <= 0 or main.block_table.shape[0] <= 0:
+                return None
+            exec_rows = (
+                torch.tensor(local_tails, dtype=torch.long, device=rows.device)
+                if local_tails
+                else torch.zeros(1, dtype=torch.long, device=rows.device)
+            )
+            return exec_rows, len(local_tails)
         n = getattr(main, "mtp_prefill_reqs", 0)
         if not (0 < n < num_tokens and n <= rows.shape[0] and main.num_actual_tokens == num_tokens):
             return None
-        if main.block_table.shape[0] != n or torch.npu.is_current_stream_capturing():
+        if main.block_table.shape[0] != n:
             return None
-        return rows[:n].long()
+        return rows[:n].long(), n
 
     def forward_mtp_prefill(
         self, positions: torch.Tensor, hidden_states: torch.Tensor, rows: torch.Tensor
@@ -3237,7 +3288,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         union_only = (
             select_rows is None  # MTP scatters packed indices back to the selected rows.
             and plan is not None
-            and pcp_context is None
             and not self.is_mtp_qsa
             and num_tokens > 0
             and plan.covered_rows == num_tokens
@@ -3253,6 +3303,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             if projected_index_query is None or projected_index_key is None:
                 projected_index_query, projected_index_key = self.indexer.project_qk(hidden_states, positions)
             self.indexer._update_and_compress(projected_index_key, positions, side_metadata, compressed)
+            req_rows = compressed.token_to_req.index_select(0, select_rows).long()
             # Rebuild the read-only view after the full cache update. replace()
             # drops precomputed schedules and Union plans for the original rows.
             side_metadata = replace(
@@ -3264,14 +3315,21 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 num_prefill_tokens=0,
                 max_query_len=1,
                 decode_query_len=1,
+                block_table=compressed.block_table.index_select(0, req_rows),
+                seq_lens=compressed.seq_lens.index_select(0, req_rows),
                 query_start_loc=torch.arange(out_rows + 1, device=query.device, dtype=compressed.query_start_loc.dtype),
-                token_to_req=compressed.token_to_req.index_select(0, select_rows),
+                token_to_req=torch.arange(out_rows, device=query.device, dtype=compressed.token_to_req.dtype),
                 logical_positions=compressed.logical_positions.index_select(0, select_rows),
                 visible_blocks=compressed.visible_blocks.index_select(0, select_rows),
             )
             selected = self.indexer._select(projected_index_query.index_select(0, select_rows), side_metadata, selected)
             query = query.index_select(0, select_rows)
-            main_metadata = replace(main_metadata, num_actual_tokens=out_rows, max_query_len=1)
+            main_metadata = replace(
+                main_metadata,
+                num_actual_tokens=out_rows,
+                max_query_len=1,
+                block_table=main_metadata.block_table.index_select(0, req_rows),
+            )
         elif use_dcp:
             selected, dcp_topk = self.indexer.prepare_topk(
                 hidden_states,

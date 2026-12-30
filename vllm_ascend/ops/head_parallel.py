@@ -138,9 +138,22 @@ class HeadParallelRowLinear(RowParallelLinear):
         self.tp_rank = _head_parallel_rank(self.tp_group, self.pcp_group)
         self.update_param_tp_status()
         self.head_parallel_group = head_parallel_group
+        if head_parallel_group is not None:
+            self._validate_scatter_group(head_parallel_group)
+
+    def _validate_scatter_group(self, group: GroupCoordinator) -> None:
+        expected_size = (
+            self.pcp_group.world_size if self.reduce_results else self.tp_group.world_size * self.pcp_group.world_size
+        )
+        if group.world_size != expected_size:
+            expected_kind = "PCP" if self.reduce_results else "combined TP x PCP"
+            raise ValueError(
+                f"HeadParallelRowLinear(reduce_results={self.reduce_results}) requires "
+                f"a {expected_kind} scatter group of size {expected_size}, got {group.world_size}"
+            )
 
     def can_reduce_scatter_rows(self, num_rows: int) -> bool:
-        """Whether the combined TP x PCP group can split this row extent."""
+        """Whether the configured scatter group (PCP or TP x PCP) can split this row extent."""
         group = self.head_parallel_group
         return group is not None and num_rows % group.world_size == 0
 
@@ -156,6 +169,7 @@ class HeadParallelRowLinear(RowParallelLinear):
             group = self.head_parallel_group
             if group is None:
                 raise ValueError("Head-parallel reduce-scatter requires a configured group")
+            self._validate_scatter_group(group)
             if scatter_idx is not None:
                 if scatter_mask is None:
                     raise ValueError("Head-parallel reduce-scatter requires a validity mask")
@@ -164,15 +178,18 @@ class HeadParallelRowLinear(RowParallelLinear):
                 if not self.can_reduce_scatter_rows(scatter_idx.numel()):
                     raise ValueError(
                         "Head-parallel reduce-scatter token count must be divisible "
-                        f"by the combined group size: {scatter_idx.numel()} vs {group.world_size}"
+                        f"by the scatter group size: {scatter_idx.numel()} vs {group.world_size}"
                     )
                 output = pcp_index_mask(output, scatter_idx, scatter_mask)
             elif not self.can_reduce_scatter_rows(output.shape[0]):
                 raise ValueError(
                     "Pre-scattered head-parallel token count must be divisible "
-                    f"by the combined group size: {output.shape[0]} vs {group.world_size}"
+                    f"by the scatter group size: {output.shape[0]} vs {group.world_size}"
                 )
-            return group.reduce_scatter(output, dim=0)
+            output = group.reduce_scatter(output, dim=0)
+            if self.reduce_results and self.tp_group.world_size > 1:
+                output = self.tp_group.all_reduce(output)
+            return output
 
         # The decoder can defer TP reduction to sequence-parallel reduce-scatter.
         # It does not reduce over PCP, so always combine those shards here.

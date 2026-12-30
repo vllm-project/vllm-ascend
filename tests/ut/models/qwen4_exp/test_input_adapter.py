@@ -6,11 +6,16 @@ import sys
 from functools import partial
 from types import ModuleType, SimpleNamespace
 from typing import Any, TypedDict
+from unittest.mock import Mock
 
 import pytest
 import torch
 
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.qwen4_exp import input_adapter, model_state
+from vllm_ascend.models.qwen4_exp import lightning_indexer as li
+from vllm_ascend.models.qwen4_exp.c8_formats import QSAIndexerFormat
 
 
 class _MetadataCalls(TypedDict):
@@ -38,6 +43,9 @@ def _load_adapter(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "cann_ops_transformer", ModuleType("cann_ops_transformer"))
     monkeypatch.setattr(torch.ops.cann_ops_transformer, "lightning_indexer_metadata", lightning_metadata, raising=False)
+    monkeypatch.setattr(
+        torch.ops.cann_ops_transformer, "quant_lightning_indexer_metadata", lightning_metadata, raising=False
+    )
     monkeypatch.setattr(input_adapter, "generic_block_sparse_attention_metadata", gbsa_metadata)
     return partial(input_adapter.Qwen4ExpPreparedInputAdapter, max_num_tokens=16), calls
 
@@ -606,8 +614,6 @@ def test_prepare_gbsa_skips_empty_local_rank(monkeypatch):
 
 
 def test_lightning_metadata_does_not_alias_between_cache_formats(monkeypatch):
-    from vllm_ascend.models.qwen4_exp.c8_formats import QSAIndexerFormat
-
     adapter_cls, calls = _load_adapter(monkeypatch)
     quant_meta = []
 
@@ -620,7 +626,7 @@ def test_lightning_metadata_does_not_alias_between_cache_formats(monkeypatch):
     )
     layer = AscendQwen4ExpQSAAttention()
     adapter = adapter_cls([layer])
-    monkeypatch.setattr(input_adapter, "request_batched_decode_width", lambda metadata, rows: rows)
+    monkeypatch.setattr(input_adapter, "request_batched_qli_max_seqlen_q", lambda metadata, rows: rows)
     metadata = SimpleNamespace(
         seq_lens=torch.tensor([9]),
         query_start_loc=torch.tensor([0, 2]),
@@ -643,6 +649,50 @@ def test_lightning_metadata_does_not_alias_between_cache_formats(monkeypatch):
     assert calls["li"] == 1
     assert [kwargs["quant_mode"] for kwargs in quant_meta] == [1, 5, 2]
     assert len({buffer.data_ptr() for buffer in buffers}) == len(buffers)
+
+
+def test_int8_pcp_qli_reuses_prepared_schedule_on_idle_graph_rank(monkeypatch):
+    adapter_cls, calls = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    layer.indexer.qsa_indexer_format = QSAIndexerFormat.INT8_DYNAMIC
+    adapter = adapter_cls([layer])
+    monkeypatch.setattr(li, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
+    monkeypatch.setattr(li, "prepare_qli_query", lambda q: (q.to(torch.int8), torch.ones(4, 4), torch.ones(4, 4)))
+    monkeypatch.setattr(li, "pack_qsa_group_indices_npu", Mock())
+    select = Mock(return_value=(torch.zeros(4, 1, 512, dtype=torch.int32), None))
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "quant_lightning_indexer", select, raising=False)
+
+    starts = torch.tensor([0, 2, 4], dtype=torch.int32)
+    meta = SimpleNamespace(
+        pcp_context=SimpleNamespace(local_token_indices=torch.arange(4)),
+        num_actual_tokens=4,
+        seq_lens=torch.tensor([16, 16], dtype=torch.int32),
+        query_start_loc=starts,
+        token_to_req=torch.tensor([0, 0, 1, 1]),
+        logical_positions=torch.tensor([14, 15, 14, 15]),
+        block_table=torch.zeros(2, 1, dtype=torch.int32),
+        qsa_cu_seqlens_q=starts.clone(),
+        qsa_compressed_lengths=torch.tensor([4, 4], dtype=torch.int32),
+        qsa_residual_lengths=torch.zeros(2, dtype=torch.int32),
+    )
+    query = torch.zeros(4, 4, 128, dtype=torch.bfloat16)
+    cache = torch.zeros(2, 32, 1, 132, dtype=torch.int8)
+    for full_graph, live_rows in ((False, 4), (True, 4), (True, 0)):
+        meta.pcp_full_graph = full_graph
+        meta.qsa_num_live_tokens = live_rows
+        meta.max_query_len = live_rows // 2
+        meta.qsa_cu_seqlens_q.clamp_max_(live_rows)
+        adapter._prepare_lightning(layer, meta, full_graph=full_graph, prepared_this_step={})
+        assert len(adapter._metadata_buffers) == int(full_graph)
+        li.qsa_select_paged_tokens_lightning_v2(query, cache, meta, 2048, 4)
+        kwargs = select.call_args.kwargs
+        assert (kwargs["mask_mode"], kwargs["max_seqlen_q"]) == (3, 2)
+        assert kwargs["cu_seqlens_q"].data_ptr() == meta.qsa_cu_seqlens_q.data_ptr()
+        assert kwargs["metadata"] is meta.qsa_c8_lightning_v2_metadata
+        assert kwargs["metadata"][2].item() == live_rows
+    assert calls["li"] == select.call_count == 3
+    live, idle = select.call_args_list[-2:]
+    assert live.kwargs["metadata"].data_ptr() == idle.kwargs["metadata"].data_ptr()
 
 
 def test_shared_lightning_schedule_cache_hit_skips_derived_tensor_ops(monkeypatch):

@@ -266,7 +266,7 @@ def qsa_gbsa_attention(
             req_idx = torch.where(req_idx < 0, req_idx + seq_lens.shape[0], req_idx)
             mask = ((logical_positions >= 0) & (kv_lengths[req_idx] > 0)).view(-1, 1, 1)
         else:
-            mask = (kv_lengths > 0).view(-1, 1, 1)
+            mask = ((logical_positions >= 0) & (kv_lengths > 0)).view(-1, 1, 1)
         if gate_out is not None and output.device.type == "npu":
             qsa_masked_sigmoid_mul_out(
                 result, gate_out, mask, full_output if full_output is not None else output, result.shape[0]
@@ -299,9 +299,6 @@ def qsa_int8_c8_attention(
     full_output: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Resolve prepared/draft query boundaries and execute A2/A3 INT8 GBSA (`quant_mode=7`)."""
-    if attn_metadata is not None and getattr(attn_metadata, "qsa_idle_eager", False):
-        (full_output if full_output is not None else output).zero_()
-        return output
     num_tokens = query.shape[0]
     reuse_selection = bool(layer is not None and getattr(getattr(layer, "indexer", None), "skip_topk", False))
     saved_row_lengths = (

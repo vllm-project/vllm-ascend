@@ -27,7 +27,7 @@ def _build_embedding(monkeypatch, group):
         model_config=SimpleNamespace(hf_text_config=text),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
     )
-    monkeypatch.setattr(model, "get_ascend_device_type", lambda: None)
+    monkeypatch.setattr(model, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False))
     monkeypatch.setattr(head_parallel, "get_head_parallel_size", lambda _: 2)
     monkeypatch.setattr(model.upstream_model, "is_hc_sequence_parallel_enabled", lambda _: False)
     monkeypatch.setattr(model.upstream_model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True))

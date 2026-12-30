@@ -59,14 +59,12 @@ def test_recoverssm_pcp_builder_allocates_buffers_without_mutating_runner_config
     assert builder.pcp_rank == (1 if pcp_size > 1 else 0)
     assert builder._pcp_restore_idx.numel() == 16 * pcp_size
     assert builder._pcp_local_idx.numel() == 16
-    assert builder.head_parallel_size == 2 * pcp_size
 
 
 def test_recoverssm_pcp_build_attaches_permutations_and_padding_masks():
     builder = object.__new__(AscendKimiKDARecoverSSMMetadataBuilder)
     builder.pcp_size = 2
     builder.pcp_rank = 0
-    builder.head_parallel_size = 4
     builder._pcp_scatter_idx = torch.zeros(8, dtype=torch.long)
     builder._pcp_scatter_mask = torch.zeros(8, dtype=torch.bool)
     builder._pcp_logical_idx = torch.arange(8, dtype=torch.long)
@@ -79,6 +77,8 @@ def test_recoverssm_pcp_build_attaches_permutations_and_padding_masks():
         hidden_restore_idx=torch.tensor([0, 2, 1]),
         local_token_indices=torch.tensor([0, 2]),
         global_batch=SimpleNamespace(num_tokens=3),
+        padded_gather_idx=None,
+        segments_by_rank=None,
     )
     common = SimpleNamespace(pcp_context=context)
     metadata = SimpleNamespace(pcp_context=context)
@@ -126,6 +126,8 @@ def test_recoverssm_real_builder_propagates_pcp_context(for_capture):
         hidden_restore_idx=torch.tensor([0, 2, 1, 3]),
         local_token_indices=None if for_capture else torch.tensor([1, 3]),
         global_batch=SimpleNamespace(num_tokens=4),
+        padded_gather_idx=None,
+        segments_by_rank=None,
     )
     common.pcp_context = context
 

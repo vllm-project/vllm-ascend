@@ -1,0 +1,19 @@
+pr: 28557
+entries:
+  - category: feature
+    text: >-
+      Qwen3.8-Flash-Next now supports prefill context parallelism with INT8 C8
+      sparse-attention KV caches and a dynamic INT8 indexer on Ascend A2 and A3.
+      Set --prefill-context-parallel-size above 1 and keep
+      --decode-context-parallel-size at 1.
+    model: Qwen3.8-Flash-Next
+    hardware: [A2, A3]
+  - category: performance
+    text: >-
+      Qwen3.8-Flash-Next now batches sparse indexing across prefill segments
+      and reduces linear-attention outputs directly to each rank's token shard.
+      In a disaggregated Ascend A3 run with 65,536 input and 128 output tokens
+      at concurrency 8, switching prefill from TP2/PP4/PCP1 to TP1/PP4/PCP2
+      increased input throughput by 5.2% and reduced mean time to first token by 5.1%.
+    model: Qwen3.8-Flash-Next
+    hardware: [A3]

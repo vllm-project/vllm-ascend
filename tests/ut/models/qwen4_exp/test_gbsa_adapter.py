@@ -25,6 +25,32 @@ def gbsa_ops(monkeypatch):
     return metadata, attention
 
 
+def test_int8_gbsa_masks_padding_even_with_positive_kv_length(monkeypatch, gbsa_ops):
+    _, attention = gbsa_ops
+    query = torch.ones(2, 2, 256, dtype=torch.bfloat16)
+    cache = torch.zeros(1, 128, 1, 256, dtype=torch.int8)
+    attention.side_effect = None
+    attention.return_value = (query, None)
+    monkeypatch.setattr(gbsa, "quantize_qsa_query", lambda q: (q.to(torch.int8), torch.ones(q.shape[:2])))
+    output = gbsa.qsa_gbsa_attention(
+        query,
+        cache,
+        cache,
+        torch.zeros(2, 4, dtype=torch.int32),
+        torch.zeros(2, 1, dtype=torch.int32),
+        torch.arange(2),
+        torch.tensor([7, -1]),
+        torch.tensor([8, 8], dtype=torch.int32),
+        torch.empty_like(query),
+        prepared_metadata=torch.empty(0),
+        k_scale=torch.ones(1, 1, 128),
+        v_scale=torch.ones(1, 256),
+        p_scale=torch.ones(1),
+    )
+    torch.testing.assert_close(output[0], query[0])
+    assert not output[1].any()
+
+
 def _make_qsa_kernel_page_cache(
     backing: torch.Tensor,
     *,

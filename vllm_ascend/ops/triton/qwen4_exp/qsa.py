@@ -1499,8 +1499,9 @@ def qsa_store_kv_rows(
     slot_mapping: torch.Tensor,
     key_rows: torch.Tensor,
     value_rows: torch.Tensor,
+    source_row_map: torch.Tensor | None = None,
 ) -> None:
-    """Store main QSA key and value rows in one launch."""
+    """Store main QSA key and value rows in one launch, optionally remapping source rows."""
     if key_rows.ndim == 3:
         if key_rows.shape[1] != 1 or value_rows.shape[1] != 1:
             raise ValueError("QSA combined K/V store requires one local KV head")
@@ -1517,16 +1518,23 @@ def qsa_store_kv_rows(
     slots = slot_mapping.reshape(-1)
     if slots.stride(0) != 1:
         raise ValueError("QSA cache stores require contiguous flattened slot mappings")
-    num_updates = min(slots.shape[0], key_rows.shape[0], value_rows.shape[0])
+    source_rows = key_rows.shape[0]
+    source_row_map, num_updates = _prepare_qsa_store_source_row_map(
+        source_row_map,
+        logical_rows=slots.shape[0],
+        source_rows=source_rows,
+        device=key_rows.device,
+    )
     if num_updates == 0:
         return
+    source_row_map_arg = slots[:num_updates] if source_row_map is None else source_row_map
     _store_qsa_key_position_rows_kernel[(num_updates,)](
         key_cache,
         value_cache,
         slots[:num_updates],
-        key_rows[:num_updates],
-        value_rows[:num_updates],
-        slots[:num_updates],
+        key_rows,
+        value_rows,
+        source_row_map_arg,
         key_cache.stride(0),
         key_cache.stride(1),
         key_cache.stride(3),
@@ -1538,13 +1546,13 @@ def qsa_store_kv_rows(
         value_rows.stride(0),
         value_rows.stride(1),
         num_updates,
-        num_updates,
+        source_rows,
         key_cache.shape[0],
         PAGE_SIZE=key_cache.shape[1],
         KEY_WIDTH=key_cache.shape[3],
         POSITION_WIDTH=value_cache.shape[3],
         BLOCK_D=triton.next_power_of_2(key_cache.shape[3]),
-        USE_SOURCE_ROW_MAP=False,
+        USE_SOURCE_ROW_MAP=source_row_map is not None,
         POSITION_OFFSET=0,
         num_warps=4,
     )
