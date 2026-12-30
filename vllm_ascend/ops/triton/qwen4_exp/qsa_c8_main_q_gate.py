@@ -67,8 +67,6 @@ def _rmsnorm_neox_mrope(
         "pos_stride_axis",
         "rotary_rows",
         "rotary_stride",
-        "s_in_row",
-        "s_gate_row",
     )
 )
 def _qsa_main_q_gate_kernel(
@@ -86,17 +84,13 @@ def _qsa_main_q_gate_kernel(
     rotary_rows,
     rotary_stride,
     s_in_row,
-    s_gate_row,
     NUM_Q_HEADS: tl.constexpr,
     Q_CHUNK_HEADS: tl.constexpr,
-    INPUT_ROW_SIZE: tl.constexpr,
     MAIN_EPS: tl.constexpr,
     SINGLE_POS_AXIS: tl.constexpr,
     WRITE_BF16_QKV: tl.constexpr,
     FUSE_MAIN_Q: tl.constexpr,
     SCALE_MIN: tl.constexpr,
-    ROW_CONTIG: tl.constexpr = True,
-    GATE_CONTIG: tl.constexpr = True,
     HEAD_SIZE: tl.constexpr = QSA_MAIN_HEAD_DIM,
     ROPE_DIM: tl.constexpr = QSA_ROPE_DIM,
     QUANT_MAX: tl.constexpr = QSA_QUANT_MAX,
@@ -120,12 +114,6 @@ def _qsa_main_q_gate_kernel(
     qg_offs = tl.arange(0, 2 * Q_CHUNK_SIZE)
     q_offs = tl.arange(0, Q_CHUNK_SIZE)
     qh_offs = tl.arange(0, Q_CHUNK_HEADS)
-    in_stride = s_in_row
-    if ROW_CONTIG:
-        in_stride = INPUT_ROW_SIZE
-    gate_stride = s_gate_row
-    if GATE_CONTIG:
-        gate_stride = Q_SIZE
 
     q_end = t_end
     if not WRITE_BF16_QKV:
@@ -142,8 +130,8 @@ def _qsa_main_q_gate_kernel(
             p0, p1, p2, cos_sin_ptr, rotary_rows, rotary_stride, HALF_ROPE, SINGLE_POS_AXIS
         )
         ch, sh = c1d.reshape(1, HALF_ROPE), s1d.reshape(1, HALF_ROPE)
-        in_row = in_qkv_ptr + tid * in_stride
-        gate_row = out_gate_ptr + tid * gate_stride
+        in_row = in_qkv_ptr + tid * s_in_row
+        gate_row = out_gate_ptr + tid * Q_SIZE
         for qc in range(NUM_Q_CHUNKS):
             qg = tl.load(in_row + qc * (2 * Q_CHUNK_SIZE) + qg_offs).reshape(Q_CHUNK_HEADS, 2 * HEAD_SIZE)
             in_gate = extract_slice(qg, offsets=(0, HEAD_SIZE), sizes=(Q_CHUNK_HEADS, HEAD_SIZE), strides=(1, 1))
@@ -167,8 +155,8 @@ def _qsa_main_q_gate_kernel(
     if not WRITE_BF16_QKV:
         for tok in range(tl.maximum(t_start, num_live), t_end):
             tid = tok + zero64
-            in_row = in_qkv_ptr + tid * in_stride
-            gate_row = out_gate_ptr + tid * gate_stride
+            in_row = in_qkv_ptr + tid * s_in_row
+            gate_row = out_gate_ptr + tid * Q_SIZE
             for qc in range(NUM_Q_CHUNKS):
                 qg = tl.load(in_row + qc * (2 * Q_CHUNK_SIZE) + qg_offs).reshape(Q_CHUNK_HEADS, 2 * HEAD_SIZE)
                 in_gate = extract_slice(qg, offsets=(0, HEAD_SIZE), sizes=(Q_CHUNK_HEADS, HEAD_SIZE), strides=(1, 1))
@@ -194,7 +182,6 @@ def launch_qsa_main_q_gate(
     core_num: int,
 ) -> None:
     """Launch ``_qsa_main_q_gate_kernel`` for main Q RMSNorm+MRoPE (+ INT8 C8 quant) and BF16 Gate split."""
-    q_size = num_q_heads * QSA_MAIN_HEAD_DIM
     _qsa_main_q_gate_kernel[(min(core_num, max(total_rows, 1)),)](
         projection,
         q_weight,
@@ -210,17 +197,13 @@ def launch_qsa_main_q_gate(
         cos_sin.shape[0],
         cos_sin.stride(0),
         projection.stride(0),
-        out_gate.stride(0),
         NUM_Q_HEADS=num_q_heads,
         Q_CHUNK_HEADS=pick_q_chunk_heads(num_q_heads, fuse_main_c8_query=fuse_main_c8_query),
-        INPUT_ROW_SIZE=projection.shape[1],
         MAIN_EPS=main_eps,
         SINGLE_POS_AXIS=pos_stride_axis == 0,
         WRITE_BF16_QKV=write_bf16_qkv,
         FUSE_MAIN_Q=fuse_main_c8_query,
         SCALE_MIN=INT8_C8_SCALE_MIN,
-        ROW_CONTIG=projection.stride(0) == projection.shape[1],
-        GATE_CONTIG=out_gate.stride(0) == q_size,
         num_warps=1,
     )
 

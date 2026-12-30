@@ -30,8 +30,9 @@ def store_qsa_c8_kv_rows(
     updates = min(slots_flat.shape[0], keys.shape[0])
     if not updates:
         return
-    k_src = keys if keys.stride(-1) == 1 else keys.contiguous()
-    v_src = values if values.stride(-1) == 1 else values.contiguous()
+    dim = keys.shape[2]
+    k_src = keys if keys.stride(1) == dim and keys.stride(2) == 1 else keys.contiguous()
+    v_src = values if values.stride(1) == dim and values.stride(2) == 1 else values.contiguous()
     launch_qsa_main_kv_c8(k_src, v_src, kc_view, vc_view, ks_view, v_scale_flat, slots_flat, updates, updates)
 
 

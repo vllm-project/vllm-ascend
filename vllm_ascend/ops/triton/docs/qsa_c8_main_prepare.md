@@ -33,7 +33,7 @@
 | `positions` | Input | Token position IDs (`[T]` 1D or `[1/3, T]` 3D MRoPE) | `int32` / `int64` | 1D / 2D |
 | `cos_sin` | Input | Precomputed NeoX rotary `[cos, sin]` cache `[max_pos, 64]` | `bf16` | 2D |
 | `q_weight`, `k_weight` | Input | Zero-centered main Q/K RMSNorm weight vectors `[256]` | `bf16` | 1D (contiguous or strided) |
-| `gate_output` | Output (in-place) | Caller-allocated BF16 output gate buffer `[total_rows, num_q_heads * 256]` | `bf16` | ND (`stride(-1) == 1`) |
+| `gate_output` | Output (in-place) | Caller-allocated contiguous BF16 output gate buffer `[total_rows, num_q_heads * 256]` | `bf16` | Contiguous ND |
 | `num_live_tokens` | Attribute | Active non-padded token prefix (`0 < num_live_tokens <= total_rows`) | `int` | Scalar |
 | `num_q_heads`, `num_kv_heads` | Attribute | Local query and KV head counts per TP rank | `int` | Scalar |
 | `head_size`, `rope_dim` | Attribute | Main head dimension (`256`) and rotary width (`64`) | `int` | Scalar |
@@ -50,7 +50,7 @@
 
 - Requires `head_size == 256`, `rope_dim == 64`, `0 < num_live_tokens <= total_rows`, positive `num_q_heads` and `num_kv_heads` (including non-power-of-two `num_q_heads = 12`), and `write_bf16_qkv or fuse_main_c8_query`.
 - When `main_key_cache` is provided, `validate_qsa_c8_kv_cache_and_scales` enforces matching 4D `INT8` paged `K`/`V` caches (`128`-token `LBNHC`/`LBHNC`, inner stride `1`), `FP32` `main_key_scale_cache` `[num_blocks, num_kv_heads, page_size]` (or `[..., 1]`), `FP32` `main_v_scale` `[num_kv_heads, 256]` on the same device, and `main_slot_mapping.numel() >= num_live_tokens`; violating any contract raises `ValueError`.
-- Dynamic token counts (`total_rows`, `num_live`, `num_store_rows`), capacities (`main_cap`, `rotary_rows`), and runtime strides (`pos_stride_axis`, `rotary_stride`, `s_in_row`, `s_k_row`, `s_v_row`, `s_k_head`, `s_v_head`, `s_slot`, `s_gate_row`, `s_kc_*`, `s_vc_*`, `s_ks_*`) are marked `do_not_specialize=(...)`.
+- Dynamic token counts (`total_rows`, `num_live`, `num_store_rows`), capacities (`main_cap`, `rotary_rows`), and outer page/head strides (`pos_stride_axis`, `rotary_stride`, `s_kc_p`, `s_kc_h`, `s_vc_p`, `s_vc_h`, `s_ks_p`, `s_ks_h`) are marked `do_not_specialize=(...)`.
 - Upstream override registration: N/A (Ascend ModelSlim INT8 C8 QSA model-layer operator).
 
 ## Origin and Differences
