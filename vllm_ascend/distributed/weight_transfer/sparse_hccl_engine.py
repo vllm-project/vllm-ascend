@@ -65,16 +65,19 @@ def _validate_checkpoint_weight_loader_view(layer: torch.nn.Module) -> None:
 
 @contextmanager
 def _checkpoint_weight_loader_view(layer: torch.nn.Module) -> Iterator[None]:
-    """Expose [expert, output, input] views over Ascend's transposed storage.
+    """Expose [expert, output, input] views for checkpoint-coordinate updates.
 
     Restore inference views even if loading fails; written values are not rolled back.
     """
     _validate_checkpoint_weight_loader_view(layer)
     parameters = [layer.w13_weight, layer.w2_weight]
     originals = [parameter.data for parameter in parameters]
+    w13, w2 = originals
     try:
-        for parameter, original in zip(parameters, originals):
-            parameter.data = original.transpose(1, 2)
+        # A5 BF16 MegaMoE keeps W13 [E, 2I, H] and W2 [E, H, I] in checkpoint order.
+        if w13.shape[1:] != (2 * w2.shape[2], w2.shape[1]):
+            for parameter, original in zip(parameters, originals):
+                parameter.data = original.transpose(1, 2)
         yield
     finally:
         for parameter, original in zip(parameters, originals):
@@ -137,8 +140,6 @@ class SparseHCCLWeightTransferEngine(SparseNCCLWeightTransferEngine):
                     raise NotImplementedError("Sparse HCCL requires ND model weights (weight_nz_mode=0)")
 
     def update_weights(self, update_info: dict[str, Any]) -> None:
-        # NOTE: Ascend transposes MoE weights for inference; temporarily expose the checkpoint loader layout
-        # so upstream loading updates the existing storage correctly, then restore the inference views.
         with checkpoint_loader_views(self.model):
             # WARNING: The upstream receiver passes int32 indices to the checkpoint loader, whose bounds check
             # can reject valid indices for tensors with 2**31 elements. Pending an upstream bounds-check fix.
