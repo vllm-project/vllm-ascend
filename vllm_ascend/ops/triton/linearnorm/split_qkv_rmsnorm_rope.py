@@ -77,8 +77,11 @@ def split_qkv_rmsnorm_rope_kernel(
 
     for iter in tl.range(iter_num_per_vec):
         pos_offset = iter * batch_size_per_iter_per_vec
+        # Inactive rows still index the cos/sin table before the masked output stores.
         x = tl.load(
-            positions_gm_ptr + pos_indices + pos_offset, mask=(pos_indices + pos_offset) < input_batch_offset_end
+            positions_gm_ptr + pos_indices + pos_offset,
+            mask=(pos_indices + pos_offset) < input_batch_offset_end,
+            other=0,
         )
         mmask = (mblk_idx + pos_offset) < input_batch_offset_end
         mask = (mmask[:, None]) & (nmask[None, :])

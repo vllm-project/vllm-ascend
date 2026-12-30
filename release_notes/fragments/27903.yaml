@@ -1,0 +1,7 @@
+pr: 27903
+entries:
+  - category: performance
+    text: >-
+      On one Ascend 910B2, BF16 Qwen3-0.6B returned the first token
+      21–22% sooner in two runs with a single 4,096-token prompt and
+      synchronous scheduling. Decode latency varied with CPU scheduling.
