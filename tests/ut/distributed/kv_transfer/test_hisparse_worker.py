@@ -159,6 +159,22 @@ def test_finish_previous_step_orders_local_wait_before_shared_broadcast(monkeypa
     assert calls == expected
 
 
+def test_mirror_invalidates_only_resolve_slots_and_rechecks_late_binding():
+    from vllm_ascend.hisparse.worker import _resolve_slot_invalidator
+
+    core = Mock()
+    invalidate = _resolve_slot_invalidator(core)
+    fused = NS(cache_ops=NS(fused=object()))
+    legacy = NS(cache_ops=NS(fused=None))
+    draft = NS(cache_ops=None)
+    slots, requests = torch.tensor([3, 7]), torch.tensor([0, 1])
+    invalidate([fused, legacy, draft], slots, requests)
+    core.assert_called_once_with([legacy, draft], slots, requests)
+    draft.cache_ops = fused.cache_ops
+    invalidate([fused, draft], slots, requests)
+    assert core.call_count == 1
+
+
 def test_worker_extends_core_dma_setup(monkeypatch):
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as core_worker
 

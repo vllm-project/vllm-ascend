@@ -154,6 +154,8 @@ def test_core_pool_plan_selects_memfabric_allocator(
     from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager
     from vllm_ascend.platform import NPUPlatform
 
+    # The default HiSparse decode; tests/ut/hisparse/test_fused_ops_gate.py covers the fused one.
+    monkeypatch.setattr("vllm_ascend.hisparse.fused_ops.fused_ops_enabled", lambda config=None: False)
     use_private_memfabric = connector in ("ascendstore_memfabric", "standalone_memfabric") and not shared
     pd_memfabric = connector in ("pd_memfabric", "pd_init_error")
     if connector in ("standalone", "standalone_memfabric"):
