@@ -154,7 +154,7 @@ def test_dspark_prefill_propose_stores_context_kv(monkeypatch):
     spec.draft_kv_cache_group_id, spec.draft_kv_cache_group_ids = 0, []
     spec.use_dcp, spec.attn_architecture = True, "MLA"
     spec._precompute_context_kv = MagicMock()
-    spec._prepare_draft_dcp_metadata_inputs = MagicMock()  # type: ignore[method-assign]
+    spec._prepare_draft_dcp_metadata_inputs = MagicMock()
     lengths = torch.tensor([4], dtype=torch.int32)
     batch = SimpleNamespace(
         num_reqs=1, num_tokens=4, is_prefilling_np=lengths.numpy() > 0, seq_lens_cpu_upper_bound=lengths

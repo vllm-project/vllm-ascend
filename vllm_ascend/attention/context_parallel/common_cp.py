@@ -10,7 +10,7 @@ import vllm_ascend.ops.triton.dcp.dcp_a2a  # noqa: F401
 from vllm_ascend.utils import enable_sfa, vllm_version_is
 
 if not vllm_version_is("0.36.0"):
-    from vllm.config import ParallelGroup  # type: ignore[import-not-found]
+    from vllm.config import ParallelGroup
 
 
 def get_cp_max_num_reqs(vllm_config: Any) -> int:

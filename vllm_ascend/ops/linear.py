@@ -68,7 +68,7 @@ if TYPE_CHECKING:
     from vllm.config import ParallelGroup
 
 if not vllm_version_is("0.36.0"):
-    from vllm.distributed import get_tp_group_override  # type: ignore[import-not-found]
+    from vllm.distributed import get_tp_group_override
 
 
 def unquantized_gemm(
