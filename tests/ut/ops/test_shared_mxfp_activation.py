@@ -79,6 +79,19 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.namespace: dict[str, Any] = {
             "torch": self.torch,
             "torch_npu": SimpleNamespace(npu_swiglu_mx_quant=self.fused_block),
+            "DeviceOperator": SimpleNamespace(
+                has_swiglu_group_quant=lambda: hasattr(self.torch.ops._C_ascend, "npu_swiglu_group_quant"),
+                swiglu_group_quant=lambda x, *, group_index=None, clamp_value=0.0, quant_mode=2, dst_type=None: (
+                    self.torch.ops._C_ascend.npu_swiglu_group_quant(
+                        x,
+                        topk_weight=None,
+                        group_index=group_index,
+                        dst_type=dst_type,
+                        quant_mode=quant_mode,
+                        clamp_value=clamp_value,
+                    )
+                ),
+            ),
             "QuantType": self.quant,
             "Enum": Enum,
             "auto": auto,
@@ -455,6 +468,25 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.assertEqual(qmm.call_args.kwargs["pertoken_scale"], "scale")
         self.assertEqual(qmm.call_args.kwargs["output_dtype"], "bf16")
         self.assertEqual(qmm.call_args.kwargs["group_sizes"], [1, 1, 32])
+
+    def test_delivered_swiglu_group_quant_enables_fusion_without_custom_op(self):
+        delivered = Mock(return_value=(self.quantized, "delivered_scale", None))
+        del self.torch.ops._C_ascend.npu_swiglu_group_quant
+        self.namespace["DeviceOperator"] = SimpleNamespace(
+            has_swiglu_group_quant=lambda: True,
+            swiglu_group_quant=delivered,
+        )
+        self.assertEqual(self.run_mlp(), 7)
+        delivered.assert_called_once_with(
+            self.gate_up,
+            group_index=None,
+            dst_type="fp8",
+            quant_mode=2,
+            clamp_value=0.0,
+        )
+        self.executor.layer.down_proj.assert_called_once_with(
+            self.prepared_cls(self.quantized, "delivered_scale", "bf16")
+        )
 
 
 if __name__ == "__main__":

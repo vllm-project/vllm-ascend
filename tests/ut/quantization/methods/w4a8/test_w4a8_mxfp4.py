@@ -643,3 +643,41 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
             shared_experts_input=None,
         )
         mock_comm.fused_experts.assert_called_once()
+
+    def test_delivered_swiglu_group_quant_dispatch(self):
+        from types import SimpleNamespace
+
+        from vllm_ascend.quantization.methods.w4a8 import w4a8_mxfp4
+
+        gmm_out = torch.zeros((2, 16), dtype=torch.bfloat16)
+        quant_out = torch.zeros((2, 8), dtype=torch.uint8)
+        scale_out = torch.arange(4, dtype=torch.uint8).reshape(2, 2)
+        method = w4a8_mxfp4.AscendW4A8MXFPDynamicFusedMoEMethod.__new__(w4a8_mxfp4.AscendW4A8MXFPDynamicFusedMoEMethod)
+        method.group_size = 32
+        method._quant_hidden_states = lambda h, _s: (h, None)  # type: ignore[method-assign]
+        method._get_mlp_weights = lambda _layer: ([None], [None], None, None)  # type: ignore[method-assign]
+        mlp_input = SimpleNamespace(
+            hidden_states=torch.zeros((2, 16), dtype=torch.bfloat16),
+            dynamic_scale=None,
+            layer=object(),
+            activation=w4a8_mxfp4.MoEActivation.SILU,
+            group_list=torch.tensor([2], dtype=torch.int64),
+            group_list_type=0,
+            swiglu_limit=0.0,
+        )
+
+        with (
+            patch.object(
+                w4a8_mxfp4.DeviceOperator, "swiglu_group_quant", return_value=(quant_out, scale_out, None)
+            ) as swiglu_op,
+            patch.object(w4a8_mxfp4, "dispose_tensor"),
+            patch.object(w4a8_mxfp4.torch_npu, "npu_grouped_matmul", return_value=[gmm_out], create=True),
+            patch.object(w4a8_mxfp4.torch_npu, "float8_e8m0fnu", torch.uint8, create=True),
+            patch.object(w4a8_mxfp4.torch_npu, "float4_e2m1fn_x2", torch.uint8, create=True),
+        ):
+            out, scale = method.apply_gmm1_act_quant(mlp_input)
+
+        self.assertIs(out, quant_out)
+        self.assertEqual(tuple(scale.shape), (2, 1, 2))
+        swiglu_op.assert_called_once()
+        self.assertEqual(swiglu_op.call_args.kwargs["clamp_value"], 0.0)
