@@ -1085,6 +1085,12 @@ class AscendConfig:
                 raise ValueError("expert_pool_config requires a MoE target model")
             if vc.speculative_config is None or (vc.speculative_config.num_speculative_tokens or 0) <= 0:
                 raise ValueError("expert_pool_config requires speculative decoding")
+            if vc.cache_config.enable_prefix_caching:
+                logger.warning_once(
+                    "With expert_pool_config enabled, prefix caching may reuse KV states from speculative "
+                    "verification that differ from those computed by a fresh prefill of the same prefix. "
+                    "This can change generated outputs. Use --no-enable-prefix-caching to avoid this reuse."
+                )
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
         if isinstance(shared_config, SharedEngramConfig) and shared_config.backend in ("a2", "a5"):

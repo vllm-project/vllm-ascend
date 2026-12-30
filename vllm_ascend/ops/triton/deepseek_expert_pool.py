@@ -9,12 +9,11 @@ from collections.abc import Callable
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.model_executor.expert_pool import CONTRIBUTOR, RESTRICTED
+from vllm_ascend.model_executor.expert_pool import UNRESTRICTED as UNRESTRICTED
+
 # Keep the original DeepSeek default for offload and existing pool callers.
 TOP_K = 6
-
-UNRESTRICTED = 0
-CONTRIBUTOR = 1
-RESTRICTED = 2
 
 
 @triton.jit

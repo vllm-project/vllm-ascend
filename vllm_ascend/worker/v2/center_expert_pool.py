@@ -6,44 +6,32 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import numpy as np
-import numpy.typing as npt
 import torch
 from vllm.logger import logger
+
+from vllm_ascend.model_executor import expert_pool
+from vllm_ascend.model_executor.expert_pool import CONTRIBUTOR, RESTRICTED, UNRESTRICTED
 
 if TYPE_CHECKING:
     from vllm_ascend.ascend_config import AscendConfig
     from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
     from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
-UNRESTRICTED = 0
-CONTRIBUTOR = 1
-RESTRICTED = 2
-
 
 def build_roles(batch, protected_positions: int, verify_width: int, padded_rows: int):
-    """Use actual verification tails; prefill and padding never contribute."""
-    if not 0 <= batch.num_tokens <= padded_rows:
-        raise ValueError("Invalid padded token count for expert pooling")
-    roles: npt.NDArray[np.int32] = np.full(padded_rows, UNRESTRICTED, dtype=np.int32)
     counts = batch.num_draft_tokens_per_req
-    for i in range(batch.num_reqs):
-        begin, end = map(int, batch.query_start_loc_np[i : i + 2])
-        if not 0 <= begin <= end <= batch.num_tokens:
-            raise ValueError("Invalid request bounds for expert pooling")
-        if batch.is_prefilling_np[i]:
-            continue
-        drafts = 0 if counts is None else int(counts[i])
-        if not 0 <= drafts < verify_width:
-            raise ValueError("Draft count exceeds the configured verification width")
-        if drafts == 0:
-            continue
-        start = end - drafts - 1
-        if start < begin:
-            raise ValueError("Verification extends before the scheduled request")
-        split = min(start + protected_positions, end)
-        roles[start:split] = CONTRIBUTOR
-        roles[split:end] = RESTRICTED
-    return roles
+    if counts is not None and len(counts) < batch.num_reqs:
+        raise ValueError("Missing per-request draft counts for expert pooling")
+    return expert_pool.build_roles(
+        query_start_loc=batch.query_start_loc_np,
+        draft_counts=None if counts is None else counts[: batch.num_reqs],
+        is_prefilling=batch.is_prefilling_np,
+        padded_rows=padded_rows,
+        protected_positions=protected_positions,
+        include_single_decode=False,
+        num_tokens=batch.num_tokens,
+        verify_width=verify_width,
+    )
 
 
 class CenterExpertPool:
@@ -166,8 +154,7 @@ class CenterExpertPool:
         if experts not in self.triton_scratch:
             device = self.roles.device
             self.triton_scratch[experts] = (
-                torch.empty((self.local_capacity, experts), dtype=torch.float32, device=device),
-                torch.empty(experts, dtype=torch.int32, device=device),
+                *expert_pool.allocate_workspace(self.local_capacity, experts, device),
                 torch.zeros(experts, dtype=torch.float32, device=device),
             )
         return True
@@ -238,10 +225,7 @@ class CenterExpertPool:
                 self.clear()
                 return
             self.active = bool(np.any(values == RESTRICTED))
-            source = torch.from_numpy(values)
-            if self.roles.device.type == "npu":
-                source = source.pin_memory()
-            self.roles[:capacity].copy_(source, non_blocking=True)
+            expert_pool.copy_roles(self.roles, values)
         if self.native_only_token_range is not None and self.active:
             # Exclude native-only rows before slicing so they never vote on any rank.
             lo, hi = self.native_only_token_range

@@ -921,6 +921,26 @@ class TestAscendConfig(TestBase):
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_resident_expert_pool_prefix_caching_warning(self, mock_fix):
+        for pooling, caching in ((True, True), (True, False), (False, True)):
+            with self.subTest(pooling=pooling, caching=caching):
+                vc = VllmConfig()
+                vc.model_config.is_moe = True
+                vc.speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=3)
+                vc.cache_config.enable_prefix_caching = caching
+                if pooling:
+                    vc.additional_config = {"expert_pool_config": {"protected_positions": 1, "suffix_experts": 1}}
+                with patch("vllm_ascend.ascend_config.logger.warning_once") as warning:
+                    config = init_ascend_config(vc)
+                messages = [call.args[0] for call in warning.call_args_list if "expert_pool_config" in call.args[0]]
+                self.assertEqual(len(messages), int(pooling and caching))
+                if messages:
+                    self.assertIn("--no-enable-prefix-caching", messages[0])
+                self.assertEqual(vc.cache_config.enable_prefix_caching, caching)
+                self.assertEqual(config.expert_pool_config is not None, pooling)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_resident_expert_pool_validation(self, mock_fix):
         for protected, suffix, is_moe, drafts, offload, error in (
             (None, 1, True, 3, False, "protected_positions"),

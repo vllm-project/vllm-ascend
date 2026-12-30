@@ -178,6 +178,12 @@ stay on the NPUs. It can speed up speculative decoding by reducing the number
 of distinct experts used across verification rows. **Pooling can change generated
 text and accuracy.** Omit `expert_pool_config` or set it to `null` to keep native routing.
 
+During verification, a later draft can affect the expert choices of an earlier
+unprotected token even if the later draft is rejected. If prefix caching reuses
+the accepted token's KV states, outputs may differ from a fresh prefill of the
+same prefix. Enabling both features triggers a startup warning and leaves your
+cache setting unchanged. Use `--no-enable-prefix-caching` to avoid this reuse.
+
 Set both fields to enable pooling. For example, P1E1 protects the anchor and
 lets each later position contribute one candidate.
 

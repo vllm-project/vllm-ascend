@@ -53,18 +53,25 @@ def test_roles_respect_request_boundaries(pool_module, bounds, drafts, prefillin
     assert roles.tolist() == expected
 
 
-@pytest.mark.parametrize("bounds,drafts,padded", [([0, 4], [5], 8), ([0, 9], [8], 16), ([0, 8], [7], 4)])
+@pytest.mark.parametrize(
+    "bounds,drafts,padded", [([0, 4], [5], 8), ([0, 9], [8], 16), ([0, 8], [7], 4), ([0, 4, 8], [3], 8)]
+)
 def test_rejects_invalid_verification_metadata(pool_module, bounds, drafts, padded):
     with pytest.raises(ValueError):
         pool_module.build_roles(batch(bounds, drafts), 1, 8, padded)
 
 
 def test_graph_roles_refresh_at_same_device_address(pool_module):
-    pool = pool_module.CenterExpertPool("cpu", 24, 8, 8, protected_positions=1, suffix_experts=1)
+    pool = pool_module.CenterExpertPool("cpu", 24, 8, 8, protected_positions=2, suffix_experts=1)
     address = pool.roles.data_ptr()
     pool.prepare(batch([0, 8, 16], [7, 7]))
     assert pool.active
-    assert pool.roles[:16].tolist() == [1] + [2] * 7 + [1] + [2] * 7
+    assert pool.roles[:16].tolist() == ([1, 1] + [2] * 6) * 2
+    # Graph replay still reads the buffer when the entire verification tail is protected.
+    pool.prepare(batch([0, 2], [1], padded=8))
+    assert not pool.active
+    assert pool.roles.data_ptr() == address
+    assert pool.roles[:16].tolist() == [1, 1] + [0] * 14
     pool.prepare(batch([0, 1], None, padded=8))
     assert not pool.active
     assert pool.roles.data_ptr() == address
