@@ -32,8 +32,9 @@ they are not wired into any CI lane.
 The `main2main` label authorizes auto-merge for any author or fork.
 The step checks that the label is still present and that the PR is open,
 ready for review, targeting `main`, and at the tested commit.
-Set the repository secret `AUTO_MERGE_TOKEN` to a token with permission to
-enable auto-merge. The step skips the request when the secret is unset.
+The step reuses the repository's `PAT_TOKEN` so a merge can trigger downstream
+push workflows. The token must have permission to enable auto-merge.
+If the secret is unset, the step skips the request.
 
 Each retry rechecks the live PR before requesting auto-merge again. The step
 retries twice after 1s and 2s, honoring numeric `Retry-After` delays up to 60s.

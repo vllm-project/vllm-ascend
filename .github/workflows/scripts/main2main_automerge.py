@@ -57,7 +57,7 @@ def graphql(query: str, **variables: Any) -> dict[str, Any]:
         os.environ["GITHUB_GRAPHQL_URL"],
         data=json.dumps({"query": query, "variables": variables}).encode(),
         headers={
-            "Authorization": f"Bearer {os.environ['AUTO_MERGE_TOKEN']}",
+            "Authorization": f"Bearer {os.environ['PAT_TOKEN']}",
             "Content-Type": "application/json",
         },
     )

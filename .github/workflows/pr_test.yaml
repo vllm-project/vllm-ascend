@@ -980,12 +980,12 @@ jobs:
         timeout-minutes: 5
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          AUTO_MERGE_TOKEN: ${{ secrets.AUTO_MERGE_TOKEN }}
+          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
         run: |
-          if [[ -z "$AUTO_MERGE_TOKEN" ]]; then
-            echo "::notice::Skipping main2main auto-merge because AUTO_MERGE_TOKEN is unset."
+          if [[ -z "$PAT_TOKEN" ]]; then
+            echo "::notice::Skipping main2main auto-merge because PAT_TOKEN is unset."
             exit 0
           fi
           # Only run code from the trusted workflow revision with the merge token.

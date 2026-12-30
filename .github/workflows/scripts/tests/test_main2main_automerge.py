@@ -50,7 +50,8 @@ def delays(monkeypatch):
 def run(monkeypatch, capsys, delays):
     monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
     monkeypatch.setenv("GITHUB_GRAPHQL_URL", "https://api.github.com/graphql")
-    monkeypatch.setenv("AUTO_MERGE_TOKEN", "merge-token")
+    monkeypatch.setenv("GH_TOKEN", "download-token")
+    monkeypatch.setenv("PAT_TOKEN", "merge-token")
     monkeypatch.setenv("PR_NUMBER", "42")
     monkeypatch.setenv("HEAD_SHA", "abc")
 
