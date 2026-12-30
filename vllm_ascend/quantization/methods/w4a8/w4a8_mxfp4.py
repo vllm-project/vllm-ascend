@@ -18,6 +18,7 @@
 
 from fnmatch import fnmatchcase
 from typing import Any
+from weakref import ref
 
 import torch
 import torch_npu
@@ -185,7 +186,11 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
         self._defer_expert_storage = envs_vllm.VLLM_RELOAD_MODE == "auto" and vllm_config.weight_transfer_config is None
         model_config = getattr(vllm_config, "model_config", None)
-        self._sleep_preserve_parameter_names = getattr(model_config, "sleep_preserve_parameter_names", [])
+        is_draft = getattr(model_config, "runner_type", None) == "draft" and vllm_config.speculative_config is not None
+        self._sleep_prefix = "draft." if is_draft else ""
+        self._sleep_config = vllm_config.speculative_config.target_model_config if is_draft else model_config
+        # Avoid keeping the model alive through its registered MoE runners.
+        self._compilation_config = ref(vllm_config.compilation_config) if self._defer_expert_storage else None
         text = getattr(model_config, "hf_text_config", None)
         # This adapter owns the checkpoint layout used by V4.1 target and DSpark.
         self.deepgemm_packed_weights = (
@@ -348,16 +353,22 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             layer.w2_weight_scale.transpose(1, 2),
         ]
 
-    @staticmethod
-    def validate_preserved_experts(layer: torch.nn.Module, prefix: str, patterns: list[str]) -> None:
-        # The sender omits sleep-preserved parameters, but repacking reads all four tensors.
-        for name in layer._mxfp4_original_shapes:
-            full_name = f"{prefix}.{name}" if prefix else name
-            if any(fnmatchcase(full_name, pattern) for pattern in patterns):
-                raise RuntimeError(
-                    "W4A8 MXFP4 expert reload requires a full update, but "
-                    f"sleep_preserve_parameter_names matches {full_name}."
-                )
+    def _expert_reload_prefixes(self, layer: "AscendRoutedExperts") -> list[str]:
+        prefixes = [layer.layer_name]
+        # Validators run one layer at a time. Deferred Direct must check later
+        # split layers of the same checkpoint before allocating the first layer.
+        ckpt = getattr(layer.w13_weight, "_ckpt", None)
+        config = self._compilation_config() if self._compilation_config is not None else None
+        if ckpt is None or config is None:
+            return prefixes
+        for runner in config.static_forward_context.values():
+            other = getattr(runner, "routed_experts", None)
+            if other is layer or not hasattr(other, "w13_weight_list") or not hasattr(other, "_mxfp4_original_shapes"):
+                continue
+            other_ckpt = getattr(other.w13_weight, "_ckpt", None)
+            if other_ckpt is not None and other_ckpt[0] is ckpt[0]:
+                prefixes.append(other.layer_name)
+        return prefixes
 
     def validate_weight_reload(self, layer: "AscendRoutedExperts") -> None:
         if not hasattr(layer, "w13_weight_list"):
@@ -373,10 +384,17 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                 "Use static EPLB with an expert placement file or disable EPLB."
             )
 
-        # Direct callers of vLLM's reload_weights bypass the worker preflight.
-        patterns = self._sleep_preserve_parameter_names
+        # The sender skips preserved parameters, but repacking reads all four tensors.
+        patterns = getattr(self._sleep_config, "sleep_preserve_parameter_names", ())
         if patterns:
-            self.validate_preserved_experts(layer, f"{layer.layer_name}.routed_experts", patterns)
+            for prefix in self._expert_reload_prefixes(layer):
+                for name in layer._mxfp4_original_shapes:
+                    full_name = f"{self._sleep_prefix}{prefix}.routed_experts.{name}"
+                    if any(fnmatchcase(full_name, pattern) for pattern in patterns):
+                        raise RuntimeError(
+                            "W4A8 MXFP4 expert reload requires a full update, but "
+                            f"sleep_preserve_parameter_names matches {full_name}."
+                        )
 
         if self._defer_expert_storage:
             # Direct checks storage capacity before restoring the checkpoint layout.

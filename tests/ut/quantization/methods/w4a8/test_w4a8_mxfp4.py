@@ -352,24 +352,30 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
     def test_expert_reload_rejects_preserved_weights_before_allocation(self, mock_vllm, mock_empty_cache):
         config = mock_vllm.return_value = create_mock_vllm_config()
         config.weight_transfer_config = None
-        config.model_config.sleep_preserve_parameter_names = []
+        config.compilation_config.static_forward_context = {}
         scheme = AscendW4A8MXFPDynamicFusedMoEMethod()
         scheme.use_expert_weight_list = True
-        layer = self._make_moe_layer()
-        layer.layer_name = "model.layers.0.mlp.experts"
-        layer.moe_config = SimpleNamespace(moe_parallel_config=SimpleNamespace(enable_eplb=False))
-        record_checkpoint_layout(layer)
-        scheme.process_weights_after_loading(layer)
+        layers = nn.ModuleList([self._make_moe_layer(), self._make_moe_layer()])
+        record_checkpoint_layout(layers)
+        for i, layer in enumerate(layers):
+            layer.layer_name = f"model.layers.{i}.mlp.experts"
+            layer.moe_config = SimpleNamespace(moe_parallel_config=SimpleNamespace(enable_eplb=False))
+            config.compilation_config.static_forward_context[layer.layer_name] = SimpleNamespace(routed_experts=layer)
+            scheme.process_weights_after_loading(layer)
 
-        for pattern in ("*.w2_weight_scale", "model.layers.0.mlp.experts.routed_experts.w13_weight"):
-            config.model_config.sleep_preserve_parameter_names[:] = [pattern]
-            with self.assertRaisesRegex(RuntimeError, "sleep_preserve_parameter_names"):
-                scheme.validate_weight_reload(layer)
-            self.assertTrue(all(p.untyped_storage().nbytes() == 0 for p in layer.parameters()))
+        # A match in the last layer must prevent allocation even in the first.
+        names = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+        exact_names = [f"{layers[1].layer_name}.routed_experts.{name}" for name in names]
+        for pattern in ["*.w2_weight_scale", *exact_names]:
+            with self.subTest(pattern=pattern):
+                config.model_config.sleep_preserve_parameter_names = [pattern]
+                with self.assertRaisesRegex(RuntimeError, "sleep_preserve_parameter_names"):
+                    scheme.validate_weight_reload(layers[0])
+                self.assertTrue(all(p.untyped_storage().nbytes() == 0 for p in layers.parameters()))
 
-        config.model_config.sleep_preserve_parameter_names[:] = ["*.shared_experts.w2_weight_scale"]
-        scheme.validate_weight_reload(layer)
-        self.assertGreater(layer.w13_weight.untyped_storage().nbytes(), 0)
+        config.model_config.sleep_preserve_parameter_names = ["*.shared_experts.w2_weight_scale", "draft.*"]
+        scheme.validate_weight_reload(layers[0])
+        self.assertTrue(all(p.untyped_storage().nbytes() > 0 for p in layers[0].parameters()))
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch.npu.empty_cache")
     def test_expert_reload_updates_captured_views(self, mock_empty_cache):
