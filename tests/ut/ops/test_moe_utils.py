@@ -1,3 +1,4 @@
+import sys
 import unittest
 from types import SimpleNamespace
 from typing import ClassVar
@@ -79,6 +80,19 @@ class TestSwigluScaleHelpers(unittest.TestCase):
 
 
 class TestMegaMoeLoading(unittest.TestCase):
+    def setUp(self):
+        prefix = "vllm_ascend.ops.third_party_ops.ops_transformer."
+        for name in list(sys.modules):
+            if name.startswith(prefix):
+                del sys.modules[name]
+        self.addCleanup(
+            lambda: [
+                sys.modules.pop(name, None)
+                for name in list(sys.modules)
+                if name.startswith(prefix)
+            ]
+        )
+
     def test_preloads_current_comm_extension(self):
         ops = SimpleNamespace(get_symm_buffer_for_mega_moe=object(), mega_moe=object())
         comm = SimpleNamespace(comm_context_op_builder=MagicMock())
@@ -86,6 +100,8 @@ class TestMegaMoeLoading(unittest.TestCase):
         def load(name):
             if name == "cann_ops_transformer.ops":
                 return ops
+            if name in ("cann_ops_transformer.ops.mc2", "cann_ops_transformer.ops.mc2.common"):
+                return SimpleNamespace()
             if name == "cann_ops_transformer.ops.mc2.common.comm_context":
                 return comm
             raise AssertionError(name)
@@ -101,6 +117,8 @@ class TestMegaMoeLoading(unittest.TestCase):
         def load(name):
             if name == "cann_ops_transformer.ops":
                 return ops
+            if name in ("cann_ops_transformer.ops.mc2", "cann_ops_transformer.ops.mc2.common"):
+                raise ModuleNotFoundError(name=name)
             if name == "cann_ops_transformer.ops.mc2.common.comm_context":
                 raise ModuleNotFoundError(name=name)
             if name == "cann_ops_transformer.ops.comm_context":

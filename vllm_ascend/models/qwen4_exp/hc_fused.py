@@ -143,7 +143,12 @@ class AscendTextGatedResidual(GatedResidual):
         # Keep the upstream implementation available when the optional CANN
         # extension is absent.  The operator is registered by the import below.
         try:
-            ops_transformer.load_text_gated_residual()
+            from importlib import import_module
+
+            import_module(
+                "vllm_ascend.ops.third_party_ops.ops_transformer.mhc.text_gated_residual.text_gated_residual"
+            )
+            _ = ops_transformer.text_gated_residual
         except (ImportError, AttributeError, OSError, RuntimeError) as exc:
             self._textgr_enabled = False
             logger.warning_once(

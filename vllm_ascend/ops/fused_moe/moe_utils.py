@@ -18,6 +18,7 @@
 import inspect
 from collections.abc import Callable
 from functools import lru_cache
+from importlib import import_module
 from typing import Any
 
 import regex as re
@@ -174,7 +175,7 @@ def load_cann_mega_moe_ops():
     mega_moe = ops_transformer.mega_moe
     # A5's communication extension is lazy-loaded by SymmBuffer. Compile it
     # during initialization, before TorchDynamo / ACL graph capture starts.
-    ops_transformer.ensure_comm_context_loaded()
+    import_module("vllm_ascend.ops.third_party_ops.ops_transformer.mc2.common.comm_context")
     return get_symm_buffer_for_mega_moe, mega_moe
 
 

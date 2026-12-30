@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from types import SimpleNamespace
-from unittest.mock import Mock, patch
+import sys
+from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
@@ -123,9 +124,19 @@ def test_init_agmm_v3_context(rows, expected):
     group = Mock(world_size=4, rank_in_group=1)
     get_comm = group.device_group._get_backend.return_value.get_hccl_comm_name
     get_comm.return_value = "group_name_3"
+    builder = MagicMock()
+    comm_parent = ModuleType("vllm_ascend.ops.third_party_ops.ops_transformer.mc2")
+    comm_parent.__path__ = []
+    comm = SimpleNamespace(CommChannelBuilderManager=builder)
     with (
         patch.object(agmm, "get_tp_group", return_value=group),
-        patch.object(agmm, "CommChannelBuilderManager", create=True) as builder,
+        patch.dict(
+            sys.modules,
+            {
+                comm_parent.__name__: comm_parent,
+                f"{comm_parent.__name__}.common": comm,
+            },
+        ),
     ):
         manager = builder.return_value
         manager.get_hccl_buffer_size.return_value = 2 * 1024**2 + 4 * rows * (6144 + 192)

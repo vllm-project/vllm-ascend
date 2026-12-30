@@ -138,8 +138,9 @@ def init_agmm_v3_context(k: int, min_rows: int) -> int | None:
     group = get_tp_group()
     backend = group.device_group._get_backend(torch.device("npu"))
     hcom = backend.get_hccl_comm_name(group.rank_in_group)
-    comm_channel_builder_manager = ops_transformer.get_comm_channel_builder_manager()
-    builder = comm_channel_builder_manager(hcom)
+    from vllm_ascend.ops.third_party_ops.ops_transformer.mc2.common import CommChannelBuilderManager
+
+    builder = CommChannelBuilderManager(hcom)
     buffer_bytes = builder.get_hccl_buffer_size()
     # K is 64-aligned. Each group of 32 FP8 values adds one E8M0 scale byte.
     row_bytes = group.world_size * (k + k // _MX_GROUP_SIZE)

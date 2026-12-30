@@ -209,7 +209,15 @@ def _can_use_union_attention(
         return False
     # Optional wrappers JIT-load their native backend before graph capture.
     # An unavailable Union extension retains the existing native fallback.
-    return ops_nn.union_sparse_gen_ready() and ops_transformer.generic_block_sparse_attention_ready()
+    try:
+        from importlib import import_module
+
+        import_module(
+            "vllm_ascend.ops.third_party_ops.ops_transformer.attention.generic_block_sparse_attention.generic_block_sparse_attention"
+        )
+    except (ImportError, OSError, RuntimeError, AttributeError):
+        return False
+    return ops_nn.union_sparse_gen_ready()
 
 
 def _active_decode_num_reqs(

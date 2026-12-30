@@ -1,26 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Lazy access to CANN ops-transformer operators.
+"""Lazy access to CANN ops-transformer operators and submodules.
 
 Importing ``cann_ops_transformer`` eagerly loads every operator shipped by the
 package. Importing it only for one operator (or at module import time) pulls in
 unrelated operators, so a missing or incompatible unused operator can break the
 import. All vllm-ascend call sites therefore resolve operators through this
-module:
+package:
 
 * ``cann_ops_transformer`` is imported only when an operator is requested;
 * operators can be used directly as module attributes (for example
   ``ops_transformer.mla_prolog``), resolved lazily on access;
-* missing packages/operators raise :class:`CannOpsUnavailableError` with a
-  consistent message, while failures inside an installed package stay visible;
-* operator attributes are resolved directly on first access;
-* complex submodules with package-layout compatibility or warmup requirements
-  have dedicated helpers under this package instead of exposing raw paths.
+* any submodule can be imported through the same package layout, for example
+  ``vllm_ascend.ops.third_party_ops.ops_transformer.attention.quant_mla_prolog``;
+  imports are validated and warmed up automatically on import;
+* missing packages/operators/submodules raise :class:`CannOpsUnavailableError`
+  at import/access time, while failures inside an installed package stay
+  visible.
 """
 
 from __future__ import annotations
 
-import logging
+import importlib.abc
+import importlib.machinery
+import importlib.util
+import sys
 from importlib import import_module
 from types import ModuleType
 from typing import Any
@@ -28,8 +32,6 @@ from typing import Any
 import torch
 
 from .._base import LazyLibrary, ThirdPartyOpsUnavailableError
-
-logger = logging.getLogger(__name__)
 
 CANN_OPS_PACKAGE = "cann_ops_transformer"
 CANN_OPS_MODULE = "cann_ops_transformer.ops"
@@ -135,53 +137,81 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def ensure_comm_context_loaded() -> ModuleType:
-    """Import the installed comm-context module and finish its lazy loading."""
-    try:
-        comm_context = _library.import_module(f"{CANN_OPS_MODULE}.mc2.common.comm_context")
-    except CannOpsUnavailableError:
-        comm_context = _library.import_module(f"{CANN_OPS_MODULE}.comm_context")
-        comm_context.CommContextManager._ensure_loaded()
-        return comm_context
-    comm_context.comm_context_op_builder.load()
-    return comm_context
+_SUBMODULE_PREFIX = f"{__name__}."
+_LEGACY_SUBMODULE_PATHS = {
+    "mc2.common.comm_context": "comm_context",
+}
 
 
-def get_comm_channel_builder_manager() -> Any:
-    """Return the MC2 comm-channel builder manager for the installed package."""
-    module = _library.import_module(f"{CANN_OPS_MODULE}.mc2.common")
-    return module.CommChannelBuilderManager
+def _prepare_submodule(module: ModuleType) -> None:
+    """Finish deferred loading required by an imported wrapper module."""
+    for name, value in vars(module).items():
+        if name.endswith("_op_builder") and callable(getattr(value, "load", None)):
+            value.load()
+        elif name == "CommContextManager" and callable(getattr(value, "_ensure_loaded", None)):
+            value._ensure_loaded()
 
 
-def generic_block_sparse_attention_ready() -> bool:
-    """Return whether the GBSA wrapper and its native backend can be loaded."""
-    try:
-        module = _library.import_module(
-            f"{CANN_OPS_MODULE}.attention.generic_block_sparse_attention.generic_block_sparse_attention"
-        )
-        builder = module.generic_block_sparse_attention_op_builder
-    except (ImportError, OSError, RuntimeError, AttributeError):
-        return False
-    try:
-        builder.load()
-    except (ImportError, OSError, RuntimeError):
-        return False
-    return True
+def _has_loaded_descendant(fullname: str, relative: str) -> bool:
+    prefixes = (f"{fullname}.", f"{CANN_OPS_MODULE}.{relative}.")
+    return any(name.startswith(prefixes) for name in sys.modules)
 
 
-def find_quant_mla_prolog() -> Any | None:
-    """Return the quantized MLA prolog operator, or ``None`` when unavailable."""
-    try:
-        module = _library.import_module(
-            f"{CANN_OPS_MODULE}.attention.quant_mla_prolog.quant_mla_prolog"
-        )
-    except CannOpsUnavailableError as exc:
-        logger.debug("CANN quant_mla_prolog module is unavailable: %s", exc)
+def _has_legacy_descendant(relative: str) -> bool:
+    prefix = f"{relative}."
+    return any(path.startswith(prefix) for path in _LEGACY_SUBMODULE_PATHS)
+
+
+class _OpsTransformerModuleLoader(importlib.abc.Loader):
+    def __init__(self, fullname: str) -> None:
+        self._fullname = fullname
+        self._relative = fullname[len(_SUBMODULE_PREFIX) :]
+
+    def create_module(self, spec: importlib.machinery.ModuleSpec) -> ModuleType:
+        external_name = f"{CANN_OPS_MODULE}.{self._relative}"
+        module = sys.modules.get(external_name)
+        if module is not None:
+            if not hasattr(module, "__path__"):
+                _prepare_submodule(module)
+            return module
+        try:
+            module = _library.import_module(external_name)
+        except CannOpsUnavailableError:
+            legacy_path = _LEGACY_SUBMODULE_PATHS.get(self._relative)
+            if legacy_path is not None:
+                module = _library.import_module(f"{CANN_OPS_MODULE}.{legacy_path}")
+            elif _has_legacy_descendant(self._relative) or _has_loaded_descendant(
+                self._fullname, self._relative
+            ):
+                # The real package may only expose a leaf module in tests or
+                # namespace layouts; keep the import path usable.
+                module = ModuleType(spec.name)
+                module.__path__ = []
+                module.__package__ = spec.name
+                return module
+            else:
+                raise
+        if not hasattr(module, "__path__"):
+            _prepare_submodule(module)
+        return module
+
+    def exec_module(self, module: ModuleType) -> None:
         return None
-    return module.quant_mla_prolog
 
 
-def load_text_gated_residual() -> Any:
-    """Register and return the text-gated residual torch operator."""
-    _library.import_module(f"{CANN_OPS_MODULE}.mhc.text_gated_residual.text_gated_residual")
-    return _resolve_torch_op("text_gated_residual")
+class _OpsTransformerModuleFinder(importlib.abc.MetaPathFinder):
+    _ops_transformer_package = __name__
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: Any = None,
+        target: ModuleType | None = None,
+    ) -> importlib.machinery.ModuleSpec | None:
+        if not fullname.startswith(_SUBMODULE_PREFIX):
+            return None
+        return importlib.util.spec_from_loader(fullname, _OpsTransformerModuleLoader(fullname), is_package=True)
+
+
+if not any(getattr(finder, "_ops_transformer_package", None) == __name__ for finder in sys.meta_path):
+    sys.meta_path.insert(0, _OpsTransformerModuleFinder())
