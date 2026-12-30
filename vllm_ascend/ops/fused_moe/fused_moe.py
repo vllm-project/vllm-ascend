@@ -466,7 +466,11 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
 
         self.dynamic_eplb = eplb_config.dynamic_eplb and (self.log2phy is not None)
         self.multi_stage = False
-        self.moe_load = torch.zeros(local_num_experts, dtype=torch.int64).npu()
+        # Use an explicit device: this constructor also runs inside the
+        # `torch.device("meta")` context of `no_init_weights`, where the default
+        # device is meta and a later `.npu()` would fail when the model stage is
+        # built for `--mm-encoder-only` or a role that skips the language model.
+        self.moe_load = torch.zeros(local_num_experts, dtype=torch.int64, device="npu")
         # Only FlashLB consumes a time series of expert loads. Other EPLB
         # policies (including the default SwiftBalance policy) expect one load
         # vector per layer and rank. Using the collection interval alone here

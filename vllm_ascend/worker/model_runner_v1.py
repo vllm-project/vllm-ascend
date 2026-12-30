@@ -752,6 +752,15 @@ class NPUModelRunner(GPUModelRunner):
             return self.model.unwrap()
         return self.model
 
+    def _skips_language_model(self) -> bool:
+        mm_config = self.vllm_config.model_config.multimodal_config
+        if mm_config is not None and mm_config.mm_encoder_only:
+            return True
+        return bool(getattr(self.get_model(), "language_model_skipped", False))
+
+    def _skips_mm_encoder(self) -> bool:
+        return bool(getattr(self.get_model(), "tower_model_skipped", False))
+
     def _is_pd_prefill_worker(self) -> bool:
         return self.is_kv_producer and not self.is_kv_consumer
 
@@ -3388,6 +3397,12 @@ class NPUModelRunner(GPUModelRunner):
         profile_cpp: bool = False,
         skip_gdn_state_update: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._skips_language_model():
+            # The dummy run only covers LM execution, so there is nothing to
+            # profile when the LM is not built (`--mm-encoder-only`, or a pure
+            # EC producer that only produces encoder cache entries).
+            return torch.tensor([]), torch.tensor([])
+
         # only support eager mode and piecewise graph now
         assert cudagraph_runtime_mode is None or cudagraph_runtime_mode.valid_runtime_modes()
         # If cudagraph_mode.decode_mode() == FULL and
@@ -3696,6 +3711,10 @@ class NPUModelRunner(GPUModelRunner):
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        if self._skips_language_model():
+            # No LM, hence no logits to compute.
+            return torch.tensor([])
+
         output = None
 
         # For profile, have maximum num_reqs and that collectively have
