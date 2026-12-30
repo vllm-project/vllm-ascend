@@ -302,25 +302,46 @@ def test_dp1_flashcomm_reduce_scatter_pads_sp_tail(monkeypatch):
     assert result.shape == (2, 4)
 
 
-@pytest.mark.parametrize(("num_tokens", "padded_length"), [(10, None), (16, None), (10, 8), (10, 0)])
-def test_dp1_flashcomm_reduce_scatter_falls_back_when_padded_length_invalid(monkeypatch, num_tokens, padded_length):
+@pytest.mark.parametrize(
+    ("num_tokens", "padded_length", "ep_world_size", "expected_padded"),
+    [
+        (10, None, 8, 16),
+        (16, None, 8, 16),
+        (10, 8, 8, 16),
+        (10, 0, 8, 16),
+        (10, 12, 8, 16),
+        (6, 6, 4, 8),
+        (5, 6, 4, 8),
+    ],
+)
+def test_dp1_flashcomm_reduce_scatter_falls_back_when_padded_length_invalid(
+    monkeypatch, num_tokens, padded_length, ep_world_size, expected_padded
+):
     captured = []
+    expected_rows = expected_padded // ep_world_size
 
-    class _RecordingEpGroupDp1(_EpGroupDp1):
+    class _RecordingEpGroupDp1:
+        world_size = ep_world_size
+        rank_in_group = 0
+
         def reduce_scatter(self, x: torch.Tensor, dim: int) -> torch.Tensor:
+            assert dim == 0
+            assert x.shape[0] % self.world_size == 0
             captured.append(x)
-            return super().reduce_scatter(x, dim)
+            return x[: x.shape[0] // self.world_size]
 
     _patch_dp_context_without_sp_layout(monkeypatch, [num_tokens], padded_length, _RecordingEpGroupDp1)
     x = torch.arange(num_tokens * 4).view(num_tokens, 4)
 
     result = custom_ops._maybe_pad_and_reduce_impl(x)
+    fake = custom_ops._maybe_pad_and_reduce_fake(x)
 
-    assert result.shape == (2, 4)
+    assert result.shape == (expected_rows, 4)
+    assert fake.shape == (expected_rows, 4)
     assert len(captured) == 1
-    assert captured[0].shape == (16, 4)
+    assert captured[0].shape == (expected_padded, 4)
     assert torch.equal(captured[0][:num_tokens], x)
-    assert torch.equal(captured[0][num_tokens:], torch.zeros((16 - num_tokens, 4), dtype=x.dtype))
+    assert torch.equal(captured[0][num_tokens:], torch.zeros((expected_padded - num_tokens, 4), dtype=x.dtype))
 
 
 @pytest.mark.parametrize(("num_tokens", "expected_rows"), [(0, 0), (1, 1), (4, 1), (8, 1), (10, 2), (16, 2)])

@@ -140,7 +140,7 @@ def _maybe_pad_and_reduce(x: torch.Tensor) -> torch.Tensor:
         # the same global token count, so only the SP tail needs padding
         # instead of rebuilding the full padded buffer.
         padded_length = _EXTRA_CTX.padded_length
-        if padded_length is None or padded_length < x.shape[0]:
+        if padded_length is None or padded_length < x.shape[0] or padded_length % ep_group.world_size != 0:
             padded_length = (x.shape[0] + ep_group.world_size - 1) // ep_group.world_size * ep_group.world_size
         if x.shape[0] != padded_length:
             x = torch.nn.functional.pad(x, (0, 0) * (x.ndim - 1) + (0, padded_length - x.shape[0]))
