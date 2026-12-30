@@ -144,6 +144,12 @@ graph mode:
      --additional-config '{"dump_config_path": "/data/msprobe_config.json"}' &
    ```
 
+To compare weights before and after an update in one eager run, set
+`"dump_startup": true` and `"step": [0, 1]` in the L0 statistics configuration.
+Update the weights before the first request, then compare `parameters` for the same
+rank and module in `step0` (startup profile) and `step1` (first prefill).
+By default, profiling is skipped and the first request remains `step0`.
+
 ## 4. Send requests and collect dumps
 
 1. Send inference requests as usual, for example:

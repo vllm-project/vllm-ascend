@@ -23,6 +23,7 @@ from collections.abc import Callable
 from copy import copy, deepcopy
 from importlib.util import find_spec as real_find_spec
 from statistics import NormalDist
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -99,6 +100,7 @@ def VllmConfig(*args: Any, **kwargs: Any) -> _VllmConfig:
             is_deepseek_mla=False,
             use_mla=False,
             enforce_eager=True,
+            multimodal_config=None,
             architectures=[],
             hf_text_config=SimpleNamespace(),
             get_total_num_kv_heads=lambda: 0,
@@ -634,6 +636,7 @@ class TestAscendConfig(TestBase):
             is_deepseek_mla=is_deepseek_mla,
             use_mla=is_deepseek_mla,
             enforce_eager=True,
+            multimodal_config=None,
             model_arch_config=SimpleNamespace(total_num_attention_heads=total_num_attention_heads),
             get_total_num_kv_heads=lambda: total_num_kv_heads,
         )
@@ -1520,6 +1523,28 @@ class TestAscendConfig(TestBase):
         with open(ascend_config.dump_config_path, encoding="utf-8") as file:
             persisted = json.load(file)
         self.assertEqual(persisted, dump_config)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_null_dump_settings_disable_dumping(self, mock_fix_incompatible_config):
+        config = VllmConfig()
+        config.additional_config = {"dump_config": None, "dump_config_path": None}
+        self.assertIsNone(init_ascend_config(config).dump_config_path)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_dump_startup_rejects_encoder_only(self, mock_fix_incompatible_config):
+        config = VllmConfig()
+        config.model_config.multimodal_config = SimpleNamespace(mm_encoder_only=True)
+        with TemporaryDirectory() as directory:
+            path = os.path.join(directory, "msprobe.json")
+            settings = {"dump_startup": True}
+            with open(path, "w", encoding="utf-8") as file:
+                json.dump(settings, file)
+            for key, value in (("dump_config", settings), ("dump_config_path", path)):
+                config.additional_config = {key: value}
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, "encoder-only"):
+                    init_ascend_config(config)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

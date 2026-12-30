@@ -17,6 +17,7 @@ dumping is configured.
 
 from __future__ import annotations
 
+import json
 import sys
 from typing import TYPE_CHECKING, Any
 
@@ -32,6 +33,20 @@ class MsProbeDumper:
     def __init__(self, debugger: Any) -> None:
         self._debugger = debugger
         self._started = False
+        self._profile_enabled = False
+
+    @classmethod
+    def dump_startup_enabled(cls, dump_config: dict[str, Any] | str) -> bool:
+        """Read the startup switch from inline settings or an msprobe JSON file."""
+        if isinstance(dump_config, str):
+            with open(dump_config, encoding="utf-8") as file:
+                dump_config = json.load(file)
+        if not isinstance(dump_config, dict):
+            raise ValueError("The msprobe dump configuration must be a JSON object.")
+        enabled = dump_config.get("dump_startup", False)
+        if not isinstance(enabled, bool):
+            raise ValueError("dump_config.dump_startup must be a boolean.")
+        return enabled
 
     @classmethod
     def bind(cls, ascend_config: AscendConfig, *, cudagraph_mode: CUDAGraphMode) -> MsProbeDumper | None:
@@ -43,10 +58,15 @@ class MsProbeDumper:
         dump_config = ascend_config.dump_config_path
         if dump_config is None:
             return None
+        profile_enabled = cls.dump_startup_enabled(dump_config)
         if cudagraph_mode == CUDAGraphMode.NONE:
             from msprobe.pytorch import PrecisionDebugger
 
-            return cls(PrecisionDebugger(dump_config))
+            dumper = cls(PrecisionDebugger(dump_config))
+            dumper._profile_enabled = profile_enabled
+            return dumper
+        if profile_enabled:
+            raise ValueError("dump_startup requires eager msprobe dumping (use --enforce-eager).")
         try:
             from msprobe.pytorch import AclGraphDumper
         except ImportError as exc:
@@ -58,14 +78,14 @@ class MsProbeDumper:
         """Whether a dump window is currently open."""
         return self._started
 
-    def start(self, model: Any, **kwargs: Any) -> None:
+    def start(self, model: Any, *, is_profile: bool = False, **kwargs: Any) -> None:
         """Open a dump window around ``model``, unless one is already open."""
-        if self._started:
+        if self._started or (is_profile and not self._profile_enabled):
             return
         self._debugger.start(model, **kwargs)
         self._started = True
 
-    def finalize(self, **kwargs: Any) -> None:
+    def finalize(self, *, is_profile: bool = False, **kwargs: Any) -> None:
         """Close the current step and hand it to msprobe.
 
         No-op while no window is open, so paths that never started one (dummy
@@ -73,7 +93,10 @@ class MsProbeDumper:
         can call this unconditionally. ``AclGraphDumper`` keeps the window open
         across steps, so for it only ``step()`` runs here.
         """
-        if not self._started:
+        if not self._started or (is_profile and not self._profile_enabled):
+            return
+        # Only profile_run() closes a startup dump. Ignore its nested dummy flushes.
+        if self._profile_enabled and kwargs.get("dump") is False:
             return
         if hasattr(self._debugger, "stop"):
             self._debugger.stop()

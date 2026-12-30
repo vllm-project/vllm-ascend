@@ -870,7 +870,7 @@ class NPUModelRunner(GPUModelRunner):
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
 
         dump_forward = dummy_run or scheduler_output.total_num_scheduled_tokens > 0
-        # Eager PrecisionDebugger is started only for real scheduler steps.
+        # Only real scheduler steps open a dump window here.
         # Graph dumping is already active from load_model(), so dummy forwards
         # only need to flush the graph dumper below without writing a step.
         if dump_forward and not dummy_run:
@@ -1007,9 +1007,11 @@ class NPUModelRunner(GPUModelRunner):
                     )
             self.max_num_tokens = profile_tokens
             try:
+                self._start_dump_data(is_profile=True)
                 super().profile_run(**profile_kwargs)
             finally:
                 self.max_num_tokens = global_tokens
+                self._finalize_dump_data(is_profile=True)
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         if not scheduler_output.kv_cache_block_copies:
