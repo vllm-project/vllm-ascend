@@ -21,7 +21,7 @@ import torch
 import vllm.envs as envs
 from torch import nn
 from transformers import PretrainedConfig
-from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_ep_group,
     get_pcp_group,
@@ -162,7 +162,7 @@ from .engram.local_shared_vmm import (
     retain_failed_initialization,
 )
 from .engram.offload import EngramOffloadPool
-from .engram.parallel import gather_engram_hashes, resolve_dp_shared_memory
+from .engram.parallel import engram_decode_slot, gather_engram_hashes, resolve_dp_shared_memory
 from .engram.shared_pool import checkpoint_identity, rollback_shared_engram
 from .engram_lifecycle import close_engram_on_init_failure
 from .indexer import DeepseekV41Indexer
@@ -1501,7 +1501,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
     supports_aux_hidden_states_over_pp = True
     AUX_HIDDEN_STATE_KEY = "pp_transport_aux_hidden_states_"
     decoder_layer_cls = DeepseekV41DecoderLayer
+    _engram_decode_slot: int | None = None
+    _engram_prefetch_stream: torch.npu.Stream | None = None
     _engram_edp_buffer: EngramEpdBuffer | None = None
+    hixl_engram: HixlEngram | None = None
     _engram_use_packed_wkv: bool = False
     _engram_overlap_explicit: bool = False
 
@@ -1622,6 +1625,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         self.engram_dp_shared_memory = resolve_dp_shared_memory(
             bool(vllm_config.engram_config and vllm_config.engram_config.dp_shared_memory)
         )
+        if self.has_engram and not self.engram_dp_shared_memory:
+            self._engram_decode_slot = engram_decode_slot(vllm_config)
         self.engram_layout = EngramLayout.from_config(config) if self.has_engram else None
         self.engram_offload_pool = None
         shared_config = get_ascend_config().shared_engram
@@ -1747,7 +1752,6 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     embed.bind_checkpoint(self.engram_weight_root, f"layers.{layer_id}.engram.embed.weight")
                     self.layers[layer_id].engram.embed_tokens = embed
             self.engram_hash = None
-            self.hixl_engram = None
             self.engram_swa_prefix = None
             additional_config = vllm_config.additional_config or {}
             self._engram_overlap_explicit = "multistream_engram_overlap" in additional_config
@@ -1786,9 +1790,13 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                         self._engram_overlap_enabled,
                     )
                 elif not row_sharded:
-                    stream = torch.npu.Stream(device=self.device) if self._engram_overlap_enabled else None
+                    self._engram_prefetch_stream = (
+                        torch.npu.Stream(device=self.device) if self._engram_overlap_enabled else None
+                    )
                     for i in local_layer_ids:
-                        self.layers[i].engram.init_staging(self._engram_max_tokens, self.device, stream)
+                        self.layers[i].engram.init_staging(
+                            self._engram_max_tokens, self.device, self._engram_prefetch_stream
+                        )
             self.register_buffer("engram_rotation", engram_rotation, persistent=False)
 
             self.decoder_replay_start = self.end_layer
@@ -1839,6 +1847,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 packed=self._engram_use_packed_wkv,
                 overlap=self._engram_overlap_explicit and self._engram_overlap_enabled,
             )
+            self._engram_prefetch_stream = self._engram_edp_buffer.stream
         except BaseException:
             if self._engram_edp_buffer is not None:
                 self._engram_edp_buffer.close()
@@ -1907,7 +1916,11 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
     def embed_input_ids(self, input_ids):
         return self.embed_tokens(input_ids)
 
-    def _prepare_engram(self, input_ids, positions, lookback_token_ids):
+    def join_engram_stream(self) -> None:
+        if self._engram_prefetch_stream is not None:
+            torch.npu.current_stream().wait_stream(self._engram_prefetch_stream)
+
+    def _prepare_engram(self, input_ids, positions, lookback_token_ids, pcp_query_start_loc=None):
         """Hash the local token stream once, before sequence parallel sharding."""
         context = get_forward_context()
         metadata = context.attn_metadata
@@ -1915,7 +1928,11 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             metadata = metadata[dbo_current_ubatch_id()]
         query = None
         if isinstance(metadata, dict) and self.engram_hash.ensure_cache():
-            query = metadata[self.engram_swa_prefix].query_start_loc
+            if pcp_query_start_loc is not None and context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
+                # The dummy SWA view can be shorter than the replayed PCP segment list.
+                query = pcp_query_start_loc
+            else:
+                query = metadata[self.engram_swa_prefix].query_start_loc
         batch = self._engram_edp_buffer
         # SWA shares the runner's FULL query buffer. A synthetic padding
         # request has no history. Use the replayed token mask for validity.
@@ -1963,13 +1980,15 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             if not layer_first:
                 hashes = torch.stack([hashes[:, table.layer_hash_index] for table in batch.tables])
             batch.prepare_embeddings(hashes)
-            return mask, input_ids.shape[0]
+            return mask, hashes
 
-        gathered = gather_engram_hashes(hashes, dp_shared_memory=self.engram_dp_shared_memory)
+        gathered = gather_engram_hashes(
+            hashes, dp_shared_memory=self.engram_dp_shared_memory, decode_slot=self._engram_decode_slot
+        )
         for layer_id in self.local_engram_layer_ids:
             engram = self.layers[layer_id].engram
             engram.prepare_embeddings(gathered[:, engram.embed_tokens.layer_hash_index])
-        return mask, gathered.shape[0]
+        return mask, gathered
 
     def forward(
         self,
@@ -1978,6 +1997,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         intermediate_tensors,
         inputs_embeds=None,
         lookback_token_ids=None,
+        pcp_query_start_loc=None,
     ):
         use_sequence_parallel = getattr(self, "use_sequence_parallel", False)
         pp_group = get_pp_group()
@@ -1990,10 +2010,14 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             hidden_states = intermediate_tensors["hidden_states"]
             pre_mix = intermediate_tensors["pre_mix"]
         token_mask = None
-        if self.has_engram and self.hixl_engram is not None:
+        if self.hixl_engram is not None:
             token_mask = self.hixl_engram.mask[:full_num_tokens]
         elif self.has_engram and input_ids is not None and is_forward_context_available():
-            token_mask, gathered_tokens = self._prepare_engram(input_ids, positions, lookback_token_ids)
+            # Breakable eager segments get non-owning aliases. Keep the owner
+            # alive through the last lookup wait, including during capture.
+            token_mask, engram_hashes = self._prepare_engram(
+                input_ids, positions, lookback_token_ids, pcp_query_start_loc
+            )
         self.shared_attention_state.reset()
         cache_transport = getattr(self, "pp_cache_transport", None)
         if cache_transport is not None:
@@ -2053,7 +2077,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 elif self._engram_edp_buffer is not None:
                     rows = self._engram_edp_buffer.embed(layer.engram.embed_tokens.layer_hash_index, full_num_tokens)
                 else:
-                    rows = layer.engram.embed(full_num_tokens, gathered_tokens)
+                    rows = layer.engram.embed(full_num_tokens, engram_hashes.shape[0])
                 # SP can copy rows. Shard only after this layer's lookup and exchange.
                 if use_sequence_parallel:
                     rows = sp_shard(rows)
@@ -2231,10 +2255,6 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
 
         return EngramModelState
 
-    @property
-    def hixl_engram(self) -> HixlEngram | None:
-        return self.model.hixl_engram
-
     def forward(
         self,
         input_ids,
@@ -2242,16 +2262,23 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         intermediate_tensors=None,
         inputs_embeds=None,
         lookback_token_ids=None,
+        pcp_query_start_loc=None,
     ):
         if self.use_flashmla:
             self.model.shared_attention_state.begin_flashmla_forward()
-        return self.model(
-            input_ids,
-            positions,
-            intermediate_tensors,
-            inputs_embeds,
-            lookback_token_ids=lookback_token_ids,
-        )
+        try:
+            return self.model(
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                lookback_token_ids=lookback_token_ids,
+                pcp_query_start_loc=pcp_query_start_loc,
+            )
+        except BaseException:
+            # FULL capture must close with every fork joined.
+            self.model.join_engram_stream()
+            raise
 
     @property
     def decoder_replay_layers(self):

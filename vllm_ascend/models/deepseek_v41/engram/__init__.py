@@ -2,10 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ascend Engram for DeepSeek V4.1.
 
-Split the way upstream vLLM splits it for other accelerators: ``common`` holds
-the platform-independent n-gram hashing and gating, ``npu`` holds the storage
-and lookup the NPU runs.
-"""
+``hash_state`` computes n-gram hashes, ``common`` provides gating helpers,
+and ``npu`` implements device lookups."""
 
 from .common import engram_enabled, engram_gate
 from .npu import engram_cpu_offload

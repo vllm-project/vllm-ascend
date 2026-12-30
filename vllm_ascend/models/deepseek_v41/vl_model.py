@@ -273,10 +273,6 @@ class AscendDeepseekV41ForCausalLM(
         """What the runner sizes the prompt lookback buffer from."""
         return self.language_model.token_lookback_depth
 
-    @property
-    def hixl_engram(self):
-        return self.language_model.hixl_engram
-
     def forward(
         self,
         input_ids: torch.Tensor,

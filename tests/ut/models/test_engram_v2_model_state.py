@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import sys
-from contextlib import contextmanager
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -13,102 +13,28 @@ from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.config import CUDAGraphMode
 from vllm.models.deepseek_v41.common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 
+from tests.ut.models.test_engram_multistream import make_model, mock_engram_runtime, remote_backend
 from vllm_ascend import ascend_config
 from vllm_ascend.models.deepseek_v41 import model as model_mod
-from vllm_ascend.models.deepseek_v41.engram import hixl
+from vllm_ascend.models.deepseek_v41.engram import hash_state, hixl
 from vllm_ascend.models.deepseek_v41.engram import model_state as state_mod
 from vllm_ascend.models.deepseek_v41.engram.hash_state import AscendNgramHashState
-from vllm_ascend.models.deepseek_v41.engram.layer import AscendEngram
 from vllm_ascend.ops.triton import engram_lookback
 
 
 @pytest.fixture
 def runtime(monkeypatch):
-    calls: list[tuple[object, ...]] = []
-    main = SimpleNamespace(
-        name="main",
-        wait_stream=lambda stream: calls.append(("join", stream.name)),
-        wait_event=lambda event: calls.append(("wait_event", event)),
-    )
-    aux = SimpleNamespace(name="aux", wait_stream=lambda stream: calls.append(("reuse", stream.name)))
-    current = [main]
-    # V2 prepares outside any forward context; forward-consumer tests flip
-    # this to True to emulate the model running under set_forward_context.
-    context_available = [False]
-    context = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.NONE, batch_descriptor="small")
-
-    class Event:
-        def record(self, stream):
-            calls.append(("record", self, stream.name))
-
-        def wait(self, stream):
-            calls.append(("wait", self, stream.name))
-
-        def reset(self, stream):
-            calls.append(("reset", self, stream.name))
-
-    @contextmanager
-    def on_stream(stream):
-        previous = current[0]
-        current[0] = stream
-        try:
-            yield
-        finally:
-            current[0] = previous
-
-    monkeypatch.setattr(torch.npu, "Event", Event)
-    monkeypatch.setattr(torch.npu, "ExternalEvent", Event)
-    monkeypatch.setattr(torch.npu, "Stream", lambda **kwargs: aux)
-    monkeypatch.setattr(torch.npu, "current_stream", lambda: current[0])
-    monkeypatch.setattr(torch.npu, "stream", on_stream)
-    monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, stream: calls.append(("retain", stream.name)))
-    monkeypatch.setattr(model_mod, "is_forward_context_available", lambda: context_available[0])
-    monkeypatch.setattr(model_mod, "get_forward_context", lambda: context)
+    calls, context, aux = mock_engram_runtime(monkeypatch)
     monkeypatch.setattr(hixl, "get_forward_context", lambda: context)
-    context.attn_metadata = {"swa": SimpleNamespace(query_start_loc=torch.tensor([0, 2, 4]))}
+    context.attn_metadata["swa"].query_start_loc = torch.tensor([0, 2, 4])
     context.is_padding = torch.zeros(4, dtype=torch.bool)
-    monkeypatch.setattr(
-        model_mod, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True, world_size=1)
-    )
-    return calls, context, aux, context_available
-
-
-def make_model():
-    model = object.__new__(model_mod.DeepseekV41Model)
-    torch.nn.Module.__init__(model)
-    model.has_engram, model.engram_dp_shared_memory = True, True
-    model.engram_swa_prefix = "swa"
-    model.hixl_engram = None
-    model._mtp_hidden_buffer = None
-    model.decoder_replay_layers = None
-    model.engram_rotation = torch.eye(32)
-    model.config = SimpleNamespace(engram_layer_ids=(1, 2), image_token_id=999)
-    model.layers = [
-        SimpleNamespace(engram=Mock(embed_tokens=SimpleNamespace(layer_hash_index=i - 1))) for i in range(3)
-    ]
-    return model
+    return calls, context, aux
 
 
 def make_hixl():
-    reader = Mock()
-    reader.copy_hashes.side_effect = lambda ids, *_: ids.numpy()
-    tables = {
-        i: SimpleNamespace(
-            _remote_reader=reader,
-            layer_hash_index=i - 1,
-            n_hash_cols=4,
-            part_n_hash_cols=4,
-            head_start=0,
-            dim=2,
-            tp_size=1,
-            dp_size=1,
-            lookup=Mock(side_effect=lambda ids, rows, **kw: rows.fill_(1)),
-        )
-        for i in (1, 2)
-    }
-    state = Mock()
-    state.hash_tokens.return_value = torch.ones(2, 2, 4, dtype=torch.int32), torch.ones(2, dtype=torch.bool)
-    return hixl.HixlEngram(reader, tables, state, 8, "cpu", True)
+    model = make_model()
+    model.engram_hash.hash_tokens.return_value = torch.ones(2, 2, 4, dtype=torch.int32), torch.ones(2, dtype=torch.bool)
+    return remote_backend(model, overlap=True)
 
 
 def make_batch():
@@ -227,7 +153,7 @@ def test_hbm_engram_rejects_weight_reload_before_consuming_weights(is_checkpoint
 
 @pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.NONE])
 def test_overlapped_modes_publish_events_on_the_aux_stream(runtime, mode):
-    calls, _, aux, _ = runtime
+    calls, _, aux = runtime
     backend = make_hixl()
     backend.prepare(make_batch(), None, mode, dummy=False)
     events = backend.graph_events[4] if mode == CUDAGraphMode.FULL else backend.eager_events
@@ -267,76 +193,72 @@ def test_capacity_is_checked_before_submission(runtime):
     assert runtime[0] == []
 
 
-def test_failed_producer_resets_primed_bucket_events(runtime):
+def test_failed_producer_drains_only_published_events(runtime):
     calls = runtime[0]
     backend = make_hixl()
-    backend.prime(4)
     backend.tables[2].lookup.side_effect = RuntimeError("producer")
     with pytest.raises(RuntimeError, match="producer"):
         backend.prepare(make_batch(), None, CUDAGraphMode.FULL, dummy=False)
-    assert calls[-3:] == [("join", "aux"), *(("reset", event, "main") for event in backend.graph_events[4].values())]
+    backend.finish(failed=True)
+    event = backend.graph_events[4][1]
+    assert calls[-3:] == [("join", "aux"), ("wait", event, "main"), ("reset", event, "main")]
 
 
-def test_prime_registers_and_seeds_one_event_per_layer_and_bucket(runtime):
-    calls = runtime[0]
+def test_capture_creates_unsignaled_events_per_layer_and_bucket(runtime):
+    calls, context, _ = runtime
     backend = make_hixl()
-    backend.prime(4)
+    context.cudagraph_runtime_mode = CUDAGraphMode.FULL
+    backend.embed(1, 4)
     events = backend.graph_events[4]
-    assert calls == [("record", event, "main") for event in events.values()]
-    backend.prime(4)
-    backend.prime(8)
+    backend.embed(2, 4)
+    backend.embed(1, 8)
+    assert not any(call[0] == "record" for call in calls)
     assert backend.graph_events[4] is events
     assert events[1] is not backend.graph_events[8][1]
 
 
-def test_retire_resets_all_captured_events(runtime):
-    calls = runtime[0]
+def test_failed_execution_drains_only_unconsumed_events(runtime):
+    calls, context, _ = runtime
     backend = make_hixl()
-    backend.prime(4)
-    backend.prime(8)
+    context.cudagraph_runtime_mode = CUDAGraphMode.FULL
+    backend.prepare(make_batch(), None, CUDAGraphMode.FULL, dummy=False)
+    backend.embed(1, 4)
     calls.clear()
-    backend.finish(failed=False)
-    assert calls == [("join", "aux")]
     backend.finish(failed=True)
-    assert calls[2:] == [
-        ("reset", event, "main") for bucket in backend.graph_events.values() for event in bucket.values()
-    ]
+    event = backend.graph_events[4][2]
+    assert calls == [("join", "aux"), ("wait", event, "main"), ("reset", event, "main")]
 
 
 @pytest.mark.parametrize("mode,waits", [(CUDAGraphMode.FULL, True), (CUDAGraphMode.PIECEWISE, False)])
 def test_forward_only_waits_external_events_on_full_runs(runtime, mode, waits):
-    calls, context, _, _ = runtime
+    calls, context, _ = runtime
     backend = make_hixl()
-    backend.prime(4)
     context.cudagraph_runtime_mode = mode
     calls.clear()
     backend.embed(1, 4)
-    event = backend.graph_events[4][1]
-    assert calls == ([("wait", event, "main"), ("reset", event, "main")] if waits else [])
+    if waits:
+        event = backend.graph_events[4][1]
+        assert calls == [("wait", event, "main"), ("reset", event, "main")]
+    else:
+        assert not backend.graph_events and not calls
 
 
-def make_state(model, monkeypatch):
+def make_state(monkeypatch, backend=None):
     monkeypatch.setattr("vllm_ascend.ops.triton.engram_lookback._gather_lookback_kernel", MagicMock())
     monkeypatch.setattr(
         state_mod, "triton", SimpleNamespace(next_power_of_2=lambda value: 1 << (value - 1).bit_length())
     )
     state = object.__new__(state_mod.EngramModelState)
-    state.vllm_config = SimpleNamespace()
-    state.max_num_reqs, state.device = 4, torch.device("cpu")
     state.rope_state = None
-    state.supports_mm_inputs = False
-    state.prompt_embeds_state = None
-    state.decoder_replay_state = None
-    state.model = model
+    state.engram_model = SimpleNamespace(hixl_engram=backend)
     state.lookback_token_ids = torch.full((4, 2), -1, dtype=torch.int32)
     state._cg_mode = CUDAGraphMode.FULL
     return state
 
 
 def test_state_gathers_lookback_before_hixl_lookup(runtime, monkeypatch):
-    model = make_model()
-    model.hixl_engram = make_hixl()
-    state = make_state(model, monkeypatch)
+    backend = make_hixl()
+    state = make_state(monkeypatch, backend)
     step = make_batch()
     reqs = SimpleNamespace(all_token_ids=SimpleNamespace(gpu=torch.arange(32).view(4, 8)))
 
@@ -347,24 +269,24 @@ def test_state_gathers_lookback_before_hixl_lookup(runtime, monkeypatch):
 
     engram_lookback._gather_lookback_kernel.__getitem__.return_value = gather
     assert state.prepare_inputs(step, reqs) == {}
-    args = model.hixl_engram.hash_state.hash_tokens.call_args.args
+    args = backend.hash_state.hash_tokens.call_args.args
     assert args[3] is state.lookback_token_ids and args[3].eq(3).all()
     assert args[2].tolist() == [0, 2]
-    assert model.hixl_engram.mask[:4].tolist() == [True, True, False, False]
+    assert backend.mask[:4].tolist() == [True, True, False, False]
 
 
-def test_state_dummy_capture_primes_and_refills_window(runtime, monkeypatch):
-    model = make_model()
-    model.hixl_engram = make_hixl()
-    state = make_state(model, monkeypatch)
+def test_state_dummy_capture_clears_mask_and_refills_window(runtime, monkeypatch):
+    backend = make_hixl()
+    state = make_state(monkeypatch, backend)
     state.lookback_token_ids.fill_(42)
+    backend.mask.fill_(True)
     assert state.prepare_dummy_inputs(2, 4) == {}
-    assert 4 in model.hixl_engram.graph_events
+    assert not backend.graph_events and not backend.mask[:4].any()
     assert state.lookback_token_ids.eq(-1).all()
 
 
 def test_state_without_engram_window_is_passthrough(runtime, monkeypatch):
-    state = make_state(make_model(), monkeypatch)
+    state = make_state(monkeypatch)
     state.lookback_token_ids = None
     assert state.prepare_inputs(None, None) == {}
     assert state.prepare_dummy_inputs(1, 2) == {}
@@ -373,7 +295,7 @@ def test_state_without_engram_window_is_passthrough(runtime, monkeypatch):
 @pytest.mark.parametrize("dummy", [False, True])
 @pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
 def test_graph_producer_reuses_only_history(runtime, monkeypatch, dummy, mode):
-    state = make_state(make_model(), monkeypatch)
+    state = make_state(monkeypatch)
     state._cg_mode = mode
     captured = state.prepare_dummy_inputs(2, 4)
     step = make_batch()
@@ -387,7 +309,7 @@ def test_graph_producer_reuses_only_history(runtime, monkeypatch, dummy, mode):
 
 @pytest.mark.parametrize("indices", [[0, 1, 8, 9], []])
 def test_pcp_history_uses_local_segment_positions(runtime, monkeypatch, indices):
-    state = make_state(make_model(), monkeypatch)
+    state = make_state(monkeypatch)
     step = make_batch()
     step.num_tokens = len(indices)
     step.positions = torch.tensor(indices)
@@ -410,7 +332,7 @@ def test_pcp_history_uses_local_segment_positions(runtime, monkeypatch, indices)
 @pytest.mark.parametrize("failure", [None, "producer", "consumer"])
 @pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
 def test_layer_prefetch_and_wait_run_in_the_correct_segment(runtime, monkeypatch, failure, mode):
-    calls, context, aux, _ = runtime
+    calls, context, aux = runtime
     context.cudagraph_runtime_mode = mode
     # CPU graph doubles exercise stream ordering with super-kernel optimization disabled.
     monkeypatch.setattr(
@@ -420,11 +342,8 @@ def test_layer_prefetch_and_wait_run_in_the_correct_segment(runtime, monkeypatch
     )
     monkeypatch.setattr(breakable_cudagraph, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(breakable_cudagraph, "get_forward_context", lambda: context)
-    monkeypatch.setattr(
-        breakable_cudagraph,
-        "weak_ref_tensor",
-        lambda value: value.detach() if isinstance(value, torch.Tensor) else value,
-    )
+
+    monkeypatch.setattr(breakable_cudagraph, "weak_ref_tensor", lambda value: value)
     monkeypatch.setattr(
         torch.cuda,
         "CUDAGraph",
@@ -441,34 +360,29 @@ def test_layer_prefetch_and_wait_run_in_the_correct_segment(runtime, monkeypatch
             raise RuntimeError("producer")
         rows.copy_(ids.unsqueeze(-1))
 
-    layer = AscendEngram.__new__(AscendEngram)
-    torch.nn.Module.__init__(layer)
-    layer.embed_tokens = SimpleNamespace(
-        dp_size=1,
-        part_n_hash_cols=2,
-        dim=1,
-        lookup=lookup,
-        wait_lookup=model_mod.AscendParallelEngramEmbedding.wait_lookup,
-        gather_rows=lambda rows, count: rows[:count],
-    )
+    model = make_model()
+    model._engram_prefetch_stream = aux
+    layer = model.layers[1].engram
+    layer.embed_tokens.lookup = lookup
     layer.init_staging(4, "cpu", aux)
     monkeypatch.setattr(main, "wait_event", lambda event: phases.append(("wait", capture._capturing)))
-    ids = torch.ones(4, 2, dtype=torch.int32)
+    ids = torch.ones(4, 4, dtype=torch.int32)
 
-    def run():
-        with capture:
-            layer.prepare_embeddings(ids)
-            layer.embed(4, 4)
-            if failure == "consumer":
-                raise RuntimeError("consumer")
+    def forward(*args, **kwargs):
+        layer.prepare_embeddings(ids)
+        if failure == "consumer":
+            raise RuntimeError("consumer")
+        return layer.embed(4, 4)
 
+    model.forward = forward
+    wrapper = SimpleNamespace(model=model, use_flashmla=False)
+    expected = pytest.raises(RuntimeError, match=failure) if failure else nullcontext()
+    with expected, capture:
+        model_mod.AscendDeepseekV41LLMForCausalLM.forward(wrapper, ids, None)
     if failure:
-        with pytest.raises(RuntimeError, match=failure):
-            run()
-    else:
-        run()
+        assert calls[-1] == ("join", "aux")
     in_graph = mode == CUDAGraphMode.FULL
-    assert phases == [("producer", in_graph)] + ([("wait", in_graph)] if failure != "producer" else [])
+    assert phases == [("producer", in_graph)] + ([("wait", in_graph)] if failure is None else [])
     assert calls[0] == ("reuse", "main")
     if failure is None and not in_graph:
         ids.fill_(3)
@@ -483,10 +397,11 @@ def test_layer_prefetch_and_wait_run_in_the_correct_segment(runtime, monkeypatch
 )
 def test_graph_producer_masks_padding_and_idle_ranks(runtime, monkeypatch, valid_count, expected):
     model = make_model()
-    state = Mock()
+    for layer_id in model.local_engram_layer_ids:
+        model.layers[layer_id].engram.init_staging(4, "cpu", None)
+    state = model.engram_hash
     state.hash_tokens = AscendNgramHashState.hash_tokens.__get__(state)
     state.return_value = torch.zeros(4, 2, 4, dtype=torch.int32)
-    model.engram_hash = state
     context = runtime[1]
     context.is_padding = torch.arange(4) >= valid_count
     monkeypatch.setattr(model_mod, "gather_engram_hashes", lambda ids, **kwargs: ids)
@@ -497,74 +412,63 @@ def test_graph_producer_masks_padding_and_idle_ranks(runtime, monkeypatch, valid
     assert state.call_args.args[3].tolist() == [not keep for keep in expected]
 
 
-def test_only_hixl_uses_external_lookup():
-    wrapper = model_mod.AscendDeepseekV41LLMForCausalLM.__new__(model_mod.AscendDeepseekV41LLMForCausalLM)
-    torch.nn.Module.__init__(wrapper)
-    wrapper.model = make_model()
-    assert wrapper.hixl_engram is None
-    wrapper.model.hixl_engram = object()
-    assert wrapper.hixl_engram is wrapper.model.hixl_engram
-
-
 def test_single_stream_hbm_engram_direct_packed_and_fused_hash(runtime, monkeypatch):
-    from vllm_ascend.models.deepseek_v41.engram import hash_state
     from vllm_ascend.models.deepseek_v41.engram.edp_buffer import EngramEpdBuffer
 
-    calls, _, _, _ = runtime
-    # 1) Direct-packed DeepEP fetch returns zero-copy MXFP8/E8M0 views.
+    calls, context, _ = runtime
     buf = object.__new__(EngramEpdBuffer)
-    buf._closed, buf.tables, buf.max_tokens, buf.num_heads, buf.hidden = False, (None, None), 8, 2, 64
+    buf._closed, buf.max_tokens, buf.num_heads, buf.hidden = False, 8, 2, 64
     raw_v = [torch.zeros((4, 128), dtype=torch.float8_e4m3fn) for _ in range(2)]
     raw_s = [torch.full((4, 2), 0x7F7F, dtype=torch.int16) for _ in range(2)]
     buf.runtime = Mock()
     buf.runtime.fetch.return_value = [(lambda v=v, s=s: (v, s)) for v, s in zip(raw_v, raw_s, strict=True)]
-    fake_ids = SimpleNamespace(
-        ndim=3, shape=(2, 4, 2), dtype=torch.int32, device=SimpleNamespace(type="npu"), is_contiguous=lambda: True
-    )
-    fetched = buf.fetch(fake_ids, direct_packed=True)
-    for slot, (v, s) in enumerate(fetched):
-        assert v.data_ptr() == raw_v[slot].data_ptr() and s.data_ptr() == raw_s[slot].data_ptr()
-        assert s.shape == (4, 2, 2) and s.dtype == torch.uint8
 
-    # 2) Single-stream in-graph capture runs on main stream, fused layer-first hash, zero staging buffers.
-    state = object.__new__(hash_state.AscendNgramHashState)
+    state = object.__new__(AscendNgramHashState)
     torch.nn.Module.__init__(state)
-    state.lookback_depth, state.pad_id = 2, 2
-    state.multipliers = torch.ones((2, 4), dtype=torch.int64)
-    state.primes = torch.ones((2, 3, 2), dtype=torch.int64)
-    state.offsets = torch.zeros((2, 3, 2), dtype=torch.int64)
+    state.lookback_depth, state.pad_id = 1, 2
+    state.multipliers = torch.ones((2, 2), dtype=torch.int64)
+    state.primes = torch.ones((2, 1, 2), dtype=torch.int64)
+    state.offsets = torch.zeros((2, 1, 2), dtype=torch.int64)
     state.token_map = torch.arange(16, dtype=torch.int32)
     state.ensure_cache = lambda: True
 
-    hash_launch = Mock()
     monkeypatch.setattr(hash_state, "_REQUEST_INDEX", Mock())
-    monkeypatch.setattr(hash_state, "_HASH_IDS", hash_launch)
-    monkeypatch.setattr(hash_state, "image_sentinel_mask", Mock(side_effect=AssertionError("eager mask")))
+    monkeypatch.setattr(hash_state, "_HASH_IDS", Mock())
     model = make_model()
-    model._engram_use_packed_wkv = True
     model.engram_hash = state
+    monkeypatch.setattr(hash_state, "image_sentinel_mask", Mock(side_effect=AssertionError("eager mask")))
+    model._engram_use_packed_wkv = True
     buf.tables = tuple(SimpleNamespace(layer_hash_index=i) for i in range(2))
     buf.init_staging("cpu", packed=True, overlap=False)
-    buf.fetch = Mock(return_value=fetched)
+
+    # Only substitute the device check. Exercise fetch's real layout checks.
+    class DeviceIds(torch.Tensor):
+        @property
+        def device(self):
+            return SimpleNamespace(type="npu")
+
     model._engram_edp_buffer = buf
-    runtime[1].is_padding[3] = True
-    model._prepare_engram(
-        torch.arange(4, dtype=torch.int32), torch.arange(4), torch.full((2, 2), -1, dtype=torch.int32)
+    context.is_padding[3] = True
+    _, hashes = model._prepare_engram(
+        torch.arange(4, dtype=torch.int32).as_subclass(DeviceIds),
+        torch.arange(4),
+        torch.full((2, 1), -1, dtype=torch.int32),
     )
-    hkw, _ = hash_launch.call_args.args
+    hkw, _ = hash_state._HASH_IDS.call_args.args
     assert hkw["FUSED_DEAD_MASK"] and hkw["HAS_PADDING"] and hkw["WRITE_MASK"] and hkw["LAYER_FIRST"]
-    assert hkw["is_padding_ptr"] is runtime[1].is_padding
+    assert hkw["is_padding_ptr"] is context.is_padding
     assert hkw["BLOCKED_MASK"]
-    assert tuple(buf.fetch.call_args.args[0].shape) == (2, 4, 6)
-    assert buf.fetch.call_args.kwargs["direct_packed"] is True
-    assert buf.embed(1, 4)[0].data_ptr() == raw_v[1].data_ptr()
+    assert hashes.shape == (2, 4, buf.num_heads)
+    for slot in range(2):
+        values, scales = buf.embed(slot, 4)
+        assert values.data_ptr() == raw_v[slot].data_ptr() and scales.data_ptr() == raw_s[slot].data_ptr()
+        assert scales.shape == (4, 2, 2) and scales.dtype == torch.uint8
     assert calls == []
 
 
 @pytest.mark.parametrize("dummy,ends", [(True, [0, 4]), (False, [0])])
 def test_noncollective_idle_rank_publishes_padded_hbm_gate_inputs(runtime, dummy, ends):
     model = make_model()
-    model.engram_hash = Mock()
     model.engram_hash.ensure_cache.return_value = not dummy
     model.engram_hash.dummy_hashes.return_value = torch.full((4, 2, 2), -1), torch.zeros(4, dtype=torch.bool)
     model._engram_edp_buffer = Mock(tables=[SimpleNamespace(layer_hash_index=i) for i in range(2)])
@@ -577,7 +481,7 @@ def test_noncollective_idle_rank_publishes_padded_hbm_gate_inputs(runtime, dummy
 
 
 def test_lookup_wait_is_delayed_past_early_layer_compute(runtime):
-    calls, context, _, _ = runtime
+    calls, context, _ = runtime
     model = make_model()
     model.use_sequence_parallel, model.engram_rotated = False, False
     model.hc_mult, model.aux_hidden_state_layers = 1, ()
@@ -612,14 +516,13 @@ def test_lookup_wait_is_delayed_past_early_layer_compute(runtime):
 
 
 def test_v2_full_lookup_uses_capture_bucket_events_inside_forward_context(runtime):
-    calls, context, _, available = runtime
+    calls, context, _ = runtime
     backend = make_hixl()
-    backend.prime(4)
+    context.cudagraph_runtime_mode = CUDAGraphMode.FULL
+    backend.embed(1, 4)
     event = backend.graph_events[4][1]
     calls.clear()
     backend.prepare(make_batch(), None, CUDAGraphMode.FULL, dummy=False)
-    available[0] = True
-    context.cudagraph_runtime_mode = CUDAGraphMode.FULL
     rows = backend.embed(1, 4)
     assert rows.data_ptr() == backend.rows[1].data_ptr()
     assert calls.index(("record", event, "aux")) < calls.index(("wait", event, "main"))

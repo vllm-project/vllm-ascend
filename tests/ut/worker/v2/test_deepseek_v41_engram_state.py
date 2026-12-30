@@ -16,11 +16,6 @@ from vllm_ascend.ops.triton import engram_lookback
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
-class EngramModel(torch.nn.Module):
-    token_lookback_depth = 3
-    hixl_engram = None
-
-
 @pytest.fixture
 def state(monkeypatch, request):
     def init(self, config, model, encoder_cache, device):
@@ -34,7 +29,8 @@ def state(monkeypatch, request):
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(prefill_context_parallel_size=getattr(request, "param", 1))
     )
-    return deepseek_v41.EngramModelState(config, EngramModel(), None, torch.device("cpu"))
+    model = SimpleNamespace(token_lookback_depth=3, model=SimpleNamespace(hixl_engram=None))
+    return deepseek_v41.EngramModelState(config, model, None, torch.device("cpu"))
 
 
 def batch():
@@ -105,11 +101,11 @@ def test_model_selects_ascend_state():
 
 
 def test_hixl_preparation_owns_lookup_events(state):
-    state.model.hixl_engram = Mock()
+    state.engram_model.hixl_engram = Mock()
     state.kvpp_is_dummy_run = True
     step = batch()
     assert state.prepare_inputs(step, None) == {}
-    state.model.hixl_engram.prepare.assert_called_once_with(step, state.lookback_token_ids, None, dummy=True)
+    state.engram_model.hixl_engram.prepare.assert_called_once_with(step, state.lookback_token_ids, None, dummy=True)
 
 
 @pytest.mark.parametrize("state", [1, 2, 4], indirect=True)

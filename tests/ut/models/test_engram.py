@@ -420,7 +420,7 @@ def test_loader_preserves_checkpoint_shards_across_dp_pcp_tp(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize(
-    "enabled,shared,tp,mode,expected",
+    "enabled,remote,tp,mode,expected",
     [
         (True, True, 1, "FULL", True),
         (True, True, 1, "NONE", True),
@@ -431,18 +431,24 @@ def test_loader_preserves_checkpoint_shards_across_dp_pcp_tp(tmp_path, monkeypat
         (True, True, 1, "PIECEWISE", False),
     ],
 )
-def test_preparation_overlap_supports_dp_tp_and_checks_runtime(monkeypatch, enabled, shared, tp, mode, expected):
+def test_preparation_overlap_supports_dp_tp_and_checks_runtime(monkeypatch, enabled, remote, tp, mode, expected):
     from vllm.config import CUDAGraphMode
 
-    from vllm_ascend.models.deepseek_v41 import model as model_module
+    from tests.ut.models.test_engram_multistream import make_model, remote_backend
 
-    model = SimpleNamespace(has_engram=True, _engram_overlap_enabled=enabled, engram_dp_shared_memory=shared)
-    monkeypatch.setattr(model_module, "get_tensor_model_parallel_world_size", lambda: tp)
-    monkeypatch.setattr(model_module, "is_forward_context_available", lambda: True)
-    monkeypatch.setattr(
-        model_module, "get_forward_context", lambda: SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode[mode])
-    )
-    assert model_module.DeepseekV41Model._can_overlap_engram_preparation(model) is expected
+    monkeypatch.setattr(torch, "npu", Mock())
+    model = make_model()
+    model.config.engram_layer_ids = (1,)
+    layer = model.layers[1].engram
+    table = layer.embed_tokens
+    table.tp_size, table.part_n_hash_cols = tp, table.n_hash_cols // tp
+    if remote:
+        backend = remote_backend(model, overlap=enabled)
+        assert bool(backend._events(4, CUDAGraphMode[mode])) is expected
+    else:
+        table.dp_size = 2
+        layer.init_staging(4, "cpu", torch.npu.Stream() if enabled else None)
+        assert (layer._prefetch_done is not None) is expected
 
 
 def test_bf16_gate_without_rotation():
@@ -768,8 +774,8 @@ def test_engram_gather_uses_the_local_edp_token_slice(monkeypatch, dp_rank, num_
 
     edp_group = SimpleNamespace(world_size=2, rank_in_group=dp_rank - 2, all_gather=lambda ids, dim=0: ids.repeat(2, 1))
     monkeypatch.setattr(parallel_mod, "get_engram_dp_group", lambda: edp_group)
-    monkeypatch.setattr(parallel_mod, "get_dp_group", lambda: SimpleNamespace(rank_in_group=dp_rank))
-    monkeypatch.setattr(parallel_mod, "is_pd_decode_recompute_scheduler_enabled", lambda: False)
+    monkeypatch.setattr(parallel_mod, "get_dp_group", lambda: SimpleNamespace(world_size=4, rank_in_group=dp_rank))
+    monkeypatch.setattr(parallel_mod, "get_pcp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0))
     # This EDP starts at global DP rank 2, so its slice is (4, 2) and not the
     # 9 tokens another node is prefilling.
     monkeypatch.setattr(

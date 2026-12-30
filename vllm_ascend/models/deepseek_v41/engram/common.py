@@ -1,12 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Gating and token-eligibility helpers for the Ascend Engram port.
-
-The bucket layout and the hashing itself come from upstream, so a checkpoint
-lands on the same rows here as it does on the accelerators upstream supports;
-the Ascend token history lives in ``hash_state`` next to the SWA slot cache,
-which is where upstream keeps it too.
-"""
+"""Gating and token eligibility for Ascend Engram."""
 
 from functools import lru_cache
 from pathlib import Path

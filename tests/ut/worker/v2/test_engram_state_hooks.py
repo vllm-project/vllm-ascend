@@ -35,12 +35,12 @@ def engram_model(monkeypatch):
 
 def test_mrv2_hashes_without_slot_metadata(engram_model):
     history = torch.zeros((1, 3), dtype=torch.int32)
-    mask, count = engram_model._prepare_engram(torch.arange(2), torch.arange(2), history)
+    mask, hashes = engram_model._prepare_engram(torch.arange(2), torch.arange(2), history)
     args = engram_model.engram_hash.hash_tokens.call_args.args
     context = model_mod.get_forward_context()
     assert args[2] is context.attn_metadata[engram_model.engram_swa_prefix].query_start_loc
     assert args[3] is history and args[4] is context.is_padding
-    assert mask.all() and count == 2
+    assert mask.all() and hashes is engram_model.engram_hash.hash_tokens.return_value[0]
     engram_model.layers[0].engram.prepare_embeddings.assert_called_once()
 
 

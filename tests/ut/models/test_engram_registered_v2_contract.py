@@ -59,10 +59,3 @@ def test_wrapper_forwards_history(registered_wrapper):
     history = torch.zeros((2, 3), dtype=torch.int32)
     registered_wrapper.forward(ids, positions, lookback_token_ids=history)
     registered_wrapper.language_model.assert_called_once_with(ids, positions, None, None, lookback_token_ids=history)
-
-
-@pytest.mark.parametrize("enabled", [True, False])
-def test_registered_wrapper_forwards_hixl_backend(registered_wrapper, enabled):
-    backend = Mock() if enabled else None
-    registered_wrapper.language_model.hixl_engram = backend
-    assert registered_wrapper.hixl_engram is backend

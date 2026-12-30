@@ -16,8 +16,7 @@ from vllm_ascend.models.deepseek_v41.engram.hixl import HixlEngram
 from vllm_ascend.models.deepseek_v41.engram.layer import AscendEngram
 
 
-@pytest.fixture
-def runtime(monkeypatch):
+def mock_engram_runtime(monkeypatch):
     calls: list[tuple[object, ...]] = []
     main = SimpleNamespace(
         name="main",
@@ -48,7 +47,7 @@ def runtime(monkeypatch):
             current[0] = previous
 
     monkeypatch.setattr(torch.npu, "Event", Event)
-    monkeypatch.setattr(torch.npu, "ExternalEvent", Event)
+    monkeypatch.setattr(torch.npu, "ExternalEvent", Event, raising=False)
     monkeypatch.setattr(torch.npu, "Stream", lambda **kwargs: aux)
     monkeypatch.setattr(torch.npu, "current_stream", lambda: current[0])
     monkeypatch.setattr(torch.npu, "stream", on_stream)
@@ -63,10 +62,16 @@ def runtime(monkeypatch):
     return calls, context, aux
 
 
+@pytest.fixture
+def runtime(monkeypatch):
+    return mock_engram_runtime(monkeypatch)
+
+
 def make_model():
     model = object.__new__(model_mod.DeepseekV41Model)
     torch.nn.Module.__init__(model)
     model.decoder_replay_layers = None
+    model._mtp_hidden_buffer = None
     model.has_engram, model.engram_dp_shared_memory = True, False
     model.hixl_engram = None
     model.engram_hash = Mock()
@@ -89,13 +94,13 @@ def make_model():
     return model
 
 
-def remote_backend(model):
+def remote_backend(model, *, overlap=False):
     tables = {i: model.layers[i].engram.embed_tokens for i in model.local_engram_layer_ids}
     reader = Mock()
     reader.copy_hashes.side_effect = lambda ids, *layout: ids.numpy()
     for table in tables.values():
         table._remote_reader = reader
-    return HixlEngram(reader, tables, model.engram_hash, 8, "cpu", False)
+    return HixlEngram(reader, tables, model.engram_hash, 8, "cpu", overlap)
 
 
 def batch():
@@ -126,8 +131,8 @@ def test_pp_engram_uses_global_hash_slot_for_the_local_table(runtime, monkeypatc
         monkeypatch.setattr(model_mod, "gather_engram_hashes", lambda ids, **kw: ids)
         layer = model.layers[2].engram
         layer.init_staging(4, "cpu", None)
-        _, count = model._prepare_engram(step.input_ids, step.positions, history)
-        rows = layer.embed(2, count)
+        _, gathered = model._prepare_engram(step.input_ids, step.positions, history)
+        rows = layer.embed(2, gathered.shape[0])
     assert rows.shape == (2, 8) and rows.eq(22).all()
 
 
@@ -190,7 +195,7 @@ def test_dp_and_tp_exchange_after_each_layer_wait(runtime, monkeypatch, idle):
 
     dp = SimpleNamespace(world_size=2, rank_in_group=0, device_group="edp", all_gather=gather)
     monkeypatch.setattr(parallel, "get_engram_dp_group", lambda: dp)
-    monkeypatch.setattr(parallel, "engram_gathered_num_tokens", lambda: 4)
+    monkeypatch.setattr(parallel, "engram_gathered_num_tokens", lambda *args: 4)
 
     def exchange(recv, staged, group):
         assert group == "edp" and torch.npu.current_stream().name == "main"
@@ -215,9 +220,9 @@ def test_dp_and_tp_exchange_after_each_layer_wait(runtime, monkeypatch, idle):
     model.engram_hash.hash_tokens.return_value = torch.ones(count, 2, 4), torch.ones(count, dtype=torch.bool)
     model.engram_hash.dummy_hashes.return_value = torch.full((count, 2, 4), -1), torch.zeros(count, dtype=torch.bool)
     mask, gathered = model._prepare_engram(torch.arange(count), torch.arange(count), torch.zeros(1, 2))
-    assert mask.tolist() == [not idle] * count and gathered == 8
+    assert mask.tolist() == [not idle] * count and gathered.shape[0] == 8
     for idx in (1, 2):
-        rows = model.layers[idx].engram.embed(count, gathered)
+        rows = model.layers[idx].engram.embed(count, gathered.shape[0])
         assert rows.shape == (count, 8) and rows.eq(idx).all()
     work = [call[0] for call in calls if call[0] not in ("retain", "reuse")]
     assert work == ["dp_hash", "record", "record"] + ["wait_event", "dp_rows", "tp_heads"] * 2
@@ -227,7 +232,6 @@ def test_sp_row_copy_waits_for_its_table(runtime, monkeypatch):
     calls, _, _ = runtime
     model = make_model()
     model.use_sequence_parallel, model.engram_rotated = True, False
-    model._mtp_hidden_buffer = None
     model.hc_mult, model.aux_hidden_state_layers = 1, ()
     model.shared_attention_state = SimpleNamespace(reset=lambda: None)
     model.norm = lambda values: values

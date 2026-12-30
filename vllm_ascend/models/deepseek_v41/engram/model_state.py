@@ -23,6 +23,7 @@ import numpy as np
 import numpy.typing as npt
 import torch
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.models.utils import resolve_language_model
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -76,6 +77,7 @@ class EngramModelState(AscendModelState):
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
+        self.engram_model = resolve_language_model(model).model
         self._replay_start_np: npt.NDArray[np.int32] = np.zeros(self.max_num_reqs, dtype=np.int32)
         # PCP represents each prefill's front/back chunks as separate local
         # requests. Both replay and lookback use that local layout.
@@ -110,10 +112,15 @@ class EngramModelState(AscendModelState):
         try:
             if self.decoder_replay_state is not None:
                 self.decoder_replay_state.wait_for_metadata()
-            if self.model.hixl_engram is not None:
-                self.model.hixl_engram.finish(failed=failed)
         finally:
-            super().finish_execution(failed=failed)
+            try:
+                if self.engram_model.hixl_engram is not None:
+                    self.engram_model.hixl_engram.finish(failed=failed)
+                elif failed:
+                    # Breakable replay can fail without re-entering model.forward.
+                    self.engram_model.join_engram_stream()
+            finally:
+                super().finish_execution(failed=failed)
 
     def prepare_attn(
         self,
@@ -265,18 +272,25 @@ class EngramModelState(AscendModelState):
                 DEPTH=depth,
                 BLOCK_DEPTH=triton.next_power_of_2(depth),
             )
-        if self.model.hixl_engram is not None:
-            self.model.hixl_engram.prepare(input_batch, window, self._cg_mode, dummy=dummy)
+        if self.engram_model.hixl_engram is not None:
+            self.engram_model.hixl_engram.prepare(input_batch, window, self._cg_mode, dummy=dummy)
         else:
             inputs["lookback_token_ids"] = window
+            if self.pcp_manager is not None:
+                query = self.pcp_manager.input_buffers.query_start_loc
+                if input_batch.is_dummy:
+                    query[input_batch.query_start_loc.numel() :].fill_(input_batch.num_tokens_after_padding)
+                inputs["pcp_query_start_loc"] = query
         return inputs
 
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
         inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
         if self.lookback_token_ids is not None:
             self.lookback_token_ids.fill_(-1)
-            if self.model.hixl_engram is not None:
-                self.model.hixl_engram.prime(num_tokens)
+            if self.engram_model.hixl_engram is not None:
+                self.engram_model.hixl_engram.mask[:num_tokens].zero_()
             else:
                 inputs["lookback_token_ids"] = self.lookback_token_ids
+                if self.pcp_manager is not None:
+                    inputs["pcp_query_start_loc"] = self.pcp_manager.input_buffers.query_start_loc
         return inputs

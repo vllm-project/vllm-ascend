@@ -20,13 +20,8 @@ class HixlEngram:
         self.hash_state = hash_state
         first = next(iter(tables.values()))
         self.layout = (first.head_start, first.part_n_hash_cols)
-        if any(
-            table._remote_reader is not reader
-            or table.dp_size != 1
-            or (table.head_start, table.part_n_hash_cols) != self.layout
-            for table in tables.values()
-        ):
-            raise ValueError("Shared remote Engram layers require one uniform reader/head layout")
+        if any((table.head_start, table.part_n_hash_cols) != self.layout for table in tables.values()):
+            raise ValueError("Remote Engram layers must share the same head layout")
         self.mask = torch.zeros(capacity, dtype=torch.bool, device=device)
         self.rows = {
             layer: torch.zeros((capacity, table.n_hash_cols * table.dim), dtype=torch.bfloat16, device=device)
@@ -34,6 +29,12 @@ class HixlEngram:
         }
         self.stream = torch.npu.Stream(device=device) if overlap else None
         self.graph_events = {}
+        # A FULL replay consumes its signals on device, without running embed
+        # in Python. Only error recovery needs to read these flags back.
+        if overlap:
+            self._slots = {layer: slot for slot, layer in enumerate(tables)}
+            self._consumed = torch.empty(len(tables), dtype=torch.bool, device=device)
+        self._recorded = []
         self.eager_events = {layer: torch.npu.Event() for layer in tables} if overlap else {}
 
     def _events(self, count, mode):
@@ -47,12 +48,6 @@ class HixlEngram:
             self.graph_events[count] = {layer: torch.npu.ExternalEvent() for layer in self.tables}
         return self.graph_events[count]
 
-    def prime(self, count):
-        """Capture has no remote producer to signal the FULL bucket."""
-        self.mask[:count].zero_()
-        for event in self._events(count, CUDAGraphMode.FULL).values():
-            event.record(torch.npu.current_stream())
-
     def prepare(self, batch, lookback, mode, *, dummy):
         count = batch.num_tokens_after_padding
         if not batch.num_tokens <= count <= self.mask.numel():
@@ -60,7 +55,7 @@ class HixlEngram:
         events = self._events(count, mode)
         self.mask[:count].zero_()
         hashes = None
-        if not dummy and batch.num_tokens and batch.num_reqs and self.hash_state.ensure_cache():
+        if not dummy and batch.num_reqs and self.hash_state.ensure_cache():
             n = batch.num_tokens
             hashes, keep = self.hash_state.hash_tokens(
                 batch.input_ids[:n],
@@ -75,15 +70,13 @@ class HixlEngram:
         if not events:
             self._lookup(hashes, count, events)
             return
+        if mode == CUDAGraphMode.FULL:
+            self._consumed.zero_()
         self.stream.wait_stream(torch.npu.current_stream())
-        try:
-            if hashes is not None:
-                hashes.record_stream(self.stream)
-            with torch.npu.stream(self.stream):
-                self._lookup(hashes, count, events)
-        except BaseException:
-            self.finish(failed=True)
-            raise
+        if hashes is not None:
+            hashes.record_stream(self.stream)
+        with torch.npu.stream(self.stream):
+            self._lookup(hashes, count, events)
 
     def _lookup(self, hashes, count, events):
         n = 0 if hashes is None else hashes.shape[0]
@@ -113,13 +106,18 @@ class HixlEngram:
             rows[n:count].zero_()
             if events:
                 events[layer].record(self.stream)
+                if events is not self.eager_events:
+                    self._recorded.append(events[layer])
 
     def embed(self, layer, count):
         if self.stream is not None:
             mode = get_forward_context().cudagraph_runtime_mode
             events = self._events(count, mode)
             if events:
-                AscendParallelEngramEmbedding.wait_lookup(events[layer], external=mode == CUDAGraphMode.FULL)
+                external = mode == CUDAGraphMode.FULL
+                AscendParallelEngramEmbedding.wait_lookup(events[layer], external=external)
+                if external:
+                    self._consumed[self._slots[layer]].fill_(True)
         return self.rows[layer][:count]
 
     def finish(self, *, failed):
@@ -127,8 +125,11 @@ class HixlEngram:
             return
         main = torch.npu.current_stream()
         main.wait_stream(self.stream)
-        if failed:
-            # A failed graph can skip a captured wait/reset pair.
-            for events in self.graph_events.values():
-                for event in events.values():
-                    event.reset(main)
+        recorded, self._recorded = self._recorded, []
+        if failed and recorded:
+            # reset alone does not consume a memory-backed ExternalEvent.
+            # Never wait for a failed record or for a signal already consumed.
+            consumed = self._consumed[: len(recorded)].tolist()
+            for event, waited in zip(recorded, consumed, strict=True):
+                if not waited:
+                    AscendParallelEngramEmbedding.wait_lookup(event, external=True)
