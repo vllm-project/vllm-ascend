@@ -1103,11 +1103,16 @@ presets:
       instances require 256 GB for MemCache in addition to memory for
       both serving processes.
 
-      Prepare `mmc-meta.conf` and `mmc-local.conf` under `${MEMCACHE_CONFIG_DIR}`.
-      Set `MMC_META_CONFIG_PATH` for MetaService and `MMC_LOCAL_CONFIG_PATH`
-      for workers. Start MetaService at `tcp://127.0.0.1:55037` with the
-      config store at `tcp://127.0.0.1:56037`. Verify HTTP 200 at
-      `http://127.0.0.1:58037/metrics` before starting the workers.
+      **Use existing pool** (default): verify the approved LocalService
+      configuration and the running endpoints without restarting MetaService.
+
+      **Prepare new pool**: prepare `mmc-meta.conf` and `mmc-local.conf`
+      under `${MEMCACHE_CONFIG_DIR}`. Set `MMC_META_CONFIG_PATH` for MetaService
+      and `MMC_LOCAL_CONFIG_PATH` for workers. Start MetaService at
+      `tcp://127.0.0.1:55037` with the config store at `tcp://127.0.0.1:56037`.
+
+      In either mode, check TCP ports 55037 and 56037 and verify HTTP 200
+      at `http://127.0.0.1:58037/metrics` before starting the workers.
 
       Start Prefill and Decode on the same host. Check Prefill on port 30060
       and Decode on port 30050, then run
