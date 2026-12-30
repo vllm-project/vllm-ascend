@@ -107,6 +107,6 @@ def test_wrapper_primes_the_same_graph_bucket_and_retires(registered_wrapper):
 
 
 @pytest.mark.parametrize("enabled", [True, False])
-def test_registered_wrapper_forwards_graph_producer_capability(registered_wrapper, enabled):
-    registered_wrapper.language_model.supports_engram_graph_producer = enabled
-    assert registered_wrapper.supports_engram_graph_producer is enabled
+def test_registered_wrapper_forwards_hixl_backend(registered_wrapper, enabled):
+    registered_wrapper.language_model.uses_hixl_engram = enabled
+    assert registered_wrapper.uses_hixl_engram is enabled

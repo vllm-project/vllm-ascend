@@ -311,8 +311,8 @@ class AscendDeepseekV41ForCausalLM(
         return self.language_model.token_lookback_depth
 
     @property
-    def supports_engram_graph_producer(self) -> bool:
-        return self.language_model.supports_engram_graph_producer
+    def uses_hixl_engram(self) -> bool:
+        return self.language_model.uses_hixl_engram
 
     def forward(
         self,

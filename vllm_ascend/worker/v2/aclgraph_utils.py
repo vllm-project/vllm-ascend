@@ -23,9 +23,9 @@ from typing import Any
 import torch
 import torch.nn as nn
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
-from vllm.forward_context import get_forward_context, set_forward_context
+from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionBackend
@@ -133,17 +133,6 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
 
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         try:
-            if self.use_breakable_cg:
-                model_state = self.model_runner.model_state
-                prepare_engram = getattr(model_state, "prepare_engram", None)
-                has_pending_engram = getattr(model_state, "has_pending_engram", False)
-                if prepare_engram is not None and has_pending_engram:
-                    # Breakable PIECEWISE capture replays its segments directly,
-                    # so the model forward pre-hook does not run on replay.
-                    # Refresh pending Engram lookups outside the graph, on the
-                    # current stream, writing the fixed buffers the captured
-                    # graph consumes.
-                    model_inputs.update(prepare_engram())
             return super().run_pw_graph(model, model_inputs)
         finally:
             if self.use_breakable_cg:
@@ -153,28 +142,10 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
-        num_tokens = desc.num_tokens
         assert self.update_stream is not None
         attn_metadata = self.model_runner.model_state.attn_metadata
         metadata = getattr(self.model_runner.model_state, "device_metadata", None)
         try:
-            prepare_engram = getattr(self.model_runner.model_state, "prepare_engram", None)
-            has_pending_engram = getattr(self.model_runner.model_state, "has_pending_engram", True)
-            if prepare_engram is not None and has_pending_engram:
-                # Match FULL replay's DP padding before lookup consumes it.
-                with (
-                    set_current_vllm_config(self.vllm_config),
-                    set_forward_context(
-                        attn_metadata,
-                        self.vllm_config,
-                        num_tokens=num_tokens,
-                        cudagraph_runtime_mode=desc.cg_mode,
-                        num_tokens_across_dp=torch.full([self.model_runner.dp_size], num_tokens),
-                        batch_descriptor=None,
-                        slot_mapping=None,
-                    ),
-                ):
-                    prepare_engram()
             if self.graphs[desc].tasks:
                 result = self._updatable_graph_replay(desc, attn_metadata)
             else:
