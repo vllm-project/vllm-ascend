@@ -158,7 +158,7 @@ def _register_megatree_warmup(worker: NPUWorker) -> int:
     width = int(vllm_config.model_config.hf_text_config.linear_conv_kernel_dim)
     slots = int(tree.budget) + 1
 
-    from vllm_ascend.ops.gdn_tree_triton import register_tree_recurrent_warmup
+    from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_triton import register_tree_recurrent_warmup
     from vllm_ascend.ops.triton.spec_decode.tree.mega_tree import register_mega_tree_warmup
     from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import register_tree_conv_warmup
 

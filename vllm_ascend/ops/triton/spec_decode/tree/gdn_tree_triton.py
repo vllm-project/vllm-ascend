@@ -16,7 +16,7 @@ from vllm_ascend import _build_info  # type: ignore
 from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 
 
-@triton.jit(do_not_specialize=["B"])
+@triton.jit
 def recurrent_gated_delta_rule_tree_kernel(
     q_ptr,
     k_ptr,
@@ -39,7 +39,6 @@ def recurrent_gated_delta_rule_tree_kernel(
     GQA,
     BLOCK_V: tl.constexpr,
     BLOCK_K: tl.constexpr,
-    B,
 ):
     pid_v = tl.program_id(0)
     head = tl.program_id(1)
@@ -104,7 +103,7 @@ def recurrent_gated_delta_rule_tree_kernel(
             ).to(tl.float32)
 
             # ---- GDN recurrence (all fp32) ----
-            g_t = tl.exp(tl.load(g_ptr + src_t * NV + head))
+            g_t = tl.exp(tl.load(g_ptr + src_t * NV + head).to(tl.float32))
             state = state * g_t
             kS = tl.sum(state * k_t[None, :], axis=1)
             delta = (v_t - kS) * beta_t
@@ -212,8 +211,7 @@ class TreeRecurrentKernel(AscendTritonJitKernel["TreeRecurrentKernel.CompileKey"
             columns=TritonWarmupTensor(
                 torch.int32, shape=(1, compile_key.slots), strides=(compile_key.slots, 1)
             ),
-            # B is do_not_specialize; any value with the inferred integer
-            # type compiles the runtime variant.
+            # B is grid-only; the kernel reads the batch from program ids.
             page_stride=compile_key.slots,
             slots=compile_key.slots,
             scale=1.0,
@@ -225,7 +223,7 @@ class TreeRecurrentKernel(AscendTritonJitKernel["TreeRecurrentKernel.CompileKey"
             GQA=compile_key.nv // compile_key.heads,
             BLOCK_V=compile_key.block_v,
             BLOCK_K=compile_key.block_k,
-            B=1,
+            rows=1,
         )
 
     @kernel_launcher
@@ -253,9 +251,9 @@ class TreeRecurrentKernel(AscendTritonJitKernel["TreeRecurrentKernel.CompileKey"
         GQA: int,
         BLOCK_V: int,
         BLOCK_K: int,
-        B: int,
+        rows: int,
     ) -> LaunchSpec:
-        return (triton.cdiv(DV, BLOCK_V), NV, B), {}
+        return (triton.cdiv(DV, BLOCK_V), NV, rows), {}
 
 
 _TREE_RECURRENT_KERNEL = TreeRecurrentKernel()
@@ -331,6 +329,6 @@ def tree_recurrent(q, k, v, g, beta, state, offsets, pages, columns):
         GQA=nv // heads,
         BLOCK_V=_tree_block_v(rows, dk, dv),
         BLOCK_K=triton.next_power_of_2(dk),
-        B=rows,
+        rows=rows,
     )
     return out

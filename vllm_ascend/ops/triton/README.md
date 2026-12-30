@@ -59,6 +59,7 @@ examples and links together.
 | [mamba/graph_state.py](mamba/graph_state.py) | `attention/gdn_attn_builder.py` | [graph_state.md](docs/graph_state.md) |
 | [spec_decode/entropy_verify.py](spec_decode/entropy_verify.py) | `worker/v2/spec_decode/rejection_sampler_utils.py` | [entropy_verify.md](docs/entropy_verify.md) |
 | [spec_decode/tree/mega_tree.py](spec_decode/tree/mega_tree.py) | `worker/v2/spec_decode/tree/head.py` | [DFlash2 scoring](docs/build_dflash2_tree.md), [Best-first expansion](docs/build_tree_from_sorted_child_scores.md) |
+| [spec_decode/tree/gdn_tree_triton.py](spec_decode/tree/gdn_tree_triton.py) | `attention/gdn.py` | [GDN tree recurrence](docs/tree_recurrent.md) |
 
 ## Shared runner support
 
@@ -75,9 +76,6 @@ These kernels are used on runner-neutral paths and keep their current paths.
 These model, attention, quantization, distributed, and utility modules retain
 their existing paths. Their use depends on model, hardware, and feature
 configuration rather than the runner input or sampling interface.
-
-MegaTree verifies drafts with the GDN tree recurrence in [gdn_tree_triton.py](../gdn_tree_triton.py);
-the tree convolution operator is listed below.
 
 HY4 DFly's C8 layout preparation and CANN dispatch live in
 [`models/hy_v4_flash/dfly_attention.py`](../../models/hy_v4_flash/dfly_attention.py).
