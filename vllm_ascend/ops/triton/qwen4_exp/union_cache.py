@@ -494,15 +494,22 @@ def _mark_pages_vectorized(
     used.copy_(used_pad[:num_pages])
 
 
+def _union_group_count(indices: torch.Tensor, candidate_slots: int | None) -> int:
+    # Direct LI rows have no residual token columns. Match the UnionSparseGen adapter.
+    width = indices.shape[1]
+    return width if width == candidate_slots else width - GBSA_RESIDUAL_TOKENS
+
+
 def uses_request_superset_pages(
     indices: torch.Tensor,
     table: torch.Tensor,
     request_page_limit: int = 0,
     *,
+    candidate_slots: int | None = None,
     superset_page_budget_ok: bool = False,
 ) -> bool:
     """Return whether union page marking ignores per-layer sparse indices."""
-    groups = indices.shape[1] - GBSA_RESIDUAL_TOKENS
+    groups = _union_group_count(indices, candidate_slots)
     return bool(request_page_limit) or (
         indices.shape[0] * groups >= _SPARSE_MARK_ELEMENT_THRESHOLD
         and (superset_page_budget_ok or 0 < table.shape[0] * table.shape[1] <= _REQUEST_SUPERSET_PAGE_LIMIT)
@@ -546,17 +553,18 @@ def prepare_union_pages(
     table,
     request_page_limit,
     *,
+    candidate_slots: int | None = None,
     history_lengths=None,
     active_table_cols: int = 0,
     superset_page_budget_ok: bool = False,
 ):
     if num_pages <= 0:
         raise ValueError("Union page pool must be nonempty")
-    groups = indices.shape[1] - GBSA_RESIDUAL_TOKENS
     use_request_superset = uses_request_superset_pages(
         indices,
         table,
         request_page_limit,
+        candidate_slots=candidate_slots,
         superset_page_budget_ok=superset_page_budget_ok,
     )
     if use_request_superset:
@@ -565,6 +573,7 @@ def prepare_union_pages(
             cols = min(cols, active_table_cols)
         used = _request_page_mask(num_pages, table, lengths, cols)
     else:
+        groups = _union_group_count(indices, candidate_slots)
         used = torch.zeros(num_pages, dtype=torch.int32, device=table.device)
         if indices.shape[0] > 0 and table.shape[0] > 0 and table.shape[1] > 0 and groups > 0:
             if indices.shape[0] * groups >= _SPARSE_MARK_ELEMENT_THRESHOLD and _use_vectorized_sparse_mark():

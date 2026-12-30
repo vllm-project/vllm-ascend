@@ -134,6 +134,9 @@ def test_completion_before_or_after_allocation_and_duplicates(worker, early, bat
     reply: dict[str, object] = {"kind": "done_ack", "request_id": "d-request"}
     if batched:
         meta.add_new_push_req("other", ([3, 4],), 32, {"num_computed_tokens": 0})
+        # Window confirmations belong to individual requests, not the entire batch.
+        meta.add_new_push_req("w0", ([5, 6],), 32, {"num_computed_tokens": 0, "retained_window_start": 0})
+        meta.add_new_push_req("w12", ([7, 8],), 32, {"num_computed_tokens": 0, "retained_window_start": 12})
         message.pop("request_id")
         message.pop("status")
         message.update(
@@ -141,11 +144,13 @@ def test_completion_before_or_after_allocation_and_duplicates(worker, early, bat
             requests=[
                 {"request_id": "d-request", "status": "ok"},
                 {"request_id": "other", "status": "error", "error": "WRITE failed"},
+                {"request_id": "w0", "status": "ok", "retained_window_start": 0},
+                {"request_id": "w12", "status": "ok", "retained_window_start": 12},
             ],
         )
-        expected.add("other")
+        expected.update(("other", "w0", "w12"))
         expected_failed.add("other")
-        reply = {"kind": "done_batch_ack", "request_ids": ["d-request", "other"]}
+        reply = {"kind": "done_batch_ack", "request_ids": ["d-request", "other", "w0", "w12"]}
     if not early:
         worker.start_load_kv(meta)
     assert send(worker, message) == reply
@@ -167,6 +172,17 @@ def test_completion_before_or_after_allocation_and_duplicates(worker, early, bat
     assert not result.finished_recving
     assert not result.failed_recving
     assert not worker._reqs_recv_state
+
+
+@pytest.mark.parametrize("confirmed", [None, 0, 12])
+def test_retained_window_receive_requires_producer_confirmation(worker, confirmed):
+    meta = MooncakeConnectorMetadata()
+    meta.add_new_push_req("d-request", ([1, 2],), 32, {"num_computed_tokens": 0, "retained_window_start": 0})
+    worker.start_load_kv(meta)
+    send(worker, completion(retained_window_start=confirmed))
+    result = finish(worker)
+    assert result.finished_recving == {"d-request"}
+    assert result.failed_recving == (set() if confirmed == 0 else {"d-request"})
 
 
 def test_all_sources_required_and_error_is_reported(worker):

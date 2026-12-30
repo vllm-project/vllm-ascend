@@ -395,6 +395,7 @@ def make_config(kv_role="kv_producer", extra_config=None, block_size=16):
     config.parallel_config.data_parallel_index = 0
     config.parallel_config.prefill_context_parallel_size = 1
     config.parallel_config.decode_context_parallel_size = 1
+    config.parallel_config.max_dcp_size = 1
     config.parallel_config.tensor_parallel_size = 1
     config.parallel_config.pipeline_parallel_size = 1
     config.parallel_config.rank = 0
@@ -560,6 +561,7 @@ class TestKVPoolScheduler(unittest.TestCase):
                 config = self._make_config()
                 config.parallel_config.prefill_context_parallel_size = pcp_size
                 config.parallel_config.decode_context_parallel_size = dcp_size
+                config.parallel_config.max_dcp_size = dcp_size
                 config.parallel_config.tensor_parallel_size = 2
                 config.parallel_config.world_size = 2 * pcp_size
                 config.model_config.get_total_num_kv_heads.return_value = 2
@@ -1066,6 +1068,43 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
                 self.assertEqual(meta.requests[0].save_end_token, 32)
                 self.assertFalse(meta.requests[0].is_last_chunk)
 
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_prefill_fills_existing_tail_block(self, mock_client_cls):
+        config = self._make_config()
+        scheduler = KVPoolScheduler(config, False, make_resolved_cache_config(config))
+        self._set_running_chunk(scheduler)
+        request = scheduler._unfinished_requests["r1"][0]
+        tracker = scheduler._request_trackers["r1"]
+        tracker.allocated_block_ids = [1, 2, 3, 4]
+        tracker.num_saved_tokens = 48
+        tracker.token_len = 60
+        tracker.token_ids = list(range(60))
+
+        # Leave one slot free in the last block, then fill it without allocating.
+        request.num_computed_tokens = 60
+        output = self._make_running_chunk_output(None, 60)
+        output.num_scheduled_tokens["r1"] = 3
+        with patch.object(scheduler, "_process_running_cached_request") as process:
+            self.assertEqual(self._build_connector_meta(scheduler, output).requests, [])
+            process.assert_not_called()
+        self.assertEqual(tracker.num_saved_tokens, 48)
+
+        request.num_computed_tokens = 63
+        output = self._make_running_chunk_output(None, 63)
+        output.num_scheduled_tokens["r1"] = 1
+        (save,) = self._build_connector_meta(scheduler, output).requests
+        self.assertTrue(save.can_save)
+        self.assertTrue(save.is_last_chunk)
+        self.assertEqual((save.save_start_token, save.save_end_token), (48, 64))
+        self.assertEqual(save.token_ids, list(range(48, 64)))
+
+        request.num_computed_tokens = 64
+        output = self._make_running_chunk_output(None, 64)
+        output.num_scheduled_tokens["r1"] = 1
+        with patch.object(scheduler, "_process_running_cached_request") as process:
+            self.assertEqual(self._build_connector_meta(scheduler, output).requests, [])
+            process.assert_not_called()
+
     def _build_connector_meta(self, scheduler, output, **kwargs):
         # Core offers current tables lazily after allocation, including updates
         # made while processing cached/new requests in this scheduler step.
@@ -1086,6 +1125,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         config.parallel_config.data_parallel_index = 0
         config.parallel_config.prefill_context_parallel_size = 1
         config.parallel_config.decode_context_parallel_size = 1
+        config.parallel_config.max_dcp_size = 1
         config.parallel_config.tensor_parallel_size = 1
         config.parallel_config.pipeline_parallel_size = 1
         config.parallel_config.rank = 0
@@ -2587,6 +2627,7 @@ class TestKVPoolSchedulerMambaGroups(unittest.TestCase):
         config.parallel_config.data_parallel_index = 0
         config.parallel_config.prefill_context_parallel_size = 1
         config.parallel_config.decode_context_parallel_size = 1
+        config.parallel_config.max_dcp_size = 1
         config.parallel_config.tensor_parallel_size = 1
         config.parallel_config.pipeline_parallel_size = 1
         config.parallel_config.rank = 0

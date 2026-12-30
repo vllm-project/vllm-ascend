@@ -188,3 +188,53 @@ def test_per_token_swiglu_quant(tokens, width, limit, smooth_rank, key):
     expected_codes = (expected / expected_scales[:, None]).round().to(torch.int8)
     torch.testing.assert_close(scales.cpu(), expected_scales, rtol=0.001, atol=1e-6)
     torch.testing.assert_close(codes.cpu(), expected_codes, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "hidden,width,group_list_type,counts",
+    [
+        # PreNZ (key 6): 4 workspace splits, expert spanning split, consecutive/trailing empty experts, 1x64 tail tile.
+        (576, 512, 1, (7, 0, 0, 8, 7169, 7160, 7177, 0)),
+        # PreNZ (key 6): 2 workspace splits, cumulative group_list_type=0, tight A8W4 UB row boundary (N=128).
+        (576, 64, 0, (7, 0, 0, 8, 30825, 9, 0, 0)),
+        # ND fallback (key 2): K not divisible by 64, projecting tail columns to guard against 32B copy truncation.
+        (544, 256, 1, (7, 0, 0, 8, 1, 1, 0, 0)),
+    ],
+)
+@torch.inference_mode()
+def test_a8w4_msd_prenz_and_fallback(hidden, width, group_list_type, counts):
+    groups = torch.tensor(counts, dtype=torch.int64)
+    tokens = int(groups.sum())
+    expert_ids = torch.arange(len(counts)).repeat_interleave(groups)
+    group_list = groups if group_list_type == 1 else groups.cumsum(0)
+
+    rows = torch.arange(tokens)
+    x = ((rows[:, None] + torch.arange(hidden)) % 5 - 2).to(torch.int8)
+    # Place per-row peaks inside the projected tail columns so copy truncation or row/expert skew changes scales.
+    tail_start = hidden - width
+    x[rows, tail_start + (rows * 73 + 11) % width] = (rows % 5 + 3).to(torch.int8)
+    x_scale = torch.tensor([0.5, 1.0, 2.0])[rows % 3]
+
+    columns = tail_start + (torch.arange(width) + 13 * torch.arange(len(counts))[:, None]) % width
+    factor = torch.arange(1, len(counts) + 1, dtype=torch.int8) % 7 + 1
+    matrix = torch.eye(hidden, dtype=torch.int8)[columns].repeat(1, 2, 1).transpose(1, 2) * factor[:, None, None]
+    weight = torch_npu.npu_format_cast(pack_int4(matrix).npu(), ACL_FORMAT_FRACTAL_NZ)
+    weight_scale = torch.ones(len(counts), 2 * width).view(torch.int32).long()
+    assist = (8 * factor.float())[:, None].repeat(1, 2 * width)
+
+    codes, scales = torch.ops._C_ascend.grouped_matmul_swiglu_quant_v2(
+        x=x.npu(),
+        weight=[weight.view(torch.int32)],
+        weight_scale=[weight_scale.npu()],
+        x_scale=x_scale.npu(),
+        group_list=group_list.npu(),
+        group_list_type=group_list_type,
+        weight_assist_matrix=[assist.npu()],
+    )
+
+    projected = x.gather(1, columns[expert_ids]).float() * factor[expert_ids, None] * x_scale[:, None]
+    expected = torch.nn.functional.silu(projected) * projected
+    expected_scales = expected.abs().amax(dim=1) / 127
+    expected_codes = (expected / expected_scales[:, None]).round().to(torch.int8)
+    torch.testing.assert_close(scales.cpu(), expected_scales, rtol=0.001, atol=1e-6)
+    torch.testing.assert_close(codes.cpu(), expected_codes, rtol=0, atol=0)

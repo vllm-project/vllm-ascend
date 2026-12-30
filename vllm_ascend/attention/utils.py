@@ -512,6 +512,8 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # into its per-group tensors. ``None`` when the step is not PCP-partitioned.
     pcp_context: "AscendPCPAttentionContext | None" = None
     pcp_cache_group_idx: int | None = None
+    # TODO(vllm-project/vllm#71940): [PATCH] Inherit spec_tree_parents when CommonAttentionMetadata provides it.
+    spec_tree_parents: torch.Tensor | None = None
 
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0

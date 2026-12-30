@@ -30,7 +30,6 @@ jobs:
       github.event.comment.user.type == 'User' &&
       contains(github.event.comment.body, '/')
     permissions:
-      actions: write
       contents: read
       issues: write
     runs-on: linux-cpu-1
