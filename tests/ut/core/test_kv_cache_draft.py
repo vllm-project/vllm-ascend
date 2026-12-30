@@ -18,9 +18,9 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 import vllm_ascend.patch.platform.patch_single_type_kv_cache_manager  # noqa: F401
 from tests.ut.distributed.kv_transfer.kv_connector_utils import create_request
-from vllm_ascend.core.dflash_kv_cache import get_dflash_pools
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, SlidingWindowSpec
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+from vllm_ascend.core.kv_cache_draft import compact_draft_pages, get_native_draft_pools
 
 BLOCK = 4608
 
@@ -94,14 +94,24 @@ def _plan(config, layers, num_blocks=2):
     return plan
 
 
-@pytest.mark.parametrize("tp,connector,window", [(2, "MooncakeConnectorV2", 1152), (4, "MooncakePullConnector", 2304)])
-def test_draft_storage_and_budget(tp, connector, window):
+@pytest.mark.parametrize(
+    "tp,connector,window,heads",
+    [(2, "MooncakeConnectorV2", 1152, 4), (4, "MooncakePullConnector", 2304, 2), (2, "MooncakePushConnector", 1152, 2)],
+)
+def test_draft_storage_and_budget(tp, connector, window, heads):
     config, layers = _hybrid(tp)
     config.kv_transfer_config = KVTransferConfig(kv_connector=connector, kv_role="kv_consumer")
+    # A narrower first layer must keep its own shape and respect the widest layer's capacity.
+    first = layers["swa0"]
+    spec = replace(
+        first.spec, block_size=BLOCK, num_kv_heads=heads, page_size_padded=layers["draft"].spec.page_size_bytes
+    )
+    layers["swa0"] = replace(first, spec=spec)
     plan = _plan(config, layers)
     groups = plan.kv_cache_groups
     assert {"draft", "target0"} <= groups[0].kv_cache_specs.keys()
     assert [g.block_size for g in groups] == [BLOCK] * 4 + [window]
+    assert [groups[-1].kv_cache_specs[name].num_kv_heads for name in ("swa0", "swa1")] == [heads, 8 // tp]
 
     # SWA and GDN reuse target slots at different IDs. The full draft needs its own slot.
     target = 2_392_848 if tp == 2 else BLOCK * 516  # At TP2 the GDN replay state sets the aligned stride.
@@ -158,7 +168,7 @@ def _assert_native(config, layers):
     builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
     assert groups == DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, layers)
-    assert get_dflash_pools(config, groups) is None
+    assert get_native_draft_pools(config, groups) is None
 
 
 @pytest.mark.parametrize(
@@ -181,3 +191,24 @@ def test_native_fallback(section, field, value):
 def test_no_savings():
     config, layers = _hybrid()
     _assert_native(config, {k: v for k, v in layers.items() if v.is_draft or k in ("state0", "target0")})
+
+
+def test_replicated_draft_keeps_separate_storage():
+    config, layers = _hybrid()
+    draft = layers["draft"]
+    layers["draft"] = replace(draft, spec=replace(draft.spec, dcp_sharded=False))
+    plan = _plan(config, {name: layers[name] for name in ("target0", "state0", "draft")})
+    offsets = {name: t.offset for t in plan.kv_cache_tensors for name in t.layers}
+    assert offsets["target0"] == offsets["state0"] == 0
+    assert offsets["draft"] == plan.num_blocks * draft.spec.page_size_bytes
+
+
+def test_preexisting_mixed_pages_keep_their_layout():
+    config, layers = _hybrid()
+    groups = DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, layers)
+    for group in groups:
+        for name, spec in group.kv_cache_specs.items():
+            if name.startswith(("state", "target")):
+                group.kv_cache_specs[name] = replace(spec, page_size_padded=4 << 20)
+    assert compact_draft_pages(config, groups) is groups
+    assert get_native_draft_pools(config, groups) is None
