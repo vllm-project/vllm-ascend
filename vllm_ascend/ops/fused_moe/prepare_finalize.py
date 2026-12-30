@@ -611,7 +611,11 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             if pre_quantized_w8a8 is not None and pre_quantized_w8a8[0].shape == hidden_states.shape:
                 xq, pertoken_scale, quant_ready_evt = pre_quantized_w8a8
                 if quant_ready_evt is not None:
-                    torch.npu.current_stream().wait_event(quant_ready_evt)
+                    stream = torch.npu.current_stream()
+                    stream.wait_event(quant_ready_evt)
+                    # Keep both shared-stream buffers alive even if routing exits before the shared MLP waits.
+                    xq.record_stream(stream)
+                    pertoken_scale.record_stream(stream)
                 hidden_states = xq
             else:
                 hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)

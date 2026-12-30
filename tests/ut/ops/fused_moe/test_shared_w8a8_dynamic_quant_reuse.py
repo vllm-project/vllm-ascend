@@ -12,7 +12,7 @@ from vllm_ascend.quantization.quant_type import QuantType
 
 def _make_allgather_pf() -> PrepareAndFinalizeWithAllGather:
     pf = object.__new__(PrepareAndFinalizeWithAllGather)
-    pf.moe_config = SimpleNamespace(ep_size=8, tp_size=8, dp_size=1)
+    pf.moe_config = SimpleNamespace(ep_size=2, tp_size=2, dp_size=1, is_sequence_parallel=True)
     pf.num_tokens = 0
     return pf
 
@@ -25,6 +25,17 @@ def test_prepare_with_ep_group_reuses_pre_quantized_w8a8(monkeypatch):
     scale = torch.ones(4, dtype=torch.float32)
     evt = MagicMock()
     stream = MagicMock()
+    record_xq = MagicMock()
+    record_scale = MagicMock()
+    monkeypatch.setattr(xq, "record_stream", record_xq)
+    monkeypatch.setattr(scale, "record_stream", record_scale)
+
+    def gather(tensor):
+        # Both source buffers must be protected before any collective can fail.
+        stream.wait_event.assert_called_once_with(evt)
+        record_xq.assert_called_once_with(stream)
+        record_scale.assert_called_once_with(stream)
+        return torch.cat((tensor, tensor), dim=0)
 
     dynamic_quant_mock = MagicMock(side_effect=AssertionError("npu_dynamic_quant should be skipped"))
     monkeypatch.setattr(pf_mod.torch_npu, "npu_dynamic_quant", dynamic_quant_mock, raising=False)
@@ -32,21 +43,20 @@ def test_prepare_with_ep_group_reuses_pre_quantized_w8a8(monkeypatch):
     monkeypatch.setattr(
         torch.ops.vllm,
         "maybe_all_gather_and_maybe_unpad",
-        lambda t: t,
+        gather,
         raising=False,
     )
 
-    out = pf._prepare_with_ep_group(
+    out = pf.prepare(
         hidden,
         router_logits,
         quant_type=QuantType.W8A8,
         pre_quantized_w8a8=(xq, scale, evt),
     )
 
-    stream.wait_event.assert_called_once_with(evt)
     dynamic_quant_mock.assert_not_called()
-    assert out.hidden_states is xq
-    assert out.pertoken_scale is scale
+    torch.testing.assert_close(out.hidden_states, torch.cat((xq, xq)))
+    torch.testing.assert_close(out.pertoken_scale, torch.cat((scale, scale)))
 
 
 def test_prepare_with_ep_group_falls_back_on_shape_mismatch(monkeypatch):
@@ -67,11 +77,11 @@ def test_prepare_with_ep_group_falls_back_on_shape_mismatch(monkeypatch):
         raising=False,
     )
 
-    out = pf._prepare_with_ep_group(
+    out = pf.prepare(
         hidden,
         router_logits,
         quant_type=QuantType.W8A8,
-        pre_quantized_w8a8=(wrong_xq, wrong_scale, None),
+        pre_quantized_w8a8=(wrong_xq, wrong_scale, MagicMock()),
     )
 
     dynamic_quant_mock.assert_called_once_with(hidden)
