@@ -283,3 +283,17 @@ def test_bigtensorloader_retains_explicit_engram_config(engram_config):
     VllmConfig._resolve_and_verify_engram_config(engram_config)
     _validate_engram_config(engram_config)
     assert engram_config.engram_config is explicit_config
+
+
+@pytest.mark.parametrize(
+    "load_format",
+    ["auto", "safetensors", "rfork", "dummy", "bigtensorloader"],
+)
+def test_every_admitted_load_format_passes_engram_validation(engram_config, load_format):
+    # The admission list in _validate_engram_config must match the loaders
+    # that actually reach it: every admitted format validates the same
+    # resolved config.
+    from vllm_ascend.models.config import _validate_engram_config
+
+    engram_config.load_config.load_format = load_format
+    _validate_engram_config(engram_config)
