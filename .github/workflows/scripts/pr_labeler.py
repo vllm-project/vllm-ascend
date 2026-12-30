@@ -4,8 +4,8 @@
 
 - first-time-contributor
     Help reviewers spot authors who may need extra guidance.
-    Add once when a PR opens, including drafts, if GitHub marks the human
-    author as FIRST_TIMER or FIRST_TIME_CONTRIBUTOR. Never remove it.
+    Add once when a PR opens, including drafts, if the human author has
+    no merged PRs in this repository. Never remove it.
 
 - fast-track
     Prioritize tested PRs from experienced contributors or with review follow-ups.
@@ -196,10 +196,6 @@ def is_bot(user):
     return user["type"] == "Bot" or user["login"].casefold().endswith("[bot]")
 
 
-def is_first_timer(pr):
-    return pr["author_association"] in {"FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR"}
-
-
 def label_names(pr):
     return {label["name"] for label in pr["labels"]}
 
@@ -243,8 +239,9 @@ def change_label(api, number, label, add, reason, can_apply):
 
 
 def label_first_timer(api, pr):
-    if is_first_timer(pr) and not is_bot(pr["user"]):
-        # This is an opening-time fact even if the author has since pushed.
+    author = pr["user"]
+    # GitHub can report author_association=NONE for first-time contributors in Actions.
+    if not is_bot(author) and api.merged_count(author["login"]) == 0:
         change_label(api, pr["number"], FIRST_TIME_LABEL, True, "first contribution", lambda live: True)
 
 
@@ -658,12 +655,7 @@ def update_fast_track(api, number, sha, result, scope):
         return
 
     def is_ready(live):
-        return (
-            not live["draft"]
-            and not has_merge_conflict(live)
-            and FIRST_TIME_LABEL not in label_names(live)
-            and not is_first_timer(live)
-        )
+        return not live["draft"] and not has_merge_conflict(live) and FIRST_TIME_LABEL not in label_names(live)
 
     if not is_ready(pr) or is_bot(pr["user"]):
         print(f"PR #{number}: no fast-track addition needed")
@@ -683,9 +675,11 @@ def fast_track_reason(api, pr):
     login = pr["user"]["login"].casefold()
     if login in FAST_TRACK_DENYLIST:
         return None
+    merged = api.merged_count(login)
+    if merged == 0:
+        return None
     if login in FAST_TRACK_ALLOWLIST:
         return "allowlisted author"
-    merged = api.merged_count(login)
     if merged >= MIN_MERGED_PRS:
         return f"{merged} merged PRs"
     if has_review_followup(api, pr):

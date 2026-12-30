@@ -494,7 +494,7 @@ def test_compressor_input_ready_before_query_quantization(monkeypatch, ratio, c2
     attn = SimpleNamespace(
         compressor=Compressor(),
         indexer=SimpleNamespace(update_keys=lambda *args: None),
-        long_kv_cache=SimpleNamespace(kv_cache=None),
+        long_kv_cache=SimpleNamespace(kv_cache=None, spec=SimpleNamespace(cache_dtype_str=None)),
         head_dim=8,
         nope_head_dim=4,
     )
@@ -541,7 +541,7 @@ def test_compressed_cache_writes_align_rope_and_slots_to_latent(monkeypatch, num
 
     attn = SimpleNamespace(
         indexer=SimpleNamespace(update_keys=index_keys),
-        long_kv_cache=SimpleNamespace(kv_cache=object()),
+        long_kv_cache=SimpleNamespace(kv_cache=object(), spec=SimpleNamespace(cache_dtype_str=None)),
         head_dim=8,
         packed_cache_ops=SimpleNamespace(write_attention_cache=store) if packed else None,
     )
@@ -603,3 +603,42 @@ def test_mqa_decode_batch_ignores_graph_padding(monkeypatch, full_graph, actual_
     monkeypatch.setattr(dsa_v41, "get_forward_context", lambda: SimpleNamespace(cudagraph_runtime_mode=mode))
     swa = SimpleNamespace(num_actual_reqs=actual_reqs, num_prefills=prefills, num_decodes=decodes, num_reqs=4)
     assert dsa_v41.AscendDSAV41Impl._mqa_decode_batch(swa) is expected
+
+
+def test_indexer_select_projected_forwards_max_model_len(monkeypatch):
+    monkeypatch.setattr(v41_indexer, "wait_for_device_metadata", lambda *a, **k: None)
+    sel = torch.zeros((2, 1, 4), dtype=torch.int32)
+    monkeypatch.setattr(
+        torch.ops._C_ascend, "npu_quant_lightning_indexer_v3", lambda *a, **k: (sel, None, None, None), raising=False
+    )
+    out, lens = torch.empty((2, 4), dtype=torch.int32), torch.empty((2, 1), dtype=torch.int32)
+    prepare = Mock(return_value=out)
+    monkeypatch.setattr(v41_indexer, "prepare_indexer_indices", prepare)
+    idx = v41_indexer.DeepseekV41Indexer.__new__(v41_indexer.DeepseekV41Indexer)
+    idx.index_topk, idx.compress_ratio, idx.packed_cache_ops, idx.mqa_context = 4, 2, None, 131072
+    t = torch.zeros(1, dtype=torch.int32)
+    meta = SimpleNamespace(
+        **dict.fromkeys(("query_start_loc", "cache_seq_lens", "cmp_residual", "qli_metadata", "block_table"), t),
+        max_cache_seq_len=8,
+        max_query_len=2,
+    )
+    pos = torch.arange(2)
+    res, _ = idx.select_projected(
+        torch.zeros(2, 1, 64),
+        torch.zeros(2, 1),
+        pos,
+        (t, t.unsqueeze(-1)),
+        meta,
+        is_candidate_source=False,
+        uses_candidate_filter=False,
+        candidate_topk_blocks=0,
+        candidate_block_size=0,
+        candidates=None,
+        topk_lengths=lens,
+        indices_output=out,
+        quantized_query=t,
+        query_scale=t,
+    )
+    args, kwargs = prepare.call_args
+    assert res is out and args[0].shape == (2, 4) and args[1] is pos and args[2] == 2
+    assert kwargs == {"indices_output": out, "lengths_output": lens, "max_model_len": 131072}

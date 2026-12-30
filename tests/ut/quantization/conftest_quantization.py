@@ -95,7 +95,12 @@ def create_mock_vllm_config(
         dtype=model_dtype,
         architectures=[],
         hf_config=Mock(model_type=None),
-        hf_text_config=Mock(model_type=None, text_config=None),
+        hf_text_config=Mock(
+            model_type=None,
+            text_config=None,
+            n_shared_experts=None,
+            num_shared_experts=None,
+        ),
         enforce_eager=enforce_eager,
     )
 

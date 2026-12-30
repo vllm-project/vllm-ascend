@@ -22,6 +22,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     KVCacheSpec,
+    KVCacheStage,
     MambaSpec,
     ManagerConfig,
 )
@@ -29,7 +30,6 @@ from vllm.v1.outputs import KVConnectorOutput
 
 from tests.ut.core.test_dyntra_lb_scheduler import make_dyntra_test_config
 from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
-from vllm_ascend.utils import vllm_version_is
 
 # Clean up stale mock modules installed by other kv offload tests that replace
 # real kv_transfer packages with fake modules, breaking imports of this package.
@@ -267,7 +267,6 @@ def test_preempt_offload_connector_scheduler_aligns_sliding_window_blocks():
     assert scheduler._align_group_block_ids(0, [7, 8], 0) == []
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Core plans PP stages on main")
 @pytest.mark.parametrize(("capacity", "blocks"), [(512, 4), (None, 12)])
 def test_preempt_offload_scheduler_sizes_tensor_free_pipeline_plan(capacity, blocks):
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheStage
@@ -1117,7 +1116,6 @@ def test_worker_registers_largest_same_pointer_view(reverse, large_scale):
     with (
         patch(f"{module}.torch.zeros", side_effect=unpinned_zeros),
         patch(f"{module}.torch.npu.Stream"),
-        patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
     ):
         worker.register_kv_caches(caches)
         assert worker.gpu_kv_caches is not None
@@ -1174,7 +1172,6 @@ def test_worker_keeps_mamba_views_separate_from_attention(reverse, attention_sca
     with (
         patch(f"{module}.torch.zeros", side_effect=unpinned_zeros),
         patch(f"{module}.torch.npu.Stream"),
-        patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
         patch(f"{module}.torch.npu.synchronize"),
         patch(f"{module}.torch.npu.stream", side_effect=lambda stream: nullcontext()),
         patch(f"{module}.torch.npu.Event"),
@@ -1287,7 +1284,6 @@ def test_worker_only_deduplicates_identical_mamba_state_views(difference):
     with (
         patch(f"{module}.torch.zeros", side_effect=unpinned_zeros),
         patch(f"{module}.torch.npu.Stream"),
-        patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
     ):
         worker.register_kv_caches(caches)
         assert worker.gpu_kv_caches is not None
@@ -1359,10 +1355,7 @@ def test_pcp_offload_local_round_trip_waits_for_all_workers(pcp, tp, pp, dcp, sh
             )
         ],
     )
-    if not vllm_version_is("0.35.0"):
-        from vllm.v1.kv_cache_interface import KVCacheStage
-
-        kv_config.pipeline_stages = (KVCacheStage(bytes_per_block=1536, layers=frozenset({"layer"})),)
+    kv_config.pipeline_stages = (KVCacheStage(bytes_per_block=1536, layers=frozenset({"layer"})),)
     # Keep the real CPU coordinator and block pool; avoid host-capacity probing.
     with (
         patch.object(PreemptOffloadScheduler, "_derive_cpu_config", return_value=kv_config),

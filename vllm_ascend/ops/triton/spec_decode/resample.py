@@ -203,6 +203,7 @@ def _categorical_finalize_kernel(
     PADDED_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     RESAMPLE_NOISE_SALT: tl.constexpr,
+    SAMPLE_EMPTY_RESIDUAL: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
     NAN_SAFE: tl.constexpr,
 ):
@@ -367,10 +368,7 @@ def _categorical_finalize_kernel(
     categorical_token = tl.minimum(selected_block * BLOCK_SIZE + selected_offset, vocab_size - 1).to(tl.int64)
     needs_argmax_fallback = is_random & (~(has_total_mass & has_selected_block_mass))
     if needs_argmax_fallback:
-        # Cold fallback when residual mass underflows to zero (e.g. a sharp
-        # single-token post-top_p distribution where fp32 target_prob ==
-        # draft_prob == 1.0): scan target_logits for the exact target argmax
-        # instead of emitting token 0 (<bos>), keeping zero hot-path cost.
+        # Only rescan the vocabulary on the cold path. v0.36.0 uses the target argmax.
         best_max = tl.full((), float("-inf"), tl.float32)
         best_token = tl.full((), 0, tl.int64)
         for block_idx in tl.range(0, num_blocks):
@@ -382,6 +380,12 @@ def _categorical_finalize_kernel(
                 other=float("-inf"),
             ).to(tl.float32)
             fb_logits = tl.where(fb_logits != fb_logits, float("-inf"), fb_logits)
+            if SAMPLE_EMPTY_RESIDUAL:
+                # vLLM #74688: an empty residual still needs a random draw from p.
+                # Use the salted rejection stream and distinct offsets across blocks.
+                u = tl.rand(tl.randint(seed, position), fb_offsets).to(tl.float32)
+                noise = -tl.log(-tl.log(u + 1e-20) + 1e-20)
+                fb_logits = tl.where(is_random_residual & (total_mass == 0.0), fb_logits + noise, fb_logits)
             fb_max = tl.max(fb_logits, axis=0)
             fb_argmax = tl.argmax(fb_logits, axis=0)
             fb_token = (block_idx * BLOCK_SIZE + fb_argmax).to(tl.int64)
@@ -459,11 +463,8 @@ def resample(
         if draft_logits.stride(-1) != 1:
             raise ValueError("draft_logits vocabulary dimension must be contiguous")
         draft_vocab_size = draft_logits.size(-1)
-        if vllm_version_is("0.35.0"):
-            vocab_size = min(vocab_size, draft_vocab_size)
-        else:
-            # Main treats target-only tokens as having zero draft mass.
-            assert draft_vocab_size <= vocab_size
+        # Main treats target-only tokens as having zero draft mass.
+        assert draft_vocab_size <= vocab_size
     elif draft_logits is None:
         draft_logits = target_logits.new_empty(1, 1, 1)
 
@@ -501,7 +502,7 @@ def resample(
         BLOCK_SIZE=_RESAMPLE_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,
         USE_BLOCK_VERIFICATION=use_block_verification,
-        NAN_SAFE=not vllm_version_is("0.35.0"),
+        NAN_SAFE=not vllm_version_is("0.36.0"),
         has_auto_blockify_blacklist_op=True,
     )
 
@@ -538,6 +539,7 @@ def resample(
         PADDED_NUM_BLOCKS=triton.next_power_of_2(num_blocks),
         HAS_DRAFT_LOGITS=has_draft_logits,
         RESAMPLE_NOISE_SALT=1 << 29,
+        SAMPLE_EMPTY_RESIDUAL=not vllm_version_is("0.36.0"),
         USE_BLOCK_VERIFICATION=use_block_verification,
-        NAN_SAFE=not vllm_version_is("0.35.0"),
+        NAN_SAFE=not vllm_version_is("0.36.0"),
     )
