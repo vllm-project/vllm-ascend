@@ -156,6 +156,9 @@ _PACK_DFLASH2_SCORE_OPERANDS_KERNEL = PackDflash2ScoreOperandsKernel()
 def _compute_dflash2_transition_bias(ids, hidden, root, pred, succ):
     requests, depth, candidates = ids.shape
     rank = hidden.shape[-1]
+    # The scoring kernel packs fixed rows per program and indexes rank lanes.
+    assert candidates % _PACK_ROWS == 0, f"candidates must be a multiple of {_PACK_ROWS}, got {candidates}"
+    assert rank > 0 and rank & (rank - 1) == 0, f"rank must be a power of two, got {rank}"
     rows = _PACK_ROWS
     left = pred.new_empty((requests * depth, candidates, rank))
     right = succ.new_empty(left.shape)
@@ -359,6 +362,11 @@ def build_tree_from_sorted_child_scores(
         raise ValueError(
             f"MegaTree best-first expansion requires a ranked width of 32 or 64, got {width}"
         )
+    assert 1 <= budget <= 128, f"budget must be in [1, 128], got {budget}"
+    # The kernel writes parents at a dense budget+1 row pitch and tokens
+    # column-major inside each row; only the token row pitch may be padded.
+    assert parents.is_contiguous() and parents.stride(1) == 1, "parents must be contiguous"
+    assert tokens.stride(1) == 1, "tokens rows must be inner-contiguous"
     _BUILD_TREE_BEST_FIRST_KERNEL(
         candidate_token_ids,
         sorted_child_log_probs,

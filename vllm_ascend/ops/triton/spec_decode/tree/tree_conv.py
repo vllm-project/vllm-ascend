@@ -99,7 +99,22 @@ def _supports_tensor_layout(
     return nodes >= 1 and tokens <= rows * nodes
 
 
-@triton.jit(do_not_specialize=["token_last", "nodes"])
+@triton.jit(
+    do_not_specialize=[
+        "stride_x_row",
+        "stride_x_dim",
+        "stride_out_row",
+        "stride_out_dim",
+        "stride_page",
+        "stride_dim",
+        "stride_column",
+        "stride_weight_dim",
+        "stride_weight_column",
+        "page_stride",
+        "token_last",
+        "nodes",
+    ]
+)
 def _tree_conv_kernel(
     x_ptr,
     out_ptr,
