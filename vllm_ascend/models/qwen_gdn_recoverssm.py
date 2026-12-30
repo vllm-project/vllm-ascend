@@ -157,6 +157,8 @@ def gdn_mamba_state_shape_from_config(vllm_config: "VllmConfig") -> tuple[tuple[
 
     hf = vllm_config.model_config.hf_text_config
     tp_size = vllm_config.parallel_config.tensor_parallel_size
+    if getattr(hf, "model_type", None) == "qwen3_5_moe_text":
+        tp_size *= getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1)
     spec = vllm_config.speculative_config
     num_spec = (spec.num_speculative_tokens or 0) if spec is not None else 0
     shapes = MambaStateShapeCalculator.gated_delta_net_state_shape(
