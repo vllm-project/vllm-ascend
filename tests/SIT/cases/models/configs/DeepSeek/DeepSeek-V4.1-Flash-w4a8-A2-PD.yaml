@@ -35,7 +35,7 @@ config:
     port_start: 7100
     dp_rpc_port: 12321
     dp_size: 1
-    dp_size_local: 2
+    dp_size_local: 1
     dp_rank_start: 0
     tp_size: 2
     cp_size: 4
@@ -46,7 +46,7 @@ config:
     port_start: 7100
     dp_rpc_port: 12321
     dp_size: 4
-    dp_size_local: 8
+    dp_size_local: 4
     dp_rank_start: 0
     tp_size: 2
     cp_size: 1
@@ -103,8 +103,6 @@ templates:
       - $SERVER_PORT
       - --data-parallel-size
       - ${DP_SIZE}
-      - --data-parallel-rank
-      - ${DP_RANK}
       - --data-parallel-address
       - ${DP_ADDRESS}
       - --data-parallel-rpc-port
