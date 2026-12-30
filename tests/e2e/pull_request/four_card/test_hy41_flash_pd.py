@@ -226,10 +226,15 @@ def test_hy41_flash_pd(tmp_path):
             list(pool.map(check_reply, [host] * len(codes), codes))
 
         # Engine metrics are exported asynchronously.
+        failure_metric = "vllm:mooncake_num_failed_transfers_total"
         for _ in range(30):
             delta = decode_metrics(session, host)
+            # Counter returns zero for missing keys, and subtract can insert them.
+            if failure_metric not in delta:
+                time.sleep(1)
+                continue
             delta.subtract(before)
-            assert delta["vllm:mooncake_num_failed_transfers_total"] == 0, delta
+            assert delta[failure_metric] == 0, delta
             if (
                 delta["vllm:mooncake_bytes_transferred_count"] >= len(codes)
                 and delta["vllm:mooncake_bytes_transferred_sum"] > 0
@@ -239,4 +244,6 @@ def test_hy41_flash_pd(tmp_path):
                 logging.info("Decode metric deltas: %s", delta)
                 return
             time.sleep(1)
+        if failure_metric not in delta:
+            pytest.fail(f"Missing decode metric: {failure_metric}")
         pytest.fail(f"Missing KV transfer or DFly activity: {delta}")
