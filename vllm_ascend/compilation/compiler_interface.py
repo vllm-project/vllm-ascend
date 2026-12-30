@@ -180,8 +180,8 @@ def _configure_backend(
                     sym_range.extend(size for size in decode_sizes or [] if size not in sym_range)
                 options["_vllm_aclnn_static_kernel_sym_range"] = sym_range
             else:
-                options["_vllm_aclnn_static_kernel_sym_range"] = _compute_decode_cudagraph_batch_sizes(
-                    vllm_config, token_sizes
+                options["_vllm_aclnn_static_kernel_sym_range"] = (
+                    token_sizes if token_sizes is not None else _compute_decode_cudagraph_batch_sizes(vllm_config)
                 )
             if ascend_compilation_config.enable_super_kernel:
                 options["super_kernel_optimize"] = True
