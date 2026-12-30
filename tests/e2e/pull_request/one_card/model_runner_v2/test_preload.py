@@ -20,7 +20,7 @@ from vllm import LLM
 from vllm_ascend.model_loader.preload import preload_supported
 
 
-@pytest.mark.skipif(not preload_supported(), reason="Requires vllm.preload")
+@pytest.mark.skipif(not preload_supported(), reason="Requires the legacy vLLM WeightCacheDaemon API")
 def test_preload(monkeypatch):
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")

@@ -1,33 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Ascend adapters for the upstream ``vllm.preload`` IPC weight cache.
-
-Ascend preload follows the vLLM commit pinned by vllm-ascend main, which ships
-``vllm.preload``. Released vLLM v0.34.0 and v0.35.0 still use the earlier
-``weight_cache`` layout, which Ascend does not adapt; ordinary loading there
-stays available and ``load_format="ipc_cache"`` is rejected at startup.
-"""
+"""Ascend adapters for the legacy vLLM preload daemon."""
 
 import importlib.util
 
-PRELOAD_MODULE = "vllm.preload"
 PRELOAD_REQUIREMENT = (
-    f"a vLLM build that provides {PRELOAD_MODULE} (the vLLM main commit pinned by vllm-ascend main "
-    "or newer; vLLM v0.34.0 and v0.35.0 releases are unsupported)"
+    "a vLLM build with the legacy vllm.preload WeightCacheDaemon API. "
+    "The earlier weight_cache layout and the newer WeightVault API are unsupported"
 )
 
 
 def preload_supported() -> bool:
-    # Feature detection instead of a version check: v0.35.0 is newer than
-    # 0.34.0 but still ships the old weight_cache layout.
-    return importlib.util.find_spec(PRELOAD_MODULE) is not None
+    # TODO: vllm-project/vllm#76924 kept vllm.preload but replaced the daemon.
+    # Remove this legacy API check once Ascend supports WeightVault.
+    if importlib.util.find_spec("vllm.preload") is None:
+        return False
+
+    from vllm.preload import daemon
+
+    return hasattr(daemon, "WeightCacheDaemon") and hasattr(daemon, "_run_daemon")
 
 
 def check_preload_supported() -> None:
     if not preload_supported():
         raise ValueError(
             f"Ascend preload (load_format='ipc_cache') requires {PRELOAD_REQUIREMENT}. "
-            "Upgrade vLLM or use another load format."
+            "Use a compatible vLLM build or another load format."
         )
 
 

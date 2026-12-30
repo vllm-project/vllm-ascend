@@ -5,7 +5,10 @@ process can map them instead of reading the checkpoint again. The daemon and
 server must run as the same user on the same host and use the same model,
 data type, tensor-parallel size, and NPU placement.
 
-Preload requires the vLLM main commit pinned by vllm-ascend main (`.github/vllm-main-verified.commit`) or newer, which provides `vllm.preload`. It supports Atlas A2 and A3 with non-quantized BF16 or FP16 text models
+Preload requires the legacy vLLM `WeightCacheDaemon` API. Builds using
+`WeightVault` after [vLLM #76924](https://github.com/vllm-project/vllm/pull/76924)
+reject `--load-format ipc_cache` on Ascend. Other load formats are unaffected.
+Preload supports Atlas A2 and A3 with non-quantized BF16 or FP16 text models
 using ND weights. Set `weight_nz_mode` to `0` on both commands. For MoE models,
 use standard tensor parallelism and keep expert parallelism, EPLB, and fused
 MC2 disabled.
