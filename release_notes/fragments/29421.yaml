@@ -1,0 +1,8 @@
+pr: 29421
+entries:
+  - category: performance
+    text: >-
+      Prefill-decode KV transfers over Mooncake now coalesce adjacent
+      contiguous source and destination ranges into a single RDMA/HCCS batch
+      transfer, reducing transfer descriptor count and handoff overhead for
+      long-prefix workloads. No configuration change is required.
