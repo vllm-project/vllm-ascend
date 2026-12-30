@@ -1,0 +1,7 @@
+pr: 29503
+entries:
+  - category: performance
+    text: >-
+      DSpark on Ascend can draft fewer tokens per request when
+      `num_speculative_tokens_per_batch_size` selects a smaller K.
+      This reduces draft computation for those batches.
