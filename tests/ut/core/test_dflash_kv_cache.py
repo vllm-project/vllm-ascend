@@ -335,9 +335,13 @@ def test_private_admission_accounts_for_watermark_and_live_pulls(monkeypatch):
     hits = SimpleNamespace(blocks=((), (), (), (), held[:1]))
 
     def allocate(request, num_new_tokens, **kwargs):
-        # Both upstream admission and step prediction run within this call.
+        # Check both gates without committing pages between boundary cases.
+        if num_new_tokens < 0:
+            raise ValueError("invalid token count")
         needed = draft.get_num_blocks_to_reserve(request.request_id, request.num_tokens)
-        return None if needed else draft._target_charge(2)
+        if needed:
+            return None
+        return draft.get_num_blocks_to_allocate(request.request_id, request.num_tokens, (), 0, 0, request.num_tokens)
 
     manager.allocate_slots = allocate
     scheduler = SimpleNamespace(
@@ -363,6 +367,11 @@ def test_private_admission_accounts_for_watermark_and_live_pulls(monkeypatch):
     pool.get_new_blocks(4)
     assert manager.allocate_slots(new, 2) is None
     assert manager.allocate_slots(inflight, 2) == 0
+    with pytest.raises(ValueError, match="invalid token count"):
+        manager.allocate_slots(new, -1, delay_cache_blocks=True)
+    # A reservation query after a rejected allocation must not leak the
+    # private shortfall into the scheduler's target-only count.
+    assert draft.get_num_blocks_to_reserve("another", 4096) == 0
     assert pool.get_num_free_blocks() == 3
     assert manager.block_pool.get_num_free_blocks() == 15
 

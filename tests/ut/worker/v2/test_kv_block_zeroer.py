@@ -10,19 +10,28 @@ import pytest
 import torch
 
 from tests.ut.worker.mxfp_utils import make_mxfp_layer
+from vllm_ascend.attention.mxfp_v_scale import MXFPVScale
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.worker.v2 import utils as v2_utils
 from vllm_ascend.worker.v2.attn_utils import _reshape_combined_mla_kv_cache
 
 
 @pytest.mark.parametrize("capacity", [4, 6])
-def test_dspark_zeroing_routes_overlapping_ids_to_their_pool(capacity):
+def test_dspark_zeroing_routes_overlapping_ids_to_their_pool(capacity, monkeypatch):
     from vllm_ascend.core.dspark_block_pool import DSparkWindowManager
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.device = torch.device("cpu")
-    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    # Two physical scale pages per target block. Keep the real refiller
+    # and replace only the device upload and the clear kernel.
+    monkeypatch.setattr("vllm_ascend.attention.mxfp_v_scale.async_tensor_h2d", torch.tensor)
+    scales = torch.arange(8, dtype=torch.uint8) + 10
+    layer = torch.nn.Module()
+    layer.v_cache_scale = torch.tensor([42], dtype=torch.uint8)
+    layer.kv_cache = (None, None, None, scales.view(8, 1, 1, 1, 1, 1))
+    layer.mxfp_v_scale = MXFPVScale(layer)
+    runner.compilation_config = SimpleNamespace(static_forward_context={"attn": layer})
     runner.kernel_block_sizes = [128, 128]
     runner.kv_cache_config = SimpleNamespace(
         num_blocks=4,
@@ -34,9 +43,6 @@ def test_dspark_zeroing_routes_overlapping_ids_to_their_pool(capacity):
     runner.attn_groups = [[target]]
     runner.speculator = SimpleNamespace(attn_groups=[[draft]])
     data = {0: torch.ones(4), 1: torch.ones(capacity)}
-    scales = torch.arange(4) + 10
-    scale_pages = MagicMock(layouts={1: True})
-    scale_pages.refill.side_effect = lambda ids: scales.index_fill_(0, torch.tensor(ids), 42)
 
     def make_zeroer(device, *, attn_groups_iter, **kwargs):
         (group,) = attn_groups_iter
@@ -46,26 +52,22 @@ def test_dspark_zeroing_routes_overlapping_ids_to_their_pool(capacity):
         def clear(ids):
             tensor.index_fill_(0, torch.tensor(ids), 0)
             if group is target:
-                scales.index_fill_(0, torch.tensor(ids), 0)
+                scales.view(4, 2).index_fill_(0, torch.tensor(ids), 0)
 
         return SimpleNamespace(zero_block_ids=clear)
 
-    with (
-        patch("vllm_ascend.worker.v2.model_runner.AscendV2KVBlockZeroer", side_effect=make_zeroer),
-        patch("vllm_ascend.worker.v2.model_runner.MXFPScalePages", return_value=scale_pages),
-    ):
+    with patch("vllm_ascend.worker.v2.model_runner.AscendV2KVBlockZeroer", side_effect=make_zeroer):
         runner._init_kv_zero_meta()
     base = runner.kv_cache_config.num_blocks
     runner.kv_block_zeroer.zero_block_ids([1, base + 2])
-    assert scales.tolist() == [10, 42, 12, 13]
+    assert scales.tolist() == [10, 11, 42, 42, 14, 15, 16, 17]
     assert data[0].tolist() == [1, 0, 1, 1]
     assert data[1][:4].tolist() == [1, 1, 0, 1]
     runner.kv_block_zeroer.zero_block_ids([0, 3, base + 3])
     assert data[0].tolist() == [0, 0, 1, 0]
     assert data[1][:4].tolist() == [0, 1, 0, 0]
     runner.kv_block_zeroer.zero_block_ids([base + capacity - 1])
-    assert scales.tolist() == [42, 42, 12, 42]
-    assert [call.args[0] for call in scale_pages.validate.call_args_list] == [[1], [0, 3]]
+    assert scales.tolist() == [42, 42, 42, 42, 14, 15, 42, 42]
     assert data[1][-1] == 0
     assert data[0].tolist() == [0, 0, 1, 0]
     for invalid in (-1, base, base + capacity):
