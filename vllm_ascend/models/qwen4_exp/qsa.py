@@ -1213,19 +1213,16 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         if kv_format is QSAKVCacheFormat.INT8_C8:
             if len(kv_cache) != 3:
                 raise ValueError("QSA INT8 C8 cache requires K, V and K scales")
-            if source_row_map is None:
-                store_qsa_c8_kv_rows(key_cache, value_cache, kv_cache[2], slot_mapping, key, value, layer.fa_v.scale)
-            else:
-                store_qsa_c8_kv_rows(
-                    key_cache,
-                    value_cache,
-                    kv_cache[2],
-                    slot_mapping,
-                    key,
-                    value,
-                    layer.fa_v.scale,
-                    source_row_map=source_row_map,
-                )
+            store_qsa_c8_kv_rows(
+                key_cache,
+                value_cache,
+                kv_cache[2],
+                slot_mapping,
+                key,
+                value,
+                layer.fa_v.scale,
+                source_row_map=source_row_map,
+            )
             return
         is_hnd = resolve_qsa_kv_layout(key_cache)[1] == "PA_BNBD"
         if kv_format is QSAKVCacheFormat.MXFP4_C4:

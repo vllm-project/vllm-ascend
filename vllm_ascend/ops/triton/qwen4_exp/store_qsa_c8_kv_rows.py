@@ -83,11 +83,9 @@ def _store_c8_kv_rows(
         vs_cached = tl.load(v_scale + dim) if EVEN_DIM else tl.load(v_scale + dim, dmask, other=1)
     for idx in range(tl.program_id(0), total, tl.num_programs(0)):
         head = idx % HEADS
-        row = idx // HEADS
-        slot = tl.load(slots + row.to(tl.int64) * slot_stride).to(tl.int64)
-        src_row = row.to(tl.int64)
-        if USE_SOURCE_ROW_MAP:
-            src_row = tl.load(source_row_map + row.to(tl.int64) * source_row_map_stride).to(tl.int64)
+        row = (idx // HEADS).to(tl.int64)
+        slot = tl.load(slots + row * slot_stride).to(tl.int64)
+        src_row = tl.load(source_row_map + row * source_row_map_stride).to(tl.int64) if USE_SOURCE_ROW_MAP else row
         if (slot >= 0) & (slot < capacity) & (src_row >= 0) & (src_row < num_source_rows):
             page = slot // PAGE
             token = slot % PAGE
@@ -138,20 +136,9 @@ def store_qsa_c8_kv_rows(
     source_row_map: torch.Tensor | None = None,
 ) -> None:
     """Fuse dynamic INT8 K (with FP32 scale) and static per-channel INT8 V cache writes."""
-    if source_row_map is not None:
-        if source_row_map.ndim != 1:
-            raise ValueError("QSA INT8 C8 source_row_map must be one-dimensional")
-        if source_row_map.dtype not in (torch.int32, torch.int64):
-            raise ValueError("QSA INT8 C8 source_row_map must have int32 or int64 dtype")
-        if source_row_map.device != key_cache.device:
-            raise ValueError("QSA INT8 C8 source_row_map must reside on the cache device")
     slots = slots.reshape(-1)
     num_source_rows = min(keys.shape[0], values.shape[0])
-    updates = (
-        min(slots.shape[0], num_source_rows)
-        if source_row_map is None
-        else min(slots.shape[0], source_row_map.shape[0])
-    )
+    updates = min(slots.shape[0], source_row_map.shape[0] if source_row_map is not None else num_source_rows)
     if not updates or not num_source_rows:
         return
     if key_scales.ndim == 4 and key_scales.shape[-1] == 1:
@@ -164,19 +151,17 @@ def store_qsa_c8_kv_rows(
     dim = key_cache.shape[-1]
     block = triton.next_power_of_2(dim)
     cores = min(updates * keys.shape[1], get_vectorcore_num())
-    source_row_map_arg = slots if source_row_map is None else source_row_map
-    source_row_map_stride = 1 if source_row_map is None else source_row_map.stride(0)
     _store_c8_kv_rows[(cores,)](
         keys,
         values,
         slots,
-        source_row_map_arg,
+        source_row_map if source_row_map is not None else slots,
         key_cache,
         value_cache,
         scales_view,
         v_scale,
         slots.stride(0),
-        source_row_map_stride,
+        source_row_map.stride(0) if source_row_map is not None else 1,
         *keys.stride(),
         *values.stride(),
         *key_cache.stride()[:3],
