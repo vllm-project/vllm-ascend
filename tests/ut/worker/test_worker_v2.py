@@ -1,7 +1,7 @@
 import importlib
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 import torch
@@ -290,7 +290,9 @@ class TestNPUWorkerV2(TestBase):
         worker.model_runner.execute_model = calls.forward
         received = IntermediateTensors({"input_tensor": "data"})
         calls.transport.recv.return_value = received
-        output = IntermediateTensors({"output_tensor": "data"})
+        hidden = torch.arange(16).view(2, 8)[:, :4]
+        residual = torch.ones(2, 4)
+        output = IntermediateTensors({"hidden_states": hidden, "residual": residual})
 
         for first, tokens, sends in ((True, 3, True), (False, 3, True), (False, 0, False), (False, 3, False)):
             with self.subTest(first=first, tokens=tokens, sends=sends):
@@ -306,7 +308,12 @@ class TestNPUWorkerV2(TestBase):
                     expected.append(call.transport.recv(group))
                 expected.append(call.forward(scheduler_output, received if tokens and not first else None))
                 if sends:
-                    expected.append(call.transport.send(output.tensors, group))
+                    expected.append(call.transport.send(ANY, group))
+                    sent = calls.transport.send.call_args.args[0]
+                    self.assertTrue(sent["hidden_states"].is_contiguous())
+                    torch.testing.assert_close(sent["hidden_states"], hidden)
+                    self.assertIs(sent["residual"], residual)
+                    self.assertIs(output.tensors["hidden_states"], hidden)
                 self.assertEqual(calls.mock_calls, expected)
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")

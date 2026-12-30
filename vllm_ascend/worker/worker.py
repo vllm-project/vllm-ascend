@@ -902,7 +902,9 @@ class NPUWorker(GPUWorker):
         parallel_config = self.vllm_config.parallel_config
         assert parallel_config.distributed_executor_backend != ("external_launcher") and not get_pp_group().is_last_rank
         assert self._pp_transport is not None
-        self._pp_transport.send(output.tensors, get_pp_group())
+        # Packed projections can leave strided views, which HCCL cannot send.
+        tensors = {k: v.contiguous() if isinstance(v, torch.Tensor) else v for k, v in output.tensors.items()}
+        self._pp_transport.send(tensors, get_pp_group())
 
         # Model Runner V2 has no kv_connector_output to propagate from
         # non-last PP ranks.
