@@ -2757,6 +2757,18 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             or getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16)
             not in (QSAIndexerFormat.BF16, QSAIndexerFormat.INT8_DYNAMIC)
         ):
+            # For unmerged MXFP8 MTP, attend_gated invokes our _run_qsa
+            # with gate=gate. The native implementation already writes
+            # gated output; upstream forward would multiply it a second time.
+            if (
+                self.is_mtp_qsa
+                and self.use_fused_qsa_prepare
+                and layer_kv_format(self) is QSAKVCacheFormat.MXFP8_C8
+                and _can_fuse_c8_output_gate(self)
+            ):
+                gated_output, _ = self.attend_gated(positions, hidden_states)
+                result, _ = self.o_proj(gated_output)
+                return result
             return super().forward(positions, hidden_states)
         projection_eligible = self.fuse_indexer_projection or can_reuse_qsa_dynamic_quant(
             self.qkv_proj, self.indexer.index_qk_proj
