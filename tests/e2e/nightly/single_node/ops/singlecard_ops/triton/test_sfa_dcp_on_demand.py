@@ -418,9 +418,10 @@ def test_copy_exact_bytes(owners, dense, dtype, widths, field_major, rows):
         assert torch.equal(result.cpu(), restored)
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_restore_full_preserves_split_payload_bits_and_page_gaps(dtype):
-    owners, pages, widths = 4, 5, (512, 64)
+@pytest.mark.parametrize("owners,dtype", [(8, torch.bfloat16), (4, torch.bfloat16), (8, torch.float16)])
+def test_restore_full_preserves_split_payload_bits_and_page_gaps(owners, dtype):
+    assert enable_custom_op()
+    pages, widths = 5, (512, 64)
     indices = torch.tensor([1, 3], dtype=torch.int64)
     rng = torch.Generator().manual_seed(941)
     planes = []
@@ -435,7 +436,17 @@ def test_restore_full_preserves_split_payload_bits_and_page_gaps(dtype):
         for width in widths
     )
     transfer = demand.KVTransfer(fields, pages, demand.WireBufferPool(owners), torch.npu.current_stream())
-    transfer._restore_full(fields, indices.npu(), wire)
+    plan = demand.FullPlan(indices.npu())
+    with patch.object(
+        torch.ops._C_ascend, "npu_scatter_nd_update_sk", wraps=torch.ops._C_ascend.npu_scatter_nd_update_sk
+    ) as scatter:
+        transfer._prepare_full(plan)
+        if plan.grouped is not None:
+            transfer._restore_full(fields, plan, wire)
+        else:
+            transfer._scatter(fields, plan.slots, wire.view(-1, 1, sum(widths)))
+    expected_widths = [8192, 1024] if owners == 8 and dtype == torch.bfloat16 else []
+    assert [call.args[0].shape[1] for call in scatter.call_args_list] == expected_widths
     for field, plane in zip(fields, planes, strict=True):
         # The first and last pages of every owner and the interior gap retain their guard words.
         expected = torch.full((owners, pages, 128, plane.shape[-1]), 73, dtype=torch.int16)

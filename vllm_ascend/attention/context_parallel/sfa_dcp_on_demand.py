@@ -51,9 +51,12 @@ _SCAN_TILE = 2048
 _MAX_FIELD_WIDTH = 1024
 _SPLIT_WIDTHS = (512, 64)
 _MAIN_ROPE_RATIO = _SPLIT_WIDTHS[0] // _SPLIT_WIDTHS[1]
-# Keep small transfers on Triton and cap the eight-owner BF16 RoPE copy at 64 MiB.
+# Keep small Selected transfers on Triton and cap their BF16 RoPE copy at 64 MiB.
 _MIN_SK_ROWS = 14 * 1024
 _MAX_SK_ROWS = 64 * 1024
+# A Full page has eight groups of 16 rows. Limit the DCP8 RoPE copy to 10 MiB.
+_FULL_SK_GROUP = 16
+_MAX_FULL_SK_PAGES = 80
 _MIN_ALIGNED_ROWS = 16384
 _MAX_POOL_BYTES = 1 << 30
 _INT32_MAX = torch.iinfo(torch.int32).max
@@ -413,6 +416,32 @@ def _full_pages(
     return ids[torch.cat([valid[i] for i in requests])].unique()
 
 
+def _full_slots(indices: torch.Tensor, pages: int, owners: int, group: int) -> torch.Tensor:
+    # Each sender packs a subset, but the output retains the original owner pitch.
+    ranks = torch.arange(owners, dtype=torch.int32, device=indices.device)
+    addresses = ranks[:, None] * pages + indices.int()
+    offsets = torch.arange(_BLOCK // group, dtype=torch.int32, device=indices.device)
+    return (addresses.reshape(-1, 1) * (_BLOCK // group) + offsets).flatten()
+
+
+def _pad_main(dest: torch.Tensor, owners: int) -> torch.Tensor:
+    # Each owner's RoPE plane occupies R/8 Main rows (or row groups).
+    # Skip those addresses so SK can consume the wire without repacking Main.
+    rows = dest.numel() // owners
+    padded = dest.new_full((owners, rows + rows // _MAIN_ROPE_RATIO), -1)
+    padded[:, :rows].copy_(dest.view(owners, rows))
+    return padded
+
+
+@dataclass(slots=True)
+class FullPlan:
+    """Cache only the Full layouts used by this batch, independently of TopK publications."""
+
+    indices: torch.Tensor
+    slots: torch.Tensor | None = None
+    grouped: tuple[torch.Tensor, torch.Tensor] | None = None
+
+
 def _gather_rows(max_hits: int) -> int:
     if max_hits >= _MIN_ALIGNED_ROWS:
         # CountAndScan counts each row at most once. Rounding up cannot exceed
@@ -534,7 +563,8 @@ class KVTransfer:
         self.field_major = self.widths == _SPLIT_WIDTHS
         self.full_send: torch.Tensor | None = None
         self.full_recv: torch.Tensor | None = None
-        self.full_indices: torch.Tensor | None = None
+        self.full_plan: FullPlan | None = None
+        self._full_sk: Callable | None = None
         self.full_work: torch.distributed.Work | None = None
         self.work: torch.distributed.Work | None = None
         self.send: torch.Tensor
@@ -542,9 +572,8 @@ class KVTransfer:
         self.plan: KVPlan
         self._sk: Callable | None = None
 
-    def start_full(self, fields: tuple[torch.Tensor, ...], ids: torch.Tensor, indices: torch.Tensor, group) -> None:
+    def start_full(self, fields: tuple[torch.Tensor, ...], ids: torch.Tensor, plan: FullPlan, group) -> None:
         blocks = [as_byte_view(x).index_select(0, ids) for x in fields]
-        self.full_indices = indices
         if self.field_major:
             # Each owner sends all of its Main rows before its RoPE rows.
             # Gather in 2D so the receive buffer is ND even for NCHW caches.
@@ -552,6 +581,26 @@ class KVTransfer:
         else:
             self.full_send = blocks[0].contiguous() if len(blocks) == 1 else torch.cat(blocks, dim=-1).contiguous()
         self.full_recv, self.full_work = all_gather_async(self.full_send, group)
+        self._prepare_full(plan)
+
+    def _split_sk(self) -> Callable | None:
+        if self.pool.dcp_size == 8 and self.field_major and self.dtype == torch.bfloat16:
+            return _get_scatter_sk(self.device)
+        return None
+
+    def _prepare_full(self, plan: FullPlan) -> None:
+        self.full_plan = plan
+        owners = self.pool.dcp_size
+        pages = self.pages // owners
+        if 0 < plan.indices.numel() <= _MAX_FULL_SK_PAGES:
+            self._full_sk = self._split_sk()
+        if self._full_sk is not None:
+            if plan.grouped is None:
+                # Whole pages always contain an integral number of Main and RoPE groups.
+                dest = _full_slots(plan.indices, pages, owners, _FULL_SK_GROUP)
+                plan.grouped = (dest, _pad_main(dest, owners))
+        elif plan.slots is None:
+            plan.slots = _full_slots(plan.indices, pages, owners, 1)
 
     def start_selected(self, fields: tuple[torch.Tensor, ...], plan: KVPlan, group) -> None:
         self.plan = plan
@@ -566,22 +615,11 @@ class KVTransfer:
     def _prepare_sk(self) -> None:
         """Pad the Selected destinations once per plan while HCCL gathers the wire."""
         rows = self.plan.local.numel()
-        if (
-            self.pool.dcp_size != 8
-            or not self.field_major
-            or self.dtype != torch.bfloat16
-            or not _MIN_SK_ROWS <= rows <= _MAX_SK_ROWS
-            or rows % _MAIN_ROPE_RATIO
-        ):
+        if not _MIN_SK_ROWS <= rows <= _MAX_SK_ROWS or rows % _MAIN_ROPE_RATIO:
             return
-        self._sk = _get_scatter_sk(self.device)
+        self._sk = self._full_sk or self._split_sk()
         if self._sk is not None and self.plan.main_dest is None:
-            # Each owner's RoPE plane occupies R/8 whole Main rows. Skip
-            # those rows so SK can read the entire wire without repacking Main.
-            dest = self.plan.dest.view(self.pool.dcp_size, rows)
-            padded = dest.new_full((self.pool.dcp_size, rows + rows // _MAIN_ROPE_RATIO), -1)
-            padded[:, :rows].copy_(dest)
-            self.plan.main_dest = padded
+            self.plan.main_dest = _pad_main(self.plan.dest, self.pool.dcp_size)
 
     def finish(self, consumer, *, restore: bool = True) -> tuple[torch.Tensor, ...]:
         # Work.wait() orders its calling stream. Both scatters must run there
@@ -593,17 +631,9 @@ class KVTransfer:
         consumer.wait_stream(self.stream)
         return fields
 
-    def _restore_full(self, fields: tuple[torch.Tensor, ...], indices: torch.Tensor, wire: torch.Tensor) -> None:
-        # All owners share the same compact page indices. Keep each owner's
-        # wire stride when viewing the two planes to avoid repacking them.
-        owners, pages = self.pool.dcp_size, indices.numel()
-        if self.field_major:
-            planes = wire.view(owners, -1).split([pages * _BLOCK * width for width in self.widths], dim=1)
-        else:
-            planes = wire.split(self.widths, dim=-1)
-        for field, plane, width in zip(fields, planes, self.widths, strict=True):
-            source = plane.view(owners, pages, _BLOCK, width)
-            field.view(owners, -1, _BLOCK, width).index_copy_(1, indices, source)
+    def _restore_full(self, fields: tuple[torch.Tensor, ...], plan: FullPlan, wire: torch.Tensor) -> None:
+        assert self._full_sk is not None and plan.grouped is not None
+        self._scatter_split(self._full_sk, fields, wire, *plan.grouped, _FULL_SK_GROUP)
 
     def _scatter(self, fields: tuple[torch.Tensor, ...], slots: torch.Tensor, wire: torch.Tensor) -> None:
         if self._sk is not None and slots is self.plan.dest:
@@ -612,14 +642,25 @@ class KVTransfer:
         _copy_rows(fields, slots, wire, pack=False, field_major=self.field_major, owners=self.pool.dcp_size)
 
     def _scatter_sk(self, fields: tuple[torch.Tensor, ...], wire: torch.Tensor) -> None:
-        # BuildSlots emits unique in-range INT32 rows or -1. The arch22 HP
-        # kernel skips negatives and widens the row before scaling by width.
         assert self._sk is not None and self.plan.main_dest is not None
-        main, rope = self.widths
-        self._sk(fields[0].view(-1, main), self.plan.main_dest.view(-1, 1), wire.view(-1, main))
-        split = self.plan.local.numel() * main
+        self._scatter_split(self._sk, fields, wire, self.plan.dest, self.plan.main_dest, 1)
+
+    def _scatter_split(
+        self,
+        op: Callable,
+        fields: tuple[torch.Tensor, ...],
+        wire: torch.Tensor,
+        dest: torch.Tensor,
+        main_dest: torch.Tensor,
+        group: int,
+    ) -> None:
+        # Both plans emit unique in-range INT32 indices or -1. The arch22 HP
+        # kernel skips negatives and widens each index before scaling by width.
+        main, rope = self.widths[0] * group, self.widths[1] * group
+        op(fields[0].view(-1, main), main_dest.view(-1, 1), wire.view(-1, main))
+        split = dest.numel() // self.pool.dcp_size * main
         updates = wire.view(self.pool.dcp_size, -1)[:, split:].contiguous()
-        self._sk(fields[1].view(-1, rope), self.plan.dest.view(-1, 1), updates.view(-1, rope))
+        op(fields[1].view(-1, rope), dest.view(-1, 1), updates.view(-1, rope))
 
     def _finish_on_launch_stream(self, restore: bool) -> tuple[torch.Tensor, ...]:
         try:
@@ -636,8 +677,12 @@ class KVTransfer:
             if len(fields) == 1:
                 fields[0].zero_()
             if self.full_recv is not None:
-                assert self.full_indices is not None
-                self._restore_full(fields, self.full_indices, self.full_recv)
+                assert self.full_plan is not None
+                if self._full_sk is not None:
+                    self._restore_full(fields, self.full_plan, self.full_recv)
+                else:
+                    assert self.full_plan.slots is not None
+                    self._scatter(fields, self.full_plan.slots, self.full_recv.view(-1, 1, sum(self.widths)))
         finally:
             self.full_send = self.full_recv = None
             if self.work is not None:
@@ -701,7 +746,7 @@ class AscendSFADCPSelectedContext:
         self.ids = ids
         self.table = table
         self.full_ids = full_ids
-        self.full_indices = torch.searchsorted(ids, full_ids) if full_ids is not None else None
+        self.full_plan = FullPlan(torch.searchsorted(ids, full_ids)) if full_ids is not None else None
         self.stream = _current_stream(ids.device)
         self.bounds: tuple[torch.Tensor, torch.Tensor] | None = None
         self.pending: PendingPlan | None = None
@@ -776,8 +821,14 @@ class AscendSFADCPSelectedContext:
     def _use_layout(self, stream) -> None:
         if stream != self.stream:
             stream.wait_stream(self.stream)
-            for x in (self.ids, self.table, self.full_ids, self.full_indices, *(self.bounds or ())):
+            for x in (self.ids, self.table, self.full_ids, *(self.bounds or ())):
                 if x is not None:
+                    x.record_stream(stream)
+            if self.full_plan is not None:
+                self.full_plan.indices.record_stream(stream)
+                if self.full_plan.slots is not None:
+                    self.full_plan.slots.record_stream(stream)
+                for x in self.full_plan.grouped or ():
                     x.record_stream(stream)
             # Slots are built and consumed on the layout stream.
             if self.plan is not None:
@@ -807,9 +858,9 @@ class AscendSFADCPSelectedContext:
                 # contiguous() may preserve arbitrary strides on singleton dimensions.
                 topk = topk.new_empty(topk.shape).copy_(topk)
             mark_hits_into_scratch(topk, requests[start:stop], visible[start:stop], self.table, _BLOCK, scratch)
-        if self.full_indices is not None:
+        if self.full_plan is not None:
             # Exclude every Full page on all owners, including shared prefixes.
-            mask.view(self.dcp_size, -1, _BLOCK).index_fill_(1, self.full_indices, 0)
+            mask.view(self.dcp_size, -1, _BLOCK).index_fill_(1, self.full_plan.indices, 0)
         self.publication = publication
         tile_ends = mask.new_empty((self.dcp_size, cdiv(rows, _SCAN_TILE)))
         owner_totals = mask.new_empty((self.dcp_size,))
@@ -881,8 +932,8 @@ class AscendSFADCPSelectedContext:
                 if self.full_ids is not None:
                     # Launch before waiting for counts, even when the plan must
                     # be constructed here (e.g. a fused or shared KV write).
-                    assert self.full_indices is not None
-                    self.transfer.start_full(fields, self.full_ids, self.full_indices, impl.dcp_group)
+                    assert self.full_plan is not None
+                    self.transfer.start_full(fields, self.full_ids, self.full_plan, impl.dcp_group)
             if self.plan is None and self.pending is None:
                 self._stage(publication, metadata, stream)
             if stage_only:

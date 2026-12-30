@@ -561,10 +561,12 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
             with (
                 self.subTest(dcp_size=dcp_size, dtype=dtype, widths=widths, full_pages=full_pages),
                 patch.object(kernels, "copy_kv", wraps=_copy_rows) as copy_rows,
+                patch.object(demand, "_get_scatter_sk", return_value=None) as probe,
             ):
                 self._run_world(dcp_size, dtype, widths, full_pages)
-                # Only Selected rows need the pack and scatter kernels.
-                self.assertEqual(copy_rows.call_count, dcp_size * 2)
+                eligible = dcp_size == 8 and dtype == torch.bfloat16 and widths == (512, 64) and full_pages > 0
+                self.assertEqual(probe.called, eligible)
+                self.assertEqual(copy_rows.call_count, dcp_size * (2 + int(full_pages > 0)))
                 for call in copy_rows.call_args_list:
                     pack = call.kwargs["pack"]
                     self.assertEqual(call.kwargs["owners"], 1 if pack else dcp_size)
@@ -954,10 +956,10 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
         create.assert_not_called()
 
     def test_failure_drains_both_collectives_and_drops_plan_and_buffers(self):
-        for failure in ("forward", "full", "index_copy", "selected", "prepare_sk"):
+        for failure in ("forward", "full", "full_sk", "selected", "prepare_sk"):
             with self.subTest(failure=failure):
                 impl, meta = _published(torch.full((7, 1), 1024, dtype=torch.int32), mixed=True)
-                cache = _cache(torch.float16, (8, 4))
+                cache = _cache(torch.bfloat16, (512, 64)) if failure == "full_sk" else _cache(torch.float16, (8, 4))
                 selection = meta.on_demand
                 error = RuntimeError(failure)
                 if failure == "prepare_sk":
@@ -968,15 +970,16 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
                         impl._on_kv_cache_written(cache, meta)
                     transfer = prepare.call_args.args[0]
                 else:
-                    impl._on_kv_cache_written(cache, meta)
+                    sk = Mock(side_effect=[None, error])
+                    with patch.object(demand, "_get_scatter_sk", return_value=sk):
+                        impl._on_kv_cache_written(cache, meta)
                     transfer = selection.transfer
                     with self.assertRaisesRegex(RuntimeError, failure):
                         if failure == "forward":
                             with patch.object(impl, "_forward_impl", side_effect=error):
                                 impl.forward(impl.layer_name, torch.empty(0), cache, meta, output=torch.empty(0))
-                        elif failure == "index_copy":
-                            with patch.object(torch.Tensor, "index_copy_", side_effect=error):
-                                impl._finish_dcp_kv_gather(cache, meta)
+                        elif failure == "full_sk":
+                            impl._finish_dcp_kv_gather(cache, meta)
                         else:
                             (transfer.full_work if failure == "full" else transfer.work).wait.side_effect = error
                             impl._finish_dcp_kv_gather(cache, meta)
@@ -1050,7 +1053,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
         impl._on_kv_cache_written(cache, meta)
         self.assertIs(selection.plan, plan)
         launch.wait_stream.assert_called_once_with(producer)
-        for tensor in (plan.local, plan.dest, selection.full_indices):
+        for tensor in (plan.local, plan.dest, selection.full_plan.indices, selection.full_plan.slots):
             self.assertIn((id(tensor), launch), self.retained)
         self.retained.clear()
         launch.wait_stream.reset_mock()
@@ -1064,41 +1067,49 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
             self.trace.append("return")
             consumer.wait_stream.assert_not_called()
 
-        index_copy = torch.Tensor.index_copy_
-
-        def copy_pages(field, dim, indices, source):
-            self.assertIs(indices, selection.full_indices)
-            self.assertEqual(dim, 1)
-            self.assertEqual(source.shape, (8, 1, 128, field.shape[-1]))
-            self.trace.append("full")
-            return index_copy(field, dim, indices, source)
-
         def restore(fields, slots, wire, **kwargs):
-            self.assertIs(slots, plan.dest)
-            self.trace.append("selected")
+            self.trace.append("selected" if slots is plan.dest else "full")
             _copy_rows(fields, slots, wire, **kwargs)
 
         self.stream = consumer
-        with (
-            patch.object(torch.npu, "stream", on_launch),
-            patch.object(torch.Tensor, "index_copy_", copy_pages),
-            patch.object(kernels, "copy_kv", restore),
-        ):
+        with patch.object(torch.npu, "stream", on_launch), patch.object(kernels, "copy_kv", restore):
             result = impl._finish_dcp_kv_gather(cache, meta)
-        self.assertEqual(self.trace, ["launch", "wait full", "full", "full", "wait selected", "selected", "return"])
+        self.assertEqual(self.trace, ["launch", "wait full", "full", "wait selected", "selected", "return"])
         consumer.wait_stream.assert_called_once_with(launch)
         tensors = (*result, meta.dcp_context.kv_gather_block_table)
         self.assertCountEqual(self.retained, [(id(x), consumer) for x in tensors])
         self.assertIsNone(selection.pool.idle)
         self._overwrite(impl._index_group.leader, meta, launch, consumer)
 
+    def test_full_sk_groups_only_bounded_transfers(self):
+        fields = _cache(torch.bfloat16, (512, 64))
+        for count in (1, 7, 68, 80, 81, 128):
+            with self.subTest(count=count), patch.object(demand, "_get_scatter_sk") as probe:
+                pages = count * 2 + 1
+                plan = demand.FullPlan(torch.arange(1, pages, 2))
+                transfer = demand.KVTransfer(fields, pages, demand.WireBufferPool(8), None)
+                transfer._prepare_full(plan)
+                if count <= 80:
+                    self.assertIsNone(plan.slots)
+                    dest, padded = plan.grouped
+                    self.assertEqual(padded.shape, (8, count * 9))
+                    self.assertTrue(torch.equal(padded[:, : count * 8], dest.view(8, -1)))
+                    self.assertTrue(padded[:, count * 8 :].eq(-1).all())
+                    units = 8
+                else:
+                    probe.assert_not_called()
+                    self.assertIsNone(plan.grouped)
+                    dest, units = plan.slots, 128
+                expected = torch.arange(8 * pages * units, dtype=torch.int32).view(8, pages, units)
+                self.assertTrue(torch.equal(dest, expected[:, plan.indices].flatten()))
+
     @patch.object(demand, "_MIN_SK_ROWS", 8)
-    def test_selected_sk_reuses_padded_slots_across_streams_and_propagates_write_failure(self):
+    def test_mixed_sk_reuses_slots_across_layouts_and_streams_and_propagates_write_failure(self):
         def scatter(field, indices, updates):
             self.trace.append(f"sk {updates.shape[1]}")
             slots = indices[:, 0]
             valid = slots >= 0
-            field.index_copy_(0, slots[valid].long(), updates[valid])
+            field[slots[valid].long()] = updates[valid]
 
         producer = self.stream = Mock()
         topk = torch.full((7, 8), 7, dtype=torch.int32)
@@ -1110,20 +1121,30 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
         sk = Mock(side_effect=scatter)
         with patch.object(demand, "_get_scatter_sk", return_value=sk):
             result = _collect(impl, meta, cache)
-            self.assertEqual(self.trace[-4:], ["wait full", "wait selected", "sk 512", "sk 64"])
+            self.assertEqual(self.trace[-6:], ["wait full", "sk 8192", "sk 1024", "wait selected", "sk 512", "sk 64"])
             for field, local in zip(result, cache, strict=True):
                 # The mock peers send identical bytes. Owner 2 has only three hits and page 3 is Full.
                 actual, expected = field.view(torch.uint8), local.view(torch.uint8)
                 for page, source, count in ((0, 1, 8), (6, 1, 3), (2, 3, 128)):
                     self.assertTrue(torch.equal(actual[page, :count], expected[source, :count]))
 
-            padded = selection.plan.main_dest
+            padded, grouped = selection.plan.main_dest, selection.full_plan.grouped
+            self.assertIsNone(selection.full_plan.slots)
+            # A different follower layout requires row slots even when both SK plans already exist.
+            fp16 = tuple(x.view(torch.float16) for x in cache)
+            other = _collect(impl, meta, fp16)
+            self.assertEqual(sk.call_count, 4)
+            for field, local in zip(other, fp16, strict=True):
+                self.assertTrue(torch.equal(field[2].view(torch.uint8), local[3].view(torch.uint8)))
+            slots = selection.full_plan.slots
             self.stream = Mock()
             impl._on_kv_cache_written(cache, meta)
             self.stream.wait_stream.assert_called_once_with(producer)
             self.assertIs(selection.plan.main_dest, padded)
-            self.assertIn((id(padded), self.stream), self.retained)
-            sk.side_effect = [None, RuntimeError("RoPE write failed")]
+            self.assertIs(selection.full_plan.grouped, grouped)
+            for tensor in (padded, slots, *grouped):
+                self.assertIn((id(tensor), self.stream), self.retained)
+            sk.side_effect = [None, None, None, RuntimeError("RoPE write failed")]
             with self.assertRaisesRegex(RuntimeError, "RoPE write failed"):
                 impl._finish_dcp_kv_gather(cache, meta)
         self.assertIsNone(selection.transfer)
