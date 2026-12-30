@@ -70,8 +70,9 @@ def test_pool_across_tp_ranks(tp_group, sharded, suffix_experts):
         "npu", rows, 4, WORLD if sharded else 1, protected_positions=1, suffix_experts=suffix_experts
     )
     router = AscendGroupedTopKRouter(top_k, experts, 1, 1, scoring_func="sigmoid")
-    router.center_expert_pool = pool
-    assert pool.reserve_triton_scratch(router)
+    router.expert_pool_state = pool.state
+    assert router.triton_pool_experts == experts
+    pool.reserve_triton_scratch(experts)
 
     def route():
         return router._compute_routing(local, local, None)
@@ -79,8 +80,6 @@ def test_pool_across_tp_ranks(tp_group, sharded, suffix_experts):
     with override_forward_context(create_forward_context(None, config)):
         _EXTRA_CTX.moe_comm_type = MoECommType.ALLTOALL if sharded else MoECommType.ALLGATHER
         _EXTRA_CTX.moe_comm_method = SimpleNamespace(prepare_finalize=prepare)
-        _, reduce_votes = pool._local_roles(_EXTRA_CTX, local.shape[0])
-        assert (reduce_votes is not None) == sharded
         with pool.capture():
             for _ in range(3):
                 route()

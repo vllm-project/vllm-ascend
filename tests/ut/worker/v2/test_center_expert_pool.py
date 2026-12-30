@@ -13,6 +13,15 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
+from vllm import distributed
+from vllm.config.compilation import CUDAGraphMode
+
+from vllm_ascend import ascend_forward_context as ctx
+from vllm_ascend.ops.fused_moe import prepare_finalize as pf
+from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+from vllm_ascend.ops.fused_moe.router import grouped_topk_router
+from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
+from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
 
 
 @pytest.fixture
@@ -63,28 +72,28 @@ def test_rejects_invalid_verification_metadata(pool_module, bounds, drafts, padd
 
 def test_graph_roles_refresh_at_same_device_address(pool_module):
     pool = pool_module.CenterExpertPool("cpu", 24, 8, 8, protected_positions=2, suffix_experts=1)
-    address = pool.roles.data_ptr()
+    address = pool.state.roles.data_ptr()
     pool.prepare(batch([0, 8, 16], [7, 7]))
-    assert pool.active
-    assert pool.roles[:16].tolist() == ([1, 1] + [2] * 6) * 2
+    assert pool.state.active
+    assert pool.state.roles[:16].tolist() == ([1, 1] + [2] * 6) * 2
     # Graph replay still reads the buffer when the entire verification tail is protected.
     pool.prepare(batch([0, 2], [1], padded=8))
-    assert not pool.active
-    assert pool.roles.data_ptr() == address
-    assert pool.roles[:16].tolist() == [1, 1] + [0] * 14
+    assert not pool.state.active
+    assert pool.state.roles.data_ptr() == address
+    assert pool.state.roles[:16].tolist() == [1, 1] + [0] * 14
     pool.prepare(batch([0, 1], None, padded=8))
-    assert not pool.active
-    assert pool.roles.data_ptr() == address
-    assert pool.roles[:8].tolist() == [0] * 8
+    assert not pool.state.active
+    assert pool.state.roles.data_ptr() == address
+    assert pool.state.roles[:8].tolist() == [0] * 8
 
 
 def test_mc2_padding_does_not_contribute(pool_module):
     pool = pool_module.CenterExpertPool("cpu", 10, 8, 8, protected_positions=1, suffix_experts=1)
     pool.prepare(batch([0, 5], [4], padded=10))
-    assert pool.roles[:16].tolist() == [1, 2, 2, 2, 2] + [0] * 11
+    assert pool.state.roles[:16].tolist() == [1, 2, 2, 2, 2] + [0] * 11
     pool.prepare(batch([0, 18], [7], padded=18))
-    assert not pool.active
-    assert not pool.roles.any()
+    assert not pool.state.active
+    assert not pool.state.roles.any()
 
 
 @pytest.fixture
@@ -233,69 +242,54 @@ def test_glm_pool_wrapper_rejects_an_incomplete_native_route(operator_module):
 
 @pytest.fixture
 def routing_runtime(monkeypatch):
-    class MC2Prepare(SimpleNamespace):
-        pass
-
-    comm_types = SimpleNamespace(FUSED_MC2=object(), MC2=object(), ALLTOALL=object(), ALLGATHER=object())
-    graph_modes = SimpleNamespace(NONE=object(), FULL=object(), PIECEWISE=object())
-    forward = SimpleNamespace(cudagraph_runtime_mode=graph_modes.NONE)
-    prepare = MC2Prepare(tp_rank=0, replace_allreduce=False, num_tokens=8)
+    forward = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.NONE)
     context = SimpleNamespace(
         is_draft_model=False,
         in_profile_run=False,
-        moe_comm_type=comm_types.FUSED_MC2,
-        moe_comm_method=SimpleNamespace(prepare_finalize=prepare),
+        moe_comm_type=ctx.MoECommType.FUSED_MC2,
+        moe_comm_method=SimpleNamespace(),
     )
-
-    class Router:
-        eplb_state = e_score_correction_bias = None
-        scoring_func = "sigmoid"
-        top_k = 6
-        num_logical_experts = 16
-        renormalize = True
-        use_grouped_topk = True
-        num_expert_group = topk_group = 1
-        routed_scaling_factor = 1.5
-        center_expert_pool = None
-        native_only_token_range = None
-
-        def _compute_native_routing(self, hidden_states, logits, indices_type, *, input_ids):
-            shape = (logits.shape[0], self.top_k)
-            return torch.full(shape, 0.5), torch.full(shape, 7, dtype=torch.int32)
-
-    class FusedRouter(Router):
-        tid2eid = bias_vl = custom_routing_function = None
-
-    class Layer:
-        mix_placement = False
-
-        def __init__(self, router):
-            self.router = router
-
     votes = []
 
     def reduce(ballot):
         votes.append(ballot)
         return ballot
 
-    modules = {
-        "vllm.triton_utils": SimpleNamespace(HAS_TRITON=True),
-        "vllm_ascend.ops.fused_moe.prepare_finalize": SimpleNamespace(PrepareAndFinalizeWithMC2=MC2Prepare),
-        "vllm.config.compilation": SimpleNamespace(CUDAGraphMode=graph_modes),
-        "vllm.forward_context": SimpleNamespace(get_forward_context=lambda: forward),
-        "vllm.distributed": SimpleNamespace(tensor_model_parallel_all_reduce=reduce),
-        "vllm_ascend.ascend_forward_context": SimpleNamespace(_EXTRA_CTX=context, MoECommType=comm_types),
-        "vllm_ascend.ops.fused_moe.routed_experts": SimpleNamespace(AscendRoutedExperts=Layer),
-        "vllm_ascend.ops.fused_moe.router.grouped_topk_router": SimpleNamespace(AscendGroupedTopKRouter=Router),
-        "vllm_ascend.ops.fused_moe.router.fused_topk_router": SimpleNamespace(AscendFusedTopKRouter=FusedRouter),
-    }
-    for name, module in modules.items():
-        monkeypatch.setitem(sys.modules, name, module)
+    def prepare(backend, tp=1, rank=0, total=8, sharded=False):
+        context.moe_comm_type = ctx.MoECommType[backend]
+        if backend == "ALLGATHER":
+            impl = pf.PrepareAndFinalizeWithAllGather(
+                SimpleNamespace(is_sequence_parallel=False, dp_size=2, pcp_size=1)
+            )
+        else:
+            cls = pf.PrepareAndFinalizeWithAll2All if backend == "ALLTOALL" else pf.PrepareAndFinalizeWithMC2
+            impl = cls(SimpleNamespace())
+            impl.tp_size, impl.tp_rank = tp, rank
+            impl.replace_allreduce = sharded
+            if not sharded or backend != "ALLTOALL":
+                impl.num_tokens = total
+        context.moe_comm_method.prepare_finalize = impl
+
+    class FusedRouter(AscendFusedTopKRouter):
+        def __init__(self):
+            super().__init__(6, 16, use_grouped_topk=True, scoring_func="sigmoid", routed_scaling_factor=1.5)
+
+        def _compute_native_routing(self, hidden_states, logits, indices_type, *, input_ids):
+            shape = (logits.shape[0], self.top_k)
+            return torch.full(shape, 0.5), torch.full(shape, 7, dtype=torch.int32)
+
+    monkeypatch.setattr(grouped_topk_router, "HAS_TRITON", True)
+    monkeypatch.setattr(ctx, "_EXTRA_CTX", context)
+    monkeypatch.setattr(pf, "_EXTRA_CTX", context)
+    monkeypatch.setattr(pf, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(pf, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(pf, "get_dynamic_mx_quant_scale_alg", lambda: 0)
+    monkeypatch.setattr(grouped_topk_router, "get_forward_context", lambda: forward)
+    monkeypatch.setattr(distributed, "tensor_model_parallel_all_reduce", reduce)
+    prepare("FUSED_MC2")
     return SimpleNamespace(
         router=FusedRouter(),
-        layer=Layer,
-        comm_types=comm_types,
-        graph_modes=graph_modes,
+        layer=lambda router: Mock(spec=AscendRoutedExperts, mix_placement=False, router=router),
         forward=forward,
         context=context,
         prepare=prepare,
@@ -319,8 +313,8 @@ def test_binding_uses_per_layer_router_capabilities(pool_module, routing_runtime
     mixed[3].top_k = 0
     mixed[4].eplb_state = object()
     assert pool.bind(SimpleNamespace(modules=lambda: list(map(runtime.layer, mixed)))) == 1
-    assert mixed[0].center_expert_pool is pool
-    assert all(router.center_expert_pool is None for router in mixed[1:])
+    assert mixed[0].expert_pool_state is pool.state
+    assert all(router.expert_pool_state is None for router in mixed[1:])
 
 
 @pytest.mark.parametrize("adaptive", [False, True])
@@ -332,8 +326,8 @@ def test_vision_rows_stay_native_while_text_rows_use_pool(monkeypatch, pool_modu
     other.native_only_token_range = (1001, 1006)
     pool = pool_module.CenterExpertPool("cpu", 32, 4, 1, protected_positions=1, suffix_experts=1)
     assert pool.bind(SimpleNamespace(modules=lambda: [runtime.layer(runtime.router), runtime.layer(other)])) == 1
-    assert runtime.router.center_expert_pool is pool
-    assert other.center_expert_pool is None
+    assert runtime.router.expert_pool_state is pool.state
+    assert other.expert_pool_state is None
 
     request_batch = batch([0, 4, 8], [3, 3], padded=12)
     request_batch.input_ids = torch.tensor([1000, 1004, 1005, 999, 42, 1002, 7, 8])
@@ -349,9 +343,9 @@ def test_vision_rows_stay_native_while_text_rows_use_pool(monkeypatch, pool_modu
 
     pool.prepare(request_batch)
 
-    assert pool.active
+    assert pool.state.active
     expected = [0, 0, 2, 2, 1, 0] + ([0, 0] if adaptive else [2, 2])
-    assert pool.roles[:12].tolist() == expected + [0] * 4
+    assert pool.state.roles[:12].tolist() == expected + [0] * 4
 
 
 @pytest.mark.parametrize(
@@ -359,6 +353,7 @@ def test_vision_rows_stay_native_while_text_rows_use_pool(monkeypatch, pool_modu
     [
         ("MC2", 0, 6, 4, True, [1, 2, 2, 2, 0, 0]),
         ("FUSED_MC2", 1, 6, 4, True, [0] * 6),
+        ("ALLTOALL", 0, 5, 9, False, [1, 2, 2, 2, 0]),
         ("ALLTOALL", 1, 4, 9, False, [1, 2, 2, 2]),
     ],
 )
@@ -367,15 +362,11 @@ def test_backend_layout_aligns_roles_and_joins_tp_reduce(
     monkeypatch, pool_module, routing_runtime, backend, rank, rows, total, sharded, expected, scoring
 ):
     runtime = routing_runtime
-    runtime.context.moe_comm_type = getattr(runtime.comm_types, backend)
-    runtime.prepare.tp_rank = rank
-    runtime.prepare.replace_allreduce = sharded
-    runtime.prepare.num_tokens = total
+    runtime.prepare(backend, 2, rank, total, sharded)
     runtime.router.scoring_func = scoring
     if scoring == "sqrtsoftplus":
         runtime.router.use_grouped_topk = False
         runtime.router.e_score_correction_bias = torch.zeros(16)
-        runtime.router.is_fused_supported = lambda logits: logits.shape[-1] == runtime.router.num_logical_experts
     pool = make_pool(pool_module, runtime, tp=2)
     pool.prepare(batch([0, 4, 5, 9], [3, 0, 3] if not sharded else [3, 0, 0]))
 
@@ -389,7 +380,7 @@ def test_backend_layout_aligns_roles_and_joins_tp_reduce(
         sys.modules, "vllm_ascend.ops.triton.deepseek_expert_pool", SimpleNamespace(route_experts=route)
     )
     logits = torch.zeros((rows, 16))
-    assert pool.select(runtime.router, torch.empty(rows, 4096), logits, None) is not None
+    runtime.router._compute_routing(torch.empty(rows, 4096), logits, None)
     assert len(runtime.votes) == 1
 
 
@@ -408,19 +399,26 @@ def test_capture_and_replay_preserve_native_and_refresh_roles(monkeypatch, pool_
     )
     logits = torch.zeros((4, 16))
     with pool.capture():
-        assert pool.select(runtime.router, logits, logits, None) is not None
-    assert pool.select(runtime.router, logits, logits, None) is None
-    runtime.forward.cudagraph_runtime_mode = getattr(runtime.graph_modes, mode)
+        runtime.router._compute_routing(logits, logits, None)
+    runtime.router._compute_routing(logits, logits, None)
+    runtime.forward.cudagraph_runtime_mode = CUDAGraphMode[mode]
     pool.prepare(batch([0, 4], [3]))
-    assert pool.select(runtime.router, logits, logits, None) is not None
+    runtime.router._compute_routing(logits, logits, None)
     pool.clear()
-    assert pool.select(runtime.router, logits, logits, None) is not None
+    runtime.router._compute_routing(logits, logits, None)
     assert observed == [[0] * 4, [1, 2, 2, 2], [0] * 4]
 
 
-@pytest.mark.parametrize("reason", ["draft", "profile", "gathered", "sharded_alltoall", "width", "capacity"])
+@pytest.mark.parametrize(
+    "reason", ["draft", "profile", "gathered", "sharded_alltoall", "shard_count", "unfused_bias", "width", "capacity"]
+)
 def test_unsupported_batches_use_native_fallback(pool_module, routing_runtime, reason):
     runtime = routing_runtime
+    if reason == "unfused_bias":
+        runtime.router.scoring_func = "sqrtsoftplus"
+        runtime.router.use_grouped_topk = False
+        runtime.router.e_score_correction_bias = torch.zeros(16)
+        runtime.router.is_fused_supported = lambda logits: False
     pool = make_pool(pool_module, runtime)
     pool.prepare(batch([0, 4], [3]))
     logits = torch.zeros((4, 16))
@@ -429,39 +427,36 @@ def test_unsupported_batches_use_native_fallback(pool_module, routing_runtime, r
     elif reason == "profile":
         runtime.context.in_profile_run = True
     elif reason == "gathered":
-        runtime.context.moe_comm_type = runtime.comm_types.ALLGATHER
-        runtime.prepare.moe_config = SimpleNamespace(is_sequence_parallel=False, dp_size=2, pcp_size=1)
+        runtime.prepare("ALLGATHER")
     elif reason == "sharded_alltoall":
-        runtime.context.moe_comm_type = runtime.comm_types.ALLTOALL
-        runtime.prepare.replace_allreduce = True
+        runtime.prepare("ALLTOALL", sharded=True)
+    elif reason == "shard_count":
+        runtime.prepare("MC2", tp=2)
     elif reason == "width":
         logits = torch.zeros((4, 17))
     else:
         logits = torch.zeros((33, 16))
-    assert pool.select(runtime.router, logits, logits, None) is None
+    native = (torch.ones(len(logits), 6), torch.zeros(len(logits), 6, dtype=torch.int32))
+    runtime.router._compute_native_routing = Mock(return_value=native)
+    assert runtime.router._compute_routing(logits, logits, None) is native
 
 
 def test_replicated_tp_without_triton_uses_local_sigmoid_pool(monkeypatch, pool_module):
-    from vllm import triton_utils
-
-    from vllm_ascend import ascend_forward_context as ctx
-    from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
-    from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
-
-    monkeypatch.setattr(triton_utils, "HAS_TRITON", False)
+    monkeypatch.setattr(grouped_topk_router, "HAS_TRITON", False)
+    monkeypatch.setattr(pf, "get_dynamic_mx_quant_scale_alg", lambda: 0)
     moe = SimpleNamespace(tp_size=8, ep_size=1, dp_size=1, pcp_size=1, is_sequence_parallel=False)
     context = SimpleNamespace(
         is_draft_model=False,
         in_profile_run=False,
         moe_comm_type=ctx.MoECommType.ALLGATHER,
-        moe_comm_method=SimpleNamespace(prepare_finalize=SimpleNamespace(moe_config=moe)),
+        moe_comm_method=SimpleNamespace(prepare_finalize=pf.PrepareAndFinalizeWithAllGather(moe)),
     )
     monkeypatch.setattr(ctx, "_EXTRA_CTX", context)
     routers = [AscendGroupedTopKRouter(2, 4, 1, 1, scoring_func=f) for f in ("sigmoid", "sqrtsoftplus")]
     layers = [Mock(spec=AscendRoutedExperts, mix_placement=False, router=r) for r in routers]
     pool = pool_module.CenterExpertPool("cpu", 4, 4, 1, protected_positions=1, suffix_experts=0)
     assert pool.bind(SimpleNamespace(modules=lambda: layers)) == 1
-    assert not pool.triton_scratch and routers[1].center_expert_pool is None
+    assert not pool.state.triton_scratch and routers[1].expert_pool_state is None
     pool.prepare(batch([0, 4], [3]))
     logits = torch.tensor([[4.0, 3.0, 2.0, 1.0]] + [[1.0, 2.0, 3.0, 4.0]] * 3)
     _, ids = routers[0]._compute_routing(logits, logits, None)
@@ -480,15 +475,12 @@ def test_replicated_tp_without_triton_uses_local_sigmoid_pool(monkeypatch, pool_
     ],
 )
 def test_grouped_sigmoid_pool_across_tp_shards(monkeypatch, pool_module, suffix, peer_ids, expected_ids, renormalize):
-    from vllm import distributed
-
-    from vllm_ascend import ascend_forward_context as ctx
-    from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithMC2
-    from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
-    from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
-
     # Rank 0 owns the anchor. Rank 1 must reduce even when its suffix casts no votes.
-    prepare = Mock(spec=PrepareAndFinalizeWithMC2, replace_allreduce=False, tp_rank=1)
+    monkeypatch.setattr(pf, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(pf, "get_tensor_model_parallel_rank", lambda: 1)
+    monkeypatch.setattr(pf, "get_dynamic_mx_quant_scale_alg", lambda: 0)
+    prepare = pf.PrepareAndFinalizeWithMC2(SimpleNamespace())
+    prepare.replace_allreduce = False
     context = SimpleNamespace(
         is_draft_model=False,
         in_profile_run=False,
@@ -532,10 +524,7 @@ def test_grouped_sigmoid_pool_across_tp_shards(monkeypatch, pool_module, suffix,
 
 
 def test_deepgemm_without_mega_gate_keeps_native_routes(monkeypatch, pool_module):
-    from vllm_ascend import ascend_forward_context as ctx
     from vllm_ascend.ops.fused_moe import moe_comm_method as comm
-    from vllm_ascend.ops.fused_moe import prepare_finalize as pf
-    from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
 
     monkeypatch.setattr(pf, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(pf, "get_tensor_model_parallel_rank", lambda: 0)
@@ -547,8 +536,11 @@ def test_deepgemm_without_mega_gate_keeps_native_routes(monkeypatch, pool_module
     )
     monkeypatch.setattr(ctx, "_EXTRA_CTX", context)
     router = AscendFusedTopKRouter(2, 4, scoring_func="sqrtsoftplus")
-    router.center_expert_pool = pool_module.CenterExpertPool("cpu", 2, 2, 1, protected_positions=1, suffix_experts=0)
-    router.center_expert_pool.prepare(batch([0, 2], [1]))
+    pool = pool_module.CenterExpertPool("cpu", 2, 2, 1, protected_positions=1, suffix_experts=0)
+    router.expert_pool_state = pool.state
+    monkeypatch.setattr(grouped_topk_router, "HAS_TRITON", True)
+    pool.reserve_triton_scratch(4)
+    pool.prepare(batch([0, 2], [1]))
     logits = torch.randn(2, 4)
     prepared = backend.prepare(logits, logits)
     native = (torch.ones(2, 2), torch.tensor([[0, 1], [2, 3]], dtype=torch.int32))
@@ -582,7 +574,7 @@ def test_roles_use_actual_verification_widths(monkeypatch, pool_module, adaptive
     else:
         request_batch = batch(bounds, [1, 0, 3], padded=12)
     pool.prepare(request_batch)
-    assert pool.roles[:12].tolist() == expected + [0] * 5
+    assert pool.state.roles[:12].tolist() == expected + [0] * 5
 
 
 @pytest.mark.parametrize(
@@ -623,7 +615,7 @@ def test_model_state_allocates_per_token_shard(monkeypatch, suffix, ep, dp, capa
         assert pool is None
     else:
         assert pool.local_capacity == capacity
-        assert (pool.protected_positions, pool.suffix_experts) == (1, suffix)
+        assert (pool.protected_positions, pool.state.suffix_experts) == (1, suffix)
 
 
 @pytest.mark.parametrize("dummy,kvpp_dummy", [(True, False), (False, True)])
@@ -641,11 +633,11 @@ def test_model_state_prepares_real_batches_and_clears_dummy_roles(monkeypatch, d
     input_batch = batch([0, 4], [3])
     input_batch.is_dummy = False
     state.prepare_inputs(input_batch, None)
-    assert pool.active and pool.roles[:4].tolist() == [1, 2, 2, 2]
+    assert pool.state.active and pool.state.roles[:4].tolist() == [1, 2, 2, 2]
     input_batch.is_dummy = dummy
     state.kvpp_is_dummy_run = kvpp_dummy
     state.prepare_inputs(input_batch, None)
-    assert not pool.active and not pool.roles.any()
+    assert not pool.state.active and not pool.state.roles.any()
 
 
 def test_target_graph_manager_enters_pool_capture_scope(monkeypatch):

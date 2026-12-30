@@ -198,6 +198,12 @@ def test_parent_fallback_does_not_mark_ids_as_mapped():
     assert not router._use_gating_top_k_with_map
 
 
+@pytest.mark.parametrize("sentinel", [0, -1])
+def test_disabled_image_sentinel_keeps_text_tokens_eligible_for_pooling(sentinel):
+    router, _, _ = make_router(bias_vl=torch.ones(2048), image_sentinel_lo=sentinel)
+    assert router.native_only_token_range is None
+
+
 @pytest.mark.parametrize("vision_supported", [False, True])
 def test_vision_branch_selects_mapping_once(hardware_profile, vision_supported):
     router, logits, table = make_router(bias_vl=torch.ones(2048), image_sentinel_lo=1000)

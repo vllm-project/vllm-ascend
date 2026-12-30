@@ -81,6 +81,9 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -q \
   tests/ut/ops/test_deepseek_expert_pool.py
 ```
 
+Run both hardware checks manually. PR CI skips tests under
+`tests/e2e/pull_request/ops/`.
+
 Single-NPU kernel and Graph checks against an independent global-pool reference:
 
 ```bash

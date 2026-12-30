@@ -1,22 +1,24 @@
 from collections.abc import Callable
-from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
+from vllm import distributed
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.eplb.eplb_state import EplbLayerState
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fused_moe.config import (
     RoutingMethodType,
     get_routing_method_type,
 )
+from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend import ascend_forward_context as ctx
+from vllm_ascend.model_executor.expert_pool import CONTRIBUTOR, RESTRICTED, ExpertPoolState
 from vllm_ascend.ops.fused_moe.router.eplb_router import AscendEplbRouter
-
-if TYPE_CHECKING:
-    from vllm_ascend.worker.v2.center_expert_pool import CenterExpertPool
 
 
 class AscendGroupedTopKRouter(AscendEplbRouter):
-    center_expert_pool: "CenterExpertPool | None" = None
+    expert_pool_state: ExpertPoolState | None = None
     native_only_token_range: tuple[int, int] | None = None
 
     def __init__(
@@ -38,6 +40,7 @@ class AscendGroupedTopKRouter(AscendEplbRouter):
             global_num_experts=global_num_experts,
             eplb_state=eplb_state,
         )
+        self.num_logical_experts = global_num_experts
         self.num_expert_group = num_expert_group
         self.topk_group = topk_group
         self.renormalize = renormalize
@@ -92,6 +95,24 @@ class AscendGroupedTopKRouter(AscendEplbRouter):
         num_expert_group = 0 if self.num_expert_group is None else self.num_expert_group
         mask = self._expert_group_mask(topk_weights, num_expert_group, topk_group)
         return topk_weights.masked_fill(~mask, 0.0)
+
+    @property
+    def triton_pool_experts(self) -> int | None:
+        if HAS_TRITON and self.num_expert_group in (None, 1) and self.topk_group in (None, 1):
+            return self.num_logical_experts
+        return None
+
+    def supports_expert_pool(self, suffix_experts: int) -> bool:
+        if self.eplb_state is not None or not 0 < self.top_k <= self.num_logical_experts or suffix_experts > self.top_k:
+            return False
+        # Only sigmoid has a reference path when Triton cannot handle the layout.
+        if self.scoring_func == "sqrtsoftplus":
+            return self.renormalize and self.triton_pool_experts is not None and self._supports_pool_scores()
+        return self.scoring_func == "sigmoid" and self._supports_pool_scores()
+
+    def _supports_pool_scores(self, logits: torch.Tensor | None = None) -> bool:
+        # Keep non-grouped routing with a correction bias on the native path by default.
+        return self.use_grouped_topk or self.e_score_correction_bias is None
 
     def _expert_pool_group_mask(self, scores: torch.Tensor, router_logits: torch.Tensor) -> torch.Tensor:
         num_groups = self.num_expert_group or 1
@@ -152,6 +173,78 @@ class AscendGroupedTopKRouter(AscendEplbRouter):
             torch.where(use_pool, ids.to(native_ids.dtype), native_ids),
         )
 
+    def _compute_pool_routing(
+        self,
+        state: ExpertPoolState,
+        hidden_states: torch.Tensor,
+        logits: torch.Tensor,
+        input_ids: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        context = ctx._EXTRA_CTX
+        if (
+            context.is_draft_model
+            or context.in_profile_run
+            or context.moe_comm_method is None
+            or (
+                not state.active
+                and not state.capturing
+                and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+            )
+            or logits.ndim != 2
+            or logits.shape[1] != self.num_logical_experts
+            or logits.shape[0] == 0
+        ):
+            return None
+        roles = context.moe_comm_method.prepare_finalize.expert_pool_roles(state, logits.shape[0])
+        if roles is None:
+            return None
+        reduce_votes = distributed.tensor_model_parallel_all_reduce if state.token_shards > 1 else None
+        scratch = None
+        if logits.dtype == torch.float32 and (experts := self.triton_pool_experts) is not None:
+            scratch = state.triton_scratch.get(experts)
+        if self.scoring_func == "sqrtsoftplus" and (scratch is None or not self._supports_pool_scores(logits)):
+            return None
+
+        native_weights, native_ids = self._compute_native_routing(hidden_states, logits, None, input_ids=input_ids)
+        native_shape = (logits.shape[0], self.top_k)
+        if (
+            scratch is not None
+            and native_weights.shape == native_ids.shape == native_shape
+            and native_weights.dtype in (torch.float32, torch.float16, torch.bfloat16)
+            and native_ids.dtype in (torch.int32, torch.int64)
+        ):
+            # Load the Triton kernels only on workers that use this path.
+            from vllm_ascend.ops.triton.deepseek_expert_pool import route_experts
+
+            raw, votes, zero_bias = scratch
+            bias = self.e_score_correction_bias
+            return route_experts(
+                logits,
+                roles,
+                zero_bias if bias is None else bias.to(dtype=torch.float32).contiguous(),
+                raw[: logits.shape[0]],
+                votes,
+                state.suffix_experts,
+                self.routed_scaling_factor,
+                reduce_votes=reduce_votes,
+                top_k=self.top_k,
+                scoring_func=self.scoring_func,
+                renormalize=self.renormalize,
+                native_weights=native_weights.contiguous(),
+                native_ids=native_ids.contiguous(),
+            )
+        if self.scoring_func == "sigmoid":
+            return self._apply_sigmoid_expert_pool(
+                logits,
+                native_weights,
+                native_ids,
+                state.suffix_experts,
+                contributors=roles[:, None] == CONTRIBUTOR,
+                restricted=roles[:, None] == RESTRICTED,
+                reduce_votes=reduce_votes,
+            )
+        return native_weights, native_ids
+
     def _compute_routing(
         self,
         hidden_states: torch.Tensor,
@@ -160,8 +253,8 @@ class AscendGroupedTopKRouter(AscendEplbRouter):
         *,
         input_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.center_expert_pool is not None:
-            routed = self.center_expert_pool.select(self, hidden_states, router_logits, input_ids)
+        if self.expert_pool_state is not None:
+            routed = self._compute_pool_routing(self.expert_pool_state, hidden_states, router_logits, input_ids)
             if routed is not None:
                 return routed
         return self._compute_native_routing(hidden_states, router_logits, indices_type, input_ids=input_ids)

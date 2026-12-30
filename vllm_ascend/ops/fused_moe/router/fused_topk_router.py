@@ -133,7 +133,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         self.tid2eid = tid2eid
         self.bias_vl = bias_vl
         self.image_sentinel_lo = image_sentinel_lo
-        if bias_vl is not None:
+        if bias_vl is not None and image_sentinel_lo > 0:
             self.native_only_token_range = (image_sentinel_lo, image_sentinel_lo + DEEPSEEK_V4_IMAGE_SENTINEL_COUNT)
         self._expert_pool_binding: LayerOffloadBinding | None = None
         # Model routing configuration (including capture) must be finalized before the first call.
@@ -217,6 +217,14 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             raise RuntimeError("Fused EPLB mapping requires an initialized expert replica routing table.")
         return table
 
+    def _supports_pool_scores(self, logits: torch.Tensor | None = None) -> bool:
+        if self.tid2eid is not None or self.custom_routing_function:
+            return False
+        if self.scoring_func != "sqrtsoftplus":
+            return self.bias_vl is None and super()._supports_pool_scores()
+        # Require fused routing for non-grouped sqrtsoftplus with a correction bias.
+        return super()._supports_pool_scores() or logits is None or self.is_fused_supported(logits)
+
     def _expert_pool_group_mask(self, scores: torch.Tensor, router_logits: torch.Tensor) -> torch.Tensor:
         if self.bias_vl is None and not self.is_fused_supported(router_logits):
             return super()._expert_pool_group_mask(scores, router_logits)
@@ -235,10 +243,8 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         *,
         input_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.center_expert_pool is not None:
-            routed = self.center_expert_pool.select(self, hidden_states, router_logits, input_ids)
-            if routed is not None:
-                return routed
+        if self.expert_pool_state is not None:
+            return super()._compute_routing(hidden_states, router_logits, indices_type, input_ids=input_ids)
         binding = self._expert_pool_binding
         pool = binding.dspark_expert_pool if binding is not None else None
         if pool is not None and pool.active and (not _EXTRA_CTX.in_profile_run) and (not _EXTRA_CTX.is_draft_model):

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Token roles and routing buffers shared by resident and offloaded expert pools."""
 
+from dataclasses import dataclass, field
+
 import numpy as np
 import numpy.typing as npt
 import torch
@@ -9,6 +11,19 @@ import torch
 UNRESTRICTED = 0
 CONTRIBUTOR = 1
 RESTRICTED = 2
+
+
+@dataclass(eq=False)
+class ExpertPoolState:
+    """Batch state and graph-stable buffers shared by resident target routers."""
+
+    roles: torch.Tensor
+    local_padding_roles: torch.Tensor
+    token_shards: int
+    suffix_experts: int
+    triton_scratch: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = field(default_factory=dict)
+    active: bool = False
+    capturing: bool = False
 
 
 def build_roles(
