@@ -89,11 +89,11 @@ def test_partial_mtp_heads_preserve_other_fallbacks(monkeypatch):
 
 @pytest.mark.parametrize("key,dest", list(HEADS.values())[:2])
 @pytest.mark.parametrize("shared_alias", [True, False])
-def test_missing_vocab_metadata_raises(monkeypatch, key, dest, shared_alias):
+def test_draft_weight_for_shared_vocab_raises(monkeypatch, key, dest, shared_alias):
     model, params = make_loader(monkeypatch)
     if not shared_alias:
         del params[dest]
-    with pytest.raises(ValueError, match="missing from the local checkpoint metadata"):
+    with pytest.raises(ValueError, match="initialization marked it as shared with the target"):
         dspark.DSparkDeepseekV4ForCausalLM.load_weights(model, [(key, torch.ones(2, 2))])
     if shared_alias:
         torch.testing.assert_close(params[dest], torch.zeros(2, 2))

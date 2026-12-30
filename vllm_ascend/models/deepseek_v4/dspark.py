@@ -564,10 +564,10 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        """Load the ``mtp.{i}.*`` draft weights from the target checkpoint.
+        """Load ``mtp.{i}.*`` draft weights and top-level HC head parameters.
 
-        Non-MTP weights belong to the target model and are skipped, except for
-        the HC head fallbacks.
+        Skip the target embedding and LM head. Shared modules are bound after
+        loading, and draft-owned modules receive their MTP weights.
         """
         expert_mapping = self.model.get_expert_mapping(num_redundant_experts=self.num_redundant_experts)
 
@@ -618,9 +618,11 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
             if (name == "model.embed_tokens.weight" and not self.has_own_embed_tokens) or (
                 name == "lm_head.weight" and not self.has_own_lm_head
             ):
-                raise ValueError(f"DSpark weight {name} was missing from the local checkpoint metadata")
+                raise ValueError(
+                    f"Found draft-specific weight {name}, but initialization marked it as shared with the target."
+                )
 
-            # Main-model heads are fallbacks only. Concurrent shard loading can
+            # Only the target HC heads serve as fallbacks. Concurrent loading can
             # yield either namespace first; an MTP head must always win without
             # buffering the checkpoint or depending on shard completion order.
             if name in head_dst_names:
@@ -629,8 +631,8 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
                 elif name in loaded_head_names:
                     continue
 
-            # Detect whether the checkpoint ships its own embed_tokens / lm_head
-            # for the draft model.
+            # Ownership was determined at initialization. Keep the standard
+            # EAGLE flags in sync with the loaded weights.
             process_eagle_weight(self, name)
 
             # Expert scale parameters use Ascend's ``weight_scale`` convention.

@@ -181,7 +181,7 @@ def test_deepseek_dspark_preparation_matches_local_loading(
     monkeypatch.setattr(
         rfork_helpers.loader,
         "_get_checkpoint_weight_names",
-        lambda *args: pytest.fail("unexpected second metadata scan"),
+        lambda *args: pytest.fail("RFork must not scan checkpoint names for DeepSeek DSpark"),
     )
 
     rfork_helpers.loader._prepare_rfork_model_state(receiver, SimpleNamespace(), SimpleNamespace())

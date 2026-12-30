@@ -124,7 +124,7 @@ def _config(quant_config=None, fmt="safetensors"):
 @pytest.mark.parametrize("embed", [True, False])
 @pytest.mark.parametrize("head", [True, False])
 @pytest.mark.parametrize("mapped", [False, True])
-def test_vocab_constructed_with_draft(monkeypatch, module, cls, prefix, embed, head, mapped):
+def test_vocab_constructed_with_draft(monkeypatch, tmp_path, module, cls, prefix, embed, head, mapped):
     monkeypatch.setattr(layerwise, "LAYERWISE_INFO", WeakKeyDictionary())
     monkeypatch.setattr(module, "VocabParallelEmbedding", _FakeVocabModule)
     monkeypatch.setattr(module, "ParallelLMHead", _FakeVocabModule)
@@ -137,6 +137,7 @@ def test_vocab_constructed_with_draft(monkeypatch, module, cls, prefix, embed, h
     if head:
         desc["model.mtp.2.head.weight" if mapped else "mtp.2.head.weight"] = "FLOAT"
     vllm_config = _config(SimpleNamespace(quant_description=desc))
+    vllm_config.model_config = SimpleNamespace(model=str(tmp_path))
     config = vllm_config.speculative_config.draft_model_config.hf_config
     inner = torch.nn.Module()
     inner.config = config
