@@ -2,16 +2,17 @@
 
 ## 1. 环境变量
 
-三台机器使用相同的代码、模型和镜像。
+三台机器使用相同的代码、模型和镜像。以下示例使用 `quay.io/ascend/vllm-ascend:v0.35.0rc1-a3` 自带的 vLLM-Ascend。请将模型路径、节点 IP 和网卡名称替换为实际值。分别在 P、两个 D 和 Motor 的启动终端执行本节的两段命令。
 
 ```bash
-export M31_R26_ROOT=/path/to/vllm-ascend
+export M31_R26_ROOT=/vllm-workspace/vllm-ascend
 export MODEL_PATH=/path/to/Minimax-M3.1-Flash-w4a8c8
-export P_IP=<P节点IP>
-export D0_IP=<D节点0 IP>
-export D1_IP=<D节点1 IP>
-export NIC_NAME=<HCCL/Gloo网卡名>
-export LOG_DIR="/tmp/m31-repro"
+export P_IP="<P节点IP>"
+export D0_IP="<D节点0 IP>"
+export D1_IP="<D节点1 IP>"
+export NIC_NAME="<HCCL/Gloo网卡名>"
+export LOG_DIR=/opt/logs
+export HF_HUB_OFFLINE=1
 ```
 
 每台机器执行：
@@ -186,10 +187,10 @@ wait
 
 ## 4. 完整 PD 使用 Coordinator Motor
 
-P 和 8 个 D 端点全部健康后，在独立路由节点启动 Motor。完整 PD 压测请求只发到 Motor，不直接发 P 或 D。
+在 P 节点另开终端，执行第 1 节的公共配置后启动 Motor。完整 PD 压测请求只发到 Motor，不直接发 P 或 D。
 
 ```bash
-export COORDINATOR_IP=<Motor路由节点IP>
+export COORDINATOR_IP="$P_IP"
 export PREFILL_IP="$P_IP"
 export DECODE0_IP="$D0_IP"
 export DECODE1_IP="$D1_IP"
@@ -212,7 +213,7 @@ Motor 启动后，完整 PD 的服务地址是：
 http://$COORDINATOR_IP:19080
 ```
 
-`python3 -m coord` 来自 `mindie-motor-coord`。先确认 P 的 `39100` 和 D 的 8 个 `39200–39203` 端点都返回健康状态，再启动 Motor。纯 P、非完整纯 D 诊断不需要 Motor。
+`python3 -m coord` 来自 `mindie-motor-coord`。开始压测前，确认 Motor 的 `19080` 端口可用，且 P 的 `39100` 和 D 的 8 个 `39200–39203` 端点都返回健康状态。纯 P、非完整纯 D 诊断不需要 Motor。
 
 ## 5. 特殊 case
 
@@ -221,7 +222,7 @@ http://$COORDINATOR_IP:19080
 | Case | 节点 | 替换内容 |
 |---|---|---|
 | P-4K | P | `export P_PP_MIN_TOKENS=6144` |
-| D-128K-30、D-128K-50 | D | `MAX_SEQS=16`、`MAX_BATCH=256`、`GPU_UTIL=0.97`、`CAPTURE=128` |
+| D-128K-30、D-128K-50 | D | `export HCCL_BUFFSIZE=128`、`MAX_SEQS=16`、`MAX_BATCH=256`、`GPU_UTIL=0.93`、`CAPTURE=128` |
 
 所有纯 D 性能测试（含上述两个 128K case）还需将 D 脚本中的 `SPEC` 替换为以下配置，固定 7 个草稿和 4.67 的合成接受长度。
 
