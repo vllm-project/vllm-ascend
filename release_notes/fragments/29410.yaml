@@ -1,0 +1,7 @@
+pr: 29410
+entries:
+  - category: performance
+    text: >-
+      Variable batch sizes and prompt lengths now trigger fewer Triton compilations
+      in batch-invariant linear layers, penalty sampling and selected attention and
+      Engram paths. This can reduce first-use delays when request shapes change.
