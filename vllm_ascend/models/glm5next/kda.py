@@ -475,7 +475,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
             if int(torch_npu.get_npu_format(weight)) != ACL_FORMAT_FRACTAL_ND:
                 return
-        padded = F.pad(weight.data, (0, 0, 0, pad_rows)).contiguous()
+        padded = F.pad(weight.detach(), (0, 0, 0, pad_rows)).contiguous()
         proj.weight = nn.Parameter(padded, requires_grad=False)
         logger.info_once(
             "Padded GLM KDA in_proj_qkvbfg_a output dim from %d to %d for Cube alignment.",
