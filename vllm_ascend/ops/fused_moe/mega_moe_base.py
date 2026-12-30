@@ -59,6 +59,7 @@ class _BaseMegaMoEExperts(ABC):
             if eplb_enabled
             else None
         )
+        self.zero_expert_tokens = torch.zeros_like(self.expert_tokens) if self.expert_tokens is not None else None
 
         self.hidden = layer.w2_weight.shape[1]
         self.intermediate = layer.w13_weight.shape[1] // 2
@@ -329,10 +330,6 @@ class _BaseMegaMoEExperts(ABC):
     def _stage_empty_batch(self) -> None:
         return None
 
-    def _reset_expert_tokens(self) -> None:
-        if self.expert_tokens is not None:
-            self.expert_tokens.zero_()
-
     @abstractmethod
     def _run_kernel(self, layer, out: torch.Tensor, fp4_args: dict[str, Any]) -> None:
         raise NotImplementedError
@@ -349,7 +346,9 @@ class _BaseMegaMoEExperts(ABC):
             fp4_args = self._stage_activations(x, count, prequantized_mx, gate)
             out = torch.empty((count, self.hidden), dtype=torch.bfloat16, device=x.device)
             self._stage_routing(layer, x, count, topk_weights, topk_ids, gate, image_token_mask)
-        self._reset_expert_tokens()
+        if self.expert_tokens is not None:
+            # The native counter accumulates. Clear it on the launch stream for each forward.
+            self.expert_tokens.copy_(self.zero_expert_tokens, non_blocking=True)
         self._run_kernel(layer, out, fp4_args)
         routed_out = out if out.shape[0] == count else out[:count]
         # Shared experts execute inside this kernel, so no side-stream

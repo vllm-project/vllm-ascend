@@ -78,7 +78,6 @@ class DeepGemmExperts(_BaseMegaMoEExperts):
 
     def __init__(self, layer):
         super().__init__(layer)
-        self.zero_expert_tokens = torch.zeros_like(self.expert_tokens) if self.expert_tokens is not None else None
         config = get_current_vllm_config()
         group = self._group
         transfer = config.kv_transfer_config
@@ -217,11 +216,6 @@ class DeepGemmExperts(_BaseMegaMoEExperts):
             deep_gemm._C.set_dry_run(dry_run)
         torch.npu.synchronize()
         torch.distributed.barrier(group=group.cpu_group)
-
-    def _reset_expert_tokens(self) -> None:
-        if self.expert_tokens is not None:
-            # The native counter accumulates. Clear it on the launch stream for each forward.
-            self.expert_tokens.copy_(self.zero_expert_tokens, non_blocking=True)
 
     def _run_kernel(self, layer, out, fp4_args) -> None:
         self.kernel(
