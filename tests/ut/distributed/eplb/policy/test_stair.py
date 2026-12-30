@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+import sys
 import threading
 import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import cloudpickle
 import numpy as np
 import torch
 from vllm.distributed.eplb.policy import AbstractEplbPolicy
+from vllm.distributed.eplb.policy_process import EplbPolicyProcess
 
 from vllm_ascend.ascend_config import StairConfig
 from vllm_ascend.distributed.eplb.policy import AscendEplbStats, PreparedLoadStats
@@ -1483,6 +1486,91 @@ class TestStairValidatePlan(unittest.TestCase):
 
 
 class TestStairPlannerLifecycle(unittest.TestCase):
+    def test_policy_round_trips_through_cloudpickle_without_runtime_state(self):
+        policy = StairEplbPolicy(StairConfig())
+        original_process = Mock()
+        original_process.stderr = Mock()
+        original_connection = Mock()
+        original_generation = 4
+        original_token = object()
+        policy._planner_process = original_process
+        policy._planner_connection = original_connection
+        policy._planner_generation = original_generation
+        policy._active_request = original_token
+
+        restored = cloudpickle.loads(cloudpickle.dumps(policy))
+
+        self.assertIsInstance(restored, StairEplbPolicy)
+        self.assertEqual(restored.config, policy.config)
+        self.assertIsNone(restored._planner_process)
+        self.assertIsNone(restored._planner_connection)
+        self.assertEqual(restored._planner_generation, 0)
+        self.assertIsNone(restored._active_request)
+        self.assertIsNot(restored._planner_lock, policy._planner_lock)
+        with restored._planner_lock:
+            pass
+        self.assertIs(policy._planner_process, original_process)
+        self.assertIs(policy._planner_connection, original_connection)
+        self.assertEqual(policy._planner_generation, original_generation)
+        self.assertIs(policy._active_request, original_token)
+
+        restored.close()
+        original_process.wait.assert_not_called()
+        original_connection.close.assert_not_called()
+
+        process = Mock()
+        process.poll.return_value = None
+        process.stderr = Mock()
+        connection = Mock()
+        parent_socket = Mock()
+        child_socket = Mock()
+        parent_socket.detach.return_value = object()
+        plan = _complete_stair_plan()
+        plan_fields = (
+            plan.rank_expert_ids,
+            plan.source_rank_ids,
+            plan.source_slot_ids,
+            plan.predicted_mean_ratios,
+            plan.imbalance_ratios,
+        )
+        with (
+            patch(
+                "vllm_ascend.distributed.eplb.policy.stair.socket.socketpair",
+                return_value=(parent_socket, child_socket),
+            ),
+            patch("vllm_ascend.distributed.eplb.policy.stair.subprocess.Popen", return_value=process),
+            patch("vllm_ascend.distributed.eplb.policy.stair.Connection", return_value=connection),
+            patch("vllm_ascend.distributed.eplb.policy.stair.send_planner_request"),
+            patch(
+                "vllm_ascend.distributed.eplb.policy.stair.receive_planner_response",
+                return_value=(None, None, plan_fields),
+            ),
+        ):
+            result = restored._plan_in_subprocess(
+                np.ones((2, 1, 3)),
+                np.array([[[0, 1, 2]]]),
+                np.array([1.2]),
+                np.array([0, 1]),
+                StairConfig(),
+                sample_counts=np.array([1, 1]),
+            )
+        np.testing.assert_array_equal(result.rank_expert_ids, plan.rank_expert_ids)
+        self.assertEqual(result.source_rank_ids.tolist(), plan.source_rank_ids.tolist())
+        restored.close()
+        process.wait.assert_called_once_with(timeout=1.0)
+        connection.close.assert_called_once_with()
+        original_process.wait.assert_not_called()
+        original_connection.close.assert_not_called()
+
+    @unittest.skipIf(sys.platform == "win32", "EplbPolicyProcess uses pass_fds, which Windows does not support")
+    def test_policy_can_be_constructed_by_upstream_policy_process(self):
+        policy_process = None
+        try:
+            policy_process = EplbPolicyProcess(StairEplbPolicy(StairConfig()))
+        finally:
+            if policy_process is not None:
+                policy_process.close()
+
     def test_close_stops_private_planner_process(self):
         policy = StairEplbPolicy(StairConfig())
         connection = Mock()

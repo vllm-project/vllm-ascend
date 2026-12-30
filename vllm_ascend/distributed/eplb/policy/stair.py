@@ -288,6 +288,26 @@ class StairEplbPolicy(AbstractEplbPolicy):
         self._planner_generation = 0
         self._active_request: object | None = None
 
+    def __getstate__(self) -> dict[str, object]:
+        # Upstream EplbPolicyProcess cloudpickles the policy into its isolated
+        # planner subprocess. Runtime synchronization and subprocess handles
+        # must not cross that boundary; the copy recreates them lazily.
+        state = self.__dict__.copy()
+        state.pop("_planner_lock", None)
+        state["_planner_process"] = None
+        state["_planner_connection"] = None
+        state["_planner_generation"] = 0
+        state["_active_request"] = None
+        return state
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        self.__dict__.update(state)
+        self._planner_lock = threading.RLock()
+        self._planner_process = None
+        self._planner_connection = None
+        self._planner_generation = 0
+        self._active_request = None
+
     def _start_planner_process(self) -> None:
         with self._planner_lock:
             process = self._planner_process
