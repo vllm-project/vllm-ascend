@@ -41,11 +41,11 @@ It is recommended to download the model weight to the shared directory of multip
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
-Select an image based on your machine type and start the Docker image on your node, refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image).
+Select an image based on your machine type and start the Docker image on your node, refer to [using Docker](../../getting_started/installation.md#installation-prebuilt-image).
 
 === "950DT Products"
 
-    Start the docker image on your each node.
+    Start the Docker image on your each node.
 
     ```shell
     export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5
@@ -160,7 +160,7 @@ For more details, please refer to the [Installation Guide](../../getting_started
 
 ### 5.1 Single-Node Online Deployment
 
-Run docker container to start the vLLM server on single-NPU. The commands below take four positional parameters: `$1` visible devices, `$2` server port, `$3` data parallel size and `$4` tensor parallel size. For the single-NPU case in this section, example values for `$1~$4` are 0, 8000, 1, and 1.
+Run Docker container to start the vLLM server on single-NPU. The commands below take four positional parameters: `$1` visible devices, `$2` server port, `$3` data parallel size and `$4` tensor parallel size. For the single-NPU case in this section, example values for `$1~$4` are 0, 8000, 1, and 1.
 
 === "950DT Products"
 
@@ -360,7 +360,7 @@ There are three `vllm bench` subcommands:
 - `serve`: Benchmark the online serving throughput.
 - `throughput`: Benchmark offline inference throughput.
 
-The performance evaluation must be conducted in an online mode. Take the `serve` as an example. Run the code as follows.
+The performance evaluation must be conducted in an online mode. Take the `serve` as an example. Run the code as follows:
 
 ```shell
 vllm bench serve --model Qwen/Qwen3-VL-8B-Instruct --served-model-name qwen3vl --dataset-name random --random-input-len 200 --num-prompts 200 --request-rate 1 --save-result --result-dir ./

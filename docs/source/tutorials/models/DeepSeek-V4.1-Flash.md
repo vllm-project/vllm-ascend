@@ -199,7 +199,7 @@ separate images.
       "$IMAGE" bash
     ```
 
-    A DRAM-only pool does not need any block device. For a MemCache SSD
+    A DRAM-only pool does not need any block device. For a Memcache SSD
     backend, pass the dedicated device you want to use instead of relying on a
     fixed name:
 
@@ -1668,7 +1668,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
         --decoder-ports {7100..7115}
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P_IP="<PREFILL_IP>"
@@ -4267,7 +4267,7 @@ For common environment, installation, and parameter issues, refer to the
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
 
-### 10.4 Why does `vllm serve` reject `--swa-bounded-replay` or `--no-swa-bounded-replay`?
+### 10.4 Why does vllm serve reject --swa-bounded-replay or --no-swa-bounded-replay?
 
 An `unrecognized arguments` error can occur when the installed vLLM version
 predates these flags. Run `vllm serve --help=all` in the same environment.
