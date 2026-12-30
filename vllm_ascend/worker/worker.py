@@ -77,7 +77,7 @@ from vllm.v1.worker.workspace import init_workspace_manager  # noqa: F401  (re-e
 
 import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers camem)
 import vllm_ascend.envs as envs_ascend
-from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import KVPPConfig, SelectedKVConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
 from vllm_ascend.batch_invariant import init_batch_invariance
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
@@ -211,6 +211,7 @@ def _warmup_token_budget(free_bytes: int, headroom: int, max_num_tokens: int) ->
 class NPUWorker(GPUWorker):
     # A weights-only wake can leave bound KV views pointing at unmapped memory.
     _kv_cache_suspended = False
+    _selected_kv = None
 
     def __init__(
         self,
@@ -246,6 +247,10 @@ class NPUWorker(GPUWorker):
         register_ascend_customop(vllm_config)
         # init ascend config and soc version
         ascend_config = init_ascend_config(vllm_config)
+        if SelectedKVConfig.is_enabled(ascend_config):
+            from vllm_ascend.distributed.kv_transfer.selected_kv_prefill import SelectedKVController
+
+            self._selected_kv = SelectedKVController(self)
         from vllm_ascend.logger import configure_ascend_file_logging
 
         configure_ascend_file_logging(ascend_config.ascend_log_config, ascend_config.ascend_log_path)
@@ -499,6 +504,9 @@ class NPUWorker(GPUWorker):
 
             # Finish graph reads and descriptor work before KV transfer frees the pool.
             shutdown()
+        if self._selected_kv is not None:
+            # Retire in-flight direct GVA reads during KV transfer teardown before other hooks run.
+            self._selected_kv.shutdown()
         model = getattr(getattr(self, "model_runner", None), "model", None)
         close_engram = getattr(model, "close_shared_engram", None)
         engram_error = None
@@ -801,6 +809,8 @@ class NPUWorker(GPUWorker):
                 GiB(kv_cache_memory_bytes),
             )
             kv_cache_memory_bytes = self._reserve_hisparse_alignment_budget(kv_cache_memory_bytes)
+            if self._selected_kv is not None:
+                kv_cache_memory_bytes = self._selected_kv.reserve(kv_cache_memory_bytes)
             return self._apply_kvpp_memory_budget(
                 self._apply_kv_offload_decode_memory_constraints(kv_cache_memory_bytes)
             )
@@ -835,6 +845,9 @@ class NPUWorker(GPUWorker):
         self.available_kv_cache_memory_bytes = self._reserve_hisparse_alignment_budget(
             self.available_kv_cache_memory_bytes,
         )
+        if self._selected_kv is not None:
+            # Carve out whole KV blocks for the Selected KV device workspace before Core plans num_blocks.
+            self.available_kv_cache_memory_bytes = self._selected_kv.reserve(self.available_kv_cache_memory_bytes)
 
         logger.debug(profile_result)
         logger.info_once(
@@ -1390,6 +1403,10 @@ class NPUWorker(GPUWorker):
         from vllm_ascend.worker.v2.kv_connector import maybe_wrap_c8_v_scale_connector
 
         maybe_wrap_c8_v_scale_connector(self.model_runner, kv_cache_config, self.vllm_config.kv_transfer_config)
+
+        if self._selected_kv is not None:
+            # Attach the Selected KV runtime and SFA hooks once layerwise reuse and KV caches are registered.
+            self._selected_kv.start()
 
     def _validate_profiler_config(self) -> None:
         if self.profiler_config is not None and self.profiler_config.profiler not in (None, "torch"):

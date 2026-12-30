@@ -247,6 +247,40 @@ endif()
 
 target_link_options(vllm_ascend_C PRIVATE "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/_cann_ops_custom/vendors/custom_transformer/op_api/lib")
 
+# Only the selected A3 worker loads these registrations and device images.
+if(RUN_MODE STREQUAL "npu" AND SOC_VERSION MATCHES "ascend910_93.*")
+    # The legacy wrapper inlines the entry point, losing batch scheduling and
+    # cross-core synchronization for union. Keep the direct AscendC launch.
+    set(SELECTED_KV_DIR "${CMAKE_CURRENT_SOURCE_DIR}/csrc/selected_kv")
+    set(SELECTED_KV_HOST "${SELECTED_KV_DIR}/selected_kv_ops.cpp")
+    set(SELECTED_KV_KERNEL "${SELECTED_KV_DIR}/selected_kv_kernels.cpp")
+    set(SELECTED_KV_OBJECT "${CMAKE_CURRENT_BINARY_DIR}/selected_kv_kernels.o")
+    add_custom_command(
+        OUTPUT "${SELECTED_KV_OBJECT}"
+        COMMAND "${ASCEND_HOME_PATH}/bin/bisheng" -x asc --npu-arch=dav-2201 -std=c++17
+                -O2 -fPIC -c "${SELECTED_KV_KERNEL}" -o "${SELECTED_KV_OBJECT}"
+        DEPENDS "${SELECTED_KV_KERNEL}" "${SELECTED_KV_DIR}/selected_kv_layout.h"
+        VERBATIM
+    )
+    set_source_files_properties("${SELECTED_KV_OBJECT}" PROPERTIES EXTERNAL_OBJECT TRUE)
+    add_library(selected_kv SHARED "${SELECTED_KV_HOST}" "${SELECTED_KV_OBJECT}" csrc/kernels/compat/soc_guard.cpp)
+    # Keep both the guard state and launches local when older kernel DSOs
+    # have already exported functions of the same name.
+    set_target_properties(selected_kv PROPERTIES
+        CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES
+        BUILD_WITH_INSTALL_RPATH YES INSTALL_RPATH "$ORIGIN/../torch/lib;$ORIGIN/../torch_npu/lib")
+    target_compile_definitions(selected_kv PRIVATE direct_kernel_soc_query_failed=selected_kv_soc_query_failed)
+    target_link_options(selected_kv PRIVATE "LINKER:--wrap=aclrtGetSocName" "LINKER:-Bsymbolic-functions")
+    target_link_directories(selected_kv PRIVATE ${TORCH_LIBRARY_DIRS} ${TORCH_NPU_PATH}/lib ${ASCEND_HOME_PATH}/lib64)
+    target_link_libraries(selected_kv PRIVATE
+        "${ASCEND_HOME_PATH}/lib64/libascendc_runtime.a"
+        ${TORCH_LIBRARIES} torch_npu ascend_dump c_sec ascendcl runtime dl)
+    # setup.py builds only the extension target. This dependency must not
+    # add a DT_NEEDED edge from either of the default libraries.
+    add_dependencies(vllm_ascend_C selected_kv)
+    install(TARGETS selected_kv DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
+endif()
+
 # A3 shared host Engram uses the optional CANN Fabric-handle API.
 if(SOC_VERSION MATCHES "ascend910_93.*")
   check_cxx_source_compiles("
