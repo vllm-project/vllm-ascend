@@ -46,6 +46,7 @@ Choose one of the following methods to install `vllm` and `vllm-ascend`. PyTorch
     pip install \
         --extra-index-url https://download.pytorch.org/whl/cpu/ \
         --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi \
+        --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly \
         "vllm-ascend=={{ release_vllm_ascend_version }}"
     ```
 
@@ -94,6 +95,7 @@ Choose one of the following methods to install `vllm` and `vllm-ascend`. PyTorch
     # Install vllm-project/vllm-ascend from wheelnext index.
     uv pip install --system \
         --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/variant \
+        --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly \
         --index-url https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple \
         --find-links https://repo.huaweicloud.com/ascend/repos/pypi/triton-ascend/ \
         "vllm-ascend=={{ release_vllm_ascend_version }}"
@@ -185,6 +187,7 @@ After completing any of the three installation methods, install the kernel packa
 
     pip install \
         --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi \
+        --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly \
         "triton-ascend=={{ release_triton_ascend_version }}"
 
     pip install --no-deps \

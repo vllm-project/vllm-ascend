@@ -164,7 +164,7 @@ def test_cancelled_batch_blocks_released_only_before_hbm_reset(mode):
         # CoW can retain a block beyond the last scheduled step.
         deferred_frees=deque([(4, blocks[:1]), (5, blocks[1:])]),
         kv_cache_manager=NS(block_pool=NS(free_blocks=freed.extend))
-        if vllm_version_is("0.35.0")
+        if vllm_version_is("0.36.0")
         else NS(free_blocks=freed.extend),
     )
     scheduler._drain_deferred_frees = lambda: Scheduler._drain_deferred_frees(scheduler)
@@ -309,7 +309,7 @@ def test_abort_recovery_releases_pd_requests_before_prefix_reset(hbm):
             pop_blocks_for_free=lambda req: owned.pop(req.request_id),
         ),
     )
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         scheduler.kv_cache_manager.block_pool = NS(free_blocks=freed.extend)
     else:
         scheduler.kv_cache_manager.free_blocks = freed.extend

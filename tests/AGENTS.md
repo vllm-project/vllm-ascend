@@ -15,10 +15,11 @@ When preparing or reviewing a PR, read the [Choose coverage for your change](../
 
 **Adding a test file — update the CI metadata in the same PR:**
 
-- Every new file under `tests/e2e/pull_request/` needs one line under `estimated_times:` in [`.github/workflows/configs/estimated_times.yaml`](../.github/workflows/configs/estimated_times.yaml). The value is seconds and a rough estimate is fine: CI replaces it with the measured time. Without the entry, the `select-tests` job fails its configuration check.
-- A test that only runs on A5 (Ascend 950) needs two entries in [`.github/workflows/configs/test_config.yaml`](../.github/workflows/configs/test_config.yaml), because the directory defaults route `one_card` to A2 and `two_card`/`four_card` to A3:
-    - a `runner_mapping` rule for the file with `default: a5-4`, with a comment stating why it needs A5. Without it the test is scheduled on the wrong hardware.
-    - the file path appended to `curated_tests.a5`, so that it is part of the A5 suite.
+- For each new test file under `tests/e2e/pull_request/` outside the two directories below, add a rough run time in seconds under `estimated_times:` in [`.github/workflows/configs/estimated_times.yaml`](../.github/workflows/configs/estimated_times.yaml). The `select-tests` job fails if a required estimate is missing. CI replaces the estimate with the measured time.
+    - `tests/e2e/pull_request/ops/` requires no per-file estimates. PR CI does not schedule these tests. Run them manually on the required hardware.
+    - `tests/e2e/pull_request/two_card/ops/` requires no per-file estimates. PR CI runs the selected tests on both A3 and A5, keeping them together in each runner partition.
+- A test that PR CI runs only on A5 (Ascend 950) needs one entry in [`.github/workflows/configs/test_config.yaml`](../.github/workflows/configs/test_config.yaml), because the directory defaults route `one_card` to A2 and `two_card`/`four_card` to A3:
+    - Set `default` in `runner_mapping` to the [A5 partition](../docs/source/developer_guide/contribution/ci.md#which-runner-a-test-runs-on) matching the test’s card count. Include a comment explaining why the test needs A5.
 - A new file under `tests/ut/` needs no entry anywhere.
 - Leave the entries of other test files alone; the daily workflow owns their measured values.
 

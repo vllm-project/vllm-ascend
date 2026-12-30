@@ -48,14 +48,17 @@ function run_offline() {
 # Start the documented service, run API checks, then stop it and wait for exit.
 function run_online() {
   local marker_prefix="$1"
+  local serve_command
+  serve_command="$(python3 "${DOCTEST_HELPER_PATH}" extract "${marker_prefix}-online-serve")"
   pushd "${RUNTIME_DIR}" >/dev/null
-  run_shell_block "${marker_prefix}-online-serve"
+  # Replace the background shell so $! identifies the server we need to stop.
+  bash -c "exec ${serve_command}" &
   VLLM_PID="$!"
   popd >/dev/null
   wait_for_url_ready "vllm serve" "localhost:8000/v1/models"
   run_shell_block "${marker_prefix}-online-model-list"
   run_shell_block "${marker_prefix}-online-completion"
-  run_shell_block "${marker_prefix}-online-stop"
+  kill -INT "${VLLM_PID}"
   wait_for_process_exit "${VLLM_PID}"
   VLLM_PID=""
 }
@@ -64,7 +67,7 @@ function run_online() {
 function cleanup_quickstart() {
   local exit_code=$?
   if [[ -n "${VLLM_PID}" ]] && kill -0 "${VLLM_PID}" 2>/dev/null; then
-    kill -2 "${VLLM_PID}" 2>/dev/null || true
+    kill -INT "${VLLM_PID}" 2>/dev/null || true
     wait_for_process_exit "${VLLM_PID}" || true
   fi
   if [[ -n "${RUNTIME_DIR}" && -d "${RUNTIME_DIR}" ]]; then

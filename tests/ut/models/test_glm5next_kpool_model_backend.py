@@ -15,6 +15,7 @@ from vllm.config import KVTransferConfig
 from vllm.config.compilation import CUDAGraphMode
 
 import vllm_ascend.attention.indexer_kpool as backend_module
+import vllm_ascend.ops.keypool as keypool_module
 import vllm_ascend.ops.linear as linear_module
 import vllm_ascend.utils as utils_module
 from vllm_ascend.attention.indexer_kpool import (
@@ -26,6 +27,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.glm5next.attention import Indexer
 from vllm_ascend.ops import cann_keypool
+from vllm_ascend.ops.keypool import CANNKeyPoolOp, TritonFusedKeyPoolOp
 from vllm_ascend.ops.mla import IndexerWrapper
 
 
@@ -234,6 +236,27 @@ def test_fp8_backend_initialization_does_not_gate_on_device_capability(monkeypat
     hardware.supports.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "cache_dtype,batch_invariant,expected",
+    [(torch.float8_e4m3fn, False, TritonFusedKeyPoolOp), (torch.bfloat16, True, CANNKeyPoolOp)],
+)
+def test_decode_projection_packing_follows_cache_dtype_and_batch_invariance(cache_dtype, batch_invariant, expected):
+    with patch("vllm.envs.VLLM_BATCH_INVARIANT", batch_invariant):
+        op = keypool_module.build_keypool_op(
+            **dict(
+                head_dim=128,
+                pool_size=4,
+                cache_dtype=cache_dtype,
+                offload_config=None,
+                wk_weights_proj=nn.Identity(),
+                compress_gate=torch.zeros(1),
+                compress_ape=torch.zeros(1),
+                k_norm=nn.Identity(),
+            )
+        )
+    assert isinstance(op, expected)
+
+
 def test_bound_cache_resolves_complete_tuple_for_virtual_engine(monkeypatch):
     key = torch.empty(2, 4, 1, 128, dtype=torch.float8_e4m3fn)
     scale = torch.ones(2, 4, 1, 1)
@@ -421,6 +444,22 @@ def test_cann_indexer_writes_caches_before_optional_selection(
         mock = MagicMock(return_value=result)
         setattr(op, "_" + name, mock)
         calls.attach_mock(mock, name)
+    op._keypool_op = CANNKeyPoolOp(
+        head_dim=op.head_dim,
+        pool_size=op.index_kpool,
+        wk_weights_proj=op.wk_weights_proj,
+        compress_gate=op.index_kpool_compress_gate,
+        compress_ape=op.index_kpool_compress_ape,
+        k_norm=op.k_norm,
+        prepare_keypool_state=op._prepare_keypool_state,
+        key_pool=op._key_pool,
+        gather_retained_hidden=MagicMock(),
+        write_keypool_caches=op._write_keypool_caches,
+    )
+    new_gate = nn.Parameter(torch.full_like(op.index_kpool_compress_gate, 9.0))
+    new_ape = nn.Parameter(torch.full((op.index_kpool, op.head_dim), 2.0))
+    op.index_kpool_compress_gate = new_gate
+    op.index_kpool_compress_ape = new_ape
     metadata = _indexer_metadata()
     metadata.query_start_loc = torch.tensor([0, 4, 8], dtype=torch.int32)
     metadata.start_pos = torch.zeros(2, dtype=torch.int32)
@@ -468,7 +507,8 @@ def test_cann_indexer_writes_caches_before_optional_selection(
     torch.testing.assert_close(key_weight, op.wk_weights_proj.weight[: op.head_dim])
     assert key_weight.is_contiguous()
     assert key_weight.data_ptr() == op.wk_weights_proj.weight.data_ptr()
-    assert gate_weight is op.index_kpool_compress_gate
+    assert gate_weight is new_gate
+    assert op._key_pool.call_args.args[3] is new_ape
     assert op._key_pool.call_args.kwargs["norm_weight"] is op.k_norm.weight
     assert op._key_pool.call_args.kwargs["norm_bias"] is op.k_norm.bias
     for parameter, old_parameter in zip(parameters, old_parameters):

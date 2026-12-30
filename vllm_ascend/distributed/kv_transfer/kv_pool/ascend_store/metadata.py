@@ -197,6 +197,7 @@ class ReqMeta:
 
     # Tokens computed before this step of an uninterrupted running request.
     computed_prefix_tokens: int = 0
+    prefix_cache_checkpoint_tokens: int = 0
 
     can_save: bool | None = None
     # load_spec
@@ -206,7 +207,6 @@ class ReqMeta:
 
     current_event: torch.npu.Event | None = None
     kv_cache_group_ids: list[int] | None = None
-    skip_null_blocks_by_group: list[bool] | None = None
     num_prompt_tokens: int | None = None
 
     # The following parameters are only used for kv event generation
@@ -236,7 +236,6 @@ class ReqMeta:
         is_last_chunk: bool | None = None,
         current_event: torch.npu.Event | None = None,
         kv_cache_group_ids: list[int] | None = None,
-        skip_null_blocks_by_group: list[bool] | None = None,
         num_prompt_tokens: int | None = None,
         token_ids: list[int] | None = None,
         original_block_size: list[int] | int | None = None,
@@ -255,6 +254,7 @@ class ReqMeta:
         session_id: str | None = None,
         transfer: RequestTransferState | None = None,
         *,
+        prefix_cache_checkpoint_tokens: int = 0,
         draft_key_suffixes: list[int | str] | None = None,
         published_prompt_end: int = 0,
         store_tp: int | None = None,
@@ -277,6 +277,7 @@ class ReqMeta:
         self.draft_key_suffixes = draft_key_suffixes or []
         self.shared_pool_prefix_end = shared_pool_prefix_end
         self.computed_prefix_tokens = computed_prefix_tokens
+        self.prefix_cache_checkpoint_tokens = prefix_cache_checkpoint_tokens
         if block_ids_by_group is None:
             block_ids_by_group = normalize_block_ids_by_group(block_ids or [])
         self.block_ids_by_group = block_ids_by_group
@@ -286,7 +287,6 @@ class ReqMeta:
         self.is_last_chunk = is_last_chunk
         self.current_event = current_event
         self.kv_cache_group_ids = kv_cache_group_ids
-        self.skip_null_blocks_by_group = skip_null_blocks_by_group
         self.num_prompt_tokens = num_prompt_tokens
         self.token_ids = token_ids
         self.original_block_size = original_block_size

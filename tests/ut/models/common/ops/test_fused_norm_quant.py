@@ -117,8 +117,16 @@ def test_fused_norm_quant_producers_and_key_helper(monkeypatch):
             if op_name == "npu_add_rms_norm_dynamic_quant":
                 assert ops.npu.npu_add_rms_norm_dynamic_quant.call_args.kwargs["beta"] is bias
 
-        scheme.group_size = 64
         scheme.input_quant_key.return_value = kMxfp8Dynamic
+        norm.weight = torch.ones(64, dtype=torch.float32)
+        mx = ops.npu.npu_add_rms_norm_dynamic_mx_quant
+        mx.reset_mock()
+        fq.maybe_fused_add_norm_quant(hidden, residual.float(), norm, linear)
+        mx.assert_not_called()
+        fq.maybe_fused_add_norm_quant(hidden, residual, norm, linear)
+        assert mx.call_args.args[2] is norm.weight
+
+        scheme.group_size = 64
         quantized, _ = fq.maybe_fused_add_norm_quant(hidden, residual, norm, linear)
         assert quantized is hidden
         scheme.group_size = 32

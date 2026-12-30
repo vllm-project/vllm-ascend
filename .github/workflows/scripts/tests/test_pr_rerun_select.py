@@ -21,7 +21,6 @@ class TestPrRerunSelect(unittest.TestCase):
         statuses = [
             {"context": "ci-basic", "state": "success", "target_url": "https://github.com/o/r/actions/runs/100"},
             {"context": "ci-e2e", "state": "failure", "target_url": "https://github.com/o/r/actions/runs/200"},
-            {"context": "ci-e2e-a5", "state": "success", "target_url": "https://github.com/o/r/actions/runs/300"},
         ]
         # Run 100 also appears in head_sha runs; must be deduplicated by run_id.
         head_sha_runs = [
@@ -37,9 +36,30 @@ class TestPrRerunSelect(unittest.TestCase):
         ]
         result = prs.select_candidate_runs(head_sha_runs, statuses, runs_by_id.get)
         by_name = {item["name"]: item for item in result}
-        self.assertEqual(set(by_name), {"PR CI (ci-basic)", "PR CI (ci-e2e)", "PR CI (ci-e2e-a5)"})
+        self.assertEqual(set(by_name), {"PR CI (ci-basic)", "PR CI (ci-e2e)"})
         self.assertEqual(by_name["PR CI (ci-e2e)"]["id"], 200)
         self.assertEqual(by_name["PR CI (ci-e2e)"]["conclusion"], "failure")
+
+    def test_rerun_shared_main2main_run_once_and_ignore_synchronize(self) -> None:
+        url = "https://github.com/o/r/actions/runs/200"
+        statuses = [
+            {"context": "ci-basic", "state": "success", "target_url": url},
+            {"context": "ci-e2e-main2main", "state": "failure", "target_url": url},
+        ]
+        runs = {200: {"status": "completed", "conclusion": "failure", "event": "repository_dispatch"}}
+        # A cancelled test may be rerun. Replaying the push would cancel the current tests.
+        cancelled = {
+            "display_title": "Update PR #1",
+            "status": "completed",
+            "conclusion": "cancelled",
+            "event": "pull_request",
+        }
+        head_sha_runs = [
+            {**cancelled, "id": 100, "path": prs.PR_TEST_PATH},
+            {**cancelled, "id": 300, "path": ".github/workflows/pr_cancel_command.yml"},
+        ]
+        result = prs.select_candidate_runs(head_sha_runs, statuses, runs.get)
+        self.assertCountEqual([item["id"] for item in result], [200, 100])
 
     def test_legacy_e2e_filters_ignored_label_runs_and_keeps_latest(self) -> None:
         head_sha_runs = [

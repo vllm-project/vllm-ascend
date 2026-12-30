@@ -21,14 +21,13 @@ from vllm_ascend.attention.indexer_kpool import (
     AscendIndexerKPoolTailBackend,
     AscendIndexerKPoolTailMetadataBuilder,
 )
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, KVCacheSpecRegistry, register_all_kvcache_specs
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, legacy_manager_config, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolSpec,
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,
     is_prefix_cacheable,
-    register_ascend_kv_cache_specs,
 )
 from vllm_ascend.models.glm5next.kv_cache import (
     Glm5NextIndexerCache,
@@ -71,11 +70,7 @@ def test_tail_ring_capacity_retains_speculative_lookahead(pool, lookahead, capac
 
 @pytest.mark.parametrize("capacity", [4, 9, 12])
 def test_tail_uses_one_full_precision_page(capacity):
-    # Register built-in specs first; register_ascend_kv_cache_specs() alone
-    # leaves the global registry partially populated, which breaks later
-    # lookups of built-in specs on fresh xdist workers.
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     spec = AscendIndexerKPoolTailSpec(
         block_size=4,
         ring_capacity=capacity,
@@ -109,7 +104,7 @@ def test_tail_uses_one_full_precision_page(capacity):
         AscendIndexerKPoolTailSpec.merge([spec, larger_ring])
     with pytest.raises(AssertionError):
         AscendIndexerKPoolTailSpec.merge([object()])
-    assert KVCacheSpecRegistry.get_manager_class(spec) is KpoolTailManager
+    assert legacy_manager_config(spec).manager_cls is KpoolTailManager
     assert spec.max_admission_blocks_per_request(16, 1024) == 1
     assert spec.max_admission_blocks_per_request(8192, 131072) == 1
     assert not spec.prefix_cacheable
@@ -184,10 +179,10 @@ def test_tail_manager_retains_one_private_block_until_free():
     assert a[0].block_hash is None
     assert not manager.prefix_cacheable(manager.manager_config)
     assert "a" not in manager.num_cached_block
-    manager.free("a")
+    pool.free_blocks(manager.pop_blocks_for_free("a"))
     assert pool.get_num_free_blocks() == initially_free - 1
     assert manager.req_to_blocks["b"] == b
-    manager.free("b")
+    pool.free_blocks(manager.pop_blocks_for_free("b"))
     assert pool.get_num_free_blocks() == initially_free
 
 
@@ -219,10 +214,10 @@ def test_tail_manager_prefix_hit_has_no_shared_blocks():
     assert manager.take_new_block_ids() == []
     manager.allocate_external_computed_blocks("hit", 1024, 512)
     assert len(manager.req_to_blocks["hit"]) == 1
-    manager.free("hit")
+    pool.free_blocks(manager.pop_blocks_for_free("hit"))
     manager.allocate_external_computed_blocks("zero", 0, 512, record_for_zeroing=True)
     assert manager.take_new_block_ids() == [manager.req_to_blocks["zero"][0].block_id]
-    manager.free("zero")
+    pool.free_blocks(manager.pop_blocks_for_free("zero"))
 
 
 @pytest.mark.parametrize("ratio", [0, 1, 3])
@@ -884,8 +879,9 @@ def test_metadata_delegates_to_kernel_and_keeps_capture_storage(input_tokens, un
         (8, 9, True, 8),  # A longer prefill still needs its full window.
     ],
 )
+@pytest.mark.parametrize("hisparse", [False, True])
 def test_tail_inputs_pass_page_stride_and_isolate_step_buffers(
-    width, ring_capacity, adaptive, expected_width, keypool_kernels
+    hisparse, width, ring_capacity, adaptive, expected_width, keypool_kernels
 ):
     config, common = _config(), _common()
     config.speculative_config = SimpleNamespace(
@@ -903,7 +899,21 @@ def test_tail_inputs_pass_page_stride_and_isolate_step_buffers(
         compress_ratio=4,
         page_size_padded=81920,
     )
-    builder = AscendIndexerKPoolTailMetadataBuilder(spec, ["layer.indexer.tail_cache"], config, torch.device("cpu"))
+    layer_name = "layer.indexer.tail_cache"
+    expected_page_rows = 80
+    if hisparse:
+        from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
+
+        specs = align_hisparse_indexer_specs({layer_name: spec})
+        assert specs[layer_name].get_block_stride_alignment() == 1024
+        assert specs[layer_name].page_size_bytes == spec.page_size_bytes
+        expected_page_rows = 561
+        tail = torch.empty_strided((2, ring_capacity, 256), (expected_page_rows * 256, 256, 1), dtype=torch.float32)
+        config.attention_config = SimpleNamespace(hisparse_config=object())
+        config.compilation_config = SimpleNamespace(
+            static_forward_context={layer_name: SimpleNamespace(kv_cache=(tail,))}
+        )
+    builder = AscendIndexerKPoolTailMetadataBuilder(spec, [layer_name], config, torch.device("cpu"))
     if adaptive:
         for backend in (_builder(config), builder):
             assert backend.get_varlen_cudagraph_max_query_len(config, backend.kv_cache_spec) == (
@@ -917,7 +927,7 @@ def test_tail_inputs_pass_page_stride_and_isolate_step_buffers(
     first = builder.build(0, common)
     args = keypool_kernels.build_tail_inputs.call_args.args
     assert args[0] is common
-    assert args[1:5] == (4, ring_capacity, 80, expected_width)
+    assert args[1:5] == (4, ring_capacity, expected_page_rows, expected_width)
     assert first.block_size == ring_capacity
     assert first.cann_inputs is keypool_kernels.build_tail_inputs.return_value
     assert first.slot_mapping.data_ptr() == common.slot_mapping.data_ptr()

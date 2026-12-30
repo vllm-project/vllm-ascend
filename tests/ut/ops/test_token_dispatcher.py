@@ -18,7 +18,6 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, PropertyMock, patch
 
-import numpy as np
 import pytest
 import torch
 
@@ -41,6 +40,7 @@ from vllm_ascend.ops.fused_moe.token_dispatcher import (  # isort: skip
 )
 from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEMxfpParams, MoEQuantParams
 from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 MXFP4_TEST_DTYPE = getattr(torch, "float4_e2m1fn_x2", torch.float16)
 
@@ -684,6 +684,42 @@ def test_allgather_token_dispatch_mxfp4_keeps_prequantized_scale():
 
 
 @pytest.mark.parametrize(
+    ("tokens", "local_experts", "scale_alg", "expected_mode"),
+    [
+        (128, 8, DynamicMXQuantScaleAlg.MAX_EXPONENT, 9),
+        (127, 8, DynamicMXQuantScaleAlg.MAX_EXPONENT, -1),
+        (128, 4, DynamicMXQuantScaleAlg.MAX_EXPONENT, -1),
+        (128, 8, DynamicMXQuantScaleAlg.CEIL, -1),
+    ],
+)
+def test_allgather_mxfp4_routing_without_scale(tokens, local_experts, scale_alg, expected_mode):
+    dispatcher = TokenDispatcherWithAllGather(top_k=8, num_local_experts=local_experts)
+    states = torch.empty(4128, tokens, dtype=torch.bfloat16, device="meta").T
+    dispatch_input = build_token_dispatch_input_fixture(
+        hidden_states=states,
+        topk_weights=torch.empty(tokens, 8, device="meta"),
+        topk_ids=torch.empty(tokens, 8, dtype=torch.int32, device="meta"),
+        expert_map=torch.arange(8, device="meta") if local_experts < 8 else None,
+        quant_type=QuantType.W4A4MXFP,
+        act_quant_type=MXFP4_TEST_DTYPE,
+    )
+    module = "vllm_ascend.ops.fused_moe.token_dispatcher"
+    scales = torch.empty(0)
+    with (
+        patch(f"{module}.get_ep_group", return_value=SimpleNamespace(rank_in_group=0)),
+        patch(f"{module}.get_dynamic_mx_quant_scale_alg", return_value=scale_alg),
+        patch(
+            f"{module}.DeviceOperator.npu_moe_init_routing",
+            return_value=(states, torch.empty(0), torch.empty(local_experts, dtype=torch.int32), scales),
+        ) as route,
+    ):
+        output = dispatcher.token_dispatch(dispatch_input)
+
+    assert route.call_args.kwargs["quant_mode"] == expected_mode
+    assert output.dynamic_scale is (scales if expected_mode == 9 else None)
+
+
+@pytest.mark.parametrize(
     ("no_lora", "expected_quant_mode", "expect_dynamic_scale"),
     [(False, -1, False), (True, 1, True)],
 )
@@ -831,11 +867,10 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
             torch.randn(16),
         )
 
-        # Mock torch.repeat_interleave
-        patcher12 = patch("torch.repeat_interleave")
+        # Run the real CPU repeat and track whether the host supplied the output size.
+        patcher12 = patch("torch.repeat_interleave", wraps=torch.repeat_interleave)
         self.mock_repeat_interleave = patcher12.start()
         self.addCleanup(patcher12.stop)
-        self.mock_repeat_interleave.return_value = torch.arange(16)
 
         patcher13 = patch("torch.npu.Event")
         self.mock_npu_event = patcher13.start()
@@ -849,8 +884,6 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
         topk_ids = torch.randint(0, 4, (8, 2)).long()
         expert_map = torch.tensor([0, 1, 2, 3])
 
-        self.dispatcher.expert_ids_per_ep_rank = torch.tensor([0, 1], dtype=torch.int32)
-        self.dispatcher.local_expert_indices = [0, 1]
         self.dispatcher.set_lora_context(
             SimpleNamespace(
                 punica_wrapper=SimpleNamespace(no_lora=False),
@@ -877,93 +910,86 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
         self.assertIsNone(result.dynamic_scale)
 
     def _mock_split_copy_state(self, dispatcher):
-        input_splits_cpu = torch.empty(2, dtype=torch.int64)
-        output_splits_cpu = torch.empty(2, dtype=torch.int64)
+        input_splits_cpu = torch.empty(dispatcher.ep_size, dtype=torch.int64)
+        output_splits_cpu = torch.empty(dispatcher.ep_size, dtype=torch.int64)
         return patch.object(
             dispatcher,
             "_get_split_copy_state",
             return_value=(input_splits_cpu, output_splits_cpu, self.mock_npu_event.return_value),
         )
 
-    def test_dispatch_preprocess_enqueues_permute_before_split_wait(self):
-        hidden_states = torch.randn(8, 16)
-        topk_ids = torch.randint(0, 4, (8, 2)).long()
-        call_order = MagicMock()
-        call_order.attach_mock(self.mock_npu_event.return_value.record, "record")
-        call_order.attach_mock(self.mock_npu_moe_token_permute, "permute")
-        call_order.attach_mock(self.mock_npu_event.return_value.synchronize, "split_wait")
-
-        with self._mock_split_copy_state(self.dispatcher), patch("torch.npu.synchronize") as mock_device_sync:
-            (
-                _,
-                _,
-                _,
-                input_splits,
-                output_splits,
-                global_input_tokens_local_experts_indices,
-                _,
-                _,
-            ) = self.dispatcher._dispatch_preprocess(hidden_states, topk_ids)
-
-        mock_device_sync.assert_not_called()
-        self.assertEqual(
-            [call[0] for call in call_order.mock_calls],
-            ["record", "permute", "split_wait"],
+    def _mock_dispatch_inputs(self, topk_ids, counts, num_local_experts):
+        self.mock_histc.return_value = counts[0]
+        self.mock_gather_from_sequence_parallel_region.return_value = counts
+        received = int(counts[:, :num_local_experts].sum())
+        self.mock_async_all_to_all.return_value = (None, torch.randn(received, 16), MagicMock())
+        self.mock_npu_moe_token_permute.side_effect = [
+            (torch.randn(topk_ids.numel(), 16), torch.arange(topk_ids.numel())),
+            (torch.randn(received, 16), torch.arange(received)),
+        ]
+        return build_token_dispatch_input_fixture(
+            hidden_states=torch.randn(topk_ids.size(0), 16),
+            topk_weights=torch.ones_like(topk_ids, dtype=torch.float32),
+            topk_ids=topk_ids,
         )
-        self.mock_npu_event.return_value.record.assert_called_once()
-        np.testing.assert_array_equal(input_splits, [4, 4])
-        np.testing.assert_array_equal(output_splits, [4, 4])
-        self.mock_repeat_interleave.assert_called_once()
-        self.assertEqual(self.mock_repeat_interleave.call_args.kwargs["output_size"], 8)
-        self.assertTrue(torch.equal(global_input_tokens_local_experts_indices, torch.arange(16)))
 
-    def test_dispatch_preprocess_single_local_expert_avoids_device_sync(self):
-        dispatcher = TokenDispatcherWithAll2AllV(top_k=2, num_experts=2, num_local_experts=1)
-        self.mock_histc.return_value = torch.tensor([2, 2], dtype=torch.int64)
-        self.mock_gather_from_sequence_parallel_region.return_value = torch.tensor([[2, 2], [2, 2]], dtype=torch.int64)
-        hidden_states = torch.randn(8, 16)
-        topk_ids = torch.randint(0, 2, (8, 2)).long()
+    def test_token_dispatch_split_metadata(self):
+        # Global expert counts, rank 0 send and receive splits, then the receive-side local expert IDs.
+        cases = [
+            ("uneven", [[2, 2, 2, 2], [1, 1, 3, 3]], [4, 4], [4, 2], [0, 0, 1, 1, 0, 1]),
+            ("zero_receive", [[0, 0, 4, 4], [0, 0, 4, 4]], [0, 8], [0, 0], []),
+            ("single_local_expert", [[2, 2], [2, 2]], [2, 2], [2, 2], None),
+            ("ep1", [[4]], [4], [4], None),
+        ]
+        for name, counts, expected_input, expected_output, expected_indices in cases:
+            with self.subTest(case=name):
+                ep_size, num_experts = len(counts), len(counts[0])
+                self.mock_ep_size_prop.return_value = ep_size
+                local_experts = num_experts // ep_size
+                dispatcher = TokenDispatcherWithAll2AllV(
+                    top_k=1, num_experts=num_experts, num_local_experts=local_experts
+                )
+                topk_ids = torch.tensor([i for i, n in enumerate(counts[0]) for _ in range(n)]).view(-1, 1)
+                dispatch_input = self._mock_dispatch_inputs(topk_ids, torch.tensor(counts), local_experts)
+                received = sum(expected_output)
+                self.mock_repeat_interleave.reset_mock()
+                call_order = MagicMock()
+                call_order.attach_mock(self.mock_npu_event.return_value.record, "record")
+                call_order.attach_mock(self.mock_npu_moe_token_permute, "permute")
+                call_order.attach_mock(self.mock_npu_event.return_value.synchronize, "split_wait")
 
-        with self._mock_split_copy_state(dispatcher), patch("torch.npu.synchronize") as mock_device_sync:
-            (
-                _,
-                _,
-                _,
-                input_splits,
-                output_splits,
-                global_input_tokens_local_experts_indices,
-                _,
-                _,
-            ) = dispatcher._dispatch_preprocess(hidden_states, topk_ids)
+                with self._mock_split_copy_state(dispatcher), patch("torch.npu.synchronize") as device_sync:
+                    result = dispatcher.token_dispatch(dispatch_input)
 
-        mock_device_sync.assert_not_called()
-        self.mock_npu_event.return_value.synchronize.assert_called_once()
-        self.assertIsNone(global_input_tokens_local_experts_indices)
-        self.mock_repeat_interleave.assert_not_called()
-        np.testing.assert_array_equal(input_splits, [2, 2])
-        np.testing.assert_array_equal(output_splits, [2, 2])
+                metadata = result.combine_metadata
+                self.assertEqual(metadata.input_splits, expected_input)
+                self.assertEqual(metadata.output_splits, expected_output)
+                self.assertEqual(self.mock_async_all_to_all.call_args.args[1:3], (expected_output, expected_input))
+                device_sync.assert_not_called()
+                expected_order = ["record", "permute", "split_wait"]
+                if expected_indices is not None:
+                    expected_order.append("permute")
+                    self.mock_repeat_interleave.assert_called_once()
+                    self.assertEqual(self.mock_repeat_interleave.call_args.kwargs["output_size"], received)
+                    self.assertEqual(self.mock_npu_moe_token_permute.call_args.args[1].tolist(), expected_indices)
+                else:
+                    self.mock_repeat_interleave.assert_not_called()
+                    self.assertIsNone(metadata.reversed_global_input_permutation_mapping)
+                self.assertEqual([call[0] for call in call_order.mock_calls], expected_order)
 
-    def test_dispatch_preprocess_returns_owned_split_arrays(self):
-        hidden_states = torch.randn(8, 16)
-        topk_ids = torch.randint(0, 4, (8, 2)).long()
-        input_splits_cpu = torch.empty(2, dtype=torch.int64)
-        output_splits_cpu = torch.empty(2, dtype=torch.int64)
+    def test_split_metadata_survives_consecutive_dispatches(self):
+        def dispatch(topk_ids, counts):
+            dispatch_input = self._mock_dispatch_inputs(topk_ids, counts, num_local_experts=2)
+            return self.dispatcher.token_dispatch(dispatch_input)
 
-        with patch.object(
-            self.dispatcher,
-            "_get_split_copy_state",
-            return_value=(input_splits_cpu, output_splits_cpu, self.mock_npu_event.return_value),
-        ):
-            _, _, _, input_splits, output_splits, _, _, _ = self.dispatcher._dispatch_preprocess(
-                hidden_states, topk_ids
-            )
+        with self._mock_split_copy_state(self.dispatcher):
+            first = dispatch(torch.tensor([[0, 2], [1, 3]] * 2), torch.tensor([[2, 2, 2, 2], [1, 1, 3, 3]]))
+            second = dispatch(torch.tensor([[2, 3]] * 4), torch.tensor([[0, 0, 4, 4], [0, 0, 4, 4]]))
 
-        # Reusing the pinned staging buffers must not mutate metadata already
-        # returned by an earlier dispatch.
-        input_splits_cpu.fill_(99)
-        output_splits_cpu.fill_(77)
-        np.testing.assert_array_equal(input_splits, [4, 4])
-        np.testing.assert_array_equal(output_splits, [4, 4])
+        self.assertEqual(first.combine_metadata.input_splits, [4, 4])
+        self.assertEqual(first.combine_metadata.output_splits, [4, 2])
+        self.assertEqual(second.combine_metadata.input_splits, [0, 8])
+        self.assertEqual(second.combine_metadata.output_splits, [0, 0])
 
     def test_preprocess_only_enqueues_nonblocking_split_copies(self):
         topk_ids = torch.randint(0, 4, (8, 2)).long()
@@ -983,45 +1009,66 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
         splits_copy_done.record.assert_called_once()
         input_splits_cpu.numpy.assert_not_called()
         output_splits_cpu.numpy.assert_not_called()
+        input_splits_cpu.tolist.assert_not_called()
+        output_splits_cpu.tolist.assert_not_called()
 
-    def test_dispatch_preprocess_zero_received_tokens_uses_zero_output_size(self):
-        hidden_states = torch.randn(8, 16)
+    def test_token_dispatch_quant_pipelines_async_all2all_before_wait(self):
+        hidden_states = torch.randn(8, 16, dtype=torch.bfloat16)
+        topk_weights = torch.rand(8, 4)
         topk_ids = torch.randint(0, 4, (8, 2)).long()
-        self.mock_gather_from_sequence_parallel_region.return_value = torch.zeros((2, 4), dtype=torch.int64)
+        expert_map = torch.tensor([0, 1, 2, 3])
 
-        with self._mock_split_copy_state(self.dispatcher):
-            _, _, _, input_splits, output_splits, _, _, _ = self.dispatcher._dispatch_preprocess(
-                hidden_states, topk_ids
-            )
+        input_splits_cpu = torch.empty(2, dtype=torch.int64)
+        output_splits_cpu = torch.empty(2, dtype=torch.int64)
+        scale_handle = MagicMock()
+        tokens_handle = MagicMock()
 
-        np.testing.assert_array_equal(input_splits, [4, 4])
-        np.testing.assert_array_equal(output_splits, [0, 0])
-        self.assertEqual(self.mock_repeat_interleave.call_args.kwargs["output_size"], 0)
+        call_order = MagicMock()
+        call_order.attach_mock(self.mock_npu_event.return_value.record, "record")
+        call_order.attach_mock(self.mock_npu_moe_token_permute, "permute")
+        call_order.attach_mock(self.mock_npu_dynamic_quant, "dynamic_quant")
+        call_order.attach_mock(self.mock_npu_event.return_value.synchronize, "split_wait")
+        call_order.attach_mock(self.mock_async_all_to_all, "all2all")
+        call_order.attach_mock(self.mock_repeat_interleave, "repeat_interleave")
+        call_order.attach_mock(scale_handle.wait, "scale_wait")
+        call_order.attach_mock(tokens_handle.wait, "tokens_wait")
 
-    def test_dispatch_preprocess_ep1_uses_one_split(self):
-        dispatcher = TokenDispatcherWithAll2AllV(top_k=2, num_experts=1, num_local_experts=1)
-        self.mock_histc.return_value = torch.tensor([4], dtype=torch.int64)
-        self.mock_gather_from_sequence_parallel_region.return_value = torch.tensor([[4]], dtype=torch.int64)
-        hidden_states = torch.randn(8, 16)
-        topk_ids = torch.zeros(8, 2, dtype=torch.long)
-        input_splits_cpu = torch.empty(1, dtype=torch.int64)
-        output_splits_cpu = torch.empty(1, dtype=torch.int64)
+        self.mock_async_all_to_all.side_effect = [
+            (None, torch.randn(8), scale_handle),
+            (None, torch.randn(8, 16), tokens_handle),
+        ]
 
-        with (
-            patch.object(
-                TokenDispatcherWithAll2AllV,
-                "ep_size",
-                new_callable=PropertyMock,
-                return_value=1,
-            ),
-            patch.object(
-                dispatcher,
-                "_get_split_copy_state",
-                return_value=(input_splits_cpu, output_splits_cpu, self.mock_npu_event.return_value),
-            ),
+        token_dispatch_input = build_token_dispatch_input_fixture(
+            hidden_states=hidden_states,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            expert_map=expert_map,
+            quant_type=QuantType.W8A8,
+        )
+        with patch.object(
+            self.dispatcher,
+            "_get_split_copy_state",
+            return_value=(input_splits_cpu, output_splits_cpu, self.mock_npu_event.return_value),
         ):
-            _, _, _, input_splits, output_splits, _, _, _ = dispatcher._dispatch_preprocess(hidden_states, topk_ids)
+            result = self.dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
 
-        np.testing.assert_array_equal(input_splits, [4])
-        np.testing.assert_array_equal(output_splits, [4])
-        self.mock_repeat_interleave.assert_not_called()
+        self.assertEqual(
+            [call[0] for call in call_order.mock_calls],
+            [
+                "record",
+                "permute",
+                "dynamic_quant",
+                "split_wait",
+                "all2all",
+                "all2all",
+                "repeat_interleave",
+                "scale_wait",
+                "tokens_wait",
+            ],
+        )
+        self.assertIsInstance(result.combine_metadata.input_splits, list)
+        self.assertIsInstance(result.combine_metadata.output_splits, list)
+        input_splits_cpu.fill_(99)
+        output_splits_cpu.fill_(77)
+        self.assertEqual(result.combine_metadata.input_splits, [4, 4])
+        self.assertEqual(result.combine_metadata.output_splits, [4, 4])

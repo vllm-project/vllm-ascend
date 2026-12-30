@@ -262,6 +262,16 @@ def _sort_valid_gbsa_prefix(
     return torch.where(ordered == sentinel, -1, ordered).to(dtype=torch.int32).contiguous()
 
 
+def _supports_gbsa_metadata_reuse(q_dtype: torch.dtype, kv_dtype: torch.dtype) -> bool:
+    if q_dtype != kv_dtype:
+        return kv_dtype == torch.uint8 and q_dtype == torch.float8_e4m3fn
+    if kv_dtype == torch.int8:
+        return get_current_hardware_profile().supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION)
+    if kv_dtype == torch.float8_e4m3fn:
+        return get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
+    return kv_dtype in (torch.uint8, torch.bfloat16)
+
+
 @torch.no_grad()
 def _run_generic_block_sparse_attention(
     q: torch.Tensor,
@@ -339,27 +349,13 @@ def _run_generic_block_sparse_attention(
     block_shape = [1, block_size]
     from cann_ops_transformer.ops import generic_block_sparse_attention
 
-    # Only model paths with layer-independent counts opt in: uniform decode
-    # and native FP8 prefill with fused IndexScore. Each cache belongs to one
-    # batch with fixed sequence lengths and query offsets.
+    # Fused C8 IndexScore provides layer-independent counts even for ragged prefill.
     reuse_metadata = (
         gbsa_metadata_cache is not None
-        and (
-            key.dtype == torch.uint8
-            or torch.bfloat16 == key.dtype
-            or (
-                torch.float8_e4m3fn == key.dtype
-                and get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
-            )
-            or (
-                torch.int8 == key.dtype
-                and get_current_hardware_profile().supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION)
-            )
-        )
-        and (q.dtype == key.dtype or (key.dtype == torch.uint8 and q.dtype == torch.float8_e4m3fn))
         and block_size == _MSA_INDEX_BLOCK_SIZE
         and max_query_len > 0
-        and q.shape[0] == seq_lens.numel() * max_query_len
+        and (q.shape[0] == seq_lens.numel() * max_query_len or (indices_are_sorted and key.dtype == torch.int8))
+        and _supports_gbsa_metadata_reuse(q.dtype, key.dtype)
     )
     cache = gbsa_metadata_cache if reuse_metadata else None
     cache_key = (
@@ -836,7 +832,7 @@ def _minimax_m3_sparse_attn_gbsa(
     seq_lens: torch.Tensor,
     num_kv_heads: int,
     sm_scale: float,
-    output: torch.Tensor,
+    output: torch.Tensor | None,
     block_size: int,
     *,
     max_query_len: int = -1,
@@ -845,7 +841,7 @@ def _minimax_m3_sparse_attn_gbsa(
     int8_p_scale: torch.Tensor | None = None,
     ordered_counts: torch.Tensor | None = None,
     gbsa_metadata_cache: dict[tuple[Any, ...], torch.Tensor] | None = None,
-) -> None:
+) -> torch.Tensor:
     key, value = _split_main_kv_cache(kv_cache)
     out = _run_generic_block_sparse_attention(
         q,
@@ -866,7 +862,7 @@ def _minimax_m3_sparse_attn_gbsa(
         indices_are_sorted=ordered_counts is not None,
         gbsa_metadata_cache=gbsa_metadata_cache,
     )
-    output.copy_(out)
+    return out if output is None else output.copy_(out)
 
 
 @torch.no_grad()
@@ -881,27 +877,15 @@ def minimax_m3_sparse_attn(
     max_query_len: int,
     num_kv_heads: int,
     sm_scale: float,
-    output: torch.Tensor,
+    output: torch.Tensor | None,
     block_size: int = 128,
     *,
     dequant_scale: tuple[torch.Tensor, torch.Tensor] | None = None,
     int8_k_scale: torch.Tensor | None = None,
     int8_v_scale: torch.Tensor | None = None,
     int8_p_scale: torch.Tensor | None = None,
-) -> None:
+) -> torch.Tensor:
     """Run compact FP4 prefill or dispatch native caches to CANN GBSA."""
-    common_args = (
-        q,
-        kv_cache,
-        topk_idx,
-        block_table,
-        cu_seqlens_q,
-        seq_lens,
-        num_kv_heads,
-        sm_scale,
-        output,
-        block_size,
-    )
     if dequant_scale is not None:
         key, value = _split_main_kv_cache(kv_cache)
         if key.dtype != torch.uint8:
@@ -912,6 +896,7 @@ def minimax_m3_sparse_attn(
             minimax_m3_sparse_attn as _compact_a8c4_sparse_prefill,
         )
 
+        assert output is not None
         _compact_a8c4_sparse_prefill(
             _to_fp8_e4m3(q),
             (key, value),
@@ -926,18 +911,26 @@ def minimax_m3_sparse_attn(
             output,
             dequant_scale=dequant_scale,
         )
-        return
-    # INT8 KV cache uses GBSA quantType=7.
+        return output
+
+    # Only INT8 (quant mode 7) takes scale arguments.
+    scales = {}
     if int8_k_scale is not None:
-        _minimax_m3_sparse_attn_gbsa(
-            *common_args,
-            max_query_len=max_query_len,
-            int8_k_scale=int8_k_scale,
-            int8_v_scale=int8_v_scale,
-            int8_p_scale=int8_p_scale,
-        )
-        return
-    _minimax_m3_sparse_attn_gbsa(*common_args, max_query_len=max_query_len)
+        scales = {"int8_k_scale": int8_k_scale, "int8_v_scale": int8_v_scale, "int8_p_scale": int8_p_scale}
+    return _minimax_m3_sparse_attn_gbsa(
+        q,
+        kv_cache,
+        topk_idx,
+        block_table,
+        cu_seqlens_q,
+        seq_lens,
+        num_kv_heads,
+        sm_scale,
+        output,
+        block_size,
+        max_query_len=max_query_len,
+        **scales,
+    )
 
 
 @torch.no_grad()

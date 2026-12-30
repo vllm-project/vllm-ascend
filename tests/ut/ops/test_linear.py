@@ -26,6 +26,7 @@ from vllm_ascend.ops.linear import (
 from vllm_ascend.ops.linear_op import DCPGroupColumnParallelOp
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
+from vllm_ascend.utils import vllm_version_is
 
 
 class BaseLinearTest(unittest.TestCase):
@@ -192,8 +193,8 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
         profile = SimpleNamespace(
             supports=lambda capability: False, weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE
         )
-        for weight in (original, expected):
-            with self.subTest(shape=tuple(weight.shape)):
+        for weight, mode in ((original, 2), (expected, 2), (original, 1)):
+            with self.subTest(shape=tuple(weight.shape), mode=mode):
                 layer = SimpleNamespace(
                     prefix="model.layers.0.self_attn.wo_a",
                     weight=torch.nn.Parameter(weight.clone(), requires_grad=False),
@@ -201,7 +202,12 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
                     o_lora_rank=16,
                 )
 
-                def convert(final_weight, fmt):
+                checkpoint = layer.weight.detach()
+
+                def convert(final_weight, fmt, checkpoint=checkpoint):
+                    if checkpoint.ndim == 2:
+                        # NZ packing uses the storage's base shape, not a 3D view of the checkpoint.
+                        self.assertNotEqual(final_weight.data_ptr(), checkpoint.data_ptr())
                     self.assertEqual(tuple(final_weight.shape), (2, 64, 16))
                     self.assertTrue(final_weight.is_contiguous())
                     torch.testing.assert_close(final_weight, expected)
@@ -210,11 +216,15 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
                 with (
                     patch.object(linear, "get_current_hardware_profile", return_value=profile),
                     patch("vllm_ascend.utils.get_current_hardware_profile", return_value=profile),
-                    patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=2)),
+                    patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=mode)),
                     patch("torch_npu.npu_format_cast", side_effect=convert) as cast,
                 ):
                     AscendUnquantizedLinearMethod().process_weights_after_loading(layer)
-                cast.assert_called_once()
+                if mode == 2:
+                    cast.assert_called_once()
+                else:
+                    cast.assert_not_called()
+                    self.assertEqual(layer.weight.data_ptr(), checkpoint.data_ptr())
                 torch.testing.assert_close(layer.weight, expected)
 
 
@@ -386,6 +396,19 @@ class TestAscendMergedColumnParallelLinear(BaseLinearTest):
                     self.assertEqual(layer.bias.weight_loader_numel, 10)
                     self.assertEqual(layer._checkpoint_output_sizes, [4, 6])
                     self.assertEqual(layer.shard_ids, (0, 1))
+
+    def test_qkv_query_group_uses_standard_tp_without_override(self):
+        if vllm_version_is("0.36.0"):
+            self.skipTest("Per-layer QKV groups require vLLM #71466")
+        from vllm.config import ParallelGroup
+
+        with patch("vllm.distributed.get_tp_group_override", return_value=None) as override:
+            qkv = AscendQKVParallelLinear(8, 2, 4, bias=False, parallel_group=ParallelGroup.Q_PROJ)
+            override.assert_called_once_with(ParallelGroup.Q_PROJ)
+            self.assertEqual(qkv.num_heads * qkv.tp_size, 4)
+            override.return_value = SimpleNamespace(world_size=1)
+            with self.assertRaisesRegex(ValueError, "tp.q_proj"):
+                AscendQKVParallelLinear(8, 2, 4, bias=False, parallel_group=ParallelGroup.Q_PROJ)
 
     def test_custom_allocations_preserve_missing_shard_validation(self):
         layers: tuple[Any, ...] = (

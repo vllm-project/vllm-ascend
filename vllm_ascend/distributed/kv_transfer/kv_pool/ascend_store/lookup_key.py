@@ -132,6 +132,9 @@ class LookupKeyClient:
             self.close()
             return StoreLookupResult(0)
 
+        if resp == [RESP_ERR]:
+            logger.error("KV pool lookup returned an error, reporting 0 hit tokens")
+            return StoreLookupResult(0)
         hit_length, boundaries = self.decoder.decode(resp)
         return StoreLookupResult(hit_length, boundaries)
 

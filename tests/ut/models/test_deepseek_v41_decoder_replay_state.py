@@ -379,7 +379,6 @@ def test_lazy_decoder_replay_builder_uses_current_config(state, monkeypatch):
             assert get_current_vllm_config() is state.config
             return object
 
-    monkeypatch.setattr(replay_mod, "is_circular_kv_cache_spec", lambda spec: False)
     state.slots = None
     group = SimpleNamespace(kv_cache_spec=object(), backend=Backend())
     replay_inputs = inputs()
@@ -405,7 +404,6 @@ def test_decoder_replay_builder_prepares_pcp_rope(state, monkeypatch):
             prepared()
 
     monkeypatch.setattr(replay_mod, "AscendDSAV41MetadataBuilder", Builder)
-    monkeypatch.setattr(replay_mod, "is_circular_kv_cache_spec", lambda spec: False)
     state.slots = None
     group = SimpleNamespace(
         kv_cache_spec=object(),
@@ -445,6 +443,7 @@ def test_replay_metadata_preserves_pcp_layout_contract(
         assert common.pcp_partitioned == (world > 1)
         assert common.pcp_context is state.replay_pcp_context
         assert common.pcp_cache_group_idx == (1 if world > 1 else None)
+        assert kwargs.get("build_compressor_metadata", True) == (world == 1)
         assert common.slot_mapping.tolist() == [32, 33] * world
         if world == 1:
             assert common.slot_mapping.data_ptr() == state.slots[1].data_ptr()
