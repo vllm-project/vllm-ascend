@@ -14,7 +14,13 @@ class MegaTreeHead:
     """Ascend counterpart of vLLM's ``TreeHead``."""
 
     def __init__(self, model: "DFlash2Qwen3ForCausalLM", candidate_size: int) -> None:
-        selector = model.model.candidate_selector
+        selector = getattr(model, "ubtree_selector", None)
+        if selector is None:
+            selector = model.model.candidate_selector
+        else:
+            # Target embeddings are shared only after the draft has been loaded.
+            selector.materialize_cache(model.model.embed_tokens, model.config.vocab_size)
+        self.depth_conditioner = getattr(selector, "depth_conditioner", None)
         self.compute_candidates = model.compute_candidates
         self.candidate_size = candidate_size
         self.predecessor_codebook = selector.predecessor_codebook
@@ -73,4 +79,5 @@ class MegaTreeHead:
             self.successor_codebook,
             drafts,
             parent,
+            depth_conditioner=self.depth_conditioner,
         )

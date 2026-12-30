@@ -1,0 +1,10 @@
+pr: 29009
+entries:
+  - category: feature
+    text: >-
+      You can now use the Qwen3.8-27B UBTree draft checkpoint on Ascend
+      950DT for BF16 text generation. Set `method` to `dflash`, use
+      15 speculative tokens and enable `tree_spec_config` in
+      `--additional-config`.
+    model: Qwen3.8-27B
+    hardware: [A5]

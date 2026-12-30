@@ -449,3 +449,57 @@ def test_tree_budget_independent_of_prediction_rows_on_npu(npu):
         build_tree_from_sorted_child_scores(ids, scores, slots, tokens, parents)
         assert tokens.tolist() == [list(range(budget))]
         assert parents.tolist() == [[-1] + [0] * budget]
+
+
+@pytest.mark.parametrize("arch", ["Qwen3UBTreeModel", "DFlashQwen3UBTreeModel"])
+def test_ubtree_draft_uses_shared_tree_without_linear_selector(arch, monkeypatch):
+    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+
+    from vllm_ascend.worker.v2.spec_decode import init_speculator
+    from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
+
+    # The DFlash initializer owns model execution buffers. Keep the
+    # actual tree constructor, including its parent and draft allocations.
+    def init_dflash(self, config, device):
+        self.draft_model_config = config.speculative_config.draft_model_config
+        self.num_speculative_steps = config.speculative_config.num_speculative_tokens
+        self.max_num_reqs = 2
+        self.use_local_argmax_reduction = False
+        self.draft_tokens = torch.zeros((2, self.num_speculative_steps), dtype=torch.int32, device=device)
+
+    monkeypatch.setattr(AscendDFlashSpeculator, "__init__", init_dflash)
+    hf = NS(dflash_config={"block_size": 16}, hidden_size=5120, num_target_layers=64, vocab_size=248320)
+    spec = NS(
+        method="dflash",
+        enforce_eager=False,
+        speculator_config=DFlashSpeculatorConfig,
+        draft_model_config=NS(architectures=[arch], hf_config=hf),
+        num_speculative_tokens=15,
+        enable_adaptive_verification=False,
+        uses_dynamic_speculative_decoding=lambda: False,
+        prefill_context_kv_only=False,
+        draft_decode_context_parallel_size=None,
+    )
+    config = NS(
+        speculative_config=spec,
+        model_config=NS(
+            architectures=["Qwen3_5ForConditionalGeneration"],
+            dtype=torch.bfloat16,
+            hf_text_config=NS(hidden_size=5120, num_hidden_layers=64, vocab_size=248320),
+        ),
+        parallel_config=NS(pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1),
+        cache_config=NS(use_replayssm=False, enable_prefix_caching=False),
+        additional_config={"tree_spec_config": {"budget": 31}},
+    )
+    tree = get_tree_spec_config(config)
+    tree.validate_runtime(config)
+    runner = init_speculator(config, torch.device("cpu"))
+    assert runner.draft_tokens.shape == (2, 31)
+    torch.testing.assert_close(runner.spec_tree_parents, torch.arange(-1, 31, dtype=torch.int32).repeat(2, 1))
+    spec.num_speculative_tokens = 7
+    with pytest.raises(ValueError, match="UBTree requires num_speculative_tokens=15"):
+        tree.validate_runtime(config)
+    spec.num_speculative_tokens = 15
+    hf.num_target_layers = 32
+    with pytest.raises(ValueError, match="matching Qwen3.8"):
+        tree.validate_runtime(config)
