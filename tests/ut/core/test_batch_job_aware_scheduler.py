@@ -719,22 +719,34 @@ class TestBatchJobAwareRequestQueue(TestBase):
         self.assertIs(self.queue.peek_request(), r_cold)
         self.assertIs(self.queue.pop_request(), r_cold)
 
-    def test_prepend_request_does_not_double_count_cold_start_samples(self):
-        r0 = self._make_request("r0#job_name[job_requeue]#", num_prompt_tokens=50)
-        r1 = self._make_request("r1#job_name[job_requeue]#", num_prompt_tokens=50)
-        self.queue.add_request(r0)
+    def test_schedule_clears_stale_peeked_request_across_steps(self):
+        r1 = self._make_request("r1#job_name[job1]#", num_prompt_tokens=50)
+        r2 = self._make_request("r2#job_name[job2]#", num_prompt_tokens=50)
         self.queue.add_request(r1)
-
-        # Simulate r0 being popped and re-queued multiple times without emptying the job bucket.
-        for _ in range(3):
-            popped = self.queue.pop_request()
-            self.queue.prepend_request(popped)
-
-        # Only 2 distinct requests have arrived so far, so a 3rd distinct request is still cold-start.
-        r2 = self._make_request("r2#job_name[job_requeue]#", num_prompt_tokens=50)
         self.queue.add_request(r2)
-        self.assertEqual(self.queue._job_req_count["job_requeue"], 3)
-        self.assertIn(r2.request_id, self.queue._cold_start_reqs["job_requeue"])
+
+        # Step 1 caches r1 in _peeked.
+        self.assertIs(self.queue.peek_request(), r1)
+        self.assertIs(self.queue._peeked, r1)
+
+        scheduler = object.__new__(BatchJobAwareScheduler)
+        scheduler._block_reserver = MagicMock()
+        scheduler.waiting = self.queue
+        with (
+            patch(
+                "vllm_ascend.core.batch_job_aware_scheduler.Scheduler.schedule",
+                return_value="ok",
+            ) as mock_schedule,
+            patch.object(self.queue, "_find_admittable", return_value=r2) as mock_find,
+        ):
+            result = scheduler.schedule()
+            self.assertEqual(result, "ok")
+            mock_schedule.assert_called_once_with()
+            scheduler._block_reserver.invalidate_cache.assert_called_once_with()
+            self.assertIsNone(self.queue._peeked)
+            # Step 2 must recompute priority instead of returning the stale cached r1.
+            self.assertIs(self.queue.peek_request(), r2)
+            mock_find.assert_called_once_with()
 
     def test_max_jobs_exceeded_raises_in_get_or_create(self):
         cfg = BatchJobSchedConfig(**{"max_jobs": 1})
