@@ -15,7 +15,7 @@ def _num_nans_kernel(
 ):
     req_idx = tl.program_id(0)
     start = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
-    end = tl.load(cu_num_logits_ptr + req_idx + 1)
+    end = tl.load(cu_num_logits_ptr + req_idx + 1).to(tl.int64)
     num_nans = 0
     for row in range(start, end):
         for i in range(0, vocab_size, BLOCK_SIZE):

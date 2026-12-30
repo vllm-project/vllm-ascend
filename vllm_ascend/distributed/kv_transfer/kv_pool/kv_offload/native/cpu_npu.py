@@ -298,15 +298,14 @@ class SingleDirectionNPUOffloadingHandler:
                 rows = TensorRows.of(tensor)
                 num_sub_blocks = end - op_offset
                 assert skip < blocks_per_chunk
+                group_blocks_np = np.asarray(group_blocks, dtype=np.uint64)
                 if blocks_per_chunk == 1:
-                    cpu_out[op_offset:end] = rows.base + group_blocks.astype(np.uint64)[:num_sub_blocks] * rows.stride
+                    cpu_out[op_offset:end] = rows.base + group_blocks_np[:num_sub_blocks] * rows.stride
                 else:
                     assert rows.size % blocks_per_chunk == 0
                     block_page_size = rows.size // blocks_per_chunk
                     sub_offsets = np.arange(blocks_per_chunk, dtype=np.uint64) * block_page_size
-                    all_ptrs = (rows.base + group_blocks.astype(np.uint64)[:, np.newaxis] * rows.stride) + sub_offsets[
-                        np.newaxis, :
-                    ]
+                    all_ptrs = (rows.base + group_blocks_np[:, np.newaxis] * rows.stride) + sub_offsets[np.newaxis, :]
                     flat = all_ptrs.ravel()
                     cpu_out[op_offset:end] = flat[skip : skip + num_sub_blocks]
                 op_offset = end
