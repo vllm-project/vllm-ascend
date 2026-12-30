@@ -21,7 +21,7 @@ def run_recurrent_kda(
     beta: torch.Tensor,
     state: torch.Tensor,
     cu_seqlens: torch.Tensor,
-    state_indices: torch.Tensor,
+    state_indices: torch.Tensor | None,
     a_log: torch.Tensor,
     dt_bias: torch.Tensor,
     *,
@@ -30,6 +30,9 @@ def run_recurrent_kda(
     num_accepted_tokens: torch.Tensor | None = None,
 ) -> torch.Tensor:
     # Recurrent KDA consumes independent Q/K/V token/head strides directly.
+    # AscendC recurrent_kda accepts ssm_state_indices=None for contiguous
+    # per-sequence scratch states (state.shape[0] == cu_seqlens.numel() - 1),
+    # updating state[batch_idx] in place when inplace_final_state=True.
     output, _ = recurrent_kda(
         q,
         k,

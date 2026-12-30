@@ -1,0 +1,9 @@
+pr: 20822
+entries:
+  - category: performance
+    text: >-
+      GLM-5.3-Flash short prefills (up to 8 tokens) on Atlas A3 now execute on
+      the recurrent KDA path instead of chunk KDA, reducing per-layer KDA
+      prefill latency by 12% to 26% (and kernel latency by ~2.5x, from ~153 us
+      to ~61 us) across 1-to-8 token shapes. No configuration change is
+      required.

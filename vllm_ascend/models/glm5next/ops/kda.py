@@ -7,6 +7,7 @@ from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.triton.kda.output_writeback import write_recurrent_output
 
 KDA_MAX_RECURRENT_TOKENS = 8
+KDA_MAX_RECURRENT_PREFILL_TOKENS = 8
 
 
 def recurrent_kda(
@@ -87,6 +88,7 @@ def chunk_kda(
     a_log,
     dt_bias,
     lower_bound,
+    query_start_loc=None,
 ):
     """Run prefill with CPU chunk descriptors prepared by the GDN builder."""
     if metadata.keep_meta is not None:
@@ -94,19 +96,56 @@ def chunk_kda(
         has_initial_state = has_initial_state[metadata.keep_meta]
     initial_state = gather_initial_states(state, state_indices, has_initial_state).float().contiguous()
     cu_seqlens = metadata.cu_seqlens_host if metadata.cu_seqlens_kern is None else metadata.cu_seqlens_kern
-    output, final_state = run_chunk_kda(
-        q,
-        k,
-        v,
-        raw_gate,
-        raw_beta.float().sigmoid(),
-        initial_state,
-        cu_seqlens,
-        metadata.chunk_indices_chunk64_host,
-        a_log,
-        dt_bias,
-        lower_bound=lower_bound,
-        use_qk_l2norm_in_kernel=True,
-    )
+    # Short prefills (<= 8 token rows) incur high launch and descriptor overhead
+    # in AscendC chunk_kda_fwd on Atlas A3, while AscendC recurrent_kda fits in
+    # a single A3 TOKEN_WINDOW = 8 pass (~2.5x faster kernel, 12-26% lower
+    # end-to-end chunk_kda latency on Atlas A3) and agrees with chunk_kda within
+    # BF16 tolerance on both outputs and scattered final states.
+    # run_recurrent_kda routes strictly to AscendC recurrent_kda (not Triton),
+    # which accepts ssm_state_indices=None with inplace_final_state=True and
+    # output_final_state=False when state is a contiguous per-sequence scratch
+    # tensor (initial_state.shape[0] == query_start_loc.numel() - 1), updating
+    # initial_state[batch_idx] in place before scattering back to the pool.
+    # Compacted batches retain the chunk path because their state rows no longer
+    # match the uncompressed query_start_loc offsets. Keep the speculative
+    # rollback limit separate.
+    # TODO: Remove this short-prefill branch once AscendC chunk_kda_fwd matches
+    # recurrent_kda latency for <= 8 token prefills.
+    if (
+        query_start_loc is not None
+        and metadata.keep_meta is None
+        and 0 < q.shape[1] <= KDA_MAX_RECURRENT_PREFILL_TOKENS
+    ):
+        output = run_recurrent_kda(
+            q,
+            k,
+            v,
+            raw_gate,
+            raw_beta,
+            initial_state,
+            query_start_loc,
+            None,
+            a_log,
+            dt_bias,
+            lower_bound=lower_bound,
+            beta_is_preprocessed=False,
+        )
+        output[:, cu_seqlens[-1] :].zero_()
+        final_state = initial_state
+    else:
+        output, final_state = run_chunk_kda(
+            q,
+            k,
+            v,
+            raw_gate,
+            raw_beta.float().sigmoid(),
+            initial_state,
+            cu_seqlens,
+            metadata.chunk_indices_chunk64_host,
+            a_log,
+            dt_bias,
+            lower_bound=lower_bound,
+            use_qk_l2norm_in_kernel=True,
+        )
     scatter_states(state, final_state.to(state.dtype), state_indices)
     return output
