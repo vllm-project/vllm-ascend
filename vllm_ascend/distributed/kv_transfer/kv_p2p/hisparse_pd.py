@@ -53,6 +53,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
+    get_spec_dcp_rank,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_array
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
@@ -100,6 +101,27 @@ def _mla_component_layout(components: Sequence[_MLAComponent]) -> _MLAComponentL
             raise ValueError("HiSparse MLA requires one or two components")
 
 
+class _PushDcpStripe(NamedTuple):
+    """Static Prefill DCP stripe geometry; defaults to unsharded (single-stripe) ownership."""
+
+    dcp_size: int = 1
+    dcp_rank: int = 0
+    cp_kv_cache_interleave_size: int = 1
+
+    def page_row_bounds(self, req: LayerTransferRequest, kernel_block_size: int) -> tuple[int, int]:
+        """Clip each boundary page only when this rank owns the corresponding global stripe."""
+        owns_first = (
+            self.dcp_size == 1 or (req.start_token // self.cp_kv_cache_interleave_size) % self.dcp_size == self.dcp_rank
+        )
+        owns_last = (
+            self.dcp_size == 1
+            or ((req.end_token - 1) // self.cp_kv_cache_interleave_size) % self.dcp_size == self.dcp_rank
+        )
+        first_page_start_row = req.start_token % kernel_block_size if owns_first else 0
+        last_page_stop_row = (req.end_token - 1) % kernel_block_size + 1 if owns_last else kernel_block_size
+        return first_page_start_row, last_page_stop_row
+
+
 @dataclass(slots=True)
 class _WriteAddresses:
     """Accumulate the source address, destination address and byte count of each Push write."""
@@ -134,6 +156,7 @@ class _WriteAddresses:
         source: _BlockRegion,
         destination: _BlockRegion,
         component_bytes_per_token: Sequence[int],
+        dcp_stripe: _PushDcpStripe,
     ) -> None:
         """Append page writes for token-fused MLA or the Indexer.
 
@@ -192,7 +215,7 @@ class _WriteAddresses:
                 self.dst_addrs.extend(dst_block_addrs[1:].tolist())
                 self.lengths.extend(sizes[1:].tolist())
 
-        _append_push_pages(req, kernel_block_size, append_page, append_vectorized_pages)
+        _append_push_pages(req, kernel_block_size, append_page, append_vectorized_pages, dcp_stripe)
 
     def append_component_major_mla_page_writes(
         self,
@@ -201,6 +224,7 @@ class _WriteAddresses:
         components: Sequence[_MLAComponent],
         row_bytes: int,
         host_region: _BlockRegion,
+        dcp_stripe: _PushDcpStripe,
     ) -> None:
         """Write head-major components into token-major destination rows."""
         src_addrs, dst_addrs, lengths = self.src_addrs, self.dst_addrs, self.lengths
@@ -228,7 +252,7 @@ class _WriteAddresses:
             for index in range(first_page_index, page_stop_index):
                 append_page(index, 0, kernel_block_size)
 
-        _append_push_pages(req, kernel_block_size, append_page, append_full_pages)
+        _append_push_pages(req, kernel_block_size, append_page, append_full_pages, dcp_stripe)
 
 
 def _append_push_pages(
@@ -236,6 +260,7 @@ def _append_push_pages(
     kernel_block_size: int,
     append_page: Callable[[int, int, int], None],
     append_full_pages: Callable[[int, int], None],
+    dcp_stripe: _PushDcpStripe,
 ) -> None:
     """Write the first, full-middle, and last pages.
 
@@ -250,8 +275,7 @@ def _append_push_pages(
     if not page_count:
         return
 
-    first_page_start_row = req.start_token % kernel_block_size
-    last_page_stop_row = (req.end_token - 1) % kernel_block_size + 1
+    first_page_start_row, last_page_stop_row = dcp_stripe.page_row_bounds(req, kernel_block_size)
     if page_count == 1:
         append_page(0, first_page_start_row, last_page_stop_row)
         return
@@ -1102,8 +1126,8 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
     def _get_remote_metadata(self, params: dict[str, Any]) -> MooncakeTransferMetadataGroups:
         remote = super()._get_remote_metadata(params)
         if any(pp.hisparse_host_layers for pp in remote.metadata_by_pp_rank.values()):
-            if self.dcp_size != 1 or remote.dcp_size != 1 or remote.pp_size != 1 or remote.pcp_size != 1:
-                raise ValueError("Layerwise HiSparse Push requires DCP=1 and a single D PP/PCP stage")
+            if remote.dcp_size != 1 or remote.pp_size != 1 or remote.pcp_size != 1:
+                raise ValueError("Layerwise HiSparse Push requires DCP=1, PP=1 and PCP=1 on Decode")
             # The base Push worker selects an owning P replica for each D cache
             # and resolves its destination by global layer name. A P pipeline
             # stage contributes only the transfer layers registered on that stage.
@@ -1155,9 +1179,15 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
             return np.concatenate(src_chunks), np.concatenate(dst_chunks), np.concatenate(len_chunks)
 
         kernel_block_size = local.layer_block_sizes[local_index] // local.block_size_scales[local_index][0]
+        local_dcp_size, _ = self._get_layer_dcp_sizes(batch.layer_name, batch.remote_metadata, batch.remote_rank)
+        dcp_stripe = _PushDcpStripe(
+            local_dcp_size,
+            get_spec_dcp_rank(spec, self.dcp_rank, self.tp_rank),
+            local.cp_kv_cache_interleave_size,
+        )
         if isinstance(spec, AscendSFAIndexerCacheSpec) and not host_layer:
             addresses = self._indexer_write_addresses(
-                batch.requests, kernel_block_size, spec, local_index, pp, remote_index, remote_bases
+                batch.requests, kernel_block_size, spec, local_index, pp, remote_index, remote_bases, dcp_stripe
             )
         else:
             local_bases = local.kv_caches_base_addr[local_index]
@@ -1182,6 +1212,7 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
                 components,
                 row_bytes,
                 _BlockRegion(remote_bases[0], pp.block_strides[remote_index][0]),
+                dcp_stripe,
             )
         return (
             np.asarray(addresses.src_addrs, dtype=np.uint64),
@@ -1196,6 +1227,7 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
         components: Sequence[_MLAComponent],
         row_bytes: int,
         host_region: _BlockRegion,
+        dcp_stripe: _PushDcpStripe,
     ) -> _WriteAddresses:
         """Write only the valid rows of each page into the token-fused Host Source."""
         addresses = _WriteAddresses()
@@ -1205,12 +1237,12 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
                 mla_component_bytes_per_token = (row_bytes,)
                 for req in requests:
                     addresses.append_page_writes(
-                        req, kernel_block_size, source, host_region, mla_component_bytes_per_token
+                        req, kernel_block_size, source, host_region, mla_component_bytes_per_token, dcp_stripe
                     )
             case _MLAComponentLayout.COMPONENT_MAJOR:
                 for req in requests:
                     addresses.append_component_major_mla_page_writes(
-                        req, kernel_block_size, components, row_bytes, host_region
+                        req, kernel_block_size, components, row_bytes, host_region, dcp_stripe
                     )
         return addresses
 
@@ -1231,6 +1263,7 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
         pp: MooncakePPTransferMetadata,
         remote_index: int,
         remote_bases: Sequence[int],
+        dcp_stripe: _PushDcpStripe,
     ) -> _WriteAddresses:
         """
         Consider 3 kinds of Indexer layouts:
@@ -1300,7 +1333,9 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
         addresses = _WriteAddresses()
         for req in requests:
             for source, destination, component_bytes_per_token in transfers:
-                addresses.append_page_writes(req, kernel_block_size, source, destination, component_bytes_per_token)
+                addresses.append_page_writes(
+                    req, kernel_block_size, source, destination, component_bytes_per_token, dcp_stripe
+                )
         return addresses
 
 

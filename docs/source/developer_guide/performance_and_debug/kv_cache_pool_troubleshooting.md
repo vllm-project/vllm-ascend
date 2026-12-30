@@ -440,7 +440,7 @@ When the store is healthy (`Clients > 0` and stored keys `> 0`) but `vllm:extern
 
 - **Enable transport checksums (Route B)**: Set `export MOONCAKE_STORE_CHECKSUM=1` on Mooncake clients. Any corrupted transfer logs `CHECKSUM_MISMATCH (-801)` in `vllm serve` stderr instead of returning wrong tokens.
 - **Trace KV pool address ranges (L1)**: Start `vllm serve` with `--additional-config '{"kv_pool_range_debug":true}'` to emit `[KVPOOL_RANGE_DEBUG]` range traces in `vllm serve` stderr.
-- **Isolate Decode without Prefill (`MooncakeConnectorV2`)**: Send a direct request to Decode with `kv_transfer_params.do_virtual=true` and `do_remote_prefill=true` (see [Decode health probes without a prefill service](../../tutorials/features/pd_disaggregation_mooncake_single_node.md#81-decode-health-probes-without-a-prefill-service)). If this request succeeds, Decode inference is healthy and the fault is in Prefill or P-to-D KV transfer.
+- **Isolate Decode without Prefill (`MooncakeConnectorV2`)**: Send a direct request to Decode with `kv_transfer_params.do_virtual=true` and `do_remote_prefill=true` (see [Decode health probes without a prefill service](../../tutorials/features/pd_disaggregation_mooncake_single_node.md#91-decode-health-probes-without-a-prefill-service)). If this request succeeds, Decode inference is healthy and the fault is in Prefill or P-to-D KV transfer.
 - **Surface load failures during testing**: Set `kv_load_failure_policy` to `"fail"` in tests. Errors `-704`, `-800`, and `-3102` then fail immediately instead of triggering recomputation.
 
 ### 3.6 Routing and Proxy Isolation (L0)
