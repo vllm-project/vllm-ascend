@@ -639,7 +639,10 @@ presets:
       Prefill: 1 instance, topo TP1; Decode on the same host, topo TP1. KV cache uses `--kv-cache-dtype mxfp8`. `--max-model-len` is 143360. `--speculative-config` runs `mtp` with 2 draft tokens.
 
   pd_measured:
-    label: 'PD disaggregation (measured): prefill DP1 + TP1 + PP2, decode DP2 + TP1'
+    label: 2 nodes PD 1024K
+    description: >-
+      Prefill: 1 host with 2 NPUs, topo TP1 × DP1 × PP2.
+      Decode: 1 host with 2 NPUs, topo TP1 × DP2.
     hardware: ascend_910b
     strategy: pd_cluster
     image: quay.io/ascend/vllm-ascend:v0.35.0rc1
@@ -801,26 +804,46 @@ presets:
           TP_SOCKET_IFNAME: $IFACE_NAME
           HCCL_IF_IP: $DECODE_NODE_1
     runbook: |-
-      Run both workers on the measured PD deployment on Ascend 910B.
-      In Endpoints, set `PREFILL_NODE_1` and `DECODE_NODE_1` to the pool node IPs
-      (same service IP for colocated 1P1D) and `IFACE_NAME` to its data network interface.
+      Measured on Ascend 910B with quay.io/ascend/vllm-ascend:v0.35.0rc1.
 
-      1. Prepare [Mooncake](https://github.com/vllm-project/vllm-ascend) for the
-         KV transfer (MooncakeConnectorV2), then in each serving shell prepend its
-         library path and unset proxy variables:
+      ## Deployment
 
-         ```bash
-         export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
-         ```
+      Two A2 hosts: Prefill uses NPUs 0,1 of one host and Decode uses NPUs 0,1
+      of the other. In Endpoints, set `PREFILL_NODE_1`, `DECODE_NODE_1` to each
+      host's service IP and `IFACE_NAME` to its data network interface.
+      Prepare [Mooncake](https://github.com/vllm-project/vllm-ascend) for the
+      KV transfer (MooncakeConnectorV2), then in each serving shell prepend its
+      library path and unset proxy variables:
 
-      2. Start Prefill (port `18611`) and Decode (port `18613`), then verify both backends:
+      ```bash
+      export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
+      ```
 
-         ```bash
-         curl --fail "http://${PREFILL_NODE_1}:18611/v1/models"
-         curl --fail "http://${DECODE_NODE_1}:18613/v1/models"
-         ```
+      Start Prefill (port `18611`) and Decode (port `18613`), then verify both
+      backends:
 
-      3. Start the Ascend Router on port `18510` and send a test request against it.
+      ```bash
+      curl --fail "http://${PREFILL_NODE_1}:18611/v1/models"
+      curl --fail "http://${DECODE_NODE_1}:18613/v1/models"
+      ```
+
+      Once both are ready, start the Ascend Router on port `18510` and verify
+      end-to-end service with a chat request:
+
+      ```bash
+      curl --fail "http://${PREFILL_NODE_1}:18510/v1/chat/completions" \
+        -H 'Content-Type: application/json' \
+        -d '{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"Hello"}],"max_tokens":32}'
+      ```
+
+      ## Config rationale
+
+      Prefill runs PP2 (two pipeline stages across its 2 NPUs); Decode runs DP2
+      behind one internal load-balanced HTTP entry (both DP ranks share port
+      `18613`). Speculative decoding uses MTP with 3 draft tokens. KV is
+      transferred directly between the roles via MooncakeConnectorV2 — no
+      offload store. The W4A8 ModelSlim checkpoint requires `--quantization
+      ascend`.
 
 
 variants:
@@ -876,11 +899,11 @@ variants:
     hub: modelscope
     precision: int4
     vram_minimum_gb: 26
-    label: W4A8 (Ascend 910B, PD measured)
-    description: 'ModelSlim INT4 W4A8 checkpoint measured on Ascend 910B for the
-      PD disaggregation lane: prefill DP1 + TP1 + PP2 across 1 node, decode
-      DP2 + TP1 across 1 node. Requires --quantization ascend. Published on
-      ModelScope at https://modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8.'
+    label: W4A8 (Ascend)
+    description: >-
+      Eco-Tech ModelSlim W4A8 checkpoint for Qwen4-35B-A3B on Ascend 910B.
+      This checkpoint includes MTP weights.
+      https://modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8
     supported_hardware: [ascend_910b]
     supported_frontends: [python]
     tp:
@@ -910,7 +933,6 @@ variants:
         - --gpu-memory-utilization
         - '0.9'
         extra_env:
-          VLLM_USE_FASTOKENS: '1'
           VLLM_USE_V2_MODEL_RUNNER: '1'
           ASCEND_ENABLE_USE_FABRIC_MEM: '1'
           PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
