@@ -49,24 +49,20 @@ class HcCubeCompute {
 public:
     __aicore__ inline HcCubeCompute(){};
 
-    __aicore__ inline void Init(const GlobalTensor<float>& fnGm, TPipe *tpipe);
+    __aicore__ inline void Init(const GlobalTensor<float> &fnGm, TPipe *tpipe);
     __aicore__ inline void ComputeDecode(const AscendC::GlobalTensor<float> &xGm,
-        const AscendC::GlobalTensor<float> &nextXGm,
-        const AscendC::GlobalTensor<float> &workspaceGlobalA2,
-        const AscendC::GlobalTensor<float> &workspaceGlobalAB, const MmParams &mmParams,
-        bool a1Preloaded, bool preloadNextTile, uint64_t nextB1Offset, uint64_t nextB1Size);
-    __aicore__ inline void CopyInB1(
-    uint64_t mGmOffset, uint64_t kGmOffset, uint64_t kL1Size, const MmParams &mmParams);
-    __aicore__ inline void PreloadNextB1(
-    uint64_t kGmOffset, uint64_t kL1Size, const MmParams &mmParams);
+        const AscendC::GlobalTensor<float> &nextXGm, const AscendC::GlobalTensor<float> &workspaceGlobalA2,
+        const AscendC::GlobalTensor<float> &workspaceGlobalAB, const MmParams &mmParams, bool a1Preloaded,
+        bool preloadNextTile, uint64_t nextB1Offset, uint64_t nextB1Size);
+    __aicore__ inline void CopyInB1(uint64_t mGmOffset, uint64_t kGmOffset, uint64_t kL1Size, const MmParams &mmParams);
+    __aicore__ inline void PreloadNextB1(uint64_t kGmOffset, uint64_t kL1Size, const MmParams &mmParams);
     __aicore__ inline void SetBL1Mte1ToMte2Flag();
     __aicore__ inline void WaitBL1Mte1ToMte2Flag();
     __aicore__ inline void End();
 
 private:
-    __aicore__ inline void CopyInA1(
-    uint64_t kL1Size,
-    const GlobalTensor<float> &aGlobal, const LocalTensor<float> &al1Local, const MmParams &mmParams);
+    __aicore__ inline void CopyInA1(uint64_t kL1Size, const GlobalTensor<float> &aGlobal,
+        const LocalTensor<float> &al1Local, const MmParams &mmParams);
     __aicore__ inline void CopyOut(const AscendC::GlobalTensor<float> &workspaceGlobal,
         const AscendC::LocalTensor<float> &c1Local, uint64_t baseM, uint64_t baseN, bool enableNz2Nd, uint64_t N);
     __aicore__ inline void Fixp(const AscendC::GlobalTensor<float> &workspaceGlobalA2,
@@ -78,8 +74,7 @@ private:
     __aicore__ inline void MmadA2(uint64_t kGmOffset, uint64_t kL0Size, bool isLastK, const MmParams &mmParams);
     __aicore__ inline void LoadBToL0B(
         uint64_t kL1Offset, uint64_t kL0Size, uint64_t l1LoopIdx, const MmParams &mmParams);
-    __aicore__ inline void MmadAB(
-    uint64_t kGmOffset, uint64_t kL0Size, bool isLastK, const MmParams &mmParams);
+    __aicore__ inline void MmadAB(uint64_t kGmOffset, uint64_t kL0Size, bool isLastK, const MmParams &mmParams);
     __aicore__ inline void ComputeL0Pairs(
         uint64_t l1BaseKOffset, uint64_t curKL1Size, bool closeAccumulator, const MmParams &mmParams);
 
@@ -125,10 +120,9 @@ private:
     LocalTensor<float> l0a_;
     LocalTensor<float> l0b_;
     LocalTensor<float> l0c_;
-
 };
 
-__aicore__ inline void HcCubeCompute::Init(const GlobalTensor<float>& fnGm, TPipe *tpipe)
+__aicore__ inline void HcCubeCompute::Init(const GlobalTensor<float> &fnGm, TPipe *tpipe)
 {
     fnGm_ = fnGm;
 
@@ -165,8 +159,7 @@ __aicore__ inline void HcCubeCompute::Init(const GlobalTensor<float>& fnGm, TPip
 }
 
 __aicore__ inline void HcCubeCompute::CopyInA1(
-    uint64_t kL1Size,
-    const GlobalTensor<float> &aGlobal, const LocalTensor<float> &al1Local, const MmParams &mmParams)
+    uint64_t kL1Size, const GlobalTensor<float> &aGlobal, const LocalTensor<float> &al1Local, const MmParams &mmParams)
 {
     Nd2NzParams nd2nzParams;
     nd2nzParams.ndNum = 1;
@@ -196,8 +189,7 @@ __aicore__ inline void HcCubeCompute::CopyInB1(
     SetFlag<HardEvent::MTE2_MTE1>(B_MTE2_MTE1_EVENT + l1bLoopIdx_ % L1_BUF_NUM);
 }
 
-__aicore__ inline void HcCubeCompute::PreloadNextB1(
-    uint64_t kGmOffset, uint64_t kL1Size, const MmParams &mmParams)
+__aicore__ inline void HcCubeCompute::PreloadNextB1(uint64_t kGmOffset, uint64_t kL1Size, const MmParams &mmParams)
 {
     uint64_t nextB1Idx = (l1bLoopIdx_ + 1) % L1_BUF_NUM;
     WaitFlag<HardEvent::MTE1_MTE2>(B_MTE1_MTE2_EVENT + nextB1Idx);
@@ -241,18 +233,11 @@ __aicore__ inline void HcCubeCompute::Fixp(const AscendC::GlobalTensor<float> &w
     const AscendC::GlobalTensor<float> &workspaceGlobalAB, const MmParams &mmParams)
 {
     // Copy MmadA2
-    CopyOut(workspaceGlobalA2,
-        l0c_[(l0cLoopIdx_ % L0C_BUF_NUM) * L0C_BUF_OFFSET],
-        mmParams.curML1,
-        BLOCK_CUBE,
-        false,
+    CopyOut(workspaceGlobalA2, l0c_[(l0cLoopIdx_ % L0C_BUF_NUM) * L0C_BUF_OFFSET], mmParams.curML1, BLOCK_CUBE, false,
         BLOCK_CUBE);  // nz m,16
     // Copy MmadAB
-    CopyOut(workspaceGlobalAB,
-        l0c_[(l0cLoopIdx_ % L0C_BUF_NUM) * L0C_BUF_OFFSET + L0C_A2_BUF_OFFSET],
-        mmParams.curML1,
-        mmParams.curNL1,
-        true,
+    CopyOut(workspaceGlobalAB, l0c_[(l0cLoopIdx_ % L0C_BUF_NUM) * L0C_BUF_OFFSET + L0C_A2_BUF_OFFSET], mmParams.curML1,
+        mmParams.curNL1, true,
         mmParams.nOutSize);  // ND row stride is aligned to 512B.
 }
 
@@ -322,27 +307,27 @@ __aicore__ inline void HcCubeCompute::ComputeL0Pairs(
     }
 }
 
-__aicore__ inline void HcCubeCompute::ComputeDecode(
-    const AscendC::GlobalTensor<float> &xGm,
-    const AscendC::GlobalTensor<float> &nextXGm,
-    const AscendC::GlobalTensor<float> &workspaceGlobalA2, const AscendC::GlobalTensor<float> &workspaceGlobalAB,
-    const MmParams &mmParams, bool a1Preloaded, bool preloadNextTile,
-    uint64_t nextB1Offset, uint64_t nextB1Size)
+__aicore__ inline void HcCubeCompute::ComputeDecode(const AscendC::GlobalTensor<float> &xGm,
+    const AscendC::GlobalTensor<float> &nextXGm, const AscendC::GlobalTensor<float> &workspaceGlobalA2,
+    const AscendC::GlobalTensor<float> &workspaceGlobalAB, const MmParams &mmParams, bool a1Preloaded,
+    bool preloadNextTile, uint64_t nextB1Offset, uint64_t nextB1Size)
 {
     WaitFlag<HardEvent::MTE2_MTE1>(B_MTE2_MTE1_EVENT + l1bLoopIdx_ % L1_BUF_NUM);
     uint64_t kGmOffset = 0;
     bool nextB1Issued = false;
-    uint64_t curKL1Size = (kGmOffset + mmParams.curKL1 >= mmParams.singleCoreK) ? (mmParams.singleCoreK - kGmOffset) : mmParams.curKL1;
+    uint64_t curKL1Size =
+        (kGmOffset + mmParams.curKL1 >= mmParams.singleCoreK) ? (mmParams.singleCoreK - kGmOffset) : mmParams.curKL1;
     if (!a1Preloaded) {
         WaitFlag<HardEvent::MTE1_MTE2>(X_MTE1_MTE2_EVENT + l1aLoopIdx_ % L1_BUF_NUM);
-        CopyInA1(curKL1Size, xGm[kGmOffset],
-            l1a_[(l1aLoopIdx_ % DOUBLE_BUFFER) * L1_BUF_OFFSET], mmParams);
+        CopyInA1(curKL1Size, xGm[kGmOffset], l1a_[(l1aLoopIdx_ % DOUBLE_BUFFER) * L1_BUF_OFFSET], mmParams);
         SetFlag<HardEvent::MTE2_MTE1>(MM1_MTE2_MTE1_EVENT + l1aLoopIdx_ % L1_BUF_NUM);
     }
     kGmOffset += mmParams.curKL1;
     while (kGmOffset < mmParams.singleCoreK) {
         WaitFlag<HardEvent::MTE1_MTE2>(X_MTE1_MTE2_EVENT + (l1aLoopIdx_ + 1) % L1_BUF_NUM);
-        uint64_t nextKL1Size = (kGmOffset + mmParams.curKL1 >= mmParams.singleCoreK) ? (mmParams.singleCoreK - kGmOffset) : mmParams.curKL1;
+        uint64_t nextKL1Size = (kGmOffset + mmParams.curKL1 >= mmParams.singleCoreK)
+            ? (mmParams.singleCoreK - kGmOffset)
+            : mmParams.curKL1;
         CopyInA1(nextKL1Size, xGm[kGmOffset], l1a_[((l1aLoopIdx_ + 1) % DOUBLE_BUFFER) * L1_BUF_OFFSET], mmParams);
 
         SetFlag<HardEvent::MTE2_MTE1>(MM1_MTE2_MTE1_EVENT + (l1aLoopIdx_ + 1) % L1_BUF_NUM);
@@ -401,8 +386,8 @@ __aicore__ inline void HcCubeCompute::LoadAToL0A(
     LoadData3DParamsV2<float> loadData3DParams;
     // SetFmatrixParams
     loadData3DParams.l1H = CeilDiv(mmParams.curML1, BLOCK_CUBE);  // Hin=M1=8
-    loadData3DParams.l1W = BLOCK_CUBE;                          // Win=M0
-    loadData3DParams.channelSize = kL0Size;          // Cin=K
+    loadData3DParams.l1W = BLOCK_CUBE;                            // Win=M0
+    loadData3DParams.channelSize = kL0Size;                       // Cin=K
 
     loadData3DParams.padList[0] = 0;
     loadData3DParams.padList[1] = 0;
@@ -411,7 +396,7 @@ __aicore__ inline void HcCubeCompute::LoadAToL0A(
 
     // SetLoadToA0Params
     loadData3DParams.mExtension = CeilAlign(mmParams.curML1, BLOCK_CUBE);  // M height维度目的
-    loadData3DParams.kExtension = kL0Size;                    // K   width维度目的
+    loadData3DParams.kExtension = kL0Size;                                 // K   width维度目的
     loadData3DParams.mStartPt = 0;
     loadData3DParams.kStartPt = 0;
     loadData3DParams.strideW = 1;
@@ -426,9 +411,9 @@ __aicore__ inline void HcCubeCompute::LoadAToL0A(
     loadData3DParams.fMatrixCtrl = 0;
 
     LoadData<float, LOAD3DV2_CONFIG>(l0a_[(l0aLoopIdx_ % L0AB_BUF_NUM) * L0AB_BUF_OFFSET],
-                                   l1a_[(l1LoopIdx % L1_BUF_NUM) * L1_BUF_OFFSET +
-             CeilAlign(mmParams.curML1, static_cast<uint64_t>(BLOCK_CUBE)) * kL1Offset],
-                                   loadData3DParams);
+        l1a_[(l1LoopIdx % L1_BUF_NUM) * L1_BUF_OFFSET +
+            CeilAlign(mmParams.curML1, static_cast<uint64_t>(BLOCK_CUBE)) * kL1Offset],
+        loadData3DParams);
 }
 
 __aicore__ inline void HcCubeCompute::LoadAToL0B(
@@ -442,10 +427,10 @@ __aicore__ inline void HcCubeCompute::LoadAToL0B(
         l1ToL0bParams.srcStride = CeilDiv(mmParams.curML1, (uint64_t)BLOCK_CUBE);
         l1ToL0bParams.dstGap = 0;
         LoadData(l0b_[(l0bLoopIdx_ % L0AB_BUF_NUM) * L0AB_BUF_OFFSET +
-                      mL0Offset * CeilAlign(kL0Size, (uint64_t)BLOCK_CUBE >> 1)],
+                     mL0Offset * CeilAlign(kL0Size, (uint64_t)BLOCK_CUBE >> 1)],
             l1a_[(l1LoopIdx % L1_BUF_NUM) * L1_BUF_OFFSET +
-                 CeilAlign(mmParams.curML1, static_cast<uint64_t>(BLOCK_CUBE)) * kL1Offset +
-                 mL0Offset * (uint64_t)(BLOCK_CUBE >> 1)],
+                CeilAlign(mmParams.curML1, static_cast<uint64_t>(BLOCK_CUBE)) * kL1Offset +
+                mL0Offset * (uint64_t)(BLOCK_CUBE >> 1)],
             l1ToL0bParams);
     }
 }
@@ -467,8 +452,7 @@ __aicore__ inline void HcCubeCompute::MmadA2(
         // mk zz @ mk zz
         Mmad(l0c_[(l0cLoopIdx_ % L0C_BUF_NUM) * L0C_BUF_OFFSET + mL0Offset * BLOCK_CUBE],
             l0a_[(l0aLoopIdx_ % L0A_BUF_NUM) * L0AB_BUF_OFFSET + mL0Offset * CeilAlign(kL0Size, 8)],
-            l0b_[(l0bLoopIdx_ % L0AB_BUF_NUM) * L0AB_BUF_OFFSET + mL0Offset * CeilAlign(kL0Size, 8)],
-            mmadParams);
+            l0b_[(l0bLoopIdx_ % L0AB_BUF_NUM) * L0AB_BUF_OFFSET + mL0Offset * CeilAlign(kL0Size, 8)], mmadParams);
     }
 }
 
@@ -484,7 +468,7 @@ __aicore__ inline void HcCubeCompute::LoadBToL0B(
     // n,k nz -> n,k nz
     LoadData(l0b_[(l0bLoopIdx_ % L0AB_BUF_NUM) * L0AB_BUF_OFFSET],
         l1b_[(l1LoopIdx % L1_BUF_NUM) * L1_BUF_OFFSET +
-             CeilAlign(mmParams.curNL1, static_cast<uint64_t>(BLOCK_CUBE)) * kL1Offset],
+            CeilAlign(mmParams.curNL1, static_cast<uint64_t>(BLOCK_CUBE)) * kL1Offset],
         l1ToL0bParams);
 }
 
@@ -503,8 +487,7 @@ __aicore__ inline void HcCubeCompute::MmadAB(
     mmadParams.unitFlag = isLastK ? UNIT_FLAG_ENABLE_AUTO_CLOSE : UNIT_FLAG_ENABLE;
     // mk zz @ nk nz
     Mmad(l0c_[(l0cLoopIdx_ % L0C_BUF_NUM) * L0C_BUF_OFFSET + L0C_A2_BUF_OFFSET],
-        l0a_[(l0aLoopIdx_ % L0A_BUF_NUM) * L0AB_BUF_OFFSET],
-        l0b_[(l0bLoopIdx_ % L0AB_BUF_NUM) * L0AB_BUF_OFFSET],
+        l0a_[(l0aLoopIdx_ % L0A_BUF_NUM) * L0AB_BUF_OFFSET], l0b_[(l0bLoopIdx_ % L0AB_BUF_NUM) * L0AB_BUF_OFFSET],
         mmadParams);
 }
 

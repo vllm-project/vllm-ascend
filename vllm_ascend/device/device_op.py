@@ -274,16 +274,13 @@ class BaseDeviceAdaptor:
         hc_post,
         hc_pre=None,
         return_fp32: bool = False,
-        is_disaggregated: bool = False,
         deepgemm_enabled: bool = False,
         can_pack_qkv=None,
     ):
         """Return mHC outputs, optional FP32 router input and optional packed QKV."""
         # The A2/A3 kernel specializes the post-mix layout for DeepSeek V4.1 Flash.
         if (
-            # TODO(#28480): Optimize HcPostPreNorm for disaggregated PD before enabling fusion here.
-            is_disaggregated
-            or x.shape[0] == 0
+            x.shape[0] == 0
             or residual.shape[1:] != (4, 5120)
             or iterations < 1
             or not (x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16)
@@ -1321,7 +1318,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         hc_post,
         hc_pre=None,
         return_fp32: bool = False,
-        is_disaggregated: bool = False,
         deepgemm_enabled: bool = False,
         can_pack_qkv=None,
     ):
