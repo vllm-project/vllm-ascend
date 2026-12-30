@@ -72,18 +72,6 @@
 #   Related PR: No upstream platform-specific ReplaySSM selector exists yet.
 #   Future plan: Remove when upstream supports the Ascend KDA configuration contract.
 # --------------------------------
-# * worker/patch_qwen3_5.py (RecoverSSM):
-#   Target: QwenGatedDeltaNetAttention descriptors/forward and Qwen3.5/Qwen3-Next text model descriptors.
-#   Why: Qwen GDN has scalar gates and grouped Q/K heads, unlike KDA.
-#   How: Select AscendGDNRecoverSSMAttentionBackend and three paged views
-#   (conv, checkpoint, FP32 replay) only when enabled.
-#        Keep use_kda_recoverssm as the paired upstream's generic lifecycle flag;
-#        the GDN builder creates its own context without patching Kimi's kernels.
-#        Text model entrypoints delegate to shared model-side config helpers,
-#        using the same enable predicate as the layer.
-#   Related PR: https://github.com/vllm-project/vllm/pull/61309 (not in the paired checkout).
-#   Future plan: Remove model descriptor patches when the paired upstream provides
-#        compatible helpers; remove the selector patch when GDN recovery hooks are available.
 # --------------------------------
 # * Platform Patch:
 # ==========#
@@ -554,14 +542,11 @@
 #    How:
 #       Replace upstream FLA chunk index helper functions with 310P implementations.
 #
-#   3. `vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn.QwenGatedDeltaNetAttention`
+#   3. `vllm.v1.attention.backends.gdn_attn.GDNAttentionBackend` (RC only)
 #    Why:
-#       Qwen GDN needs 310P-specific state helpers, forward core, state dtype,
-#       and attention backend/builder wiring.
+#       RC also uses the upstream backend in the metadata path.
 #    How:
-#       Patch Qwen GDN methods to use Ascend GDN implementations and the 310P
-#       GDN attention backend. RC devices also route upstream GDNAttentionBackend
-#       to the 310P metadata builder.
+#       Select the 310P metadata builder for that backend.
 #
 #   4. `vllm.model_executor.models.qwen3_vl.Qwen3_VisionTransformer.rot_pos_emb`
 #      (RC only)
@@ -647,63 +632,6 @@
 #       Reapply the RMSNorm on top of `mhc_pre_torch`/`mhc_post_torch`.
 #    Future Plan:
 #       Remove this patch once the torch mHC kernels honour norm_weight/norm_eps.
-#
-# ** 14. File: worker/patch_qwen3_5.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.model_executor.models.qwen3_5.Qwen3_5GatedDeltaNet._forward_core`
-#    Why:
-#       The class Qwen3_5GatedDeltaNet reuse the `_forward_core` method of Qwen3NextGatedDeltaNet,
-#       but the ascendC ops of Qwen3NextGatedDeltaNet do not support ssm_state with float32 format.
-#    How：
-#       patch Qwen3_5GatedDeltaNet._forward_core to use triton ops like `fused_recurrent_gated_delta_rule`.
-#    Future Plan:
-#       Remove this patch when all ops in _forward_core support both Qwen3_5 and Qwen3Next.
-#   2. `vllm.model_executor.models.qwen3_5.Qwen3_5DecoderLayer.__init__` and
-#      `vllm.model_executor.models.qwen3_5.Qwen3_5DecoderLayer.forward`
-#    Why:
-#       Upstream gates sequence parallelism on `use_sequence_parallel_moe`, so
-#       dense Qwen3.5-family checkpoints (Qwen3.5/3.6/3.8-27B dense,
-#       model_type `qwen3_5_text`) cannot run sequence parallel at all. On
-#       Ascend the FlashComm switch (`additional_config.enable_flashcomm1`)
-#       also covers the dense family: hidden states and the residual stay
-#       sequence-sharded across the decoder stack, attention (full and GDN)
-#       gathers before / reduce-scatters after its sequence-parallel output
-#       projection, and the dense MLP gathers around its TP-sharded weights.
-#    How:
-#       `__init__`: after the upstream constructor, raise
-#       `use_attn_reduce_scatter_for_moe` for the dense family when dense SP
-#       is active (this module's `enable_dense_sp` resolves the FlashComm
-#       switch), and flip `o_proj` / GDN `out_proj` / dense `down_proj`
-#       to `reduce_results=False`. Reusing the upstream flag keeps
-#       Qwen3NextModel's entry chunk / exit all-gather and the MTP head's
-#       chunk / gather working unchanged.
-#       `forward`: replicate the upstream layout and, for dense MLPs, wrap
-#       gate_up/down with `sp_all_gather` / `sp_reduce_scatter` (MiniMax-M3 /
-#       DeepSeek-V4 pattern); MoE blocks keep the upstream
-#       `already_sequence_parallel=True` contract.
-#       The module-level patch applications are guarded by
-#       `STANDARD_WORKER_PATCHES` (mirroring `patch/worker/__init__.py`) so
-#       the lazy import from `utils.enable_sp` stays side-effect-free on
-#       devices that exclude this patch (310P).
-#    Related PR (if no, explain why):
-#       No, upstream has no dense-model sequence-parallel switch.
-#    Future Plan:
-#       Contribute the dense-MLP gather/scatter layout upstream once vLLM
-#       grows a dense sequence-parallelism config; until then the patch is
-#       gated on the FlashComm switch and the `qwen3_5_text` model type.
-#
-#   3. `vllm.model_executor.models.qwen3_next.Qwen3NextAttention.forward`
-#    Why:
-#       Qwen3.5 target attention launches separate operations for MRoPE lookup
-#       and the RMSNorm weight offsets before splitting QKV.
-#    How:
-#       For contiguous BF16 QKV and a BF16 rotary cache on the same device as
-#       positions, the Triton split kernel looks up rotary values and adds the
-#       unit offsets. MTP and incompatible inputs keep the pre-gathered path.
-#    Related PR:
-#       https://github.com/vllm-project/vllm-ascend/pull/25878
-#    Future Plan:
-#       Remove the override when upstream supports the fused Ascend attention preparation.
 #
 # ** 15. File: worker/patch_qwen3_dflash.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1174,12 +1102,6 @@
 #       Remove this patch when upstream provides a backend capability hook for
 #       enabling MoE sequence parallelism with DP=1.
 #
-
-# worker/patch_qwen3_5.py: GDN internal prefill checkpoints.
-# Why: Ascend replaces the upstream GDN forward/backend.
-# How: initialize the capability-gated per-layer NPU adaptation after upstream init.
-# Related PR: vllm-project/vllm#60050.
-# Future Plan: remove this initialization hook when a shared backend extension supports it.
 
 # ** 36. File: worker/patch_staged_writes.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

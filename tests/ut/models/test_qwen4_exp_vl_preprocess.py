@@ -12,8 +12,8 @@ from PIL import Image
 from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm
 from vllm.model_executor.models.qwen3_vl import Qwen3_VisionTransformer
 
-from vllm_ascend.models import qwen3_5_vl
-from vllm_ascend.models.qwen3_5_vl import AscendQwen2VLImageProcessor, AscendQwen3_5VLProcessor
+from vllm_ascend.models.qwen3_5 import vision
+from vllm_ascend.models.qwen3_5.vision import AscendQwen2VLImageProcessor, AscendQwen3_5VLProcessor
 from vllm_ascend.models.qwen4_exp import model as qwen4
 
 PATCH_SIZE = 16
@@ -71,7 +71,7 @@ def make_model(monkeypatch, enabled):
         self.use_data_parallel = False
 
     monkeypatch.setattr(qwen4.upstream_model.Qwen4ExpForConditionalGeneration, "__init__", init_upstream)
-    monkeypatch.setattr(qwen3_5_vl, "build_mm_input_norm", build_norm)
+    monkeypatch.setattr(vision, "build_mm_input_norm", build_norm)
     return qwen4.AscendQwen4ExpForConditionalGeneration(vllm_config=None), norm
 
 
@@ -152,7 +152,7 @@ def test_qwen4_data_parallel_receives_normalized_patches(monkeypatch, enabled):
         torch.testing.assert_close(visual.input_norm(pixels, visual.dtype), pixels)
         return expected
 
-    monkeypatch.setattr(qwen3_5_vl, "run_dp_sharded_mrope_vision_model", run_dp)
+    monkeypatch.setattr(vision, "run_dp_sharded_mrope_vision_model", run_dp)
     actual = model._process_image_input(model._parse_and_validate_image_input(**inputs))
     assert actual is expected
     assert norm.call_count == int(enabled)

@@ -300,14 +300,15 @@ def test_selector_accepts_only_registered_architectures(architecture):
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("ssm_dtype", ["auto", "bfloat16", "float32"])
 def test_registered_model_and_layer_descriptors_agree(tp, num_spec, enabled, ssm_dtype):
-    # Load the same worker patch that supplies descriptors to the V2 GDN layer.
     from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
-    from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
-    from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
-    import vllm_ascend.patch.worker.patch_qwen3_5  # noqa: F401
     from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
-    from vllm_ascend.models.qwen3_5_vl import (
+    from vllm_ascend.models.qwen3_5.model import (
+        AscendQwen3_5ForCausalLM,
+        AscendQwen3_5MoeForCausalLM,
+        AscendQwen3NextForCausalLM,
+    )
+    from vllm_ascend.models.qwen3_5.vl_model import (
         AscendQwen3_5ForConditionalGeneration,
         AscendQwen3_5MoeForConditionalGeneration,
     )
@@ -341,9 +342,9 @@ def test_registered_model_and_layer_descriptors_agree(tp, num_spec, enabled, ssm
     if active:
         assert expected_shapes[2] == (32 // tp, num_spec + 1, 257)
     for model_cls, architecture, model_type in (
-        (Qwen3_5ForCausalLM, "Qwen3_5ForCausalLM", "qwen3_5_text"),
-        (Qwen3_5MoeForCausalLM, "Qwen3_5MoeForCausalLM", "qwen3_5_moe_text"),
-        (Qwen3NextForCausalLM, "Qwen3NextForCausalLM", "qwen3_next"),
+        (AscendQwen3_5ForCausalLM, "Qwen3_5ForCausalLM", "qwen3_5_text"),
+        (AscendQwen3_5MoeForCausalLM, "Qwen3_5MoeForCausalLM", "qwen3_5_moe_text"),
+        (AscendQwen3NextForCausalLM, "Qwen3NextForCausalLM", "qwen3_next"),
         (AscendQwen3_5ForConditionalGeneration, "Qwen3_5ForConditionalGeneration", "qwen3_5_text"),
         (AscendQwen3_5MoeForConditionalGeneration, "Qwen3_5MoeForConditionalGeneration", "qwen3_5_moe_text"),
     ):

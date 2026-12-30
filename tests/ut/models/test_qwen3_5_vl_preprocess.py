@@ -20,8 +20,8 @@ from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm
 from vllm.model_executor.models.qwen3_vl import Qwen3_VisionTransformer, Qwen3VLMultiModalProcessor
 from vllm.multimodal.processing.processor import apply_token_matches
 
-from vllm_ascend.models import qwen3_5_vl
-from vllm_ascend.models.qwen3_5_vl import (
+from vllm_ascend.models.qwen3_5 import vision
+from vllm_ascend.models.qwen3_5.vision import (
     _DEVICE_PREPROCESS_DONE,
     AscendQwen2VLImageProcessor,
     AscendQwen3_5VLProcessor,
@@ -516,7 +516,7 @@ def _initialized_norm_probe(monkeypatch, enabled):
     class Model(_AscendVLPreprocessMixin, ModelBase):
         pass
 
-    monkeypatch.setattr(qwen3_5_vl, "build_mm_input_norm", build_norm)
+    monkeypatch.setattr(vision, "build_mm_input_norm", build_norm)
     return Model(vllm_config=None, prefix="model")
 
 

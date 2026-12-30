@@ -1146,7 +1146,7 @@ class AscendConfig:
 
         # Dense Qwen3.5-family sequence parallelism: the same FlashComm switch
         # also drives SP for dense checkpoints (no MoE to shard).
-        # vllm_ascend.patch.worker.patch_qwen3_5.enable_dense_sp is the single
+        # vllm_ascend.models.qwen3_5.sp_config.enable_dense_sp is the single
         # predicate for runtime reads that only see a VllmConfig (reached
         # through utils.enable_sp); it is not an AscendConfig field (not an
         # external interface).

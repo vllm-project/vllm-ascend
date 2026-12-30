@@ -20,6 +20,7 @@
 import torch
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
+from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
 from vllm.v1.attention.backend import AttentionMetadata  # type: ignore
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -54,14 +55,6 @@ def _zero_padded_tokens(
     return tensor * valid_mask.reshape(mask_shape).to(dtype=tensor.dtype)
 
 
-def _310p_get_state_dtype(self) -> tuple[torch.dtype, torch.dtype]:
-    conv_state_dtype, _ = _original_get_state_dtype(self)
-    return conv_state_dtype, torch.float16
-
-
-_original_get_state_dtype = GatedDeltaNetAttention.get_state_dtype
-
-
 def _merge_spec_and_non_spec_outputs_310(
     core_attn_out: torch.Tensor,
     num_actual_tokens: int,
@@ -89,8 +82,14 @@ def _merge_spec_and_non_spec_outputs_310(
     out[non_spec_token_indx] = non_spec_out
 
 
-class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
-    get_state_dtype = _310p_get_state_dtype
+class AscendGatedDeltaNetAttention310(QwenGatedDeltaNetAttention):
+    def get_state_dtype(self) -> tuple[torch.dtype, torch.dtype]:
+        conv_dtype, _ = GatedDeltaNetAttention.get_state_dtype(self)
+        return conv_dtype, torch.float16
+
+    def _warmup_prefill_kernels(self, qkv_or_qkvz: torch.Tensor, v_dim: int) -> None:
+        # 310P does not run the upstream Triton prefill kernels.
+        return
 
     def get_attn_backend(self):
         from vllm_ascend._310p.attention.gdn_attn_builder_310 import (

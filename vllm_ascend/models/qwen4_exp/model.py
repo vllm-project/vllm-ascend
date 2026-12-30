@@ -38,7 +38,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
-from vllm_ascend.models.qwen3_5_vl import (
+from vllm_ascend.models.qwen3_5.vision import (
     AscendQwen3_5VLProcessor,
     _AscendProcessorMixin,
     _AscendVLPreprocessMixin,

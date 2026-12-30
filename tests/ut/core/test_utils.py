@@ -61,8 +61,11 @@ def test_register_customop_selects_gdn_before_import(device_type):
         mock.patch("builtins.__import__", side_effect=guarded_import),
     ):
         utils.register_ascend_customop()
-        assert utils.REGISTERED_ASCEND_OPS["GatedDeltaNetAttention"] is expected_gdn
-        register.assert_any_call(_decorated_op_cls=expected_gdn, name="GatedDeltaNetAttention")
+        from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
+
+        assert issubclass(expected_gdn, QwenGatedDeltaNetAttention)
+        assert utils.REGISTERED_ASCEND_OPS["QwenGatedDeltaNetAttention"] is expected_gdn
+        register.assert_any_call(_decorated_op_cls=expected_gdn, name="QwenGatedDeltaNetAttention")
         assert register.call_count == len(utils.REGISTERED_ASCEND_OPS)
         utils.register_ascend_customop()
         assert register.call_count == len(utils.REGISTERED_ASCEND_OPS)

@@ -1486,6 +1486,9 @@ def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch, builde
     config.compilation_config.static_forward_context = {
         name: Mock(
             spec=AscendGatedDeltaNetAttention,
+            # Interleaved GDN skips packed projection warmup. This fixture
+            # exercises the checkpoint pages assigned to each attention group.
+            gqa_interleaved_layout=True,
             _ascend_internal_checkpoint_enabled=True,
             **checkpoint_alignment,
         )

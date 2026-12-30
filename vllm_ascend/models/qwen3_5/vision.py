@@ -47,24 +47,9 @@ from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
     smart_resize,
 )
 from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm, build_mm_input_norm
-from vllm.model_executor.models.qwen3_5 import (
-    Qwen3_5ForConditionalGeneration,
-    Qwen3_5MoeForConditionalGeneration,
-    Qwen3_5MoeProcessingInfo,
-    Qwen3_5ProcessingInfo,
-)
-from vllm.model_executor.models.qwen3_vl import (
-    Qwen3VLDummyInputsBuilder,
-    Qwen3VLMultiModalProcessor,
-)
+from vllm.model_executor.models.qwen3_vl import Qwen3VLMultiModalProcessor
 from vllm.model_executor.models.vision import run_dp_sharded_mrope_vision_model
-from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
-
-from vllm_ascend.models.qwen_gdn_recoverssm import (
-    gdn_mamba_state_dtype_from_config,
-    gdn_mamba_state_shape_from_config,
-)
 
 # Marker stored in the mm_kwargs dicts produced by select_encoder_cudagraph_items
 # once device-side preprocessing has been applied. The graph manager re-packs
@@ -178,14 +163,6 @@ class _AscendProcessorMixin:
         if processor.image_processor.__class__ is not AscendQwen2VLImageProcessor:
             processor.image_processor.__class__ = AscendQwen2VLImageProcessor
         return processor
-
-
-class AscendQwen3_5ProcessingInfo(_AscendProcessorMixin, Qwen3_5ProcessingInfo):
-    pass
-
-
-class AscendQwen3_5MoeProcessingInfo(_AscendProcessorMixin, Qwen3_5MoeProcessingInfo):
-    pass
 
 
 class AscendQwen3_5VLProcessor(Qwen3VLMultiModalProcessor):
@@ -398,43 +375,3 @@ class _AscendVLPreprocessMixin:
         # when the feature is off) runs here exactly once.
         pixel_values = self.input_norm(video_input["pixel_values_videos"], self.visual.dtype)
         return self._run_visual(pixel_values, grid_thw)
-
-
-@MULTIMODAL_REGISTRY.register_processor(
-    AscendQwen3_5VLProcessor,
-    info=AscendQwen3_5ProcessingInfo,
-    dummy_inputs=Qwen3VLDummyInputsBuilder,
-)
-class AscendQwen3_5ForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5ForConditionalGeneration):
-    @classmethod
-    def get_mamba_state_shape_from_config(cls, config):
-        return gdn_mamba_state_shape_from_config(config)
-
-    @classmethod
-    def get_mamba_state_dtype_from_config(cls, config):
-        return gdn_mamba_state_dtype_from_config(config)
-
-
-@MULTIMODAL_REGISTRY.register_processor(
-    AscendQwen3_5VLProcessor,
-    info=AscendQwen3_5MoeProcessingInfo,
-    dummy_inputs=Qwen3VLDummyInputsBuilder,
-)
-class AscendQwen3_5MoeForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5MoeForConditionalGeneration):
-    def process_weights_after_loading(self) -> None:
-        # vLLM finalizes the model after W4A8 packing and before the first profile.
-        parent_hook = getattr(super(), "process_weights_after_loading", None)
-        if callable(parent_hook):
-            parent_hook()
-
-        from vllm_ascend.ops.fused_moe.qwen_add_rms_norm_moe import initialize_qwen_moe_adapters
-
-        initialize_qwen_moe_adapters(self, getattr(self.language_model, "vllm_config", None))
-
-    @classmethod
-    def get_mamba_state_shape_from_config(cls, config):
-        return gdn_mamba_state_shape_from_config(config)
-
-    @classmethod
-    def get_mamba_state_dtype_from_config(cls, config):
-        return gdn_mamba_state_dtype_from_config(config)
