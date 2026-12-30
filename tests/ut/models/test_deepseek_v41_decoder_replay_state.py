@@ -471,6 +471,42 @@ def test_replay_metadata_preserves_pcp_layout_contract(
     assert result["decoder.swa_cache"] is metadata
 
 
+@pytest.mark.parametrize("supports_reuse,has_writer", [(True, True), (False, True), (True, False)])
+def test_replay_marks_only_the_cut_layer_cache_as_prepopulated(state, monkeypatch, supports_reuse, has_writer):
+    state.num_tokens = state.num_actual_tokens = 2
+    state.config.model_config = SimpleNamespace(max_model_len=16)
+    state.layers.first_swa_prefix = "cut.swa_cache"
+    state.layers.write_batch_kv = Mock() if has_writer else None
+    block_tables = (torch.zeros(1, 1, dtype=torch.int32),)
+    batch = SimpleNamespace(
+        num_reqs=1,
+        seq_lens=torch.tensor([8], dtype=torch.int32),
+        seq_lens_np=np.array([8], dtype=np.int32),
+        max_query_len=2,
+        attn_state=None,
+        is_prefilling_np=np.array([True]),
+    )
+    monkeypatch.setattr(replay_mod, "get_cos_and_sin_dsa", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        replay_mod, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda capability: supports_reuse)
+    )
+    names = ["cut.swa_cache", "tail.swa_cache"]
+    regular = SimpleNamespace(replay_c1_cache_prepopulated=False)
+    first = SimpleNamespace(replay_c1_cache_prepopulated=False)
+    state.builders = [(0, names, SimpleNamespace(build=Mock(return_value=regular), take_device_metadata_tasks=list))]
+    state.first_swa_builder = (
+        0,
+        names,
+        SimpleNamespace(build=Mock(return_value=first), take_device_metadata_tasks=list),
+    )
+    replay_inputs = replay_mod.DecoderReplayInputs(batch, block_tables, state.slots, [], torch.zeros(1))
+
+    result = replay_mod.DecoderReplayState._build_metadata(state, replay_inputs, np.array([0, 2], dtype=np.int32))
+
+    assert result["cut.swa_cache"].replay_c1_cache_prepopulated is (supports_reuse and has_writer)
+    assert not result["tail.swa_cache"].replay_c1_cache_prepopulated
+
+
 @pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
 def test_graph_step_clears_previous_replay(state, mode):
     state.layers.rows = torch.arange(2)

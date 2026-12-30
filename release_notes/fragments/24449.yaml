@@ -1,0 +1,9 @@
+pr: 24449
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 Flash prefill on Ascend A3 with PCP1 reuses long-context KV
+      and index keys during bounded replay, avoiding duplicate cache work for
+      the retained rows at the replay cut layer.
+    model: DeepSeek-V4.1-Flash
+    hardware: [A3]
