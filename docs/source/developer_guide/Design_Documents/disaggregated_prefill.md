@@ -95,8 +95,32 @@ replica selection.
 The proxy sends the request to D first. After allocating blocks, D's scheduler
 submits an immutable destination snapshot to a background HTTP event loop,
 which posts to the proxy's `/v1/metaserver`. The scheduler continues scheduling
-without waiting for HTTP. The proxy forwards the destination parameters to P;
-no Mooncake bootstrap server or worker Ready handshake is used.
+without waiting for HTTP. The proxy forwards the destination parameters to P.
+
+**Optional layerwise peer discovery.** For a fixed P/D pair, set
+`kv_connector_extra_config.use_layerwise_bootstrap=true` on P. Each P worker
+opens a read-only probe endpoint on its handshake port. The P scheduler
+publishes the complete PP/PCP/TP rank table after the engine collects all
+worker registrations. Each DP replica has its own ZMQ discovery address.
+The port is `kv_port + DP × PP × PCP × TP + data_parallel_index`.
+
+On D, set `kv_connector_extra_config.prefill_bootstrap_address` to that
+replica's scheduler address, for example `tcp://10.0.0.1:14580` for
+`kv_port=14579` with all parallel sizes equal to one and DP index zero.
+If P and D bind to the same IP, reserve separate worker and scheduler port
+ranges for each side. In this example, P uses ports 14579 and 14580. Set
+`kv_port=14581` on D so it uses 14581 and 14582, and keep D's
+`prefill_bootstrap_address` pointed at P on port 14580.
+
+D warms discovery in the background at most once per second while receiving
+remote prefill requests. Explicit lookups always revalidate the peer. Concurrent
+lookups share a future. A warm lookup checks the registry generation and
+probes the live workers before reusing the rank table. A timeout or identity
+mismatch discards the cached table. The next lookup retries discovery.
+
+This opt-in exchange carries engine identity, rank endpoints and layer
+ownership. The proxy still coordinates D-first dispatch and per-request
+allocation. Discovery failures are logged independently of KV transfer.
 
 While P has outstanding transfers, its scheduler sets `has_sync_kv_loads=True`
 so that `start_load_kv()` prepares request state before forward and layer hooks.

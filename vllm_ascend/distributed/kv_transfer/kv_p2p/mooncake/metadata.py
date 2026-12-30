@@ -13,6 +13,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
 )
 
+GET_PREFILL_WORKER_MSG = b"get_prefill_worker"
+
 
 def _validate_layer_dcp_sizes(layer_names: list[str], layer_dcp_sizes: list[int]) -> None:
     if len(layer_dcp_sizes) != len(layer_names) or any(type(size) is not int or size < 1 for size in layer_dcp_sizes):
@@ -52,6 +54,8 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     hisparse_host_layers: tuple[str, ...] = ()
     hisparse_shared_host: bool = False
     nhd_layers: tuple[str, ...] = ()
+    # Set only by a live, opt-in Push prefiller control listener.
+    prefill_generation: str = ""
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
