@@ -413,15 +413,6 @@ def _full_pages(
     return ids[torch.cat([valid[i] for i in requests])].unique()
 
 
-def _full_slots(indices: torch.Tensor, pages: int, dcp_size: int) -> torch.Tensor:
-    # Full senders use their subset's pitch. Restore the original dictionary
-    # pitch before Selected scatter so SFA still sees its ordinary page table.
-    owners = torch.arange(dcp_size, dtype=torch.int32, device=indices.device)
-    addresses = owners[:, None] * pages + indices.int()
-    offsets = torch.arange(_BLOCK, dtype=torch.int32, device=indices.device)
-    return (addresses.reshape(-1, 1) * _BLOCK + offsets).flatten()
-
-
 def _gather_rows(max_hits: int) -> int:
     if max_hits >= _MIN_ALIGNED_ROWS:
         # CountAndScan counts each row at most once. Rounding up cannot exceed
@@ -543,7 +534,7 @@ class KVTransfer:
         self.field_major = self.widths == _SPLIT_WIDTHS
         self.full_send: torch.Tensor | None = None
         self.full_recv: torch.Tensor | None = None
-        self.full_slots: torch.Tensor | None = None
+        self.full_indices: torch.Tensor | None = None
         self.full_work: torch.distributed.Work | None = None
         self.work: torch.distributed.Work | None = None
         self.send: torch.Tensor
@@ -551,11 +542,11 @@ class KVTransfer:
         self.plan: KVPlan
         self._sk: Callable | None = None
 
-    def start_full(self, fields: tuple[torch.Tensor, ...], ids: torch.Tensor, slots: torch.Tensor, group) -> None:
+    def start_full(self, fields: tuple[torch.Tensor, ...], ids: torch.Tensor, indices: torch.Tensor, group) -> None:
         blocks = [as_byte_view(x).index_select(0, ids) for x in fields]
-        self.full_slots = slots
+        self.full_indices = indices
         if self.field_major:
-            # Scatter reads all of each owner's main rows before its RoPE rows.
+            # Each owner sends all of its Main rows before its RoPE rows.
             # Gather in 2D so the receive buffer is ND even for NCHW caches.
             self.full_send = torch.cat([x.flatten() for x in blocks]).view(ids.numel(), -1)
         else:
@@ -602,6 +593,18 @@ class KVTransfer:
         consumer.wait_stream(self.stream)
         return fields
 
+    def _restore_full(self, fields: tuple[torch.Tensor, ...], indices: torch.Tensor, wire: torch.Tensor) -> None:
+        # All owners share the same compact page indices. Keep each owner's
+        # wire stride when viewing the two planes to avoid repacking them.
+        owners, pages = self.pool.dcp_size, indices.numel()
+        if self.field_major:
+            planes = wire.view(owners, -1).split([pages * _BLOCK * width for width in self.widths], dim=1)
+        else:
+            planes = wire.split(self.widths, dim=-1)
+        for field, plane, width in zip(fields, planes, self.widths, strict=True):
+            source = plane.view(owners, pages, _BLOCK, width)
+            field.view(owners, -1, _BLOCK, width).index_copy_(1, indices, source)
+
     def _scatter(self, fields: tuple[torch.Tensor, ...], slots: torch.Tensor, wire: torch.Tensor) -> None:
         if self._sk is not None and slots is self.plan.dest:
             self._scatter_sk(fields, wire)
@@ -633,8 +636,8 @@ class KVTransfer:
             if len(fields) == 1:
                 fields[0].zero_()
             if self.full_recv is not None:
-                assert self.full_slots is not None
-                self._scatter(fields, self.full_slots, self.full_recv.view(-1, 1, sum(self.widths)))
+                assert self.full_indices is not None
+                self._restore_full(fields, self.full_indices, self.full_recv)
         finally:
             self.full_send = self.full_recv = None
             if self.work is not None:
@@ -699,9 +702,6 @@ class AscendSFADCPSelectedContext:
         self.table = table
         self.full_ids = full_ids
         self.full_indices = torch.searchsorted(ids, full_ids) if full_ids is not None else None
-        self.full_slots = (
-            _full_slots(self.full_indices, ids.numel(), dcp_size) if self.full_indices is not None else None
-        )
         self.stream = _current_stream(ids.device)
         self.bounds: tuple[torch.Tensor, torch.Tensor] | None = None
         self.pending: PendingPlan | None = None
@@ -776,7 +776,7 @@ class AscendSFADCPSelectedContext:
     def _use_layout(self, stream) -> None:
         if stream != self.stream:
             stream.wait_stream(self.stream)
-            for x in (self.ids, self.table, self.full_ids, self.full_indices, self.full_slots, *(self.bounds or ())):
+            for x in (self.ids, self.table, self.full_ids, self.full_indices, *(self.bounds or ())):
                 if x is not None:
                     x.record_stream(stream)
             # Slots are built and consumed on the layout stream.
@@ -881,8 +881,8 @@ class AscendSFADCPSelectedContext:
                 if self.full_ids is not None:
                     # Launch before waiting for counts, even when the plan must
                     # be constructed here (e.g. a fused or shared KV write).
-                    assert self.full_slots is not None
-                    self.transfer.start_full(fields, self.full_ids, self.full_slots, impl.dcp_group)
+                    assert self.full_indices is not None
+                    self.transfer.start_full(fields, self.full_ids, self.full_indices, impl.dcp_group)
             if self.plan is None and self.pending is None:
                 self._stage(publication, metadata, stream)
             if stage_only:

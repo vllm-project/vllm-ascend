@@ -563,8 +563,8 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
                 patch.object(kernels, "copy_kv", wraps=_copy_rows) as copy_rows,
             ):
                 self._run_world(dcp_size, dtype, widths, full_pages)
-                phases = 2 if full_pages else 1
-                self.assertEqual(copy_rows.call_count, dcp_size * (1 + phases))
+                # Only Selected rows need the pack and scatter kernels.
+                self.assertEqual(copy_rows.call_count, dcp_size * 2)
                 for call in copy_rows.call_args_list:
                     pack = call.kwargs["pack"]
                     self.assertEqual(call.kwargs["owners"], 1 if pack else dcp_size)
@@ -954,7 +954,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
         create.assert_not_called()
 
     def test_failure_drains_both_collectives_and_drops_plan_and_buffers(self):
-        for failure in ("forward", "full", "selected", "prepare_sk"):
+        for failure in ("forward", "full", "index_copy", "selected", "prepare_sk"):
             with self.subTest(failure=failure):
                 impl, meta = _published(torch.full((7, 1), 1024, dtype=torch.int32), mixed=True)
                 cache = _cache(torch.float16, (8, 4))
@@ -974,6 +974,9 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
                         if failure == "forward":
                             with patch.object(impl, "_forward_impl", side_effect=error):
                                 impl.forward(impl.layer_name, torch.empty(0), cache, meta, output=torch.empty(0))
+                        elif failure == "index_copy":
+                            with patch.object(torch.Tensor, "index_copy_", side_effect=error):
+                                impl._finish_dcp_kv_gather(cache, meta)
                         else:
                             (transfer.full_work if failure == "full" else transfer.work).wait.side_effect = error
                             impl._finish_dcp_kv_gather(cache, meta)
@@ -1047,7 +1050,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
         impl._on_kv_cache_written(cache, meta)
         self.assertIs(selection.plan, plan)
         launch.wait_stream.assert_called_once_with(producer)
-        for tensor in (plan.local, plan.dest):
+        for tensor in (plan.local, plan.dest, selection.full_indices):
             self.assertIn((id(tensor), launch), self.retained)
         self.retained.clear()
         launch.wait_stream.reset_mock()
@@ -1061,14 +1064,28 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
             self.trace.append("return")
             consumer.wait_stream.assert_not_called()
 
+        index_copy = torch.Tensor.index_copy_
+
+        def copy_pages(field, dim, indices, source):
+            self.assertIs(indices, selection.full_indices)
+            self.assertEqual(dim, 1)
+            self.assertEqual(source.shape, (8, 1, 128, field.shape[-1]))
+            self.trace.append("full")
+            return index_copy(field, dim, indices, source)
+
         def restore(fields, slots, wire, **kwargs):
-            self.trace.append("selected" if slots is plan.dest else "full")
+            self.assertIs(slots, plan.dest)
+            self.trace.append("selected")
             _copy_rows(fields, slots, wire, **kwargs)
 
         self.stream = consumer
-        with patch.object(torch.npu, "stream", on_launch), patch.object(kernels, "copy_kv", restore):
+        with (
+            patch.object(torch.npu, "stream", on_launch),
+            patch.object(torch.Tensor, "index_copy_", copy_pages),
+            patch.object(kernels, "copy_kv", restore),
+        ):
             result = impl._finish_dcp_kv_gather(cache, meta)
-        self.assertEqual(self.trace, ["launch", "wait full", "full", "wait selected", "selected", "return"])
+        self.assertEqual(self.trace, ["launch", "wait full", "full", "full", "wait selected", "selected", "return"])
         consumer.wait_stream.assert_called_once_with(launch)
         tensors = (*result, meta.dcp_context.kv_gather_block_table)
         self.assertCountEqual(self.retained, [(id(x), consumer) for x in tensors])

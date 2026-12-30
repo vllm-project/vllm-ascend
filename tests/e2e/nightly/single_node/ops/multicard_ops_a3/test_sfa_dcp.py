@@ -256,7 +256,7 @@ def test_exchange_tiled_resource_graph(context, tokens, local_heads, head_dim):
     retained.append((graph, [(result, expected, 0)], (owner, lse)))
 
 
-def _on_demand_batch(rank, mixed, *, shared_only=False, queries=4):
+def _on_demand_batch(rank, mixed, *, shared_only=False, queries=4, full_pages=None):
     history, block = 262144, 128
     requests = 3 if mixed else 1
     starts = torch.arange(requests + 1, dtype=torch.int32) * queries
@@ -270,6 +270,10 @@ def _on_demand_batch(rank, mixed, *, shared_only=False, queries=4):
     if mixed:
         lengths[1] = 2048 if shared_only else 1024
         local[2, -1] = history_pages + 1
+        if full_pages:
+            # Interleave Full and private Selected pages in the compact dictionary.
+            local[:, :-1] = torch.cat((local[:, :-1:2], local[:, 1:-1:2]), dim=1)
+            lengths[1] = full_pages * block * RANKS
 
     def build_metadata():
         # Give each path its own compact dictionary and asynchronous gather state.
@@ -306,7 +310,7 @@ def _on_demand_batch(rank, mixed, *, shared_only=False, queries=4):
         for row in range(queries):
             if request == 1:
                 visible = int(lengths[1]) - queries + row + 1
-                topk[request, row, :visible] = torch.arange(visible)
+                topk[request, row, :visible] = torch.arange(max(0, visible - topk.shape[-1]), visible)
                 continue
             # Every rank sees the same TopK. Moving the final hit to the
             # current query makes owner 0 busier than the last owner.
@@ -411,12 +415,14 @@ def _require_on_demand_support(group, *, require_sk=False):
     [
         ("selected", torch.bfloat16),
         ("mixed", torch.bfloat16),
+        ("mixed_68", torch.bfloat16),
         ("selected_sk", torch.bfloat16),
         ("mixed_sk", torch.bfloat16),
         ("shared", torch.bfloat16),
         ("mixed", torch.float16),
         ("mixed", torch.int8),
         ("selected", torch.float8_e4m3fn),
+        ("mixed", torch.float8_e4m3fn),
     ],
 )
 def test_on_demand_followers_against_full(context, batch, dtype):
@@ -426,9 +432,13 @@ def test_on_demand_followers_against_full(context, batch, dtype):
     if sk_rows and RANKS != 8:
         pytest.skip("Selected SK scatter requires DCP8")
     _require_on_demand_support(group, require_sk=sk_rows is not None)
-    mixed = batch in ("mixed", "mixed_sk", "shared")
+    mixed = batch in ("mixed", "mixed_68", "mixed_sk", "shared")
     baseline, metadata, topk, selected, full = _on_demand_batch(
-        rank, mixed, shared_only=batch == "shared", queries=56 if sk_rows else 4
+        rank,
+        mixed,
+        shared_only=batch == "shared",
+        queries=56 if sk_rows else 4,
+        full_pages=68 if batch == "mixed_68" else None,
     )
     native = _on_demand_layers(rank, group, dtype, topk, enabled=False)
     layers = _on_demand_layers(rank, group, dtype, topk, enabled=True)
