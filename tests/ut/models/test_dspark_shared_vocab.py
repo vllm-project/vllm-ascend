@@ -1,18 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""DeepSeek-V4.1 DSpark drafter aliases the target embedding / LM head.
+"""DeepSeek V4 and V4.1 DSpark draft vocabulary ownership.
 
 Port of upstream vllm-project/vllm#54820 (AMD) to the Ascend DSpark model:
 no transient full-vocabulary placeholder modules are allocated at startup.
 """
 
-import json
 from types import SimpleNamespace
 from weakref import WeakKeyDictionary
 
 import pytest
 import torch
-from safetensors.torch import save_file
 from vllm.config import LoadConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.model_loader.reload import layerwise
 
@@ -103,13 +101,13 @@ class _FakeVocabModule(torch.nn.Module):
         self.weight = torch.nn.Parameter(torch.zeros(2, 2))
 
 
-def _config(path, fmt="safetensors"):
+def _config(quant_config=None, fmt="safetensors"):
     config = SimpleNamespace(vocab_size=4, hidden_size=4, num_attention_heads=1)
-    draft = SimpleNamespace(model=str(path), revision=None, hf_config=config, hf_text_config=config)
+    draft = SimpleNamespace(hf_config=config, hf_text_config=config)
     return SimpleNamespace(
         speculative_config=SimpleNamespace(draft_model_config=draft, draft_load_config=None),
         load_config=LoadConfig(load_format=fmt),
-        quant_config=None,
+        quant_config=quant_config,
         attention_config=SimpleNamespace(backend=None),
         kernel_config=SimpleNamespace(linear_backend="native"),
     )
@@ -125,21 +123,20 @@ def _config(path, fmt="safetensors"):
 @pytest.mark.parametrize("prefix", ["", "draft", "model.draft"])
 @pytest.mark.parametrize("embed", [True, False])
 @pytest.mark.parametrize("head", [True, False])
-def test_vocab_constructed_with_draft(monkeypatch, tmp_path, module, cls, prefix, embed, head):
+@pytest.mark.parametrize("mapped", [False, True])
+def test_vocab_constructed_with_draft(monkeypatch, module, cls, prefix, embed, head, mapped):
     monkeypatch.setattr(layerwise, "LAYERWISE_INFO", WeakKeyDictionary())
     monkeypatch.setattr(module, "VocabParallelEmbedding", _FakeVocabModule)
     monkeypatch.setattr(module, "ParallelLMHead", _FakeVocabModule)
     monkeypatch.setattr(cls, "set_moe_parameters", lambda self: None)
     monkeypatch.setattr("vllm_ascend.ops.fused_moe.moe_comm_method.get_moe_comm_method", lambda kind: None)
-    weights = {"embed.weight": "a.safetensors", "head.weight": "a.safetensors"}
+    desc = {"embed.weight": "FLOAT", "head.weight": "FLOAT"}
     if embed:
-        weights["mtp.0.embed.weight"] = "a.safetensors"
+        key = "model.mtp.0.embed_tokens.weight" if module is dspark_module else "model.mtp.0.embed.weight"
+        desc[key if mapped else "mtp.0.embed.weight"] = "FLOAT"
     if head:
-        weights["mtp.2.head.weight"] = "b.safetensors"
-    for shard in set(weights.values()):
-        save_file({k: torch.zeros(1) for k, v in weights.items() if v == shard}, str(tmp_path / shard))
-    (tmp_path / "quant_model_weights.safetensors.index.json").write_text(json.dumps({"weight_map": weights}))
-    vllm_config = _config(tmp_path)
+        desc["model.mtp.2.head.weight" if mapped else "mtp.2.head.weight"] = "FLOAT"
+    vllm_config = _config(SimpleNamespace(quant_description=desc))
     config = vllm_config.speculative_config.draft_model_config.hf_config
     inner = torch.nn.Module()
     inner.config = config
@@ -174,62 +171,20 @@ def test_vocab_constructed_with_draft(monkeypatch, tmp_path, module, cls, prefix
             assert "weight" in dict(layer.named_parameters())
 
 
+@pytest.mark.parametrize("quant_config", [None, SimpleNamespace(), SimpleNamespace(quant_description={})])
+def test_vocab_shared_without_modelslim_entries(quant_config):
+    assert get_dspark_vocab_info(_config(quant_config), 3) == (False, False)
+
+
 @pytest.mark.parametrize("fmt", ["safetensors", "rfork"])
-@pytest.mark.parametrize("own", [True, False])
-def test_vocab_repo_id(tmp_path, monkeypatch, fmt, own):
-    from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
-
-    config = _config("example-org/dspark", fmt)
-    config.speculative_config.draft_model_config.revision = "test-revision"
-    keys = ("mtp.0.embed.weight", "mtp.2.head.weight") if own else ("embed.weight", "head.weight")
-    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict.fromkeys(keys, "a")}))
-
-    def resolve(self, model, subfolder, revision, fallback, patterns):
-        assert model == "example-org/dspark" and revision == "test-revision"
-        assert self.load_config.load_format == ("auto" if fmt == "rfork" else fmt)
-        return str(tmp_path), [], True, "model.safetensors.index.json"
-
-    monkeypatch.setattr(DefaultModelLoader, "_prepare_weights", resolve)
-    assert get_dspark_vocab_info(config, 3) == (own, own)
-    assert config.load_config.load_format == fmt
+def test_vocab_matches_only_first_embed_and_last_head(fmt):
+    desc = {"mtp.1.embed.weight": "FLOAT", "mtp.3.head.weight": "FLOAT"}
+    config = _config(SimpleNamespace(quant_description=desc), fmt)
+    assert get_dspark_vocab_info(config, 4) == (False, True)
+    assert get_dspark_vocab_info(config, 3) == (False, False)
 
 
-def test_vocab_header_fallback(tmp_path):
-    save_file({"mtp.0.embed.weight": torch.zeros(1)}, str(tmp_path / "a.safetensors"))
-    save_file({"mtp.3.head.weight": torch.zeros(1)}, str(tmp_path / "b.safetensors"))
-    assert get_dspark_vocab_info(_config(tmp_path), 4) == (True, True)
-    assert get_dspark_vocab_info(_config(tmp_path), 3) == (True, False)
-
-
-@pytest.mark.parametrize("model_index_owns_heads", [True, False])
-def test_vocab_prefers_standard_index(tmp_path, model_index_owns_heads):
-    for name, own in (("model", model_index_owns_heads), ("consolidated", not model_index_owns_heads)):
-        keys = ("mtp.0.embed.weight", "mtp.2.head.weight") if own else ("embed.weight", "head.weight")
-        shard = f"{name}.safetensors"
-        save_file({k: torch.zeros(1) for k in keys}, str(tmp_path / shard))
-        (tmp_path / f"{name}.safetensors.index.json").write_text(json.dumps({"weight_map": dict.fromkeys(keys, shard)}))
-    assert get_dspark_vocab_info(_config(tmp_path), 3) == (model_index_owns_heads, model_index_owns_heads)
-
-
-def test_invalid_vocab_index(tmp_path):
-    index = tmp_path / "model.safetensors.index.json"
-    index.write_text('{"weight_map": []}')
-    with pytest.raises(ValueError, match="invalid weight_map"):
-        get_dspark_vocab_info(_config(tmp_path), 3)
-
-
-@pytest.mark.parametrize("fmt", ["dummy", "safetensors"])
-def test_vocab_unavailable(tmp_path, fmt):
-    save_file({"mtp.0.embed.weight": torch.ones(1)}, str(tmp_path / "model.safetensors"))
-    path = tmp_path if fmt == "dummy" else tmp_path / "missing"
-    assert get_dspark_vocab_info(_config(path, fmt), 3) == (False, False)
-
-
-@pytest.mark.parametrize("index_name", ["model.safetensors.index.json", "quant_model_weights.safetensors.index.json"])
-@pytest.mark.parametrize("own", [True, False])
-def test_vocab_index_does_not_open_shards(tmp_path, monkeypatch, index_name, own):
-    keys = ("mtp.0.embed.weight", "mtp.2.head.weight") if own else ("embed.weight", "head.weight")
-    (tmp_path / index_name).write_text(json.dumps({"weight_map": dict.fromkeys(keys, "a.safetensors")}))
-    (tmp_path / "a.safetensors").touch()
-    monkeypatch.setattr(dspark_v4_module, "safe_open", lambda *a, **kw: pytest.fail("unexpected header scan"))
-    assert get_dspark_vocab_info(_config(tmp_path), 3) == (own, own)
+def test_dummy_skips_draft_vocab():
+    desc = {"mtp.0.embed.weight": "FLOAT", "mtp.2.head.weight": "FLOAT"}
+    config = _config(SimpleNamespace(quant_description=desc), "dummy")
+    assert get_dspark_vocab_info(config, 3) == (False, False)

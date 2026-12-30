@@ -8,16 +8,13 @@ module. The target model provides selected layer hidden states; this model
 projects them into the draft attention context and emits a full draft block.
 """
 
-import json
 import typing
 from collections.abc import Iterable
-from pathlib import Path
 
 import regex as re
 import torch
 import torch.nn as nn
 import vllm.envs as envs
-from safetensors import safe_open
 from transformers import PretrainedConfig
 from vllm.config import VllmConfig
 from vllm.distributed import (
@@ -74,52 +71,15 @@ def _apply_dsv4_rope(
 
 
 def get_dspark_vocab_info(vllm_config: VllmConfig, num_layers: int) -> tuple[bool, bool]:
-    """Detect draft vocabulary ownership from the checkpoint index or shard headers."""
-    assert vllm_config.speculative_config is not None
-    load = get_draft_load_config(vllm_config)
-    if load.load_format == "dummy":
+    """Look up draft vocabulary entries before or after ModelSlim name mapping."""
+    if get_draft_load_config(vllm_config).load_format == "dummy":
         return False, False
-    draft = vllm_config.speculative_config.draft_model_config
-    folder = Path(draft.model)
-    if not folder.is_dir():
-        from copy import copy
-
-        from huggingface_hub.utils import HFValidationError, validate_repo_id
-        from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
-
-        # A Hub ID can survive target loading. Resolve the same revision before
-        # constructing the draft, otherwise its own vocabulary would be skipped.
-        try:
-            validate_repo_id(draft.model)
-        except HFValidationError:
-            return False, False
-        if load.load_format == "rfork":
-            load = copy(load)
-            load.load_format = "auto"
-            load.model_loader_extra_config = {}
-        root, _, _, _ = DefaultModelLoader(load)._prepare_weights(draft.model, None, draft.revision, False, None)
-        folder = Path(root)
-
-    embed = "mtp.0.embed.weight"
+    desc = getattr(vllm_config.quant_config, "quant_description", None) or {}
     head = f"mtp.{num_layers - 1}.head.weight"
-    for name in ("model.safetensors.index.json", "quant_model_weights.safetensors.index.json"):
-        index = folder / name
-        if index.is_file():
-            with index.open(encoding="utf-8") as stream:
-                weights = json.load(stream).get("weight_map")
-            if not isinstance(weights, dict):
-                raise ValueError(f"Missing or invalid weight_map in {index}")
-            return embed in weights, head in weights
-
-    has_embed = has_head = False
-    for shard in folder.glob("*.safetensors"):
-        with safe_open(str(shard), framework="pt", device="cpu") as checkpoint:
-            keys = checkpoint.keys()
-            has_embed |= embed in keys
-            has_head |= head in keys
-        if has_embed and has_head:
-            break
-    return has_embed, has_head
+    return (
+        "mtp.0.embed.weight" in desc or "model.mtp.0.embed.weight" in desc or "model.mtp.0.embed_tokens.weight" in desc,
+        head in desc or f"model.{head}" in desc,
+    )
 
 
 def _get_dspark_num_mtp_layers(config: PretrainedConfig) -> int:

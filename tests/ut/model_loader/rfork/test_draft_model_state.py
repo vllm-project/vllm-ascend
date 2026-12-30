@@ -1,16 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
-import json
 import typing
 from collections.abc import Iterable
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import regex as re
 import torch
-from safetensors import safe_open
 from torch.nn import Module
 from vllm.model_executor.models.utils import WeightsMapper
 
@@ -65,11 +62,8 @@ def eagle_utils(monkeypatch):
 
 
 @pytest.fixture(params=sorted(_DEEPSEEK_DSPARK_CLASSES))
-def deepseek_dspark(request, monkeypatch, eagle_utils, tmp_path):
+def deepseek_dspark(request, monkeypatch, eagle_utils):
     metadata = {
-        "Path": Path,
-        "json": json,
-        "safe_open": safe_open,
         "VllmConfig": SimpleNamespace,
         "get_draft_load_config": lambda config: config.load_config,
     }
@@ -121,10 +115,8 @@ def deepseek_dspark(request, monkeypatch, eagle_utils, tmp_path):
             self.model.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(backend=None))
             self.model.num_dspark_layers = layers
             self.model.get_expert_mapping = lambda **kwargs: []
-            index = tmp_path / "model.safetensors.index.json"
-            index.write_text(json.dumps({"weight_map": dict.fromkeys(names, "a.safetensors")}))
             config = SimpleNamespace(
-                speculative_config=SimpleNamespace(draft_model_config=SimpleNamespace(model=str(tmp_path))),
+                quant_config=SimpleNamespace(quant_description=dict.fromkeys(names, "FLOAT")),
                 load_config=SimpleNamespace(load_format="rfork"),
             )
             inspect_vocab = metadata["get_dspark_vocab_info"]

@@ -1,0 +1,7 @@
+pr: 27597
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4 and V4.1 DSpark drafts that share the target embedding and LM head
+      now skip temporary vocabulary allocations during initialization. This reduced
+      allocated memory per draft worker by 505 MiB on V4 Flash BF16 with TP4 and PP2.
