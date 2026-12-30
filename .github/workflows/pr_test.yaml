@@ -977,7 +977,7 @@ jobs:
             steps.verdict.outputs.state == 'success' && steps.publish.outcome == 'success'
           }}
         continue-on-error: true
-        timeout-minutes: 2
+        timeout-minutes: 5
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           AUTO_MERGE_TOKEN: ${{ secrets.AUTO_MERGE_TOKEN }}

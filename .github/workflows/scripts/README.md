@@ -35,6 +35,10 @@ ready for review, targeting `main`, and at the tested commit.
 Set the repository secret `AUTO_MERGE_TOKEN` to a token with permission to
 enable auto-merge. The step skips the request when the secret is unset.
 
+Each retry rechecks the live PR before requesting auto-merge again. The step
+retries twice after 1s and 2s, honoring numeric `Retry-After` delays up to 60s.
+Longer delays and permanent errors stop retries.
+
 The step leaves existing auto-merge requests intact. A failed request does
 not change the CI result. A maintainer can enable auto-merge manually or
 merge an already mergeable PR. Repeating `/ci run` skips a suite that already

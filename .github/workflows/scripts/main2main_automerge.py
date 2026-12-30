@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import json
 import os
+import time
+import urllib.error
 import urllib.request
+from http.client import HTTPException, HTTPMessage
 from typing import Any
 
 PR_QUERY = """
@@ -40,6 +43,15 @@ mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) {
 """
 
 
+class GitHubError(RuntimeError):
+    def __init__(self, message: str, headers: HTTPMessage, *, permanent: bool):
+        super().__init__(message)
+        # A throttled request can look like a permission error (HTTP 403).
+        value = headers.get("Retry-After", "")
+        self.retry_after = int(value) if value.isdecimal() else 0
+        self.stop_retrying = self.retry_after > 60 or (permanent and not self.retry_after)
+
+
 def graphql(query: str, **variables: Any) -> dict[str, Any]:
     request = urllib.request.Request(
         os.environ["GITHUB_GRAPHQL_URL"],
@@ -49,10 +61,17 @@ def graphql(query: str, **variables: Any) -> dict[str, Any]:
             "Content-Type": "application/json",
         },
     )
-    with urllib.request.urlopen(request, timeout=20) as response:
-        result = json.load(response)
-    if result.get("errors"):
-        raise RuntimeError(" ".join(error["message"] for error in result["errors"]))
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            result = json.load(response)
+    except urllib.error.HTTPError as error:
+        permanent = error.code in {400, 401, 403, 404, 405, 410, 422}
+        raise GitHubError(str(error), error.headers, permanent=permanent) from error
+    if errors := result.get("errors"):
+        message = " ".join(error["message"] for error in errors)
+        codes = {error.get("type") for error in errors}
+        permanent = bool(codes & {"FORBIDDEN", "NOT_FOUND", "UNAUTHORIZED", "UNPROCESSABLE"})
+        raise GitHubError(message, response.headers, permanent=permanent)
     return result["data"]
 
 
@@ -90,8 +109,20 @@ def enable_auto_merge() -> None:
     print(f"Enabled {enabled['mergeMethod']} auto-merge for PR #{number} at {head_sha[:12]}.")
 
 
+def main() -> None:
+    for attempt in range(3):
+        try:
+            # Re-read the PR before retrying a mutation whose response may have been lost.
+            enable_auto_merge()
+            return
+        except (OSError, HTTPException, ValueError, RuntimeError) as error:
+            if attempt == 2 or (isinstance(error, GitHubError) and error.stop_retrying):
+                print(f"::warning::Could not enable main2main auto-merge. {error}")
+                return
+            delay = max(2**attempt, error.retry_after) if isinstance(error, GitHubError) else 2**attempt
+            print(f"Retrying auto-merge in {delay}s. {error}")
+            time.sleep(delay)
+
+
 if __name__ == "__main__":
-    try:
-        enable_auto_merge()
-    except (OSError, RuntimeError, json.JSONDecodeError) as error:
-        print(f"::warning::Could not enable main2main auto-merge. {error}")
+    main()
