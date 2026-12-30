@@ -171,6 +171,20 @@ class UrmaPool:
     urma_resources: Any = None
 
 
+def _is_uva_available() -> bool:
+    # Newer vLLM Ascend revisions expose UVA availability from the worker patch
+    # module instead of the platform class. Read the class rather than the
+    # instance so vLLM's platform proxy does not warn about a missing attribute.
+    # TODO: Remove the platform-class lookup once all supported revisions use
+    # vllm_ascend.patch.worker.patch_uva.is_uva_available().
+    check = getattr(type(current_platform), "is_uva_available", None)
+    if check is not None:
+        return bool(check())
+    from vllm_ascend.patch.worker.patch_uva import is_uva_available
+
+    return is_uva_available()
+
+
 class MappedHostTensor:
     """Retain mapped CPU storage until explicit close.
 
@@ -200,7 +214,7 @@ class MappedHostTensor:
             # The arena releases the mapping during cleanup.
             self.device_ptr = memfabric_device_ptr
             return
-        if tensor.is_pinned() and current_platform.is_uva_available():
+        if tensor.is_pinned() and _is_uva_available():
             # pinned_mem_register:True makes torch_npu the registration owner.
             # Reuse its mapped view instead of registering the range again;
             # a second aclrtHostRegister fails with 507910 on affected drivers.

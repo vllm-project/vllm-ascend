@@ -64,6 +64,10 @@ from vllm_ascend.ops.triton import sfa_indexer_store
 from vllm_ascend.utils import vllm_version_is
 
 
+def _fake_platform(**attrs):
+    return type("_FakePlatform", (), {name: staticmethod(value) for name, value in attrs.items()})()
+
+
 @pytest.fixture(params=[False, True], ids=["standalone", "profiled"])
 def prepare_workspaces(request):
     from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
@@ -692,7 +696,7 @@ def test_mapped_host_tensor_reuses_pinned_uva_view(monkeypatch):
     monkeypatch.setattr(
         host_pool,
         "current_platform",
-        NS(is_uva_available=lambda: True, get_accelerator_view_from_cpu_tensor=accelerator_view),
+        _fake_platform(is_uva_available=lambda: True, get_accelerator_view_from_cpu_tensor=accelerator_view),
     )
     monkeypatch.setattr(
         host_pool.ctypes,
@@ -707,6 +711,32 @@ def test_mapped_host_tensor_reuses_pinned_uva_view(monkeypatch):
     mapping.close()
     assert mapping.closed
     assert mapping._device_view is None
+
+
+def test_mapped_host_tensor_uses_worker_uva_helper_when_platform_moves_it(monkeypatch):
+    backing = torch.arange(128, dtype=torch.uint8)
+    mapped = NS(data_ptr=lambda: 8192)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        host_pool,
+        "current_platform",
+        _fake_platform(get_accelerator_view_from_cpu_tensor=lambda tensor: mapped),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.patch.worker.patch_uva",
+        NS(is_uva_available=lambda: True),
+    )
+    monkeypatch.setattr(
+        host_pool.ctypes,
+        "CDLL",
+        lambda name: pytest.fail("UVA mapping must not register the pinned range again"),
+    )
+
+    mapping = host_pool.MappedHostTensor(backing)
+    assert mapping.device_ptr == 8192
+    mapping.close()
 
 
 def test_mapped_host_tensor_keeps_acl_registration_without_uva(monkeypatch):
@@ -733,7 +763,7 @@ def test_mapped_host_tensor_keeps_acl_registration_without_uva(monkeypatch):
     )
     monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
     monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
-    monkeypatch.setattr(host_pool, "current_platform", NS(is_uva_available=lambda: False))
+    monkeypatch.setattr(host_pool, "current_platform", _fake_platform(is_uva_available=lambda: False))
     monkeypatch.setattr(host_pool.ctypes, "CDLL", lambda name: lib)
 
     mapping = host_pool.MappedHostTensor(backing)
@@ -750,7 +780,7 @@ def test_mapped_host_tensor_rejects_missing_uva_view(monkeypatch):
     monkeypatch.setattr(
         host_pool,
         "current_platform",
-        NS(is_uva_available=lambda: True, get_accelerator_view_from_cpu_tensor=lambda tensor: None),
+        _fake_platform(is_uva_available=lambda: True, get_accelerator_view_from_cpu_tensor=lambda tensor: None),
     )
     with pytest.raises(RuntimeError, match="null device view"):
         host_pool.MappedHostTensor(torch.arange(128, dtype=torch.uint8))
@@ -762,7 +792,7 @@ def test_mapped_host_tensor_rejects_null_uva_pointer(monkeypatch):
     monkeypatch.setattr(
         host_pool,
         "current_platform",
-        NS(
+        _fake_platform(
             is_uva_available=lambda: True,
             get_accelerator_view_from_cpu_tensor=lambda tensor: NS(data_ptr=lambda: 0),
         ),
