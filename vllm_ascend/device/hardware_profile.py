@@ -93,8 +93,6 @@ class HardwareCapability(Enum):
     # QFA INT8 paged attention (quant_flash_attn, quant_mode=12): the fused
     # INT8 GQA operator only ships kernels for the A2/A3 arches.
     QFA_INT8_PAGED_ATTENTION = auto()
-    # Allow INT8 QFA to write directly into the caller's BF16 output buffer.
-    QFA_INT8_DIRECT_OUTPUT = auto()
     # Build CPU-affinity pools from the cluster-aware CPU topology.
     CLUSTER_CPU_TOPOLOGY = auto()
     # Legacy implementation selector: install the 310P-specific operator overrides.
@@ -573,7 +571,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
                 HardwareCapability.NPU_TOP_K_TOP_P,
                 HardwareCapability.QFA_INT8_PAGED_ATTENTION,
-                HardwareCapability.QFA_INT8_DIRECT_OUTPUT,
             },
         ),
         AscendDeviceType._310P: HardwareProfile(
