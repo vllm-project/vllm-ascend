@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -116,3 +117,35 @@ def test_dp_pcp_split_table_round_trip_preserves_query_and_head_order(runtime, m
         expected = ids[:, 0, 0].view(-1, 1, 1) * 100 + torch.arange(8).view(1, 8, 1)
         torch.testing.assert_close(output, expected)
         assert parallel.gather_engram_hashes(ids, dp_shared_memory=True) is ids
+
+
+@pytest.mark.parametrize("shape", [(0, 2, 24), (1, 24), (95, 2, 24), (96, 24)])
+def test_gather_pads_only_token_axis_for_strided_hashes(runtime, monkeypatch, shape):
+    hashes = torch.arange(2 * torch.Size(shape).numel(), dtype=torch.int32).view(*shape[:-1], shape[-1] * 2)
+    hashes = hashes[..., ::2]
+    original = hashes.clone()
+    expected = hashes.new_full((96, *shape[1:]), parallel.DEAD_ID)
+    expected[: shape[0]] = original
+
+    def all_gather(local, dim):
+        assert dim == 0
+        if shape[0] == 96:
+            assert local is hashes
+        else:
+            assert local.is_contiguous()
+        torch.testing.assert_close(local, expected)
+        return local
+
+    group = parallel.get_engram_dp_group()
+    monkeypatch.setattr(group, "all_gather", all_gather, raising=False)
+    for capturing in (False, True):
+        npu = SimpleNamespace(is_current_stream_capturing=Mock(return_value=capturing))
+        pad = Mock(wraps=parallel.F.pad)
+        with monkeypatch.context() as patches:
+            patches.setattr(torch.Tensor, "device", SimpleNamespace(type="npu"))
+            patches.setattr(torch, "npu", npu, raising=False)
+            patches.setattr(parallel.F, "pad", pad)
+            gathered = parallel.gather_engram_hashes(hashes)
+        assert pad.called == (not capturing and shape[0] < 96)
+        torch.testing.assert_close(gathered, expected)
+    torch.testing.assert_close(hashes, original)
