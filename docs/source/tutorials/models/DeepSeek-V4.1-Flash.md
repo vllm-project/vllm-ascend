@@ -542,21 +542,24 @@ recommended production value: it was used only as an aggressive test setting
 that still trims 512- and 1024-token graphs. On the tested A2 and A3
 configurations:
 
-| Maximum outer prefill graph width | Recommended threshold | A2/A3 measurement evidence |
-| --- | --- | --- |
-| 512 | Keep the default `768` | A 512-token graph breaks at `160`; multi-request cases measured about 12% slower (2×256; 4×128 about 15% slower) and single-request cases varied from flat to about 20% slower. `768` keeps it whole. |
-| 768 or 1024 | Set to `1280` | Breaking a 768-token graph measured about 6-10% slower in single-request cases, with mixed small changes in four-request cases; a 1024-token graph measured flat to about 4% slower. `1280` keeps both whole. |
-| 1280 | Set to `1280` only when the deployment is single-request/long-prompt heavy; otherwise start at `1536` | Breaking 1280-token graphs reduced single-request latency by about 5-17%, but four-request latency by only about 2-9% with overlapping repeat ranges. The median latency reduction is real but not uniformly robust. |
-| 1536 | Set to `1536` | Breaking a 1536-token graph reduced median latency by about 14-24% in both single- and four-request cases. This is the most robust tuning starting point in the tested A2 768-1536 range, not a globally optimal value from a complete threshold sweep. |
-| 1792 or 2048 | Set to `1536` | Breaking 1792- and 2048-token graphs reduced median latency by about 17-30%. `1536` also preserves the measured 2048-token latency reduction on the default power-of-two capture list. |
-| 3072 or 4096 | Start with `1536`, then tune on target hardware | Breaking 3072- and 4096-token graphs reduced median latency by about 28-40%. No threshold sweep above 2048 was run, so this is an initial value, not a proven optimum. |
-| A3 (single-node TP=8/EP=8; eight Ascend910_9392 logical devices, one chip per physical card) | Start at `768` for single-request/long-prompt; start at `1024` for multi-request | A3: 512 multi-request still regressed; 768 single-request improved by about 15% while multi-request was about 2.5% slower with overlapping ranges; 1024 and wider improved. The default `768` is not regression-free for every workload. |
-| A5 / 950DT&950PR | Measure on target hardware | No A5 validation data. |
+| Hardware | Maximum outer prefill graph width | Recommended threshold | Measurement evidence |
+| --- | --- | --- | --- |
+| A2 | 512 | Keep the default `768` | A2: a 512-token graph breaks at `160`; multi-request cases measured about 12% slower (2×256; 4×128 about 15% slower) and single-request cases varied from flat to about 20% slower. `768` keeps it whole. |
+| A2 | 768 or 1024 | Set to `1280` | A2: breaking a 768-token graph measured about 6-10% slower in single-request cases, with mixed small changes in four-request cases; a 1024-token graph measured flat to about 4% slower. `1280` keeps both whole. |
+| A2 | 1280 | Set to `1280` only when the deployment is single-request/long-prompt heavy; otherwise start at `1536` | A2: breaking 1280-token graphs reduced single-request latency by about 5-17%, but four-request latency by only about 2-9% with overlapping repeat ranges. The median latency reduction is real but not uniformly robust. |
+| A2 | 1536 | Set to `1536` | A2: breaking a 1536-token graph reduced median latency by about 14-24% in both single- and four-request cases. This is the most robust tuning starting point in the tested A2 768-1536 range, not a globally optimal value from a complete threshold sweep. |
+| A2 | 1792 or 2048 | Set to `1536` | A2: breaking 1792- and 2048-token graphs reduced median latency by about 17-30%. `1536` also preserves the measured 2048-token latency reduction on the default power-of-two capture list. |
+| A2 | 3072 or 4096 | Start with `1536`, then tune on target hardware | A2: breaking 3072- and 4096-token graphs reduced median latency by about 28-40%. No threshold sweep above 2048 was run, so this is an initial value, not a proven optimum. |
+| A3 | 512 | Keep the default `768` | A3: 512 multi-request still regressed (2×256 about 4% slower; 4×128 about 13% slower). `768` keeps it whole. |
+| A3 | 768 or wider | Start at `768` for single-request/long-prompt-heavy workloads; start at `1024` for multi-request-heavy workloads | A3: 768 single-request improved by about 15% while multi-request was about 2.5% slower with overlapping ranges; 1024 and wider improved. The default `768` is not regression-free for every workload. For a maximum outer width of 768, `1024` leaves that graph whole and is an intentional conservative choice for multi-request workloads. |
+| A5 | — | Measure on target hardware | No A5 validation data. |
 
 A3 measurements used `HCCL_BUFFSIZE=4096` for the tested configuration; this is
 specific to that test setup, not a general A3 requirement. A3 also used a
 different W4A8 checkpoint revision from A2, so compare within each validation
-dataset rather than treating absolute values as hardware-only differences.
+dataset rather than treating absolute values as hardware-only differences. The
+A3 recommendations apply only to the tested deployment, not all A3
+configurations.
 
 Add the threshold to the existing `--compilation-config` JSON, for example:
 
@@ -576,7 +579,10 @@ measured 1536-token latency reduction if that capture size is configured.
 Whether a larger threshold is better on an even wider capture needs
 target-hardware tuning. On A3, start at `768` for single-request/long-prompt-
 heavy workloads and `1024` for multi-request-heavy workloads; the default
-remains `768`, but it is not regression-free for every workload.
+remains `768`, but it is not regression-free for every workload. `1024` is a
+more robust starting point for the tested single- and multi-request shapes, not
+a no-regression guarantee for all workloads. These recommendations are tuning
+starting points, not a global optimum from a complete threshold sweep.
 
 Batches that cannot be trimmed (for example `prompt_logprobs` requests that keep
 every row) still break out of the graph when above the threshold, but can fall
