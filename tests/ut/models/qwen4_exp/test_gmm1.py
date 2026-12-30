@@ -26,11 +26,18 @@ def _make_moe_layer(use_expert_weight_list: bool = False, wrapped: bool = True):
     return layer, method
 
 
-def _setup_mocks(monkeypatch, *, fusion: bool = True, cann_available: bool = True):
+def _setup_mocks(
+    monkeypatch,
+    *,
+    fusion: bool = True,
+    cann_available: bool = True,
+    npu_format: int = w4a8.ACL_FORMAT_FRACTAL_NZ_C0_16,
+):
     ops = Mock(**{"is_cann_weight_nz_v2_available.return_value": cann_available})
     fusion_fn = Mock(return_value=fusion)
     for target, attr, val in (
         (torch.ops, "_C_ascend", ops),
+        (gmm1.torch_npu, "get_npu_format", Mock(return_value=npu_format)),
         (gmm1, "enable_fusion_gmmswigluquant", fusion_fn),
         (w4a8, "enable_fusion_gmmswigluquant", fusion_fn),
         (w4a8.torch_npu, "npu_grouped_matmul", ops.npu_grouped_matmul),
@@ -63,18 +70,19 @@ def test_binding_idempotency_reset_and_mtp_isolation(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "group_list_type,raw_counts,expected_counts,swiglu_limit,expect_cann",
+    "group_list_type,raw_counts,expected_counts,swiglu_limit,npu_format,expect_cann",
     [
-        (1, [0, 0], [0, 0], 0.0, True),
-        (0, [1, 3], [1, 2], 0.0, True),
-        (1, [1, 2], [1, 2], 0.0, True),
-        (1, [1, 2], [1, 2], 7.0, False),
+        (1, [0, 0], [0, 0], 0.0, w4a8.ACL_FORMAT_FRACTAL_NZ_C0_16, True),
+        (0, [1, 3], [1, 2], 0.0, w4a8.ACL_FORMAT_FRACTAL_NZ_C0_16, True),
+        (1, [1, 2], [1, 2], 0.0, w4a8.ACL_FORMAT_FRACTAL_NZ_C0_16, True),
+        (1, [1, 2], [1, 2], 7.0, w4a8.ACL_FORMAT_FRACTAL_NZ_C0_16, False),
+        (1, [1, 2], [1, 2], 0.0, 2, False),
     ],
 )
 def test_apply_moe_mlp_dispatch_and_fallback(
-    monkeypatch, group_list_type, raw_counts, expected_counts, swiglu_limit, expect_cann
+    monkeypatch, group_list_type, raw_counts, expected_counts, swiglu_limit, npu_format, expect_cann
 ):
-    ops, _ = _setup_mocks(monkeypatch)
+    ops, _ = _setup_mocks(monkeypatch, npu_format=npu_format)
     layer, method = _make_moe_layer()
     assert gmm1.refresh_cann_weight_nz_gmm1_bindings(torch.nn.ModuleList([layer])) == 1
 

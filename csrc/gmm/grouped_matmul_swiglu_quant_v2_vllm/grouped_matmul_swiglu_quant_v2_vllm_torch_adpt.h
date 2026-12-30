@@ -18,6 +18,8 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
+#include <dlfcn.h>
 #include <tuple>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 #include "../../aclnn_torch_adapter/op_api_common.h"
@@ -54,9 +56,15 @@ inline aclTensorList *ConvertType(const SingleTensorAclList &spec) {
 }
 
 inline bool is_cann_weight_nz_v2_available() {
-    static const bool is_available =
-        GetOpApiFuncAddr("aclnnGroupedMatmulSwigluQuantWeightNzV2GetWorkspaceSize") != nullptr &&
-        GetOpApiFuncAddr("aclnnGroupedMatmulSwigluQuantWeightNzV2") != nullptr;
+    static const bool is_available = []() noexcept {
+        void *ws = GetOpApiFuncAddr("aclnnGroupedMatmulSwigluQuantWeightNzV2GetWorkspaceSize");
+        void *ex = GetOpApiFuncAddr("aclnnGroupedMatmulSwigluQuantWeightNzV2");
+        Dl_info wi{};
+        Dl_info ei{};
+        return ws && ex && dladdr(ws, &wi) && dladdr(ex, &ei) && wi.dli_fbase && wi.dli_fbase == ei.dli_fbase &&
+               wi.dli_fname && !std::strstr(wi.dli_fname, "/custom_transformer/") &&
+               !std::strstr(wi.dli_fname, "libcust_opapi.so");
+    }();
     return is_available;
 }
 
@@ -77,6 +85,8 @@ inline std::tuple<at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_weight_nz_
     if (m == 0) {
         return std::make_tuple(output, output_scale);
     }
+    const auto w_fmt = static_cast<int64_t>(NPUBridge::GetNpuStorageImplDesc(weight[0]).npu_format_);
+    TORCH_CHECK(w_fmt == ACL_FORMAT_FRACTAL_NZ || w_fmt == 50, "weight[0] must use FRACTAL_NZ storage");
     SingleTensorAclList weight_spec{&weight[0], ACL_INT32, ACL_FORMAT_FRACTAL_NZ, {e, n / 64, k / 16, 16, 8}, 5};
     SingleTensorAclList weight_scale_spec{
         &weight_scale[0], ACL_UINT64, ACL_FORMAT_ND,
