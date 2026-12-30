@@ -243,6 +243,8 @@ class HardwareCapability(Enum):
     GMM1_SITU_QUANT_MSD = auto()
     # Enable the custom QSFA route for GLM DSA packed INT8 attention.
     GLM_DSA_PACKED_INT8_QSFA = auto()
+    # Enable the Qwen4Exp HC prefill kernels in Triton.
+    QWEN4EXP_HC_PREFILL = auto()
 
 
 class WeightFormat(Enum):
@@ -388,6 +390,11 @@ class HardwareProfile:
     # First row count where the integrated Qwen4Exp HC gate-mix wrapper is
     # faster than the one-row kernel on this hardware family.
     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
+    # Minimum row thresholds and projection tile (M, N, K) for HC prefill.
+    qwen4exp_hc_prefill_combine_min_rows: int = 2048
+    qwen4exp_hc_prefill_mix_min_rows: int = 3072
+    qwen4exp_hc_prefill_tile: tuple[int, int, int] = (32, 64, 128)
+    qwen4exp_hc_recompute_norm: bool = False
     # Empirical row threshold for passing tuning_config=[0, 0, -1] to W4A8 MoE
     # GMM2, lifting CANN's extra-workspace cap at the cost of higher activation memory.
     w4a8_gmm2_tuning_min_rows: int | None = None
@@ -471,6 +478,7 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.MC2_FULLMESH_V2_COMM,
     HardwareCapability.MM_REDUCE_SCATTER_BF16,
     HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
+    HardwareCapability.QWEN4EXP_HC_PREFILL,
     HardwareCapability.RMS_NORM_CAST,
 }
 _DEFAULT_WORKER_CLS = "vllm_ascend.worker.worker.NPUWorker"
@@ -501,6 +509,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
                 HardwareCapability.MM_REDUCE_SCATTER_BF16,
                 HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
+                HardwareCapability.QWEN4EXP_HC_PREFILL,
                 HardwareCapability.RMS_NORM_CAST,
                 HardwareCapability.NPU_TOP_K_TOP_P,
                 HardwareCapability.QFA_INT8_PAGED_ATTENTION,
@@ -516,6 +525,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         ),
         AscendDeviceType.A3: HardwareProfile(
             _device_type=AscendDeviceType.A3,
+            qwen4exp_hc_prefill_mix_min_rows=2816,
+            qwen4exp_hc_prefill_tile=(64, 128, 256),
             flash_attn_npu_3_models=frozenset(
                 {
                     FlashAttentionNpu3Model.MINIMAX,
@@ -582,6 +593,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             # once CANN supports Step5 and the integration is validated.
             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.STEP5}),
             qwen4exp_hc_gate_mix_row_block_min_rows=1024,
+            qwen4exp_hc_prefill_tile=(64, 128, 256),
+            qwen4exp_hc_recompute_norm=True,
             dcp_head_scatter_mode=DCP_HEAD_SCATTER_MULTI_ROW,
             requires_2d_nz_linear_input=True,
             minimax_m3_gbsa_bf16_softmax_precision=1,
@@ -641,6 +654,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.MOE_GATING_TOP_K_HASH_VISION,
                     HardwareCapability.NPUGRAPH_EX,
                     HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
+                    HardwareCapability.QWEN4EXP_HC_PREFILL,
                     HardwareCapability.RUNTIME_CUSTOM_OPS,
                     HardwareCapability.STANDARD_MAMBA_PATCH,
                     HardwareCapability.STANDARD_WORKER_PATCHES,

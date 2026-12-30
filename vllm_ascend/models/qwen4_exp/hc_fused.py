@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Ascend TextGatedResidual integration for Qwen4Exp HyperConnections.
 
-Keep checkpoint names and layouts inherited from upstream. The matching CANN
-package provides the stock path. The A3 candidate uses private prepacked NZ
-weights, and both Ascend paths produce final injection weights.
+Keep checkpoint names and layouts inherited from upstream. The CANN and
+Triton paths exchange final injection weights. If TextGatedResidual is
+unavailable, delegate the whole operation to upstream, which uses logits.
 """
 
 from functools import lru_cache
@@ -27,10 +27,12 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     _hc_down_silu_inject,
     _hc_gate_mix,
     _hc_silu,
+    _textgr_mix,
     combine_final,
     grouped_gemma_rmsnorm,
     hc_gate_mix,
     hc_silu,
+    try_hc_combine_mix,
 )
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
@@ -51,9 +53,7 @@ def _in_aclgraph_capture_or_warmup() -> bool:
     return bool(callable(is_capturing) and is_capturing())
 
 
-# Keep the graph-only decomposition within the established Decode/MTP tuning
-# range. Larger Prefill batches use the stock TextGatedResidual implementation;
-# this is a rollout/performance boundary, not a kernel shape restriction.
+# Keep the graph-only decomposition within the measured decode/MTP range.
 _HC_DECOMPOSED_MAX_ROWS = 256
 # Two-stream segmented normalization amortizes its setup at medium row counts.
 # Retain the conservative cross-device dispatch point; A3-only calibration is
@@ -107,9 +107,7 @@ class AscendTextGatedResidual(GatedResidual):
     """Preserve the upstream checkpoint and prepare both Ascend weight layouts."""
 
     _textgr_gamma: torch.Tensor | None
-    _textgr_down: torch.Tensor | None
     _textgr_up: torch.Tensor | None
-    _textgr_gate: torch.Tensor | None
     _textgr_nz_down: torch.Tensor | None
     _textgr_nz_up: torch.Tensor | None
 
@@ -128,9 +126,7 @@ class AscendTextGatedResidual(GatedResidual):
             self.input_mix_weight_up.skip_weight_nz_conversion = True
         # Weight views and derived layouts must not be backed up as buffers
         # during level-2 sleep; prepare_textgr_weights refreshes them on reload.
-        self._textgr_down = None
         self._textgr_up = None
-        self._textgr_gate = None
         self._textgr_nz_down = None
         self._textgr_nz_up = None
 
@@ -158,13 +154,8 @@ class AscendTextGatedResidual(GatedResidual):
 
         gamma = self.hc_norm.weight.detach().to(dtype=torch.float32, copy=True).contiguous()
         refill_derived(self, "_textgr_gamma", gamma)
-        if self.use_combine:
-            merged = self.input_mix_weight_down_block_inject.weight.detach()
-            self._textgr_down = merged[: self.config.hc_lowrank].contiguous()
-            self._textgr_gate = merged[self.config.hc_lowrank : self.config.hc_lowrank + self.hc_count].contiguous()
-        else:
-            self._textgr_down = self.input_mix_weight_down.weight.detach().contiguous()
-            self._textgr_gate = None
+        # Keep the up view for NZ preparation. The CANN and prefill paths
+        # read live parameters so they never retain stale down/gate slices.
         self._textgr_up = self.input_mix_weight_up.weight.detach().contiguous()
 
     def _merged_textgr_down(self) -> torch.Tensor:
@@ -280,34 +271,31 @@ class AscendTextGatedResidual(GatedResidual):
         if self._can_mix_textgr_nz(hidden_states):
             return self.mix_textgr_decomposed(hidden_states, use_nz=True, fuse_down_activation=True)
         down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
-        if self.use_combine:
-            merged = down.weight.detach()
-            w_down = merged[: self.config.hc_lowrank]
-            w_gate = merged[self.config.hc_lowrank : self.config.hc_lowrank + self.hc_count]
-        else:
-            w_down = down.weight.detach()
-            w_gate = None
-        outputs = torch.ops.cann_ops_transformer.text_gated_residual(
-            hidden_states.unsqueeze(0),
-            w_down,
-            self.input_mix_weight_up.weight.detach(),
-            w_gate=w_gate,
-            channels=self.hc_count,
-            gamma=self._textgr_gamma,
+        return _textgr_mix(
+            hidden_states,
+            self._textgr_gamma,
+            down.weight,
+            self.input_mix_weight_up.weight,
+            hc_count=self.hc_count,
+            rank=self.config.hc_lowrank,
             eps=self.config.rms_norm_eps,
-            need_backward=False,
+            use_combine=self.use_combine,
         )
-        mixed = outputs[0]
-        injection = outputs[1].squeeze(0) if self.use_combine else None
-        return hidden_states, mixed.squeeze(0), injection
 
-    def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
+    def combine_and_mix(
+        self,
+        hidden_states: torch.Tensor,
+        prev_block_output: torch.Tensor,
+        prev_injection: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         if not getattr(self, "_textgr_enabled", True):
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
         # Fused norm consumes a full row of block output for every residual row.
         # Graph padding can leave fewer live block rows; combine_final handles
         # that case with masked loads, followed by the existing mix path.
-        if self._can_mix_textgr_nz(hidden_states) and prev_block_output.shape[0] == hidden_states.shape[0]:
+        if self._can_mix_textgr_nz(hidden_states):
+            if prev_block_output.shape[0] != hidden_states.shape[0]:
+                return self.mix(self.combine(hidden_states, prev_block_output, prev_injection))
             combine_args = (
                 hidden_states,
                 prev_block_output,
@@ -321,6 +309,18 @@ class AscendTextGatedResidual(GatedResidual):
             else:
                 combined, normalized = _hc_combine_final_norm(*combine_args)
             return self.mix_textgr_decomposed(combined, use_nz=True, normalized=normalized, fuse_down_activation=True)
+        if self.use_combine:
+            outputs = try_hc_combine_mix(
+                hidden_states,
+                prev_block_output,
+                prev_injection,
+                self._textgr_gamma,
+                self.input_mix_weight_down_block_inject.weight,
+                self.input_mix_weight_up.weight,
+                self.config.rms_norm_eps,
+            )
+            if outputs is not None:
+                return outputs
         hidden_states = self.combine(hidden_states, prev_block_output, prev_injection)
         return self.mix(hidden_states)
 

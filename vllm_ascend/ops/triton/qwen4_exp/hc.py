@@ -13,12 +13,14 @@ from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.triton.qwen4_exp import hc_prefill
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, is_internal_npu_format
 
 _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
 
@@ -655,6 +657,101 @@ _HC_ROWPAIR_MAX_CHANNELS = 8
 _HC_ROWPAIR_MAX_GROUP_DIM = 4096
 
 
+def _hc_dense_input(tensor: torch.Tensor) -> torch.Tensor:
+    # An NZ tensor can report contiguous logical strides. Triton reads physical rows.
+    if not is_internal_npu_format(tensor):
+        return tensor
+    import torch_npu
+
+    return torch_npu.npu_format_cast(tensor, ACL_FORMAT_FRACTAL_ND)
+
+
+def _hc_prefill_supported() -> bool:
+    return HAS_TRITON and get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_HC_PREFILL)
+
+
+def _can_prepare_hc_prefill_mix(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor,
+    gamma: torch.Tensor,
+    down: torch.Tensor,
+    up: torch.Tensor,
+) -> bool:
+    """Validate static dtypes, device placement, ND weight storage, and column geometry."""
+    if gamma.ndim != 1 or any(t.ndim != 2 for t in (residual, block_output, injection, down, up)):
+        return False
+    if gamma.dtype != torch.float32 or any(
+        t.dtype != torch.bfloat16 for t in (residual, block_output, injection, down, up)
+    ):
+        return False
+    if any(t.device != residual.device for t in (block_output, injection, down, up, gamma)):
+        return False
+    if any(not t.is_contiguous() or t.storage_offset() != 0 or is_internal_npu_format(t) for t in (down, up, gamma)):
+        return False
+    return hc_prefill.supports_mix_columns(
+        residual.shape[1],
+        block_output.shape[1],
+        injection.shape[1],
+        gamma.shape[0],
+        (down.shape[0], down.shape[1]),
+        (up.shape[0], up.shape[1]),
+    )
+
+
+def try_hc_combine_mix(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor | None,
+    gamma: torch.Tensor | None,
+    down: torch.Tensor,
+    up: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Check static model inputs, leaving concrete row counts and formats to runtime."""
+    if injection is None or gamma is None or residual.device.type != "npu" or not _hc_prefill_supported():
+        return None
+    if torch.compiler.is_compiling():
+        if not _can_prepare_hc_prefill_mix(residual, block_output, injection, gamma, down, up):
+            return None
+        return torch.ops.vllm.qwen4_exp_ascend_hc_combine_mix(
+            residual, block_output, injection, gamma, down, up, float(eps)
+        )
+    return _try_hc_prefill(residual, block_output, injection, gamma, down, up, float(eps))
+
+
+def _try_hc_prefill(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor,
+    gamma: torch.Tensor,
+    down: torch.Tensor,
+    up: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    if residual.ndim != 2 or not hc_prefill.supports_mix_rows(residual.shape[0], residual.shape[1]):
+        return None
+    rows = residual.shape[0]
+    if (
+        block_output.ndim != 2
+        or injection.ndim != 2
+        or block_output.shape[0] != rows
+        or injection.shape[0] != rows
+        or not _can_prepare_hc_prefill_mix(residual, block_output, injection, gamma, down, up)
+        or any(not t.is_contiguous() or t.storage_offset() != 0 for t in (residual, block_output, injection))
+    ):
+        return None
+    return hc_prefill._launch_mix(
+        _hc_dense_input(residual),
+        _hc_dense_input(block_output),
+        _hc_dense_input(injection),
+        gamma,
+        down,
+        up,
+        eps,
+    )
+
+
 def _hc_combine_final(
     residual: torch.Tensor,
     block_output: torch.Tensor,
@@ -665,6 +762,20 @@ def _hc_combine_final(
     if block_output.device != residual.device or (injection is not None and injection.device != residual.device):
         raise ValueError("HC combine inputs must be on the same NPU device")
     rows, group_dim, block_rows = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
+    # All three kernels read logical rows through raw pointers; cast NZ activations to ND first.
+    residual = _hc_dense_input(residual)
+    block_output = _hc_dense_input(block_output)
+    if injection is not None:
+        injection = _hc_dense_input(injection)
+    if (
+        block_rows == rows
+        and injection is not None
+        and _hc_prefill_supported()
+        and hc_prefill.supports_combine_shape(rows, hc_count, group_dim)
+        and residual.dtype == block_output.dtype == injection.dtype == torch.bfloat16
+        and all(t.is_contiguous() and t.storage_offset() == 0 for t in (residual, block_output, injection))
+    ):
+        return hc_prefill._launch_combine(residual, block_output, injection)
     if (
         _textgr_decomposed_nz_supported()
         and rows >= _HC_ROWPAIR_MIN_ROWS
@@ -738,7 +849,93 @@ def combine_final(
     return torch.ops.vllm.qwen4_exp_ascend_hc_combine_final(residual, block_output, injection, hc_count)
 
 
-_HC_INJECTION_SIGMOID_SCALE = tl.constexpr(2.0)
+def _textgr_mix(
+    hidden_states: torch.Tensor,
+    gamma: torch.Tensor,
+    down: torch.Tensor,
+    up: torch.Tensor,
+    *,
+    hc_count: int,
+    rank: int,
+    eps: float,
+    use_combine: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Use live projection weights for both the eager and compiled CANN fallback."""
+    merged = down.detach()
+    w_gate = merged[rank : rank + hc_count] if use_combine else None
+    outputs = torch.ops.cann_ops_transformer.text_gated_residual(
+        hidden_states.unsqueeze(0),
+        merged[:rank] if use_combine else merged,
+        up.detach(),
+        w_gate=w_gate,
+        channels=hc_count,
+        gamma=gamma,
+        eps=eps,
+        need_backward=False,
+    )
+    return hidden_states, outputs[0].squeeze(0), outputs[1].squeeze(0) if use_combine else None
+
+
+def _hc_combine_mix(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor,
+    gamma: torch.Tensor,
+    down: torch.Tensor,
+    up: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Dispatch at runtime so one traced graph can serve short, mixed, and padded batches."""
+    if _hc_prefill_supported():
+        result = _try_hc_prefill(residual, block_output, injection, gamma, down, up, eps)
+        if result is not None:
+            return result
+    streams = injection.shape[1]
+    rank = up.shape[1]
+    combined = _hc_combine_final(residual, block_output, injection, streams)
+    _, mixed, next_injection = _textgr_mix(
+        combined,
+        gamma,
+        down,
+        up,
+        hc_count=streams,
+        rank=rank,
+        eps=eps,
+        use_combine=True,
+    )
+    assert next_injection is not None
+    return combined, mixed, next_injection
+
+
+def _hc_combine_mix_fake(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor,
+    gamma: torch.Tensor,
+    down: torch.Tensor,
+    up: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    del gamma, down, up, eps
+    # Graph padding can leave fewer live block rows than residual rows.
+    rows = residual.shape[0]
+    return (
+        residual.new_empty(residual.shape),
+        residual.new_empty((rows, block_output.shape[1])),
+        residual.new_empty((rows, injection.shape[1])),
+    )
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_ascend_hc_combine_mix",
+    op_func=_hc_combine_mix,
+    fake_impl=_hc_combine_mix_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
+
+
+_HC_INJECTION_SIGMOID_SCALE = tl.constexpr(hc_prefill.INJECTION_SIGMOID_SCALE)
 _HC_COMBINE_NORM_ROW_WISE_MIN_ROWS = 512
 
 
@@ -1318,6 +1515,7 @@ __all__ = [
     "grouped_gemma_rmsnorm",
     "hc_combine",
     "combine_final",
+    "try_hc_combine_mix",
     "hc_combine_norm",
     "hc_gate_mix",
     "hc_silu",
