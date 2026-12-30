@@ -1226,9 +1226,12 @@
 #      `vllm.transformers_utils.model_arch_config_convertor`,
 #      `vllm.model_executor.models.config`
 #    Why:
-#       The pinned vLLM revision does not register GLM Loop checkpoint configs.
+#       v0.36.0 lacks GLM Loop registration. On main, the upstream MTP
+#       converter maps MXFP8 blocks of shape [1, 32] to FP8 for DeepGEMM,
+#       which disagrees with the Ascend target's MXFP8 quantization.
 #    How:
 #       Register config types, MLA architecture metadata and model validation.
+#       Use the Ascend converter for both target and draft to preserve MXFP8.
 #       For glm_loop_mtp, report the predictor count as the draft depth while
 #       keeping the physical layer count for checkpoint loading.
 #    Related PR:
@@ -1238,7 +1241,7 @@
 #       provide it and the Ascend attention, cache and quantization hooks are preserved.
 #       Remove the glm_loop_mtp registration and Glm54MTPArchitecture when
 #       vLLM recognizes the draft's MLA layout and reports num_nextn_predict_layers
-#       as its depth on all supported versions.
+#       as its depth and preserves MXFP8 on all supported versions.
 #
 # ** File: worker/patch_dummy_weight.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

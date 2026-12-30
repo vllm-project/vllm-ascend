@@ -36,7 +36,11 @@ CHECKPOINT_LAYERS = ("model.layers.78", "model.language_model.layers.78", "langu
 
 @pytest.mark.parametrize("multimodal", [False, True])
 def test_mtp_uses_physical_layers_before_and_after_target_expansion(multimodal):
-    quant = {"quant_method": "mxfp8", "modules_to_not_convert": ["model.language_model.layers.78.eh_proj"]}
+    quant = {
+        "quant_method": "mxfp8",
+        "weight_block_size": [1, 32],
+        "modules_to_not_convert": ["model.language_model.layers.78.eh_proj"],
+    }
     config = GlmLoopConfig()
     text = config.text_config
     target = config if multimodal else text
@@ -54,6 +58,7 @@ def test_mtp_uses_physical_layers_before_and_after_target_expansion(multimodal):
         assert draft.quantization_config["modules_to_not_convert"] == ["model.layers.78.eh_proj"]
         arch = MODEL_ARCH_CONFIG_CONVERTORS[draft.model_type](draft, draft)
         assert arch.is_deepseek_mla() and arch.get_num_hidden_layers() == draft.n_predict == 1
+        assert arch.get_quantization_config()["quant_method"] == "mxfp8"
 
     assert text.model_type == "glm_loop_text"
     assert text.num_hidden_layers == 106

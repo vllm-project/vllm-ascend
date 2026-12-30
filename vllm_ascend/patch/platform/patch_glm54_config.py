@@ -21,6 +21,6 @@ for config in (GlmLoopConfig, GlmLoopTextConfig, GlmLoopVisionConfig):
     _CONFIG_REGISTRY[config.model_type] = config
 for model_type in GLM54_TARGET_TYPES:
     MODEL_ARCH_CONFIG_CONVERTORS[model_type] = Glm54Architecture
-MODEL_ARCH_CONFIG_CONVERTORS.setdefault(GLM54_MTP_TYPE, Glm54MTPArchitecture)
+MODEL_ARCH_CONFIG_CONVERTORS[GLM54_MTP_TYPE] = Glm54MTPArchitecture
 for architecture in ("GlmLoopForCausalLM", "GlmLoopForConditionalGeneration"):
     MODELS_CONFIG_MAP[architecture] = Glm54ModelConfig
