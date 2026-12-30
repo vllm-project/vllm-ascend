@@ -106,13 +106,11 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, vllm_config:
         runtime = cache.runtime
         group = runtime.index_group
         if runtime is group.leader:
-            # Re-profiling may disable FULL graphs or switch the workspace manager.
-            # Restore the SyncLaunch producer in case an earlier fallback switched copy_stream.
+            # Restore the producer and discard the previous bank before re-profiling.
             producer = getattr(group, "_ascend_urma_producer_stream", None)
             if producer is not None:
                 group.copy_stream = producer
             group._ascend_urma_bank = None
-            group._ascend_urma_profiled = False
             leaders.append(cache)
             if getattr(group.leader, "_ascend_c8_cache", None) is not None and group.followers:
                 prefetch_groups.setdefault(runtime.device, []).append(group)

@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Own the shared Host lifetime without replacing Core worker methods."""
 
-from inspect import unwrap
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -137,7 +136,6 @@ def test_existing_private_allocator_does_not_replace_core_shared_allocator(monke
         ("pd_memfabric", 1, False, True),
         ("pd_memfabric", 2, True, True),
         ("pd_memfabric", 8, True, True),
-        ("pd_zero_groups", 1, False, True),
         ("pd_init_error", 1, False, True),
         ("ascendstore", 2, False, None),
         ("ascendstore", 2, False, True),
@@ -149,17 +147,15 @@ def test_core_pool_plan_selects_memfabric_allocator(
 ):
     import vllm.config as core_config
     import vllm.distributed as distributed
-    from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.hisparse import layout, runtime
     from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
     from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
-    from vllm_ascend.hisparse import urma_group
     from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager
     from vllm_ascend.platform import NPUPlatform
 
     use_private_memfabric = connector in ("ascendstore_memfabric", "standalone_memfabric") and not shared
-    pd_memfabric = connector in ("pd_memfabric", "pd_zero_groups", "pd_init_error")
+    pd_memfabric = connector in ("pd_memfabric", "pd_init_error")
     if connector in ("standalone", "standalone_memfabric"):
         config.kv_transfer_config.kv_connector = "HiSparseConnector"
         config.kv_transfer_config.kv_connector_extra_config = (
@@ -185,18 +181,6 @@ def test_core_pool_plan_selects_memfabric_allocator(
     config.parallel_config.tensor_parallel_size = config.parallel_config.world_size = tp_size
     config.model_config = NS(max_model_len=128, enforce_eager=False)
     config.attention_config = NS(hisparse_config=NS(auto_total_host_mem_gib=None))
-    if opt_in:
-        rt = NS()
-        bank = None if connector == "pd_zero_groups" else object()
-        rt.index_group = NS(leader=rt, _ascend_urma_profiled=True, _ascend_urma_bank=bank)
-        static_ctx = {"0": NS(hisparse_cache=NS(runtime=rt))}
-    else:
-        static_ctx = {}
-    config.compilation_config = NS(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY, static_forward_context=static_ctx)
-    # Even a fully capable host must not probe or allocate URMA unless requested.
-    monkeypatch.setattr(urma_group, "_validate_urma_prefetch", unwrap(urma_group._validate_urma_prefetch))
-    probe = Mock(return_value=None)
-    monkeypatch.setattr(urma_group, "_urma_runtime_error", probe)
     monkeypatch.setattr(core_config, "get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr(core_hisparse_backend, "current_platform", NPUPlatform)
     private_backend = core_hisparse_backend.get_hisparse_backend()
@@ -254,19 +238,16 @@ def test_core_pool_plan_selects_memfabric_allocator(
     )
     pool = runtime.HiSparseHostPool(config, cache_config)
     if shared and opt_in:
-        with pytest.raises(ValueError, match="TP=PP=PCP=DCP=1" if pd_memfabric else "TP-shared"):
+        with pytest.raises(ValueError, match="TP-shared"):
             pool.allocate(64)
         alloc_mock.assert_not_called()
         mte.assert_not_called()
         assert not owners and pool.backing is None and pool.registered is None
         return
-    if connector in ("pd_init_error", "pd_zero_groups"):
-        with pytest.raises(RuntimeError, match="missing SHARED DVA" if connector == "pd_init_error" else "URMA-ready"):
+    if connector == "pd_init_error":
+        with pytest.raises(RuntimeError, match="missing SHARED DVA"):
             pool.allocate(64)
-        if connector == "pd_init_error":
-            alloc_mock.assert_called_once_with(64)
-        else:
-            alloc_mock.assert_not_called()
+        alloc_mock.assert_called_once_with(64)
         mte.assert_not_called()
         assert not owners and pool.backing is None and pool.registered is None
         return
@@ -275,7 +256,6 @@ def test_core_pool_plan_selects_memfabric_allocator(
         alloc_mock.assert_called_once_with(64)
         mte.assert_not_called()
     else:
-        probe.assert_not_called()
         alloc_mock.assert_not_called()
     if shared or pd_memfabric:
         manager = AscendHiSparseOffloadManager.from_host_pool(pool)

@@ -13,7 +13,10 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.workspace import WorkspaceManager
 
+from vllm_ascend.feature_validation import _validate_hisparse_config, _validate_hisparse_graph_mode
 from vllm_ascend.hisparse import backend, host_pool, urma_group, urma_prefetch
+from vllm_ascend.hisparse.config import validate_urma_prefetch_config
+from vllm_ascend.hisparse.utils import is_urma_prefetch_enabled
 
 
 class _Producer(nullcontext):
@@ -50,11 +53,6 @@ class TestUrmaProfile(TestCase):
                 kv_connector_extra_config={"host_pool_gib": 1, "enable_hisparse_urma_prefetch": True},
             ),
         )
-        urma_group._validate_urma_prefetch.cache_clear()
-        self.addCleanup(urma_group._validate_urma_prefetch.cache_clear)
-        probe = patch.object(urma_group, "_urma_runtime_error", return_value=None)
-        self.probe = probe.start()
-        self.addCleanup(probe.stop)
         for target, name, value in (
             (backend, "_allocate_resolver_workspace", object()),
             (backend, "_allocate_attention_lengths", None),
@@ -72,21 +70,20 @@ class TestUrmaProfile(TestCase):
         leader = _leader()
         self.config.kv_transfer_config.kv_connector_extra_config.pop("enable_hisparse_urma_prefetch")
         self.profile(leader)
-        self.probe.assert_not_called()
         self.assertIsNone(leader.runtime.index_group._ascend_urma_bank)
 
         self.config.kv_transfer_config.kv_connector_extra_config["enable_hisparse_urma_prefetch"] = True
         self.profile(leader)
-        self.probe.assert_called_once_with()
         self.assertIsNotNone(leader.runtime.index_group._ascend_urma_bank)
 
         self.config.kv_transfer_config.kv_connector_extra_config.pop("enable_hisparse_urma_prefetch")
         self.profile(leader)
-        self.probe.assert_called_once_with()
         self.assertIsNone(leader.runtime.index_group._ascend_urma_bank)
 
     def test_profile_shares_only_compatible_banks(self):
         a, b, c, d = _leader(), _leader(rows=1024), _leader(ptr=12), _leader(rows=512)
+        # The descriptor bank only covers the URMA row limit, even for a larger logical plan.
+        a.runtime.index_group.shared_topk.swap_host_physical_rows = torch.empty(1, dtype=torch.int32).expand(2**28, 8)
         self.profile(a, b, c, d)
         bank = a.runtime.index_group._ascend_urma_bank
         self.assertEqual(bank.capacity, 1024 * 8)
@@ -107,7 +104,6 @@ class TestUrmaProfile(TestCase):
         npu = NS(current_device=lambda: 0, is_current_stream_capturing=lambda: False)
         with (
             patch.object(urma_prefetch, "torch", NS(npu=npu, device=lambda *_: pool.device)),
-            patch.object(urma_prefetch, "_device_builder"),
             patch.object(urma_prefetch, "allocate_descriptor_bank") as allocate,
         ):
             first = urma_prefetch.prepare_prefetch(runtime)
@@ -126,21 +122,13 @@ class TestUrmaProfile(TestCase):
 
     def test_allocation_failure_is_cached_and_reported(self):
         a, b = _leader(), _leader()
-        with (
-            patch.object(urma_prefetch, "allocate_descriptor_bank", side_effect=MemoryError("OOM")) as allocate,
-            patch.object(urma_group, "get_current_hardware_profile") as profile,
-        ):
-            profile.return_value.supports.return_value = True
+        with patch.object(urma_prefetch, "allocate_descriptor_bank", side_effect=MemoryError("OOM")) as allocate:
             with self.assertRaisesRegex(RuntimeError, "failed to allocate URMA descriptor banks"):
                 self.profile(a, b)
             with self.assertRaisesRegex(RuntimeError, "failed to allocate URMA descriptor banks"):
                 self.profile(a)
-            for cache in (a, b, _leader()):
-                ops = NS(host_mapping=NS(_urma_pool=object()), urma_group=None, urma_prefetch_workspace=None)
-                urma_group.bind_urma_group(cache.runtime, ops)
-                self.assertIsNone(ops.urma_group)
-                self.assertIsNone(ops.urma_prefetch_workspace)
-                self.assertIsNone(urma_prefetch.prepare_prefetch(cache.runtime))
+            self.assertIsNone(a.runtime.index_group._ascend_urma_bank)
+            self.assertIsNone(b.runtime.index_group._ascend_urma_bank)
             allocate.assert_called_once()
 
     def test_partial_allocation_failure_is_fatal(self):
@@ -189,14 +177,7 @@ class TestUrmaProfile(TestCase):
 
     def _assert_invalid(self, message):
         with self.assertRaisesRegex(ValueError, message):
-            urma_group.resolve_urma_prefetch_enabled(self.config)
-        self.probe.assert_not_called()
-
-    def test_dp_shared_requires_compatible_runtime(self):
-        self._pd()
-        self.probe.return_value = "missing get_dva"
-        with self.assertRaisesRegex(RuntimeError, "missing get_dva"):
-            self.profile(_leader())
+            validate_urma_prefetch_config(self.config)
 
     def test_pd_opt_in_and_reprofile(self):
         leader = _leader()
@@ -205,95 +186,48 @@ class TestUrmaProfile(TestCase):
                 self._pd(role)
                 self.profile(leader)
                 self.assertIsNotNone(leader.runtime.index_group._ascend_urma_bank)
-        self.probe.assert_called_once_with()
 
         self._pd(enabled=False)
         self.profile(leader)
         self.assertIsNone(leader.runtime.index_group._ascend_urma_bank)
-        self.assertIsNone(urma_prefetch.prepare_prefetch(leader.runtime))
-        self.probe.assert_called_once_with()
 
-    def test_default_and_false_do_not_probe_urma(self):
-        self.config.compilation_config.decode_cudagraph_capture_request_sizes = []
+    def test_default_and_false_skip_urma_checks(self):
+        self.config.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
         self.config.kv_transfer_config.kv_connector_extra_config["enable_hisparse_urma_prefetch"] = False
-        self.assertFalse(urma_group.resolve_urma_prefetch_enabled(self.config))
+        _validate_hisparse_graph_mode(self.config)
+        self.assertFalse(is_urma_prefetch_enabled(self.config))
         self._pd("kv_producer", enabled=False, mooncake_role="kv_producer")
-        self.assertFalse(urma_group.resolve_urma_prefetch_enabled(self.config))
+        self.assertFalse(is_urma_prefetch_enabled(self.config))
         self._pd(omit=True)
         self.config.parallel_config.tensor_parallel_size = 8
-        self.assertFalse(urma_group.resolve_urma_prefetch_enabled(self.config))
-        self.probe.assert_not_called()
+        validate_urma_prefetch_config(self.config)
+        _validate_hisparse_graph_mode(self.config)
+        self.assertFalse(is_urma_prefetch_enabled(self.config))
 
-    def test_empty_decode_capture_sizes_rejected_even_after_cached_validation(self):
-        compilation = self.config.compilation_config
-        compilation.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
-        compilation.prefill_cudagraph_capture_token_sizes = [16]
-        for sizes in (None, [1]):
-            compilation.decode_cudagraph_capture_request_sizes = sizes
-            self.assertTrue(urma_group.resolve_urma_prefetch_enabled(self.config))
-        self.probe.assert_called_once_with()
-
-        compilation.decode_cudagraph_capture_request_sizes = []
-        self.probe.reset_mock()
-        for mode in (CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL_DECODE_ONLY):
-            compilation.cudagraph_mode = mode
-            with self.assertRaisesRegex(ValueError, "decode_cudagraph_capture_request_sizes"):
-                urma_group.resolve_urma_prefetch_enabled(self.config)
-        self.probe.assert_not_called()
-
-    def test_urma_requires_a_usable_target_graph_after_core_clipping(self):
-        compilation = self.config.compilation_config
-        compilation.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
-        compilation.max_cudagraph_capture_size = 2048
-        self.config.uniform_decode_query_len = 4
-        self.config.get_decode_cudagraph_query_lens = lambda q: {q: 512}
-        self.config.speculative_config = NS(enable_adaptive_verification=False)
-        for sizes, cap, usable in (
-            ([1], 4, True),
-            ([1], 3, False),  # A draft or prefill graph cannot serve the target.
-            ([257], 2048, False),  # The only target graph has 1028 tokens.
-            ([257], 512, True),  # Core clips the first oversized request count.
-            ([256, 257], 2048, True),
-        ):
-            with self.subTest(sizes=sizes, cap=cap):
-                compilation.decode_cudagraph_capture_request_sizes = sizes
-                compilation.max_decode_cudagraph_capture_tokens = cap
-                if usable:
-                    self.assertTrue(urma_group.resolve_urma_prefetch_enabled(self.config))
-                else:
-                    with self.assertRaisesRegex(ValueError, "FULL target decode graph"):
-                        urma_group.resolve_urma_prefetch_enabled(self.config)
-
-        self.config.speculative_config.enable_adaptive_verification = True
-        self.config.get_varlen_decode_cudagraph_token_sizes = lambda q: []
-        with self.assertRaisesRegex(ValueError, "FULL target decode graph"):
-            urma_group.resolve_urma_prefetch_enabled(self.config)
-
-    def test_rejects_old_key_even_if_disabled_or_combined_with_new_key(self):
-        hi, mooncake = self._pd()
-        extra = self.config.kv_transfer_config.kv_connector_extra_config
-        for options in (extra, hi, mooncake, hi["kv_connector_extra_config"], mooncake["kv_connector_extra_config"]):
-            with patch.dict(options, hisparse_shared_urma=False):
-                self._assert_invalid("hisparse_shared_urma.*HiSparseConnector.*enable_hisparse_urma_prefetch")
-        for value in (True, None):
-            self.config.kv_transfer_config = NS(
-                kv_connector="MooncakeConnectorV2", kv_connector_extra_config={"hisparse_shared_urma": value}
-            )
-            self._assert_invalid("Remove hisparse_shared_urma")
+    def test_urma_graph_validation_after_compilation_setup(self):
+        for mode in (CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_AND_PIECEWISE):
+            self.config.compilation_config.cudagraph_mode = mode
+            _validate_hisparse_graph_mode(self.config)
+        self.config.model_config.enforce_eager = True
+        with self.assertRaisesRegex(ValueError, "enforce_eager"):
+            _validate_hisparse_graph_mode(self.config)
+        self.config.model_config.enforce_eager = False
+        for mode in (None, CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE):
+            self.config.compilation_config.cudagraph_mode = mode
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "FULL graph"):
+                _validate_hisparse_graph_mode(self.config)
 
     def test_startup_validates_urma_only_with_hisparse(self):
-        from vllm_ascend.feature_validation import _validate_hisparse_config
-
-        _, mooncake = self._pd()
+        hi, mooncake = self._pd()
         ascend_config = NS(sparse_kv_offload_config=NS(enabled=False))
+        mooncake["kv_connector_extra_config"]["enable_hisparse_urma_prefetch"] = False
         _validate_hisparse_config(self.config, ascend_config)
-        mooncake["kv_connector_extra_config"]["hisparse_shared_urma"] = False
-        with self.assertRaisesRegex(ValueError, "Remove hisparse_shared_urma"):
+        self.assertTrue(is_urma_prefetch_enabled(self.config))
+        hi["enable_hisparse_urma_prefetch"] = True
+        with self.assertRaisesRegex(ValueError, "belongs in HiSparseConnector"):
             _validate_hisparse_config(self.config, ascend_config)
-        self.config.kv_transfer_config = NS(**mooncake)
         self.config.attention_config.hisparse_config = None
         _validate_hisparse_config(self.config, ascend_config)
-        self.probe.assert_not_called()
 
     def test_urma_checks_pd_children_only_on_opt_in(self):
         hi, mooncake = self._pd()
@@ -301,7 +235,8 @@ class TestUrmaProfile(TestCase):
             with self.subTest(name=name), patch.dict(mooncake, kv_connector=name):
                 self._assert_invalid("requires MooncakeConnectorV2")
                 with patch.dict(hi["kv_connector_extra_config"], enable_hisparse_urma_prefetch=False):
-                    self.assertFalse(urma_group.resolve_urma_prefetch_enabled(self.config))
+                    validate_urma_prefetch_config(self.config)
+                    self.assertFalse(is_urma_prefetch_enabled(self.config))
 
         for child in (hi, mooncake):
             with self.subTest(name=child["kv_connector"]), patch.dict(child, kv_role="kv_producer"):
@@ -322,13 +257,15 @@ class TestUrmaProfile(TestCase):
     def test_urma_preserves_multi_connector_child_roles(self):
         children = self._pd("kv_both")
         self.config.kv_transfer_config.kv_role = "kv_producer"
-        self.assertTrue(urma_group.resolve_urma_prefetch_enabled(self.config))
+        validate_urma_prefetch_config(self.config)
+        self.assertTrue(is_urma_prefetch_enabled(self.config))
         self.config.kv_transfer_config.kv_role = "kv_both"
         self.config.parallel_config.tensor_parallel_size = 8
         for name in ("AscendStoreConnector", "OffloadingConnector"):
             with self.subTest(name=name):
                 children[1] = {"kv_connector": name, "kv_role": "kv_both"}
-                self.assertTrue(urma_group.resolve_urma_prefetch_enabled(self.config))
+                validate_urma_prefetch_config(self.config)
+                self.assertTrue(is_urma_prefetch_enabled(self.config))
 
     def test_urma_preserves_memfabric_pd_with_store_or_offloading(self):
         for name, role, index in (("AscendStoreConnector", "kv_consumer", 2), ("OffloadingConnector", "kv_both", 1)):
@@ -339,12 +276,13 @@ class TestUrmaProfile(TestCase):
                 children.insert(index, {"kv_connector": name, "kv_role": role})
                 for push in (False, True):
                     mooncake["kv_connector_extra_config"]["use_layerwise"] = push
-                    self.assertTrue(urma_group.resolve_urma_prefetch_enabled(self.config))
+                    validate_urma_prefetch_config(self.config)
+                    self.assertTrue(is_urma_prefetch_enabled(self.config))
                 self.config.parallel_config.tensor_parallel_size = 8
                 with self.assertRaisesRegex(ValueError, "TP=PP=PCP=DCP=1"):
-                    urma_group.resolve_urma_prefetch_enabled(self.config)
+                    validate_urma_prefetch_config(self.config)
 
-    def test_new_key_requires_hisparse_and_correct_placement(self):
+    def test_only_hisparse_prefetch_key_requires_boolean(self):
         extra = self.config.kv_transfer_config.kv_connector_extra_config
         for bad in ("true", "false", "auto", None, 0, 1):
             with self.subTest(value=bad):
@@ -353,41 +291,26 @@ class TestUrmaProfile(TestCase):
         self._pd(enabled="true")
         self._assert_invalid("JSON boolean")
 
-        hi, mooncake = self._pd(omit=True)
+        _, mooncake = self._pd(omit=True)
         extra = self.config.kv_transfer_config.kv_connector_extra_config
-        for options in (extra, hi, mooncake, mooncake["kv_connector_extra_config"]):
-            with patch.dict(options, enable_hisparse_urma_prefetch=False):
-                self._assert_invalid("belongs in HiSparseConnector")
-        self._pd()
-        self.config.attention_config.hisparse_config = None
-        self._assert_invalid("requires HiSparse")
+        for options in (extra, mooncake, mooncake["kv_connector_extra_config"]):
+            with patch.dict(options, enable_hisparse_urma_prefetch="true"):
+                validate_urma_prefetch_config(self.config)
+                self.assertFalse(is_urma_prefetch_enabled(self.config))
 
-    def test_dp_shared_zero_or_partial_eligible_groups_and_reprofile_isolation(self):
-        bf16 = _leader()
-        bf16.runtime.kv_dtype = torch.bfloat16
+    def test_pd_reprofile_clears_banks_for_ineligible_groups(self):
         self._pd()
-        self.config.compilation_config.static_forward_context = {"0": NS(hisparse_cache=bf16)}
-        with self.assertRaisesRegex(RuntimeError, r"no eligible 1\+3 FP8 C8"):
-            self.profile(bf16)
-        self.assertEqual(urma_group.profiled_urma_bank_state(self.config), (True, 1, 0))
-
-        # Partial eligibility: 1 eligible + 1 ineligible enables only the eligible group.
-        valid, draft = _leader(ptr=12), _leader(ptr=12)
-        draft.draft_layer = True
-        self._pd(enabled=True)
-        self.config.compilation_config.static_forward_context = {
-            "0": NS(hisparse_cache=valid),
-            "1": NS(hisparse_cache=draft),
-        }
+        valid, draft = _leader(), _leader()
         self.profile(valid, draft)
-        self.assertEqual(urma_group.profiled_urma_bank_state(self.config), (True, 2, 1))
+        self.assertIsNotNone(draft.runtime.index_group._ascend_urma_bank)
+        draft.draft_layer = True
+        self.profile(valid, draft)
         self.assertIsNotNone(valid.runtime.index_group._ascend_urma_bank)
         self.assertIsNone(draft.runtime.index_group._ascend_urma_bank)
-
-        # Separate worker's unprofiled config is not polluted by this worker's profile state.
-        other_leader = _leader()
-        other_cfg = NS(compilation_config=NS(static_forward_context={"0": NS(hisparse_cache=other_leader)}))
-        self.assertEqual(urma_group.profiled_urma_bank_state(other_cfg), (False, 1, 0))
+        valid.runtime.kv_dtype = torch.bfloat16
+        with self.assertRaisesRegex(RuntimeError, "no eligible"):
+            self.profile(valid, draft)
+        self.assertIsNone(valid.runtime.index_group._ascend_urma_bank)
 
     def test_create_cache_ops_requires_aicpu_pool_only_for_profiled_bank(self):
         impl = backend.AscendHiSparseBackend()
@@ -409,11 +332,7 @@ class TestUrmaProfile(TestCase):
         leader.runtime.host_cache = torch.empty(1)
         leader.runtime.hot = NS(cache=None)
         ops = NS(host_mapping=NS(_urma_pool=object()), urma_group=None)
-        with (
-            patch.object(urma_group, "get_current_hardware_profile") as profile,
-            self.assertRaisesRegex(RuntimeError, "Invalid HiSparse URMA cache layout") as caught,
-        ):
-            profile.return_value.supports.return_value = True
+        with self.assertRaisesRegex(RuntimeError, "Invalid HiSparse URMA cache layout") as caught:
             urma_group.bind_urma_group(leader.runtime, ops)
         self.assertIsInstance(caught.exception.__cause__, ValueError)
         self.assertIn("contiguous CPU", str(caught.exception.__cause__))
@@ -442,48 +361,37 @@ class TestUrmaProfile(TestCase):
         group.register_layer.assert_called_once()
         builder.register_layer.assert_not_called()
 
-    def test_bind_round_requires_all_followers_and_resets_on_rebind(self):
-        self._pd(enabled=True)
-        a, b = _leader(), _leader()
-        self.profile(a, b)
+    def test_followers_share_leader_dispatcher_after_rebind(self):
+        leader = _leader()
+        self.profile(leader)
+        group = leader.runtime.index_group
         pool = object()
 
-        def bind(cache, fail_last=False):
-            group = cache.runtime.index_group
-            for member in (group.leader, *group.followers):
-                member.index_group = group
-                member.host_cache = None
-                member.hot = NS(cache=None)
-                mapping = NS(_urma_pool=object() if fail_last and member is group.followers[-1] else pool)
-                ops = NS(host_mapping=mapping, urma_group=None, urma_prefetch_workspace=None)
-                urma_group.bind_urma_group(member, ops)
-                member.cache_ops = ops
+        def bind(member, host_pool):
+            member.index_group = group
+            member.host_cache = None
+            member.hot = NS(cache=None)
+            ops = NS(host_mapping=NS(_urma_pool=host_pool))
+            urma_group.bind_urma_group(member, ops)
+            member.cache_ops = ops
+            return ops.urma_group
 
         with (
-            patch.object(urma_group, "get_current_hardware_profile") as profile,
-            patch.object(urma_group, "_cache_layout", return_value=(656, 1, 1, 656)),
+            patch.object(urma_group, "_cache_layout"),
             patch.object(urma_prefetch, "prepare_prefetch", return_value=object()),
-            patch.object(urma_group.logger, "info") as info,
         ):
-            profile.return_value.supports.return_value = True
-            bind(a)
-            bind(b)
-            self.assertEqual(info.call_args.args[1:3], (2, 2))
-            info.reset_mock()
-            bind(b)
-            bind(b)
-            info.assert_not_called()
+            group.leader.cache_ops = None
+            with self.assertRaisesRegex(RuntimeError, "leader before its followers"):
+                bind(group.followers[0], pool)
+            first = bind(group.leader, pool)
             with self.assertRaisesRegex(RuntimeError, "follower and leader must share"):
-                bind(a, fail_last=True)
-            # Retrying in reverse order must not reuse B's earlier success.
-            bind(a)
-            info.assert_not_called()
-            bind(b)
-            info.assert_called_once_with("HiSparse URMA bound %d/%d ready groups.", 2, 2)
+                bind(group.followers[0], object())
+            second = bind(group.leader, pool)
+            self.assertIsNot(first, second)
+            for follower in group.followers:
+                self.assertIs(bind(follower, pool), second)
 
-    def test_dp_shared_rejects_invalid_configuration_before_probe(self):
-        # A missing decode grid must not mask an incompatible topology or eager mode.
-        self.config.compilation_config.decode_cudagraph_capture_request_sizes = []
+    def test_pd_parallelism_is_checked_at_startup(self):
         for field in (
             "tensor_parallel_size",
             "pipeline_parallel_size",
@@ -492,17 +400,8 @@ class TestUrmaProfile(TestCase):
         ):
             self._pd()
             setattr(self.config.parallel_config, field, 2)
-            with self.assertRaisesRegex(ValueError, "TP=PP=PCP=DCP=1"):
-                self.profile(_leader())
-        self._pd()
-        self.config.model_config.enforce_eager = True
-        with self.assertRaisesRegex(ValueError, "enforce_eager"):
-            self.profile(_leader())
-        self.config.model_config.enforce_eager = False
-        self.config.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
-        with self.assertRaisesRegex(ValueError, "FULL graph"):
-            self.profile(_leader())
-        self.probe.assert_not_called()
+            with self.subTest(field=field):
+                self._assert_invalid("TP=PP=PCP=DCP=1")
 
     def _allocate_singleton(self, alias_offset, *, invalid=False):
         arena = Mock()
@@ -519,7 +418,6 @@ class TestUrmaProfile(TestCase):
             patch.dict(sys.modules, memfabric_hybrid=NS(offload=sdk)),
             patch("vllm.v1.hisparse.runtime.check_hisparse_host_memory"),
             patch("vllm.utils.network_utils.get_open_port", return_value=19200),
-            patch.object(urma_prefetch, "_device_builder"),
             patch.object(
                 host_pool,
                 "MappedHostTensor",

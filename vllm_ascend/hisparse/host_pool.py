@@ -257,27 +257,21 @@ class MappedHostTensor:
         self._urma_pool = None
 
 
-class _UrmaCleanupError(RuntimeError):
-    """Raised when cleaning up a partially initialized AICPU pool fails."""
-
-
 def _checked_cleanup(fn, *args) -> None:
     try:
         status = fn(*args)
     except Exception as exc:
         name = getattr(fn, "__name__", repr(fn))
-        raise _UrmaCleanupError(f"AICPU pool cleanup failed in {name}: {exc}") from exc
+        raise RuntimeError(f"AICPU pool cleanup failed in {name}: {exc}") from exc
     # Offload.free returns an integer status, uninitialize returns None.
     if status is not None and status != 0:
         name = getattr(fn, "__name__", repr(fn))
-        raise _UrmaCleanupError(f"AICPU pool cleanup failed in {name}: status={status}")
+        raise RuntimeError(f"AICPU pool cleanup failed in {name}: status={status}")
 
 
 def allocate_urma_host(size: int) -> MappedHostTensor:
     """Allocate an AICPU arena with an alias for ordinary AIV gathers."""
     from vllm.v1.hisparse.runtime import check_hisparse_host_memory
-
-    from vllm_ascend.hisparse.urma_prefetch import _device_builder
 
     if size <= 0:
         raise ValueError("HiSparse Host KV size must be positive")
@@ -296,11 +290,6 @@ def allocate_urma_host(size: int) -> MappedHostTensor:
         config.store_url = f"tcp://127.0.0.1:{get_open_port()}"
     except (ImportError, AttributeError) as exc:
         raise RuntimeError("HiSparse URMA prefetch requires a compatible MemFabric AICPU executor") from exc
-    # Check cleanup hooks before acquiring resources, and copy/DVA hooks before publishing or capture.
-    for method in ("uninitialize", "free", "sparse_copy", "get_dva"):
-        if not callable(getattr(arena, method, None)):
-            raise AttributeError(f"MemFabric Offload requires a callable {method}")
-    _device_builder()
     page = mmap.PAGESIZE
     # Reserve a separate zero row for misses with an out-of-range Host index.
     # The SDK's suballocation may start at an offset within a page.
@@ -512,20 +501,16 @@ def install() -> None:
         shared = pool.kv_cache_config.hisparse_shared_host_pool
         if pool.backing is not None or not isinstance(get_hisparse_backend(), AscendHiSparseBackend):
             return original(pool, size)
-        from vllm_ascend.hisparse.urma_group import profiled_urma_bank_state, resolve_urma_prefetch_enabled
+        from vllm_ascend.hisparse.utils import is_urma_prefetch_enabled
 
-        enabled = resolve_urma_prefetch_enabled(pool.vllm_config)
+        enabled = is_urma_prefetch_enabled(pool.vllm_config)
         pd = uses_memfabric_pd(getattr(pool.vllm_config, "kv_transfer_config", None))
-        if enabled:
-            if shared:
-                raise ValueError(
-                    "enable_hisparse_urma_prefetch=true cannot use a TP-shared HiSparse host pool. "
-                    "For colocated TP > 1, remove transfer_backend=memfabric from the standalone "
-                    "HiSparseConnector to use a private pool per rank, or disable URMA prefetch."
-                )
-            profiled, _, ready_groups = profiled_urma_bank_state(pool.vllm_config)
-            if profiled and ready_groups == 0:
-                raise RuntimeError("enable_hisparse_urma_prefetch=true has no URMA-ready HiSparse decode groups")
+        if enabled and shared:
+            raise ValueError(
+                "enable_hisparse_urma_prefetch=true cannot use a TP-shared HiSparse host pool. "
+                "For colocated TP > 1, remove transfer_backend=memfabric from the standalone "
+                "HiSparseConnector to use a private pool per rank, or disable URMA prefetch."
+            )
         # MemFabric P/D needs a manager even with a private TP1 pool and URMA disabled.
         if shared or pd:
             manager = AscendHiSparseOffloadManager(size, shared=shared, singleton_urma=pd and enabled)

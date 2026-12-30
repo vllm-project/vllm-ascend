@@ -156,14 +156,13 @@ Enable HiSparse on Ascend 950 with an SFA model such as GLM-5.2, FP8 C8 KV rows
 
 **Limitations**
 
-- Use `FULL_DECODE_ONLY` or `FULL_AND_PIECEWISE`. Capture at least one target
-  decode graph with up to 1,024 tokens, including speculative tokens.
+- Use `FULL_DECODE_ONLY` or `FULL_AND_PIECEWISE` with `--enforce-eager` off.
 - URMA prefetch requires a private host pool per worker. For colocated serving
   with TP > 1, omit `transfer_backend` from the standalone `HiSparseConnector`.
 - In **P/D** deployments, enable URMA prefetch only on Decode with `TP=PP=PCP=DCP=1`.
   Set `transfer_backend=memfabric` on both `MooncakeConnectorV2` endpoints.
-- Prefill, mixed batches, decode batches over 1,024 tokens and ineligible index groups
-  use the standard path.
+- Prefill, mixed batches, decode batches over 1,024 tokens (including speculative
+  tokens) and ineligible index groups use the standard path.
 - Unsupported configurations or prefetch initialization failures prevent startup.
   Failed URMA copies during graph replay cannot fall back to AIV gather.
 

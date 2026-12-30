@@ -4,8 +4,7 @@ entries:
     text: >-
       HiSparse local URMA prefetch on Ascend 950 is now off by default for
       colocated serving and P/D Decode deployments that previously selected
-      it automatically. When enabling HiSparse, remove hisparse_shared_urma
-      even if it was false, as HiSparse rejects it during initialization.
+      it automatically. HiSparse ignores hisparse_shared_urma.
       Set enable_hisparse_urma_prefetch to true in
       HiSparseConnector.kv_connector_extra_config to require prefetch and
       fail startup if it is unavailable.

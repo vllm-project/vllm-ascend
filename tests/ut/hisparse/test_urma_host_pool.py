@@ -11,11 +11,10 @@ from unittest.mock import Mock, call
 import pytest
 import torch
 from vllm import config
-from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.hisparse import backend as core_backend
 from vllm.v1.hisparse import runtime
 
-from vllm_ascend.hisparse import host_pool, urma_group, urma_prefetch
+from vllm_ascend.hisparse import host_pool
 from vllm_ascend.hisparse.backend import AscendHiSparseBackend
 
 
@@ -24,7 +23,7 @@ def local_pool(monkeypatch):
     cfg = NS(
         attention_config=NS(hisparse_config=NS()),
         model_config=NS(enforce_eager=False),
-        compilation_config=NS(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+        compilation_config=NS(),
         kv_transfer_config=NS(
             kv_connector="HiSparseConnector",
             kv_role="kv_both",
@@ -36,10 +35,6 @@ def local_pool(monkeypatch):
     monkeypatch.setattr(runtime, "allocate_pinned_host_pool", unwrap(runtime.allocate_pinned_host_pool))
     monkeypatch.setattr(core_backend, "get_hisparse_backend", AscendHiSparseBackend)
     monkeypatch.setattr(config, "get_current_vllm_config_or_none", lambda: cfg)
-    # Isolate the cached validation while the worker capabilities are mocked.
-    monkeypatch.setattr(urma_group, "_validate_urma_prefetch", unwrap(urma_group._validate_urma_prefetch))
-    monkeypatch.setattr(urma_group, "_urma_runtime_error", lambda: None)
-    monkeypatch.setattr(urma_prefetch, "_device_builder", Mock())
     monkeypatch.setattr(host_pool, "triton", NS(cdiv=lambda x, y: (x + y - 1) // y))
     monkeypatch.setattr(torch, "npu", NS(current_device=lambda: 0), raising=False)
     arena = Mock()
@@ -64,32 +59,16 @@ def local_pool(monkeypatch):
 
 
 @pytest.mark.parametrize("extra", [{}, {"enable_hisparse_urma_prefetch": False}])
-def test_collocated_default_and_disabled_use_private_pool_without_probe(local_pool, monkeypatch, extra):
+def test_collocated_default_and_disabled_use_private_pool(local_pool, extra):
     pool, arena, check, mapped = local_pool
     pool.vllm_config.kv_transfer_config.kv_connector_extra_config = {"host_pool_gib": 1, **extra}
-    probe = Mock(return_value=None)
-    monkeypatch.setattr(urma_group, "_urma_runtime_error", probe)
     payload = pool.allocate(31)
     assert payload.numel() == 31
     assert pool.allocate(31) is payload
     assert pool.registered._hisparse_registration._urma_pool is None
-    probe.assert_not_called()
     arena.initialize.assert_not_called()
     check.assert_called_once_with(31)
     mapped.assert_called_once_with((31,), torch.int8, memfabric=False)
-
-
-def test_missing_graph_mode_rejects_urma_before_probe(local_pool, monkeypatch):
-    pool, arena, check, mapped = local_pool
-    pool.vllm_config.compilation_config.cudagraph_mode = None
-    probe = Mock(return_value=None)
-    monkeypatch.setattr(urma_group, "_urma_runtime_error", probe)
-    with pytest.raises(ValueError, match="FULL"):
-        pool.allocate(31)
-    probe.assert_not_called()
-    arena.initialize.assert_not_called()
-    check.assert_not_called()
-    mapped.assert_not_called()
 
 
 def test_rounded_capacity_failure_does_not_retry_private_pool(local_pool):
@@ -128,17 +107,6 @@ def test_sdk_error_releases_local_resources_without_retry(local_pool):
     mapped.assert_not_called()
 
 
-@pytest.mark.parametrize("method", ["uninitialize", "free", "sparse_copy", "get_dva"])
-def test_missing_sdk_hook_skips_local_initialization(local_pool, method):
-    pool, arena, check, mapped = local_pool
-    delattr(arena, method)
-    with pytest.raises(AttributeError, match=method):
-        pool.allocate(31)
-    arena.initialize.assert_not_called()
-    check.assert_not_called()
-    mapped.assert_not_called()
-
-
 def test_invalid_request_does_not_fall_back(local_pool):
     pool, arena, check, mapped = local_pool
     with pytest.raises(ValueError, match="must be positive"):
@@ -174,15 +142,6 @@ def test_collocated_uses_one_shared_arena_per_worker(local_pool, monkeypatch, tp
     registration.close()
     arena.free.assert_called_once_with(ctypes.addressof(storage))
     arena.uninitialize.assert_called_once()
-
-
-def test_pd_shared_missing_dva_skips_initialization(local_pool):
-    _, arena, _, _ = local_pool
-    del arena.get_dva
-    with pytest.raises(AttributeError, match="get_dva"):
-        host_pool.AscendHiSparseOffloadManager(31, shared=False, singleton_urma=True)
-    arena.initialize.assert_not_called()
-    assert host_pool._pd_urma_owners == []
 
 
 def test_pd_shared_sdk_type_error_propagates(local_pool):
@@ -238,21 +197,8 @@ def test_pd_does_not_swallow_cleanup_failure(local_pool, monkeypatch, failure):
         arena.free.return_value = -1
     mte = Mock(side_effect=AssertionError("must not create MTE after a cleanup failure"))
     monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", mte)
-    with pytest.raises(host_pool._UrmaCleanupError, match="cleanup failed"):
+    with pytest.raises(RuntimeError, match="cleanup failed"):
         host_pool.AscendHiSparseOffloadManager(31, shared=False, singleton_urma=True)
     arena.uninitialize.assert_called_once_with()
     mte.assert_not_called()
     assert host_pool._pd_urma_owners == []
-
-
-def test_collocated_rejects_urma_when_profiled_zero_groups(local_pool):
-    pool, arena, check, mapped = local_pool
-    runtime_stub = NS()
-    group = NS(leader=runtime_stub, _ascend_urma_profiled=True, _ascend_urma_bank=None)
-    runtime_stub.index_group = group
-    pool.vllm_config.compilation_config.static_forward_context = {"0": NS(hisparse_cache=NS(runtime=runtime_stub))}
-    with pytest.raises(RuntimeError, match="URMA-ready"):
-        pool.allocate(31)
-    arena.initialize.assert_not_called()
-    check.assert_not_called()
-    mapped.assert_not_called()

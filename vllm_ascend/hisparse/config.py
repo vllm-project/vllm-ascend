@@ -6,6 +6,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from vllm_ascend.hisparse.utils import URMA_PREFETCH_KEY as _URMA_KEY
+from vllm_ascend.hisparse.utils import is_urma_prefetch_enabled
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
@@ -14,8 +17,6 @@ _ASCEND_UNSUPPORTED_EXTERNAL_STORE_CONNECTORS = (
     "UCMConnector",
     "UCMConnectorV1",
 )
-
-_URMA_KEY = "enable_hisparse_urma_prefetch"
 
 
 def validate_hisparse_auto_host_mem_config(vllm_config: VllmConfig) -> None:
@@ -103,48 +104,38 @@ def reconcile_hisparse_auto_host_mem_config(vllm_config: VllmConfig) -> None:
                     connectors.insert(memfabric_idx, connectors.pop(offload_idx))
 
 
-def parse_urma_prefetch_enabled(config: VllmConfig) -> bool:
-    """Validate local URMA options and return the HiSparseConnector opt-in without probing the device."""
+def validate_urma_prefetch_config(config: VllmConfig) -> None:
+    """Validate local URMA options and connector roles during startup."""
     transfer = getattr(config, "kv_transfer_config", None)
     extra = getattr(transfer, "kv_connector_extra_config", None)
     if transfer is None or not extra:
-        return False
-    connectors: list[dict[str, Any]] = [
-        {
-            "kv_connector": transfer.kv_connector,
-            "kv_role": getattr(transfer, "kv_role", None),
-            "kv_connector_extra_config": extra,
-        }
-    ]
+        return
+    entries: list[dict[str, Any]]
     if transfer.kv_connector == "MultiConnector":
-        connectors.extend(extra.get("connectors", []))
+        entries = extra.get("connectors", [])
+    elif transfer.kv_connector == "HiSparseConnector":
+        entries = [
+            {
+                "kv_connector": transfer.kv_connector,
+                "kv_role": getattr(transfer, "kv_role", None),
+                "kv_connector_extra_config": extra,
+            }
+        ]
+    else:
+        return
 
-    enabled = False
-    for connector in connectors:
-        options = connector.get("kv_connector_extra_config") or {}
-        if "hisparse_shared_urma" in options or "hisparse_shared_urma" in connector:
-            raise ValueError(
-                "Remove hisparse_shared_urma (even when false). To enable local URMA prefetch, set "
-                f"HiSparseConnector.kv_connector_extra_config.{_URMA_KEY}=true."
-            )
-        if _URMA_KEY in connector or (_URMA_KEY in options and connector.get("kv_connector") != "HiSparseConnector"):
-            raise ValueError(f"{_URMA_KEY} belongs in HiSparseConnector.kv_connector_extra_config")
-        if _URMA_KEY not in options:
+    for connector in entries:
+        if connector.get("kv_connector") != "HiSparseConnector":
             continue
-        value = options[_URMA_KEY]
-        if not isinstance(value, bool):
+        if _URMA_KEY in connector:
+            raise ValueError(f"{_URMA_KEY} belongs in HiSparseConnector.kv_connector_extra_config")
+        options = connector.get("kv_connector_extra_config") or {}
+        if _URMA_KEY in options and not isinstance(options[_URMA_KEY], bool):
             raise ValueError(f"HiSparseConnector {_URMA_KEY} must be a JSON boolean")
-        enabled = value
 
-    if not enabled:
-        return False
+    if not is_urma_prefetch_enabled(config):
+        return
 
-    from vllm_ascend.hisparse.utils import is_hisparse_enabled
-
-    if not is_hisparse_enabled(config):
-        raise ValueError(f"{_URMA_KEY}=true requires HiSparse to be enabled")
-    # Only child roles determine the transfer direction in a MultiConnector.
-    entries = connectors[1:] if transfer.kv_connector == "MultiConnector" else connectors
     if getattr(transfer, "kv_connector_module_path", None) or any(c.get("kv_connector_module_path") for c in entries):
         raise ValueError(f"{_URMA_KEY}=true requires built-in connectors")
     seen_mooncake = False
@@ -164,4 +155,17 @@ def parse_urma_prefetch_enabled(config: VllmConfig) -> bool:
             raise ValueError(f"{_URMA_KEY}=true requires a Decode worker with MooncakeConnectorV2 kv_role=kv_consumer")
         if (connector.get("kv_connector_extra_config") or {}).get("transfer_backend") != "memfabric":
             raise ValueError(f"{_URMA_KEY}=true requires MooncakeConnectorV2 transfer_backend=memfabric")
-    return True
+
+    if seen_mooncake:
+        p = config.parallel_config
+        parallel = (
+            p.tensor_parallel_size,
+            p.pipeline_parallel_size,
+            p.prefill_context_parallel_size,
+            p.decode_context_parallel_size,
+        )
+        if parallel != (1, 1, 1, 1):
+            raise ValueError(
+                f"{_URMA_KEY}=true requires TP=PP=PCP=DCP=1 on P/D Decode workers. "
+                f"Got (TP, PP, PCP, DCP) = {parallel}. Disable URMA prefetch to keep this configuration."
+            )
