@@ -189,7 +189,7 @@ After completing any of the three installation methods, install the kernel packa
 
     pip install --no-deps \
         --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi \
-        "flash-linear-attention-npu-a2=={{ release_fla_npu_version }}"
+        "flash-linear-attention-npu-a2==={{ release_fla_npu_version }}"
     ```
 
     ???+ note "FLA NPU packages"
