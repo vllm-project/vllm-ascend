@@ -767,8 +767,7 @@ def _snapshot(root: Path) -> dict[str, tuple]:
     return snapshot
 
 
-def _internal_symlink_target(root: Path, link: Path) -> Path | None:
-    target = Path(os.readlink(link))
+def _internal_symlink_target(root: Path, link: Path, target: str) -> Path | None:
     # The caller supplies an absolute root. Keep intermediary symlinks
     # in the target chain instead of resolving directly to the final file.
     candidate = Path(os.path.abspath(link.parent / target))
@@ -792,7 +791,7 @@ def _expand_internal_symlink_targets(
         if not path.is_symlink():
             continue
 
-        target = _internal_symlink_target(root, path)
+        target = _internal_symlink_target(root, path, os.readlink(path))
         if target is None:
             # External links belong to the environment. Preserve the link
             # itself but do not import external files into this cache entry.
@@ -982,7 +981,7 @@ def _artifact_path(root: Path, artifact: object) -> Path | None:
     path = root.joinpath(*relative.parts)
     try:
         path.resolve(strict=False).relative_to(root)
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):  # Older pathlib raises RuntimeError for symlink loops.
         return None
     return path
 
@@ -1037,6 +1036,22 @@ def _describe_artifacts(root: Path, artifact_paths: Sequence[str]) -> list[dict]
     return artifacts
 
 
+def _validate_artifacts(root: Path, artifacts: Sequence[dict]) -> bool:
+    # Restore copies only listed paths. Check every hop, even if an unlisted
+    # target still exists in the cache and the link resolves there.
+    required = set()
+    for artifact in artifacts:
+        if not _validate_artifact(root, artifact):
+            return False
+        if artifact.get("kind") == "symlink":
+            target = _internal_symlink_target(root, root / artifact["path"], artifact["target"])
+            if target is not None:
+                if not target.is_file():
+                    return False
+                required.add(target.relative_to(root).as_posix())
+    return not required or required <= {artifact["path"] for artifact in artifacts}
+
+
 def _validate_entry(entry: Path, final_key: str, domain: str) -> dict | None:
     manifest_path = entry / "manifest.json"
     artifact_root = entry / "artifacts"
@@ -1065,12 +1080,9 @@ def _validate_entry(entry: Path, final_key: str, domain: str) -> dict | None:
     if not isinstance(artifacts, list) or not artifacts:
         return None
     try:
-        valid = all(_validate_artifact(artifact_root, artifact) for artifact in artifacts)
+        return manifest if _validate_artifacts(artifact_root, artifacts) else None
     except (OSError, TypeError, ValueError):
         return None
-    if not valid:
-        return None
-    return manifest
 
 
 def _atomic_publish_artifact(
@@ -1141,7 +1153,7 @@ def _save_entry(
         manifest["created_at"] = int(time.time())
         _atomic_write_json(temp_dir / "manifest.json", manifest)
 
-        if not all(_validate_artifact(artifact_root, artifact) for artifact in artifacts):
+        if not _validate_artifacts(artifact_root, artifacts):
             raise RuntimeError("artifact verification failed before cache publish")
 
         old_entry: Path | None = None

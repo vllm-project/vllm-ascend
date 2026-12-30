@@ -819,26 +819,45 @@ def test_third_party_symlink_restores_link_and_internal_target(tmp_path: Path):
     assert os.access(protoc, os.X_OK)
 
 
-def test_corrupted_cached_symlink_rebuilds(tmp_path: Path):
+@pytest.mark.parametrize("damage", ["retarget", "missing-record", "missing-hop", "cycle"])
+def test_corrupted_cached_symlink_rebuilds(tmp_path: Path, damage: str):
     build = _third_party_build(tmp_path, "protobuf.cc")
-
-    first = build.run(artifact_includes=["protoc"], builder_mode="symlink")
+    options = {"artifact_includes": ["protoc"], "builder_mode": "symlink"}
+    first = build.run(**options)
     _assert_success(first)
 
     key = _extract_key(first)
     entry = _only_entry(build.cache_root, "third_party", key)
     cached_link = entry / "artifacts" / "protoc"
     assert cached_link.is_symlink()
-    cached_link.unlink()
-    cached_link.symlink_to("wrong_target")
+    manifest = _manifest(entry)
+    link = next(item for item in manifest["artifacts"] if item["path"] == "protoc")
+    if damage == "missing-record":
+        # The target still exists in the cache, but restore only copies listed paths.
+        manifest["artifacts"] = [link]
+    elif damage == "retarget":
+        cached_link.unlink()
+        cached_link.symlink_to("wrong_target")
+    else:
+        if damage == "missing-hop":
+            cached_link.with_name("alias").symlink_to("ascend_protoc")
+        link["target"] = "alias" if damage == "missing-hop" else "protoc"
+        cached_link.unlink()
+        cached_link.symlink_to(link["target"])
+    (entry / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
     _fresh_dir(build.output)
-
-    second = build.run(artifact_includes=["protoc"], builder_mode="symlink")
+    second = build.run(**options)
     _assert_success(second)
     assert "[build-cache] MISS" in second.stdout
     assert "[build-cache] SAVED" in second.stdout
     assert _extract_key(second) == key
+
+    _fresh_dir(build.output)
+    warm = build.run(**options)
+    _assert_success(warm)
+    assert "[build-cache] HIT" in warm.stdout
+    assert os.access(build.output / "protoc", os.X_OK)
     assert build.counter.read_text() == "2"
 
 
