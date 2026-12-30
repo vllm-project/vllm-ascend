@@ -11,6 +11,7 @@ from vllm.sequence import IntermediateTensors
 from tests.ut.base import TestBase
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.distributed.pp_transport import HcclTransport
 from vllm_ascend.utils import vllm_version_is
 
 kw_module = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
@@ -256,6 +257,7 @@ class TestNPUWorkerV2(TestBase):
 
         worker.load_model()
 
+        self.assertIsNone(worker._pp_transport)
         mock_has_ec_transfer.assert_called_once_with()
         mock_get_ec_transfer.assert_not_called()
 
@@ -285,28 +287,32 @@ class TestNPUWorkerV2(TestBase):
         worker.vllm_config.parallel_config.distributed_executor_backend = "ray"
         worker.profiler = None
         worker.model_runner.is_pooling_model = False
+        received = IntermediateTensors({"input_tensor": "data"})
+        output = IntermediateTensors({"output_tensor": "data"})
+        step = SimpleNamespace(total_num_scheduled_tokens=3)
+        idle = SimpleNamespace(total_num_scheduled_tokens=0)
+        wait = call.transport.wait_sends()
+        recv = call.transport.recv(group)
+        reserve = call.transport.before_forward()
+        forward = call.forward(step, received)
+        consumed = call.transport.mark_consumed()
+        send = call.transport.send(output.tensors, group)
         calls = MagicMock()
+        calls.attach_mock(MagicMock(spec=HcclTransport), "transport")
+        calls.transport.recv.return_value = received
         worker._pp_transport = calls.transport
         worker.model_runner.execute_model = calls.forward
-        received = IntermediateTensors({"input_tensor": "data"})
-        calls.transport.recv.return_value = received
-        output = IntermediateTensors({"output_tensor": "data"})
-
-        for first, tokens, sends in ((True, 3, True), (False, 3, True), (False, 0, False), (False, 3, False)):
-            with self.subTest(first=first, tokens=tokens, sends=sends):
+        for first, batch, result, expected in (
+            (True, step, output, [wait, reserve, call.forward(step, None), consumed, send]),
+            (False, step, output, [wait, recv, reserve, forward, consumed, send]),
+            (False, step, None, [wait, recv, reserve, forward, consumed]),
+            (False, idle, None, [wait, call.forward(idle, None), consumed]),
+        ):
+            with self.subTest(first=first, batch=batch, sends=result is not None):
                 calls.reset_mock()
                 group.is_first_rank = first
-                calls.forward.return_value = output if sends else None
-                scheduler_output = SimpleNamespace(total_num_scheduled_tokens=tokens)
-
-                self.assertIsNone(worker.execute_model(scheduler_output))
-
-                expected = [call.transport.wait_sends()]
-                if tokens and not first:
-                    expected.append(call.transport.recv(group))
-                expected.append(call.forward(scheduler_output, received if tokens and not first else None))
-                if sends:
-                    expected.append(call.transport.send(output.tensors, group))
+                calls.forward.return_value = result
+                self.assertIsNone(worker.execute_model(batch))
                 self.assertEqual(calls.mock_calls, expected)
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")

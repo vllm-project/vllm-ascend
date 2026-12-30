@@ -1,18 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from typing import Any
+from unittest.mock import Mock, call, patch
+from weakref import ref
 
 import pytest
 import torch
+from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.pp_transport import AsyncIntermediateTensors
+from vllm.distributed.pp_transport.copy_engine import CopyEngineUnavailable
 from vllm.sequence import IntermediateTensors
 
-from vllm_ascend.distributed.pp_transport import create_pp_transport
+from vllm_ascend.distributed.pp_transport import HcclTransport, PPRecvRuntime, PPSendRuntime, create_pp_transport
 from vllm_ascend.distributed.pp_transport import pp_util as pp_transport
 from vllm_ascend.distributed.pp_transport.pp_util import resolve_spec_pp_support
-from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.mark.parametrize(
@@ -128,134 +132,181 @@ def test_kimi_k3_dspark_pp_support_stays_scoped(config):
     assert resolve_spec_pp_support(config) is None
 
 
-class TestPPTransport(unittest.TestCase):
-    def test_factory(self):
-        for size in (1, 2):
-            with self.subTest(pp_size=size):
-                config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=size))
-                with (
-                    patch(
-                        "vllm.distributed.parallel_state.get_pp_group",
-                        return_value=Mock(world_size=size, rank_in_group=0, is_last_rank=False),
-                    ),
-                    patch("torch.distributed.all_gather_object"),
-                    patch("vllm.envs.VLLM_PP_TRANSPORT", "auto"),
-                ):
-                    transport = create_pp_transport(config, None)
-                if size == 1:
-                    self.assertIsNone(transport)
-                else:
-                    assert transport is not None
-                    if vllm_version_is("0.35.0"):
-                        from vllm_ascend.distributed.pp_transport import HcclTransport
+@pytest.fixture
+def npu(monkeypatch):
+    device = Mock()
+    device.current_stream = lambda: device.compute
+    device.Stream.side_effect = [device.recv_stream, device.send_stream]
 
-                        self.assertIsInstance(transport, HcclTransport)
-                    else:
-                        from vllm.distributed.pp_transport import NcclTransport
+    @contextmanager
+    def stream(current):
+        with patch.object(device, "current_stream", lambda: current):
+            yield
 
-                        self.assertIsInstance(transport, NcclTransport)
-                    self.assertEqual(transport.send_work, [])
+    device.stream.side_effect = stream
+    monkeypatch.setattr(torch, "npu", device, raising=False)
+    return device
 
-    @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Requires upstream tensor specs")
-    def test_explicit_copy_engine_unavailable(self):
-        from vllm.distributed.pp_transport.copy_engine import CopyEngineUnavailable
 
-        with (
-            patch("vllm.distributed.parallel_state.get_pp_group", return_value=Mock(world_size=2)),
-            patch("vllm.envs.VLLM_PP_TRANSPORT", "copy_engine"),
-            self.assertRaises(CopyEngineUnavailable),
-        ):
-            create_pp_transport(Mock(), None)
+def _configure_send(transport, *, mode=CUDAGraphMode.NONE, last=False, ubatch=None, topk=False):
+    manager = SimpleNamespace(
+        is_last_pp_rank=last,
+        cudagraph_mode=mode,
+        ubatch_runner=ubatch,
+    )
+    model = SimpleNamespace(model=SimpleNamespace(send_pp_topk_indices=topk))
+    transport.configure_send_overlap(manager, model, torch.device("cpu"))
 
-    @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Requires upstream tensor specs")
-    def test_per_tensor_sp(self):
-        config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=3))
-        payload = {"hidden_states": torch.zeros(2, 4), "topk": torch.zeros(4, 2, dtype=torch.int32)}
-        pp_handler = SimpleNamespace(sequence_parallel=frozenset({"hidden_states"}))
-        group = Mock(world_size=3, rank_in_group=1, is_last_rank=False)
-        metadata, device = Mock(), Mock()
-        group.isend_tensor_dict.return_value = [metadata, device]
-        group.irecv_tensor_dict.return_value = (payload, [], [])
 
-        def exchange(specs, local, group):
-            specs[1] = local
-            specs[2] = local
+def test_explicit_copy_engine_unavailable():
+    with (
+        patch("vllm.distributed.parallel_state.get_pp_group", return_value=Mock(world_size=2)),
+        patch("vllm.envs.VLLM_PP_TRANSPORT", "copy_engine"),
+        pytest.raises(CopyEngineUnavailable),
+    ):
+        create_pp_transport(Mock(), None)
 
-        with (
-            patch("vllm.distributed.parallel_state.get_pp_group", return_value=group),
-            patch("vllm.envs.VLLM_PP_TRANSPORT", "auto"),
-            patch("torch.distributed.all_gather_object", side_effect=exchange),
-            patch("vllm.distributed.parallel_state.get_tp_group") as get_tp,
-        ):
-            transport = create_pp_transport(config, IntermediateTensors(payload), pp_handler)
-            assert transport is not None
-            transport.send(payload, group)
-            transport.recv(group)
-            transport.wait_sends()
-        policy = {"all_gather_group": get_tp.return_value, "all_gather_tensors": {"hidden_states": False}}
-        group.isend_tensor_dict.assert_called_once_with(payload, **policy)
-        group.irecv_tensor_dict.assert_called_once_with(**policy)
-        # GroupCoordinator tracks the metadata send. The transport waits only on device sends.
-        metadata.wait.assert_not_called()
-        device.wait.assert_called_once_with()
 
-    @unittest.skipUnless(vllm_version_is("0.35.0"), "v0.35.0 transport policy")
-    def test_round_trip_policy_and_lazy_receive(self):
-        config = Mock()
-        from vllm_ascend.distributed.pp_transport import HcclTransport
+@pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+def test_per_tensor_sp_and_send_order(npu, mode):
+    payload = {"hidden_states": torch.zeros(2, 4), "topk": torch.zeros(4, 2, dtype=torch.int32)}
+    handler = SimpleNamespace(sequence_parallel=frozenset({"hidden_states"}))
+    group = Mock(world_size=3, rank_in_group=1, is_first_rank=False, is_last_rank=False)
+    metadata, work = Mock(), Mock()
+    group.irecv_tensor_dict.return_value = (payload, [], [])
+    events = []
 
-        transport = HcclTransport(config)
-        tp_group = Mock()
-        for sp in (False, True):
-            with (
-                self.subTest(sp=sp),
-                patch("vllm_ascend.distributed.pp_transport.enable_sp", return_value=sp) as enable_sp,
-                patch("vllm_ascend.distributed.pp_transport.get_tp_group", return_value=tp_group) as get_tp,
-            ):
-                events: list[str] = []
-                group = Mock()
-                payload = {"hidden_states": torch.zeros(3, 4), "pp_transport_topk_indices_0": torch.zeros(3, 2)}
-                metadata, device = Mock(), Mock()
-                metadata.wait.side_effect = lambda events=events: events.append("metadata")
-                device.wait.side_effect = lambda events=events: events.append("device")
-                group.isend_tensor_dict.return_value = [metadata, device]
-                transport.send(payload, group)
-                metadata.wait.assert_not_called()
-                transport.wait_sends()
-                transport.wait_sends()
-                self.assertEqual(events, ["metadata", "device"])
-                group.isend_tensor_dict.assert_called_once_with(payload, all_gather_group=None if sp else tp_group)
+    def send(*args, **kwargs):
+        events.append(("send", npu.current_stream()))
+        return [metadata, work]
 
-                recv_handle = Mock()
-                recv_handle.wait.side_effect = lambda events=events: events.append("recv")
+    group.isend_tensor_dict.side_effect = send
+    work.wait.side_effect = lambda: events.append(("wait", npu.current_stream()))
+    npu.send_stream.wait_stream.side_effect = lambda stream: events.append(("producer", stream))
 
-                def postprocess(events=events, payload=payload):
-                    events.append("postprocess")
-                    payload["hidden_states"].fill_(7)
+    def exchange(specs, local, group):
+        specs[1] = specs[2] = local
 
-                group.irecv_tensor_dict.return_value = (payload, [recv_handle], [postprocess])
-                received = transport.recv(group)
-                recv_handle.wait.assert_not_called()
-                self.assertIs(received.tensors, payload)
-                self.assertTrue(torch.all(received["hidden_states"] == 7))
-                self.assertEqual(events, ["metadata", "device", "recv", "postprocess"])
-                recv_handle.wait.assert_called_once()
-                group.irecv_tensor_dict.assert_called_once_with(all_gather_group=None if sp else tp_group)
-                self.assertEqual(enable_sp.call_args_list, [unittest.mock.call(config)] * 2)
-                self.assertEqual(get_tp.call_count, 0 if sp else 2)
-
-    @unittest.skipUnless(vllm_version_is("0.35.0"), "v0.35.0 transport policy")
-    def test_send_failure_propagates(self):
-        from vllm_ascend.distributed.pp_transport import HcclTransport
-
-        transport = HcclTransport(Mock())
-        group = Mock()
-        error = RuntimeError("send failed")
-        group.isend_tensor_dict.side_effect = error
-        with (
-            patch("vllm_ascend.distributed.pp_transport.enable_sp", return_value=True),
-            self.assertRaises(RuntimeError) as caught,
-        ):
-            transport.send({}, group)
-        self.assertIs(caught.exception, error)
+    with (
+        patch("vllm.distributed.parallel_state.get_pp_group", return_value=group),
+        patch("vllm.envs.VLLM_PP_TRANSPORT", "auto"),
+        patch("torch.distributed.all_gather_object", side_effect=exchange),
+        patch("vllm.distributed.parallel_state.get_tp_group") as get_tp,
+    ):
+        transport = create_pp_transport(Mock(), IntermediateTensors(payload), handler)
+        assert isinstance(transport, HcclTransport)
+        _configure_send(transport, mode=mode)
+        assert transport.recv(group)["hidden_states"] is payload["hidden_states"]
+        transport.mark_consumed()
+        npu.Event.return_value.record.side_effect = lambda stream: events.append(("done", stream))
+        transport.send(payload, group)
+        if mode == CUDAGraphMode.NONE:
+            assert events == [
+                ("producer", npu.compute),
+                ("send", npu.send_stream),
+                ("wait", npu.send_stream),
+                ("done", npu.send_stream),
+            ]
+        else:
+            assert events == [("send", npu.compute)]
         transport.wait_sends()
+        npu.compute.wait_stream.assert_called_once_with(npu.recv_stream)
+        npu.send_stream.synchronize.assert_not_called()
+        with pytest.raises(RuntimeError, match="do not match"):
+            transport.send({"topk": payload["topk"]}, group)
+
+    policy = {"all_gather_group": get_tp.return_value, "all_gather_tensors": {"hidden_states": False}}
+    group.isend_tensor_dict.assert_called_once_with(payload, **policy)
+    group.irecv_tensor_dict.assert_called_once_with(**policy)
+    metadata.wait.assert_not_called()
+    work.wait.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"mode": mode} for mode in CUDAGraphMode if mode != CUDAGraphMode.NONE]
+    + [{"last": True}, {"ubatch": object()}, {"topk": True}],
+)
+def test_no_send_stream_for_last_rank_or_reused_outputs(npu, options):
+    group = Mock(world_size=2, rank_in_group=0, is_first_rank=True, is_last_rank=False)
+    with patch("torch.distributed.all_gather_object"):
+        transport = HcclTransport(group, {})
+    _configure_send(transport, **options)
+    npu.Stream.assert_not_called()
+
+
+@pytest.mark.parametrize("abandon", [False, True])
+def test_receive_waits_on_first_read_or_drain(npu, abandon):
+    events = []
+
+    class Input:
+        device = SimpleNamespace(type="npu")
+
+        def record_stream(self, stream):
+            events.append(("retain", stream))
+
+    def receive():
+        events.append(("post", npu.current_stream()))
+        tensors: dict[str, Any] = {"batch": 7}
+        handle = Mock()
+        handle.wait.side_effect = lambda: events.append(("wait", npu.current_stream()))
+
+        def gather():
+            events.append(("gather", npu.current_stream()))
+            tensors["hidden_states"] = Input()
+
+        return AsyncIntermediateTensors(tensors, comm_handles=[handle], comm_postprocess=[gather])
+
+    npu.compute.wait_stream.side_effect = lambda stream: events.append(("ready", stream))
+    npu.synchronize.side_effect = lambda: events.append(("sync", npu.current_stream()))
+    runtime = PPRecvRuntime(npu)
+    received = runtime.receive(receive)
+    assert events == [("post", npu.recv_stream)]
+    assert npu.current_stream() is npu.compute
+    if not abandon:
+        with pytest.raises(RuntimeError, match="preceding"):
+            runtime.receive(receive)
+        with pytest.raises(RuntimeError, match="Wait for"):
+            runtime.mark_consumed()
+        payload = ref(received["hidden_states"])
+        received.wait_for_comm()
+        runtime.mark_consumed()
+        del received
+        assert payload() is None
+    runtime.drain()
+    assert events == [
+        ("post", npu.recv_stream),
+        ("wait", npu.recv_stream),
+        ("gather", npu.recv_stream),
+        ("ready", npu.recv_stream),
+        ("retain", npu.compute),
+        ("sync", npu.compute),
+    ]
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_third_batch_waits_only_for_unfinished_oldest_events(npu, completed):
+    calls = Mock()
+    calls.post.return_value = AsyncIntermediateTensors({})
+    recv_done = Mock(query=Mock(return_value=False), synchronize=calls.wait_recv)
+    send_done = Mock(query=Mock(return_value=False), synchronize=calls.wait_send)
+    npu.Event.side_effect = [recv_done, send_done, Mock(), Mock(), Mock(), Mock()]
+    receiver = PPRecvRuntime(npu)
+    sender = PPSendRuntime(torch.device("cpu"))
+
+    for batch in range(3):
+        if batch == 2:
+            recv_done.query.return_value = send_done.query.return_value = completed
+        received = receiver.receive(calls.post)
+        sender.wait_for_slot()
+        calls.forward()
+        received.wait_for_comm()
+        receiver.mark_consumed()
+        sender.send({}, calls.send)
+
+    step = [call.post(), call.forward(), call.send({})]
+    third = step if completed else [call.wait_recv(), call.post(), call.wait_send(), call.forward(), call.send({})]
+    assert calls.mock_calls == step * 2 + third
+    recv_done.record.assert_called_once_with(npu.compute)
+    send_done.record.assert_called_once_with(npu.send_stream)
+    npu.synchronize.assert_not_called()

@@ -49,15 +49,9 @@ def test_unverified_interface_rejects_calls_without_worker_state(name):
 def test_worker_pp_transport_import():
     from vllm.distributed import pp_transport
 
-    from vllm_ascend.utils import vllm_version_is
     from vllm_ascend.worker.worker import create_pp_transport
 
-    if vllm_version_is("0.35.0"):
-        from vllm_ascend.distributed.pp_transport import HcclTransport
-
-        assert issubclass(HcclTransport, pp_transport.PPTransport)
-    else:
-        assert create_pp_transport is pp_transport.create_pp_transport
+    assert create_pp_transport is pp_transport.create_pp_transport
 
 
 def test_shutdown_weight_transfer_engine_is_inherited():
@@ -655,6 +649,7 @@ def test_static_kernel_release_requires_successful_runner_shutdown(monkeypatch, 
 
     worker = object.__new__(NPUWorker)
     worker._static_kernel_runtime_initialized = True
+    worker._pp_transport = None
     worker.profiler = None
     worker.elastic_ep_executor = Mock()
     worker.model_runner = SimpleNamespace(model=None, shutdown=stop_runner)

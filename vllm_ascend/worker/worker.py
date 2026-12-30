@@ -27,7 +27,7 @@ from dataclasses import replace
 from datetime import timedelta
 from threading import RLock
 from types import NoneType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
 import torch
@@ -111,7 +111,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
-from vllm_ascend.distributed.pp_transport import create_pp_transport
+from vllm_ascend.distributed.pp_transport import HcclTransport, create_pp_transport
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -131,7 +131,6 @@ from vllm_ascend.utils import (
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
 
 if TYPE_CHECKING:
-    from vllm.distributed.pp_transport import PPTransport
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
 
 
@@ -280,7 +279,7 @@ class NPUWorker(GPUWorker):
         else:
             self.cache_dtype = STR_DTYPE_TO_TORCH_DTYPE[self.cache_config.cache_dtype]
 
-        self._pp_transport: PPTransport | None = None
+        self._pp_transport: HcclTransport | None = None
         self.npugraph_memory_bytes = 0
         # Set once the RL extra cleanup has torn down HCCL groups and ACL graphs,
         # cleared when the KV cache wakes and the graphs are recaptured.
@@ -387,6 +386,8 @@ class NPUWorker(GPUWorker):
         return apply_process_metrics_level(level)
 
     def sleep(self, level: int = 1) -> None:
+        if self._pp_transport is not None:
+            self._pp_transport.drain()
         rl_config = get_ascend_config().rl_config
         if rl_config.enabled and rl_config.sleep_mode_extra_cleanup:
             self.synchronize_device()
@@ -507,6 +508,8 @@ class NPUWorker(GPUWorker):
                 close_engram()
             except Exception as exc:
                 engram_error = exc
+        if self._pp_transport is not None:
+            self._pp_transport.drain()
         state = getattr(getattr(self, "model_runner", None), "eplb_state", None)
         if isinstance(state, AscendEplbState):
             state.close()
@@ -892,7 +895,11 @@ class NPUWorker(GPUWorker):
         if (profiler := self.profiler) is not None:  # type: ignore[has-type]
             profiler.step()
 
+        if forward_pass and self._pp_transport is not None:
+            self._pp_transport.before_forward()
         output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+        if self._pp_transport is not None:
+            self._pp_transport.mark_consumed()
         if self.model_runner.is_pooling_model and output is None:
             output = self.model_runner.pool()  # type: ignore
         if isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput, NoneType)):
@@ -949,11 +956,12 @@ class NPUWorker(GPUWorker):
 
         # Model loading establishes the receive buffers and their sequence-parallel layout.
         if self._pp_transport is None:
-            self._pp_transport = create_pp_transport(
+            transport = create_pp_transport(
                 self.vllm_config,
                 self.model_runner.intermediate_tensors,
                 self.model_runner.pp_handler,
             )
+            self._pp_transport = cast(HcclTransport | None, transport)
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
@@ -1386,6 +1394,10 @@ class NPUWorker(GPUWorker):
                     kvpp_plan.kvpp_rank,
                 )
         super().initialize_from_config(kv_cache_config)
+        if self._pp_transport is not None:
+            graph_manager = self.model_runner.cudagraph_manager
+            assert graph_manager is not None
+            self._pp_transport.configure_send_overlap(graph_manager, self.model_runner.model, self.device)
 
         from vllm_ascend.worker.v2.kv_connector import maybe_wrap_c8_v_scale_connector
 
