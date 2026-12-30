@@ -503,6 +503,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
             owner, follower, builder, common = _native_batch(options)
         vote.assert_called_once()
         meta = builder.build(0, common)
+        self.assertTrue(torch.equal(meta.seq_lens_cpu, common._seq_lens_cpu))
         self.assertEqual(meta.on_demand.ranges, ((0, 2), (4, 6)))
         owner._update_indexcache_topk_indices(torch.full_like(owner.topk_indices_buffer, 1024), meta)
         _collect(follower, meta, _cache(torch.float16, (8, 4)))
@@ -1003,13 +1004,13 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
         cache = _cache(torch.float16, (8, 4))
         _collect(impl, meta, cache)
         selection = meta.on_demand
-        plan = selection.plan
+        plan, full = selection.plan, selection.full_plan
 
         self.stream = launch
         impl._on_kv_cache_written(cache, meta)
         self.assertIs(selection.plan, plan)
         launch.wait_stream.assert_called_once_with(producer)
-        for tensor in (plan.local, plan.dest, selection.full_plan.indices, selection.full_plan.slots):
+        for tensor in (plan.local, plan.dest, full.ids, full.indices, full.slots):
             self.assertIn((id(tensor), launch), self.retained)
         self.retained.clear()
         launch.wait_stream.reset_mock()
