@@ -1281,6 +1281,18 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
     def tearDown(self):
         self.parent_init_patcher.stop()
 
+    def test_pcp_flashmla_rejects_different_scales_in_one_group(self):
+        config = self.mock_vllm_config
+        config.parallel_config = ParallelConfig(prefill_context_parallel_size=2, decode_context_parallel_size=1)
+        config.model_config.dtype = torch.bfloat16
+        layers = {
+            name: SimpleNamespace(impl=SimpleNamespace(use_pcp_flashmla=True, use_mla_rope=True, scale=scale))
+            for name, scale in (("layer_0", 0.125), ("layer_1", 0.0625))
+        }
+        config.compilation_config.static_forward_context = layers
+        with self.assertRaisesRegex(ValueError, "same scale"):
+            AscendMLAMetadataBuilder(self.kv_cache_spec, list(layers), config, self.mock_device)
+
     def test_model_rotary_splits_decode_and_prefill_views(self):
         from vllm_ascend.attention.mla_v1 import ModelMLARotary
 
@@ -3550,6 +3562,10 @@ def test_mla_impl_init_disables_pcp_for_replicated_draft_tags(
         patch("vllm_ascend.attention.utils.get_current_vllm_config", return_value=vllm_config),
         patch("vllm_ascend.attention.mla_v1.get_ascend_config", return_value=ascend_config),
         patch("vllm_ascend.attention.mla_v1.get_ascend_device_type", return_value=AscendDeviceType.A3),
+        patch(
+            "vllm_ascend.attention.mla_v1.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ),
         patch("vllm_ascend.attention.utils.get_ascend_device_type", return_value=AscendDeviceType.A3),
         patch("vllm_ascend.attention.mla_v1.get_a3_mla_ops", return_value=(MagicMock(), MagicMock())),
         patch("vllm_ascend.attention.mla_v1.enabling_mlapo", return_value=False),

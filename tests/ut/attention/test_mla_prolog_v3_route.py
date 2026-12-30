@@ -90,7 +90,7 @@ def test_pcp_decode_and_prompt_rows_share_one_history_publication(
     scatter = MagicMock()
     monkeypatch.setattr(mla_v1.DeviceOperator, "reshape_and_cache", scatter)
 
-    decoded, prefilled = impl._pcp_preprocess_decode_prolog(impl.layer_name, hidden, history, metadata, workspace)
+    decoded, prefilled = impl._pcp_preprocess_prolog(impl.layer_name, hidden, history, metadata, workspace)
     assert impl._run_prolog_v3.call_count == int(prolog_rows > 0)
     assert impl.exec_kv_decode.call_count == int(prolog_rows < rows)
     assert (decoded is not None) == (decode > 0)
@@ -1097,7 +1097,10 @@ def test_forward_routes_strided_cache_with_runtime_exclusions(
     ):
         assert impl.forward("layer", hidden, cache, metadata, output) is output
 
-    impl._cache_requires_prolog_v3_writer.assert_called_once_with(cache)
+    if use_pcp or is_pcp_decode_sharded:
+        impl._cache_requires_prolog_v3_writer.assert_not_called()
+    else:
+        impl._cache_requires_prolog_v3_writer.assert_called_once_with(cache)
     if expects_prolog:
         impl.mla_preprocess_prolog_v3.assert_called_once_with(hidden, cache, metadata)
         impl._mla_preprocess.assert_not_called()
