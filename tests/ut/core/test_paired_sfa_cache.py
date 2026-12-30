@@ -182,7 +182,7 @@ def test_gqa_dspark_keeps_native_pages_and_independent_window_groups():
 def test_dspark_preserves_target_recurrent_budget_and_order():
     config = make_config()
     config.model_config.max_model_len = 8192
-    config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
+    config.parallel_config = SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1)
     target = make_layer_configs()
     target_groups = paired_sfa_cache_groups(config, target)
     # Enough draft layers to change recurrent grouping if they were counted
@@ -210,7 +210,7 @@ def test_dspark_preserves_target_recurrent_budget_and_order():
 def test_dense_draft_retains_sharding_coverage_and_separate_storage(dcp_size, dcp_sharded):
     config = make_config()
     config.model_config.max_model_len = 32768
-    config.parallel_config = SimpleNamespace(decode_context_parallel_size=dcp_size)
+    config.parallel_config = SimpleNamespace(decode_context_parallel_size=dcp_size, max_dcp_size=dcp_size)
     configs = make_layer_configs()
     target_groups = paired_sfa_cache_groups(config, configs)
     name = "model.layers.93.attn"
@@ -293,7 +293,7 @@ def test_generic_planner_reproduces_paired_sfa_pool_accounting():
     config.model_config.max_model_len = 4096
     config.max_in_flight_tokens = 4096
     config.cache_config.block_size = configs["model.layers.3.attn"].spec.block_size
-    config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
+    config.parallel_config = SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1)
     config.attention_config = SimpleNamespace(hisparse_config=None)
     groups = paired_sfa_cache_groups(config, configs)
 
@@ -343,7 +343,7 @@ def test_a3_int8_fp16_pages_preserve_tp16_recurrent_ownership():
 def test_dspark_c8_draft_uses_dense_fp8_regions_without_changing_target_groups():
     config = make_config()
     config.model_config.max_model_len = 8192
-    config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
+    config.parallel_config = SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1)
     target_groups = paired_sfa_cache_groups(config, make_layer_configs())
     draft = {
         f"model.layers.{layer}.attn": _draft_mla(
@@ -403,7 +403,7 @@ def test_paired_sfa_builder_characterization():
 def test_paired_sfa_dspark_planner_is_pure_and_preserves_input_dict():
     config = make_config()
     config.model_config.max_model_len = 8192
-    config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
+    config.parallel_config = SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1)
     config.attention_config = SimpleNamespace(hisparse_config=None)
     target = make_layer_configs()
     draft = {"model.layers.93.attn": _draft_mla()}
@@ -436,7 +436,7 @@ def _window_case(
     config = make_config()
     config.model_config.max_model_len = 143360
     config.max_in_flight_tokens = 128
-    config.parallel_config = SimpleNamespace(decode_context_parallel_size=dcp)
+    config.parallel_config = SimpleNamespace(decode_context_parallel_size=dcp, max_dcp_size=dcp)
     target = {
         name: replace(
             lc,

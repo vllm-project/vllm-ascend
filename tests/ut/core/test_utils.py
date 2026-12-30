@@ -47,8 +47,10 @@ def test_register_customop_selects_gdn_before_import(device_type):
     original_import = builtins.__import__
 
     def guarded_import(name, *args, **kwargs):
+        # Guard the importers too, since cached modules won't import fla_npu again.
         if device_type == AscendDeviceType._310P and (
-            name == "vllm_ascend.attention.gdn" or name == "fla_npu" or name.startswith("fla_npu.")
+            name in ("vllm_ascend.attention.gdn", "vllm_ascend.ops.bailing_moe_v3_kda", "fla_npu")
+            or name.startswith("fla_npu.")
         ):
             raise ModuleNotFoundError(f"Unexpected 310P dependency: {name}", name=name)
         return original_import(name, *args, **kwargs)
@@ -62,6 +64,8 @@ def test_register_customop_selects_gdn_before_import(device_type):
     ):
         utils.register_ascend_customop()
         assert utils.REGISTERED_ASCEND_OPS["GatedDeltaNetAttention"] is expected_gdn
+        supports_bailing = device_type != AscendDeviceType._310P and not utils.vllm_version_is("0.36.0")
+        assert ("BailingMoeV3KimiDeltaAttention" in utils.REGISTERED_ASCEND_OPS) == supports_bailing
         register.assert_any_call(_decorated_op_cls=expected_gdn, name="GatedDeltaNetAttention")
         assert register.call_count == len(utils.REGISTERED_ASCEND_OPS)
         utils.register_ascend_customop()

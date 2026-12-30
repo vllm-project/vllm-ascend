@@ -5,9 +5,9 @@ meta:
     ascend_910c: [ascend_w8a8]
     ascend_910b: [ascend_w8a8]
   hardware:
-    ascend_950dt: supported
-    ascend_910c: supported
-    ascend_910b: supported
+    ascend_950dt: verified
+    ascend_910c: verified
+    ascend_910b: verified
 
 hardware_notes:
   ascend_950dt:
