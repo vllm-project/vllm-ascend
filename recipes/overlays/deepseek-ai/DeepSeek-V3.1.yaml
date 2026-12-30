@@ -9,6 +9,7 @@ variants:
     vram_minimum_gb: 833
     supported_hardware:
       - ascend_910c
+    supported_frontends: [python]
     tp: 4
     extra_args:
       - '--data-parallel-size'

@@ -106,13 +106,11 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, vllm_config:
         runtime = cache.runtime
         group = runtime.index_group
         if runtime is group.leader:
-            # Re-profiling may disable FULL graphs or switch the workspace manager.
-            # Restore the SyncLaunch producer in case an earlier fallback switched copy_stream.
+            # Restore the producer and discard the previous bank before re-profiling.
             producer = getattr(group, "_ascend_urma_producer_stream", None)
             if producer is not None:
                 group.copy_stream = producer
             group._ascend_urma_bank = None
-            group._ascend_urma_profiled = False
             leaders.append(cache)
             if getattr(group.leader, "_ascend_c8_cache", None) is not None and group.followers:
                 prefetch_groups.setdefault(runtime.device, []).append(group)
@@ -129,10 +127,10 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, vllm_config:
             runtime._ascend_profiled_cache_ops = workspace, _allocate_attention_lengths(runtime)
 
     # Reserve optional banks only after all mandatory per-group storage is in place.
-    if leaders and vllm_config is not None:
+    if vllm_config is not None:
         from vllm_ascend.hisparse.urma_group import prepare_urma_descriptor_banks
 
-        prepare_urma_descriptor_banks(leaders, vllm_config, current_workspace_manager())
+        prepare_urma_descriptor_banks(leaders, vllm_config, current_workspace_manager() if leaders else None)
 
     for device, groups in prefetch_groups.items():
         stream = get_aux_stream(device, "hisparse_prefetch")
@@ -238,23 +236,27 @@ class AscendHiSparseBackend(HiSparseBackend):
             workspace = leader_ops.workspace
         mapping = runtime.registered_host_pool._hisparse_registration
         attention_capacity = 0
+        logical_attention_capacity = 0
         attention_block_stride = None
         attention_lengths = None
         is_c8 = runtime.kv_dtype in (torch.int8, torch.float8_e4m3fn)
         if is_c8:
             from vllm_ascend.hisparse.c8 import c8_storage_view
 
-            # The resolver consumes virtual page rows. Attention consumes dense
-            # addresses relative to its own layer view, including any HMA gaps.
-            # Qualify the bound geometry once, without adding replay-time work.
-            view, block, attention_block_stride, _ = c8_storage_view(runtime.hot.cache)
+            hot_cache = runtime.hot.cache
+            view, block, attention_block_stride, logical_capacity = c8_storage_view(hot_cache)
             attention_view, _, _, _ = c8_storage_view(runtime.hot.attention_cache)
             attention_capacity = view.shape[0]
             if block != runtime.hot.block_size or attention_capacity > attention_view.shape[0]:
                 raise ValueError("HiSparse C8 resolver and Attention views have incompatible geometry")
+            # Only opt-in attention implementations can translate logical Hot rows across HMA gaps.
+            supports_logical = getattr(runtime, "_ascend_logical_page_support", None)
+            if supports_logical is not None and supports_logical(hot_cache, attention_block_stride):
+                logical_attention_capacity = logical_capacity
             if runtime is not group.leader and (
                 attention_capacity != group.leader.cache_ops.attention_capacity
                 or attention_block_stride != group.leader.cache_ops.attention_block_stride
+                or logical_attention_capacity != group.leader.cache_ops.logical_attention_capacity
             ):
                 raise ValueError("Shared HiSparse C8 indices require matching per-layer page geometry")
             # Decode query shapes are bounded by the resolver workspace. These
@@ -263,7 +265,7 @@ class AscendHiSparseBackend(HiSparseBackend):
             # a rebind gets its own table and current physical KV span.
             attention_lengths = prepared[1] if prepared is not None else _allocate_attention_lengths(runtime)
             assert attention_lengths is not None
-            attention_lengths[1].fill_(attention_view.shape[0])
+            attention_lengths[1].fill_(attention_capacity if logical_attention_capacity else attention_view.shape[0])
         elif getattr(runtime, "_ascend_compact_attention_rows", False):
             hot = runtime.hot
             view = hot.attention_cache
@@ -282,12 +284,13 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_capacity=attention_capacity,
             attention_block_stride=attention_block_stride,
             attention_lengths=attention_lengths,
+            logical_attention_capacity=logical_attention_capacity,
         )
         if is_c8:
             _bind_overlap_host_cache(runtime, ops)
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops
-        if getattr(ops.host_mapping, "_urma_pool", None) is not None:
+        if getattr(group, "_ascend_urma_bank", None) is not None:
             from vllm_ascend.hisparse.urma_group import bind_urma_group
 
             bind_urma_group(runtime, ops)
