@@ -96,7 +96,20 @@ def _inverse_rms(
     # original batch reduction for any prefill rows.
     row_end = row_offset + x.shape[0]
     has_padding = row_end > batch.query_start_loc[-1]
-    default = None if all(batch.precise_decode_reqs) and not has_padding else squares.mean(-1, keepdim=True)
+    precise_only = all(batch.precise_decode_reqs) and not has_padding
+    default = None if precise_only else squares.mean(-1, keepdim=True)
+
+    # Use power-of-two tiles to match single-row rounding during eager decode.
+    if precise_only and not mean_workers and batch.eager_prompt_tokens_cpu is not None:
+        means = torch.empty((squares.shape[0], 1), dtype=squares.dtype, device=squares.device)
+        start = 0
+        while start < squares.shape[0]:
+            remaining = squares.shape[0] - start
+            stop = start + min(64, 1 << (remaining.bit_length() - 1))
+            torch.mean(squares[start:stop], dim=-1, keepdim=True, out=means[start:stop])
+            start = stop
+        return (means + eps).rsqrt()
+
     if (
         mean_workers
         and x.device.type == "npu"
