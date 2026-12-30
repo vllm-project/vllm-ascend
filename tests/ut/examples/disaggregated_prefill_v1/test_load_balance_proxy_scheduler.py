@@ -4,7 +4,61 @@ from contextlib import aclosing
 
 import pytest
 
+from examples.disaggregated_prefill_v1 import decoder_append_prefill_proxy_server as append_proxy
 from examples.disaggregated_prefill_v1 import load_balance_proxy_server_example as proxy
+
+
+@pytest.mark.parametrize("module", [proxy, append_proxy])
+def test_remove_pending_instance_during_traffic(module):
+    scheduler = module.SharedProxyScheduler([("p1", 8100)], [("d1", 8200)])
+    role = module.ServerRole.PREFILL
+    active = scheduler.begin_request(10)
+    scheduler.add_instances(role, [("p2", 8101)])
+    assert not scheduler.remove_instances(module.ServerRole.DECODE, [("p2", 8101)])
+    stale = scheduler.get_waiting_nodes()["p2:8101"]
+
+    assert scheduler.remove_instances(role, [("p1", 8100), ("p2", 8101)])
+    assert not scheduler.get_waiting_nodes()
+    scheduler.apply_probe_result("p2:8101", stale, healthy=True, max_retries=2)
+    assert "p2:8101" not in scheduler.prefillers
+    assert active["key"] in scheduler.prefillers
+    scheduler.finish_request(active["key"], 10, None, 0, release_prefill_kv=True)
+    scheduler.finalize_tainted_instances()
+    assert not scheduler.prefillers
+
+
+@pytest.mark.parametrize("module", [proxy, append_proxy])
+@pytest.mark.parametrize("healthy, max_retries", [(True, 2), (False, 2), (False, 1)], ids=["success", "retry", "drop"])
+def test_stale_probe_cannot_change_readded_instance(module, healthy, max_retries):
+    scheduler = module.SharedProxyScheduler([("p1", 8100)], [("d1", 8200)])
+    role = module.ServerRole.DECODE
+    instances = [("d2", 8201)]
+    scheduler.add_instances(role, instances)
+    key = module.server_key(*instances[0])
+    stale = scheduler.get_waiting_nodes()[key]
+    assert not scheduler.remove_instances(role, instances)
+    scheduler.add_instances(role, instances)
+    current = scheduler.get_waiting_nodes()[key]
+
+    scheduler.apply_probe_result(key, stale, healthy, max_retries)
+    assert key not in scheduler.decoders
+    assert scheduler.get_waiting_nodes()[key] == current
+    scheduler.apply_probe_result(key, current, True, max_retries)
+    assert key in scheduler.decoders
+    assert not scheduler.get_waiting_nodes()
+
+
+@pytest.mark.parametrize("module", [proxy, append_proxy])
+def test_failed_probes_drop_only_after_retry_limit(module):
+    scheduler = module.SharedProxyScheduler([], [])
+    scheduler.add_instances(module.ServerRole.DECODE, [("d1", 8200)])
+    key = "d1:8200"
+    for attempt in range(2):
+        node = scheduler.get_waiting_nodes()[key]
+        assert node.retries == attempt
+        scheduler.apply_probe_result(key, node, healthy=False, max_retries=2)
+    assert not scheduler.get_waiting_nodes()
+    assert not scheduler.decoders
 
 
 def test_replayed_first_chunk_closes_preopened_decoder_on_retry():
