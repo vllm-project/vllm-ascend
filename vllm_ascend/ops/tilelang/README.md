@@ -30,9 +30,12 @@ and documentation examples and links together.
 The adapter exposes the same Verify and Commit entry points for Triton and
 TileLang. It registers warmup after KV cache initialization and loads the
 TileLang operator package only when the selected backend requires it.
-The adapter reuses the Qwen4 GDN target selector for warmup, Verify and
-Commit. Without TileLang, MTP1 through MTP3 skip TileLang warmup and use
-Triton for both Verify and Commit. Other models and draft counts retain Triton.
+Each GDN layer caches TileLang eligibility at initialization for Qwen4 GDN
+targets and dense Qwen3.8-27B MTP targets (16 K heads, 48 V heads, 128
+dimensions per head). Warmup, Verify and Commit reuse this decision and
+check the actual cache dtype and tensor layouts before dispatch.
+Without TileLang, MTP1 through MTP3 skip TileLang warmup and
+use Triton for both Verify and Commit. Other models and draft counts retain Triton.
 
 With TileLang on supported hardware, MTP1 through MTP3 use Chunked Verify
 for eligible BF16 inputs. The adapter checks the actual Q/K and checkpoint

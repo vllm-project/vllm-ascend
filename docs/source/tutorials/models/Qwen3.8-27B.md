@@ -162,6 +162,31 @@ If you want to deploy a multi-node service, install the same version of vLLM and
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
+### Optional GDN RecoverSSM on Ascend 950
+
+To use TileLang for Gated DeltaNet (GDN) verification and state updates, install
+TileLang with Ascend support and keep JIT warmup enabled. For a single Ascend 950 node,
+replace the speculative decoding option in the launch command with these flags.
+
+```bash
+--speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+--use-replayssm \
+--mamba-ssm-cache-dtype bfloat16
+```
+
+The SSM cache dtype is independent of `--kv-cache-dtype mxfp8`. Overriding
+the checkpoint's FP32 state changes numerical precision. Validate long-context
+accuracy and draft acceptance before deployment. For direct P/D transfer,
+match the SSM dtype on both workers and follow the
+[RecoverSSM configuration guidance](../../user_guide/feature_guide/speculative_decoding.md#recoverssm).
+
+For BF16 state and one to three draft tokens, eligible layouts use TileLang
+Chunked Verify and Commit. With FP32 state, Verify uses Triton and only
+three draft tokens enable TileLang Generic Commit. Without TileLang, both
+steps use Triton. The startup log `GDN RecoverSSM preparing TileLang operators`
+reports the local K/V heads (16/48 at TP1, 8/24 at TP2). Check a decode trace
+for `gdn_recoverssm_verify_chunked` to confirm the actual Verify backend.
+
 ### 5.1 Single-Node Online Deployment
 
 Single-node deployment completes both Prefill and Decode within the same node, suitable for development, testing, and medium-scale inference scenarios. On Atlas 300I Duo, at least 2 devices are required.
