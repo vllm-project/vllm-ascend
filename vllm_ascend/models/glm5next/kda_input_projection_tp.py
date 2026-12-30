@@ -62,6 +62,9 @@ class KDAInputProjectionTP(KDAInputProjectionTPLayout):
         assert self.group is not None
         gathered = self.group.all_gather(hidden, dim=0)
         projected = layer.in_proj_qkvbfg_a(gathered)[0]
+        expected_dim = 3 * self.width + self.heads + 2 * self.head_dim
+        if projected.shape[-1] > expected_dim:
+            projected = projected[..., :expected_dim]
         qkv_beta, forget_a, gate_a = projected.split(
             (3 * self.width + self.heads, self.head_dim, self.head_dim), dim=-1
         )

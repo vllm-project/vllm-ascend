@@ -7,6 +7,7 @@ from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from transformers import Glm5NextTextConfig
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
@@ -209,6 +210,9 @@ def _fused_qkv_conv1d(
         {"weight_loader": _make_fused_conv1d_weight_loader([projection_size] * 3, tp_size, tp_rank)},
     )
     return conv1d
+
+
+KDA_IN_PROJ_CUBE_ALIGNMENT = 64
 
 
 class Glm5NextLinearAttention(GatedDeltaNetAttention):
@@ -442,6 +446,42 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self._merged_conv_weight = merged
         else:
             self._merged_conv_weight.copy_(merged)
+        self._pad_in_proj_weight_for_cube()
+
+    def _pad_in_proj_weight_for_cube(self) -> None:
+        """Zero-pad unaligned unquantized ND in_proj_qkvbfg_a rows to 64 for Cube efficiency."""
+        proj = getattr(self, "in_proj_qkvbfg_a", None)
+        if proj is None:
+            return
+        weight = getattr(proj, "weight", None)
+        if not isinstance(weight, torch.Tensor) or weight.ndim != 2 or weight.shape[0] <= 0:
+            return
+        out_features = weight.shape[0]
+        pad_rows = (-out_features) % KDA_IN_PROJ_CUBE_ALIGNMENT
+        if pad_rows == 0:
+            return
+        if (
+            getattr(proj, "bias", None) is not None
+            or getattr(proj, "custom_op", None) is not None
+            or not isinstance(getattr(proj, "quant_method", None), UnquantizedLinearMethod)
+        ):
+            return
+        from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, is_rl_weight_update_enabled
+
+        if is_rl_weight_update_enabled(get_current_vllm_config()):
+            return
+        if weight.device.type == "npu":
+            import torch_npu
+
+            if int(torch_npu.get_npu_format(weight)) != ACL_FORMAT_FRACTAL_ND:
+                return
+        padded = F.pad(weight.data, (0, 0, 0, pad_rows)).contiguous()
+        proj.weight = nn.Parameter(padded, requires_grad=False)
+        logger.info_once(
+            "Padded GLM KDA in_proj_qkvbfg_a output dim from %d to %d for Cube alignment.",
+            out_features,
+            out_features + pad_rows,
+        )
 
     def _dt_bias_weight_loader(self, param, loaded_weight):
         load_head_shard(param, loaded_weight, self.tp_rank)
@@ -520,6 +560,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     def _finish_input_projection(
         self, projected: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        expected_dim = 3 * self.local_projection_size + self.local_num_heads + 2 * self.head_dim
+        if projected.shape[-1] > expected_dim:
+            projected = projected[..., :expected_dim]
         qkv, beta_raw, f_a, g_a = projected.split(
             [
                 3 * self.local_projection_size,
