@@ -1,0 +1,8 @@
+pr: 29407
+entries:
+  - category: bugfix
+    text: >-
+      Removing a pending backend from the PD load-balancing or Decoder
+      Append-Prefill example proxy now prevents a late health check from
+      bringing it back online or stopping health checks for other nodes.
+      A backend added again at the same address must pass its own health check.
