@@ -59,13 +59,16 @@ class LiLiCorrGraphProbeWorker:
     model_runner: Any
 
     def install_draft_graph_probe(self, expect_compilation_enabled: bool = False) -> bool:
-        from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionBackend
+        from importlib import util
 
         speculator = self.model_runner.speculator
         assert speculator.attn_backends, "Draft speculator must expose attention backends."
-        assert all(backend is AscendFlashAttentionBackend for backend in speculator.attn_backends.values()), (
-            f"Expected FA3 exclusively for LiLiCorr draft, got {speculator.attn_backends}"
-        )
+        if util.find_spec("flash_attn_npu_3") is not None:
+            fa3_backend = ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
+            assert all(backend.full_cls_name() == fa3_backend for backend in speculator.attn_backends.values()), (
+                "Expected FA3 exclusively for LiLiCorr draft when flash_attn_npu_3 is installed, "
+                f"got {speculator.attn_backends}"
+            )
         if expect_compilation_enabled:
             assert speculator.vllm_config.compilation_config.mode == CompilationMode.VLLM_COMPILE
             assert speculator.model.model.lilicorr.do_not_compile
