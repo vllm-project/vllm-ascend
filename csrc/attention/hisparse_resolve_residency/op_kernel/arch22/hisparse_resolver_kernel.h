@@ -18,6 +18,9 @@
 struct HiSparseArch22Descriptor {
     uint64_t pointers[20];
     uint64_t geometry[28];
+    uint64_t ages;
+    uint64_t pendingAge;
+    uint32_t probationAge;
 };
 
 namespace {
@@ -109,7 +112,7 @@ public:
         hot = d.geometry[2];
         hashSize = d.geometry[22];
         permWords = int32_t(resolver_arch22_perm_words(uint64_t(hot)));
-        uint64_t orderWordsU64 = resolver_arch22_order_words(uint64_t(hot));
+        uint64_t orderWordsU64 = resolver_arch22_order_words(uint64_t(hot), d.ages != 0);
         if (d.geometry[25] != 0) {
             constexpr uint64_t kCoopMinOrderWords = 9ULL * 1024ULL;
             if (orderWordsU64 < kCoopMinOrderWords) orderWordsU64 = kCoopMinOrderWords;
@@ -2126,15 +2129,25 @@ public:
         }
     }
 
+    static constexpr int32_t kMaxPartitionWorkers = 7;
+    static constexpr int32_t kMaxTagWorkers = 14;
+    static constexpr int32_t kSuffixOffset = kMaxTagWorkers * 16;  // int32 words after tag summaries
+    static_assert(kSuffixOffset + kBoundaryStride / 2 <= 256, "suffix block overlaps unaligned DMA scratch");
+
+    struct VictimRun {
+        int32_t offset;
+        int32_t count;
+    };
+
     __aicore__ __attribute__((noinline)) void CoopLoadEvictSlices(
         LocalTensor<int16_t> &evDst,
         GlobalTensor<int16_t> &wsP3EvictG,
-        const int32_t *p3EvCnt, int32_t p3W, int32_t totalLruChunks)
+        const VictimRun *runs, int32_t numRuns)
     {
         if (misses <= 0) return;
-        if (misses <= p3EvCnt[0]) {
+        if (misses <= runs[0].count) {
             Sync<HardEvent::S_MTE2>();
-            DataCopyPad(evDst, wsP3EvictG[0],
+            DataCopyPad(evDst, wsP3EvictG[runs[0].offset],
                         DataCopyExtParams{1, uint32_t(misses * sizeof(int16_t)), 0, 0, 0},
                         DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
             Sync<HardEvent::MTE2_S>();
@@ -2143,11 +2156,11 @@ public:
         auto *dstPtr = reinterpret_cast<__ubuf__ int16_t *>(evDst.GetPhyAddr());
         auto stg16 = io[256].ReinterpretCast<int16_t>();
         int32_t collected = 0;
-        for (int32_t w = 0; w < p3W && collected < misses; ++w) {
-            const int32_t eW = p3EvCnt[w];
+        for (int32_t w = 0; w < numRuns && collected < misses; ++w) {
+            const int32_t eW = runs[w].count;
             if (eW <= 0) continue;
             const int32_t take = (misses - collected) < eW ? (misses - collected) : eW;
-            const int64_t wsSliceBase = int64_t((w * totalLruChunks) / p3W) * 512;
+            const int64_t wsSliceBase = runs[w].offset;
             for (int32_t off = 0; off < take; off += 512) {
                 const int32_t n = take - off < 512 ? take - off : 512;
                 Sync<HardEvent::S_MTE2>();
@@ -2561,18 +2574,11 @@ public:
         PipeBarrier<PIPE_V>();
     }
 
-    // Shared 512-wide PIPE_V miss-slot filter over ordered hash indices ordTile16[0..512):
-    // Gathers values[ordTile16[i]], sets vNegMask where values[h] < 0 (miss), populates h32 with
-    // int32 hash indices, and compacts miss hash indices into hFiltered, returning miss count.
-    __aicore__ inline uint64_t FilterMissSlots512Vec(
-        LocalTensor<uint16_t> hFiltered,
-        LocalTensor<int32_t> h32,
-        LocalTensor<uint8_t> vNegMask,
-        LocalTensor<int16_t> ordTile16,
-        LocalTensor<int32_t> hOff,
-        LocalTensor<int16_t> vGathered,
-        LocalTensor<float> vF,
-        const GatherMaskParams &gm16)
+    // The single-core path can compact the int32 indices directly for both
+    // the Host gather and rank assignment. Other paths keep int16 indices.
+    __aicore__ inline void BuildMissMask512Vec(
+        LocalTensor<int32_t> h32, LocalTensor<uint8_t> vNegMask, LocalTensor<int16_t> ordTile16,
+        LocalTensor<int32_t> hOff, LocalTensor<int16_t> vGathered, LocalTensor<float> vF)
     {
         Cast(vF, ordTile16, RoundMode::CAST_NONE, 512);
         PipeBarrier<PIPE_V>();
@@ -2587,6 +2593,22 @@ public:
         PipeBarrier<PIPE_V>();
         CompareScalar(vNegMask, vF, 0.0f, CMPMODE::LT, 512);
         PipeBarrier<PIPE_V>();
+    }
+
+    // Shared 512-wide PIPE_V miss-slot filter over ordered hash indices ordTile16[0..512):
+    // Gathers values[ordTile16[i]], sets vNegMask where values[h] < 0 (miss), populates h32 with
+    // int32 hash indices, and compacts miss hash indices into hFiltered, returning miss count.
+    __aicore__ inline uint64_t FilterMissSlots512Vec(
+        LocalTensor<uint16_t> hFiltered,
+        LocalTensor<int32_t> h32,
+        LocalTensor<uint8_t> vNegMask,
+        LocalTensor<int16_t> ordTile16,
+        LocalTensor<int32_t> hOff,
+        LocalTensor<int16_t> vGathered,
+        LocalTensor<float> vF,
+        const GatherMaskParams &gm16)
+    {
+        BuildMissMask512Vec(h32, vNegMask, ordTile16, hOff, vGathered, vF);
         uint64_t cnt16 = 0;
         GatherMask(hFiltered, ordTile16.ReinterpretCast<uint16_t>(),
                    vNegMask.ReinterpretCast<uint16_t>(), true, uint32_t(512), gm16, cnt16);
@@ -2634,6 +2656,7 @@ public:
         GlobalTensor<int16_t> valuesG;
         GlobalTensor<int16_t> orderedG;
         GlobalTensor<uint8_t> bitmapG;
+        GlobalTensor<uint8_t> occupiedG;
         GlobalTensor<int32_t> p2HitsG;
         GlobalTensor<int16_t> p3EvictG;
         GlobalTensor<int16_t> p3HitsG;
@@ -2663,9 +2686,10 @@ public:
             Sync<HardEvent::MTE2_S>();
         }
 
+        constexpr int32_t p2Chunk = 512;
         int32_t totalSubHits = 0;
+        int32_t holeCount = 0;
         if (numMyChunks > 0) {
-            constexpr int32_t p2Chunk = 512;
             constexpr int32_t p2MaskHalf = p2Chunk / 16;
             constexpr int32_t p2MaskWords = p2MaskHalf / 2;
             LocalTensor<int32_t> tagBufs[2] = {order[0], order[p2Chunk]};
@@ -2750,6 +2774,14 @@ public:
                 PipeBarrier<PIPE_V>();
                 uint64_t hitCnt = 0;
                 GatherMask(tB, tA, vExact0.ReinterpretCast<uint32_t>(), true, uint32_t(p2Chunk), gParams, hitCnt);
+                // Count valid tags while the mask is live. Collision handling
+                // reuses tTmp2 only after the vector barrier below.
+                if (d.ages) {
+                    uint64_t live = 0;
+                    GatherMask(tTmp2, idxTile, vPosMask.ReinterpretCast<uint32_t>(),
+                               true, uint32_t(p2Chunk), gParams, live);
+                    holeCount += p2Chunk - int32_t(live);
+                }
                 PipeBarrier<PIPE_V>();
                 if (hitCnt > 0) {
                     Sync<HardEvent::V_MTE3>();
@@ -2790,6 +2822,9 @@ public:
                 } else {
                     Sync<HardEvent::V_MTE3>();
                 }
+                if (d.ages) {
+                    DataCopyPad(ws.occupiedG[c * 64], vPosMask, DataCopyExtParams{1, 64, 0, 0, 0});
+                }
                 DataCopyPad(ws.bitmapG[c * 64], vExact0, DataCopyExtParams{1, uint32_t(64), 0, 0, 0});
                 Sync<HardEvent::MTE3_V>();
             }
@@ -2797,8 +2832,15 @@ public:
         if (sub < s2K) {
             auto mBuf = io[0];
             mBuf.SetValue(0, totalSubHits);
+            const bool reportHoles = d.ages != 0;
+            if (reportHoles) {
+                // OR across shards to distinguish empty-only candidates from mixed rows.
+                const bool liveNonHit = holeCount + totalSubHits < numMyChunks * p2Chunk;
+                mBuf.SetValue(1, int32_t(holeCount != 0) | (int32_t(liveNonHit) << 1));
+            }
             Sync<HardEvent::S_MTE3>();
-            DataCopyPad(ws.metaG[64 + sub * 16 + 1], mBuf, DataCopyExtParams{1, uint32_t(sizeof(int32_t)), 0, 0, 0});
+            DataCopyPad(ws.metaG[64 + sub * 16 + 1], mBuf,
+                        DataCopyExtParams{1, uint32_t((reportHoles ? 2 : 1) * sizeof(int32_t)), 0, 0, 0});
             Sync<HardEvent::MTE3_S>();
         }
     }
@@ -3006,6 +3048,185 @@ public:
         Sync<HardEvent::MTE3_S>();
     }
 
+    // Store the length of the queue suffix with age <= a, for a < P.
+    // Invalidated slots do not shift a boundary until the next partition.
+    // Each worker counts only its intersection with each aged suffix.
+    struct AgeSuffixes {
+        int32_t cut[kMaxBoundaryAge];
+        int32_t count[kMaxBoundaryAge];
+        int32_t invalid[kMaxBoundaryAge];
+        int32_t next;  // highest threshold whose cut has not yet been visited
+    };
+
+    __aicore__ inline void LoadSuffixes(AgeSuffixes &suffixes, int32_t steps)
+    {
+        auto lengths = io[kSuffixOffset].ReinterpretCast<int16_t>();
+        GlobalTensor<int16_t> src;
+        src.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(d.ages));
+        // The caller fences scratch reuse. io[0:224] can receive up to 14 tag summaries
+        // in the same MTE2 batch. Keep the 32-byte suffix block disjoint.
+        DataCopyPad(lengths, src[int64_t(state) * kBoundaryStride], DataCopyExtParams{1, 32, 0, 0, 0},
+                    DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
+        Sync<HardEvent::MTE2_S>();
+        suffixes.next = int32_t(d.probationAge) - 1;
+        for (int32_t a = 0; a < int32_t(d.probationAge); ++a) {
+            suffixes.cut[a] = a < steps ? hot : hot - lengths.GetValue(a - steps);
+            suffixes.count[a] = 0;
+            suffixes.invalid[a] = 0;
+        }
+    }
+
+    __aicore__ inline int32_t CountMaskBits(uint32_t word)
+    {
+        return static_cast<int32_t>(AscendC::ScalarGetCountOfValue<1>(word));
+    }
+
+    // Reuse the clamped indices and bit LUT from PartitionLru512Vec.
+    // hitMask is dead here. Keep missMask intact for suffix ranks.
+    __aicore__ inline void GatherOccupiedMask(LocalTensor<uint16_t> occupied, LocalTensor<int32_t> slot32,
+                                             LocalTensor<int32_t> byteOff, LocalTensor<uint16_t> w16,
+                                             LocalTensor<uint16_t> b16, LocalTensor<float> slotF,
+                                             LocalTensor<uint8_t> mask)
+    {
+        auto offsets = byteOff.ReinterpretCast<uint32_t>();
+        ShiftRight(offsets, slot32.ReinterpretCast<uint32_t>(), uint32_t(4), 512);
+        PipeBarrier<PIPE_V>();
+        ShiftLeft(offsets, offsets, uint32_t(1), 512);
+        PipeBarrier<PIPE_V>();
+        Gather(w16, occupied, offsets, 0, uint32_t(512));
+        PipeBarrier<PIPE_V>();
+        And(w16, w16, b16, 512);
+        PipeBarrier<PIPE_V>();
+        Cast(slotF, w16.ReinterpretCast<int16_t>(), RoundMode::CAST_NONE, 512);
+        PipeBarrier<PIPE_V>();
+        CompareScalar(mask, slotF, 0.0f, CMPMODE::NE, 512);
+        PipeBarrier<PIPE_V>();
+    }
+
+    // Check the whole shard in queue order. A hole after any live slot
+    // (even a hit) forces the stable partition fallback for this shard.
+    __aicore__ inline int32_t ExtendHolePrefix(LocalTensor<uint32_t> occupied, int32_t offset, int32_t prefix)
+    {
+        for (int32_t i = 0; i < 16; ++i) {
+            const uint32_t holes = ~occupied.GetValue(i);
+            if (!holes) continue;
+            if (prefix != offset + i * 32 || (holes & (holes + 1U))) return -1;
+            prefix += holes == 0xffffffffU ? 32 : CountMaskBits(holes);
+        }
+        return prefix;
+    }
+
+    // Record each cut's rank once in the stable non-hit stream. All-hit
+    // tiles contribute zero and can be skipped even if a cut falls inside one.
+    __aicore__ inline int32_t NonHitPrefix(LocalTensor<uint32_t> bits, int32_t offset, int32_t nonHits)
+    {
+        if (offset <= 0) return 0;
+        if (nonHits == 512) return offset;
+        // Count the shorter side. Never shift a 32-bit word by 32.
+        const int32_t word = offset / 32;
+        const int32_t bit = offset % 32;
+        if (offset <= 256) {
+            int32_t n = 0;
+            for (int32_t i = 0; i < word; ++i) n += CountMaskBits(bits.GetValue(i));
+            if (bit) n += CountMaskBits(bits.GetValue(word) & ((1U << bit) - 1));
+            return n;
+        }
+        int32_t n = CountMaskBits(bits.GetValue(word) >> bit);
+        for (int32_t i = word + 1; i < 16; ++i) n += CountMaskBits(bits.GetValue(i));
+        return nonHits - n;
+    }
+
+    __aicore__ inline void CountSuffixTile(AgeSuffixes &suffixes, LocalTensor<uint8_t> missMask,
+                                           int32_t base, int32_t nonHits, int32_t preceding)
+    {
+        if (!nonHits) return;
+        int32_t a = suffixes.next;
+        while (a >= 0 && suffixes.cut[a] < base + 512) {
+            const int32_t cut = suffixes.cut[a];
+            const int32_t rank = preceding + NonHitPrefix(missMask.ReinterpretCast<uint32_t>(), cut - base, nonHits);
+            do {
+                suffixes.count[a--] = rank;
+            } while (a >= 0 && suffixes.cut[a] == cut);
+        }
+        suffixes.next = a;
+    }
+
+    __aicore__ inline void FinishSuffixRanks(AgeSuffixes &suffixes, int32_t nonHits)
+    {
+        // Unvisited cuts lie after the last non-hit of this shard and stay zero.
+        for (int32_t a = suffixes.next + 1; a < int32_t(d.probationAge); ++a) {
+            suffixes.count[a] = nonHits - suffixes.count[a];
+        }
+    }
+
+    // The first prefix holes overlap each original suffix by a single interval.
+    // Later invalidations are still checked against the unmodified suffix counts.
+    __aicore__ inline void ExcludePrefix(AgeSuffixes &suffixes, int32_t count, int32_t prefix)
+    {
+        const int32_t tail = count - prefix;
+        for (int32_t a = int32_t(d.probationAge) - 1; a >= 0; --a) {
+            const int32_t overlap = suffixes.count[a] - tail;
+            if (overlap <= 0) break;
+            suffixes.invalid[a] += overlap;
+        }
+    }
+
+    __aicore__ inline void ExcludeHole(AgeSuffixes &suffixes, int32_t fromEnd)
+    {
+        // Stable non-hit compaction preserves suffix membership. Use the
+        // original counts for all holes, even when multiple cuts coincide.
+        for (int32_t a = int32_t(d.probationAge) - 1; a >= 0; --a) {
+            if (fromEnd > suffixes.count[a]) break;
+            ++suffixes.invalid[a];
+        }
+    }
+
+    __aicore__ inline int32_t LiveSuffix(const AgeSuffixes &suffixes, int32_t age)
+    {
+        return age < 0 ? 0 : suffixes.count[age] - suffixes.invalid[age];
+    }
+
+    __aicore__ inline void SaveSuffixes(int32_t hits, int32_t workers, const AgeSuffixes *single)
+    {
+        auto lengths = io[kSuffixOffset].ReinterpretCast<int16_t>();
+        const int32_t remaining = hot - hits - misses;
+        for (int32_t a = 0; a < int32_t(d.probationAge); ++a) {
+            int32_t young = single ? LiveSuffix(*single, a) : 0;
+            for (int32_t w = 0; w < workers; ++w) young += io.GetValue(16 + w * 16 + 5 + a);
+            // Victims remove a prefix, refills have age P, and all hits join every suffix.
+            lengths.SetValue(a, int16_t(hits + (young < remaining ? young : remaining)));
+        }
+        for (int32_t a = int32_t(d.probationAge); a < kBoundaryStride; ++a) lengths.SetValue(a, int16_t(0));
+        Store(d.ages, int64_t(state) * kBoundaryStride, lengths, kBoundaryStride);
+    }
+
+    // Stable partition by the validity bits produced in Step 2. The first
+    // invalid run is already in place. Move only holes after the first live slot.
+    __aicore__ inline int32_t PackHoles(LocalTensor<int16_t> slots, LocalTensor<uint32_t> occupied,
+                                       int32_t count, AgeSuffixes &suffixes)
+    {
+        auto holes = order.ReinterpretCast<int16_t>();
+        int32_t prefix = 0, n = 0;
+        for (int32_t i = 0; i < count; ++i) {
+            const int32_t slot = slots.GetValue(i);
+            if (!(occupied.GetValue(slot / 32) & (uint32_t(1) << (slot % 32)))) {
+                if (i != prefix) ExcludeHole(suffixes, count - i);
+                if (i == prefix) ++prefix;
+                else holes.SetValue(n++, int16_t(slot));
+            } else if (n) {
+                slots.SetValue(i - n, int16_t(slot));
+            }
+        }
+        if (prefix) ExcludePrefix(suffixes, count, prefix);
+        if (n) {
+            for (int32_t i = count - n; i > prefix; --i) {
+                slots.SetValue(i + n - 1, slots.GetValue(i - 1));
+            }
+            for (int32_t i = 0; i < n; ++i) slots.SetValue(prefix + i, holes.GetValue(i));
+        }
+        return prefix + n;
+    }
+
     // Cooperative Step 3 (worker w = sub - 1 in 0..p3W-1): Parallel 512-wide PIPE_V PartitionLru512Vec.
     // When fitsFullUb is true (lruInUb == true), evStage16 (keys[]) and htStage16 (values[]) remain
     // resident in worker UB across Barrier 4 so CoopWriteLruSlice writes directly from UB to globalLru.
@@ -3014,18 +3235,41 @@ public:
         int32_t w,
         int32_t p3W,
         int32_t totalLruChunks,
+        int32_t tagWorkers,
         bool &lruInUb,
         int32_t &lruSubHits,
-        int32_t &lruSubEvict)
+        int32_t &lruSubEvict, int32_t &emptySlots, int32_t &ageSteps)
     {
         const int32_t cStart = (w * totalLruChunks) / p3W;
         const int32_t cEnd = ((w + 1) * totalLruChunks) / p3W;
         const int32_t myLruChunks = cEnd - cStart;
+        AgeSuffixes suffixes;
         int32_t hSub = 0, mSub = 0, errSub = 0;
         constexpr int32_t p3Chunk = 512;
         const int32_t hitBitmapBytes = ((hot + 255) / 256) * 32;
         auto hitBitmap16 = extra[0].ReinterpretCast<uint16_t>();
         auto bitLut16 = extra[1024].ReinterpretCast<uint16_t>();
+        // extra[] offsets in int32 words. Hit and occupancy each need <= 1024.
+        auto occupied = extra[1040].ReinterpretCast<uint8_t>();
+        // Barrier 3 publishes the summaries. Slots in one queue shard can
+        // reference any physical tag shard, so all workers must agree.
+        bool needHoles = false, onlyHoles = false, countCuts = false;
+        int32_t prefix = 0;
+        if (d.ages) {
+            Sync<HardEvent::S_MTE2>();
+            DataCopyPad(io, ws.metaG[64], DataCopyExtParams{1, uint32_t(tagWorkers * 16 * sizeof(int32_t)), 0, 0, 0},
+                        DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            const int32_t pending = Read<int32_t>(d.pendingAge, int64_t(state) * kPendingAgeStride);
+            ageSteps = pending < INT16_MAX ? pending + 1 : INT16_MAX;
+            LoadSuffixes(suffixes, ageSteps);
+            int32_t flags = 0;
+            for (int32_t t = 0; t < tagWorkers; ++t) flags |= io.GetValue(t * 16 + 2);
+            onlyHoles = flags == 1;
+            needHoles = flags == 3;
+            // Only suffix cuts inside this shard need a rank from the tile mask.
+            while (suffixes.next >= 0 && suffixes.cut[suffixes.next] <= cStart * p3Chunk) --suffixes.next;
+            countCuts = !onlyHoles && suffixes.next >= 0 && suffixes.cut[suffixes.next] < cEnd * p3Chunk;
+        }
         const int32_t evCap = hashSize * 2;
         const int32_t htCap = valuesBytes / 2;
         const int32_t myMaxSlots = myLruChunks * p3Chunk;
@@ -3036,7 +3280,11 @@ public:
         auto *htStagePtr = reinterpret_cast<__ubuf__ int16_t *>(htStage16.GetPhyAddr());
         int32_t evBufCnt = 0, htBufCnt = 0;
 
-        if (myLruChunks > 0) {
+        // RPLRU packs holes over the full shard in UB. Report a capacity
+        // failure through worker metadata so all cores still reach barrier 4.
+        if (d.ages && !fitsFullUb) {
+            errSub = 1;
+        } else if (myLruChunks > 0) {
             LocalTensor<int16_t> lruBufs[2] = {
                 order[0].ReinterpretCast<int16_t>(),
                 order[256].ReinterpretCast<int16_t>()
@@ -3061,6 +3309,10 @@ public:
             DataCopyPad(hitBitmap16.ReinterpretCast<uint8_t>(), ws.bitmapG[0],
                         DataCopyExtParams{1, uint32_t(hitBitmapBytes), 0, 0, 0},
                         DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+            if (needHoles) {
+                DataCopyPad(occupied, ws.occupiedG[0], DataCopyExtParams{1, uint32_t(hitBitmapBytes), 0, 0, 0},
+                            DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+            }
             Duplicate(minV, int16_t(hot), p3Chunk);
             Duplicate(maxV, int16_t(-1), p3Chunk);
             PipeBarrier<PIPE_V>();
@@ -3101,13 +3353,19 @@ public:
                     curLru, hitBitmap16, bitLut16, slot32, tmp32, byteOff, slotF,
                     w16, b16, hitOut16, missOut16, minV, maxV, hitMask, missMask,
                     gParams16, hitCnt, missCnt);
+                const bool checkPrefix = needHoles && prefix >= 0;
+                if (checkPrefix) {
+                    GatherOccupiedMask(occupied.ReinterpretCast<uint16_t>(), slot32, byteOff, w16, b16, slotF, hitMask);
+                }
                 if (ci + 2 < myLruChunks) SetFlag<HardEvent::V_MTE2>(kPingEv[cur]);
 
                 const int32_t hc = int32_t(hitCnt);
                 const int32_t mc = int32_t(missCnt);
                 if (fitsFullUb) {
                     Sync<HardEvent::V_S>();
+                    if (checkPrefix) prefix = ExtendHolePrefix(hitMask.ReinterpretCast<uint32_t>(), ci * p3Chunk, prefix);
                     if (mc > 0) {
+                        if (countCuts) CountSuffixTile(suffixes, missMask, base, mc, mSub);
                         CopyInt16Fast(evStagePtr + mSub,
                                       reinterpret_cast<const __ubuf__ int16_t *>(missOut16.GetPhyAddr()), mc);
                         mSub += mc;
@@ -3157,8 +3415,8 @@ public:
 
             Sync<HardEvent::S_MTE3>();
             if (fitsFullUb) {
-                // Write ONLY evStage16 to ws.p3EvictG[wsSliceBase]; htStage16 stays hot in UB!
-                if (mSub > 0) {
+                // The age worker publishes its reordered victims before barrier 4.
+                if (!d.ages && mSub > 0) {
                     DataCopyPad(ws.p3EvictG[wsSliceBase], evStage16,
                                 DataCopyExtParams{1, uint32_t(mSub * sizeof(int16_t)), 0, 0, 0});
                 }
@@ -3178,12 +3436,42 @@ public:
         } else {
             lruInUb = true;
         }
+        int32_t older = 0;
+        if (d.ages && !errSub) {
+            auto evicts = keys.ReinterpretCast<int16_t>();
+            FinishSuffixRanks(suffixes, lruSubEvict);
+            if (onlyHoles) {
+                emptySlots = lruSubEvict;
+                ExcludePrefix(suffixes, lruSubEvict, lruSubEvict);
+            } else if (prefix >= 0) {
+                emptySlots = prefix;
+                if (prefix) ExcludePrefix(suffixes, lruSubEvict, prefix);
+            } else {
+                emptySlots = PackHoles(evicts, occupied.ReinterpretCast<uint32_t>(), lruSubEvict, suffixes);
+            }
+            older = lruSubEvict - emptySlots - LiveSuffix(suffixes, int32_t(d.probationAge) - 1);
+            if (lruSubEvict > 0) {
+                Sync<HardEvent::S_MTE3>();
+                DataCopyPad(ws.p3EvictG[int64_t(cStart) * p3Chunk], evicts,
+                            DataCopyExtParams{1, uint32_t(lruSubEvict * sizeof(int16_t)), 0, 0, 0});
+                Sync<HardEvent::MTE3_S>();
+            }
+        }
         auto mBuf = io[0];
         mBuf.SetValue(0, hSub);
         mBuf.SetValue(1, mSub);
         mBuf.SetValue(2, errSub);
+        if (d.ages) {
+            mBuf.SetValue(3, emptySlots);
+            mBuf.SetValue(4, older);
+        }
+        int32_t metaWords = d.ages ? 5 : 3;
+        if (d.ages) {
+            for (int32_t a = 0; a < int32_t(d.probationAge); ++a) mBuf.SetValue(metaWords++, LiveSuffix(suffixes, a));
+        }
         Sync<HardEvent::S_MTE3>();
-        DataCopyPad(ws.metaG[320 + w * 16], mBuf, DataCopyExtParams{1, uint32_t(3 * sizeof(int32_t)), 0, 0, 0});
+        DataCopyPad(ws.metaG[320 + w * 16], mBuf,
+                    DataCopyExtParams{1, uint32_t(metaWords * sizeof(int32_t)), 0, 0, 0});
         Sync<HardEvent::MTE3_S>();
     }
 
@@ -3279,9 +3567,7 @@ public:
     __aicore__ __attribute__((noinline)) void CoopEmitSwapListsVec(
         CoopGroupWorkspace &ws,
         bool doesEmit,
-        const int32_t *p3EvCnt,
-        int32_t p3W,
-        int32_t totalLruChunks)
+        const VictimRun *runs, int32_t numRuns)
     {
         if (doesEmit) {
             Sync<HardEvent::S_MTE2>();
@@ -3292,7 +3578,7 @@ public:
         }
         auto evictSlots16 = order.ReinterpretCast<int16_t>();
         if (!doesEmit) {
-            CoopLoadEvictSlices(evictSlots16, ws.p3EvictG, p3EvCnt, p3W, totalLruChunks);
+            CoopLoadEvictSlices(evictSlots16, ws.p3EvictG, runs, numRuns);
         }
         {
             auto *evPadPtr = reinterpret_cast<__ubuf__ int16_t *>(evictSlots16.GetPhyAddr());
@@ -3392,9 +3678,7 @@ public:
         int32_t sub,
         bool doesEmit,
         bool doesSwapLists,
-        const int32_t *p3EvCnt,
-        int32_t p3W,
-        int32_t totalLruChunks)
+        const VictimRun *runs, int32_t numRuns)
     {
         if (sub != 0 || (doesEmit && !doesSwapLists)) {
             Sync<HardEvent::S_MTE2>();
@@ -3409,7 +3693,7 @@ public:
         if (!canBulkTags) {
             auto evictSlots16 = order.ReinterpretCast<int16_t>();
             if (!doesEmit && !doesSwapLists) {
-                CoopLoadEvictSlices(evictSlots16, ws.p3EvictG, p3EvCnt, p3W, totalLruChunks);
+                CoopLoadEvictSlices(evictSlots16, ws.p3EvictG, runs, numRuns);
             }
             auto valAsI32 = values.ReinterpretCast<int32_t>();
             auto scatterStage = valAsI32[512];
@@ -3434,7 +3718,7 @@ public:
             // 2) Gather miss host tokens from keys[] into order[0..misses) using PIPE_V!
             // 3) Now keys[] is free -> load globalTags[0..hot) into keys[], 4x scatter, store back!
             auto evictSlots16 = extra[0].ReinterpretCast<int16_t>();
-            CoopLoadEvictSlices(evictSlots16, ws.p3EvictG, p3EvCnt, p3W, totalLruChunks);
+            CoopLoadEvictSlices(evictSlots16, ws.p3EvictG, runs, numRuns);
 
             auto valAsI32 = values.ReinterpretCast<int32_t>();
             LocalTensor<int16_t> mhBufs[2] = {
@@ -3504,6 +3788,39 @@ public:
         }
     }
 
+    // Rotate [refills][older survivors] inside [0, split). A shard's
+    // contiguous input run intersects at most three output segments.
+    struct QueueSegment {
+        int32_t src, dst, count;
+    };
+
+    __aicore__ inline QueueSegment NextQueueSegment(int32_t src, int32_t rank, int32_t count, int32_t split)
+    {
+        int32_t dst = rank;
+        if (rank < misses) {
+            dst += split - misses;
+            if (count > misses - rank) count = misses - rank;
+        } else if (rank < split) {
+            dst -= misses;
+            if (count > split - rank) count = split - rank;
+        }
+        return {src, dst, count};
+    }
+
+    __aicore__ inline void WriteAgeRun(GlobalTensor<int16_t> &lru, LocalTensor<int16_t> slots,
+                                       int32_t src, int32_t rank, int32_t count, int32_t split)
+    {
+        while (count > 0) {
+            const auto seg = NextQueueSegment(src, rank, count, split);
+            Sync<HardEvent::S_MTE3>();
+            WriteAlignedU16(lru, seg.dst, slots, seg.src, seg.count);
+            Sync<HardEvent::MTE3_S>();
+            rank += seg.count;
+            src += seg.count;
+            count -= seg.count;
+        }
+    }
+
     // Multi-core cooperative wave orchestrator (k = blockDim / G >= 2 cores per request group).
     // Coordinates 4 chip-wide SyncAll<true>() barriers across:
     //   Step 1A: Parallel 512-tile page translation (TranslateTiles512Vec) + 1-barrier resident fast exit
@@ -3570,6 +3887,9 @@ public:
             ws.bitmapG.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(off)); off += wsBitmapBytes;
             ws.p2HitsG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(off)); off += wsP2HitsBytes;
             ws.p3EvictG.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(off)); off += wsP3EvictBytes;
+            // RPLRU requires hashSize >= hot, so the hit list never spills.
+            // Overlay the unused p3HitsG region with the occupied-slot bitmap.
+            ws.occupiedG.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(off));
             ws.p3HitsG.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(off)); off += wsP3HitsBytes;
             ws.metaG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(off));
         }
@@ -3645,6 +3965,7 @@ public:
             }
             if (totalWaveCold == 0) {
                 if (groupActive) {
+                    if (d.ages && sub == 0) DeferAgeIncrement();
                     auto dummyEv = order.ReinterpretCast<int16_t>();
                     CoopEmitRows(first + sub, k, first, end, 0, 0, true, dummyEv);
                 }
@@ -3654,7 +3975,7 @@ public:
 
         // STEP 1B: Leader (sub == 0) builds cold hash table; workers (sub > 0) prefetch globalTags chunk 0.
         const int32_t totalTagChunks = hot / 512;
-        const int32_t s2MaxK = totalTagChunks > 14 ? 14 : totalTagChunks;
+        const int32_t s2MaxK = totalTagChunks > kMaxTagWorkers ? kMaxTagWorkers : totalTagChunks;
         const int32_t s2K = k < s2MaxK ? k : s2MaxK;
         const int32_t s2Q = s2K > 0 ? (totalTagChunks / s2K) : 0;
         const int32_t s2Rem = s2K > 0 ? (totalTagChunks % s2K) : 0;
@@ -3744,14 +4065,17 @@ public:
 
         // STEP 3: Leader merges tag hits & extracts misses; workers (1..p3W) partition LRU in parallel.
         const int32_t totalLruChunks = hot / 512;
-        const int32_t p3W = (k >= 2) ? ((k - 1 < 7) ? (k - 1) : 7) : 0;
+        const int32_t available = k - 1 < kMaxPartitionWorkers ? k - 1 : kMaxPartitionWorkers;
+        const int32_t p3W = d.ages && totalLruChunks < available ? totalLruChunks : available;
+        int32_t emptySlots = 0, ageSteps = 0;
         bool lruInUb = false;
         int32_t lruSubHits = 0, lruSubEvict = 0;
         if (groupActive && groupState == 0) {
             if (sub == 0) {
                 CoopMergeAndExtractMisses(ws, s2K, s2Q, s2Rem);
             } else if (sub >= 1 && sub <= p3W) {
-                CoopPartitionLruWorker(ws, sub - 1, p3W, totalLruChunks, lruInUb, lruSubHits, lruSubEvict);
+                CoopPartitionLruWorker(ws, sub - 1, p3W, totalLruChunks, s2K, lruInUb,
+                                       lruSubHits, lruSubEvict, emptySlots, ageSteps);
             }
         }
 
@@ -3768,6 +4092,7 @@ public:
             return;
         }
         if (groupState == 2) {
+            if (d.ages && sub == 0) DeferAgeIncrement();
             auto dummyEv = order.ReinterpretCast<int16_t>();
             CoopEmitRows(first + sub, k, first, end, 0, 0, true, dummyEv);
             return;
@@ -3782,6 +4107,9 @@ public:
         misses = io.GetValue(5);
         int32_t sumHits = 0, sumEvict = 0, sumErr = 0;
         int32_t p3EvCnt[8], p3HtCnt[8];
+        VictimRun runs[2 * kMaxPartitionWorkers];
+        int32_t numRuns = 0, totalEmpty = 0, totalOlder = 0;
+        int32_t prefixEmpty = 0, prefixEvict = 0, prefixHit = 0;
         for (int32_t w = 0; w < p3W; ++w) {
             const int32_t hW = io.GetValue(16 + w * 16 + 0);
             const int32_t eW = io.GetValue(16 + w * 16 + 1);
@@ -3791,6 +4119,20 @@ public:
             sumHits += hW;
             sumEvict += eW;
             sumErr += rW;
+            const int32_t base = ((w * totalLruChunks) / p3W) * 512;
+            if (d.ages) {
+                const int32_t holes = io.GetValue(16 + w * 16 + 3);
+                totalEmpty += holes;
+                totalOlder += io.GetValue(16 + w * 16 + 4);
+                if (w < sub - 1) {
+                    prefixEmpty += holes;
+                    prefixEvict += eW;
+                    prefixHit += hW;
+                }
+                if (holes) runs[numRuns++] = {base, holes};
+            } else if (eW) {
+                runs[numRuns++] = {base, eW};
+            }
         }
         const bool lruCorrupt = (sumErr != 0 || sumHits != totalHits || sumEvict != hot - totalHits);
         const bool unionOverflow = (int64_t(totalHits) + int64_t(misses) > int64_t(d.geometry[21]) ||
@@ -3805,7 +4147,36 @@ public:
 
         const int32_t remaining = hot - totalHits - misses;
         const int32_t groupRows = end - first;
-        if (sub >= 1 && sub <= p3W) {
+        if (d.ages) {
+            // The global victim sequence is all empty slices then all occupied
+            // slices, each stable in original LRU order. Every consumer reads
+            // the same runs from the existing partition workspace.
+            for (int32_t w = 0; w < p3W; ++w) {
+                const int32_t holes = io.GetValue(16 + w * 16 + 3);
+                const int32_t occupied = p3EvCnt[w] - holes;
+                if (occupied) runs[numRuns++] = {((w * totalLruChunks) / p3W) * 512 + holes, occupied};
+            }
+            if (sub >= 1 && sub <= p3W) {
+                const int32_t w = sub - 1;
+                auto evicts = keys.ReinterpretCast<int16_t>();
+                GlobalTensor<int16_t> lru;
+                lru.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(d.pointers[7]) + int64_t(state) * hot);
+                const int32_t boundary = totalEmpty + totalOlder;
+                const int32_t split = misses > boundary ? misses : boundary;
+                const int32_t liveRank = totalEmpty + prefixEvict - prefixEmpty;
+                const int32_t hitRank = sumEvict + prefixHit;
+                WriteAgeRun(lru, evicts, 0, prefixEmpty, emptySlots, split);
+                WriteAgeRun(lru, evicts, emptySlots, liveRank,
+                            lruSubEvict - emptySlots, split);
+                Sync<HardEvent::S_MTE3>();
+                WriteAlignedU16(lru, hitRank, values, 0, lruSubHits);
+                Sync<HardEvent::MTE3_S>();
+                if (w == 0) SaveSuffixes(totalHits, p3W, nullptr);
+                if (w == 0 && ageSteps > 1) {
+                    Scalar(d.pendingAge, int64_t(state) * vllm_ascend::hisparse::kPendingAgeStride, 0);
+                }
+            }
+        } else if (sub >= 1 && sub <= p3W) {
             CoopWriteLruSlice(ws, sub - 1, p3W, totalLruChunks, remaining,
                               lruInUb, lruSubHits, lruSubEvict, p3EvCnt, p3HtCnt);
         }
@@ -3853,16 +4224,36 @@ public:
                 Sync<HardEvent::MTE2_S>();
             }
             auto evictSlots16 = order.ReinterpretCast<int16_t>();
-            CoopLoadEvictSlices(evictSlots16, ws.p3EvictG, p3EvCnt, p3W, totalLruChunks);
+            CoopLoadEvictSlices(evictSlots16, ws.p3EvictG, runs, numRuns);
             CoopEmitRows(myEmitStart, myEmitStep, first, end, references, misses, false, evictSlots16);
         }
         if (doesSwapLists) {
-            CoopEmitSwapListsVec(ws, doesEmit, p3EvCnt, p3W, totalLruChunks);
+            CoopEmitSwapListsVec(ws, doesEmit, runs, numRuns);
         }
         if (doesUpdateTags) {
             CoopUpdateGlobalTags(ws, globalTags, tagRowBase, sub, doesEmit, doesSwapLists,
-                                 p3EvCnt, p3W, totalLruChunks);
+                                 runs, numRuns);
         }
+    }
+
+    template <typename Index>
+    __aicore__ inline void AssignMissRanks(__ubuf__ int16_t *valuesPtr, const __ubuf__ Index *hfPtr,
+                                           int32_t n, int32_t &mFound)
+    {
+        int32_t mf = mFound;
+        int32_t i = 0;
+        for (; i + 3 < n; i += 4) {
+            valuesPtr[int32_t(hfPtr[i])]     = int16_t(-(mf + 2));
+            valuesPtr[int32_t(hfPtr[i + 1])] = int16_t(-(mf + 3));
+            valuesPtr[int32_t(hfPtr[i + 2])] = int16_t(-(mf + 4));
+            valuesPtr[int32_t(hfPtr[i + 3])] = int16_t(-(mf + 5));
+            mf += 4;
+        }
+        for (; i < n; ++i) {
+            valuesPtr[int32_t(hfPtr[i])] = int16_t(-(mf + 2));
+            ++mf;
+        }
+        mFound = mf;
     }
 
     // 100% vectorized, zero-SyncAll, zero-GM-workspace single-core-per-group fast path
@@ -3888,6 +4279,7 @@ public:
         references = TranslateTiles512Vec(0, groupRows * ((topk + 511) / 512), p1Cols);
         Sync<HardEvent::MTE3_MTE2>();
         if (references == 0) {
+            if (d.ages) DeferAgeIncrement();
             auto dummyEv = order.ReinterpretCast<int16_t>();
             CoopEmitRows(first, 1, first, end, 0, 0, true, dummyEv);
             return;
@@ -3913,7 +4305,11 @@ public:
         constexpr int32_t kHitBmOff = 7808;  // 7808 + 512 = 8320 <= 9216 <= orderWords
         const int32_t hitBitmapWords = (hot + 255) / 256 * 8;
         auto hitBitmap = order[kHitBmOff].ReinterpretCast<uint32_t>();
+        // RPLRU reserves max(9216, hot) words. Both bitmaps fit after word 7808.
+        auto occupied16 = order[kHitBmOff + hitBitmapWords].ReinterpretCast<uint16_t>();
         int32_t totalHits = 0;
+        int32_t holeCount = 0;
+        bool needHoles = false;
         {
             Duplicate(values, int16_t(-1), hSize);
             for (int32_t w = 0; w < hitBitmapWords; ++w) hitBitmap.SetValue(w, uint32_t(0));
@@ -3992,6 +4388,15 @@ public:
                     tSafe, tA, tB, tH0, tK0, tH1, tTmp1, collOutBuf, floats, fSafe, tZeros,
                     vPosMask, vExact0, vColl0, vExact1, vColl1, vTmpMask, gParams, p2Chunk);
 
+                if (d.ages) {
+                    auto bits = vPosMask.ReinterpretCast<uint16_t>();
+                    Or(occupied16[c * 32], bits, bits, 32);
+                    uint64_t live = 0;
+                    GatherMask(tK0, idxTile, vPosMask.ReinterpretCast<uint32_t>(),
+                               true, uint32_t(p2Chunk), gParams, live);
+                    holeCount += p2Chunk - int32_t(live);
+                    needHoles = holeCount != 0;
+                }
                 uint64_t exactCnt = 0;
                 GatherMask(tTmp1, tH0, vExact0.ReinterpretCast<uint32_t>(), true, uint32_t(p2Chunk), gParams, exactCnt);
                 if (exactCnt > 0) {
@@ -4147,19 +4552,35 @@ public:
                 int32_t swToggle = 0;
                 const int32_t vecU = (uniqueCold / 512) * 512;
                 Sync<HardEvent::S_V>();
+                // Keep padded lanes safe for the rounded Gather. Every
+                // subsequent compacted index is also a valid offset into keys.
+                if (d.ages) {
+                    Duplicate(hMiss32, int32_t(0), 512);
+                    PipeBarrier<PIPE_V>();
+                }
                 for (int32_t off = 0; off < vecU; off += 512) {
-                    const uint64_t cnt16 = FilterMissSlots512Vec(
-                        hFiltered, h32, vNegMask, orderedSave16[off], hOff, vGathered, vF, gm16);
-                    if (cnt16 > 0) {
-                        const int32_t n = int32_t(cnt16);
+                    uint64_t count = 0;
+                    if (d.ages) {
+                        BuildMissMask512Vec(h32, vNegMask, orderedSave16[off], hOff, vGathered, vF);
+                        GatherMask(hMiss32, h32, vNegMask.ReinterpretCast<uint32_t>(), true, uint32_t(512), gm32, count);
+                        PipeBarrier<PIPE_V>();
+                    } else {
+                        count = FilterMissSlots512Vec(
+                            hFiltered, h32, vNegMask, orderedSave16[off], hOff, vGathered, vF, gm16);
+                    }
+                    if (count > 0) {
+                        const int32_t n = int32_t(count);
                         const int32_t nVec = (n + 63) & ~63;
                         const int32_t cur = swToggle & 1;
                         ++swToggle;
-                        uint64_t cnt32 = 0;
-                        Duplicate(hMiss32, int32_t(0), nVec);
-                        PipeBarrier<PIPE_V>();
-                        GatherMask(hMiss32, h32, vNegMask.ReinterpretCast<uint32_t>(), true, uint32_t(512), gm32, cnt32);
-                        PipeBarrier<PIPE_V>();
+                        if (!d.ages) {
+                            uint64_t cnt32 = 0;
+                            Duplicate(hMiss32, int32_t(0), nVec);
+                            PipeBarrier<PIPE_V>();
+                            GatherMask(hMiss32, h32, vNegMask.ReinterpretCast<uint32_t>(),
+                                       true, uint32_t(512), gm32, cnt32);
+                            PipeBarrier<PIPE_V>();
+                        }
                         ShiftLeft(hOff.ReinterpretCast<uint32_t>(), hMiss32.ReinterpretCast<uint32_t>(), uint32_t(2), nVec);
                         PipeBarrier<PIPE_V>();
                         if (swBusy[cur]) {
@@ -4175,21 +4596,13 @@ public:
                         swBusy[cur] = true;
 
                         Sync<HardEvent::V_S>();
-                        auto *hfPtr = reinterpret_cast<const __ubuf__ int16_t *>(hFiltered.GetPhyAddr());
-                        int32_t mf = mFound;
-                        int32_t i = 0;
-                        for (; i + 3 < n; i += 4) {
-                            valuesPtr[int32_t(hfPtr[i])]     = int16_t(-(mf + 2));
-                            valuesPtr[int32_t(hfPtr[i + 1])] = int16_t(-(mf + 3));
-                            valuesPtr[int32_t(hfPtr[i + 2])] = int16_t(-(mf + 4));
-                            valuesPtr[int32_t(hfPtr[i + 3])] = int16_t(-(mf + 5));
-                            mf += 4;
+                        if (d.ages) {
+                            AssignMissRanks(valuesPtr, reinterpret_cast<const __ubuf__ int32_t *>(hMiss32.GetPhyAddr()),
+                                            n, mFound);
+                        } else {
+                            AssignMissRanks(valuesPtr, reinterpret_cast<const __ubuf__ int16_t *>(hFiltered.GetPhyAddr()),
+                                            n, mFound);
                         }
-                        for (; i < n; ++i) {
-                            valuesPtr[int32_t(hfPtr[i])] = int16_t(-(mf + 2));
-                            ++mf;
-                        }
-                        mFound = mf;
                         Sync<HardEvent::S_V>();
                     }
                 }
@@ -4234,7 +4647,47 @@ public:
         auto hitsFull16 = lruSplitsInKeys ? keys[hot / 2].ReinterpretCast<int16_t>()
                                           : extra[4160].ReinterpretCast<int16_t>();
         int32_t hits = 0, evictCnt = 0;
-        {
+        const bool onlyHoles = d.ages && holeCount + totalHits == hot;
+        int32_t prefix = 0;
+        AgeSuffixes suffixes;
+        int32_t deferred = 0;
+        if (d.ages) {
+            deferred = Read<int32_t>(d.pendingAge, int64_t(state) * kPendingAgeStride);
+            Sync<HardEvent::S_MTE2>();
+            LoadSuffixes(suffixes, deferred < INT16_MAX ? deferred + 1 : INT16_MAX);
+        }
+        // Without hits, a full or entirely empty queue is already in victim order.
+        // Mixed rows still need the stable empty-first partition.
+        if (d.ages && totalHits == 0 && (!needHoles || onlyHoles)) {
+            // DMA the queue directly into the victim buffer, retaining bounds checks.
+            auto minV = extra[0].ReinterpretCast<int16_t>();
+            auto maxV = extra[256].ReinterpretCast<int16_t>();
+            Sync<HardEvent::S_MTE2>();
+            DataCopyPad(evictFull16, globalLru[lruRowBase],
+                        DataCopyExtParams{1, uint32_t(hot * sizeof(int16_t)), 0, 0, 0},
+                        DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
+            Sync<HardEvent::S_V>();
+            Duplicate(minV, int16_t(hot), 512);
+            Duplicate(maxV, int16_t(-1), 512);
+            PipeBarrier<PIPE_V>();
+            Sync<HardEvent::MTE2_V>();
+            for (int32_t off = 0; off < hot; off += 512) {
+                Min(minV, minV, evictFull16[off], 512);
+                Max(maxV, maxV, evictFull16[off], 512);
+                PipeBarrier<PIPE_V>();
+            }
+            if (!ValidateLruMinMax512Vec(minV, maxV, extra[512].ReinterpretCast<float>(), extra[1024])) {
+                error = -1;
+                Publish(true);
+                return;
+            }
+            evictCnt = hot;
+            // All slots survived hit filtering. Leave next at P-1 so FinishSuffixRanks
+            // does not convert these lengths again. ExcludePrefix handles an empty row.
+            for (int32_t a = 0; a < int32_t(d.probationAge); ++a) {
+                suffixes.count[a] = hot - suffixes.cut[a];
+            }
+        } else {
             constexpr int32_t p3Chunk = 512;
             auto hitBitmap16 = order[kHitBmOff].ReinterpretCast<uint16_t>();
             LocalTensor<int16_t> lruBufs[2] = {
@@ -4291,16 +4744,22 @@ public:
                     lruBufs[cur], hitBitmap16, bitLut16, slot32, tmp32, byteOff, slotF,
                     w16, b16, hitOut16, missOut16, minV, maxV, hitMask, missMask,
                     gParams16, hitCnt, missCnt);
+                const bool checkPrefix = needHoles && !onlyHoles && prefix >= 0;
+                if (checkPrefix) GatherOccupiedMask(occupied16, slot32, byteOff, w16, b16, slotF, hitMask);
                 if (c + 2 < lruChunks) SetFlag<HardEvent::V_MTE2>(kPingEv[cur]);
                 const int32_t hc = int32_t(hitCnt);
                 const int32_t mc = int32_t(missCnt);
                 if (hc > 0 || mc > 0) {
                     Sync<HardEvent::V_S>();
+                    if (checkPrefix) prefix = ExtendHolePrefix(hitMask.ReinterpretCast<uint32_t>(), c * p3Chunk, prefix);
                     if (hc > 0) {
                         CopyInt16Fast(htDst + hits, reinterpret_cast<const __ubuf__ int16_t *>(hitOut16.GetPhyAddr()), hc);
                         hits += hc;
                     }
                     if (mc > 0) {
+                        if (d.ages && !onlyHoles) {
+                            CountSuffixTile(suffixes, missMask, c * p3Chunk, mc, evictCnt);
+                        }
                         CopyInt16Fast(evDst + evictCnt, reinterpret_cast<const __ubuf__ int16_t *>(missOut16.GetPhyAddr()), mc);
                         evictCnt += mc;
                     }
@@ -4315,20 +4774,38 @@ public:
             }
         }
 
-        // Write updated globalLru directly in 3 contiguous transfers
-        const int32_t remaining = hot - totalHits - misses;
-        Sync<HardEvent::S_MTE3>();
-        if (remaining > 0) {
-            WriteAlignedU16(globalLru, lruRowBase, evictFull16, misses, remaining);
+        if (d.ages) {
+            FinishSuffixRanks(suffixes, evictCnt);
+            if (onlyHoles) {
+                ExcludePrefix(suffixes, evictCnt, evictCnt);
+            } else if (prefix > 0) {
+                ExcludePrefix(suffixes, evictCnt, prefix);
+            } else if (prefix < 0) {
+                PackHoles(evictFull16, occupied16.ReinterpretCast<uint32_t>(), evictCnt, suffixes);
+            }
+            const int32_t endOlder = evictCnt - LiveSuffix(suffixes, int32_t(d.probationAge) - 1);
+            GlobalTensor<int16_t> row;
+            row.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(d.pointers[7]) + lruRowBase);
+            WriteAgeRun(row, evictFull16, 0, 0, evictCnt, misses > endOlder ? misses : endOlder);
+            Store(d.pointers[7], lruRowBase + evictCnt, hitsFull16, hits);
+            SaveSuffixes(hits, 0, &suffixes);
+            if (deferred) Scalar(d.pendingAge, int64_t(state) * kPendingAgeStride, 0);
+        } else {
+            // Write updated globalLru directly in 3 contiguous transfers
+            const int32_t remaining = hot - totalHits - misses;
+            Sync<HardEvent::S_MTE3>();
+            if (remaining > 0) {
+                WriteAlignedU16(globalLru, lruRowBase, evictFull16, misses, remaining);
+            }
+            if (misses > 0) {
+                WriteAlignedU16(globalLru, lruRowBase + remaining, evictFull16, 0, misses);
+            }
+            if (hits > 0) {
+                DataCopyPad(globalLru[lruRowBase + remaining + misses], hitsFull16[0],
+                            DataCopyExtParams{1, uint32_t(hits * sizeof(int16_t)), 0, 0, 0});
+            }
+            Sync<HardEvent::MTE3_S>();
         }
-        if (misses > 0) {
-            WriteAlignedU16(globalLru, lruRowBase + remaining, evictFull16, 0, misses);
-        }
-        if (hits > 0) {
-            DataCopyPad(globalLru[lruRowBase + remaining + misses], hitsFull16[0],
-                        DataCopyExtParams{1, uint32_t(hits * sizeof(int16_t)), 0, 0, 0});
-        }
-        Sync<HardEvent::MTE3_S>();
 
         // Save evictSlots16[0..misses) in order[0] so keys[] is completely free!
         auto evictSlots16 = order.ReinterpretCast<int16_t>();
@@ -4543,13 +5020,19 @@ public:
                     const bool valid = BindRow(first, validRows);
                     if (!valid) {
                         Publish(false);
-                    } else if (!PublishResident()) {
+                    } else if (PublishResident()) {
+                        if (d.ages) DeferAgeIncrement();
+                    } else {
                         const bool canVecSingle =
                             request >= 0 && request < int32_t(d.geometry[7]) &&
                             state >= 0 && state < int32_t(d.geometry[11]) &&
                             ((hot <= hashSize) || (hot / 2 <= hashSize && extraWords >= 4160 + hot / 2));
                         if (canVecSingle) {
                             ProcessSingleGroupVec(p1Cols);
+                        } else if (d.ages) {
+                            // Compact ages require the vector path.
+                            error = -1;
+                            Publish(true);
                         } else {
                             ProcessSingleGroup();
                         }
@@ -4558,6 +5041,14 @@ public:
             }
             return;
         }
+    }
+
+    // A Resident-only group defers its uniform increment until the next Hot access.
+    __aicore__ inline void DeferAgeIncrement()
+    {
+        int64_t offset = int64_t(state) * vllm_ascend::hisparse::kPendingAgeStride;
+        int32_t pending = Read<int32_t>(d.pendingAge, offset);
+        if (pending < INT16_MAX) Scalar(d.pendingAge, offset, pending + 1);
     }
 
     __aicore__ inline void ProcessLegacyEntry()
