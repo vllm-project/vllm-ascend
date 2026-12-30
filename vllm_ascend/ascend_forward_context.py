@@ -485,6 +485,14 @@ def _select_capacity_and_world_size_moe_comm_method(
     ep_world_size = (
         vllm_config.parallel_config.world_size_across_dp // vllm_config.parallel_config.pipeline_parallel_size
     )
+    # The A5 MC2 dispatch path needs a protocol missing on links between
+    # DP replicas here. Use the same EP route as the large prefill batches.
+    if (
+        vllm_config.parallel_config.data_parallel_size > 1
+        and getattr(vllm_config.speculative_config, "method", None) == "extract_hidden_states"
+        and getattr(text_config, "model_type", None) == "glm_moe_dsa"
+    ):
+        return MoECommType.ALLGATHER if ep_world_size <= num_experts_per_tok else MoECommType.ALLTOALL
     if (num_tokens is None or num_tokens <= mc2_tokens_capacity) and ep_world_size > 1:
         return MoECommType.MC2
     if ep_world_size <= num_experts_per_tok:

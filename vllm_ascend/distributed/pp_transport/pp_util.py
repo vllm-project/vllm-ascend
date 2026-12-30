@@ -43,6 +43,10 @@ class SpecPPSupport:
 _SPEC_PP_SUPPORT_BY_METHOD: Mapping[str, SpecPPSupport] = MappingProxyType(
     {
         "mtp": SpecPPSupport(),
+        "extract_hidden_states": SpecPPSupport(
+            architectures=frozenset({"GlmMoeDsaForCausalLM"}),
+            needs_aux_hidden_states=True,
+        ),
         "eagle3": SpecPPSupport(
             architectures=frozenset(
                 {

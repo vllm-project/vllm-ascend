@@ -372,6 +372,7 @@ class TestPCPConfiguration(TestCase):
     def test_factory_dispatch_across_supported_modes(self):
         for mode, model, method, pp, dp, dcp in (
             (CUDAGraphMode.NONE, "gqa", None, 1, 1, 1),
+            (CUDAGraphMode.NONE, "sparse", "extract_hidden_states", 2, 1, 1),
             (CUDAGraphMode.PIECEWISE, "dense", "mtp", 1, 2, 1),
             (CUDAGraphMode.FULL_DECODE_ONLY, "sparse", "eagle3", 2, 1, 1),
             (CUDAGraphMode.FULL_AND_PIECEWISE, "dense", "dspark", 1, 2, 1),

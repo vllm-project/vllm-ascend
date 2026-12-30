@@ -322,9 +322,10 @@ class AscendPCPManager(PCPManager):
 
         speculative_config = vllm_config.speculative_config
         if speculative_config is not None:
-            if speculative_config.method not in ("mtp", "eagle3", "dspark", "dflash"):
+            if speculative_config.method not in ("mtp", "eagle3", "dspark", "dflash", "extract_hidden_states"):
                 raise NotImplementedError(
-                    "Ascend MRV2 PCP supports speculative decoding only with MTP, Eagle3, DSpark and DFlash."
+                    "Ascend MRV2 PCP supports speculative decoding only with MTP, Eagle3, "
+                    "DSpark, DFlash and extract_hidden_states."
                 )
 
         cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
