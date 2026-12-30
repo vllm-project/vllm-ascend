@@ -78,10 +78,15 @@ decode-sized and prefill-sized batches, strided rows and multiple dtypes.
 
 ## Test Cases
 
-`test_hc_prefill_combine_final` compares BF16 bit patterns against both the
-row-pair kernel and a Torch FP32 reference at 2048, 2049 and 4096 rows.
-`test_final_combine_prefill_dispatch` checks the bounds, missing rows and
-weights, storage layout, dtype and backend availability on CPU.
+`test_hc_prefill_combine_final` calls standalone `combine_final` at one row
+below, at and one row above the hardware profile threshold (currently 2047,
+2048 and 2049 rows). It checks which calls launch the prefill kernel and
+compares all BF16 bits, including the odd last row, with a Torch FP32
+reference rounded to BF16.
+
+On CPU, `test_final_combine_dispatch` checks row-pair and masked dispatch
+for short, strided and partial blocks. `test_hc_prefill_supported` covers
+device capability, Triton availability and batch-invariant mode.
 
 The integration test uses Qwen4Exp's production dimensions (`C=4`, `H=2560`, BF16) and representative token counts. It compares the integration and final-weight combine against Torch references, and covers empty rows, absent/present injection, invalid shapes and strides, and the CPU reference fallback. Deterministic final-weight cases retain exact comparisons. The fused HC mix comparisons use the repository's dtype-specific `assert_dcp_close` criterion: at least 99% of elements must meet its absolute/relative tolerance, and the maximum absolute error must satisfy its dtype-specific cap.
 
@@ -90,6 +95,7 @@ with and without injection. On A3 the row-pair path starts at 16 rows.
 The cases at 15, 16 and 17 rows check this boundary with `atol=rtol=1e-5`.
 
 ```bash
+pytest -q tests/ut/ops/test_qwen4_exp_hc.py
 pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_hc_fused.py
 pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_hc_moe_tiling.py
 ```

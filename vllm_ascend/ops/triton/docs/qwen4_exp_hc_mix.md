@@ -124,6 +124,12 @@ depends on cache behavior and requires device profiling.
 
 ## Test Cases
 
+`test_hc_combine_mix_dynamic_dispatch` compiles the runtime dispatcher as a
+CPU custom op with stand-ins for the device kernels. It checks full prefill,
+short batches and a block with one fewer live row than the residual.
+Both traced and runtime outputs retain all residual rows. The final mixer
+returns an empty injection tensor of shape `[M, 0]` inside the op.
+
 ```bash
 pytest -q tests/ut/ops/test_{qwen4_exp_hc,hc_combine_rowpair_cpu,hc_compile_scope,textgr_decomposed_cpu}.py
 pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_hc_moe_tiling.py

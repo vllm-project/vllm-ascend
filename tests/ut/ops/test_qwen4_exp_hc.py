@@ -381,6 +381,57 @@ def test_hc_mix_trace(monkeypatch, hidden):
         op.assert_not_called()
 
 
+def test_hc_combine_mix_dynamic_dispatch(monkeypatch):
+    """Use the production row guards and fake shapes with CPU stand-ins for device kernels."""
+    profile = get_hardware_profile(AscendDeviceType.A2)
+    minimum = profile.qwen4exp_hc_prefill_mix_min_rows
+    hidden, rank = 32, 16
+    width = _STREAMS * hidden
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+    monkeypatch.setattr(hc_prefill, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(hc, "_hc_prefill_supported", lambda: True)
+    monkeypatch.setattr(hc, "is_internal_npu_format", lambda _: False)
+    monkeypatch.setattr(hc, "_hc_combine_final", lambda x, *_: x.clone())
+
+    def launch(x, block, injection, gamma, down, up, eps):
+        cols = _STREAMS if down.shape[0] > rank else 0
+        return x.clone(), block.clone(), injection[:, :cols].clone()
+
+    def textgr(x, *args, w_gate, **kwargs):
+        mixed = x[..., :hidden].clone()
+        return (mixed,) if w_gate is None else (mixed, x[..., :_STREAMS].clone())
+
+    prefill, fallback = Mock(side_effect=launch), Mock(side_effect=textgr)
+    monkeypatch.setattr(hc_prefill, "_launch_mix", prefill)
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "text_gated_residual", fallback, raising=False)
+    op = torch.library.custom_op(
+        "hc_compile_test::combine_mix", hc._hc_combine_mix, mutates_args=(), device_types="cpu"
+    )
+    op.register_fake(hc._hc_combine_mix_fake)
+
+    @torch.compile(backend="eager", fullgraph=True, dynamic=True)
+    def run(*inputs):
+        result = op(*inputs, 1e-6)
+        return result, tuple(t.shape for t in result)
+
+    gamma = torch.empty(width, dtype=torch.float32)
+    down = torch.empty(rank + _GATE_COLS, width, dtype=torch.bfloat16)
+    up = down.new_empty((width, rank))
+    cases = [(minimum - 1, minimum - 1, False), (minimum + 1, minimum + 1, True), (minimum + 1, minimum, False)]
+    for final in (False, True):
+        for rows, live, expect_prefill in cases:
+            prefill.reset_mock()
+            fallback.reset_mock()
+            residual = down.new_empty((rows, width))
+            block = down.new_empty((live, hidden))
+            injection = down.new_empty((rows, _STREAMS))
+            outputs, shapes = run(residual, block, injection, gamma, down[:rank] if final else down, up)
+            assert prefill.called is expect_prefill
+            assert fallback.called is not expect_prefill
+            expected = (residual.shape, (rows, hidden), (rows, 0 if final else _STREAMS))
+            assert shapes == tuple(t.shape for t in outputs) == expected
+
+
 @pytest.fixture
 def mix_launchers(monkeypatch):
     profile = SimpleNamespace(qwen4exp_hc_prefill_tile=(32, 16, 16), qwen4exp_hc_recompute_norm=False)

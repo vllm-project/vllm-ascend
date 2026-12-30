@@ -22,6 +22,7 @@ _RANK = 256
 _WIDTH = _STREAMS * _HIDDEN_SIZE
 _DOWN_COLS = round_up(_RANK + _STREAMS, 16)
 _EPS = 1e-6
+_COMBINE_MIN_ROWS = get_current_hardware_profile().qwen4exp_hc_prefill_combine_min_rows
 _MIX_MIN_ROWS = get_current_hardware_profile().qwen4exp_hc_prefill_mix_min_rows
 _MIX_ROWS = (3072, 3073, 3076, 3105, 3456, 3457, 3584, 3585, 3840, 3841, 4095, 4096, 6144)
 
@@ -50,6 +51,27 @@ def test_hc_channels_and_fallback(rows, dtype):
     torch.testing.assert_close(hc._hc_combine_final(r, x, g, 4), expected, rtol=1e-5, atol=1e-5)
     expected = (r.reshape(rows, 4, 2560).float() + x.float()[:, None, :]).reshape(rows, 10240).to(dtype)
     torch.testing.assert_close(hc._hc_combine_final(r, x, None, 4), expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("rows", [_COMBINE_MIN_ROWS - 1, _COMBINE_MIN_ROWS, _COMBINE_MIN_ROWS + 1])
+@torch.inference_mode()
+def test_hc_prefill_combine_final(rows, hc_prefill_enabled):
+    if not hc_prefill_enabled:
+        pytest.skip("Requires HC prefill support")
+
+    torch.manual_seed(rows)
+    opts = dict(device="npu", dtype=torch.bfloat16)
+    residual = torch.randn(rows, _WIDTH, **opts)
+    block = torch.randn(rows, _HIDDEN_SIZE, **opts)
+    weights = torch.randn(rows, _STREAMS, **opts)
+    weights[-1] = torch.tensor([0, 0.5, -1, 2], **opts)
+    expected = (
+        residual.view(rows, _STREAMS, _HIDDEN_SIZE).float() + block[:, None].float() * weights[:, :, None].float()
+    )
+    with patch.object(hc_prefill, "_launch_combine", wraps=hc_prefill._launch_combine) as launch:
+        result = hc.combine_final(residual, block, weights, _STREAMS)
+        assert launch.call_count == int(rows >= _COMBINE_MIN_ROWS)
+    assert torch.equal(result.view(torch.int16), expected.bfloat16().view_as(result).view(torch.int16))
 
 
 @pytest.mark.parametrize(

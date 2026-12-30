@@ -7,6 +7,8 @@ Triton paths exchange final injection weights. If TextGatedResidual is
 unavailable, delegate the whole operation to upstream, which uses logits.
 """
 
+from typing import cast
+
 import torch
 import torch.nn.functional as F
 from vllm.config.compilation import CUDAGraphMode
@@ -105,6 +107,19 @@ class AscendTextGatedResidual(GatedResidual):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._init_textgr_state()
+
+    @classmethod
+    def adapt_mtp_mixer(cls, mixer: GatedResidual) -> None:
+        """Keep the predictor's registered parameters and loaders while switching to final injection weights."""
+        if isinstance(mixer, cls):
+            return
+        if type(mixer) is not GatedResidual:
+            raise TypeError(f"Unexpected Qwen4Exp MTP mixer: {type(mixer).__name__}")
+        mixer.__class__ = cls
+        cast(AscendTextGatedResidual, mixer)._init_textgr_state()
+
+    def _init_textgr_state(self) -> None:
         self._textgr_enabled = bool(getattr(self.config, "hc_per_branch_norm", True))
         # Derived FP32 norm affine kept as a plain attribute so level-2 sleep
         # skips redundant buffer backups while refill_derived preserves its

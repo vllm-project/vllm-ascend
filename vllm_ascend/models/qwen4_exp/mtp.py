@@ -35,10 +35,6 @@ from .modelslim_moe import with_qwen_moe_quantization
 from .qsa import AscendQwen4ExpQSAAttention
 from .recoverssm_config import QWEN4_MTP_ARCHITECTURES
 
-# Upstream MTP imports GatedResidual by value. Bind it even if MTP was imported
-# before the target wrapper so both ends exchange final injection weights.
-upstream_mtp.GatedResidual = AscendTextGatedResidual
-
 _MTP_LAYER_PREFIX = re.compile(r"^(?:model\.(?:language_model\.)?)?mtp\.layers\.(\d+)(?=\.)")
 
 
@@ -227,6 +223,10 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        AscendTextGatedResidual.adapt_mtp_mixer(self.hyper_connection_mixer)
 
     def forward(
         self,
