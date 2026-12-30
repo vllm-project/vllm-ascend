@@ -2752,23 +2752,21 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             )
         # A merged C8 layer no longer owns an independent index_qk_proj.
         # Keep the original fallback for all unmerged quantized layouts except INT8 C8.
+        # For unmerged MXFP8 MTP, attend_gated invokes _run_qsa with gate=gate and already gates output.
+        if (
+            not self.fuse_indexer_projection
+            and self.is_mtp_qsa
+            and self.use_fused_qsa_prepare
+            and layer_kv_format(self) is QSAKVCacheFormat.MXFP8_C8
+            and _can_fuse_c8_output_gate(self)
+        ):
+            gated_output, _ = self.attend_gated(positions, hidden_states)
+            return self.o_proj(gated_output)[0]
         if not self.fuse_indexer_projection and (
             layer_kv_format(self) not in (QSAKVCacheFormat.BF16, QSAKVCacheFormat.INT8_C8)
             or getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16)
             not in (QSAIndexerFormat.BF16, QSAIndexerFormat.INT8_DYNAMIC)
         ):
-            # For unmerged MXFP8 MTP, attend_gated invokes our _run_qsa
-            # with gate=gate. The native implementation already writes
-            # gated output; upstream forward would multiply it a second time.
-            if (
-                self.is_mtp_qsa
-                and self.use_fused_qsa_prepare
-                and layer_kv_format(self) is QSAKVCacheFormat.MXFP8_C8
-                and _can_fuse_c8_output_gate(self)
-            ):
-                gated_output, _ = self.attend_gated(positions, hidden_states)
-                result, _ = self.o_proj(gated_output)
-                return result
             return super().forward(positions, hidden_states)
         projection_eligible = self.fuse_indexer_projection or can_reuse_qsa_dynamic_quant(
             self.qkv_proj, self.indexer.index_qk_proj
@@ -3143,6 +3141,24 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         impl_d = getattr(self.impl, "__dict__", {})
         return type(self.impl) is AscendQSAImpl and "forward" not in impl_d and "do_kv_cache_update" not in impl_d
 
+    def _can_fuse_fp8_main_prepare(
+        self,
+        positions: torch.Tensor,
+        side_metadata: Any,
+        plan: QSARequestPlan | None,
+        num_tokens: int,
+        metadata: dict[str, Any],
+    ) -> bool:
+        comp_meta = metadata.get(self.indexer.compressed_key_cache.prefix)
+        return (
+            self._has_native_qsa_impl()
+            and plan is not None
+            and not plan.decode_spans
+            and plan.covered_rows == num_tokens
+            and comp_meta is not None
+            and self.indexer._can_fuse_indexer_prepare(positions, side_metadata, comp_meta, allow_fp8=True)
+        )
+
     def _can_fuse_c8_main_prepare(
         self,
         projection: torch.Tensor,
@@ -3163,19 +3179,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             or self.head_dim != 256
             or getattr(self, "q_rot", None) is not None
             or not self._fused_prepare_rope_eligible(positions)
+            or (fp8 and not self._can_fuse_fp8_main_prepare(positions, side_metadata, plan, num_tokens, metadata))
         ):
             return False
-        if fp8:
-            comp_meta = metadata.get(self.indexer.compressed_key_cache.prefix)
-            if (
-                not self._has_native_qsa_impl()
-                or plan is None
-                or bool(plan.decode_spans)
-                or plan.covered_rows != num_tokens
-                or comp_meta is None
-                or not self.indexer._can_fuse_indexer_prepare(positions, side_metadata, comp_meta, allow_fp8=True)
-            ):
-                return False
         main_w, idx_w = self._qsa_projection_widths()
         if index_projection is not None:
             return projection.shape[-1] == main_w and index_projection.shape == (projection.shape[0], idx_w)
