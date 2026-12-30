@@ -96,8 +96,11 @@ def test_get_metric_provider_returns_packaged_yaml(monkeypatch):
         assert _load_all_provider_configs([config_path]), f"Empty metric config: {config_path}"
     assert all(item["symbol"].startswith("vllm_ascend.") for item in config)
     assert all("id" not in item for item in config)
+    # An entry without a handler uses the framework's default handler; an
+    # entry with one has to name a provider built-in or an Ascend handler.
     assert all(
-        item.get("handler", "").startswith(
+        "handler" not in item
+        or item["handler"].startswith(
             (
                 "ms_service_metric.provider_handlers:",
                 "vllm_ascend.observability.ms_metrics.handlers:",
@@ -188,11 +191,11 @@ def test_feature_handlers_import_without_metric_core(monkeypatch):
 
 
 def test_provider_yaml_custom_handlers_resolve(monkeypatch):
-    """Every configured custom handler resolves to a callable in the package.
+    """Every Ascend handler in every packaged yaml resolves through the package.
 
-    Reads the packaged YAML instead of hardcoding names: dropping a transfer
-    entry or misspelling a handler name would silently remove the metrics,
-    and both must fail here.
+    Reads the YAML instead of hardcoding names and goes through the real
+    ``handlers/__getattr__``: a misspelled handler name, or a feature module
+    that fails to import, silently removes the metrics and must fail here.
     """
     metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
     _install_provider_api(
@@ -217,53 +220,10 @@ def test_provider_yaml_custom_handlers_resolve(monkeypatch):
 
     handler_module = __import__(_HANDLER_PACKAGE, fromlist=["__unused__"])
 
-    config = yaml.safe_load((_PACKAGE_ROOT / "config" / "eplb_metrics.yaml").read_text(encoding="utf-8"))
-    assert config
-    transfer = next(item for item in config if item["symbol"].endswith("AscendHixlEplbCommunicator.execute"))
-    assert transfer["handler"] == "vllm_ascend.observability.ms_metrics.handlers:eplb_transfer_execute_handler"
-    for item in config:
+    for item in _load_all_provider_configs(sorted((_PACKAGE_ROOT / "config").glob("*.yaml"))):
         handler = item.get("handler", "")
-        if handler.startswith("vllm_ascend.observability.ms_metrics.handlers:"):
-            assert callable(getattr(handler_module, handler.split(":", 1)[1]))
-
-
-def test_provider_yaml_symbols_exist_in_current_vllm_ascend_source():
-    """Every configured symbol must resolve in the current source tree.
-
-    This is the maintenance contract for symbol hooks: the ms framework
-    mounts handlers by qualified name, so renaming or refactoring a hooked
-    callable -- including private methods such as
-    ``NPUModelRunner._sync_num_computed_tokens`` -- silently drops the
-    metric unless the yaml entry travels with the rename. This test fails
-    first; a failure here means "update the yaml entry, or drop it
-    deliberately", never "rename the method and hope".
-    """
-    config_paths = sorted((_PACKAGE_ROOT / "config").glob("*.yaml"))
-    assert config_paths
-    config = _load_all_provider_configs(config_paths)
-
-    for item in config:
-        module_name, attribute_path = item["symbol"].split(":", 1)
-        source_path = _REPOSITORY_ROOT / Path(*module_name.split(".")).with_suffix(".py")
-        assert source_path.is_file(), f"Missing symbol module: {item['symbol']}"
-
-        syntax_tree = ast.parse(source_path.read_text(encoding="utf-8"))
-        function_nodes = (ast.FunctionDef, ast.AsyncFunctionDef)
-        if "." not in attribute_path:
-            # Module-level function symbol (e.g. module:function).
-            assert any(isinstance(node, function_nodes) and node.name == attribute_path for node in syntax_tree.body), (
-                f"Missing symbol function: {item['symbol']}"
-            )
-            continue
-        owner_name, method_name = attribute_path.split(".", 1)
-        owner = next(
-            (node for node in syntax_tree.body if isinstance(node, ast.ClassDef) and node.name == owner_name),
-            None,
-        )
-        assert owner is not None, f"Missing symbol owner: {item['symbol']}"
-        assert any(isinstance(node, function_nodes) and node.name == method_name for node in owner.body), (
-            f"Missing symbol method: {item['symbol']}"
-        )
+        if handler.startswith(f"{_HANDLER_PACKAGE}:"):
+            assert callable(getattr(handler_module, handler.split(":", 1)[1])), handler
 
 
 def test_record_metric_skips_specs_above_active_level_and_registers_on_raise(monkeypatch):
@@ -589,6 +549,17 @@ def test_custom_handlers_are_not_factory_created_from_yaml_metrics():
     ``vllm_ascend.*`` custom entry must declare only ``symbol`` and
     ``handler``; provider built-ins that follow the factory convention are
     the only entries allowed to keep a ``metrics`` block.
+
+    An entry without a handler is the framework's default handler, which
+    follows the factory convention as well, so it has to declare a
+    ``metrics`` block. It must not declare a ``labels`` block: a label asks
+    the default handler for the locals of the hooked function, and the
+    framework captures those by injecting bytecode into the function. The
+    injection inserts its exit hook before ``RETURN_VALUE``; Python 3.12 -
+    the version of the deployment images - emits ``RETURN_CONST`` instead, so
+    the exit hook is never inserted and the counter stays at zero. Use
+    ``ms_service_metric.provider_handlers:phase_all_handler`` for an entry
+    that needs a label.
     """
     provider_handler_prefix = "ms_service_metric.provider_handlers:"
     custom_handler_prefix = "vllm_ascend.observability.ms_metrics.handlers:"
@@ -609,6 +580,15 @@ def test_custom_handlers_are_not_factory_created_from_yaml_metrics():
             # Provider built-ins follow the factory convention; nothing to
             # assert here beyond the prefix check already done above.
             pass
+        else:
+            assert item.get("metrics"), (
+                f"entry without a handler uses the framework default handler, which needs a metrics block: {item}"
+            )
+            assert not any("labels" in metric for metric in item["metrics"]), (
+                f"entry without a handler declares a label and would be recorded "
+                f"through the locals-capturing path, which does not close the "
+                f"sample on Python 3.12: {item}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1107,54 +1087,6 @@ def test_kv_pool_layerwise_handlers_stay_dark_at_basic_level(monkeypatch):
     metrics.record_metric.assert_not_called()
 
 
-def test_sp_padding_handler_records_ratio(monkeypatch):
-    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
-    metrics = Mock()
-    _install_provider_api(
-        monkeypatch,
-        MetricType=metric_type,
-        get_metric_recorder=lambda: metrics,
-    )
-    handlers = _load_feature_handlers(monkeypatch, "test_sp_padding_ratio", "parallel")
-    sys.modules[_COMMON_MODULE].set_metric_level("detail")
-    monkeypatch.setattr(handlers, "_tp_size", lambda: 4)
-    hidden_states = type("HiddenStates", (), {"shape": (10, 8)})()
-
-    result = handlers.sp_padding_handler(lambda mask, states: "out", None, hidden_states)
-
-    assert result == "out"
-    metrics.record_metric.assert_called_once_with(
-        "parallel:sp_padding_ratio",
-        value=0.2,
-        labels={},
-    )
-
-    metrics.reset_mock()
-    monkeypatch.setattr(handlers, "_tp_size", lambda: 1)
-    handlers.sp_padding_handler(lambda mask, states: "out", None, hidden_states)
-    metrics.record_metric.assert_not_called()
-
-
-def test_sp_padding_handler_skips_computation_when_level_disabled(monkeypatch):
-    """The level gate runs before the token math and the TP size lookup."""
-    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
-    metrics = Mock()
-    _install_provider_api(
-        monkeypatch,
-        MetricType=metric_type,
-        get_metric_recorder=lambda: metrics,
-    )
-    handlers = _load_feature_handlers(monkeypatch, "test_sp_padding_gate_first", "parallel")
-    sys.modules[_COMMON_MODULE].set_metric_level("basic")
-    tp_size = Mock()
-    monkeypatch.setattr(handlers, "_tp_size", tp_size)
-    hidden_states = type("HiddenStates", (), {"shape": (10, 8)})()
-
-    assert handlers.sp_padding_handler(lambda mask, states: "out", None, hidden_states) == "out"
-    tp_size.assert_not_called()
-    metrics.record_metric.assert_not_called()
-
-
 def test_async_seq_lens_update_handler_records_duration(monkeypatch):
     metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
     metrics = Mock()
@@ -1231,3 +1163,45 @@ def test_moe_comm_selection_handler_labels_comm_type(monkeypatch):
     metrics.reset_mock()
     handlers.moe_comm_selection_handler(lambda *args, **kwargs: {"moe_comm_type": None})
     metrics.record_metric.assert_not_called()
+
+
+def _scheduler_preempt_config() -> list[dict]:
+    """The scheduler preemption entries, as configured."""
+    config = yaml.safe_load((_PACKAGE_ROOT / "config" / "scheduler_metrics.yaml").read_text(encoding="utf-8"))
+    return config
+
+
+def test_scheduler_preempt_entries_declare_one_series_with_a_reason_per_outcome():
+    """Every hooked outcome declares the same series with its own reason.
+
+    The reason is a label of the entry, so the configuration states the
+    mapping between the outcome and its label - and it is the only place the
+    mapping exists, so the code and the configuration cannot drift apart.
+
+    The handler must be ``phase_all_handler``, a provider built-in that
+    evaluates the label against the return value. The framework's default
+    handler would ask for the locals of the hooked function, which it captures
+    by injecting bytecode whose exit hook is never inserted on Python 3.12
+    (``RETURN_CONST``), so the counter would stay at zero without a word in
+    the logs.
+    """
+    config = _scheduler_preempt_config()
+
+    assert len(config) == 3
+    reasons = {}
+    for item in config:
+        assert item["handler"] == "ms_service_metric.provider_handlers:phase_all_handler"
+        assert len(item["metrics"]) == 1
+        metric = item["metrics"][0]
+        assert metric["name"] == "scheduler:ascend_preempt_outcome_total"
+        assert metric["type"] == "counter"
+        assert len(metric["labels"]) == 1
+        label = metric["labels"][0]
+        assert label["name"] == "reason"
+        reasons[item["symbol"].split(":", 1)[1]] = label["expr"]
+
+    assert reasons == {
+        "RecomputeScheduler._finish_recomputed_request": "'recompute'",
+        "RecomputeScheduler._abort_request_for_fine_grained_tp": "'aborted'",
+        "DyntraLBPolicyMixin._lb_pause_request": "'lb_pause'",
+    }

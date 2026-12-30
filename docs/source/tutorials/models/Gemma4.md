@@ -42,7 +42,7 @@ export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5
 docker pull ${IMAGE}
 ```
 
-For other supported hardware and operating systems, select the corresponding image by following [Using a prebuilt image](../../getting_started/installation.md#installation-prebuilt-image). Follow the hardware-specific `docker run` command in the installation guide and mount the directory containing the Gemma4 weights into the container. The prebuilt image includes the matching CANN user-space environment, PyTorch, TorchNPU, vLLM, and vLLM Ascend versions.
+For other supported hardware and operating systems, select the corresponding image by following [Using a prebuilt image](../../getting_started/installation.md#installation-software-environment). Follow the hardware-specific `docker run` command in the installation guide and mount the directory containing the Gemma4 weights into the container. The prebuilt image includes the matching CANN user-space environment, PyTorch, TorchNPU, vLLM, and vLLM Ascend versions.
 
 After entering the container, verify the environment:
 

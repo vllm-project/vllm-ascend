@@ -63,10 +63,9 @@ python -m vllm.entrypoints.openai.run_batch \
 
 ### Request ID Format
 
-To take advantage of job-aware scheduling, embed the `#job_name[...]#` tag into the request ID inside your batch input file:
+To take advantage of job-aware scheduling, embed the `#job_name[...]#` tag into the request ID inside your batch input file. The example of input.jsonl is as follows:
 
 ```jsonl
-# In your batch input file (e.g., input.jsonl):
 {"custom_id": "#job_name[job_A]#req_001", "method": "POST", "url": "/v1/chat/completions", "body": {"request_id": "#job_name[job_A]#req_001", "messages": [{"role": "user", "content": "Hello"}], "n": 1}}
 {"custom_id": "#job_name[job_A]#req_002", "method": "POST", "url": "/v1/chat/completions", "body": {"request_id": "#job_name[job_A]#req_002", "messages": [{"role": "user", "content": "What is AI?"}], "n": 1}}
 {"custom_id": "#job_name[job_B]#req_003", "method": "POST", "url": "/v1/chat/completions", "body": {"request_id": "#job_name[job_B]#req_003", "messages": [{"role": "user", "content": "Explain quantum computing"}], "n": 1}}

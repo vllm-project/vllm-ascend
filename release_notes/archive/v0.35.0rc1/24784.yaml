@@ -1,0 +1,6 @@
+pr: 24784
+entries:
+  - category: performance
+    text: >-
+      Reduced first-token latency when HiSparse prefill encounters a new
+      KV staging size.

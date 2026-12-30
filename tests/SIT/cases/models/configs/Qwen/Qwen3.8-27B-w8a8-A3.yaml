@@ -24,6 +24,7 @@ test_cases:
       - "--max-model-len"
       - "133120"
       - "--enable-prefix-caching"
+      - "--enable-prompt-tokens-details"
       - "--max-num-batched-tokens"
       - "16384"
       - "--max-num-seqs"
@@ -50,6 +51,18 @@ test_cases:
       - '{"enable_cpu_binding":true}'
       - "--api-server-count"
       - "4"
+    test_content:
+      - "completion"
+      - "prefix_cache"
+      - "spec_decode_acceptance"
+    prefix_cache_args:
+      # Exceed max-num-batched-tokens to exercise chunked prefill with MTP.
+      prefix_tokens: 32768
+      spec_tokens: 3
+      min_cache_hit_ratio: 0.95
+      # Score six fixed questions on both cache paths. The warm score must match or exceed the cold score.
+      accuracy_min_correct: 5
+      accuracy_max_warm_drop: 0
     benchmarks:
       perf:
         case_type: performance
@@ -77,8 +90,6 @@ test_cases:
         min_p: 0.0
         presence_penalty: 1.5
         repetition_penalty: 1.0
-    test_content:
-      - spec_decode_acceptance
     acceptance_rate:
       benchmark: acc_GPQA
       baseline: [0.69, 0.48, 0.33]

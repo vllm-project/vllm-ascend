@@ -1,0 +1,10 @@
+pr: 22722
+entries:
+  - category: feature
+    text: >-
+      The Ascend PyTorch Profiler can capture operator call stacks for one
+      session by setting profiler_kwargs.with_stack in the /start_profile
+      request. By default, operator call stacks are disabled. To enable them
+      for sessions without an override, set torch_npu_profiler_with_stack in
+      --additional-config and enable torch_profiler_with_stack in
+      --profiler-config.

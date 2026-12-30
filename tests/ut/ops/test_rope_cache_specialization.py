@@ -10,14 +10,30 @@ import torch
 
 @pytest.fixture(params=["qsa_rmsnorm_mrope", "split_qkv_rmsnorm_mrope"])
 def wrapper(request):
-    # Execute the real host wrapper with a recorded launch, without Triton/NPU.
     name = request.param
-    path = Path(__file__).resolve().parents[3] / f"vllm_ascend/ops/triton/linearnorm/{name}.py"
+    namespace, launches = _load_wrapper(name)
+    return name, _make_invoker(name, namespace, launches), launches
+
+
+def _load_wrapper(name):
+    # Execute the real host wrapper with a recorded launch, without Triton/NPU.
+    root = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton"
+    path = root / "qwen4_exp/qsa_rmsnorm_mrope.py" if name == "qsa_rmsnorm_mrope" else root / f"linearnorm/{name}.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     functions: list[ast.stmt] = [
         node
         for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in ("_validate_rope_positions", f"triton_{name}")
+        if isinstance(node, ast.FunctionDef)
+        and node.name
+        in (
+            "_validate_rope_positions",
+            "_validate_qk_weights",
+            "_validate_gate_output",
+            "_index_payload_width",
+            "triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out",
+            f"triton_{name}",
+            f"_triton_{name}",
+        )
     ]
     launches = []
 
@@ -42,6 +58,10 @@ def wrapper(request):
     }
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
 
+    return namespace, launches
+
+
+def _make_invoker(name, namespace, launches):
     def invoke(rows, cache, positions=None, weight=None):
         if name == "qsa_rmsnorm_mrope":
             namespace[f"triton_{name}"](
@@ -71,7 +91,7 @@ def wrapper(request):
             )
         return launches[-1] if launches else None
 
-    return name, invoke, launches
+    return invoke
 
 
 def test_legacy_launch_isolates_unused_direct_cache_metadata(wrapper):
@@ -122,7 +142,8 @@ def test_direct_cache_keeps_actual_table_and_position_strides(wrapper, rows, axe
 
 @pytest.mark.parametrize("name", ["qsa_rmsnorm_mrope", "split_qkv_rmsnorm_mrope"])
 def test_dynamic_cache_metadata_uses_runtime_parameters_without_specialization(name):
-    path = Path(__file__).resolve().parents[3] / f"vllm_ascend/ops/triton/linearnorm/{name}.py"
+    root = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton"
+    path = root / "qwen4_exp/qsa_rmsnorm_mrope.py" if name == "qsa_rmsnorm_mrope" else root / f"linearnorm/{name}.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     kernel_name = "_qsa_rmsnorm_mrope_kernel" if name == "qsa_rmsnorm_mrope" else "split_qkv_rmsnorm_mrope_kernel"
     kernel = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == kernel_name)
@@ -183,3 +204,41 @@ def test_qsa_accepts_contiguous_weight_with_storage_offset(wrapper, direct):
     positions = torch.zeros(1, dtype=torch.int64) if direct else None
     invoke(1, cache, positions, weight=weight)
     assert len(launches) == 1
+
+
+@pytest.mark.parametrize("separate", [False, True])
+def test_joint_indexer_gate_and_payload(separate):
+    namespace, launches = _load_wrapper("split_qkv_rmsnorm_mrope")
+    prepare = namespace["triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out"]
+    rows, head, index_head = 2, 256, 128
+    main_width = 2 * (2 * head + head)
+    index_width = 3 * index_head
+    gate = torch.empty(rows, 2 * head, dtype=torch.bfloat16)
+    kwargs = dict(
+        projection=gate.new_empty(rows, main_width if separate else main_width + index_width),
+        index_projection=gate.new_empty(rows, index_width) if separate else None,
+        q_weight=torch.ones(head),
+        k_weight=torch.ones(head),
+        index_q_weight=gate.new_ones(index_head),
+        cos_sin=gate.new_empty(rows, 64),
+        positions=torch.arange(rows),
+        num_q_heads=2,
+        num_kv_heads=1,
+        head_size=head,
+        index_num_q_heads=2,
+        index_head_size=index_head,
+        eps=1e-6,
+        index_eps=1e-6,
+        mrope_section=[11, 11, 10],
+        rope_dim=64,
+    )
+    with pytest.raises(ValueError, match="gate_output"):
+        prepare(**kwargs, gate_output=gate.float())
+    with pytest.raises(ValueError, match="Q/K weights"):
+        prepare(**{**kwargs, "q_weight": torch.ones(head - 1)}, gate_output=gate)
+    *_, payload = prepare(**kwargs, gate_output=gate)
+    assert len(launches) == 1
+    assert launches[0]["args"][9] is gate
+    assert launches[0]["SEPARATE_INDEXER_INPUT"] is separate
+    assert payload.shape == (rows, 67)
+    assert payload.dtype == torch.int32

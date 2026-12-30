@@ -1,0 +1,4 @@
+pr: 26227
+entries:
+  - category: feature
+    text: Mooncake V2 layerwise Push now supports full-attention GQA caches sharded across the full prefill context parallel group. On each sharded peer, use matching PCP and DCP sizes and rank order. DCP across tensor parallel ranks and sharded sliding-window GQA caches remain unsupported.

@@ -1,0 +1,10 @@
+pr: 25739
+entries:
+  - category: performance
+    text: >-
+      Optimized large-batch W4A8 MoE prefill on Ascend A2.
+      DeepSeek V4.1 Flash prefill throughput improved by 2.6%-4.1% in
+      eight-card DP8/EP8 and DP4/PCP2/EP8 benchmarks.
+      At 8,192 batched tokens, peak activation memory increased by
+      0.42-0.84 GiB, reducing available KV-cache capacity.
+    hardware: [A2]

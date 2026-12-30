@@ -43,6 +43,7 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
@@ -50,25 +51,25 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-)
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     collect_configured_register_regions,
+    get_global_kv_cache_groups,
+    get_group_distinct_specs,
     split_if_not_byte_contiguous,
 )
-from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
+    MOONCAKE_RECEIVE_MAX_WORKERS,
+    global_te,
+    invalidate_cached_metadata,
+)
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     get_transfer_timeout_value,
     inject_qos,
     truncate_block_hashes_fallback,
     validate_register_region_count,
 )
-from vllm_ascend.utils import enable_custom_op, get_kv_cache_tensor_layers, is_vl_model, vllm_version_is
+from vllm_ascend.utils import enable_custom_op, get_kv_cache_tensor_layers, is_vl_model
 
 # isort: off
 if TYPE_CHECKING:
@@ -112,12 +113,7 @@ class _SharedPage:
 
 
 def _layer_specs(group):
-    if not vllm_version_is("0.34.0"):
-        return group.kv_cache_specs
-    spec = group.kv_cache_spec
-    if isinstance(spec, UniformTypeKVCacheSpecs):
-        return spec.kv_cache_specs
-    return dict.fromkeys(group.layer_names, spec)
+    return group.kv_cache_specs
 
 
 def _uses_hybrid_cache(vllm_config, groups):
@@ -126,12 +122,7 @@ def _uses_hybrid_cache(vllm_config, groups):
     return (
         not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
         and len(groups) > 1
-        and any(
-            group.manager_cls is not FullAttentionManager
-            if not vllm_version_is("0.34.0")
-            else not isinstance(group.kv_cache_spec, FullAttentionSpec)
-            for group in groups
-        )
+        and any(group.manager_cls is not FullAttentionManager for group in groups)
     )
 
 
@@ -358,6 +349,7 @@ class KVCacheSendingThread(threading.Thread):
         self.port_send_num: dict[str, int] = {}
 
         self.task_tracker = KVCacheTaskTracker()
+        self.recovery_lock = threading.Lock()
 
     def get_and_clear_finished_requests(self) -> set[str]:
         """
@@ -441,22 +433,23 @@ class KVCacheSendingThread(threading.Thread):
 
                 msg = decoder.decode(payload[0])
                 if msg[0] == GET_META_MSG:
-                    sock.send_multipart((identity, b"", encoded_data))
+                    sock.send_multipart((identity, b"", encoder.encode(self.metadata)))
                 elif msg[0] == DONE_RECVING_MSG:
                     logger.debug("Got DONE_RECVING_MSG for request %s", msg[1])
-                    request_id = msg[1]
-                    remote_port_send_num = msg[2]
-                    if remote_port_send_num:
-                        if request_id not in self.port_send_num:
-                            self.port_send_num[request_id] = 0
-                        self.port_send_num[request_id] += 1
-                        device_index = self.pp_rank * self.tp_size + self.tp_rank
-                        handshake_port = self.side_channel_port + device_index
-                        if self.port_send_num[request_id] >= remote_port_send_num[handshake_port]["num"]:
+                    with self.recovery_lock:
+                        request_id = msg[1]
+                        remote_port_send_num = msg[2]
+                        if remote_port_send_num and request_id in self.task_tracker.reqs_to_process:
+                            if request_id not in self.port_send_num:
+                                self.port_send_num[request_id] = 0
+                            self.port_send_num[request_id] += 1
+                            device_index = self.pp_rank * self.tp_size + self.tp_rank
+                            handshake_port = self.side_channel_port + device_index
+                            if self.port_send_num[request_id] >= remote_port_send_num[handshake_port]["num"]:
+                                self.task_tracker.update_done_task_count(request_id)
+                                del self.port_send_num[request_id]
+                        else:
                             self.task_tracker.update_done_task_count(request_id)
-                            del self.port_send_num[request_id]
-                    else:
-                        self.task_tracker.update_done_task_count(request_id)
                     # Acknowledge the request completion.
                     while True:
                         try:
@@ -543,7 +536,7 @@ class KVCacheRecvingThread(threading.Thread):
         # use device 0 on their first NPU operation.
         kv_cache_device = first_kv_cache[0].device
         self.executor = ThreadPoolExecutor(
-            max_workers=32,
+            max_workers=MOONCAKE_RECEIVE_MAX_WORKERS,
             initializer=torch.npu.set_device,
             initargs=(kv_cache_device,),
         )
@@ -574,8 +567,7 @@ class KVCacheRecvingThread(threading.Thread):
         self.use_hybrid = use_hybrid
         self.has_mamba = has_mamba
         self.kv_cache_specs = [
-            next(iter(group.distinct_specs), None) if not vllm_version_is("0.34.0") else group.kv_cache_spec
-            for group in kv_cache_config.kv_cache_groups
+            next(iter(group.kv_cache_specs.values()), None) for group in kv_cache_config.kv_cache_groups
         ]
         self.block_size = self.vllm_config.cache_config.block_size
         self.num_layers = self.model_config.hf_text_config.num_hidden_layers
@@ -865,6 +857,13 @@ class KVCacheRecvingThread(threading.Thread):
 
         ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
         if ret < 0:
+            if self.vllm_config.parallel_config.enable_fault_tolerance:
+                invalidate_cached_metadata(
+                    self.kv_caches_base_addr[remote_engine_id],
+                    remote_handshake_port,
+                    remote_kv_caches_base_addrs,
+                    self.remote_metadata_lock,
+                )
             logger.error(
                 "Mooncake transfer failed for request. remote_request_id=%s, ret=%d. ",
                 req_meta["remote_request_id"],
@@ -997,6 +996,13 @@ class KVCacheRecvingThread(threading.Thread):
 
         ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
         if ret < 0:
+            if self.vllm_config.parallel_config.enable_fault_tolerance:
+                invalidate_cached_metadata(
+                    self.kv_caches_base_addr[remote_engine_id],
+                    remote_handshake_port,
+                    remote_kv_caches_base_addrs,
+                    self.remote_metadata_lock,
+                )
             logger.error(
                 "Mooncake transfer failed for request. remote_request_id=%s, ret=%d. ",
                 req_meta["remote_request_id"],
@@ -1022,19 +1028,14 @@ class KVCacheRecvingThread(threading.Thread):
         # the KV transmission.
         is_kv_transfer_end = global_offset == tp_num_need_pulls * self._prefill_pp_size - 1
         need_cat_cache = tp_num_need_pulls > 1 and is_kv_transfer_end
-        need_nz_cache = get_ascend_config().enable_kv_nz and is_kv_transfer_end
-        use_fused_op = get_ascend_config().enable_transpose_kv_cache_by_block
-        if need_nz_cache or need_cat_cache:
+        if need_cat_cache:
+            use_fused_op = get_ascend_config().enable_transpose_kv_cache_by_block
             # use fused op to reformat kv cache, we keep original implementation to provide ability to disable it.
             if use_fused_op and enable_custom_op():
-                if need_cat_cache:
-                    # the fused op only support cat GQA/MHA kv cache by head
-                    self.reformat_kv_cache_with_fused_op(grouped_local_block_ids, tp_num_need_pulls)
-                if need_nz_cache:
-                    # maybe use fused op to reformat kv nz too in the future.
-                    self.reformat_kv_cache(grouped_local_block_ids, tp_num_need_pulls, False, need_nz_cache)
+                # the fused op only support cat GQA/MHA kv cache by head
+                self.reformat_kv_cache_with_fused_op(grouped_local_block_ids, tp_num_need_pulls)
             else:
-                self.reformat_kv_cache(grouped_local_block_ids, tp_num_need_pulls, need_cat_cache, need_nz_cache)
+                self.reformat_kv_cache(grouped_local_block_ids, tp_num_need_pulls)
 
     def reformat_kv_cache_with_fused_op(self, block_ids: list[list[int]], tp_num_need_pulls: int):
         # Get necessary parameters
@@ -1061,8 +1062,6 @@ class KVCacheRecvingThread(threading.Thread):
         self,
         block_ids: list[list[int]],
         tp_num_need_pulls: int,
-        need_cat_cache: bool = False,
-        need_nz_cache: bool = False,
     ):
         # Get necessary parameters
         k_cache = list(self.kv_caches.values())[0][0]
@@ -1106,19 +1105,16 @@ class KVCacheRecvingThread(threading.Thread):
                 key=k_buffer,
                 value=v_buffer,
             )
-            if need_cat_cache:
-                self._cat_kv_cache(
-                    k_cache_layer,
-                    v_cache_layer,
-                    k_buffer,
-                    v_buffer,
-                    tp_num_need_pulls,
-                    num_blocks,
-                    num_tokens,
-                    slot_mapping,
-                )
-            if need_nz_cache:
-                self._nz_kv_cache(k_cache_layer, v_cache_layer, k_buffer, v_buffer, slot_mapping)
+            self._cat_kv_cache(
+                k_cache_layer,
+                v_cache_layer,
+                k_buffer,
+                v_buffer,
+                tp_num_need_pulls,
+                num_blocks,
+                num_tokens,
+                slot_mapping,
+            )
         # Clean up buffers
         del k_buffer, v_buffer
 
@@ -1143,16 +1139,6 @@ class KVCacheRecvingThread(threading.Thread):
             slot_mapping=slot_mapping,
             cache_mode="Norm",
         )
-
-    def _nz_kv_cache(self, k_cache_layer, v_cache_layer, k_buffer, v_buffer, slot_mapping):
-        nz_fmt_last_dim = 16
-        k_cache_layer = k_cache_layer.view(
-            -1, self.k_head_dim * self.num_kv_heads // nz_fmt_last_dim, self.block_size, nz_fmt_last_dim
-        )
-        v_cache_layer = v_cache_layer.view(
-            -1, self.v_head_dim * self.num_kv_heads // nz_fmt_last_dim, self.block_size, nz_fmt_last_dim
-        )
-        torch_npu.npu_scatter_pa_kv_cache(k_buffer, v_buffer, k_cache_layer, v_cache_layer, slot_mapping)
 
     def _get_remote_metadata(self, remote_host: str, remote_handshake_port: int) -> None:
         """Get the metadata from the remote host."""
@@ -1294,6 +1280,10 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         self._connector_metadata = MooncakeConnectorMetadata()
 
         if role == KVConnectorRole.SCHEDULER:
+            logger.warning_once(
+                "MooncakeHybridConnector is deprecated. Migrate both Prefill and Decode to "
+                "MooncakeConnectorV2 with kv_connector_extra_config.use_layerwise=false (the default)."
+            )
             self.connector_scheduler: MooncakeConnectorScheduler | None = MooncakeConnectorScheduler(
                 vllm_config, str(self.engine_id), kv_cache_config
             )
@@ -1436,28 +1426,19 @@ class MooncakeConnectorScheduler:
         self.multi_nodes_meta_mapping: dict[str, dict[str, Any]] = {}
 
         # hybrid model config
-        self.use_hybrid = _uses_hybrid_cache(vllm_config, kv_cache_config.kv_cache_groups)
+        groups = get_global_kv_cache_groups(kv_cache_config)
+        self.use_hybrid = _uses_hybrid_cache(vllm_config, groups)
         self.use_compress = hasattr(self.vllm_config.model_config.hf_config, "compress_ratios")
 
-        self.kv_cache_specs = []
+        self.is_circular_group: list[bool] = []
         self.need_truncate = self.use_compress
         sw_sizes_tokens: list[tuple[int, int]] = []
         self.group_block_size = []
-        for group in kv_cache_config.kv_cache_groups:
-            if not vllm_version_is("0.34.0"):
-                specs = list(group.distinct_specs)
-                block_size = group.block_size
-                window = group.sliding_window_reach
-            else:
-                layout = group.kv_cache_spec
-                specs = (
-                    list(dict.fromkeys(layout.kv_cache_specs.values()))
-                    if isinstance(layout, UniformTypeKVCacheSpecs)
-                    else [layout]
-                )
-                block_size = group.kv_cache_spec.block_size
-                window = specs[0].sliding_window if isinstance(specs[0], SlidingWindowSpec) else 0
-            self.kv_cache_specs.append(specs)
+        for group in groups:
+            specs = get_group_distinct_specs(group)
+            block_size = group.block_size
+            window = group.sliding_window_reach
+            self.is_circular_group.append(issubclass(group.manager_cls, CircularBufferManager))
             self.group_block_size.append(block_size)
             sw_sizes_tokens.append((window, block_size))
             self.need_truncate |= any(isinstance(spec, MambaSpec) for spec in specs)
@@ -1529,9 +1510,8 @@ class MooncakeConnectorScheduler:
 
     def _compute_transfer_block_ids(self, block_ids: BlockIds, prompt_len: int) -> BlockIds:
         transfer_block_ids = []
-        kv_cache_specs = getattr(self, "kv_cache_specs", ())
         for i, blocks in enumerate(block_ids):
-            if i < len(kv_cache_specs) and all(is_circular_kv_cache_spec(spec) for spec in kv_cache_specs[i]):
+            if self.is_circular_group[i]:
                 transfer_block_ids.append(blocks)
                 continue
             group_token_len = prompt_len
@@ -2214,7 +2194,7 @@ class MooncakeConnectorWorker:
             num_kv_head = 1
         else:
             num_kv_head = self.num_key_value_heads
-        ori_data = np.arange(prefill_tp_size * self._prefill_pp_size)
+        ori_data: npt.NDArray[np.intp] = np.arange(prefill_tp_size * self._prefill_pp_size)
         seed = string_to_int64_hash(req_id)
         rand = random.Random(seed)
         # random split prefill tp list

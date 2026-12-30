@@ -31,6 +31,7 @@ def _get_vectorcore_num() -> int:
         "expanded_idx_mapping_ptr",
         "draft_sampled_ptr",
         "temp_ptr",
+        "draft_temp_ptr",
     ],
 )
 def _resample_kernel(
@@ -52,6 +53,7 @@ def _resample_kernel(
     expanded_idx_mapping_ptr,
     draft_sampled_ptr,
     temp_ptr,
+    draft_temp_ptr,
     cumulative_log_p_ptr,
     num_reqs,
     num_blocks,
@@ -60,6 +62,7 @@ def _resample_kernel(
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
+    NAN_SAFE: tl.constexpr,
 ):
     """Compute one probability-mass statistic per request/vocabulary block."""
     worker_id = tl.program_id(0)
@@ -110,6 +113,7 @@ def _resample_kernel(
             else:
                 target_lse = tl.load(target_rejected_logsumexp_ptr + req_idx)
                 target_log_probs = target_block_logits - target_lse
+                target_log_probs_base = target_log_probs
                 if USE_BLOCK_VERIFICATION and HAS_DRAFT_LOGITS:
                     # block residual: max(p_tau * M_b - M_s, 0).
                     log_p_tau = tl.load(cumulative_log_p_ptr + resample_token_idx - 1, mask=resample_idx > 0, other=0.0)
@@ -125,7 +129,8 @@ def _resample_kernel(
                         mask=vocab_mask & (vocab_offsets < draft_vocab_size),
                         other=float("-inf"),
                     ).to(tl.float32)
-                    draft_block_logits = draft_block_logits / temperature
+                    draft_temperature = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
+                    draft_block_logits = draft_block_logits / draft_temperature
                     draft_lse = tl.load(draft_rejected_logsumexp_ptr + req_idx)
                     draft_prob = tl.exp(draft_block_logits - draft_lse)
                     # NPU: upstream #46665 computes this residual in log space
@@ -137,6 +142,12 @@ def _resample_kernel(
                     # within a factor of 2, so no catastrophic cancellation
                     # occurs when the draft closely matches the target.
                     token_mass = tl.maximum(target_prob - draft_prob, 0.0)
+                    if NAN_SAFE:
+                        token_mass = tl.where(
+                            draft_lse != draft_lse,
+                            tl.exp(target_log_probs_base),
+                            token_mass,
+                        )
                 else:
                     token_mass = tl.where(vocab_offsets != rejected_draft_token, target_prob, 0.0)
 
@@ -154,6 +165,7 @@ def _resample_kernel(
         "expanded_idx_mapping_ptr",
         "draft_sampled_ptr",
         "temp_ptr",
+        "draft_temp_ptr",
         "seed_ptr",
         "pos_ptr",
     ],
@@ -180,6 +192,7 @@ def _categorical_finalize_kernel(
     expanded_idx_mapping_ptr,
     draft_sampled_ptr,
     temp_ptr,
+    draft_temp_ptr,
     seed_ptr,
     pos_ptr,
     cumulative_log_p_ptr,
@@ -190,7 +203,9 @@ def _categorical_finalize_kernel(
     PADDED_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     RESAMPLE_NOISE_SALT: tl.constexpr,
+    SAMPLE_EMPTY_RESIDUAL: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
+    NAN_SAFE: tl.constexpr,
 ):
     """Select the final token using one global categorical threshold per request."""
     req_idx = tl.program_id(0)
@@ -264,9 +279,14 @@ def _categorical_finalize_kernel(
         block_ids,
         PADDED_NUM_BLOCKS,
     )
-    selected_block = tl.minimum(tl.min(candidate_blocks, axis=0), num_blocks - 1)
+    min_cand_block = tl.min(candidate_blocks, axis=0)
+    fallback_block = tl.max(
+        tl.where(valid_block_mask & (block_mass > 0.0), block_ids, 0),
+        axis=0,
+    )
+    selected_block = tl.where(min_cand_block < PADDED_NUM_BLOCKS, min_cand_block, fallback_block)
     block_prefix_before = tl.sum(tl.where(valid_block_mask & (block_ids < selected_block), block_mass, 0.0), axis=0)
-    remaining_threshold = global_threshold - block_prefix_before
+    remaining_threshold = tl.maximum(global_threshold - block_prefix_before, 0.0)
 
     # Rebuild token masses only for the selected block.
     block_offsets = tl.arange(0, BLOCK_SIZE)
@@ -299,6 +319,7 @@ def _categorical_finalize_kernel(
         float("-inf"),
     )
     target_log_probs = residual_target_logits - target_lse
+    target_log_probs_base = target_log_probs
     if USE_BLOCK_VERIFICATION and HAS_DRAFT_LOGITS:
         log_p_tau = tl.load(
             cumulative_log_p_ptr + resample_token_idx - 1,
@@ -314,12 +335,19 @@ def _categorical_finalize_kernel(
             mask=valid_token_mask & (token_ids < draft_vocab_size) & is_random_residual & has_total_mass,
             other=float("-inf"),
         ).to(tl.float32)
-        draft_block_logits = draft_block_logits / tl.where(temperature != 0.0, temperature, 1.0)
+        draft_temperature = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
+        draft_block_logits = draft_block_logits / tl.where(draft_temperature != 0.0, draft_temperature, 1.0)
         draft_lse = tl.load(
             draft_rejected_logsumexp_ptr + req_idx, mask=is_random_residual & has_total_mass, other=0.0
         ).to(tl.float32)
         draft_prob = tl.exp(draft_block_logits - draft_lse)
         residual_token_mass = tl.maximum(target_prob - draft_prob, 0.0)
+        if NAN_SAFE:
+            residual_token_mass = tl.where(
+                draft_lse != draft_lse,
+                tl.exp(target_log_probs_base),
+                residual_token_mass,
+            )
     else:
         residual_token_mass = tl.where(token_ids != rejected_draft_token, target_prob, 0.0)
 
@@ -337,9 +365,34 @@ def _categorical_finalize_kernel(
     fallback_offset = tl.max(tl.where(valid_token_mask & (token_mass > 0.0), block_offsets, 0), axis=0)
     selected_offset = tl.where(selected_offset < BLOCK_SIZE, selected_offset, fallback_offset)
 
-    categorical_token = selected_block * BLOCK_SIZE + selected_offset
-    zero_mass_fallback = tl.where(has_total_mass, selected_block * BLOCK_SIZE, 0)
-    categorical_token = tl.where(has_selected_block_mass, categorical_token, zero_mass_fallback)
+    categorical_token = tl.minimum(selected_block * BLOCK_SIZE + selected_offset, vocab_size - 1).to(tl.int64)
+    needs_argmax_fallback = is_random & (~(has_total_mass & has_selected_block_mass))
+    if needs_argmax_fallback:
+        # Only rescan the vocabulary on the cold path. v0.36.0 uses the target argmax.
+        best_max = tl.full((), float("-inf"), tl.float32)
+        best_token = tl.full((), 0, tl.int64)
+        for block_idx in tl.range(0, num_blocks):
+            fb_offsets = block_idx * BLOCK_SIZE + block_offsets
+            fb_mask = fb_offsets < vocab_size
+            fb_logits = tl.load(
+                target_logits_ptr + resample_token_idx * target_logits_stride + fb_offsets,
+                mask=fb_mask,
+                other=float("-inf"),
+            ).to(tl.float32)
+            fb_logits = tl.where(fb_logits != fb_logits, float("-inf"), fb_logits)
+            if SAMPLE_EMPTY_RESIDUAL:
+                # vLLM #74688: an empty residual still needs a random draw from p.
+                # Use the salted rejection stream and distinct offsets across blocks.
+                u = tl.rand(tl.randint(seed, position), fb_offsets).to(tl.float32)
+                noise = -tl.log(-tl.log(u + 1e-20) + 1e-20)
+                fb_logits = tl.where(is_random_residual & (total_mass == 0.0), fb_logits + noise, fb_logits)
+            fb_max = tl.max(fb_logits, axis=0)
+            fb_argmax = tl.argmax(fb_logits, axis=0)
+            fb_token = (block_idx * BLOCK_SIZE + fb_argmax).to(tl.int64)
+            is_better = fb_max > best_max
+            best_max = tl.where(is_better, fb_max, best_max)
+            best_token = tl.where(is_better, fb_token, best_token)
+        categorical_token = best_token
     sampled_token = tl.where(is_greedy_bonus, greedy_sampled_token, categorical_token)
 
     # Greedy rejection already wrote the target argmax in the verification kernel.
@@ -364,6 +417,7 @@ def resample(
     has_draft_logits: bool | None = None,
     cumulative_log_p: torch.Tensor | None = None,
     use_block_verification: bool = False,
+    draft_temperature: torch.Tensor | None = None,
 ) -> None:
     """Resample the first rejected token or the bonus token in place.
 
@@ -386,6 +440,8 @@ def resample(
     joint ratio from ``cumulative_log_p``. For one-hot drafts that factor
     cancels under normalization, as in upstream.
     """
+    if draft_temperature is None:
+        draft_temperature = temperature
     if use_block_verification:
         assert cumulative_log_p is not None
     num_reqs = cu_num_logits.shape[0] - 1
@@ -407,11 +463,8 @@ def resample(
         if draft_logits.stride(-1) != 1:
             raise ValueError("draft_logits vocabulary dimension must be contiguous")
         draft_vocab_size = draft_logits.size(-1)
-        if vllm_version_is("0.34.0"):
-            vocab_size = min(vocab_size, draft_vocab_size)
-        else:
-            # Main treats target-only tokens as having zero draft mass.
-            assert draft_vocab_size <= vocab_size
+        # Main treats target-only tokens as having zero draft mass.
+        assert draft_vocab_size <= vocab_size
     elif draft_logits is None:
         draft_logits = target_logits.new_empty(1, 1, 1)
 
@@ -440,6 +493,7 @@ def resample(
         expanded_idx_mapping,
         draft_sampled,
         temperature,
+        draft_temperature,
         cumulative_log_p,
         num_reqs,
         num_blocks,
@@ -448,6 +502,7 @@ def resample(
         BLOCK_SIZE=_RESAMPLE_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,
         USE_BLOCK_VERIFICATION=use_block_verification,
+        NAN_SAFE=not vllm_version_is("0.36.0"),
         has_auto_blockify_blacklist_op=True,
     )
 
@@ -473,6 +528,7 @@ def resample(
         expanded_idx_mapping,
         draft_sampled,
         temperature,
+        draft_temperature,
         seed,
         pos,
         cumulative_log_p,
@@ -483,5 +539,7 @@ def resample(
         PADDED_NUM_BLOCKS=triton.next_power_of_2(num_blocks),
         HAS_DRAFT_LOGITS=has_draft_logits,
         RESAMPLE_NOISE_SALT=1 << 29,
+        SAMPLE_EMPTY_RESIDUAL=not vllm_version_is("0.36.0"),
         USE_BLOCK_VERIFICATION=use_block_verification,
+        NAN_SAFE=not vllm_version_is("0.36.0"),
     )

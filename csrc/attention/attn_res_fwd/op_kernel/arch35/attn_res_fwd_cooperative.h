@@ -13,13 +13,13 @@ namespace AttnResFwd {
 // The arch35 reload header supplies InitParams and the common
 // vector helpers. Scores use whole rows or cooperative H slices as selected by
 // the host; output cores are independently reassigned to token/H slices.
-template <typename D_IN>
-class AttnResFwdCooperativeRegBase {
+template <typename D_IN, typename PrefixLoader = DefaultPrefixLoader>
+class AttnResFwdCooperativeRegBase : private PrefixLoader {
  public:
   __aicore__ inline AttnResFwdCooperativeRegBase(TPipe* pipe, const AttnResFwdTilingData* tiling)
       : pipe_(pipe), tiling_(tiling) {}
 
-  __aicore__ inline void Init(const AttnResFwdInitParams& params, GM_ADDR workspace) {
+  __aicore__ inline void Init(const AttnResFwdInitParams& params, GM_ADDR workspace, GM_ADDR prefixOperand = nullptr) {
     core_ = GetBlockIdx();
     hidden_ = tiling_->hiddenSize;
     rows_ = tiling_->blockCount;
@@ -42,6 +42,9 @@ class AttnResFwdCooperativeRegBase {
     materialized_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN*>(params.materialized));
     if (tiling_->fusedAdd != 0) {
       addend_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN*>(params.addend));
+    }
+    if constexpr (PrefixLoader::kEnabled) {
+      this->InitPrefixLoader(prefixOperand);
     }
     if (tiling_->outputNormEps > 0.0f) {
       outputNorm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN*>(params.outputNorm));
@@ -281,15 +284,20 @@ class AttnResFwdCooperativeRegBase {
 
   __aicore__ inline void PreparePrefix(uint32_t token, uint32_t start, uint32_t count) {
     const uint64_t offset = static_cast<uint64_t>(token) * hidden_ + start;
-    auto in = ReadRow(prefix_, offset, count);
-    CopyBf16(rowBf16_, in, count);
-    inQue_.FreeTensor(in);
-    if (tiling_->fusedAdd != 0) {
-      in = ReadRow(addend_, offset, count);
-      RegBase::AddB16(rowBf16_, in, count);
-      PipeBarrier<PIPE_V>();
-      inQue_.FreeTensor(in);
+    if constexpr (PrefixLoader::kEnabled) {
+      this->LoadPrefix(inQue_, prefix_, addend_, offset, count, rowBf16_);
       WriteRow(prefixOut_, offset, count);
+    } else {
+      auto in = ReadRow(prefix_, offset, count);
+      CopyBf16(rowBf16_, in, count);
+      inQue_.FreeTensor(in);
+      if (tiling_->fusedAdd != 0) {
+        in = ReadRow(addend_, offset, count);
+        RegBase::AddB16(rowBf16_, in, count);
+        PipeBarrier<PIPE_V>();
+        inQue_.FreeTensor(in);
+        WriteRow(prefixOut_, offset, count);
+      }
     }
     if (tiling_->blockWriteIdx >= 0) {
       const uint64_t bankOffset = static_cast<uint64_t>(token) * tiling_->blockTokenStride +

@@ -26,7 +26,18 @@ success. Metric declaration stays solely in code via :class:`MetricSpec`
 (``label_names`` and ``level`` cannot be expressed in the yaml block anyway).
 Entries that point at provider built-ins (e.g.
 ``ms_service_metric.provider_handlers:phase_all_handler``) do follow the
-factory convention and keep their ``metrics`` blocks.
+factory convention and keep their ``metrics`` blocks. An entry without a
+``handler`` uses the framework's default handler, which is a factory as
+well: it declares the metric in the yaml and keeps its ``metrics`` block.
+Such an entry must not declare a ``labels`` block: a label asks the default
+handler for the locals of the hooked function, and the framework captures
+the locals by injecting bytecode into the function. The injection inserts its
+exit hook before ``RETURN_VALUE``, and Python 3.12 - the version of the
+deployment images - emits ``RETURN_CONST`` instead, so the exit hook is never
+inserted and the counter stays at zero. Use
+``ms_service_metric.provider_handlers:phase_all_handler`` for an entry that
+needs a label: it evaluates the label expressions against the return value of
+the hooked function, so it stays on the wrap path.
 """
 
 import contextlib
