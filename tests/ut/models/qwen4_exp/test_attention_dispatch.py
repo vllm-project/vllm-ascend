@@ -556,3 +556,91 @@ def test_prepare_union_batches_ensures_ring_capacity_for_many_batches():
     )
     assert len(prepared.prepared_union_batches) == 6
     assert ring._num_slots == 6
+
+
+def test_prepare_union_batches_falls_back_to_blocking_copy_on_event_creation_error(monkeypatch):
+    copy_flags: list[bool] = []
+    npu_dev = SimpleNamespace(type="npu")
+    orig_empty = torch.empty
+
+    class _FakeStagingTensor:
+        def __init__(self, data: torch.Tensor) -> None:
+            self._data = data
+
+        def numel(self) -> int:
+            return self._data.numel()
+
+        def __getitem__(self, item):
+            return _FakeStagingTensor(self._data[item])
+
+        def view(self, *args):
+            return _FakeStagingTensor(self._data.view(*args))
+
+        def copy_(self, other):
+            self._data.copy_(other._data if isinstance(other, _FakeStagingTensor) else other)
+            return self
+
+        def zero_(self):
+            self._data.zero_()
+            return self
+
+        def fill_(self, value):
+            self._data.fill_(value)
+            return self
+
+        def to(self, *args, **kwargs):
+            copy_flags.append(bool(kwargs.get("non_blocking", False)))
+            return self._data.clone()
+
+    class _FakeNpuTensor:
+        def __init__(self, data: torch.Tensor) -> None:
+            self._data = data
+            self.device = npu_dev
+            self.shape = data.shape
+
+        def __getitem__(self, item):
+            return _FakeNpuTensor(self._data[item])
+
+        def to(self, *args, **kwargs):
+            return self._data.to(*args, **kwargs)
+
+    def fake_empty(size, *args, **kwargs):
+        kwargs.pop("pin_memory", False)
+        return _FakeStagingTensor(orig_empty(size, *args, **kwargs))
+
+    def broken_event():
+        raise RuntimeError("NPU event allocation failed")
+
+    fake_npu = SimpleNamespace(
+        Event=broken_event,
+        current_stream=lambda: "stream0",
+        is_current_stream_capturing=lambda: False,
+    )
+    monkeypatch.setattr(torch, "empty", fake_empty)
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+
+    plan = attention_dispatch.build_qsa_request_plan(
+        torch.tensor([0, 4], dtype=torch.int32),
+        4,
+        torch.tensor([True], dtype=torch.bool),
+    )
+    ring = attention_dispatch.UnionStagingRingBuffer(num_slots=2)
+    seq_lens = _FakeNpuTensor(torch.tensor([64], dtype=torch.int32))
+    seq_lens_cpu = torch.tensor([64], dtype=torch.int32)
+    table = _FakeNpuTensor(torch.zeros((1, 4), dtype=torch.int32))
+
+    # Run 3 steps (> num_slots=2) so slot 0 is reused; every copy must fall back
+    # to non_blocking=False and never leave an unmarked in-flight slot.
+    for _ in range(3):
+        attention_dispatch.prepare_qsa_union_batches(
+            plan,
+            seq_lens,
+            table,
+            candidate_slots=4,
+            seq_lens_cpu=seq_lens_cpu,
+            staging_ring=ring,
+        )
+
+    assert copy_flags == [False, False, False]
+    assert ring._pending == [False, False]
+    assert ring._events == [None, None]
