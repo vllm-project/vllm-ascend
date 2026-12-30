@@ -543,6 +543,16 @@ def copy_kv(
         _check_outputs((wire,), slots, *fields)
     else:
         _check_outputs(fields, slots, wire)
+        for field in fields:
+            if field.is_contiguous():
+                continue
+            page_stride, row_stride = field.stride()[:2]
+            width = field.shape[-1]
+            # A padded page ends at its last feature. No trailing row
+            # padding is required between that feature and the next page.
+            span = (_PAGE - 1) * row_stride + width
+            if row_stride < width or (field.shape[0] > 1 and page_stride < span):
+                raise ValueError("Scatter output rows and pages must not overlap")
     main = fields[0]
     rope = fields[1] if len(fields) == 2 else None
     init_device_properties_triton()

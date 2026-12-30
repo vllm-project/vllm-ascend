@@ -134,7 +134,8 @@ def _filter_hits_kernel(
         # Invalid requests are ignored and set the sentinel in the residual pass.
         request = tl.where((request >= 0) & (request < num_requests), request, 0)
         visible = tl.load(visible_ptr + row)
-        logical = tl.load(topk_ptr + row.to(tl.int64) * pitch + col)
+        # Triton lowers the range variable to a scalar tensor.
+        logical = tl.load(topk_ptr + row.to(tl.int64) * pitch + col)  # type: ignore[attr-defined]
         paired = (col == visible) & ((visible & 1) != 0) & (logical < visible)
         valid = ((col < visible) | paired) & (logical >= 0) & (logical < limit)
         token = tl.where(valid, logical, limit)

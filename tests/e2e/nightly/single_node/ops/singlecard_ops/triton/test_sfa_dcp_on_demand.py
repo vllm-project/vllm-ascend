@@ -84,8 +84,9 @@ def test_mark_union_and_sentinel(cols, width, monkeypatch):
 
 @pytest.mark.parametrize("owners", [2, 4, 8])
 def test_mark_filters_repeated_batches(owners):
-    # Exercise multiple groups of repeated hits for each request.
-    rows, cols = 1024, 2056
+    # The final two rows form a partial group of eight. Only the first
+    # is sampled, so the last row's unique token must survive filtering.
+    rows, cols = 1026, 2064
     pages = torch.arange(cols, dtype=torch.int32).view(owners, -1).T.flatten()
     table = torch.stack((pages, pages.roll(1)))
     requests = torch.arange(rows, dtype=torch.int32) // (rows // 2)
@@ -242,6 +243,31 @@ def test_mark_and_copy_reject_shared_storage_before_writing():
         copy_kv(overlapping, slots, wire.clone(), pack=False, field_major=True, owners=2)
     for field, expected in zip(fields, before):
         assert torch.equal(field.cpu(), expected)
+
+
+def test_scatter_rejects_overlapping_rows_and_pages():
+    width = 656
+    row_stride = width + 1
+    span = 127 * row_stride + width
+    storage = torch.full((2 * span,), 73, device="npu", dtype=torch.uint8)
+    wire = storage.new_zeros((4, 1, width))
+    slots = torch.tensor([0, 1, 127, 128], device="npu", dtype=torch.int32)
+
+    def field(page, row):
+        return storage.as_strided((2, 128, 1, width), (page, row, width, 1))
+
+    # Distinct slots can target the same row or share the last byte of a page.
+    for output in (field(span, 0), field(span - 1, row_stride)):
+        with pytest.raises(ValueError, match="must not overlap"):
+            copy_kv((output,), slots, wire, pack=False, field_major=False, owners=2)
+    assert storage.cpu().eq(73).all()
+
+    # The final row needs no trailing padding. Check both sides of that boundary.
+    output = field(span, row_stride)
+    copy_kv((output,), slots, wire, pack=False, field_major=False, owners=2)
+    actual = storage.cpu()
+    assert not actual[span - width : span + width].any()
+    assert actual[span - width - 1] == actual[span + width] == 73
 
 
 @pytest.mark.parametrize("owners", [2, 4, 8])
