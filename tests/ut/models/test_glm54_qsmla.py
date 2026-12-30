@@ -179,11 +179,9 @@ def test_pcp_window_requires_complete_dcp_history(batch, pcp_layout, gather_kv):
 
 
 def test_pcp_window_accepts_query_segments(pcp_layout):
-    from vllm.v1.attention.ops.pcp import QuerySegment
-
     config, common, meta = pcp_layout
     tokens = common.pcp_context.global_batch.query_start_loc_np[-1]
-    common.pcp_context.segments_by_rank[0] = [QuerySegment(0, 0, 2), QuerySegment(0, tokens - 1, 1)]
+    common.pcp_context.segments_by_rank[0] = [(0, 0, 2), (0, tokens - 1, 1)]
     assert qsmla.pcp_window_layout(config, common, meta) == ((0, 2, 130), (0, 3, 143))
 
 
