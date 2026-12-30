@@ -1,0 +1,8 @@
+pr: 19869
+entries:
+  - category: performance
+    text: >-
+      Eager decode reuses views of interleaved BF16 KV pages across steps.
+      On one Ascend 910B3, a Qwen3.5-27B single-layer benchmark at batch 4 and
+      4,096 tokens per sequence reduced median KV write and attention time
+      from 455 to 431 microseconds per step (5.3%).

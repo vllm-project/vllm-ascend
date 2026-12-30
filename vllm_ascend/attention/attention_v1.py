@@ -626,6 +626,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
         self.key_cache = None
         self.value_cache = None
+        self._paged_kv_views: tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor, int]] | None = None
         self.is_kv_producer = (
             self.vllm_config.kv_transfer_config is not None and self.vllm_config.kv_transfer_config.is_kv_producer
         )
@@ -932,12 +933,35 @@ class AscendAttentionBackendImpl(AttentionImpl):
         return cache.shape[2 if self.use_bnsd_kv_cache else 1]
 
     def _get_kv_cache_view(self, key: torch.Tensor, value: torch.Tensor):
+        """Reuse the flattened views while the layer owns the same paged cache.
+
+        FIA accepts the original page stride, so block IDs and write slots stay
+        in the scheduler's address space. Cache only the views, never batch metadata.
+        """
+        cached = getattr(self, "_paged_kv_views", None)
+        if cached is not None:
+            if cached[0] is key and cached[1] is value:
+                return cached[2]
+            self._paged_kv_views = None
         block_size = self._get_kv_cache_block_size(key)
-        if not self.use_bnsd_kv_cache:
-            num_block = key.shape[0]
-            key = key.view(num_block, block_size, -1)
-            value = value.view(num_block, block_size, -1)
-        return key, value, block_size
+        if self.use_bnsd_kv_cache:
+            return key, value, block_size
+        num_block = key.shape[0]
+        views = key.view(num_block, block_size, -1), value.view(num_block, block_size, -1), block_size
+        # Cache only stable, token-major strided pages. Quantized layouts and
+        # temporary views can change their geometry between calls.
+        if (
+            key.ndim == 4
+            and key.dtype in (torch.float16, torch.bfloat16)
+            and key.shape == value.shape
+            and key.stride() == value.stride()
+            and not key.is_contiguous()
+            and not key.is_meta
+            and not torch._subclasses.fake_tensor.is_fake(key)
+            and not torch._subclasses.fake_tensor.is_fake(value)
+        ):
+            self._paged_kv_views = (key, value, views)
+        return views
 
     def _get_fia_params(self, key: torch.Tensor, value: torch.Tensor, attn_metadata: AscendMetadata, kv_cache=None):
         # PrefillNoCache doesn't need key_cache, but other modes do.
