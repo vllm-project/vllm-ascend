@@ -26,9 +26,13 @@ def main():
     args = parser.parse_args()
 
     import torch
-    from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
-    from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+    from vllm.v1.kv_cache_interface import MambaSpec
 
+    from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerCache
+    from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend
+    from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
     from vllm_ascend.models.kimi_k3 import paired_sfa_cache
     from vllm_ascend.worker.v2 import attn_utils
 
@@ -46,15 +50,11 @@ def main():
         ),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
     )
-    ascend_config = SimpleNamespace(
-        sparse_kv_offload_config=SimpleNamespace(enabled=False),
-        is_sparse_li_c8_layer=lambda name: True,
-        is_sparse_li_c4_layer=lambda name: False,
-    )
 
     def make_mla(name, cache_dtype, *, sparse):
-        layer = attn_utils.MLAAttention.__new__(attn_utils.MLAAttention)
+        layer = AscendMLAAttention.__new__(AscendMLAAttention)
         torch.nn.Module.__init__(layer)
+        layer.attn_backend = AscendSFABackend if sparse else AscendMLABackend
         layer.layer_name = name
         layer.is_draft_layer = not sparse
         layer.num_heads = 4
@@ -64,6 +64,7 @@ def main():
         layer.qk_rope_head_dim = 64
         layer.kv_cache_dtype = cache_dtype
         layer.sliding_window = None
+        layer.topk_buffer_width = None
         layer.indexer = object() if sparse else None
         # The delivered draft has neither dflash_config.causal nor
         # full_attention_causal, so K3 DSpark enables its non-causal window.
@@ -73,62 +74,66 @@ def main():
             dtype=torch.bfloat16,
             enable_sparse_sfa_c8=sparse,
             enable_sparse_sfa_turboquant=False,
+            sfa_qsfa_packed_kv_head_dim=656,
+            kv_cache_dtype=cache_dtype,
+            c8_cache_dtype=torch.int8,
         )
         return layer
 
     target = "language_model.model.layers.3.self_attn.attn"
     indexer_name = "language_model.model.layers.3.self_attn.indexer.k_cache"
-    indexer = DeepseekV32IndexerCache.__new__(DeepseekV32IndexerCache)
+    indexer = AscendSFAIndexerCache.__new__(AscendSFAIndexerCache)
     torch.nn.Module.__init__(indexer)
     indexer.is_draft_layer = False
-    indexer.get_kv_cache_spec = lambda cfg: MLAAttentionSpec(
-        block_size=cfg.cache_config.block_size,
+    indexer.cache_enabled = True
+    indexer.backend_cls = AscendSFAIndexerBackend
+    indexer.cache_spec = AscendSFAIndexerCacheSpec(
+        block_size=args.block_size,
         num_kv_heads=1,
         head_size=128,
         dtype=torch.int8,
-        cache_dtype_str="int8",
+        scale_dim=1,
+        scale_dtype=torch.float32,
+        cache_sparse_li_c8=True,
     )
-    mamba = MambaSpec(
-        block_size=args.block_size,
-        shapes=((3, 2304), (6, 128, 128)),
-        dtypes=(torch.bfloat16, torch.float32),
-        mamba_cache_mode="align",
-        page_size_padded=config.cache_config.mamba_page_size_padded,
+    mamba = MambaManager.layer_config(
+        MambaSpec(
+            block_size=args.block_size,
+            shapes=((3, 2304), (6, 128, 128)),
+            dtypes=(torch.bfloat16, torch.float32),
+            page_size_padded=config.cache_config.mamba_page_size_padded,
+        ),
+        enable_prefix_caching=True,
     )
     layers = {
         target: make_mla(target, "int8", sparse=True),
         indexer_name: indexer,
         "language_model.model.layers.0.linear_attn": SimpleNamespace(
-            get_kv_cache_spec=lambda cfg: mamba, is_draft_layer=False
+            get_kv_cache_config=lambda cfg: mamba, is_draft_layer=False
         ),
     }
     for index in range(5):
         name = f"model.layers.{93 + index}.self_attn.attn"
         layers[name] = make_mla(name, args.draft_cache_dtype, sparse=False)
 
-    with (
-        patch.object(attn_utils, "get_layers_from_vllm_config", return_value=layers),
-        patch.object(attn_utils, "enable_sfa_dcp_replicated_indexer", return_value=False),
-        patch.object(attn_utils, "enable_sfa", return_value=True),
-        patch.object(attn_utils, "get_ascend_config", return_value=ascend_config),
-    ):
-        captured = attn_utils.get_kv_cache_spec(config)
+    with patch.object(attn_utils, "get_layers_from_vllm_config", return_value=layers):
+        captured = attn_utils.get_kv_cache_layer_configs(config)
 
     assert captured, "Worker conversion did not produce cache specs"
     summary = {
         name: {
-            "type": type(spec).__name__,
-            "block_size": spec.block_size,
-            "head_size": getattr(spec, "head_size", None),
-            "dtype": str(getattr(spec, "dtype", None)),
-            "raw_page_bytes": getattr(spec, "real_page_size_bytes", spec.page_size_bytes),
-            "page_bytes": spec.page_size_bytes,
-            "packed_sfa": getattr(spec, "cache_sparse_sfa_c8", False),
-            "non_causal": getattr(spec, "non_causal_multi_token_decode", False),
+            "type": type(lc.spec).__name__,
+            "block_size": lc.spec.block_size,
+            "head_size": getattr(lc.spec, "head_size", None),
+            "dtype": str(getattr(lc.spec, "dtype", None)),
+            "raw_page_bytes": getattr(lc.spec, "real_page_size_bytes", lc.spec.page_size_bytes),
+            "page_bytes": lc.spec.page_size_bytes,
+            "packed_sfa": getattr(lc.spec, "cache_sparse_sfa_c8", False),
+            "non_causal": getattr(lc.spec, "non_causal_multi_token_decode", False),
         }
-        for name, spec in captured.items()
+        for name, lc in captured.items()
     }
-    target_only = {name: spec for name, spec in captured.items() if not name.startswith("model.layers.")}
+    target_only = {name: lc for name, lc in captured.items() if not name.startswith("model.layers.")}
     groups = paired_sfa_cache.paired_sfa_cache_groups(config, target_only)
     print(
         json.dumps(

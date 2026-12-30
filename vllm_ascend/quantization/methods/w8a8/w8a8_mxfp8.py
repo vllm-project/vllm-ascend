@@ -33,8 +33,9 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
-from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
+from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts, EplbExpertTensorList
 from vllm_ascend.quantization.nz import mxfp8_nz
 from vllm_ascend.quantization.utils import (
     DynamicMXQuantScaleAlg,
@@ -450,6 +451,19 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         self._dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
         self._act_quant_scale_alg = self._dynamic_mx_quant_scale_alg
         self._swiglu_oai_weight_ready = False
+        text = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+        num_shared = getattr(text, "n_shared_experts", None)
+        if num_shared is None:
+            num_shared = getattr(text, "num_shared_experts", None)
+        self.deepgemm_packed_weights = (
+            DeepGemmPackedWeights(num_shared_experts=int(num_shared or 0), mma_type="fp8xfp8")
+            if (
+                self.group_size == 32
+                and self.w13_num_shards == 2
+                and self._dynamic_mx_quant_scale_alg == DynamicMXQuantScaleAlg.MAX_EXPONENT
+            )
+            else None
+        )
 
     def supports_fused_activation(self, activation: MoEActivation) -> bool:
         # Only MiniMax's A5 CEIL-scale MXFP8 path has been validated with the
@@ -553,26 +567,25 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
 
     @staticmethod
     def get_eplb_weight_views(layer: torch.nn.Module) -> list:
+        if getattr(layer, "_deepgemm_mega_moe", None) is not None:
+            return [layer.w13_weight, layer.w2_weight, layer.w13_weight_scale, layer.w2_weight_scale]
         if hasattr(layer, "cann_mega_moe_w13_weight_list"):
-            return [
-                layer.cann_mega_moe_w13_weight_list,
-                layer.cann_mega_moe_w2_weight_list,
-                layer.cann_mega_moe_w13_weight_scale_list,
-                layer.cann_mega_moe_w2_weight_scale_list,
-            ]
-        if not hasattr(layer, "w13_weight_list"):
+            w13, w2 = layer.cann_mega_moe_w13_weight_list, layer.cann_mega_moe_w2_weight_list
+            w13_scale, w2_scale = layer.cann_mega_moe_w13_weight_scale_list, layer.cann_mega_moe_w2_weight_scale_list
+        elif hasattr(layer, "w13_weight_list"):
+            w13, w2 = layer.w13_weight_list, layer.w2_weight_list
+            w13_scale, w2_scale = layer.w13_weight_scale_list, layer.w2_weight_scale_list
+        else:
             return [
                 layer.w13_weight.transpose(1, 2),
                 layer.w2_weight.transpose(1, 2),
                 layer.w13_weight_scale.transpose(1, 2),
                 layer.w2_weight_scale.transpose(1, 2),
             ]
-        return [
-            layer.w13_weight_list,
-            layer.w2_weight_list,
-            layer.w13_weight_scale_list,
-            layer.w2_weight_scale_list,
-        ]
+
+        # Gloo must reproduce the NZ cast used by _per_expert_nz_weights for both MegaMoE and GMM. Scales stay ND.
+        spec = mxfp8_nz()
+        return [EplbExpertTensorList(w13, spec), EplbExpertTensorList(w2, spec), w13_scale, w2_scale]
 
     def process_weights_after_loading(self, layer):
         """Process weights after loading for MXFP8 inference.
@@ -593,6 +606,15 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
 
+        moe_config = getattr(layer, "moe_config", None)
+        if getattr(moe_config, "deepgemm_mega_moe", False) is True:
+            from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
+
+            # The native packer consumes the original checkpoint weights and scales.
+            layer._deepgemm_mega_moe = DeepGemmExperts(layer)
+            layer._already_called_process_weights_after_loading = True
+            return
+
         # Store original shapes for RL weight reloading
         # Only store on first call (when shapes are in original format)
         if not hasattr(layer, "_mxfp8_original_shapes"):
@@ -605,15 +627,21 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
 
         vllm_config = get_current_vllm_config()
         use_mega_moe = use_cann_megamoe(vllm_config)
-        if not use_mega_moe and not self.use_expert_weight_list:
+        if use_mega_moe or self.use_expert_weight_list:
+            self._process_expert_weights(layer, use_mega_moe)
+            torch.npu.empty_cache()
+        else:
             self._process_batched_weights(layer)
-            _, k, n = layer.w13_weight.shape
-            self._swiglu_oai_weight_ready = is_internal_npu_format(
-                layer.w13_weight
-            ) and can_use_gmm_swiglu_oai_mx_quant(vllm_config, n=n, k=k)
-            layer._already_called_process_weights_after_loading = True
-            return
 
+        self._swiglu_oai_weight_ready = False
+        if not use_mega_moe:
+            weights = self._get_weights(layer, "w13_weight")
+            k, n = weights[0].shape[-2:]
+            is_nz = all(is_internal_npu_format(w) for w in weights)
+            self._swiglu_oai_weight_ready = is_nz and can_use_gmm_swiglu_oai_mx_quant(vllm_config, n=n, k=k)
+        layer._already_called_process_weights_after_loading = True
+
+    def _process_expert_weights(self, layer: torch.nn.Module, use_mega_moe: bool) -> None:
         for weight_name in ("w13_weight", "w2_weight"):
             scale_name = f"{weight_name}_scale"
             weight = getattr(layer, weight_name)
@@ -636,10 +664,6 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
 
         for tensor_name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
             replace_parameter(layer, tensor_name, getattr(layer, tensor_name).new_empty(0))
-
-        self._swiglu_oai_weight_ready = False
-        layer._already_called_process_weights_after_loading = True
-        torch.npu.empty_cache()
 
     @staticmethod
     def _process_batched_weights(layer: torch.nn.Module) -> None:
@@ -715,6 +739,9 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             # Not transformed, nothing to restore
             return
 
+        if hasattr(layer, "_deepgemm_mega_moe"):
+            raise RuntimeError("RL weight reload cannot restore packed DeepGEMM MXFP8 weights.")
+
         if not hasattr(layer, "_mxfp8_original_shapes"):
             err_msg = (
                 "[vllm-ascend/W8A8_MXFP8] Cannot restore weights: original "
@@ -782,15 +809,16 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             and mlp_compute_input.activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE
             and mlp_compute_input.swiglu_limit > 0
             # PR 16147 selects TensorAPI only when floor(M/E) exceeds 512.
-            and mlp_compute_input.hidden_states.shape[0] >= _MIN_AVG_ROWS_PER_EXPERT * layer.w13_weight.shape[0]
+            and mlp_compute_input.hidden_states.shape[0]
+            >= _MIN_AVG_ROWS_PER_EXPERT * mlp_compute_input.group_list.shape[0]
         ):
             hidden_states, pertoken_scale = self._quant_hidden_states(
                 mlp_compute_input.hidden_states, mlp_compute_input.dynamic_scale
             )
             out, out_scale = torch.ops._C_ascend.gmm_swiglu_oai_mx_quant(
                 hidden_states,
-                [layer.w13_weight],
-                [layer.w13_weight_scale],
+                self._get_weights(layer, "w13_weight"),
+                self._get_weights(layer, "w13_weight_scale"),
                 pertoken_scale,
                 mlp_compute_input.group_list,
                 mlp_compute_input.group_list_type,

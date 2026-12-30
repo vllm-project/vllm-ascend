@@ -16,15 +16,26 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
-from vllm.triton_utils import tl, triton
+from dataclasses import dataclass
 
+import torch
+from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
+from vllm.triton_utils import tl, triton
+from vllm.utils.math_utils import cdiv
+
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 from vllm_ascend.ops.triton.triton_utils import (
+    get_ub_size_bytes,
     get_vectorcore_num,
     init_device_properties_triton,
 )
 
+_DEFAULT_BLOCK_SIZE = 8192
 
-@triton.jit
+
+@triton.jit(do_not_specialize=["total_tasks"])
 def _apply_grammar_bitmask_kernel_impl(
     logits_ptr,
     logits_stride,
@@ -34,23 +45,33 @@ def _apply_grammar_bitmask_kernel_impl(
     bitmask_stride,
     vocab_size,
     total_tasks,
-    NUM_PROGRAMS: tl.constexpr,
     NUM_VOCAB_BLOCKS: tl.constexpr,
     MASK_STRIDE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(0)
 
-    tasks_per_program = total_tasks // NUM_PROGRAMS
-    remainder = total_tasks % NUM_PROGRAMS
+    num_programs = tl.num_programs(0)
+    tasks_per_program = total_tasks // num_programs
+    remainder = total_tasks % num_programs
     task_start = pid * tasks_per_program + tl.minimum(pid, remainder)
     task_end = task_start + tasks_per_program + tl.where(pid < remainder, 1, 0)
 
+    num_words = (vocab_size + 31) // 32
     bit_mask = tl.full((32,), 1, tl.int32) << tl.arange(0, 32)
 
     for task_id in tl.range(task_start, task_end):
         bitmask_idx = task_id // NUM_VOCAB_BLOCKS
         block_id = task_id - bitmask_idx * NUM_VOCAB_BLOCKS
+
+        # The mask row is known before resolving the target logits row.
+        # Use the logical word count for the tail, as the stride may include padding.
+        bitmask_offset = block_id * (BLOCK_SIZE // 32) + tl.arange(0, BLOCK_SIZE // 32)
+        packed_bitmask = tl.load(
+            bitmask_ptr + bitmask_idx * bitmask_stride + bitmask_offset,
+            mask=bitmask_offset < num_words,
+            other=0,
+        )
 
         # Each mapping entry packs (req_idx, position) as
         # req_idx * MASK_STRIDE + position; the absolute logit row is
@@ -64,21 +85,122 @@ def _apply_grammar_bitmask_kernel_impl(
         logits_idx += position_idx
         position_is_active = position_idx < num_req_logits
 
-        bitmask_offset = block_id * (BLOCK_SIZE // 32) + tl.arange(0, BLOCK_SIZE // 32)
-        packed_bitmask = tl.load(
-            bitmask_ptr + bitmask_idx * bitmask_stride + bitmask_offset,
-            mask=bitmask_offset < bitmask_stride,
-            other=0,
-        )
-        blocked = (packed_bitmask[:, None] & bit_mask[None, :]) == 0
-        blocked = blocked.reshape(BLOCK_SIZE)
-
         block_offset = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         ptrs = logits_ptr + logits_idx * logits_stride + block_offset
         valid = position_is_active & (block_offset < vocab_size)
         values = tl.load(ptrs, mask=valid, other=0)
+
+        # Load logits before unpacking so the transfer can overlap with the vector work.
+        blocked = ((packed_bitmask[:, None] & bit_mask[None, :]) == 0).reshape(BLOCK_SIZE)
         negative_inf = tl.full((BLOCK_SIZE,), -float("inf"), values.dtype)
         tl.store(ptrs, tl.where(blocked, negative_inf, values), mask=valid)
+
+
+def _select_block_size(num_masks: int, vocab_size: int, dtype: torch.dtype) -> int:
+    # Budget input and output logits, plus an int32 slot each for the
+    # broadcast bit mask, the AND result and the comparison predicate.
+    bytes_per_token = 2 * dtype.itemsize + 3 * torch.int32.itemsize
+    # Align full tiles to 32 bytes of packed mask (one bit per token).
+    mask_block_tokens = 32 * 8
+    capacity = get_ub_size_bytes() // bytes_per_token
+    tile = capacity - capacity % mask_block_tokens
+    if tile <= _DEFAULT_BLOCK_SIZE:
+        return _DEFAULT_BLOCK_SIZE
+
+    cores = get_vectorcore_num()
+    tasks = num_masks * cdiv(vocab_size, _DEFAULT_BLOCK_SIZE)
+    wide_tasks = num_masks * cdiv(vocab_size, tile)
+    # Widen only when the busiest program runs fewer iterations.
+    if cdiv(wide_tasks, cores) < cdiv(tasks, cores):
+        return tile
+    return _DEFAULT_BLOCK_SIZE
+
+
+class _GrammarBitmaskKernel(AscendTritonJitKernel["_GrammarBitmaskKernel.CompileKey"]):
+    kernel = _apply_grammar_bitmask_kernel_impl
+    bind_launch_inputs = False
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        dtype: torch.dtype
+        vocab_size: int
+        mask_stride: int
+        block_size: int
+
+    def get_warmup_keys(self, vllm_config, mask_stride):
+        init_device_properties_triton()
+        dtype = vllm_config.model_config.head_dtype
+        vocab_size = vllm_config.model_config.get_vocab_size()
+        # The selected width can switch back as the batch grows. Check all
+        # reachable request counts but compile only once per distinct width.
+        widths = {
+            _select_block_size(n * mask_stride, vocab_size, dtype)
+            for n in range(1, vllm_config.scheduler_config.max_num_seqs + 1)
+        }
+        return [self.CompileKey(dtype, vocab_size, mask_stride, width) for width in sorted(widths)]
+
+    def warmup_inputs(self, key):
+        # One row suffices because the grid and total_tasks are runtime values.
+        index = TritonWarmupTensor(torch.int32)
+        return dict(
+            logits=TritonWarmupTensor(key.dtype),
+            logits_stride=key.vocab_size,
+            indices=index,
+            cu_num_logits=index,
+            bitmask=index,
+            bitmask_stride=cdiv(key.vocab_size, 32),
+            vocab_size=key.vocab_size,
+            mask_stride=key.mask_stride,
+            block_size=key.block_size,
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        logits,
+        logits_stride,
+        indices,
+        cu_num_logits,
+        bitmask,
+        bitmask_stride,
+        vocab_size,
+        mask_stride,
+        block_size,
+    ):
+        blocks = cdiv(vocab_size, block_size)
+        tasks = bitmask.shape[0] * blocks
+        grid = (min(get_vectorcore_num(), tasks),)
+        return grid, (
+            logits,
+            logits_stride,
+            indices,
+            cu_num_logits,
+            bitmask,
+            bitmask_stride,
+            vocab_size,
+            tasks,
+            blocks,
+            mask_stride,
+            block_size,
+        )
+
+    def launch(self, launch_spec, inputs):
+        # Bind names only during compile-only warmup. Keep the decode path positional.
+        grid, args = launch_spec
+        if self._warming:
+            kwargs = dict(zip(self.kernel.arg_names, args, strict=True), multibuffer=False)
+            return super().launch((grid, kwargs), inputs)
+        return self.kernel[grid](*args, multibuffer=False)
+
+
+_GRAMMAR_BITMASK_KERNEL = _GrammarBitmaskKernel()
+
+
+def register_grammar_bitmask_warmup(runner) -> None:
+    worker = getattr(runner, "structured_outputs_worker", None)
+    if worker is None or get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.COMPATIBILITY:
+        return
+    _GRAMMAR_BITMASK_KERNEL.register_warmup(runner.vllm_config, worker.mask_stride)
 
 
 def apply_grammar_bitmask_npu(
@@ -90,7 +212,7 @@ def apply_grammar_bitmask_npu(
     bitmask_stride,
     vocab_size,
     MASK_STRIDE,
-    BLOCK_SIZE=8192,
+    BLOCK_SIZE=_DEFAULT_BLOCK_SIZE,
 ):
     """Plain-callable launch adapter for the kernel dispatcher.
 
@@ -98,25 +220,17 @@ def apply_grammar_bitmask_npu(
     VectorCore grid remap that used to live in the retired launcher's
     __getitem__ is derived here from the launch arguments -- the same
     expressions the upstream caller uses for its logical grid. The default
-    matches the upstream Triton heuristic when the caller omits the block size.
+    vocabulary tile may be widened to reduce the number of tasks per core.
     """
     num_masks = bitmask_ptr.shape[0]
-    num_vocab_blocks = triton.cdiv(vocab_size, BLOCK_SIZE)
-    total_tasks = num_masks * num_vocab_blocks
-
-    init_device_properties_triton()
-    num_programs = min(get_vectorcore_num(), total_tasks)
-
-    # An empty bitmask would launch a coreDim=0 grid, which NPU rejects.
-    # The upstream caller returns before any launch when there are no
-    # grammar requests, so this guard is defensive only.
-    if num_masks == 0:
+    # NPU rejects an empty grid.
+    if num_masks == 0 or vocab_size == 0:
         return None
 
-    # Disable MULTIBUFFER to better utilize the UB buffer, which gives
-    # a significant performance improvement on A2/A3. It can be enabled
-    # again on A5.
-    return _apply_grammar_bitmask_kernel_impl[(num_programs,)](
+    init_device_properties_triton()
+    if BLOCK_SIZE == _DEFAULT_BLOCK_SIZE:
+        BLOCK_SIZE = _select_block_size(num_masks, vocab_size, logits_ptr.dtype)
+    return _GRAMMAR_BITMASK_KERNEL(
         logits_ptr,
         logits_stride,
         logits_indices_ptr,
@@ -124,10 +238,6 @@ def apply_grammar_bitmask_npu(
         bitmask_ptr,
         bitmask_stride,
         vocab_size,
-        total_tasks,
-        NUM_PROGRAMS=num_programs,
-        NUM_VOCAB_BLOCKS=num_vocab_blocks,
-        MASK_STRIDE=MASK_STRIDE,
-        BLOCK_SIZE=BLOCK_SIZE,
-        multibuffer=False,
+        MASK_STRIDE,
+        BLOCK_SIZE,
     )

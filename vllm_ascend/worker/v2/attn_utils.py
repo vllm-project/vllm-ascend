@@ -68,6 +68,7 @@ from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
+from vllm_ascend.attention.tree_attention.common_tree import tree_spec_enabled
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     requires_contiguous_pa_kv_cache,
@@ -267,6 +268,8 @@ def build_attn_metadata(
     pcp_context: "AscendPCPAttentionContext | None" = None,
     model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     for_cudagraph_capture: bool = False,
+    # TODO(vllm-project/vllm#71940): [PATCH] Match the pinned build_attn_metadata signature when it gains tree parents.
+    spec_tree_parents: torch.Tensor | None = None,
     causal: bool | Mapping[int, bool] = True,
     full_graph_mode: bool = False,
     req_ids_tensor: torch.Tensor | None = None,
@@ -434,6 +437,8 @@ def build_attn_metadata(
             dcp_local_seq_lens=dcp_local_seq_lens,
             dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
             pcp_context=pcp_context,
+            # TODO(vllm-project/vllm#71940): [PATCH] Retain parent forwarding until vLLM builds Ascend metadata.
+            spec_tree_parents=spec_tree_parents,
             pcp_cache_group_idx=i if pcp_context is not None else None,
             **common_attn_metadata_extra_kwargs,
         )
@@ -499,6 +504,8 @@ def build_attn_metadata(
                 if formatted_slot_mappings is not None:
                     attn_metadata_extra_kwargs["formatted_slot_mapping"] = formatted_slot_mappings[i]
             elif is_v41_builder:
+                if attn_metadata_builder.batch_swa_slot_mapping:
+                    attn_metadata_extra_kwargs["v41_group_slots"] = (slot_mappings, i)
                 # Only query overrides affect SMLA; unrelated model-specific
                 # fields must not disable sharing of batch coordinates or RoPE.
                 smla_override = bool(
@@ -942,13 +949,8 @@ def _allocate_kv_cache(
     has_mamba = any(isinstance(spec, MambaSpec) for spec in layer_kv_cache_spec.values())
     has_attention = any(isinstance(spec, AttentionSpec) for spec in layer_kv_cache_spec.values())
     use_hybrid_layout = has_mamba and has_attention
-    # Step-3.5/3.7 lay out their attention groups as views into one common
-    # backing allocation. The group count is derived from kv_cache_config
-    # below rather than being fixed here.
     text_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
     is_step_model = getattr(text_config, "model_type", None) in (
-        "step3p5",
-        "step3p7",
         "step5",
         "step5_vl",
         "step5_mtp",
@@ -997,11 +999,8 @@ def _allocate_kv_cache(
             continue
 
         if is_step_model:
-            # Step-3.5/3.7 describe interleaved full/sliding groups with
-            # descriptors that all start at offset zero. Step5 additionally
-            # splits the pool by page size (main 96 KiB pages alias one
-            # backing exactly as before; the 32 KiB CSA tail ring and 4 KiB
-            # sparse summary get their own).
+            # Step5 main pages share one backing. The CSA tail ring and
+            # sparse summary each use a separate backing of a different size.
             backing_key = kv_cache_tensor.size
             step_backing = step_backings.get(backing_key)
             if step_backing is None:
@@ -1139,6 +1138,7 @@ def _allocate_kv_cache(
                     (backend is None or not backend.is_sparse())
                     and not use_dcp
                     and not requires_contiguous_pa_kv_cache(layer, vllm_config, layer_spec)
+                    and not tree_spec_enabled(vllm_config)
                 ):
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
@@ -1592,6 +1592,8 @@ _UNIFIED_KV_CACHE_MODEL_TYPES = (
     "qwen4_exp",
     "qwen4_exp_text",
     "qwen4_exp_mtp",
+    "step3p5",
+    "step3p7",
 )
 
 

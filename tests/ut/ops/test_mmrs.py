@@ -198,6 +198,18 @@ def test_model_token_limit_boundaries(harness, tokens, fusible, megamoe):
     assert h.reduce_scatter.called is not expected
 
 
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+@pytest.mark.parametrize(
+    "tokens,expected", [(255, False), (256, True), (16384, True), (32769, True), (40960, True), (65536, True)]
+)
+def test_mmrs_without_upper_token_limit(harness, tokens, expected, tp_size):
+    harness.group.world_size = tp_size
+    op = make_op(make_layer(tp_size=tp_size), min_tokens=256, max_tokens=None)
+    assert op.tp_size == tp_size
+    x = torch.empty(tokens, 256, dtype=torch.bfloat16, device="meta")
+    assert op._can_fuse(x) is expected
+
+
 @pytest.mark.parametrize(
     "min_tokens,max_tokens,expected",
     [(1, 16384, True), (3, 16384, False), (1, 2, False)],
