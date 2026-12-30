@@ -45,7 +45,7 @@ def vllm_config(monkeypatch):
             hf_text_config=SimpleNamespace(model_type="kimi_linear", index_topk=2048),
             max_model_len=4096,
         ),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         cache_config=SimpleNamespace(
             num_gpu_blocks_override=NUM_BLOCKS, prefix_cache_retention_interval=None, cache_dtype="int8"
@@ -58,6 +58,7 @@ def vllm_config(monkeypatch):
 
 def make_paired_cache(config, scale_dtype, with_draft=True, local_layers=None, dcp_size=1):
     config.parallel_config.decode_context_parallel_size = dcp_size
+    config.parallel_config.max_dcp_size = dcp_size
     configs = {}
     for layer in (3, 7):
         configs[f"model.layers.{layer}.attn"] = FullAttentionManager.layer_config(

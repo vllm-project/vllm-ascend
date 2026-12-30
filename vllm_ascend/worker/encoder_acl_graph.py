@@ -29,7 +29,7 @@ from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.v1.worker.encoder_cudagraph import BudgetGraphMetadata, EncoderCudaGraphManager
 
-from vllm_ascend.utils import weak_ref_tensors
+from vllm_ascend.utils import vllm_version_is, weak_ref_tensors
 
 _ENCODER_SUPPORTS_CAPTURE_AXES = (
     "axis_keys" in inspect.signature(EncoderCudaGraphManager._capture_budget_graph).parameters
@@ -329,7 +329,8 @@ class EncoderAclGraphManager(EncoderCudaGraphManager):
         encoder_graph_pool = graph_pool if graph_pool is not None else current_platform.get_global_graph_pool()
         self.graph_pool = encoder_graph_pool
 
-        set_encoder_graph_params(self.path_token_budgets)
+        if vllm_version_is("0.36.0"):
+            set_encoder_graph_params(self.path_token_budgets)
         try:
             super().capture(graph_pool=encoder_graph_pool)
             weak_ref_workspaces()
@@ -338,6 +339,10 @@ class EncoderAclGraphManager(EncoderCudaGraphManager):
             raise
 
     def _capture_budget_graph(self, token_budget: int, path: str = "default", axis_keys: CaptureAxisKeys = ()):
+        # Main clears the manager at capture entry. Initialize once after
+        # that reset so subsequent budgets share the same FIA state.
+        if not vllm_version_is("0.36.0") and get_encoder_graph_params() is None:
+            set_encoder_graph_params(self.path_token_budgets)
         _ensure_graph_params(_graph_key(token_budget, path, axis_keys))
 
         # Every frame yields at least one token, so a batch that fits the

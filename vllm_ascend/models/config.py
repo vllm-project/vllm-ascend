@@ -10,7 +10,7 @@ from vllm_ascend.attention.context_parallel.generic_dcp import is_pooled_pcp_pro
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.mistral5 import NANO_ARCHITECTURES
-from vllm_ascend.utils import dsv4_skips_indexer_topk, get_dsv4_compress_ratio
+from vllm_ascend.utils import dsv4_skips_indexer_topk, get_dsv4_compress_ratio, vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
@@ -23,6 +23,20 @@ _MINIMAX_M3_ARCHITECTURES = frozenset(
         "MiniMaxM3SparseForConditionalGeneration",
     }
 )
+
+
+def register_model_configs() -> None:
+    # vLLM's model hooks import current_platform. Defer imports until the platform is initialized.
+    if not vllm_version_is("0.36.0"):
+        from vllm.model_executor.models.config import register_model_config
+
+        from vllm_ascend.models.glm_moe_dsa_config import AscendGlmMoeDsaConfig
+
+        # TODO(vllm-project/vllm#71466): GLM DSA defaults to Q replication under DCP
+        # on non-ROCm platforms, including unsupported Ascend SFA and LoRA paths.
+        # Remove this registration and AscendGlmMoeDsaConfig once upstream skips
+        # that default on unsupported paths and preserves explicit Q_PROJ overrides.
+        register_model_config("GlmMoeDsaForCausalLM", AscendGlmMoeDsaConfig)
 
 
 def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:

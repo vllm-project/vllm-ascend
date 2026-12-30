@@ -69,8 +69,8 @@ def build_mlp_compute_input(
     moe_config: FusedMoEConfig | None = None,
     use_fusion_ops: bool | None = None,
 ) -> MoEMlpComputeInput:
-    if fused_experts_input.quant.is_mxfp and fused_experts_input.quant.mxfp is None:
-        raise ValueError("fused_experts_input.quant.mxfp is required for MXFP quant types.")
+    if fused_experts_input.quant.is_mxfp_or_hif4 and fused_experts_input.quant.mxfp is None:
+        raise ValueError("fused_experts_input.quant.mxfp is required for MXFP and HiFloat4 quant types.")
 
     expanded_row_idx = getattr(token_dispatch_output.combine_metadata, "expanded_row_idx", None)
     activation = fused_experts_input.activation

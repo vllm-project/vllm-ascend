@@ -118,6 +118,7 @@ def _config(tp, max_len):
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
+            max_dcp_size=1,
             prefill_context_parallel_size=1,
             tensor_parallel_size=tp,
             cp_kv_cache_interleave_size=128,
