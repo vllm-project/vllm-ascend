@@ -16,6 +16,7 @@ import logging
 import mmap
 import os
 import platform
+import shutil
 from functools import cache
 from multiprocessing import shared_memory
 from time import monotonic
@@ -64,10 +65,26 @@ _SYS_MEMPOLICY_BY_ARCH = {
 _MEMFD_PREFIX = "memfd:"
 
 
+_SHM_HUGE_OPTS = frozenset({"huge=advise", "huge=always", "huge=within_size"})
+
+
 def _hugetlb_sizes(size: int) -> tuple[int, ...]:
-    if os.environ.get("VLLM_ASCEND_ENGRAM_DISABLE_HUGE1G", "0") != "1" and size >= _HUGE_1G:
+    if size >= _HUGE_1G:
         return (_HUGE_1G, _HUGE_2M)
     return (_HUGE_2M,)
+
+
+@cache
+def _thp_alignment() -> int:
+    """Return host THP PMD size (e.g. 2 MiB on 4 KiB kernels, 512 MiB on 64 KiB arm64)."""
+    try:
+        with open("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", encoding="utf-8") as f:
+            value = int(f.read().strip())
+        if value > 0:
+            return value
+    except (OSError, ValueError):
+        pass
+    return _HUGE_2M
 
 
 @cache
@@ -75,10 +92,41 @@ def _libc() -> ctypes.CDLL:
     lib = ctypes.CDLL(None, use_errno=True)
     lib.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
     lib.mmap.restype = ctypes.c_void_p
+    lib.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    lib.madvise.restype = ctypes.c_int
     lib.fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long]
     lib.fallocate.restype = ctypes.c_int
     lib.syscall.restype = ctypes.c_long
     return lib
+
+
+@cache
+def _supports_madv_collapse() -> bool:
+    """Probe Linux MADV_COLLAPSE support via a zero-length madvise(NULL, 0, MADV_COLLAPSE)."""
+    return _libc().madvise(None, 0, _MADV_COLLAPSE) == 0
+
+
+def _prefer_shm_thp(size: int) -> bool:
+    """Prefer /dev/shm when memfd THP is disabled and /dev/shm is a THP-enabled tmpfs."""
+    try:
+        with open("/sys/kernel/mm/transparent_hugepage/shmem_enabled", encoding="utf-8") as f:
+            if "[never]" not in f.read():
+                return False
+        if _supports_madv_collapse():
+            return False
+        with open("/proc/self/mounts", encoding="utf-8") as f:
+            shm_thp = False
+            for line in f:
+                fields = line.split()
+                if len(fields) >= 4 and fields[1] == "/dev/shm" and fields[2] == "tmpfs":
+                    if _SHM_HUGE_OPTS.intersection(fields[3].split(",")):
+                        shm_thp = True
+                        break
+        if not shm_thp:
+            return False
+        return shutil.disk_usage("/dev/shm").free >= size
+    except OSError:
+        return False
 
 
 @contextlib.contextmanager
@@ -145,11 +193,13 @@ def _collapse_thp(mm: mmap.mmap, offset: int, size: int) -> None:
 
 
 def _map_aligned_thp(size: int, fd: int = -1, *, populate: bool = True) -> tuple[mmap.mmap, int, int]:
-    """Map ``size`` bytes (2 MiB multiple) aligned to a 2 MiB VA boundary with THP advice."""
-    mm = mmap.mmap(-1, size + _HUGE_2M, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    """Map ``size`` bytes aligned to host THP PMD size (or 2 MiB if smaller than PMD)."""
+    pmd_size = _thp_alignment()
+    alignment = pmd_size if size >= pmd_size else _HUGE_2M
+    mm = mmap.mmap(-1, size + alignment, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
     try:
         base = ctypes.addressof(ctypes.c_char.from_buffer(mm))
-        aligned = round_up(base, _HUGE_2M)
+        aligned = round_up(base, alignment)
         offset = aligned - base
         if fd >= 0:
             ptr = _libc().mmap(
@@ -177,7 +227,9 @@ def _map_aligned_thp(size: int, fd: int = -1, *, populate: bool = True) -> tuple
 
 
 def _check_thp_coverage(ptr: int, size: int, *, shared: bool) -> None:
-    """Warn if a THP-backed mapping achieved less than 90% hugepage coverage."""
+    """Warn if a THP-backed mapping (>= one PMD) achieved less than 90% hugepage coverage."""
+    if size < _thp_alignment():
+        return
     end = ptr + size
     field = "ShmemPmdMapped:" if shared else "AnonHugePages:"
     huge_bytes = 0
@@ -185,7 +237,10 @@ def _check_thp_coverage(ptr: int, size: int, *, shared: bool) -> None:
         mine = False
         with open("/proc/self/smaps", encoding="utf-8") as f:
             for line in f:
-                head = line.split(maxsplit=1)[0]
+                parts = line.split(maxsplit=1)
+                if not parts:
+                    continue
+                head = parts[0]
                 if "-" in head and not head.endswith(":"):
                     try:
                         vma_start, vma_end = (int(x, 16) for x in head.split("-", 1))
@@ -204,7 +259,7 @@ def _check_thp_coverage(ptr: int, size: int, *, shared: bool) -> None:
         kind = "Shared" if shared else "Private"
         logger.warning(
             "%s Engram THP host buffer only got %.1f%% hugepages (%.2f GiB). "
-            "Small 4 KiB pages slow aclrtHostRegisterV2; check transparent_hugepage "
+            "Base pages slow aclrtHostRegisterV2; check transparent_hugepage "
             "settings or provision 2 MiB/1 GiB HugeTLB pages.",
             kind,
             ratio * 100.0,
@@ -247,19 +302,24 @@ class _MemfdSharedBacking:
             os.close(fd)
 
     def close(self) -> None:
-        if self.buf is not None:
-            self.buf.release()
-            self.buf = None
-        if self._mm is not None:
-            self._mm.close()
-            self._mm = None
+        # Callers keep parameter aliases alive until close() returns so failed
+        # unregisters stay retryable; drop our references and let CPython unmap
+        # once the final tensor storage alias drops (avoids BufferError and
+        # prevents unmapping while a live tensor still references the range).
+        self.buf = None
+        self._mm = None
         if self._fd >= 0:
             with contextlib.suppress(OSError):
                 self.unlink()
 
 
+def _memfd_spec(backing: str, mapped_size: int, fd: int) -> str:
+    st = os.fstat(fd)
+    return f"{_MEMFD_PREFIX}{backing}:{mapped_size}:{st.st_dev}:{st.st_ino}:/proc/{os.getpid()}/fd/{fd}"
+
+
 def _create_shared_memfd_backing(size: int) -> _MemfdSharedBacking | None:
-    """Create leader-owned memfd backing: 1 GiB HugeTLB -> 2 MiB HugeTLB -> 2 MiB THP."""
+    """Create leader-owned memfd backing: 1 GiB HugeTLB -> 2 MiB HugeTLB -> THP."""
     if not hasattr(os, "memfd_create"):
         return None
     with _interleave_mempolicy():
@@ -268,8 +328,11 @@ def _create_shared_memfd_backing(size: int) -> _MemfdSharedBacking | None:
             if res is not None:
                 fd, mm = res
                 backing = "huge1g" if page_size == _HUGE_1G else "huge2m"
-                name = f"{_MEMFD_PREFIX}{backing}:{len(mm)}:/proc/{os.getpid()}/fd/{fd}"
+                name = _memfd_spec(backing, len(mm), fd)
                 return _MemfdSharedBacking(name=name, mm=mm, offset=0, size=len(mm), fd=fd)
+
+        if _prefer_shm_thp(size):
+            return None
 
         sz_thp = round_up(size, _HUGE_2M)
         fd = -1
@@ -283,16 +346,19 @@ def _create_shared_memfd_backing(size: int) -> _MemfdSharedBacking | None:
                     os.close(fd)
             return None
     _check_thp_coverage(aligned, sz_thp, shared=True)
-    name = f"{_MEMFD_PREFIX}thp2m:{sz_thp}:/proc/{os.getpid()}/fd/{fd}"
+    name = _memfd_spec("thp2m", sz_thp, fd)
     return _MemfdSharedBacking(name=name, mm=mm, offset=offset, size=sz_thp, fd=fd)
 
 
 def _attach_shared_memfd_backing(spec: str) -> _MemfdSharedBacking:
     """Attach a follower rank to the leader's pre-populated memfd."""
-    backing, mapped_size_str, path = spec.removeprefix(_MEMFD_PREFIX).split(":", 2)
-    mapped_size = int(mapped_size_str)
+    backing, mapped_size_str, dev_str, ino_str, path = spec.removeprefix(_MEMFD_PREFIX).split(":", 4)
+    mapped_size, expected_dev, expected_ino = int(mapped_size_str), int(dev_str), int(ino_str)
     fd = os.open(path, os.O_RDWR)
     try:
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != (expected_dev, expected_ino):
+            raise PermissionError(f"memfd identity mismatch for {path}")
         if backing == "thp2m":
             mm, offset, _ = _map_aligned_thp(mapped_size, fd=fd, populate=False)
         else:
@@ -602,12 +668,9 @@ class HostUvaBuffer:
             if rc:
                 raise RuntimeError(f"aclrtFreeHost failed: rc={rc}")
             self._allocation_pointer = ctypes.c_void_p()
-        mm = getattr(self, "_mmap", None)
         self.tensor = None
         self.buffer = None
-        if mm is not None:
-            mm.close()
-            self._mmap = None
+        self._mmap = None
         self.ptrs = None
         self.pointer = ctypes.c_void_p()
 
@@ -693,38 +756,51 @@ class SharedUvaBuffer:
 
         cpu_group = group.cpu_group
         leader = dist.get_global_rank(cpu_group, 0)
-        payload: list[str | None] = [None]
-        if group.rank_in_group == 0:
+        name = self._publish_shared_backing(
+            lambda: (
+                (_create_shared_memfd_backing(size) if size >= _HUGE_2M else None)
+                or shared_memory.SharedMemory(create=True, size=size)
+            ),
+            leader,
+            cpu_group,
+        )
+
+        # Attach memfd before CANN registration so cross-PID-namespace or
+        # restricted /proc/<pid>/fd failures fall back cleanly as a group.
+        if name.startswith(_MEMFD_PREFIX):
+            attach_error: str | None = None
+            if self.shm is None:
+                try:
+                    self.shm = _attach_shared_memfd_backing(name)
+                except OSError as exc:
+                    attach_error = f"{type(exc).__name__}: {exc}"
             try:
-                self.shm = _create_shared_memfd_backing(size) if size >= _HUGE_2M else None
-                if self.shm is None:
-                    self.shm = shared_memory.SharedMemory(create=True, size=size)
-                payload = [self.shm.name]
-            except Exception as exc:  # noqa: BLE001 - reported to the group
+                attach_errors: list[str | None] = [None] * group.world_size
+                dist.all_gather_object(attach_errors, attach_error, group=cpu_group)
+            except BaseException as initialization_error:
+                self._rollback_initialization(initialization_error)
+                raise
+            if any(attach_errors):
+                if group.rank_in_group == 0:
+                    logger.warning(
+                        "Shared Engram memfd attach failed on a peer; falling back to SharedMemory: %s",
+                        next(err for err in attach_errors if err is not None),
+                    )
+                    self._unlink()
                 if self.shm is not None:
-                    self.shm.unlink()
                     self.shm.close()
                     self.shm = None
-                payload = [f"ERROR: {type(exc).__name__}: {exc}"]
-        try:
-            dist.broadcast_object_list(payload, src=leader, group=cpu_group)
-            name = payload[0]
-            if name is None or name.startswith("ERROR:"):
-                raise RuntimeError(f"Engram shared backing creation failed: {name}")
-        except BaseException as initialization_error:
-            self._rollback_initialization(initialization_error)
-            raise
+                name = self._publish_shared_backing(
+                    lambda: shared_memory.SharedMemory(create=True, size=size), leader, cpu_group
+                )
 
         error = None
         try:
             if self.shm is None:
-                if name.startswith(_MEMFD_PREFIX):
-                    self.shm = _attach_shared_memfd_backing(name)
-                else:
-                    # Python 3.12 tracks attachments as owners. Match vLLM's
-                    # SharedMemory attach path so only the creator unlinks it.
-                    with patch("multiprocessing.resource_tracker.register", lambda *args, **kwargs: None):
-                        self.shm = shared_memory.SharedMemory(name=name)
+                # Python 3.12 tracks attachments as owners. Match vLLM's
+                # SharedMemory attach path so only the creator unlinks it.
+                with patch("multiprocessing.resource_tracker.register", lambda *args, **kwargs: None):
+                    self.shm = shared_memory.SharedMemory(name=name)
             assert self.shm.size >= size and self.shm.buf is not None
             is_memfd = isinstance(self.shm, _MemfdSharedBacking)
             address_of_mapping = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(self.shm.buf)))
@@ -792,6 +868,28 @@ class SharedUvaBuffer:
             raise
         if group.rank_in_group == 0:
             self._unlink()
+
+    def _publish_shared_backing(self, create_backing, leader: int, cpu_group) -> str:
+        payload: list[str | None] = [None]
+        if self.group.rank_in_group == 0:
+            try:
+                self.shm = create_backing()
+                payload = [self.shm.name]
+            except Exception as exc:  # noqa: BLE001 - reported to the group
+                if self.shm is not None:
+                    self.shm.unlink()
+                    self.shm.close()
+                    self.shm = None
+                payload = [f"ERROR: {type(exc).__name__}: {exc}"]
+        try:
+            dist.broadcast_object_list(payload, src=leader, group=cpu_group)
+            name = payload[0]
+            if name is None or name.startswith("ERROR:"):
+                raise RuntimeError(f"Engram shared backing creation failed: {name}")
+        except BaseException as initialization_error:
+            self._rollback_initialization(initialization_error)
+            raise
+        return name
 
     def _rollback_initialization(self, initialization_error: BaseException) -> None:
         # Unlink before close() clears the leader's handle. When a collective
