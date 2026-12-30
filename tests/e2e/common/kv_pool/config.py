@@ -43,7 +43,6 @@ class MemcacheKVPoolConfig(KVPoolConfig):
     meta_service_port: int
     config_store_port: int
     standalone_dram_size: str | int | None = None
-    standalone_node_index: int | None = None
 
     @property
     def type(self) -> str:
@@ -122,7 +121,6 @@ def parse_kv_pool_config(raw_kv_pool: Any) -> KVPoolConfig | None:
         kv_pool = MemcacheKVPoolConfig(
             config=dict(pool_config),
             standalone_dram_size=raw_kv_pool.get("standalone_dram_size"),
-            standalone_node_index=raw_kv_pool.get("standalone_node_index"),
             meta_service_port=int(raw_kv_pool["meta_service_port"]),
             config_store_port=int(raw_kv_pool["config_store_port"]),
         )

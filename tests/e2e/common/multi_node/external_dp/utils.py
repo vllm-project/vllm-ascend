@@ -130,7 +130,7 @@ def terminate_process_tree(pid: int, timeout: int = 30, *, kill_group: bool = Fa
 
 
 @contextmanager
-def run_standalone_memcache(config_path: Path, timeout: int, env: dict[str, str] | None = None) -> Iterator[None]:
+def run_standalone_memcache(config_path: Path, timeout: int) -> Iterator[None]:
     ready = config_path.with_suffix(".ready")
     ready.unlink(missing_ok=True)
     log = config_path.with_suffix(".log")
@@ -149,7 +149,7 @@ Path(sys.argv[1]).touch()
 Event().wait()
 """
     process = start_logged_process(
-        [sys.executable, "-c", script, str(ready)], {**(env or {}), "MMC_LOCAL_CONFIG_PATH": str(config_path)}, log
+        [sys.executable, "-c", script, str(ready)], {"MMC_LOCAL_CONFIG_PATH": str(config_path)}, log
     )
     try:
         deadline = time.monotonic() + timeout

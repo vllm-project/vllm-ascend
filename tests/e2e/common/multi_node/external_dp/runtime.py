@@ -77,7 +77,7 @@ RankProcess = tuple[subprocess.Popen, RankInfo, Path]
 
 
 class ExternalDPKVPoolManager:
-    """Common lifecycle for a KV pool service on one cluster node."""
+    """Common lifecycle for a KV pool service running on node 0."""
 
     def __init__(
         self,
@@ -91,7 +91,6 @@ class ExternalDPKVPoolManager:
         self.current_node_index = current_node_index
         self.log_root = log_root
         self.kill_process_group = kill_process_group
-        self.service_node = PRIMARY_NODE_INDEX
         self.process: subprocess.Popen | None = None
         self.server_envs: dict[str, str] = {}
 
@@ -109,11 +108,11 @@ class ExternalDPKVPoolManager:
 
     @property
     def service_host(self) -> str:
-        return self.config.cluster_ips[self.service_node]
+        return self.config.cluster_ips[PRIMARY_NODE_INDEX]
 
     def start(self) -> None:
         self._write_config()
-        if self.current_node_index == self.service_node:
+        if self.current_node_index == PRIMARY_NODE_INDEX:
             self._start_service()
         self._wait_ready()
 
@@ -141,7 +140,7 @@ class ExternalDPKVPoolManager:
                 except OSError:
                     pass
             if not pending_ports:
-                logger.info("%s KV pool ready on node %d", self.pool_type, self.service_node)
+                logger.info("%s KV pool ready on node 0", self.pool_type)
                 return
             time.sleep(1)
         raise TimeoutError(
@@ -292,14 +291,10 @@ class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
         runtime_dir = self.log_root / f"node-{self.current_node_index}" / "runtime"
         self.meta_config_path = (runtime_dir / "mmc-meta.conf").resolve()
         self.local_config_path = (runtime_dir / "mmc-local.conf").resolve()
-        provider_node = self.memcache_config.standalone_node_index
-        if provider_node is not None:
-            self.service_node = provider_node
-            run_provider = provider_node == self.current_node_index
-        else:
-            run_provider = get_current_hardware_profile().memcache_requires_standalone
         self.standalone_config_path = (
-            self.local_config_path.with_name("mmc-local-standalone.conf") if run_provider else None
+            self.local_config_path.with_name("mmc-local-standalone.conf")
+            if get_current_hardware_profile().memcache_requires_standalone
+            else None
         )
         self._provider_stack = ExitStack()
 
@@ -314,11 +309,7 @@ class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
         super().start()
         if self.standalone_config_path is not None:
             self._provider_stack.enter_context(
-                utils.run_standalone_memcache(
-                    self.standalone_config_path,
-                    KV_POOL_READY_TIMEOUT_SECONDS,
-                    self.memcache_config.config.get("provider_env"),
-                )
+                utils.run_standalone_memcache(self.standalone_config_path, KV_POOL_READY_TIMEOUT_SECONDS)
             )
 
     def cleanup(self) -> None:
@@ -361,7 +352,7 @@ class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
         env = {"MMC_META_CONFIG_PATH": str(self.meta_config_path)}
         log_file = self.log_root / f"node-{self.current_node_index}" / "memcache-meta-service.log"
         self.process = start_logged_process(cmd, env, log_file)
-        logger.info("Memcache MetaService launched on node %d", self.service_node)
+        logger.info("Memcache MetaService launched on node 0")
 
     def _ready_ports(self) -> tuple[int, ...]:
         return (

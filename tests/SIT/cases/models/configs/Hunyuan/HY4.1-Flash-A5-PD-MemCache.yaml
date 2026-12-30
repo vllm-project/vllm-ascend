@@ -30,16 +30,14 @@ config:
     tp_size: 1
     dp_address: 127.0.0.1
 
-# Only Prefill hosts the metadata service and the 32 GiB DRAM provider.
+# Each Prefill worker contributes 8 GiB (32 GiB total). Decode hosts metadata only.
 kv_pool:
   type: memcache
-  standalone_node_index: 1
-  standalone_dram_size: 32GB
   meta_service_port: 50381
   config_store_port: 50382
   config:
     meta:
-      ock.mmc.meta_service.metrics_url: http://${NODE_1_IP}:50383
+      ock.mmc.meta_service.metrics_url: http://${NODE_0_IP}:50383
       ock.mmc.log_level: info
       ock.mmc.log_output_target: screen
     local:
@@ -47,15 +45,8 @@ kv_pool:
       ock.mmc.local_service.world_size: 64
       ock.mmc.local_service.max.dram.size: 32GB
       ock.mmc.local_service.hbm.size: 0GB
-      ock.mmc.local_service.dram.size: 0GB
+      ock.mmc.local_service.dram.size: 8GB
       ock.mmc.local_service.storage.enabled: false
-    provider_env:
-      ASCEND_RT_VISIBLE_DEVICES: '0'
-      ASCEND_ENABLE_USE_FABRIC_MEM: '1'
-      ACL_OP_INIT_MODE: '2'
-      MF_CONFIG_STORE_PORT_START: '42000'
-      MF_CONFIG_STORE_PORT_END: '43000'
-      MF_DEVICE_URMA_ENABLE_UBOE: '1'
 
 env_common: &env_common
   VLLM_USE_MODELSCOPE: 'true'
@@ -81,6 +72,7 @@ templates:
   - node_index: 0
     envs:
       <<: *env_common
+      MMC_LOCAL_SERVICE_DRAM_SIZE: '0'
       ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7'
       HCCL_IF_BASE_PORT: '47${DP_RANK}00'
     server_cmd_template:
@@ -144,7 +136,7 @@ templates:
       - '1024'
       - --cudagraph-metrics
       - --compilation-config
-      - '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,12,18,24,32,40,48,56,64,80,83]}'
       - --speculative-config
       - '{"method":"dfly","num_speculative_tokens":5}'
       - --kv-transfer-config

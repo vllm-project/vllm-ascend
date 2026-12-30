@@ -8,7 +8,7 @@ from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import yaml
 
@@ -385,18 +385,15 @@ class TestNightlyMemcachePD(unittest.TestCase):
         self.raw = yaml.safe_load(path.read_text(encoding="utf-8"))
         self.ips = ["192.0.2.1", "192.0.2.2"]
 
-    def test_invalid_provider_node(self) -> None:
-        for value in (-1, 2, True):
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "standalone_node_index"):
-                self.raw["kv_pool"]["standalone_node_index"] = value
-                ExternalDPConfigLoader.from_mapping(self.raw, cluster_ips=self.ips)
-
-    def test_per_node_checkpoint_and_provider(self) -> None:
+    def test_per_node_checkpoint_and_pool_capacity(self) -> None:
         config = ExternalDPConfigLoader.from_mapping(self.raw, cluster_ips=self.ips)
         ranks = RankResolver(config).resolve()
         for node, count in enumerate((8, 4)):
             with (
                 self.subTest(node=node),
+                patch.object(
+                    runtime, "get_current_hardware_profile", return_value=Mock(memcache_requires_standalone=False)
+                ),
                 TemporaryDirectory() as directory,
                 patch.object(runtime, "get_net_interface", return_value="eth0"),
                 patch.object(runtime, "start_logged_process") as launch,
@@ -405,12 +402,9 @@ class TestNightlyMemcachePD(unittest.TestCase):
                 kwargs = dict(config=config, current_node_index=node, log_root=Path(directory))
                 pool = runtime.ExternalDPMemcacheManager(**kwargs)
                 pool._write_config()
-                self.assertIn("tcp://192.0.2.2:50381", pool.local_config_path.read_text())
-                self.assertIn("ock.mmc.local_service.dram.size = 0GB", pool.local_config_path.read_text())
-                if node == 1:
-                    self.assertIn("ock.mmc.local_service.dram.size = 32GB", pool.standalone_config_path.read_text())
-                else:
-                    self.assertIsNone(pool.standalone_config_path)
+                self.assertIn("tcp://192.0.2.1:50381", pool.local_config_path.read_text())
+                self.assertIn("ock.mmc.local_service.dram.size = 8GB", pool.local_config_path.read_text())
+                self.assertIsNone(pool.standalone_config_path)
                 manager = runtime.ExternalDPServerManager(**kwargs, ranks=ranks, extra_envs=pool.server_envs)
                 manager.start_current_node()
                 self.assertEqual(launch.call_count, count)
@@ -419,6 +413,7 @@ class TestNightlyMemcachePD(unittest.TestCase):
                     cmd, env, _ = call.args
                     self.assertEqual(cmd[2], checkpoint)
                     self.assertEqual(cmd[cmd.index("--served-model-name") + 1], config.model)
+                    self.assertEqual(env.get("MMC_LOCAL_SERVICE_DRAM_SIZE"), "0" if node == 0 else None)
                     self.assertEqual(env["MMC_LOCAL_CONFIG_PATH"], str(pool.local_config_path))
 
 

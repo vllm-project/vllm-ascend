@@ -7,7 +7,6 @@ import regex as re
 
 from tests.e2e.common.kv_pool.config import (
     KVPoolConfig,
-    MemcacheKVPoolConfig,
     parse_kv_pool_config,
     validate_kv_pool_config,
 )
@@ -515,12 +514,6 @@ class ExternalDPConfigLoader:
         if kv_pool is None:
             return
         validate_kv_pool_config(kv_pool)
-        if isinstance(kv_pool, MemcacheKVPoolConfig) and kv_pool.standalone_node_index is not None:
-            index = kv_pool.standalone_node_index
-            if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < config.num_nodes:
-                raise ValueError("kv_pool.standalone_node_index must identify a cluster node")
-            if not kv_pool.standalone_dram_size:
-                raise ValueError("A dedicated MemCache provider requires kv_pool.standalone_dram_size")
 
 
 class RankResolver:
