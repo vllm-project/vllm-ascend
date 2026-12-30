@@ -380,6 +380,27 @@ vllm serve Qwen/Qwen3.8-27B \
 Full draft ACLGraph capture requires full decode ACLGraphs on the target and a
 draft attention backend that supports full graph capture for uniform decode batches.
 
+##### DFlash2 MegaTree
+
+For a BF16 Qwen3.5 hybrid target and a DFlash2 draft on Model Runner V2,
+add the following options to the target server command. Replace the draft path
+with the DFlash2 checkpoint that includes the transition codebooks.
+
+```bash
+--speculative-config '{"method":"dflash","model":"z-lab/Qwen3.8-27B-DFlash2","num_speculative_tokens":15}' \
+--additional-config '{"tree_spec_config":{"budget":32}}' \
+--no-enable-prefix-caching
+```
+
+DFlash2 uses 15 prediction positions. The example selects up to 32 non-root
+nodes across those positions, so the target verifies up to 33 tokens per
+request including the root. The draft forward still uses 16 tokens.
+
+Set `tree_spec_config.budget` to an integer from 1 to 128. A larger tree
+requires more target KV and recurrent state storage. Use
+`"tree_spec_config": {}` to match the node count to the draft depth (15).
+Omit the entire `tree_spec_config` key to disable MegaTree.
+
 ##### LiLiCorr
 
 Use a matching `LiLiCorrDraftModel` checkpoint and set `K` at or below the
