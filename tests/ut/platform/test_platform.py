@@ -1143,13 +1143,18 @@ def test_bootstrap_custom_op_env_moves_vendor_to_front(monkeypatch, tmp_path):
     monkeypatch.setattr("vllm_ascend.utils._CUSTOM_OP_BASE_DIR", str(tmp_path))
     monkeypatch.setattr("vllm_ascend.utils._CUSTOM_OP_VENDOR_DIR", "custom_transformer")
     monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", f"/opt/flashinfer:{vendor_path}:/opt/other:{vendor_path}")
-    monkeypatch.setenv("LD_LIBRARY_PATH", f"/opt/override:{vendor_lib_path}")
+    monkeypatch.setenv("LD_LIBRARY_PATH", f"/opt/override:{vendor_lib_path}/")
 
     bootstrap_custom_op_env(include_vendor_lib=True)
 
     assert os.environ["ASCEND_CUSTOM_OPP_PATH"] == f"{vendor_path}:/opt/flashinfer:/opt/other"
-    # Existing LD_LIBRARY_PATH order should remain untouched.
-    assert os.environ["LD_LIBRARY_PATH"] == f"/opt/override:{vendor_lib_path}"
+    # Existing LD_LIBRARY_PATH order should remain untouched (including normalized match).
+    assert os.environ["LD_LIBRARY_PATH"] == f"/opt/override:{vendor_lib_path}/"
+
+    # Already at index 0 with a trailing duplicate and trailing slashes should still normalize and deduplicate.
+    monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", f"{vendor_path}/:/opt/flashinfer:{vendor_path}")
+    bootstrap_custom_op_env(include_vendor_lib=False)
+    assert os.environ["ASCEND_CUSTOM_OPP_PATH"] == f"{vendor_path}:/opt/flashinfer"
 
 
 @pytest.mark.parametrize(

@@ -671,10 +671,16 @@ def _round_up(x: int, align: int):
 def _prepend_env_path(env_name: str, path: str, *, move_to_front: bool = False) -> None:
     current_value = os.environ.get(env_name, "")
     path_entries = [entry for entry in current_value.split(":") if entry]
-    if path in path_entries:
-        if not move_to_front or path_entries[0] == path:
+    norm_path = os.path.normpath(path)
+    if any(os.path.normpath(entry) == norm_path for entry in path_entries):
+        if not move_to_front:
             return
-        path_entries = [entry for entry in path_entries if entry != path]
+        deduped = [entry for entry in path_entries if os.path.normpath(entry) != norm_path]
+        new_entries = [path, *deduped]
+        if new_entries == path_entries:
+            return
+        os.environ[env_name] = ":".join(new_entries)
+        return
     path_entries.insert(0, path)
     os.environ[env_name] = ":".join(path_entries)
 
