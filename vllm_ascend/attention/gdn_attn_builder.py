@@ -1699,6 +1699,7 @@ class AscendGDNPCPMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNAtt
 
         if (
             not pure_prefill
+            or self._ascend_gdn_checkpoints
             or self.vllm_config.model_config.dtype != torch.bfloat16
             or not AscendGatedDeltaNetAttention._supports_host_metadata_prefill()
         ):
