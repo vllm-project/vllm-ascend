@@ -190,8 +190,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
 
         Upstream derives Attention.num_output_heads from o_proj.tp_size for
         replicated-Q support. OProjRowParallelOp still expects all local heads and
-        shards them across the OTP group itself, so only shrink the attention output
-        when Q is replicated.
+        shards them across the OTP group itself.
         """
         for module in model.modules():
             o_proj = getattr(module, "o_proj", None)
@@ -199,8 +198,6 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             if o_proj is None or attn is None:
                 continue
             if not isinstance(getattr(o_proj, "custom_op", None), OProjRowParallelOp):
-                continue
-            if getattr(attn, "replicates_q", False):
                 continue
             if not hasattr(attn, "num_output_heads") or not hasattr(attn, "num_heads"):
                 continue

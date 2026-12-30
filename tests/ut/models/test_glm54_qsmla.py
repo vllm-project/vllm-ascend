@@ -86,8 +86,13 @@ def pcp_layout(monkeypatch, request):
     monkeypatch.setattr("vllm.distributed.get_pcp_group", lambda: group)
     ranks: list[list[NS]] = [[] for _ in range(group.world_size)]
     ranks[0] = [
-        NS(global_batch_req_idx=0, global_batch_slice=slice(0, 2), rank_local_batch_slice=slice(0, 2)),
-        NS(global_batch_req_idx=0, global_batch_slice=slice(tokens - 1, tokens), rank_local_batch_slice=slice(2, 3)),
+        NS(global_batch_req_idx=0, global_batch_slice=slice(0, 2), rank_local_batch_slice=slice(0, 2), num_tokens=2),
+        NS(
+            global_batch_req_idx=0,
+            global_batch_slice=slice(tokens - 1, tokens),
+            rank_local_batch_slice=slice(2, 3),
+            num_tokens=1,
+        ),
     ]
     global_batch = NS(
         num_reqs=1, is_dummy=False, num_draft_tokens=0, query_start_loc_np=[0, tokens], num_computed_tokens_np=[128]
@@ -171,6 +176,15 @@ def test_pcp_window_requires_complete_dcp_history(batch, pcp_layout, gather_kv):
         assert result is None and main.dcp_context.gather_context is handle
         impl._finish_dcp_kv_gather.assert_not_called()
         op.assert_not_called()
+
+
+def test_pcp_window_accepts_query_segments(pcp_layout):
+    from vllm.v1.attention.ops.pcp import QuerySegment
+
+    config, common, meta = pcp_layout
+    tokens = common.pcp_context.global_batch.query_start_loc_np[-1]
+    common.pcp_context.segments_by_rank[0] = [QuerySegment(0, 0, 2), QuerySegment(0, tokens - 1, 1)]
+    assert qsmla.pcp_window_layout(config, common, meta) == ((0, 2, 130), (0, 3, 143))
 
 
 @pytest.mark.parametrize("reason", ["decode_graph", "draft"])
