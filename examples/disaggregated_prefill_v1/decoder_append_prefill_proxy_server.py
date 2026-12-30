@@ -1629,8 +1629,8 @@ async def _replay_first_chunk(first_chunk: dict[str, Any] | bytes, gen: Any):
     still receives the full stream.
     """
     try:
-        if first_chunk != b"":
-            yield first_chunk
+        # An empty non-streaming body still needs to reach response validation.
+        yield first_chunk
         async for chunk in gen:
             yield chunk
     finally:
@@ -1834,7 +1834,7 @@ async def handle_completions_impl(api: str, request: Request):
                             released_kv = True
                         if not isinstance(event, bytes):
                             chunk_json = event
-                        elif event == SSE_DONE:
+                        elif stream_flag and event == SSE_DONE:
                             for pending_chunk in pending_admission_chunks:
                                 yield pending_chunk
                             pending_admission_chunks.clear()
@@ -1842,14 +1842,26 @@ async def handle_completions_impl(api: str, request: Request):
                             continue
                         else:
                             try:
-                                body = event.decode("utf-8").strip()
-                                if not body:
-                                    continue
-                                chunk_json = json.loads(body)
-                            except (UnicodeDecodeError, json.JSONDecodeError):
-                                logger.debug("Passing through an invalid JSON response: %s", event)
+                                chunk_json = json.loads(event.decode("utf-8"))
+                            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                                raise BackendContractError(
+                                    "Decoder returned invalid JSON", "decode_backend_incomplete"
+                                ) from exc
+                            # An error takes precedence over any cache-miss or retry signal in choices.
+                            if isinstance(chunk_json, dict) and chunk_json.get("error") is not None:
+                                response_status_code = 502
                                 yield event
-                                continue
+                                return
+                            # A complete response needs choices, but a tool call need not contain text.
+                            choices = chunk_json.get("choices") if isinstance(chunk_json, dict) else None
+                            if (
+                                not isinstance(choices, list)
+                                or not choices
+                                or any(not isinstance(choice, dict) or not choice for choice in choices)
+                            ):
+                                raise BackendContractError(
+                                    "Decoder returned no completion", "decode_backend_incomplete"
+                                )
                         # HTTP headers describe the initial route and cannot be
                         # changed after streaming starts. The final JSON (or
                         # parsed SSE chunks) records any recompute recovery so

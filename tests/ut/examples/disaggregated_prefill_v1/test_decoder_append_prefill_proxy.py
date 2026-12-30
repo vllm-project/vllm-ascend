@@ -952,6 +952,53 @@ def test_sse_size_limit_applies_per_event_not_http_chunk():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize(
+    "body,error_code",
+    [
+        pytest.param(b"", "decode_backend_incomplete", id="empty"),
+        pytest.param(b'{"choices":[', "decode_backend_incomplete", id="truncated"),
+        pytest.param(proxy.SSE_DONE, "decode_backend_incomplete", id="sse-done"),
+        pytest.param(b'{"choices":[]}', "decode_backend_incomplete", id="no-choice"),
+        pytest.param(b'{"choices":"oops"}', "decode_backend_incomplete", id="invalid-choices"),
+        pytest.param(b'{"choices":[null]}', "decode_backend_incomplete", id="null-choice"),
+        pytest.param(b'{"choices":[{}]}', "decode_backend_incomplete", id="empty-choice"),
+        pytest.param(b'{"error":{"code":"backend_failure"}}', "backend_failure", id="backend-error"),
+        pytest.param(
+            b'{"error":{"code":"backend_failure"},"choices":[{"stop_reason":-1}]}',
+            "backend_failure",
+            id="error-before-fallback",
+        ),
+    ],
+)
+async def test_failed_nonstream_decode_does_not_advance_session(monkeypatch, warm, body, error_code):
+    scheduler = make_dp4_scheduler()
+    if warm:
+        bind_and_finish_first_turn(scheduler)
+    ports = []
+
+    def backend(request):
+        ports.append(request.url.port)
+        if request.url.port == 8100:
+            return httpx.Response(200, json={"kv_transfer_params": {"remote_block_ids": [1]}})
+        return httpx.Response(200, content=body)
+
+    async with (
+        mock_backends(monkeypatch, scheduler, backend=backend),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy.app), base_url="http://proxy") as client,
+    ):
+        response = await client.post("/v1/completions", headers={"X-Session-ID": "session-1"}, json={"prompt": "hello"})
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == error_code
+    assert ports == ([8200] if warm else [8100, 8200])
+    assert_no_active_requests(scheduler)
+    if warm:
+        assert scheduler.session_affinities["session-1"].turn_count == 1
+    else:
+        assert "session-1" not in scheduler.session_affinities
+
+
+@pytest.mark.asyncio
 async def test_backend_sse_error_keeps_first_turn_cold(monkeypatch):
     scheduler = make_scheduler()
     async with mock_backends(monkeypatch, scheduler):
