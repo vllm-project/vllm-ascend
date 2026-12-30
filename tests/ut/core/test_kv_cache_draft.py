@@ -25,7 +25,7 @@ from vllm_ascend.core.kv_cache_draft import compact_draft_pages, get_native_draf
 BLOCK = 4608
 
 
-def _hybrid(tp=2, block_size=BLOCK):
+def _hybrid(tp=2, block_size=BLOCK, draft_dtype=torch.bfloat16):
     hf_config = SimpleNamespace(model_type="qwen3_5_moe")
     config = SimpleNamespace(
         model_config=SimpleNamespace(supports_kv_cache_grouping=False, hf_config=hf_config, hf_text_config=hf_config),
@@ -47,7 +47,6 @@ def _hybrid(tp=2, block_size=BLOCK):
         speculative_config=SimpleNamespace(method="dflash", num_speculative_tokens=5),
         kv_transfer_config=None,
         additional_config={},
-        quant_config=SimpleNamespace(enable_qfa_int8_quant=True),
         attention_config=SimpleNamespace(hisparse_config=None),
     )
     target = FullAttentionSpec(
@@ -60,7 +59,7 @@ def _hybrid(tp=2, block_size=BLOCK):
         block_stride_alignment=MultipleOf(128),
     )
     draft = dict(
-        num_kv_heads=8 // tp, head_size=128, dtype=torch.bfloat16, is_draft=True, block_stride_alignment=MultipleOf(128)
+        num_kv_heads=8 // tp, head_size=128, dtype=draft_dtype, is_draft=True, block_stride_alignment=MultipleOf(128)
     )
     full = FullAttentionSpec(block_size=block_size, **draft)
     state = MambaSpec(
@@ -98,8 +97,9 @@ def _plan(config, layers, num_blocks=2):
     "tp,connector,window,heads",
     [(2, "MooncakeConnectorV2", 1152, 4), (4, "MooncakePullConnector", 2304, 2), (2, "MooncakePushConnector", 1152, 2)],
 )
-def test_draft_storage_and_budget(tp, connector, window, heads):
-    config, layers = _hybrid(tp)
+@pytest.mark.parametrize("draft_dtype", [torch.bfloat16, torch.float16])
+def test_draft_storage_and_budget(tp, connector, window, heads, draft_dtype):
+    config, layers = _hybrid(tp, draft_dtype=draft_dtype)
     config.kv_transfer_config = KVTransferConfig(kv_connector=connector, kv_role="kv_consumer")
     # A narrower first layer must keep its own shape and respect the widest layer's capacity.
     first = layers["swa0"]
@@ -176,7 +176,6 @@ def _assert_native(config, layers):
     [
         ("speculative_config", "method", "mtp"),
         ("cache_config", "kv_cache_layout", "BLHNC"),
-        ("quant_config", "enable_qfa_int8_quant", False),
         ("parallel_config", "pipeline_parallel_size", 2),
         (None, "additional_config", {"enable_kvpp": True}),
         (None, "kv_transfer_config", KVTransferConfig(kv_connector="other", kv_role="kv_consumer")),
@@ -185,6 +184,13 @@ def _assert_native(config, layers):
 def test_native_fallback(section, field, value):
     config, layers = _hybrid()
     setattr(getattr(config, section) if section else config, field, value)
+    _assert_native(config, layers)
+
+
+def test_int8_target_without_descale_keeps_native_layout():
+    config, layers = _hybrid()
+    target = layers["target0"]
+    layers["target0"] = replace(target, spec=replace(target.spec, state_content_bytes=None))
     _assert_native(config, layers)
 
 

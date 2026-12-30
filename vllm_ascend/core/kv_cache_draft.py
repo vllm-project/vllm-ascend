@@ -3,7 +3,7 @@
 """Plan storage for draft layers without changing block-table ownership.
 
 Replicated drafts get a separate region per dense group. With LBHNC, a wide
-BF16 draft can pad every INT8 QFA/GDN page from ~2.28 to 9 MiB (TP2). Grouping
+16-bit draft can pad every INT8 QFA/GDN page from ~2.28 to 9 MiB (TP2). Grouping
 physical pages by size keeps the full draft separate while window layers can
 reuse target slots at distinct IDs issued by the same BlockPool.
 
@@ -28,7 +28,6 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, SlidingWindowSpec
-from vllm_ascend.utils import is_qfa_int8_kv_quant
 
 
 def _get_native_replicated_draft_pools(groups):
@@ -82,7 +81,7 @@ def _pools_by_page_size(groups: list[KVCacheGroup]) -> list[list[KVCacheGroup]]:
 
 def _supports_page_compaction(config: VllmConfig) -> bool:
     speculative = getattr(config, "speculative_config", None)
-    if speculative is None or speculative.method != "dflash" or not is_qfa_int8_kv_quant(config):
+    if speculative is None or speculative.method != "dflash":
         return False
     if config.cache_config.get_resolved_kv_cache_layout() is not KVCacheLayout.LBHNC:
         return False
@@ -116,7 +115,7 @@ def _compact_target_layout(config: VllmConfig, groups: list[KVCacheGroup]) -> tu
         if isinstance(spec, MambaSpec) and spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN:
             states.add(spec)
         elif isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)) and spec.is_draft:
-            if not spec.dcp_sharded or spec.dtype != torch.bfloat16:
+            if not spec.dcp_sharded or spec.dtype not in (torch.float16, torch.bfloat16):
                 return None
             has_draft = True
         elif (

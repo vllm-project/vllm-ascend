@@ -2,5 +2,5 @@ pr: 28423
 entries:
   - category: performance
     text: >-
-      Qwen3.5 with INT8 QFA and BF16 DFlash can fit more KV cache blocks
-      in the same memory budget by reducing padding in the LBHNC layout.
+      Qwen3.5 with INT8 QFA and an FP16 or BF16 DFlash KV cache can fit more
+      blocks in the same memory budget by reducing padding in the LBHNC layout.
