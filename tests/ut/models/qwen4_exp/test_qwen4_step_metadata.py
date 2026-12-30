@@ -226,9 +226,7 @@ def test_gbsa_c8_visibility_and_counts(monkeypatch, request_layout, num_kv_heads
     # Inspect the prepared inputs at the CANN boundary.
     metadata = Mock(return_value=torch.zeros(1, dtype=torch.int32))
     monkeypatch.setattr(input_adapter, "generic_block_sparse_attention_metadata", metadata)
-    adapter._prepare_gbsa(
-        layer, main, raw, full_graph=False, kv_format=QSAKVCacheFormat.INT8_C8, prepared_this_step={}
-    )
+    adapter._prepare_gbsa(layer, main, raw, full_graph=False, kv_format=QSAKVCacheFormat.INT8_C8, prepared_this_step={})
 
     assert metadata.call_args.args[1].tolist() == [[0, 0, 0, 2, 512]] * num_kv_heads
     lengths = metadata.call_args.kwargs["seqused_kv"]
