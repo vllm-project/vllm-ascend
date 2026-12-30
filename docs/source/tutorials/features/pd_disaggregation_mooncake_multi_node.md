@@ -1420,6 +1420,7 @@ Both proxies share the following backend options.
 | `--port` | Both | `9000` | `1999` | Proxy listen port. Must be free, reachable, and between `1` and `65535`. Layerwise defaults reserve `9000`–`9004`. |
 | `--host` | Both | `localhost` | `192.0.0.1` | Proxy listen address. Layerwise mode requires a non-wildcard address reachable by D nodes. |
 | `--workers` | Both | `4` | `4` | Number of request-handling worker processes. Set to `1` for single-worker mode. |
+| `--require-api-key` | Non-layerwise only | Off | `--require-api-key` | Require a bearer token matching the proxy's `OPENAI_API_KEY` on `/v1/` routes. |
 | `--prefiller-hosts` | Both | `localhost` | `192.0.0.1 192.0.0.1 192.0.0.2 192.0.0.2` | P-instance hosts. Count must equal the number of `--prefiller-ports`. |
 | `--prefiller-ports` | Both | `8001` | `7100 7101 7100 7101` | P-instance ports. Each host-port pair must be unique and reachable. |
 | `--decoder-hosts` | Both | `localhost` | Sixteen `192.0.0.3`, then sixteen `192.0.0.4` | D-instance hosts. Count must equal the number of `--decoder-ports`. |
@@ -1428,6 +1429,18 @@ Both proxies share the following backend options.
 !!! note
 
     The proxy scripts validate that each host list has the same length as its corresponding port list.
+
+For client authentication, set a non-empty `OPENAI_API_KEY` in the environment of
+`load_balance_proxy_server_example.py` and start it with `--require-api-key`.
+With this flag, the proxy trims surrounding whitespace before using the key
+for both clients and backends. The key must contain only visible ASCII
+characters without spaces so HTTPX can send it in a backend request header.
+Send `-H "Authorization: Bearer ${OPENAI_API_KEY}"` with curl. Missing or invalid
+credentials return HTTP 401 before the proxy contacts a backend. Health checks
+and management routes outside `/v1/` remain unauthenticated.
+
+The proxy uses its own `OPENAI_API_KEY` for backend requests even when the flag
+is off. Configure the same key on any Prefill or Decode server using `--api-key`.
 
 You can get the proxy program in the repository's examples, [load\_balance\_proxy\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py).
 
