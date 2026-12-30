@@ -25,6 +25,7 @@ from vllm_ascend.ascend_forward_context import use_cann_megamoe
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import BATCH_VERIFY_MAX_QUERIES
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import is_prefill_batch
 
 from .attention_backend import get_flash_attention_metadata
@@ -69,6 +70,22 @@ class PrefetchedEngramRows:
         return rows
 
 
+def _supports_pipeline_decode_graph(vllm_config: VllmConfig) -> bool:
+    """Check target graph support for a dedicated two-stage DFly consumer."""
+    spec = vllm_config.speculative_config
+    if spec is None or not is_decode_consumer(vllm_config):
+        return False
+
+    return (
+        # PP3+ warmup can synchronize before all deferred receives are posted.
+        vllm_config.parallel_config.pipeline_parallel_size == 2
+        and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+        and vllm_config.model_config.quantization == "ascend"
+        # DFly resolves a positive draft count. Reserve one query for the sampled token.
+        and spec.num_speculative_tokens < BATCH_VERIFY_MAX_QUERIES
+    )
+
+
 def _validate_eplb(vllm_config: VllmConfig) -> None:
     parallel = vllm_config.parallel_config
     model = vllm_config.model_config
@@ -95,15 +112,25 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     config = model.hf_text_config
     config.validate_flash_config()
     parallel = vllm_config.parallel_config
-    if parallel.pipeline_parallel_size > 1 and not (
-        model.enforce_eager
-        and uses_prefill_ops(vllm_config)
-        and config.enable_ihc
-        and vllm_config.speculative_config is None
-    ):
-        raise ValueError(
-            "HYV4 Flash Ascend pipeline parallelism requires eager iHC prefill with speculative decoding disabled"
-        )
+    spec = vllm_config.speculative_config
+    if spec is not None and (getattr(spec, "custom_method", None) or spec.method) != "dfly":
+        raise ValueError("HYV4 Flash Ascend requires DFly for speculative decoding")
+    if parallel.pipeline_parallel_size > 1:
+        if not config.enable_ihc:
+            raise ValueError("HYV4 Flash PP requires iHC (enable_ihc=True).")
+        if not model.enforce_eager and not _supports_pipeline_decode_graph(vllm_config):
+            raise ValueError(
+                "HYV4 Flash PP graph mode is not supported with this configuration. "
+                "Use --enforce-eager to run in eager mode."
+            )
+        if uses_prefill_ops(vllm_config):
+            if spec is not None:
+                raise ValueError("HYV4 Flash PP prefill does not support speculative decoding.")
+        elif parallel.use_sequence_parallel_moe:
+            raise ValueError("HYV4 Flash PP decode does not support sequence-parallel MoE. Disable FlashComm1.")
+        # Synchronous PP may schedule drafts before the previous token arrives.
+        if spec is not None and not vllm_config.scheduler_config.async_scheduling:
+            raise ValueError("HYV4 Flash PP with DFly requires async scheduling.")
     for field in (
         "prefill_context_parallel_size",
         "decode_context_parallel_size",
@@ -146,9 +173,6 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
         model.quantization != "ascend" or ascend.megamoe_shared_expert_fusion or not use_cann_megamoe(vllm_config)
     ):
         raise ValueError("HYV4 Flash fused MC2 requires CANN MegaMoE (enable_fused_mc2=2) with ModelSlim MXFP and EP")
-    spec = vllm_config.speculative_config
-    if spec is not None and (getattr(spec, "custom_method", None) or spec.method) != "dfly":
-        raise ValueError("HYV4 Flash Ascend requires DFly for speculative decoding")
     if vllm_config.lora_config is not None:
         raise ValueError("HYV4 Flash Ascend does not support LoRA")
     if config.kv_lora_rank != 512 or config.qk_rope_head_dim != 64:
@@ -675,7 +699,15 @@ class AscendHYV4FlashForCausalLM(TargetForCausalLM):
             self.num_physical_experts = self.model.num_physical_experts
             self.num_local_physical_experts = self.model.num_local_physical_experts
             self.num_redundant_experts = self.model.num_redundant_experts
-        if is_950() and is_decode_consumer(vllm_config):
+        # With automatic KV sizing, avoid a temporary FP32 vocabulary copy
+        # on the sampling stage, including when running without a drafter.
+        pipeline = vllm_config.parallel_config.pipeline_parallel_size > 1
+        standalone_pp = pipeline and vllm_config.kv_transfer_config is None
+        if (
+            is_950()
+            and (standalone_pp or is_decode_consumer(vllm_config))
+            and (not pipeline or get_pp_group().is_last_rank)
+        ):
             self.logits_processor = FlashLogitsProcessor(self.logits_processor)
             # DFly shares this head, but owns a public logits processor. Its
             # projection hook must use the same BF16-input/FP32-output path.

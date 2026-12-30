@@ -1,0 +1,20 @@
+pr: 26917
+entries:
+  - category: feature
+    text: >-
+      HY4 Flash on Ascend 950 now supports experimental pipeline parallelism
+      (PP) with DFly speculative decoding and asynchronous scheduling.
+      Use --pipeline-parallel-size 2 for PP2 and keep all KV and Top-K
+      index layers needed by DFly on the last stage. For eager execution
+      with TP2 × PP2, PP3 or PP4, use
+      --enforce-eager --kernel-config '{"enable_jit_warmup":false}' to avoid
+      stalls before the first request.
+  - category: feature
+    text: >-
+      Dedicated HY4 Flash PP2 Decode instances can use FULL_DECODE_ONLY
+      for the target model with ModelSlim W4A8, FP8 KV cache and one to five
+      DFly draft tokens. When TP and DP are both greater than one, DFly runs
+      the draft model in eager mode. Use MooncakeConnectorV2 pull with
+      matching layer partitions and compatible KV cache groups on Prefill
+      and Decode. For five draft tokens, pass
+      --speculative-config '{"method":"dfly","num_speculative_tokens":5}' to Decode only.
