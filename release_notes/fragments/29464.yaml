@@ -1,0 +1,4 @@
+pr: 29464
+entries:
+  - category: feature
+    text: Added GLM-5.3 hidden state extraction across pipeline stages on Model Runner V2, including prefill context parallelism.
