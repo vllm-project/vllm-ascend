@@ -110,7 +110,7 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
 class DSparkBlockZeroer(KVBlockZeroer):
     """Route a flat scheduler zeroing list to two disjoint ID spaces."""
 
-    def __init__(self, target: AscendV2KVBlockZeroer, draft: AscendV2KVBlockZeroer) -> None:
+    def __init__(self, target: KVBlockZeroer, draft: KVBlockZeroer) -> None:
         self.target = target
         self.draft = draft
 

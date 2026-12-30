@@ -201,7 +201,13 @@ def defer_grouped_kv_cache_copies(
             if i not in private_groups
             for name in group.layer_names
         )
-        copy_kv_cache_blocks_inplace(target_caches, kv_cache_config.num_blocks, copies)
+        # Older runners keep ReplaySSM trackers outside the Mamba page.
+        # Resolve aliases together so a cycle cannot replay over a copied view.
+        if isinstance(replay_copy_tensors, torch.Tensor):
+            replay_copy_tensors = (replay_copy_tensors,) if replay_copy_tensors.numel() else ()
+        copy_kv_cache_blocks_inplace(
+            chain(target_caches, replay_copy_tensors or ()), kv_cache_config.num_blocks, copies
+        )
         return
     for pages, group_copies in plan:
         for view in pages:

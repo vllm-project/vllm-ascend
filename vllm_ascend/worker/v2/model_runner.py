@@ -537,18 +537,21 @@ class NPUModelRunner(GPUModelRunner):
             for i, group in enumerate(getattr(self.kv_cache_config, "kv_cache_groups", ()))
             if getattr(group, "manager_cls", None) is DSparkWindowManager
         }
+        target = build_zeroer([g for g in groups if g.kv_cache_group_id not in private_ids] if private_ids else groups)
+        # Only the target owns MXFP scales. Restore them after clearing the
+        # target pages, without forwarding any private BF16 draft IDs.
+        scale_pages = MXFPScalePages(layers.values(), num_blocks)
+        zeroer = MXFPVScaleBlockZeroer(target, scale_pages) if scale_pages.layouts else target
         if private_ids:
             self.kv_block_zeroer = DSparkBlockZeroer(
-                build_zeroer([g for g in groups if g.kv_cache_group_id not in private_ids]),
+                zeroer,
                 build_zeroer(
                     [g for g in groups if g.kv_cache_group_id in private_ids],
                     self.kv_cache_config.num_blocks_per_group(num_blocks)[next(iter(private_ids))],
                 ),
             )
-            return
-        zeroer = build_zeroer(groups)
-        scale_pages = MXFPScalePages(layers.values(), num_blocks)
-        self.kv_block_zeroer = MXFPVScaleBlockZeroer(zeroer, scale_pages) if scale_pages.layouts else zeroer
+        else:
+            self.kv_block_zeroer = zeroer
 
     def _initialize_kv_cache_upstream(
         self,

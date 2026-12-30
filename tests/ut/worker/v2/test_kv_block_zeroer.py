@@ -34,22 +34,37 @@ def test_dspark_zeroing_routes_overlapping_ids_to_their_pool(capacity):
     runner.attn_groups = [[target]]
     runner.speculator = SimpleNamespace(attn_groups=[[draft]])
     data = {0: torch.ones(4), 1: torch.ones(capacity)}
+    scales = torch.arange(4) + 10
+    scale_pages = MagicMock(layouts={1: True})
+    scale_pages.refill.side_effect = lambda ids: scales.index_fill_(0, torch.tensor(ids), 42)
 
     def make_zeroer(device, *, attn_groups_iter, **kwargs):
         (group,) = attn_groups_iter
         tensor = data[group.kv_cache_group_id]
         assert kwargs["num_blocks"] == len(tensor)
-        return SimpleNamespace(zero_block_ids=lambda ids: tensor.index_fill_(0, torch.tensor(ids), 0))
 
-    with patch("vllm_ascend.worker.v2.model_runner.AscendV2KVBlockZeroer", side_effect=make_zeroer):
+        def clear(ids):
+            tensor.index_fill_(0, torch.tensor(ids), 0)
+            if group is target:
+                scales.index_fill_(0, torch.tensor(ids), 0)
+
+        return SimpleNamespace(zero_block_ids=clear)
+
+    with (
+        patch("vllm_ascend.worker.v2.model_runner.AscendV2KVBlockZeroer", side_effect=make_zeroer),
+        patch("vllm_ascend.worker.v2.model_runner.MXFPScalePages", return_value=scale_pages),
+    ):
         runner._init_kv_zero_meta()
     runner.kv_block_zeroer.zero_block_ids([1, -2])
+    assert scales.tolist() == [10, 42, 12, 13]
     assert data[0].tolist() == [1, 0, 1, 1]
     assert data[1][:4].tolist() == [1, 1, 0, 1]
     runner.kv_block_zeroer.zero_block_ids([0, 3, -3])
     assert data[0].tolist() == [0, 0, 1, 0]
     assert data[1][:4].tolist() == [0, 1, 0, 0]
     runner.kv_block_zeroer.zero_block_ids([-(capacity - 1)])
+    assert scales.tolist() == [42, 42, 12, 42]
+    assert [call.args[0] for call in scale_pages.validate.call_args_list] == [[1], [0, 3]]
     assert data[1][-1] == 0
     assert data[0].tolist() == [0, 0, 1, 0]
 
