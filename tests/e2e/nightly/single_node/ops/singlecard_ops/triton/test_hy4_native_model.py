@@ -162,8 +162,8 @@ def test_public_flashmla_window_cache_matches_c8_on_changed_input_replay(
     admission = SimpleNamespace(
         seq_lens=tuple(admitted),
         query_start_loc=tuple(range(batch + 1)),
+        query_start_loc_device=torch.tensor(tuple(range(batch + 1)), device=device),
         block_table=table,
-        flashmla_request_slots=torch.arange(batch, dtype=torch.int32, device=device),
         flashmla_request_slots_cpu=tuple(range(batch)),
         device_seq_lens=torch.tensor(admitted, dtype=torch.int32, device=device),
         slot_mapping=torch.ones(batch, dtype=torch.int64, device=device),
@@ -180,11 +180,12 @@ def test_public_flashmla_window_cache_matches_c8_on_changed_input_replay(
     rope = (torch.randn(batch * queries, 64, device=device) * 0.2).bfloat16()
     meta = SimpleNamespace(
         query_start_loc=tuple(range(0, batch * queries + 1, queries)),
+        query_start_loc_device=torch.tensor(tuple(range(0, batch * queries + 1, queries)), device=device),
         seq_lens=tuple(admitted),
         block_table=table,
         decode_seq_lens=lengths,
         slot_mapping=slots,
-        flashmla_request_slots=admission.flashmla_request_slots,
+        flashmla_request_slots=torch.arange(batch, dtype=torch.int32, device=device),
         flashmla_seed_flags=torch.zeros(batch, dtype=torch.bool, device=device),
     )
 
@@ -241,7 +242,6 @@ def test_public_flashmla_window_cache_matches_c8_on_changed_input_replay(
             table.copy_(table.flip(0))
             lengths.copy_(lengths.flip(0))
             meta.flashmla_request_slots.copy_(meta.flashmla_request_slots.flip(0))
-            admission.flashmla_request_slots_cpu = tuple(reversed(range(batch)))
         elif mode == "graph_admission":
             # New owner/history arrives on an otherwise normal graph replay.
             # Reorder moves long requests to the front. Select the longest so
@@ -259,6 +259,7 @@ def test_public_flashmla_window_cache_matches_c8_on_changed_input_replay(
             new_lengths = tuple(17 + i for i in range(batch))
             admission.seq_lens = new_lengths
             admission.device_seq_lens.copy_(torch.tensor(new_lengths, dtype=torch.int32, device=device))
+            admission.flashmla_request_slots_cpu = tuple(reversed(range(batch)))
             flashmla.seed_cache(layer, cache, admission, page)
             lengths.copy_(torch.tensor(new_lengths, device=device, dtype=torch.int32) + queries)
             live.fill_(True)
@@ -274,9 +275,11 @@ def test_public_flashmla_window_cache_matches_c8_on_changed_input_replay(
             update_slots()
             write_c8_rows(cache, slots, payload, rope, scales)
             admission.query_start_loc = meta.query_start_loc
+            admission.query_start_loc_device = meta.query_start_loc_device
             admission.seq_lens = tuple(lengths.cpu().tolist())
             admission.device_seq_lens = lengths
-            admission.seed_history_reqs = (False,) * (batch - 1) + (True,)
+            admission.flashmla_request_slots_cpu = tuple(meta.flashmla_request_slots.cpu().tolist())
+            admission.flashmla_seed_reqs = (False,) * (batch - 1) + (True,)
             admission.slot_mapping = slots
             forward.additional_kwargs = {}
             flashmla.seed_cache(layer, cache, admission, page)

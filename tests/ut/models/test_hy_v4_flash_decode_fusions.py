@@ -13,12 +13,6 @@ from vllm_ascend.models.hy_v4_flash import ihc
 from vllm_ascend.models.hy_v4_flash import native_model as model
 
 
-class NpuTensor(torch.Tensor):
-    @property
-    def device(self):
-        return torch.device("npu:0")
-
-
 def test_ihc_tail_cpu_preserves_fallback():
     pre = object.__new__(ihc.FlashHCPreLayer)
     pre.fuse_decode_tail = True
@@ -27,6 +21,11 @@ def test_ihc_tail_cpu_preserves_fallback():
 
 @pytest.mark.parametrize("case", ["eligible", "prefill", "imprecise", "padding", "strided", "fp32"])
 def test_ihc_tail_checks_live_batch_without_revalidating_owned_parameters(monkeypatch, case):
+    class NpuTensor(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("npu:0")
+
     pre = object.__new__(ihc.FlashHCPreLayer)
     pre.fuse_decode_tail, pre.sequence_parallel_input, pre.hc_mult = True, False, 4
     x = torch.empty(
@@ -55,9 +54,7 @@ def test_ihc_decode_configuration_is_automatic(monkeypatch):
 
 
 def test_ihc_rms_uses_global_query_boundaries_on_sequence_shards(monkeypatch):
-    metadata = SimpleNamespace(
-        query_start_loc=(0, 7, 11), precise_decode_reqs=(False, True), eager_prompt_tokens_cpu=None
-    )
+    metadata = SimpleNamespace(query_start_loc=(0, 7, 11), precise_decode_reqs=(False, True))
     monkeypatch.setattr(ihc, "get_flash_attention_metadata", lambda layer_name=None: metadata)
     rows = torch.arange(16 * 33, dtype=torch.float32).view(16, 33) / 7
     eps = 1e-5
@@ -67,33 +64,6 @@ def test_ihc_rms_uses_global_query_boundaries_on_sequence_shards(monkeypatch):
     expected = (torch.cat(means) + eps).rsqrt()
     shards = [ihc._inverse_rms(shard, eps, rank * 2) for rank, shard in enumerate(rows.split(2))]
     torch.testing.assert_close(torch.cat(shards), expected, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize(
-    "eager, rows, tiles, cores, width",
-    [
-        (True, 6, [4, 2], 32, 12288),
-        (True, 7, [2, 2, 2, 1], 28, 12288),
-        (True, 71, [64, 4, 2, 1], 32, 12288),
-        (False, 6, [], 32, 12288),
-        (True, 6, [], 32, 8192),
-    ],
-)
-def test_ihc_mean_tiles_only_for_eager_decode(monkeypatch, eager, rows, tiles, cores, width):
-    props = SimpleNamespace(cube_core_num=cores)
-    monkeypatch.setattr(torch.npu, "get_device_properties", lambda _: props)
-    monkeypatch.setattr(ihc, "_eager_mean_tile_rows", ihc._eager_mean_tile_rows.__wrapped__)
-    batch = SimpleNamespace(
-        query_start_loc=(0, rows),
-        precise_decode_reqs=(True,),
-        eager_prompt_tokens_cpu=(1,) if eager else None,
-    )
-    monkeypatch.setattr(ihc, "get_flash_attention_metadata", lambda _: batch)
-    x = torch.ones(rows, width)
-    with patch.object(torch, "mean", wraps=torch.mean) as mean:
-        result = ihc._inverse_rms(x, 0.0)
-    assert [call.args[0].shape[0] for call in mean.call_args_list] == tiles
-    assert torch.equal(result, torch.ones(rows, 1))
 
 
 class TestDecodeMean(TestCase):

@@ -776,7 +776,7 @@ def test_eager_decode_fallback_uses_configured_candidate_geometry(monkeypatch, i
 
     def copy_pool_keys(cache, block_table, keys, first_group, actual_block_size, compress_ratio, *, write, end_group):
         read_paths.append("pooled")
-        assert (first_group, actual_block_size, compress_ratio, write, end_group) == (0, block_size, ratio, False, None)
+        assert (first_group, actual_block_size, compress_ratio, write, end_group) == (0, block_size, ratio, False, 3)
         keys.copy_(pool)
 
     def read_index_rows(cache, block_table, actual_block_size, history, position_ndim):
@@ -807,7 +807,16 @@ def test_eager_decode_fallback_uses_configured_candidate_geometry(monkeypatch, i
         _read_index_rows=read_index_rows,
         _gather_attention_rows=lambda *args, **kwargs: None,
     )
-    meta = SimpleNamespace(query_start_loc=[0, query_rows], block_table=table.unsqueeze(0))
+    layer.max_model_len = 128
+    layer.decode_index_pages = None
+    meta = SimpleNamespace(
+        query_start_loc=[0, query_rows],
+        block_table=table.unsqueeze(0),
+        draft_widths=(),
+        device_seq_lens=torch.tensor([sequence_length]),
+        slot_mapping=torch.arange(query_rows),
+    )
+    monkeypatch.setattr(attention_backend, "_update_decode_pool", MagicMock())
     monkeypatch.setattr(attention_backend, "native_indexpool_select", must_not_select_with_fixed_geometry)
     monkeypatch.setattr(attention_backend, "mla_context", lambda query, *args, **kwargs: query)
     monkeypatch.setattr(attention_backend, "_head_bmm", lambda context, weights: context)
@@ -1456,7 +1465,7 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
         num_reqs=1,
         query_start_loc_cpu=torch.tensor([0, 6]),
         seq_lens_cpu=lengths,
-        seq_lens=torch.tensor([107], dtype=torch.int32),
+        seq_lens=torch.tensor([107]),
         block_table_tensor=torch.tensor([[0, 1]]),
         slot_mapping=torch.arange(6),
         is_prefilling=torch.tensor([False]),
@@ -1465,14 +1474,6 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
         None, ["test.attn"], SimpleNamespace(speculative_config=object()), torch.device("cpu")
     )
     meta = builder.build(0, common)
-    skip = decode_optimizations and uses_dfly
-    assert state.can_skip_spec_cpu_length_sync() == skip
-    if skip:
-        batch.num_reqs = 1
-        batch.num_computed_prefill_tokens_np = np.array([100])
-        attention_backend.prepare_eager_lengths({"target": meta}, batch, set())
-        assert meta.flashmla_request_slots is None
-        assert meta.device_seq_lens is common.seq_lens
     cache = torch.zeros(128, 576)
     layer = SimpleNamespace(
         indexer=None,
@@ -1497,8 +1498,40 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
     # Query position 101 cannot see row 102, but the following query can.
     torch.testing.assert_close(outputs[0][0], outputs[1][0], rtol=0, atol=0)
     assert not torch.equal(outputs[0][1], outputs[1][1])
-    assert meta.seq_lens == ((112,) if skip else (107,))
-    assert runner._sync_num_computed_tokens.call_count == (0 if skip else 2)
+    skipped = decode_optimizations and uses_dfly
+    assert meta.seq_lens == ((112,) if skipped else (107,))
+    assert runner._sync_num_computed_tokens.call_count == (0 if skipped else 2)
+
+
+def test_adaptive_decode_uses_device_rows_and_preserves_neighbor(monkeypatch):
+    meta = SimpleNamespace(
+        query_start_loc=(0, 3, 6),
+        query_start_loc_device=torch.tensor([0, 2, 6]),
+        device_seq_lens=torch.tensor([10, 20]),
+        draft_widths=(4, 4),
+        slot_mapping=torch.arange(6),
+        block_table=torch.zeros(2, 1),
+    )
+    layer = SimpleNamespace(
+        indexer=None,
+        window=4,
+        max_model_len=128,
+        topk_snapshot=torch.full((6, 4), -1),
+        decode_data_fusions=False,
+        learnable_sink_param=None,
+        scale=1.0,
+        _gather_attention_rows=lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(attention_backend, "mla_context", lambda q, *args: q)
+    monkeypatch.setattr(attention_backend, "_head_bmm", lambda context, weights: context)
+    query = torch.arange(6).view(6, 1, 1).float()
+    out = torch.full((6, 1), -1.0)
+    for req in (1, 0):
+        attention_backend._attend_decode_request(
+            layer, meta, req, 24, torch.empty(0), 64, query, None, out, None, None, 1
+        )
+    torch.testing.assert_close(out.flatten(), query.flatten())
+    assert layer.topk_snapshot[:, -1].tolist() == [8, 9, 16, 17, 18, 19]
 
 
 @pytest.mark.parametrize(

@@ -41,7 +41,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.engram_hash import (
 )
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
-from .attention_backend import flash_metadata_batch, prepare_eager_lengths
+from .attention_backend import flash_metadata_batch
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch
@@ -1265,7 +1265,6 @@ class FlashModelState(AscendModelState):
         slots = getattr(self, "_flashmla_request_slots", None)
         self._pool_refresh = torch.zeros_like(slots) if slots is not None else None
         self._pool_requests = set()
-        self._eager_request_slots = {}
         shared: dict[tuple, tuple[torch.Tensor, torch.Tensor | None]] = {}
         for layer in group_layers:
             geometry_fn = getattr(layer, "decode_index_cache_geometry", None)
@@ -1292,12 +1291,7 @@ class FlashModelState(AscendModelState):
                 self._pool_refresh = torch.zeros(capacity, dtype=torch.int32, device=cache.device)
             layer.pool_refresh = self._pool_refresh
 
-    def remove_request(self, req_id: str) -> None:
-        super().remove_request(req_id)
-        getattr(self, "_eager_request_slots", {}).pop(req_id, None)
-
     def can_skip_spec_cpu_length_sync(self) -> bool:
-        """Native HY4 attention consumes device lengths even without FlashMLA request rings."""
         return self._decode_optimizations and self._flash_model.uses_dfly
 
     def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
@@ -1305,6 +1299,7 @@ class FlashModelState(AscendModelState):
         # A PD consumer can enter graph replay without an eager page refresh.
         # Track request identity across slot reordering, and reseed after a gap.
         refresh = getattr(self, "_pool_refresh", None)
+        previous_requests = getattr(self, "_pool_requests", ())
         if refresh is not None:
             if not self._graph_decode or input_batch.is_dummy:
                 self._pool_requests = set()
@@ -1327,23 +1322,28 @@ class FlashModelState(AscendModelState):
         else:
             metadata = super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
         slots = getattr(self, "_flashmla_request_slots", None)
-        eager = not self._graph_decode and not input_batch.is_dummy
-        if eager and (self.can_skip_spec_cpu_length_sync() or slots is not None):
-            # Track only caches that need an admission refresh. Colocated decode
-            # without derived pages needs device lengths but no slot bookkeeping.
-            seeded = set()
-            if slots is not None or refresh is not None:
-                prior = getattr(self, "_eager_request_slots", {})
-                current = dict(zip(input_batch.req_ids, input_batch.idx_mapping_np[: input_batch.num_reqs]))
-                seeded = {req for req, slot in current.items() if prior.get(req) == slot}
-                self._eager_request_slots = current
-            prepare_eager_lengths(metadata, input_batch, seeded)
-        elif getattr(self, "_eager_request_slots", None):
-            self._eager_request_slots.clear()
+        if not self._graph_decode and not input_batch.is_dummy:
+            drafts = input_batch.num_draft_tokens_per_req
+            for meta in metadata.values():
+                if not hasattr(meta, "device_seq_lens"):
+                    continue
+                loc, progress = meta.query_start_loc, input_batch.num_computed_prefill_tokens_np
+                meta.seq_lens = tuple(
+                    int(progress[i]) + loc[i + 1] - loc[i] if meta.prefill_reqs and meta.prefill_reqs[i] else bound
+                    for i, bound in enumerate(meta.seq_lens)
+                )
+                if drafts is not None and 0 < input_batch.num_draft_tokens < drafts.sum():
+                    meta.draft_widths = tuple(int(x) + 1 for x in drafts if x)
         if slots is not None:
             from .flashmla import prepare_request_slots
 
-            prepare_request_slots(metadata, input_batch, slots, seed_flags=refresh)
+            prepare_request_slots(
+                metadata,
+                input_batch,
+                slots,
+                seeded_requests=previous_requests,
+                seed_flags=refresh,
+            )
         return metadata
 
     def prepare_engram_dummy_inputs(self, num_reqs, num_tokens):

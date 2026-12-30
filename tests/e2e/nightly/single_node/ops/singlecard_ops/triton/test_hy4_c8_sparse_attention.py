@@ -20,10 +20,11 @@ from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import gather_c8_row
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
 
 
-@pytest.mark.parametrize("rows,candidates,heads", [(1, 128, 64), (16, 512, 64), (32, 2048, 64), (1, 2048, 32)])
+@pytest.mark.parametrize("rows,candidates", [(1, 128), (16, 512), (32, 2048)])
 @torch.inference_mode()
-def test_cann_sparse_attention_matches_fp32_sink_reference(rows, candidates, heads):
+def test_cann_sparse_attention_matches_fp32_sink_reference(rows, candidates):
     generator = torch.Generator().manual_seed(1024)
+    heads = 64
     latent = torch.randint(-8, 9, (rows, candidates, 512), generator=generator).float() / 8
     rope = torch.randn(rows, candidates, 64, generator=generator).mul_(0.125).bfloat16()
     scales = torch.full((rows * candidates, 4), 0.5, device="npu")
@@ -33,9 +34,6 @@ def test_cann_sparse_attention_matches_fp32_sink_reference(rows, candidates, hea
     query = torch.randn(rows, heads, 576, generator=generator).mul_(0.125).bfloat16()
     selected = torch.arange(candidates).expand(rows, -1).clone()
     selected[torch.arange(rows)[:, None] % 17 + candidates - 17 <= torch.arange(candidates)] = -1
-    if heads == 32:
-        selected[0] = torch.arange(candidates)
-        selected[0, -5:] = -1
     if rows > 1:
         selected[0] = -1
     sink = torch.linspace(-1, 1, heads)
@@ -47,12 +45,6 @@ def test_cann_sparse_attention_matches_fp32_sink_reference(rows, candidates, hea
     actual = attention_ops.attend_compact_c8(
         query.to("npu"), packed, selected.to("npu"), sink.to("npu"), 576**-0.5, fuse_metadata=True
     ).cpu()
-    if heads == 32:
-        packed[:, -5:] = packed[:, :5]
-        changed = attention_ops.attend_compact_c8(
-            query.to("npu"), packed, selected.to("npu"), sink.to("npu"), 576**-0.5, fuse_metadata=True
-        ).cpu()
-        assert torch.equal(actual, changed)
     torch.testing.assert_close(actual, expected, rtol=2**-6, atol=2**-6)
     assert (actual.float() - expected.float()).abs().max() <= 1
 

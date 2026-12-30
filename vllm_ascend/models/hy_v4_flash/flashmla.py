@@ -65,7 +65,7 @@ def initialize_cache(layer, max_num_reqs, device):
     layer.flashmla_plans = {}
 
 
-def prepare_request_slots(metadata, input_batch, slots, *, seed_flags=None):
+def prepare_request_slots(metadata, input_batch, slots, *, seeded_requests=(), seed_flags=None):
     """Bind shared admission flags and copy the stable request-slot mapping."""
     slots.fill_(-1)
     count = input_batch.num_reqs
@@ -77,6 +77,10 @@ def prepare_request_slots(metadata, input_batch, slots, *, seed_flags=None):
             meta.flashmla_request_slots = slots[:batch]
             meta.flashmla_request_slots_cpu = host_slots + (-1,) * (batch - count)
             meta.flashmla_seed_flags = seed_flags[:batch] if seed_flags is not None else None
+            prefill = meta.prefill_reqs or (False,) * batch
+            meta.flashmla_seed_reqs = tuple(
+                prefill[i] or req not in seeded_requests for i, req in enumerate(input_batch.req_ids)
+            ) + (False,) * (batch - count)
 
 
 def window_plan(layer, meta, num_tokens, device):
@@ -171,13 +175,6 @@ def seed_decode_cache(layer, meta, plan):
         )
 
 
-def _copy_plan_indices(values, device):
-    # The pinned allocator tracks the async copy. Do not overwrite a shared
-    # host buffer while the preceding decode step may still be reading it.
-    host = torch.tensor(values, dtype=torch.int64, device="cpu", pin_memory=device.type == "npu")
-    return host.to(device, non_blocking=True)
-
-
 def seed_cache(layer, cache, meta, block_size):
     """Refresh each admitted/resumed request's last window from authoritative C8.
 
@@ -186,7 +183,7 @@ def seed_cache(layer, cache, meta, block_size):
     for inactive graph padding. No long prefix is expanded into BF16.
     """
     batch = len(meta.seq_lens)
-    seed = getattr(meta, "seed_history_reqs", ()) or (True,) * batch
+    seed = getattr(meta, "flashmla_seed_reqs", ()) or (True,) * batch
     stream = torch.npu.current_stream(cache.device).npu_stream
     key = (
         meta.query_start_loc,
@@ -203,25 +200,18 @@ def seed_cache(layer, cache, meta, block_size):
     plan = shared.get(key)
     if plan is None:
         queries = tuple(b - a for a, b in zip(meta.query_start_loc, meta.query_start_loc[1:]))
-        adaptive = getattr(meta, "eager_query_rows", ())
-        if adaptive:
-            queries = tuple(ids.numel() for ids, _ in adaptive) + queries[len(adaptive) :]
         counts = tuple(layer.window if cold else min(q, layer.window) for cold, q in zip(seed, queries))
         width = max(counts, default=0)
         if not width:
             return
         device = cache.device
-        starts = getattr(meta, "query_start_loc_device", None)
-        cu = starts[: batch + 1].long() if starts is not None else _copy_plan_indices(meta.query_start_loc, device)
+        cu = meta.query_start_loc_device[: batch + 1].long()
         valid = (meta.slot_mapping[: meta.query_start_loc[-1]] >= 0).to(torch.int64)
         prefix = torch.cat((valid.new_zeros(1), valid.cumsum(0)))
         used = prefix[cu[1:]] - prefix[cu[:-1]]
         end = meta.device_seq_lens[:batch].long() - (cu[1:] - cu[:-1]) + used
-        owners = meta.flashmla_request_slots[:batch].long()
-        if all(n == width for n in counts):
-            count = end.clamp(0, width)
-        else:
-            count = torch.minimum(_copy_plan_indices(counts, device), end.clamp_min(0))
+        owners = torch.tensor(meta.flashmla_request_slots_cpu, dtype=torch.int64, device=device)
+        count = torch.minimum(torch.tensor(counts, device=device), end.clamp_min(0))
         count.masked_fill_((owners < 0) | (used == 0), 0)
         column = torch.arange(width, device=device)
         # Valid rows precede padding, so the common compact reader preserves
