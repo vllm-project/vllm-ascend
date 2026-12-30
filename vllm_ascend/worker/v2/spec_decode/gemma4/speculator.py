@@ -59,7 +59,7 @@ class AscendGemma4Speculator(AscendTargetDependentARSpeculator, Gemma4Speculator
     def _calc_next_seq_lens_cpu(self, seq_lens_cpu, num_reqs, num_reqs_padded, step):
         # Avoid D2H sync during ACLGraph capture; runtime replay overwrites FIA lengths.
         is_capturing = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
-        if is_capturing is not None and is_capturing():
+        if is_capturing is not None and is_capturing() is True:
             return super()._calc_next_seq_lens_cpu(seq_lens_cpu, num_reqs, num_reqs_padded, 0)
         # Copy rejection-adjusted device seq_lens prepared by _prepare_decode_inputs so
         # FIA layers see the same valid context as FA3 layers.

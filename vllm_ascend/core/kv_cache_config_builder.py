@@ -26,6 +26,7 @@ from vllm.v1.core.kv_cache_planning import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
@@ -470,10 +471,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                     layout = get_layout() if get_layout is not None else None
                     if layout is not None and not (layout.is_layer_compact and layout.is_block_compact):
                         specs = [spec for group in device_groups for spec in get_group_layer_layouts(group).values()]
-                        if (
-                            sum(bool(group.layer_names) for group in device_groups) > 1
-                            and all(type(spec) in (FullAttentionSpec, SlidingWindowSpec) for spec in specs)
-                            and len({spec.page_size_bytes for spec in specs}) == 1
+                        if sum(bool(group.layer_names) for group in device_groups) > 1 and all(
+                            type(spec) in (AttentionSpec, FullAttentionSpec, SlidingWindowSpec) for spec in specs
                         ):
                             needs_per_layer_sum = True
             if needs_per_layer_sum:

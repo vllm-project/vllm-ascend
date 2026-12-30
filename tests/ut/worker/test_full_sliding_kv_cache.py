@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.config import AttentionConfig
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheTensor
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
@@ -411,6 +411,19 @@ def test_shared_dense_multi_group_budget_uses_per_layer_sum_for_block_outer_layo
     # Block-outer layouts bypass unified allocation and fall back to per-layer allocation,
     # so budget per-layer totals instead of rejecting other models or under-budgeting.
     assert builder._get_pool_bytes_per_block(config, groups) == expected_sum
+
+    # Native upstream AttentionSpec groups (including unequal page sizes when max_model_len <= sliding_window)
+    # must also trigger per-layer budgeting under block-outer layouts.
+    full_native = AttentionSpec(block_size=128, num_kv_heads=1, head_size=512, dtype=torch.bfloat16)
+    sliding_native = AttentionSpec(block_size=128, num_kv_heads=4, head_size=256, dtype=torch.bfloat16)
+    native_attn_groups = [
+        replace(groups[0], kv_cache_specs=dict.fromkeys(groups[0].layer_names, full_native)),
+        replace(groups[1], kv_cache_specs=dict.fromkeys(groups[1].layer_names, sliding_native)),
+    ]
+    expected_native_sum = len(groups[0].layer_names) * full_native.page_size_bytes + (
+        len(groups[1].layer_names) * sliding_native.page_size_bytes
+    )
+    assert builder._get_pool_bytes_per_block(config, native_attn_groups) == expected_native_sum
 
     # Multi-group models already in _PER_LAYER_MULTI_GROUP_MODEL_TYPES also keep per-layer sums.
     config.model_config.hf_text_config.model_type = "muse_glimmer_text"

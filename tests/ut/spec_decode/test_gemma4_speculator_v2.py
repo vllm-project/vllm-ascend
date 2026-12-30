@@ -245,3 +245,10 @@ def test_decode_metadata_update_skips_d2h_during_capture():
     mock_prepare.assert_not_called()
     assert swa.seq_lens_cpu.tolist() == [10, 20, 0]
     assert swa.seq_lens_list == [10, 20, 0]
+
+    # A bare mocked torch.npu on CPU-only runners must not trigger the capture branch.
+    with patch.object(torch, "npu", MagicMock(), create=True):
+        speculator._update_decode_attn_metadata({"swa": swa}, step=2, num_reqs=2)
+
+    assert swa.seq_lens_cpu.tolist() == [8, 19, 0]
+    assert swa.seq_lens_list == [8, 19, 0]
