@@ -16,6 +16,7 @@
 # mypy: ignore-errors
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -199,6 +200,48 @@ def test_drain_probe_rechecks_forced_reap_after_id_reuse():
     assert set(reapable) == {"expired", "probe"}
     store.clear_many(reapable)
     assert store.get_state("reused") is replacement
+
+
+def test_reap_skips_replaced_pinned_and_newly_stamped_requests():
+    store = RequestGuardStore()
+    tracker = WaveTracker()
+    wave = 1 + store.max_deferred_waves
+    store.mark_finished(["reused", "expired"], wave=1)
+    store.mark_finished(["cpu", "dump", "stamp", "drained"], wave=wave)
+    probing = threading.Event()
+    resume = threading.Event()
+    cleared = []
+    store.register_on_clear(cleared.append)
+    detectors = MagicMock()
+    # Failure on the first committed row must not skip hooks or the next row.
+    detectors.clear_history.side_effect = [RuntimeError("cleanup failed"), None]
+
+    def probe(rid):
+        pending = tracker.pending(rid)
+        if rid == "stamp":
+            probing.set()
+            resume.wait(timeout=5)
+        return pending
+
+    store.set_drain_probe(probe)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        sweep = pool.submit(store.reap_finished, current_wave=wave, detectors=detectors, wave_tracker=tracker)
+        try:
+            assert probing.wait(timeout=5)
+            store.clear("reused")
+            replacement = store.get_or_create("reused")
+            store.add_cpu_jobs(["cpu"])
+            store.add_dump_jobs(["dump"])
+            tracker.record_sample_waves(["stamp", "reused"])
+        finally:
+            resume.set()
+        sweep.result(timeout=5)
+
+    assert store.get_state("reused") is replacement
+    assert set(store.list_req_ids()) == {"reused", "cpu", "dump", "stamp"}
+    assert tracker.pending("stamp") and tracker.pending("reused")
+    assert sorted(cleared) == ["drained", "expired", "reused"]
+    assert sorted(call.args[0] for call in detectors.clear_history.call_args_list) == ["drained", "expired"]
 
 
 def test_reap_failure_does_not_skip_end_of_wave(monkeypatch):

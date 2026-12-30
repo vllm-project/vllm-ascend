@@ -407,13 +407,9 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
 
     def _reap_finished_requests(self) -> None:
         """Clear reqs that are finished and drained."""
-        store = RequestGuardStore.get()
-        wave = self._current_wave()
-        reapable = store.list_reapable(current_wave=wave)
-        if not reapable:
-            return
-        store.clear_many(reapable, detectors=self.detectors)
-        self.wave_tracker.discard_many(reapable)
+        RequestGuardStore.get().reap_finished(
+            current_wave=self._current_wave(), detectors=self.detectors, wave_tracker=self.wave_tracker
+        )
 
     def should_check_after_spec(self) -> bool:
         if not self.action_executor.is_action_leader():
