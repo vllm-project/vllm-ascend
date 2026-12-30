@@ -239,8 +239,9 @@ class AscendW8A8HIF8LinearMethod(_HiF8Activation, AscendLinearScheme):
         if act_scale is not None:
             x1_scale = self._per_tensor_scale(act_scale).float()
             if self._weight_is_nz:
-                # A5 QuantMatmulWeightNz rejects dynamic T-C. Supply the same
-                # per-tensor scale for every row via the per-token interface.
+                # WeightNZ expects one scale per row here, so expand the per-tensor scale to [M].
+                # TODO: Remove the expansion once WeightNZ supports dynamic T-C.
+                # https://gitcode.com/cann/ops-nn/blob/9.3.0/matmul/quant_batch_matmul_v3/docs/aclnnQuantMatmulWeightNz.md#L548
                 x1_scale = x1_scale.expand(quantized_x.shape[0]).contiguous()
 
         output = torch_npu.npu_quant_matmul(
