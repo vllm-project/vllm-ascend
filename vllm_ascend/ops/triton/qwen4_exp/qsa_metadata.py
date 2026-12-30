@@ -155,8 +155,8 @@ def build_qsa_metadata_ascend(
 
     if num_tokens > 0:
         block_table = common_attn_metadata.block_table_tensor
-        # Heuristic for keeping small decode batches parallel while bounding the prefill grid.
-        token_block_size = 4 if num_tokens <= 128 else (16 if num_tokens <= 1024 else 128)
+        # Small decode batches need more parallelism. On A3, 16 also beat 128 for large prefill batches.
+        token_block_size = 4 if num_tokens <= 128 else 16
         _build_qsa_token_metadata_kernel[(cdiv(num_tokens, token_block_size),)](
             common_attn_metadata.query_start_loc,
             common_attn_metadata.seq_lens,

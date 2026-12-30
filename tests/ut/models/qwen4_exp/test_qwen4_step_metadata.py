@@ -73,7 +73,8 @@ def test_compressed_indexer_skips_work_and_keeps_visible_blocks(monkeypatch):
     assert metadata.visible_blocks.index_select(0, torch.tensor([1, 4, 7])).tolist() == [0, 1, 2]
 
 
-def test_qsa_launch_keeps_live_boundary(monkeypatch):
+@pytest.mark.parametrize("num_tokens,expected_tile", [(128, 4), (129, 16), (1024, 16), (1025, 16)])
+def test_qsa_launch_keeps_live_boundary(monkeypatch, num_tokens, expected_tile):
     class FakeKernel(Mock):
         def __getitem__(self, grid):
             return self
@@ -83,20 +84,21 @@ def test_qsa_launch_keeps_live_boundary(monkeypatch):
 
     # The second request exists only in the padded device layout.
     common = SimpleNamespace(
-        num_actual_tokens=10,
+        num_actual_tokens=num_tokens,
         query_start_loc_cpu=torch.tensor([0, 5], dtype=torch.int32),
-        query_start_loc=torch.tensor([0, 5, 10], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 5, num_tokens], dtype=torch.int32),
         seq_lens=torch.tensor([16, 0], dtype=torch.int32),
-        slot_mapping=torch.full((10,), -1),
+        slot_mapping=torch.full((num_tokens,), -1),
         block_table_tensor=torch.tensor([[1], [0]], dtype=torch.int32),
         _token_to_req_indices_cache=None,
     )
-    buffers = [torch.empty(16, dtype=t) for t in (torch.int32, torch.int64, torch.int32, torch.int64)]
+    buffers = [torch.empty(num_tokens, dtype=t) for t in (torch.int32, torch.int64, torch.int32, torch.int64)]
     outputs = qsa_metadata.build_qsa_metadata_ascend(common, *buffers, storage_block_size=128, compress_ratio=4)
-    assert all(t.shape == (10,) for t in outputs)
+    assert all(t.shape == (num_tokens,) for t in outputs)
     token.assert_called_once()
     assert token.call_args.kwargs["num_mapped_tokens"] == 5
-    assert token.call_args.kwargs["num_tokens"] == 10
+    assert token.call_args.kwargs["num_tokens"] == num_tokens
+    assert token.call_args.kwargs["TOKEN_BLOCK_SIZE"] == expected_tile
     assert token.call_args.kwargs["num_reqs"] == 2
 
 
@@ -186,7 +188,7 @@ def test_ple_ngram_context_1d_gather_matches_2d_indexing(use_pcp_segments: bool,
 
 @pytest.mark.parametrize("num_kv_heads", [1, 2])
 def test_gbsa_scratch_reuse_and_counts_parity(num_kv_heads: int):
-    adapter = Qwen4ExpPreparedInputAdapter([])
+    adapter = Qwen4ExpPreparedInputAdapter([], max_num_tokens=300)
     generator = torch.Generator().manual_seed(300 + num_kv_heads)
     requests = 20
     max_groups = 512
