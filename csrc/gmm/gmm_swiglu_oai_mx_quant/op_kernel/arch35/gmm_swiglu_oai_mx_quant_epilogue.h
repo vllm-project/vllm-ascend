@@ -87,6 +87,7 @@ public:
     // Legacy APT also instantiates inactive FP4 combinations. Validate execution dtypes in the upper-layer route.
     static constexpr bool DIRECT_BF16_OUTPUT = DirectBf16Output_;
     static constexpr bool FP4_E2M1_OUTPUT = AscendC::IsSameType<DataTypeOut, fp4x2_e2m1_t>::value;
+    static constexpr bool ENABLE_SMOOTH_SCALE = false;
     static_assert(!DIRECT_BF16_OUTPUT || AscendC::IsSameType<DataTypeOut, bfloat16_t>::value,
                   "Direct BF16 output requires bfloat16_t DataTypeOut.");
     static constexpr uint64_t INPUT_UB_TILE_ELEMENTS = Constant::MAX_SINGLE_MN;
