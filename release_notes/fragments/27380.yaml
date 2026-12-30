@@ -2,7 +2,8 @@ pr: 27380
 entries:
   - category: config
     text: >-
-      Users can opt into QSA prefill query sharding for LI-v2 and QLI-v2 with
-      the `qsa_prefill_query_sharding` additional configuration key. The key is
-      disabled by default and should be enabled only after validation on the
-      target hardware.
+      Users can opt into QSA prefill query sharding for LI-v2 and QLI-v2 on A2
+      and A3 with the `qsa_prefill_query_sharding` additional configuration
+      key. It remains disabled by default. The hardware-default minimum query
+      length is 6,144 on A2 and 4,096 on A3, and can be overridden with
+      `qsa_prefill_query_sharding_min_query_len`.

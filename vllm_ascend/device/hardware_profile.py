@@ -179,7 +179,7 @@ class HardwareCapability(Enum):
     KDA_PCP_AGMM = auto()
     # Native sparse indexer ABI with INT8 Q/K, FP16 scales and FP32 scores.
     NATIVE_INT8_SPARSE = auto()
-    # Split replicated BF16 LI-v2 and INT8 QLI-v2 prefill queries across TP ranks.
+    # Split replicated BF16 LI-v2 and INT8 QLI-v2 prefill queries across TP ranks on A2/A3.
     QSA_TP_PREFILL_INDEXER = auto()
     # Reserve host CPUs for interrupt handling when constructing worker CPU pools.
     IRQ_CPU_RESERVATION = auto()
@@ -387,6 +387,8 @@ class HardwareProfile:
     # query length to work around native operator numerical failures. None
     # retains native dispatch; this is a stack workaround, not a silicon limit.
     gdn_fixed_spec_recurrent_fallback_min_query_len: int | None = None
+    # Long-query threshold for the opt-in QSA TP-prefill indexer path.
+    qsa_prefill_query_sharding_min_query_len: int | None = None
     # First row count where the integrated Qwen4Exp HC gate-mix wrapper is
     # faster than the one-row kernel on this hardware family.
     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
@@ -495,9 +497,11 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             megamoe_requires_dp_sync=True,
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
             native_weight_formats=_INT4_WEIGHT_FORMATS,
+            qsa_prefill_query_sharding_min_query_len=6144,
             capabilities=_STANDARD_CAPABILITIES
             | {
                 HardwareCapability.FLASH_ATTN_NPU_3,
+                HardwareCapability.QSA_TP_PREFILL_INDEXER,
                 HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
                 HardwareCapability.ENGRAM_ROTATED_GATE,
                 HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
@@ -538,6 +542,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             megamoe_requires_dp_sync=True,
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
             native_weight_formats=_INT4_WEIGHT_FORMATS,
+            qsa_prefill_query_sharding_min_query_len=4096,
             capabilities=_A3_CAPABILITIES
             | {
                 HardwareCapability.KIMI_DECODE_FUSED_OPS,

@@ -773,6 +773,8 @@ class AscendConfig:
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
             "multistream_overlap_shared_expert": false,
+            "qsa_prefill_query_sharding": false,
+            "qsa_prefill_query_sharding_min_query_len": null,
             "kv_pool_range_debug": false,
             "kv_pool_get_merge_layers": 1,
             "sfa_dcp_force_tmajor_restore": false,
@@ -914,6 +916,8 @@ class AscendConfig:
     multistream_overlap_shared_expert: bool = False
     # Opt in to TP sharding for long pure-prefill QSA indexer queries.
     qsa_prefill_query_sharding: bool = False
+    # Override the hardware-profile threshold; None selects the profile default.
+    qsa_prefill_query_sharding_min_query_len: int | None = Field(default=None, ge=1, strict=True)
     kv_pool_range_debug: bool = False
     kv_pool_get_merge_layers: int = Field(default=1, ge=1, strict=True)
     sfa_dcp_force_tmajor_restore: bool = False

@@ -66,18 +66,27 @@ def _prepare_tp_lightning(
     prepared_this_step: dict[tuple[object, ...], Any],
 ) -> TPIndexerPlan | None:
     try:
-        qsa_prefill_query_sharding = get_ascend_config().qsa_prefill_query_sharding
+        ascend_config = get_ascend_config()
+        qsa_prefill_query_sharding = ascend_config.qsa_prefill_query_sharding
     except RuntimeError:
         # Unit-test and bootstrap paths may prepare metadata before global config initialization.
+        ascend_config = None
         qsa_prefill_query_sharding = False
     if (
         request_plan is None
         or not qsa_prefill_query_sharding
         or envs.VLLM_BATCH_INVARIANT
-        or not get_current_hardware_profile().supports(HardwareCapability.QSA_TP_PREFILL_INDEXER)
         or not model_parallel_is_initialized()
     ):
         return None
+    hardware_profile = get_current_hardware_profile()
+    if not hardware_profile.supports(HardwareCapability.QSA_TP_PREFILL_INDEXER):
+        return None
+    min_query_len = getattr(ascend_config, "qsa_prefill_query_sharding_min_query_len", None)
+    if min_query_len is None:
+        min_query_len = getattr(hardware_profile, "qsa_prefill_query_sharding_min_query_len", 4096)
+    if min_query_len is None:
+        min_query_len = 4096
     indexer = layer.indexer
     key = ("tp", id(request_plan), indexer.index_n_heads, _tensor_storage_signature(metadata.block_table), *signature)
     if key not in prepared_this_step:
@@ -90,6 +99,7 @@ def _prepare_tp_lightning(
             indexer.index_head_dim,
             indexer.token_topk // indexer.compress_ratio,
             GBSA_COMPRESS_RATIO,
+            min_query_len=min_query_len,
         )
     return prepared_this_step[key]
 

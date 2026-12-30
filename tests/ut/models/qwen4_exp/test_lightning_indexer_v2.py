@@ -504,6 +504,23 @@ def test_tp_prefill_gate_uses_max_query_length_not_total_rows():
     assert eligible([256, 4096], [16128, 0])
 
 
+def test_tp_prefill_gate_accepts_hardware_threshold_override():
+    from vllm_ascend.models.qwen4_exp.indexer_tp import prepare_tp_indexer
+
+    group = SimpleNamespace(world_size=4, rank_in_group=0)
+
+    def eligible(sizes, min_query_len):
+        plan, table = _prefill_plan(sizes, [0] * len(sizes))
+        return prepare_tp_indexer(
+            plan, table, sum(sizes), group, 4, 128, 512, 4, min_query_len=min_query_len
+        ) is not None
+
+    assert not eligible([4096], 6144)
+    assert not eligible([6143], 6144)
+    assert eligible([6144], 6144)
+    assert eligible([4096, 6144], 6144)
+
+
 @pytest.mark.parametrize("tp,heads,rows", [(1, 4, 4096), (8, 4, 8192), (4, 8, 4096), (4, 4, 4095)])
 def test_tp_indexer_rejects_unsupported_geometry(tp, heads, rows):
     from vllm_ascend.models.qwen4_exp.indexer_tp import prepare_tp_indexer

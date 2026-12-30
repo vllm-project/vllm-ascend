@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 _MIN_QUERY_LEN = 4096
 
 
-def _split_lengths(plan: QSARequestPlan) -> list[int] | None:
+def _split_lengths(plan: QSARequestPlan, min_query_len: int) -> list[int] | None:
     # Pure prefill has one contiguous Union batch. Its CPU lengths include the
     # synchronized live KV length and any cached prefix.
     if len(plan.prepared_union_batches) != 1:
@@ -38,7 +38,7 @@ def _split_lengths(plan: QSARequestPlan) -> list[int] | None:
         if rows <= 0 or prefix < 0:
             return None
         max_query_len = max(max_query_len, rows)
-    return lengths if max_query_len >= _MIN_QUERY_LEN else None
+    return lengths if max_query_len >= min_query_len else None
 
 
 def _partition(
@@ -144,6 +144,7 @@ def prepare_tp_indexer(
     head_dim: int,
     topk: int,
     ratio: int,
+    min_query_len: int = _MIN_QUERY_LEN,
 ) -> TPIndexerPlan | None:
     """Prepare one rank's query rows and causal KV views once per prefill step."""
     tp = group.world_size
@@ -156,7 +157,7 @@ def prepare_tp_indexer(
     ):
         return None
 
-    seq_lens = _split_lengths(plan)
+    seq_lens = _split_lengths(plan, min_query_len)
     if seq_lens is None:
         return None
 
