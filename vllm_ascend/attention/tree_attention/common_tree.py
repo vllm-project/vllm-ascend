@@ -23,7 +23,7 @@ def tree_spec_enabled(vllm_config: VllmConfig | None = None) -> bool:
 
 @config(config=ConfigDict(frozen=True))
 class TreeSpecConfig:
-    """Configure MegaTree's fixed-width DFlash2 candidate lattice."""
+    """Configure a target node budget for DFlash2 or terminal-fork MTP trees."""
 
     budget: int | None = Field(default=None, ge=1, le=128, strict=True)
     candidate_size: Literal[64] = 64
@@ -46,15 +46,20 @@ class TreeSpecConfig:
     def validate_runtime(self, vllm_config: VllmConfig) -> None:
         spec = vllm_config.speculative_config
         draft = spec.draft_model_config if spec is not None else None
-        if (
+        is_mtp = spec is not None and spec.method == "mtp"
+        if is_mtp:
+            self._validate_mtp_runtime(vllm_config)
+        elif (
             spec is None
             or spec.method != "dflash"
             or draft is None
             or "DFlash2DraftModel" not in (draft.architectures or ())
         ):
-            raise ValueError("MegaTree requires a DFlash2 draft model")
+            raise ValueError("Tree speculation requires a DFlash2 or supported MTP draft model")
         target = vllm_config.model_config
-        if "Qwen3_5ForConditionalGeneration" not in target.architectures or target.dtype != torch.bfloat16:
+        if not is_mtp and (
+            "Qwen3_5ForConditionalGeneration" not in target.architectures or target.dtype != torch.bfloat16
+        ):
             raise ValueError("MegaTree requires a BF16 Qwen3.x hybrid target")
         # ``budget`` is the maximum number of nodes in the verification tree,
         # while ``num_speculative_tokens`` controls the draft model's sequential
@@ -75,8 +80,39 @@ class TreeSpecConfig:
             raise ValueError("MegaTree does not support decode context parallelism")
         if getattr(vllm_config.cache_config, "use_replayssm", False):
             raise ValueError("MegaTree requires standard GDN state storage")
-        if vllm_config.cache_config.enable_prefix_caching:
+        if vllm_config.cache_config.enable_prefix_caching and not is_mtp:
             raise ValueError("MegaTree requires --no-enable-prefix-caching")
+
+    def _validate_mtp_runtime(self, vllm_config: VllmConfig) -> None:
+        """Require an explicit target implementation, not an architecture-name bypass."""
+        from vllm.model_executor.model_loader import get_model_cls
+
+        spec = vllm_config.speculative_config
+        assert spec is not None
+        if spec.draft_model_config is None:
+            raise ValueError("MTP terminal trees require a configured MTP draft model")
+        if vllm_config.kv_transfer_config is not None:
+            # TODO: enable PD after the separate accepted-state and producer
+            # continuation transfer contract is integrated and validated.
+            raise ValueError("MTP terminal trees currently require colocated serving without KV transfer")
+        if spec.draft_sample_method != "greedy" or getattr(spec, "draft_early_exit", False):
+            raise ValueError("MTP terminal trees require fixed-depth greedy draft sampling")
+        if spec.use_local_argmax_reduction:
+            raise ValueError("MTP terminal trees require vocabulary logits; disable use_local_argmax_reduction")
+        target = vllm_config.model_config
+        if target.dtype != torch.bfloat16:
+            raise ValueError("MTP terminal trees currently require a BF16 target")
+        model_cls = get_model_cls(target)
+        get_state = getattr(model_cls, "get_model_state_cls", None)
+        state_cls = get_state() if get_state is not None else None
+        if not getattr(state_cls, "supports_mtp_tree", False):
+            raise ValueError("MTP terminal trees require a target model state with MTP tree verification support")
+        if vllm_config.cache_config.enable_prefix_caching and not getattr(
+            state_cls, "supports_mtp_tree_prefix_caching", False
+        ):
+            raise ValueError("MTP terminal trees require explicit target state support for prefix caching")
+        if not target.enforce_eager or spec.enforce_eager is False:
+            raise ValueError("MTP terminal trees currently require eager target and draft execution")
 
     # TODO(vllm-project/vllm#71940): [PATCH] Delegate shared checks to InputProcessor when drafts_trees is set.
     def validate_sampling_params(self, params: SamplingParams) -> None:

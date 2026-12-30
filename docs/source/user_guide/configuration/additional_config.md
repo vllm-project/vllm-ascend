@@ -609,6 +609,38 @@ Validate correctness, quality and performance on the deployment hardware before 
 
 ## Experimental MegaTree decoding
 
+### Qwen4 MTP terminal trees
+
+Experimental BF16 Qwen4 targets on Model Runner V2 can reuse their MTP weights
+to propose a terminal-fork tree without a separate draft checkpoint:
+
+```bash
+--enforce-eager \
+--speculative-config '{"method":"mtp","num_speculative_tokens":1,"enforce_eager":true,"use_local_argmax_reduction":false,"draft_sample_method":"greedy"}' \
+--additional-config '{"tree_spec_config":{"budget":2}}'
+```
+
+The example runs one sequential MTP step and verifies the root plus two distinct
+terminal children. The retained greedy child and the additional terminal child
+share the same MTP forward. GDN, PLE and QSA state is committed along the accepted
+ancestry rather than the flattened candidate order.
+
+`tree_spec_config.budget` is an integer from 1 to 128 and must be at least the
+MTP depth. Its default `null` uses the MTP depth. Omitting the entire
+`tree_spec_config` key retains ordinary chain MTP.
+
+This initial support requires fixed-depth greedy MTP proposals, full vocabulary
+logits, eager BF16 execution and a target with explicit MTP tree state support.
+Target PP, PCP and DCP must be one. Prefix caching additionally requires the
+target's explicit tree APC capability. KV transfer, including disaggregated PD,
+is rejected until its separate state-transfer contract is supported.
+
+This PR does not establish complete-answer quality or a serving speedup.
+Short fixed-output smoke and isolated state tests do not replace a matched
+model-quality evaluation or complete workload benchmarks on the intended NPU.
+
+### DFlash2 trees
+
 For a BF16 Qwen3.5 hybrid target and a DFlash2 draft on Model Runner V2,
 add the following options to the target server command. Replace the draft path
 with the DFlash2 checkpoint that includes the transition codebooks.

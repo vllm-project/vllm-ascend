@@ -388,6 +388,20 @@ class AscendPLEBackend(PleShortConvAttentionBackend):
 
 
 class AscendPLELayer(Qwen4ExpPLELayer):
+    supports_mtp_tree = True
+
+    def _short_conv_dilated_dispatch(self, **kwargs) -> None:
+        transaction = getattr(self, "tree_transaction", None)
+        dispatch = super()._short_conv_dilated_dispatch
+        if (
+            transaction is None
+            or getattr(transaction.tree.batch, "is_dummy", False)
+            or not any(c > 0 for c in transaction.tree.counts_host)
+        ):
+            dispatch(**kwargs)
+            return
+        transaction.verify(self, dispatch, **kwargs)
+
     def get_attn_backend(self) -> type[AscendPLEBackend]:
         return AscendPLEBackend
 

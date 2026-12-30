@@ -1,0 +1,10 @@
+pr: 29384
+entries:
+  - category: feature
+    text: >-
+      Users can opt into experimental eager BF16 Qwen4 MTP terminal-tree
+      speculation with tree_spec_config, reusing the model's MTP weights
+      without a separate draft checkpoint. This initial support requires
+      colocated serving without KV transfer; omitting tree_spec_config
+      retains ordinary chain MTP.
+    model: Qwen4
