@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from contextlib import ExitStack, contextmanager
 from typing import Any
 from unittest.mock import patch
@@ -19,19 +20,25 @@ from tests.e2e.common.multi_node.external_dp.external_dp_config import (
     ExternalDPConfigLoader,
 )
 from tests.e2e.common.multi_node.external_dp.pool_ab import (
+    POOL_SECRET,
+    PRESSURE_SECRET_BASE,
     PoolABCase,
+    StorageTierEvidence,
     run_pool_ab_case,
 )
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager
 from tests.e2e.conftest import DPVllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
-    TIER3_THROUGHPUT_LIMIT,
+    WatchSetupError,
+    assert_hit_tokens_at_least,
     build_pool_accuracy_prompt,
+    expected_hit_token_count,
     expected_pool_hit_tokens,
     extract_pool_answer,
     resolve_model_path,
     run_pool_ab,
     run_pool_hit_sequence,
+    snapshot_metrics,
 )
 
 DSV41_MODEL = os.environ.get("DEEPSEEK_V41_MODEL_PATH", "Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8")
@@ -68,15 +75,12 @@ PD_MOONCAKE_ENVS = {
     "ASCEND_GLOBAL_RESOURCE_CONFIG": '{"fabric_memory.max_capacity": "1"}',
 }
 
-# The mooncake pool adds the SSD offload tier (HBM -> DRAM -> SSD). The A3
-# prefill node runs 16 workers, so keep the per-worker segment at the smallest
-# mountable 1 GiB (16 GiB total). Measured on A3, one 72,817-token cold prompt
-# fills about 0.19 GiB, so 32 pressure prompts only reach 39% occupancy and
-# never cross the 0.9 eviction watermark. 96 prompts (~18 GiB) overflow the
-# segment so the shared prefix lands on SSD and R2/R3 read it back from there.
+# 1 GiB per prefill rank (16 GiB total); ~0.19 GiB per 72K prompt. Hit/perf stay
+# on DRAM; 96 post-perf pressure prompts overflow the segment for the SSD check.
 PD_SSD_DRAM_TIER = "1GB"
 PD_SSD_OFFLOAD_ROOT = "/tmp/kv_pool_dsv41_pd_mooncake_ssd"
 PD_SSD_SETTLE_SECONDS = 30.0
+PD_SSD_WRITE_TIMEOUT_SECONDS = 120.0
 PD_SSD_PRESSURE_PROMPTS = 96
 PD_SSD_PRESSURE_PROMPT_TOKENS = PD_PERF_PROMPT_TOKENS
 PD_MOONCAKE_MASTER_EXTRA_ARGS = (
@@ -309,6 +313,8 @@ def _run_pd_case(case_name: str) -> None:
     print(
         f"[kv_pool_dsv41] case={case_name} ssd_dram_tier={PD_SSD_DRAM_TIER} "
         f"offload_envs={json.dumps(PD_MOONCAKE_OFFLOAD_ENVS, sort_keys=True)} "
+        f"pressure_prompts={PD_SSD_PRESSURE_PROMPTS} "
+        f"pressure_prompt_tokens={PD_SSD_PRESSURE_PROMPT_TOKENS} "
         f"settle_seconds={PD_SSD_SETTLE_SECONDS}",
         flush=True,
     )
@@ -326,6 +332,60 @@ def _run_pd_case(case_name: str) -> None:
         flush=True,
     )
     config = ExternalDPConfigLoader.from_mapping(_pd_config_mapping())
+    tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(PD_MODEL), trust_remote_code=True)
+    prefix = build_pool_accuracy_prompt(tokenizer, PD_ACCURACY_TOKENS, PD_MAX_MODEL_LEN, secret=POOL_SECRET)
+
+    def verify_tier3(runner: Any) -> None:
+        if runner.storage_tier is None:
+            raise WatchSetupError(
+                f"[{case_name}] tier-3 check needs a mooncake pool with enable_ssd_offload on the pool leg"
+            )
+        evidence = StorageTierEvidence(runner.storage_tier)
+        before_pressure = evidence.snapshot()
+        pressure_prompts = [
+            build_pool_accuracy_prompt(
+                tokenizer,
+                PD_SSD_PRESSURE_PROMPT_TOKENS,
+                PD_MAX_MODEL_LEN,
+                secret=str(PRESSURE_SECRET_BASE + index),
+            )
+            for index in range(PD_SSD_PRESSURE_PROMPTS)
+        ]
+        for index, pressure_ids in enumerate(pressure_prompts):
+            runner.generate_greedy([pressure_ids], 1)
+            if (index + 1) % 4 == 0 or index + 1 == len(pressure_prompts):
+                print(
+                    f"[kv_pool_pressure] {case_name} {index + 1}/{len(pressure_prompts)} "
+                    f"tokens={len(pressure_ids)}",
+                    flush=True,
+                )
+        time.sleep(PD_SSD_SETTLE_SECONDS)
+        after_pressure = evidence.wait_for_write(before_pressure, timeout=PD_SSD_WRITE_TIMEOUT_SECONDS)
+        before_pool = snapshot_metrics(runner)
+        outputs = runner.generate_greedy([prefix], max_tokens=SECRET_ACC_MAX_TOKENS)
+        after_pool = snapshot_metrics(runner)
+        hits = assert_hit_tokens_at_least(
+            before_pool,
+            after_pool,
+            minimum=expected_hit_token_count(len(prefix), PD_BLOCK_SIZE, PD_LCM_BLOCK_SIZE),
+            tag=f"{case_name} tier3-readback",
+        )
+        answer = extract_pool_answer(outputs[0][1])
+        assert answer == POOL_SECRET, (
+            f"[kv_pool_tier3] case={case_name} readback answer {answer!r} != {POOL_SECRET!r}"
+        )
+        after_readback = evidence.snapshot()
+        evidence.check_post_perf(
+            before_pressure=before_pressure,
+            after_pressure=after_pressure,
+            after_readback=after_readback,
+            tag=case_name,
+        )
+        print(
+            f"[kv_pool_tier3] case={case_name} tier3 PASS readback_hits={hits:.0f} answer={answer} "
+            f"pressure_prompts={len(pressure_prompts)}",
+            flush=True,
+        )
 
     case = PoolABCase(
         case_name=case_name,
@@ -345,11 +405,7 @@ def _run_pd_case(case_name: str) -> None:
         # Diagnostic order: start the no-pool control leg first so an engine
         # that cannot come up without the pool is isolated from pool failures.
         pool_first=False,
-        pressure_prompts=PD_SSD_PRESSURE_PROMPTS,
-        pressure_prompt_tokens=PD_SSD_PRESSURE_PROMPT_TOKENS,
-        pressure_settle_seconds=PD_SSD_SETTLE_SECONDS,
-        throughput_limit=TIER3_THROUGHPUT_LIMIT,
-        require_storage_tier_io=True,
+        after_perf=verify_tier3,
     )
     # The mooncake master inherits the SSD offload tuning from the driver.
     with patch.dict(os.environ, PD_MOONCAKE_OFFLOAD_ENVS):

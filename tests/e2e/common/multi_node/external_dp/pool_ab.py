@@ -267,6 +267,8 @@ class PoolABCase:
     # master must have completed an offload before R2 and served or promoted
     # SSD objects during R2/R3 (a mooncake pool with SSD offload).
     require_storage_tier_io: bool = False
+    # Optional post-perf hook, e.g. a case's tier-3 storage readback check.
+    after_perf: Callable[[Any], None] | None = None
 
 
 def _role_for(config: ExternalDPConfig, node_index: int) -> str:
@@ -996,6 +998,34 @@ class StorageTierEvidence:
                 f"cannot read the mooncake master metrics at {self._probe.metrics_url}: {exc}"
             ) from exc
 
+    def snapshot(self) -> dict[str, float]:
+        """Read the current master counters, mapping endpoint failures to an environment error."""
+        try:
+            return self._probe.snapshot()
+        except requests.RequestException as exc:
+            raise WatchObservationError(
+                f"cannot read the mooncake master metrics at {self._probe.metrics_url}: {exc}"
+            ) from exc
+
+    def wait_for_write(
+        self,
+        baseline: dict[str, float],
+        *,
+        timeout: float,
+        poll_seconds: float = 5.0,
+    ) -> dict[str, float]:
+        """Wait until this leg's offload write shows up in the master counters or directory."""
+        deadline = time.monotonic() + timeout
+        snapshot = self.snapshot()
+        while True:
+            written = _counter_growth(snapshot, baseline)
+            if written.get("offload_completed", 0.0) > 0 or written.get("offload_dir_bytes", 0.0) > 0:
+                return snapshot
+            if time.monotonic() >= deadline:
+                return snapshot
+            time.sleep(poll_seconds)
+            snapshot = self.snapshot()
+
     def report(self, *, tag: str) -> None:
         """Print every window whose end has been marked, so a failed round still leaves its trace."""
         snapshots = {"baseline": self._probe.baseline, **self.marks}
@@ -1031,19 +1061,79 @@ class StorageTierEvidence:
             )
         written = _counter_growth(self.marks["before_r2"], self._probe.baseline)
         read = _counter_growth(self.marks["after_r3"], self.marks["before_r2"])
+        self._check_storage_io(
+            written=written,
+            read=read,
+            tag=tag,
+            write_phase="before R2",
+            read_phase="R2/R3",
+        )
+
+    def check_post_perf(
+        self,
+        *,
+        before_pressure: dict[str, float],
+        after_pressure: dict[str, float],
+        after_readback: dict[str, float],
+        tag: str,
+    ) -> None:
+        """Gate a post-perf mooncake tier-3 run on its pressure-write and readback windows."""
+        self.report_post_perf(
+            before_pressure=before_pressure,
+            after_pressure=after_pressure,
+            after_readback=after_readback,
+            tag=tag,
+        )
+        self._check_storage_io(
+            written=_counter_growth(after_pressure, before_pressure),
+            read=_counter_growth(after_readback, after_pressure),
+            tag=tag,
+            write_phase="before the tier-3 readback",
+            read_phase="the tier-3 readback",
+        )
+
+    def report_post_perf(
+        self,
+        *,
+        before_pressure: dict[str, float],
+        after_pressure: dict[str, float],
+        after_readback: dict[str, float],
+        tag: str,
+    ) -> None:
+        """Print the post-perf pressure and readback windows before gating them."""
+        print(
+            f"[kv_pool_ssd] {tag} pressure prompts: "
+            f"{self._window_text(before_pressure, after_pressure, 'pressure prompts')}",
+            flush=True,
+        )
+        print(
+            f"[kv_pool_ssd] {tag} tier-3 readback: "
+            f"{self._window_text(after_pressure, after_readback, 'tier-3 readback')}",
+            flush=True,
+        )
+
+    def _check_storage_io(
+        self,
+        *,
+        written: dict[str, float],
+        read: dict[str, float],
+        tag: str,
+        write_phase: str,
+        read_phase: str,
+    ) -> None:
         read_text = ", ".join(f"{key}={_growth_text(read.get(key))}" for key in STORAGE_TIER_READ_METRICS)
         if not any(key in read for key in STORAGE_TIER_READ_METRICS):
             raise WatchObservationError(
                 f"[{tag}] the mooncake master at {self._probe.metrics_url} exports none of "
-                f"{sorted(STORAGE_TIER_READ_METRICS)}, so the storage-tier read-back during R2/R3 "
+                f"{sorted(STORAGE_TIER_READ_METRICS)}, so the storage-tier read-back during {read_phase} "
                 "cannot be verified; upgrade Mooncake or give the master its metrics port"
             )
         if written.get("offload_completed", 0.0) <= 0 and written.get("offload_dir_bytes", 0.0) <= 0:
             raise WatchSetupError(
-                f"[{tag}] nothing reached the storage tier before R2 "
+                f"[{tag}] nothing reached the storage tier {write_phase} "
                 f"(offload_completed={_growth_text(written.get('offload_completed'))}, offload directory "
                 f"+{written.get('offload_dir_bytes', 0.0) / MIB:.1f} MiB): the pressure prompts did not cross "
-                "the eviction watermark and R2/R3 were served from DRAM. Resize the DRAM segment, the "
+                f"the eviction watermark and {read_phase} was served from DRAM. Resize the DRAM segment, the "
                 "pressure prompts or their count so that the working set crosses the watermark."
             )
         if not any(read[key] > 0 for key in STORAGE_TIER_READ_METRICS if key in read):
@@ -1054,8 +1144,8 @@ class StorageTierEvidence:
                 else f"{written.get('offload_dir_bytes', 0.0) / MIB:.1f} MiB landed in the offload directory"
             )
             raise WatchSetupError(
-                f"[{tag}] the master served no SSD object during R2/R3 ({read_text}) although {spill_text} "
-                f"before R2. Either the eviction never reached the shared prefix (add pressure prompts so "
+                f"[{tag}] the master served no SSD object during {read_phase} ({read_text}) although {spill_text} "
+                f"{write_phase}. Either the eviction never reached the shared prefix (add pressure prompts so "
                 f"that it does), or this Mooncake build does not count SSD reads in "
                 f"{sorted(STORAGE_TIER_READ_METRICS)}. Compare the offload volume with the shared prefix's "
                 "pool payload before trusting the hit count."
@@ -1198,6 +1288,19 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
                 case_name=case_name,
             )
 
+        def after_perf(runner: Any) -> None:
+            if case.after_perf is None:
+                return
+            previous_session = getattr(runner, "session_id_override", None)
+            if hasattr(runner, "session_id_override"):
+                # Keep post-perf pressure and readback on the same prefill rank.
+                runner.session_id_override = _session_id(prefix)
+            try:
+                case.after_perf(runner)
+            finally:
+                if hasattr(runner, "session_id_override"):
+                    runner.session_id_override = previous_session
+
         run_pool_ab(
             case_name=case.case_name,
             pool_first=case.pool_first,
@@ -1219,4 +1322,5 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
             # through the storage tier, which costs throughput without being a
             # pool defect (TIER3_THROUGHPUT_LIMIT in kv_pool_watch).
             throughput_ratio=AB_THROUGHPUT_LIMIT if case.throughput_limit is None else case.throughput_limit,
+            after_perf=after_perf if case.after_perf is not None else None,
         )
