@@ -1016,6 +1016,45 @@ def _mock_zero_kernel(monkeypatch, raw):
     monkeypatch.setattr("vllm.utils.torch_utils.is_pin_memory_available", lambda: False)
 
 
+@pytest.mark.parametrize("dtype,scale_dtype", [(torch.int8, torch.float16), (torch.float8_e4m3fn, torch.float32)])
+def test_hisparse_zero_expanded_indexer_preserves_slab_gaps(monkeypatch, dtype, scale_dtype):
+    from vllm_ascend.hisparse.binding import _bind_indexer_views
+
+    spec = AscendSFAIndexerCacheSpec(
+        block_size=256,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=dtype,
+        scale_dim=1,
+        scale_dtype=scale_dtype,
+        cache_sparse_li_c8=True,
+    )
+    # Two kernel pages per manager block, followed by three pages owned by other layers.
+    row = 128 + scale_dtype.itemsize
+    backing = torch.full((2, 5, 128, row), 165, dtype=torch.uint8)
+    caches = {"indexer": backing[:, :2].view(dtype).view(2, 1, 256, row)}
+    layer = SimpleNamespace()
+    context = {"indexer": layer}
+    _bind_indexer_views(caches, {"indexer": spec}, context)
+    layer.kv_cache = caches["indexer"]
+    group = AttentionGroup(AscendAttentionBackend, ["indexer"], spec, 0, kernel_block_stride=5)
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.device = torch.device("cpu")
+    runner.kernel_block_sizes = [128]
+    runner.kv_cache_config = SimpleNamespace(num_blocks=2, hisparse_host_num_blocks=8)
+    runner.compilation_config = SimpleNamespace(static_forward_context=context)
+    runner.attn_groups = [[group]]
+    runner.speculator = None
+    _mock_zero_kernel(monkeypatch, backing.flatten())
+    runner._init_kv_zero_meta()
+    expected = backing.clone()
+    expected[1, :2].zero_()
+    runner.kv_block_zeroer.zero_block_ids([1])
+    assert torch.equal(backing, expected)
+    assert layer.kv_cache is caches["indexer"]
+    assert group.kernel_block_stride == 5
+
+
 @pytest.mark.parametrize("pages", [1, 9])
 @pytest.mark.parametrize("shared", [False, True])
 def test_null_block_and_recycled_blocks(monkeypatch, pages, shared):

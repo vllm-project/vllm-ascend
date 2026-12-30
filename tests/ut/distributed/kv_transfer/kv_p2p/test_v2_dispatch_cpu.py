@@ -202,3 +202,29 @@ def test_push_retains_source_blocks_and_prefix_origin(chosen, range_load, num_ex
     meta = scope["build_connector_meta"](scheduler, output).push_send_requests["p"]
     assert meta.local_block_ids == ((2, 3, 4), (8, 9, 10))
     assert meta.num_external_tokens == num_external_tokens
+
+
+@pytest.mark.parametrize("is_producer", [False, True])
+def test_push_requires_full_blocks_only_for_producer(is_producer):
+    classes = facade()
+    push = object.__new__(classes["MooncakePushConnector"])
+    push.connector_scheduler = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(is_kv_producer=is_producer),
+        update_state_after_alloc=Mock(),
+    )
+    assert push.requires_full_blocks_on_update_after_alloc is is_producer
+    push.is_producer = is_producer
+    assert push.requires_full_blocks_on_update_after_alloc is is_producer
+
+    offload = Mock(requires_full_blocks_on_update_after_alloc=False)
+    multi = AscendMultiConnector.__new__(AscendMultiConnector)
+    multi._connectors = [offload, push]
+    multi._range_load = False
+    multi._requests_to_connector = {"req": 0}
+    request = SimpleNamespace(request_id="req")
+    blocks = SimpleNamespace(get_block_ids=lambda: ([1, 2],))
+
+    multi.update_state_after_alloc(request, blocks, 64)
+    offload.update_state_after_alloc.assert_called_once_with(request, blocks, 64)
+    expected_push_tokens = 64 if is_producer else 0
+    push.connector_scheduler.update_state_after_alloc.assert_called_once_with(request, blocks, expected_push_tokens)
