@@ -12,6 +12,7 @@ runs only where a real NPU is available.
 """
 
 import contextlib
+from copy import deepcopy
 from types import SimpleNamespace
 
 import numpy as np
@@ -140,6 +141,25 @@ def _expected_bucket(num_rows):
     return next((size for size in SIZES if size >= num_rows), None)
 
 
+def _assert_outputs_match_eager(outputs, hidden, pre_mix, positions, input_ids, expected_rows):
+    out_hidden, out_pre_mix, out_early_aux = outputs
+    torch.testing.assert_close(out_early_aux, hidden.mean(dim=1))
+    scaled_hidden = hidden * 1.5
+    scaled_pre_mix = pre_mix + 1.0
+    if expected_rows is None:
+        rows = torch.arange(hidden.shape[0], dtype=torch.int64, device=hidden.device)
+    else:
+        rows = torch.tensor(expected_rows, dtype=torch.int64, device=hidden.device)
+    reference_hidden = torch.zeros_like(scaled_hidden)
+    reference_pre_mix = torch.zeros_like(scaled_pre_mix)
+    reference_hidden[rows], reference_pre_mix[rows] = _run_layers(
+        scaled_hidden[rows], scaled_pre_mix[rows], positions[rows], input_ids[rows]
+    )
+    positions_f = positions.to(scaled_hidden.dtype).view(-1, 1, 1)
+    torch.testing.assert_close(out_hidden, reference_hidden * 0.5 + positions_f)
+    torch.testing.assert_close(out_pre_mix, reference_pre_mix * 3.0)
+
+
 class _MetadataRecorder:
     """Minimal attention backend that records the metadata width contract."""
 
@@ -248,6 +268,12 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
                 torch.zeros(batch.num_reqs, dtype=torch.int32, device=device),
             )
 
+        original_compilation = (
+            deepcopy(compilation.cudagraph_capture_sizes),
+            compilation.max_cudagraph_capture_size,
+            deepcopy(compilation.prefill_cudagraph_capture_token_sizes),
+        )
+
         # Keep manager filtering, config isolation and shared-buffer assertions
         # local to the real adapter; these managers are not captured.
         filtered = acl_mod.DecoderReplayAclGraphManager(
@@ -255,14 +281,18 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
         )
         assert filtered.sizes == SIZES
         assert filtered.vllm_config.compilation_config is not compilation
-        assert OVERSIZE not in (compilation.cudagraph_capture_sizes or ())
-        assert compilation.max_cudagraph_capture_size != OVERSIZE
         no_valid = acl_mod.DecoderReplayAclGraphManager(config, device, layers, [OVERSIZE], ids_dtype=torch.int32)
         assert no_valid.sizes == []
         assert no_valid.buffers == {}
 
         manager = acl_mod.DecoderReplayAclGraphManager(config, device, layers, SIZES, ids_dtype=torch.int32)
         assert manager.sizes == SIZES
+        assert manager.vllm_config.compilation_config is not compilation
+        assert (
+            compilation.cudagraph_capture_sizes,
+            compilation.max_cudagraph_capture_size,
+            compilation.prefill_cudagraph_capture_token_sizes,
+        ) == original_compilation
         for bucket in SIZES:
             buffers = manager.buffers[bucket]
             for name in BUFFER_NAMES:
@@ -385,26 +415,9 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
             assert run_calls == []
 
             hidden, pre_mix, positions, input_ids, outputs = run_outer(step)
-            torch.testing.assert_close(outputs[2], hidden.mean(dim=1))
-            if expected_bucket is None:
-                assert run_calls == []
-                expected_hidden, expected_pre_mix = _run_layers(hidden * 1.5, pre_mix + 1.0, positions, input_ids)
-                positions_f = positions.to(torch.float32).view(-1, 1, 1)
-                torch.testing.assert_close(outputs[0], expected_hidden * 0.5 + positions_f)
-                torch.testing.assert_close(outputs[1], expected_pre_mix * 3.0)
-            else:
-                assert run_calls == [expected_bucket]
-                rows = torch.tensor(expected_rows, dtype=torch.int64, device=device)
-                kept_hidden, kept_pre_mix = _run_layers(
-                    hidden[rows] * 1.5, pre_mix[rows] + 1.0, positions[rows], input_ids[rows]
-                )
-                trimmed_hidden = torch.zeros_like(hidden)
-                trimmed_pre_mix = torch.zeros_like(pre_mix)
-                trimmed_hidden[rows] = kept_hidden
-                trimmed_pre_mix[rows] = kept_pre_mix
-                positions_f = positions.to(torch.float32).view(-1, 1, 1)
-                torch.testing.assert_close(outputs[0], trimmed_hidden * 0.5 + positions_f)
-                torch.testing.assert_close(outputs[1], trimmed_pre_mix * 3.0)
+            assert run_calls == ([] if expected_bucket is None else [expected_bucket])
+            reference_rows = None if expected_bucket is None else expected_rows
+            _assert_outputs_match_eager(outputs, hidden, pre_mix, positions, input_ids, reference_rows)
 
             if expected_bucket is not None:
                 buffers = manager.buffers[expected_bucket]
@@ -424,11 +437,7 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
         assert len(recorder.calls) == metadata_before
         hidden, pre_mix, positions, input_ids, outputs = run_outer(step)
         assert run_calls == []
-        expected_hidden, expected_pre_mix = _run_layers(hidden * 1.5, pre_mix + 1.0, positions, input_ids)
-        positions_f = positions.to(torch.float32).view(-1, 1, 1)
-        torch.testing.assert_close(outputs[0], expected_hidden * 0.5 + positions_f)
-        torch.testing.assert_close(outputs[1], expected_pre_mix * 3.0)
-        torch.testing.assert_close(outputs[2], hidden.mean(dim=1))
+        _assert_outputs_match_eager(outputs, hidden, pre_mix, positions, input_ids, None)
 
         assert state.replay_stats["break_hit"] == 5
         assert state.replay_stats["fallback"] == 1
