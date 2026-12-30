@@ -70,13 +70,12 @@ domains:
       - "vllm_ascend/patch/**"
   - name: model-execution
     description: inheritance surfaces over upstream vLLM (worker, the V2 model
-      runner, the 310P stack, attention, compilation, and model implementations)
+      runner, the 310P stack, attention, compilation)
     paths:
       - "vllm_ascend/worker/**"
       - "vllm_ascend/_310p/**"
       - "vllm_ascend/attention/**"
       - "vllm_ascend/compilation/**"
-      - "vllm_ascend/models/**"
   - name: rl
     description: RL rollout lifecycle, weight transfer and reload, sleep and wake-up,
       batch invariance, training consistency, routing and sampling replay

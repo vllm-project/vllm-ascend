@@ -86,10 +86,6 @@ IDs (`L1#slug`) so agent findings can cite them.
   be merged into vLLM. The decision to propose a general optimization upstream is left to
   maintainers; do not require an upstream PR or TODO solely because a local optimization could
   live upstream.
-- `L1#no-model-branch` [Default: SHOULD-FIX]: Model-specific branches or classes must not leak
-  into shared paths. Abstract it; if a temporary exception is unavoidable, track it with a TODO
-  under `L1#workaround-sunset`. Applies to shared builders, model forward, and shared ops.
-
 ## PR hygiene
 
 - `L1#release-note` [Default: SHOULD-FIX]: User-facing changes ship a release note fragment in
@@ -139,6 +135,7 @@ them; future reviews use the current rule that covers the same concern.
 | `L1#simplify-conditions` | `L1#comment-why` |
 | `L1#upstream-pr` | `L1#reuse-upstream` |
 | `L1#no-silent-none` | `general#runtime-crash`, `general#contract-break`, `general#logic-boundary`, `general#silent-corruption` |
+| `L1#no-model-branch` | Removed; model implementations are model-specific, not shared paths |
 | `L1#no-new-env-vars` | `L2-external-interface#no-new-env-vars` for new definitions and `L1#env-var-source` for reads |
 | `L1#no-raw-dict-config` | `L2-external-interface#no-raw-dict-config` |
 | `L1#perf-measured` | Removed; performance claims are checked by `general#claim-mismatch` and missing measurements are coverage gaps |
