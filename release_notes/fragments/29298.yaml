@@ -1,8 +1,0 @@
-pr: 29298
-entries:
-  - category: bugfix
-    text: >-
-      Fixed layerwise MoE weight updates stalling with all-to-all dispatch:
-      completed layers no longer keep their incoming weights buffered waiting
-      for the inference-generated expert map. Multistream shared-expert
-      overlap validation now runs only after all reloaded weights are restored.
