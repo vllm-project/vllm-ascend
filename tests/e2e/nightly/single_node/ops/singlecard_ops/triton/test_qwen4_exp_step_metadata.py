@@ -21,19 +21,45 @@ def test_qsa_step_metadata(ratio, circular, padded_width):
     starts = torch.tensor([0, padded_width] if padded_width else [0, 2, 2, 6], dtype=torch.int32)
     expected = _build_step("cpu", _build_qsa_metadata_torch, starts, ratio, circular, padded_width)
     actual = _build_step("npu", qsa.qsa_indexer.build_qsa_metadata, starts, ratio, circular, padded_width)
-    for tensor, reference in zip(actual, expected):
+    for tensor, reference in zip(actual, expected, strict=True):
         torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
 
 
-def _build_step(device, builder, starts, ratio, circular, padded_width=0):
+@pytest.mark.parametrize("rows", [128, 129, 1024, 1025])
+@pytest.mark.parametrize("strided", [None, "query_start_loc", "seq_lens", "slot_mapping"])
+def test_qsa_token_tiles_and_strides(monkeypatch, rows, strided):
+    # The first token of the last tile is live, including the one-row tails.
+    starts = torch.tensor([0, 2, 2, rows], dtype=torch.int32)
+    expected = _build_step("cpu", _build_qsa_metadata_torch, starts, 4, 0, pad=0)
+    monkeypatch.setattr(qsa.qsa_indexer, "_build_qsa_metadata_torch", lambda *a, **kw: pytest.fail("Torch fallback"))
+    actual = _build_step("npu", qsa.qsa_indexer.build_qsa_metadata, starts, 4, 0, pad=0, strided=strided)
+    for tensor, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("work_rows", [256, 257, 2048, 2049])
+def test_explicit_qsa_work_buffer(work_rows):
+    # External callers can still request work. Leave one inactive row to check padding.
+    starts = torch.tensor([0, 2, 2, 2 + 4 * (work_rows - 2)], dtype=torch.int32)
+    expected = _build_step("cpu", _build_qsa_metadata_torch, starts, 4, 0, work_rows=work_rows)
+    actual = _build_step("npu", qsa.qsa_indexer.build_qsa_metadata, starts, 4, 0, work_rows=work_rows)
+    for tensor, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+
+
+def _build_step(device, builder, starts, ratio, circular, padded_width=0, *, pad=2, strided=None, work_rows=0):
     # FULL graph padding appends a dummy request to the device offsets only.
     device_starts = torch.cat((starts, starts[-1:] + padded_width)) if padded_width else starts
-    seq_lens = [16, 0] if padded_width else [128, 9, 512]
+    seq_lens = [16, 0] if padded_width else [128, 9, max(512, int(starts[-1]) + 4)]
     owners = torch.repeat_interleave(torch.arange(starts.numel() - 1, dtype=torch.int32), starts.diff().long())
-    owners = torch.nn.functional.pad(owners, (0, padded_width or 2))
+    owners = torch.nn.functional.pad(owners, (0, padded_width or pad))
     rows = owners.numel()
     slots = torch.arange(1, rows + 1, dtype=torch.int64)
-    slots[int(starts[-1]) - 1 :] = -1
+    if pad:
+        slots[int(starts[-1]) - 1 :] = -1
+    columns = max(2, (max(seq_lens) + 511) // 512)
+    table = torch.arange(1, 1 + len(seq_lens) * columns, dtype=torch.int32).view(len(seq_lens), columns)
+    table[1].zero_()
 
     common = SimpleNamespace(
         num_actual_tokens=rows,
@@ -41,40 +67,26 @@ def _build_step(device, builder, starts, ratio, circular, padded_width=0):
         query_start_loc=device_starts.to(device),
         seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device=device),
         slot_mapping=slots.to(device),
-        block_table_tensor=torch.tensor([[1, 2], [0, 0], [3, 4]][: len(seq_lens)], dtype=torch.int32, device=device),
+        block_table_tensor=table.to(device),
         _token_to_req_indices_cache=None,
-        token_to_req_indices=lambda _: owners,
+        token_to_req_indices=lambda _: owners.to(device),
     )
+    if strided is not None:
+        vector = getattr(common, strided)
+        view = torch.stack((vector, torch.full_like(vector, -1)), dim=1)[:, 0]
+        assert view.stride(0) == 2
+        setattr(common, strided, view)
     buffers = [torch.empty(rows, dtype=t, device=device) for t in (torch.int32, torch.int64, torch.int32, torch.int64)]
-    work = torch.empty((8, 2), dtype=torch.int32, device=device)
-    return (
-        *builder(
-            common,
-            *buffers,
-            storage_block_size=128,
-            compress_ratio=ratio,
-            circular_buffer_size=circular,
-            k_work_metadata_buffer=work,
-        ),
-        work,
+    work = torch.full((work_rows, 2), -2, dtype=torch.int32, device=device) if work_rows else None
+    outputs = builder(
+        common,
+        *buffers,
+        storage_block_size=128,
+        compress_ratio=ratio,
+        circular_buffer_size=circular,
+        k_work_metadata_buffer=work,
     )
-
-
-def test_qsa_work_lists_on_independent_streams():
-    streams = [torch.npu.Stream(), torch.npu.Stream()]
-    boundaries = [torch.tensor(v, dtype=torch.int32) for v in ([0, 2, 2, 6], [0, 0, 5, 6])]
-    expected = [_build_step("cpu", _build_qsa_metadata_torch, starts, 4, 0)[-1] for starts in boundaries]
-    assert not torch.equal(expected[0], expected[1])
-    outputs = []
-    for _ in range(4):
-        for i, stream in enumerate(streams):
-            with torch.npu.stream(stream):
-                work = _build_step("npu", qsa_metadata.build_qsa_metadata_ascend, boundaries[i], 4, 0)[-1]
-                outputs.append((work, expected[i]))
-    for stream in streams:
-        stream.synchronize()
-    for work, reference in outputs:
-        torch.testing.assert_close(work.cpu(), reference, rtol=0, atol=0)
+    return (*outputs, work) if work is not None else outputs
 
 
 def test_ple_pcp_segments_share_request_history():

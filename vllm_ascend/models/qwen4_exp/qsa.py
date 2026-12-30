@@ -2182,6 +2182,12 @@ upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 # Scope the Triton path to the active model's attention preparation.
 def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *buffers, **kwargs):
     common = common_attn_metadata
+    # Older vLLM builds still pass an empty view for the compressed cache.
+    # Both upstream builders enable work generation for any non-None buffer.
+    work = kwargs.get("k_work_metadata_buffer")
+    if work is None or work.shape[0] == 0:
+        kwargs.pop("k_work_metadata_buffer", None)
+        kwargs.pop("request_capacity", None)
     _, use_triton_indexer = _qsa_metadata_options.get()
     if (
         use_triton_indexer
@@ -2202,11 +2208,11 @@ def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *
             metadata[0][live:].zero_()
             metadata[1][live:].fill_(-1)
         return metadata
-    # Keep the HiSparse guard and its Torch fallback together. Other batches
-    # may use the native builder with positional or named output buffers.
+    # Keep the upstream contract for callers explicitly requesting a work list.
     owners = buffers[0] if buffers else kwargs.get("token_to_req_buffer")
     if (
         not use_triton_indexer
+        and "k_work_metadata_buffer" not in kwargs
         and owners is not None
         and owners.device.type == "npu"
         and qsa_metadata.HAS_TRITON
@@ -2219,13 +2225,32 @@ def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *
 qsa_indexer.build_qsa_metadata = _build_qsa_indexer_metadata
 
 
-class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
+class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
+    # Like the main QSA builder, rebuild draft metadata through the Ascend dispatcher.
+    supports_draft_decode_metadata_update = False
+
+    @property
+    def _build_k_work(self) -> bool:
+        # AscendQSAIndexer._update_and_compress uses raw coordinates and compressed slots.
+        return False
+
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        # vLLM 0.35 derives work sizes directly from the compression ratio.
+        if self.k_work_metadata_buffer.shape[0]:
+            self.k_work_metadata_buffer = self.k_work_metadata_buffer.new_empty((0, 2))
+
+
+QSAIndexerBackend.get_builder_cls = staticmethod(lambda: AscendQSAStateMetadataBuilder)  # type: ignore[method-assign]
+
+
+class AscendPCPQSAIndexerMetadataBuilder(AscendQSAStateMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         local_config = copy(vllm_config)
         local_config.scheduler_config = copy(vllm_config.scheduler_config)
         local_config.scheduler_config.max_num_seqs *= 2
         super().__init__(kv_cache_spec, layer_names, local_config, device)
-        self.write_builder = QSAIndexerMetadataBuilder(kv_cache_spec, layer_names, vllm_config, device)
+        self.write_builder = AscendQSAStateMetadataBuilder(kv_cache_spec, layer_names, vllm_config, device)
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         use_dcp, context, full_pcp_graph = _qsa_cp_layout(self.vllm_config, common_attn_metadata)

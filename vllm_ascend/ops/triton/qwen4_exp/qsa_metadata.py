@@ -27,6 +27,9 @@ def _build_qsa_token_metadata_kernel(
     logical_positions_ptr,
     visible_blocks_ptr,
     slot_mapping_ptr,
+    query_stride: tl.constexpr,
+    seq_stride: tl.constexpr,
+    common_slot_stride: tl.constexpr,
     block_table_stride_0: tl.constexpr,
     block_table_stride_1: tl.constexpr,
     num_reqs,
@@ -43,7 +46,7 @@ def _build_qsa_token_metadata_kernel(
     pid = tl.program_id(0)
     token_idx = pid * TOKEN_BLOCK_SIZE + tl.arange(0, TOKEN_BLOCK_SIZE)
     store_mask = token_idx < num_tokens
-    mapped = (token_idx < num_mapped_tokens) & (num_mapped_tokens > 0)
+    mapped = store_mask & (token_idx < num_mapped_tokens)
     # Find the request that owns each token by searching the sorted query boundaries.
     search_token_idx = tl.minimum(token_idx, tl.maximum(num_mapped_tokens - 1, 0))
     request_idx = tl.zeros((TOKEN_BLOCK_SIZE,), tl.int32)
@@ -51,16 +54,17 @@ def _build_qsa_token_metadata_kernel(
         candidate = request_idx + (1 << (num_search_steps - step - 1))
         valid_candidate = candidate < num_reqs
         candidate_start = tl.load(
-            query_start_loc_ptr + candidate,
+            query_start_loc_ptr + candidate * query_stride,
             mask=valid_candidate,
             other=num_mapped_tokens + 1,
         )
         advance = valid_candidate & (candidate_start <= search_token_idx)
         request_idx = tl.where(advance, candidate, request_idx)
 
-    query_start = tl.load(query_start_loc_ptr + request_idx, mask=mapped, other=0).to(tl.int64)
-    query_end = tl.load(query_start_loc_ptr + request_idx + 1, mask=mapped, other=0).to(tl.int64)
-    seq_len = tl.load(seq_lens_ptr + request_idx, mask=mapped, other=0).to(tl.int64)
+    query_ptr = query_start_loc_ptr + request_idx * query_stride
+    query_start = tl.load(query_ptr, mask=mapped, other=0).to(tl.int64)
+    query_end = tl.load(query_ptr + query_stride, mask=mapped, other=0).to(tl.int64)
+    seq_len = tl.load(seq_lens_ptr + request_idx * seq_stride, mask=mapped, other=0).to(tl.int64)
     logical_position = seq_len - (query_end - query_start) + token_idx.to(tl.int64) - query_start
     logical_position = tl.where(mapped, logical_position, -1)
 
@@ -117,7 +121,7 @@ def _build_qsa_token_metadata_kernel(
             other=-1,
         ).to(tl.int64)
         valid &= physical_block >= 0
-        common_slot = tl.load(common_slot_mapping_ptr + token_idx, mask=mapped, other=-1)
+        common_slot = tl.load(common_slot_mapping_ptr + token_idx * common_slot_stride, mask=mapped, other=-1)
         valid &= common_slot >= 0
         slot = physical_block * storage_block_size + (compressed_position % storage_block_size)
         tl.store(
@@ -125,73 +129,6 @@ def _build_qsa_token_metadata_kernel(
             tl.where(valid, slot, pad_slot),
             mask=store_mask,
         )
-
-
-@triton.jit(do_not_specialize=["num_reqs"])
-def _build_qsa_k_start_loc_kernel(
-    query_start_loc_ptr,
-    seq_lens_ptr,
-    k_start_loc_ptr,
-    num_reqs,
-    compress_ratio: tl.constexpr,
-    REQUEST_SCAN_SIZE: tl.constexpr,
-):
-    requests = tl.arange(0, REQUEST_SCAN_SIZE)
-    valid = requests < num_reqs
-    q_start = tl.load(query_start_loc_ptr + requests, mask=valid, other=0).to(tl.int32)
-    q_end = tl.load(query_start_loc_ptr + requests + 1, mask=valid, other=0).to(tl.int32)
-    seq_len = tl.load(seq_lens_ptr + requests, mask=valid, other=0).to(tl.int32)
-    q_len = q_end - q_start
-    # FULL graph padding can have q_len > seq_len. Rewrite floor(s/r) - floor((s-q)/r)
-    # so Triton's truncating division only sees a nonnegative numerator.
-    tail = seq_len % compress_ratio
-    num_groups = (q_len + compress_ratio - 1 - tail) // compress_ratio
-    work_counts = tl.where(valid & (q_len > 0), tl.maximum(num_groups, 1), 0)
-    work_ends = tl.cumsum(work_counts, axis=0)
-    tl.store(k_start_loc_ptr, 0)
-    tl.store(k_start_loc_ptr + 1 + requests, work_ends, mask=valid)
-
-
-@triton.jit(do_not_specialize=["num_reqs", "max_num_work", "work_search_steps"])
-def _build_qsa_k_work_metadata_kernel(
-    k_start_loc_ptr,
-    k_work_metadata_ptr,
-    num_reqs,
-    max_num_work,
-    work_search_steps,
-    WORK_BLOCK_SIZE: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    work = pid * WORK_BLOCK_SIZE + tl.arange(0, WORK_BLOCK_SIZE)
-    in_bounds = work < max_num_work
-    total_work = tl.load(k_start_loc_ptr + num_reqs)
-    active = in_bounds & (work < total_work)
-    request = tl.zeros((WORK_BLOCK_SIZE,), dtype=tl.int32)
-    # Binary search on k_start_loc in GM/UB via tl.load (avoids tl.gather miscompilation on Triton-Ascend).
-    for step_idx in tl.range(0, work_search_steps):
-        step = 1 << (work_search_steps - step_idx - 1)
-        candidate = request + step
-        valid_candidate = candidate < num_reqs
-        candidate_start = tl.load(
-            k_start_loc_ptr + candidate,
-            mask=valid_candidate,
-            other=total_work + 1,
-        )
-        advance = active & valid_candidate & (candidate_start <= work)
-        request = tl.where(advance, candidate, request)
-
-    owner_start = tl.load(k_start_loc_ptr + request, mask=active, other=0)
-    work_in_request = work - owner_start
-    tl.store(
-        k_work_metadata_ptr + work * 2,
-        tl.where(active, request, -1),
-        mask=in_bounds,
-    )
-    tl.store(
-        k_work_metadata_ptr + work * 2 + 1,
-        tl.where(active, work_in_request, -1),
-        mask=in_bounds,
-    )
 
 
 def build_qsa_metadata_ascend(
@@ -204,11 +141,8 @@ def build_qsa_metadata_ascend(
     storage_block_size: int,
     compress_ratio: int,
     circular_buffer_size: int = 0,
-    k_work_metadata_buffer: torch.Tensor | None = None,
-    request_capacity: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build QSA indexer metadata on Ascend AIV without AICPU SearchSorted/MaskedFill."""
-    device = token_to_req_buffer.device
     num_tokens = common_attn_metadata.num_actual_tokens
     num_mapped_tokens = int(common_attn_metadata.query_start_loc_cpu[-1])
     token_to_req = token_to_req_buffer[:num_tokens]
@@ -221,6 +155,7 @@ def build_qsa_metadata_ascend(
 
     if num_tokens > 0:
         block_table = common_attn_metadata.block_table_tensor
+        # Heuristic for keeping small decode batches parallel while bounding the prefill grid.
         token_block_size = 4 if num_tokens <= 128 else (16 if num_tokens <= 1024 else 128)
         _build_qsa_token_metadata_kernel[(cdiv(num_tokens, token_block_size),)](
             common_attn_metadata.query_start_loc,
@@ -231,6 +166,9 @@ def build_qsa_metadata_ascend(
             logical_positions,
             visible_blocks,
             slot_mapping,
+            common_attn_metadata.query_start_loc.stride(0),
+            common_attn_metadata.seq_lens.stride(0),
+            common_attn_metadata.slot_mapping.stride(0),
             block_table.stride(0),
             block_table.stride(1),
             num_reqs=num_reqs,
@@ -250,32 +188,6 @@ def build_qsa_metadata_ascend(
 
     if circular_buffer_size == 0 and compress_ratio == 1:
         slot_mapping = common_attn_metadata.slot_mapping[:num_tokens]
-
-    if k_work_metadata_buffer is not None and k_work_metadata_buffer.shape[0] > 0:
-        cap = max(request_capacity or num_reqs, num_reqs)
-        request_scan_size = max(16, triton.next_power_of_2(cap))
-        # The two kernels share these offsets only within this stream and invocation.
-        k_start_loc = torch.empty(num_reqs + 1, dtype=torch.int32, device=device)
-        _build_qsa_k_start_loc_kernel[(1,)](
-            common_attn_metadata.query_start_loc,
-            common_attn_metadata.seq_lens,
-            k_start_loc,
-            num_reqs,
-            compress_ratio=compress_ratio,
-            REQUEST_SCAN_SIZE=request_scan_size,
-            num_warps=1,
-        )
-        max_num_work = k_work_metadata_buffer.shape[0]
-        work_block_size = 8 if max_num_work <= 256 else (32 if max_num_work <= 2048 else 256)
-        _build_qsa_k_work_metadata_kernel[(cdiv(max_num_work, work_block_size),)](
-            k_start_loc,
-            k_work_metadata_buffer,
-            num_reqs,
-            max_num_work,
-            num_search_steps,
-            WORK_BLOCK_SIZE=work_block_size,
-            num_warps=1,
-        )
 
     return token_to_req, logical_positions, visible_blocks, slot_mapping
 

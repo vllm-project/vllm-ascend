@@ -29,6 +29,8 @@ def test_indexer_metadata_respects_hisparse_scope_and_device_support(monkeypatch
         assert build(common, owners) is None
     assert build(common, token_to_req_buffer=owners) is owners
     assert build(common, owners) is owners
+    assert build(common, owners, k_work_metadata_buffer=torch.empty(0, 2), request_capacity=16) is owners
+    assert build(common, owners, k_work_metadata_buffer=torch.empty(8, 2)) is None
     assert build(common, torch.empty(4)) is None
     empty = SimpleNamespace(num_actual_tokens=0, num_reqs=0, query_start_loc=torch.tensor([0]))
     assert build(empty, owners) is None
@@ -36,16 +38,48 @@ def test_indexer_metadata_respects_hisparse_scope_and_device_support(monkeypatch
     assert build(common, owners) is None
 
 
-def test_qsa_launch_keeps_live_boundary_and_private_work_offsets(monkeypatch):
+def test_compressed_indexer_skips_work_and_keeps_visible_blocks(monkeypatch):
+    spec = qsa.MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, tokens_per_state=4)
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=8),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        speculative_config=None,
+    )
+    device = torch.device("cpu")
+    builder_cls = qsa.QSAIndexerBackend.get_builder_cls()
+    assert builder_cls is qsa.AscendQSACompressedKeyBackend.get_builder_cls()
+    assert not builder_cls.supports_draft_decode_metadata_update
+    builder = builder_cls(spec, ["compressed"], config, device)
+    pcp = qsa.AscendPCPQSAIndexerMetadataBuilder(spec, ["compressed"], config, device)
+    for instance in (builder, pcp, pcp.write_builder):
+        assert instance.k_work_metadata_buffer.shape == (0, 2)
+
+    starts = torch.tensor([0, 8], dtype=torch.int32)
+    common = SimpleNamespace(
+        num_reqs=1,
+        num_actual_tokens=8,
+        max_query_len=8,
+        max_seq_len=8,
+        seq_lens=starts[1:],
+        query_start_loc=starts,
+        query_start_loc_cpu=starts,
+        slot_mapping=torch.arange(8),
+        block_table_tensor=torch.tensor([[1]], dtype=torch.int32),
+        token_to_req_indices=lambda buffer: buffer.zero_(),
+    )
+    monkeypatch.setattr(qsa.qsa_indexer, "split_decodes_and_prefills", lambda *a, **kw: (0, 1, 0, 8))
+    metadata = builder.build(0, common)
+    assert metadata.k_work_metadata.shape == (0, 2)
+    assert metadata.visible_blocks.index_select(0, torch.tensor([1, 4, 7])).tolist() == [0, 1, 2]
+
+
+def test_qsa_launch_keeps_live_boundary(monkeypatch):
     class FakeKernel(Mock):
         def __getitem__(self, grid):
             return self
 
-    token, scan, work = FakeKernel(), FakeKernel(), FakeKernel()
+    token = FakeKernel()
     monkeypatch.setattr(qsa_metadata, "_build_qsa_token_metadata_kernel", token)
-    monkeypatch.setattr(qsa_metadata, "_build_qsa_k_start_loc_kernel", scan)
-    monkeypatch.setattr(qsa_metadata, "_build_qsa_k_work_metadata_kernel", work)
-    monkeypatch.setattr(qsa_metadata, "triton", SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()))
 
     # The second request exists only in the padded device layout.
     common = SimpleNamespace(
@@ -57,24 +91,13 @@ def test_qsa_launch_keeps_live_boundary_and_private_work_offsets(monkeypatch):
         block_table_tensor=torch.tensor([[1], [0]], dtype=torch.int32),
         _token_to_req_indices_cache=None,
     )
-    offsets = []
-    for _ in range(2):
-        buffers = [torch.empty(16, dtype=t) for t in (torch.int32, torch.int64, torch.int32, torch.int64)]
-        outputs = qsa_metadata.build_qsa_metadata_ascend(
-            common,
-            *buffers,
-            storage_block_size=128,
-            compress_ratio=4,
-            k_work_metadata_buffer=torch.empty((4, 2), dtype=torch.int32),
-        )
-        assert all(t.shape == (10,) for t in outputs)
-        assert token.call_args.kwargs["num_mapped_tokens"] == 5
-        assert token.call_args.kwargs["num_tokens"] == 10
-        assert token.call_args.kwargs["num_reqs"] == 2
-        prefix = scan.call_args.args[2]
-        assert prefix.shape == (3,) and work.call_args.args[0] is prefix
-        offsets.append(prefix)
-    assert offsets[0].data_ptr() != offsets[1].data_ptr()
+    buffers = [torch.empty(16, dtype=t) for t in (torch.int32, torch.int64, torch.int32, torch.int64)]
+    outputs = qsa_metadata.build_qsa_metadata_ascend(common, *buffers, storage_block_size=128, compress_ratio=4)
+    assert all(t.shape == (10,) for t in outputs)
+    token.assert_called_once()
+    assert token.call_args.kwargs["num_mapped_tokens"] == 5
+    assert token.call_args.kwargs["num_tokens"] == 10
+    assert token.call_args.kwargs["num_reqs"] == 2
 
 
 @pytest.mark.parametrize("is_dummy,has_triton", [(False, False), (True, True)])
