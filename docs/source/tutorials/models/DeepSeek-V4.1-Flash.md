@@ -3760,9 +3760,10 @@ For common environment, installation, and parameter issues, refer to the
 - In the A2 **non-pooled** PD example, both Prefill and Decode use automatic
   KV sizing controlled by `--gpu-memory-utilization` (`0.96`); the measured
   capacities are about 1.03x (Prefill) and 1.06x (Decode) of a 1M-token request.
-  The A2 **Memcache KV Cache Pool** example uses explicit KV budgets
-  (`4,900,000,000` on Prefill and `4,600,000,000` on Decode), disables prefix
-  caching on Decode, and does not use `--async-scheduling`.
+  The A2 **Memcache KV Cache Pool** example keeps the same automatic KV
+  sizing (`--gpu-memory-utilization` `0.96`; measured about 1.09x on Prefill
+  and 1.06x on Decode of a 1M-token request), enables prefix caching on
+  Decode, and does not use `--async-scheduling`.
 - A 1M-token request can request at most 984 output tokens; 1024 is rejected
   because the ten DSpark speculative tokens also count against
   `--max-model-len`.
