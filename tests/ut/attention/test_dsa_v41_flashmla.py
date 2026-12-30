@@ -205,6 +205,7 @@ def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, 
         ("auto", None, 2, 1, "kv_both", dsa_v41_cp.AscendDSAV41PCPImpl, 544, 320),
         ("auto", None, 2, 1, None, dsa_v41_cp.AscendDSAV41PCPImpl, 544, 320),
         ("auto", "FLASHMLA_MEGA_ATTN_DSV41", 1, 1, None, dsa_v41_flashmla.AscendDSAV41FlashMLAImpl, 528, 288),
+        ("auto", "FLASHINFER_MLA_SPARSE_DSV41", 1, 1, None, dsa_v41.AscendDSAV41Impl, 528, 288),
         ("bfloat16", None, 4, 1, None, dsa_v41_cp.AscendDSAV41PCPImpl, 1024, 1024),
         ("int8_swa_bf16", None, 4, 1, None, dsa_v41_cp.AscendDSAV41PCPImpl, 1024, 544),
     ],
@@ -297,9 +298,10 @@ def test_v41_attention_config_selects_backend_and_cache_layout(
         "ColumnParallelLinear",
         "RowParallelLinear",
         "RMSNorm",
-        "ComplexExpRotaryEmbedding",
     ):
         monkeypatch.setattr(model, name, lambda *a, **kw: torch.nn.Identity())
+    rotary = Mock(return_value=torch.nn.Identity())
+    monkeypatch.setattr(model, "ComplexExpRotaryEmbedding", rotary)
     monkeypatch.setattr(model, "get_tensor_model_parallel_world_size", lambda: dcp)
     monkeypatch.setattr(dsa, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(dsa_layer, "get_current_vllm_config", lambda: vllm_config)
@@ -345,12 +347,21 @@ def test_v41_attention_config_selects_backend_and_cache_layout(
     assert swa.spec.head_size * swa.spec.dtype.itemsize == swa_bytes
     long_spec = layer.long_kv_cache.spec
     assert long_spec.head_size * long_spec.dtype.itemsize == long_bytes
-    if backend is None:
+    assert rotary.call_args.kwargs["use_flashmla"] is (backend == "FLASHMLA_MEGA_ATTN_DSV41")
+    if backend == "FLASHINFER_MLA_SPARSE_DSV41":
+        from vllm_ascend.models.deepseek_v41.flashinfer.mla import FlashInferPackedCacheOps
+
+        assert isinstance(layer.packed_cache_ops, FlashInferPackedCacheOps)
+        assert swa.spec.cache_dtype_str == "a5_mxfp8_e8m0_scale"
+    else:
+        assert layer.packed_cache_ops is None
+    if backend != "FLASHMLA_MEGA_ATTN_DSV41":
         assert swa.get_attn_backend() is dsa_v41.DeepseekV41SWABackend
         assert layer.long_kv_cache.get_attn_backend() is dsa_v41.DeepseekV41AttentionBackend
     else:
         from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLALongBackend, FlashMLASWABackend
 
+        assert swa.spec.cache_dtype_str == "a5_mxfp8_e8m0_scale"
         assert swa.get_attn_backend() is FlashMLASWABackend
         assert layer.long_kv_cache.get_attn_backend() is FlashMLALongBackend
 
@@ -467,12 +478,38 @@ def test_flashmla_forward_uses_wo_layout_for_the_worker(monkeypatch, fused, num_
     assert impl._prefill.call_count == int(not fused and num_prefills)
 
 
+@pytest.mark.parametrize(
+    ("backend", "expected", "swa_bytes", "long_bytes", "scale_dtype"),
+    [
+        (None, cache_config.BF16_SCALE_KV, 544, 320, torch.bfloat16),
+        ("FLASHMLA_MEGA_ATTN_DSV41", cache_config.MX_1B_SCALE_KV, 528, 288, torch.uint8),
+        ("FLASHINFER_MLA_SPARSE_DSV41", cache_config.MX_1B_SCALE_KV, 528, 288, torch.uint8),
+    ],
+)
+def test_v41_packed_kv_format(monkeypatch, backend, expected, swa_bytes, long_bytes, scale_dtype):
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    config = SimpleNamespace(attention_config=AttentionConfig(backend=backend))
+    kv_format = cache_config.resolve_packed_kv_format(config)
+    assert kv_format is expected
+    assert kv_format.swa_bytes == swa_bytes
+    long = cache_config.make_mla_cache_spec(block_size=128, head_size=512, compress_ratio=2, kv_format=kv_format)
+    assert (long.head_size, long.scale_dtype) == (long_bytes, scale_dtype)
+    assert long.unpadded_page_size_bytes == 64 * long_bytes
+
+
 @pytest.mark.parametrize("ratio, rows", [(1, 128), (2, 64)])
 def test_flashmla_cache_specs_keep_storage_rows(monkeypatch, ratio, rows):
     monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
-    long = cache_config.make_mla_cache_spec(block_size=128, head_size=512, compress_ratio=ratio, use_flashmla=True)
+    long = cache_config.make_mla_cache_spec(
+        block_size=128, head_size=512, compress_ratio=ratio, kv_format=cache_config.MX_1B_SCALE_KV
+    )
     swa = cache_config.make_swa_cache_spec(
-        block_size=128, window_size=128, head_size=512, dtype=torch.bfloat16, cache_dtype="auto", use_flashmla=True
+        block_size=128,
+        window_size=128,
+        head_size=512,
+        dtype=torch.bfloat16,
+        cache_dtype="auto",
+        kv_format=cache_config.MX_1B_SCALE_KV,
     )
     assert (long.dtype, long.num_states, long.head_size, long.unpadded_page_size_bytes) == (
         torch.uint8,

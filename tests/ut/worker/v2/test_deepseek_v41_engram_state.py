@@ -9,10 +9,13 @@ import numpy as np
 import pytest
 import torch
 from vllm.config import CUDAGraphMode
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
+from vllm_ascend.attention import dsa_v41
 from vllm_ascend.models.deepseek_v41.engram import model_state as deepseek_v41
 from vllm_ascend.ops.triton import engram_lookback
+from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
@@ -204,6 +207,208 @@ def test_replay_metadata_follows_local_segments_and_preserves_global_history(sta
     assert state.lookback_token_ids.shape == (4, 3)
 
 
+def _build_replay_swa_env(state, monkeypatch, *, backend, bounded_replay=True):
+    config = state.vllm_config
+    config.attention_config = SimpleNamespace(backend=backend)
+    config.parallel_config.tensor_parallel_size = 1
+    config.scheduler_config = SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=4)
+    config.cache_config = SimpleNamespace(cache_dtype="auto", swa_bounded_replay=bounded_replay)
+    config.model_config = SimpleNamespace(
+        architectures=["DeepseekV41ForCausalLM"],
+        max_model_len=384,
+        hf_text_config=SimpleNamespace(sliding_window=128, num_attention_heads=64, head_dim=512, index_topk=512),
+    )
+    state.model_config = config.model_config
+    if not isinstance(getattr(type(state), "max_model_len", None), property):
+        state.max_model_len = 384
+    state.decoder_replay = None
+    state.device = torch.device("cpu")
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_states.default.get_ascend_config", SimpleNamespace)
+    monkeypatch.setattr(dsa_v41, "get_cos_and_sin_dsa", lambda positions, use_cache: (positions, None))
+    params = dsa_v41.SlidingWindowManager.Params(sliding_window=128, bounded_replay=bounded_replay)
+    layer = SimpleNamespace(
+        layer_config=SimpleNamespace(
+            manager_cls=dsa_v41.SlidingWindowManager, manager_config=SimpleNamespace(params=params)
+        )
+    )
+    monkeypatch.setattr(dsa_v41.AscendDSAV41SWAMetadataBuilder, "_resolve_cache_layer", lambda self: layer)
+    spec = SimpleNamespace(tokens_per_state=1, num_states=128, block_size=128)
+    builder = dsa_v41.AscendDSAV41SWAMetadataBuilder(spec, [], config, torch.device("cpu"))
+    group = SimpleNamespace(
+        layer_names=["swa"],
+        metadata_builders=[builder],
+        get_metadata_builder=lambda i: builder,
+        build_metadata=builder.build,
+    )
+    cache = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(
+                kv_cache_specs={"swa": spec},
+                prefix_cacheable=not bounded_replay,
+                prefix_replay_tokens=128 if bounded_replay else 0,
+            ),
+            SimpleNamespace(kv_cache_specs={}, prefix_cacheable=True, prefix_replay_tokens=0),
+        ],
+        global_kv_cache_groups=None,
+    )
+
+    def pad_slots(slots, stride, groups, offsets, positions, starts, window, pad, **kwargs):
+        for i in range(2):
+            row = offsets[i]
+            if starts[i] > 0 and starts[i] <= positions[row] < starts[i] + window:
+                slots[groups, row] = pad
+
+    monkeypatch.setattr(deepseek_v41, "_pad_v2_replayed_slots_kernel", {(2,): pad_slots})
+    return builder, group, cache
+
+
+def _make_replay_swa_step_inputs(computed: int, mode: CUDAGraphMode, *, replaying: bool = True):
+    offsets = np.array([0, 1, 2, 2, 2], dtype=np.int32)
+    padded = 2
+    if mode == CUDAGraphMode.FULL:
+        runner = object.__new__(NPUModelRunner)
+        runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+        offsets, padded = runner._pad_query_start_loc_for_fia(4, 4, 2, offsets, mode, 4, uniform_query_len=1)
+        assert offsets.tolist() == [0, 1, 2, 3, 4]
+    seq_lens = torch.tensor([computed + 1, 129, 0, 0], dtype=torch.int32)
+    inputs = SimpleNamespace(
+        num_reqs=2,
+        num_tokens=2,
+        num_reqs_after_padding=padded,
+        num_tokens_after_padding=4 if mode != CUDAGraphMode.NONE else 2,
+        idx_mapping_np=np.array([1, 0]),
+        is_prefilling_np=np.array([replaying, False]),
+        prefill_runs_as_decode_np=np.array([replaying, False]),
+        max_query_len=1,
+        query_start_loc_np=offsets,
+        query_start_loc=torch.from_numpy(offsets),
+        seq_lens=seq_lens,
+        seq_lens_np=seq_lens.numpy(),
+        positions=torch.tensor([computed, 128, 0, 0]),
+        dcp_local_seq_lens=None,
+        attn_state=None,
+        is_dummy=False,
+    )
+    slots = torch.tensor([[4, 5, -1, -1], [6, 7, -1, -1]])
+    return inputs, slots, padded
+
+
+@pytest.mark.parametrize(
+    "backend,computed,mode,visible",
+    [
+        (AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41, 255, CUDAGraphMode.FULL, [[128], [128], [128], [128]]),
+        (AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41, 128, CUDAGraphMode.FULL, [[1], [128], [128], [128]]),
+        (None, 255, CUDAGraphMode.FULL, [[128], [128]]),
+        (None, 128, CUDAGraphMode.FULL, [[1], [128]]),
+        (AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41, 128, CUDAGraphMode.NONE, [[1], [128]]),
+        (AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41, 128, CUDAGraphMode.PIECEWISE, [[1], [128]]),
+    ],
+)
+def test_replay_swa_metadata_and_cacheable_slots(state, monkeypatch, backend, computed, mode, visible):
+    builder, group, cache = _build_replay_swa_env(state, monkeypatch, backend=backend, bounded_replay=True)
+    state._replay_start_np[:2] = [77, 128]  # Only the prompt still replays.
+    inputs, slots, padded = _make_replay_swa_step_inputs(computed, mode, replaying=True)
+    swa = state.prepare_attn(inputs, mode, (torch.ones(4, 3),), slots, [[group], []], cache)["swa"]
+    assert (swa.num_actual_reqs, swa.num_actual_tokens, swa.num_reqs, swa.num_input_tokens) == (2, 2, padded, padded)
+    assert (swa.num_prefills, swa.num_decodes) == (0, 2)
+    assert swa.flat_slot_mapping.tolist() == [4, 5, -1, -1][:padded]
+    assert slots[1].tolist() == [-1, 7, -1, -1]
+    assert (None if swa.ori_topk_length is None else swa.ori_topk_length.tolist()) == visible
+    if backend is AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41 and mode == CUDAGraphMode.FULL:
+        assert builder._replay_window_lengths is not None
+        assert swa.ori_topk_length is not None
+        assert swa.ori_topk_length.data_ptr() == builder._replay_window_lengths.data_ptr()
+    elif backend is None:
+        assert builder._replay_window_lengths is None
+
+
+def test_flashinfer_full_graph_replay_window_buffer_lifecycle(state, monkeypatch):
+    from vllm_ascend.models.deepseek_v41.flashinfer import mla as flashinfer_mla
+
+    backend = AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41
+    builder, group, cache = _build_replay_swa_env(state, monkeypatch, backend=backend, bounded_replay=True)
+    assert builder._replay_window_lengths is not None
+    expected_ptr = builder._replay_window_lengths.data_ptr()
+
+    # 1. Ordinary FULL step (or capture step) without active replay exposes the
+    #    persistent fixed-address buffer filled with the full window.
+    state._replay_start_np[:] = 0
+    inputs, slots, _ = _make_replay_swa_step_inputs(200, CUDAGraphMode.FULL, replaying=False)
+    swa = state.prepare_attn(inputs, CUDAGraphMode.FULL, (torch.ones(4, 3),), slots, [[group], []], cache)["swa"]
+    assert swa.ori_topk_length is not None
+    assert swa.ori_topk_length.data_ptr() == expected_ptr
+    assert swa.ori_topk_length.tolist() == [[128], [128], [128], [128]]
+
+    # 2. Short-window replay FULL step updates the same fixed address in place
+    #    and preserves that exact data_ptr() through FlashInferPackedCacheOps.
+    state._replay_start_np[:2] = [77, 128]
+    inputs, slots, _ = _make_replay_swa_step_inputs(128, CUDAGraphMode.FULL, replaying=True)
+    swa = state.prepare_attn(inputs, CUDAGraphMode.FULL, (torch.ones(4, 3),), slots, [[group], []], cache)["swa"]
+    assert swa.ori_topk_length is not None
+    assert swa.ori_topk_length.data_ptr() == expected_ptr
+    assert swa.ori_topk_length.tolist() == [[1], [128], [128], [128]]
+    assert slots[1].tolist() == [-1, 7, -1, -1]
+
+    ops = flashinfer_mla.FlashInferPackedCacheOps(state.vllm_config)
+    q = torch.zeros(4, 64, 512, dtype=torch.bfloat16)
+    ori_kv = torch.empty(2, 128, 1, 528, dtype=torch.uint8)
+    op = Mock(return_value=(torch.ones_like(q), None))
+    monkeypatch.setattr(flashinfer_mla, "load_sparse_mla", Mock(return_value=op))
+    layer_meta = SimpleNamespace(swa=swa, attention=None, positions=swa.positions)
+    ops.run_sparse_mla(
+        q,
+        ori_kv,
+        None,
+        layer_meta,
+        None,
+        window_size=128,
+        sinks=torch.zeros(64),
+        softmax_scale=512**-0.5,
+    )
+    op_lengths = op.call_args.kwargs["ori_topk_length"]
+    assert op_lengths.data_ptr() == expected_ptr
+    assert op_lengths.tolist() == [[1], [128], [128], [128]]
+
+    # 3. Full-window replay FULL step keeps the same fixed address and protects
+    #    replayed cacheable slots from overwrite.
+    inputs, slots, _ = _make_replay_swa_step_inputs(255, CUDAGraphMode.FULL, replaying=True)
+    swa = state.prepare_attn(inputs, CUDAGraphMode.FULL, (torch.ones(4, 3),), slots, [[group], []], cache)["swa"]
+    assert swa.ori_topk_length is not None
+    assert swa.ori_topk_length.data_ptr() == expected_ptr
+    assert swa.ori_topk_length.tolist() == [[128], [128], [128], [128]]
+    assert slots[1].tolist() == [-1, 7, -1, -1]
+
+    # 4. After a short-window replay, the next ordinary FULL step resets stale
+    #    short lengths back to the full window at the same fixed address.
+    inputs, slots, _ = _make_replay_swa_step_inputs(128, CUDAGraphMode.FULL, replaying=True)
+    swa = state.prepare_attn(inputs, CUDAGraphMode.FULL, (torch.ones(4, 3),), slots, [[group], []], cache)["swa"]
+    assert swa.ori_topk_length.tolist() == [[1], [128], [128], [128]]
+    state._replay_start_np[:] = 0
+    inputs, slots, _ = _make_replay_swa_step_inputs(200, CUDAGraphMode.FULL, replaying=False)
+    swa = state.prepare_attn(inputs, CUDAGraphMode.FULL, (torch.ones(4, 3),), slots, [[group], []], cache)["swa"]
+    assert swa.ori_topk_length is not None
+    assert swa.ori_topk_length.data_ptr() == expected_ptr
+    assert swa.ori_topk_length.tolist() == [[128], [128], [128], [128]]
+
+    # 5. Ordinary eager/piecewise steps without replay leave ori_topk_length as None.
+    for eager_mode in (CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE):
+        inputs, slots, _ = _make_replay_swa_step_inputs(200, eager_mode, replaying=False)
+        swa = state.prepare_attn(inputs, eager_mode, (torch.ones(4, 3),), slots, [[group], []], cache)["swa"]
+        assert swa.ori_topk_length is None
+
+    # 6. Disabling bounded_replay skips buffer allocation and leaves FULL steps at None.
+    state._replay_groups = None
+    disabled_builder, disabled_group, disabled_cache = _build_replay_swa_env(
+        state, monkeypatch, backend=backend, bounded_replay=False
+    )
+    assert disabled_builder._replay_window_lengths is None
+    inputs, slots, _ = _make_replay_swa_step_inputs(200, CUDAGraphMode.FULL, replaying=False)
+    swa = state.prepare_attn(
+        inputs, CUDAGraphMode.FULL, (torch.ones(4, 3),), slots, [[disabled_group], []], disabled_cache
+    )["swa"]
+    assert swa.ori_topk_length is None
+
+
 def test_full_graph_replay_metadata_is_padded_and_inactive_without_replay(monkeypatch):
     """FULL graph metadata must cover padded rows and skip inactive replay."""
 
@@ -291,6 +496,7 @@ def test_decoder_replay_upload_skips_initialized_full_graph_steps(monkeypatch):
     state._replay_start_np = np.zeros(4, dtype=np.int32)
     state._replay_start = Buffer(8)
     state.decoder_replay_state = StubDecoderReplayState()
+    state.vllm_config = SimpleNamespace()
 
     batch = SimpleNamespace(
         num_reqs=1,

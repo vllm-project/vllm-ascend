@@ -34,6 +34,7 @@ def _inputs(scope, a5=True):
         cache_kind="swa",
         positions=positions,
         num_reqs=3,
+        num_actual_reqs=3,
         num_actual_tokens=131,
         num_input_tokens=133,
         storage_block_size=128,
