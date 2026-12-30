@@ -4,7 +4,7 @@ from vllm.triton_utils import triton
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.worker.v2.sample.logprob import _topk_log_softmax_kernel
+from vllm_ascend.ops.triton.sample.topk_log_softmax import _topk_log_softmax_kernel
 
 
 @pytest.mark.skipif(
