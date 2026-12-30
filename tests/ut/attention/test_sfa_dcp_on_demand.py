@@ -168,7 +168,6 @@ def _native_batch(options, cache_dtype, *, connector=False):
     def layer(index, topk, *, leader=False):
         name = f"model.layers.{index}.attn"
         args = (1, 576, 1 / 24, 1, None, None, cache_dtype, None, "decoder", None)
-        quant = SimpleNamespace(quant_method=sfa_v1.AscendW8A8DynamicLinearMethod())
         impl = backend.get_impl_cls()(
             *args,
             q_lora_rank=None,
@@ -178,7 +177,6 @@ def _native_batch(options, cache_dtype, *, connector=False):
             qk_head_dim=192,
             v_head_dim=128,
             q_proj=None,
-            fused_qkv_a_proj=SimpleNamespace(quant_method=quant),
             kv_b_proj=None,
             o_proj=None,
             indexer=SimpleNamespace(head_dim=128) if leader else None,
@@ -186,7 +184,6 @@ def _native_batch(options, cache_dtype, *, connector=False):
             topk_indices_buffer=topk,
             layer_name=name,
         )
-        impl.preprocess_type = impl._resolve_preprocess_type(config.model_config.dtype)
         config.compilation_config.static_forward_context[name] = SimpleNamespace(impl=impl, qk_rope_head_dim=64)
         return impl
 
@@ -473,6 +470,10 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
     def test_disabled_or_c8_main_keeps_native_full_without_on_demand_startup(self):
         original_import = builtins.__import__
 
+        def write_packed(field, updates, slots):
+            _copy_rows((field,), slots, updates, pack=False, field_major=False, owners=1)
+            self.trace.append("write")
+
         def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
             modules = ("sfa_dcp_on_demand", "sfa_on_demand", "sfa_dcp_mark", "sfa_dcp_payload")
             if name.endswith(modules) or any(module in (fromlist or ()) for module in modules):
@@ -489,7 +490,6 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
             (disabled, "auto", torch.bfloat16),
             (enabled, "int8", torch.int8),
             (enabled, "fp8", torch.float8_e4m3fn),
-            (enabled, "fp8", torch.float8_e5m2),
             # Only the canonical fp8 setting selects a packed native SFA writer.
             (aliases, "fp8_e4m3", None),
             (aliases, "fp8_e5m2", None),
@@ -511,6 +511,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
                 ),
                 patch.multiple(torch.npu, Event=unexpected, get_device_name=unexpected),
                 patch.object(torch.distributed, "all_reduce", unexpected),
+                patch.object(sfa_v1.dsa_attn_kv_plan, "write_dsa_cache", write_packed),
             ):
                 owner, follower, builder, common = _native_batch(options, cache_dtype, connector=True)
                 meta = builder.build(0, common)
@@ -526,22 +527,30 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
                 owner._update_indexcache_topk_indices(published, meta)
                 widths = (8, 4) if cold else (follower.sfa_qsfa_packed_kv_head_dim,)
                 cache = _cache(dtype, widths)
+                expected = cache
+                if dtype == torch.int8:
+                    # exec_kv returns RoPE first. The wire must contain this step's NoPE, RoPE and scale bytes.
+                    packed = torch.arange(meta.num_input_tokens * 656).to(torch.int8).view(-1, 656)
+                    nope, rope, scales = packed.split((512, 128, 16), -1)
+                    self.exec_kv.return_value = rope, nope, scales
+                    expected = (cache[0].clone(),)
+                    expected[0][1, 0, 0] = packed[0]
                 self.sfa.return_value = torch.ones(7, widths[0])
-                result = self._forward(follower, meta, cache, marker=1 if cold else None)
+                marker = None if cache_dtype == "fp8" else 1
+                result = self._forward(follower, meta, cache, marker)
                 self.assertTrue(result.eq(1).all())
-                self.assertEqual(self.trace, (["write"] if cold else []) + ["full", "wait full"])
+                self.assertEqual(self.trace, ([] if marker is None else ["write"]) + ["full", "wait full"])
                 self.assertIsNone(meta.dcp_context.gather_context)
                 self.assertTrue(torch.equal(self.sfa.call_args.args[4].squeeze(1), published))
-                self._assert_full(self.sfa.call_args.args[3], cache, [1, 2, 3], 8)
+                self._assert_full(self.sfa.call_args.args[3], expected, [1, 2, 3], 8)
         unexpected.assert_not_called()
 
     def test_only_ordinary_prefill_builds_attach_an_on_demand_plan(self):
-        cases = (("auto", torch.bfloat16), ("bfloat16", torch.bfloat16), ("float16", torch.float16))
-        for cache_dtype, dtype in cases:
+        for cache_dtype in ("auto", "bfloat16", "float16"):
             with self.subTest(cache_dtype=cache_dtype):
-                self._run_native_prefill(cache_dtype, dtype)
+                self._run_native_prefill(cache_dtype)
 
-    def _run_native_prefill(self, cache_dtype, dtype):
+    def _run_native_prefill(self, cache_dtype):
         options = _options(sfa_dcp_on_demand_min_seq_len=1026, enable_sparse_li_c8=True)
         with (
             patch.object(demand, "can_use_on_demand", return_value=True),
@@ -553,7 +562,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
         self.assertTrue(torch.equal(meta.seq_lens_cpu, common._seq_lens_cpu))
         self.assertEqual(meta.on_demand.ranges, ((0, 2), (4, 6)))
         owner._update_indexcache_topk_indices(torch.full_like(owner.topk_indices_buffer, 1024), meta)
-        cache = _cache(dtype)
+        cache = _cache(builder.kv_cache_spec.dtype)
         gathered = _collect(follower, meta, cache)
         self.assertEqual(meta.on_demand.plan.local.tolist(), [128, 256])
         self._assert_rows(gathered, cache, 0, 1, 0)
@@ -706,7 +715,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
         impl.o_proj = lambda x: (x,)
         hidden = torch.zeros(meta.num_input_tokens, cache[0].shape[-1])
         meta.dcp_context.slot_mapping[0] = meta.dcp_context.block_table[0, 1] * 128
-        self.exec_kv.side_effect = write_split
+        self.exec_kv.side_effect = None if impl.enable_sparse_sfa_c8 else write_split
         self.sfa.reset_mock()
         result = impl.forward(impl.layer_name, hidden, cache, meta, output=torch.empty_like(hidden))
         self.sfa.assert_called_once()
@@ -909,7 +918,8 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
                     impl.skip_indexer_pre_process = False
                 elif reason == "packed_layer":
                     impl.enable_sparse_sfa_c8 = True
-                    cache = _cache(torch.int8, (656,))
+                    # E5M2 exercises raw byte transport only. Native fp8 selects E4M3FN.
+                    cache = _cache(torch.float8_e5m2, (656,))
                 mode = CUDAGraphMode.FULL if reason == "full" else CUDAGraphMode.NONE
                 with _context({owner.layer_name: meta, impl.layer_name: meta}, mode):
                     if reason not in ("unpublished", "stale"):
@@ -1130,11 +1140,9 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
         with patch.object(demand, "_get_scatter_sk", return_value=sk):
             result = _collect(impl, meta, cache)
             self.assertEqual(self.trace[-6:], ["wait full", "sk 8192", "sk 1024", "wait selected", "sk 512", "sk 64"])
-            for field, local in zip(result, cache, strict=True):
-                # The mock peers send identical bytes. Owner 2 has only three hits and page 3 is Full.
-                actual, expected = field.view(torch.uint8), local.view(torch.uint8)
-                for page, source, count in ((0, 1, 8), (6, 1, 3), (2, 3, 128)):
-                    self.assertTrue(torch.equal(actual[page, :count], expected[source, :count]))
+            # The mock peers send identical bytes. Owner 2 has only three hits and page 3 is Full.
+            for page, source, count in ((0, 1, 8), (6, 1, 3), (2, 3, 128)):
+                self._assert_rows(result, cache, page, source, slice(count))
 
             padded, grouped = selection.plan.main_dest, selection.full_plan.grouped
             self.assertIsNone(selection.full_plan.slots)
@@ -1142,8 +1150,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
             fp16 = tuple(x.view(torch.float16) for x in cache)
             other = _collect(impl, meta, fp16)
             self.assertEqual(sk.call_count, 4)
-            for field, local in zip(other, fp16, strict=True):
-                self.assertTrue(torch.equal(field[2].view(torch.uint8), local[3].view(torch.uint8)))
+            self._assert_rows(other, fp16, 2, 3, slice(None))
             slots = selection.full_plan.slots
             self.stream = Mock()
             impl._on_kv_cache_written(cache, meta)
@@ -1180,8 +1187,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
                 cache = _cache(dtype, (width, 64))
                 result = _collect(impl, meta, cache)
                 self.assertIsNone(meta.on_demand.plan.main_dest)
-                for field, local in zip(result, cache, strict=True):
-                    self.assertTrue(torch.equal(field[0, :rows].view(torch.uint8), local[1, :rows].view(torch.uint8)))
+                self._assert_rows(result, cache, 0, 1, slice(rows))
 
     def test_large_gathers_round_up_to_whole_pages(self):
         for hits, rows in ((16383, 16383), (16384, 16384), (16385, 16512)):
