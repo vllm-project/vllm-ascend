@@ -7,20 +7,31 @@ from unittest.mock import Mock
 import pytest
 import torch
 from huggingface_hub.errors import StrictDataclassFieldValidationError
+from safetensors.torch import save_file
 from torch import nn
-from vllm.model_executor.model_loader.utils import configure_quant_config
+from vllm.config.load import LoadConfig
+from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.quantization import get_quantization_config
+from vllm.model_executor.layers.quantization.dequant_linear import DequantLinearMethod
+from vllm.model_executor.model_loader import DefaultModelLoader, get_model_loader
+from vllm.model_executor.model_loader.utils import configure_quant_config, process_weights_after_loading
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 
+from vllm_ascend.models.config import apply_model_overrides
 from vllm_ascend.models.glm54 import multimodal
 from vllm_ascend.models.glm54.config import (
     Glm54ModelConfig,
     GlmLoopConfig,
     GlmLoopTextConfig,
+    get_glm54_mtp_config,
 )
 from vllm_ascend.models.glm54.layout import Glm54Layout
-from vllm_ascend.models.glm54.model import Glm54ForCausalLM
+from vllm_ascend.models.glm54.model import Glm54ForCausalLM, Glm54Model
 from vllm_ascend.quantization.configs import modelslim_config
 from vllm_ascend.quantization.configs.modelopt_mxfp8_config import AscendModelOptMxFp8Config
+from vllm_ascend.quantization.methods.w4a8 import w4a8_mxfp4
+from vllm_ascend.quantization.nz import NzCastSpec
 
 
 @pytest.fixture
@@ -215,6 +226,177 @@ def test_mxfp8_exclusions_are_normalized_before_modelopt(multimodal, explicit):
     expected = ["lm_head"] if explicit else [prefix + "layers.3.self_attn.o_proj", "lm_head", "*.head"]
     assert parser.exclude_modules == expected
     assert quant["modules_to_not_convert"] == ["model.language_model.layers.2.self_attn.o_proj"]
+
+
+def _build_mxfp4_layers(model, config, quant, monkeypatch):
+    """Use the DeepSeek loader with two local experts and one remote expert."""
+    config.word_embeddings_untied_by_checkpoint = False
+    config.multimodal_config = None
+    config.is_moe = True
+    runtime = SimpleNamespace(
+        model_config=config,
+        quant_config=quant,
+        load_config=LoadConfig(),
+        parallel_config=SimpleNamespace(enable_eplb=False, enable_expert_parallel=False),
+    )
+    monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(modelslim_config, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(w4a8_mxfp4, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(w4a8_mxfp4, "require_mx_weight_format", lambda fmt: None)
+    monkeypatch.setattr(w4a8_mxfp4, "use_cann_megamoe", lambda config: False)
+    monkeypatch.setattr(NzCastSpec, "cast", lambda self, tensor: tensor)
+    model.quant_config = quant
+    core = model.model
+    core.load_weights = Glm54Model.load_weights.__get__(core)
+    core.use_mha = False
+    core.config = SimpleNamespace(n_routed_experts=3, num_hidden_layers=4, num_nextn_predict_layers=0)
+    core.num_redundant_experts = 0
+    core.fused_shared_expert_layers = set()
+    layer = core.layers[3]
+    layer.mlp = nn.Module()
+    layer.mlp.experts = nn.Module()
+    experts = RoutedExperts.__new__(RoutedExperts)
+    nn.Module.__init__(experts)
+    layer.mlp.experts.routed_experts = experts
+    experts.moe_config = SimpleNamespace(
+        num_experts=3,
+        tp_rank=0,
+        tp_shard_with_padding=False,
+        is_act_and_mul=True,
+        intermediate_size=64,
+        hidden_dim_unpadded=64,
+        moe_parallel_config=SimpleNamespace(tp_size=1),
+    )
+    experts.shared_expert_online_loader = None
+    experts.expert_map_manager = SimpleNamespace(num_fused_shared_experts=0, map_global_to_local=lambda i: i - 1)
+    experts.quant_config = quant
+    experts.quant_method = quant.get_quant_method(experts, "model.layers.3.mlp.experts")
+    experts.quant_method.create_weights(experts, 2, 64, 64, torch.bfloat16, weight_loader=experts.weight_loader)
+
+    layer.self_attn = nn.Module()
+    kv = ReplicatedLinear.__new__(ReplicatedLinear)
+    nn.Module.__init__(kv)
+    layer.self_attn.kv_b_proj = kv
+    kv.params_dtype = torch.bfloat16
+    kv.quant_method = quant.get_quant_method(kv, "model.layers.3.self_attn.kv_b_proj")
+    kv.quant_method.create_weights(kv, 4, [4], 4, 4, kv.params_dtype, weight_loader=kv.weight_loader)
+    assert DequantLinearMethod.wrap(kv)
+
+    return runtime.load_config, experts, kv
+
+
+@pytest.mark.parametrize("use_vision", [False, True])
+@pytest.mark.parametrize("missing", [None, "kv_scale", "up_scale", "gate_weight", "expert"])
+def test_mxfp4_uses_physical_moe_layout_and_default_loader(
+    use_vision, missing, tmp_path, checkpoint_language_model, monkeypatch
+):
+    text = GlmLoopTextConfig(
+        first_k_dense_replace=1, num_hidden_layers=3, loop_prelude_layers=1, loop_layers=1, loop_coda_layers=1
+    )
+    outer = GlmLoopConfig(text_config=text) if use_vision else text
+    prefix = "model.language_model.layers.2."
+    outer.quantization_config = {
+        "quant_method": "mxfp4",
+        "fp8_channelwise_layers": [prefix + "self_attn.kv_b_proj", prefix + "mlp.shared_experts.down_proj"],
+        "ignore": ["lm_head"],
+    }
+    config = SimpleNamespace(
+        model=str(tmp_path),
+        revision=None,
+        hf_config=outer,
+        hf_text_config=text,
+        get_model_arch_config=Mock(),
+        quantization="sail_mxfp4_fp8",
+    )
+    Glm54ModelConfig.verify_and_update_model_config(config)
+    quant = get_quantization_config("sail_mxfp4_fp8").from_config(outer.quantization_config)
+    assert isinstance(quant, modelslim_config.AscendModelSlimConfig)
+    quant.maybe_update_config(config.model, outer)
+    quant.maybe_update_config(config.model, outer)
+    assert quant.quant_description["model.layers.3.self_attn.kv_b_proj.weight"] == "W8A8FP8_DYNAMIC"
+    assert quant.quant_description["model.layers.3.mlp.shared_experts.down_proj.weight"] == "W8A8FP8_DYNAMIC"
+    assert quant.quant_description["lm_head.weight"] == "FLOAT"
+    assert {key for key, value in quant.quant_description.items() if value == "W4A8_MXFP"} == {
+        f"model.layers.{layer}.mlp.experts.0.{proj}.weight"
+        for layer in (1, 3)
+        for proj in ("gate_proj", "up_proj", "down_proj")
+    }
+
+    model = checkpoint_language_model
+    load, experts, kv = _build_mxfp4_layers(model, config, quant, monkeypatch)
+    kv_name = prefix + "self_attn.kv_b_proj"
+    weights = {kv_name + ".weight": torch.full((4, 4), 2.0).to(torch.float8_e4m3fn)}
+    scales = {} if missing == "kv_scale" else {kv_name + ".weight_scale": torch.full((4, 1), 0.25)}
+    raw = torch.tensor([0, 117, 127, 128, 254, 1, 2, 3], dtype=torch.uint8).repeat(16).view(64, 2)
+    for idx in range(3):
+        if missing == "expert" and idx == 2:
+            continue
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            name = f"{prefix}mlp.experts.{idx}.{proj}"
+            if not (missing == "up_scale" and idx == 2 and proj == "up_proj"):
+                # Inferact stores the exponent bytes as U8. Also cover an E8M0 view.
+                scales[name + ".weight_scale"] = raw.clone() if use_vision else raw.clone().view(torch.float8_e8m0fnu)
+            if not (missing == "gate_weight" and idx == 2 and proj == "gate_proj"):
+                weights[name + ".weight"] = torch.full((64, 32), idx, dtype=torch.uint8)
+    for cycle in range(2):
+        weights[f"loop_region_gate_1_{cycle}.weight"] = torch.ones(1, 4)
+        weights[f"loop_region_gate_1_{cycle}.bias"] = torch.zeros(1)
+    save_file(scales, tmp_path / "a.safetensors")
+    save_file(weights, tmp_path / "b.safetensors")
+    apply_model_overrides(SimpleNamespace(model_config=config, cache_config=None, load_config=load))
+    loader = get_model_loader(load)
+    assert load.load_format == "auto"
+    assert type(loader) is DefaultModelLoader
+    loader.load_weights(model, config)
+    if missing:
+        # A duplicate cannot stand in for a missing local expert.
+        model.load_weights([(prefix + "mlp.experts.1.up_proj.weight_scale", raw)])
+        expected = {"kv_scale": "kv_b_proj.*weight_scale", "up_scale": "w3.weight_scale"}.get(missing, "w1.weight")
+        with pytest.raises(ValueError, match=expected):
+            process_weights_after_loading(model, config, torch.device("cpu"))
+        return
+    torch.testing.assert_close(experts.w13_weight_scale[1, 64:], raw)
+    torch.testing.assert_close(experts.w2_weight[0], torch.ones((64, 32), dtype=torch.uint8))
+    scale_name = prefix + "mlp.experts.1.up_proj.weight_scale"
+    with pytest.raises(ValueError, match="uint8"):
+        model.load_weights([(scale_name, raw.float())])
+    with pytest.raises(ValueError, match="expert 1 w3 expected"):
+        model.load_weights([(scale_name, raw[:, :1])])
+    process_weights_after_loading(model, config, torch.device("cpu"))
+    torch.testing.assert_close(kv.weight, torch.full((4, 4), 0.5, dtype=torch.bfloat16))
+    assert experts._mxfp4_transformed
+
+
+def test_sail_expert_description_keeps_predictor_separate():
+    text = GlmLoopTextConfig(
+        first_k_dense_replace=1, num_hidden_layers=3, loop_prelude_layers=1, loop_layers=1, loop_coda_layers=1
+    )
+    metadata = {"quant_method": "mxfp4", "fp8_channelwise_layers": ["model.layers.3.self_attn.kv_b_proj"]}
+    quant = get_quantization_config("sail_mxfp4_fp8").from_config(metadata)
+    quant.maybe_update_config("unused", get_glm54_mtp_config(text))
+    assert quant.quant_description["mtp.model.layers.3.mlp.experts.0.up_proj.weight"] == "W4A8_MXFP"
+    assert quant.quant_description["mtp.model.layers.3.self_attn.kv_b_proj.weight"] == "W8A8FP8_DYNAMIC"
+    assert not any("layers.2." in name for name in quant.quant_description)
+
+
+@pytest.mark.parametrize(
+    "alias", ["language_model.model.layers.2.self_attn.indexer.weights_proj", "model.layers.2.self_attn.indexers_proj"]
+)
+def test_mxfp4_rejects_conflicting_runtime_projections(alias):
+    text = GlmLoopTextConfig(
+        first_k_dense_replace=1, num_hidden_layers=3, loop_prelude_layers=1, loop_layers=1, loop_coda_layers=1
+    )
+    quant = get_quantization_config("sail_mxfp4_fp8").from_config(
+        {
+            "quant_method": "mxfp4",
+            "fp8_channelwise_layers": ["model.language_model.layers.2.self_attn.indexers_proj"],
+            "ignore": [alias],
+        }
+    )
+    with pytest.raises(
+        ValueError, match="Conflicting quantization recipes for model.layers.3.self_attn.indexer.weights_proj"
+    ):
+        quant.maybe_update_config("unused", text)
 
 
 @pytest.mark.parametrize("multimodal", [False, True])

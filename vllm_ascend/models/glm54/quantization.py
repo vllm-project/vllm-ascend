@@ -54,10 +54,12 @@ class Glm54QuantConfigMapper(WeightsMapper):
     layout: Glm54Layout
 
     def apply_dict(self, values):
-        mapped = {}
+        mapped: dict[str, object] = {}
         for name, value in values.items():
             runtime_name = remap_glm54_weight_name(normalize_glm54_weight_name(name), self.layout)
             if runtime_name is not None:
+                if runtime_name in mapped and mapped[runtime_name] != value:
+                    raise ValueError(f"Conflicting quantization recipes for {runtime_name}")
                 mapped[runtime_name] = value
         return mapped
 

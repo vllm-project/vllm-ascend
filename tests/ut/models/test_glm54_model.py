@@ -14,6 +14,8 @@ from vllm.config.compilation import CompilationMode
 from vllm.distributed import parallel_state
 from vllm.forward_context import override_forward_context
 from vllm.model_executor import offloader
+from vllm.model_executor.layers.quantization.dequant_linear import bf16_linear
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models import deepseek_v2
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
@@ -47,8 +49,10 @@ from vllm_ascend.ops import mla
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.mla import mla_forward
 from vllm_ascend.patch.worker.patch_deepseek_v2 import _should_skip_indexer_init
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
+from vllm_ascend.quantization.methods.w8a8.w8a8fp8_dynamic import AscendW8A8FP8DynamicLinearMethod
 from vllm_ascend.utils import should_reuse_topk
 
 
@@ -437,6 +441,31 @@ def test_only_mtp_retains_topk_for_iteration_sharing(monkeypatch, draft, share, 
         cfg.model_config.hf_config = glm54_config.get_glm54_mtp_config(text)
     impl = make_sfa_impl(monkeypatch, cfg, nn.Module(), hisparse=hisparse)
     assert impl.use_index_cache == (draft and share)
+
+
+@pytest.mark.parametrize("projection_name", ["kv_b_proj", "wk"])
+@pytest.mark.parametrize("scale_first", [True, False])
+def test_channelwise_fp8_projection_is_dense_before_sfa(monkeypatch, projection_name, scale_first):
+    def build(quant_config):
+        layer = nn.Module()
+        layer.params_dtype = torch.bfloat16
+        layer.quant_method = AscendLinearMethod(AscendW8A8FP8DynamicLinearMethod())
+        layer.quant_method.create_weights(layer, 4, [2], 4, 2, torch.bfloat16, weight_loader=default_weight_loader)
+        return layer
+
+    if projection_name == "wk":
+        # vLLM's sparse indexer builds wk through bf16_linear.
+        layer = bf16_linear(build, None)
+    else:
+        layer = build(None)
+        make_sfa_impl(monkeypatch, config(), layer)
+    weight = torch.arange(-4, 4).reshape(2, 4).to(torch.float8_e4m3fn)
+    scale = torch.tensor([[0.25], [2.0]])
+    tensors = [(layer.weight, weight), (layer.weight_scale, scale)]
+    for param, value in reversed(tensors) if scale_first else tensors:
+        param.weight_loader(param, value)
+    layer.quant_method.process_weights_after_loading(layer)
+    torch.testing.assert_close(layer.weight, (weight.float() * scale).bfloat16())
 
 
 @pytest.mark.parametrize("excluded", [True, False])

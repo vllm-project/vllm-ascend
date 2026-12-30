@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.model_executor.layers.linear import ReplicatedLinear
 
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -16,7 +17,10 @@ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MegamoeSharedExper
 from vllm_ascend.ops.fused_moe.moe_comm_method import FusedMC2CommImpl
 from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts
 from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithMC2
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w4a8 import w4a8
+from vllm_ascend.quantization.methods.w8a8 import w8a8_dynamic
+from vllm_ascend.quantization.methods.w8a8.w8a8fp8_dynamic import AscendW8A8FP8DynamicLinearMethod
 from vllm_ascend.quantization.quant_type import QuantType
 
 _MODULE = shared_experts_module.__name__
@@ -273,3 +277,69 @@ def test_w4a8_shared_weights_reach_megamoe(monkeypatch, use_expert_weight_list, 
         assert kwargs["shared_weight1_type"] == kwargs["shared_weight2_type"] == weight_type
     else:
         assert not (_INTEGER_SHARED_ABI & kwargs.keys())
+
+
+@pytest.mark.parametrize("declared", [True, False])
+def test_mxfp_megamoe_rejects_channelwise_scale_before_cast(declared):
+    runner = _make_runner(QuantType.W4A8MXFP)
+    runner._megamoe_shared_payload_family = "MXFP"
+    linear = SimpleNamespace(
+        weight=torch.zeros(4, 4, dtype=torch.float8_e4m3fn),
+        weight_scale=torch.ones(4, dtype=torch.float32),
+        quant_method=AscendLinearMethod(AscendW8A8FP8DynamicLinearMethod()) if declared else None,
+    )
+    runner._megamoe_shared_parts["w1"] = object()
+    runner._collect_megamoe_shared_weight("w2", linear)
+    assert runner._megamoe_shared_fusion_disabled
+    assert runner.megamoe_shared_fusion().weights is None
+    assert not runner._megamoe_shared_parts
+
+
+def test_channelwise_shared_experts_use_registered_linears_on_a5(monkeypatch):
+    runner = _make_runner(QuantType.W4A8MXFP)
+    runner.enable_block_fp8_swiglu_mx = False
+    runner.lora_context = None
+    runner.multistream_overlap = False
+
+    def projection():
+        linear = ReplicatedLinear.__new__(ReplicatedLinear)
+        torch.nn.Module.__init__(linear)
+        linear.quant_method = AscendLinearMethod(AscendW8A8FP8DynamicLinearMethod())
+        linear.custom_op = None
+        linear.return_bias = True
+        linear.skip_bias_add = False
+        linear.bias = None
+        linear.quant_method.create_weights(linear, 4, [4], 4, 4, torch.bfloat16, weight_loader=linear.weight_loader)
+        linear.weight.weight_loader(linear.weight, torch.eye(4).to(torch.float8_e4m3fn))
+        linear.weight_scale.weight_loader(linear.weight_scale, torch.full((4, 1), 0.5))
+        return linear
+
+    gate, down = projection(), projection()
+    runner.layer = SimpleNamespace(gate_up_proj=gate, down_proj=down, act_fn=torch.relu)
+    monkeypatch.setattr(shared_experts_module, "use_cann_megamoe", lambda cfg: True)
+    monkeypatch.setattr(shared_experts_module, "get_current_vllm_config", lambda: object())
+    monkeypatch.setattr(
+        shared_experts_module, "get_ascend_config", lambda: SimpleNamespace(megamoe_shared_expert_fusion=True)
+    )
+    monkeypatch.setattr(
+        shared_experts_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    runner._setup_megamoe_shared_fusion()
+    assert runner._megamoe_shared_fusion_disabled
+    assert runner._select_mlp_path() is shared_experts_module.SharedExpertMLPPath.LINEAR_WRAPPER
+    assert runner.quant_type == QuantType.W4A8MXFP
+    for linear in (gate, down):
+        linear.quant_method.process_weights_after_loading(linear)
+
+    def matmul(x, weight, scale, **kwargs):
+        assert scale.dtype == torch.float32
+        return (x.float() @ weight.float() * scale).to(kwargs["output_dtype"])
+
+    monkeypatch.setattr(
+        w8a8_dynamic.torch_npu, "npu_dynamic_quant", lambda x, dst_type: (x.to(dst_type), torch.ones(1))
+    )
+    monkeypatch.setattr(w8a8_dynamic.torch_npu, "npu_quant_matmul", matmul)
+    x = torch.tensor([[-1, 0, 2, 4]], dtype=torch.bfloat16)
+    act = runner.apply_activation(runner.part1(x))
+    torch.testing.assert_close(runner.part2(x, act), x.relu() / 4)
+    assert runner.megamoe_shared_fusion().weights is None
