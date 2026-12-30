@@ -26,6 +26,7 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode
 
+from vllm_ascend.attention.utils import _select_seq_lens
 from vllm_ascend.spec_decode.llm_base_proposer import (
     AscendSpecDecodeBaseProposer,
     _draft_embed_accepts_mm,
@@ -144,6 +145,97 @@ def test_eager_propose_aligns_block_table_to_draft_batch(target_use_mla, draft_u
             target_model_batch_desc=SimpleNamespace(uniform=True),
             sampling_metadata=MagicMock(),
         )
+
+
+@pytest.mark.parametrize("full_graph", [False, True])
+def test_serial_mtp2_decode_uses_accepted_prefix(full_graph):
+    """Reject two, one or zero positions, with one extra request at the context limit."""
+    proposer = AscendSpecDecodeBaseProposer.__new__(AscendSpecDecodeBaseProposer)
+    proposer.method = "mtp"
+    proposer.parallel_drafting = False
+    proposer.uses_mrope = True
+    proposer.use_compress = False
+    proposer.has_gdn = False
+    proposer.block_size = 128
+    proposer.max_model_len = 2048
+    proposer.dcp_size = 1
+    proposer.use_cuda_graph = full_graph
+    proposer.draft_window_size = proposer.sliding_window = None
+    proposer.supports_mm_inputs = False
+    proposer.vllm_config = SimpleNamespace(
+        model_config=None, parallel_config=SimpleNamespace(prefill_context_parallel_size=1)
+    )
+    proposer.draft_model_config = SimpleNamespace(use_mla=False)
+    proposer.arange = torch.arange(13, dtype=torch.int32)
+    proposer.token_arange_np = proposer.arange.numpy()
+    proposer.query_start_loc = SimpleNamespace(gpu=proposer.arange.clone(), cpu=proposer.arange.clone())
+    proposer.slot_mapping_group = [torch.zeros(12, dtype=torch.int32) for _ in range(2)]
+    proposer.seq_lens_group = [torch.zeros(12, dtype=torch.int32) for _ in range(2)]
+    proposer.query_start_loc_group = [torch.zeros(13, dtype=torch.int32) for _ in range(2)]
+    proposer._pad_draft_buffers = MagicMock()
+    proposer._is_cache_only_draft_attn_group = MagicMock(return_value=False)
+    full = torch.tensor([1384, 1384, 1384, 2048], dtype=torch.int32)
+    computed = full - 3
+    starts = torch.arange(0, 13, 3, dtype=torch.int32)
+    positions = (full[:, None].long() - 3 + torch.arange(3)).flatten()
+    proposer.mrope_positions = positions.repeat(3, 1)
+    common = SimpleNamespace(
+        batch_size=lambda: 4,
+        num_reqs=4,
+        query_start_loc=starts,
+        query_start_loc_cpu=starts,
+        seq_lens=full,
+        seq_lens_cpu=None,
+        _seq_lens_cpu=full,
+        num_computed_tokens_cpu=computed,
+        positions=positions,
+        block_table_tensor=torch.arange(16, dtype=torch.int32).expand(4, -1),
+        slot_mapping=positions,
+    )
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(lora_id_to_lora_request={}),
+        _sync_metadata_across_dp=lambda num_tokens, **kwargs: (num_tokens, None, None),
+        cudagraph_dispatcher=SimpleNamespace(
+            dispatch=lambda **kwargs: (CUDAGraphMode.FULL, SimpleNamespace(num_tokens=12, num_reqs=4))
+        ),
+        _pad_query_start_loc_for_fia=lambda *args: 4,
+        seq_lens=full,
+        optimistic_seq_lens_cpu=full,
+    )
+    selected = torch.tensor([0, 4, 8, 11], dtype=torch.int32)
+    proposer.set_inputs_first_pass = MagicMock(return_value=(12, selected, common, None))
+    proposer.build_draft_attn_metadata = MagicMock(return_value=([{}], None))
+
+    class MetadataChecked(Exception):
+        pass
+
+    def check_decode(metadata, draft_index):
+        assert draft_index == 1
+        expected = [1383, 1384, 1385, 1] + ([0] * 8 if full_graph else [])
+        lengths = _select_seq_lens(metadata, None, SimpleNamespace(parallel_drafting=False), proposer.vllm_config)
+        assert lengths.tolist() == expected
+        assert metadata.seq_lens.tolist() == expected
+        assert metadata.slot_mapping[:4].tolist() == [1382, 1383, 1384, -1]
+        raise MetadataChecked
+
+    builder = SimpleNamespace(build_for_drafting=check_decode)
+    proposer.draft_attn_groups = [SimpleNamespace(get_metadata_builder=lambda: builder)]
+    with pytest.raises(MetadataChecked):
+        proposer._propose(
+            2,
+            target_token_ids=torch.arange(12),
+            target_positions=proposer.mrope_positions,
+            target_hidden_states=torch.zeros(12, 1),
+            next_token_ids=torch.zeros(4, dtype=torch.int64),
+            token_indices_to_sample=selected,
+            common_attn_metadata=common,
+            target_model_batch_desc=SimpleNamespace(uniform=True),
+            sampling_metadata=MagicMock(),
+            num_rejected_tokens_gpu=torch.tensor([2, 1, 0, 0], dtype=torch.int32),
+        )
+    assert common._seq_lens_cpu.tolist() == common.seq_lens.tolist() == [1384, 1384, 1384, 2048]
+    assert common.num_computed_tokens_cpu.tolist() == [1381, 1381, 1381, 2045]
+    assert proposer.seq_lens_group[0][:4].tolist() == full.tolist()
 
 
 class TestMultimodalImageTokenIndex:
