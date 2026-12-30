@@ -133,6 +133,8 @@ class KVPPScheduler:
         self.transport.prefetch(layer_name, cache_ready, self._kv_transfer_stream)
 
     def wait_for_layer(self, layer_name: str) -> None:
+        if not self.attention_layer_names:
+            return
         if not self._has_history:
             return
         if self.layerwise and self._prefetch_future is None:

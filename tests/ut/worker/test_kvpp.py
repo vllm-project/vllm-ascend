@@ -407,3 +407,20 @@ class TestKVPPRuntime(TestCase):
             self.assertIsNone(scheduler._prefetch_future)
             self.assertFalse(scheduler._has_history)
             self.assertEqual(scheduler._next_attention_layer_index, 0)
+
+    def test_wait_for_layer_returns_early_when_attention_layer_names_empty(self):
+        for layerwise in (False, True):
+            with (
+                self.subTest(layerwise=layerwise),
+                patch.object(kvpp, "get_kv_transfer_group") as group,
+                ThreadPoolExecutor(max_workers=1) as executor,
+                patch.object(kvpp, "ThreadPoolExecutor", return_value=executor),
+            ):
+                transport = Mock()
+                scheduler = kvpp.KVPPScheduler(transport, (), layerwise=layerwise)
+                scheduler.schedule_forward(True)
+                scheduler.wait_for_layer("layer0")
+                scheduler.complete_forward()
+                self.assertIsNone(scheduler._prefetch_future)
+                transport.prefetch.assert_not_called()
+                group.return_value.wait_for_layer_load_ready.assert_not_called()
