@@ -48,14 +48,14 @@ Execute the following commands in sequence. The results must all be `success` an
 4. (Optional) Cross-Node PING Test (skip for single-node deployment)
 
     ```bash
-    # Execute on the target node (replace 'x.x.x.x' with actual npu ip address).
+    # Execute on the target node (replace 'x.x.x.x' with actual NPU IP address).
     for i in {0..7}; do hccn_tool -i $i -ping -g address x.x.x.x;done
     ```
 
 5. Check NPU TLS Configuration
 
     ```bash
-    # The tls settings should be consistent across all nodes
+    # The TLS settings should be consistent across all nodes
     for i in {0..7}; do hccn_tool -i $i -tls -g ; done | grep switch
     ```
 
@@ -154,7 +154,7 @@ We can run the following scripts to launch a server on the prefiller/decoder NPU
 
     ```shell
     export ASCEND_RT_VISIBLE_DEVICES=0
-    export HCCL_IF_IP=192.0.0.1  # node ip
+    export HCCL_IF_IP=192.0.0.1  # node IP
     export GLOO_SOCKET_IFNAME="eth0"  # network card name
     export TP_SOCKET_IFNAME="eth0"
 
