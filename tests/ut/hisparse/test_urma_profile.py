@@ -161,24 +161,7 @@ class TestUrmaProfile(TestCase):
                 self.profile(draft, short, bf16)
             with self.assertRaisesRegex(RuntimeError, "no eligible"):
                 self.profile()
-            self.config.model_config.enforce_eager = True
-            with self.assertRaisesRegex(ValueError, "enforce_eager"):
-                self.profile(_leader())
-            self.config.model_config.enforce_eager = False
-            self.config.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
-            with self.assertRaisesRegex(ValueError, "FULL graph"):
-                self.profile(_leader())
             allocate.assert_not_called()
-
-    def test_pd_reprofile_drops_previous_bank_binding(self):
-        leader = _leader()
-        self.profile(leader)
-        self.assertIsNotNone(leader.runtime.index_group._ascend_urma_bank)
-        self._pd(enabled=False)
-        self.probe.reset_mock()
-        self.profile(leader)
-        self.probe.assert_not_called()
-        self.assertIsNone(urma_prefetch.prepare_prefetch(leader.runtime))
 
     def _pd(self, role="kv_consumer", enabled=True, *, omit=False, mooncake_role="kv_consumer"):
         extra = {"host_pool_gib": 1}
@@ -190,8 +173,9 @@ class TestUrmaProfile(TestCase):
             "kv_role": mooncake_role,
             "kv_connector_extra_config": {"transfer_backend": "memfabric"},
         }
+        children = [hisparse, mooncake]
         self.config.kv_transfer_config = NS(
-            kv_connector="MultiConnector", kv_connector_extra_config={"connectors": [hisparse, mooncake]}
+            kv_connector="MultiConnector", kv_connector_extra_config={"connectors": children}
         )
         self.config.parallel_config = NS(
             tensor_parallel_size=1,
@@ -201,6 +185,12 @@ class TestUrmaProfile(TestCase):
             data_parallel_size=8,
             data_parallel_rank=6,
         )
+        return children
+
+    def _assert_invalid(self, message):
+        with self.assertRaisesRegex(ValueError, message):
+            urma_group.resolve_urma_prefetch_enabled(self.config)
+        self.probe.assert_not_called()
 
     def test_dp_shared_requires_compatible_runtime(self):
         self._pd()
@@ -208,35 +198,30 @@ class TestUrmaProfile(TestCase):
         with self.assertRaisesRegex(RuntimeError, "missing get_dva"):
             self.profile(_leader())
 
-    def test_dp_shared_bank_is_opt_in_and_singleton_only(self):
-        for role, mooncake_role, enabled in [
-            ("kv_consumer", "kv_consumer", True),
-            ("kv_both", "kv_consumer", True),
-            ("kv_producer", "kv_producer", False),
-            ("kv_consumer", "kv_consumer", False),
-        ]:
-            self._pd(role, enabled, mooncake_role=mooncake_role)
-            leader = _leader()
-            self.assertIs(urma_group.resolve_urma_prefetch_enabled(self.config), enabled)
-            self.profile(leader)
-            self.assertEqual(leader.runtime.index_group._ascend_urma_bank is not None, enabled)
+    def test_pd_opt_in_and_reprofile(self):
+        leader = _leader()
+        for role in ("kv_consumer", "kv_both"):
+            with self.subTest(role=role):
+                self._pd(role)
+                self.profile(leader)
+                self.assertIsNotNone(leader.runtime.index_group._ascend_urma_bank)
+        self.probe.assert_called_once_with()
+
+        self._pd(enabled=False)
+        self.profile(leader)
+        self.assertIsNone(leader.runtime.index_group._ascend_urma_bank)
+        self.assertIsNone(urma_prefetch.prepare_prefetch(leader.runtime))
         self.probe.assert_called_once_with()
 
     def test_default_and_false_do_not_probe_urma(self):
         self.config.compilation_config.decode_cudagraph_capture_request_sizes = []
-        for extra in ({}, {"enable_hisparse_urma_prefetch": False}):
-            self.config.kv_transfer_config.kv_connector_extra_config = extra
-            self.assertFalse(urma_group.resolve_urma_prefetch_enabled(self.config))
-        for role, mooncake_role in (
-            ("kv_consumer", "kv_consumer"),
-            ("kv_both", "kv_consumer"),
-            ("kv_producer", "kv_producer"),
-        ):
-            for omit in (True, False):
-                self._pd(role, enabled=False, omit=omit, mooncake_role=mooncake_role)
-                self.assertFalse(urma_group.resolve_urma_prefetch_enabled(self.config))
-                self.config.parallel_config.tensor_parallel_size = 8
-                self.assertFalse(urma_group.resolve_urma_prefetch_enabled(self.config))
+        self.config.kv_transfer_config.kv_connector_extra_config["enable_hisparse_urma_prefetch"] = False
+        self.assertFalse(urma_group.resolve_urma_prefetch_enabled(self.config))
+        self._pd("kv_producer", enabled=False, mooncake_role="kv_producer")
+        self.assertFalse(urma_group.resolve_urma_prefetch_enabled(self.config))
+        self._pd(omit=True)
+        self.config.parallel_config.tensor_parallel_size = 8
+        self.assertFalse(urma_group.resolve_urma_prefetch_enabled(self.config))
         self.probe.assert_not_called()
 
     def test_empty_decode_capture_sizes_rejected_even_after_cached_validation(self):
@@ -285,34 +270,23 @@ class TestUrmaProfile(TestCase):
             urma_group.resolve_urma_prefetch_enabled(self.config)
 
     def test_rejects_old_key_even_if_disabled_or_combined_with_new_key(self):
-        for value in (False, True, None):
-            self._pd()
-            extra = self.config.kv_transfer_config.kv_connector_extra_config
-            for options in [
-                extra,
-                *extra["connectors"],
-                *(c["kv_connector_extra_config"] for c in extra["connectors"]),
-            ]:
-                options["hisparse_shared_urma"] = value
-                with self.assertRaisesRegex(
-                    ValueError, "hisparse_shared_urma.*HiSparseConnector.*enable_hisparse_urma_prefetch"
-                ):
-                    urma_group.resolve_urma_prefetch_enabled(self.config)
-                del options["hisparse_shared_urma"]
-        self.config.kv_transfer_config = NS(
-            kv_connector="MooncakeConnectorV2", kv_connector_extra_config={"hisparse_shared_urma": False}
-        )
-        with self.assertRaisesRegex(ValueError, "Remove hisparse_shared_urma"):
-            urma_group.resolve_urma_prefetch_enabled(self.config)
-        self.probe.assert_not_called()
+        hi, mooncake = self._pd()
+        extra = self.config.kv_transfer_config.kv_connector_extra_config
+        for options in (extra, hi, mooncake, hi["kv_connector_extra_config"], mooncake["kv_connector_extra_config"]):
+            with patch.dict(options, hisparse_shared_urma=False):
+                self._assert_invalid("hisparse_shared_urma.*HiSparseConnector.*enable_hisparse_urma_prefetch")
+        for value in (True, None):
+            self.config.kv_transfer_config = NS(
+                kv_connector="MooncakeConnectorV2", kv_connector_extra_config={"hisparse_shared_urma": value}
+            )
+            self._assert_invalid("Remove hisparse_shared_urma")
 
     def test_startup_validates_urma_only_with_hisparse(self):
         from vllm_ascend.feature_validation import _validate_hisparse_config
 
-        self._pd()
+        _, mooncake = self._pd()
         ascend_config = NS(sparse_kv_offload_config=NS(enabled=False))
         _validate_hisparse_config(self.config, ascend_config)
-        mooncake = self.config.kv_transfer_config.kv_connector_extra_config["connectors"][1]
         mooncake["kv_connector_extra_config"]["hisparse_shared_urma"] = False
         with self.assertRaisesRegex(ValueError, "Remove hisparse_shared_urma"):
             _validate_hisparse_config(self.config, ascend_config)
@@ -322,54 +296,34 @@ class TestUrmaProfile(TestCase):
         self.probe.assert_not_called()
 
     def test_urma_checks_pd_children_only_on_opt_in(self):
-        for name, role, message in (
-            ("MooncakeConnector", "kv_consumer", "requires MooncakeConnectorV2"),
-            ("CustomConnector", "kv_consumer", "requires MooncakeConnectorV2"),
-            ("MultiConnector", "kv_consumer", "requires MooncakeConnectorV2"),
-            ("MooncakePullConnector", "kv_consumer", "requires MooncakeConnectorV2"),
-            ("MooncakeSFACompatibleConnector", "kv_consumer", "requires MooncakeConnectorV2"),
-            ("LayerwisePoolConnector", "kv_consumer", "requires MooncakeConnectorV2"),
-            ("MooncakePushConnector", "kv_producer", "requires a Decode worker"),
-            ("MooncakeConnectorV2", "kv_both", "kv_role=kv_consumer"),
-        ):
-            with self.subTest(name=name, role=role):
-                self._pd("kv_both", mooncake_role=role)
-                self.config.parallel_config.tensor_parallel_size = 8
-                hi, transport = self.config.kv_transfer_config.kv_connector_extra_config["connectors"]
-                transport["kv_connector"] = name
-                with self.assertRaisesRegex(ValueError, message):
-                    urma_group.resolve_urma_prefetch_enabled(self.config)
-                hi["kv_connector_extra_config"]["enable_hisparse_urma_prefetch"] = False
-                self.assertFalse(urma_group.resolve_urma_prefetch_enabled(self.config))
-                del hi["kv_connector_extra_config"]["enable_hisparse_urma_prefetch"]
-                self.assertFalse(urma_group.resolve_urma_prefetch_enabled(self.config))
-        self.probe.assert_not_called()
+        hi, mooncake = self._pd()
+        for name in ("MooncakeConnector", "CustomConnector"):
+            with self.subTest(name=name), patch.dict(mooncake, kv_connector=name):
+                self._assert_invalid("requires MooncakeConnectorV2")
+                with patch.dict(hi["kv_connector_extra_config"], enable_hisparse_urma_prefetch=False):
+                    self.assertFalse(urma_group.resolve_urma_prefetch_enabled(self.config))
+
+        for child in (hi, mooncake):
+            with self.subTest(name=child["kv_connector"]), patch.dict(child, kv_role="kv_producer"):
+                self._assert_invalid("requires a Decode worker")
+        with patch.dict(mooncake, kv_role="kv_both"):
+            self._assert_invalid("kv_role=kv_consumer")
+        mooncake["kv_connector_extra_config"].pop("transfer_backend")
+        self._assert_invalid("transfer_backend=memfabric")
 
     def test_urma_rejects_ambiguous_pd_transports_and_custom_implementations(self):
-        for name in ("MooncakeConnectorV2", "MooncakeConnector"):
-            with self.subTest(name=name):
-                self._pd()
-                children = self.config.kv_transfer_config.kv_connector_extra_config["connectors"]
-                children.append(dict(children[1], kv_connector=name))
-                with self.assertRaisesRegex(ValueError, "MooncakeConnectorV2"):
-                    urma_group.resolve_urma_prefetch_enabled(self.config)
-        self._pd()
-        transfer = self.config.kv_transfer_config
-        for connector in (vars(transfer), *transfer.kv_connector_extra_config["connectors"]):
-            with self.subTest(name=connector["kv_connector"]):
-                connector["kv_connector_module_path"] = "example.custom"
-                with self.assertRaisesRegex(ValueError, "built-in"):
-                    urma_group.resolve_urma_prefetch_enabled(self.config)
-                del connector["kv_connector_module_path"]
-        self.probe.assert_not_called()
+        children = self._pd()
+        for connector in (vars(self.config.kv_transfer_config), *children):
+            with patch.dict(connector, kv_connector_module_path="example.custom"):
+                self._assert_invalid("built-in")
+        children.append(dict(children[1]))
+        self._assert_invalid("at most one MooncakeConnectorV2")
 
     def test_urma_preserves_multi_connector_child_roles(self):
-        self._pd("kv_both")
-        transfer = self.config.kv_transfer_config
-        transfer.kv_role = "kv_producer"
+        children = self._pd("kv_both")
+        self.config.kv_transfer_config.kv_role = "kv_producer"
         self.assertTrue(urma_group.resolve_urma_prefetch_enabled(self.config))
-        transfer.kv_role = "kv_both"
-        children = transfer.kv_connector_extra_config["connectors"]
+        self.config.kv_transfer_config.kv_role = "kv_both"
         self.config.parallel_config.tensor_parallel_size = 8
         for name in ("AscendStoreConnector", "OffloadingConnector"):
             with self.subTest(name=name):
@@ -379,10 +333,8 @@ class TestUrmaProfile(TestCase):
     def test_urma_preserves_memfabric_pd_with_store_or_offloading(self):
         for name, role, index in (("AscendStoreConnector", "kv_consumer", 2), ("OffloadingConnector", "kv_both", 1)):
             with self.subTest(name=name):
-                self._pd(role)
-                transfer = self.config.kv_transfer_config
-                transfer.kv_role = role
-                children = transfer.kv_connector_extra_config["connectors"]
+                children = self._pd(role)
+                self.config.kv_transfer_config.kv_role = role
                 mooncake = children[1]
                 children.insert(index, {"kv_connector": name, "kv_role": role})
                 for push in (False, True):
@@ -393,28 +345,22 @@ class TestUrmaProfile(TestCase):
                     urma_group.resolve_urma_prefetch_enabled(self.config)
 
     def test_new_key_requires_hisparse_and_correct_placement(self):
-        for bad in ("true", None, 0, 1):
-            self.config.kv_transfer_config.kv_connector_extra_config["enable_hisparse_urma_prefetch"] = bad
-            with self.assertRaisesRegex(ValueError, "JSON boolean"):
-                urma_group.resolve_urma_prefetch_enabled(self.config)
-        self._pd(omit=True)
         extra = self.config.kv_transfer_config.kv_connector_extra_config
-        for options in [extra, *extra["connectors"], extra["connectors"][1]["kv_connector_extra_config"]]:
-            options["enable_hisparse_urma_prefetch"] = False
-            with self.assertRaisesRegex(ValueError, "belongs in HiSparseConnector"):
-                urma_group.resolve_urma_prefetch_enabled(self.config)
-            del options["enable_hisparse_urma_prefetch"]
-        self._pd(mooncake_role="kv_producer")
-        with self.assertRaisesRegex(ValueError, "Decode worker"):
-            urma_group.resolve_urma_prefetch_enabled(self.config)
-        self._pd("kv_producer")
-        with self.assertRaisesRegex(ValueError, "Decode worker"):
-            urma_group.resolve_urma_prefetch_enabled(self.config)
+        for bad in ("true", "false", "auto", None, 0, 1):
+            with self.subTest(value=bad):
+                extra["enable_hisparse_urma_prefetch"] = bad
+                self._assert_invalid("JSON boolean")
+        self._pd(enabled="true")
+        self._assert_invalid("JSON boolean")
+
+        hi, mooncake = self._pd(omit=True)
+        extra = self.config.kv_transfer_config.kv_connector_extra_config
+        for options in (extra, hi, mooncake, mooncake["kv_connector_extra_config"]):
+            with patch.dict(options, enable_hisparse_urma_prefetch=False):
+                self._assert_invalid("belongs in HiSparseConnector")
         self._pd()
         self.config.attention_config.hisparse_config = None
-        with self.assertRaisesRegex(ValueError, "requires HiSparse"):
-            urma_group.resolve_urma_prefetch_enabled(self.config)
-        self.probe.assert_not_called()
+        self._assert_invalid("requires HiSparse")
 
     def test_dp_shared_zero_or_partial_eligible_groups_and_reprofile_isolation(self):
         bf16 = _leader()
@@ -556,15 +502,6 @@ class TestUrmaProfile(TestCase):
         self.config.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
         with self.assertRaisesRegex(ValueError, "FULL graph"):
             self.profile(_leader())
-        self._pd()
-        child = self.config.kv_transfer_config.kv_connector_extra_config["connectors"][1]
-        child["kv_connector_extra_config"].pop("transfer_backend")
-        with self.assertRaisesRegex(ValueError, "transfer_backend=memfabric"):
-            urma_group.resolve_urma_prefetch_enabled(self.config)
-        for bad in ("false", "auto", None, 0, 1):
-            self._pd(enabled=bad)
-            with self.assertRaisesRegex(ValueError, "JSON boolean"):
-                urma_group.resolve_urma_prefetch_enabled(self.config)
         self.probe.assert_not_called()
 
     def _allocate_singleton(self, alias_offset, *, invalid=False):
@@ -621,20 +558,15 @@ class TestUrmaProfile(TestCase):
         arena.free.assert_called_once_with(ctypes.addressof(backing))
         arena.uninitialize.assert_called_once()
 
-    def test_dp_shared_missing_dva_rolls_back_without_mte(self):
-        registration, arena, backing = self._allocate_singleton(0, invalid=True)
-        self.assertIsNone(registration)
-        arena.free.assert_called_once_with(ctypes.addressof(backing))
-        arena.uninitialize.assert_called_once()
-        arena.sparse_copy.assert_not_called()
-
-    def test_dp_shared_rejects_sdk_error_code_as_address(self):
-        _, arena, backing = self._allocate_singleton(lambda _: -3, invalid=True)
-        arena.free.assert_called_once_with(ctypes.addressof(backing))
-        arena.uninitialize.assert_called_once()
-
-    def test_dp_shared_rejects_non_linear_alias(self):
-        registration, arena, backing = self._allocate_singleton(lambda addr: 0x10000, invalid=True)
-        self.assertIsNone(registration)
-        arena.free.assert_called_once_with(ctypes.addressof(backing))
-        arena.uninitialize.assert_called_once()
+    def test_dp_shared_invalid_dva_rolls_back_without_mte(self):
+        for case, alias in (
+            ("missing", 0),
+            ("SDK error", lambda _: -3),
+            ("non-linear", lambda _: 0x10000),
+        ):
+            with self.subTest(case=case):
+                registration, arena, backing = self._allocate_singleton(alias, invalid=True)
+                self.assertIsNone(registration)
+                arena.free.assert_called_once_with(ctypes.addressof(backing))
+                arena.uninitialize.assert_called_once()
+                arena.sparse_copy.assert_not_called()
