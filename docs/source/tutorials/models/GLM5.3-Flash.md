@@ -2378,20 +2378,6 @@ for the current serving examples.
 | GPQA | 950DT products | 91.2 | `temperature=1.0, top_p=0.95, max_tokens=131072` |
 | MMMU-PRO | A3 series | 78.4 | `temperature=1.0, top_p=0.95, max_tokens=98304` |
 
-### 7.3 W8A8 HiFloat8 Accuracy on Ascend 950DT
-
-We evaluated the [ModelSlim GLM-5.3-Flash W8A8 HiFloat8 checkpoint](https://www.modelscope.cn/models/erxiaowang/GLM-5.3-Flash-w8a8c8-hif8)
-on eight Ascend 950DT NPUs. The evaluation used per-channel weight scales and
-[direct HiFloat8 activation casting](../../user_guide/feature_guide/quantization.md#modelslim-w8a8-hifloat8-on-ascend-950)
-(`hif8_act_quant_mode=cast`). Both datasets used `temperature=1.0` and `top_p=0.95`.
-
-| Dataset | Samples | Accuracy (%) |
-| --- | ---: | ---: |
-| GPQA Diamond | 198 | 91.41 |
-| MMMU-Pro | 1,730 | 78.67 |
-
-Each score comes from a single run. Sampling can cause scores to vary across runs.
-
 ## 8 Performance Evaluation
 
 ### 8.1 Using AISBench
