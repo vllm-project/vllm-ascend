@@ -1,12 +1,32 @@
+import atexit
+import os
+import shutil
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
 
-import pytest
-import torch
 
-from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
-from vllm_ascend.utils import enable_custom_op
+# Per-process build dir, set before torch import: the karc nightly shares
+# ~/.cache/torch_extensions over NFSv3, where flock is host-local.
+def _private_torch_extensions_dir() -> str:
+    parent = os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()
+    try:
+        path = tempfile.mkdtemp(prefix="torch-extensions-", dir=parent)
+    except OSError:
+        path = tempfile.mkdtemp(prefix="torch-extensions-")
+    atexit.register(shutil.rmtree, path, ignore_errors=True)
+    return path
+
+
+if not os.environ.get("TORCH_EXTENSIONS_DIR"):
+    os.environ["TORCH_EXTENSIONS_DIR"] = _private_torch_extensions_dir()
+
+import pytest  # noqa: E402
+import torch  # noqa: E402
+
+from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton  # noqa: E402
+from vllm_ascend.utils import enable_custom_op  # noqa: E402
 
 init_device_properties_triton()
 enable_custom_op()
