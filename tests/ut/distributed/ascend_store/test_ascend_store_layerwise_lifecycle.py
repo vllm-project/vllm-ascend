@@ -30,6 +30,7 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
+from tests.ut.distributed.ascend_store._evidence_contract import terminal_identity_output_kwargs
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 from tests.ut.distributed.kv_transfer.kv_connector_utils import create_model_runner_output, create_vllm_config
 from vllm_ascend.core.kv_cache_compat import (
@@ -340,6 +341,7 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
                 finished_sending=sending,
                 finished_recving=recving,
                 kv_connector_worker_meta=worker.build_connector_worker_meta(),
+                **terminal_identity_output_kwargs(pool.get_last_recv_generations()),
             )
             scheduler.update_from_output(output, result)
             worker.clear_connector_metadata()

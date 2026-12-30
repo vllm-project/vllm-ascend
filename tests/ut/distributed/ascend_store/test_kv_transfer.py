@@ -62,6 +62,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
     get_bulk_by_memory_location,
     group_lookup_key_coordinates,
     key_head_or_tp_rank,
+    record_failed_blocks,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
     KVCacheStoreLayerRecvingThread,
@@ -72,6 +73,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import
 
 
 class FakeStore:
+    get_with_writer_state: Any = None
+
     def __init__(self, exists_result=None):
         self.requires_exists_before_put = True
         self.exists_result = exists_result or []
@@ -2159,6 +2162,8 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         scheduler.requests = {"r1": request}
         hisparse.connector_scheduler.requests = {"r1": request}
         scheduler._aborted_kv_loads = set()
+        scheduler._req_transfer_generation = {}
+        scheduler._aborted_kv_load_generations = {}
         scheduler._kv_transfer_req_ids = set()
         scheduler.deferred_loads = {}
         scheduler.finished_recving_kv_req_ids = set()
@@ -2374,7 +2379,104 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
             t._handle_request(req)
         self.assertIn("KV GET count mismatch req=r1 expected=2 actual=1", " ".join(logs.output))
         self.assertEqual(t.get_and_clear_finished_requests(), {"r1"})
-        self.assertEqual(t._invalid_block_ids, set())
+        # A short result cannot prove either key loaded: both blocks fail closed.
+        self.assertEqual(t._invalid_block_ids, {1, 2})
+
+    def _recv_thread_for_cardinality(self, store):
+        return KVCacheStoreRecvingThread(
+            m_store=store,
+            token_database=FakeTokenDatabase(),
+            block_size=16,
+            tp_rank=0,
+            dcp_size=1,
+            ready_event=threading.Event(),
+            invalid_block_ids=set(),
+            invalid_block_ids_lock=threading.Lock(),
+        )
+
+    def _cardinality_request(self):
+        load_spec = LoadSpec(vllm_cached_tokens=0, kvpool_cached_tokens=32, can_load=True, token_len=32)
+        return ReqMeta(
+            req_id="r1",
+            token_len_chunk=32,
+            block_ids=[1, 2],
+            block_hashes=[b"h0", b"h1"],  # type: ignore[arg-type]
+            load_spec=load_spec,
+        )
+
+    def test_wrong_result_cardinality_never_counts_as_success(self):
+        for result in ([], [0], [0, 0, 0]):
+            with self.subTest(result=result):
+                store = FakeStore()
+                t = self._recv_thread_for_cardinality(store)
+                req = self._cardinality_request()
+                with patch.object(store, "get", return_value=result), self.assertLogs("vllm", level="ERROR"):
+                    t.request_queue.put(req)
+                    t._handle_request(req)
+                self.assertEqual(t.get_and_clear_finished_requests(), {"r1"})
+                # Missing outcomes are never terminal success: all requested blocks fail.
+                self.assertEqual(t._invalid_block_ids, {1, 2})
+
+    def test_uncertain_writer_malformed_result_fails_closed(self):
+        for result in ([], [0], [0, 0, 0]):
+            with self.subTest(result=result):
+                store = FakeStore()
+                store.get_with_writer_state = lambda keys, addrs, sizes, result=result: (result, True)
+                t = self._recv_thread_for_cardinality(store)
+                req = self._cardinality_request()
+                with (
+                    patch(
+                        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.quarantine_contract_available",
+                        return_value=False,
+                    ),
+                    pytest.raises(RuntimeError, match="unknown transport writer state"),
+                ):
+                    t.request_queue.put(req)
+                    t._handle_request(req)
+                # The engine fails closed; no receive record may release the blocks.
+                self.assertEqual(t.get_and_clear_finished_requests(), set())
+                self.assertEqual(t.get_and_clear_failed_requests(), set())
+                self.assertEqual(t._invalid_block_ids, set())
+
+    def test_uncertain_writer_malformed_result_publishes_nonterminal_attestation(self):
+        from tests.ut.distributed.ascend_store import _evidence_contract
+
+        for result in ([], [0], [0, 0, 0]):
+            with self.subTest(result=result):
+                store = FakeStore()
+                store.get_with_writer_state = lambda keys, addrs, sizes, result=result: (result, True)
+                t = self._recv_thread_for_cardinality(store)
+                req = self._cardinality_request()
+                with (
+                    patch(
+                        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.quarantine_contract_available",
+                        return_value=True,
+                    ),
+                    patch(
+                        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.kv_load_attestation_class",
+                        return_value=_evidence_contract.KVLoadAttestation,
+                    ),
+                ):
+                    t.request_queue.put(req)
+                    t._handle_request(req)
+                statements = t.take_non_terminal_attestations()
+                self.assertEqual(len(statements), 1)
+                att = statements[0]
+                self.assertFalse(att.terminal)
+                self.assertEqual(att.request_id, "r1")
+                self.assertEqual(att.expected_objects, 2)
+                self.assertEqual(att.loaded_objects, 0)
+                self.assertEqual(att.failed_objects, 2)
+                self.assertEqual(t.get_and_clear_finished_requests(), set())
+                self.assertEqual(t.get_and_clear_failed_requests(), set())
+                self.assertEqual(t._invalid_block_ids, {1, 2})
+
+
+def test_record_failed_blocks_marks_missing_per_key_mappings_failed():
+    assert record_failed_blocks([1, 2, 3], [0]) == {2, 3}
+    assert record_failed_blocks([1, 2], []) == {1, 2}
+    assert record_failed_blocks([1, 1, 2], [0, 1, 0]) == {1}
+    assert record_failed_blocks([1, 2], [0, 0]) == set()
 
     def test_malformed_bulk_get_fails_only_current_receive(self):
         store = MagicMock(spec=MemcacheBackend)

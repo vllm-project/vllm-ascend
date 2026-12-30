@@ -1215,11 +1215,11 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             self.assertIsNone(backend.get(["a"], [[100]], [[8]]))
             initialize.assert_not_called()
 
-    def test_device_only_get_keeps_original_status_conversion(self):
+    def test_device_only_get_normalizes_exact_byte_counts_and_keeps_short_reads_failed(self):
         backend = self._make_backend()
-        backend.store.batch_get_into_multi_buffers.return_value = [3, 0, -5]
-        result = backend.get(["a", "b", "c"], [[100], [104], [108]], [[4], [4], [4]])
-        self.assertEqual(result, [0, 0, -5])
+        backend.store.batch_get_into_multi_buffers.return_value = [4, 3, 0, -5]
+        result = backend.get(["a", "b", "c", "d"], [[100], [104], [108], [112]], [[4], [4], [4], [4]])
+        self.assertEqual(result, [0, 3, 0, -5])
 
     def test_recovery_releases_partial_mixed_registration(self):
         for failure in (-1, RuntimeError("Failed to register buffer via store")):
