@@ -62,9 +62,12 @@ _MIN_MXFP4_ROUTING_ELEMENTS = 4 * 1024 * 1024
 
 
 def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> int:
-    # grouped_matmul_swiglu_quant_v2 consumes per-expert counts; existing
-    # MC2 grouped-matmul paths consume prefix sums.
-    if token_dispatch_input.quant.use_w4a8_per_channel_gmm_swiglu:
+    # grouped_matmul_swiglu_quant_v2 and W2A8 grouped FFN consume per-expert
+    # counts; existing MC2 grouped-matmul paths consume prefix sums.
+    if (
+        token_dispatch_input.quant.use_w4a8_per_channel_gmm_swiglu
+        or token_dispatch_input.quant.quant_type == QuantType.W2A8MXFP
+    ):
         return EXPERT_TOKEN_NUMS_TYPE_COUNT
     return EXPERT_TOKEN_NUMS_TYPE_CUMSUM
 

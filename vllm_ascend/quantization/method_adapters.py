@@ -16,6 +16,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from collections.abc import Mapping
 from functools import wraps
 from types import MethodType
 
@@ -361,7 +362,12 @@ class AscendFusedMoEMethod(_AscendMoEMethodMixin, FusedMoEMethodBase):
         for param_key, param_value in weight_param.items():
             param = torch.nn.Parameter(param_value, requires_grad=False)
             layer.register_parameter(param_key, param)
-            set_weight_attrs(param, extra_weight_attrs)
+            get_weight_attrs = getattr(self.quant_method, "get_weight_attrs", None)
+            custom_attrs = get_weight_attrs(param_key) if callable(get_weight_attrs) else None
+            weight_attrs = extra_weight_attrs
+            if isinstance(custom_attrs, Mapping) and custom_attrs:
+                weight_attrs = {**extra_weight_attrs, **custom_attrs}
+            set_weight_attrs(param, weight_attrs)
 
         extra_weight_attrs.update({"quant_method": FusedMoeWeightScaleSupported.CHANNEL.value})
         per_group_param = ["weight_scale_second", "weight_offset_second", "scale_bias"] + (

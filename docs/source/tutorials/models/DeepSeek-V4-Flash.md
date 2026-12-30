@@ -36,6 +36,7 @@ Refer to [Feature Guide](../../user_guide/feature_guide/index.md) to get the fea
 | `DeepSeek-V4-Flash-0731-w4a4c8` | 950PR&950DT products | Quantize locally with [msModelSlim](https://gitcode.com/Ascend/msmodelslim/blob/master/lab_practice/deepseek_v4/deepseek_v4_flash_w4a4c8.yaml) |
 
 - `DeepSeek-V4-Flash-0731-w4a4c8` (W4A4 MXFP4 mixed-precision quantization): For how the ultra-low-bit quantization preserves accuracy, see the [W4A4C8 FAQ](#q-how-do-the-w4a4c8-ultra-low-bit-quantized-weights-preserve-accuracy).
+- Experimental ModelSlim W2A8 mixed W2/MXFP4 expert checkpoints on Ascend 950: see [Experimental W2A8 Inference](#w2a8-inference).
 
 It is recommended to download the model weight to the shared directory of multiple nodes, such as `/root/.cache/`.
 
@@ -2490,6 +2491,35 @@ This section provides PD separation deployment examples with a KV Cache Pool for
         **Start and verify the selected pool.** Bring up the backend first, then all D ranks and both P ranks using the same backend, wait for their readiness, and start the proxy. For the Memcache alternative, revalidate model initialization and capacity before adopting any throughput setting. For Mooncake SSD, verify worker offload activation, actual disk writes and successful same-key restore. For Memcache, inspect lookup/get/put and hit activity. HTTP 200 and an installed SDK do not establish pool reuse.
 
         For PC90, warm multiple distinct prefix groups, then send suffixes not used during warmup. Repeating whole warmed prompts measures near-PC100. Keep the requested prefix ratio separate from observed P local-cache and D external-KV hit rates. Warmup is excluded from formal timing. Run diagnostic probes and formal loads serially, drain all 18 endpoints between rounds, and retain full success/token counts, native timing windows, launch configuration and source identity. Do not claim every request used SSD, or transfer a throughput result from one backend to another.
+
+### 5.4 Experimental W2A8 Inference {: #w2a8-inference }
+
+Experimental ModelSlim W2A8 inference supports DeepSeek-V4-Flash on Ascend 950 (A5) with BF16 model activations, mixed W2/MXFP4 routed experts, dynamic MXFP8 expert activations, and standard `W8A8_MXFP8` linear layers.
+
+#### Checkpoint Requirements
+
+In the ModelSlim checkpoint's `quant_model_description.json`, set `model_quant_type` to `W2A8` and `group_size=32` with standard `W8A8_MXFP8` linear layers (1 × 32 uint8 E8M0 scales). Each routed expert must use the same precision for gate (`w1`) and up (`w3`). Supported gate/up and down (`w2`) pairs are W2/W2, W2/MXFP4, and MXFP4/MXFP4. Omit permutation tensors.
+
+- Each `W2A8` projection requires `packed_indices` (uint8), `codebooks` (E4M3), and `out_dim_scale` (uint64).
+- Each `W4A8_MXFP` projection requires `weight` (packed uint8) and `scale` (E8M0 in `quant_model_description.json`, mapped to `weight_scale` on load).
+
+#### Single-Node Deployment
+
+Adjust the model path below for a four-device run:
+
+```bash
+vllm serve /models/DeepSeek-V4-Flash-ModelSlim-W2A8 \
+    --served-model-name dsv4 \
+    --quantization ascend --dtype bfloat16 --tokenizer-mode deepseek_v4 \
+    --tensor-parallel-size 4 --enable-expert-parallel \
+    --expert-placement-strategy linear --enforce-eager \
+    --additional-config '{"multistream_overlap_shared_expert":false}'
+```
+
+#### Limitations
+
+- Requires Ascend 950 (A5), BF16 activations, `silu` activation, and linear expert placement with contiguous uniform EP.
+- Expert parallel load balancing (EPLB), LoRA, `mix_placement`, `multistream_overlap_shared_expert`, and MTP draft models sharing the W2A8 quant config are not supported.
 
 ## 6 Functional Verification
 

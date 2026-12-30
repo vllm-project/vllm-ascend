@@ -60,6 +60,10 @@ After quantization completes, the output directory will contain the quantized mo
 
 For more examples, refer to the [official examples](https://gitcode.com/Ascend/msmodelslim/tree/master/example).
 
+#### Experimental W2A8 Inference
+
+ModelSlim W2A8 supports experimental DeepSeek-V4-Flash inference on Ascend 950 (A5) with mixed W2/MXFP4 routed experts, dynamic MXFP8 activations, and standard `W8A8_MXFP8` linear layers. See [W2A8 deployment for DeepSeek-V4-Flash](../../tutorials/models/DeepSeek-V4-Flash.md#w2a8-inference) for checkpoint requirements and deployment instructions.
+
 ### 2. LLM-Compressor
 
 [LLM-Compressor](https://github.com/vllm-project/llm-compressor) is a unified compressed model library for faster vLLM inference.
