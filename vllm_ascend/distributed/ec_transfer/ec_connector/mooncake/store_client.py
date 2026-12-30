@@ -81,19 +81,6 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
         # Futures retain the pool memory until direct P2P readers finish.
         self.on_get_payloads: Callable[[dict[str, torch.Tensor]], list[Future[None]]] | None = None
 
-    def load_tensors(
-        self,
-        expected: Mapping[str, TensorSpec],
-        device: torch.device | str,
-    ) -> dict[str, torch.Tensor]:
-        """Load expected tensors while serializing access to native GET state."""
-        with self._get_io_lock:
-            loaded = super().load_tensors(expected, device)
-            if torch.device(device).type == "npu" and self._copy_stream is not None:
-                torch.npu.set_device(device)
-                self._copy_stream.synchronize()
-            return loaded
-
     def batch_exists(self, keys: list[str]) -> list[bool]:
         """Check object presence under the shared GET I/O lock."""
         with self._get_io_lock:

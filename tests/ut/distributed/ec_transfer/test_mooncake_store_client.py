@@ -65,6 +65,7 @@ def test_npu_cache_copy_records_event_without_host_synchronization(mock_npu_cont
     target = MagicMock()
     target.device.type = "npu"
     payload = MagicMock()
+    loaded = {"key": target}
     compute_stream = mock_npu_control_calls.return_value
     calls = MagicMock()
     calls.attach_mock(copy_stream.wait_stream, "wait_stream")
@@ -77,10 +78,15 @@ def test_npu_cache_copy_records_event_without_host_synchronization(mock_npu_cont
         patch.object(module.torch.npu, "Event", return_value=copy_event),
     ):
         result = client._copy_loaded_payloads(
-            {"key": target},
+            loaded,
             {"key": payload},
             torch.device("cpu"),
         )
+    with (
+        patch.object(module.MooncakeEmbeddingStoreClient, "load_tensors", return_value=loaded),
+        patch.object(module.torch, "device", return_value=target.device),
+    ):
+        assert client.load_tensors({}, "npu:0") is loaded
     assert calls.mock_calls == [
         call.wait_stream(compute_stream),
         call.record_stream(copy_stream),
