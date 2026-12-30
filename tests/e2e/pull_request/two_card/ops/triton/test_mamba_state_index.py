@@ -67,9 +67,11 @@ def test_gather_and_scatter_ssm_states(
     indices = torch.tensor([3, 0, 2], dtype=index_dtype, device="npu")
     has_initial_state = torch.tensor([True, False, True], device="npu")
 
+    # A cold request may carry a sentinel index and must not read the cache.
+    gather_indices = torch.tensor([3, -1, 2], dtype=index_dtype, device="npu")
     gathered = gather_ssm_states(
         state,
-        indices,
+        gather_indices,
         has_initial_state,
         output_dtype=torch.bfloat16,
     )

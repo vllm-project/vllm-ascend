@@ -29,18 +29,18 @@ def _gather_ssm_states_kernel(
     mask = offsets < row_size
 
     has_initial_state = tl.load(has_initial_state_ptr + batch_idx * stride_has_initial_state).to(tl.int1)
-    # Indices are valid for every row (scatter writes them unconditionally).
-    # Keep the copy load unmasked by the runtime bool and zero afterwards: on
-    # Ascend a vector load whose mask depends on a loaded scalar falls back to
-    # a scalarised path (AIV scalar ratio ~98%, ~60x slower than scatter).
-    state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
-    values = tl.load(
-        state_ptr + state_idx * stride_state_batch + offsets,
-        mask=mask,
-        other=0.0,
-    )
-    values = tl.where(has_initial_state, values, 0.0)
-    tl.store(output_ptr + batch_idx * row_size + offsets, values, mask=mask)
+    # Keep the runtime flag out of the vector load mask on Ascend. Cold
+    # requests must not read the cache or require a valid state index.
+    if has_initial_state:
+        state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
+        values = tl.load(
+            state_ptr + state_idx * stride_state_batch + offsets,
+            mask=mask,
+            other=0.0,
+        )
+        tl.store(output_ptr + batch_idx * row_size + offsets, values, mask=mask)
+    else:
+        tl.store(output_ptr + batch_idx * row_size + offsets, tl.full((BLOCK_SIZE,), 0, tl.float32), mask=mask)
 
 
 @triton.jit
@@ -130,16 +130,15 @@ def gather_ssm_states(
 ) -> torch.Tensor:
     """Gather selected rows from a state cache with a padded batch stride.
 
-    The kernel reads each selected cache row, including rows for requests
-    with ``has_initial_state=False``. It returns zeros for those requests
-    and the cached values for the others.
+    Requests with ``has_initial_state=False`` return zeros without reading
+    the corresponding cache row.
 
     ``state`` has shape ``[num_state_rows, *inner_dims]``. The inner
     dimensions must be contiguous; only ``state.stride(0)`` may include
     physical page padding. ``indices`` select physical state rows and may be
-    unsorted or non-contiguous. Every ID must be in
-    ``[0, state.shape[0])`` regardless of the flag. The optional ``output_dtype``
-    only changes the gathered output dtype.
+    unsorted or non-contiguous. IDs for requests with initial state must be in
+    ``[0, state.shape[0])``. The optional ``output_dtype`` only changes the
+    gathered output dtype.
     """
     _validate_gather_inputs(state, indices, has_initial_state)
 

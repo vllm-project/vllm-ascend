@@ -15,9 +15,9 @@
   `[ceil(R / STATE_IO_BLOCK_SIZE), B]`, with `STATE_IO_BLOCK_SIZE = 8192`.
   Each program copies one tile of one selected row. Address calculation uses
   the physical row stride, and a mask protects the final partial tile.
-  Gather reads each selected row and uses `tl.where` to return zeros for
-  requests without initial state. Applying the flag after the load avoids
-  scalarizing the vector load on Ascend.
+  Gather branches on the request flag before loading the state row. Cold
+  requests write zeros without reading the cache. The hot path uses a static
+  offset mask to avoid scalarizing the vector load on Ascend.
 - **Supported modes**: Ascend NPU execution through the installed Triton
   backend. Hardware and graph support depend on that backend. The numerical
   test below runs directly on NPU; it does not independently certify graph
@@ -49,15 +49,15 @@ number of selected rows.
 - `indices` must be one-dimensional INT32 or INT64 and reside on the same
   device as `state`. IDs refer to physical rows rather than token positions.
   IDs may be unsorted, and the indices tensor need not be contiguous.
-- Every row ID must be in `[0, N)`, including IDs for requests with a false
-  flag. The wrapper does not read device index values on the host to check
-  bounds.
+- Scatter requires every row ID to be in `[0, N)`. Gather requires valid IDs
+  only for requests with a true flag. The wrapper does not read device index
+  values on the host to check bounds.
 - Gather permits repeated row IDs. For deterministic scatter behavior,
   callers must provide unique destination IDs; duplicate destinations can
   race between programs and are not validated by the wrapper.
 - `has_initial_state` must be a BOOL tensor with the same shape and device
-  as `indices`. A false entry selects a zero output row after the cache
-  read. Gather never modifies the cache.
+  as `indices`. A false entry produces a zero row without reading the
+  corresponding index or cache row. Gather never modifies the cache.
 - `source` must have shape `[B, *inner_dims]`, use the same device as `state`,
   and have contiguous inner dimensions. Its row stride is honored. Callers
   must avoid source/destination aliasing that creates cross-program hazards.
