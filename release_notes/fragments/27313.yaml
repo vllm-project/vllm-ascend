@@ -1,0 +1,6 @@
+pr: 27313
+entries:
+  - category: performance
+    text: >-
+      GLM-5.3-Flash with MTP on Atlas A2 now reuses normalization weights across large BF16 prefill batches.
+      At 4,480 rows on one 910B3, median operator time fell from 204 to 152 microseconds.
