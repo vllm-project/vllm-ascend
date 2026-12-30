@@ -36,11 +36,11 @@ permissions:
 
 jobs:
   collect:
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     env:
       BUILD_INFO_WORK: build-info-work
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     defaults:
       run:
         shell: bash
@@ -53,6 +53,11 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows/scripts/collect_build_info.py
+          sparse-checkout-cone-mode: false
       - name: Download previous complete report bundle
         if: ${{ github.run_attempt > 1 }}
         continue-on-error: true

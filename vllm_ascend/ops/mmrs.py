@@ -14,6 +14,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
+from vllm_ascend.ascend_forward_context import use_cann_megamoe
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
@@ -29,6 +30,10 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     replaces the whole forward: fused MMRS when possible, otherwise plain
     MM + ReduceScatter. Both paths return the SP token shard, so the caller
     never branches.
+
+    The lower token bound (min_tokens) is inclusive. A finite upper bound
+    (max_tokens) is exclusive. Setting max_tokens to None removes only
+    the upper bound.
 
     Every gate is evaluated dynamically in _can_fuse, keeping the only
     fused/fallback branch in run(). Facts that cannot change after loading
@@ -46,7 +51,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     MIN_K = 256
     MAX_K = 65535
 
-    def __init__(self, layer, attention_layer_name: str, *, min_tokens: int, max_tokens: int):
+    def __init__(self, layer, attention_layer_name: str, *, min_tokens: int, max_tokens: int | None):
         super().__init__(layer)
         self.update_attrs()
         self.attention_layer_name = attention_layer_name
@@ -56,10 +61,18 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         # fine-grained OTP) keeps ownership; this op only delegates to it.
         self._previous_op = layer.custom_op
         self._static_reason = self._find_static_reason()
+        # MegaMoe owns the device AI CPU (KFC) comm resources; the fused MM+RS
+        # kernel must not run in the same process (507018). The op stays
+        # installed so aligned decode batches keep the sharded direct write.
+        self._block_fused_kernel = self._static_reason is None and use_cann_megamoe(get_current_vllm_config())
         if self._static_reason is None:
             logger.info_once("Layer MMRS enabled for %s", self.prefix)
         else:
             logger.info_once("Layer MMRS disabled for %s: %s", self.prefix, self._static_reason)
+        if self._block_fused_kernel:
+            logger.info_once(
+                "Layer MMRS fused kernel blocked for %s: MegaMoe owns the AI CPU communication resources", self.prefix
+            )
 
     def _find_static_reason(self) -> str | None:
         """Collect the facts fixed after loading; None leaves fusion possible."""
@@ -160,7 +173,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         return self._run_fused(input_)
 
     def _can_fuse(self, x: torch.Tensor) -> bool:
-        if self._static_reason is not None:
+        if self._static_reason is not None or self._block_fused_kernel:
             return False
         if not is_forward_context_available():
             return False
@@ -177,7 +190,10 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return False
         # The model gates the token count to the range where fusion pays
         # off; TP ranks see the same count after the SP all-gather.
-        if not self.min_tokens <= x.shape[0] < self.max_tokens:
+        num_tokens = x.shape[0]
+        if num_tokens < self.min_tokens:
+            return False
+        if self.max_tokens is not None and num_tokens >= self.max_tokens:
             return False
         return self._weight_supported(x)
 

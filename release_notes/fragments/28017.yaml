@@ -1,0 +1,9 @@
+pr: 28017
+entries:
+  - category: feature
+    text: >-
+      Hy4-Flash with ModelSlim W4A8 MXFP weights on Ascend 950DT now supports
+      dynamic and static expert parallelism load balancing (EPLB) for the target model.
+      EPLB is off by default. On a vLLM build with Hy4-Flash EPLB support, use
+      `--enable-expert-parallel --enable-eplb` with zero redundant experts and
+      set `enable_fused_mc2` to `0` in `--additional-config`.

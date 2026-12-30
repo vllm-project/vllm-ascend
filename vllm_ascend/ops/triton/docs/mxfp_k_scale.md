@@ -120,7 +120,7 @@ from vllm_ascend.ops.triton.mxfp_k_scale import scatter_k_scales
 blocks, heads, dim, block_size = 4, 2, 256, 512
 pitch = mxfp_packet_size_bytes(heads, block_size, dim, dim)
 raw = torch.zeros(blocks * pitch, dtype=torch.int8, device="npu")
-cache = mxfp_paged_cache_views(raw, blocks, heads, dim, dim, block_size)[2]
+cache = mxfp_paged_cache_views(raw, blocks, heads, dim, dim, block_size)[1]
 slots = torch.tensor([512, 527, 528, 1023], dtype=torch.int64, device="npu")
 indices = mxfp_k_scale_slot_index(slots, block_size)
 values = torch.full((4, heads, dim // 64, 2), 120, dtype=torch.uint8, device="npu")

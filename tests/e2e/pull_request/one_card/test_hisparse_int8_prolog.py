@@ -44,12 +44,13 @@ def test_int8_prolog_writes_match_sfa(capture, hisparse, pcp, monkeypatch):
         impl.sfa_qsfa_kr_cache_dummy = torch.empty(0, device="npu", dtype=torch.bfloat16)
         impl.is_kv_consumer = False
         impl.has_indexer = True
-        impl.pcp_enabled = pcp
+        impl.use_pcp = pcp
         impl.is_pcp_decode_sharded = False
         impl.local_num_heads = 4
         impl.q_lora_rank = 2048
         impl.kv_lora_rank = 512
         impl.qk_rope_head_dim = 64
+        impl.sfa_qsfa_packed_kv_head_dim = 656
         impl._kv_staging_capacity = 128
         impl.q_a_layernorm = NS(weight=torch.ones(2048, device="npu", dtype=torch.bfloat16), variance_epsilon=1e-6)
         impl.kv_a_layernorm = NS(weight=torch.ones(512, device="npu", dtype=torch.bfloat16), variance_epsilon=1e-6)
@@ -83,7 +84,7 @@ def test_int8_prolog_writes_match_sfa(capture, hisparse, pcp, monkeypatch):
         metadata = NS(
             query_start_loc=torch.tensor([0, valid], dtype=torch.int32, device="npu"),
             hisparse_for_capture=True,
-            uses_pcp_sharded_layout=pcp,
+            pcp_partitioned=pcp,
             num_prefills=int(pcp),
         )
         impl.hisparse_cache = NS(write_target=lambda n, s: (cache, slots, rows))

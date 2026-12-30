@@ -256,17 +256,37 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             quant_method=self,
         )
 
+    @staticmethod
+    def _megamoe_views(layer, field, dtype):
+        tensors = getattr(layer, field)
+        if torch.compiler.is_compiling():
+            return [tensor.view(dtype) for tensor in tensors]
+        # Expert slots have fixed layout. EPLB copies into their backing storage.
+        # A weight reload or a replaced slot must rebuild the corresponding views.
+        key = "_ascend_mc2_views_" + field
+        cached = vars(layer).get(key)
+        if cached is not None:
+            sources, views = cached
+            if len(sources) == len(tensors) and all(
+                x is src and x.data_ptr() == view.data_ptr()
+                for x, src, view in zip(tensors, sources, views, strict=True)
+            ):
+                return views
+        views = [tensor.view(dtype) for tensor in tensors]
+        setattr(layer, key, (tuple(tensors), views))
+        return views
+
     def get_fused_mc2_weights(self, layer: torch.nn.Module) -> MoEWeights:
         if self.use_expert_weight_list:
             if _EXTRA_CTX.use_mega_moe:
                 # SiTU keeps semantic FP4 on w13; MegaMoe needs packed bytes.
                 # The views preserve EPLB updates. w2 is already packed uint8.
-                w1 = [weight.view(torch.uint8) for weight in layer.w13_weight_list]
+                w1 = self._megamoe_views(layer, "w13_weight_list", torch.uint8)
                 w2 = layer.w2_weight_list
                 # Reinterpret checkpoint bytes without copying: EPLB updates
                 # the same scale storage that MegaMoe consumes.
-                w1_scale = [scale.view(torch.float8_e8m0fnu) for scale in layer.w13_weight_scale_list]
-                w2_scale = [scale.view(torch.float8_e8m0fnu) for scale in layer.w2_weight_scale_list]
+                w1_scale = self._megamoe_views(layer, "w13_weight_scale_list", torch.float8_e8m0fnu)
+                w2_scale = self._megamoe_views(layer, "w2_weight_scale_list", torch.float8_e8m0fnu)
             else:
                 w1, w1_scale, w2, w2_scale = self._get_mlp_weights(layer)
             shared_fusion = getattr(layer, "ascend_megamoe_shared_fusion", None) if _EXTRA_CTX.use_mega_moe else None

@@ -577,6 +577,6 @@ A: Check that ground-truth labels use PyTorch index (`val_label.txt`), not devki
 
 A: No. SigLIP2 accepts text-only or image-only inputs per request.
 
-### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

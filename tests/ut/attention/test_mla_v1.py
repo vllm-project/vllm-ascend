@@ -9,13 +9,18 @@ from vllm.compilation import backends
 from vllm.compilation.backends import set_model_tag
 from vllm.config import CacheConfig, CUDAGraphMode, ParallelConfig, SchedulerConfig, SpeculativeConfig, VllmConfig
 from vllm.distributed.parallel_state import GroupCoordinator
+from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.mla import MLAAttention
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MLAAttentionSpec
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.base import TestBase
 from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.mla_v1 import (
+    AscendMLAAttention,
     AscendMLABackend,
     AscendMLAImpl,
     AscendMLAMetadata,
@@ -25,16 +30,127 @@ from vllm_ascend.attention.mla_v1 import (
     MLAParamProvider,
     _mla_nope_zero_rope,
 )
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, PreprocessType, mark_fused_preprocess_weights
+from vllm_ascend.attention.projection_binding import rebind_mla_projections
+from vllm_ascend.attention.utils import (
+    AscendCommonAttentionMetadata,
+    PreprocessType,
+    mark_fused_preprocess_weights,
+    supports_strided_mla_cache,
+)
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
+from vllm_ascend.lora import triton_ops
+from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod, AscendW8A8LinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8fp8_dynamic import AscendW8A8FP8DynamicLinearMethod
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ, vllm_version_is
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+
+
+@pytest.mark.parametrize("route", ["token", "segment"])
+@pytest.mark.parametrize("q_lora_rank", [None, 2], ids=["q-proj", "q-b-proj"])
+@pytest.mark.parametrize(
+    "decode_adapter,prefill_adapter", [(0, -1), (-1, 0), (1, 0)], ids=["lora-base", "base-lora", "two-adapters"]
+)
+def test_mixed_q_lora_matches_separate_requests(route, q_lora_rank, decode_adapter, prefill_adapter):
+    """Keep full-batch Punica routing aligned before the MLA row split.
+
+    Only the base GEMM and NPU attention/cache boundaries are CPU stand-ins;
+    token/segment routing and nonzero adapter GEMMs use the actual Torch fallback.
+    A non-identity absorbed K weight also checks decode-only Q absorption.
+    """
+    punica = object.__new__(PunicaWrapperNPU)
+    punica._use_triton_lora = True
+    punica._use_torch_ops = False
+    punica.is_prefill = route == "segment"
+    punica._max_num_batched_tokens = 33
+    punica._lora_shrink_buffers = {}
+
+    class RoutedQuery(BaseLayerWithLoRA):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.calls = []
+            self.a = torch.tensor([[[[1.0, 0.0]]], [[[2.0, 0.0]]]])
+            self.b = torch.tensor([[[[1.0], [1.0]]], [[[2.0], [2.0]]]])
+
+        def forward(self, inputs):
+            self.calls.append(inputs.shape[0])
+            output = inputs.clone()
+            punica._lora_linear_kernel(output, inputs, (self.a,), (self.b,), 1.0, (2,))
+            return output, None
+
+    projection = RoutedQuery()
+    impl = AscendMLAImpl.__new__(AscendMLAImpl)
+    impl.q_lora_rank = q_lora_rank
+    impl.q_proj = projection
+    impl.fused_qkv_a_proj = None
+    impl.num_heads = impl.num_kv_heads = impl.q_projection_heads = 1
+    impl.qk_nope_head_dim = impl.qk_rope_head_dim = impl.v_head_dim = 1
+    impl.qk_head_dim = impl.kv_lora_rank = 2
+    impl.W_UK_T = torch.tensor([[[2.0, 3.0]]])
+    impl.use_pcp = False
+    impl.fa_quant_layer = impl.dcp_q_replicate_enabled = impl.is_pcp_decode_sharded = False
+    impl.layerwise_kv_cache_hook = None
+    impl.rope_single = lambda query, _cos, _sin: query
+    impl.reorg_decode_q = lambda query, rope: (query, rope)
+    impl._decode_requires_current_kv = lambda _metadata: False
+    if q_lora_rank is None:
+        impl.kv_a_proj_with_mqa = lambda hidden: (hidden.new_zeros(hidden.shape[0], 3), None)
+    else:
+        impl.fused_qkv_a_proj = lambda hidden: (torch.cat((hidden, hidden.new_zeros(hidden.shape[0], 3)), -1), None)
+        impl.q_a_layernorm = torch.nn.Identity()
+    impl.kv_b_proj = lambda latent: (latent, None)
+    impl.exec_kv_prefill = lambda latent, *_args, **_kwargs: (
+        latent.new_zeros(latent.shape[0], 1),
+        latent.new_zeros(latent.shape[0], 2),
+    )
+    impl.exec_kv_decode = lambda latent, *_args, **_kwargs: (
+        latent.new_zeros(latent.shape[0], 1, 1),
+        latent.new_zeros(latent.shape[0], 1, 2),
+    )
+
+    def run(hidden, num_decode_tokens, adapter_ids, lengths):
+        punica.batch_size = len(adapter_ids)
+        punica.max_length = max(lengths)
+        punica.token_nums = hidden.shape[0]
+        punica._seq_lengths = torch.tensor(lengths)
+        punica._seq_start_locs = torch.tensor([0, *lengths[:-1]]).cumsum(0)
+        punica._lora_indices_per_batch = torch.tensor(adapter_ids)
+        punica._token_lora_indices = torch.repeat_interleave(torch.tensor(adapter_ids), torch.tensor(lengths))
+        metadata = SimpleNamespace(
+            num_actual_tokens=hidden.shape[0],
+            num_decode_tokens=num_decode_tokens,
+            num_decodes=int(num_decode_tokens > 0),
+            num_prefills=int(hidden.shape[0] > num_decode_tokens),
+            pcp_partitioned=False,
+            external_flashmla=None,
+            slot_mapping=torch.arange(hidden.shape[0]),
+            decode=SimpleNamespace(cos=None, sin=None),
+            prefill=SimpleNamespace(cos=None, sin=None),
+        )
+        projection.calls.clear()
+        result = impl._mla_preprocess("mixed", hidden, (), metadata)
+        return result
+
+    hidden = torch.arange(66, dtype=torch.float32).reshape(33, 2) / 32 + 1
+    with (
+        patch.object(triton_ops, "HAS_TRITON", False),
+        patch("vllm_ascend.lora.punica_npu._lora_is_capturing", return_value=False),
+        patch("vllm_ascend.attention.mla_v1.wait_for_kv_layer_from_connector"),
+        patch("vllm_ascend.attention.mla_v1.notify_kv_cache_written"),
+    ):
+        mixed_decode, mixed_prefill, _ = run(hidden, 1, [decode_adapter, prefill_adapter], [1, 32])
+        mixed_projection_rows = projection.calls.copy()
+        separate_decode, _, _ = run(hidden[:1], 1, [decode_adapter], [1])
+        _, separate_prefill, _ = run(hidden[1:], 0, [prefill_adapter], [32])
+    torch.testing.assert_close(mixed_decode.ql_nope, separate_decode.ql_nope)
+    torch.testing.assert_close(mixed_decode.q_pe, separate_decode.q_pe)
+    for mixed, separate in zip(mixed_prefill, separate_prefill):
+        torch.testing.assert_close(mixed, separate)
+    assert mixed_projection_rows == [hidden.shape[0]]
 
 
 def test_mla_block_table_uses_actual_native_padding_default():
@@ -207,13 +323,17 @@ def test_mxfp8_mla_fused_preprocess_owns_nz_conversion(
     )
     with (
         patch("vllm_ascend.attention.mla_v1.get_current_vllm_config", return_value=config),
-        patch("vllm_ascend.attention.mla_v1.get_ascend_config", return_value=SimpleNamespace(enable_kv_nz=False)),
+        patch(
+            "vllm_ascend.attention.mla_v1.get_ascend_config",
+            return_value=SimpleNamespace(mlapo_keep_prefill_weights=False),
+        ),
         patch(
             "vllm_ascend.attention.mla_v1.get_current_hardware_profile",
             return_value=get_hardware_profile(AscendDeviceType.A5),
         ),
         patch("vllm_ascend.attention.mla_v1.enabling_mlapo", return_value=enable_mlapo),
         patch("vllm_ascend.attention.mla_v1.enable_fa_quant", return_value=fa_quant_layer),
+        patch.object(AscendMLAImpl, "_can_use_quant_flashmla", return_value=fa_quant_layer),
         patch("vllm_ascend.utils._should_trans_nz", return_value=True),
         patch("torch_npu.npu_format_cast", side_effect=lambda weight, fmt, **kwargs: weight.clone()) as cast,
     ):
@@ -255,9 +375,14 @@ def test_mxfp8_mla_fused_preprocess_owns_nz_conversion(
         with (
             patch.object(impl, "_load_fa_quant_scales"),
             patch.object(impl, "_prepare_prolog_v3_weights_after_loading"),
+            patch.object(impl, "_prepare_flashmla_writer_buffers"),
+            patch.object(impl, "_prepare_quant_flashmla_prolog_workspace"),
         ):
             impl.process_weights_after_loading(torch.bfloat16)
         assert [layer.weight.data_ptr() for layer in projections] == source_ptrs
+        expected_restriction = "MLA fused preprocessing" if uses_fused_weights else None
+        for layer in projections:
+            assert getattr(layer, "_fused_preprocess_lora_unsupported", None) == expected_restriction
         if not uses_fused_weights:
             assert not hasattr(impl, "weight_dq")
             return
@@ -271,6 +396,49 @@ def test_mxfp8_mla_fused_preprocess_owns_nz_conversion(
         torch.testing.assert_close(impl.dequant_scale_w_dq, original_scales[0][:64])
         torch.testing.assert_close(impl.dequant_scale_w_dkv_kr, original_scales[0][64:])
         torch.testing.assert_close(impl.dequant_scale_w_uq_qr, original_scales[1])
+
+
+def test_lora_strided_writer_restriction_precedes_dcp_workspace_allocation():
+    impl = AscendMLAImpl.__new__(AscendMLAImpl)
+    impl.enable_mlapo = False
+    impl.fa_quant_layer = False
+    impl.use_pcp = False
+    impl.is_pcp_decode_sharded = False
+    impl.use_dcp = True
+    impl.use_flashmla = False
+    impl.use_mla_rope = True
+    impl.dtype = torch.bfloat16
+    impl.qk_rope_head_dim = 64
+    impl.q_lora_rank = 8
+    impl.q_a_layernorm = torch.nn.Identity()
+    impl.kv_a_layernorm = torch.nn.Identity()
+    impl.fused_qkv_a_proj = torch.nn.Identity()
+    impl.fused_qkv_a_proj.input_size = 1024
+    impl.fused_qkv_a_proj.quant_method = UnquantizedLinearMethod()
+    impl.q_proj = torch.nn.Identity()
+    impl.q_proj.quant_method = UnquantizedLinearMethod()
+    impl.o_proj = torch.nn.Identity()
+    impl.layer_name = "layer_0"
+    layer = MagicMock(spec=MLAAttention)
+    layer.impl = impl
+    layer.indexer = None
+    layer.model_version = None
+    layer.indexes_kv_by_block_stride = False
+    cache_spec = MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
+    layer.get_kv_cache_config.return_value = SimpleNamespace(spec=cache_spec)
+    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={impl.layer_name: layer}))
+    impl.vllm_config = config
+    with (
+        patch("vllm_ascend.attention.mla_v1.enable_sfa", return_value=False),
+        patch("vllm_ascend.attention.utils.use_component_major_mla_pd_layout", return_value=True),
+        patch("torch_npu.npu_mla_prolog_v3", create=True),
+    ):
+        # Cache allocation still waits for real workspaces; LoRA admission cannot.
+        assert not supports_strided_mla_cache(config, layer, cache_spec)
+        impl._check_fused_preprocess_lora_compatibility()
+    for projection in (impl.fused_qkv_a_proj, impl.q_proj):
+        assert projection._fused_preprocess_lora_unsupported == "MLA PROLOG_V3"
+    assert not hasattr(impl.o_proj, "_fused_preprocess_lora_unsupported")
 
 
 @pytest.mark.parametrize(
@@ -393,11 +561,13 @@ class TestAscendMLABackend(TestBase):
 
         self.utils_patcher = patch("vllm_ascend.attention.utils.get_current_vllm_config", return_value=self.mock_config)
         self.utils_patcher.start()
+        self.addCleanup(self.utils_patcher.stop)
         self.mla_config_patcher = patch(
             "vllm_ascend.attention.mla_v1.get_current_vllm_config",
             return_value=self.mock_config,
         )
         self.mla_config_patcher.start()
+        self.addCleanup(self.mla_config_patcher.stop)
 
     def test_get_name(self):
         self.assertEqual(AscendMLABackend.get_name(), "ASCEND_MLA")
@@ -472,7 +642,7 @@ def test_mla_pcp_metadata_keeps_expanded_slot_mapping() -> None:
 
     builder._finalize_pcp_metadata(metadata, expanded_slots)
 
-    assert metadata.uses_pcp_sharded_layout
+    assert metadata.pcp_partitioned
     assert metadata.slot_mapping is expanded_slots
     prefill_metadata = metadata.prefill
     assert prefill_metadata is not None
@@ -508,7 +678,7 @@ def test_mla_sharded_decode_empty_rank_writes_pcp_kv() -> None:
     impl.exec_kv_prefill = MagicMock(return_value="written")
     # A rank without local queries still joins the gather of the expanded slots.
     metadata = _make_pcp_metadata(num_actual_tokens=0, num_decode_tokens=0)
-    metadata.uses_pcp_sharded_layout = True
+    metadata.pcp_partitioned = True
     metadata.num_input_tokens = 1
     metadata.slot_mapping = torch.tensor([-1, 7], dtype=torch.int64)
     with patch("vllm_ascend.attention.mla_v1.notify_kv_cache_written"):
@@ -540,6 +710,7 @@ def test_mla_pcp_prefill_gathers_padded_cache_inputs() -> None:
 
     pcp_group = SimpleNamespace(world_size=2, rank_in_group=1)
     metadata = _make_pcp_metadata(num_actual_tokens=3, num_decode_tokens=1)
+    metadata.pcp_partitioned = True
     metadata.slot_mapping = torch.tensor(
         [5, 10, 11, -1, -1, 20, 21, -1],
         dtype=torch.int64,
@@ -610,6 +781,7 @@ def test_mla_pcp_nope_prefill_trims_gathered_outputs() -> None:
 
     pcp_group = SimpleNamespace(world_size=2, rank_in_group=1)
     metadata = _make_pcp_metadata(num_actual_tokens=3, num_decode_tokens=1)
+    metadata.pcp_partitioned = True
     metadata.slot_mapping = torch.tensor(
         [5, 10, 11, -1, -1, 20, 21, -1],
         dtype=torch.int64,
@@ -659,6 +831,7 @@ def test_mla_pcp_no_rope_gathers_before_cache_write() -> None:
 
     def fake_gather(tensors, slot_mapping, num_decode_tokens):
         assert num_decode_tokens == 0
+        assert len(tensors) == 1
         return (
             tuple(torch.cat((tensor, tensor), dim=0) for tensor in tensors),
             slot_mapping,
@@ -671,6 +844,7 @@ def test_mla_pcp_no_rope_gathers_before_cache_write() -> None:
 
     pcp_group = SimpleNamespace(world_size=2, rank_in_group=0)
     metadata = _make_pcp_metadata(num_actual_tokens=2, num_decode_tokens=2)
+    metadata.pcp_partitioned = True
     metadata.slot_mapping = torch.tensor([5, -1, 7, -1], dtype=torch.int64)
     impl.use_pcp = True
     impl.use_mla_rope = False
@@ -681,8 +855,8 @@ def test_mla_pcp_no_rope_gathers_before_cache_write() -> None:
         impl._exec_kv_no_rope = fake_no_rope
         impl.exec_kv_prefill(
             torch.zeros(2, 4),
-            torch.zeros(2, 1),
-            torch.zeros(2, 1),
+            None,
+            None,
             (torch.empty(0), torch.empty(0)),
             torch.empty(0, dtype=torch.int64),
             attn_metadata=metadata,
@@ -964,6 +1138,89 @@ class TestAscendMLAMetadataBuilder(TestBase):
         self.assertEqual(output_seq_lens[-1], 100)
 
 
+def test_bailing_rotary_mixed_batch_and_mtp(monkeypatch):
+    if vllm_version_is("0.36.0"):
+        pytest.skip("Bailing VL requires vllm.models.bailing_v3")
+
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.rotary_embedding.bailing_mrope import BailingMRotaryEmbedding
+
+    from vllm_ascend.models.bailing_moe_v3 import AscendBailingMoeV3ModelState
+    from vllm_ascend.ops import rotary_embedding
+    from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
+
+    config = MagicMock(spec=VllmConfig)
+    config.compilation_config.custom_ops = ["all"]
+    with set_current_vllm_config(config):
+        rope = BailingMRotaryEmbedding(64, 64, 32, 6_000_000, False, torch.float32, [8, 12, 12])
+    layers = {
+        name: MagicMock(spec=AscendMLAAttention, impl=SimpleNamespace(rotary_emb=rope), is_draft_layer=name == "draft")
+        for name in ("target", "next_target", "draft")
+    }
+    config.compilation_config.static_forward_context = layers
+
+    def init_state(state, *_):
+        state.max_num_reqs = 8
+        state.prompt_embeds_state = None
+        state.rope_state = MagicMock()
+        state.rope_state.prefill_delta.gpu = torch.zeros(8, dtype=torch.int32)
+
+    monkeypatch.setattr(AscendMambaHybridModelState, "__init__", init_state)
+    monkeypatch.setattr(AscendMambaHybridModelState, "initialize_kv_cache", lambda *_: None)
+    state = AscendBailingMoeV3ModelState(config, None, None, torch.device("cpu"))
+    # The speculator shares its live mapping in set_attn(), before KV cache initialization.
+    target, next_target, draft = (layer.impl.model_rotary for layer in layers.values())
+    state.draft_idx_mapping = torch.full((8,), -1, dtype=torch.long)
+    state.initialize_kv_cache(None, None)
+    cos = torch.full((6, 1, 1, 64), torch.nan)
+    sin = cos.clone()
+    monkeypatch.setattr(rotary_embedding, "_cos_mla", cos)
+    monkeypatch.setattr(rotary_embedding, "_sin_mla", sin)
+
+    def check_rows(expected):
+        for actual, ref in zip((cos, sin), rope.select_cos_sin(expected)):
+            torch.testing.assert_close(actual[: len(ref), 0, 0], ref.repeat(1, 2))
+
+    # Two decode rows, three image rows and one padded row with stale coordinates.
+    expected = torch.tensor([[3, 5, 0, 0, 0, 0], [3, 5, -1, 0, 1, 0], [3, 5, 1, -1, 0, 0]])
+    positions = expected.clone()
+    positions[:, -1] = 99
+    state.rope_state.get_positions.side_effect = lambda n: positions[:, :n]
+    decode = SimpleNamespace(draft_index=0, cos=cos[:2], input_positions=torch.tensor([11, 5]))
+    metadata = SimpleNamespace(num_input_tokens=5, decode=decode)
+    with patch("vllm_ascend.models.bailing_moe_v3.get_forward_context") as context:
+        context.return_value.is_padding = torch.arange(6) >= 5
+        target.update(metadata)
+        with patch.object(rope, "select_cos_sin", side_effect=AssertionError("must reuse target coefficients")):
+            next_target.update(metadata)
+            draft.update(metadata)
+    check_rows(expected)
+    assert (positions[:, -1] == 99).all()
+    torch.testing.assert_close(decode.input_positions, torch.tensor([11, 5]))
+
+    delta_ptr = draft.delta.data_ptr()
+
+    def check_step(step, slots, raw, expected):
+        assert draft.delta.data_ptr() == delta_ptr  # Graph replay reads the original address.
+        state.draft_idx_mapping[:2] = torch.tensor(slots)
+        decode.draft_index = step
+        decode.cos = cos[:4]
+        decode.input_positions = torch.tensor([*raw, 999, 999])
+        draft.update(metadata)
+        check_rows(torch.tensor([*expected, 0, 0]))
+        torch.testing.assert_close(decode.input_positions, torch.tensor([*raw, 999, 999]))
+
+    state.rope_state.prefill_delta.gpu[5] = -8
+    state.apply_staged_writes()
+    check_step(1, [5, 2], [12, 12], [4, 12])
+    check_step(2, [5, 2], [13, 13], [5, 13])
+    check_step(1, [2, 5], [12, 12], [12, 4])  # Request order changes.
+    check_step(1, [2, 5], [12, 7], [12, -1])  # Unfinished image chunk.
+    state.rope_state.prefill_delta.gpu = torch.zeros(8, dtype=torch.int32)
+    state.apply_staged_writes()
+    check_step(1, [5, 2], [12, 12], [12, 12])  # Slot 5 now holds a text request.
+
+
 class TestAscendMLAMetadataBuilderBuild(TestBase):
     def setUp(self):
         dcp_patcher = patch("vllm_ascend.attention.mla_v1.is_dcp_enabled", return_value=False)
@@ -1002,6 +1259,9 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         self.mock_vllm_config.parallel_config.prefill_context_parallel_size = 1
         self.mock_vllm_config.parallel_config.decode_context_parallel_size = 1
         self.mock_vllm_config.speculative_config = None
+        static_forward_context = self.mock_vllm_config.compilation_config.static_forward_context
+        static_forward_context.__getitem__.return_value.impl.rope_metadata_source = None
+        static_forward_context.__getitem__.return_value.impl.model_rotary = None
         self.mock_device = torch.device("cpu")
         # Avoid real ModelConfig: it inspects architectures via a subprocess
         # that requires NPU tooling on CPU CI.
@@ -1021,6 +1281,21 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
     def tearDown(self):
         self.parent_init_patcher.stop()
 
+    def test_model_rotary_splits_decode_and_prefill_views(self):
+        from vllm_ascend.attention.mla_v1 import ModelMLARotary
+
+        context = self.mock_vllm_config.compilation_config.static_forward_context
+        context["layer"].impl.model_rotary = ModelMLARotary()
+        builder = AscendMLAMetadataBuilder(self.kv_cache_spec, ["layer"], self.mock_vllm_config, self.mock_device)
+        builder.num_decode_tokens = 2
+        cos, sin = torch.empty(6, 1, 1, 64), torch.empty(6, 1, 1, 64)
+        with patch("vllm_ascend.attention.mla_v1.get_mla_rotary_buffers", return_value=(cos, sin)):
+            for kind, start, n in (("decode", 0, 2), ("prefill", 2, 4)):
+                views = builder._get_metadata_rope(torch.arange(n), kind=kind)
+                for view, buffer in zip(views, (cos, sin)):
+                    self.assertEqual(view.data_ptr(), buffer[start].data_ptr())
+                    self.assertEqual(len(view), n)
+
     def test_pcp_mode_is_initialized_from_config(self):
         builder = AscendMLAMetadataBuilder(
             self.kv_cache_spec,
@@ -1028,7 +1303,7 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
             self.mock_vllm_config,
             self.mock_device,
         )
-        self.assertFalse(builder.use_pcp)
+        self.assertEqual(builder.pcp_size, 1)
         self.assertIs(builder.metadata_cls, AscendMLAMetadata)
 
         self.mock_vllm_config.parallel_config.prefill_context_parallel_size = 2
@@ -1038,7 +1313,7 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
             self.mock_vllm_config,
             self.mock_device,
         )
-        self.assertTrue(pcp_builder.use_pcp)
+        self.assertEqual(pcp_builder.pcp_size, 2)
         self.assertIs(pcp_builder.metadata_cls, AscendMLAMetadata)
 
     @patch("vllm_ascend.attention.mla_v1.get_cos_and_sin_mla")
@@ -1148,6 +1423,7 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
             decode_token_per_req=torch.tensor([1, 1, 1]),
             positions=torch.tensor([10, 10]),
             attn_state=AscendAttentionState.DecodeOnly,
+            draft_index=2,
             num_computed_tokens_cpu=None,
             seq_lens=None,
             max_seq_len=6,
@@ -1171,6 +1447,7 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         metadata = builder.build(1, common_attn_metadata)
 
         self.assertIsInstance(metadata, AscendMLAMetadata)
+        self.assertEqual(metadata.decode.draft_index, 2)
         self.assertEqual(metadata.num_actual_tokens, base_inputs["num_actual_tokens"])
         self.assertTrue(torch.all(metadata.slot_mapping == base_inputs["slot_mapping"]))
         self.assertEqual(metadata.head_dim, self.kv_cache_spec.head_size)
@@ -1202,12 +1479,33 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         self.assertIsNone(metadata.prefill)
         self.assertEqual(metadata.decode.seq_lens_list, [4, 5, 6])
 
+        # This rank owns three decodes and no row of the fourth request.
+        # Only a genuine remote prefill requires the padded suffix and KV plan.
+        builder.is_pcp_decode_sharded = False
+        builder.pcp_size = 2
+        common_attn_metadata.is_prefilling = torch.zeros(3, dtype=torch.bool)
+        common_attn_metadata.positions = torch.arange(4)
+        common_attn_metadata.slot_mapping = torch.arange(8)
+        global_batch = SimpleNamespace(num_reqs=4, is_prefilling_np=np.array([False, False, False, True]))
+        common_attn_metadata.pcp_context = SimpleNamespace(global_batch=global_batch)
+        with patch.object(builder, "build_chunked_metadata", return_value=None):
+            metadata = builder.build(0, common_attn_metadata)
+            self.assertTrue(metadata.pcp_idle_prefill)
+            self.assertEqual(metadata.num_prefills, 0)
+            self.assertEqual(metadata.prefill.pcp_local_num_input_tokens, 4)
+            self.assertEqual(metadata.prefill.input_positions.tolist(), [3])
+            global_batch.prefill_runs_as_decode_np = global_batch.is_prefilling_np
+            metadata = builder.build(0, common_attn_metadata)
+            self.assertFalse(metadata.pcp_idle_prefill)
+            self.assertIsNone(metadata.prefill)
+        common_attn_metadata.is_prefilling = torch.ones(3, dtype=torch.bool)
+
         # PCP respects the provided phase flags even when every local query has one token.
         self.mock_vllm_config.parallel_config.decode_context_parallel_size = 1
         builder.use_dcp = False
-        for pcp_size in (1, 2):
+        for pcp_size, partitioned in ((1, False), (2, True), (2, False)):
             with (
-                self.subTest(pcp_size=pcp_size),
+                self.subTest(pcp_size=pcp_size, partitioned=partitioned),
                 patch("vllm.config.get_current_vllm_config_or_none", return_value=None),
                 patch(
                     "vllm_ascend.attention.mla_v1.is_pd_decode_recompute_scheduler_enabled",
@@ -1217,15 +1515,15 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
             ):
                 self.mock_vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
                 builder.pcp_size = pcp_size
-                builder.use_pcp = pcp_size > 1
                 common_attn_metadata.pcp_context = (
                     SimpleNamespace(global_batch=SimpleNamespace(num_reqs=3, is_prefilling_np=np.ones(3, dtype=bool)))
-                    if pcp_size > 1
+                    if partitioned
                     else None
                 )
-                common_attn_metadata.slot_mapping = torch.arange(3 * pcp_size)
+                common_attn_metadata.slot_mapping = torch.arange(3 * pcp_size if partitioned else 3)
                 metadata = builder.build(0, common_attn_metadata)
-                expected_decodes = 3 if pcp_size == 1 else 0
+                self.assertEqual(metadata.pcp_partitioned, partitioned)
+                expected_decodes = 0 if partitioned else 3
                 self.assertEqual(metadata.num_decodes, expected_decodes)
                 self.assertEqual(metadata.num_prefills, 3 - expected_decodes)
                 self.assertEqual(metadata.num_decode_tokens, expected_decodes)
@@ -1289,7 +1587,8 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
             kv_cache_group_id=0,
             metadata_builders=[builder],
         )
-        cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=self.kv_cache_spec)])
+        kv_group = KVCacheGroup({"layer_0": self.kv_cache_spec}, FullAttentionManager.config(), 16)
+        cache_config = KVCacheConfig(1, [], [kv_group])
         with (
             patch(
                 "vllm_ascend.worker.v2.model_states.default.get_ascend_config",
@@ -1322,6 +1621,19 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         self.assertEqual(prefill_metadata.pcp_local_num_input_tokens, 3)
         build_decode.assert_called_once_with(0, common_attn_metadata)
         build_prefill.assert_called_once_with(0, common_attn_metadata)
+
+        # Neither the builder config nor the current PD context may reclassify
+        # the one-token prefill fragment after PCP applied the decode mask.
+        builder.use_dcp = True
+        with (
+            patch("vllm_ascend.attention.mla_v1.is_pd_decode_recompute_scheduler_enabled", return_value=True),
+            patch("vllm_ascend.attention.utils.is_pd_decode_recompute_scheduler_enabled", return_value=True),
+            patch.object(builder, "build_decode_metadata", return_value=decode_metadata),
+            patch.object(builder, "build_prefill_metadata", return_value=prefill_metadata),
+        ):
+            metadata = builder.build(0, common_attn_metadata)
+        self.assertEqual(metadata.num_decode_tokens, 2)
+        self.assertEqual(builder.num_prefill_tokens, 1)
 
     @patch("vllm_ascend.attention.mla_v1.get_cos_and_sin_mla")
     def test_build_for_graph_capture_decode_only(self, mock_get_cos_and_sin_mla):
@@ -1480,7 +1792,18 @@ class TestAscendMLAImpl(TestBase):
         kv_a_layernorm = MagicMock()
         kv_a_layernorm.weight = torch.randn(96)
         kv_a_layernorm.variance_epsilon = 1e-6
-        kwargs = {
+        self.impl_kwargs = {
+            "num_heads": num_heads,
+            "head_size": head_size,
+            "scale": scale,
+            "num_kv_heads": num_kv_heads,
+            "alibi_slopes": None,
+            "sliding_window": None,
+            "kv_cache_dtype": kv_cache_dtype,
+            "blocksparse_params": None,
+            "logits_soft_cap": None,
+            "attn_type": None,
+            "kv_sharing_target_layer_name": None,
             "kv_lora_rank": 32,
             "qk_nope_head_dim": 64,
             "qk_rope_head_dim": 32,
@@ -1498,21 +1821,7 @@ class TestAscendMLAImpl(TestBase):
             "g_proj": None,
             "use_mla_rope": True,
         }
-
-        self.impl = AscendMLAImpl(
-            num_heads=num_heads,
-            head_size=head_size,
-            scale=scale,
-            num_kv_heads=num_kv_heads,
-            alibi_slopes=None,
-            sliding_window=None,
-            kv_cache_dtype=kv_cache_dtype,
-            blocksparse_params=None,
-            logits_soft_cap=None,
-            attn_type=None,
-            kv_sharing_target_layer_name=None,
-            **kwargs,
-        )
+        self.impl = self._rebuild_impl()
         self.impl.fa_quant_layer = False
 
     def test_init(self):
@@ -1527,7 +1836,8 @@ class TestAscendMLAImpl(TestBase):
         self.assertEqual(self.impl.qk_rope_head_dim, 32)
         self.assertEqual(self.impl.qk_head_dim, 96)
         self.assertEqual(self.impl.v_head_dim, 128)
-        self.assertIsNotNone(self.impl.q_proj)
+        self.assertIs(self.impl.q_proj, self.impl_kwargs["q_b_proj"])
+        self.assertIsNone(self.impl.g_proj)
         self.assertIsNotNone(self.impl.kv_b_proj)
         self.assertIsNotNone(self.impl.o_proj)
         self.assertIsNotNone(self.impl.kv_a_proj_with_mqa)
@@ -1611,37 +1921,33 @@ class TestAscendMLAImpl(TestBase):
                 self.assertFalse(impl.is_draft_model)
                 self.assertTrue(impl.enable_mlapo)
 
-    def _rebuild_impl(self):
-        """Rebuild the impl from ``setUp`` so tests can tweak projection kwargs."""
-        return AscendMLAImpl(
-            num_heads=self.impl.num_heads,
-            head_size=self.impl.head_size,
-            scale=self.impl.scale,
-            num_kv_heads=self.impl.num_kv_heads,
-            alibi_slopes=None,
-            sliding_window=None,
-            kv_cache_dtype=self.impl.kv_cache_dtype,
-            blocksparse_params=None,
-            logits_soft_cap=None,
-            attn_type=None,
-            kv_sharing_target_layer_name=None,
-            kv_lora_rank=self.impl.kv_lora_rank,
-            qk_nope_head_dim=self.impl.qk_nope_head_dim,
-            qk_rope_head_dim=self.impl.qk_rope_head_dim,
-            qk_head_dim=self.impl.qk_head_dim,
-            v_head_dim=self.impl.v_head_dim,
-            q_lora_rank=self.impl.q_lora_rank,
-            q_proj=self.impl.q_proj,
-            q_b_proj=self.impl.q_proj,
-            kv_b_proj=self.impl.kv_b_proj,
-            o_proj=self.impl.o_proj,
-            kv_a_proj_with_mqa=self.impl.kv_a_proj_with_mqa,
-            fused_qkv_a_proj=self.impl.fused_qkv_a_proj,
-            kv_a_layernorm=self.impl.kv_a_layernorm,
-            rotary_emb=self.impl.rotary_emb,
-            g_proj=None,
-            use_mla_rope=True,
-        )
+    def test_quantized_mla_requires_quant_flashmla(self):
+        config = self.impl.vllm_config
+        config.speculative_config.method = "dspark"
+        config.speculative_config.draft_model_config.hf_config.model_type = "k3_dspark"
+        config.cache_config.cache_dtype = "fp8"
+        config.model_config.dtype = torch.bfloat16
+        with (
+            patch("vllm_ascend.attention.mla_v1.get_current_vllm_config", return_value=config),
+            patch("vllm_ascend.attention.mla_v1.enable_fa_quant", return_value=True) as fa_quant,
+            patch.object(AscendMLAImpl, "_can_use_quant_flashmla", return_value=False) as supported,
+        ):
+            for tag in ("backbone", "dspark_head"):
+                with (
+                    self.subTest(tag=tag),
+                    patch.object(backends, "model_tag", tag),
+                    self.assertRaisesRegex(ValueError, "require QuantFlashMLA"),
+                ):
+                    self._rebuild_impl()
+            supported.return_value = True
+            with set_model_tag("dspark_head"):
+                self.assertTrue(self._rebuild_impl().use_flashmla)
+            supported.return_value = False
+            fa_quant.return_value = False
+            self.assertFalse(self._rebuild_impl().use_quant_flashmla)
+
+    def _rebuild_impl(self, **overrides):
+        return AscendMLAImpl(**(self.impl_kwargs | overrides))
 
     @patch("vllm_ascend.attention.mla_v1.enabling_mlapo", return_value=True)
     @patch("vllm_ascend.attention.mla_v1.get_current_vllm_config")
@@ -2286,6 +2592,8 @@ class TestAscendMLAImpl(TestBase):
 
         refreshed = self.impl._prepare_prolog_v3_weights()
         assert refreshed is prepared
+        for layer in (self.impl.fused_qkv_a_proj, self.impl.q_proj):
+            self.assertEqual(layer._fused_preprocess_lora_unsupported, "MLA PROLOG_V3")
         for key, captured_ptr in captured_ptrs.items():
             assert refreshed[key].data_ptr() == captured_ptr
 
@@ -2589,10 +2897,10 @@ class TestAscendMLAImpl(TestBase):
                     wait_for_layer=lambda name: events.append(("wait", name))
                 )
                 self.impl.mla_preprocess_decode = MagicMock(
-                    side_effect=lambda *_args: record_event("decode_cache", decode)
+                    side_effect=lambda *_args, projected_q=None: record_event("decode_cache", decode)
                 )
                 self.impl.mla_preprocess_prefill = MagicMock(
-                    side_effect=lambda *_args: record_event("prefill_cache", prefill)
+                    side_effect=lambda *_args, projected_q=None: record_event("prefill_cache", prefill)
                 )
                 metadata = SimpleNamespace(num_actual_tokens=2, num_decodes=decodes, num_prefills=prefills)
                 with (
@@ -2623,13 +2931,14 @@ class TestAscendMLAImpl(TestBase):
         self.impl.fa_quant_layer = False
         self.impl.enable_mlapo = True
         self.impl.use_mla_rope = True
+        self.impl.model_rotary = SimpleNamespace(update=events.append)
         self.impl.layerwise_kv_cache_hook = SimpleNamespace(wait_for_layer=lambda name: events.append(("wait", name)))
         result = SimpleNamespace(ql_nope=None, q_pe=None, k_nope=None, k_pe=None, dequant_scale_q_nope=None)
         self.impl.mla_preprocess_only_decode = MagicMock(
             side_effect=lambda *_args: record_event("fused_cache", (result, None))
         )
         self.impl._forward_decode = MagicMock(return_value=torch.ones(2, 2))
-        self.impl.o_proj = MagicMock(side_effect=lambda x, **_kwargs: (x,))
+        self.impl.o_proj = MagicMock(side_effect=lambda x: (x,))
         hidden, output = torch.zeros(2, 4), torch.empty(2, 2)
         metadata = SimpleNamespace(
             external_flashmla=None, num_actual_tokens=2, num_decodes=2, num_prefills=0, num_decode_tokens=2
@@ -2645,7 +2954,7 @@ class TestAscendMLAImpl(TestBase):
         ):
             self.assertIs(self.impl.forward("layer", hidden, (torch.zeros(2, 1, 2),), metadata, output), output)
             self.assertTrue(torch.all(output == 1))
-            self.assertEqual(events, [("connector_wait", "layer"), ("wait", "layer"), "fused_cache"])
+            self.assertEqual(events, [metadata, ("connector_wait", "layer"), ("wait", "layer"), "fused_cache"])
             events.clear()
             self.impl.forward("layer", hidden, (), None, output)
         self.assertEqual(events, [])
@@ -2664,6 +2973,7 @@ class TestAscendMLAImpl(TestBase):
                 q_c = torch.zeros(padded_tokens, self.impl.q_lora_rank)
                 kv = torch.zeros(padded_tokens, self.impl.kv_lora_rank + self.impl.qk_rope_head_dim)
                 metadata = SimpleNamespace(
+                    pcp_partitioned=True,
                     num_decode_tokens=0,
                     num_actual_tokens=num_tokens,
                     slot_mapping=torch.arange(2 * padded_tokens),
@@ -2714,6 +3024,7 @@ class TestAscendMLAImpl(TestBase):
                     num_decode_tokens=num_decode_tokens,
                     num_actual_tokens=num_actual_tokens,
                     slot_mapping=torch.arange(4),
+                    pcp_partitioned=False,
                     prefill=SimpleNamespace(cos=None, sin=None),
                 )
                 result = self.impl.mla_preprocess_prefill(q_c, kv_no_split, kv_cache, metadata)
@@ -2740,7 +3051,6 @@ class TestAscendMLAImpl(TestBase):
         N = self.impl.num_kv_heads
         D = self.impl.kv_lora_rank + self.impl.qk_rope_head_dim
         kv_no_split = torch.randn(B, N, D)
-        self.impl.enable_kv_nz = None
         self.impl.kv_a_layernorm.weight = MagicMock()
         self.impl.kv_a_layernorm.variance_epsilon = MagicMock()
         cos = MagicMock()
@@ -2767,7 +3077,6 @@ class TestAscendMLAImpl(TestBase):
         N = self.impl.num_kv_heads
         D = self.impl.kv_lora_rank + self.impl.qk_rope_head_dim
         kv_no_split = torch.randn(B, N, D)
-        self.impl.enable_kv_nz = None
         self.impl.fa_quant_layer = True
         self.impl.support_fp8_attention = True
         self.impl.fak_descale_reciprocal = MagicMock()
@@ -2798,7 +3107,6 @@ class TestAscendMLAImpl(TestBase):
         N = self.impl.num_kv_heads
         D = self.impl.kv_lora_rank + self.impl.qk_rope_head_dim
         kv_no_split = torch.randn(B, N, D)
-        self.impl.enable_kv_nz = None
         self.impl.kv_a_layernorm.weight = MagicMock()
         self.impl.kv_a_layernorm.variance_epsilon = MagicMock()
         cos = MagicMock()
@@ -2838,7 +3146,6 @@ class TestAscendMLAImpl(TestBase):
         attn_metadata.decode = MagicMock()
         attn_metadata.decode.actual_seq_qlen = MagicMock()
         attn_metadata.decode.actual_seq_kvlen = MagicMock()
-        self.impl.enable_kv_nz = True
 
         mock_npu_fused_infer_attention_score_v2.return_value = [torch.randn(B, N, self.impl.kv_lora_rank), None]
         mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
@@ -2916,7 +3223,6 @@ class TestAscendMLAImpl(TestBase):
         attn_metadata.decode = MagicMock()
         attn_metadata.decode.actual_seq_qlen = MagicMock()
         attn_metadata.decode.actual_seq_kvlen = MagicMock()
-        impl.enable_kv_nz = True
         impl.fa_quant_layer = False
 
         # Return padded output so slice logic works
@@ -3005,7 +3311,6 @@ class TestAscendMLAImpl(TestBase):
         attn_metadata.decode.actual_seq_qlen = MagicMock()
         attn_metadata.decode.actual_seq_kvlen = MagicMock()
         attn_metadata.decode.block_table = MagicMock()
-        impl.enable_kv_nz = False
         impl.fa_quant_layer = False
         impl.speculative_config = None
 
@@ -3085,6 +3390,44 @@ class TestAscendMLAImpl(TestBase):
         self.assertEqual(fia_kwargs["query_quant_mode"], 3)
         torch.testing.assert_close(fia_kwargs["dequant_scale_query"].reshape(B, N), dequant_scale_q_nope)
 
+    @patch("vllm_ascend.attention.mla_v1.get_current_vllm_config")
+    def test_projection_rebinds_once_after_lora_initialization(self, mock_config):
+        mock_config.return_value = self.impl.vllm_config
+        projection_layouts = (
+            (
+                None,
+                {
+                    "q_proj": "q_proj",
+                    "kv_a_proj_with_mqa": "kv_a_proj_with_mqa",
+                    "o_proj": "o_proj",
+                },
+            ),
+            (
+                self.impl_kwargs["q_lora_rank"],
+                {
+                    "q_proj": "q_b_proj",
+                    "fused_qkv_a_proj": "fused_qkv_a_proj",
+                    "o_proj": "o_proj",
+                    "g_proj": "g_proj",
+                },
+            ),
+        )
+        all_attributes = {attr for _, projection_map in projection_layouts for attr in projection_map}
+        for q_lora_rank, projection_map in projection_layouts:
+            with self.subTest(q_lora_rank=q_lora_rank):
+                originals = {name: torch.nn.Identity() for name in projection_map.values()}
+                unused = dict.fromkeys(all_attributes - projection_map.keys())
+                impl = self._rebuild_impl(q_lora_rank=q_lora_rank, **unused, **originals)
+                replacements = {id(layer): torch.nn.Identity() for layer in originals.values()}
+                for attribute, projection_name in projection_map.items():
+                    self.assertIs(vars(impl)[attribute], originals[projection_name])
+
+                rebind_mla_projections(impl, replacements)
+                for attribute, projection_name in projection_map.items():
+                    self.assertIs(vars(impl)[attribute], replacements[id(originals[projection_name])])
+                for attribute in all_attributes - projection_map.keys():
+                    self.assertIsNone(getattr(impl, attribute), attribute)
+
 
 def test_mla_nope_decode_preserves_current_kv_contract():
     """DCP needs current KV tensors in addition to the paged NoPE cache."""
@@ -3138,3 +3481,157 @@ def test_split_fused_qkv_lora_peels_kimi_output_gate():
     torch.testing.assert_close(q_c, qkv_lora[:, :4])
     torch.testing.assert_close(kv_no_split, qkv_lora[:, 4:9])
     torch.testing.assert_close(gate, qkv_lora[:, 9:])
+
+
+@pytest.mark.parametrize(
+    ("model_tag", "expected_use_pcp", "kimi_a3"),
+    [
+        ("backbone", True, False),
+        ("dflash_head", False, False),
+        ("dspark_head", False, False),
+        ("dspark_head", False, True),
+    ],
+)
+def test_mla_impl_init_disables_pcp_for_replicated_draft_tags(
+    model_tag: str, expected_use_pcp: bool, kimi_a3: bool
+) -> None:
+    """Keep physical PCP for the target and select the local A3 sink only for a compatible Kimi draft."""
+    mock_tp = MagicMock(spec=GroupCoordinator)
+    mock_tp.world_size = 1
+    mock_tp.rank_in_group = 0
+    mock_tp.device_group = MagicMock()
+
+    vllm_config = MagicMock()
+    vllm_config.parallel_config = MagicMock(
+        prefill_context_parallel_size=4,
+        decode_context_parallel_size=4,
+        pcp_shard_decode_requests=False,
+        tensor_parallel_size=1,
+        cp_kv_cache_interleave_size=128,
+        enable_expert_parallel=False,
+    )
+    vllm_config.model_config = MagicMock(
+        dtype=torch.bfloat16,
+        runner_type="generate",
+        is_hybrid=False,
+        use_mla=True,
+        max_model_len=4096,
+    )
+    vllm_config.model_config.hf_config = SimpleNamespace(model_type="deepseek_v3")
+    vllm_config.model_config.hf_text_config = SimpleNamespace()
+    vllm_config.cache_config = MagicMock(cache_dtype="auto", block_size=128)
+    vllm_config.speculative_config = MagicMock(method="dspark", num_speculative_tokens=4)
+    vllm_config.speculative_config.draft_model_config.quantization = None
+    vllm_config.kv_transfer_config = None
+    if kimi_a3:
+        vllm_config.parallel_config.pipeline_parallel_size = 1
+        vllm_config.parallel_config.decode_context_parallel_size = 1
+        vllm_config.parallel_config.pcp_shard_decode_requests = True
+        vllm_config.model_config.hf_config.model_type = "kimi_k31"
+        vllm_config.kv_transfer_config = SimpleNamespace(
+            kv_connector="MultiConnector",
+            kv_connector_extra_config={"connectors": [{"kv_connector": "MooncakeConnectorV2"}]},
+        )
+    vllm_config.additional_config = {}
+    ascend_config = SimpleNamespace(
+        multistream_overlap_shared_expert=False,
+        mla_config=SimpleNamespace(enable_shared_expert_dp=False),
+        finegrained_tp_config=SimpleNamespace(oproj_tensor_parallel_size=0),
+        sparse_kv_offload_config=SimpleNamespace(enabled=False),
+        recompute_scheduler_enable=False,
+        enable_prefetch_mlp_weight=False,
+        prolog_config=None,
+    )
+
+    with (
+        patch.object(backends, "model_tag", model_tag),
+        patch("vllm.distributed.parallel_state._TP", mock_tp),
+        patch("vllm_ascend.attention.mla_v1.get_current_vllm_config", return_value=vllm_config),
+        patch("vllm_ascend.attention.utils.get_current_vllm_config", return_value=vllm_config),
+        patch("vllm_ascend.attention.mla_v1.get_ascend_config", return_value=ascend_config),
+        patch("vllm_ascend.attention.mla_v1.get_ascend_device_type", return_value=AscendDeviceType.A3),
+        patch("vllm_ascend.attention.utils.get_ascend_device_type", return_value=AscendDeviceType.A3),
+        patch("vllm_ascend.attention.mla_v1.get_a3_mla_ops", return_value=(MagicMock(), MagicMock())),
+        patch("vllm_ascend.attention.mla_v1.enabling_mlapo", return_value=False),
+    ):
+        impl = AscendMLAImpl(
+            num_heads=8,
+            head_size=576,
+            scale=1.0,
+            num_kv_heads=1,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype="auto",
+            blocksparse_params=None,
+            logits_soft_cap=None,
+            attn_type=None,
+            kv_sharing_target_layer_name=None,
+            q_lora_rank=1536,
+            kv_lora_rank=512,
+            qk_nope_head_dim=128,
+            qk_rope_head_dim=64,
+            qk_head_dim=192,
+            v_head_dim=128,
+            kv_b_proj=MagicMock(),
+            o_proj=MagicMock(),
+            q_proj=MagicMock(),
+            q_b_proj=MagicMock(),
+            fused_qkv_a_proj=None,
+            kv_a_proj_with_mqa=MagicMock(),
+            kv_a_layernorm=MagicMock(),
+            q_a_layernorm=MagicMock(),
+            rotary_emb=MagicMock(),
+            g_proj=None,
+            use_mla_rope=True,
+        )
+    assert impl.use_pcp is expected_use_pcp
+    assert impl.use_dcp is (not kimi_a3)
+    assert impl.use_a3_mla_sink is kimi_a3
+    assert impl.is_pcp_decode_sharded is False
+
+
+def test_mla_runtime_pcp_paths_follow_metadata_layout() -> None:
+    from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl, DCPChunkedContextMetadata
+
+    # 1. exec_kv_prefill & _get_num_prefill_kv_tokens stay local when pcp_partitioned=False
+    impl = AscendMLAImpl.__new__(AscendMLAImpl)
+    impl.use_pcp = True
+    impl.is_pcp_decode_sharded = False
+    impl.use_mla_rope = False
+    impl.use_quant_flashmla = False
+    impl.num_kv_heads = 1
+    impl.kv_lora_rank = 2
+    impl.qk_rope_head_dim = 1
+    impl._exec_kv_no_rope = MagicMock(return_value=(torch.zeros(2, 1), torch.zeros(2, 2)))
+    metadata = _make_pcp_metadata(num_actual_tokens=3, num_decode_tokens=1)
+    metadata.pcp_partitioned = False
+    metadata.prefill.pcp_local_num_input_tokens = 8
+    slots = torch.tensor([10, 11], dtype=torch.int64)
+    with patch(
+        "vllm_ascend.attention.mla_v1._gather_prefill_cache_inputs",
+        side_effect=AssertionError("non-PCP metadata must not gather KV"),
+    ):
+        impl.exec_kv_prefill(
+            torch.zeros(2, 3),
+            torch.zeros(2, 1),
+            torch.zeros(2, 1),
+            (torch.empty(0), torch.empty(0)),
+            slots,
+            attn_metadata=metadata,
+        )
+    assert impl._get_num_prefill_kv_tokens(metadata) == 2
+    impl._exec_kv_no_rope.assert_called_once()
+
+    # 2. AscendMlaDCPImpl.get_context_block_table switches between local and global table by pcp_partitioned
+    dcp_impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
+    dcp_impl.use_pcp = True
+    local_table = torch.tensor([[1, 2]], dtype=torch.int32)
+    global_table = torch.tensor([[9, 10]], dtype=torch.int32)
+    chunked_context = DCPChunkedContextMetadata.__new__(DCPChunkedContextMetadata)
+    chunked_context.pcp_global_block_table = global_table
+    metadata.prefill.block_table = local_table
+    metadata.prefill.chunked_context = chunked_context
+    metadata.pcp_partitioned = False
+    assert dcp_impl.get_context_block_table(metadata) is local_table
+    metadata.pcp_partitioned = True
+    assert dcp_impl.get_context_block_table(metadata) is global_table

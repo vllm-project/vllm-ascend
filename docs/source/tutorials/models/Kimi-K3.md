@@ -36,7 +36,7 @@ Refer to [feature guide](../../user_guide/feature_guide/index.md) to get the fea
 | --- | --- | --- | --- |
 | `Kimi-K3-w4a8` (W4A8) | • Mixed deployment: 4 × Atlas 800I A3 (64GB × 16 per node) or 8 × Atlas 800I A2 (64GB × 8 per node).<br>• PD deployment: 8 × Atlas 800I A3. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3-w4a8) | Target model quantized with ModelSlim W4A8. See [Section 5](#5-online-service-deployment) for deployment topologies and configurations. |
 | `Kimi-K3-w4a8-mxfp-QuaRot` (W4A8 MXFP) | 950DT products (8 devices per node).<br>• Mixed deployment: 4 nodes.<br>• PD deployment: 8 nodes. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3-w4a8-mxfp-QuaRot) | Target model with W4A8 MXFP quantization and QuaRot rotation. |
-| `Kimi-K3-DSpark-MLA-NPU` | Atlas 800I A3 | [ModelScope](https://modelscope.cn/models/Eco-Tech/Kimi-K3-DSpark-MLA-NPU) | Draft model for DSpark speculative decoding; further trained by Ant Group. Download in addition to the target model. |
+| `Kimi-K3-DSpark-MLA-NPU` | Atlas 800I A3 | [ModelScope](https://modelscope.cn/models/Eco-Tech/Kimi-K3-DSpark-MLA-NPU) | Draft model for DSpark speculative decoding; further trained by a third-party partner. Download in addition to the target model. |
 | `Kimi-K3-DSpark-Block5` | 950DT products | [ModelScope](https://modelscope.cn/models/Inferact/Kimi-K3-DSpark-Block5) | Draft model for DSpark speculative decoding. Download in addition to the target model. |
 
 The target checkpoint directory must contain the model configuration, tokenizer, image processor, and model weight files required by the published Kimi K3 package. For DSpark speculative decoding in mixed, PD separation, or pooled PD deployments, select the draft-model checkpoint for your platform from the table above.
@@ -1554,7 +1554,7 @@ The vLLM Ascend image already includes `memcache_hybrid` and `memfabric_hybrid`.
 pip show memcache_hybrid
 ```
 
-The `memcache_hybrid/config` directory under the reported `Location` is represented below by `<MEMCACHE_CONFIG_DIR>`. It contains `mmc-meta.conf` and `mmc-local.conf`.
+The `memcache_hybrid/config` directory under the reported `Location` is represented below by `<MEMCACHE_CONFIG_DIR>`. MemCache 1.5 ships a unified `mmc.conf` template in that directory; custom separated `mmc-meta.conf` and `mmc-local.conf` files remain supported.
 
 To install another version, run:
 
@@ -1567,7 +1567,7 @@ If online installation is unavailable, download the packages from [PyPI · The P
 
 #### 5.4.2 Prepare the MemCache configuration files
 
-Select one node to run MetaService. On that node, replace the IP addresses in `<MEMCACHE_CONFIG_DIR>/mmc-meta.conf` with its service IP:
+Select one node to run MetaService. On that node, create `<MEMCACHE_CONFIG_DIR>/mmc-meta.conf` (or copy from `mmc.conf`) and set its service IP:
 
 ```ini
 ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
@@ -1575,10 +1575,11 @@ ock.mmc.meta_service.config_store_url = tcp://<META_SERVICE_IP>:6000
 ock.mmc.meta_service.metrics_url = http://<META_SERVICE_IP>:8000
 ```
 
-On every Prefill and Decode node, replace the IP addresses in `<MEMCACHE_CONFIG_DIR>/mmc-local.conf` with the same MetaService IP and confirm the following values:
+On every Prefill and Decode node, create `<MEMCACHE_CONFIG_DIR>/mmc-local.conf` (or copy from `mmc.conf`) with the same MetaService IP and confirm the following values (when copying from unified `mmc.conf` on MemCache 1.5+, keep `ock.mmc.meta_service.config_store_url` matching `ock.mmc.local_service.config_store_url`, because MemCache 1.5 gives Meta precedence):
 
 ```ini
 ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+ock.mmc.meta_service.config_store_url = tcp://<META_SERVICE_IP>:6000
 ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
 ock.mmc.local_service.world_size = 256
 ock.mmc.local_service.protocol = device_sdma
@@ -2291,6 +2292,6 @@ A: TP size must divide the checkpoint's attention-head count. It also affects KD
 - **Q: How is DSpark enabled in PD separation?**
 A: Download the platform-specific DSpark checkpoint listed in [Section 3.1](#31-model-weight), and set `DRAFT_MODEL_PATH` on both Prefill and Decode nodes to its local directory. Use the role-specific `--speculative-config` shown in Sections 5.2, 5.3, or 5.4, keeping the same draft checkpoint and `num_speculative_tokens` on both sides. Prefill must retain `--enforce-eager`.
 
-### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

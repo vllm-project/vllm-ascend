@@ -24,7 +24,7 @@ from vllm_ascend.ops.triton.mxfp_k_scale import _scatter_k_scale_kernel
 
 
 def _write_reference(raw, slots, values, blocks, heads, pitch, offset):
-    cache = mxfp_paged_cache_views(raw[offset:], blocks, heads, 256, 256, 512, page_stride_bytes=pitch)[2]
+    cache = mxfp_paged_cache_views(raw[offset:], blocks, heads, 256, 256, 512, page_stride_bytes=pitch)[1]
     cache[slots // 512, :, slots % 512 // 16, :, slots % 16, :] = values
 
 
@@ -41,7 +41,7 @@ def test_scatter_matches_reference_and_graph_replay(heads, padding, offset, nonc
     blocks, dim = 32, 256
     pitch = mxfp_packet_size_bytes(heads, 512, dim, dim) + padding
     raw = torch.full((offset + blocks * pitch,), 13, dtype=torch.int8, device="npu")
-    cache = mxfp_paged_cache_views(raw[offset:], blocks, heads, dim, dim, 512, page_stride_bytes=pitch)[2]
+    cache = mxfp_paged_cache_views(raw[offset:], blocks, heads, dim, dim, 512, page_stride_bytes=pitch)[1]
     expected = raw.cpu()
     slots = torch.arange(tokens, dtype=torch.int64) * 73 + 512
     indices = mxfp_k_scale_slot_index(slots.npu(), 512)
@@ -85,7 +85,7 @@ def test_token_counts_reuse_compilation(heads, monkeypatch):
     blocks, dim, max_tokens = 4, 256, 129
     pitch = mxfp_packet_size_bytes(heads, 512, dim, dim)
     raw = torch.full((blocks * pitch,), 13, dtype=torch.int8, device="npu")
-    cache = mxfp_paged_cache_views(raw, blocks, heads, dim, dim, 512)[2]
+    cache = mxfp_paged_cache_views(raw, blocks, heads, dim, dim, 512)[1]
     expected = raw.cpu()
     slots = torch.arange(max_tokens, dtype=torch.int64) * 7 + 512
     indices = mxfp_k_scale_slot_index(slots.npu(), 512)
@@ -118,7 +118,7 @@ def test_token_counts_reuse_compilation(heads, monkeypatch):
 )
 def test_empty_scatter_preserves_cache():
     raw = torch.full((2 * mxfp_packet_size_bytes(1, 512, 256, 256),), 13, dtype=torch.int8, device="npu")
-    cache = mxfp_paged_cache_views(raw, 2, 1, 256, 256, 512)[2]
+    cache = mxfp_paged_cache_views(raw, 2, 1, 256, 256, 512)[1]
     before = raw.cpu()
     indices = mxfp_k_scale_slot_index(torch.empty(0, dtype=torch.int64, device="npu"), 512)
     scatter_mxfp_k_scale_cache(torch.empty((0, 1, 4, 2), dtype=torch.uint8, device="npu"), cache, indices)
@@ -134,7 +134,7 @@ def test_empty_scatter_preserves_cache():
 def test_mismatched_source_size_is_rejected_before_launch(heads, source_tokens, monkeypatch):
     blocks, dim = 2, 256
     raw = torch.full((blocks * mxfp_packet_size_bytes(heads, 512, dim, dim),), 13, dtype=torch.int8, device="npu")
-    cache = mxfp_paged_cache_views(raw, blocks, heads, dim, dim, 512)[2]
+    cache = mxfp_paged_cache_views(raw, blocks, heads, dim, dim, 512)[1]
     before = raw.cpu()
     slots = torch.tensor([512, 527], dtype=torch.int64, device="npu")
     indices = mxfp_k_scale_slot_index(slots, 512)
@@ -159,7 +159,7 @@ def test_graph_scatter_preserves_concurrent_transfer_to_unselected_page():
     blocks, heads, dim, tokens = 2048, 2, 256, 32
     pitch = mxfp_packet_size_bytes(heads, 512, dim, dim)
     raw = torch.zeros(blocks * pitch, dtype=torch.int8, device="npu")
-    cache = mxfp_paged_cache_views(raw, blocks, heads, dim, dim, 512)[2]
+    cache = mxfp_paged_cache_views(raw, blocks, heads, dim, dim, 512)[1]
     indices = mxfp_k_scale_slot_index(torch.arange(tokens, dtype=torch.int64, device="npu") * 11 + 512, 512)
     source = torch.full((tokens, heads, dim // 64, 2), 120, dtype=torch.uint8, device="npu")
     marker_bytes = 4096

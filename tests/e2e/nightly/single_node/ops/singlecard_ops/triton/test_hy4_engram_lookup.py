@@ -16,6 +16,7 @@ pytest.importorskip(
 
 import torch
 
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.hy4_dfly_test_utils import assert_float_close
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.hy_v4_flash.engram_lookup import gather_flash_engram_rows, try_gather_decode_engram_rows
@@ -271,7 +272,7 @@ def test_lookup_norm_matches_reference(kind, tokens):
         rows.masked_fill_(ids[..., None] < 0, 0)
         inverse = (rows.square().mean(-1, keepdim=True) + eps).rsqrt() if kind == "inverse" else None
         actual_lookup = engram_lookup_ops.apply_lookup_norm(rows, weights, torch.bfloat16, eps, inverse=inverse)
-    torch.testing.assert_close(actual_lookup.cpu(), expected_lookup, rtol=2**-6, atol=2**-6)
+    assert_float_close(actual_lookup, expected_lookup)
 
 
 @pytest.mark.parametrize("mode,precomputed", [("rsqrt", False), ("corrected_reciprocal", False), ("rsqrt", True)])
@@ -303,5 +304,34 @@ def test_grouped_rms_mask_and_optional_inverse(mode, precomputed):
     )
     assert mean is None and rstd is None
     assert actual.data_ptr() == out.data_ptr()
-    torch.testing.assert_close(out, expected, rtol=2**-6, atol=2**-6)
+    assert_float_close(out, expected.cpu())
     assert torch.count_nonzero(out[:, ::2]) == 0
+
+
+@pytest.mark.parametrize("tokens", [1, 6, 12, 48, 97])
+def test_four_layer_int8_group16_lookup(tokens):
+    device = torch.device("npu", torch.npu.current_device())
+    heads, width, rows = 16, 96, 127
+    hashes = torch.randint(-1, rows + 1, (4, 128, heads), dtype=torch.int32)
+    hashes[:, 0, :3] = torch.tensor([-1, 0, rows])
+    codes = [torch.randint(-128, 128, (rows, width), dtype=torch.int8) for _ in range(4)]
+    scales = [torch.rand(rows, width // 16) for _ in range(4)]
+    weights = [w.to(device) for w in codes]
+    factors = [s.to(device) for s in scales]
+    outputs = [torch.empty(tokens, heads, width, device=device, dtype=torch.float32) for _ in range(4)]
+
+    def pointers(buffers):
+        return tuple(torch.tensor([b.data_ptr()], device=device, dtype=torch.int64) for b in buffers)
+
+    ids_device = hashes.to(device)[:, :tokens]
+    if tokens == 12:
+        ids_device = ids_device.contiguous()
+    assert try_gather_decode_engram_rows(
+        ids_device, pointers(weights), (rows,) * 4, outputs, scale_ptrs=pointers(factors)
+    )
+    for layer, result in enumerate(outputs):
+        ids = hashes[layer, :tokens].long()
+        table = codes[layer].float() * scales[layer].repeat_interleave(16, dim=-1)
+        expected = table[ids.clamp(0, rows - 1)]
+        expected[(ids < 0) | (ids >= rows)] = 0
+        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)

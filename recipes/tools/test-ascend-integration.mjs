@@ -251,6 +251,23 @@ test("undeclared restricted hardware does not create fallback errors for an inhe
   assert.equal(report.summary.blocking, 0);
 });
 
+test("supported_variants limits Baseline and hardware-wide presets only on listed profiles", async () => {
+  const options = unrestrictedVariantConfig(true);
+  const file = path.join(options.recipes, "overlays/test/Fixture.yaml");
+  const patch = yaml.load(fs.readFileSync(file, "utf8"));
+  patch.meta.supported_variants = { ascend_910c: ["ascend"] };
+  patch.presets = { tuned: { hardware: "ascend_910c", strategy: "single_node_tp", default: false } };
+  write(file, patch);
+
+  const report = await run(options);
+  assert.equal(report.summary.blocking, 0);
+  const listed = report.results.filter((r) => r.hardware === "ascend_910c");
+  assert.ok(listed.some((r) => r.preset === "baseline"));
+  assert.ok(listed.some((r) => r.preset === "tuned"));
+  assert.ok(listed.every((r) => r.variant === "ascend"));
+  assert.ok(report.results.some((r) => r.hardware === "ascend_950dt" && r.variant === "default"));
+});
+
 test("declared restricted hardware still reports missing Ascend installation settings as warnings", async () => {
   const report = await run(unrestrictedVariantConfig(true));
   assert.deepEqual(report.findings.map((f) => [f.hardware, f.code, f.severity]),

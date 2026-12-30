@@ -9,10 +9,7 @@ from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 
 
 def _has_pending_restore(coordinator, state) -> bool:
-    if hasattr(state, "in_flight_transfers"):
-        return any(coordinator.pending_transfers[i].is_restore for i in state.in_flight_transfers.values())
-    # vLLM 0.34.0
-    return any(coordinator.pending_spills[i].restore for i in state.pending_pages.values())
+    return any(coordinator.pending_transfers[i].is_restore for i in state.in_flight_transfers.values())
 
 
 class HiSparseConnector(CoreHiSparseConnector):

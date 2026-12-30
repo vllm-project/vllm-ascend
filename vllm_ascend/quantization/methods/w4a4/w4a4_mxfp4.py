@@ -36,7 +36,7 @@ from vllm_ascend.ops.fused_moe.routed_experts import (
 )
 from vllm_ascend.quantization.nz import cast_mxfp4_swiglu_oai_weight, fp4_packed_nz
 from vllm_ascend.quantization.utils import can_use_gmm_swiglu_oai_mx_quant
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, COMPRESSED_TENSORS_METHOD, dispose_tensor
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, COMPRESSED_TENSORS_METHOD, dispose_tensor, maybe_trans_nz
 
 from ..base import (
     AscendLinearScheme,
@@ -404,6 +404,7 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
             if (
                 getattr(layer, "activation", None) == MoEActivation.SWIGLUOAI_UNINTERLEAVE
                 and swiglu_limit > 0
+                and not vllm_config.parallel_config.enable_eplb
                 and can_use_gmm_swiglu_oai_mx_quant(vllm_config, n=n, k=2 * packed_k)
             ):
                 # PR 16147 consumes one batched transposed-B NZ buffer.
@@ -412,6 +413,10 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
             else:
                 layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
                 layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(1, 2)
+            # EPLB copies flattened expert rows, which Ascend 950 cannot do with batched NZ views.
+            # Avoid NZ padding when the packed FP4 K dimension is not 32-byte aligned.
+            if not vllm_config.parallel_config.enable_eplb and layer.w2_weight.shape[-1] % 32 == 0:
+                layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
             layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
             layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(1, 2)
 

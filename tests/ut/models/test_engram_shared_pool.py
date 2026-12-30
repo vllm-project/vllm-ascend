@@ -11,6 +11,7 @@ import threading
 import types
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -579,7 +580,7 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
     exec(compile(tree, str(path), "exec"), ns)
     torch.testing.assert_close(model_obj.engram_rotation, rotation)
     assert model_obj.engram_hash == "hash" and model_obj.decoder_replay_layers is replay
-    assert context == {"model.decoder_replay": replay}
+    assert context == {}
     assert len(embedding_options) == 1
     options = embedding_options[0]
     assert options.get("local_vmm", False) is False
@@ -608,7 +609,7 @@ def test_shutdown_retry_after_model_deletion_releases_tcp_lease(pool_module, own
     assert isinstance(runner_class, ast.ClassDef)
     runner_class.body = [shutdown]
     tree = ast.fix_missing_locations(ast.Module(body=[runner_class], type_ignores=[]))
-    ns = dict(Parent=Parent, C8KVBlockZeroer=type("C8KVBlockZeroer", (), {}))
+    ns: dict[str, Any] = {"Parent": Parent}
     exec(compile(tree, str(path), "exec"), ns)
     runner = ns["Runner"]()
     runner.ascend_config = types.SimpleNamespace(
@@ -789,7 +790,7 @@ def test_v2_shutdown_finds_shared_embedding_inside_vl_wrapper(pool_module, owner
     assert isinstance(runner_class, ast.ClassDef)
     runner_class.body = [shutdown]
     tree = ast.fix_missing_locations(ast.Module(body=[runner_class], type_ignores=[]))
-    ns = dict(Parent=Parent, C8KVBlockZeroer=type("C8KVBlockZeroer", (), {}))
+    ns: dict[str, Any] = {"Parent": Parent}
     exec(compile(tree, str(path), "exec"), ns)
     runner = ns["Runner"]()
     runner.ascend_config = types.SimpleNamespace(

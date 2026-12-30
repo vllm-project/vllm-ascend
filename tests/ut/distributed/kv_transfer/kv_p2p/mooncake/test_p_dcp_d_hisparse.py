@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Byte-level P(DCP=2) -> D(HiSparse, DCP=1) pull tests over a CPU-copying transfer engine."""
+"""Byte-level P(DCP/PCP) -> D(HiSparse, DCP=1) pull and layerwise push tests over CPU buffers."""
 
 import sys
 from dataclasses import replace
@@ -7,25 +7,46 @@ from types import SimpleNamespace
 from typing import NamedTuple
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 from vllm.config import KVTransferConfig
 from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupRole, MLAAttentionSpec
 
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake import test_push_sending
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.test_kv_sharing import (
     CopyingTransferEngine,
     make_kv_cache_config,
     run_pull_request,
     serve_producer_metadata,
 )
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.test_push_dcp import metadata as push_metadata
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
-from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _HiSparsePDWorker, _HiSparsePullThread
+from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
+    _HiSparsePDWorker,
+    _HiSparsePullThread,
+    _MemFabricPushWorker,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_worker, transport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import ReqMeta
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import _MemFabricPullWorker
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker
 
-from .helpers import make_sfa_indexer_spec
+from .helpers import (
+    make_group,
+    make_metadata_groups,
+    make_pp_metadata,
+    make_sfa_indexer_spec,
+    make_transfer_metadata,
+    vllm_dcp_ranks_by_worker,
+)
+
+push_worker = test_push_sending.worker
+
+# Sentinel byte values shared across pull and push CPU-buffer assertions.
+UNWRITTEN = 255
+CACHED = 254
 
 
 class _ReadSummary(NamedTuple):
@@ -97,9 +118,6 @@ class TestPrefillDCPToDecodeHiSparse:
     REMOTE_INDEXER_LOGICAL_BLOCKS = (3, 1)  # < PREFILL_NUM_BLOCKS
     REMOTE_INDEXER_KERNEL_BLOCKS = (6, 7, 2)  # < PREFILL_NUM_BLOCKS * 2
 
-    UNWRITTEN = 255
-    CACHED = 254
-
     # Shape: (NUM_PAGES, BLOCK_SIZE, num_heads=1, width); Main MLA uses nope=2 + rope=1, Indexer uses width=1.
     MAIN_PAGES_IN_PREFILL = torch.tensor(
         [[[1, 2, 10], [3, 4, 11]], [[21, 22, 30], [23, 24, 31]], [[41, 42, 50], [43, 44, 51]]],
@@ -111,7 +129,7 @@ class TestPrefillDCPToDecodeHiSparse:
 
     @classmethod
     def _empty_pages(cls, count: int, width: int) -> torch.Tensor:
-        return torch.full((count, cls.BLOCK_SIZE, 1, width), cls.UNWRITTEN, dtype=torch.uint8)
+        return torch.full((count, cls.BLOCK_SIZE, 1, width), UNWRITTEN, dtype=torch.uint8)
 
     @staticmethod
     def _make_pd_worker(
@@ -279,8 +297,8 @@ class TestPrefillDCPToDecodeHiSparse:
     ) -> None:
         # Setup: mark leading cached prefix pages so we can verify they are not overwritten.
         pull_thread, hisparse_host_source, indexer, engine = self._build_pd_pull_harness(monkeypatch)
-        hisparse_host_source[list(self.HISPARSE_HOST_SOURCE_BLOCKS[:num_cached_pages])] = self.CACHED
-        indexer[list(self.INDEXER_BLOCKS[:num_cached_pages])] = self.CACHED
+        hisparse_host_source[list(self.HISPARSE_HOST_SOURCE_BLOCKS[:num_cached_pages])] = CACHED
+        indexer[list(self.INDEXER_BLOCKS[:num_cached_pages])] = CACHED
         expected_host, expected_indexer = hisparse_host_source.clone(), indexer.clone()
 
         # Execute pull request.
@@ -381,7 +399,7 @@ class TestPrefillDCPToDecodeHiSparse:
         landed_blocks = [self.HISPARSE_HOST_SOURCE_BLOCKS[page] for page in landed_pages]
         failed_blocks = [self.HISPARSE_HOST_SOURCE_BLOCKS[page] for page in failed_pages]
         expected_host[landed_blocks] = self.MAIN_PAGES_IN_PREFILL[landed_pages]
-        expected_host[failed_blocks] = self.UNWRITTEN
+        expected_host[failed_blocks] = UNWRITTEN
         assert torch.equal(host, expected_host)
 
     @pytest.mark.parametrize(
@@ -418,3 +436,173 @@ class TestPrefillDCPToDecodeHiSparse:
         assert engine.reads == []
         assert "engine-p" not in pull_thread.remote_metadata
         assert torch.equal(host, expected_host)
+
+
+@pytest.mark.parametrize(
+    "pcp,tp,dcp,replication,split,chunks,prefix,prompt,external,interleave,layer_ids",
+    [
+        (2, 2, 2, 1, False, (22,), 1, 22, 20, 4, (1,)),  # TP replicas of the same DCP group
+        (2, 2, 4, 1, True, (22,), 1, 22, 20, 4, (1,)),  # One group across PCP and TP
+        (2, 2, 4, 1, True, (22,), 5, 22, 16, 4, (0, 1)),  # Cross-stripe prefix (dcp_rank=1) + rotating 2 layers
+        (4, 1, 4, 4, False, (19, 22), 1, 22, 20, 4, (1,)),  # Replicated Indexer and empty final stripes
+        (2, 2, 2, 2, True, (19, 22), 1, 22, 20, 4, (1,)),
+        (2, 2, 4, 1, False, (4,), 1, 4, 2, 4, (1,)),  # Single global page [1, 3) owned only by rank 0
+        (2, 2, 2, 1, False, (22,), 1, 22, 20, 8, (1,)),  # Multi-block stripe: rank 0 boundaries, rank 1 interior
+        (2, 2, 2, 1, False, (17,), 0, 17, 16, 4, (1,)),  # Block-aligned boundaries [0, 16)
+    ],
+)
+def test_push_offloaded_dcp_to_hisparse(
+    push_worker, monkeypatch, pcp, tp, dcp, replication, split, chunks, prefix, prompt, external, interleave, layer_ids
+):
+    """Push a restored prefix and new KV (including rotating shared layers) to one Host Source and both Indexers."""
+    block_size = 4
+    block_bytes = block_size * 2  # 2 bytes/token (merged main nope+rope or packed indexer k+scale)
+    # Decode per layer (3 x 128 B): D0 Host [0, 128), D0 Indexer [128, 256), D1 Indexer [256, 384).
+    dest_layer_stride = 384
+    dest_d0_indexer_offset, dest_d1_indexer_offset = 128, 256
+    # Prefill rotating source (4 x 128 B): main [0, 128/256), rope [128, 256), indexer k [256, 384), scale [384, 512).
+    source_rope_offset, source_indexer_k_offset, source_indexer_scale_offset = 128, 256, 384
+    # Distinct byte offsets so main nope/rope, indexer k/scale, and rotating layers cannot alias each other.
+    layer_salt_step, main_rope_tag, indexer_k_tag, indexer_scale_tag = 16, 32, 64, 96
+
+    stripe_pages = interleave // block_size
+    p_blocks, host_blocks, index_blocks = (3, 1, 2), (5, 2, 1, 6, 3, 4), (2, 1, 4, 3, 6, 5)
+    num_layers = len(layer_ids)
+    layer_names = [f"model.layers.{i}.{kind}" for i in layer_ids for kind in ("attn", "indexer")]
+    main_spec = MLAAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=2, dtype=torch.uint8)
+    index_spec = replace(make_sfa_indexer_spec(block_size, replication), head_size=1, dtype=torch.uint8, scale_dim=1)
+    main_sizes = [block_size, block_size] if split else [block_bytes]
+    sizes = [main_sizes, [block_size, block_size]] * num_layers
+
+    # D rank 1 shares rank 0's Host Source while each D rank keeps its own Indexer per layer.
+    remote = make_metadata_groups(
+        engine_id="d",
+        tp_size=2,
+        pp_metadata=make_pp_metadata(
+            layer_names=layer_names,
+            layer_block_sizes=[block_size] * (2 * num_layers),
+            group_indices=[0, 1] * num_layers,
+            block_lens=[[block_bytes]] * (2 * num_layers),
+            block_strides=[[block_bytes]] * (2 * num_layers),
+            hisparse_host_layers=tuple(f"model.layers.{i}.attn" for i in layer_ids),
+            tp_base_addrs={
+                0: [
+                    addr
+                    for idx in range(num_layers)
+                    for addr in ([idx * dest_layer_stride], [idx * dest_layer_stride + dest_d0_indexer_offset])
+                ],
+                1: [
+                    addr
+                    for idx in range(num_layers)
+                    for addr in ([], [idx * dest_layer_stride + dest_d1_indexer_offset])
+                ],
+            },
+            tp_layer_indices={0: list(range(2 * num_layers)), 1: list(range(1, 2 * num_layers, 2))},
+        ),
+    )
+    destination: np.ndarray = np.full(dest_layer_stride * num_layers, UNWRITTEN, dtype=np.uint8)
+    source: np.ndarray = np.full(512, UNWRITTEN, dtype=np.uint8)
+    writes: list[int] = []
+
+    def mock_rdma_copy(session, src, dst, lengths):
+        for start, target, size in zip(src, dst, lengths, strict=True):
+            destination[target : target + size] = source[start : start + size]
+            writes.append(size)
+        return 0
+
+    def fill_source(end: int, dcp_rank: int, salt: int) -> None:
+        # The shared slot becomes valid only after the layer is restored and computed.
+        for token in range(end):
+            page, row = divmod(token, block_size)
+            stripe, inner = divmod(page, stripe_pages)
+            block = p_blocks[stripe // dcp]
+            if stripe % dcp == dcp_rank:
+                offset = (block * stripe_pages + inner) * block_size + row
+                if split:
+                    source[offset], source[source_rope_offset + offset] = (
+                        token + salt,
+                        token + main_rope_tag + salt,
+                    )
+                else:
+                    source[2 * offset : 2 * offset + 2] = (token + salt, token + main_rope_tag + salt)
+            if replication > 1 or stripe % dcp == dcp_rank:
+                index_page = block * (stripe_pages * replication) + page % (stripe_pages * replication)
+                offset = index_page * block_size + row
+                source[source_indexer_k_offset + offset], source[source_indexer_scale_offset + offset] = (
+                    token + indexer_k_tag + salt,
+                    token + indexer_scale_tag + salt,
+                )
+
+    monkeypatch.setattr(MooncakePushConnectorWorker, "_get_remote_metadata", lambda _self, _params: remote)
+
+    # Create and run tp*pcp push workers
+    for rank, dcp_rank in enumerate(vllm_dcp_ranks_by_worker(tp, pcp, dcp)):
+        sender = _MemFabricPushWorker(push_worker.vllm_config, "p", None)
+        sender.tp_size, sender.pcp_size, sender.dcp_size = tp, pcp, dcp
+        sender.tp_rank, sender.pcp_rank = divmod(rank, pcp)
+        sender.dcp_rank = dcp_rank
+        sender.delay_free = False
+        sender._shared_layer_indices = {f"model.layers.{i}.{k}": i for i in layer_ids for k in ("attn", "indexer")}
+        sender.kv_cache_specs = [main_spec, index_spec]
+        sender.kv_cache_config = SimpleNamespace(kv_cache_groups=[make_group(main_spec)])
+        sender.layer_name_to_spec_index = {name: idx % 2 for idx, name in enumerate(layer_names)}
+        sender.transfer_metadata = make_transfer_metadata(
+            layer_names=layer_names,
+            layer_block_sizes=[block_size * stripe_pages, block_size * stripe_pages * replication] * num_layers,
+            block_size_scales=[[stripe_pages] * len(main_sizes), [stripe_pages * replication] * 2] * num_layers,
+            block_shapes=[[(block_size, size // block_size) for size in layer] for layer in sizes],
+            # All layers share one rotating physical source buffer.
+            base_addrs=[
+                [0, source_rope_offset] if split else [0],
+                [source_indexer_k_offset, source_indexer_scale_offset],
+            ]
+            * num_layers,
+            block_lens=sizes,
+            block_strides=sizes,
+            cp_kv_cache_interleave_size=interleave,
+            indexer_replication_sizes=[0, replication] * num_layers,
+        )
+        sender.engine.batch_transfer_sync_write.side_effect = mock_rdma_copy
+        sender._send_done = MagicMock(return_value=True)
+        sender.register_kv_caches({})
+        try:
+            restored = 16 if chunks[0] > 16 else 0
+            computed = restored
+            for end in chunks:  # Mock Chunked Prefill
+                meta = push_metadata(computed, end, prompt=prompt, prefix=prefix)
+                meta.push_send_requests["p-request"] = replace(
+                    meta.push_send_requests["p-request"],
+                    local_block_ids=(p_blocks,),
+                    remote_block_ids=(host_blocks, index_blocks),
+                    remote_num_external_tokens=external,  # D replays the last prompt token.
+                    num_external_tokens=restored if computed == restored else 0,
+                )
+                sender.start_load_kv(meta)
+                for idx, layer_id in enumerate(layer_ids):  # in one prefill step
+                    fill_source(end, dcp_rank, idx * layer_salt_step)
+                    sender.save_kv_layer(f"model.layers.{layer_id}.attn")  # push
+                    sender.wait_for_layer_reuse(layer_id)
+                    source.fill(UNWRITTEN)
+                sender.wait_for_save()
+                computed = end
+            test_push_sending.wait_for_completions(sender)
+            assert sender._send_done.call_count == 2
+            assert all(call.args[1] is None for call in sender._send_done.call_args_list)
+        finally:
+            sender.shutdown()
+
+    expected: np.ndarray = np.full(dest_layer_stride * num_layers, UNWRITTEN, dtype=np.uint8)
+    for idx in range(num_layers):
+        layer_base, salt = idx * dest_layer_stride, idx * layer_salt_step
+        for token in range(prefix, prefix + external):
+            page, row = divmod(token, block_size)
+            host = layer_base + host_blocks[page] * block_bytes + row * 2
+            expected[host : host + 2] = (token + salt, token + main_rope_tag + salt)
+            for base in (dest_d0_indexer_offset, dest_d1_indexer_offset):
+                key = layer_base + base + index_blocks[page] * block_bytes + row
+                expected[key], expected[key + block_size] = (
+                    token + indexer_k_tag + salt,
+                    token + indexer_scale_tag + salt,
+                )
+    np.testing.assert_array_equal(destination, expected)
+    assert sum(writes) == np.count_nonzero(expected != UNWRITTEN)
