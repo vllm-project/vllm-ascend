@@ -24,7 +24,8 @@ run-name: >-
         'Nightly-A5 (Daily)' ||
         format('Nightly-A5 (PR) {0}{1}', inputs.request_id,
                inputs.image_repo_suffix != '' && ' [presmoke]' || '')) ||
-      'Nightly-A5 (scheduled)' }}
+      (inputs.image_repo_suffix == '-presmoke' &&
+        'Nightly-A5 (presmoke)' || 'Nightly-A5 (scheduled)') }}
 
 on:
   workflow_dispatch:
