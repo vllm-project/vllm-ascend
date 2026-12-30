@@ -320,7 +320,7 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
                 layer.quant_method.process_weights_after_loading(layer)
 
                 # sparse_disk keeps the first update's destination views for later writes.
-                destinations = {}
+                destinations: dict[str, torch.Tensor] = {}
                 for code in (100, 130):
                     begin_direct_reload(layer)
                     for name in ("w13_weight_scale", "w2_weight_scale"):
