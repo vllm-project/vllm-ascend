@@ -399,7 +399,8 @@ def test_hc_prefill_launcher_reuse(monkeypatch):
     compiled.src.constants = {(2,): 64}
     runner = compiled.__getitem__.return_value
     monkeypatch.setattr(hc_prefill, "_supported_compiled", lambda c: c is compiled)
-    launchers = ({}, target, lambda t, align: "D")
+    entries: dict[str, tuple[object, object]] = {}
+    launchers = (entries, target, lambda t, align: "D")
 
     def launch(x, rows):
         hc_prefill._launch_mix_kernel(launchers, "down", kernel, (1,), (x,), (rows, 64), False)
