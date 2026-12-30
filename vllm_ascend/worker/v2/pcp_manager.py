@@ -29,7 +29,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.pcp_manager import PCPManager, RankSegment
+from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
@@ -42,6 +42,7 @@ from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
 if TYPE_CHECKING:
+    from vllm.v1.attention.ops.pcp import QuerySegment
     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
 
@@ -66,8 +67,8 @@ class AscendPCPAttentionContext:
     local_num_tokens: int | None = None
     # Local request order, including dual-chunk duplicates and graph padding.
     local_request_state_indices: torch.Tensor | None = None
-    # CPU slices before padding, in the exact order used to partition this step.
-    segments_by_rank: list[list[RankSegment]] | None = None
+    # Query segments before padding, in the exact order used to partition this step.
+    segments_by_rank: list[list["QuerySegment"]] | None = None
 
     # Shared across steps, with storage isolated from the local Group mapping.
     _kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = field(
@@ -171,7 +172,7 @@ class AscendPCPManager(PCPManager):
             moe_gathers_tokens=moe_gathers_tokens,
         )
         self._kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = {}
-        self._segments_by_rank: list[list[RankSegment]] | None = None
+        self._segments_by_rank: list[list[QuerySegment]] | None = None
 
         if max_num_reqs is not None and max_num_tokens is not None:
             # Global draft input rows overwritten while the rank-local draft
@@ -361,13 +362,16 @@ class AscendPCPManager(PCPManager):
         prefill_runs_as_decode = getattr(input_batch, "prefill_runs_as_decode_np", None)
         effective_is_prefilling = apply_prefill_as_decode_mask(input_batch.is_prefilling_np, prefill_runs_as_decode)
         partition_input = input_batch
-        if not np.array_equal(effective_is_prefilling, input_batch.is_prefilling_np):
-            # Upstream PCP accepts only one phase mask. Give it the compute-path
-            # view while retaining the original InputBatch as the global view
-            # used by prompt preparation, sampling, and request lifecycle code.
+        num_offsets = input_batch.num_reqs + 1
+        if len(input_batch.query_start_loc_np) > num_offsets or not np.array_equal(
+            effective_is_prefilling, input_batch.is_prefilling_np
+        ):
+            # PCP uses the final CPU offset to size the restore index. Exclude
+            # FIA padding and apply the compute phase only to the partition view.
             # mypy skips the vLLM dataclass fields inherited by AscendInputBatch.
             partition_input = replace(  # type: ignore[call-arg]
                 input_batch,
+                query_start_loc_np=input_batch.query_start_loc_np[:num_offsets],
                 is_prefilling_np=effective_is_prefilling,
                 has_prefill=bool(effective_is_prefilling.any()),
             )

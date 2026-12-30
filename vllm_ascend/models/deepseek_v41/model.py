@@ -23,11 +23,12 @@ import vllm.envs as envs
 from torch import nn
 from transformers import PretrainedConfig
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.config import CUDAGraphMode, ParallelConfig, ParallelGroup, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_engram_dp_size,
     get_ep_group,
     get_pp_group,
+    get_projection_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
@@ -1287,7 +1288,11 @@ class DeepseekV41DecoderLayer(nn.Module):
             self.engram = None
 
     def _enable_wo_b_mm_reduce_scatter(self) -> bool:
-        if not self.use_sequence_parallel or oproj_tp_enable():
+        if (
+            not self.use_sequence_parallel
+            or oproj_tp_enable()
+            or get_projection_group(ParallelGroup.O_PROJ) is not None
+        ):
             return False
         wo_b = self.self_attn.wo_b
         if getattr(wo_b, "custom_op", None) is not None:

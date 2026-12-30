@@ -1,10 +1,11 @@
 from typing import TYPE_CHECKING
 
 import torch
-from vllm.config import ParallelConfig, get_current_vllm_config
+from vllm.config import ParallelConfig, ParallelGroup, get_current_vllm_config
 from vllm.distributed import parallel_state as vllm_parallel_state
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
+    get_projection_group,
     get_world_group,
     init_model_parallel_group,
 )
@@ -20,7 +21,6 @@ _MC2: GroupCoordinator | None = None
 # Module specific tensor parallel groups
 _MLP_TP: GroupCoordinator | None = None
 _SHARED_EXPERT_TP: GroupCoordinator | None = None
-_OTP: GroupCoordinator | None = None
 _LMTP: GroupCoordinator | None = None
 _EMBED_TP: GroupCoordinator | None = None
 _QKV_IPROJ_TP: GroupCoordinator | None = None
@@ -216,7 +216,6 @@ def init_ascend_model_parallel(
 
         return _group_cache[group_size]
 
-    otp_size = get_ascend_config().finegrained_tp_config.oproj_tensor_parallel_size
     lmhead_tp_size = get_ascend_config().finegrained_tp_config.lmhead_tensor_parallel_size
     embedding_tp_size = get_ascend_config().finegrained_tp_config.embedding_tensor_parallel_size
     mlp_tp_size = get_ascend_config().finegrained_tp_config.mlp_tensor_parallel_size
@@ -224,10 +223,8 @@ def init_ascend_model_parallel(
     qkv_iproj_tp_size = get_ascend_config().finegrained_tp_config.qkv_iproj_tensor_parallel_size
     gproj_tp_size = get_ascend_config().finegrained_tp_config.gproj_tensor_parallel_size
 
-    global _OTP, _LMTP, _EMBED_TP, _MLP_TP, _QKV_IPROJ_TP, _GPROJ_TP, _SHARED_EXPERT_TP
+    global _LMTP, _EMBED_TP, _MLP_TP, _QKV_IPROJ_TP, _GPROJ_TP, _SHARED_EXPERT_TP
 
-    if otp_size > 1:
-        _OTP = _create_or_get_group(otp_size, "otp")
     if lmhead_tp_size > 1:
         _LMTP = _create_or_get_group(lmhead_tp_size, "lmheadtp")
     if embedding_tp_size > 1:
@@ -262,8 +259,9 @@ def get_shared_expert_tp_group() -> GroupCoordinator:
 
 
 def get_otp_group() -> GroupCoordinator:
-    assert _OTP is not None, "output tensor parallel group is not initialized"
-    return _OTP
+    layout = get_projection_group(ParallelGroup.O_PROJ)
+    assert layout is not None, "output tensor parallel group is not initialized"
+    return layout.tokens
 
 
 def get_lmhead_tp_group() -> GroupCoordinator:
@@ -311,13 +309,13 @@ def destroy_ascend_model_parallel():
         _MC2.destroy()
     _MC2 = None
 
-    global _MLP_TP, _LMTP, _EMBED_TP, _OTP, _QKV_IPROJ_TP, _GPROJ_TP, _SHARED_EXPERT_TP
+    global _MLP_TP, _LMTP, _EMBED_TP, _QKV_IPROJ_TP, _GPROJ_TP, _SHARED_EXPERT_TP
     seen = set()
-    for group in (_MLP_TP, _LMTP, _EMBED_TP, _OTP, _QKV_IPROJ_TP, _GPROJ_TP, _SHARED_EXPERT_TP):
+    for group in (_MLP_TP, _LMTP, _EMBED_TP, _QKV_IPROJ_TP, _GPROJ_TP, _SHARED_EXPERT_TP):
         if group is not None and id(group) not in seen:
             group.destroy()
             seen.add(id(group))
-    _MLP_TP = _LMTP = _EMBED_TP = _OTP = _QKV_IPROJ_TP = _GPROJ_TP = _SHARED_EXPERT_TP = None
+    _MLP_TP = _LMTP = _EMBED_TP = _QKV_IPROJ_TP = _GPROJ_TP = _SHARED_EXPERT_TP = None
 
     global _P_TP
     if _P_TP:

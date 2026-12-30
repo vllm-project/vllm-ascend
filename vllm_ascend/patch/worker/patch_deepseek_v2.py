@@ -4,7 +4,7 @@ from itertools import islice
 import torch
 from torch import nn
 from transformers import DeepseekV2Config, DeepseekV3Config
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, ParallelGroup, VllmConfig
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
@@ -181,6 +181,7 @@ def _deepseek_v2_mla_attention_init(
         reduce_results=reduce_results,
         quant_config=quant_config,
         prefix=f"{prefix}.o_proj",
+        parallel_group=ParallelGroup.O_PROJ,
     )
 
     if config.rope_parameters["rope_type"] != "default":

@@ -1130,7 +1130,11 @@ class AscendSFAImpl(MLAAttentionImpl):
         self._initialize_pcp_o_proj()
 
     def _initialize_pcp_o_proj(self) -> None:
-        self._parallel_o_proj: ParallelOProjection | None = None
+        self._parallel_o_proj: ParallelOProjection | None = getattr(self.o_proj, "ascend_o_proj", None)
+        if isinstance(self._parallel_o_proj, ParallelOProjection):
+            self._decode_o_proj_out = False
+            return
+        self._parallel_o_proj = None
         if not self.use_pcp:
             return
         self._parallel_o_proj = ParallelOProjection(
@@ -2095,6 +2099,12 @@ class AscendSFAImpl(MLAAttentionImpl):
         if project_gate is not None:
             finish_gate = project_gate()
             finish_gate()
+        if self._parallel_o_proj is not None and self._parallel_o_proj.dp_size > 1:
+            # DP peers can be executing real requests while this owner is idle.
+            self._parallel_o_proj.all_gather_weights()
+            if self._parallel_o_proj.exchanges_tokens:
+                x = hidden_states.new_zeros((output.shape[0], self._parallel_o_proj.input_size))
+                self._parallel_o_proj.forward(x, output)
         if o_capacity is not None:
             attn_output = hidden_states.new_zeros((o_capacity, self.local_num_heads * self.v_head_dim))
             self.o_proj(attn_output)

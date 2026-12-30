@@ -99,7 +99,11 @@ decode requests remain replicated across PCP ranks.
 
 When PCP size is greater than 1, PCP stores embedding and LM Head weights as TP × PCP resident shards by default for every supported attention backend. Set `enable_pcp_embedding_lmhead_weight_sharding` to `false` to disable this behavior.
 
-With PCP enabled, O-projection weight sharding is on by default for SFA-PCP O-projection and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set `enable_pcp_o_proj_weight_sharding` to `false` to disable it. Other attention backends do not use this option. O-projection sharding is incompatible with fine-grained TP for the same modules.
+With PCP enabled, O-projection weight sharding is on by default for SFA-PCP O-projection and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set `enable_pcp_o_proj_weight_sharding` to `false` to disable it. Other attention backends do not use this option. The legacy DP-only fine-grained TP option cannot be combined with PCP.
+
+With a vLLM version that supports `-tp.o_proj`, specify the **total** number of O weight shards. For example, with TP=2, PCP=2 and DP=4, `-tp.o_proj 2` uses TP alone, `-tp.o_proj 4` includes PCP, and `-tp.o_proj 8` also shares weights across pairs of DP replicas. The DP group size must divide DP. DeepSeek V4 and V4.1 require whole groups for both `wo_a` and `wo_b`. An incompatible explicit size fails at startup.
+
+Omitting the option preserves Ascend defaults and the existing PCP fallback. For legacy DP-only deployments with TP=PCP=1, `finegrained_tp_config.oproj_tensor_parallel_size=N` reuses the group for `-tp.o_proj N` and retains the existing graph-only execution path. Remove the legacy option to use the new prefill and decode paths. Conflicting explicit settings raise an error.
 
 #### Speculative Decoding
 

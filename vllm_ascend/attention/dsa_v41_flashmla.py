@@ -169,6 +169,7 @@ def validate_flashmla_config(vllm_config, config):
         or parallel.prefill_context_parallel_size != 1
         or parallel.decode_context_parallel_size != 1
         or parallel.use_sequence_parallel_moe
+        or getattr(parallel, "o_proj_tp_size", 1) != 1
         or get_ascend_config().finegrained_tp_config.oproj_tensor_parallel_size > 1
         or (config.num_attention_heads, config.head_dim, config.qk_rope_head_dim) != (64, 512, 64)
     ):

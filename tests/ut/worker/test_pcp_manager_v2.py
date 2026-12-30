@@ -222,12 +222,16 @@ def test_dcp_prefill_matches_upstream_pcp_partition(length):
     pcp = PCPManager(8, 0, torch.device("cpu"), shard_decode_requests=True)
     inputs = batch.num_scheduled_tokens, batch.is_prefilling_np
     peak = pcp.get_num_tokens_for_dispatch(*inputs)
+    with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
+        _, counts = pcp._build_batch_layout(
+            batch.num_scheduled_tokens, batch.num_computed_tokens_np, batch.is_prefilling_np, batch.query_start_loc_np
+        )
     for rank in range(8):
         manager = _make_factory_pcp_manager(config, rank, batch_capacity=length)
         assert manager.get_num_tokens_for_dispatch(*inputs) == peak
         with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
             local = _partition_batch(manager, batch)
-        rows = [i for _, start, size in pcp._iter_rank_chunks(rank, *inputs) for i in range(start, start + size)]
+        rows = pcp._padded_gather_idx[rank * peak : rank * peak + counts[rank]].tolist()
         assert local.num_tokens_after_padding == peak
         assert local.num_tokens == len(rows)
         torch.testing.assert_close(local.input_ids[: local.num_tokens], batch.input_ids[rows])
@@ -607,6 +611,8 @@ class TestReplicatedDecodeGraph(TestCase):
                     patch("vllm_ascend.worker.v2.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu),
                 ):
                     local = manager.partition_batch(batch, desc)
+                self.assertIs(manager.global_batch, batch)
+                self.assertEqual(batch.query_start_loc_np.tolist(), batch.query_start_loc.tolist())
                 self.assertEqual((local.num_reqs, local.num_reqs_after_padding), (3, expected_rows))
                 self.assertEqual((local.num_tokens, local.num_tokens_after_padding), (3 * width, 4 * width))
                 self.assertEqual(local.query_start_loc.tolist(), list(range(0, (expected_rows + 1) * width, width)))
@@ -744,6 +750,8 @@ def test_partition_slot_mappings_and_refresh(dcp_size, mode, batch_kind, slot_dt
         torch.testing.assert_close(local.input_ids[: local.num_tokens], batch.input_ids[tokens])
         torch.testing.assert_close(local.positions[: local.num_tokens], batch.positions[tokens])
         assert local.num_tokens_after_padding == stride
+        # Graph padding must never claim a KV write.
+        assert manager._gathered_kv_write_mask.sum().item() == batch.num_tokens
         slots = manager.prepare_slot_mappings()
         context = manager.build_attention_context()
         assert context.global_batch is batch

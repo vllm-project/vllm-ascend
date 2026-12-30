@@ -2311,6 +2311,41 @@ def _is_ascend_config_initialized(config: AscendConfig | None) -> bool:
     return hasattr(config, "ascend_compilation_config") and hasattr(config, "eplb_config")
 
 
+def configure_o_projection(vllm_config: Any, config: AscendConfig) -> None:
+    """Resolve legacy DP sizes before upstream initializes the process groups.
+
+    An implicit PCP default belongs to SFA/DSA only. Those backends reuse the
+    existing PCP coordinator and can fall back for unsupported weight formats.
+    """
+    from vllm.config import ParallelGroup
+
+    pc = vllm_config.parallel_config
+    sizes = getattr(pc, "tensor_parallel_group_sizes", {})
+    requested = sizes.get(ParallelGroup.O_PROJ) if isinstance(sizes, dict) else None
+    legacy = config.finegrained_tp_config.oproj_tensor_parallel_size
+    if legacy <= 1 and requested is None:
+        return
+    tp = pc.tensor_parallel_size
+    pcp = pc.prefill_context_parallel_size
+    if legacy > 1:
+        total = tp * pcp * legacy
+        if requested is not None and requested != total:
+            raise ValueError(f"-tp.o_proj {requested} conflicts with oproj_tensor_parallel_size={legacy}")
+        pc.validate_o_proj_size(total)
+        sizes[ParallelGroup.O_PROJ] = total
+        logger.warning_once("oproj_tensor_parallel_size is deprecated. Use -tp.o_proj %d.", total)
+    elif requested is not None:
+        if pcp > 1 and "enable_pcp_o_proj_weight_sharding" in (vllm_config.additional_config or {}):
+            if config.enable_pcp_o_proj_weight_sharding != (requested > tp):
+                raise ValueError("-tp.o_proj conflicts with enable_pcp_o_proj_weight_sharding")
+        if pcp > 1:
+            config.enable_pcp_o_proj_weight_sharding = requested > tp
+        if requested > tp:
+            groups = getattr(vllm_config.model_config.hf_text_config, "o_groups", None)
+            if groups is not None and groups % requested:
+                raise ValueError(f"o_groups={groups} must be divisible by tp.o_proj={requested}")
+
+
 def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     from vllm_ascend.platform import apply_ascend_breakable_cudagraph_allowlist
 
@@ -2497,6 +2532,8 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     new_config.quantized_all_reduce_config._validate_preconditions(vllm_config)
     new_config.rl_config.apply(new_config)
     new_config.finegrained_tp_config._validate_preconditions(vllm_config)
+    if not is_draft:
+        configure_o_projection(vllm_config, new_config)
     new_config.xlite_graph_config._validate_preconditions(vllm_config)
     if is_draft:
         return new_config

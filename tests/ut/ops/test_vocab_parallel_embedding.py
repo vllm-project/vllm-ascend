@@ -115,7 +115,6 @@ class TestCustomVocabParallelEmbedding(unittest.TestCase):
 
         self.patches = [
             patch.object(parallel_state, "_MLP_TP", self.mock_group),
-            patch.object(parallel_state, "_OTP", self.mock_group),
             patch("vllm_ascend.utils.get_ascend_config", return_value=self.mock_ascend_config),
             patch("vllm_ascend.distributed.parallel_state.get_lmhead_tp_group", return_value=self.mock_group),
             patch(
