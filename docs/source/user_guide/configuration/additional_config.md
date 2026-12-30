@@ -56,7 +56,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `multistream_overlap_shared_expert` | bool | `False` | Whether to enable multi-stream shared expert. This option only takes effect on MoE models with shared experts. |
 | `enable_cpu_binding`                | bool | `True`  | Enables Ascend-native CPU binding on ARM servers. Set to `False` to disable. See [CPU Binding](../feature_guide/cpu_binding.md). |
 | `pa_shape_list`                     | list | `[]`    | The custom shape list of page attention ops.                                                              |
-| `enable_kv_nz`                      | bool | `False` | Whether to enable KV cache NZ layout. This option only takes effect on models using MLA (e.g., DeepSeek).                                      |
+| `enable_kv_nz`                      | bool | `False` | **Deprecated (no-op)**; planned for removal in 27Q1 (2027 Q1). Internal MLA KV-cache NZ layout support has been removed, so setting this option emits a startup deprecation warning and has no effect. Remove `enable_kv_nz` from `additional_config`. |
 | `kv_pool_range_debug`               | bool | `False` | Emit JSON audit logs for KV pool whole-key operations, per-layer ranges, and commits. Use instead of the legacy `VLLM_ASCEND_KVPOOL_RANGE_DEBUG` environment variable; keep disabled during normal operation to avoid per-layer logging overhead. |
 | `mc2_comm_alg`                      | str  | `""`    | Set dispatch/combine op's `comm_alg` param, only supports `""/"fullmesh"/"hierarchy"/"fullmesh_v2"`. `"hierarchy"` is supported by A2/A3/A5, and `"fullmesh_v2"` is only supported by A3 now. For `"hierarchy"`, keep fused MC2 disabled (the default). |
 | `enable_prefill_mc2`                | bool | `False` | Whether to reserve mc2_token_capacity for prefill batches. When enabled, `max_num_batched_tokens` is used to calculate the mc2_token_capacity instead of the decode-only capacity. In this scenario, the recommended maximum value of `max_num_batched_tokens` is `tp_size * 512`. This is a temporary switch; once MC2 operators are complete for all scenarios, this switch will be removed and MC2 will be enabled by default. |
@@ -520,7 +520,6 @@ An example of additional configuration is as follows:
         "lmhead_tensor_parallel_size": 8,
         "embedding_tensor_parallel_size": 8,
     },
-    "enable_kv_nz": False,
     "multistream_overlap_shared_expert": True,
     "rejection_sampler_config": {
         "enable_entropy_verify": True,
@@ -607,3 +606,28 @@ Legacy transfer and speculative scheduling modes that cannot preserve the
 checkpoint boundary keep the existing prefill fallback.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
+
+## Experimental MegaTree decoding
+
+For a BF16 Qwen3.5 hybrid target and a DFlash2 draft on Model Runner V2,
+add the following options to the target server command. Replace the draft path
+with the DFlash2 checkpoint that includes the transition codebooks.
+
+```bash
+--speculative-config '{"method":"dflash","model":"/path/to/dflash2","num_speculative_tokens":15}' \
+--additional-config '{"tree_spec_config":{"budget":32}}' \
+--no-enable-prefix-caching
+```
+
+DFlash2 uses 15 prediction positions. The example selects up to 32 non-root
+nodes across those positions, so the target verifies up to 33 tokens per
+request including the root. The draft forward still uses 16 tokens.
+
+Set `tree_spec_config.budget` to an integer from 1 to 128. A larger tree
+requires more target KV and recurrent state storage. Use
+`"tree_spec_config": {}` to match the node count to the draft depth (15).
+Omit the entire `tree_spec_config` key to disable MegaTree.
+
+Use FA3 with custom mask support and a single pipeline stage without context
+parallelism. Use greedy decoding or temperature sampling with top_p=1, min_p=0
+and top_k disabled. Logit processors and output logprobs are unsupported.

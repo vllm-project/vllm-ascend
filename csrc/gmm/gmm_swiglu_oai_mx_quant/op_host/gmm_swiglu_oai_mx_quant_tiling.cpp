@@ -72,6 +72,7 @@ struct Input {
   uint64_t k;
   uint64_t experts;
   bool fp4;
+  bool perExpert;
 };
 
 struct Memory {
@@ -208,46 +209,60 @@ bool FillMatmul(const Input& input, const Memory& memory,
   return true;
 }
 
+bool CheckWeights(gert::TilingContext* context, size_t count, const gert::Shape& weightShape,
+                  const gert::Shape& scaleShape, const gert::Shape& nzShape) {
+  if (context->GetDynamicInputShape(3, count) || context->GetDynamicInputShape(4, count)) {
+    return false;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    const auto* weight = context->GetDynamicInputShape(3, i);
+    const auto* scale = context->GetDynamicInputShape(4, i);
+    if (!weight || !scale || weight->GetOriginShape() != weightShape || scale->GetOriginShape() != scaleShape ||
+        weight->GetStorageShape() != nzShape) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool GetInput(gert::TilingContext* context, Input& input) {
   const auto* x = context->GetInputShape(0);
   const auto* xScale = context->GetInputShape(1);
   const auto* groups = context->GetInputShape(2);
   const auto* w = context->GetDynamicInputShape(3, 0);
-  const auto* wScale = context->GetDynamicInputShape(4, 0);
   const auto* xDesc = context->GetInputDesc(0);
-  if (!x || !xScale || !groups || !w || !wScale || !xDesc || context->GetDynamicInputShape(3, 1) ||
-      context->GetDynamicInputShape(4, 1)) {
+  if (!x || !xScale || !groups || !w || !xDesc) {
     return false;
   }
 
   const auto& xs = x->GetOriginShape();
   const auto& ws = w->GetOriginShape();
-  const auto& wNz = w->GetStorageShape();
   const auto& gs = groups->GetOriginShape();
   const auto& as = xScale->GetOriginShape();
-  const auto& bs = wScale->GetOriginShape();
-  if (xs.GetDimNum() != 2 || ws.GetDimNum() != 3 || wNz.GetDimNum() != 5 || gs.GetDimNum() != 1 ||
-      as.GetDimNum() != 3 || bs.GetDimNum() != 4) {
+  const bool perExpert = ws.GetDimNum() == 2 && xDesc->GetDataType() == ge::DT_FLOAT8_E4M3FN;
+  if (xs.GetDimNum() != 2 || (!perExpert && ws.GetDimNum() != 3) || gs.GetDimNum() != 1) {
     return false;
   }
   const bool fp4 = xDesc->GetDataType() == ge::DT_FLOAT4_E2M1;
   const int64_t m = xs.GetDim(0);
   const int64_t k = xs.GetDim(1);
-  const int64_t n = ws.GetDim(fp4 ? 1 : 2);
+  const int64_t n = ws.GetDim(fp4 ? 1 : ws.GetDimNum() - 1);
   const int64_t e = gs.GetDim(0);
   constexpr auto maxDim = std::numeric_limits<uint32_t>::max();
   if (m <= 0 || n <= 0 || k <= 0 || m > maxDim || n > maxDim || k > maxDim || e <= 0 || e > 1024 || n % 128 != 0 ||
-      k % 128 != 0 || (!fp4 && m / e < kMinFp8TokensPerExpert) || ws.GetDim(0) != e || ws.GetDim(fp4 ? 2 : 1) != k) {
+      k % 128 != 0 || (!fp4 && m / e < kMinFp8TokensPerExpert) || as != gert::Shape{m, k / 64, 2}) {
     return false;
   }
-  const auto c0 = fp4 ? 64 : 32;
-  if (wNz.GetDim(0) != e || wNz.GetDim(1) != (fp4 ? k : n) / c0 || wNz.GetDim(2) != (fp4 ? n : k) / 16 ||
-      wNz.GetDim(3) != 16 || wNz.GetDim(4) != c0 || as.GetDim(0) != m || as.GetDim(1) != k / 64 || as.GetDim(2) != 2 ||
-      bs.GetDim(0) != e || bs.GetDim(fp4 ? 1 : 2) != n || bs.GetDim(fp4 ? 2 : 1) != k / 64 || bs.GetDim(3) != 2) {
-    return false;
+  input = {static_cast<uint64_t>(m), static_cast<uint64_t>(n), static_cast<uint64_t>(k), static_cast<uint64_t>(e),
+           fp4, perExpert};
+  // Compare logical weights, paired scales and physical NZ dimensions in that order.
+  if (fp4) {
+    return CheckWeights(context, 1, {e, n, k}, {e, n, k / 64, 2}, {e, k / 64, n / 16, 16, 64});
   }
-  input = {static_cast<uint64_t>(m), static_cast<uint64_t>(n), static_cast<uint64_t>(k), static_cast<uint64_t>(e), fp4};
-  return true;
+  if (perExpert) {
+    return CheckWeights(context, e, {k, n}, {k / 64, n, 2}, {n / 32, k / 16, 16, 32});
+  }
+  return CheckWeights(context, 1, {e, k, n}, {e, k / 64, n, 2}, {e, n / 32, k / 16, 16, 32});
 }
 
 bool GetAttrs(const gert::TilingContext* context, const Input& input, GmmSwigluOaiMxQuantTilingData& data) {
@@ -269,7 +284,8 @@ bool GetAttrs(const gert::TilingContext* context, const Input& input, GmmSwigluO
   auto& quant = data.gmmQuantParams;
   quant.groupNum = static_cast<uint32_t>(input.experts);
   quant.aQuantMode = quant.bQuantMode = kMxPerGroupMode;
-  quant.singleX = quant.singleW = quant.singleY = 1;
+  quant.singleX = quant.singleY = 1;
+  quant.singleW = input.perExpert ? 0 : 1;
   quant.groupListType = static_cast<uint8_t>(*groupType);
   auto& swiglu = data.swigluParams;
   swiglu.swigluMode = kOai;

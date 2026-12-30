@@ -29,6 +29,11 @@ on:
         type: string
         default: ''
         description: CONFIG_BASE_PATH used by the YAML loader inside the pod
+      recipe_config_sha:
+        description: Commit used to read the Nightly matrix for this Recipe case
+        type: string
+        required: false
+        default: ''
       run_on_recipe:
         type: boolean
         default: false
@@ -322,6 +327,30 @@ jobs:
             echo 'daily_issue_action_ready=true' >> "$GITHUB_OUTPUT" || true
           fi
 
+      # Keep the renderer on the workflow revision and read the case at the matrix revision.
+      - name: Fetch A2 Recipe case at matrix SHA
+        if: inputs.run_on_recipe && inputs.soc_version == 'a2' && inputs.recipe_config_sha != github.sha
+        env:
+          CONFIG_SHA: ${{ inputs.recipe_config_sha }}
+          CONFIG_DIR: ${{ inputs.config_base_path }}
+          CONFIG_FILE: ${{ inputs.config_file_path }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$CONFIG_SHA" =~ ^[0-9a-f]{40}$ ||
+                ! "$CONFIG_DIR" =~ ^tests/SIT/cases/models/configs(/[a-zA-Z0-9_][a-zA-Z0-9_.-]*)*$ ||
+                ! "$CONFIG_FILE" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.yaml$ ]]; then
+            echo "::error::Invalid A2 Recipe case path or commit SHA"
+            exit 1
+          fi
+          source_dir=$(mktemp -d "$RUNNER_TEMP/a2-recipe.XXXXXXXX")
+          curl -fsSL --retry 3 --retry-delay 5 \
+            -H "Accept: application/vnd.github.raw+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/${CONFIG_DIR}/${CONFIG_FILE}?ref=${CONFIG_SHA}" \
+            -o "$source_dir/$CONFIG_FILE"
+          echo "A2_RECIPE_SOURCE_DIR=$source_dir" >> "$GITHUB_ENV"
+
       - name: Prepare PD Recipe
         if: inputs.run_on_recipe
         env:
@@ -335,7 +364,7 @@ jobs:
           python3 -c 'import regex, yaml' 2>/dev/null || python3 -m pip install -q regex pyyaml
           echo "Recipe P/D commands will run in CI image: $CI_IMAGE"
           python3 .github/workflows/scripts/nightly_recipe.py \
-            "$SOURCE_CONFIG_DIR/$CONFIG_FILE" "$recipe_dir/$CONFIG_FILE"
+            "${A2_RECIPE_SOURCE_DIR:-$SOURCE_CONFIG_DIR}/$CONFIG_FILE" "$recipe_dir/$CONFIG_FILE"
           cp tests/e2e/common/multi_node/external_dp/{external_dp_config,runtime}.py "$recipe_dir/external_dp/"
 
       - name: Launch cluster

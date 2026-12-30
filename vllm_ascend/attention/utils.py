@@ -76,10 +76,9 @@ def has_requests_to_run_as_prefill(batch: "InputBatch") -> bool:
 ATTENTION_UPDATE_MAX_INPUTS = 16
 SFA_QSFA_TILE_SIZE = 128
 MLAPO_MAX_SUPPORTED_TOKENS = 1024
-# FlashMLA's A5 kernel accepts these per-rank query-head counts (N1). Other
-# MLA models keep the FIA-compatible component-major cache layout on A5.
-# N1 is the post-TP local head count, not the global model configuration.
-MLA_FLASH_SUPPORTED_Q_HEADS = frozenset((8, 12, 16, 32, 64, 96))
+# CANN checks N1 for each non-quantized FlashMLA call, including the
+# local query and the gathered history query under DCP.
+MLA_FLASH_SUPPORTED_Q_HEADS = frozenset(range(1, 129))
 
 
 # Physical per-component shape in storage dtype elements (e.g. [B, N, H, D] or [B, H, N, D]).
@@ -161,7 +160,7 @@ def supports_strided_mla_cache(
             return False
         if not buffers_are_sufficient():
             return False
-    if getattr(impl, "fa_quant_layer", False) or getattr(impl, "enable_kv_nz", False):
+    if getattr(impl, "fa_quant_layer", False):
         return False
     # Wide A5 draft inputs use the prepared scatter adapter instead of PROLOG_V3.
     supports_strided_writer = getattr(impl, "supports_strided_mla_writer", None)
@@ -513,6 +512,8 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # into its per-group tensors. ``None`` when the step is not PCP-partitioned.
     pcp_context: "AscendPCPAttentionContext | None" = None
     pcp_cache_group_idx: int | None = None
+    # TODO(vllm-project/vllm#71940): [PATCH] Inherit spec_tree_parents when CommonAttentionMetadata provides it.
+    spec_tree_parents: torch.Tensor | None = None
 
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0

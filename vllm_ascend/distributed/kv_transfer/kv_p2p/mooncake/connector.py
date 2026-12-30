@@ -315,8 +315,15 @@ class MooncakePullConnector(MooncakeBaseConnector):
 class MooncakePushConnector(MooncakeBaseConnector):
     """Layerwise Push facade with role-specific initialization."""
 
-    requires_full_blocks_on_update_after_alloc = True
     supports_composite_kv_saves = True
+
+    @property
+    def requires_full_blocks_on_update_after_alloc(self) -> bool:
+        if hasattr(self, "is_producer"):
+            return self.is_producer
+        scheduler = getattr(self, "connector_scheduler", None)
+        transfer = getattr(scheduler, "kv_transfer_config", None)
+        return bool(getattr(transfer, "is_kv_producer", False))
 
     def __init__(
         self,

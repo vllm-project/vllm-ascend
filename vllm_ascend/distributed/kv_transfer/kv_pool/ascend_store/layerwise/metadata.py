@@ -194,6 +194,15 @@ class SharedBlockData:
     block_gvas_arr: np.ndarray | None
     req_ids: list[str]
     is_last_chunks: list[bool | None]
+    # A foreign read may address just one entry in a multi-entry group layer.
+    # (first component, exclusive end) in the group's normal page layout.
+    entry_span: tuple[int, int] | None = field(default=None, kw_only=True)
+    # Byte offset of this entry within a temporary page. Public pages use the group layout.
+    temporary_entry_offset: int | None = field(default=None, kw_only=True)
+    # For mixed reads only. True marks a temporary page at the same index in block_gvas_arr.
+    temporary_block_mask: np.ndarray | None = field(default=None, kw_only=True)
+    # A current-step save address is usable only while its write lease is held.
+    write_lease_deadline: float | None = field(default=None, kw_only=True)
     block_keys: list[str] | None = None
     save_keys: list[str] = field(default_factory=list)
     load_keys: list[str] = field(default_factory=list)

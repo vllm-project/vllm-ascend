@@ -107,11 +107,13 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     init_sparse_kv_offload_manager,
     make_d2h_plan_launch_hook,
 )
+from vllm_ascend.distributed.pp_transport.pp_util import resolve_spec_pp_support
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
+from vllm_ascend.observability.msprobe_dumper import MsProbeDumper
 from vllm_ascend.observability.runtime_guard.hooks import (
     runtime_guard_sample_tokens,
     runtime_guard_step,
@@ -121,6 +123,7 @@ from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.utils import (
     create_hccl_pg_options,
+    enable_sfa_dcp_replicated_indexer,
     enable_sfa_dcp_sharded_indexer,
     get_mamba_cache_mode,
     get_pcp_profile_num_tokens,
@@ -149,8 +152,8 @@ from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
-from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
+from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import AscendSpecTreeInputs
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     MXFPVScaleBlockZeroer,
@@ -176,6 +179,26 @@ def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) ->
     return not requires_lmhead_dp_sync(config)
 
 
+def _glm_dcp_uses_device_lengths(runner: "NPUModelRunner") -> bool:
+    # GLM SFA reads rank-local device lengths and its replicated indexer reads global device lengths.
+    return enable_sfa_dcp_replicated_indexer(runner.vllm_config) and runner.model_config.use_mla
+
+
+def _kimi_k31_uses_device_lengths(runner: "NPUModelRunner") -> bool:
+    # Sharded SFA needs its device metadata producer.
+    if getattr(runner.model_state, "device_metadata", None) is not None:
+        return True
+    # In local-TP decode, FP8 SFA/LI and KDA read corrected lengths directly on device.
+    return (
+        runner.parallel_config.decode_context_parallel_size == 1
+        and runner._finegrained_tp_requires_graph
+        and runner.cache_config.cache_dtype == "fp8"
+        and runner.ascend_config.enable_sparse_li_c8
+        and runner.vllm_config.attention_config.indexer_kv_dtype == "fp8"
+        and runner.vllm_config.attention_config.hisparse_config is None
+    )
+
+
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
 
@@ -192,6 +215,11 @@ class NPUModelRunner(GPUModelRunner):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
+        # MegaTree can verify more nodes than DFlash2 predicts positions.
+        # TODO(vllm-project/vllm): [PATCH] Keep both widths until GPUModelRunner supports a distinct tree budget.
+        draft_config = vllm_config
+        if self.ascend_config.tree_spec_config is not None:
+            vllm_config = self.ascend_config.tree_spec_config.target_config(draft_config)
         state_cls = get_runner_model_state_cls(vllm_config)
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
@@ -278,12 +306,14 @@ class NPUModelRunner(GPUModelRunner):
         self.pd_dspark_aux_layer_ids: tuple[int, ...] = ()
         self._dspark_prefill_progress: dict[str, tuple[str, int]] = {}
 
+        # TODO(vllm-project/vllm#71940): [PATCH] Remove this field once GPUModelRunner owns spec_tree.
+        self.spec_tree: AscendSpecTreeInputs | None = None
         self.speculator: Any
         if self.speculator is not None:
             # vLLM already constructed the speculator with this request state.
-            if not can_reuse_speculator(self.vllm_config):
+            if not can_reuse_speculator(draft_config):
                 del self.speculator
-                self.speculator = init_speculator(self.vllm_config, self.device, self.req_states)
+                self.speculator = init_speculator(draft_config, self.device, self.req_states)
             # Share the update stream between the target and draft graph managers.
             self.speculator.update_stream = self.update_stream
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
@@ -316,24 +346,10 @@ class NPUModelRunner(GPUModelRunner):
         set_mc2_mask(vllm_config, self.device)
 
         # msprobe dump (same as v1 NPUModelRunner; not via DFX).
-        dump_cfg = self.ascend_config.dump_config_path
-        self.debugger = None
-        if dump_cfg is not None:
-            self._debugger_started = False
-            if self.compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
-                from msprobe.pytorch import PrecisionDebugger
-
-                self.debugger = PrecisionDebugger(dump_cfg)
-            else:
-                try:
-                    from msprobe.pytorch import AclGraphDumper
-                except Exception as exc:
-                    raise RuntimeError(
-                        "Failed to import AclGraphDumper from msprobe. "
-                        "Please install/rebuild msprobe with aclgraph_dump enabled."
-                    ) from exc
-
-                self.debugger = AclGraphDumper(dump_cfg)
+        self._msprobe = MsProbeDumper.bind(
+            self.ascend_config,
+            cudagraph_mode=self.compilation_config.cudagraph_mode,
+        )
         self.runtime_guard = RuntimeGuardProcessor.bind(self)
 
     @property
@@ -402,6 +418,15 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
+        # TODO(vllm-project/vllm#71940): [PATCH] Drop when vLLM installs NPU-compatible tree inputs and sampler.
+        # Non-tree speculators may also define spec_tree_parents with value None.
+        if getattr(self.speculator, "spec_tree_parents", None) is not None:
+            from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
+
+            self.spec_tree = AscendSpecTreeInputs(self.speculator.spec_tree_parents, self.input_buffers)
+            self.rejection_sampler = TreeRejectionSampler(
+                self.sampler, self.max_num_reqs, self.spec_tree.parents.shape[1], self.device
+            )
         if HAS_TILELANG:
             layers = [
                 layer
@@ -491,9 +516,14 @@ class NPUModelRunner(GPUModelRunner):
         all_groups = (*self.attn_groups, *(getattr(self.speculator, "attn_groups", None) or ()))
         layers = self.compilation_config.static_forward_context
         num_blocks = self.kv_cache_config.num_blocks
+        groups = [g for batch in all_groups for g in batch]
+        if getattr(self.kv_cache_config, "hisparse_host_num_blocks", None) is not None:
+            from vllm_ascend.hisparse.binding import prepare_hisparse_zero_views
+
+            groups, layers = prepare_hisparse_zero_views(groups, layers)
         zeroer = AscendV2KVBlockZeroer(
             self.device,
-            attn_groups_iter=(g for groups in all_groups for g in groups),
+            attn_groups_iter=groups,
             kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=layers,
             num_blocks=num_blocks,
@@ -1351,9 +1381,6 @@ class NPUModelRunner(GPUModelRunner):
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
 
-        # For mla/sfa, update cos/sin. Here is for execute_model.
-        update_cos_sin(input_batch.positions)
-
         return input_batch
 
     def prepare_inputs(
@@ -1369,6 +1396,17 @@ class NPUModelRunner(GPUModelRunner):
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
+    def prepare_attn(self, input_batch):
+        # Siblings share a RoPE position but need distinct KV slots. Apply any
+        # tree position remapping first, then update RoPE exactly once from the
+        # final positions for both tree and non-tree batches.
+        result = super().prepare_attn(input_batch)
+        # TODO(vllm-project/vllm#71940): [PATCH] Drop apply once execute_model does it. Update RoPE after remapping.
+        if self.spec_tree is not None:
+            self.spec_tree.apply(input_batch, dummy_run=False)
+        update_cos_sin(input_batch.positions)
+        return result
+
     def _lmhead_tp_max_num_logits(self) -> int:
         """Logits row capacity every rank agrees on (config-derived:
         ``max_num_reqs * decode_query_len``); drift desyncs and hangs."""
@@ -1383,6 +1421,13 @@ class NPUModelRunner(GPUModelRunner):
         return pad_size
 
     def sample(self, hidden_states, input_batch, grammar_output):
+        result = self._sample_impl(hidden_states, input_batch, grammar_output)
+        # TODO(vllm-project/vllm#71940): [PATCH] Remove this wrapper when sample_tokens calls commit_spec_tree directly.
+        if self.spec_tree is not None:
+            self.speculator.commit_spec_tree(input_batch, result[1])
+        return result
+
+    def _sample_impl(self, hidden_states, input_batch, grammar_output):
         """Override GPUModelRunner.sample for lmhead TP: every rank must feed
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
@@ -1589,54 +1634,43 @@ class NPUModelRunner(GPUModelRunner):
         if spec is None or self.speculator is None or spec.method != "dspark" or spec.draft_model_config is None:
             return False
 
+        parallel_config = self.parallel_config
+        target = self.model_config.architecture
         draft_architectures = spec.draft_model_config.architectures or ()
         use_flashmla = getattr(self.speculator, "use_flashmla", False)
-        # Sharded SFA needs its device metadata producer. Unsharded FP8 SFA/LI
-        # and KDA in local-TP decode read corrected lengths directly on device.
-        kimi_k31_device_lengths = (
-            self.model_config.architecture == "KimiK31ForConditionalGeneration"
-            and "K3DSparkModel" in draft_architectures
-            and use_flashmla
-            and (
-                getattr(self.model_state, "device_metadata", None) is not None
-                or (
-                    self.parallel_config.decode_context_parallel_size == 1
-                    and self._finegrained_tp_requires_graph
-                    and self.cache_config.cache_dtype == "fp8"
-                    and self.ascend_config.enable_sparse_li_c8
-                    and self.vllm_config.attention_config.indexer_kv_dtype == "fp8"
-                    and self.vllm_config.attention_config.hisparse_config is None
-                )
-            )
-        )
-        if not kimi_k31_device_lengths and (
-            self.model_config.architecture
-            not in (
+        glm_mla_draft = "Glm5DSparkForCausalLM" in draft_architectures and use_flashmla
+        local_pair = (
+            parallel_config.decode_context_parallel_size == 1
+            and target
+            in (
                 "MiniMaxM3SparseForCausalLM",
                 "MiniMaxM3SparseForConditionalGeneration",
                 "GlmMoeDsaForCausalLM",
             )
+            and ("Qwen3DSparkModel" in draft_architectures or glm_mla_draft)
+        )
+        supported_pair = (
+            local_pair
+            or (target == "GlmMoeDsaForCausalLM" and glm_mla_draft and _glm_dcp_uses_device_lengths(self))
             or (
-                "Qwen3DSparkModel" not in draft_architectures
-                and ("Glm5DSparkForCausalLM" not in draft_architectures or not use_flashmla)
+                target == "KimiK31ForConditionalGeneration"
+                and "K3DSparkModel" in draft_architectures
+                and use_flashmla
+                and _kimi_k31_uses_device_lengths(self)
             )
-        ):
+        )
+        if not supported_pair:
             return False
 
         # Inspect the initialized draft backends instead of repeating selection
         # rules for hardware, Q dtype and KV dtype. Before set_attn, keep syncing.
         draft_backends = getattr(self.speculator, "attn_backends", {})
-        parallel_config = self.parallel_config
         # Keep unverified parallel, offload and adaptive paths on host counts.
         return (
             bool(draft_backends)
-            and (
-                all(backend is AscendFlashAttentionBackend for backend in draft_backends.values())
-                or getattr(self.speculator, "use_flashmla", False)
-            )
+            and (all(backend is AscendFlashAttentionBackend for backend in draft_backends.values()) or use_flashmla)
             and parallel_config.pipeline_parallel_size == 1
             and parallel_config.prefill_context_parallel_size == 1
-            and (parallel_config.decode_context_parallel_size == 1 or kimi_k31_device_lengths)
             and not self.ascend_config.sparse_kv_offload_config.enabled
             and not spec.enable_adaptive_verification
         )
@@ -1700,9 +1734,10 @@ class NPUModelRunner(GPUModelRunner):
         ``async_scheduling_d2h_sync_handler`` on this method by qualified
         name, so renaming or inlining it silently drops the
         ``async_scheduling:d2h_sync_ms`` metric. Keep the yaml entry in
-        sync when refactoring (``test_provider_yaml_symbols_exist_in_current_vllm_ascend_source``
-        fails first). Retire the method together with its yaml entry once
-        the v2 model runner pipeline is stable.
+        sync when refactoring (``test_symbols_resolve`` in
+        ``tests/ut/observability/test_ms_metrics_hook_specs.py`` fails
+        first). Retire the method together with its yaml entry once the v2
+        model runner pipeline is stable.
         """
         self.num_computed_tokens_event.synchronize()
 
@@ -1792,19 +1827,12 @@ class NPUModelRunner(GPUModelRunner):
         return query_start_loc_np, num_reqs_padded
 
     def _start_dump_data(self, **kwargs) -> None:
-        if self.debugger is None or self._debugger_started:
-            return
-        self.debugger.start(self.model, **kwargs)
-        self._debugger_started = True
+        if self._msprobe is not None:
+            self._msprobe.start(self.model, **kwargs)
 
     def _finalize_dump_data(self, **kwargs) -> None:
-        if self.debugger is None or not self._debugger_started:
-            return
-        if hasattr(self.debugger, "stop"):
-            self.debugger.stop()
-            self._debugger_started = False
-
-        self.debugger.step(**kwargs)
+        if self._msprobe is not None:
+            self._msprobe.finalize(**kwargs)
 
     @staticmethod
     def _log_adaptive_verification_costs(manager: Any, slots: np.ndarray) -> None:

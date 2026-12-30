@@ -1,34 +1,34 @@
 # See https://help.github.com/articles/about-codeowners/ for more info about CODEOWNERS file
 
 # Infra, CI
-/.gemini @wangxiyuan
-/.github @zhangxinyuehfad @czydyy
-/.github/CODEOWNERS @wangxiyuan
-/tools @zhangxinyuehfad @czydyy
-/.gitignore @zhangxinyuehfad @czydyy
-/.pre-commit-config.yaml @zhangxinyuehfad @czydyy
-/codecov.yml @zhangxinyuehfad @czydyy
-/format.sh @zhangxinyuehfad @czydyy
-/mypy.ini @zhangxinyuehfad @czydyy
+/.gemini @wangxiyuan @winson-00178005
+/.github @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
+/.github/CODEOWNERS @wangxiyuan @winson-00178005 @LQDLove
+/tools @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
+/.gitignore @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
+/.pre-commit-config.yaml @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
+/codecov.yml @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
+/format.sh @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
+/mypy.ini @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
 /requirements* @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
-/typos.toml @zhangxinyuehfad @czydyy
-/packages.txt @zhangxinyuehfad @czydyy
+/typos.toml @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
+/packages.txt @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
 /.markdownlint.yaml @MrZ20 @czydyy
-/.gitleaks.toml @zhangxinyuehfad @czydyy
+/.gitleaks.toml @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
 /.clang-format @MrZ20 @czydyy
-/setup.py @wangxiyuan
+/setup.py @wangxiyuan @winson-00178005
 /pyproject.toml @wangxiyuan @winson-00178005 @LQDLove
-/collect_env.py @zhangxinyuehfad @czydyy
+/collect_env.py @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
 /.gitmodules @zzzzwwjj
 
 # Repo metadata
-/CONTRIBUTING.md @wangxiyuan
-/CODE_OF_CONDUCT.md @wangxiyuan
-/LICENSE @wangxiyuan
-/DCO @wangxiyuan
+/CONTRIBUTING.md @wangxiyuan @winson-00178005
+/CODE_OF_CONDUCT.md @wangxiyuan @winson-00178005
+/LICENSE @wangxiyuan @winson-00178005
+/DCO @wangxiyuan @winson-00178005
 
 # Agent
-/.agents/ @zhangxinyuehfad @czydyy @MrZ20
+/.agents/ @zhangxinyuehfad @czydyy @MrZ20 @winson-00178005 @LQDLove
 /.claude/ @MrZ20
 /AGENTS.md @MrZ20
 /CLAUDE.md @MrZ20
@@ -37,22 +37,22 @@
 /vllm_ascend/AGENTS.md @wxsIcey
 /vllm_ascend/ops/AGENTS.md @ZT-AIA @ShyRa1n
 /vllm_ascend/patch/AGENTS.md @wxsIcey
-/vllm_ascend/worker/AGENTS.md @wangxiyuan
+/vllm_ascend/worker/AGENTS.md @wangxiyuan @winson-00178005
 
 # AI review
-/.github/agent-review/ @wangxiyuan @MrZ20
-/.github/workflows/ai_review.yml @wangxiyuan @MrZ20
-/.github/workflows/_schedule_ai_review_image_build.yaml @wangxiyuan @MrZ20
-/.github/workflows/dockerfiles/Dockerfile.ai-review @wangxiyuan @MrZ20
-/.github/workflows/scripts/ai_review.py @wangxiyuan @MrZ20
-/.github/workflows/scripts/tests/test_ai_review.py @wangxiyuan @MrZ20
-/.github/agent-review/L0/general.md @wangxiyuan @MrZ20
-/.github/agent-review/L1/ @wangxiyuan
-/.github/agent-review/L2/ci/ @zhangxinyuehfad
+/.github/agent-review/ @wangxiyuan @MrZ20 @winson-00178005 @LQDLove
+/.github/workflows/ai_review.yml @wangxiyuan @MrZ20 @winson-00178005 @LQDLove
+/.github/workflows/_schedule_ai_review_image_build.yaml @wangxiyuan @MrZ20 @winson-00178005 @LQDLove
+/.github/workflows/dockerfiles/Dockerfile.ai-review @wangxiyuan @MrZ20 @winson-00178005 @LQDLove
+/.github/workflows/scripts/ai_review.py @wangxiyuan @MrZ20 @winson-00178005 @LQDLove
+/.github/workflows/scripts/tests/test_ai_review.py @wangxiyuan @MrZ20 @winson-00178005 @LQDLove
+/.github/agent-review/L0/general.md @wangxiyuan @MrZ20 @winson-00178005 @LQDLove
+/.github/agent-review/L1/ @wangxiyuan @winson-00178005 @LQDLove
+/.github/agent-review/L2/ci/ @zhangxinyuehfad @winson-00178005 @LQDLove
 /.github/agent-review/L2/doc-quality/ @liqian79
 /.github/agent-review/L2/model-tutorial/ @liqian79
 /.github/agent-review/L2/feature-guide/ @liqian79
-/.github/agent-review/L2/release-note/ @wangxiyuan
+/.github/agent-review/L2/release-note/ @wangxiyuan @winson-00178005 @LQDLove
 /.github/agent-review/L2/rl/ @Ronald1995 @Annarine @Liccol
 /.github/agent-review/L2/speculative-decoding-common/ @drslark @slippersss @ShyRa1n @Biuapha @lijiahang226
 /.github/agent-review/L2/speculative-decoding/ @drslark @slippersss
@@ -72,7 +72,7 @@
 /docs/source/user_guide/feature_guide/rfork.md @yangsonglin13
 /docs/source/user_guide/feature_guide/rl.md @Ronald1995 @Liccol
 /docs/source/user_guide/feature_guide/batch_invariance.md @Ronald1995
-/docs/source/community/contributors.md @wangxiyuan
+/docs/source/community/contributors.md @wangxiyuan @winson-00178005
 /docs/source/developer_guide/Design_Documents/quantization.md @kunpengW-code @lcfenglinwan
 /docs/source/user_guide/feature_guide/quantization.md @kunpengW-code @lcfenglinwan
 /.readthedocs.yaml @liqian79 @MrZ20
@@ -136,6 +136,7 @@
 /vllm_ascend/distributed/kv_transfer/sparse_kv_offload @weiguihua2 @zhangsicheng5 @zhenwenqi2024 @pisceskkk @weijinqian0
 /vllm_ascend/distributed/parallel_state.py @zzzzwwjj
 /vllm_ascend/distributed/utils.py @zzzzwwjj
+/vllm_ascend/distributed/pp_transport/ @LostFox11
 
 # hisparse
 /vllm_ascend/hisparse @weiguihua2 @zhenwenqi2024 @Esir98 @LifeOfCoffee
@@ -160,7 +161,7 @@
 /vllm_ascend/ops/kda_state_copy_plan.py @Dawn952 @hust17yixuan
 /vllm_ascend/ops/kimi_pixel_norm.py @Dawn952 @hust17yixuan
 /vllm_ascend/ops/layernorm.py @zzzzwwjj
-/vllm_ascend/ops/linear.py @yangwei-7252 @xuchi-0808
+/vllm_ascend/ops/linear.py @joy-oung @xuchi-0808
 /vllm_ascend/ops/mla.py @Dawn952 @hust17yixuan
 /vllm_ascend/ops/mm_encoder_attention.py @zzzzwwjj
 /vllm_ascend/ops/mmrs.py @z00995494
@@ -174,8 +175,8 @@
 /vllm_ascend/ops/transformers_rms_norm.py @zzzzwwjj
 /vllm_ascend/ops/triton_ple.py @ShyRa1n
 /vllm_ascend/ops/dsa.py @lcfenglinwan @GDzhu01 @linfeng-yuan
-/vllm_ascend/ops/linear_op.py @yangwei-7252 @xuchi-0808
-/vllm_ascend/ops/vocab_parallel_embedding.py @yangwei-7252 @xuchi-0808
+/vllm_ascend/ops/linear_op.py @joy-oung @xuchi-0808
+/vllm_ascend/ops/vocab_parallel_embedding.py @joy-oung @xuchi-0808
 /vllm_ascend/ops/tilelang/ @Biuapha @lijiahang226 @Bybbbb11 @ShyRa1n
 /vllm_ascend/ops/triton @ShyRa1n @ZT-AIA @yiz-liu
 /vllm_ascend/ops/triton/eplb.py @freyfwt
@@ -223,14 +224,14 @@
 /vllm_ascend/core/single_type_kv_cache_manager.py @yzeyu71 @Angazenn @zhenwenqi2024 @yiz-liu
 
 # Core framework
-/vllm_ascend/__init__.py @wangxiyuan
+/vllm_ascend/__init__.py @wangxiyuan @winson-00178005
 /vllm_ascend/ascend_config.py @ningjingbengxiaohai @zzzzwwjj
 /vllm_ascend/ascend_forward_context.py @zzzzwwjj @yiz-liu
 /vllm_ascend/batch_invariant.py @Ronald1995
 /vllm_ascend/config_utils.py @wxsIcey @Tflowers-0129 @Ronald1995 @zhenwenqi2024 @pisceskkk @zzzzwwjj @linfeng-yuan
 /vllm_ascend/cpu_binding.py @zouyida2052
 /vllm_ascend/envs.py @ningjingbengxiaohai @zzzzwwjj
-/vllm_ascend/logger.py @wangxiyuan @wenjinhust
+/vllm_ascend/logger.py @wangxiyuan @wenjinhust @winson-00178005
 /vllm_ascend/meta_registration.py @ZT-AIA
 /vllm_ascend/platform.py @wxsIcey @Tflowers-0129 @Ronald1995 @zhenwenqi2024 @pisceskkk @zzzzwwjj @linfeng-yuan
 /vllm_ascend/feature_validation.py @wxsIcey @Tflowers-0129 @Ronald1995 @zhenwenqi2024 @pisceskkk @zzzzwwjj @linfeng-yuan @slippersss
@@ -270,7 +271,6 @@
 /vllm_ascend/worker/v2/kvpp.py @weiguihua2 @pisceskkk @zhaochuang001 @recky-c @li1how
 /vllm_ascend/worker/v2/model_runner.py @yiz-liu @zzzzwwjj @xuchi-0808 @zhenwenqi2024 @drslark
 /vllm_ascend/worker/v2/pcp_manager.py @weiguihua2 @zhenwenqi2024 @pisceskkk @zhaochuang001 @li1how @wzx0726
-/vllm_ascend/worker/v2/pp_transport.py @LostFox11
 /vllm_ascend/worker/v2/states.py @yiz-liu @zzzzwwjj
 /vllm_ascend/worker/v2/utils.py @zzzzwwjj
 
@@ -297,6 +297,7 @@
 /vllm_ascend/models/deepseek_v41/engram @QwertyJack
 /vllm_ascend/models/deepseek_v41/dspark.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/deepseek_mtp.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
+/vllm_ascend/models/glm54/ @bnbryan @lijiahang226 @TaoChen-M @lrf-vm
 /vllm_ascend/models/glm5next @lijiahang226
 /vllm_ascend/models/glm5next/mtp.py @lijiahang226 @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/glm5next/kda.py @drslark @chenxi-hh @ShyRa1n @Biuapha
@@ -331,13 +332,13 @@
 /vllm_ascend/xlite @lulina @SijieFu
 
 # release_notes
-/release_notes/ @wangxiyuan @zhenwenqi2024 @weijinqian0 @freyfwt
+/release_notes/ @wangxiyuan @zhenwenqi2024 @weijinqian0 @freyfwt @winson-00178005
 
 # recipes
 /recipes/ @SOMEONEUNSEEN
 
 # tests
-/tests/ @wenjun91 @CuixyHW
+/tests/ @wenjun91
 # RLHF e2e tests
 /tests/e2e/common/rlhf/ @Ronald1995 @Annarine @Liccol
 /tests/e2e/nightly @wenjun91 @CuixyHW
@@ -380,7 +381,7 @@
 /vllm_ascend/ec_manager @hanxi-java
 
 # Benchmark
-/benchmarks @wangxiyuan
+/benchmarks @wangxiyuan @winson-00178005
 
 
 # Model loader

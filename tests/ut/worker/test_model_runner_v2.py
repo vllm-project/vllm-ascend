@@ -45,6 +45,7 @@ from vllm_ascend.attention.mxfp_v_scale import (
     restore_mxfp_v_scales,
 )
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
+from vllm_ascend.observability.msprobe_dumper import MsProbeDumper
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
@@ -87,8 +88,7 @@ def _make_runner():
     runner.is_last_pp_rank = False
     runner.is_pooling_model = False
     # Dump contract from the production initializer; helpers no-op on None.
-    runner.debugger = None
-    runner._debugger_started = False
+    runner._msprobe = None
     runner.attn_groups = []
     runner._target_uses_flashmla = False
     runner.adaptive_verification = None
@@ -353,16 +353,20 @@ def test_gather_batch_preserves_pd_tail_and_flashmla_request_order(uses_flashmla
 
 
 @pytest.mark.parametrize(
-    "computed_prefill,draft_tokens,expected_mask,expected_graph_eligible,expected_dispatch_tokens",
+    "dcp_size,computed_prefill,draft_tokens,expected_mask,expected_graph_eligible,expected_dispatch_tokens",
     [
-        (127, 0, [True, False], True, 1),
-        (127, 3, [True, False], True, 4),
-        (0, 0, None, False, 2),
-        (0, 3, None, False, 6),
+        (1, 127, 0, [True, False], True, 1),
+        (1, 127, 3, [True, False], True, 4),
+        (1, 0, 0, None, False, 2),
+        (1, 0, 3, None, False, 6),
+        (2, 127, 0, [True, False], True, 2),
+        (2, 127, 5, [True, False], True, 12),
+        (2, 0, 5, None, False, 10),
     ],
 )
 @pytest.mark.parametrize("backend", ["mla", "flashmla", "other"])
 def test_gather_pcp_classifies_only_cached_one_token_prefill_as_decode(
+    dcp_size,
     computed_prefill,
     expected_mask,
     expected_graph_eligible,
@@ -371,20 +375,22 @@ def test_gather_pcp_classifies_only_cached_one_token_prefill_as_decode(
     draft_tokens,
 ):
     runner = _make_runner()
+    runner.dcp_size = dcp_size
     runner.model_config.use_mla = backend != "other"
     runner._target_uses_flashmla = backend == "flashmla"
     runner.vllm_config = SimpleNamespace(
         model_config=runner.model_config,
         parallel_config=ParallelConfig(
             prefill_context_parallel_size=2,
-            decode_context_parallel_size=1,
+            decode_context_parallel_size=dcp_size,
         ),
     )
     runner.pcp_manager = AscendPCPManager(
         2,
         0,
         torch.device("cpu"),
-        shard_decode_requests=True,
+        shard_decode_requests=dcp_size == 1,
+        dcp_world_size=dcp_size,
     )
     runner.pcp_manager.vllm_config = runner.vllm_config
     batch_state = _make_batch_state(
@@ -735,34 +741,27 @@ def test_prepare_inputs_preserves_pcp_tokens_and_forwards_graph_padding():
     assert partition_call.keywords == []
 
 
-def _make_dump_runner(debugger=None):
+def _make_dump_runner(debugger=None, *, started=False):
     runner = _make_runner()
-    runner.debugger = debugger
+    runner._msprobe = None if debugger is None else MsProbeDumper(debugger)
+    if runner._msprobe is not None:
+        # Graph-mode dumping opens its window in load_model(); tests that do not
+        # get there seed the open window directly.
+        runner._msprobe._started = started
     runner.model = Mock()
     runner.prompt_logprobs_worker = None
-    runner._debugger_started = False
     return runner
 
 
-def test_start_dump_data_starts_debugger_and_forwards_kwargs():
+def test_dump_helpers_forward_model_and_kwargs_to_dumper():
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
 
     runner._start_dump_data(scheduled_tokens={0: 4})
+    runner._finalize_dump_data(dump=False)
 
     debugger.start.assert_called_once_with(runner.model, scheduled_tokens={0: 4})
-    assert runner._debugger_started is True
-
-
-def test_start_dump_data_noop_when_already_started():
-    debugger = Mock(spec=["start", "step"])
-    runner = _make_dump_runner(debugger)
-    runner._debugger_started = True
-
-    runner._start_dump_data()
-
-    debugger.start.assert_not_called()
-    debugger.step.assert_not_called()
+    debugger.step.assert_called_once_with(dump=False)
 
 
 def test_dump_helpers_noop_without_debugger():
@@ -771,31 +770,6 @@ def test_dump_helpers_noop_without_debugger():
 
     runner._start_dump_data()
     runner._finalize_dump_data(dump=False)
-
-
-def test_finalize_dump_data_stops_stop_capable_debugger():
-    debugger = Mock()
-    runner = _make_dump_runner(debugger)
-    runner._debugger_started = True
-
-    runner._finalize_dump_data()
-
-    debugger.stop.assert_called_once_with()
-    debugger.step.assert_called_once_with()
-    assert runner._debugger_started is False
-
-
-def test_finalize_dump_data_keeps_window_open_for_graph_debugger():
-    # AclGraphDumper has no stop(); the window stays open across steps and
-    # each step only calls step() (v1 parity).
-    debugger = Mock(spec=["start", "step"])
-    runner = _make_dump_runner(debugger)
-    runner._debugger_started = True
-
-    runner._finalize_dump_data()
-
-    debugger.step.assert_called_once_with()
-    assert runner._debugger_started is True
 
 
 @pytest.fixture
@@ -855,9 +829,8 @@ def test_execute_model_skips_eager_dump_for_dummy_run(stub_dp_skip_gate):
 
 def test_execute_model_closes_graph_dummy_run_without_writing(stub_dp_skip_gate):
     debugger = Mock(spec=["start", "step"])
-    runner = _make_dump_runner(debugger)
+    runner = _make_dump_runner(debugger, started=True)
     # Graph dumping starts in load_model() before capture/profile dummy runs.
-    runner._debugger_started = True
     scheduler_output = SimpleNamespace(
         total_num_scheduled_tokens=4,
         num_scheduled_tokens={"_dummy_req_0": 4},
@@ -873,9 +846,8 @@ def test_execute_model_closes_graph_dummy_run_without_writing(stub_dp_skip_gate)
 @pytest.mark.parametrize("graph_dump", [False, True])
 def test_pp_decoding_dump_finalizes_once_per_sampled_step(graph_dump, stub_dp_skip_gate):
     debugger = Mock(spec=["start", "step"] if graph_dump else ["start", "stop", "step"])
-    runner = _make_dump_runner(debugger)
+    runner = _make_dump_runner(debugger, started=graph_dump)
     runner.pcp_manager = None
-    runner._debugger_started = graph_dump
     scheduler_output = SimpleNamespace(
         total_num_scheduled_tokens=4,
         num_scheduled_tokens={0: 4},
@@ -918,9 +890,8 @@ def test_execute_model_finalizes_dump_for_pooling_pp_non_last_rank(stub_dp_skip_
 
 def test_sample_tokens_closes_dump_cycle_on_last_rank():
     debugger = Mock(spec=["start", "step"])
-    runner = _make_dump_runner(debugger)
+    runner = _make_dump_runner(debugger, started=True)
     runner.pcp_manager = None
-    runner._debugger_started = True
 
     with patch.object(GPUModelRunner, "sample_tokens", return_value="out"):
         result = runner.sample_tokens("grammar")
@@ -1140,8 +1111,7 @@ def test_pool_closes_dump_cycle_for_pooling_models():
     # Pooling models never reach sample_tokens(): the worker calls pool()
     # directly, so the dump cycle must be closed there.
     debugger = Mock(spec=["start", "step"])
-    runner = _make_dump_runner(debugger)
-    runner._debugger_started = True
+    runner = _make_dump_runner(debugger, started=True)
 
     with patch.object(GPUModelRunner, "pool", return_value="pooled") as parent_pool:
         result = runner.pool()
@@ -1156,8 +1126,7 @@ def test_pool_closes_dump_cycle_for_pooling_models():
 @pytest.mark.parametrize("capturing", [False, True])
 def test_dummy_run_flushes_dump_window_without_writing(is_profile, lmhead_tp, capturing):
     debugger = Mock(spec=["start", "step"])
-    runner = _make_dump_runner(debugger)
-    runner._debugger_started = True
+    runner = _make_dump_runner(debugger, started=True)
     runner.max_num_tokens = runner.max_num_reqs = 8
     runner.speculator = None
     runner.kv_block_zeroer = Mock()
@@ -1518,6 +1487,7 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
     ascend_config = SimpleNamespace(
         finegrained_tp_config=FinegrainedTPConfig(),
         dump_config_path=None,
+        tree_spec_config=None,
     )
     copy_stream = object()
     parent_offloader = None
@@ -1586,7 +1556,11 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         parallel_config=SimpleNamespace(enable_eplb=False, pipeline_parallel_size=2 if use_pp else 1),
         offload_config=OffloadConfig(),
     )
-    ascend_config = SimpleNamespace(eplb_config=SimpleNamespace(load_collection_phase="all"), dump_config_path=None)
+    ascend_config = SimpleNamespace(
+        eplb_config=SimpleNamespace(load_collection_phase="all"),
+        dump_config_path=None,
+        tree_spec_config=None,
+    )
 
     # Complete the fake with the fields NPUModelRunner reads (mirrors FinegrainedTPConfig).
     ascend_config.finegrained_tp_config = FinegrainedTPConfig(
@@ -1701,7 +1675,11 @@ def test_init_spec_pp_full_graph_and_speculator(method, scheduled_tokens):
         parallel_config=SimpleNamespace(enable_eplb=True, pipeline_parallel_size=2),
         offload_config=OffloadConfig(),
     )
-    ascend_config = SimpleNamespace(eplb_config=SimpleNamespace(load_collection_phase="decode"), dump_config_path=None)
+    ascend_config = SimpleNamespace(
+        eplb_config=SimpleNamespace(load_collection_phase="decode"),
+        dump_config_path=None,
+        tree_spec_config=None,
+    )
 
     # Complete the fake with the fields NPUModelRunner reads (mirrors FinegrainedTPConfig).
     ascend_config.finegrained_tp_config = FinegrainedTPConfig(
@@ -3270,10 +3248,43 @@ def test_m3_dspark_device_length_policy_falls_back(m3_device_length_runner, unsu
 def _glm_mla_device_length_runner():
     runner, output, batch = _m3_device_length_runner()
     runner.model_config.architecture = "GlmMoeDsaForCausalLM"
+    runner.model_config.use_mla = True
+    runner.model_config.hf_config = SimpleNamespace(model_type="glm_moe_dsa", index_topk=2048)
+    runner.model_config.hf_text_config = runner.model_config.hf_config
+    runner.vllm_config.model_config = runner.model_config
+    runner.vllm_config.parallel_config = runner.parallel_config
     runner.speculator.use_flashmla = True
     runner.speculator.attn_backends = {"draft.0": AscendMLABackend}
     runner.speculative_config.draft_model_config.architectures = ["Glm5DSparkForCausalLM"]
     return runner, output, batch
+
+
+@pytest.mark.parametrize(
+    "case,skip",
+    [("sfa", True), ("kv_consumer", True), ("dense_mla", False), ("mla_disabled", False), ("draft_fia", False)],
+)
+def test_glm_dcp_length_snapshot(case, skip):
+    runner, output, batch = _glm_mla_device_length_runner()
+    runner.parallel_config.decode_context_parallel_size = 2
+    if case == "kv_consumer":
+        runner.vllm_config.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
+    elif case == "dense_mla":
+        del runner.model_config.hf_text_config.index_topk
+    elif case == "mla_disabled":
+        runner.model_config.use_mla = False
+    elif case == "draft_fia":
+        runner.speculator.use_flashmla = False
+
+    # Rejection crosses a KV block boundary. Only host consumers need the corrected count.
+    runner.req_states.num_computed_tokens_np[0] = 129
+    runner.req_states.num_computed_tokens.gpu[0] = 124
+    runner.num_computed_tokens_stream = Mock()
+    with patch("torch.cuda.current_stream"), patch("torch.npu.stream", return_value=nullcontext()):
+        runner._copy_num_computed_tokens_to_cpu()
+    runner._update_seq_lens_cpu(output, batch)
+    assert runner.num_computed_tokens_event.record.call_count == int(not skip)
+    assert runner.num_computed_tokens_event.synchronize.call_count == int(not skip)
+    assert runner.input_buffers.seq_lens_cpu[0] == (131 if skip else 126)
 
 
 @pytest.mark.parametrize(
@@ -3300,9 +3311,9 @@ def test_glm_mla_dspark_flashmla_can_skip_cpu_length_sync(architecture, eager, k
         "no_draft_config",
         "no_backends",
         "draft_fia",
+        "minimax_dcp",
         "pipeline_parallel_size",
         "prefill_context_parallel_size",
-        "decode_context_parallel_size",
         "sparse_offload",
         "adaptive",
         "pp_exact_counts",
@@ -3327,6 +3338,9 @@ def test_glm_mla_dspark_requires_cpu_length_sync(unsupported):
         runner.speculator.attn_backends = {}
     elif unsupported == "draft_fia":
         runner.speculator.use_flashmla = False
+    elif unsupported == "minimax_dcp":
+        runner.model_config.architecture = "MiniMaxM3SparseForCausalLM"
+        runner.parallel_config.decode_context_parallel_size = 2
     elif unsupported.endswith("parallel_size"):
         setattr(runner.parallel_config, unsupported, 2)
     elif unsupported == "sparse_offload":

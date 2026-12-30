@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.forward_context import override_forward_context
 
 from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -259,6 +261,20 @@ def _record(state, gather):
         num_source_tokens=2,
         all_gather_mask=gather,
     )
+
+
+@pytest.mark.parametrize("pass_index, expected_load", [(0, 0), (1, 2), (2, 2), (None, 2)])
+def test_record_load_skips_only_first_loop_pass(monkeypatch, pass_index, expected_load):
+    monkeypatch.setattr(state_module, "dbo_current_ubatch_id", lambda: 0)
+    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_record_expert_tokens", record_expert_tokens)
+    state = _mask_layer_state()
+    gather = MagicMock(side_effect=lambda mask: mask)
+    replay = afc.loop_pass(pass_index) if pass_index is not None else nullcontext()
+    with override_forward_context(_forward_context()), replay:
+        _record(state, gather)
+
+    assert gather.call_count == (0 if pass_index == 0 else 1)
+    assert state.expert_load_view.item() == expected_load
 
 
 def test_source_mask_is_gathered_once_for_all_layers_of_a_model(monkeypatch):

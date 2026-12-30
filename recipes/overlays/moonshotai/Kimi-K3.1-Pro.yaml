@@ -1,6 +1,9 @@
 # Source: https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/Kimi-K3.1-Pro.md
 meta:
   date_updated: 2026-12-23
+  supported_variants:
+    ascend_910c: [ascend_w4a8]
+    ascend_950dt: [ascend_mxfp]
   hardware:
     ascend_910c: supported
     ascend_950dt: supported
@@ -26,13 +29,13 @@ variants:
     hardware_overrides:
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0-a3
-        docker_shm_size: 1g
+        docker_shm_size: 300g
         install:
           docker:
             vllm_version: "0.34.0"
             note: >-
               Before starting A3 Decode with CPU offload, check the shared memory required
-              by PreemptOffloadConnector. Increase --shm-size if 1g is insufficient.
+              by PreemptOffloadConnector. Increase --shm-size if 300g is insufficient.
         docker_serve_command: vllm serve
 
   ascend_mxfp:
@@ -58,7 +61,7 @@ variants:
         install:
           docker:
             vllm_version: "0.34.0"
-        docker_shm_size: 1g
+        docker_shm_size: 300g
         docker_serve_command: vllm serve
 
 strategy_hardware:
@@ -315,7 +318,7 @@ presets:
       KV on preemption. The CPU offload budget is 4 GiB per rank or 32 GiB
       per eight-rank Decode host. Allow additional RAM for the processes.
       Check the offload allocation in the Decode startup logs. The container's
-      `--shm-size=1g` limit applies separately to shared memory.
+      `--shm-size=300g` limit applies separately to shared memory.
       The runtime must support fine-grained TP and multi-port external DP.
 
       Prefill uses a 128-token interleave. Decode disables prefix caching,
@@ -865,7 +868,7 @@ presets:
           wait: {http_ready: [d0, d1, d2, d3]}
         - start: [proxy]
       container: &kimi_container
-        shm_size: 1g
+        shm_size: 300g
         note: |-
           Use this NPU container on P0–P3 and D0–D3. Prepare the DSpark draft in the ModelScope cache.
           Follow §5.3.1 to install the MF packages and source runtime_env.sh in each pool client shell.
@@ -1015,7 +1018,9 @@ presets:
       Start MetaService on P0 for a new pool. On all eight hosts, mount a
       dedicated, writable SSD directory from `/data/local_ssd/kimi` to
       `/mnt/kimi-ssd`. Adjust the host path to your mount. Use a node-specific
-      `MEMCACHE_CONFIG_DIR`. Keep `ubsio.standalone.force_new_disk=false`.
+      `MEMCACHE_CONFIG_DIR`. Use `ubsio.standalone.force_new_disk=true` only
+      for the first startup with an empty, dedicated SSD directory on each host.
+      Set it to `false` before restarting or reusing storage.
       Source `runtime_env.sh` before launching each engine. Verify both connectors,
       DRAM registration and SSD initialization in the logs. No standalone
       providers are needed. Start P0 before P1–P3 and D0 before D1–D3.
@@ -1066,6 +1071,8 @@ presets:
           test -d "${MODEL_PATH}" || { echo "Missing checkpoint directory" >&2; exit 1; }
           test -d /data/local_ssd || { echo "Check the local SSD mount" >&2; exit 1; }
           mkdir -p "${MEMCACHE_CONFIG_DIR}" /data/local_ssd/kimi
+          test -n "$(find /data/local_ssd/kimi -maxdepth 0 -type d -empty -print)" ||
+            { echo "New pools require an empty SSD directory" >&2; exit 1; }
         reuse_host_prep: |
           test -d "${MODEL_PATH}" || { echo "Missing checkpoint directory" >&2; exit 1; }
           test -d "${MEMCACHE_CONFIG_DIR}" || { echo "Missing configuration directory" >&2; exit 1; }
@@ -1105,7 +1112,7 @@ presets:
             ubsio.disk.path =
             ubsio.mem.size_in_gb = 10
             ubsio.standalone.device_count = 8
-            ubsio.standalone.force_new_disk = false
+            ubsio.standalone.force_new_disk = true
             ubsio.underfs.file_system_type = local
             ubsio.underfs.root_path = /mnt/kimi-ssd/
             ubsio.underfs.eviction.policy = lru
@@ -1178,9 +1185,9 @@ guide_sections:
     [high-throughput 950DT preset](https://github.com/vllm-project/vllm-ascend/blob/f20ce55f0c17f54287ceec85bbf32a5bf4410a9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md?plain=1#L2412-L3147)
     uses one four-host Prefill instance and one eight-host Decode instance. Budget 32 GiB of CPU offload memory per Decode
     host in addition to process and OS memory. Both platforms use
-    the tutorial's `--shm-size=1g`. Before starting Decode with CPU offload, check the
+    the tutorial's `--shm-size=300g`. Before starting Decode with CPU offload, check the
     [Docker shared memory requirements](https://github.com/vllm-project/vllm-ascend/blob/58b2f721ab94220f3fd800d4720cf1ca0994113a/docs/source/user_guide/feature_guide/preempt_offload_connector.md#docker-shared-memory)
-    for `PreemptOffloadConnector`. Increase `--shm-size` if 1g is insufficient.
+    for `PreemptOffloadConnector`. Increase `--shm-size` if 300g is insufficient.
     Too little shared memory can prevent the service from starting.
 
     The high-throughput presets launch all local Decode ranks in one command
@@ -1276,7 +1283,8 @@ guide_sections:
       8 GiB total. Use the zero-capacity client file on both P and D.
     - On 950DT, a new MetaService runs on P0. All eight hosts use
       `device_urma`, 40 GB of DRAM per LocalService and a local SSD.
-      Keep `ubsio.standalone.force_new_disk=false` when reusing storage.
+      Use `ubsio.standalone.force_new_disk=true` only for fresh, empty storage.
+      Set `ubsio.standalone.force_new_disk=false` before restarting or reusing storage.
     - On both platforms, set `use_layerwise=false` and `lookup_rpc_port=0`
       for the MemCache connector on Prefill and Decode.
     - Start each Prefill master, its three headless peers, D0, the other Decode ranks and

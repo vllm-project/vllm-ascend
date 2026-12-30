@@ -67,6 +67,19 @@ def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: KVCacheConfig,
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
+def with_mtp_layer_order_namespace(vllm_config: Any, namespace: str) -> str:
+    """Keep stores written with the old GLM loop draft ordering out of hit checks."""
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_config = getattr(model_config, "hf_text_config", None)
+    speculative_config = getattr(vllm_config, "speculative_config", None)
+    if getattr(hf_config, "loop_physical_num_hidden_layers", None) is None:
+        return namespace
+    if getattr(speculative_config, "method", None) != "mtp":
+        return namespace
+    version = "glm-loop-mtp-layer-order-v3"
+    return f"{namespace}:{version}" if namespace else version
+
+
 @dataclass(frozen=True)
 class LayerwiseKeyBuilder:
     # The backend binds model/layout identity; callers supply only coordinates.
@@ -92,7 +105,7 @@ class LayerwiseKeyBuilder:
         key = self.make_base_key(group_id, block_hash, rank, stage)
         return self._add_shard_coordinates(key, group_id, pcp_rank, dcp_rank)
 
-    def _uses_dcp_keys(self, group_id: int) -> bool:
+    def uses_dcp_keys(self, group_id: int) -> bool:
         return self.dcp_size > 1 and (self.dcp_sharded_group_ids is None or group_id in self.dcp_sharded_group_ids)
 
     def _add_shard_coordinates(self, key: str, group_id: int, pcp_rank: int, dcp_rank: int | None) -> str:
@@ -101,7 +114,7 @@ class LayerwiseKeyBuilder:
         if self.pcp_size > 1 and group_id in self.pcp_sharded_group_ids:
             # State head partitions depend on the PCP topology.
             key = f"{key}@pcp_size:{self.pcp_size}@pcp_rank:{pcp_rank}"
-        if self._uses_dcp_keys(group_id):
+        if self.uses_dcp_keys(group_id):
             if dcp_rank is None:
                 raise ValueError("dcp_rank is required when dcp_size > 1")
             key = f"{key}@dcp_size:{self.dcp_size}@dcp_rank:{dcp_rank}"
@@ -110,7 +123,7 @@ class LayerwiseKeyBuilder:
     def make_hit_check_keys(self, group_id: int, block_hash: str, num_ranks: int) -> list[str]:
         """Require every distinct shard on every PP stage."""
         pcp_size = self.pcp_size if group_id in self.pcp_sharded_group_ids else 1
-        dcp_size = self.dcp_size if self._uses_dcp_keys(group_id) else 1
+        dcp_size = self.dcp_size if self.uses_dcp_keys(group_id) else 1
         stages = self.owner_stages.get(group_id, range(self.pp_size))
         return [
             self.make_full_key(group_id, block_hash, rank, stage, pcp_rank, dcp_rank)
