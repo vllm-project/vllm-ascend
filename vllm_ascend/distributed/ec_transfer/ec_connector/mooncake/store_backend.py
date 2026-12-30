@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import os
 import traceback
-from concurrent.futures import Future
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any
@@ -204,6 +204,7 @@ class _DeferredSave(_StoreSave):
     pool_key: str
     state: _SaveState = _SaveState.DEFERRED
     future: Future[Any] | None = None
+    required: bool = False
 
 
 @dataclass(frozen=True)
@@ -239,6 +240,42 @@ class AscendDeferredStoreBackend(MooncakeEmbeddingStoreBackend):
             self.reap()
             self._admit(identifier, tensor)
 
+    def publish(self, identifier: str, tensor: torch.Tensor) -> None:
+        """Apply backpressure only when a required Store PUT cannot fit."""
+        tensor = tensor.contiguous()
+        while True:
+            self.reap()
+            with self._pending_lock:
+                if self._closed:
+                    raise EmbeddingStoreError("Store publisher is closed")
+                if identifier in self._pending:
+                    return
+                if (
+                    self.max_pending_items is not None and self.max_pending_items < 1
+                ) or tensor.untyped_storage().nbytes() > self.max_pending_bytes:
+                    raise EmbeddingStoreError("EC Store publication exceeds pending budget")
+                if self._admit_locked(identifier, tensor):
+                    save = self._pending[identifier][1]
+                    assert isinstance(save, _DeferredSave)
+                    save.required = True
+                    try:
+                        save.future = self._executor.submit(self._save, save.pool_key, save)
+                    except BaseException:
+                        self._finalize_locked(identifier, save)
+                        raise
+                    save.state = _SaveState.SUBMITTED
+                    return
+
+                # Snapshot under the lock, then let other callers reap or shut down.
+                pending = [
+                    item.future
+                    for _, item in self._pending.values()
+                    if isinstance(item, _DeferredSave) and item.future is not None
+                ]
+                if not pending:
+                    raise EmbeddingStoreError("No in-flight Store PUT can free pending capacity")
+            wait(pending, return_when=FIRST_COMPLETED)
+
     def set_step_candidates(self, identifiers: set[str]) -> None:
         """Select immutable outputs publishable by the current model step."""
         self.reap()
@@ -248,29 +285,33 @@ class AscendDeferredStoreBackend(MooncakeEmbeddingStoreBackend):
         """Reserve item and shared-storage budgets for a contiguous output."""
         if not tensor.is_contiguous():
             return False
+        with self._pending_lock:
+            return self._admit_locked(identifier, tensor)
+
+    def _admit_locked(self, identifier: str, tensor: torch.Tensor) -> bool:
+        """Reserve a contiguous output while holding the pending lock."""
         storage = tensor.untyped_storage()
         storage_ptr = storage.data_ptr()
-        with self._pending_lock:
-            if self._fatal_error is not None:
-                raise EmbeddingStoreError("Store publisher has failed") from self._fatal_error
-            if self._closed or identifier in self._pending:
-                return False
-            _, ref_count = self._pending_storages.get(storage_ptr, (storage, 0))
-            budget_bytes = 0 if ref_count else storage.nbytes()
-            if (
-                self.max_pending_items is not None and len(self._pending) >= self.max_pending_items
-            ) or self._pending_bytes + budget_bytes > self.max_pending_bytes:
-                return False
-            save = _DeferredSave(
-                identifier=identifier,
-                pool_key=make_embedding_key(self.namespace, identifier),
-                tensor=tensor,
-                ready_event=_record_store_ready_event(tensor),
-                storage_ptr=storage_ptr,
-            )
-            self._pending[identifier] = (None, save)  # type: ignore[assignment]
-            self._pending_storages[storage_ptr] = (storage, ref_count + 1)
-            self._pending_bytes += budget_bytes
+        if self._fatal_error is not None:
+            raise EmbeddingStoreError("Store publisher has failed") from self._fatal_error
+        if self._closed or identifier in self._pending:
+            return False
+        _, ref_count = self._pending_storages.get(storage_ptr, (storage, 0))
+        budget_bytes = 0 if ref_count else storage.nbytes()
+        if (
+            self.max_pending_items is not None and len(self._pending) >= self.max_pending_items
+        ) or self._pending_bytes + budget_bytes > self.max_pending_bytes:
+            return False
+        save = _DeferredSave(
+            identifier=identifier,
+            pool_key=make_embedding_key(self.namespace, identifier),
+            tensor=tensor,
+            ready_event=_record_store_ready_event(tensor),
+            storage_ptr=storage_ptr,
+        )
+        self._pending[identifier] = (None, save)  # type: ignore[assignment]
+        self._pending_storages[storage_ptr] = (storage, ref_count + 1)
+        self._pending_bytes += budget_bytes
         return True
 
     def claim_deferred_saves(self, identifiers: list[str]) -> dict[str, PreparedStoreSave]:
@@ -399,6 +440,9 @@ class AscendDeferredStoreBackend(MooncakeEmbeddingStoreBackend):
                 try:
                     save.future.result()
                 except (EmbeddingStoreOperationError, OSError) as error:
+                    if save.required:
+                        self._finalize_locked(identifier, save)
+                        raise
                     logger.warning("Store PUT failed for %s: %s", identifier, error)
                     error.__traceback__ = None
                 except BaseException as error:

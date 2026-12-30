@@ -739,6 +739,35 @@ and [Ascend EPD example](https://github.com/vllm-project/vllm-ascend/tree/main/e
 Those examples are separate deployment paths; do not assume their proxy flags
 implement this guide's Mooncake EC routing contract.
 
+## Transfer encoder outputs through Mooncake Store
+
+By default, `ECMooncakeConnector` sends features directly to the consumer.
+For Store transport, configure both workers to use the same Mooncake Store
+and an independent Store transfer engine. Set `transfer_mode` to `store` on
+both sides and leave `cross_encoder_cache` disabled. Use the following EC
+configuration on the encoder and change `ec_role` to `ec_consumer` on prefill.
+
+```json
+{
+  "ec_connector": "ECMooncakeConnector",
+  "ec_role": "ec_producer",
+  "ec_connector_extra_config": {
+    "transfer_mode": "store",
+    "store_timeout_s": 10
+  }
+}
+```
+
+The encoder publishes embeddings asynchronously by feature hash. Its response
+can include placeholder metadata and all matching item indices before the
+write completes. A compatible proxy can use these references when the model's
+required metadata is available. Otherwise, keep the original media.
+
+Prefill polls for missing features with one timeout per load batch.
+`store_timeout_s` must be a finite positive number of seconds (default 10).
+It does not interrupt a blocking Store call. KV transfer between prefill and
+decode is configured separately.
+
 ## Related guides
 
 - [Upstream ECMooncakeConnector documentation PR #59196](https://github.com/vllm-project/vllm/pull/59196)
