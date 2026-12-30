@@ -62,6 +62,25 @@ class TestAscendW4A4MXFP4LinearMethod(TestBase):
             self.assertEqual(result["weight_scale"].shape, (128, 256 // gs))
             self.assertEqual(result["weight_scale"].dtype, torch.uint8)
 
+    def test_odd_scale_groups_keep_reload_destination(self):
+        layer = nn.Module()
+        layer.weight = nn.Parameter(torch.zeros(4, 48, dtype=torch.uint8), requires_grad=False)
+        layer.weight_scale = nn.Parameter(torch.zeros(4, 3, dtype=torch.uint8), requires_grad=False)
+        layer.weight_scale._ckpt = True
+        self.scheme.process_weights_after_loading(layer)
+
+        destination = layer.weight_scale.detach().as_strided((4, 3), (3, 1))
+        for offset in (100, 130):
+            layer.weight.data = layer.weight.data.t()
+            layer.weight_scale.data = layer.weight_scale.data.as_strided((4, 3), (3, 1))
+            codes = torch.arange(12, dtype=torch.uint8).reshape(4, 3) + offset
+            destination.copy_(codes)
+            self.scheme.process_weights_after_loading(layer)
+
+            actual = layer.weight_scale.transpose(0, 1).reshape(4, 4)
+            torch.testing.assert_close(actual[:, :3], codes)
+            self.assertEqual(actual[:, 3].count_nonzero().item(), 0)
+
     def test_process_weights_after_loading_transposes(self):
         layer = nn.Module()
         layer.weight = nn.Parameter(torch.randint(0, 255, (128, 128), dtype=torch.uint8), requires_grad=False)
