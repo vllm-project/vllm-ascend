@@ -177,6 +177,7 @@ def test_compute_slot_mappings_launches_kernel_and_honors_out():
     kwargs = kernel.__getitem__.return_value.call_args.kwargs
     assert kwargs["PAD_ID"] == PAD_SLOT_ID
     assert kwargs["CP_SIZE"] == 2
+    assert kwargs["DIRECT_SINGLE_TOKEN"] is False
     assert kwargs["CP_INTERLEAVE"] == 4
     if "USE_BLOCK_TABLE_STAGING" in kwargs:
         assert kwargs["USE_BLOCK_TABLE_STAGING"] is True

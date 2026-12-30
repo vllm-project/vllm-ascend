@@ -21,6 +21,7 @@ from vllm.triton_utils import triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.block_table import BlockTables
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.block_table.compute_slot_mappings import (
     _compute_slot_mappings_kernel,
 )
@@ -130,6 +131,8 @@ class AscendBlockTables(BlockTables):
             BLOCK_TABLE_WINDOW_SIZE=self._block_table_window_size,
             slot_mapping_enabled=slot_mapping_enabled,
             HAS_SLOT_MAPPING_ENABLED=True,
+            DIRECT_SINGLE_TOKEN=self.cp_size == 1
+            and get_current_hardware_profile().supports(HardwareCapability.DIRECT_SINGLE_TOKEN_SLOT_MAPPING),
             dcp_sharded=self.dcp_sharded,
         )
         return view

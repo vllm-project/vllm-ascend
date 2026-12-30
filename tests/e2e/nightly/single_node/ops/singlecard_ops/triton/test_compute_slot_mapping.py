@@ -233,3 +233,49 @@ def test_compute_slot_mapping_deepseek_v4_prefill(disabled_group: int | None) ->
         disabled_slots = block_tables.slot_mappings[disabled_group].cpu()
         torch.testing.assert_close(disabled_slots, torch.full_like(disabled_slots, PAD_SLOT_ID), rtol=0, atol=0)
     torch.testing.assert_close(result.cpu(), expected.to(torch.int32), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("row_dtype", [torch.int32, torch.int64])
+def test_single_token_slot_mapping_replay(row_dtype: torch.dtype) -> None:
+    """Replay the same allocation with different singleton, empty and multi-token rows."""
+    device = torch.device("npu")
+    tables = AscendBlockTables([128, 32, 2], 4, 16, [2, 8, 128], device, slot_mapping_enabled=[True, True, False])
+    for row in range(4):
+        tables.append_block_ids(
+            row,
+            (list(range(2 * row, 2 * row + 2)), list(range(8 * row, 8 * row + 8)), [0]),
+            overwrite=True,
+        )
+    tables.apply_staged_writes()
+    rows = torch.tensor([3, -1, 0, 2], dtype=row_dtype, device=device)
+    offsets = torch.tensor([0, 1, 2, 2, 5], dtype=torch.int32, device=device)
+    positions = torch.tensor([255, 0, 127, 128, 129], dtype=torch.int64, device=device)
+    storage = torch.full((3, 20), 777, dtype=torch.int32, device=device)
+    out = storage[:, :16]
+    args = (rows, offsets, positions, 8)
+    result = tables.compute_slot_mappings(*args, out=out)
+    assert result.data_ptr() == out.data_ptr()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        tables.compute_slot_mappings(*args, out=out)
+    for mapping, starts, tokens in [
+        ([3, -1, 0, 2], [0, 1, 2, 2, 5], [255, 0, 127, 128, 129]),
+        ([1, 0, -1, 3], [0, 2, 3, 4, 4], [31, 32, 128, 255, 0]),
+        ([0, 3, 1, 2], [0, 1, 2, 3, 4], [0, 127, 128, 255, 0]),
+        ([-1, -1, -1, -1], [0, 0, 0, 0, 0], [0] * 5),
+    ]:
+        rows.copy_(torch.tensor(mapping, dtype=row_dtype))
+        offsets.copy_(torch.tensor(starts, dtype=torch.int32))
+        positions.copy_(torch.tensor(tokens, dtype=torch.int64))
+        graph.replay()
+        expected = torch.full((3, 20), 777, dtype=torch.int32)
+        expected[:, :16] = PAD_SLOT_ID
+        for index, row in enumerate(mapping):
+            if row >= 0:
+                start, end = starts[index : index + 2]
+                expected[:2, start:end] = torch.tensor(tokens[start:end]) + 256 * row
+        torch.testing.assert_close(storage.cpu(), expected, rtol=0, atol=0)

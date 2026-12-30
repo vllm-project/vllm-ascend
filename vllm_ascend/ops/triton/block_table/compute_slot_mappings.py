@@ -30,6 +30,7 @@ def _compute_slot_mappings_kernel(
     dcp_sharded,
     slot_mapping_enabled=None,
     HAS_SLOT_MAPPING_ENABLED: tl.constexpr = False,
+    DIRECT_SINGLE_TOKEN: tl.constexpr = False,
 ):
     group_id = tl.program_id(0)
     batch_idx = tl.program_id(1)
@@ -63,6 +64,21 @@ def _compute_slot_mappings_kernel(
     is_real_req = req_state_idx >= 0
     start_idx = tl.load(query_start_loc + batch_idx)
     end_idx = tl.load(query_start_loc + batch_idx + 1)
+
+    if DIRECT_SINGLE_TOKEN and CP_SIZE == 1:
+        # A single token needs one table entry. Avoid staging a full window
+        # and reducing a 1024-lane tile, even in mixed prefill/decode batches.
+        if end_idx == start_idx + 1:
+            position = tl.load(pos + start_idx).to(tl.int32)
+            block_index = position // kv_block_size
+            block_number = tl.load(
+                block_table_ptr + req_state_idx * block_table_stride + block_index,
+                mask=is_real_req & (block_index < block_table_stride),
+                other=0,
+            )
+            slot = block_number * kv_block_size + (position - block_index * kv_block_size)
+            tl.store(slot_mapping_ptr + start_idx, tl.where(is_real_req, slot, PAD_ID))
+            return
 
     group_dcp_sharded = tl.load(dcp_sharded + group_id).to(tl.int1)
 
