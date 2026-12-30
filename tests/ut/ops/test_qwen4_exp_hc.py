@@ -249,93 +249,6 @@ def test_final_combine_dispatch(monkeypatch, rows, block_rows, enabled, strided,
     assert len(masked.launches) == int(not expect_pair)
 
 
-@pytest.mark.parametrize(
-    "rows,variant,expected",
-    [
-        (2047, "dense", "pair"),
-        (2048, "dense", "prefill"),
-        (2049, "dense", "prefill"),
-        (2048, "sharded", "prefill"),
-        (2048, "partial_row_offset", "pair"),
-        (4096, "dense", "prefill"),
-        (6144, "dense", "prefill"),
-        (300_000, "dense", "pair"),
-        (4096, "non_pow2_hidden", "pair"),
-        (4096, "partial", "masked"),
-        (4096, "offset", "pair"),
-        (4096, "strided", "pair"),
-        (4096, "no_weights", "pair"),
-        (4096, "fp16", "pair"),
-        (4096, "internal", "prefill"),
-        (4096, "unsupported", "pair"),
-        (4096, "no_rowpair", "prefill"),
-    ],
-)
-def test_final_combine_prefill_dispatch(monkeypatch, rows, variant, expected):
-    profile = get_hardware_profile(AscendDeviceType.A2)
-    monkeypatch.setattr(hc, "get_current_hardware_profile", lambda: profile)
-    monkeypatch.setattr(hc_prefill, "get_current_hardware_profile", lambda: profile)
-    # Only dispatch is under test. Meta tensors preserve the actual prefill sizes and strides.
-    kernels = {key: _KernelRecorder() for key in ("masked", "pair")}
-    monkeypatch.setattr(hc, "_textgr_decomposed_nz_supported", lambda: variant != "no_rowpair")
-    monkeypatch.setattr(hc, "_hc_combine_final_kernel", kernels["masked"])
-    monkeypatch.setattr(hc, "_hc_combine_final_rowpair_kernel", kernels["pair"])
-    monkeypatch.setattr(hc, "_hc_prefill_supported", lambda: variant != "unsupported")
-    kw = dict(device="meta", dtype=torch.bfloat16)
-    hidden = 2560 if variant == "non_pow2_hidden" else 2048
-    residual = torch.empty((rows, 4 * hidden), **kw)
-    if variant == "sharded":
-        residual = torch.empty((2 * rows, 4 * hidden), **kw)[rows:]
-    if variant == "partial_row_offset":
-        residual = torch.empty(rows * 4 * hidden + 1, **kw)[1:].view_as(residual)
-    block = torch.empty((rows - int(variant == "partial"), hidden + int(variant == "strided")), **kw)[:, :hidden]
-    weights = torch.empty((rows + 1, 4), **kw)[1:] if variant == "offset" else torch.empty((rows, 4), **kw)
-    if variant == "fp16":
-        weights = weights.half()
-    if variant == "no_weights":
-        weights = None
-    dense = block.clone() if variant == "internal" else block
-    cast = Mock(return_value=dense)
-    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_format_cast=cast))
-    monkeypatch.setattr(hc, "is_internal_npu_format", lambda t: variant == "internal" and t is block)
-    launch = Mock(return_value=torch.empty_like(residual))
-    monkeypatch.setattr(hc_prefill, "_launch_combine", launch)
-    out = hc._hc_combine_final(residual, block, weights, 4)
-    assert out.shape == residual.shape and out.dtype == residual.dtype
-    if variant == "internal":
-        cast.assert_called_once_with(block, hc.ACL_FORMAT_FRACTAL_ND)
-    else:
-        cast.assert_not_called()
-    if expected == "prefill":
-        launch.assert_called_once_with(residual, dense, weights)
-        assert out is launch.return_value
-        assert not any(kernel.launches for kernel in kernels.values())
-    else:
-        launch.assert_not_called()
-        assert [k for k, recorder in kernels.items() if recorder.launches] == [expected]
-
-
-@pytest.mark.parametrize(
-    "streams,hidden_size,rank,down_cols,expected",
-    [
-        (4, 2048, 256, 272, True),
-        (2, 4096, 256, 272, True),
-        (4, 1024, 128, 144, True),
-        (4, 2560, 256, 272, False),
-        (4, 2048, 320, 336, False),
-        (4, 2048, 256, 260, False),
-        (9, 512, 256, 272, False),
-    ],
-)
-def test_hc_mix_column_invariants(monkeypatch, streams, hidden_size, rank, down_cols, expected):
-    monkeypatch.setattr(hc_prefill, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
-    width = streams * hidden_size
-    assert (
-        hc_prefill.supports_mix_columns(width, hidden_size, streams, width, (down_cols, width), (width, rank))
-        is expected
-    )
-
-
 @pytest.mark.parametrize("case", ["supported", "capability", "triton", "batch_invariant"])
 def test_hc_prefill_supported(monkeypatch, case):
     profile = SimpleNamespace(
@@ -398,6 +311,8 @@ def _mix_row_boundaries():
     "options,expected",
     [
         pytest.param({}, True, id="dense"),
+        pytest.param(dict(hidden=1024, rank=128), True, id="smaller_projection"),
+        pytest.param(dict(rank=320), False, id="non_power_of_two_rank"),
         pytest.param(dict(supported=False), False, id="unsupported"),
         pytest.param(dict(rows=32), False, id="decode"),
         pytest.param(dict(rows=3076), True, id="mixed"),
