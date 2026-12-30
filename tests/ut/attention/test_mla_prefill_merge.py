@@ -88,6 +88,8 @@ class TestMLAPrefillMerge(unittest.TestCase):
         impl = AscendMLAImpl.__new__(AscendMLAImpl)
         impl.num_heads = 2
         impl.head_padding = 0
+        impl.fa_quant_layer = False
+        impl.qk_nope_head_dim = 128
         impl.v_head_dim = 128
         impl.qk_rope_head_dim = 64
         impl.scale = 192**-0.5
@@ -95,32 +97,53 @@ class TestMLAPrefillMerge(unittest.TestCase):
         cu_k = torch.tensor([[0, 4, 4]], dtype=torch.int32)
         meta = SimpleNamespace(
             query_start_loc=cu_q,
+            actual_seq_lengths_q=[2, 5],
             max_query_len=3,
-            chunked_context=None,
+            chunked_context=SimpleNamespace(
+                seq_tot=[4],
+                cu_seq_lens=cu_k,
+                max_seq_lens=[4],
+                chunk_actual_seq_lengths_kv_list=[[4, 4]],
+            ),
         )
         q = torch.randn(5, 2, 192, dtype=torch.float16)
         k = torch.randn_like(q)
         v = torch.randn(5, 2, 128, dtype=q.dtype)
+        history_nope = torch.randn(4, 2, 128, dtype=q.dtype)
+        history_pe = torch.randn(4, 1, 64, dtype=q.dtype)
+        history_v = torch.randn(4, 2, 128, dtype=q.dtype)
+        history_k = torch.cat((history_nope, history_pe.expand(-1, 2, -1)), dim=-1)
+        history_kv = torch.cat((history_nope, history_v), dim=-1).flatten(1)
+        impl.kv_b_proj = lambda x: (x,)
 
         def varlen(query, key, value, q_offsets, k_offsets, max_q, max_k, *, causal, softmax_scale, return_attn_probs):
-            self.assertEqual(causal, value.size(0) == 5)
             torch.testing.assert_close(query, q)
-            torch.testing.assert_close(key, k[: value.size(0)])
+            torch.testing.assert_close(key, k if causal else history_k)
+            torch.testing.assert_close(value, v if causal else history_v)
             torch.testing.assert_close(q_offsets, cu_q)
             torch.testing.assert_close(k_offsets, cu_q if causal else cu_k[0])
             self.assertEqual((max_q, max_k), (3, 3 if causal else 4))
             self.assertTrue(return_attn_probs)
             self.assertEqual(softmax_scale, impl.scale)
-            return value, torch.zeros(2, 5)
+            tokens, heads = query.shape[:2]
+            output = query.new_full((tokens, heads, value.size(-1)), 10 if causal else 30)
+            # Leave finite LSEs even for empty history so missing masking changes the result.
+            return output, torch.zeros(heads, tokens, dtype=torch.float32)
 
         impl.fa3_prefill = varlen
         q_nope, q_pe = q.split((128, 64), dim=-1)
         k_nope, k_pe = k.split((128, 64), dim=-1)
         metadata = SimpleNamespace(prefill=meta)
-        out = impl._forward_prefill(q_nope, q_pe, k_nope, k_pe, v, (None, None), metadata)
-        torch.testing.assert_close(out, v.flatten(1))
-        meta.chunked_context = SimpleNamespace(cu_seq_lens=cu_k, max_seq_lens=[4])
-        impl._prefill_attention(q, q_pe, k_nope[:4], k_pe[:4], v[:4], meta, 0)
+        with (
+            patch.object(impl, "_load_context_chunk", return_value=(history_kv, history_pe)),
+            patch.object(attention_utils, "torch_npu", SimpleNamespace(npu_attention_update=_cpu_update)),
+        ):
+            out = impl._forward_prefill(q_nope, q_pe, k_nope, k_pe, v, (None, None), metadata)
+
+        # Only the first request has history. Equal LSEs give both chunks equal weight.
+        expected = q.new_full((5, 2 * 128), 10)
+        expected[:2] = 20
+        torch.testing.assert_close(out, expected)
 
     def _run(
         self,
