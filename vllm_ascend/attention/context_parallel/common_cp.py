@@ -9,6 +9,9 @@ from vllm.logger import logger
 import vllm_ascend.ops.triton.dcp.dcp_a2a  # noqa: F401
 from vllm_ascend.utils import enable_sfa, vllm_version_is
 
+if not vllm_version_is("0.36.0"):
+    from vllm.config import ParallelGroup
+
 
 def get_cp_max_num_reqs(vllm_config: Any) -> int:
     """Include PCP's two prefill segments and one graph-padding request."""
@@ -34,14 +37,12 @@ def use_dcp_q_replicate(vllm_config) -> bool:
         unsupported = "LoRA adapters"
 
     if not vllm_version_is("0.36.0"):
-        from vllm.config import ParallelGroup
-
         q_tp = parallel.tensor_parallel_group_sizes.get(ParallelGroup.Q_PROJ)
         if q_tp is not None:
-            # Resolving the group records a consumer for model-load validation.
-            if unsupported is None:
-                q_tp = get_tp_group(ParallelGroup.Q_PROJ).world_size
             requested = q_tp < parallel.tensor_parallel_size
+            if requested:
+                # Resolving the configured group records its consumer for model-load validation.
+                get_tp_group(ParallelGroup.Q_PROJ)
 
     if requested and unsupported is not None:
         logger.warning_once("Ascend dcp_q_replicate is not supported for %s; disabling Q replication.", unsupported)

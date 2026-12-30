@@ -138,13 +138,12 @@ try:
         KimiMLP,
         KimiRoutedOutputTransform,
     )
+    from vllm.models.kimi_k3.amd.model import (
+        KimiK3ForConditionalGeneration as UpstreamKimiK3ForConditionalGeneration,
+    )
 finally:
     if sys.modules.get(_attn_res_module) is _deferred:
         del sys.modules[_attn_res_module]
-
-from vllm.models.kimi_k3.amd.model import (  # noqa: E402
-    KimiK3ForConditionalGeneration as UpstreamKimiK3ForConditionalGeneration,
-)
 
 
 class AscendKimiK3RoutedLinear(ReplicatedLinear):
