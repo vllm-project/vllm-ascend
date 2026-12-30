@@ -6,7 +6,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from vllm_ascend.worker.v2.kvpp_blocks import KVPPBlockTable, block_views
+from vllm_ascend.worker.v2.kvpp import KVPPBlockTable, block_views
 
 
 def batch(rows, history):
@@ -42,7 +42,7 @@ class TestKVPPBlockTable(TestCase):
         self.table.update(0, 1, [8], True, False)
         self.table.update(1, 1, [3], True, True)
         self.table.update(2, 1, [10], True, False)
-        for row, length in ((0, 129), (0, -1), (0, 513), (1, 1), (2, 1), (-1, 1)):
+        for row, length in ((0, 129), (0, -1), (0, 513), (1, 1), (2, 1), (-1, 1), (3, 1)):
             with self.subTest(row=row, length=length), self.assertRaises(ValueError):
                 self.table.select(batch([row], [length]))
 

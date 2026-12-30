@@ -17,6 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import torch
 from vllm.triton_utils import triton
@@ -26,7 +27,9 @@ from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm_ascend.ops.triton.block_table.compute_slot_mappings import (
     _compute_slot_mappings_kernel,
 )
-from vllm_ascend.worker.v2.kvpp_blocks import KVPPBlockTable
+
+if TYPE_CHECKING:
+    from vllm_ascend.worker.v2.kvpp import KVPPBlockTable
 
 _SLOT_MAPPING_VIEW_CACHE_SIZE = 32
 
@@ -35,7 +38,7 @@ class AscendBlockTables(BlockTables):
     """Block table for Ascend NPUs."""
 
     block_sizes_tensor: torch.Tensor
-    kvpp_blocks: KVPPBlockTable | None = None
+    kvpp_blocks: "KVPPBlockTable | None" = None
 
     def __init__(
         self,
