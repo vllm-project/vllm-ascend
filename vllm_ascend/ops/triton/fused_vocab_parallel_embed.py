@@ -12,7 +12,7 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 
 @triton.jit(do_not_specialize=["num_tokens", "org_start", "org_end"])
@@ -35,14 +35,15 @@ def _vocab_parallel_embed_kernel(
     offs_bh = tl.arange(0, BH)
 
     for task in range(pid, total_tasks, num_progs):
-        row = task // n_h
+        row = (task // n_h).to(tl.int64)
         h_tile = task % n_h
         tok = tl.load(InputIds_ptr + row).to(tl.int64)
         valid = (tok >= org_start) & (tok < org_end)
         local_idx = tl.where(valid, tok - org_start, 0)
         offs_h = h_tile * BH + offs_bh
-        vals = tl.load(Weight_ptr + local_idx * stride_w_v + offs_h, mask=valid, other=0.0)
-        tl.store(Out_ptr + row.to(tl.int64) * stride_o_t + offs_h, vals)
+        valid_mask = valid & (offs_bh >= 0)
+        vals = tl.load(Weight_ptr + local_idx * stride_w_v + offs_h, mask=valid_mask, other=0.0)
+        tl.store(Out_ptr + row * stride_o_t + offs_h, vals)
 
 
 def fused_vocab_parallel_embed_lookup(
@@ -60,6 +61,7 @@ def fused_vocab_parallel_embed_lookup(
         return out.view(*orig_shape, hidden_size)
     bh = 1024 if hidden_size % 1024 == 0 else 256
     n_tasks = num_tokens * (hidden_size // bh)
+    init_device_properties_triton()
     num_vectorcore = get_vectorcore_num()
     max_programs = num_vectorcore if num_vectorcore > 0 else 48
     grid = (min(max_programs, n_tasks),)

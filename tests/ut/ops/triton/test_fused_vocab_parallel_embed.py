@@ -47,6 +47,7 @@ def test_fused_vocab_parallel_embed_launch_params(monkeypatch, shape, hidden_siz
             return _launch
 
     monkeypatch.setattr(fvpe, "_vocab_parallel_embed_kernel", _FakeLauncher())
+    monkeypatch.setattr(fvpe, "init_device_properties_triton", lambda: None)
     monkeypatch.setattr(fvpe, "get_vectorcore_num", lambda: num_vc)
 
     input_ids = torch.arange(int(torch.tensor(shape).prod().item()), dtype=torch.int64).reshape(shape)

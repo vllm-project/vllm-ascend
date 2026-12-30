@@ -59,6 +59,9 @@ from vllm_ascend.utils import (
     lmhead_tp_pad_rows,
 )
 
+if HAS_TRITON:
+    from vllm_ascend.ops.triton.fused_vocab_parallel_embed import fused_vocab_parallel_embed_lookup
+
 
 class VocabParallelMode(Enum):
     """Vocabulary-weight layout and its corresponding execution strategy.
@@ -450,8 +453,6 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
 
     def _forward_standard(self, input_):
         if self._can_use_fused_triton_embed(input_):
-            from vllm_ascend.ops.triton.fused_vocab_parallel_embed import fused_vocab_parallel_embed_lookup
-
             output_parallel = fused_vocab_parallel_embed_lookup(
                 input_,
                 self.weight,
