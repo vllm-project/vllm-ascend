@@ -1,0 +1,9 @@
+pr: 25975
+entries:
+  - category: performance
+    text: >-
+      DeepSeek-V4.1-Flash W4A8 can return the first token sooner on Atlas A3
+      when MoE prefill uses All2AllV (TP4, DP4, EP16, `enable_fused_mc2=0`).
+      In two benchmarks with 128K synthetic input tokens, no prefix cache
+      hits and one request at a time, mean time to first token fell by
+      0.86% and 0.92%, respectively.

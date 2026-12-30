@@ -4,7 +4,7 @@ variants:
   ascend_w8a8:
     hub: modelscope
     model_id: Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp
-    label: W8A8 (Ascend A3)
+    label: W8A8 (Ascend)
     precision: int8
     vram_minimum_gb: 341
     description: ModelSlim INT8 W8A8 checkpoint for one Atlas 800T A3 node (16× Ascend 910C), using DP4+TP4 with expert parallelism. Requires --quantization ascend.
@@ -56,15 +56,19 @@ variants:
     hardware_overrides:
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.30.0rc2-a3
+        docker_volumes: [/etc/hccn.conf]
         docker_serve_command: vllm serve
         install:
           pip: false
+        extra_args:
+          - '--served-model-name'
+          - dsv4-flash
         extra_env:
           ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
   ascend_w8a8_0731:
     hub: modelscope
     model_id: Eco-Tech/DeepSeek-V4-Flash-0731-w8a8
-    label: W8A8 0731 (Ascend A2)
+    label: W8A8 0731 (Ascend)
     precision: int8
     vram_minimum_gb: 341
     description: >-
@@ -121,10 +125,14 @@ variants:
     hardware_overrides:
       ascend_910b:
         docker_image: quay.io/ascend/vllm-ascend:v0.32.0rc1
+        docker_volumes: [/etc/hccn.conf]
         docker_shm_size: '512g'
         docker_serve_command: vllm serve
         install:
           pip: false
+        extra_args:
+          - '--served-model-name'
+          - dsv4-flash
   default:
     hardware_overrides:
       ascend_950pr_8x:
@@ -157,9 +165,14 @@ variants:
         extra_env:
           ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3'
 meta:
+  default_variant:
+    ascend_950dt_8x: default
+    ascend_950pr_8x: default
   supported_variants:
     ascend_910c: [ascend_w8a8]
     ascend_910b: [ascend_w8a8_0731]
+    ascend_950dt_8x: [default, fp8]
+    ascend_950pr_8x: [default, fp8]
   hardware:
     ascend_950dt_8x: verified
     ascend_950pr_8x: verified
@@ -250,6 +263,13 @@ strategy_overrides:
           - '4'
           - '--kv-cache-dtype'
           - auto
+  pd_cluster:
+    hardware_overrides:
+      ascend_910c:
+        # A3 keeps the main KV cache in bf16.
+        extra_args:
+          - '--kv-cache-dtype'
+          - auto
   single_node_dep:
     hardware_overrides:
       npu:
@@ -334,7 +354,7 @@ features:
 # on the page, in `?preset=`, and under /<hf_id>/presets/<key>.json.
 presets:
   ascend_910b_w8a8_0731:
-    label: "A2 W8A8 0731 (TP8+EP, measured)"
+    label: "W8A8 0731 (TP8+EP, measured)"
     hardware: ascend_910b
     strategy: single_node_tep
     variants: [ascend_w8a8_0731]
@@ -365,7 +385,7 @@ presets:
   # Single-node A3 lane: one vllm serve process across all 16 dies, selecting
   # the Python frontend so the page opens straight onto the measured shape.
   ascend_a3_mixed:
-    label: "A3 W8A8 MTP (single node)"
+    label: "W8A8 MTP (single node)"
     hardware: ascend_910c
     strategy: single_node_tep
     variants: [ascend_w8a8]
@@ -373,16 +393,24 @@ presets:
     description: "One Atlas 800T A3 node (16x Ascend 910C): DP4+TP4 with expert parallelism, MTP k=1, 1M context, and the int8 Lightning Indexer KV cache."
     select:
       frontend: python
+    # HCCL still builds communicators across the 16 local dies, so the engine
+    # needs a reachable NIC even on one node. Without these the hostname may
+    # resolve to an unrelated interface and hcclGetRootInfo fails with error 19.
+    env:
+      HCCL_IF_IP: $NODE_IP
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
     source:
       label: "vLLM Ascend DeepSeek-V4-Flash tutorial"
       href: "https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4-Flash.html"
       key: dsv4-a3-w8a8
   ascend_a3_w8a8_pd:
-    label: "A3 W8A8 1P1D"
+    label: "W8A8 1P1D"
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w8a8]
-    default: false
+    default: true
     description: "Two Atlas 800T A3 nodes: one prefill node (DP4 x TP4 with expert parallelism) and one decode node (DP16 x TP1) exchanging KV cache over Mooncake behind the Ascend proxy."
     select:
       pd_router: ascend
@@ -395,6 +423,8 @@ presets:
       label: "vLLM Ascend DeepSeek-V4-Flash tutorial"
       href: "https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4-Flash.html"
       key: dsv4-a3-w8a8-pd
+    image:
+      vllm: "quay.io/ascend/vllm-ascend:v0.34.0rc1-a3"
     # The A3 lane runs one DEP pool per node: prefill DP4 x TP4 (16/4) and decode
     # DP16 x TP1 (16/1) derive from the roles, so the single-node DEP flags in
     # the variant's extra_args dedupe to the per-role values below.
@@ -408,7 +438,10 @@ presets:
         # contradict --enforce-eager, so drop it for this role only.
         remove_args:
           - '--compilation-config'
+          - '--enable-sleep-mode'
         args:
+          - '--served-model-name'
+          - dsv4-flash
           - '--seed'
           - '1024'
           - '--max-num-batched-tokens'
@@ -419,10 +452,8 @@ presets:
           - '128'
           - '--enforce-eager'
           - '--no-disable-hybrid-kv-cache-manager'
-          - '--safetensors-load-strategy'
-          - prefetch
           - '--additional-config'
-          - '{"enable_cpu_binding": true, "enable_shared_expert_dp": true, "enable_dsa_cp": true}'
+          - '{"enable_cpu_binding": true, "enable_shared_expert_dp": true}'
         env:
           HCCL_BUFFSIZE: '2560'
           HCCL_IF_IP: $PREFILL_NODE_1
@@ -448,7 +479,11 @@ presets:
         parallelism: dep
         tp: 1
         pp: 1
+        remove_args:
+          - '--enable-sleep-mode'
         args:
+          - '--served-model-name'
+          - dsv4-flash
           - '--seed'
           - '1024'
           - '--max-num-batched-tokens'
@@ -459,8 +494,6 @@ presets:
           - '128'
           - '--async-scheduling'
           - '--no-disable-hybrid-kv-cache-manager'
-          - '--safetensors-load-strategy'
-          - prefetch
           - '--compilation-config'
           - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
           - '--additional-config'
@@ -489,9 +522,9 @@ presets:
       ## Topology
 
       One prefill node and one decode node, both 16-die Atlas 800T A3 and both on
-      `quay.io/ascend/vllm-ascend:v0.30.0rc2-a3` with the ModelSlim W8A8-MTP
-      weights pulled through ModelScope. The prefill pool keeps the 1M context
-      with shared-expert DP plus DSA context parallelism and raises
+      `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3` with the ModelSlim W8A8-MTP
+      weights pulled through ModelScope. The prefill pool enables shared-expert
+      DP and raises
       `HCCL_BUFFSIZE` to 2560; the decode pool caps `--max-num-batched-tokens` at
       120, runs full decode graphs, and enables `recompute_scheduler_enable` so
       the prefill pool rebuilds KV when decode runs out of cache.

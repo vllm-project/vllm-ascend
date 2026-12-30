@@ -37,7 +37,7 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import enable_sp, has_rope, is_vl_model, vllm_version_is
+from vllm_ascend.utils import enable_sp, has_rope, is_vl_model
 
 if HAS_TRITON:
     from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
@@ -127,6 +127,11 @@ def gather_mla_rope(cos_sin_cache: torch.Tensor, positions: torch.Tensor) -> tup
     """Gather positions from a model-owned cache in MLA's cos/sin layout."""
     cos, sin = cos_sin_cache.index_select(0, positions).chunk(2, dim=-1)
     return cos.repeat(1, 2)[:, None, None, :], sin.repeat(1, 2)[:, None, None, :]
+
+
+def get_mla_rotary_buffers() -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the persistent MLA output buffers initialized by the runner."""
+    return _cos_mla, _sin_mla
 
 
 def get_cos_and_sin_mla(positions, use_cache=False, *, use_rope=True):
@@ -543,18 +548,17 @@ class AscendGemma4RotaryEmbedding(Gemma4RotaryEmbedding):
         dtype: torch.dtype,
         scaling_factor: float = 1.0,
     ) -> None:
-        if vllm_version_is("0.35.0"):
-            super().__init__(head_size, rotary_dim, max_position_embeddings, base, is_neox_style, dtype)
-        else:
-            super().__init__(
-                head_size,
-                rotary_dim,
-                max_position_embeddings,
-                base,
-                is_neox_style,
-                dtype,
-                scaling_factor=scaling_factor,
-            )
+        # v0.36.0 added `scaling_factor` to the upstream proportional RoPE; both
+        # the release lane and vLLM main forward it, so drop the old 0.35 branch.
+        super().__init__(
+            head_size,
+            rotary_dim,
+            max_position_embeddings,
+            base,
+            is_neox_style,
+            dtype,
+            scaling_factor=scaling_factor,
+        )
         vllm_config = get_current_vllm_config()
         self.use_mtp = vllm_config.speculative_config and vllm_config.speculative_config.method == "mtp"
         _record_cos_sin_cache(self.cos_sin_cache)

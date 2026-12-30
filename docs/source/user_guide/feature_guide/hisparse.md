@@ -1,6 +1,6 @@
 # HiSparse on Ascend
 
-This document introduces HiSparse on Ascend, which keeps a Host mirror of sparse MLA KV rows and refills only the missing rows selected by attention to reduce the NPU cache capacity needed for long contexts, and describes how to configure, verify, and tune it for sparse RoPE MLA/SFA models served by Model Runner V2 on A3 and 950PR&950DT Products.
+This document introduces HiSparse on Ascend, which keeps a Host mirror of sparse MLA KV rows and refills only the missing rows selected by attention to reduce the NPU cache capacity needed for long contexts, and describes how to configure, verify, and tune HiSparse for sparse RoPE MLA/SFA models served by Model Runner V2 on A3 and 950PR&950DT Products.
 
 ## Feature Introduction
 
@@ -25,10 +25,13 @@ A3, Main KV uses INT8 values, BF16 RoPE and FP32 scales. Indexer KV uses INT8
 values and FP16 scales. On 950PR&950DT Products, you can select BF16 or native
 C8 (E4M3FN values with FP32 scales) independently for Main and Indexer KV.
 
-On a single A3 or Ascend 950PR&950DT node with colocated Prefill and Decode, you can
+With colocated Prefill and Decode on A3 or Ascend 950PR&950DT, you can
 [combine HiSparse with AscendStore](#colocated-prefill-and-decode)
 to reuse full KV blocks across requests with MemCache. Ascend 950 also
 supports experimental [Mooncake Store transfers over HIXL](#experimental-direct-mooncake-store-transfers-over-hixl).
+
+For disaggregated serving, [contribute spare Decode DRAM](#contributing-decode-dram-to-the-kv-pool)
+for prefix reuse on Prefill with MemCache or Mooncake Store.
 
 ### Constraints and Limitations
 
@@ -65,8 +68,14 @@ set `PP=1`, `PCP=1` and `DCP=1` there. Choose the **Prefill** settings below.
 
 #### Host memory and feature compatibility
 
-- Enable eager Host mirroring. With `PCP > 1`, each worker has a private Host pool.
+- The HiSparse examples enable eager Host mirroring. Colocated AscendStore
+  requires `eager_host_mirror=true` to save complete KV blocks. A
+  [capacity-only Decode Store](#contributing-decode-dram-to-the-kv-pool)
+  does not access the Host mirror. Keep the same HiSparse setting as for
+  P/D without the Store.
+- With `PCP > 1`, each worker has a private Host pool.
 - Do not enable `additional_config.sparse_kv_offload_config.enabled` with HiSparse.
+- **Auto host memory (`auto_total_host_mem_gib`)**: `hisparse_config.auto_total_host_mem_gib` automatically configures `HiSparseConnector` and, when prefix caching is enabled, `OffloadingConnector` for the Indexer cache so both pools cover the same token count. For MLA with private host pools, this budget applies **per rank** (for example, TP=8 at `64` GiB can use close to `512` GiB of host memory). It cannot be combined with `AscendStoreConnector`, `MooncakeConnectorStoreV1`, `UCMConnector`, `UCMConnectorV1`, `AscendOffloadingConnector`, `PCP > 1` with prefix caching, A3 HDK 25.5.1 MemFabric host mapping, or GLM5-Next FP8 LI (`indexer_kv_dtype="fp8"`).
 
 Concurrent MemFabric Host pool initialization can exhaust contiguous physical
 pages even when the host has enough free memory. If `offload.initialize()`
@@ -197,6 +206,25 @@ for a private pool.
 See [Monitoring AscendStore prefix reuse](#monitoring-ascendstore-prefix-reuse)
 for the metrics to check after startup.
 
+#### Automatic host memory budget
+
+On 950PR&950DT Products or HDK 26.1+ (native ACL host-memory mapping), you can
+use `hisparse_config.auto_total_host_mem_gib` to enable HiSparse together with
+automatic Indexer offloading under prefix caching, splitting the per-rank host
+memory budget between `HiSparseConnector` and `OffloadingConnector`:
+
+```bash
+VLLM_USE_V2_MODEL_RUNNER=1 vllm serve "$MODEL_PATH" \
+  --block-size 128 \
+  --kv-cache-dtype bfloat16 \
+  --attention-config '{"indexer_kv_dtype":"bf16","hisparse_config":{"eager_host_mirror":true,"auto_total_host_mem_gib":64}}'
+```
+
+In MemFabric PD disaggregation with prefix caching enabled, Ascend orders the
+auto-assembled `MultiConnector` as
+`[HiSparseConnector, OffloadingConnector, MooncakeConnectorV2]` so Decode
+checks its local CPU offload cache before requesting a remote prefill transfer.
+
 #### Experimental direct Mooncake Store transfers over HIXL
 
 On Ascend 950, enable prefix caching and use the colocated configuration
@@ -206,7 +234,8 @@ Follow the [Mooncake setup](kv_cache_pool_ascend_store.md#scenario-1-mooncake-ba
 to set `MOONCAKE_CONFIG_PATH` and `protocol=ascend`. Disable SSD offload,
 SSD prefetch and sleep mode. Leave `ASCEND_ENABLE_USE_FABRIC_MEM` unset.
 
-Enable both HIXL endpoints before starting the scheduler and workers:
+For multi-node deployments, verify connectivity between hosts for both HIXL endpoints.
+Enable both endpoints before starting the scheduler and workers:
 
 ```bash
 export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["ub_ctp:device","ub_ctp:host"]}'
@@ -221,7 +250,7 @@ from trusted data before reuse.
 Use the [colocated AscendStore configuration](#colocated-prefill-and-decode)
 and set `--prefill-context-parallel-size`
 greater than 1.
-Run Prefill and Decode on the same node with DCP=1, PP=1, and KVPP disabled.
+Use DCP=1 and PP=1 with KVPP disabled.
 The `FULL` graph mode is unsupported.
 Reuse existing external cache entries with PCP=1, and warm the cache after enabling PCP or changing TP or PCP size.
 
@@ -396,6 +425,41 @@ Recheck `/proc/meminfo` before startup. Verify that
 For example, eight 56 GiB pools on one Decode host require 448 GiB
 (229,376 free 2 MiB pages).
 
+#### Contributing Decode DRAM to the KV pool
+
+Start with the [P/D examples](#prefill-and-decode-disaggregation) and follow the
+[AscendStore guide](kv_cache_pool_ascend_store.md) to connect both endpoints to
+the same MemCache or Mooncake Store pool. Keep the existing HiSparse and
+MemFabric P/D settings.
+
+- **Prefill** — Wrap the existing `MooncakeConnectorV2` and an
+  `AscendStoreConnector` in a `kv_producer` MultiConnector. Set
+  `enable_lookup=true` on the Store for prefix reuse.
+- **Decode** — Pass `--no-enable-prefix-caching` and append the following
+  entry to `kv_connector_extra_config.connectors` in the Decode example.
+  For Mooncake Store, change `backend` to `mooncake`.
+
+```json
+{
+  "kv_connector": "AscendStoreConnector",
+  "kv_role": "kv_consumer",
+  "kv_connector_extra_config": {
+    "backend": "memcache",
+    "enable_lookup": false,
+    "save_decode_cache": false,
+    "use_layerwise": false
+  }
+}
+```
+
+The Decode Store contributes capacity without reading or saving request KV.
+
+- Omit `store_tp_size` and keep `use_layerwise=false` on the Store,
+  even when `MooncakeConnectorV2` uses layerwise Push.
+- Budget the Store's DRAM separately from HiSparse's `host_pool_gib`.
+- On non-A5 devices, including A3, Decode pooling requires HDK 26.1.0
+  or later.
+
 #### Prefill DCP with HiSparse on Decode
 
 For SFA with [Prefill DCP](context_parallel.md#dcp-usage) greater than 1,
@@ -416,6 +480,11 @@ curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:hisparse_cache_misses_tota
 ```
 
 #### Monitoring AscendStore prefix reuse
+
+For disaggregated serving, check the counters on Prefill.
+Clear only the local Prefill cache with
+`POST /reset_prefix_cache?reset_external=false` before replaying requests.
+An external reset can invalidate shared Mooncake Store entries.
 
 Check the server's `/metrics` endpoint for `vllm:external_prefix_cache_hits_total`
 and `vllm:ascend_store_load_get_keys_total`. Replay a multi-block prefix after
@@ -446,6 +515,7 @@ export MC_TENT_CONF='{"transports":{"memfabric":{"enable":true}},"policy":[{"nam
 | Parameter | Description |
 | --- | --- |
 | `hisparse_config` | Enables Core HiSparse for the supported sparse Attention backend. |
+| `hisparse_config.auto_total_host_mem_gib` | Total host memory budget in GiB for automatic HiSparse configuration (`HiSparseConnector` + `OffloadingConnector` for Indexer under prefix caching). For MLA with private host pools, this budget covers HiSparse and the Indexer **per rank** (with TP=8 on one node, setting `64` GiB can consume close to `512` GiB of host memory). Users of A3 HDK 25.5.1 (which needs `"transfer_backend":"memfabric"`) or `AscendStoreConnector` must use explicit `--kv-transfer-config`. |
 | `eager_host_mirror` | Keep `true` for this foundation; Core maintains the Host KV mirror. |
 | `host_pool_gib` | Host pool size in GiB. With PCP > 1, budget this amount per worker for the planned context lengths and concurrency. |
 | `device_buffer_size` | Per-request Hot capacity in KV rows. It must hold the deduplicated union of rows selected during speculative verification and fit the resolver's on-chip UB budget. |
@@ -454,16 +524,17 @@ export MC_TENT_CONF='{"transports":{"memfabric":{"enable":true}},"policy":[{"nam
 
 ### AscendStore settings
 
-For whole-block caching in a single Prefill/Decode instance, use the following settings.
-
 | Parameter | Description |
 | --- | --- |
 | `kv_connector` / `kv_role` | In `--kv-transfer-config`, use `MultiConnector` with one `HiSparseConnector` and one `AscendStoreConnector`. Set `kv_role=kv_both` on the parent and both children. |
 | `backend` / `load_async` | In the AscendStore child's `kv_connector_extra_config`, set `load_async=true` and choose `backend=memcache` or `backend=mooncake` (experimental HIXL `ub_ctp`). |
 | `use_layerwise` / `discard_partial_chunks` | For whole-block caching, set `use_layerwise=false` and `discard_partial_chunks=true` on `AscendStoreConnector`. |
-| `protocol` | Use `host_tcp` in the MemCache local configuration or `ascend` in the Mooncake Store configuration. |
+| `protocol` | For MemCache, use `host_tcp` on one node. Across nodes, MemCache also supports `device_sdma` and `device_urma`. For Mooncake Store, use `ascend`. |
 | `hisparse_config.eager_host_mirror` | Set to `true` in `--attention-config`, including for Prefill-only saves. |
 | `prefill_context_parallel_size` | Use `1`, or a larger size with the request-sharded decode configuration above. |
+
+For `device_urma`, we recommend setting `"transfer_backend": "memfabric"`
+in the `HiSparseConnector` child's `kv_connector_extra_config`.
 
 To fall back to local computation after an external load fails, set
 `kv_load_failure_policy=recompute` in `--kv-transfer-config`.

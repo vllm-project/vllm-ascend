@@ -83,6 +83,44 @@ setup_vllm_cache_root() {
   echo "Using Torch extensions directory: ${TORCH_EXTENSIONS_DIR}"
 }
 
+ensure_a5_hybm_kernel() {
+  if [ "${npu_type}" != "a5" ] || [ "${mode}" != "with-device" ]; then
+    return
+  fi
+  local kernel_rel="opp/vendors/cust/op_impl/aicpu/hybm/config/libcann_hybm_kernel.json"
+  if compgen -G "/usr/local/Ascend/cann*/${kernel_rel}" >/dev/null; then
+    echo "MemFabric HYBM AICPU kernel already installed"
+    return
+  fi
+  echo "Installing MemFabric HYBM AICPU kernel for A5"
+  TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version A5 --install-for-all
+  if ! compgen -G "/usr/local/Ascend/cann*/${kernel_rel}" >/dev/null; then
+    echo "::error::mfcli kernel install did not provide libcann_hybm_kernel.json"
+    exit 1
+  fi
+}
+
+ensure_a5_ubsio_runtime() {
+  if [ "${npu_type}" != "a5" ] || [ "${mode}" != "with-device" ]; then
+    return
+  fi
+  # UBSIO UnderFS dlopens libcrypto.so, but Ubuntu images only ship libcrypto.so.3.
+  local lib_dir="/usr/lib/aarch64-linux-gnu"
+  if [ -e "${lib_dir}/libcrypto.so" ] || [ ! -f "${lib_dir}/libcrypto.so.3" ]; then
+    return
+  fi
+  # Keep the symlink dir under /tmp, not RUNNER_TEMP: the runner syncs
+  # /__w/_temp back from the pod at job end and fails on out-of-tree symlinks.
+  local link_dir
+  link_dir="$(mktemp -d /tmp/ubsio-openssl.XXXXXX)"
+  ln -sf "${lib_dir}/libcrypto.so.3" "${link_dir}/libcrypto.so"
+  if [ -f "${lib_dir}/libssl.so.3" ]; then
+    ln -sf "${lib_dir}/libssl.so.3" "${link_dir}/libssl.so"
+  fi
+  export LD_LIBRARY_PATH="${link_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+  echo "Added ${link_dir} to LD_LIBRARY_PATH for UBSIO libcrypto.so"
+}
+
 terminate_process_group() {
   local process_group="$1"
   if ! kill -0 -- "-${process_group}" 2>/dev/null; then
@@ -346,6 +384,8 @@ print_timing_json() {
 
 print_test_info
 setup_vllm_cache_root
+ensure_a5_hybm_kernel
+ensure_a5_ubsio_runtime
 
 # Operator cases are single-card tests. On a multi-card runner, split the files
 # across the visible NPUs and run one pytest process per card. Coverage runs

@@ -8,14 +8,22 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 import vllm.v1.core.kv_cache_planning as planning
+from vllm.config import CacheConfig
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
 from vllm.v1.core.kv_cache_utils import (
     BlockHashListWithBlockSize,
     resolve_kv_cache_block_sizes,
 )
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MambaSpec, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheLayerConfig,
+    KVCacheTensor,
+    MambaSpec,
+    MLAAttentionSpec,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.request import RequestStatus
 
@@ -52,7 +60,6 @@ from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     get_kv_cache_coordinator as _get_kv_cache_coordinator,
 )
 from vllm_ascend.patch.platform.patch_mamba_manager import AscendMambaManager
-from vllm_ascend.utils import vllm_version_is
 
 # vLLM #60043 removed the leftover `mamba_cache_mode="all"` path and now asserts
 # that prefix caching requires `mamba_cache_mode="align"` in both supported lanes.
@@ -121,8 +128,7 @@ def test_packed_cache_reuses_global_capacity_and_records_recycled_state_pages():
         kv_cache_tensors=[],
         kv_cache_groups=[KVCacheGroupSpec([f"group{i}"], spec) for i, spec in enumerate(specs)],
     )
-    if not vllm_version_is("0.35.0"):
-        cfg.needs_kv_cache_zeroing = cfg.has_mamba_layers or cfg.has_mixed_precision_kv_cache
+    cfg.needs_kv_cache_zeroing = cfg.has_mamba_layers or cfg.has_mixed_precision_kv_cache
     assert cfg.needs_kv_cache_zeroing
     coordinator = get_kv_cache_coordinator(
         cfg,
@@ -210,7 +216,7 @@ def test_disabled_prefix_cache_preserves_private_tail_allocation(with_private_ta
                 enable_prefix_caching=False, block_size=full.block_size, prefix_match_unit=None
             ),
             kv_transfer_config=None,
-            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         ),
     )
     # The physical nine-row ring must not enlarge logical scheduling units.
@@ -466,56 +472,59 @@ def _make_kimi_k3_dspark_kv_cache_specs(
     draft_uses_mla: bool = False,
     draft_replication_size: int = 1,
 ) -> dict:
-    target_mla_spec = AscendMLAAttentionSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=576,
-        dtype=torch.bfloat16,
-        page_size_padded=page_size,
-        cache_dtype_str="auto",
-    )
-    if draft_uses_mla:
-        draft_attention_spec = AscendMLAAttentionSpec(
+    target_mla = FullAttentionManager.layer_config(
+        AscendMLAAttentionSpec(
             block_size=block_size,
             num_kv_heads=1,
             head_size=576,
             dtype=torch.bfloat16,
             page_size_padded=page_size,
             cache_dtype_str="auto",
-            non_causal_multi_token_decode=True,
+        )
+    )
+    if draft_uses_mla:
+        draft_attention = KVCacheLayerConfig(
+            FullAttentionManager.config(),
+            AscendMLAAttentionSpec(
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=576,
+                dtype=torch.bfloat16,
+                page_size_padded=page_size,
+                cache_dtype_str="auto",
+            ),
+            is_draft=True,
         )
     else:
-        draft_attention_spec = FullAttentionSpec(
+        draft_spec = AttentionSpec(
             block_size=block_size,
             num_kv_heads=1,
             head_size=64,
             dtype=torch.bfloat16,
             page_size_padded=page_size,
+            dcp_sharded=draft_replication_size <= 1,
         )
-        if draft_replication_size > 1:
-            draft_attention_spec = replace(draft_attention_spec, dcp_sharded=False)
-    mamba_spec = LegacyMambaSpec(
-        block_size=mamba_block_size or block_size,
-        shapes=((10, 2304), (6, 128, 128)),
-        dtypes=(torch.bfloat16, torch.float32),
-        page_size_padded=page_size,
-        mamba_cache_mode="align",
+        draft_attention = KVCacheLayerConfig(FullAttentionManager.config(), draft_spec, is_draft=True)
+    mamba = MambaManager.layer_config(
+        MambaSpec(
+            block_size=mamba_block_size or block_size,
+            shapes=((10, 2304), (6, 128, 128)),
+            dtypes=(torch.bfloat16, torch.float32),
+            page_size_padded=page_size,
+        ),
+        enable_prefix_caching=True,
         num_speculative_blocks=7,
     )
-    specs = {
-        f"language_model.model.layers.{layer_idx}.self_attn.attn": target_mla_spec
-        for layer_idx in range(target_layer_count)
+    configs = {
+        f"language_model.model.layers.{layer_idx}.self_attn.attn": target_mla for layer_idx in range(target_layer_count)
     }
-    specs.update(
-        {
-            f"model.layers.{layer_idx}.self_attn.attn": draft_attention_spec
-            for layer_idx in range(93, 93 + draft_layer_count)
-        }
+    configs.update(
+        {f"model.layers.{layer_idx}.self_attn.attn": draft_attention for layer_idx in range(93, 93 + draft_layer_count)}
     )
-    specs.update(
-        {f"language_model.model.layers.{layer_idx}.self_attn": mamba_spec for layer_idx in range(mamba_layer_count)}
+    configs.update(
+        {f"language_model.model.layers.{layer_idx}.self_attn": mamba for layer_idx in range(mamba_layer_count)}
     )
-    return specs
+    return configs
 
 
 def _make_deepseek_v4_kv_cache_config() -> KVCacheConfig:
@@ -569,6 +578,7 @@ def _make_vllm_config(
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=dcp,
+            max_dcp_size=dcp,
         ),
         kv_transfer_config=None,
     )
@@ -765,12 +775,7 @@ def test_glm5_next_hashes_exclude_private_tail_after_engine_min_block_update(
         ],
     )
     worker_config.kv_cache_groups = _native_groups_from_layouts(worker_config.kv_cache_groups)
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
-        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
-    else:
-        scheduler_config = replace(worker_config, kv_cache_tensors=[])
+    scheduler_config = replace(worker_config, kv_cache_tensors=[])
     full_group = scheduler_config.kv_cache_groups[0]
     assert full_group.kv_cache_specs == {"layer.main": main_spec, "layer.indexer": indexer_spec}
     scheduler_full_spec = full_group.kv_cache_specs["layer.main"]
@@ -919,18 +924,15 @@ def test_kimi_k3_dspark_uses_four_mixed_kv_groups(block_size, page_size, draft_u
 
     assert groups is not None
     assert [len(group.layer_names) for group in groups] == [29, 23, 23, 23]
-    assert all(isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs) for group in groups)
-    mixed_specs = groups[0].kv_cache_spec.kv_cache_specs
+    mixed_specs = groups[0].kv_cache_specs
     expected_mla_count = 29 if draft_uses_mla else 24
     assert sum(isinstance(spec, MLAAttentionSpec) for spec in mixed_specs.values()) == expected_mla_count
-    from vllm_ascend.core.kv_cache_compat import legacy_manager_config
-
-    assert all(legacy_manager_config(spec).manager_cls is FullAttentionManager for spec in mixed_specs.values())
+    assert groups[0].manager_cls is FullAttentionManager
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("group_kind", ["empty", "attention", "mamba", "mixed"])
-def test_native_mamba_detection_and_zeroing(wrapped, group_kind) -> None:
+def test_native_mamba_detection(wrapped, group_kind) -> None:
     attention = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float32)
     mamba = LegacyMambaSpec(block_size=16, shapes=((2, 3),), dtypes=(torch.float32,))
     groups = []
@@ -946,11 +948,8 @@ def test_native_mamba_detection_and_zeroing(wrapped, group_kind) -> None:
         groups.append(KVCacheGroupSpec(layer_names=list(specs), kv_cache_spec=group_spec))
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=groups)
 
-    if not vllm_version_is("0.35.0"):
-        config.needs_kv_cache_zeroing = config.has_mamba_layers or config.has_mixed_precision_kv_cache
     assert KVCacheConfig.has_mamba_layers.fget.__module__ == "vllm.v1.kv_cache_interface"
     assert config.has_mamba_layers is (group_kind in ("mamba", "mixed"))
-    assert config.needs_kv_cache_zeroing is config.has_mamba_layers
 
 
 @pytest.mark.parametrize("dcp", [1, 4])
@@ -1011,24 +1010,13 @@ def test_kimi_k3_gqa_mixed_groups_preserve_scheduler_and_mamba_contracts() -> No
         kv_cache_groups=groups,
     )
 
-    if not vllm_version_is("0.35.0"):
-        worker_config.needs_kv_cache_zeroing = (
-            worker_config.has_mamba_layers or worker_config.has_mixed_precision_kv_cache
-        )
+    worker_config.needs_kv_cache_zeroing = worker_config.has_mamba_layers or worker_config.has_mixed_precision_kv_cache
     assert worker_config.has_mamba_layers
     assert worker_config.needs_kv_cache_zeroing
-    worker_mamba_widths = {
-        group.kv_cache_spec.max_num_blocks_per_req(vllm_config, max_model_len) for group in groups[1:]
-    }
+    worker_mamba_widths = {group.max_num_blocks_per_req(vllm_config, max_model_len) for group in groups[1:]}
     assert worker_mamba_widths == {354}
 
-    worker_config.kv_cache_groups = _native_groups_from_layouts(groups)
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
-        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
-    else:
-        scheduler_config = replace(worker_config, kv_cache_tensors=[])
+    scheduler_config = replace(worker_config, kv_cache_tensors=[])
     full_group, *mamba_groups = scheduler_config.kv_cache_groups
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
@@ -1041,64 +1029,73 @@ def test_kimi_k3_gqa_mixed_groups_preserve_scheduler_and_mamba_contracts() -> No
     assert scheduler_config.needs_kv_cache_zeroing
 
 
-def test_kimi_k3_gqa_mixed_groups_use_expected_physical_layout(monkeypatch) -> None:
+def test_kimi_k3_gqa_mixed_groups_use_expected_physical_layout() -> None:
     groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(_make_kimi_k3_dspark_kv_cache_specs())
     assert groups is not None
     page_size = 488448
     expected_num_blocks = 100
     available_memory = page_size * 29 * expected_num_blocks
 
-    vllm_config = SimpleNamespace(cache_config=SimpleNamespace(prefix_cache_retention_interval=None))
-    planned = _get_kv_cache_config_deepseek_v4_main(vllm_config, groups, num_blocks=expected_num_blocks)
+    cache_config = CacheConfig(block_size=384)
+    cache_config.kv_cache_layout = "LBHNC"
+    vllm_config = SimpleNamespace(
+        kv_transfer_config=None,
+        cache_config=cache_config,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k3")),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
+    planned = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(
+        vllm_config, groups, num_blocks=expected_num_blocks
+    )
     tensors = planned.kv_cache_tensors
 
     assert planned.num_blocks == expected_num_blocks
-    assert len(tensors) == 4
-    assert [len(tensor.layers) for tensor in tensors] == [29, 23, 23, 23]
-    assert [tensor.layers for tensor in tensors] == [group.layer_names for group in groups]
+    assert [len(tensor.layers) for tensor in tensors] == [24, 5, 23, 23, 23]
+    assert tensors[0].layers + tensors[1].layers == groups[0].layer_names
+    assert [tensor.layers for tensor in tensors[2:]] == [group.layer_names for group in groups[1:]]
     assert all(tensor.size == available_memory for tensor in tensors)
     assert all(tensor.block_stride == page_size for tensor in tensors)
     tuple_stride = page_size * expected_num_blocks
-    assert all(tensor.offset == 0 and tensor.layer_stride == tuple_stride for tensor in tensors)
+    assert all(tensor.layer_stride == tuple_stride for tensor in tensors)
+    assert [tensor.offset for tensor in tensors] == [0, 24 * tuple_stride, 0, 0, 0]
     assert max(tensor.offset + len(tensor.layers) * tensor.layer_stride for tensor in tensors) == available_memory
 
 
 def test_kimi_k3_none_mamba_uses_separate_scheduler_block_size() -> None:
     page_size = 940032
-    specs = _make_kimi_k3_dspark_kv_cache_specs(block_size=768, page_size=page_size)
-    for name, spec in list(specs.items()):
-        if isinstance(spec, MambaSpec):
-            specs[name] = replace(
-                spec,
-                block_size=200000,
-                shapes=((6, 4608), (12, 128, 128)),
-                mamba_cache_mode="none",
+    configs = _make_kimi_k3_dspark_kv_cache_specs(block_size=768, page_size=page_size)
+    for name, lc in list(configs.items()):
+        if isinstance(lc.spec, MambaSpec):
+            configs[name] = MambaManager.layer_config(
+                replace(lc.spec, block_size=200000, shapes=((6, 4608), (12, 128, 128))),
+                enable_prefix_caching=False,
                 num_speculative_blocks=3,
             )
         elif name.startswith("model.layers."):
-            specs[name] = replace(spec, num_kv_heads=2)
-    groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(specs)
+            configs[name] = replace(lc, spec=replace(lc.spec, num_kv_heads=2))
+    groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(configs)
     assert groups is not None
     assert [len(g.layer_names) for g in groups] == [29, 23, 23, 23]
-    assert [g.kv_cache_spec.block_size for g in groups] == [768, 200000, 200000, 200000]
+    assert [g.block_size for g in groups] == [768, 200000, 200000, 200000]
     config = _make_vllm_config(enable_prefix_caching=False, dcp=1, block_size=768)
     config.cache_config.mamba_cache_mode = "none"
-    assert {g.kv_cache_spec.max_num_blocks_per_req(config, 200000) for g in groups[1:]} == {4}
+    assert {g.max_num_blocks_per_req(config, 200000) for g in groups[1:]} == {4}
 
 
 def test_kimi_k3_mixed_attention_still_requires_same_block_size() -> None:
-    specs = _make_kimi_k3_dspark_kv_cache_specs()
-    assert _get_kimi_k3_dspark_mixed_kv_cache_groups(specs) is not None
+    configs = _make_kimi_k3_dspark_kv_cache_specs()
+    assert _get_kimi_k3_dspark_mixed_kv_cache_groups(configs) is not None
     name = "model.layers.93.self_attn.attn"
-    specs[name] = replace(specs[name], block_size=192)
-    assert _get_kimi_k3_dspark_mixed_kv_cache_groups(specs) is None
+    configs[name] = replace(configs[name], spec=replace(configs[name].spec, block_size=192))
+    assert _get_kimi_k3_dspark_mixed_kv_cache_groups(configs) is None
 
 
 def test_kimi_k3_gqa_mixed_grouping_falls_back_on_unrecognized_layer() -> None:
-    specs = _make_kimi_k3_dspark_kv_cache_specs()
-    specs["unrecognized.layer"] = next(iter(specs.values()))
+    configs = _make_kimi_k3_dspark_kv_cache_specs()
+    configs["unrecognized.layer"] = next(iter(configs.values()))
 
-    assert _get_kimi_k3_dspark_mixed_kv_cache_groups(specs) is None
+    assert _get_kimi_k3_dspark_mixed_kv_cache_groups(configs) is None
 
 
 def test_kimi_k3_dspark_group_count_is_derived_from_layer_ratio() -> None:
@@ -1115,11 +1112,13 @@ def test_kimi_k3_dspark_group_count_is_derived_from_layer_ratio() -> None:
 
 
 def test_kimi_k3_dspark_mixed_grouping_falls_back_on_unaligned_pages() -> None:
-    specs = _make_kimi_k3_dspark_kv_cache_specs()
+    configs = _make_kimi_k3_dspark_kv_cache_specs()
     draft_layer = "model.layers.93.self_attn.attn"
-    specs[draft_layer] = replace(specs[draft_layer], page_size_padded=976896)
+    configs[draft_layer] = replace(
+        configs[draft_layer], spec=replace(configs[draft_layer].spec, page_size_padded=976896)
+    )
 
-    assert _get_kimi_k3_dspark_mixed_kv_cache_groups(specs) is None
+    assert _get_kimi_k3_dspark_mixed_kv_cache_groups(configs) is None
 
 
 def test_deepseek_v4_scheduler_lcm_uses_logical_group_sizes() -> None:
@@ -1145,7 +1144,7 @@ def test_deepseek_v4_main_restores_ascend_shared_tuple_planner(monkeypatch) -> N
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(prefix_cache_retention_interval=None),
         model_config=SimpleNamespace(max_model_len=4096, hf_config=SimpleNamespace(model_type="deepseek_v4")),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         max_in_flight_tokens=1,
         attention_config=SimpleNamespace(hisparse_config=None),
     )
@@ -1332,7 +1331,7 @@ def test_deepseek_v4_admission_matches_generic_divisor_accounting() -> None:
             max_model_len=4096,
             hf_config=SimpleNamespace(model_type="deepseek_v4"),
         ),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         max_in_flight_tokens=1,
         attention_config=SimpleNamespace(hisparse_config=None),
     )
@@ -1693,14 +1692,13 @@ def test_swa_reachable_block_mask_sparse_with_lcm_alignment() -> None:
 
 @pytest.mark.parametrize("dcp", [1, 2, 8])
 def test_native_replicated_draft_owns_separate_group_and_block_span(dcp):
-    specs = _make_kimi_k3_dspark_kv_cache_specs(draft_replication_size=2)
-    assert _get_kimi_k3_dspark_mixed_kv_cache_groups(specs) is None
-    layers = make_layer_cache_configs(specs)
+    layers = _make_kimi_k3_dspark_kv_cache_specs(draft_replication_size=2)
+    assert _get_kimi_k3_dspark_mixed_kv_cache_groups(layers) is None
     groups = planning._get_kv_cache_groups_uniform_page_size(layers)
     assert any(
         not g.dcp_sharded
         and g.manager_cls is FullAttentionManager
-        and all(isinstance(spec, FullAttentionSpec) for spec in g.kv_cache_specs.values())
+        and all(type(spec) is AttentionSpec for spec in g.kv_cache_specs.values())
         for g in groups
     )
     config = _make_vllm_config(enable_prefix_caching=True, dcp=dcp, block_size=384)

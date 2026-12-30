@@ -22,6 +22,7 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get i
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.scheduler import (
     AscendECMooncakeScheduler,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -37,17 +38,14 @@ def encoder_output_spec():
 
 def _scheduler(max_bytes: int = 1024) -> AscendECMooncakeScheduler:
     scheduler = object.__new__(AscendECMooncakeScheduler)
-    scheduler._store_get_enabled = True
-    scheduler._store_get_max_bytes = max_bytes
-    scheduler._store_get_bytes = 0
-    scheduler._store_get_states = {}
-    scheduler._store_get_sizes = {}
-    scheduler._store_get_waiters = {}
-    scheduler._store_get_to_dispatch = {}
-    scheduler._store_get_to_consume = set()
-    scheduler._store_get_to_recompute = set()
-    scheduler._store_get_to_discard = set()
+    scheduler._cross_encoder_cache = True
+    if not vllm_version_is("0.36.0"):
+        scheduler._store_loading = MagicMock()
+    config = SimpleNamespace(ec_connector_extra_config={"ascend_store_get_async_bytes": max_bytes})
+    with patch.object(module.ECMooncakeScheduler, "__init__", return_value=None):
+        scheduler.__init__(SimpleNamespace(ec_transfer_config=config))
     scheduler._is_producer = True
+    scheduler._vllm_config = SimpleNamespace(model_config=SimpleNamespace(multimodal_config=None))
     scheduler._local_cache = set()
     return scheduler
 
@@ -66,6 +64,8 @@ def _request(identifier: str = "image") -> SimpleNamespace:
 
 def test_async_store_get_defers_until_worker_reports_terminal_hit():
     scheduler = _scheduler()
+    if not vllm_version_is("0.36.0"):
+        assert scheduler.get_async_load_scheduler() is None
     request = _request()
     with patch.object(
         module.ECMooncakeScheduler,
@@ -106,11 +106,25 @@ def test_async_store_get_defers_until_worker_reports_terminal_hit():
         assert not scheduler.has_pending_push_work()
 
 
-def test_async_store_get_capacity_overflow_keeps_existing_synchronous_path():
-    scheduler = _scheduler(max_bytes=64)
+@pytest.mark.parametrize(
+    "precomputed",
+    [
+        False,
+        pytest.param(
+            True, marks=pytest.mark.skipif(vllm_version_is("0.36.0"), reason="Requires encoder bypass support")
+        ),
+    ],
+)
+def test_async_store_get_skips_capacity_overflow_and_precomputed_images(precomputed):
+    scheduler = _scheduler(max_bytes=1024 if precomputed else 64)
     request = _request()
+    if precomputed:
+        scheduler._vllm_config.model_config.multimodal_config = SimpleNamespace(get_limit_per_prompt=lambda modality: 0)
     with patch.object(module.ECMooncakeScheduler, "ensure_cache_available", return_value=True):
         assert scheduler.ensure_cache_available(request, 0)
+    if precomputed:
+        # No encoder output width was measured for this modality.
+        scheduler._encoder_output_spec.assert_not_called()
     assert scheduler._store_get_states == {}
     assert scheduler._store_get_to_dispatch == {}
 

@@ -2,7 +2,7 @@ meta:
   supported_variants:
     ascend_910c: [ascend_w8a8]
   hardware:
-    ascend_910c: supported
+    ascend_910c: verified
 variants:
   ascend_w8a8:
     hub: modelscope

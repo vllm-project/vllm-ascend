@@ -10,6 +10,7 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend imp
     AscendDeferredStoreBackend,
     PreparedStorePut,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 def _tensor(storage_ptr: int = 1000, storage_bytes: int = 128) -> MagicMock:
@@ -22,7 +23,7 @@ def _tensor(storage_ptr: int = 1000, storage_bytes: int = 128) -> MagicMock:
     return tensor
 
 
-def _backend(*, max_items: int = 32, max_bytes: int = 2 * 1024**3):
+def _backend(*, max_items: int | None = 32, max_bytes: int = 2 * 1024**3):
     client = MagicMock()
     client.exists.return_value = False
     client.batch_exists.side_effect = lambda keys: [False] * len(keys)
@@ -39,11 +40,16 @@ def _backend(*, max_items: int = 32, max_bytes: int = 2 * 1024**3):
 
 def test_deferred_store_budget_and_exists_rejection_do_not_submit_put():
     backend, client = _backend(max_items=1)
+    if not vllm_version_is("0.36.0"):
+        # Upstream selects the step's keys independently of the deferred PUT claims.
+        backend._step_candidates.clear()
+        backend.prepare_saves({"first": MagicMock(), "second": MagicMock()})
+        assert backend._step_candidates == {"first", "second"}
     backend.save_output("first", _tensor(1000))
     backend.save_output("second", _tensor(2000))
     assert list(backend._pending) == ["first"]
     client.batch_exists.side_effect = lambda keys: [True] * len(keys)
-    ticket = backend.prepare_saves(["first"])["first"]
+    ticket = backend.claim_deferred_saves(["first"])["first"]
     client.batch_exists.assert_not_called()
     backend.submit_prepared_batch([PreparedStorePut(ticket, [10], [128], [ticket.tensor])]).result(timeout=1)
     backend.reap()
@@ -57,7 +63,7 @@ def test_deferred_store_budget_and_exists_rejection_do_not_submit_put():
 
 
 def test_pending_views_charge_storage_until_last_save_is_reaped():
-    backend, client = _backend(max_bytes=128)
+    backend, client = _backend(max_items=32 if vllm_version_is("0.36.0") else None, max_bytes=128)
     first = _tensor(1000)
     second = _tensor(1000)
     second.untyped_storage.return_value = first.untyped_storage()
@@ -67,7 +73,7 @@ def test_pending_views_charge_storage_until_last_save_is_reaped():
     assert len(backend._pending) == 2
 
     for identifier in ("first", "second"):
-        ticket = backend.prepare_saves([identifier]).get(identifier)
+        ticket = backend.claim_deferred_saves([identifier]).get(identifier)
         future = backend.submit_prepared_batch([PreparedStorePut(ticket, [10], [128], [ticket.tensor])])
         future.result(timeout=1)
         backend.reap()
@@ -84,7 +90,7 @@ def test_encoder_batch_uses_one_exists_and_at_most_one_put_call(exists):
     backend.save_output("first", first)
     backend.save_output("second", second)
 
-    prepared = backend.prepare_saves(["first", "second"])
+    prepared = backend.claim_deferred_saves(["first", "second"])
     assert list(prepared) == ["first", "second"]
     client.batch_exists.assert_not_called()
 
@@ -130,7 +136,7 @@ def test_shutdown_drains_unselected_deferred_save_through_original_path():
 def test_prepared_submission_failure_leaves_ticket_abortable(queued):
     backend, client = _backend()
     backend.save_output("first", _tensor())
-    ticket = backend.prepare_saves(["first"]).get("first")
+    ticket = backend.claim_deferred_saves(["first"]).get("first")
     put = PreparedStorePut(ticket, [10], [128], [ticket.tensor])
     orphaned = []
 

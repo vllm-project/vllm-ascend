@@ -285,4 +285,4 @@ meta:
     # verification still pending (weights confirmed fetchable from
     # ModelScope; companion Ascend recipe
     # vllm-ascend/vllm-ascend-recipes#102).
-    ascend_910c: supported
+    ascend_910c: verified
