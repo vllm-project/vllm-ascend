@@ -594,6 +594,18 @@ def test_metaserver_dispatch_is_concurrent_and_snapshots_blocks(scheduler, exter
     assert not scheduler.metaserver_client.get_failed_requests()
 
 
+@pytest.mark.parametrize(
+    "status, marker, not_dispatched",
+    [(410, "not-dispatched", True), (410, None, False), (404, "not-dispatched", False), (410, "unknown", False)],
+)
+def test_metaserver_requires_explicit_no_dispatch_confirmation(metaserver, status, marker, not_dispatched):
+    headers = {"X-Mooncake-Dispatch": marker} if marker else {}
+    client = metaserver(lambda request: httpx.Response(status, headers=headers))
+    client.submit("d-request", "http://proxy/v1/metaserver", {})
+    client.shutdown()
+    assert client.get_failed_requests() == {"d-request": not_dispatched}
+
+
 @pytest.mark.parametrize("failure", ["connect", "response", "read_timeout"])
 def test_metaserver_failure_is_propagated_without_redispatch(scheduler, failure, metaserver):
     calls = []

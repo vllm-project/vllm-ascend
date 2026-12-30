@@ -99,6 +99,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import ExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass
@@ -118,6 +119,9 @@ logger = logging.getLogger(__name__)
 
 # Wire key consumed by the connector's per-prompt metadata selection.
 BATCH_KV_TRANSFER_PARAMS = "batch_kv_transfer_params"
+# Keep only recent child IDs for callbacks racing with cancellation. Eviction
+# falls back to the ordinary unknown-request response and the D receive timeout.
+MAX_UNDISPATCHED_IDS = 16_384
 WORKER_START_TIMEOUT = 30
 WORKER_STOP_TIMEOUT = 10
 WORKER_POLL_INTERVAL = 0.1
@@ -412,7 +416,8 @@ class ProxyState:
         self.req_data_dict = {}
         self.metaserver_expected_ids = {}
         self.metaserver_params = {}
-        self.metaserver_ready_events = {}
+        self.metaserver_waiters: dict[str, asyncio.Future] = {}
+        self.undispatched_ids: OrderedDict[str, None] = OrderedDict()
         self.metaserver_dispatch_tasks = {}
         self.metaserver_lock = asyncio.Lock()
 
@@ -448,19 +453,26 @@ class ProxyState:
             snapshot = copy.deepcopy(req_data)
         request_record = (snapshot, request_length, api, parent_request_id)
         for request_id in request_ids:
+            self.undispatched_ids.pop(request_id, None)
             self.req_data_dict[request_id] = request_record
         self.metaserver_expected_ids[parent_request_id] = tuple(request_ids)
         self.metaserver_params[parent_request_id] = {}
-        self.metaserver_ready_events[parent_request_id] = asyncio.Event()
 
     async def cleanup_request_batch(self, parent_request_id):
         async with self.metaserver_lock:
             request_ids = self.metaserver_expected_ids.pop(parent_request_id, ())
+            # Even a failed or cancelled dispatch may have started remote WRITEs.
+            dispatch = self.metaserver_dispatch_tasks.pop(parent_request_id, None)
             for request_id in request_ids:
                 self.req_data_dict.pop(request_id, None)
+                if dispatch is None:
+                    self.undispatched_ids[request_id] = None
+                    if len(self.undispatched_ids) > MAX_UNDISPATCHED_IDS:
+                        self.undispatched_ids.popitem(last=False)
             self.metaserver_params.pop(parent_request_id, None)
-            self.metaserver_ready_events.pop(parent_request_id, None)
-            self.metaserver_dispatch_tasks.pop(parent_request_id, None)
+            waiter = self.metaserver_waiters.pop(parent_request_id, None)
+            if waiter is not None:
+                waiter.set_result(dispatch)
             self.req_to_prefiller.pop(parent_request_id, None)
 
     def select_prefiller(self, token_count):
@@ -1153,16 +1165,28 @@ async def dispatch_prefill_batch(
         proxy_state.release_prefiller_kv(prefiller_idx, prefiller_score)
 
 
+def _prefill_not_dispatched() -> HTTPException:
+    # Explicit contract with MooncakeMetaserverClient. A generic HTTP error
+    # cannot establish whether P may still be writing into D's blocks.
+    return HTTPException(
+        status_code=httpx.codes.GONE,
+        detail="Request cancelled before prefill dispatch",
+        headers={"X-Mooncake-Dispatch": "not-dispatched"},
+    )
+
+
 @app.post("/v1/metaserver")
 async def metaserver(request: Request):
     kv_transfer_params = await request.json()
     request_id = kv_transfer_params.get("request_id")
-    request_record = proxy_state.req_data_dict.get(request_id)
-    if request_record is None:
-        raise HTTPException(status_code=404, detail=f"Unknown metaserver request_id: {request_id!r}")
-
-    req_data, request_length, api, parent_request_id = request_record
     async with proxy_state.metaserver_lock:
+        request_record = proxy_state.req_data_dict.get(request_id)
+        if request_record is None:
+            if request_id in proxy_state.undispatched_ids:
+                raise _prefill_not_dispatched()
+            raise HTTPException(status_code=404, detail=f"Unknown metaserver request_id: {request_id!r}")
+
+        req_data, request_length, api, parent_request_id = request_record
         params_by_request_id = proxy_state.metaserver_params[parent_request_id]
         params_by_request_id[request_id] = kv_transfer_params
         expected_request_ids = proxy_state.metaserver_expected_ids[parent_request_id]
@@ -1184,13 +1208,21 @@ async def metaserver(request: Request):
                 )
             )
             proxy_state.metaserver_dispatch_tasks[parent_request_id] = dispatch_task
-            proxy_state.metaserver_ready_events[parent_request_id].set()
-        ready_event = proxy_state.metaserver_ready_events[parent_request_id]
+            waiter = proxy_state.metaserver_waiters.pop(parent_request_id, None)
+            if waiter is not None:
+                waiter.set_result(dispatch_task)
+        elif dispatch_task is None:
+            # Hand the task directly to siblings, even if cleanup removes the
+            # batch before they resume. Cancelling one callback must not cancel the others.
+            waiter = proxy_state.metaserver_waiters.get(parent_request_id)
+            if waiter is None:
+                waiter = asyncio.get_running_loop().create_future()
+                proxy_state.metaserver_waiters[parent_request_id] = waiter
 
     if dispatch_task is None:
-        await ready_event.wait()
-        async with proxy_state.metaserver_lock:
-            dispatch_task = proxy_state.metaserver_dispatch_tasks[parent_request_id]
+        dispatch_task = await asyncio.shield(waiter)
+        if dispatch_task is None:
+            raise _prefill_not_dispatched()
 
     try:
         await asyncio.shield(dispatch_task)
