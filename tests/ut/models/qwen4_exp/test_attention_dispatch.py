@@ -446,3 +446,113 @@ def test_union_staging_ring_buffer_cycles_and_grows_on_npu(monkeypatch):
     assert grown.numel() == 64
     assert len(allocations) == 5
     assert allocations[-1] == (64, True)
+
+
+def test_union_staging_ring_buffer_expands_without_resetting_cursor(monkeypatch):
+    orig_empty = torch.empty
+
+    def fake_empty(size, *args, **kwargs):
+        kwargs.pop("pin_memory", False)
+        return orig_empty(size, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", fake_empty)
+    ring = attention_dispatch.UnionStagingRingBuffer(num_slots=4)
+    npu_dev = SimpleNamespace(type="npu")
+
+    # Step 1: 2 union batches occupy slots 0 and 1.
+    ring.ensure_capacity(2)
+    step1_ptrs = [ring.acquire(16, npu_dev).data_ptr() for _ in range(2)]
+    assert ring._cursor == 2
+
+    # Step 2: 2 union batches must continue from slot 2 (not reset to slot 0).
+    ring.ensure_capacity(2)
+    step2_ptrs = [ring.acquire(16, npu_dev).data_ptr() for _ in range(2)]
+    assert set(step1_ptrs).isdisjoint(set(step2_ptrs))
+
+    # Step 3: 6 union batches (>4) dynamically expand the ring with zero intra-step wrap.
+    ring.ensure_capacity(6)
+    assert ring._num_slots == 6
+    assert len(ring._slots) == 6
+    assert len(ring._events) == 6
+    step3_ptrs = [ring.acquire(16, npu_dev).data_ptr() for _ in range(6)]
+    assert len(set(step3_ptrs)) == 6
+
+
+def test_union_staging_ring_buffer_syncs_event_on_reuse_and_skips_during_capture(monkeypatch):
+    orig_empty = torch.empty
+
+    def fake_empty(size, *args, **kwargs):
+        kwargs.pop("pin_memory", False)
+        return orig_empty(size, *args, **kwargs)
+
+    capturing = {"flag": False}
+    events_created: list[object] = []
+
+    class _FakeEvent:
+        def __init__(self) -> None:
+            self.records: list[object] = []
+            self.syncs = 0
+            events_created.append(self)
+
+        def record(self, stream=None) -> None:
+            self.records.append(stream)
+
+        def synchronize(self) -> None:
+            self.syncs += 1
+
+    fake_npu = SimpleNamespace(
+        Event=_FakeEvent,
+        current_stream=lambda: "stream0",
+        is_current_stream_capturing=lambda: capturing["flag"],
+    )
+    monkeypatch.setattr(torch, "empty", fake_empty)
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+
+    ring = attention_dispatch.UnionStagingRingBuffer(num_slots=2)
+    npu_dev = SimpleNamespace(type="npu")
+
+    ring.acquire(16, npu_dev)
+    ring.record(npu_dev)
+    ring.acquire(16, npu_dev)
+    ring.record(npu_dev)
+    assert len(events_created) == 2
+    assert events_created[0].records == ["stream0"]
+    assert events_created[0].syncs == 0
+
+    # Reusing slot 0 must synchronize its recorded event first.
+    ring.acquire(16, npu_dev)
+    assert events_created[0].syncs == 1
+    ring.record(npu_dev)
+    assert len(events_created[0].records) == 2
+
+    # During graph capture, skip both event.synchronize() and event.record().
+    capturing["flag"] = True
+    ring.acquire(16, npu_dev)
+    ring.record(npu_dev)
+    assert events_created[1].syncs == 0
+    assert len(events_created[1].records) == 1
+
+
+def test_prepare_union_batches_ensures_ring_capacity_for_many_batches():
+    # Six prefill requests separated by decode requests yield 6 union batches.
+    phases = [True, False] * 6
+    starts = list(range(len(phases) + 1))
+    plan = attention_dispatch.build_qsa_request_plan(
+        torch.tensor(starts, dtype=torch.int32),
+        len(phases),
+        torch.tensor(phases, dtype=torch.bool),
+    )
+    assert len(plan.union_batches) == 6
+    ring = attention_dispatch.UnionStagingRingBuffer(num_slots=4)
+    seq_lens = torch.full((len(phases),), 64, dtype=torch.int32)
+    table = torch.zeros((len(phases), 4), dtype=torch.int32)
+    prepared = attention_dispatch.prepare_qsa_union_batches(
+        plan,
+        seq_lens,
+        table,
+        candidate_slots=4,
+        seq_lens_cpu=seq_lens,
+        staging_ring=ring,
+    )
+    assert len(prepared.prepared_union_batches) == 6
+    assert ring._num_slots == 6

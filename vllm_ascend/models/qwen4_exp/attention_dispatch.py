@@ -121,23 +121,94 @@ _UNION_STAGING_RING_SLOTS = 4
 
 
 class UnionStagingRingBuffer:
-    """Four-slot pinned host ring buffer for non-blocking QSA Union H2D staging."""
+    """Pinned host ring buffer for non-blocking QSA Union H2D staging."""
 
     def __init__(self, num_slots: int = _UNION_STAGING_RING_SLOTS) -> None:
-        self._num_slots = num_slots
-        self._slots: list[torch.Tensor | None] = [None] * num_slots
+        self._num_slots = max(1, int(num_slots))
+        self._slots: list[torch.Tensor | None] = [None] * self._num_slots
+        self._events: list[Any] = [None] * self._num_slots
+        self._pending: list[bool] = [False] * self._num_slots
         self._cursor = 0
+        self._last_slot: int | None = None
+
+    def ensure_capacity(self, num_batches: int) -> None:
+        """Grow ring capacity to at least num_batches without resetting the cursor.
+
+        Preserving the monotonic cursor across steps avoids immediately
+        overwriting step t's slot 0 during step t+1 while its async H2D DMA
+        may still be in flight.
+        """
+        if num_batches > self._num_slots:
+            extra = num_batches - self._num_slots
+            self._slots.extend([None] * extra)
+            self._events.extend([None] * extra)
+            self._pending.extend([False] * extra)
+            self._num_slots = num_batches
+
+    @staticmethod
+    def _is_stream_capturing(device: torch.device) -> bool:
+        if device.type == "npu" and hasattr(torch, "npu"):
+            fn = getattr(torch.npu, "is_current_stream_capturing", None)
+            return bool(fn()) if fn is not None else False
+        return False
+
+    @staticmethod
+    def _create_event(device: torch.device) -> Any:
+        if device.type == "npu" and hasattr(torch, "npu"):
+            event_cls = getattr(torch.npu, "Event", None)
+            if event_cls is not None:
+                try:
+                    return event_cls()
+                except (RuntimeError, AttributeError):
+                    return None
+        return None
+
+    @staticmethod
+    def _current_stream(device: torch.device) -> Any:
+        if device.type == "npu" and hasattr(torch, "npu"):
+            fn = getattr(torch.npu, "current_stream", None)
+            if fn is not None:
+                try:
+                    return fn()
+                except (RuntimeError, AttributeError):
+                    return None
+        return None
 
     def acquire(self, words: int, device: torch.device) -> torch.Tensor:
         if device.type != "npu":
+            self._last_slot = None
             return torch.empty(words, dtype=torch.int32, device="cpu")
         slot_idx = self._cursor
         self._cursor = (slot_idx + 1) % self._num_slots
+        self._last_slot = slot_idx
+        if not self._is_stream_capturing(device) and self._pending[slot_idx]:
+            event = self._events[slot_idx]
+            if event is not None:
+                event.synchronize()
+            self._pending[slot_idx] = False
         buf = self._slots[slot_idx]
         if buf is None or buf.numel() < words:
             buf = torch.empty(words, dtype=torch.int32, device="cpu", pin_memory=True)
             self._slots[slot_idx] = buf
         return buf[:words]
+
+    def record(self, device: torch.device) -> None:
+        """Record completion of the async H2D copy for the most recently acquired slot."""
+        slot_idx = self._last_slot
+        if slot_idx is None or device.type != "npu" or self._is_stream_capturing(device):
+            return
+        event = self._events[slot_idx]
+        if event is None:
+            event = self._create_event(device)
+            if event is None:
+                return
+            self._events[slot_idx] = event
+        stream = self._current_stream(device)
+        if stream is not None:
+            event.record(stream)
+        else:
+            event.record()
+        self._pending[slot_idx] = True
 
 
 def _union_metadata_tensor(
@@ -161,6 +232,8 @@ def prepare_qsa_union_batches(
 ) -> QSARequestPlan:
     """Materialize request-invariant Union metadata once per model step."""
     prepared: list[QSAUnionPreparedBatch] = []
+    if staging_ring is not None:
+        staging_ring.ensure_capacity(len(request_plan.union_batches))
     is_npu = seq_lens.device.type == "npu"
     for batch in request_plan.union_batches:
         cu_q_cpu = torch.tensor(batch.query_starts, dtype=torch.int64, device="cpu")
@@ -232,6 +305,8 @@ def prepare_qsa_union_batches(
         staging[boundary_words:count_offset].zero_()
         staging[count_offset:cap_start].fill_(candidate_slots)
         packed = staging.to(device=seq_lens.device, non_blocking=is_npu)
+        if staging_ring is not None and is_npu:
+            staging_ring.record(seq_lens.device)
         cu_q = packed[:boundary_words].view(torch.int64)
         sparse_counts = packed[count_offset : count_offset + num_rows].view(1, num_rows)
         metadata = None
