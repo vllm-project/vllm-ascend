@@ -5,7 +5,7 @@
 
 import builtins
 import unittest
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from itertools import accumulate, product
 from types import SimpleNamespace
@@ -435,6 +435,8 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
                 local[: len(rows)] = ids[rows // 128] * 128 + rows % 128
 
     def _gather(self, send, group, output=None):
+        if getattr(group, "fp8_cache", False):
+            self.assertEqual(send.dtype, torch.uint8, "HCCL must receive FP8 storage as bytes")
         # Single-rank lifecycle tests use identical peers. Receivers see no payload until Work.wait().
         kind = "full" if output is None else "selected"
         self.trace.append(kind)
@@ -476,7 +478,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
 
         def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
             modules = ("sfa_dcp_on_demand", "sfa_on_demand", "sfa_dcp_mark", "sfa_dcp_payload")
-            if name.endswith(modules) or any(module in (fromlist or ()) for module in modules):
+            if cold and (name.endswith(modules) or any(module in (fromlist or ()) for module in modules)):
                 raise AssertionError("disabled DCP must not import on-demand support")
             return original_import(name, globals, locals, fromlist, level)
 
@@ -499,7 +501,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
             cold = not getattr(options, "sfa_dcp_on_demand_kv", False)
             with (
                 self.subTest(cache_dtype=cache_dtype, dtype=dtype, explicit=options is not default),
-                patch.object(builtins, "__import__", guarded_import) if cold else nullcontext(),
+                patch.object(builtins, "__import__", guarded_import),
                 patch.multiple(
                     demand,
                     _bind_index_groups=unexpected,
@@ -527,6 +529,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
                 owner._update_indexcache_topk_indices(published, meta)
                 widths = (8, 4) if cold else (follower.sfa_qsfa_packed_kv_head_dim,)
                 cache = _cache(dtype, widths)
+                follower.dcp_group.fp8_cache = cache_dtype == "fp8"
                 expected = cache
                 if dtype == torch.int8:
                     # exec_kv returns RoPE first. The wire must contain this step's NoPE, RoPE and scale bytes.
@@ -919,6 +922,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
                 elif reason == "packed_layer":
                     impl.enable_sparse_sfa_c8 = True
                     # E5M2 exercises raw byte transport only. Native fp8 selects E4M3FN.
+                    impl.dcp_group.fp8_cache = True
                     cache = _cache(torch.float8_e5m2, (656,))
                 mode = CUDAGraphMode.FULL if reason == "full" else CUDAGraphMode.NONE
                 with _context({owner.layer_name: meta, impl.layer_name: meta}, mode):
