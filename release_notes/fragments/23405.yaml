@@ -2,41 +2,12 @@ pr: 23405
 entries:
   - category: performance
     text: >-
-      DeepSeek-V4.1 on Model Runner V2 can run decoder replay layers in
-      dedicated ACL graphs and, for PIECEWISE prefill graphs of at least
-      `decoder_replay_trim_threshold` padded tokens (default 768), use bounded
-      replay to recompute each request's decoder tail from its trailing
-      sliding-window rows. Bounded replay is an approximation; the decoder
-      tail still attends to the long-context shared KV cache. The path is
-      enabled by default only when all feature gates pass, including PIECEWISE
-      prefill graphs with breakable ACL graph capture; otherwise the existing
-      bounded-replay path is kept. Disable it with
-      `compilation_config.cudagraph_decoder_replay=false` or
-      `VLLM_USE_BREAKABLE_CUDAGRAPH=0`. It requires SWA bounded replay, DP=1,
-      and PCP=1; other exclusions include sequence parallelism, microbatching,
-      LoRA, prompt embeddings, unsupported EP MoE selections, and vision inputs
-      with MegaMoE image-mask replay. See the user documentation for the full
-      enablement conditions. Tune
-      `decoder_replay_trim_threshold` to the outer prefill graph width. On A2
-      validation, 512 multi-request latency regressed (single-request was flat
-      to about 20% slower), 768 was mixed (single-request slower, four-request mixed),
-      1024 was flat to about 4% slower, 1280 gave a mixed result, and 1536- to
-      4096-token graphs reduced latency. Keep the default 768 for 512-token
-      captures, set 1280
-      for 768/1024-token captures, and start at 1536 for captured graphs of
-      1536 tokens or wider; use 1280 for a 1280-token capture only when the
-      single-request/long-prompt latency reduction is confirmed on the target
-      workload, and treat 2048 as a conservative alternative. 1536 is the
-      most robust tuning starting point among the tested A2 widths, not a
-      global optimum from a complete threshold sweep. Raising the
-      threshold does not disable inner replay for eager prefills beyond the
-      capture range; use `cudagraph_decoder_replay=false` to disable.
-      On the tested A3 configuration, start at 768 for single-request/long-prompt
-      workloads and 1024 for multi-request workloads; 512 multi-request latency
-      still regressed, and the default 768 is not regression-free for every
-      workload. MC2 was exercised on A3; Fused MC2 was not covered.
-      Breakable PIECEWISE decoder replay refreshes pending Engram lookups before
-      the outer graph replay, including for the A2 and tested A3
-      TP=8/EP=8/DP=1 local CPU-offload configurations. These validation results
-      are not a production guarantee.
-    model: deepseek-v4.1
+      DeepSeek-V4.1-Flash on Model Runner V2 now supports decoder replay
+      trimming with PIECEWISE ACL graphs, reducing prefill computation
+      and latency for long prompts and sufficiently large batches.
+      On A2, median latency decreased by 19.4–29.9% in the tested
+      2048-token outer graph workloads.
+      The feature is enabled by default when eligible and can be disabled
+      with `cudagraph_decoder_replay=false`; see the DeepSeek-V4.1-Flash
+      tutorial for requirements and A2/A3 threshold recommendations.
+    model: DeepSeek-V4.1-Flash

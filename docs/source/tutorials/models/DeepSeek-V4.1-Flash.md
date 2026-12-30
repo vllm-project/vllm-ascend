@@ -451,148 +451,48 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
 #### Decoder Replay Trimming
 
-DeepSeek-V4.1's decoder tail still attends to the long-context shared KV cache.
-Bounded replay is an approximation: the decoder replay path recomputes the tail
-from each request's trailing sliding-window rows instead of recomputing every
-prompt row. With PIECEWISE ACL Graphs and breakable ACL Graph capture, this
-path trims the replay workload to those rows and runs it in dedicated inner
-ACL Graphs, reducing tail-layer compute. When prefill runs eagerly, for
-example when its token count exceeds the outer capture range, the inner graph
-can also reduce per-layer host launch overhead. It is enabled by default for
-this model when Prefill uses PIECEWISE ACL Graphs, SWA bounded replay
-(`--swa-bounded-replay`), and breakable capture (the default), provided the
-enablement checks below are satisfied; disable it with
-`cudagraph_decoder_replay=false` or `VLLM_USE_BREAKABLE_CUDAGRAPH=0`.
-Prefill examples that pass `--no-swa-bounded-replay` do not enable this path.
+Decoder replay trimming extends SWA bounded replay to PIECEWISE ACL graphs to reduce prefill computation. Bounded replay is approximate and retains access to the long-context shared KV cache. Dedicated inner graphs also reduce host launch overhead for eager prefill beyond the capture range.
 
-**Enablement checks.** The replay trim gate enables PIECEWISE trimming and
-dedicated replay graphs only when all of these conditions hold; otherwise the
-existing eager bounded replay path is kept:
+**Requirements and limitations**
 
-- Model Runner V2 and a DeepSeek-V4.1 model declaring
-  `requires_raw_input_tokens=True`.
-- A graph mode with PIECEWISE prefill graphs (`PIECEWISE` or
-  `FULL_AND_PIECEWISE`) and breakable ACL Graph capture enabled. Prefill using
-  `--enforce-eager` or `FULL_DECODE_ONLY` does not enable this path;
-  `VLLM_USE_BREAKABLE_CUDAGRAPH=0` or `cudagraph_decoder_replay=false` also
-  disables it.
-- `--swa-bounded-replay`, `DP=1`, `PCP=1`, and no sequence parallelism,
-  microbatching, LoRA, or prompt embeddings. Vision + MegaMoE configurations
-  that pass an extra image token mask to the replay layers are excluded.
-  Speculative decoding, if enabled, must use DSpark with a draft sliding window
-  no wider than the target's; no Engram layer may follow the last KV source.
-- `decoder_replay_trim_threshold` must exceed the sliding window (128) and is
-  `768` by default; setting it to `None` disables the path. If the widest
-  captured prefill graph is below the threshold and `max_num_batched_tokens`
-  does not exceed the prefill capture range, inner replay graph capture is
-  skipped because no captured graph can reach the break. Explicit replay
-  buckets must be positive, at most `max_num_batched_tokens`, and multiples of
-  TP when shared-expert DP or sequence-parallel MoE is enabled. The upstream
-  Graph Manager additionally filters out buckets above
-  `max_num_seqs * max_model_len`; only the remaining buckets are captured and
-  used for static buffers and runtime bucket selection.
-- With expert parallelism (`enable_expert_parallel=True`),
-  `select_moe_comm_method(captured_width, config)` must not return `None` or
-  `ALLTOALL`; MC2, Fused MC2, and AllGather remain eligible. Here
-  `captured_width` is the larger of the maximum prefill capture size and the
-  maximum replay bucket, not the global capture maximum. The result depends on
-  the model, EP group size, and hardware policy; on the 8-card A2 node, EP=8
-  selects AllGather, while the tested A3 TP=8/EP=8 configuration selects MC2
-  for the validated capture and bucket widths. A3 validation exercised MC2 but
-  did not cover Fused MC2.
+Enabled by default when the following conditions are met:
 
-When Engram is present, breakable PIECEWISE replay refreshes pending Engram
-lookups before the outer graph replay, so the lookup producer does not need to
-be capturable. The A2 (8 x 910B3) and the tested A3 TP=8/EP=8/DP=1 local
-`engram_config={"cpu_offload": true}` configurations use this path.
+- Model Runner V2, `PIECEWISE` or `FULL_AND_PIECEWISE`, breakable ACL Graph capture, and `--swa-bounded-replay`.
+- `DP=1`, `PCP=1`, and raw input tokens. Sequence parallelism, microbatching, LoRA, prompt embeddings, and Vision + MegaMoE with extra image masks are excluded.
+- Speculative decoding, if enabled, must use DSpark with a draft sliding window no wider than the target's. No Engram layer may follow the last KV source.
+- EP must select MC2, Fused MC2, or AllGather at the larger of the maximum prefill capture width and maximum replay bucket.
 
-Existing DCP bounded replay remains on its eager-only path (`TP=1`, `PP=1`,
-`PCP=DCP`, a pooled P-to-D producer, and `enforce_eager`); PIECEWISE trimming
-and dedicated replay graphs are excluded for `PCP>1`.
+Disable graph-based replay with `cudagraph_decoder_replay=false`. Existing bounded replay behavior is unchanged. Examples using `--no-swa-bounded-replay` do not enable this optimization.
 
-The path is intended for single-node colocated deployments with `DP=1`,
-`PCP=1`, Model Runner V2, SWA bounded replay (`--swa-bounded-replay`), and
-PIECEWISE Prefill Graphs with breakable capture. PD deployments, multi-node
-layouts, A5/950DT&950PR, and A3 layouts other than the tested single-node
-TP=8/EP=8/DP=1/PP=1/PCP=1 configuration (eight Ascend910_9392 logical devices,
-one chip per physical card) are not currently validated; Fused MC2 was not
-covered. Configurations with `DP>1` or `PCP>1`, and Prefill using
-`--enforce-eager` or `FULL_DECODE_ONLY`, are currently excluded by the feature
-gates.
+**Recommended settings**
 
-The optimization targets prefill-heavy workloads whose captured PIECEWISE
-prefill graphs are wide enough for the saved tail work to exceed the cost of
-the graph break and the inner replay graph. Short prompts or small prefill
-batches can regress. In the A2 validation, breaking 512-token graphs regressed
-multi-request latency by about 12% (2×256; 4×128 about 15% slower; single-request
-was flat in the 3-repeat run and about 20% slower in the 7-repeat run); 768
-single-request was about 7-8% slower with mixed four-request changes; and 1024
-was flat to about 4% slower. On A3, 512 multi-request still regressed, 768
-single-request improved while four-request was near-neutral within overlapping
-ranges, and 1024 and wider improved. The recommendations below combine A2 and
-A3 results. They are tuning guidance for the target deployment, not a
-production guarantee; validate them on the target workload before relying on
-graph trimming.
+`decoder_replay_trim_threshold` defaults to `768` and must exceed the sliding window (`128`). Outer PIECEWISE graphs break at or above this padded token width, not individual prompt length. Raising the threshold does not disable eager-prefill inner graphs.
 
-`decoder_replay_trim_threshold` defaults to `768` (the upstream default). It is
-compared with the padded token width of a captured outer PIECEWISE prefill
-graph (`batch_descriptor.num_tokens`), not with a request's prompt length or the
-number of rows kept after trimming. A prefill step wider than the outer capture
-range can run eagerly and still replay captured inner graphs; raising the
-threshold does not disable those inner graphs, so use
-`cudagraph_decoder_replay=false` to turn the optimization off. `160` is not a
-recommended production value: it was used only as an aggressive test setting
-that still trims 512- and 1024-token graphs. On the tested A2 and A3
-configurations:
-
-| Hardware | Maximum outer prefill graph width | Recommended threshold | Measurement evidence |
-| --- | --- | --- | --- |
-| A2 | 512 | Keep the default `768` | A2: a 512-token graph breaks at `160`; multi-request cases measured about 12% slower (2×256; 4×128 about 15% slower) and single-request cases varied from flat to about 20% slower. `768` keeps it whole. |
-| A2 | 768 or 1024 | Set to `1280` | A2: breaking a 768-token graph measured about 6-10% slower in single-request cases, with mixed small changes in four-request cases; a 1024-token graph measured flat to about 4% slower. `1280` keeps both whole. |
-| A2 | 1280 | Set to `1280` only when the deployment is single-request/long-prompt heavy; otherwise start at `1536` | A2: breaking 1280-token graphs reduced single-request latency by about 5-17%, but four-request latency by only about 2-9% with overlapping repeat ranges. The median latency reduction is real but not uniformly robust. |
-| A2 | 1536 | Set to `1536` | A2: breaking a 1536-token graph reduced median latency by about 14-24% in both single- and four-request cases. This is the most robust tuning starting point in the tested A2 768-1536 range, not a globally optimal value from a complete threshold sweep. |
-| A2 | 1792 or 2048 | Set to `1536` | A2: breaking 1792- and 2048-token graphs reduced median latency by about 17-30%. `1536` also preserves the measured 2048-token latency reduction on the default power-of-two capture list. |
-| A2 | 3072 or 4096 | Start with `1536`, then tune on target hardware | A2: breaking 3072- and 4096-token graphs reduced median latency by about 28-40%. No threshold sweep above 2048 was run, so this is an initial value, not a proven optimum. |
-| A3 | 512 | Keep the default `768` | A3: 512 multi-request still regressed (2×256 about 4% slower; 4×128 about 13% slower). `768` keeps it whole. |
-| A3 | 768 or wider | Start at `768` for single-request/long-prompt-heavy workloads; start at `1024` for multi-request-heavy workloads | A3: 768 single-request improved by about 15% while multi-request was about 2.5% slower with overlapping ranges; 1024 and wider improved. The default `768` is not regression-free for every workload. For a maximum outer width of 768, `1024` leaves that graph whole and is an intentional conservative choice for multi-request workloads. |
-| A5 | — | Measure on target hardware | No A5 validation data. |
-
-A3 measurements used `HCCL_BUFFSIZE=4096` for the tested configuration; this is
-specific to that test setup, not a general A3 requirement. A3 also used a
-different W4A8 checkpoint revision from A2, so compare within each validation
-dataset rather than treating absolute values as hardware-only differences. The
-A3 recommendations apply only to the tested deployment, not all A3
-configurations.
-
-Add the threshold to the existing `--compilation-config` JSON, for example:
+Merge the following setting into the existing `--compilation-config`:
 
 ```shell
 --compilation-config '{"decoder_replay_trim_threshold":2048}'
 ```
 
-For workloads dominated by short prompts or small prefill batches, raise the
-threshold above the largest captured graph width. On A2, `1536` is the recommended
-starting point for captured graphs 1536 tokens and wider: it avoids breaking
-the 768- and 1024-token graphs where the A2 measurements showed regressions,
-leaves the mixed 1280-token width whole unless its single-request/long-prompt
-latency reduction has been confirmed on the target workload, and captures the
-measured 1536-token latency reduction. `2048` is a more conservative alternative
-that also preserves the measured 2048-token latency reduction but forgoes the
-measured 1536-token latency reduction if that capture size is configured.
-Whether a larger threshold is better on an even wider capture needs
-target-hardware tuning. On A3, start at `768` for single-request/long-prompt-
-heavy workloads and `1024` for multi-request-heavy workloads; the default
-remains `768`, but it is not regression-free for every workload. `1024` is a
-more robust starting point for the tested single- and multi-request shapes, not
-a no-regression guarantee for all workloads. These recommendations are tuning
-starting points, not a global optimum from a complete threshold sweep.
+| Hardware | Maximum outer graph width | Recommended threshold |
+| --- | --- | --- |
+| A2 | 512 | 768 |
+| A2 | 768–1024 | 1280 |
+| A2 | 1280 | 1280 for single-request/long-prompt workloads; otherwise 1536 |
+| A2 | 1536–4096 | Start at 1536 |
+| A3 | 512 | 768 |
+| A3 | 768 and above | 768 for single-request/long-prompt workloads; 1024 for multi-request workloads |
+| A5 | — | Tune on target hardware |
 
-Batches that cannot be trimmed (for example `prompt_logprobs` requests that keep
-every row) still break out of the graph when above the threshold, but can fall
-back to an eager tail if wider than the largest replay bucket. They do not get
-the inner-graph latency reduction and may be slower than leaving the graph
-whole; raise the threshold above such batches' graph widths when they dominate
-the workload.
+On A2, `2048` is a conservative alternative. These are tuning starting points, not regression-free guarantees. Long prompts and batches with substantial tail-work savings benefit most; small graphs and untrimmable batches (e.g. `prompt_logprobs`) may regress.
+
+**Advanced settings**
+
+Replay buckets are generated automatically. Explicit `decoder_replay_cudagraph_capture_sizes` must be positive, not exceed `max_num_batched_tokens`, and be TP multiples under shared-expert DP or sequence-parallel MoE. Buckets above `max_num_seqs * max_model_len` are not captured. Replay falls back to eager when no suitable bucket fits.
+
+**Validation scope**
+
+Validated on single-node A2/A3 with TP8/EP8/DP1/PP1/PCP1 (A2: AllGather; A3: MC2). PD disaggregation, multi-node, PP>1, A5, Fused MC2, and other A3 layouts remain unvalidated.
 
 ### 5.3 1P1D PD Disaggregated Deployment {: #53-1p1d-pd-disaggregated-deployment }
 
