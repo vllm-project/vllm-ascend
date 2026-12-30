@@ -15,6 +15,55 @@ ROOT = Path(__file__).resolve().parents[3]
 LAYER_NORM = ROOT / "vllm_ascend" / "ops" / "triton" / "layernorm_gated.py"
 
 
+TOLERANCES = {
+    torch.float16: (2**-9, 2**-9, 0.1),
+    torch.bfloat16: (2**-6, 2**-6, 1.0),
+    torch.float32: (2**-10, 2**-16, 0.01),
+}
+
+
+def assert_reference_accuracy(actual, expected):
+    """Apply both contribution-guide bounds using the output tensor's dtype."""
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    rtol, atol, max_error = TOLERANCES[actual.dtype]
+    actual = actual.cpu().float()
+    expected = expected.cpu().float()
+    assert torch.isfinite(actual).all(), "Non-finite actual output"
+    assert torch.isfinite(expected).all(), "Non-finite reference output"
+    error = (actual - expected).abs()
+    within_tolerance = error <= atol + rtol * expected.abs()
+    assert within_tolerance.sum().item() >= 0.99 * error.numel()
+    assert error.max().item() <= max_error
+
+
+class ReferenceAccuracyTests(unittest.TestCase):
+    def test_reference_accuracy_bounds(self):
+        for dtype, (_, atol, max_error) in TOLERANCES.items():
+            expected = torch.zeros(100, dtype=dtype)
+            actual = expected.clone()
+            actual[-1] = 2 * atol
+            assert_reference_accuracy(actual, expected)  # Exactly 99% within tolerance.
+            actual[-2] = 2 * atol
+            with self.assertRaises(AssertionError):
+                assert_reference_accuracy(actual, expected)
+            actual[-2] = 0
+            actual[-1] = 2 * max_error
+            with self.assertRaises(AssertionError):
+                assert_reference_accuracy(actual, expected)
+            for value in (float("nan"), float("inf")):
+                actual[-1] = value
+                with self.assertRaises(AssertionError):
+                    assert_reference_accuracy(actual, expected)
+                with self.assertRaises(AssertionError):
+                    assert_reference_accuracy(expected, actual)
+
+        # The same error passes for fp16 output but fails for fp32 statistics.
+        assert_reference_accuracy(torch.tensor([0.001], dtype=torch.float16), torch.zeros(1, dtype=torch.float16))
+        with self.assertRaises(AssertionError):
+            assert_reference_accuracy(torch.tensor([0.001], dtype=torch.float32), torch.zeros(1, dtype=torch.float32))
+
+
 class SelectorTests(unittest.TestCase):
     mod: ClassVar[Any]
 
