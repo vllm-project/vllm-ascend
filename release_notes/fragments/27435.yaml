@@ -1,0 +1,9 @@
+pr: 27435
+entries:
+  - category: performance
+    hardware: [A2, A3]
+    text: >-
+      Improved small-batch decode throughput and token latency for W4A8 MoE
+      models on Ascend A2 and A3 by reducing per-step barrier synchronization
+      and cache-invalidation overhead in the fused grouped matmul SwiGLU quant
+      kernel. No configuration change is required.

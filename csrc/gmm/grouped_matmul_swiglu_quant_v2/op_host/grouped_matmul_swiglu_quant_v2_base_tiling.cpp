@@ -350,8 +350,12 @@ ge::graphStatus GroupedMatmulSwigluQuantV2BaseTiling::DoOpTiling()
     }
 
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context_->GetPlatformInfo());
-    const int64_t baseM = useA8W4PreNz_ ? A8W4_PRE_NZ_BASEM : A8W4_BASEM;
-    const int64_t baseN = useA8W4PreNz_ ? A8W4_PRE_NZ_BASEN : A8W4_BASEN;
+    const int64_t defaultBaseM = useA8W4PreNz_ ? A8W4_PRE_NZ_BASEM : A8W4_BASEM;
+    const int64_t defaultBaseN = useA8W4PreNz_ ? A8W4_PRE_NZ_BASEN : A8W4_BASEN;
+    const bool smallMA8W4 = isA8W4MSD_ && isNz_ && quantGroupNum_ == 1 && m_ > 0 && m_ <= 64;
+    const int64_t baseM = smallMA8W4 ? 32 : defaultBaseM;
+    const int64_t baseN =
+        (!useA8W4PreNz_ && smallMA8W4 && m_ <= 16 && n_ >= 256 && n_ % 128 == 0) ? 128 : defaultBaseN;
     MatmulApiTiling tiling(ascendcPlatform);
     tiling.SetAType(TPosition::GM, useA8W4PreNz_ ? CubeFormat::NZ : CubeFormat::ND, matmul_tiling::DataType::DT_INT4);
     tiling.SetBType(TPosition::GM, CubeFormat::NZ, matmul_tiling::DataType::DT_INT4);
@@ -429,6 +433,10 @@ ge::graphStatus GroupedMatmulSwigluQuantV2BaseTiling::DoOpTiling()
     isSplitWorkSpace_ = m_ > mLimit_ * DOUBLE_WORKSPACE_SPLIT;
     SetTilingKeyAndScheMode();
     FillTilingData();
+    if (smallMA8W4) {
+        tilingData_.gmmSwigluQuantV2BaseParams.set_baseM(baseM);
+        tilingData_.gmmSwigluQuantV2BaseParams.set_baseN(baseN);
+    }
     PrintTilingData();
     OP_LOGD(context_->GetNodeName(), "End Run GMM Swiglu Tiling.");
     return ge::GRAPH_SUCCESS;
