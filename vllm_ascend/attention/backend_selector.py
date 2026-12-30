@@ -222,7 +222,7 @@ def _resolve_tree_fa3_backend(backend: str, selector) -> str:
     return "vllm_ascend.attention.tree_attention.fa3_tree.AscendTreeDraftFA3AttentionBackend"
 
 
-def supports_fa3_device_lengths(config: VllmConfig, model_tag: str | None, *, use_pcp: bool = False) -> bool:
+def supports_fa3_device_lengths(config: VllmConfig, model_tag: str | None) -> bool:
     """Keep the existing model-level FA3 policy separate from draft kernel eligibility."""
     spec = config.speculative_config
     if config.model_config is None or getattr(spec, "enable_adaptive_verification", False):
@@ -246,7 +246,7 @@ def supports_fa3_device_lengths(config: VllmConfig, model_tag: str | None, *, us
         if get_ascend_device_type() is AscendDeviceType.A3:
             return True
 
-    local_dflash = spec.method == "dflash" and not use_pcp and _is_supported_flash_attn_draft(spec, model_tag)
+    local_dflash = spec.method == "dflash" and _is_supported_flash_attn_draft(spec, model_tag)
     if not (local_dflash or _uses_minimax_fa3(config) or _uses_qwen_fa3(config, model_tag)):
         return False
 
@@ -308,7 +308,7 @@ def _select_flash_attn_backend(backend_key, selector) -> str | None:
 
     if not fa3:
         return None
-    if not draft and not supports_fa3_device_lengths(config, model_tag, use_pcp=getattr(selector, "use_pcp", False)):
+    if not draft and not supports_fa3_device_lengths(config, model_tag):
         return None
     if _validate_fa3_common_constraints(selector):
         return "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"

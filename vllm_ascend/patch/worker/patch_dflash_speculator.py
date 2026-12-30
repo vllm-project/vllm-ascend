@@ -94,7 +94,6 @@ def _cached_get_attn_backend(backend, attn_selector_config, *args, **kwargs):
             and is_flash_attn_draft(spec, backends.model_tag)
             and not attn_selector_config.use_mla
             and not attn_selector_config.use_sparse
-            and not getattr(attn_selector_config, "use_compress", False)
         ):
             return _original_cached_get_attn_backend.__wrapped__(backend, attn_selector_config, *args, **kwargs)
     return _original_cached_get_attn_backend(backend, attn_selector_config, *args, **kwargs)
