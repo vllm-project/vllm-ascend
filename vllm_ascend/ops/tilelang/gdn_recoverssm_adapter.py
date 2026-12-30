@@ -13,6 +13,8 @@ from vllm.logger import logger
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
+from vllm_ascend.ops.gdn_ascendc.commit import try_commit
+from vllm_ascend.ops.gdn_ascendc.verify import try_verify
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_commit import gdn_recoverssm_commit as _triton_commit
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify as _triton_verify
@@ -230,6 +232,28 @@ def gdn_recoverssm_verify(
         if out is None and kernels is not None:
             # Match the zero padding of a newly allocated Chunked output.
             out = torch.zeros_like(v, memory_format=torch.contiguous_format)
+    if kernels is None and spec_query_len == 6:
+        native_output = try_verify(
+            A_log,
+            a,
+            b,
+            dt_bias,
+            q,
+            k,
+            v,
+            checkpoint_state=checkpoint_state,
+            replay_cache=replay_cache,
+            query_start_loc=query_start_loc,
+            state_indices=state_indices,
+            spec_query_len=spec_query_len,
+            scale=scale,
+            softplus_beta=softplus_beta,
+            softplus_threshold=softplus_threshold,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            out=out,
+        )
+        if native_output is not None:
+            return native_output
     return verify(
         A_log,
         a,
@@ -345,6 +369,11 @@ def gdn_recoverssm_commit(
             null_block_id=NULL_BLOCK_ID,
         )
     # 3. Compose accepted records backwards, then merge the checkpoint.
+    # Without alignment the commit plan maps each row back to its source page.
+    if not align_mode and context.spec_query_len == 6:
+        rows = state_indices.shape[0]
+        if try_commit(context.layer_caches, plan.final_state_indices[:rows], plan.commit_lens[:rows]):
+            return
     _triton_commit(
         reference.checkpoint,
         reference.replay,

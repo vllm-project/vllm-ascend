@@ -1,0 +1,5 @@
+pr: 29087
+entries:
+  - category: feature
+    text: >-
+      Ascend 950 users can build optional Ascend C Verify and Commit kernels for GDN RecoverSSM with six-token windows and BF16 checkpoints by running bash vllm_ascend/ops/gdn_ascendc/build.sh from an editable checkout.
