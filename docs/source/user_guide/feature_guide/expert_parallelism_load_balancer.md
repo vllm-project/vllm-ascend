@@ -443,17 +443,17 @@ guidelines:
   `load_window_bins` gives every bin the exact same number of steps (equal
   sample weight), avoiding uneven bin weights and boundary-rounding bias in
   STAIR's risk estimation.
-- **Keep `step_interval >= window_size + 2 * num_moe_layers`**: asynchronous
+- **Keep `step_interval > window_size + 2 * num_moe_layers`**: asynchronous
   EPLB commits at most one rearranged MoE layer per forward step, and
   committing a new placement invalidates load samples recorded under the
-  previous mapping. Reserving at least `2 * num_moe_layers` steps above
+  previous mapping. Reserving more than `2 * num_moe_layers` steps above
   `window_size` covers per-layer weight transfer, per-step layer commits, and
   scheduling jitter across all MoE layers, ensuring the previous rearrangement
   cycle completes and a full, clean `window_size` of post-rearrangement samples
   is collected before the next rearrangement triggers.
 - **Prefill (P) nodes in PD-disaggregated deployments**: set `window_size` to
   `128–320` (`2×–5×` the default `64` bins) and `step_interval` to `256–640`
-  (still keeping `step_interval >= window_size + 2 * num_moe_layers` for deeper
+  (still keeping `step_interval > window_size + 2 * num_moe_layers` for deeper
   models). Each prefill step takes much longer than a decode step and processes
   large uncached token batches across mostly fresh requests (low step-to-step
   autocorrelation), so expert-load statistics converge in fewer steps; keeping
