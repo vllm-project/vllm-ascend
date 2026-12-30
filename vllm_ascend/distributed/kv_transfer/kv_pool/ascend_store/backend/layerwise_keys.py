@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from copy import copy
 from dataclasses import dataclass, field
 
@@ -76,6 +76,56 @@ def with_mtp_layer_order_namespace(vllm_config: VllmConfig, namespace: str) -> s
         return namespace
     version = "glm-loop-mtp-layer-order-v3"
     return f"{namespace}:{version}" if namespace else version
+
+
+def with_mla_cache_layout_namespace(kv_cache_config: KVCacheConfig, namespace: str) -> str:
+    """Isolate token-interleaved MLA pages from equal-size component-major entries."""
+    groups = getattr(kv_cache_config, "global_kv_cache_groups", None) or getattr(kv_cache_config, "kv_cache_groups", ())
+    entries: list[str] = []
+    for group_id, group in enumerate(groups):
+        specs_map = getattr(group, "kv_cache_specs", None)
+        if isinstance(specs_map, Mapping):
+            layer_items = list(specs_map.items())
+        else:
+            single = getattr(group, "kv_cache_spec", None)
+            if single is None:
+                layer_items = []
+            else:
+                layer_names = getattr(group, "layer_names", None) or ("",)
+                layer_items = [(name, single) for name in layer_names]
+        ti_tokens: list[tuple[str, str]] = []
+        all_tokens: list[tuple[str, str]] = []
+        for layer_name, spec in layer_items:
+            layout = getattr(spec, "mla_cache_layout", None)
+            dtype_name = str(getattr(spec, "dtype", "")).removeprefix("torch.")
+            block_size = getattr(spec, "block_size", None)
+            if layout == "token_interleaved":
+                kv_lora_rank = getattr(spec, "kv_lora_rank", None)
+                qk_rope_head_dim = getattr(spec, "qk_rope_head_dim", None)
+                if kv_lora_rank is None or qk_rope_head_dim is None:
+                    raise ValueError(
+                        "Token-interleaved MLA layerwise keys require kv_lora_rank and qk_rope_head_dim on the spec."
+                    )
+                token = f"b{block_size}-{dtype_name}-{kv_lora_rank}x{qk_rope_head_dim}"
+                ti_tokens.append((layer_name, token))
+                all_tokens.append((layer_name, f"ti:{token}"))
+            else:
+                all_tokens.append((layer_name, f"{layout or 'default'}:b{block_size}-{dtype_name}"))
+        if not ti_tokens:
+            continue
+        distinct_ti = {token for _, token in ti_tokens}
+        if len(ti_tokens) == len(all_tokens) and len(distinct_ti) == 1:
+            entries.append(f"g{group_id}-n{len(ti_tokens)}-{next(iter(distinct_ti))}")
+        else:
+            digest = hashlib.sha256(json.dumps([[name, token] for name, token in all_tokens]).encode()).hexdigest()[:12]
+            entries.append(f"g{group_id}-mix-{digest}")
+    if not entries:
+        return namespace
+    joined = "_".join(entries)
+    tag = (
+        f"mla-ti-{joined}-v1" if len(joined) <= 64 else f"mla-ti-v1-{hashlib.sha256(joined.encode()).hexdigest()[:16]}"
+    )
+    return f"{namespace}:{tag}" if namespace else tag
 
 
 @dataclass(frozen=True)

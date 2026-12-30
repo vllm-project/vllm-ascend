@@ -26,6 +26,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
     LayerwiseKeyBuilder,
     layerwise_cp_layout_digest,
+    with_mla_cache_layout_namespace,
     with_mtp_layer_order_namespace,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
@@ -394,6 +395,7 @@ class MemcacheBackend(Backend):
             else ""
         )
         namespace = with_mtp_layer_order_namespace(vllm_config, namespace)
+        namespace = with_mla_cache_layout_namespace(kv_cache_config, namespace)
 
         def make_key(group: int, block_hash: str, head: int, stage: int) -> str:
             return make_full_key(model_name, group, block_hash, head, num_groups, stage, pp_size)
