@@ -60,6 +60,7 @@ from vllm_ascend.models.config import (
     _get_deepseek_v4_variant,
     apply_model_overrides,
     prepare_model_prerequisites,
+    register_model_configs,
     validate_model_constraints,
 )
 
@@ -136,6 +137,11 @@ class NPUPlatform(Platform):
         "modelopt_mxfp8",
         "mxfp8",
     ]
+
+    @classmethod
+    def supports_non_gated_moe(cls) -> bool:
+        # AscendRoutedExperts validates each activation against the selected quantization scheme.
+        return True
 
     @classmethod
     def supports_eplb(cls) -> bool:
@@ -431,6 +437,7 @@ class NPUPlatform(Platform):
         from vllm_ascend.utils import adapt_patch
 
         adapt_patch(is_global_patch=True)
+        register_model_configs()
         apply_ascend_breakable_cudagraph_allowlist()
         # Eager side-effect import: registers the Ascend KV-cache dtype
         # handlers (fp8 -> torch.float8_e4m3fn, int8, mxfp8) via vLLM's
@@ -550,6 +557,22 @@ class NPUPlatform(Platform):
         if vector_core_num is not None and vector_core_num > 0:
             return int(vector_core_num)
         return 24  # safe default (24 Cube Cores)
+
+    @classmethod
+    def _align_heterogeneous_kv_block_size(cls, vllm_config: VllmConfig, backend_cls) -> None:
+        """SFA packed TQ4 does not apply the checkpoint skip-layer list.
+
+        Upstream would bump the primary block_size and set skip_page_size_padded
+        for the generic padded page. SFA builds its packed TQ4 and indexer specs
+        independently, so that bump changes the worker block size without
+        changing those specs and breaks the P/D logical-to-physical mapping.
+        """
+        if vllm_config.cache_config.cache_dtype == "turboquant_4bit_nc" and backend_cls.get_name() in (
+            "ASCEND_SFA",
+            "ASCEND_SFA_INDEXER",
+        ):
+            return
+        super()._align_heterogeneous_kv_block_size(vllm_config, backend_cls)
 
     @classmethod
     def _align_hybrid_block_size(cls, vllm_config: VllmConfig, backend_cls) -> None:

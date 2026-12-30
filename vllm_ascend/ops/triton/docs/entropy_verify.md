@@ -106,8 +106,8 @@ Set `NPU_DEVICE_ID` to an available NPU on the test host. Run the repository tes
 export ASCEND_RT_VISIBLE_DEVICES="${NPU_DEVICE_ID:?Set NPU_DEVICE_ID to an available NPU}"
 python -m pytest -q tests/ut/worker/v2/test_entropy_verify.py
 python -m pytest -q \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_rejection_sample_v2.py \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_resample.py \
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_rejection_sample_v2.py \
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_resample.py \
   -o junit_family=xunit1 --junitxml=entropy-contract.xml
 ```
 

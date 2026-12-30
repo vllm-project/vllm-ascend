@@ -69,5 +69,5 @@ The integration test uses Qwen4Exp's production dimensions (`C=4`, `H=2560`, BF1
 Historical validation: the relocated module and model adapter passed all 18 cases on A3 with the pinned vLLM `0.33.0+empty` runtime (`4ba787ec`). The executed source files were checked against PR revision `25b9290a224711c2cf2eae49056b567aa747a02c` by SHA256. This historical run is distinct from the later main-based validation reported in the PR.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_hc_fused.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_hc_fused.py
 ```
