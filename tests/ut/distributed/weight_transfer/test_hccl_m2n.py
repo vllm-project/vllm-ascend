@@ -230,11 +230,16 @@ def test_hccl_batch_uses_element_counts_and_validates_inputs(monkeypatch):
     group.rank, group.world_size, group.device = 0, 3, torch.device("cpu")
     group.comm, group.hccl = ctypes.c_void_p(), library
 
-    stream = cast(Any, SimpleNamespace(npu_stream=42))
+    stream = cast(Any, SimpleNamespace(npu_stream=42, device=group.device))
     group.batch_send_recv([], send=True, stream=stream)
     native_batch.assert_not_called()
 
     data = torch.zeros((3, 2), dtype=torch.bfloat16)
+    foreign_stream = cast(Any, SimpleNamespace(npu_stream=43, device=torch.device("meta")))
+    with pytest.raises(ValueError, match="stream must be on the communicator device"):
+        group.batch_send_recv([(2, data)], send=True, stream=foreign_stream)
+    native_batch.assert_not_called()
+
     group.batch_send_recv([(2, data)], send=True, stream=stream)
     items, count, _, raw_stream = native_batch.call_args.args
     assert (count, raw_stream.value) == (1, 42)
@@ -251,8 +256,16 @@ def test_hccl_batch_uses_element_counts_and_validates_inputs(monkeypatch):
             group.batch_send_recv(bad_buffers, send=True, stream=stream)
 
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda _: stream), raising=False)
-    group.batch_send_recv([(1, data)], send=False)
-    assert native_batch.call_args.args[3].value == 42
+    buffers = [(1, data), (2, torch.zeros((4, 2), dtype=torch.bfloat16))]
+    group.batch_send_recv(buffers, send=False)
+    items, count, _, raw_stream = native_batch.call_args.args
+    assert (count, raw_stream.value) == (2, 42)
+    for item, (peer, tensor) in zip(items, buffers, strict=True):
+        assert item.send_recv_type == HcclSendRecvType.RECV
+        assert item.remote_rank == peer
+        assert item.buffer == tensor.data_ptr()
+        assert item.count == tensor.numel()
+        assert item.datatype == hcclDataTypeEnum.hcclBfloat16
     with pytest.raises(TypeError, match="npu_stream"):
         group.batch_send_recv([(1, data)], send=True, stream=cast(Any, object()))
 

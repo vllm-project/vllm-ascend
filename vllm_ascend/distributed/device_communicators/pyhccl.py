@@ -234,6 +234,8 @@ class PyHcclCommunicator:
             stream = torch.npu.current_stream(self.device)
         if getattr(stream, "npu_stream", None) is None:
             raise TypeError("HCCL batch transfer requires a stream with an npu_stream handle")
+        if stream.device != self.device:
+            raise ValueError("HCCL batch transfer stream must be on the communicator device")
         op = HcclSendRecvType.SEND if send else HcclSendRecvType.RECV
         items = []
         peers = set()
