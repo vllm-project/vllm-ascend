@@ -88,7 +88,7 @@ test_cases:
         temperature: 0
         seed: 42
         ignore_eos: true
-        baseline: 1265.914095
+        baseline: 904.5159
         threshold: 0.95
       perf_16k_2k:
         case_type: performance
@@ -104,5 +104,5 @@ test_cases:
         synthetic_config:
           input_len: 16384
           prefix_len: 0
-        baseline: null
-        threshold: null
+        baseline: 434.2031
+        threshold: 0.95
