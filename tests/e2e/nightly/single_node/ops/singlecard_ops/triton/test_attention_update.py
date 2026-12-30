@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 import pytest
 import torch
 
@@ -25,6 +26,12 @@ def _ref_prepare_attention_update(
 ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
     """PyTorch baseline for prepare_attention_update (LSE normalization).
 
+    Derived from the semantics of the native ``torch_npu.npu_attention_update``
+    operator that consumes these relative LSEs (see ``attention/utils.py``),
+    not from the Triton kernel source: anchor = max over the participating
+    LSEs with ±inf excluded, and ``relative[0] = lses[0] + (previous - anchor)``
+    when a previous anchor is supplied.
+
     anchor = max(previous_anchor_or_lses[0], lses[1..], lses[2..], ...),
     where ±inf LSE entries are excluded from the max (treated as -inf).
     When previous_anchor is given, lses[0] does NOT participate in the anchor
@@ -40,9 +47,15 @@ def _ref_prepare_attention_update(
 
     if previous_anchor is not None:
         prev = previous_anchor
-        rest = stacked[1:]  # lses[1..]
-        rest_eff = torch.where(rest.abs() < float("inf"), rest, neg_inf)
-        anchor = torch.maximum(prev, rest_eff.max(dim=0).values)
+        if stacked.shape[0] == 1:
+            # No history groups: the anchor is the previous anchor itself.
+            # (torch.max over an empty dim returns 0, not -inf, so the general
+            # branch below must not be used here.)
+            anchor = prev
+        else:
+            rest = stacked[1:]  # lses[1..]
+            rest_eff = torch.where(rest.abs() < float("inf"), rest, neg_inf)
+            anchor = torch.maximum(prev, rest_eff.max(dim=0).values)
         relative0 = stacked[0] + (prev - anchor)
     else:
         eff = torch.where(stacked.abs() < float("inf"), stacked, neg_inf)
@@ -67,6 +80,9 @@ def _ref_prepare_attention_update(
         pytest.param(257, 3, id="rows-257-tail-count-3"),
         pytest.param(1, 2, id="rows-1"),
         pytest.param(1024, 4, id="rows-1024-count-4"),
+        # count == 1: the anchor loop never runs, so anchor == lses[0] and
+        # relative[0] == 0 exactly. Also exercises the 15 padded pointers.
+        pytest.param(257, 1, id="rows-257-tail-count-1"),
     ],
 )
 @torch.inference_mode()
@@ -97,6 +113,10 @@ def test_prepare_attention_update_no_anchor(rows, count):
         pytest.param(257, 3, id="rows-257-tail-count-3"),
         pytest.param(1, 2, id="rows-1"),
         pytest.param(512, 5, id="rows-512-count-5"),
+        # count == 1 with a previous anchor: the anchor loop never runs, so
+        # anchor == previous and relative[0] == lses[0] exactly — the only
+        # case where the `previous` broadcast path is exercised alone.
+        pytest.param(257, 1, id="rows-257-tail-count-1"),
     ],
 )
 @torch.inference_mode()
@@ -127,8 +147,10 @@ def test_prepare_attention_update_inf_excluded_from_anchor():
         torch.randn(rows, dtype=torch.float32, device=DEVICE),
         torch.randn(rows, dtype=torch.float32, device=DEVICE),
     ]
-    # Make row 0 of lses[1] +inf; it must not become the anchor there.
+    # Row 0 of lses[1] is +inf and row 1 is -inf (the realistic history-padding
+    # value); neither may become the anchor at its row.
     lses[1][0] = float("inf")
+    lses[1][1] = -float("inf")
 
     out_rel, out_anchor = prepare_attention_update(lses, None)
     ref_rel, ref_anchor = _ref_prepare_attention_update(lses, None)
@@ -136,8 +158,8 @@ def test_prepare_attention_update_inf_excluded_from_anchor():
     torch.testing.assert_close(out_anchor.cpu(), ref_anchor.cpu(), rtol=1e-5, atol=1e-5)
     for i in range(2):
         torch.testing.assert_close(out_rel[i].cpu(), ref_rel[i].cpu(), rtol=1e-5, atol=1e-5)
-    # Sanity: the anchor at row 0 should be lses[0][0], not +inf.
-    assert not torch.isinf(out_anchor[0]).any()
+    # Sanity: the anchors at rows 0 and 1 come from lses[0], not ±inf.
+    assert not torch.isinf(out_anchor[:2]).any()
 
 
 # ---------------------------------------------------------------------------
