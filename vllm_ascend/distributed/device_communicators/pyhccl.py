@@ -132,12 +132,17 @@ class PyHcclCommunicator:
         with torch.npu.device(device):
             self.comm: hcclComm_t = self.hccl.hcclCommInitRank(self.world_size, self.unique_id, self.rank)
 
-            stream = current_stream()
-            # A small all_reduce for warmup.
-            data = torch.zeros(1, device=device)
-            self.all_reduce(data)
-            stream.synchronize()
-            del data
+            try:
+                stream = torch.npu.current_stream()
+                data = torch.zeros(1, device=device)
+                self.all_reduce(data, stream=stream)
+                stream.synchronize()
+            except Exception:
+                try:
+                    self.close()
+                except Exception:
+                    logger.exception("Failed to close HCCL after warmup failure")
+                raise
 
     def close(self) -> None:
         """Destroy the native communicator at most once."""
@@ -152,6 +157,7 @@ class PyHcclCommunicator:
     def all_reduce(
         self, in_tensor: torch.Tensor, op: ReduceOp = ReduceOp.SUM, stream=None, *, inplace: bool = False
     ) -> torch.Tensor:
+        # Callers passing a different stream must order access and keep both buffers alive.
         if self.disabled:
             return None
         if not self.available:

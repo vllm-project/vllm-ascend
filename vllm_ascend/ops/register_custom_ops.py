@@ -181,10 +181,7 @@ def _tensor_model_parallel_all_reduce_inplace(tensor: torch.Tensor) -> None:
         if reduced is not tensor:
             tensor.copy_(reduced)
         return
-    capture = getattr(comm, "capture_all_reduce", None)
-    if capture is not None and capture(tensor, inplace=True) is not None:
-        return
-    torch.distributed.all_reduce(tensor, group=tp_group.device_group)
+    comm.all_reduce(tensor, inplace=True)
 
 
 def _maybe_all_reduce_tensor_model_parallel_impl(

@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, Mock, patch
 import numpy as np
 import pytest
 import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -20,6 +21,7 @@ from vllm_ascend._310p.worker.v2.spec_utils import set_async_mtp_commit
 from vllm_ascend._310p.worker.v2.states import Ascend310PStagedWriteTensor
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.distributed.device_communicators import npu_communicator
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
 pytestmark = pytest.mark.usefixtures("sampling_kernel_overrides", "cpu_top_k_top_p")
@@ -335,7 +337,8 @@ def test_runner_installs_310p_request_state() -> None:
     request_state = object()
 
     def init_common_runner(runner, vllm_config, device) -> None:
-        del vllm_config
+        runner.parallel_config = vllm_config.parallel_config
+        runner.ascend_config = SimpleNamespace(enable_stream_all_reduce=False)
         runner.max_num_reqs = 4
         runner.max_model_len = 128
         runner.max_num_tokens = 32
@@ -954,25 +957,65 @@ def test_adjust_kernel_block_sizes_rejects_incompatible_physical_blocks():
         _adjust_kernel_block_sizes([96], [128])
 
 
-@pytest.mark.parametrize("rows", [0, 129])
-def test_stream_reduce_falls_back_outside_decode_range(rows):
-    assert (
-        NPUModelRunner310V2._stream_all_reduce(None, torch.empty(rows, 16, dtype=torch.float16), inplace=False) is None
-    )
+@pytest.fixture
+def stream_tp(monkeypatch):
+    comm = object.__new__(npu_communicator.NPUCommunicator)
+    comm.cpu_group, comm.device_group, comm.device = object(), object(), 0
+    comm.world_size, comm.quantized_ar = 2, None
+    factory = Mock(return_value=Mock(disabled=False))
+    monkeypatch.setattr(npu_communicator, "PyHcclCommunicator", factory)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda x, group: x.mul_(2))
+    return comm, factory
+
+
+def test_stream_reduce_lifetime(stream_tp):
+    comm, factory = stream_tp
+    comm.quantized_ar = Mock()
+    comm.init_stream_all_reduce(16)
+    factory.assert_not_called()
+    comm.quantized_ar = None
+    comm.init_stream_all_reduce(16)
+    comm.init_stream_all_reduce(16)
+    factory.assert_called_once_with(comm.cpu_group, 0)
+    factory.return_value.close.side_effect = RuntimeError("device unavailable")
+    comm.destroy()
+    comm.destroy()
+    factory.return_value.close.assert_called_once()
+    assert comm._stream_comm is None
 
 
 @pytest.mark.parametrize("inplace", [False, True])
-def test_stream_reduce_preserves_output_contract(monkeypatch, inplace):
-    runner = SimpleNamespace(
-        model_config=SimpleNamespace(get_hidden_size=lambda: 16),
-        _decode_comm=Mock(),
-    )
+def test_stream_reduce_only_during_decoder_capture(stream_tp, monkeypatch, inplace):
+    comm, factory = stream_tp
+    comm.init_stream_all_reduce(16)
+    manager = object.__new__(model_runner_module.ModelAclGraphManager310)
+    manager.vllm_config = SimpleNamespace(speculative_config=None)
+    manager.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
     x = torch.ones(128, 16, dtype=torch.float16)
-    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
-
     stream = object()
     monkeypatch.setattr(torch.npu, "current_stream", lambda: stream)
-    runner._decode_comm.all_reduce.return_value = x if inplace else x.clone()
-    out = NPUModelRunner310V2._stream_all_reduce(runner, x, inplace=inplace)
-    runner._decode_comm.all_reduce.assert_called_once_with(x, stream=stream, inplace=inplace)
+    reduce = factory.return_value.all_reduce
+    reduce.return_value = x if inplace else x.clone()
+    with pytest.raises(RuntimeError, match="capture failed"), manager._capture_context():
+        out = comm.all_reduce(x, inplace=inplace)
+        assert (out is x) == inplace
+        raise RuntimeError("capture failed")
+    # An encoder capture on the same stream must use the ordinary TP group.
+    out = comm.all_reduce(x, inplace=inplace)
+    reduce.assert_called_once_with(x, stream=stream, inplace=inplace)
     assert (out is x) == inplace
+    assert torch.all(out == 2)
+    assert torch.all(x == (2 if inplace else 1))
+
+
+def test_stream_reduce_fallback(stream_tp, monkeypatch):
+    comm, factory = stream_tp
+    comm.init_stream_all_reduce(16)
+    x = torch.ones(1, 16, dtype=torch.float16)
+    with npu_communicator.decode_capture_scope():
+        for other in (x[:0], x.expand(129, 16).contiguous(), x[0], x.float(), x[:, :8], x.T.expand(16, 16)):
+            comm.all_reduce(other)
+        monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+        comm.all_reduce(x)
+    factory.return_value.all_reduce.assert_not_called()

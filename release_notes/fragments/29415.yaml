@@ -2,7 +2,7 @@ pr: 29415
 entries:
   - category: performance
     text: >-
-      Set `enable_310p_stream_all_reduce` in `--additional-config` to reduce
+      Set `enable_stream_all_reduce` in `--additional-config` to reduce
       tensor-parallel decode latency with FP16 activations on 310P Model Runner V2
       in FULL_DECODE_ONLY mode. This experimental option defaults to false.
     hardware: [310P]
