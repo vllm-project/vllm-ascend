@@ -58,34 +58,22 @@ PD_PERF_SEED_BLOCK_TOKENS = PD_BLOCK_SIZE
 PD_MAX_MODEL_LEN = max(PD_ACCURACY_TOKENS, PD_PERF_PROMPT_TOKENS) + 128  # 72,945
 PD_CONTROL_PORT = 19555
 
-# HBM -> DRAM -> SSD (UBSIO local-file UnderFS) three-tier pool sizing.
-# The standalone provider's DRAM tier is deliberately small: after the
-# accuracy/hit/perf sequence the pool held ~2.8 GiB of DRAM blocks, so a 3 GiB
-# tier per node (~6 GiB total) leaves the timed perf waves eviction-free while
-# the pressure prompts below can still push the oldest blocks out to SSD.
-PD_SSD_DRAM_TIER = "3GB"
+# 1 GiB DRAM per node; the 8-wave perf workload (~2.8 GiB total) overflows it to SSD.
+PD_SSD_DRAM_TIER = "1GB"
 PD_SSD_UBSIO_MEM_GB = 10
 PD_SSD_ROOT = "/tmp/kv_pool_dsv41_pd_memcache_ssd"
 PD_SSD_EVICT_HIGH = 70
 PD_SSD_EVICT_LOW = 60
-# Distinct full-length prompts written after the perf waves: each adds ~0.2 GiB
-# of new KV, so a handful of batches crosses the 70% watermark and evicts the
-# accuracy prefix (written first, LRU) to the SSD layer. The loop stops as soon
-# as the eviction counter moves, so the upper bound only covers run-to-run
-# working-set drift.
+# Extra post-perf pressure prompts; perf overflow is asserted in verify_tier3.
 PD_SSD_PRESSURE_PROMPTS = 16
 PD_SSD_PRESSURE_BATCH = 4
 PD_SSD_PRESSURE_TIMEOUT_SECONDS = 600.0
 PD_SSD_POLL_SECONDS = 5.0
 PD_SSD_SETTLE_SECONDS = 30.0
 PD_SSD_FLUSH_TIMEOUT_SECONDS = 120.0
-# Prefetch plus scheduler-side lookup: the scheduler probes the pool, the
-# MetaService promotes SSD-only keys back to DRAM, and the request waits for
-# that rewarm instead of letting the worker fail the load. This is the
-# three-tier configuration validated on the A5 single-node case; on A3 PD the
-# same memcache 1.5 knobs apply (the prefill engine is the only store user and
-# runs the multiproc executor the scheduler lookup requires; the clocks of the
-# two hosts must be synchronized).
+PD_SSD_PERF_EVICT_TIMEOUT_SECONDS = 120.0
+PD_SSD_UNDERFS_TIMEOUT_SECONDS = 120.0
+# Scheduler lookup waits for SSD -> DRAM prefetch/rewarm before serving.
 PD_SSD_PREFETCH_ENABLED = True
 PD_SSD_PENDING_WAIT_TIMEOUT_MS = 30000
 
@@ -316,6 +304,20 @@ def _memcache_summary_int(summary: dict[str, str], key: str) -> int:
     return int(float(summary.get(key, "0")))
 
 
+def _underfs_files(root: str) -> tuple[int, int]:
+    """Count files and bytes persisted under the driver's local UnderFS directory."""
+    file_count = 0
+    total_bytes = 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for filename in filenames:
+            try:
+                total_bytes += os.path.getsize(os.path.join(dirpath, filename))
+            except OSError:
+                continue
+            file_count += 1
+    return file_count, total_bytes
+
+
 def _ssd_pressure_prompt(index: int) -> list[int]:
     rng = random.Random(f"dsv41-pd-memcache-ssd-pressure-{index}")
     return [POOL_PROMPT_TOKEN_BASE + rng.randrange(POOL_PROMPT_TOKEN_SPAN) for _ in range(PD_PERF_PROMPT_TOKENS)]
@@ -390,15 +392,20 @@ def _run_pd_case(case_name: str) -> None:
     secret = POOL_SECRET
 
     def verify_tier3(runner: Any) -> None:
-        """Overflow the DRAM tier, then prove the accuracy prefix is served from SSD."""
+        """Prove the perf workload overflowed DRAM and the accuracy prefix is served from SSD."""
         before = _memcache_summary(metrics_url)
         evict_before = _memcache_summary_int(before, "evict")
         flush_before = _memcache_summary_int(before, "flush_bytes")
-        print(
-            f"[kv_pool_tier3] case={case_name} start dram_tier={PD_SSD_DRAM_TIER} "
-            f"keys={before.get('keys')} dram_used={before.get('dram_used')} "
-            f"ssd_used={before.get('ssd_used')} evict={evict_before} flush_bytes={flush_before}",
-            flush=True,
+        perf_evict_deadline = time.monotonic() + PD_SSD_PERF_EVICT_TIMEOUT_SECONDS
+        while evict_before == 0 and time.monotonic() < perf_evict_deadline:
+            time.sleep(PD_SSD_POLL_SECONDS)
+            before = _memcache_summary(metrics_url)
+            evict_before = _memcache_summary_int(before, "evict")
+            flush_before = _memcache_summary_int(before, "flush_bytes")
+        assert evict_before > 0, (
+            f"[kv_pool_tier3] case={case_name} the 8-wave perf workload did not overflow the "
+            f"{PD_SSD_DRAM_TIER} DRAM tier (evict={evict_before}, dram_used={before.get('dram_used')}, "
+            f"keys={before.get('keys')}); no DRAM eviction happened before the tier-3 pressure"
         )
         sent = 0
         deadline = time.monotonic() + PD_SSD_PRESSURE_TIMEOUT_SECONDS
@@ -407,7 +414,6 @@ def _run_pd_case(case_name: str) -> None:
             for _ in range(PD_SSD_PRESSURE_BATCH):
                 runner.generate_greedy([_ssd_pressure_prompt(sent)], 1)
                 sent += 1
-            print(f"[kv_pool_tier3] case={case_name} pressure {sent}/{PD_SSD_PRESSURE_PROMPTS}", flush=True)
             settle_until = time.monotonic() + PD_SSD_SETTLE_SECONDS
             while time.monotonic() < settle_until:
                 summary = _memcache_summary(metrics_url)
@@ -439,6 +445,22 @@ def _run_pd_case(case_name: str) -> None:
         print(
             f"[kv_pool_tier3] case={case_name} tier-3 WRITE confirmed flush_bytes_delta={flushed} "
             f"dram_used={summary.get('dram_used')} ssd_used={summary.get('ssd_used')}",
+            flush=True,
+        )
+        # Only the prefill driver writes the pool; check its local UnderFS directory.
+        underfs_deadline = time.monotonic() + PD_SSD_UNDERFS_TIMEOUT_SECONDS
+        file_count, bytes_on_disk = _underfs_files(PD_SSD_ROOT)
+        while time.monotonic() < underfs_deadline and (file_count <= 0 or bytes_on_disk <= 0):
+            time.sleep(PD_SSD_POLL_SECONDS)
+            file_count, bytes_on_disk = _underfs_files(PD_SSD_ROOT)
+        assert file_count > 0 and bytes_on_disk > 0, (
+            f"[kv_pool_tier3] case={case_name} the driver UnderFS directory {PD_SSD_ROOT} "
+            f"has no flushed data (files={file_count}, bytes={bytes_on_disk}); "
+            "only the prefill node writes the pool"
+        )
+        print(
+            f"[kv_pool_tier3] case={case_name} UnderFS confirmed files={file_count} "
+            f"bytes={bytes_on_disk} root={PD_SSD_ROOT}",
             flush=True,
         )
         # The accuracy prefix was the first block written to the pool, so LRU
@@ -477,7 +499,8 @@ def _run_pd_case(case_name: str) -> None:
         )
         print(
             f"[kv_pool_tier3] case={case_name} PASS dram_tier={PD_SSD_DRAM_TIER} prompts={sent} "
-            f"evicted={evicted} flushed={flushed} readback_hits={hits:.0f} answer={answer}",
+            f"perf_evict={evict_before} evicted={evicted} flushed={flushed} "
+            f"readback_hits={hits:.0f} answer={answer}",
             flush=True,
         )
 
