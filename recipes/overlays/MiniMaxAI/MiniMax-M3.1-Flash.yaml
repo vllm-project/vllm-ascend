@@ -827,16 +827,16 @@ presets:
     default: true
     source:
       label: MiniMax-M3.1-Flash 5.3.1 (950DT)
-      href: https://github.com/vllm-project/vllm-ascend/blob/01f22424ae60d74e0ec7238a631d5b7c667d8fc5/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1387-L1811
+      href: https://github.com/vllm-project/vllm-ascend/blob/b34aba82da28388806d07596426f4e5ff4cd0ab4/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1387-L1811
     runbook: |
       **One launch per host.** Use the generated commands or the
-      [950DT W4A4 scripts](https://github.com/vllm-project/vllm-ascend/blob/01f22424ae60d74e0ec7238a631d5b7c667d8fc5/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1387-L1729)
+      [950DT W4A4 scripts](https://github.com/vllm-project/vllm-ascend/blob/b34aba82da28388806d07596426f4e5ff4cd0ab4/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1387-L1729)
       for the selected input length. Set each host's IP, NIC and checkpoint
       path. Both Decode hosts use D1's IP for the DP4 group on port 6885.
       Keep the supervisor health port 9256 free on each Decode host.
 
       1. Start `run_prefill.sh` once on P (HTTP 31050, KV base 30000).
-      2. Within a few seconds, start [run_decode_head.sh](https://github.com/vllm-project/vllm-ascend/blob/01f22424ae60d74e0ec7238a631d5b7c667d8fc5/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1492-L1599) once on D1 and [run_decode_worker.sh](https://github.com/vllm-project/vllm-ascend/blob/01f22424ae60d74e0ec7238a631d5b7c667d8fc5/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1601-L1710) once on D2.
+      2. Within a few seconds, start [run_decode_head.sh](https://github.com/vllm-project/vllm-ascend/blob/b34aba82da28388806d07596426f4e5ff4cd0ab4/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1492-L1599) once on D1 and [run_decode_worker.sh](https://github.com/vllm-project/vllm-ascend/blob/b34aba82da28388806d07596426f4e5ff4cd0ab4/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1601-L1710) once on D2.
 
       Each Decode command uses `--data-parallel-multi-port-external-lb`
       with `--data-parallel-size-local 2`. The supervisor starts two TP4
@@ -849,7 +849,7 @@ presets:
 
       Once all five APIs return HTTP 200 from `/health`, start one router on
       19080. Append `--max-retries 0 --workers 4` to the generated Python proxy
-      command or follow the [MindIE Motor instructions](https://github.com/vllm-project/vllm-ascend/blob/01f22424ae60d74e0ec7238a631d5b7c667d8fc5/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1780-L1811).
+      command or follow the [MindIE Motor instructions](https://github.com/vllm-project/vllm-ascend/blob/b34aba82da28388806d07596426f4e5ff4cd0ab4/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1780-L1811).
       Both routers use all four Decode endpoints in global rank order.
     router_port: 19080
     select: &w4_select
@@ -960,7 +960,7 @@ presets:
     variants: [ascend_w4a4]
     source:
       label: MiniMax-M3.1-Flash 5.4 (950DT)
-      href: https://github.com/vllm-project/vllm-ascend/blob/01f22424ae60d74e0ec7238a631d5b7c667d8fc5/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1813-L2502
+      href: https://github.com/vllm-project/vllm-ascend/blob/b34aba82da28388806d07596426f4e5ff4cd0ab4/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1813-L2500
     router_port: 19080
     select:
       <<: *w4_select
@@ -974,7 +974,7 @@ presets:
       MMC_LOCAL_CONFIG_PATH: $MMC_LOCAL_CONFIG_PATH
       LD_LIBRARY_PATH: ${PY_LIB}/memfabric_hybrid/lib:${PY_LIB}/memcache_hybrid/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
     pd_launch:
-      setup_url: https://github.com/vllm-project/vllm-ascend/blob/01f22424ae60d74e0ec7238a631d5b7c667d8fc5/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1882-L1981
+      setup_url: https://github.com/vllm-project/vllm-ascend/blob/b34aba82da28388806d07596426f4e5ff4cd0ab4/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1882-L1977
       hosts: [p, d0, d1]
       proxy: {host: p, args: [--max-retries, '0', --workers, '4']}
       unset_env: [ASCEND_GLOBAL_RESOURCE_CONFIG]
@@ -1052,13 +1052,9 @@ presets:
             export ASCEND_LOCAL_COMM_RES_PATH=/etc/hixlep/
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
             export PYTHONHASHSEED=0
-            if [ -z "${PY_LIB:-}" ]; then
-              PY_LIB="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
-              export PY_LIB
-            fi
+            PY_LIB="${PY_LIB:-$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')}"
             export LD_LIBRARY_PATH="$PY_LIB/memfabric_hybrid/lib:$PY_LIB/memcache_hybrid/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-            test -r "$MMC_LOCAL_CONFIG_PATH" || { echo "Cannot read $MMC_LOCAL_CONFIG_PATH" >&2; exit 1; }
-            test -r "$MMC_META_CONFIG_PATH" || { echo "Cannot read $MMC_META_CONFIG_PATH" >&2; exit 1; }
+            printf 'Starting MetaService with %s\n' "$MMC_META_CONFIG_PATH"
             python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
           ready_when: All three containers can reach the Prefill host on ports 15000 and 16000.
       stages:
@@ -1829,7 +1825,7 @@ guide_sections:
     use MooncakeConnectorV2 for live KV transfer.
 
     **W4A4 on 950DT.** Choose Ascend Store · Memcache. Follow the
-    [MemCache prerequisites](https://github.com/vllm-project/vllm-ascend/blob/01f22424ae60d74e0ec7238a631d5b7c667d8fc5/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1882-L1948).
+    [MemCache prerequisites](https://github.com/vllm-project/vllm-ascend/blob/b34aba82da28388806d07596426f4e5ff4cd0ab4/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1882-L1948).
     Each host needs one dedicated 80 GiB cache partition shared by its
     eight workers (240 GiB total). Allow 592 GB of host memory per host
     for DRAM and UBS IO in addition to vLLM. Before starting Docker, export
@@ -1845,11 +1841,12 @@ guide_sections:
     Verify that ubsio.disk.path matches SSD_DEVICE on that host.
 
     The MetaService command on P uses `PY_LIB` if set and otherwise finds the
-    package directory for `python3`. For each Prefill and Decode host, enter
+    package directory for `python3`. MetaService reads `MMC_META_CONFIG_PATH`.
+    Only the workers need `MMC_LOCAL_CONFIG_PATH`. On each Prefill and Decode host, enter
     `PY_LIB` in the host settings or run this in the worker shell before launch.
 
     ```bash
-    export PY_LIB="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+    export PY_LIB="${PY_LIB:-$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')}"
     ```
 
     The links default to **Use existing pool**. For the setup in section 5.4,
@@ -1868,7 +1865,7 @@ guide_sections:
     the pool logs for a hit and the storage logs for SSD reads after DRAM eviction.
 
     **Input profiles.** Direct and MemCache PD use a 1,048,576-token limit
-    on both roles. Single-node serving uses 133,000. For [128K input](https://github.com/vllm-project/vllm-ascend/blob/01f22424ae60d74e0ec7238a631d5b7c667d8fc5/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1712-L1729),
+    on both roles. Single-node serving uses 133,000. For [128K input](https://github.com/vllm-project/vllm-ascend/blob/b34aba82da28388806d07596426f4e5ff4cd0ab4/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1712-L1729),
     each Decode engine serves 128 sequences with Indexer DCP, interleave
     size 128 and the default graph cap. For 16K, keep Prefill unchanged.
     Both Decode hosts use 256 sequences and a 2048-token graph cap, omit
@@ -1883,7 +1880,7 @@ guide_sections:
 
     ##### MindIE Motor on 950DT W4A4
 
-    For [direct PD](https://github.com/vllm-project/vllm-ascend/blob/01f22424ae60d74e0ec7238a631d5b7c667d8fc5/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1780-L1811) or [MemCache PD](https://github.com/vllm-project/vllm-ascend/blob/01f22424ae60d74e0ec7238a631d5b7c667d8fc5/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L2484-L2488)
+    For [direct PD](https://github.com/vllm-project/vllm-ascend/blob/b34aba82da28388806d07596426f4e5ff4cd0ab4/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1780-L1811) or [MemCache PD](https://github.com/vllm-project/vllm-ascend/blob/b34aba82da28388806d07596426f4e5ff4cd0ab4/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L2482-L2486)
     at 128K or 16K, you can start Motor **instead of** the generated Python
     proxy. Run only one router on 19080. Motor routes HTTP requests to the
     running services. The worker scripts control KV and HCCL ports.
