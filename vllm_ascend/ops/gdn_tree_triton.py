@@ -1,10 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """GDN tree recurrence. Resolve the parent column against this group's pages in the kernel."""
 
+from dataclasses import dataclass
+from typing import Any
+
 import torch
+from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    LaunchSpec,
+    TritonWarmupTensor,
+)
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend import _build_info  # type: ignore
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 
 
 @triton.jit(do_not_specialize=["B"])
@@ -115,17 +124,192 @@ def recurrent_gated_delta_rule_tree_kernel(
             )
 
 
+class TreeRecurrentKernel(AscendTritonJitKernel["TreeRecurrentKernel.CompileKey"]):
+    kernel = recurrent_gated_delta_rule_tree_kernel
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        heads: int
+        nv: int
+        dk: int
+        dv: int
+        slots: int
+        state_page_stride: int
+        block_v: int
+        block_k: int
+        dtype: torch.dtype
+        state_dtype: torch.dtype
+        g_dtype: torch.dtype
+        beta_dtype: torch.dtype
+
+    def dispatch(
+        self,
+        *,
+        heads: int,
+        nv: int,
+        dk: int,
+        dv: int,
+        slots: int,
+        state_page_stride: int,
+        block_v: int,
+        block_k: int,
+        dtype: torch.dtype,
+        state_dtype: torch.dtype,
+        g_dtype: torch.dtype,
+        beta_dtype: torch.dtype,
+    ) -> "TreeRecurrentKernel.CompileKey":
+        return self.CompileKey(
+            heads, nv, dk, dv, slots, state_page_stride, block_v, block_k, dtype, state_dtype, g_dtype, beta_dtype
+        )
+
+    def get_warmup_keys(
+        self,
+        *,
+        heads: int,
+        nv: int,
+        dk: int,
+        dv: int,
+        slots: int,
+        state_page_stride: int,
+        dtype: torch.dtype,
+        state_dtype: torch.dtype,
+        g_dtype: torch.dtype,
+        beta_dtype: torch.dtype,
+    ) -> list["TreeRecurrentKernel.CompileKey"]:
+        # Single-request batches select BLOCK_V=32 on A5 with the GDN head
+        # shape; every other batch uses 64, so both variants are reachable.
+        block_v_values = (32, 64) if _build_info.__device_type__ == "A5" and dk == 128 and dv == 128 else (64,)
+        return self._trace_dispatch(self.dispatch)(
+            heads=int(heads),
+            nv=int(nv),
+            dk=int(dk),
+            dv=int(dv),
+            slots=int(slots),
+            state_page_stride=int(state_page_stride),
+            block_v=tuple(block_v_values),
+            block_k=triton.next_power_of_2(int(dk)),
+            dtype=dtype,
+            state_dtype=state_dtype,
+            g_dtype=g_dtype,
+            beta_dtype=beta_dtype,
+        )
+
+    def warmup_inputs(self, compile_key: "TreeRecurrentKernel.CompileKey") -> dict[str, Any]:
+        return dict(
+            q=TritonWarmupTensor(compile_key.dtype, shape=(1, compile_key.heads, compile_key.dk)),
+            k=TritonWarmupTensor(compile_key.dtype, shape=(1, compile_key.dk)),
+            v=TritonWarmupTensor(compile_key.dtype, shape=(compile_key.dv,)),
+            g=TritonWarmupTensor(compile_key.g_dtype, shape=(compile_key.nv,)),
+            beta=TritonWarmupTensor(compile_key.beta_dtype, shape=(compile_key.nv,)),
+            state=TritonWarmupTensor(
+                compile_key.state_dtype, shape=(1, compile_key.nv, compile_key.dv, compile_key.dk)
+            ),
+            out=TritonWarmupTensor(compile_key.dtype, shape=(compile_key.dv,)),
+            offsets=TritonWarmupTensor(torch.int32, shape=(2,)),
+            pages=TritonWarmupTensor(
+                torch.int32, shape=(1, compile_key.slots), strides=(compile_key.slots, 1)
+            ),
+            columns=TritonWarmupTensor(
+                torch.int32, shape=(1, compile_key.slots), strides=(compile_key.slots, 1)
+            ),
+            # B is do_not_specialize; any value with the inferred integer
+            # type compiles the runtime variant.
+            page_stride=compile_key.slots,
+            slots=compile_key.slots,
+            scale=1.0,
+            NK=compile_key.heads,
+            DK=compile_key.dk,
+            NV=compile_key.nv,
+            DV=compile_key.dv,
+            PAGE_STRIDE=compile_key.state_page_stride,
+            GQA=compile_key.nv // compile_key.heads,
+            BLOCK_V=compile_key.block_v,
+            BLOCK_K=compile_key.block_k,
+            B=1,
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        state: torch.Tensor,
+        out: torch.Tensor,
+        offsets: torch.Tensor,
+        pages: torch.Tensor,
+        columns: torch.Tensor,
+        *,
+        page_stride: int,
+        slots: int,
+        scale: float,
+        NK: int,
+        DK: int,
+        NV: int,
+        DV: int,
+        PAGE_STRIDE: int,
+        GQA: int,
+        BLOCK_V: int,
+        BLOCK_K: int,
+        B: int,
+    ) -> LaunchSpec:
+        return (triton.cdiv(DV, BLOCK_V), NV, B), {}
+
+
+_TREE_RECURRENT_KERNEL = TreeRecurrentKernel()
+
+
+def register_tree_recurrent_warmup(
+    *,
+    heads: int,
+    nv: int,
+    dk: int,
+    dv: int,
+    slots: int,
+    state_page_stride: int,
+    dtype: torch.dtype,
+    state_dtype: torch.dtype,
+    g_dtype: torch.dtype = torch.float32,
+    beta_dtype: torch.dtype = torch.bfloat16,
+) -> bool:
+    """Register the GDN tree recurrence kernel for one target layout.
+
+    The state-page geometry follows the allocated mamba spec, so this runs
+    from ``kernel_warmup`` once the caches exist, inside its own activation
+    window. No-op outside an active window.
+    """
+    _TREE_RECURRENT_KERNEL.register_warmup(
+        heads=heads,
+        nv=nv,
+        dk=dk,
+        dv=dv,
+        slots=slots,
+        state_page_stride=state_page_stride,
+        dtype=dtype,
+        state_dtype=state_dtype,
+        g_dtype=g_dtype,
+        beta_dtype=beta_dtype,
+    )
+    return True
+
+
+def _tree_block_v(rows: int, dk: int, dv: int) -> int:
+    """Single-request 950 verification runs the narrower V tile."""
+    return 32 if rows == 1 and dk == 128 and dv == 128 and _build_info.__device_type__ == "A5" else 64
+
+
 def tree_recurrent(q, k, v, g, beta, state, offsets, pages, columns):
     """Use packed query offsets and a fixed-width page table, including for short rows."""
     q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
     heads, dk = q.shape[-2:]
     nv, dv = v.shape[-2:]
     rows = offsets.numel() - 1
-    block_v = 32 if rows == 1 and dk == 128 and dv == 128 and _build_info.__device_type__ == "A5" else 64
     assert pages.stride(1) == 1 and columns.is_contiguous()
     assert pages.shape[1] >= columns.shape[1] and pages.shape[0] >= rows
     out = torch.empty_like(v)
-    recurrent_gated_delta_rule_tree_kernel[(triton.cdiv(dv, block_v), nv, rows)](
+    _TREE_RECURRENT_KERNEL(
         q,
         k,
         v,
@@ -136,17 +320,17 @@ def tree_recurrent(q, k, v, g, beta, state, offsets, pages, columns):
         offsets,
         pages,
         columns,
-        pages.stride(0),
-        columns.shape[1],
-        dk**-0.5,
-        heads,
-        dk,
-        nv,
-        dv,
-        state.stride(0),
-        nv // heads,
-        block_v,
-        triton.next_power_of_2(dk),
-        rows,
+        page_stride=pages.stride(0),
+        slots=columns.shape[1],
+        scale=dk**-0.5,
+        NK=heads,
+        DK=dk,
+        NV=nv,
+        DV=dv,
+        PAGE_STRIDE=state.stride(0),
+        GQA=nv // heads,
+        BLOCK_V=_tree_block_v(rows, dk, dv),
+        BLOCK_K=triton.next_power_of_2(dk),
+        B=rows,
     )
     return out
