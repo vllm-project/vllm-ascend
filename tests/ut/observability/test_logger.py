@@ -17,7 +17,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -636,6 +636,64 @@ def test_apply_ascend_log_level_honours_explicit_vllm_override(monkeypatch):
     assert vllm_child.level == logging.DEBUG
     # Lowered too, otherwise the handler would drop the DEBUG records.
     assert vllm_handler.level == logging.DEBUG
+
+
+def test_resolve_log_level_none_follows_vllm_logging_level(monkeypatch):
+    from vllm_ascend.logger import _resolve_log_level
+
+    monkeypatch.setenv("VLLM_LOGGING_LEVEL", "ERROR")
+    assert _resolve_log_level(None) == logging.ERROR
+    # An explicit level wins, whatever its case.
+    assert _resolve_log_level("debug") == logging.DEBUG
+
+    monkeypatch.delenv("VLLM_LOGGING_LEVEL", raising=False)
+    assert _resolve_log_level(None) == logging.INFO
+
+
+def test_apply_ascend_log_level_without_level_follows_vllm_logging_level(monkeypatch):
+    monkeypatch.setattr(logger_module, "configure_ascend_logging", lambda: None)
+    monkeypatch.setenv("VLLM_LOGGING_LEVEL", "WARNING")
+    root = logging.getLogger()
+    vllm_logger = logging.getLogger("vllm")
+    ascend_logger = logging.getLogger("vllm_ascend")
+    ascend_child = logging.getLogger("vllm_ascend.some.module")
+    for logger, level in (
+        (root, logging.ERROR),
+        (vllm_logger, logging.ERROR),
+        (ascend_logger, ascend_logger.level),
+        (ascend_child, ascend_child.level),
+    ):
+        monkeypatch.setattr(logger, "level", level)
+
+    # No argument and an explicit None both mean "follow VLLM_LOGGING_LEVEL".
+    for call in (logger_module.apply_ascend_log_level, lambda: logger_module.apply_ascend_log_level(None)):
+        call()
+        assert ascend_logger.level == logging.WARNING
+        assert ascend_child.level == logging.WARNING
+
+    # Still only the vllm_ascend tree takes that level.
+    assert root.level == logging.ERROR
+    assert vllm_logger.level == logging.ERROR
+
+
+def test_apply_ascend_log_level_reports_unknown_level_names(monkeypatch):
+    monkeypatch.setattr(logger_module, "configure_ascend_logging", lambda: None)
+    ascend_logger = logging.getLogger("vllm_ascend")
+    vllm_child = logging.getLogger("vllm.worker")
+    for logger in (ascend_logger, vllm_child):
+        monkeypatch.setattr(logger, "level", logger.level)
+    warning = Mock()
+    monkeypatch.setattr(logging.getLogger("vllm_ascend.logger"), "warning", warning)
+
+    # An unknown name falls back to INFO instead of raising, and is reported once.
+    logger_module.apply_ascend_log_level("NOT_A_LEVEL", module_levels={"vllm.worker": "ALSO_UNKNOWN"})
+
+    assert ascend_logger.level == logging.INFO
+    assert vllm_child.level == logging.INFO
+    assert [call.args for call in warning.call_args_list] == [
+        ("[ascend_log] unknown log level %r, using INFO", "NOT_A_LEVEL"),
+        ("[ascend_log] unknown log level %r, using INFO", "ALSO_UNKNOWN"),
+    ]
 
 
 def test_console_setup_installs_own_handler_next_to_foreign_one(monkeypatch):

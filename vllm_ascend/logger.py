@@ -53,8 +53,19 @@ def init_logger_ascend(name: str) -> _VllmLogger:
     return cast(_VllmLogger, logger)
 
 
-def _resolve_log_level(level: str) -> int:
-    return getattr(logging, str(level).upper(), logging.INFO)
+def _resolve_log_level(level: str | None) -> int:
+    """Numeric value of a level name; ``None`` follows ``VLLM_LOGGING_LEVEL``.
+
+    A name that is not a logging level falls back to INFO and is reported, so a
+    typo in a config is not silently ignored.
+    """
+    if level is None:
+        level = getattr(envs, "VLLM_LOGGING_LEVEL", None) or "INFO"
+    resolved = getattr(logging, str(level).upper(), None)
+    if isinstance(resolved, int):
+        return resolved
+    logging.getLogger("vllm_ascend.logger").warning("[ascend_log] unknown log level %r, using INFO", level)
+    return logging.INFO
 
 
 def _normalize_module_logger(entry: str) -> str:
@@ -107,16 +118,20 @@ _last_applied_ascend_log: tuple[str, tuple[str, ...], tuple[tuple[str, str], ...
 
 
 def apply_ascend_log_level(
-    level: str = "INFO",
+    level: str | None = None,
     debug_modules: list[str] | None = None,
     module_levels: dict[str, str] | None = None,
 ) -> None:
     """Apply the Ascend log level and optional per-module overrides for hot-reload / actions.
 
-    Only the ``vllm_ascend`` logger tree is set to ``level``. vLLM's own loggers
-    and the root logger keep the level ``VLLM_LOGGING_LEVEL`` / the embedding
-    application gave them, unless an explicit ``module_levels`` entry names them
-    (e.g. ``{"vllm.worker": "WARNING"}``).
+    ``level`` names the level of the ``vllm_ascend`` logger tree. ``None``, the
+    default, follows ``VLLM_LOGGING_LEVEL`` like an unset ``ascend_log.level``.
+    A level name that is not recognised, here or in ``module_levels``, falls
+    back to INFO with a warning.
+
+    vLLM's own loggers and the root logger keep the level ``VLLM_LOGGING_LEVEL``
+    or the embedding application gave them, unless an explicit ``module_levels``
+    entry names them (e.g. ``{"vllm.worker": "WARNING"}``).
     """
     global _last_applied_ascend_log
 
@@ -132,7 +147,7 @@ def apply_ascend_log_level(
     default_level = _resolve_log_level(level)
     debug_list = list(debug_modules or ())
     overrides = _merge_module_level_overrides(debug_list, module_levels)
-    level_key = str(level).upper()
+    level_key = logging.getLevelName(default_level)
     debug_key = tuple(debug_list)
     modules_key = tuple(sorted(overrides.items()))
     announce = _last_applied_ascend_log != (level_key, debug_key, modules_key)
@@ -146,14 +161,17 @@ def apply_ascend_log_level(
     for name in _iter_logger_names("vllm_ascend"):
         logging.getLogger(name).setLevel(default_level)
 
-    for prefix, level_name in overrides.items():
-        _set_logger_tree_level(prefix, _resolve_log_level(level_name))
+    # Resolve each override once, so an unknown name is reported once as well.
+    resolved_overrides = {prefix: _resolve_log_level(level_name) for prefix, level_name in overrides.items()}
+    for prefix, resolved in resolved_overrides.items():
+        _set_logger_tree_level(prefix, resolved)
 
     # A vLLM-side override below vLLM's handler level would be dropped by that
     # handler, so lower vLLM's own handlers only when such an override asks for it.
     vllm_debug_override = any(
-        (prefix == "vllm" or prefix.startswith("vllm.")) and _resolve_log_level(lvl) <= logging.DEBUG
-        for prefix, lvl in overrides.items()
+        resolved <= logging.DEBUG
+        for prefix, resolved in resolved_overrides.items()
+        if prefix == "vllm" or prefix.startswith("vllm.")
     )
     if vllm_debug_override:
         for h in logging.getLogger("vllm").handlers:
