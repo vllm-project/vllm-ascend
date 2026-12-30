@@ -53,6 +53,7 @@ from vllm_ascend.device.hardware_profile import (
 )
 from vllm_ascend.feature_validation import (
     _validate_full_graph_ep_lora,
+    _validate_hisparse_graph_mode,
     _validate_sequence_parallelism,
     validate_features,
 )
@@ -728,6 +729,7 @@ class NPUPlatform(Platform):
         _validate_initial_dcp_kv_interleave(vllm_config)
         _validate_sequence_parallelism(vllm_config)
         _validate_full_graph_ep_lora(vllm_config, ascend_config)
+        _validate_hisparse_graph_mode(vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
 
     @classmethod
