@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import divide, get_pcp_group
@@ -212,6 +213,7 @@ def _fused_qkv_conv1d(
 
 
 class Glm5NextLinearAttention(GatedDeltaNetAttention):
+    _native_adaptive_kda = False
     # The cache planner sizes the physical pages shared by KDA and MLA.
     use_contiguous_conv_indices = True
     use_shared_conv_output = True
@@ -271,6 +273,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     ) -> None:
         # KDA projections remain BF16 because fp8 checkpoints omit their scales.
         self.use_recoverssm = use_glm_recoverssm(vllm_config)
+        spec = vllm_config.speculative_config
+        self._native_adaptive_kda = (
+            not self.use_recoverssm
+            and spec is not None
+            and getattr(spec, "enable_adaptive_verification", False)
+            and not envs.VLLM_BATCH_INVARIANT
+            and get_current_hardware_profile().supports(HardwareCapability.KDA_NATIVE_CROSS_STEP_READ)
+        )
         saved_quant_config = vllm_config.quant_config
         try:
             vllm_config.quant_config = None
@@ -823,7 +833,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     self.dt_bias,
                     lower_bound,
                     num_accepted_tokens,
-                    use_upstream_recurrent=spec_meta.use_upstream_recurrent,
+                    # A short query can read a later column of the previous step.
+                    use_upstream_recurrent=spec_meta.use_upstream_recurrent
+                    and not (
+                        self._native_adaptive_kda
+                        and spec_state_indices_tensor.ndim == 2
+                        and spec_state_indices_tensor.shape[1] == self.num_spec + 1
+                    ),
                 )
             if spec_token_indx is None:
                 core_attn_out[:, : spec_output.shape[1]].copy_(spec_output)

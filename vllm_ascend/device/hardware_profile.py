@@ -170,6 +170,9 @@ class HardwareCapability(Enum):
     KIMI_DECODE_FUSED_OPS = auto()
     # GLM RecoverSSM can use the Triton chunked verification path.
     KDA_CHUNKED_VERIFY = auto()
+    # The native recurrent kernel can read the previous accepted column
+    # from a full state table even when this step admits fewer tokens.
+    KDA_NATIVE_CROSS_STEP_READ = auto()
     # GLM KDA RMSNorm emits PCP rank-packed rows, consumed directly by o_proj
     # without a second token reorder.
     # TODO: Validate indexed gated RMSNorm on A5 before enabling packed PCP output (#27515).
@@ -624,6 +627,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.CROSS_DP_HBM_ENGRAM,
                     HardwareCapability.HISPARSE_URMA_PREFETCH,
                     HardwareCapability.INDEXER_QUANT_CACHE,
+                    HardwareCapability.KDA_NATIVE_CROSS_STEP_READ,
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
                     HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
                     HardwareCapability.GRAPH_MULS_ADD_FUSION,

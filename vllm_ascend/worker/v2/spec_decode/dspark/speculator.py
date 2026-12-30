@@ -33,12 +33,12 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
 )
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
-from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
     initialize_draft_context_chunk,
 )
-from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits
+from vllm_ascend.utils import embedding_tp_enable, is_glm5_next_model, lmhead_tp_enable, lmhead_tp_max_num_logits
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_factory,
@@ -58,6 +58,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     draft_graph_replay_metadata: dict[str, Any] | None = None
 
     _speculator_name = "DSpark"
+    _needs_fia_host_lengths = False
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin's speculator-level logits hook is not used; load_draft_model
     # wraps the draft model's compute_draft_logits to pad the LM-head input to
@@ -258,13 +259,19 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                     attn_backends[layer_name] = attn_layers[layer_name].get_attn_backend()
 
             self.attn_backends = attn_backends
+            self._needs_fia_host_lengths = AscendAttentionBackend in attn_backends.values() and is_glm5_next_model(
+                self.vllm_config.model_config
+            )
             self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
                 self.attn_groups
             )
             install_ascend_dflash_input_preparation()
 
     def _prepare_draft_dcp_metadata_inputs(self, num_reqs: int, num_reqs_padded: int) -> torch.Tensor | None:
-        needs_host_lengths = not self.use_flashmla if self.attn_architecture == "MLA" else self.use_dcp
+        # A scheduled upper bound can still include tokens rejected by verification.
+        needs_host_lengths = (
+            not self.use_flashmla if self.attn_architecture == "MLA" else self.use_dcp or self._needs_fia_host_lengths
+        )
         if getattr(self, "use_a3_mla_sink", False) or not needs_host_lengths:
             return None
         seq_lens_cpu, _ = prepare_draft_fia_lengths(self, num_reqs, num_reqs_padded)

@@ -2317,3 +2317,8 @@ def _is_glm_model(model_config) -> bool:
     hf_text_config = getattr(model_config, "hf_text_config", None)
     model_type = getattr(hf_text_config, "model_type", "") or ""
     return "glm" in str(model_type).lower()
+
+
+def is_glm5_next_model(model_config: Any | None) -> bool:
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    return getattr(hf_text_config, "model_type", None) in ("glm5_next", "glm5_next_text")
