@@ -26,8 +26,7 @@ pytestmark = pytest.mark.cpu_test
 
 def test_upstream_defines_input_batch_class():
     assert hasattr(_upstream_input_batch, "InputBatch"), (
-        "upstream vllm.v1.worker.gpu.input_batch no longer defines InputBatch; "
-        "patch_input_batch imports would break"
+        "upstream vllm.v1.worker.gpu.input_batch no longer defines InputBatch; patch_input_batch imports would break"
     )
 
 

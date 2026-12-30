@@ -14,7 +14,6 @@ that every hand-rolled ``load_weights`` consumer relies on.
 
 import pytest
 import torch
-
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
@@ -49,12 +48,8 @@ def _make_mapping(
 @pytest.mark.parametrize("num_experts", [1, 4])
 @pytest.mark.parametrize("num_redundant_experts", [0, 3])
 @pytest.mark.parametrize("up", [UP, None])
-def test_mapping_covers_every_physical_expert_and_shard(
-    num_experts, num_redundant_experts, up
-):
-    mapping = _make_mapping(
-        num_experts=num_experts, num_redundant_experts=num_redundant_experts, up=up
-    )
+def test_mapping_covers_every_physical_expert_and_shard(num_experts, num_redundant_experts, up):
+    mapping = _make_mapping(num_experts=num_experts, num_redundant_experts=num_redundant_experts, up=up)
     shards = {"w1", "w2"} if up is None else {"w1", "w2", "w3"}
     num_physical = num_experts + num_redundant_experts
     assert len(mapping) == num_physical * len(shards)
@@ -91,24 +86,18 @@ def test_checkpoint_names_replace_into_param_names(suffix):
     # Consumers load via ``name.replace(weight_name, param_name)``; the
     # trailing dot must keep expert 1 from matching expert 11's tensors.
     num_experts, num_redundant = 12, 4
-    mapping = _make_mapping(
-        num_experts=num_experts, num_redundant_experts=num_redundant, prefix=""
-    )
+    mapping = _make_mapping(num_experts=num_experts, num_redundant_experts=num_redundant, prefix="")
     total_matches = 0
     for logical in range(num_experts):
         for shard, proj in (("w1", GATE), ("w2", DOWN), ("w3", UP)):
             ckpt_name = f"experts.{logical}.{proj}.{suffix}"
-            matches = [
-                (p, w, s) for p, w, _, s in mapping if ckpt_name.startswith(w)
-            ]
+            matches = [(p, w, s) for p, w, _, s in mapping if ckpt_name.startswith(w)]
             assert matches, f"no mapping entry loads {ckpt_name}"
             for param_name, weight_name, shard_id in matches:
                 assert int(weight_name.split(".")[1]) == logical
                 assert shard_id == shard
                 expected_stem = "w2_" if shard == "w2" else "w13_"
-                assert ckpt_name.replace(weight_name, param_name) == (
-                    f"experts.{expected_stem}{suffix}"
-                )
+                assert ckpt_name.replace(weight_name, param_name) == (f"experts.{expected_stem}{suffix}")
             total_matches += len(matches)
     # Every mapping entry serves some checkpoint tensor: no dead entries.
     assert total_matches == len(mapping)
@@ -119,9 +108,7 @@ def test_model_without_routed_experts_returns_base_mapping():
     model = torch.nn.Module()
     model.ffn = torch.nn.Module()
     assert _make_mapping(model, num_redundant_experts=2) == (
-        RoutedExperts.build_expert_params_mapping(
-            GATE, DOWN, UP, 4, 2, "routed_experts"
-        )
+        RoutedExperts.build_expert_params_mapping(GATE, DOWN, UP, 4, 2, "routed_experts")
     )
 
 
@@ -154,9 +141,7 @@ def _staging_loader(num_logical, num_fused, staged):
     loader = OnlineSharedExpertLoader.__new__(OnlineSharedExpertLoader)
     loader.num_logical_experts = num_logical
     loader.num_fused_shared_experts = num_fused
-    loader.staging_parameters = (
-        {"online_w13_weight": torch.nn.Parameter(torch.empty(1))} if staged else {}
-    )
+    loader.staging_parameters = {"online_w13_weight": torch.nn.Parameter(torch.empty(1))} if staged else {}
     return loader
 
 
