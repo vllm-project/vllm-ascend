@@ -873,8 +873,9 @@ class SharedUvaBuffer:
         payload: list[str | None] = [None]
         if self.group.rank_in_group == 0:
             try:
-                self.shm = create_backing()
-                payload = [self.shm.name]
+                backing = create_backing()
+                self.shm = backing
+                payload = [backing.name]
             except Exception as exc:  # noqa: BLE001 - reported to the group
                 if self.shm is not None:
                     self.shm.unlink()
