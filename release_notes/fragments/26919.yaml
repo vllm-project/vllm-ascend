@@ -1,0 +1,7 @@
+pr: 26919
+entries:
+  - category: performance
+    text: >-
+      For long prompts on A3, AscendStore with Mooncake avoids reading the same KV
+      prefix again on consecutive prefill chunks when the producer uses one
+      full-attention group.

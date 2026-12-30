@@ -4,7 +4,7 @@ Source: `vllm_ascend/worker/v2/sample/min_p.py` (host wrapper: `apply_min_p`).
 
 ## Description
 
-- **Function**: Applies min-p sampling filtering to the sampler logits **in place**. For every token row, tokens whose logit is below `max_logit + log(min_p)` (equivalently, whose probability is below `min_p * max_prob`) are masked out with `-inf`; rows whose request has `min_p == 0.0` are left untouched. It replaces `vllm.v1.worker.gpu.sample.states.apply_min_p` through `vllm_ascend/patch/worker/patch_triton.py`.
+- **Function**: Applies min-p sampling filtering to the sampler logits **in place**. For every token row, tokens whose logit is below `max_logit + log(min_p)` (equivalently, whose probability is below `min_p * max_prob`) are masked out with `-inf`; rows whose request has `min_p == 0.0` are left untouched. It replaces `vllm.v1.worker.gpu.sample.states.apply_min_p` through `vllm_ascend/triton_kernel_overrides.py`.
 - **Formula**: For token row `t` with request index `r = expanded_idx_mapping[t]` and `p = min_p[r]`:
 
     ```text
@@ -23,7 +23,7 @@ Source: `vllm_ascend/worker/v2/sample/min_p.py` (host wrapper: `apply_min_p`).
   3. Kernel side, per row: load `req_state_idx = expanded_idx_mapping[token_idx]`, then `min_p = min_p[req_state_idx]` cast to fp32. If `min_p == 0.0`, the row is skipped entirely (no load, no store), which keeps mixed batches cheap.
   4. Kernel side, pass 1 (reduction): scan the vocabulary in `BLOCK_SIZE` tiles, masking the tail with `other=-inf`, and reduce to the row maximum `max_val`; cast it to fp32. Tiling means the whole vocabulary row never has to fit into UB.
   5. Kernel side, pass 2 (masking): compute `threshold = max_val + log(min_p)`, re-scan the vocabulary in `BLOCK_SIZE` tiles, apply `tl.where(logits < threshold, -inf, logits)` and store the tile back to the output row with the same tail mask.
-- **Supported modes**: Atlas A2, Atlas A3, and 950PR&950DT Products. Used by the V2 worker sampler (`vllm_ascend/patch/worker/patch_triton.py`) in both the normal decode path and the speculative-decoding sampling path.
+- **Supported modes**: Atlas A2, Atlas A3, and 950PR&950DT Products. Used by the V2 worker sampler (`vllm_ascend/triton_kernel_overrides.py`) in both the normal decode path and the speculative-decoding sampling path.
 
 ## Parameters
 
@@ -62,10 +62,10 @@ Source: `vllm_ascend/worker/v2/sample/min_p.py` (host wrapper: `apply_min_p`).
 ## Test Cases
 
 > [!NOTE]
-> Single-operator accuracy test cases are placed under `tests/e2e/nightly/single_node/ops/singlecard_ops/triton`.
+> Single-operator accuracy test cases are placed under `tests/e2e/pull_request/ops/singlecard_ops/triton`.
 
-`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_min_p.py` compares the kernel against a per-row PyTorch reference. Shapes use the vocabulary sizes of the models served on NPU — `(num_reqs, vocab_size)` of `(48, 102400)`, `(96, 102400)`, `(24, 151936)` (Qwen-class) and `(1, 32000)` (single-request decode) — with a reversed `expanded_idx_mapping` so the token-to-request mapping is non-identity, and `min_p` drawn from `[0.01, 0.5]`. Verification is two-fold, following the operator type: the `-inf` mask positions must match **exactly** (`torch.equal` on the `isinf` masks, since the masking decision is a comparison), while the surviving logits use the fp32 tolerance `rtol=1e-4, atol=1e-4`.
+`tests/e2e/pull_request/ops/singlecard_ops/triton/test_min_p.py` compares the kernel against a per-row PyTorch reference. Shapes use the vocabulary sizes of the models served on NPU — `(num_reqs, vocab_size)` of `(48, 102400)`, `(96, 102400)`, `(24, 151936)` (Qwen-class) and `(1, 32000)` (single-request decode) — with a reversed `expanded_idx_mapping` so the token-to-request mapping is non-identity, and `min_p` drawn from `[0.01, 0.5]`. Verification is two-fold, following the operator type: the `-inf` mask positions must match **exactly** (`torch.equal` on the `isinf` masks, since the masking decision is a comparison), while the surviving logits use the fp32 tolerance `rtol=1e-4, atol=1e-4`.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_min_p.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_min_p.py
 ```

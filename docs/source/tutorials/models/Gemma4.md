@@ -42,7 +42,7 @@ export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5
 docker pull ${IMAGE}
 ```
 
-For other supported hardware and operating systems, select the corresponding image by following [Using a prebuilt image](../../getting_started/installation.md#installation-prebuilt-image). Follow the hardware-specific `docker run` command in the installation guide and mount the directory containing the Gemma4 weights into the container. The prebuilt image includes the matching CANN user-space environment, PyTorch, TorchNPU, vLLM, and vLLM Ascend versions.
+For other supported hardware and operating systems, select the corresponding image by following [Using a prebuilt image](../../getting_started/installation.md#installation-software-environment). Follow the hardware-specific `docker run` command in the installation guide and mount the directory containing the Gemma4 weights into the container. The prebuilt image includes the matching CANN user-space environment, PyTorch, TorchNPU, vLLM, and vLLM Ascend versions.
 
 After entering the container, verify the environment:
 
@@ -70,6 +70,8 @@ python -c "import vllm_ascend; print(vllm_ascend.__version__)"
 ```
 
 Expected result: the command prints the installed vLLM Ascend version without errors.
+
+> **Note**: On Atlas A2 and Atlas A3, Gemma4 512-dimensional full attention requires `flash_attn_npu` (`flash_attn_npu_3`) with an FP16/BF16 KV cache. Official A2/A3 Docker images bundle this package; when installing from source, ensure a matching `flash_attn_npu` wheel is installed as well.
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 

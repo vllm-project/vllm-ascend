@@ -1,0 +1,10 @@
+pr: 19306
+entries:
+  - category: bugfix
+    text: >-
+      Fixed wrong draft inputs in multi-module MTP speculative decoding during
+      chunked prefill: the second draft module could receive zero placeholder
+      token IDs at chunk boundaries instead of the tokens read so far,
+      degrading draft quality. Custom speculative decoders now also keep the
+      dense token history their configuration requests. No configuration
+      change is required.

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import lcm
 from typing import Any
 
@@ -18,12 +18,18 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheSpec,
     KVCacheTensor,
-    UniformTypeKVCacheSpecs,
 )
 
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 
 SpecReuseRules = Mapping[type[KVCacheSpec], bool | Callable[[KVCacheSpec], bool]]
+
+
+@dataclass(frozen=True)
+class CacheReusePolicy:
+    spec_reuse_rules: SpecReuseRules
+    supported_backends: tuple[str, ...] = ()
+    preserve_native_cache_entry_bindings: bool = False
 
 
 @dataclass(frozen=True)
@@ -42,6 +48,8 @@ class LayerwiseReuseLayout:
     num_prefetch_layers: int
     reused_cache_names: frozenset[str]
     draft_entry_names: frozenset[str]
+    # Only readers whose source will have been overwritten need a transfer.
+    restore_entries: dict[int, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def has_layer_reuse(self) -> bool:
@@ -82,41 +90,6 @@ _NUM_SHARED_BUFFERS = "layerwise_num_shared_buffers"
 _PREFETCH_LAYERS = "layerwise_prefetch_layers"
 _INDEPENDENT_LAYERS = "layerwise_independent_layers"
 _DEFAULT_MAX_PREFETCH_LAYERS = 8
-
-
-def allocate_shared_indexer_cache(
-    specs: dict[str, AscendSFAIndexerCacheSpec],
-    num_blocks: int,
-    allocate: Callable[[int], torch.Tensor],
-) -> dict[str, tuple[torch.Tensor, ...]]:
-    """Share raw bytes while retaining each layer's data and scale layout.
-
-    The caller must fence reuse between layers. Returned byte views contain
-    exactly the layer's logical capacity, so reshape and transfer code never
-    mistake spare backing capacity for extra blocks.
-    """
-    regions: dict[str, tuple[int, int, int]] = {}
-    capacity = 0
-    for name, spec in specs.items():
-        rows = num_blocks * spec.sfa_dcp_replicated_indexer_size * spec.block_size * spec.num_kv_heads
-        data_bytes = rows * spec.head_size * get_dtype_size(spec.dtype)
-        scale_bytes = rows * spec.scale_dim * get_dtype_size(spec.scale_dtype)
-        scale_alignment = get_dtype_size(spec.scale_dtype)
-        scale_offset = ((data_bytes + scale_alignment - 1) // scale_alignment) * scale_alignment
-        regions[name] = (data_bytes, scale_offset, scale_bytes)
-        capacity = max(capacity, scale_offset + scale_bytes if scale_bytes else data_bytes)
-    backing = allocate(capacity)
-    views: dict[str, tuple[torch.Tensor, ...]] = {}
-    region_views: dict[tuple[int, int, int], tuple[torch.Tensor, ...]] = {}
-    for name, region in regions.items():
-        if region not in region_views:
-            data_bytes, scale_offset, scale_bytes = region
-            data = backing[:data_bytes]
-            region_views[region] = (
-                (data, backing[scale_offset : scale_offset + scale_bytes]) if scale_bytes else (data,)
-            )
-        views[name] = region_views[region]
-    return views
 
 
 def cache_view_alignment(spec: KVCacheSpec) -> int:
@@ -188,7 +161,7 @@ def allocate_cache_backing(
     return result
 
 
-def get_physical_layer_index(layer_name: str, base_layers: int) -> int:
+def get_physical_layer_index(layer_name: str, base_layers: int, *, checkpoint_layers: int | None = None) -> int:
     match = re.search(
         r"(?:^|\.)mtp(?:\.layers)?\.(\d+)(?:\.|$)",
         layer_name,
@@ -197,7 +170,10 @@ def get_physical_layer_index(layer_name: str, base_layers: int) -> int:
         return base_layers + int(match.group(1))
     match = re.search(r"layers\.(\d+)", layer_name)
     if match:
-        return int(match.group(1))
+        layer = int(match.group(1))
+        if checkpoint_layers is not None and layer >= checkpoint_layers:
+            return base_layers + layer - checkpoint_layers
+        return layer
     match = re.search(r"(\d+)", layer_name)
     return int(match.group(1)) if match else 0
 
@@ -286,16 +262,48 @@ def _parse_int_config(value: Any, name: str) -> int:
         raise TypeError(f"{name} must be an integer, got {value!r}") from err
 
 
+def get_cache_layer_indices(
+    specs: Mapping[str, KVCacheSpec],
+    base_layers: int,
+    hf_config: Any,
+) -> dict[str, int]:
+    """Map every cache entry to its execution layer."""
+    indices = get_loop_layer_indices(specs, base_layers, hf_config)
+    if indices:
+        return indices
+    return {name: get_physical_layer_index(name, base_layers) for name in specs}
+
+
+def get_loop_layer_indices(
+    specs: Mapping[str, KVCacheSpec],
+    base_layers: int,
+    hf_config: Any,
+) -> dict[str, int]:
+    """Map all cache entries for an expanded loop. An empty map keeps the default lookup."""
+    checkpoint_layers = getattr(hf_config, "loop_physical_num_hidden_layers", None)
+    if checkpoint_layers is None or checkpoint_layers == base_layers:
+        return {}
+
+    indices = {}
+    for name, spec in specs.items():
+        is_draft = getattr(spec, "is_draft", False)
+        # MRV2 can build the indexer spec before marking the MLA layer as draft.
+        # Use the MLA's draft flag so both entries map to the same execution layer after loop expansion.
+        if not is_draft and isinstance(spec, AscendSFAIndexerCacheSpec) and name.endswith(".indexer.k_cache"):
+            main_name = name.removesuffix(".indexer.k_cache") + ".attn"
+            is_draft = getattr(specs.get(main_name), "is_draft", False)
+        indices[name] = get_physical_layer_index(
+            name, base_layers, checkpoint_layers=checkpoint_layers if is_draft else None
+        )
+    return indices
+
+
 def get_layerwise_kv_cache_specs(
     kv_cache_config: KVCacheConfig,
 ) -> dict[str, KVCacheSpec]:
     """Expand group specs into a cache spec for every logical layer."""
-    layer_specs: dict[str, KVCacheSpec] = {}
-    for group in kv_cache_config.kv_cache_groups:
-        group_spec = group.kv_cache_spec
-        for layer_name in group.layer_names:
-            if isinstance(group_spec, UniformTypeKVCacheSpecs):
-                layer_specs[layer_name] = group_spec.kv_cache_specs[layer_name]
-            else:
-                layer_specs[layer_name] = group_spec
-    return layer_specs
+    return {
+        layer_name: spec
+        for group in kv_cache_config.kv_cache_groups
+        for layer_name, spec in group.kv_cache_specs.items()
+    }

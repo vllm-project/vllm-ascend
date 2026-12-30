@@ -24,6 +24,7 @@ STATIC_KERNEL_BLACKLIST = (
     "QuantBatchMatmulV3",  # glm5.2 910C
     "TransposeQuantBatchMatMul",  # dsv4 950
     "QuantLightningIndexer",  # glm5.2 950
+    "ChunkFwdH",  # glm5.3-flash 910C/950
     "PoolKeyIndexer",  # glm5.3-flash
 )
 
@@ -74,7 +75,6 @@ def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config: 
         "force_eager": True,
         "static_kernel_compile": True,
         "super_kernel_optimize": config.enable_super_kernel,
-        "super_kernel_optimize_options": {"dcci_after_kernel_end": [".*"]},
         "disable_static_kernel_compile_cache": envs.VLLM_DISABLE_COMPILE_CACHE,
     }
     forward_started = False

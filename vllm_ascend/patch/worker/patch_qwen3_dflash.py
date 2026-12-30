@@ -1,5 +1,4 @@
 import torch
-import torch.nn.functional as F
 from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM, DFlashQwen3Model
 
 from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3DecoderLayer
@@ -22,28 +21,13 @@ if lilicorr_module is not None:
     lilicorr_module.DFlash2Qwen3DecoderLayer = DFlash2Qwen3DecoderLayer
 
 
-def _project_context_kv(
-    self,
-    context_states: torch.Tensor,
-    num_ctx: int,
-    num_layers: int,
-    num_kv_heads: int,
-    head_dim: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    normed_context_states = self.hidden_norm(context_states)
-    if self._fused_kv_weight is not None:
-        all_kv_flat = F.linear(normed_context_states, self._fused_kv_weight, self._fused_kv_bias)
-        all_kv = all_kv_flat.view(num_ctx, num_layers, 2, num_kv_heads, head_dim)
-    else:
-        # Packed quantized weights must run through their linear method.
-        layer_kv = []
-        for proj, q_size in zip(self._context_qkv_projs, self._context_q_sizes, strict=True):
-            qkv, _ = proj(normed_context_states)
-            layer_kv.append(qkv[:, q_size:].view(num_ctx, 2, num_kv_heads, head_dim))
-        all_kv = torch.stack(layer_kv, dim=1)
-
-    all_kv = all_kv.permute(2, 1, 0, 3, 4).contiguous()
-    return all_kv[0], all_kv[1]
+def _normalize_context_states(self, context_states: torch.Tensor) -> torch.Tensor:
+    # Upstream calls ops.rms_norm directly; route through self.hidden_norm so
+    # Ascend RMSNorm dispatch applies without duplicating _project_context_kv.
+    # Sunset: remove once upstream delegates _normalize_context_states to
+    # self.hidden_norm (or Ascend routes ops.rms_norm equivalently) and
+    # vllm-release-tag catches up.
+    return self.hidden_norm(context_states)
 
 
 def precompute_and_store_context_kv(
@@ -102,7 +86,17 @@ def precompute_and_store_context_kv(
         )
 
 
-DFlashQwen3Model._project_context_kv = _project_context_kv
+def context_kv_modules(self) -> list[torch.nn.Module]:
+    # The NPU writer applies each layer's K norm to the upstream projection.
+    # Sunset: retire alongside precompute_and_store_context_kv once Ascend
+    # adopts upstream's fused K-norm/RoPE context writer or upstream exposes
+    # a k_norm retention hook on DFlashQwen3Model.context_kv_modules.
+    return [*_upstream_context_kv_modules(self), *(layer.self_attn.k_norm for layer in self.layers)]
+
+
+_upstream_context_kv_modules = DFlashQwen3Model.context_kv_modules
+DFlashQwen3Model.context_kv_modules = context_kv_modules
+DFlashQwen3Model._normalize_context_states = _normalize_context_states
 DFlashQwen3Model.precompute_and_store_context_kv = precompute_and_store_context_kv
 
 _orig_read_mask_embedding = DFlashQwen3ForCausalLM._read_mask_embedding

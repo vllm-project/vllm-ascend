@@ -26,15 +26,16 @@ class _CaptureKernel:
 
 
 @pytest.mark.parametrize(
-    "dtype,index_dtype,window_contiguous,outer_enabled,map_enabled",
+    "dtype,index_dtype,window_contiguous,outer_enabled,map_enabled,opts",
     [
-        (torch.bfloat16, torch.int32, False, False, False),
-        (torch.float16, torch.int64, True, True, True),
-        (torch.bfloat16, torch.int64, True, False, False),
-        (torch.float16, torch.int32, False, True, True),
+        (torch.bfloat16, torch.int32, False, False, False, {}),
+        (torch.bfloat16, torch.int32, False, False, False, {"write_back": False}),
+        (torch.float16, torch.int64, True, True, True, {}),
+        (torch.bfloat16, torch.int64, True, False, False, {}),
+        (torch.float16, torch.int32, False, True, True, {}),
     ],
 )
-def test_prefill_launch_contract(monkeypatch, dtype, index_dtype, window_contiguous, outer_enabled, map_enabled):
+def test_prefill_launch_contract(monkeypatch, dtype, index_dtype, window_contiguous, outer_enabled, map_enabled, opts):
     capture_conv = _CaptureKernel()
     capture_writeback = _CaptureKernel()
     monkeypatch.setattr(triton_ple, "_ple_conv_kernel", capture_conv)
@@ -70,10 +71,14 @@ def test_prefill_launch_contract(monkeypatch, dtype, index_dtype, window_contigu
         query_start_loc=query_start_loc,
         has_initial_states=initial,
         token_indices=token_map,
+        **opts,
     )
 
     block_c = triton_ple.PLE_BLOCK_C
     assert capture_conv.grid == (tokens, triton_ple.triton.cdiv(channels, block_c))
+    if not opts.get("write_back", True):
+        assert capture_writeback.grid is None
+        return
     assert capture_writeback.grid == (num_reqs, triton_ple.triton.cdiv(channels, block_c))
 
     conv_args = capture_conv.args

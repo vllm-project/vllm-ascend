@@ -1,14 +1,27 @@
+import functools
+import os
+import subprocess
+import sys
+import textwrap
+from contextlib import nullcontext
+from dataclasses import fields, replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.config import set_current_vllm_config
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
+from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
+from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRAContext
 
 from vllm_ascend.lora.fused_moe import (
+    AscendFusedMoE3DWithLoRA,
     AscendFusedMoEWithLoRA,
+    AscendMoELoRAContext,
     _assert_ascend_moe_lora_supported,
     _recover_moe_lora_routing_all2all,
     _recover_moe_lora_routing_allgather,
@@ -33,10 +46,13 @@ def _make_base_layer(*, num_local_experts=256, is_act_and_mul=True, shared_exper
             num_experts=num_local_experts,
             intermediate_size_per_partition=256,
             experts_per_token=8,
-            moe_parallel_config=SimpleNamespace(tp_size=8, tp_rank=3, ep_rank=0, use_ep=use_ep),
+            moe_parallel_config=SimpleNamespace(
+                tp_size=8, tp_rank=3, ep_rank=0, dp_size=1, use_ep=use_ep, all2all_backend="flashinfer_all2allv"
+            ),
             is_act_and_mul=is_act_and_mul,
         ),
         _shared_experts=shared_experts,
+        expert_placement_strategy="linear",
     )
 
 
@@ -55,6 +71,16 @@ def test_ascend_fused_moe_lora_initializes_skipped_upstream_fields() -> None:
     assert wrapper.enable_moe_shared_loras is False
     assert wrapper._shared_experts is shared_experts
     assert wrapper.n_slices == 256 * 3
+
+    wrapper.fully_sharded = False
+    wrapper.max_loras = 1
+    wrapper.w13_lora_a_stacked = wrapper.w13_lora_b_stacked = ()
+    wrapper.w2_lora_a_stacked = wrapper.w2_lora_b_stacked = ()
+    wrapper.adapter_enabled = torch.zeros(2, dtype=torch.int)
+    wrapper.punica_wrapper = Mock(spec=PunicaWrapperBase)
+    context = wrapper._build_lora_context()
+    assert context.aux_stream is None
+    assert context.events is None
 
 
 def test_ascend_fused_moe_lora_omits_shared_experts_attr_when_absent() -> None:
@@ -93,12 +119,66 @@ def test_build_lora_context_propagates_ep_flag() -> None:
         patch("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported"),
         patch("vllm_ascend.lora.fused_moe._get_lora_device", return_value=torch.device("cpu")),
     ):
-        wrapper = AscendFusedMoEWithLoRA(_make_base_layer(use_ep=True))
-    context = SimpleNamespace()
+        layer = _make_base_layer(use_ep=True)
+        layer.moe_config.moe_parallel_config.ep_rank = 3
+        layer.moe_config.moe_parallel_config.dp_size = 2
+        wrapper = AscendFusedMoEWithLoRA(layer)
+    context = MoELoRAContext(**{field.name: Mock() for field in fields(MoELoRAContext) if field.init})
     with patch.object(FusedMoEWithLoRA, "_build_lora_context", return_value=context):
         out = wrapper._build_lora_context()
-    assert out is context
+    assert isinstance(out, MoELoRAContext)
+    assert all(getattr(out, field.name) is getattr(context, field.name) for field in fields(MoELoRAContext))
     assert out.use_ep is True
+    assert (out.ep_rank, out.dp_size) == (3, 2)
+
+
+@pytest.mark.parametrize("wrapper_cls", [AscendFusedMoEWithLoRA, AscendFusedMoE3DWithLoRA])
+@pytest.mark.parametrize(
+    "use_ep",
+    [False, True],
+    ids=["without_ep", "with_ep"],
+)
+def test_moe_lora_rejects_round_robin_with_ep(wrapper_cls, use_ep) -> None:
+    base_layer = _make_base_layer(use_ep=use_ep)
+    base_layer.expert_placement_strategy = "round_robin"
+    with (
+        patch("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported"),
+        patch("vllm_ascend.lora.fused_moe._get_lora_device", return_value=torch.device("cpu")),
+        pytest.raises(ValueError, match=r"expert_placement_strategy='linear'.*--expert-placement-strategy linear")
+        if use_ep
+        else nullcontext(),
+    ):
+        wrapper_cls(base_layer)
+
+
+@pytest.mark.parametrize("wrapper_cls", [AscendFusedMoEWithLoRA, AscendFusedMoE3DWithLoRA])
+def test_moe_lora_allows_round_robin_resolved_to_linear(wrapper_cls) -> None:
+    vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(expert_placement_strategy="round_robin"))
+    base_layer = _make_base_layer()
+    moe_config = base_layer.moe_config
+    moe_config.moe_parallel_config = replace(
+        FusedMoEParallelConfig.make_no_parallel(), use_ep=True, ep_size=2, all2all_backend="flashinfer_all2allv"
+    )
+    expert_map = ExpertMapManager(
+        max_num_batched_tokens=16,
+        top_k=moe_config.experts_per_token,
+        global_num_experts=moe_config.num_experts,
+        num_redundant_experts=0,
+        num_expert_group=1,
+        moe_parallel_config=moe_config.moe_parallel_config,
+        placement_strategy=vllm_config.parallel_config.expert_placement_strategy,
+        enable_eplb=False,
+    )
+    assert expert_map.placement_strategy == "linear"
+
+    moe_config.num_local_experts = expert_map.local_num_experts
+    base_layer.expert_placement_strategy = expert_map.placement_strategy
+    with (
+        set_current_vllm_config(vllm_config),
+        patch("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported"),
+        patch("vllm_ascend.lora.fused_moe._get_lora_device", return_value=torch.device("cpu")),
+    ):
+        wrapper_cls(base_layer)
 
 
 def test_moe_lora_apply_uses_adapter_enabled() -> None:
@@ -161,6 +241,69 @@ def test_allgather_routing_preserves_multi_adapter_and_base_mapping() -> None:
 
     assert torch.equal(expert_ids, torch.tensor([0, 0, 1, 1, 1, 1]))
     assert torch.equal(lora_slots, torch.tensor([0, -1, 0, -1, 1, 1]))
+
+
+def test_allgather_ep_replay_masks_stale_slots() -> None:
+    wrapper = SimpleNamespace(token_lora_indices=torch.tensor([1, 0]))
+    ctx = SimpleNamespace(use_ep=True, top_k=1, ep_rank=1, local_num_experts=2, dp_size=1, punica_wrapper=wrapper)
+    padding = torch.tensor([False, False])
+    rows = torch.tensor([1, 0])
+    experts = torch.tensor([[3], [2]])
+    with (
+        patch("vllm_ascend.lora.fused_moe.is_forward_context_available", return_value=True),
+        patch("vllm_ascend.lora.fused_moe.get_forward_context", return_value=SimpleNamespace(is_padding=padding)),
+    ):
+        local, slots = _recover_moe_lora_routing_allgather(ctx, rows, experts)
+        assert local.tolist() == [0, 1]
+        assert slots.tolist() == [0, 1]
+        # The shorter batch reuses the captured buffer with slot 0 still in its tail.
+        padding[1] = True
+        _, slots = _recover_moe_lora_routing_allgather(ctx, rows, experts)
+        assert slots.tolist() == [-1, 1]
+        assert wrapper.token_lora_indices.tolist() == [1, 0]
+
+
+def test_allgather_ep_lora_skips_all_remote_routes() -> None:
+    context = SimpleNamespace(
+        use_ep=True,
+        top_k=2,
+        ep_rank=1,
+        local_num_experts=2,
+        dp_size=1,
+        punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor([1, 0])),
+    )
+    experts, slots = _recover_moe_lora_routing_allgather(
+        context, torch.tensor([-1, -1, 0, 1]), torch.tensor([[0, 1], [1, 4]])
+    )
+    assert experts.tolist() == [0] * 4
+    assert slots.tolist() == [-1] * 4
+
+
+@pytest.mark.parametrize("dp_size", [1, 2])
+def test_allgather_ep_rank_local_routing(dp_size: int) -> None:
+    ctx = AscendMoELoRAContext(
+        **{field.name: Mock() for field in fields(MoELoRAContext) if field.init},
+        use_ep=True,
+        ep_rank=1,
+        dp_size=dp_size,
+    )
+    ctx.top_k = 2
+    ctx.local_num_experts = 2
+    ctx.punica_wrapper = Mock(
+        spec_set=PunicaWrapperNPU, token_lora_indices=torch.tensor([1, 0] if dp_size == 1 else [1])
+    )
+    rows = torch.tensor([1, -1, 0, -1])
+    routes = torch.tensor([[3, 0], [2, 1]], dtype=torch.int32)
+    if dp_size > 1:
+        # Local slots alone cannot identify the adapter for a token from another DP rank.
+        with pytest.raises(ValueError, match="cross-DP"):
+            _recover_moe_lora_routing_allgather(ctx, rows, routes)
+        return
+
+    experts, slots = _recover_moe_lora_routing_allgather(ctx, rows, routes)
+    assert experts.tolist() == [0, 1, 0, 0]
+    assert slots.tolist() == [0, 1, -1, -1]
+    assert routes.tolist() == [[3, 0], [2, 1]]
 
 
 def test_all2all_routing_uses_local_experts_and_exchanged_adapters() -> None:
@@ -257,7 +400,7 @@ def test_all2all_lora_indices_restores_dtype_after_exchange() -> None:
     exchanged = torch.tensor([7, 8], dtype=torch.int64)
     handle = Mock()
     with patch(
-        "vllm_ascend.lora.fused_moe.async_all_to_all",
+        "vllm_ascend.ops.fused_moe.moe_utils.async_all_to_all",
         return_value=(None, exchanged, handle),
     ) as all_to_all:
         all2all_lora_indices(context, output_splits="out", input_splits="in", ep_group="ep")
@@ -322,7 +465,9 @@ def test_assert_warns_once_for_shared_experts() -> None:
 )
 def test_decode_metadata_refreshes_no_lora(index_mapping, expected_no_lora) -> None:
     wrapper = object.__new__(PunicaWrapperNPU)
+    wrapper.indices_len = [None] * 4
     mapping = SimpleNamespace(index_mapping=index_mapping)
+    wrapper._single_lora_mask = None
     with patch.object(PunicaWrapperBase, "update_metadata"):
         wrapper.update_metadata(mapping, [], 2, 100)
     assert wrapper.no_lora is expected_no_lora
@@ -333,8 +478,9 @@ def test_single_lora_mask_follows_token_mapping() -> None:
     wrapper._token_lora_indices = torch.tensor([0, -1, 0, -1])
     wrapper._single_lora_mask = torch.empty(4, 1, dtype=torch.bfloat16)
     wrapper.indices_len = [4, 0, 0, 0]
+    mapping = SimpleNamespace(is_prefill=False, index_mapping=[1, 0, 1, 0])
     with patch.object(PunicaWrapperBase, "_update_base_metadata"):
-        wrapper._update_base_metadata(Mock(), [], 1, 100)
+        wrapper.update_metadata(mapping, [], 1, 100)
     torch.testing.assert_close(
         wrapper._single_lora_mask,
         torch.tensor([[1], [0], [1], [0]], dtype=torch.bfloat16),
@@ -387,3 +533,234 @@ def test_packed_single_lora_matmul(add_inputs: bool) -> None:
     if add_inputs:
         expected.add_(original)
     torch.testing.assert_close(y, expected)
+
+
+_LORA_MODULES = (
+    "vllm_ascend.lora.lora_ops",
+    "vllm_ascend.lora.fused_moe",
+    "vllm_ascend.lora.utils",
+    "vllm_ascend.lora.punica_npu",
+    "vllm_ascend.lora.quant_moe",
+)
+
+
+def _run_fresh_python(code: str, *args: str) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+    env.setdefault("OMP_NUM_THREADS", "1")
+    env.setdefault("OPENBLAS_NUM_THREADS", "1")
+    return subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(code), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _has_importable_real_torch_npu() -> bool:
+    result = _run_fresh_python("import torch_npu")
+    return result.returncode == 0
+
+
+@pytest.mark.parametrize("module_name", _LORA_MODULES)
+def test_lora_modules_import_without_preloading_ops_cpu_stub(module_name: str) -> None:
+    """CPU-stubbed fresh-process import must not cycle through vllm_ascend.ops."""
+    code = """
+        import importlib, importlib.util, sys, types
+
+        stub = types.ModuleType("torch_npu")
+        stub.__spec__ = importlib.util.spec_from_loader("torch_npu", loader=None)
+        stub.__path__ = []
+        sys.modules["torch_npu"] = stub
+
+        assert "vllm_ascend.ops" not in sys.modules
+        importlib.import_module(sys.argv[1])
+        assert "vllm_ascend.ops" not in sys.modules
+    """
+    result = _run_fresh_python(code, module_name)
+    assert result.returncode == 0, f"Failed importing {module_name} with CPU stub:\n{result.stderr}"
+
+
+@pytest.mark.parametrize("module_name", _LORA_MODULES)
+def test_lora_modules_import_without_preloading_ops_real_torch_npu(module_name: str) -> None:
+    """Real-torch_npu fresh-process import must not cycle through vllm_ascend.ops."""
+    if not _has_importable_real_torch_npu():
+        pytest.skip("real torch_npu runtime is unavailable")
+    code = """
+        import importlib, sys
+
+        assert "vllm_ascend.ops" not in sys.modules
+        importlib.import_module(sys.argv[1])
+        assert "vllm_ascend.ops" not in sys.modules
+    """
+    result = _run_fresh_python(code, module_name)
+    assert result.returncode == 0, f"Failed importing {module_name} with real torch_npu:\n{result.stderr}"
+
+
+def test_lora_deferred_imports_usable_after_standalone_import_and_ops_init() -> None:
+    """Standalone LoRA import -> ops init -> deferred-import entry points stay usable."""
+    code = """
+        import importlib.util, sys, types
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, Mock, patch
+
+        def _stub_mod(name, is_pkg=False):
+            mod = types.ModuleType(name)
+            mod.__spec__ = importlib.util.spec_from_loader(name, loader=None)
+            if is_pkg:
+                mod.__path__ = []
+            sys.modules[name] = mod
+            return mod
+
+        torch_npu = _stub_mod("torch_npu", is_pkg=True)
+        torch_npu.npu = MagicMock()
+        torch_npu._C = MagicMock()
+        torch_npu.float4_e2m1fn_x2 = 296
+        torch_npu.hifloat8 = 290
+        torch_npu.float8_e8m0fnu = 293
+        sys.modules["torch_npu._C"] = torch_npu._C
+        sys.modules["torch_npu._C._distributed_c10d"] = torch_npu._C._distributed_c10d
+
+        acl = _stub_mod("acl", is_pkg=True)
+        acl.rt = _stub_mod("acl.rt")
+        acl.rt.memcpy = MagicMock()
+
+        for mod_name in ("fla_npu", "fla_npu.ops", "fla_npu.ops.ascendc"):
+            _stub_mod(mod_name, is_pkg=True)
+
+        triton_runtime = MagicMock()
+        triton_runtime.driver.active.utils.get_device_properties.return_value = {
+            "num_aic": 8,
+            "num_vectorcore": 8,
+        }
+        sys.modules["triton.runtime"] = triton_runtime
+
+        build_info = _stub_mod("vllm_ascend._build_info")
+        build_info.__device_type__ = "A2"
+
+        import torch
+
+        torch.npu = MagicMock()
+        torch.npu.is_available = MagicMock(return_value=False)
+        torch.npu.current_device = MagicMock(return_value="cpu")
+        torch.npu.current_stream = MagicMock(return_value=SimpleNamespace(record_event=Mock(return_value=object())))
+        sys.modules["torch.npu"] = torch.npu
+        torch.version.cann = None
+
+        assert "vllm_ascend.ops" not in sys.modules
+
+        # 1. Standalone LoRA imports must not pull in vllm_ascend.ops.
+        import vllm_ascend.lora.fused_moe as lora_fused_moe
+        import vllm_ascend.lora.punica_npu  # noqa: F401
+        import vllm_ascend.lora.quant_moe as lora_quant_moe
+        import vllm_ascend.lora.utils as lora_utils
+
+        assert "vllm_ascend.ops" not in sys.modules
+
+        # 2. Initialize vllm_ascend.ops after standalone LoRA imports.
+        import vllm_ascend.ops  # noqa: F401
+
+        assert "vllm_ascend.ops" in sys.modules
+
+        # 3. Exercise deferred-import entry points with device kernels mocked.
+        ctx = SimpleNamespace(permuted_lora_indices=torch.tensor([1, 2], dtype=torch.int32))
+        exchanged = torch.tensor([7, 8], dtype=torch.int64)
+        handle = Mock()
+        with patch(
+            "vllm_ascend.ops.fused_moe.moe_utils.async_all_to_all",
+            return_value=(None, exchanged, handle),
+        ) as mock_a2a:
+            lora_fused_moe.all2all_lora_indices(ctx, output_splits="out", input_splits="in", ep_group="ep")
+        mock_a2a.assert_called_once()
+        handle.wait.assert_called_once()
+        assert torch.equal(ctx.exchanged_lora_indices, torch.tensor([7, 8], dtype=torch.int32))
+
+        from vllm_ascend.ops.linear import AscendQKVParallelLinear
+
+        fake_qkv = object.__new__(AscendQKVParallelLinear)
+        assert (
+            lora_utils.AscendMergedQKVParallelLinearWithLoRA.can_replace_layer(
+                source_layer=fake_qkv,
+                lora_config=SimpleNamespace(max_loras=1, fully_sharded_loras=False),
+                packed_modules_list=["q_proj", "k_proj", "v_proj"],
+                model_config=None,
+            )
+            is True
+        )
+
+        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+        gate_up = torch.randn(2, 6)
+        with patch("vllm_ascend.ops.activation.AscendSwigluOAIAndMul.swiglu_oai_forward", return_value="oai") as oai:
+            assert lora_quant_moe._apply_moe_activation(gate_up, MoEActivation.SWIGLUOAI, 0.0, 1.0, 0.0) == "oai"
+            oai.assert_called_once_with(gate_up)
+        with patch(
+            "vllm_ascend.ops.activation.AscendSwigluStepAndMul.swiglustep_forward",
+            return_value="step",
+        ) as step:
+            assert lora_quant_moe._apply_moe_activation(gate_up, MoEActivation.SWIGLUSTEP, 0.0, 1.0, 0.0) == "step"
+            step.assert_called_once()
+
+        from vllm_ascend.ascend_forward_context import MoECommType
+        from vllm_ascend.device.device_op import DeviceOperator
+        from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights
+        from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+        from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
+        from vllm_ascend.quantization.quant_type import QuantType
+
+        mlp_input = MoEMlpComputeInput(
+            hidden_states=torch.randn(2, 4, dtype=torch.bfloat16),
+            group_list=torch.tensor([1, 1], dtype=torch.int64),
+            group_list_type=1,
+            dynamic_scale=None,
+            topk_scales=None,
+            weights=MoEWeights(
+                w1=[torch.ones(1, 4, 6, dtype=torch.int8)],
+                w2=[torch.ones(1, 3, 4, dtype=torch.int8)],
+                w1_scale=[torch.ones(1, 6)],
+                w2_scale=[torch.ones(1, 4, dtype=torch.bfloat16)],
+            ),
+            quant=MoEQuantParams(quant_type=QuantType.W8A8),
+            fusion=True,
+            activation="silu",
+            expanded_row_idx=torch.tensor([0, 1], dtype=torch.int32),
+            topk_ids=torch.tensor([[0], [1]], dtype=torch.int32),
+            lora_context=SimpleNamespace(use_ep=False),
+        )
+        down_out = torch.randn(2, 4, dtype=torch.bfloat16)
+        with (
+            patch("vllm_ascend.lora.quant_moe._EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.ALLGATHER)),
+            patch.object(
+                DeviceOperator,
+                "npu_dynamic_quant",
+                side_effect=[
+                    (torch.ones(2, 4, dtype=torch.int8), torch.ones(2)),
+                    (torch.ones(2, 3, dtype=torch.int8), torch.ones(2)),
+                ],
+            ) as mock_dq,
+            patch(
+                "vllm_ascend.lora.quant_moe.torch_npu.npu_grouped_matmul",
+                return_value=[torch.randn(2, 6, dtype=torch.bfloat16)],
+                create=True,
+            ),
+            patch(
+                "vllm_ascend.lora.quant_moe._apply_moe_activation",
+                return_value=torch.randn(2, 3, dtype=torch.bfloat16),
+            ),
+            patch.object(DeviceOperator, "npu_grouped_matmul_gmm2", return_value=down_out) as mock_gmm2,
+            patch(
+                "vllm_ascend.lora.quant_moe._recover_moe_lora_routing_allgather",
+                return_value=(torch.tensor([0, 1]), torch.tensor([0, 1])),
+            ),
+            patch("vllm_ascend.lora.quant_moe.moe_lora_apply_w13"),
+            patch("vllm_ascend.lora.quant_moe.moe_lora_apply_w2"),
+        ):
+            out, _ = lora_quant_moe.quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
+        assert out is down_out
+        assert mock_dq.call_count == 2
+        mock_gmm2.assert_called_once()
+    """
+    result = _run_fresh_python(code)
+    assert result.returncode == 0, f"Deferred-import transition failed:\n{result.stderr}"

@@ -168,6 +168,40 @@ def test_full_draft_residual_accepts_logits_dtypes(dtype):
     reason="Requires Ascend A2/A3/A5",
 )
 @torch.inference_mode()
+def test_full_draft_residual_preserves_target_only_vocabulary():
+    target_row = torch.full((1025,), float("-inf"), device=DEVICE)
+    target_row[0] = 0.0
+    target_row[-1] = 1000.0
+    draft_logits = torch.tensor([[[float("-inf"), 0.0]]], device=DEVICE)
+    target_lse = torch.logsumexp(target_row, dim=0).reshape(1)
+    sampled = torch.full((1, 2), -1, dtype=torch.int64, device=DEVICE)
+    num_sampled = torch.zeros(1, dtype=torch.int32, device=DEVICE)
+    temperature, seed = _request_state_tensors([0], [1.0])
+
+    resample(
+        sampled,
+        num_sampled,
+        target_row.repeat(2, 1),
+        target_lse,
+        draft_logits,
+        torch.zeros_like(target_lse),
+        _cu_num_logits([2]),
+        _expanded_mapping([2]),
+        torch.tensor([0, 1], dtype=torch.int32, device=DEVICE),
+        temperature,
+        seed,
+        _position_tensor(2),
+    )
+
+    assert sampled[0, 0].item() == target_row.numel() - 1
+    assert num_sampled[0].item() == 1
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@torch.inference_mode()
 def test_partial_negative_inf_has_zero_probability_mass():
     """Masked -inf vocabulary entries are valid zero-mass tokens and are never sampled."""
     probs = torch.tensor([0.25, 0.0, 0.75, 0.0, 0.0], dtype=torch.float32)
@@ -1038,7 +1072,7 @@ def test_entropy_verify_uses_unscaled_recovery():
     mapping = torch.arange(num_reqs, dtype=torch.int32, device=DEVICE)
     sampled, counts = rejection_sample(
         target_logits=p.log().repeat(num_reqs * (steps + 1), 1),
-        draft_logits=torch.stack([q_first, q, q]).log()[None].expand(num_reqs, -1, -1).contiguous(),
+        draft_logits_cache=torch.stack([q_first, q, q]).log()[None].expand(num_reqs, -1, -1).contiguous(),
         draft_sampled=torch.tensor([0, 1, 0, 0], dtype=torch.int64, device=DEVICE).repeat(num_reqs),
         cu_num_logits=torch.arange(num_reqs + 1, dtype=torch.int32, device=DEVICE) * (steps + 1),
         pos=_position_tensor(num_reqs * (steps + 1)),
