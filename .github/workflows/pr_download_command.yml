@@ -103,7 +103,7 @@ jobs:
           CLUSTERS='a2|linux-aarch64-a2b3-0|a2
           a3|linux-aarch64-a3-800t-0|a3,310p
           a3-560t|linux-aarch64-a3-800i-2|a3,310p
-          a5|linux-a5-0|a5'
+          a5|linux-aarch64-a5-0|a5'
 
           split_ids() {
             tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
