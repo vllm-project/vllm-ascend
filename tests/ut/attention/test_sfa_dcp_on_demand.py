@@ -205,13 +205,6 @@ def _mark(topk, requests, visible, table, block_size, scratch):
         scratch[table[request, tokens // block_size] * block_size + tokens % block_size] = 1
 
 
-def _count_and_scan(mask, tile_ends, owner_totals):
-    cumulative_hits = (mask > 0).cumsum(1, dtype=torch.int32)
-    owner_totals.copy_(cumulative_hits[:, -1])
-    tile_ends[:, :-1].copy_(cumulative_hits[:, 2047:-1:2048])
-    tile_ends[:, -1].copy_(owner_totals)
-
-
 def _slots(mask, tile_ends, ids, rank, local, dest):
     local.fill_(-1)
     for owner, out in enumerate(dest.fill_(-1).view(len(mask), -1)):
@@ -418,7 +411,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
             patch.multiple(
                 kernels,
                 mark_hits_into_scratch=_mark,
-                count_and_scan=_count_and_scan,
+                _check_storage=Mock(),  # Exercise the real count and scan on CPU tensors.
                 build_slots=slots,
                 copy_kv=_copy_rows,
             )

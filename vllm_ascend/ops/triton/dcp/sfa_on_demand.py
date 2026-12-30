@@ -188,26 +188,6 @@ def mark_hits_into_scratch(
     scratch.clamp_max_(1)
 
 
-@triton.jit(do_not_specialize=["rows", "tiles"])
-def _count_and_scan_kernel(mask_ptr, tile_ends_ptr, totals_ptr, rows, tiles, TILE: tl.constexpr, GROUP: tl.constexpr):
-    # One program scans each owner. Reduce four tiles together, then use
-    # a triangular mask to form inclusive ends with one carry per group.
-    owner = tl.program_id(0)
-    lane = tl.arange(0, GROUP)
-    offsets = tl.arange(0, GROUP * TILE)
-    inclusive = lane[:, None] >= lane[None, :]
-    total = 0
-    for first in range(0, tiles, GROUP):
-        row = first * TILE + offsets
-        values = tl.load(mask_ptr + owner * rows + row, row < rows, other=0)
-        hits = (values > 0).to(tl.int32)
-        counts = tl.sum(tl.reshape(hits, (GROUP, TILE)), axis=1)
-        prefix = total + tl.sum(tl.where(inclusive, counts[None, :], 0), axis=1)
-        tl.store(tile_ends_ptr + owner * tiles + first + lane, prefix, first + lane < tiles)
-        total += tl.sum(counts, axis=0)
-    tl.store(totals_ptr + owner, total)
-
-
 def _check_plan(mask: torch.Tensor, tile_ends: torch.Tensor) -> None:
     if (
         mask.ndim != 2
@@ -233,9 +213,17 @@ def count_and_scan(mask: torch.Tensor, tile_ends: torch.Tensor, owner_totals: to
     if owner_totals.shape != (mask.shape[0],) or owner_totals.dtype != torch.int32 or not owner_totals.is_contiguous():
         raise ValueError("Expected one contiguous INT32 total per owner")
     _check_storage((tile_ends, owner_totals), mask)
-    _count_and_scan_kernel[(mask.shape[0],)](
-        mask, tile_ends, owner_totals, mask.shape[1], tile_ends.shape[1], _SCAN_TILE, 4
-    )
+    owners, rows = mask.shape
+    # Reduce complete tiles directly. For a short last tile, pad only the
+    # per-page counts so we never copy the full mask into a padded buffer.
+    pad_pages = (-rows % _SCAN_TILE) // _PAGE
+    width = _PAGE if pad_pages else _SCAN_TILE
+    counts = (mask.view(owners, -1, width) > 0).sum(dim=-1, dtype=torch.int32)
+    if pad_pages:
+        counts = torch.nn.functional.pad(counts, (0, pad_pages))
+        counts = counts.view(owners, -1, _SCAN_TILE // _PAGE).sum(dim=-1, dtype=torch.int32)
+    torch.cumsum(counts, dim=1, dtype=torch.int32, out=tile_ends)
+    owner_totals.copy_(tile_ends[:, -1])
 
 
 @triton.jit

@@ -161,6 +161,23 @@ def test_count_and_scan_then_slots_rewrite_padding(owners, dtype, rank):
         assert torch.equal(local.cpu(), physical)
 
 
+def test_count_and_scan_keeps_odd_prefixes_above_fp32_precision():
+    # One missing hit makes every inclusive end odd, even above 2**24.
+    length = (1 << 24) + 2 * 2048
+    mask = torch.full((2, length), torch.iinfo(torch.int32).max, dtype=torch.int32, device="npu")
+    mask[0, 0] = torch.iinfo(torch.int32).min
+    mask[1, :-1] = 0
+    tile_ends = mask.new_empty((2, length // 2048))
+    totals = mask.new_empty((2,))
+    count_and_scan(mask, tile_ends, totals)
+
+    expected = torch.zeros(tile_ends.shape, dtype=torch.int32)
+    expected[0] = torch.arange(2048, length + 1, 2048, dtype=torch.int32) - 1
+    expected[1, -1] = 1
+    assert torch.equal(tile_ends.cpu(), expected)
+    assert torch.equal(totals.cpu(), expected[:, -1])
+
+
 def test_slots_keep_large_compact_offsets_and_rewrite_empty_owners():
     owners = 8
     length = (1 << 24) // owners + 128
