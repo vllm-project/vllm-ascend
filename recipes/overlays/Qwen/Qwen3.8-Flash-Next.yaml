@@ -1,7 +1,7 @@
 # Overlay for Qwen/Qwen3.8-Flash-Next on Huawei Ascend.
 # Aligned with docs/source/tutorials/models/Qwen3.8-Flash-Next.md (v0.35.0rc1 / main):
 # - A2 (ascend_910b): Eco-Tech/Qwen3.8-Flash-Next-w4a8 (two-node 1P1D TP4xPP2 + TP2xDP4)
-# - A3 (ascend_910c): Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 default (single-host 1P1D TP2xPP4 + TP2xDP4)
+# - A3 (ascend_910c): Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 default (colocated TP8, single-host 1P1D TP2xPP4 + TP2xDP4)
 # - 950DT (ascend_950dt): Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp default (colocated TP4, single-host 1P1D TP2xDP2 + TP2xDP2)
 meta:
   hardware:
@@ -21,7 +21,7 @@ strategy_hardware:
   single_node_tp:
     npu: unsupported
     ascend_910b: unsupported
-    ascend_910c: unsupported
+    ascend_910c: supported
     ascend_950dt: supported
   single_node_tep:
     npu: unsupported
@@ -44,6 +44,16 @@ strategy_hardware:
     ascend_910b: supported
     ascend_910c: supported
     ascend_950dt: supported
+
+strategy_overrides:
+  single_node_tp:
+    hardware_overrides:
+      ascend_910c:
+        extra_args:
+          - '--data-parallel-size'
+          - '1'
+        extra_env:
+          ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
 
 features:
   tool_calling:
@@ -82,13 +92,14 @@ variants:
   ascend_w4a8c8:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.8-Flash-Next-w4a8c8
-    label: W4A8C8 (Ascend A3)
+    label: W4A8C8 (Ascend)
     precision: int4
     vram_minimum_gb: 234
     description: >-
-      ModelSlim W4A8 checkpoint with INT8 C8 KV cache quantization for Atlas A3,
-      used for single-host W4A8C8 1P1D disaggregation (TP2xPP4 Prefill on NPUs 0-7
-      and TP2xDP4 Decode on NPUs 8-15).
+      Eco-Tech ModelSlim W4A8 weights with INT8 KV cache for Atlas A3.
+      For a single service on NPUs 0-7, select Tensor Parallel and Baseline (TP8).
+      For single-host 1P1D, select the A3 W4A8C8 direct preset.
+      https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8c8
     supported_hardware:
       - ascend_910c
     supported_frontends:
