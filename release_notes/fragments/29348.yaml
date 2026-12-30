@@ -1,7 +1,0 @@
-pr: 29348
-entries:
-  - category: config
-    text: >-
-      The Qwen3.8-Flash-Next recipe on Atlas A3 now uses the Tensor Parallel
-      baseline for single-service TP8 on NPUs 0-7. Replace saved links using
-      `preset=a3_single_node` with `hardware=ascend_910c&strategy=single_node_tp&preset=baseline`.
