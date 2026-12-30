@@ -113,7 +113,6 @@ class AscendProducerMemoryPool(ProducerMemoryPool):
         # Hold the condition across inherited release and waiter notification.
         self._lock = threading.RLock()
         self._space_available = threading.Condition(self._lock)
-        self._poisoned = False
 
     @property
     def capacity(self) -> int:
@@ -225,8 +224,6 @@ class AscendProducerMemoryPool(ProducerMemoryPool):
         copies: list[torch.Tensor] = []
         destinations: list[torch.Tensor] = []
         with self._space_available:
-            if self._poisoned:
-                raise RuntimeError("Ascend producer staging pool is poisoned")
             sizes = [t.nbytes + (h.nbytes if h is not None else 0) for t, h in zip(tensors, headers, strict=True)]
             regions = self._allocate_bytes_locked(sizes, tensors[0].device, wait=wait)
             if regions is None:

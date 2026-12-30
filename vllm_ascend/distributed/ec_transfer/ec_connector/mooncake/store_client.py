@@ -97,9 +97,6 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
     def batch_exists(self, keys: list[str]) -> list[bool]:
         """Check object presence under the shared GET I/O lock."""
         with self._get_io_lock:
-            staging = self._staging_pool.tensor
-            if staging is not None and staging.device.type == "npu":
-                torch.npu.set_device(staging.device)
             return super().batch_exists(keys)
 
     @contextmanager
@@ -325,7 +322,6 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
                 copying = True
                 copy_event = self._copy_loaded_payloads(loaded, payloads, device)
                 copying = False
-            if loaded:
                 logger.info("Loaded %d encoder output(s) from Mooncake Store", len(loaded))
             return loaded
         except BaseException as error:

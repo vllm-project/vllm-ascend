@@ -524,7 +524,6 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         store = getattr(self, "_output_store", None)
         failure: Exception | None = None
         reads_settled = True
-        written, duration = 0, 0.0
         collect_stats = self._collect_stats
         try:
             ready, ordered_pushes = self._resolve_writable_pushes(
