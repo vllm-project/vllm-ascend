@@ -49,8 +49,8 @@ from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
 from vllm_ascend.ops.fused_moe.moe_comm_method import (
     AllGatherCommImpl,
+    DeepGemmFusedMC2CommImpl,
     FusedExpertsResult,
-    MC2CommImpl,
     get_moe_comm_method,
 )
 from vllm_ascend.ops.fused_moe.moe_utils import get_moe_num_logical_experts
@@ -73,10 +73,6 @@ from vllm_ascend.utils import (
 def _latent_moe_routing_stream() -> torch.npu.Stream:
     """Keep TopK off the stream that waits for the TP gather."""
     return torch.npu.Stream()
-
-
-def _get_fused_mega_moe_backend(routed_experts):
-    return getattr(routed_experts, "_deepep_mega_moe", None) or getattr(routed_experts, "_deepgemm_mega_moe", None)
 
 
 class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
@@ -657,16 +653,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                     shared_experts=None,
                     shared_experts_input=None,
                 )
-            backend = _get_fused_mega_moe_backend(self)
-            assert (
-                backend is not None
-                and (
-                    getattr(self.moe_config, "deepgemm_mega_moe", False) is True
-                    or getattr(self.moe_config, "deepep_mega_moe", False) is True
-                )
-                and _EXTRA_CTX.moe_comm_type is MoECommType.FUSED_MC2
-            )
-            return backend.apply(
+            assert self.moe_config.deepgemm_mega_moe and _EXTRA_CTX.moe_comm_type is MoECommType.FUSED_MC2
+            return self._deepgemm_mega_moe.apply(
                 self,
                 hidden_states,
                 None,
@@ -802,8 +790,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 # A changed token order or padded shape needs its own quantization.
                 prequantized_mx = None
                 if mega_gate is not None and image_token_mask is not None:
-                    fused_comm = cast(MC2CommImpl, moe_comm_method)
-                    image_token_mask = fused_comm.pad_and_split_input_ids(image_token_mask)
+                    deepgemm_comm = cast(DeepGemmFusedMC2CommImpl, moe_comm_method)
+                    image_token_mask = deepgemm_comm.pad_and_split_input_ids(image_token_mask)
             hidden_states = prepare_output.hidden_states
             router_logits = prepare_output.router_logits
             mc2_mask = prepare_output.mc2_mask
@@ -846,9 +834,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 assert isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
                 all_gather_mask = moe_comm_method.prepare_finalize.all_gather_eplb_mask
             if mega_gate is not None:
-                backend = _get_fused_mega_moe_backend(self)
-                assert backend is not None
-                topk_ids = backend.topk_ids[: hidden_states.shape[0]]
+                topk_ids = self._deepgemm_mega_moe.topk_ids[: hidden_states.shape[0]]
             assert topk_ids is not None
             eplb_state.record_load(
                 fused_experts_results.expert_tokens,

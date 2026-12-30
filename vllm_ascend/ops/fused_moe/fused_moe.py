@@ -40,7 +40,6 @@ from vllm_ascend.ascend_forward_context import (
     _EXTRA_CTX,
     MoECommType,
     get_moe_comm_type_for_layer,
-    record_deepep_moe_layer,
     record_deepgemm_moe_layer,
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
@@ -144,10 +143,6 @@ def _plain_tail_add_enabled() -> bool:
     return not compilation_config.enable_super_kernel
 
 
-def _get_fused_mega_moe_backend(routed_experts):
-    return getattr(routed_experts, "_deepep_mega_moe", None) or getattr(routed_experts, "_deepgemm_mega_moe", None)
-
-
 class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     # Keeps the graph-safe path for instances built without ``__init__`` (tests
     # construct runners via ``__new__`` to exercise single helpers); ``__init__``
@@ -219,25 +214,16 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             self.moe_config.mc2_group = get_mc2_group()
 
         scheme = getattr(getattr(routed_experts, "quant_method", None), "quant_method", None)
-        deepep_packed_weights = getattr(scheme, "deepep_packed_weights", None)
-        if deepep_packed_weights is not None:
-            setup_moe_comm_method(
-                self.moe_config,
-                self.quant_type,
-                packed_weights=getattr(scheme, "deepgemm_packed_weights", None),
-                deepep_packed_weights=deepep_packed_weights,
-            )
-        else:
-            setup_moe_comm_method(
-                self.moe_config,
-                self.quant_type,
-                packed_weights=getattr(scheme, "deepgemm_packed_weights", None),
-            )
+        setup_moe_comm_method(
+            self.moe_config,
+            self.quant_type,
+            packed_weights=getattr(scheme, "deepgemm_packed_weights", None),
+        )
         use_deepgemm = getattr(self.moe_config, "deepgemm_mega_moe", False) is True
         use_deepep = getattr(self.moe_config, "deepep_mega_moe", False) is True
-        record_deepgemm_moe_layer(layer_name, use_deepgemm)
-        record_deepep_moe_layer(layer_name, use_deepep)
-        if (use_deepgemm or use_deepep) and (
+        use_mega_moe = use_deepgemm or use_deepep
+        record_deepgemm_moe_layer(layer_name, use_mega_moe)
+        if use_mega_moe and (
             shared_expert_gate is not None or routed_input_transform is not None or routed_output_transform is not None
         ):
             backend_name = "DeepEP" if use_deepep else "DeepGEMM"
@@ -251,10 +237,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 self.quant_type,
                 self._quant_method,
             )
-            if use_deepgemm:
+            if use_mega_moe:
                 routed_experts._deepgemm_mega_moe_shared_experts = weakref.ref(self.ascend_shared_experts)
-            if use_deepep:
-                routed_experts._deepep_mega_moe_shared_experts = weakref.ref(self.ascend_shared_experts)
             # Weight loading runs after construction, so the shared expert
             # hands out a live payload that it fills in once both shared
             # linears are rebuilt. Install it explicitly here: the routed
@@ -292,10 +276,10 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
 
     def mega_mhc_mx_output(self, x: torch.Tensor, image_token_mask: torch.Tensor | None = None):
         """Resolve the routed scratch only when MoE will consume the same rows."""
-        backend = _get_fused_mega_moe_backend(self.routed_experts)
+        backend = getattr(self.routed_experts, "_deepgemm_mega_moe", None)
         if (
             backend is None
-            # DeepGEMM/DeepEP's all-to-all prepare preserves nonempty local rows at TP1,
+            # DeepGEMM's all-to-all prepare preserves nonempty local rows at TP1,
             # even when the shared DP context advertises a larger padded count.
             or (self.moe_config.tp_group.world_size > 1 and (_EXTRA_CTX.padded_num_tokens or 0) > x.shape[0])
             or not self._megamoe_shared_expert_fused
@@ -888,7 +872,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 hidden_states, shared_experts_input = self.apply_routed_input_transform(hidden_states)
                 hidden_states, _, _ = self._maybe_pad_hidden_states(shared_experts_input, hidden_states)
 
-            backend = _get_fused_mega_moe_backend(self.routed_experts)
+            backend = getattr(self.routed_experts, "_deepgemm_mega_moe", None)
             if (
                 backend is not None
                 and self._megamoe_shared_expert_fused

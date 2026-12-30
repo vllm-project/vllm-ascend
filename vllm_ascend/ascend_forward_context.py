@@ -18,8 +18,7 @@ from vllm.logger import logger
 
 from vllm_ascend.ascend_config import (
     get_ascend_config,
-    is_deepep_mega_moe_requested,
-    is_deepgemm_mega_moe_requested,
+    is_fused_mega_moe_requested,
     is_mega_moe_supported,
 )
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
@@ -121,21 +120,9 @@ def record_deepgemm_moe_layer(layer_name: str, enabled: bool) -> None:
     model_config = getattr(config, "model_config", None)
     if model_config is None:
         return
-    if not enabled and not is_deepgemm_mega_moe_requested(config):
+    if not enabled and not is_fused_mega_moe_requested(config):
         return
     layers = model_config.__dict__.setdefault("deepgemm_moe_layers", {})
-    layers[layer_name] = enabled
-
-
-def record_deepep_moe_layer(layer_name: str, enabled: bool) -> None:
-    """Keep the DeepEP layer setup decision on the model that owns its forward route."""
-    config = get_mrv2_draft_routing_config() or get_current_vllm_config_or_none()
-    model_config = getattr(config, "model_config", None)
-    if model_config is None:
-        return
-    if not enabled and not is_deepep_mega_moe_requested(config):
-        return
-    layers = model_config.__dict__.setdefault("deepep_moe_layers", {})
     layers[layer_name] = enabled
 
 
@@ -520,7 +507,6 @@ def select_moe_comm_method(
     cudagraph_runtime_mode: CUDAGraphMode | None = None,
     *,
     deepgemm_mega_moe: bool | None = None,
-    deepep_mega_moe: bool | None = None,
 ) -> MoECommType | None:
     """Select the MoE communication method from the active hardware policy,
     parallel settings, and token count.
@@ -531,8 +517,7 @@ def select_moe_comm_method(
         is_draft_model (bool): Whether the model runs in MTP mode.
         draft_moe_quant_type (QuantType): Quantization type of the draft MoE experts.
         cudagraph_runtime_mode: Graph mode for this forward, or None for an out-of-forward policy query.
-        deepgemm_mega_moe: DeepGEMM layer setup decision, or None for the model's default route.
-        deepep_mega_moe: DeepEP layer setup decision, or None for the model's default route.
+        deepgemm_mega_moe: Layer setup decision, or None for the model's default route.
     Returns:
         MoECommType | None: The selected MoE communication method.
     """
@@ -546,14 +531,9 @@ def select_moe_comm_method(
 
     mc2_tokens_capacity = get_standard_mc2_capacity(vllm_config.parallel_config.tensor_parallel_size)
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
-    if moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE:
-        routing_model_config = _moe_routing_model_config(vllm_config, is_draft_model)
-        if deepgemm_mega_moe is None:
-            layers = _deepgemm_moe_layers(routing_model_config)
-            deepgemm_mega_moe = bool(layers) and all(layers.values())
-        if deepep_mega_moe is None:
-            deepep_layers = _deepep_moe_layers(routing_model_config)
-            deepep_mega_moe = bool(deepep_layers) and all(deepep_layers.values())
+    if deepgemm_mega_moe is None and moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE:
+        layers = _deepgemm_moe_layers(_moe_routing_model_config(vllm_config, is_draft_model))
+        deepgemm_mega_moe = bool(layers) and all(layers.values())
     lora_config = getattr(vllm_config, "lora_config", None)
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
@@ -572,7 +552,7 @@ def select_moe_comm_method(
     elif moe_comm_policy is MoECommPolicy.ALLGATHER or requires_per_route_post_gemm2(vllm_config, is_draft_model):
         # Per-route finalization uses the all-gather routing metadata.
         moe_comm_type = MoECommType.ALLGATHER
-    elif moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE and (deepgemm_mega_moe or deepep_mega_moe):
+    elif moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE and deepgemm_mega_moe:
         moe_comm_type = MoECommType.FUSED_MC2
     else:
         moe_comm_type = _MOE_COMM_SELECTORS[moe_comm_policy](
@@ -606,44 +586,21 @@ def _deepgemm_moe_layers(model_config) -> dict[str, bool]:
     return getattr(model_config, "__dict__", {}).get("deepgemm_moe_layers", {})
 
 
-def _deepep_moe_layers(model_config) -> dict[str, bool]:
-    return getattr(model_config, "__dict__", {}).get("deepep_moe_layers", {})
-
-
 def select_target_moe_comm_routes(
     num_tokens: int, vllm_config: VllmConfig, cudagraph_runtime_mode: CUDAGraphMode | None = None
 ) -> tuple[MoECommType | None, dict[str, MoECommType | None]]:
     """Use the regular batch route for unpacked layers of a mixed target."""
-    model_config = _moe_routing_model_config(vllm_config, is_draft_model=False)
-    deepgemm_layers = _deepgemm_moe_layers(model_config)
-    deepep_layers = _deepep_moe_layers(model_config)
-    all_names = list(dict.fromkeys((*deepgemm_layers, *deepep_layers)))
-    all_deepgemm = bool(all_names) and all(deepgemm_layers.get(name, False) for name in all_names)
-    all_deepep = bool(all_names) and all(deepep_layers.get(name, False) for name in all_names)
+    layers = _deepgemm_moe_layers(_moe_routing_model_config(vllm_config, is_draft_model=False))
+    all_packed = bool(layers) and all(layers.values())
     route = select_moe_comm_method(
-        num_tokens,
-        vllm_config,
-        cudagraph_runtime_mode=cudagraph_runtime_mode,
-        deepgemm_mega_moe=all_deepgemm,
-        deepep_mega_moe=all_deepep,
+        num_tokens, vllm_config, cudagraph_runtime_mode=cudagraph_runtime_mode, deepgemm_mega_moe=all_packed
     )
-    if all_deepgemm or all_deepep or not (any(deepgemm_layers.values()) or any(deepep_layers.values())):
+    if all_packed or not any(layers.values()):
         return route, {}
-    overrides: dict[str, MoECommType | None] = {}
-    for layers, is_deepgemm, is_deepep in (
-        (deepgemm_layers, True, False),
-        (deepep_layers, False, True),
-    ):
-        if any(layers.values()):
-            packed_route = select_moe_comm_method(
-                num_tokens,
-                vllm_config,
-                cudagraph_runtime_mode=cudagraph_runtime_mode,
-                deepgemm_mega_moe=is_deepgemm,
-                deepep_mega_moe=is_deepep,
-            )
-            overrides.update({name: packed_route for name, enabled in layers.items() if enabled})
-    return route, overrides
+    packed_route = select_moe_comm_method(
+        num_tokens, vllm_config, cudagraph_runtime_mode=cudagraph_runtime_mode, deepgemm_mega_moe=True
+    )
+    return route, {name: packed_route for name, enabled in layers.items() if enabled}
 
 
 def select_draft_moe_comm_routes(
@@ -653,26 +610,24 @@ def select_draft_moe_comm_routes(
     model_config = _moe_routing_model_config(vllm_config, is_draft_model=True)
     layers = getattr(model_config, "draft_moe_quant_types", {})
     deepgemm = _deepgemm_moe_layers(model_config)
-    deepep = _deepep_moe_layers(model_config)
 
-    def select(quant_type: QuantType, deepgemm_enabled: bool | None, deepep_enabled: bool | None) -> MoECommType | None:
+    def select(quant_type: QuantType, enabled: bool | None) -> MoECommType | None:
         return select_moe_comm_method(
             num_tokens,
             vllm_config,
             is_draft_model=True,
             draft_moe_quant_type=quant_type,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
-            deepgemm_mega_moe=deepgemm_enabled,
-            deepep_mega_moe=deepep_enabled,
+            deepgemm_mega_moe=enabled,
         )
 
     if not layers:
-        return select(getattr(model_config, "draft_moe_quant_type", QuantType.NONE), None, None), {}
-    layouts = {name: (quant, deepgemm.get(name, False), deepep.get(name, False)) for name, quant in layers.items()}
+        return select(getattr(model_config, "draft_moe_quant_type", QuantType.NONE), None), {}
+    layouts = {name: (quant, deepgemm.get(name, False)) for name, quant in layers.items()}
     unique = set(layouts.values())
     if len(unique) == 1:
         return select(*next(iter(unique))), {}
-    default_route = select(QuantType.NONE, False, False)
+    default_route = select(QuantType.NONE, False)
     if not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
         return default_route, {}
     routes = {layout: select(*layout) for layout in unique}

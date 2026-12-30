@@ -46,7 +46,7 @@ def load_flashinfer_mega_mhc() -> Callable:
 @cache
 def _resolve_mega_mhc_backend(prefer_flashinfer: bool) -> Literal["flashinfer", "deepgemm"] | None:
     if prefer_flashinfer:
-        if not get_current_hardware_profile().supports(HardwareCapability.FLASHINFER_MEGA_MHC):
+        if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MHC):
             return None
         return "flashinfer" if has_flashinfer_mega_mhc() else None
     return "deepgemm" if supports_deepgemm_mega_mhc() else None

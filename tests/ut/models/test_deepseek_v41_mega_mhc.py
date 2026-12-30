@@ -221,23 +221,21 @@ def test_resolve_mega_mhc_backend_by_moe_backend(clear_deepgemm_cache, a5_npu, d
     a5_npu.get_device_properties.assert_not_called()
 
 
-@pytest.mark.parametrize("supports_flashinfer_cap", [True, False])
-def test_resolve_mega_mhc_flashinfer_uses_dedicated_capability(clear_deepgemm_cache, supports_flashinfer_cap):
+@pytest.mark.parametrize("supports_mhc_cap", [True, False])
+def test_resolve_mega_mhc_flashinfer_checks_a5_capability(clear_deepgemm_cache, supports_mhc_cap):
     profile = MagicMock()
-    profile.supports.side_effect = lambda cap: (
-        supports_flashinfer_cap if cap is adapter.HardwareCapability.FLASHINFER_MEGA_MHC else True
-    )
+    profile.supports.return_value = supports_mhc_cap
     with (
         patch.object(adapter, "get_current_hardware_profile", return_value=profile),
         patch.object(adapter, "is_deepep_mega_moe_requested", return_value=True),
         patch.object(adapter, "has_flashinfer_mega_mhc", return_value=True) as has_fi,
         patch.object(adapter, "supports_deepgemm_mega_mhc") as has_dg,
     ):
-        expected = "flashinfer" if supports_flashinfer_cap else None
+        expected = "flashinfer" if supports_mhc_cap else None
         assert adapter.resolve_mega_mhc_backend() == expected
-    profile.supports.assert_called_once_with(adapter.HardwareCapability.FLASHINFER_MEGA_MHC)
+    profile.supports.assert_called_once_with(adapter.HardwareCapability.DEEPGEMM_MEGA_MHC)
     has_dg.assert_not_called()
-    if supports_flashinfer_cap:
+    if supports_mhc_cap:
         has_fi.assert_called_once_with()
     else:
         has_fi.assert_not_called()

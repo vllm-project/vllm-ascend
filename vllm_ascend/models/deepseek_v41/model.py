@@ -398,17 +398,16 @@ class DeepseekV41MoE(nn.Module):
         if self.tp_size != 1 or self.is_sequence_parallel:
             return None
         config = get_ascend_config()
-        if config.ascend_compilation_config.enable_super_kernel:
+        if (
+            not (is_deepgemm_mega_moe_requested() or is_deepep_mega_moe_requested())
+            or config.ascend_compilation_config.enable_super_kernel
+        ):
             return None
         runner = self.experts
         routed = getattr(runner, "routed_experts", None)
-        has_deepgemm = getattr(routed, "_deepgemm_mega_moe", None) is not None
-        has_deepep = getattr(routed, "_deepep_mega_moe", None) is not None
         if (
             routed is None
-            or not (
-                (has_deepgemm and is_deepgemm_mega_moe_requested()) or (has_deepep and is_deepep_mega_moe_requested())
-            )
+            or getattr(routed, "_deepgemm_mega_moe", None) is None
             or not runner.is_internal_router
             or routed.enable_npugraph_ex_static_kernel
         ):

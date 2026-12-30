@@ -25,7 +25,7 @@ from vllm_ascend.ascend_config import (
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.device.hardware_profile import HardwareCapability, MoECommPolicy
 from vllm_ascend.ops.fused_moe import deepep_mega_moe, moe_comm_method
-from vllm_ascend.ops.fused_moe.deepep_mega_moe import DeepEpMegaMoEExperts, DeepEpPackedWeights
+from vllm_ascend.ops.fused_moe.deepep_mega_moe import DeepEpMegaMoEExperts
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts, DeepGemmPackedWeights
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import AscendW4A8MXFPDynamicFusedMoEMethod
@@ -95,7 +95,7 @@ def _make_layer(*, num_experts=8, num_local_experts=4, hidden=128, intermediate=
             experts_per_token=topk,
             swiglu_limit=None,
             activation="silu",
-            deepep_packed_weights=DeepEpPackedWeights(num_shared_experts=1, mma_type="fp8xfp4"),
+            deepgemm_packed_weights=DeepGemmPackedWeights(num_shared_experts=1, mma_type="fp8xfp4"),
         ),
         apply_router_weight_on_input=False,
         router=None,
@@ -103,7 +103,7 @@ def _make_layer(*, num_experts=8, num_local_experts=4, hidden=128, intermediate=
         w13_weight_scale=_param((num_local_experts, 2 * intermediate, hidden // 32), torch.uint8, 127),
         w2_weight=_param((num_local_experts, hidden, intermediate // 2), torch.uint8),
         w2_weight_scale=_param((num_local_experts, hidden, intermediate // 32), torch.uint8, 127),
-        _deepep_mega_moe_shared_experts=lambda: shared,
+        _deepgemm_mega_moe_shared_experts=lambda: shared,
     )
 
 
@@ -239,9 +239,9 @@ def test_deepep_experts_rejects_unsupported_cube_cores():
         "expected_comm_tag",
     ),
     [
-        (DEEPEP_MEGA_MOE_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", False, True, False, True, "de_fmc2"),
+        (DEEPEP_MEGA_MOE_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", False, True, False, True, "dg_fmc2"),
         (DEEPEP_MEGA_MOE_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", True, False, False, False, "fmc2"),
-        (DEEPEP_MEGA_MOE_OPT_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", True, True, False, True, "de_fmc2"),
+        (DEEPEP_MEGA_MOE_OPT_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", True, True, False, True, "dg_fmc2"),
         (DEEPEP_MEGA_MOE_BACKEND, QuantType.W8A8MXFP, "fp8xfp8", True, True, False, False, "fmc2"),
         (DEEPGEMM_MEGA_MOE_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", True, False, True, False, "dg_fmc2"),
         (DEEPGEMM_MEGA_MOE_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", False, True, False, False, "fmc2"),
@@ -267,8 +267,7 @@ def test_setup_moe_comm_method_peer_routing(
         deepgemm_mega_moe=False,
         deepep_mega_moe=False,
     )
-    dg_packed = DeepGemmPackedWeights(num_shared_experts=1, mma_type=mma_type)
-    de_packed = DeepEpPackedWeights(num_shared_experts=1, mma_type=mma_type)
+    packed = DeepGemmPackedWeights(num_shared_experts=1, mma_type=mma_type)
     with (
         patch("vllm.config.get_current_vllm_config_or_none", return_value=cfg),
         patch("vllm.platforms.current_platform", NPUPlatform),
@@ -280,35 +279,19 @@ def test_setup_moe_comm_method_peer_routing(
         patch.object(moe_comm_method, "MC2CommImpl", side_effect=lambda c: ("mc2", c)),
         patch.object(moe_comm_method, "FusedMC2CommImpl", side_effect=lambda c: ("fmc2", c)),
         patch.object(moe_comm_method, "DeepGemmFusedMC2CommImpl", side_effect=lambda c: ("dg_fmc2", c)),
-        patch.object(moe_comm_method, "DeepEpFusedMC2CommImpl", side_effect=lambda c: ("de_fmc2", c)),
         patch.dict(moe_comm_method._MoECommMethods, {}, clear=True),
     ):
-        profile.return_value.supports.side_effect = lambda cap: (
-            cap is HardwareCapability.DEEPEP_MEGA_MOE
-            if backend_name in (DEEPEP_MEGA_MOE_BACKEND, DEEPEP_MEGA_MOE_OPT_BACKEND)
-            else cap is HardwareCapability.DEEPGEMM_MEGA_MOE
-        )
+        profile.return_value.supports.return_value = True
         moe_comm_method.setup_moe_comm_method(
             moe_config,
             quant_type=quant_type,
-            packed_weights=dg_packed,
-            deepep_packed_weights=de_packed,
+            packed_weights=packed,
         )
         selected = moe_comm_method.get_moe_comm_method(MoECommType.FUSED_MC2, moe_config)
 
     assert moe_config.deepgemm_mega_moe is expected_deepgemm
     assert moe_config.deepep_mega_moe is expected_deepep
     assert selected is not None and selected[0] == expected_comm_tag
-
-
-def test_deepep_comm_impl_dispatches_to_deepep_experts():
-    comm = object.__new__(moe_comm_method.DeepEpFusedMC2CommImpl)
-    experts = MagicMock()
-    experts.apply.return_value = "result"
-    layer = SimpleNamespace(_deepep_mega_moe=experts)
-    fused_input = SimpleNamespace(layer=layer, hidden_states="x", topk_weights="w", topk_ids="i")
-    assert comm.fused_experts(fused_input) == "result"
-    experts.apply.assert_called_once_with(layer, "x", "w", "i")
 
 
 def test_record_deepep_moe_layer_and_route_selection():
@@ -345,20 +328,18 @@ def test_record_deepep_moe_layer_and_route_selection():
             {MoECommPolicy.CAPACITY_AND_WORLD_SIZE: lambda *args: MoECommType.ALLTOALL},
         ),
     ):
-        afc.record_deepep_moe_layer("layer0", True)
-        assert "deepgemm_moe_layers" not in model_config.__dict__
-        assert model_config.__dict__["deepep_moe_layers"] == {"layer0": True}
+        afc.record_deepgemm_moe_layer("layer0", True)
+        assert model_config.__dict__["deepgemm_moe_layers"] == {"layer0": True}
         assert afc.select_moe_comm_method(256, vllm_config) is MoECommType.FUSED_MC2
 
-        afc.record_deepep_moe_layer("layer1", False)
+        afc.record_deepgemm_moe_layer("layer1", False)
         default_route, overrides = afc.select_target_moe_comm_routes(256, vllm_config)
         assert default_route is MoECommType.ALLTOALL
         assert overrides == {"layer0": MoECommType.FUSED_MC2}
 
         with afc.mrv2_draft_routing_context(draft_ctx_cfg):
-            afc.record_deepep_moe_layer("d0", True)
-            afc.record_deepep_moe_layer("d1", False)
-        assert "deepgemm_moe_layers" not in draft_model_config.__dict__
+            afc.record_deepgemm_moe_layer("d0", True)
+            afc.record_deepgemm_moe_layer("d1", False)
         draft_default, draft_overrides = afc.select_draft_moe_comm_routes(256, vllm_config)
         assert draft_default is MoECommType.ALLTOALL
         assert draft_overrides == {"d0": MoECommType.FUSED_MC2, "d1": MoECommType.ALLTOALL}
@@ -428,11 +409,10 @@ def test_w4a8_mxfp4_process_weights_selects_deepep_experts():
     with patch.object(deepep_mega_moe, "DeepEpMegaMoEExperts", return_value="deepep-experts") as experts_cls:
         AscendW4A8MXFPDynamicFusedMoEMethod.process_weights_after_loading(MagicMock(), layer)
     experts_cls.assert_called_once_with(layer)
-    assert layer._deepep_mega_moe == "deepep-experts"
-    assert not hasattr(layer, "_deepgemm_mega_moe")
+    assert layer._deepgemm_mega_moe == "deepep-experts"
     assert layer._mxfp4_transformed is True
     assert AscendW4A8MXFPDynamicFusedMoEMethod.get_eplb_weight_views(layer) == ["w13", "w2", "s13", "s2"]
-    with pytest.raises(RuntimeError, match="DeepEP MXFP4"):
+    with pytest.raises(RuntimeError, match="packed DeepGEMM MXFP4"):
         AscendW4A8MXFPDynamicFusedMoEMethod.restore_weights_for_rl_loading(MagicMock(), layer)
 
 

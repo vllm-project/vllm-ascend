@@ -76,8 +76,6 @@ class HardwareCapability(Enum):
     CANN_MEGAMOE_MXFP = auto()
     # Allow the bundled Ascend DeepGEMM MegaMoE kernel for MXFP4 routed experts.
     DEEPGEMM_MEGA_MOE = auto()
-    # Allow the Ascend DeepEP MegaMoE kernel for MXFP4 routed experts.
-    DEEPEP_MEGA_MOE = auto()
     # Fuse the shared expert into the MegaMoe operator (enable_fused_mc2=3).
     # The capability states that the platform can run the shared expert inside
     # the operator; which weight/scale family that payload uses is a property of
@@ -115,8 +113,6 @@ class HardwareCapability(Enum):
     ENGRAM_MXFP8 = auto()
     # Enable the DeepGEMM MegaMHC integration on supported devices.
     DEEPGEMM_MEGA_MHC = auto()
-    # Enable the FlashInfer MegaMHC integration on supported devices.
-    FLASHINFER_MEGA_MHC = auto()
     # Node-local shared INT8 Engram tables can use the A3 Host VMM backend.
     ENGRAM_LOCAL_HOST_VMM = auto()
     # Enable dynamic-MX norm fusion and the associated ``wo_a`` weight-layout contract.
@@ -620,7 +616,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.CANN_MEGAMOE,
                     HardwareCapability.CANN_MEGAMOE_MXFP,
                     HardwareCapability.DEEPGEMM_MEGA_MOE,
-                    HardwareCapability.DEEPEP_MEGA_MOE,
                     HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
                     HardwareCapability.DEVICE_LENGTH_FLASH_ATTN,
                     HardwareCapability.FLASH_ATTN_NPU_3,
@@ -632,7 +627,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.ENGRAM_UNROTATED_GATE,
                     HardwareCapability.ENGRAM_MXFP8,
                     HardwareCapability.DEEPGEMM_MEGA_MHC,
-                    HardwareCapability.FLASHINFER_MEGA_MHC,
                     HardwareCapability.KIMI_DECODE_FUSED_OPS,
                     HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
                     HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,

@@ -3,7 +3,7 @@
 """DeepEP MegaMoE peer backend for Ascend 950 (28/32/36-core)."""
 
 from functools import partial
-from typing import Any, NamedTuple
+from typing import Any
 
 import torch
 import torch_npu
@@ -19,11 +19,6 @@ from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
 from vllm_ascend.third_party.deepgemm import load_deepgemm_for_flashmla
 
 _SUPPORTED_DEEPEP_CUBE_COUNTS = (28, 32, 36)
-
-
-class DeepEpPackedWeights(NamedTuple):
-    num_shared_experts: int
-    mma_type: str = "fp8xfp4"
 
 
 def _load_optional_mega_gate():
@@ -108,7 +103,7 @@ class DeepEpMegaMoEExperts:
         if not deepep_device_supported(self._group):
             raise RuntimeError("DeepEP MegaMoE requires homogeneous EP ranks with 28, 32, or 36 Cube cores.")
 
-        packed_weights = moe.deepep_packed_weights
+        packed_weights = moe.deepgemm_packed_weights
         self.num_shared_experts = packed_weights.num_shared_experts
         self.mma_type = packed_weights.mma_type
         if self.mma_type != "fp8xfp4":
@@ -179,7 +174,7 @@ class DeepEpMegaMoEExperts:
 
     @staticmethod
     def _validate_layer(layer, config, moe) -> bool:
-        if getattr(moe, "deepep_packed_weights", None) is None:
+        if getattr(moe, "deepgemm_packed_weights", None) is None:
             raise ValueError("DeepEP MegaMoE requires a packed-weight declaration")
         if get_tensor_model_parallel_world_size() != 1:
             raise ValueError("DeepEP MegaMoE requires TP1")
@@ -222,7 +217,7 @@ class DeepEpMegaMoEExperts:
         return weight.contiguous(), scale.contiguous().view(torch.int16)
 
     def _prepare_shared_weights(self, layer, transform):
-        reference = getattr(layer, "_deepep_mega_moe_shared_experts", None)
+        reference = getattr(layer, "_deepgemm_mega_moe_shared_experts", None)
         shared = reference() if reference is not None else None
         if shared is None:
             if self.num_shared_experts:
