@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.hy4_dfly_test_utils import norm_inputs
+from tests.e2e.pull_request.ops.singlecard_ops.triton.hy4_dfly_test_utils import norm_inputs
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.hy_v4_flash.gated_residual import gated_residual

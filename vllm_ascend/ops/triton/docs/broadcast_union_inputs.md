@@ -40,5 +40,5 @@
 As a pure data-movement operator, the precision tolerance is bit-exact (`torch.equal`, `rtol=0, atol=0`) against `[t.expand(kv_heads, *t.shape[1:]).contiguous() for t in union_inputs]` across single-tile, multi-tile (> 8,192 elements with unaligned tails), strided views, and mixed dtypes.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_sigmoid_mul.py -k broadcast_union_inputs
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_qsa_sigmoid_mul.py -k broadcast_union_inputs
 ```
