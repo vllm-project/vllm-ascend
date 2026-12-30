@@ -27,6 +27,10 @@ on:
         type: string
         required: true
         description: 'JSON array of test groups from select_tests.py'
+      priority:
+        type: number
+        default: 5
+        description: 'NPU runner priority authorized by the caller.'
       ref:
         type: string
         required: false
@@ -91,7 +95,7 @@ permissions:
 
 jobs:
     e2e-upstream_pr:
-        runs-on: linux-aarch64-a2b3-1
+        runs-on: [linux-aarch64-a2b3-1, "prior=${{ inputs.priority }}"]
         env:
           RUNS_ON_S3_BUCKET_CACHE: ascend-ci-cache-hk
           RUNS_ON_S3_BUCKET_ENDPOINT: https://obs.ap-southeast-1.myhuaweicloud.com

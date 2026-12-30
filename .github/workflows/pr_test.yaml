@@ -226,6 +226,7 @@ jobs:
             > [!NOTE]
             > **🤖 vLLM Ascend Bot** · `/ci run` accepted
             > - **Commit**: `${{ steps.resolve.outputs.head_sha }}`
+            > - **NPU runner priority**: ${{ github.event.client_payload.slash_command.priority || 5 }}/10
             > - **Scopes**: ${{ steps.resolve.outputs.basic_missing == 'true' && 'lightweight tier' || 'ci-basic already passed' }}${{ steps.resolve.outputs.mode == 'e2e' && ' + precise E2E' || steps.resolve.outputs.mode == 'main2main' && ' + full main2main suite' || '' }}
             > - **Progress**: [View workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) · [PR checks](${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.resolve.outputs.pr_number }}/checks)
           reactions: rocket
@@ -768,6 +769,7 @@ jobs:
       base_ref: ${{ needs.prepare.outputs.base_ref }}
       base_sha: ${{ needs.select-tests.outputs.base_sha }}
       test_groups: ${{ needs.select-tests.outputs.test_groups }}
+      priority: ${{ github.event.client_payload.slash_command.priority || 5 }}
 
   end-to-end-test-upstream:
     needs: [prepare, select-tests, unit-test, prepare-csrc-cache]
@@ -791,6 +793,7 @@ jobs:
       base_ref: ${{ needs.prepare.outputs.base_ref }}
       base_sha: ${{ needs.select-tests.outputs.base_sha }}
       test_groups: ${{ needs.select-tests.outputs.test_groups }}
+      priority: ${{ github.event.client_payload.slash_command.priority || 5 }}
       csrc_cache_image: ${{ fromJSON(needs.prepare-csrc-cache.outputs.images)['a2-arm64-ubuntu'] }}
       csrc_cache_key: ${{ fromJSON(needs.prepare-csrc-cache.outputs.keys)['a2-arm64-ubuntu'] }}
 

@@ -11,23 +11,11 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 ACTIONLINT_PATH = ROOT / ".github" / "actionlint.yaml"
-CONFIGS_DIR = ROOT / ".github" / "workflows" / "configs"
+WORKFLOWS_DIR = ROOT / ".github" / "workflows"
+CONFIGS_DIR = WORKFLOWS_DIR / "configs"
 
-
-def load_actionlint_labels() -> set[str]:
-    data = yaml.safe_load(ACTIONLINT_PATH.read_text(encoding="utf-8")) or {}
-    section = data.get("self-hosted-runner") if isinstance(data, dict) else None
-    raw = section.get("labels") if isinstance(section, dict) else None
-    if not isinstance(raw, list) or not raw:
-        raise ValueError(
-            f"{ACTIONLINT_PATH.relative_to(ROOT)} must define self-hosted-runner.labels as a non-empty list"
-        )
-    labels = set()
-    for item in raw:
-        if not isinstance(item, str) or not item or item.strip() != item:
-            raise ValueError(f"Invalid runner label {item!r} in {ACTIONLINT_PATH.relative_to(ROOT)}")
-        labels.add(item)
-    return labels
+sys.path.insert(0, str(WORKFLOWS_DIR / "scripts"))
+from runner_labels import load_runner_config, runner_pool_labels  # noqa: E402
 
 
 def collect_yaml_fields(path: Path, field_names: tuple[str, ...]) -> set[str]:
@@ -57,8 +45,7 @@ def collect_runner_labels() -> dict[str, set[str]]:
         "weekly_config.yaml": collect_yaml_fields(CONFIGS_DIR / "weekly_config.yaml", ("os", "runner")),
         "test_config.yaml": collect_yaml_fields(CONFIGS_DIR / "test_config.yaml", ("runner_label",)),
     }
-    runner_label_data = json.loads((CONFIGS_DIR / "runner_label.json").read_text(encoding="utf-8"))
-    sources["runner_label.json"] = set(runner_label_data)
+    sources["runner_label.json"] = set(load_runner_config())
     csrc_data = json.loads((CONFIGS_DIR / "csrc_cache_targets.json").read_text(encoding="utf-8"))
     sources["csrc_cache_targets.json"] = {
         target["runner"]
@@ -70,7 +57,7 @@ def collect_runner_labels() -> dict[str, set[str]]:
 
 def main() -> int:
     try:
-        allowed = load_actionlint_labels()
+        allowed = runner_pool_labels(yaml.safe_load(ACTIONLINT_PATH.read_text()), ACTIONLINT_PATH)
         sources = collect_runner_labels()
     except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError) as exc:
         print(f"::error::{exc}", file=sys.stderr)

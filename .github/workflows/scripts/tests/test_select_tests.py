@@ -29,14 +29,22 @@ def test_a5_suite_uses_smallest_registered_runners(tmp_path, monkeypatch):
     select_tests.main()
 
     written = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    groups = json.loads(written["test_groups"])
     routes = {
         path: (group["runner"], group["npu_type"], group["num_npus"])
-        for group in json.loads(written["test_groups"])
+        for group in groups
         for path in group["tests"].split()
     }
     assert "tests/e2e/pull_request/one_card/aclgraph/test_qsa_v_scale_reload_a5.py" in routes
-    pool = "tests/e2e/pull_request/four_card_a5/pool/test_qwen38_27b_w8a8_mxfp8_pool.py"
-    assert routes.pop(pool) == ("linux-a5-1", "a5", 1)
+    # These tests have explicit A5 pool assignments that differ from their directory size.
+    pinned = {
+        "four_card_a5/pool/test_qwen38_27b_w8a8_mxfp8_pool.py": 1,
+        "four_card_a5/pool/test_qwen38_27b_w8a8_mxfp8_memcache_pool.py": 2,
+        "two_card/rlhf/weight_transfer/hccl/target/mxfp/test_qwen_hccl_mxfp8.py": 4,
+        "two_card/rlhf/weight_transfer/ipc/target/mxfp/test_qwen_ipc_mxfp8.py": 4,
+    }
+    for path, count in pinned.items():
+        assert routes.pop(f"tests/e2e/pull_request/{path}") == (f"linux-a5-{count}", "a5", count)
     cards = {"one_card": 1, "two_card": 2, "four_card": 4, "four_card_a5": 4}
     for path, runner in routes.items():
         count = cards[path.removeprefix("tests/e2e/pull_request/").split("/", 1)[0]]

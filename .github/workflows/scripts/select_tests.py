@@ -64,10 +64,10 @@ from pathlib import Path
 
 import regex as re
 import yaml
+from runner_labels import load_runner_config, runner_pool_labels
 
 _SCRIPT_DIR = Path(__file__).parent
 _CONFIG_PATH = _SCRIPT_DIR.parent / "configs" / "test_config.yaml"
-_RUNNER_LABEL_PATH = _SCRIPT_DIR.parent / "configs" / "runner_label.json"
 _ACTIONLINT_PATH = _SCRIPT_DIR.parents[1] / "actionlint.yaml"
 
 
@@ -216,8 +216,6 @@ def _pytest_node_file_path(path: str) -> str:
 
 
 def _load_runners() -> dict[str, RunnerInfo]:
-    with open(_RUNNER_LABEL_PATH) as f:
-        raw = json.load(f)
     return {
         label: RunnerInfo(
             num_npus=info["npu_num"],
@@ -226,25 +224,8 @@ def _load_runners() -> dict[str, RunnerInfo]:
             image_tag=info.get("image_tag", ""),
             csrc_cache_target=info.get("csrc_cache_target", ""),
         )
-        for label, info in raw.items()
+        for label, info in load_runner_config().items()
     }
-
-
-def _load_actionlint_labels() -> set[str]:
-    """Load self-hosted runner labels declared in .github/actionlint.yaml."""
-    if not _ACTIONLINT_PATH.is_file():
-        raise ValueError(f"Missing actionlint allowlist: {_ACTIONLINT_PATH}")
-    data = yaml.safe_load(_ACTIONLINT_PATH.read_text()) or {}
-    section = data.get("self-hosted-runner") if isinstance(data, dict) else None
-    raw = section.get("labels") if isinstance(section, dict) else None
-    if not isinstance(raw, list) or not raw:
-        raise ValueError(f"{_ACTIONLINT_PATH} must define self-hosted-runner.labels as a non-empty list")
-    labels = set()
-    for item in raw:
-        if not isinstance(item, str) or not item or item.strip() != item:
-            raise ValueError(f"Invalid runner label {item!r} in {_ACTIONLINT_PATH}")
-        labels.add(item)
-    return labels
 
 
 def _is_skipped_test_target(target: str, skip_tests: set[str]) -> bool:
@@ -536,7 +517,7 @@ def _validate_runner_config(
     runners: dict[str, RunnerInfo],
     partition_config: dict[PartitionKey, PartitionInfo],
 ) -> None:
-    actionlint_labels = _load_actionlint_labels()
+    actionlint_labels = runner_pool_labels(yaml.safe_load(_ACTIONLINT_PATH.read_text()), _ACTIONLINT_PATH)
     undeclared_labels = sorted(set(runners) - actionlint_labels)
     if undeclared_labels:
         raise ValueError(

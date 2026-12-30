@@ -70,6 +70,7 @@ jobs:
           token: ${{ secrets.PAT_TOKEN }}
           sparse-checkout: |
             .github/workflows/scripts/resolve_nightly_tests.py
+            .github/workflows/scripts/runner_labels.py
             .github/workflows/scripts/collect_download.py
             .github/workflows/configs/nightly_config.yaml
             .github/workflows/configs/weekly_config.yaml
@@ -772,7 +773,10 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.authorize.outputs.dispatch_matrix) }}
     env:
-      GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+      # Forward authorized test requests with the repository Actions token
+      # so a manual dispatch cannot claim the commenter's priority.
+      GH_TOKEN: ${{ matrix.target == 'presmoke' && secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
+      RUNNER_PRIORITY: ${{ github.event.client_payload.slash_command.priority || 5 }}
       REPO: ${{ github.event.client_payload.github.payload.repository.full_name }}
       BISECT_ARGS_JSON: ${{ needs.authorize.outputs.bisect_args_json }}
       DOWNLOAD_PATH: ${{ needs.authorize.outputs.download_path }}
@@ -895,6 +899,11 @@ jobs:
               ;;
           esac
 
+          label='${{ matrix.label }}'
+          if [ "$TARGET" != "presmoke" ]; then
+            ARGS+=(-f "priority=$RUNNER_PRIORITY")
+            label="$label (priority $RUNNER_PRIORITY/10)"
+          fi
           gh workflow run "$WORKFLOW" \
             --repo "$REPO" \
             --ref main \
@@ -903,7 +912,7 @@ jobs:
           RUN_ID=$(gh api "repos/$REPO/actions/workflows/$WORKFLOW/runs?per_page=1" \
             --jq '.workflow_runs[0].id')
           mkdir -p /tmp/dispatch-link
-          echo "- ${{ matrix.label }}: [workflow run](${{ github.server_url }}/${REPO}/actions/runs/${RUN_ID})" \
+          echo "- $label: [workflow run](${{ github.server_url }}/${REPO}/actions/runs/${RUN_ID})" \
             > "/tmp/dispatch-link/link-${TARGET}.md"
           echo "Dispatched ${{ matrix.label }} ($WORKFLOW), run_id=$RUN_ID"
 

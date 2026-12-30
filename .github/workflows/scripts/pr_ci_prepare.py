@@ -122,6 +122,7 @@ PATH_FILTERS: dict[str, tuple[str, ...]] = {
         ".github/workflows/_selected_tests_upstream.yaml",
         ".github/workflows/scripts/pr_ci_prepare.py",
         ".github/workflows/scripts/select_tests.py",
+        ".github/workflows/scripts/runner_labels.py",
         ".github/workflows/scripts/run_selected_tests.sh",
         ".github/workflows/scripts/coverage.py",
         ".github/workflows/scripts/command_router.py",

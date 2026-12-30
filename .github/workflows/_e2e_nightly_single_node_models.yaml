@@ -20,9 +20,10 @@ name: 'e2e nightly models test'
 on:
   workflow_call:
     inputs:
-      runner:
+      runs_on:
         required: true
         type: string
+        description: JSON array with the runner pool first, followed by scheduling labels
       image:
         required: true
         type: string
@@ -86,7 +87,7 @@ defaults:
 # only cancel in-progress runs of the same workflow
 # and ignore the lint / 1 card / 2 cards / 4 cards test type
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.image }}-${{ inputs.runner }}-${{inputs.model_list}}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.image }}-${{ fromJSON(inputs.runs_on)[0] }}-${{inputs.model_list}}
   # Only cancel in-progress runs for PR-triggered / manual rerun requests (which
   # carry a request_id). Scheduled nightly runs must not be preempted by a newer
   # scheduled run of the same case: the older queued request wins the runner and
@@ -99,9 +100,11 @@ permissions:
 jobs:
   e2e-nightly:
     name: ${{inputs.model_list}} accuracy test
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
     if: ${{ inputs.is_run }}
     timeout-minutes: ${{ inputs.request_id != '' && 240 || fromJSON(inputs.testcase_timeout) }}
+    env:
+      VLLM_CI_RUNNER: ${{ fromJSON(inputs.runs_on)[0] }}
     container:
       image: "${{ inputs.image }}"
       env:
@@ -190,7 +193,7 @@ jobs:
 
       - name: Set MAX_JOBS based on runner
         run: |
-          CARDS=$(echo "${{ inputs.runner }}" | grep -oE '[0-9]+$')
+          CARDS="${VLLM_CI_RUNNER##*-}"
           echo "MAX_JOBS=$((CARDS * 23))" >> $GITHUB_ENV
 
       - name: Install vllm-project/vllm-ascend
@@ -214,7 +217,7 @@ jobs:
           uv pip install -e . --no-deps
 
       - name: Install tensorflow (for Molmo-7B-D-0924)
-        if: ${{ inputs.runner == 'linux-aarch64-a2b3-1' && contains(inputs.model_list, 'Molmo-7B-D-0924') }}
+        if: ${{ env.VLLM_CI_RUNNER == 'linux-aarch64-a2b3-1' && contains(inputs.model_list, 'Molmo-7B-D-0924') }}
         shell: bash -l {0}
         run: |
           pip install tensorflow==2.19.1 --no-cache-dir
@@ -298,7 +301,6 @@ jobs:
           HF_DATASETS_OFFLINE: True
           VLLM_USE_MODELSCOPE: True
           HF_HUB_OFFLINE: 1
-          VLLM_CI_RUNNER: ${{ inputs.runner }}
           VLLM_VERSION: ${{ env.GHA_VLLM_VERSION }}
           VLLM_COMMIT: ${{ env.VLLM_COMMIT }}
           VLLM_ASCEND_VERSION: ${{ env.GHA_VLLM_ASCEND_VERSION }}

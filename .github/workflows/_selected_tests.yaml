@@ -32,6 +32,10 @@ on:
         type: string
         required: true
         description: 'JSON array of test groups from select_tests.py'
+      priority:
+        type: number
+        default: 5
+        description: 'NPU runner priority authorized by the caller.'
       ref:
         type: string
         required: false
@@ -110,7 +114,11 @@ jobs:
       fail-fast: false
       matrix:
         group: ${{ fromJSON(inputs.test_groups) }}
-    runs-on: ${{ matrix.group.runner }}
+    # The PR checkout may produce the matrix. Accept a single pool name from it
+    # and take the priority only from the trusted workflow caller.
+    runs-on: >-
+      ${{ matrix.group.num_npus == 0 && format('{0}', matrix.group.runner) ||
+          fromJSON(format('[{0}, "prior={1}"]', toJSON(matrix.group.runner), inputs.priority)) }}
     env:
       RUNS_ON_S3_BUCKET_CACHE: ascend-ci-cache-hk
       RUNS_ON_S3_BUCKET_ENDPOINT: https://obs.ap-southeast-1.myhuaweicloud.com

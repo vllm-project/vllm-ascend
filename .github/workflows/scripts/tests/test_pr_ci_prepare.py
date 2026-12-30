@@ -90,6 +90,7 @@ class TestPrCiPrepare(unittest.TestCase):
             # Workflow-only CI logic change: ci_pipeline_logic=True, ut_relevant=True, src=False
             ([".github/workflows/pr_test.yaml"], False, False, False, True, True),
             ([".github/workflows/pr_cancel_command.yml"], False, False, False, True, True),
+            ([".github/workflows/scripts/runner_labels.py"], False, False, False, True, False),
             # Dockerfile: ut_relevant=True
             (["Dockerfile.a3"], False, False, False, False, True),
         ]

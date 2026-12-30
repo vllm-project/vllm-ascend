@@ -25,6 +25,28 @@ def pr_ci():
     return load_workflow("pr_test.yaml")
 
 
+def test_e2e_priority_comes_from_the_command_not_the_pr_matrix(pr_ci):
+    e2e = load_workflow("pr_e2e_command.yml")
+    for caller in (
+        pr_ci["jobs"]["end-to-end-test"],
+        pr_ci["jobs"]["end-to-end-test-upstream"],
+        e2e["jobs"]["trigger-selected-tests"],
+    ):
+        assert caller["with"]["priority"] == "${{ github.event.client_payload.slash_command.priority || 5 }}"
+    for filename, job in (
+        ("_selected_tests.yaml", "selected-tests"),
+        ("_selected_tests_upstream.yaml", "e2e-upstream_pr"),
+    ):
+        template = load_workflow(filename)
+        assert template["on"]["workflow_call"]["inputs"]["priority"]["default"] == "5"
+        # PR CI runs the selector from the PR checkout. It must not supply a
+        # complete label array that could override the authorized priority.
+        labels = template["jobs"][job]["runs-on"]
+        expression = " ".join(labels) if isinstance(labels, list) else labels
+        assert "inputs.priority" in expression
+        assert "matrix.group.runs_on" not in expression
+
+
 def test_only_push_can_preempt_pr_ci_before_authorization(pr_ci):
     cancel = load_workflow("pr_cancel_command.yml")
     branches = ["main", "releases/v*"]

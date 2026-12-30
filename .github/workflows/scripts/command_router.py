@@ -31,12 +31,15 @@ import os
 import sys
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from runner_labels import DEFAULT_PRIORITY, authorize_priority, parse_priority
+
 API_VERSION = "2022-11-28"
 READY_LABELS = ("ready-precise", "main2main")
+PRIORITY_COMMANDS = frozenset({"run-command", "e2e-command", "nightly-command", "weekly-command"})
 
 
 @dataclass(frozen=True)
@@ -62,6 +65,7 @@ class RouteMatch:
     args: str
     raw_command: str
     legacy_alias: bool = False
+    priority: int = DEFAULT_PRIORITY
 
 
 @dataclass(frozen=True)
@@ -163,6 +167,31 @@ def first_non_empty_line(body: str) -> str:
 
 def parse_command(body: str) -> RouteMatch | RouteError | None:
     """Parse a comment body into a RouteMatch, RouteError, or None (ignored)."""
+    match = _parse_route(body)
+    if not isinstance(match, RouteMatch) or match.spec.event_type not in PRIORITY_COMMANDS:
+        return match
+
+    # Strip the option before the handlers interpret arguments as paths or test names.
+    tokens = iter(match.args.split())
+    args = []
+    priority = None
+    for word in tokens:
+        key, separator, value = word.partition("=")
+        if key != "--priority":
+            args.append(word)
+            continue
+        if priority is not None:
+            return RouteError("Specify `--priority` only once.")
+        try:
+            priority = parse_priority(value if separator else next(tokens, ""))
+        except ValueError as exc:
+            return RouteError(str(exc))
+    if priority is None:
+        return match
+    return replace(match, args=" ".join(args), priority=priority)
+
+
+def _parse_route(body: str) -> RouteMatch | RouteError | None:
     line = first_non_empty_line(body)
     if not line.startswith("/"):
         return None
@@ -285,6 +314,9 @@ def build_client_payload(
         },
     }
 
+    if match.spec.event_type in PRIORITY_COMMANDS:
+        payload["slash_command"]["priority"] = match.priority
+
     if pr_data is not None:
         payload["pull_request"] = {
             "number": pr_data.get("number"),
@@ -355,20 +387,34 @@ def append_comment(repo: str, comment_id: int, body: str, token: str) -> None:
 ALLOWED_RUN_ROLES = frozenset({"triage", "write", "maintain", "admin"})
 
 
-def is_ci_run_authorized(repo: str, actor: str, pr_author: str, token: str) -> bool:
-    """Return True if actor is the PR author or has triage+ repo permission."""
-    if actor and actor == pr_author:
-        return True
-    if not actor:
-        return False
+def _actor_permission(repo: str, actor: str, token: str) -> dict[str, Any]:
     url = f"https://api.github.com/repos/{repo}/collaborators/{actor}/permission"
     try:
-        data = github_request("GET", url, token) or {}
-    except urllib.error.URLError:
-        return False
-    role = data.get("role_name") or ""
-    legacy = data.get("permission") or ""
-    return role in ALLOWED_RUN_ROLES or legacy in ("write", "admin")
+        return github_request("GET", url, token) or {}
+    except urllib.error.URLError as exc:
+        raise ValueError("Could not verify your repository permissions. Please retry the command.") from exc
+
+
+def _authorize_dispatch(repo: str, actor: str, pr: dict[str, Any], match: RouteMatch, token: str) -> str:
+    """Resolve the run route and authorize the original commenter before dispatch."""
+    event_type = match.spec.event_type
+    if event_type == "run-command":
+        if not uses_commit_status_gate(repo, pr["base"]["ref"], token):
+            if match.priority != DEFAULT_PRIORITY:
+                raise ValueError("This branch uses the legacy `ci-run` label and cannot override runner priority.")
+            return event_type
+        event_type = "pr-ci-run"
+
+    # PR authors can trigger /ci run without a role, but need one to raise priority.
+    check_run = event_type == "pr-ci-run" and actor != pr["user"]["login"]
+    if check_run or match.priority > DEFAULT_PRIORITY:
+        permission = _actor_permission(repo, actor, token)
+        if check_run and not (
+            permission.get("role_name") in ALLOWED_RUN_ROLES or permission.get("permission") in ("write", "admin")
+        ):
+            raise ValueError("Only the PR author or users with triage+ permission can trigger `/ci run`.")
+        authorize_priority(match.priority, permission)
+    return event_type
 
 
 def uses_commit_status_gate(repo: str, base_ref: str, token: str) -> bool:
@@ -461,6 +507,20 @@ def handle_event(
             )
             return 0
 
+    event_type = parsed.spec.event_type
+    if event_type in PRIORITY_COMMANDS and pr_data is not None:
+        try:
+            event_type = _authorize_dispatch(repo, comment["user"]["login"], pr_data, parsed, token)
+        except ValueError as exc:
+            add_reaction(repo, comment_id, "confused", reaction_token)
+            append_comment(
+                repo,
+                comment_id,
+                format_bot_alert("CAUTION", f"`{parsed.spec.canonical}` blocked", str(exc)),
+                token,
+            )
+            return 0
+
     if parsed.legacy_alias:
         append_comment(
             repo,
@@ -475,27 +535,6 @@ def handle_event(
             ),
             token,
         )
-
-    event_type = parsed.spec.event_type
-    if event_type == "run-command" and pr_data is not None:
-        base_ref = (pr_data.get("base") or {}).get("ref", "")
-        if uses_commit_status_gate(repo, base_ref, token):
-            actor = (comment.get("user") or {}).get("login", "")
-            pr_author = (pr_data.get("user") or {}).get("login", "")
-            if not is_ci_run_authorized(repo, actor, pr_author, token):
-                add_reaction(repo, comment_id, "confused", reaction_token)
-                append_comment(
-                    repo,
-                    comment_id,
-                    format_bot_alert(
-                        "CAUTION",
-                        "`/ci run` permission denied",
-                        "Only the PR author or users with triage+ permission can trigger `/ci run`.",
-                    ),
-                    token,
-                )
-                return 0
-            event_type = "pr-ci-run"
 
     client_payload = build_client_payload(event, parsed, pr_data)
     dispatch_url = f"https://api.github.com/repos/{repo}/dispatches"

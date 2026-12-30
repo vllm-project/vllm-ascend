@@ -11,10 +11,10 @@ on:
         required: true
         type: string
         description: use a2 or a3 or a5
-      runner:
-        required: false
+      runs_on:
+        required: true
         type: string
-        default: linux-aarch64-a3-800t-0
+        description: JSON array with the runner pool first, followed by scheduling labels
       image:
         required: false
         type: string
@@ -212,8 +212,8 @@ jobs:
       ${{ inputs.request_id != '' &&
           (inputs.aop_multi_enabled && 1560 || 360) ||
           inputs.job_timeout }}
-    # This is the runner with no NPU for k8s controller
-    runs-on: ${{ inputs.runner }}
+    # Zero-card controllers do not support priority labels. LWS pods queue separately.
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
     if: ${{ inputs.should_run }}
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-cpu

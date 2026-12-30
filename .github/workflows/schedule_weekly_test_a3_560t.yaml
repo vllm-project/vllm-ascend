@@ -37,6 +37,11 @@ on:
         required: false
         default: 'all'
         type: string
+      priority:
+        description: 'NPU runner priority (1-10, higher runs first)'
+        required: false
+        type: string
+        default: '5'
       request_id:
         description: 'Unique request ID from the triggering workflow for run identification'
         required: false
@@ -202,15 +207,27 @@ jobs:
           sparse-checkout: .github/workflows/configs/
           path: ./pr
 
+      # Keep runner label generation aligned with this workflow when testing a release branch.
+      - name: Checkout runner selection tools
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: workflow-src
+          sparse-checkout: .github/workflows
+
       - name: Read A3 560T test matrix config
         id: set-matrix
         env:
           MATRIX_FILE: ${{ inputs.vllm_ascend_ref != '' && './pr/.github/workflows/configs/weekly_config.yaml' || '.github/workflows/configs/weekly_config.yaml' }}
+          RUNNER_PRIORITY: ${{ inputs.priority }}
+          GH_TOKEN: ${{ github.token }}
           MATRIX_OUTPUTS: '{"single_node":"a3-560t.single_node.test_config","multi_card":"a3-560t.multi_card.test_config"}'
         run: |
-          python3 .github/workflows/scripts/resolve_nightly_tests.py --mode=matrix
+          GITHUB_OUTPUT="$GITHUB_OUTPUT.matrix" python3 .github/workflows/scripts/resolve_nightly_tests.py --mode=matrix
+          python3 workflow-src/.github/workflows/scripts/runner_labels.py --matrix "$GITHUB_OUTPUT.matrix" >> "$GITHUB_OUTPUT"
 
   build-image:
+    needs: setup-vars
     name: Build weekly-a3 image
     if: >-
       (github.event_name == 'workflow_dispatch' && inputs.skip_build_image != 'true')
@@ -233,6 +250,7 @@ jobs:
     needs: [setup-vars, parse-trigger, build-image]
     if: >-
       always() &&
+      needs.setup-vars.result == 'success' &&
       needs.parse-trigger.outputs.run == 'true' &&
       (needs.build-image.result == 'success' || needs.build-image.result == 'skipped')
     strategy:
@@ -243,7 +261,7 @@ jobs:
         test_config: ${{ fromJson(needs.setup-vars.outputs.single_node) }}
     uses: ./.github/workflows/_e2e_nightly_single_node_560t.yaml
     with:
-      runner: ${{ matrix.test_config.os }}
+      runs_on: ${{ toJSON(matrix.test_config.runs_on) }}
       soc_version: a3-560t
       test_frequency: weekly
       image: 'swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-ci-${{ matrix.vllm_ascend_branch }}-a3'
@@ -281,6 +299,7 @@ jobs:
     needs: [setup-vars, parse-trigger, build-image]
     if: >-
       always() &&
+      needs.setup-vars.result == 'success' &&
       needs.parse-trigger.outputs.run == 'true' &&
       (needs.build-image.result == 'success' || needs.build-image.result == 'skipped')
     strategy:
@@ -290,7 +309,7 @@ jobs:
         test_config: ${{ fromJson(needs.setup-vars.outputs.multi_card) }}
     uses: ./.github/workflows/_e2e_nightly_single_node_560t.yaml
     with:
-      runner: ${{ matrix.test_config.os }}
+      runs_on: ${{ toJSON(matrix.test_config.runs_on) }}
       soc_version: a3-560t
       test_frequency: weekly
       image: 'swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-ci-${{ matrix.vllm_ascend_branch }}-a3'

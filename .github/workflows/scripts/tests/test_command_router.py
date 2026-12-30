@@ -155,6 +155,37 @@ def test_parse_domain_syntax_errors(body: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("body", "args", "priority"),
+    [
+        ("/ci run --priority 10", "", 10),
+        ("/ci e2e --priority=7 dir/a.py dir/b.py", "dir/a.py dir/b.py", 7),
+        ("/ci nightly gemma4 --priority 8 --presmoke", "gemma4 --presmoke", 8),
+        ("/ci weekly all --priority=1", "all", 1),
+        ("/run --priority=6", "", 6),
+        ("/weekly --priority 3 all", "all", 3),
+        ("/nightly model--priority=2", "model--priority=2", 5),
+        ("/review --priority 9", "--priority 9", 5),
+    ],
+)
+def test_parse_runner_priority(body: str, args: str, priority: int) -> None:
+    match = cr.parse_command(body)
+    assert isinstance(match, cr.RouteMatch)
+    assert (match.args, match.priority) == (args, priority)
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["--priority", "--priority=", "--priority -1", "--priority=11", "--priority 1.5", "--priority 6 --priority=7"],
+)
+def test_invalid_priority_rejected_before_dispatch(option: str) -> None:
+    event = _make_event(f"/ci nightly all {option}")
+    with mock.patch.object(cr, "github_request", return_value={}) as request:
+        cr.handle_event(event, "o/r", "t", "rt")
+    assert not any(call.args[1].endswith("/dispatches") for call in request.call_args_list)
+    assert any(call.args[0] == "PATCH" and "Invalid command" in call.args[3]["body"] for call in request.call_args_list)
+
+
+@pytest.mark.parametrize(
     ("body", "labels", "should_dispatch"),
     [
         ("/image build a2", [], False),
@@ -320,7 +351,10 @@ def test_handle_event_routes_ci_run_by_base_branch_gate(
             assert payload is not None
             pull = payload["client_payload"]["pull_request"]
             assert pull["labels"] == [{"name": "main2main"}]
+            assert payload["client_payload"]["slash_command"]["priority"] == 5
             dispatched.append((payload["event_type"], pull["head"]["sha"]))
+        # The author can use the default priority without a role lookup.
+        assert not url.endswith("/permission")
         # Only the PR workflow's concurrency group handles cancellation on push.
         assert "/actions/" not in url
         return None
@@ -380,7 +414,7 @@ def test_uses_commit_status_gate_reraises_non_404_http_error() -> None:
         ("bob", "alice", urllib.error.URLError("down"), False),
     ],
 )
-def test_is_ci_run_authorized(
+def test_ci_run_authorization(
     actor: str,
     pr_author: str,
     perm_result: dict[str, Any] | Exception | None,
@@ -396,5 +430,70 @@ def test_is_ci_run_authorized(
             raise perm_result
         return perm_result
 
-    with mock.patch.object(cr, "github_request", side_effect=fake_request):
-        assert cr.is_ci_run_authorized("o/r", actor, pr_author, "tok") is expected
+    pr = _make_pr([])
+    pr["user"]["login"] = pr_author
+    match = cr.parse_command("/ci run")
+    assert isinstance(match, cr.RouteMatch)
+    with (
+        mock.patch.object(cr, "github_request", side_effect=fake_request),
+        mock.patch.object(cr, "uses_commit_status_gate", return_value=True),
+    ):
+        if expected:
+            assert cr._authorize_dispatch("o/r", actor, pr, match, "tok") == "pr-ci-run"
+        else:
+            with pytest.raises(ValueError, match="Only the PR author|Could not verify"):
+                cr._authorize_dispatch("o/r", actor, pr, match, "tok")
+
+
+@pytest.mark.parametrize(
+    ("body", "author", "role", "event_type", "args"),
+    [
+        ("/ci run --priority 8", "bob", "write", "pr-ci-run", ""),
+        ("/ci run --priority=8", "alice", "maintain", "pr-ci-run", ""),
+        ("/ci e2e tests/example.py --priority=8", "alice", "write", "e2e-command", "tests/example.py"),
+        ("/ci weekly all --priority 8", "alice", "admin", "weekly-command", "all"),
+        ("/nightly gemma4 --priority 8 --presmoke", "alice", "write", "nightly-command", "gemma4 --presmoke"),
+        ("/ci run --priority 8", "alice", "read", None, ""),
+        ("/ci nightly all --priority 8", "bob", "triage", None, ""),
+    ],
+)
+def test_dispatch_checks_original_commenter_priority(
+    body: str, author: str, role: str, event_type: str | None, args: str
+) -> None:
+    pr = _make_pr(["ready-precise"])
+    pr["user"]["login"] = author
+
+    def fake_request(method: str, url: str, token: str, payload: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        if url.endswith("/pulls/42"):
+            return pr
+        if url.endswith("/permission"):
+            return {"role_name": role}
+        return None
+
+    with mock.patch.object(cr, "github_request", side_effect=fake_request) as request:
+        cr.handle_event(_make_event(body), "o/r", "tok", "rt")
+    calls = [call.args for call in request.call_args_list]
+    assert [call[1] for call in calls if call[1].endswith("/permission")] == [
+        "https://api.github.com/repos/o/r/collaborators/alice/permission"
+    ]
+    dispatches = [call[3] for call in calls if call[1].endswith("/dispatches")]
+    if event_type is None:
+        assert not dispatches
+        assert any(call[0] == "PATCH" and "exceeds your maximum" in call[3]["body"] for call in calls)
+    else:
+        (dispatch,) = dispatches
+        assert dispatch["event_type"] == event_type
+        command = dispatch["client_payload"]["slash_command"]
+        assert command["priority"] == 8
+        assert command["args"]["all"] == args
+
+
+def test_legacy_ci_run_rejects_priority_override() -> None:
+    with (
+        mock.patch.object(cr, "uses_commit_status_gate", return_value=False),
+        mock.patch.object(cr, "github_request", return_value=_make_pr([])) as request,
+    ):
+        cr.handle_event(_make_event("/ci run --priority 1"), "o/r", "tok", "rt")
+    calls = [call.args for call in request.call_args_list]
+    assert not any(call[1].endswith("/dispatches") for call in calls)
+    assert any(call[0] == "PATCH" and "legacy" in call[3]["body"] for call in calls)

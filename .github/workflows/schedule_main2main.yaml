@@ -70,6 +70,7 @@ jobs:
   resolve-source:
     runs-on: linux-cpu-4
     outputs:
+      runs_on: ${{ steps.runner.outputs.runs_on }}
       source_repository: ${{ steps.source.outputs.source_repository }}
       source_ref: ${{ steps.source.outputs.source_ref }}
       base_ref: ${{ steps.source.outputs.base_ref }}
@@ -84,6 +85,14 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           sparse-checkout: .github
+
+      - name: Resolve runner labels
+        id: runner
+        env:
+          RUNNER_LABEL: ${{ inputs.runner || 'linux-aarch64-a3-800i-16' }}
+        run: |
+          labels=$(python3 .github/workflows/scripts/runner_labels.py --runner "$RUNNER_LABEL")
+          echo "runs_on=$labels" >> "$GITHUB_OUTPUT"
 
       - name: Checkout vllm-project/vllm repo
         uses: actions/checkout@v7
@@ -188,7 +197,7 @@ jobs:
     needs: [resolve-source]
     # Defaults to the a3 16-card pool; dispatch can switch to another
     # equivalent A3 16-card pool (same SoC, image and FLA/mooncake wheels).
-    runs-on: ${{ inputs.runner || 'linux-aarch64-a3-800i-16' }}
+    runs-on: ${{ fromJSON(needs.resolve-source.outputs.runs_on) }}
     timeout-minutes: 2880
     concurrency:
       group: main2main
