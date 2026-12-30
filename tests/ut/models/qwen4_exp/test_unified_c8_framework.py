@@ -648,6 +648,7 @@ def test_idle_c8_attention_initializes_output_without_quantizing(monkeypatch, kv
 @pytest.mark.parametrize("role", [None, "kv_producer"], ids=["colocated", "producer"])
 def test_int8_c8_pcp_prefill_uses_local_queries_and_global_slots(monkeypatch, role):
     from tests.ut.attention.utils import BatchSpec, create_common_attn_metadata
+    from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
     layer, config = _make_qsa(monkeypatch, cache_dtype="int8_c8", pcp_size=2)
     cache = layer.indexer.compressed_key_cache
@@ -660,10 +661,12 @@ def test_int8_c8_pcp_prefill_uses_local_queries_and_global_slots(monkeypatch, ro
     common.seq_lens_cpu_upper_bound = torch.tensor([512])
     slots = torch.arange(1024)
     common.pcp_cache_group_idx = 0
-    common.pcp_context = SimpleNamespace(
-        local_token_indices=torch.arange(512),
+    common.pcp_context = AscendPCPAttentionContext(
         global_batch=SimpleNamespace(num_tokens=1024),
+        global_block_tables=(common.block_table_tensor,),
         global_slot_mappings=slots.unsqueeze(0),
+        hidden_restore_idx=torch.arange(1024),
+        local_token_indices=torch.arange(512),
     )
     meta = builder.build(0, common)
     assert meta.num_actual_tokens == 512

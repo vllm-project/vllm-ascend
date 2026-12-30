@@ -42,7 +42,8 @@ def test_mtp_binds_live_rows_only_on_a_supported_producer(monkeypatch):
     for attr in vars(parallel):
         with monkeypatch.context() as patch:
             patch.setattr(parallel, attr, 4 if attr == "tensor_parallel_size" else 2)
-            assert bind("kv_producer") is None, attr
+            expected = rows if attr == "prefill_context_parallel_size" else None
+            assert bind("kv_producer") is expected, attr
 
 
 def test_mtp_prefill_uses_live_rows_only_outside_graphs(monkeypatch):
@@ -54,9 +55,11 @@ def test_mtp_prefill_uses_live_rows_only_outside_graphs(monkeypatch):
     monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
     select = qsa.AscendQwen4ExpQSAAttention.mtp_prefill_rows
     rows = torch.tensor([2, 6, -999], dtype=torch.int32)
-    assert select(owner, rows, 7).tolist() == [2, 6]
+    selected, valid = select(owner, rows, 7)
+    assert selected.tolist() == [2, 6] and valid == 2
     rows[0] = 1
-    assert select(owner, rows, 7).tolist() == [1, 6]
+    selected, valid = select(owner, rows, 7)
+    assert selected.tolist() == [1, 6] and valid == 2
     assert select(owner, rows[:1], 7) is None
     assert select(owner, rows, 8) is None
     owner.indexer.skip_topk = True
@@ -80,7 +83,7 @@ def test_mtp_prefill_writes_full_cache_and_selects_request_tails(monkeypatch):
     x = torch.arange(1, 6, dtype=torch.float32).view(5, 1)
     positions = torch.tensor([6, 7, 40, 41, 42])
     slots = torch.arange(4, -1, -1)
-    main = metadata(num_actual_tokens=5, max_query_len=3, slot_mapping=slots)
+    main = metadata(num_actual_tokens=5, max_query_len=3, slot_mapping=slots, block_table=torch.tensor([[10], [20]]))
     main.qsa_request_plan = object()
     side = metadata(
         num_actual_tokens=5,
@@ -90,6 +93,7 @@ def test_mtp_prefill_writes_full_cache_and_selects_request_tails(monkeypatch):
         num_decode_tokens=0,
         max_query_len=3,
         decode_query_len=0,
+        block_table=torch.tensor([[11], [21]]),
         token_to_req=torch.tensor([0, 0, 1, 1, 1]),
         logical_positions=positions,
         visible_blocks=positions // 4,
@@ -117,6 +121,7 @@ def test_mtp_prefill_writes_full_cache_and_selects_request_tails(monkeypatch):
     def attend(layer, query, cache, meta, output, **kwargs):
         assert not hasattr(meta, "qsa_request_plan")
         assert meta.num_actual_tokens == 2 and meta.max_query_len == 1
+        assert meta.block_table.tolist() == [[10], [20]]
         assert kwargs["seq_lens"].tolist() == [8, 43]
         output.copy_(query)
 
@@ -183,7 +188,9 @@ def test_mtp_prefill_selects_residual_and_injection_before_moe(monkeypatch, rank
         use_hc_sequence_parallel=sp,
         hyper_connection_mixer=SimpleNamespace(combine_and_mix=lambda h, b, i: (h + b, i[:, :1], None)),
     )
-    sample, multi = mtp.AscendQwen4ExpMultiTokenPredictor._forward_prefill_rows(model, x, torch.arange(5), rows)
+    sample, multi = mtp.AscendQwen4ExpMultiTokenPredictor._forward_prefill_rows(
+        model, x, torch.arange(5), rows, rows.shape[0]
+    )
     assert layer.mlp.call_args.kwargs.get("already_sequence_parallel", False) is sp
     torch.testing.assert_close(layer.mlp.call_args.args[0], shard(3 * tails + 1))
     torch.testing.assert_close(sample[rows], x[rows, :1] + 1)
@@ -664,6 +671,154 @@ def test_pcp_union_prefill_bypasses_packed_topk_buffer(monkeypatch, kv_format):
         assert kwargs["main_key"] is None
         impl.do_kv_cache_update.assert_called_once()
         torch.testing.assert_close(impl.do_kv_cache_update.call_args.args[1], gathered[restore, 0])
+
+
+@pytest.mark.parametrize("pcp_rank", [0, 1])
+def test_pcp_mtp_prefill_prunes_to_local_request_tails_or_dummy_row(monkeypatch, pcp_rank):
+    import numpy as np
+
+    from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+
+    def metadata(**fields):
+        return make_dataclass("Metadata", list(fields))(**fields)
+
+    monkeypatch.setattr(qsa, "get_pcp_group", lambda: SimpleNamespace(world_size=2, rank_in_group=pcp_rank))
+    segments_by_rank = [
+        [
+            SimpleNamespace(
+                global_batch_req_idx=0, global_batch_slice=slice(0, 2), rank_local_batch_slice=slice(0, 2), num_tokens=2
+            ),
+            SimpleNamespace(
+                global_batch_req_idx=0, global_batch_slice=slice(6, 8), rank_local_batch_slice=slice(2, 4), num_tokens=2
+            ),
+        ],
+        [
+            SimpleNamespace(
+                global_batch_req_idx=0, global_batch_slice=slice(2, 6), rank_local_batch_slice=slice(0, 4), num_tokens=4
+            ),
+        ],
+    ]
+    context = AscendPCPAttentionContext(
+        global_batch=SimpleNamespace(
+            num_reqs=1,
+            num_tokens=8,
+            is_prefilling_np=np.array([True]),
+            query_start_loc_np=np.array([0, 8], dtype=np.int32),
+        ),
+        global_block_tables=(),
+        global_slot_mappings=torch.arange(8).unsqueeze(0),
+        hidden_restore_idx=torch.arange(8, dtype=torch.int64),
+        local_num_tokens=4,
+        segments_by_rank=segments_by_rank,
+    )
+    pcp_rows = qsa._build_pcp_mtp_prefill_rows(context)
+    assert pcp_rows == ((3,) if pcp_rank == 0 else (), 4)
+
+    slots = torch.arange(8)
+    if pcp_rank == 0:
+        main_tbl, side_tbl = torch.tensor([[10], [11]]), torch.tensor([[20], [21]])
+        tok_to_req = torch.tensor([0, 0, 1, 1])
+        pos = torch.tensor([0, 1, 6, 7])
+        lens = torch.tensor([2, 8])
+        q_starts = torch.tensor([0, 2, 4])
+    else:
+        main_tbl, side_tbl = torch.tensor([[12]]), torch.tensor([[22]])
+        tok_to_req = torch.zeros(4, dtype=torch.int32)
+        pos = torch.tensor([2, 3, 4, 5])
+        lens = torch.tensor([6])
+        q_starts = torch.tensor([0, 4])
+    main = metadata(num_actual_tokens=4, max_query_len=4, slot_mapping=slots, block_table=main_tbl)
+    main.mtp_pcp_prefill_rows = pcp_rows
+    side = metadata(
+        num_actual_tokens=4,
+        num_prefills=len(lens),
+        num_prefill_tokens=4,
+        num_decodes=0,
+        num_decode_tokens=0,
+        max_query_len=4,
+        decode_query_len=0,
+        block_table=side_tbl,
+        token_to_req=tok_to_req,
+        logical_positions=pos,
+        visible_blocks=pos // 4,
+        query_start_loc=q_starts,
+        seq_lens=lens,
+    )
+    side.pcp_context = context
+    ctx = SimpleNamespace(
+        attn_metadata={"main": main, "raw": side, "compressed": side},
+        cudagraph_runtime_mode=qsa.CUDAGraphMode.NONE,
+    )
+    monkeypatch.setattr(qsa, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(qsa, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(qsa, "wait_for_kv_layer_from_connector", lambda _: None)
+    monkeypatch.setattr(qsa, "maybe_save_kv_layer_to_connector", lambda *_: None)
+    gathered_kv = torch.arange(16, dtype=torch.float32).view(8, 2, 1, 1) + 1
+    monkeypatch.setattr(qsa, "all_gather_async", lambda *_a, **_kw: (gathered_kv, None))
+
+    def select(query, meta, out):
+        assert meta.num_actual_tokens == 1
+        assert meta.query_start_loc.tolist() == [0, 1]
+        assert meta.token_to_req.tolist() == [0]
+        assert meta.seq_lens.tolist() == ([8] if pcp_rank == 0 else [6])
+        assert meta.block_table.tolist() == ([[21]] if pcp_rank == 0 else [[22]])
+        return out.copy_(query.view(-1, 1).int())
+
+    indexer = Mock(output_width=1, skip_topk=False, _select=select)
+    indexer.raw_key_cache.prefix, indexer.compressed_key_cache.prefix = "raw", "compressed"
+    x = torch.arange(1, 5, dtype=torch.float32).view(4, 1)
+    indexer.project_qk.return_value = (x, x)
+
+    kv_written = []
+
+    def attend(_layer, query, _cache, meta, output, **kwargs):
+        assert meta.block_table.tolist() == ([[11]] if pcp_rank == 0 else [[12]])
+        assert kwargs["seq_lens"].tolist() == ([8] if pcp_rank == 0 else [6])
+        output.copy_(query)
+
+    owner = SimpleNamespace(
+        layer_name="main",
+        hisparse_cache=None,
+        kv_cache=(torch.zeros(8, 1), torch.zeros(8, 1)),
+        topk_indices_buffer=torch.full((4, 1), -1, dtype=torch.int32),
+        impl=SimpleNamespace(do_kv_cache_update=lambda _l, k, *_a, **_kw: kv_written.append(k), forward=attend),
+        indexer=indexer,
+    )
+    exec_rows, valid_rows = qsa.AscendQwen4ExpQSAAttention.mtp_prefill_rows(owner, torch.tensor([7]), 4)
+    assert (exec_rows.tolist(), valid_rows) == (([3], 1) if pcp_rank == 0 else ([0], 0))
+
+    def forward_mtp_prefill(_pos, h, r):
+        out = torch.empty_like(h[r]).unsqueeze(1)
+        qsa.AscendQwen4ExpQSAAttention._run_qsa(
+            owner, h, pos, h.unsqueeze(1), h.unsqueeze(1), h.unsqueeze(1), out, select_rows=r
+        )
+        return out.squeeze(1)
+
+    mlp = Mock(side_effect=lambda inp, **_: inp + 10)
+    mtp_layer = SimpleNamespace(
+        attn_hyper_connection=SimpleNamespace(mix=lambda h: (h, h, None)),
+        self_attn=SimpleNamespace(forward_mtp_prefill=forward_mtp_prefill),
+        mlp_hyper_connection=SimpleNamespace(combine_and_mix=lambda h, a, _i: (h, h + a, None)),
+        mlp=mlp,
+    )
+    predictor = SimpleNamespace(
+        layers=[mtp_layer],
+        hidden_size=1,
+        use_hc_sequence_parallel=False,
+        hyper_connection_mixer=SimpleNamespace(combine_and_mix=lambda h, b, _i: (h + b, b, None)),
+    )
+    sample, multi = mtp.AscendQwen4ExpMultiTokenPredictor._forward_prefill_rows(
+        predictor, x, pos, exec_rows, valid_rows
+    )
+
+    assert len(kv_written) == 1 and kv_written[0].shape[0] == 8
+    assert mlp.call_args.args[0].shape == (1, 1)
+    if pcp_rank == 0:
+        assert not sample[:3].any() and sample[3].item() == 18.0
+        assert not multi[:3].any() and multi[3].item() == 22.0
+    else:
+        assert not sample.any() and not multi.any()
 
 
 @pytest.mark.parametrize(
