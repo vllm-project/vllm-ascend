@@ -21,13 +21,16 @@ module:
 
 from __future__ import annotations
 
-import importlib
+import logging
 from importlib import import_module
+from types import ModuleType
 from typing import Any
 
 import torch
 
 from .._base import LazyLibrary, ThirdPartyOpsUnavailableError
+
+logger = logging.getLogger(__name__)
 
 CANN_OPS_PACKAGE = "cann_ops_transformer"
 CANN_OPS_MODULE = "cann_ops_transformer.ops"
@@ -77,13 +80,6 @@ _DUAL_OPERATORS = frozenset(
         "quant_lightning_indexer_metadata",
     }
 )
-_COMPLEX_HELPERS = {
-    "ensure_comm_context_loaded": "comm_context",
-    "get_comm_channel_builder_manager": "comm_context",
-    "generic_block_sparse_attention_ready": "gbsa",
-    "find_quant_mla_prolog": "quant_mla_prolog",
-    "load_text_gated_residual": "text_gated_residual",
-}
 
 
 class CannOpsUnavailableError(ThirdPartyOpsUnavailableError):
@@ -125,7 +121,7 @@ def find_torch_op(name: str) -> Any | None:
 
 
 def __getattr__(name: str) -> Any:
-    """Resolve a CANN operator or complex helper lazily as a module attribute."""
+    """Resolve a CANN operator lazily as a module attribute."""
     if name in _OPS_ONLY_OPERATORS:
         return get_op(name)
     if name in _TORCH_ONLY_OPERATORS:
@@ -135,8 +131,56 @@ def __getattr__(name: str) -> Any:
             return get_op(name)
         except CannOpsUnavailableError:
             return get_torch_op(name)
-    submodule = _COMPLEX_HELPERS.get(name)
-    if submodule is not None:
-        module = importlib.import_module(f"{__name__}.{submodule}")
-        return getattr(module, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def ensure_comm_context_loaded() -> ModuleType:
+    """Import the installed comm-context module and finish its lazy loading."""
+    try:
+        comm_context = _library.import_module(f"{CANN_OPS_MODULE}.mc2.common.comm_context")
+    except CannOpsUnavailableError:
+        comm_context = _library.import_module(f"{CANN_OPS_MODULE}.comm_context")
+        comm_context.CommContextManager._ensure_loaded()
+        return comm_context
+    comm_context.comm_context_op_builder.load()
+    return comm_context
+
+
+def get_comm_channel_builder_manager() -> Any:
+    """Return the MC2 comm-channel builder manager for the installed package."""
+    module = _library.import_module(f"{CANN_OPS_MODULE}.mc2.common")
+    return module.CommChannelBuilderManager
+
+
+def generic_block_sparse_attention_ready() -> bool:
+    """Return whether the GBSA wrapper and its native backend can be loaded."""
+    try:
+        module = _library.import_module(
+            f"{CANN_OPS_MODULE}.attention.generic_block_sparse_attention.generic_block_sparse_attention"
+        )
+        builder = module.generic_block_sparse_attention_op_builder
+    except (ImportError, OSError, RuntimeError, AttributeError):
+        return False
+    try:
+        builder.load()
+    except (ImportError, OSError, RuntimeError):
+        return False
+    return True
+
+
+def find_quant_mla_prolog() -> Any | None:
+    """Return the quantized MLA prolog operator, or ``None`` when unavailable."""
+    try:
+        module = _library.import_module(
+            f"{CANN_OPS_MODULE}.attention.quant_mla_prolog.quant_mla_prolog"
+        )
+    except CannOpsUnavailableError as exc:
+        logger.debug("CANN quant_mla_prolog module is unavailable: %s", exc)
+        return None
+    return module.quant_mla_prolog
+
+
+def load_text_gated_residual() -> Any:
+    """Register and return the text-gated residual torch operator."""
+    _library.import_module(f"{CANN_OPS_MODULE}.mhc.text_gated_residual.text_gated_residual")
+    return get_torch_op("text_gated_residual")
