@@ -1,0 +1,4 @@
+pr: 29077
+entries:
+  - category: bugfix
+    text: Users no longer see a startup crash when enabling dynamic EPLB together with DSpark speculative decoding and no explicit MegaMoE kernel request.

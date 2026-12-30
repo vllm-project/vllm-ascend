@@ -516,6 +516,10 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
                 self.moe_layers.append(layer.mlp.experts)
 
         self.extract_moe_parameters(example_moe)
+        # EPLB registration looks the draft up through is_mixture_of_experts(),
+        # which requires a positive layer count. Keep it in step with
+        # moe_layers so the draft receives its EPLB layer state on startup.
+        self.num_moe_layers = len(self.moe_layers)
 
     def forward(
         self,

@@ -96,6 +96,35 @@ def test_v41_draft_keeps_static_eplb_placement(monkeypatch, deepgemm, mode, is_d
         assert slice_static_role_rows(snapshot, "draft", moe_model, group) == [row]
 
 
+def test_dspark_set_moe_parameters_sets_num_moe_layers(monkeypatch):
+    """The draft must expose num_moe_layers so EPLB registers it (issue #29076)."""
+    from vllm.model_executor.models.interfaces import is_mixture_of_experts
+
+    class FakeMoE:
+        n_logical_experts = 384
+        n_physical_experts = 400
+        n_local_physical_experts = 50
+        n_routed_experts = 384
+        n_shared_experts = 0
+        n_redundant_experts = 16
+        experts = None
+
+    class FakeLayer:
+        def __init__(self):
+            self.mlp = FakeMoE()
+
+    monkeypatch.setattr(deepseek_v41_dspark_module, "DeepseekV41MoE", FakeMoE)
+
+    draft = DSparkDeepseekV41ForCausalLM.__new__(DSparkDeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft.config = SimpleNamespace(n_group=8)
+    draft.model = SimpleNamespace(layers={"0": FakeLayer(), "1": FakeLayer(), "2": FakeLayer()})
+    draft.set_moe_parameters()
+
+    assert draft.num_moe_layers == len(draft.moe_layers) == 3
+    assert is_mixture_of_experts(draft) is True
+
+
 def test_draft_cache_uses_v41_backend_and_explicit_deepseek_v41_spec():
     spec = AscendSlidingWindowMLASpec(
         block_size=128,
