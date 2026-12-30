@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Shared base class for fused MegaMoE backends with symmetric buffers."""
 
+from abc import ABC, abstractmethod
 from typing import Any
 
 import torch
@@ -28,10 +29,11 @@ def _is_same_view(candidate: torch.Tensor, target: torch.Tensor) -> bool:
     )
 
 
-class _BaseMegaMoEExperts:
+class _BaseMegaMoEExperts(ABC):
     """Shared layer contract for backends that own symmetric activation and routing buffers."""
 
     _gate_ids_i64: torch.Tensor | None = None
+    _min_output_rows: int = 0
     buffer: Any
     input_fp8: torch.Tensor
     input_scale: torch.Tensor
@@ -93,8 +95,24 @@ class _BaseMegaMoEExperts:
             raise ValueError("DeepGEMM MegaMoE expert replicas require an EPLB router")
         return eplb_enabled
 
+    def _get_buffer_cache(self, cache_name: str) -> dict[Any, Any]:
+        buffers = getattr(self._group, cache_name, None)
+        if buffers is None:
+            buffers = {}
+            setattr(self._group, cache_name, buffers)
+        return buffers
+
+    def _bind_buffer_views(self, buffer, *, scale_view: torch.Tensor | None = None) -> None:
+        self.buffer = buffer
+        self.input_fp8 = buffer.x
+        self.input_scale = buffer.x_sf if scale_view is None else scale_view
+        self.topk_ids = buffer.topk_idx
+        self.topk_weights = buffer.topk_weights
+
     @staticmethod
-    def _bind_shared_experts(shared, shared_l1, shared_l2):
+    def _publish_weights(layer, w13, w2, shared, shared_l1, shared_l2):
+        layer.w13_weight.data, layer.w13_weight_scale.data = w13[:2]
+        layer.w2_weight.data, layer.w2_weight_scale.data = w2[:2]
         if shared is None:
             return None, None
         gate_up, down = shared.layer.gate_up_proj, shared.layer.down_proj
@@ -307,6 +325,36 @@ class _BaseMegaMoEExperts:
             gate_ids = map_to_physical_for_ascend(gate_ids, table)
         if gate_ids is not routed_ids:
             routed_ids.copy_(gate_ids)
+
+    def _stage_empty_batch(self) -> None:
+        return None
+
+    def _reset_expert_tokens(self) -> None:
+        if self.expert_tokens is not None:
+            self.expert_tokens.zero_()
+
+    @abstractmethod
+    def _run_kernel(self, layer, out: torch.Tensor, fp4_args: dict[str, Any]) -> None:
+        raise NotImplementedError
+
+    def apply(self, layer, x, topk_weights, topk_ids, *, gate=None, prequantized_mx=None, image_token_mask=None):
+        from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
+
+        count = x.shape[0]
+        if count == 0 and self._min_output_rows > 0:
+            fp4_args: dict[str, Any] = {}
+            out = torch.empty((self._min_output_rows, self.hidden), dtype=torch.bfloat16, device=x.device)
+            self._stage_empty_batch()
+        else:
+            fp4_args = self._stage_activations(x, count, prequantized_mx, gate)
+            out = torch.empty((count, self.hidden), dtype=torch.bfloat16, device=x.device)
+            self._stage_routing(layer, x, count, topk_weights, topk_ids, gate, image_token_mask)
+        self._reset_expert_tokens()
+        self._run_kernel(layer, out, fp4_args)
+        routed_out = out if out.shape[0] == count else out[:count]
+        # Shared experts execute inside this kernel, so no side-stream
+        # milestones are needed by the framework.
+        return FusedExpertsResult(routed_out=routed_out, expert_tokens=self.expert_tokens)
 
 
 def create_mega_moe_experts(layer) -> _BaseMegaMoEExperts:

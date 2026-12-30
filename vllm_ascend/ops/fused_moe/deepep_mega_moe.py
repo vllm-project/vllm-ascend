@@ -39,6 +39,8 @@ def _resolve_ranks_per_node(group) -> int:
 
 
 class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
+    _min_output_rows = 1
+
     def __init__(self, layer):
         super().__init__(layer)
         from deep_ep_experimental import megamoe as mm  # type: ignore[import-not-found]
@@ -51,26 +53,19 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
         # draft layers reuse the target workspace via SymmBuffer(..., base=...).
         shape = self.num_experts, self.max_tokens, self.topk, self.hidden, self.intermediate
         key = (*shape, self.num_shared_experts, a4)
-        buffers = getattr(self._group, "_deepep_mega_moe_buffers", None)
-        if buffers is None:
-            buffers = {}
-            self._group._deepep_mega_moe_buffers = buffers
+        buffers = self._get_buffer_cache("_deepep_mega_moe_buffers")
         new_buffer = key not in buffers
         base = next(iter(buffers.values()))[0] if new_buffer and buffers else None
         if new_buffer:
             buffers[key] = self._create_buffer(mm, shape, base=base)
-        self.buffer, self._gate_ids_i64 = buffers[key]
-        self.max_tokens = self.buffer.num_max_tokens_per_rank
-        self.input_fp8 = self.buffer.x
-        self.input_scale = self.buffer.x_sf.view(torch.uint8).view(torch.int16)
-        self.topk_ids, self.topk_weights = self.buffer.topk_idx, self.buffer.topk_weights
+        buffer, self._gate_ids_i64 = buffers[key]
+        self.max_tokens = buffer.num_max_tokens_per_rank
+        self._bind_buffer_views(buffer, scale_view=buffer.x_sf.view(torch.uint8).view(torch.int16))
 
         uses_ll = bool(getattr(self.buffer, "uses_ll", False))
         self._w13, self._w2, shared, l1, l2 = self._pack_weights(mm, layer, uses_ll=uses_ll)
         self.shared_l1_weights, self.shared_l2_weights = l1, l2
-        layer.w13_weight.data, layer.w13_weight_scale.data = self._w13[:2]
-        layer.w2_weight.data, layer.w2_weight_scale.data = self._w2[:2]
-        self._bind_shared_experts(shared, l1, l2)
+        self._publish_weights(layer, self._w13, self._w2, shared, l1, l2)
         if new_buffer:
             logger.info(
                 "DeepEP MegaMoE: experts=%d topk=%d shared=%d H=%d I=%d cap=%d mma=%s ll=%s base=%s",
@@ -129,7 +124,7 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
         )
         return buffer, torch.empty_like(buffer.topk_idx, dtype=torch.int64)
 
-    def _stage_masked_row(self) -> None:
+    def _stage_empty_batch(self) -> None:
         self.buffer.x[:1].zero_()
         self.buffer.x_sf[:1].view(torch.uint8).fill_(127)
         if self.use_activation_4bit:
@@ -138,18 +133,8 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
         self.buffer.topk_idx[:1].fill_(-1)
         self.buffer.topk_weights[:1].zero_()
 
-    def apply(self, layer, x, topk_weights, topk_ids, *, gate=None, prequantized_mx=None, image_token_mask=None):
-        from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
-
-        count = x.shape[0]
-        out = torch.empty((count or 1, self.hidden), dtype=torch.bfloat16, device=x.device)
-        if count:
-            self._stage_activations(x, count, prequantized_mx, gate)
-            self._stage_routing(layer, x, count, topk_weights, topk_ids, gate, image_token_mask)
-        else:
-            self._stage_masked_row()
-        if self.expert_tokens is not None:
-            self.expert_tokens.zero_()
+    def _run_kernel(self, layer, out, fp4_args) -> None:
+        del layer, fp4_args
         self.kernel(
             out,
             self._w13,
@@ -160,4 +145,3 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
             cumulative_local_expert_recv_stats=self.expert_tokens,
             activation_clamp=self.activation_clamp,
         )
-        return FusedExpertsResult(routed_out=out[:count], expert_tokens=self.expert_tokens)

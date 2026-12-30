@@ -75,35 +75,23 @@ def get_moe_comm_method(
     return _MoECommMethods.get(_moe_config_key(moe_comm_type, moe_config))
 
 
-def _is_mega_moe_enabled(moe_config, quant_type: QuantType, packed_weights: DeepGemmPackedWeights | None) -> bool:
-    if not (
-        moe_config.ep_size > 1
-        and quant_type in (QuantType.W4A8MXFP, QuantType.W8A8MXFP)
-        and packed_weights is not None
-        and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)
-    ):
-        return False
-    if is_deepep_mega_moe_requested():
-        if packed_weights.mma_type != "fp8xfp4":
-            logger.warning_once(
-                "Disabling DeepEP MegaMoE for mma_type=%s: only fp8xfp4 weights are supported.",
-                packed_weights.mma_type,
-            )
-            return False
-        return True
-    return (
-        is_deepgemm_mega_moe_requested()
-        and not (is_optimized_deepgemm_mega_moe_requested() and packed_weights.mma_type != "fp8xfp4")
-        and deepgemm_device_supported(moe_config.ep_group)
-    )
-
-
 def setup_moe_comm_method(
     moe_config, quant_type=QuantType.NONE, *, packed_weights: DeepGemmPackedWeights | None = None
 ):
     moe_config.deepgemm_packed_weights = packed_weights
     # The weight loader and the model's communication snapshot must agree per layer.
-    moe_config.deepgemm_mega_moe = _is_mega_moe_enabled(moe_config, quant_type, packed_weights)
+    moe_config.deepgemm_mega_moe = (
+        moe_config.ep_size > 1
+        and quant_type in (QuantType.W4A8MXFP, QuantType.W8A8MXFP)
+        and packed_weights is not None
+        and (is_deepgemm_mega_moe_requested() or is_deepep_mega_moe_requested())
+        and not (
+            (is_optimized_deepgemm_mega_moe_requested() or is_deepep_mega_moe_requested())
+            and packed_weights.mma_type != "fp8xfp4"
+        )
+        and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)
+        and (is_deepep_mega_moe_requested() or deepgemm_device_supported(moe_config.ep_group))
+    )
     if moe_config.ep_size > 1:
         _MoECommMethods[_moe_config_key(MoECommType.ALLTOALL, moe_config)] = AlltoAllCommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)

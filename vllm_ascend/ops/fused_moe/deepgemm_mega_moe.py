@@ -110,15 +110,11 @@ class DeepGemmExperts(_BaseMegaMoEExperts):
             )
             if self.use_activation_4bit:
                 logger.info("POD A4W4 URMA V0 buffer ready: experts=%d topk=%d", self.num_experts, self.topk)
-        self.buffer = buffers[key]
-        self.input_fp8 = self.buffer.x
-        self.input_scale = self.buffer.x_sf
-        self.topk_ids = self.buffer.topk_idx
-        self.topk_weights = self.buffer.topk_weights
+        self._bind_buffer_views(buffers[key])
         # Publish only after the kernel and all packed weights are usable.
-        layer.w13_weight.data, layer.w13_weight_scale.data = w13
-        layer.w2_weight.data, layer.w2_weight_scale.data = w2
-        self.shared_l1_weights, self.shared_l2_weights = self._bind_shared_experts(shared, shared_l1, shared_l2)
+        self.shared_l1_weights, self.shared_l2_weights = self._publish_weights(
+            layer, w13, w2, shared, shared_l1, shared_l2
+        )
 
     def _resolve_runtime(self, deep_gemm):
         if not self.use_activation_4bit:
@@ -145,10 +141,7 @@ class DeepGemmExperts(_BaseMegaMoEExperts):
             self.mma_type,
         )
         cache_name = "_pod_a4w4_buffers" if self.use_activation_4bit else "_deepgemm_mega_moe_buffers"
-        buffers = getattr(group, cache_name, None)
-        if buffers is None:
-            buffers = {}
-            setattr(group, cache_name, buffers)
+        buffers = self._get_buffer_cache(cache_name)
         new_buffer = key not in buffers
         base = None
         if new_buffer:
@@ -225,16 +218,12 @@ class DeepGemmExperts(_BaseMegaMoEExperts):
         torch.npu.synchronize()
         torch.distributed.barrier(group=group.cpu_group)
 
-    def apply(self, layer, x, topk_weights, topk_ids, *, gate=None, prequantized_mx=None, image_token_mask=None):
-        from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
-
-        count = x.shape[0]
-        fp4_args = self._stage_activations(x, count, prequantized_mx, gate)
-        out = torch.empty((count, self.hidden), dtype=torch.bfloat16, device=x.device)
-        self._stage_routing(layer, x, count, topk_weights, topk_ids, gate, image_token_mask)
+    def _reset_expert_tokens(self) -> None:
         if self.expert_tokens is not None:
             # The native counter accumulates. Clear it on the launch stream for each forward.
             self.expert_tokens.copy_(self.zero_expert_tokens, non_blocking=True)
+
+    def _run_kernel(self, layer, out, fp4_args) -> None:
         self.kernel(
             out,
             (layer.w13_weight, layer.w13_weight_scale),
@@ -247,6 +236,3 @@ class DeepGemmExperts(_BaseMegaMoEExperts):
             **self._mode_kwargs,
             **fp4_args,
         )
-        # Shared experts execute inside this kernel, so no side-stream
-        # milestones are needed by the framework.
-        return FusedExpertsResult(routed_out=out, expert_tokens=self.expert_tokens)
